@@ -1,5 +1,10 @@
+import { execFileSync } from "node:child_process";
+import { join } from "node:path";
+import { createServer } from "node:http";
+import { once } from "node:events";
+import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { expect, test } from "bun:test";
-import { prepareProviderTools } from "../src/provider-tools.js";
+import { translateXaiRequest } from "../src/provider-tools.js";
 import {
   startResponsesCompatProxy,
   startXaiAdapter,
@@ -67,105 +72,40 @@ const edit = {
   input: "payload",
   call_id: "2",
 };
-const flat = prepareProviderTools({ tools, input: [call, edit] }).body[
+const flat = translateXaiRequest({ tools, input: [call, edit] }).body[
   "input"
 ] as { name: string; arguments: string }[];
 
-test("moves a Responses Lite catalog from the prefix and ignores retired declarations", () => {
-  const catalog = { type: "additional_tools", role: "developer", tools };
-  const request = { input: [catalog, call, edit] };
-  const { body, output } = prepareProviderTools(request);
-  expect(body).toEqual(
-    prepareProviderTools({ tools, input: [call, edit] }).body,
+test("uses the complete Responses Lite catalog without changing retired aliases", () => {
+  const catalog = { type: "additional_tools", tools };
+  const input = [catalog, call, edit];
+  expect(translateXaiRequest({ input }).body).toEqual(
+    translateXaiRequest({ tools, input: [call, edit] }).body,
   );
-  expect(flat.map((item) => output(item))).toEqual([call, edit]);
-  const current = prepareProviderTools({ ...request, tools: [plain] });
-  expect(current.body["tools"]).toEqual([plain]);
-  expect(() => current.output(flat[0]!)).toThrow(/unknown tool/);
-  for (const input of [[catalog, call, catalog], [{ ...catalog, tools: null }]])
-    expect(() => prepareProviderTools({ input })).toThrow(
-      /incremental_tools=false/,
-    );
-});
-
-test("round-trips tools and preserves call IDs, choices and historical aliases", () => {
-  const { body, output } = prepareProviderTools({
-    tools,
-    tool_choice: { ...spawn, namespace: namespace.name },
-  });
-  expect(body["tools"]).toMatchObject([
-    plain,
-    {
-      type: "function",
-      strict: true,
-      name: flat[0]!.name,
-      parameters: { properties: { message: { type: "string" } } },
-    },
-    { type: "function", name: flat[1]!.name, strict: true },
-    web,
-  ]);
-  expect(JSON.stringify(body["tools"])).not.toContain("encrypted");
-  expect(spawn.parameters.properties.message.encrypted).toBe(true);
-  expect(() =>
-    prepareProviderTools({
-      input: [{ ...call, encrypted_function_args: ["message"] }],
-    }),
-  ).toThrow(/plaintext/);
-  expect(flat[0]).not.toHaveProperty("encrypted_function_args");
-  expect(() =>
-    output({ ...flat[0], encrypted_function_args: ["message"] }),
-  ).toThrow(/plaintext/);
-  expect(body["tool_choice"]).toEqual({
-    type: "function",
-    name: flat[0]!.name,
-  });
-  const plainCall = {
-    type: "function_call",
-    name: plain.name,
-    arguments: "{}",
-  };
-  expect(output(plainCall)).toEqual(plainCall);
-  expect(() => output({ ...flat[0], name: [flat[0]!.name] })).toThrow(
-    /unknown tool/,
-  );
-  for (const args of [[flat[1]!.arguments], '{"input":9}'])
-    expect(() => output({ ...flat[1], arguments: args })).toThrow(
-      /invalid input/i,
-    );
-  for (const args of ["{", "null"])
-    expect(() => output({ ...plainCall, arguments: args })).toThrow(
-      "JSON object",
-    );
-  expect(flat.map((item) => output(item))).toEqual([call, edit]);
-  expect(JSON.parse(flat[1]!.arguments)).toEqual({ input: edit.input });
-  expect(JSON.stringify(body["tools"])).toContain(custom.format.definition);
-  const history = prepareProviderTools({
-    input: [call, edit],
+  const retired = translateXaiRequest({
+    input,
+    tools: [],
     tool_choice: "auto",
   });
-  expect(history.body["input"]).toEqual(flat);
-  expect(history.body).not.toHaveProperty("tool_choice");
-  expect(() => history.output(flat[0]!)).toThrow(/unknown tool/);
+  expect(retired.body).toEqual({ input: flat, tools: [] });
+  expect(() => translateXaiRequest({ input: [...input, catalog] })).toThrow(
+    /incremental_tools=false/,
+  );
 });
 
-test("long namespace aliases remain distinct and cannot shadow plain tools", () => {
+test("long namespaces cannot shadow plain or retired tool names", () => {
   const namespaced = ["a", "b"].map((suffix) => ({
     ...namespace,
     name: "_".repeat(62) + suffix,
     tools: [spawn],
   }));
-  const { body } = prepareProviderTools({
-    tools: [...namespaced, { ...plain, name: "x".repeat(90) }, spawn],
+  const { body } = translateXaiRequest({
+    tools: [...namespaced, { ...plain, name: flat[0]!.name }],
   });
   const names = (body["tools"] as { name: string }[]).map((tool) => tool.name);
   for (const name of names) expect(name).toMatch(/^[a-zA-Z0-9_-]{1,64}$/);
-  expect(new Set(names).size).toBe(4);
-  const retired = names[0]!;
-  const next = prepareProviderTools({ tools: [{ ...plain, name: retired }] });
-  const alias = (next.body["tools"] as { name: string }[])[0]!.name;
-  const call = { type: "function_call", name: retired, arguments: "{}" };
-  expect(() => next.output(call)).toThrow(/unknown tool/);
-  expect(next.output({ ...call, name: alias })).toEqual(call);
+  expect(new Set(names).size).toBe(3);
+  expect(names).not.toContain(flat[0]!.name);
 });
 
 test("replays agent messages with both identities and never as user instructions", () => {
@@ -179,17 +119,14 @@ test("replays agent messages with both identities and never as user instructions
       { type: "input_text", text: "Done." },
     ],
   };
-  const user = { type: "message", role: "user", content: "Review" };
-  const { body } = prepareProviderTools({
+  const { body } = translateXaiRequest({
     input: [
-      user,
       message,
       { type: "reasoning", content: null },
       { type: "custom_tool_call_output", call_id: "2", output: "ok" },
     ],
   });
   expect(body["input"]).toEqual([
-    user,
     {
       type: "message",
       role: "assistant",
@@ -199,16 +136,11 @@ test("replays agent messages with both identities and never as user instructions
     { type: "reasoning" },
     { type: "function_call_output", call_id: "2", output: "ok" },
   ]);
-  expect(() =>
-    prepareProviderTools({
-      input: [
-        {
-          ...message,
-          content: [{ type: "encrypted_content", encrypted_content: "opaque" }],
-        },
-      ],
-    }),
-  ).toThrow(/plaintext/i);
+  for (const item of [
+    { ...message, content: [{ type: "encrypted_content" }] },
+    { ...call, encrypted_function_args: ["message"] },
+  ])
+    expect(() => translateXaiRequest({ input: [item] })).toThrow(/plaintext/i);
 });
 
 async function fixture(
@@ -220,10 +152,13 @@ async function fixture(
   return {
     url,
     post: () =>
-      globalThis.fetch(url + "?example=1", {
+      globalThis.fetch(url + "?route=a%20b%2fc", {
         method: "POST",
         headers: { authorization: "Bearer synthetic-key" },
-        body: JSON.stringify({ tools }),
+        body: JSON.stringify({
+          tools,
+          tool_choice: { ...spawn, namespace: namespace.name },
+        }),
       }),
     async [Symbol.asyncDispose]() {
       await proxy.close();
@@ -274,30 +209,34 @@ test("streaming preserves headers and restores empty, completed and repeated too
   };
   await using proxy = await fixture(async (request) => {
     expect(request.headers.get("authorization")).toBe("Bearer synthetic-key");
-    expect(new URL(request.url).search).toBe("?example=1");
-    const { tools } = (await request.json()) as { tools: { type: string }[] };
-    if (
-      tools.some(
-        (tool) =>
-          tool.type === "namespace" ||
-          tool.type === "custom" ||
-          "external_web_access" in tool ||
-          "search_context_size" in tool,
-      )
-    )
-      return new Response(null, { status: 422 });
+    expect(new URL(request.url).search).toBe("?route=a%20b%2fc");
+    const body = await request.json();
+    expect(body).toMatchObject({
+      tools: [
+        plain,
+        { type: "function", name: flat[0]!.name, strict: true },
+        { type: "function", name: flat[1]!.name, strict: true },
+        web,
+      ],
+      tool_choice: { type: "function", name: flat[0]!.name },
+    });
+    expect(JSON.stringify(body)).toContain(custom.format.definition);
+    expect(JSON.stringify(body)).not.toMatch(
+      /external_web_access|search_context_size|encrypted/,
+    );
     return stream([
       {
         type: "response.output_item.added",
         item: { ...flat[1], arguments: "" },
       },
       delta,
-      ...flat.map((item) => ({ type: "response.output_item.done", item })),
-      { type: "response.completed", response: { output: flat } },
+      ...[...flat, partial].map(done),
+      complete([...flat, partial]),
     ]);
   });
   const result = await proxy.post();
   expect(result.headers.get("x-request-id")).toBe("synthetic");
+  expect(await result.clone().text()).toContain("response.in_progress");
   expect(await readEvents(result)).toEqual([
     { type: "response.output_item.added", item: { ...edit, input: "" } },
     delta,
@@ -307,83 +246,49 @@ test("streaming preserves headers and restores empty, completed and repeated too
   ]);
 });
 
-test("unfinished calls cannot dispatch or mask the reason a response stopped", async () => {
-  const partial = { ...flat[1], arguments: '{"input":"', status: "incomplete" };
-  const incomplete = {
-    status: "incomplete",
-    incomplete_details: { reason: "max_output_tokens" },
-    output: [partial],
-  };
-  const failed = {
-    status: "failed",
-    error: { code: "server_error", message: "Please retry" },
-    output: [partial],
-  };
-  for (const response of [incomplete, failed]) {
-    const terminal = { type: `response.${response.status}`, response };
+const done = (item: unknown) => ({ type: "response.output_item.done", item });
+const complete = (output: unknown[]) => ({
+  type: "response.completed",
+  response: { output },
+});
+const partial = {
+  ...flat[1],
+  call_id: "3",
+  arguments: "{",
+  status: "incomplete",
+};
+
+test("truncated arguments do not mask upstream failures", async () => {
+  for (const status of ["failed", "incomplete"]) {
+    const terminal = {
+      type: `response.${status}`,
+      response: { status, output: [partial] },
+    };
     await using proxy = await fixture(() =>
-      stream([
-        {
-          type: "response.output_item.done",
-          item: { ...flat[1], arguments: "{" },
-        },
-        {
-          type: "response.output_item.done",
-          item: { ...flat[0], status: "incomplete" },
-        },
-        terminal,
-      ]),
+      stream([done({ ...flat[1], arguments: "{" }), terminal]),
     );
     expect(await readEvents(await proxy.post())).toEqual([terminal]);
   }
 });
 
-test("completed responses keep finished parallel calls and omit unfinished ones", async () => {
-  const response = {
-    status: "completed",
-    output: [
-      { ...flat[0], status: "completed" },
-      { ...flat[1], call_id: "3", arguments: "{", status: "in_progress" },
-      flat[1],
-    ],
-  };
-  const expected = {
-    ...response,
-    output: [{ ...call, status: "completed" }, edit],
-  };
-  const type = "response.completed";
-  const events = (items: unknown[]) =>
-    items.map((item) => ({ type: "response.output_item.done", item }));
-  await using sse = await fixture(() =>
-    stream([...events(response.output), { type, response }]),
-  );
-  expect(await readEvents(await sse.post())).toEqual([
-    ...events(expected.output),
-    { type, response: expected },
-  ]);
-});
-
-test("broken parallel calls cannot dispatch a valid call before cancellation", async () => {
-  const type = "response.output_item.done";
-  const completed = { type: "response.completed", response: { output: flat } };
+test("broken parallel calls cannot dispatch the first tool", async () => {
   for (const tail of [
     [],
-    [completed],
-    [{ type, item: { ...flat[0], name: "undeclared" } }, completed],
-    [{ type, item: flat[1] }, completed],
-    [{ type, item: { ...flat[0], call_id: "" } }, completed],
-    [{ ...completed, response: { output: [flat[1], flat[1]] } }],
-    [
-      {
-        ...completed,
-        response: { output: [{ ...flat[1], status: "incomplete" }] },
-      },
-    ],
-    [{ ...completed, response: { output: [{ ...flat[0], call_id: "2" }] } }],
+    [complete(flat)],
+    [complete([flat[1], flat[1]])],
+    [complete([partial])],
+    [complete([{ ...flat[0], call_id: "2" }])],
+    [complete([{ ...flat[1], arguments: '{"input":"changed"}' }])],
+    ...[
+      flat[1],
+      { ...flat[0], name: "undeclared" },
+      { ...flat[0], call_id: "" },
+      { ...flat[0], arguments: "{" },
+      { ...flat[0], encrypted_function_args: ["message"] },
+      { ...flat[1], call_id: "3", arguments: '{"input":9}' },
+    ].map((item) => [done(item), complete([flat[1], item])]),
   ]) {
-    await using proxy = await fixture(() =>
-      stream([{ type, item: flat[1] }, ...tail]),
-    );
+    await using proxy = await fixture(() => stream([done(flat[1]), ...tail]));
     expect(await readEvents(await proxy.post())).toMatchObject([
       { type: "response.failed" },
     ]);
@@ -423,4 +328,83 @@ test("independent profiles cannot redirect scan inputs or credentials to another
   const responses = await Promise.all([proxy.post(), other.post()]);
   expect(responses.map((response) => response.status)).toEqual([502, 200]);
   expect(requests).toBe(1);
+});
+
+test.skipIf(!Bun.which("openssl"))(
+  "honors the selected CA bundle and port-specific proxy bypass",
+  async () => {
+    await using fixture = await scopedTemporaryDirectory("provider-ca-");
+    const cert = join(fixture.path, "server.pem");
+    const key = join(fixture.path, "key.pem");
+    execFileSync(
+      "openssl",
+      [
+        "req",
+        "-x509",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-days",
+        "1",
+        "-keyout",
+        key,
+        "-out",
+        cert,
+        "-subj",
+        "/CN=fixture",
+        "-addext",
+        "subjectAltName=IP:127.0.0.1",
+      ],
+      { stdio: "ignore" },
+    );
+    await using upstream = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      tls: { cert: Bun.file(cert), key: Bun.file(key) },
+      fetch: () => stream([complete([])]),
+    });
+    async function request(environment: NodeJS.ProcessEnv) {
+      await using transport = await startResponsesCompatProxy(
+        upstream.url.href,
+        environment,
+      );
+      const response = await fetch(transport.baseUrl + "/responses", {
+        method: "POST",
+        body: "{}",
+      });
+      return response.status;
+    }
+    expect(
+      await request({
+        HTTPS_PROXY: "http://127.0.0.1:1",
+        NO_PROXY: upstream.url.host,
+        CODEX_CA_CERTIFICATE: cert,
+        SSL_CERT_FILE: cert + ".missing",
+      }),
+    ).toBe(200);
+    expect(await request({ SSL_CERT_FILE: cert })).toBe(200);
+    expect(await request({})).toBe(502);
+  },
+);
+
+test("an HTTPS upstream requests a tunnel through the configured proxy", async () => {
+  let target: string | undefined;
+  await using gateway = createServer();
+  gateway.on("connect", (request, socket) => {
+    target = request.url;
+    socket.end("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+  });
+  gateway.listen(0, "127.0.0.1");
+  await once(gateway, "listening");
+  const port = (gateway.address() as { port: number }).port;
+  await using transport = await startResponsesCompatProxy(
+    "https://synthetic.invalid",
+    { https_proxy: `127.0.0.1:${port}` },
+  );
+  const result = await fetch(transport.baseUrl + "/responses", {
+    method: "POST",
+    body: "{}",
+  });
+  expect(result.status).toBe(502);
+  expect(target).toBe("synthetic.invalid:443");
 });

@@ -152,7 +152,6 @@ const distModules = [
   "prompt-files",
   "provider-profile",
   "provider-tools",
-  "provider-transport",
   "responses-compat-proxy",
   "scan-modes",
   "scan-settings",

@@ -1,4 +1,5 @@
-import { createHash } from "node:crypto";
+import { hash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { asRecord, isRecord } from "./record.js";
 import { parseJson } from "./value.js";
 
@@ -23,7 +24,7 @@ function identity({ name, type, namespace }: Item) {
     const prefix = (namespace ? `${namespace}__${name}` : name)
       .replace(/[^a-zA-Z0-9_-]/g, "_")
       .slice(0, 48);
-    const suffix = createHash("sha256").update(key).digest("hex").slice(0, 12);
+    const suffix = hash("sha256", key).slice(0, 12);
     alias = `${prefix}_${suffix}`;
   }
   const message =
@@ -88,7 +89,7 @@ function replayInput(raw: unknown): unknown {
 }
 
 /** Flatten provider tools and keep their identities local to the request. */
-export function prepareProviderTools(request: Item) {
+export function translateXaiRequest(request: Item) {
   const identities = new Map<string, ReturnType<typeof identity>>();
   function tools(values: unknown[], namespace?: string): Item[] {
     return values.flatMap<Item>((value) => {
@@ -170,22 +171,30 @@ export function prepareProviderTools(request: Item) {
       body["tool_choice"] = { type: "function", name: tool.alias };
   }
   if (flattened.length === 0) delete body["tool_choice"];
-  function output(value: Item, done = true): Item {
+  function restore(value: Item, calls?: Map<string, Item>) {
     const { type, namespace, name } = value;
     if (type !== "function_call" && type !== "custom_tool_call") return value;
     if (type !== "function_call" || namespace != null)
       throw new Error("Expected a flattened function call from the provider.");
+    if (calls && value["status"] != null && value["status"] !== "completed")
+      return;
     const tool = typeof name === "string" ? identities.get(name) : undefined;
     if (!tool) throw new Error(`Provider returned an unknown tool: ${name}`);
     const args = value["arguments"];
     const payload =
-      done && typeof args === "string"
+      calls && typeof args === "string"
         ? asRecord(parseJson(() => args))
         : undefined;
-    if (done && !payload)
-      throw new Error(
-        `Invalid input for tool ${tool.name}. Expected a JSON object.`,
-      );
+    if (calls) {
+      if (!payload)
+        throw new Error(
+          `Invalid input for tool ${tool.name}. Expected a JSON object.`,
+        );
+      const id = value["call_id"];
+      if (typeof id !== "string" || !id.trim() || calls.has(id))
+        throw new Error("Expected distinct xAI tool call IDs.");
+      calls.set(id, { name, payload });
+    }
     if (tool.alias === tool.name) return value;
     const restored: Item = { ...value, name: tool.name };
     if (tool.namespace != null) restored["namespace"] = tool.namespace;
@@ -196,7 +205,7 @@ export function prepareProviderTools(request: Item) {
       restored["encrypted_function_args"] = [];
     }
     if (tool.custom) {
-      const input = done ? payload?.["input"] : "";
+      const input = calls ? payload?.["input"] : "";
       if (typeof input !== "string")
         throw new Error(`Invalid input for custom tool ${tool.name}.`);
       delete restored["arguments"];
@@ -205,5 +214,61 @@ export function prepareProviderTools(request: Item) {
     }
     return restored;
   }
-  return { body, output };
+  async function* events(frames: AsyncIterable<Item>) {
+    // Codex dispatches tools on the done event. Validate the terminal
+    // output before releasing the first such event and everything after it.
+    const pending: Item[] = [];
+    for await (const event of frames) {
+      const { type, item } = event;
+      if (type === "response.completed") {
+        const response = asRecord(event["response"]);
+        if (
+          !response ||
+          (response["status"] != null && response["status"] !== "completed")
+        )
+          throw new Error("Invalid xAI completion status.");
+        const streamed = new Map<string, Item>();
+        const validated = pending.filter((frame) => {
+          const item = frame["item"];
+          if (!isRecord(item)) return true;
+          const done = frame["type"] === "response.output_item.done";
+          frame["item"] = restore(item, done ? streamed : undefined);
+          return frame["item"] !== undefined;
+        });
+        const items = response["output"];
+        if (Array.isArray(items) && items.length) {
+          const final = new Map<string, Item>();
+          response["output"] = items.flatMap((item: unknown) =>
+            isRecord(item) ? (restore(item, final) ?? []) : [item],
+          );
+          if (!isDeepStrictEqual(streamed, final))
+            throw new Error(
+              "Conflicting xAI tool calls in the completed response.",
+            );
+        }
+        yield* validated;
+        yield event;
+        return;
+      }
+      if (
+        type === "response.failed" ||
+        type === "response.incomplete" ||
+        type === "error"
+      ) {
+        yield event;
+        return;
+      }
+      if (
+        pending.length ||
+        (isRecord(item) &&
+          (item["type"] === "function_call" ||
+            item["type"] === "custom_tool_call"))
+      ) {
+        pending.push(event);
+        yield null;
+      } else yield event;
+    }
+    throw new Error("Incomplete xAI response.");
+  }
+  return { body, events };
 }

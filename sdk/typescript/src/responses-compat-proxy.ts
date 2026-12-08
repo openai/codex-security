@@ -1,104 +1,205 @@
-import { isDeepStrictEqual } from "node:util";
+import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { once } from "node:events";
+import { json } from "node:stream/consumers";
+import { pipeline } from "node:stream/promises";
+import tls from "node:tls";
 import { environmentEntry } from "./auth.js";
 import type { JsonObject } from "./config.js";
-import { ConfigurationError } from "./errors.js";
-import { startProviderTransport } from "./provider-transport.js";
-import { prepareProviderTools } from "./provider-tools.js";
+import { ConfigurationError, errorMessage } from "./errors.js";
+import { translateXaiRequest } from "./provider-tools.js";
 import { asRecord, isRecord } from "./record.js";
 
 type Item = Record<string, unknown>;
 
-function unfinished({ status }: Item) {
-  return status != null && status !== "completed";
+/** Split each chunk once, even when a tool payload spans thousands of reads. */
+async function* compatFrames(body: AsyncIterable<Uint8Array>) {
+  const decoder = new TextDecoder();
+  const data: string[] = [];
+  let partial = "";
+  let afterCR = false;
+  for await (const chunk of body) {
+    let text = decoder.decode(chunk, { stream: true });
+    if (!text) continue;
+    if (afterCR && text.startsWith("\n")) text = text.slice(1);
+    afterCR = text.endsWith("\r");
+    const lines = text.split(/\r\n?|\n/);
+    lines[0] = partial + lines[0]!;
+    partial = lines.pop()!;
+    for (const line of lines) {
+      if (line === "data" || line.startsWith("data:"))
+        data.push(line.slice(5).replace(/^ /, ""));
+      if (line || !data.length) continue;
+      const payload = data.join("\n");
+      data.length = 0;
+      if (payload === "[DONE]") return;
+      if (!payload) continue;
+      const event: unknown = JSON.parse(payload);
+      if (!isRecord(event)) throw new Error("Invalid provider stream event.");
+      yield event;
+    }
+  }
+  if (data.length || (partial + decoder.decode()).trim())
+    throw new Error("Incomplete provider stream.");
 }
 
-function translate(request: Item) {
-  const { body, output } = prepareProviderTools(request);
-  const streamed = new Map<string, Item>();
-  function restore(item: Item, calls?: Map<string, Item>) {
-    if (calls && item["type"] === "function_call") {
-      const id = item["call_id"];
-      if (unfinished(item)) return;
-      if (typeof id !== "string" || !id.trim() || calls.has(id))
-        throw new Error("Expected distinct xAI tool call IDs.");
-      calls.set(id, item);
-    }
-    return output(item, calls !== undefined);
+async function* encodeEvents(events: AsyncIterable<Item | null>) {
+  const frame = (value: Item) => `data: ${JSON.stringify(value)}\n\n`;
+  // Codex measures idle time between parsed events. SSE comments are discarded.
+  const progress = frame({ type: "response.in_progress" });
+  try {
+    for await (const event of events) yield event ? frame(event) : progress;
+  } catch (error) {
+    yield frame({
+      type: "response.failed",
+      response: { status: "failed", error: { message: errorMessage(error) } },
+    });
   }
+}
 
-  function response(value: unknown) {
-    if (!isRecord(value)) throw new Error("Invalid xAI response.");
-    // Preserve truncated arguments and the provider's failure reason.
-    const items = value["output"];
-    if (!unfinished(value) && Array.isArray(items) && items.length) {
-      const calls = new Map<string, Item>();
-      value["output"] = items.flatMap((item: unknown) =>
-        isRecord(item) ? (restore(item, calls) ?? []) : [item],
-      );
-      // Some completion events carry only metadata. When the provider
-      // supplies output, Codex needs a matching done event for each call.
-      if (calls.size !== streamed.size)
-        throw new Error("Incomplete xAI tool calls in the completed response.");
-      for (const [id, earlier] of streamed) {
-        const final = calls.get(id);
-        if (
-          !final ||
-          final["name"] !== earlier["name"] ||
-          (final["arguments"] !== earlier["arguments"] &&
-            !isDeepStrictEqual(
-              JSON.parse(String(earlier["arguments"])),
-              JSON.parse(String(final["arguments"])),
-            ))
-        )
-          throw new Error(
-            "Conflicting xAI tool call in the completed response.",
-          );
+const connectionHeaders = [
+  "connection",
+  "keep-alive",
+  "proxy-authenticate",
+  "proxy-authorization",
+  "te",
+  "trailer",
+  "transfer-encoding",
+  "upgrade",
+  // Fetch calculates these for the translated request or decoded response body.
+  "host",
+  "content-length",
+  "content-encoding",
+  "accept-encoding",
+];
+
+function forwardedHeaders(
+  source: Iterable<[string, string | string[] | undefined]>,
+): Record<string, string> {
+  const result = new Headers();
+  for (const [name, value] of source)
+    if (value !== undefined)
+      result.append(name, Array.isArray(value) ? value.join(", ") : value);
+  for (const name of (result.get("connection") ?? "").split(","))
+    if (name.trim()) result.delete(name.trim());
+  for (const name of connectionHeaders) result.delete(name);
+  return Object.fromEntries(result);
+}
+
+/** Serve one private Responses route. Keep the upstream proxy and bypass list
+ * scoped to the original scan environment, before adding loopback exclusions. */
+export async function startResponsesCompatProxy(
+  upstream: string,
+  environment: NodeJS.ProcessEnv,
+) {
+  const upstreamUrl = new URL(upstream);
+  upstreamUrl.pathname = upstreamUrl.pathname.replace(/\/$/, "") + "/responses";
+  const setting = (name: string) =>
+    environmentEntry(environment, name) ??
+    environmentEntry(environment, name.toLowerCase()) ??
+    "";
+  // Load only for adapted providers. The explicit path avoids Bun’s partial built-in undici shim.
+  const { EnvHttpProxyAgent, fetch } = await import("undici/index.js");
+  const caPath =
+    environmentEntry(environment, "CODEX_CA_CERTIFICATE") ||
+    environmentEntry(environment, "SSL_CERT_FILE");
+  const trust = caPath
+    ? {
+        ca: [
+          ...(tls.getCACertificates?.("default") ?? tls.rootCertificates),
+          await readFile(caPath, "utf8"),
+        ],
       }
-    }
-    return value;
-  }
-
-  async function* events(frames: AsyncIterable<Item>) {
-    // Codex dispatches tools on the done event. Validate the terminal
-    // output before releasing the first such event and everything after it.
-    const pending: Item[] = [];
-    for await (const event of frames) {
-      const { type, item } = event;
-      if (type === "response.completed") {
-        const validated = pending.filter((frame) => {
-          const item = frame["item"];
-          if (!isRecord(item)) return true;
-          const done = frame["type"] === "response.output_item.done";
-          frame["item"] = restore(item, done ? streamed : undefined);
-          return frame["item"] !== undefined;
-        });
-        if (unfinished(response(event["response"])))
-          throw new Error("Invalid xAI completion status.");
-        yield* validated;
-        yield event;
+    : undefined;
+  const secure = upstreamUrl.protocol === "https:";
+  const proxy =
+    setting(secure ? "HTTPS_PROXY" : "HTTP_PROXY") || setting("ALL_PROXY");
+  const uri =
+    proxy && !proxy.includes("://")
+      ? `http://${proxy}`
+      : proxy.replace(/^socks5h:/i, "socks5:");
+  const bypass = setting("NO_PROXY");
+  // Empty values keep Undici from inheriting another scan's process settings.
+  const dispatcher = new EnvHttpProxyAgent({
+    httpProxy: secure ? "" : uri,
+    httpsProxy: secure ? uri : "",
+    noProxy: bypass.split(/[,\s]/).includes("*") ? "*" : bypass,
+    ...(trust && { connect: trust, requestTls: trust, proxyTls: trust }),
+  });
+  const path = `/${randomUUID()}/v1`;
+  const server = createServer(async (request, response) => {
+    const controller = new AbortController();
+    response.on("close", () => controller.abort());
+    let errorStatus = 400;
+    try {
+      const url = new URL(request.url ?? "/", "http://localhost");
+      if (request.method !== "POST" || url.pathname !== path + "/responses") {
+        response.writeHead(404).end();
         return;
       }
-      if (
-        type === "response.failed" ||
-        type === "response.incomplete" ||
-        type === "error"
+      const parsed = await json(request);
+      if (!isRecord(parsed))
+        throw new Error("Expected a JSON Responses request.");
+      const translation = translateXaiRequest(parsed);
+      const target = new URL(upstreamUrl);
+      target.search = url.search;
+      errorStatus = 502;
+      const result = await fetch(target, {
+        method: "POST",
+        headers: forwardedHeaders(Object.entries(request.headers)),
+        body: JSON.stringify(translation.body),
+        dispatcher,
+        signal: controller.signal,
+        // A redirect can otherwise replay scan prompts and provider credentials.
+        redirect: "error",
+      });
+      const forwarded = forwardedHeaders(result.headers);
+      if (!result.ok) {
+        response.writeHead(result.status, forwarded).end(await result.text());
+      } else if (
+        result.body &&
+        /^text\/event-stream(?:\s*;|$)/i.test(forwarded["content-type"] ?? "")
       ) {
-        yield event;
-        return;
+        response.writeHead(result.status, forwarded);
+        const events = translation.events(compatFrames(result.body));
+        await pipeline(encodeEvents(events), response);
+      } else {
+        throw new Error(
+          `Expected a streaming provider response. ${await result.text()}`,
+        );
       }
-      if (
-        pending.length ||
-        (isRecord(item) &&
-          (item["type"] === "function_call" ||
-            item["type"] === "custom_tool_call"))
-      ) {
-        pending.push(event);
-        yield null;
-      } else yield event;
+    } catch (error) {
+      if (response.destroyed) return;
+      if (response.headersSent) response.destroy();
+      else
+        response
+          .writeHead(errorStatus, { "content-type": "application/json" })
+          .end(JSON.stringify({ error: { message: errorMessage(error) } }));
     }
-    throw new Error("Incomplete xAI response.");
+  });
+  server.listen(0, "127.0.0.1");
+  try {
+    await once(server, "listening");
+  } catch (error) {
+    await dispatcher.destroy();
+    throw error;
   }
-  return { body, events };
+  const { port } = server.address() as import("node:net").AddressInfo;
+  let closing: Promise<void> | undefined;
+  function close() {
+    closing ??= Promise.all([
+      server[Symbol.asyncDispose](),
+      dispatcher.destroy(),
+    ]).then(() => undefined);
+    server.closeAllConnections();
+    return closing;
+  }
+  return {
+    baseUrl: `http://127.0.0.1:${port}${path}`,
+    close,
+    [Symbol.asyncDispose]: close,
+  };
 }
 
 function loopbackEnvironment(
@@ -156,11 +257,4 @@ export async function startXaiAdapter(
     environment: loopbackEnvironment(environment),
     close: proxy.close,
   };
-}
-
-export function startResponsesCompatProxy(
-  upstream: string,
-  environment: NodeJS.ProcessEnv = process.env,
-) {
-  return startProviderTransport(upstream, "/responses", translate, environment);
 }
