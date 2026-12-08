@@ -295,8 +295,8 @@ comparisons, and deduplication preserve that selection. Relative helper paths an
 `auth.cwd` resolve from `CODEX_HOME` (default `~/.codex`). Comparisons and reviews
 also honor the selected command provider in that home's `config.toml`.
 
-Add `--dry-run` to check a file profile's model, provider and credential source.
-If the filename is wrong, the scan can still select the defaults.
+Preview a file profile with `--dry-run --json`. Check `modelProvider` and `model`.
+A missing file can select the defaults. `authentication.source` can name an unset key.
 
 For OrcaRouter, save this profile in `$CODEX_HOME/orcarouter.config.toml`
 (default `~/.codex/orcarouter.config.toml`), then run
@@ -335,9 +335,9 @@ Codex profile file can use the default model. An explicit
 `--provider openai` selects OpenAI. Omit `--provider` to retain the configured
 provider.
 
-For Morse, save its provider TOML in `$CODEX_HOME/morse.config.toml` and
-export `MORSE_API_KEY`. Run `codex-security scan . --codex "profile='morse'"`.
-[Morse Codex setup](https://trymorse.ai/inference/docs/tools/codex#set-up)
+Save [Morse's Codex settings](https://trymorse.ai/inference/docs/tools/codex#set-up)
+in `$CODEX_HOME/morse.config.toml` and export `MORSE_API_KEY`.
+Run `codex-security scan . --codex 'profile="morse"'`.
 
 For Opper, save this profile in `$CODEX_HOME/opper.config.toml`
 (default `~/.codex/opper.config.toml`). Opper requires `web_search = "disabled"`.
