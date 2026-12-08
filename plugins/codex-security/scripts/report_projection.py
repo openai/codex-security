@@ -83,6 +83,10 @@ def _escape_block_marker(text: str) -> str:
     return re.sub(r"^([0-9]{1,9})([.)])$", r"\1\\\2", text)
 
 
+def _block_text(value: Any, fallback: str) -> str:
+    return _escape_block_marker(_text(value, fallback))
+
+
 def _heading(value: Any, fallback: str) -> str:
     return re.sub(r"(?<!\S)(#*)#$", r"\1\\#", _text(value, fallback))
 
@@ -657,9 +661,7 @@ def _finding_section(number: int, finding: dict[str, Any]) -> list[str]:
         "",
         "#### Summary",
         "",
-        _escape_block_marker(
-            _text(finding["summary"], "No canonical finding summary was recorded.")
-        ),
+        _block_text(finding["summary"], "No canonical finding summary was recorded."),
     ]
     if root_cause_summary or root_cause_code_evidence:
         lines.extend(["", "#### Root Cause", ""])
@@ -837,16 +839,15 @@ def build_report_markdown(
     exclude_paths = coverage.get("excludePaths", scope.get("excludePaths", []))
     limitations = _strings(scope.get("limitations"))
     explicit_exclusions = coverage.get("explicitExclusions", [])
-    scope_summary = _text(
-        scope.get("summary"),
-        "The scan was configured for the include paths and exclusions listed below.",
-    )
     lines = [
         f"# Security Review: {_heading(target['displayName'], 'Unknown target')}",
         "",
         "## Scope",
         "",
-        _escape_block_marker(scope_summary),
+        _block_text(
+            scope.get("summary"),
+            "The scan was configured for the include paths and exclusions listed below.",
+        ),
         "",
         f"- Scan mode: {coverage['mode']}",
         *_target_scope_lines(target),
@@ -901,10 +902,12 @@ def build_report_markdown(
     if content is not None:
         lines.append(content)
     else:
-        summary = _text(
-            threat_model.get("summary"), "No explicit canonical threat-model summary was recorded."
+        lines.append(
+            _block_text(
+                threat_model.get("summary"),
+                "No explicit canonical threat-model summary was recorded.",
+            )
         )
-        lines.append(_escape_block_marker(summary))
         for heading, key in THREAT_MODEL_SECTIONS:
             lines.extend(_bullet_section(f"### {heading}\n", _strings(threat_model.get(key))))
     reviews = scan.get("reviewState", {}).get("reviews")
@@ -1035,8 +1038,7 @@ def build_report_markdown(
         for question in open_questions:
             if not isinstance(question, dict):
                 continue
-            text = _text(question.get("question"), "Unspecified open question.")
-            lines.append(f"- {_escape_block_marker(text)}")
+            lines.append(f"- {_block_text(question.get('question'), 'Unspecified open question.')}")
             prompt = _text(question.get("followUpPrompt"), "")
             if prompt:
                 lines.append(f"  - Follow-up prompt: {prompt}")
