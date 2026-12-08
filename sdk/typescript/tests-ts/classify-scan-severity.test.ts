@@ -35,6 +35,11 @@ import {
 import { publishScanInternal } from "../src/publish.js";
 import { resolvePluginPython, runWorkbench } from "../src/runtime.js";
 import { copyCompletedScanFixture, PLUGIN_ROOT } from "./plugin-root.js";
+import {
+  completeFixtureScans,
+  registerFixtureScans,
+  copyRegisteredDraft,
+} from "./support/workbench-fixtures.js";
 import { scanRegistrationArguments } from "./support/workbench-command.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 
@@ -157,8 +162,9 @@ function classifier(finding: Finding, excluded = false) {
 }
 
 test("classifies and reads a saved scan with an embedded NUL in its ID without Python", async () => {
+  const prefix = await fixture("imported");
   const { environment, root, scanId, classify, readClassification } =
-    await fixture("imported\0scan");
+    await fixture("imported\0scan", prefix.environment);
   const withoutPython = {
     ...environment,
     PATH: dirname(Bun.which("node")!),
@@ -172,6 +178,53 @@ test("classifies and reads a saved scan with an embedded NUL in its ID without P
   expect(await readClassification(scanId, withoutPython)).toEqual(
     classification,
   );
+  expect(
+    await prefix.readClassification("imported", withoutPython),
+  ).toBeUndefined();
+});
+
+test("latest chooses the newest registered scan in the selected checkout while exact and prefix retain the earlier findings", async () => {
+  const {
+    scanId,
+    scanDirectory,
+    repository,
+    caller,
+    environment,
+    python,
+    rubricPath,
+  } = await savedFixture();
+  const root = await temporaryDirectory();
+  const entries = await registerFixtureScans(python, environment, [
+    { target: repository, scanDir: join(root, "latest") },
+    { target: caller, scanDir: join(root, "foreign") },
+  ]);
+  for (const { scanId, scanDir } of entries)
+    await copyRegisteredDraft(scanDir, scanId);
+  await completeFixtureScans(python, environment, entries);
+  const latest = entries[0]!;
+  for (const [selector, id, dir, cwd] of [
+    [scanId, scanId, scanDirectory, caller],
+    [scanId.slice(0, 8), scanId, scanDirectory, caller],
+    ["latest", latest.scanId, latest.scanDir, repository],
+  ] as const) {
+    const original = await loadContract(dir, { pluginRoot: PLUGIN_ROOT });
+    const result = await classifyScanSeverityInternal(
+      selector,
+      {
+        environment: { ...environment, PYTHON: python },
+        rubricPath,
+        codex: recordingClassifier().codex,
+      },
+      { currentDirectory: () => cwd },
+    );
+    expect(result.scanId).toBe(id);
+    expect(result.assessments.map((a) => a.findingId)).toEqual(
+      original.findings.findings.map((f) => f.findingId),
+    );
+    expect(await loadContract(dir, { pluginRoot: PLUGIN_ROOT })).toEqual(
+      original,
+    );
+  }
 });
 
 test("saved scan artifacts cannot redirect knowledge-base reads", async () => {
