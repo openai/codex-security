@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { addAbortListener } from "node:events";
 import {
   type BigIntStats,
   createReadStream,
@@ -17,6 +18,7 @@ import {
   sep,
   win32,
 } from "node:path";
+import { pipeline } from "node:stream/promises";
 import {
   configuredExecutableValue,
   isExecutableFile,
@@ -70,19 +72,14 @@ export async function bindCodexExecutable(
 }
 
 async function pinExecutable(path: string, signal?: AbortSignal) {
-  const identity = await codexExecutableIdentity(path);
+  const pin = { path, identity: await codexExecutableIdentity(path) };
   signal?.throwIfAborted();
-  if (process.platform !== "win32") return { path, identity };
+  if (process.platform !== "win32") return pin;
   const sha256 = await codexExecutableDigest(path, signal);
-  signal?.throwIfAborted();
-  const after = await codexExecutableIdentity(path);
-  signal?.throwIfAborted();
-  if (
-    !sameCodexExecutableFile(after, identity) ||
-    after.ctimeNs !== identity.ctimeNs
-  )
+  // Until the digest is pinned, any metadata change invalidates the read.
+  if (!(await matchesPinnedExecutable(pin, signal)))
     throw codexExecutableChangedError(path);
-  return { path, identity, sha256 };
+  return { ...pin, sha256 };
 }
 
 export async function verifyBoundCodexExecutable(
@@ -128,11 +125,8 @@ async function codexExecutableDigest(
 ): Promise<string> {
   signal?.throwIfAborted();
   const digest = createHash("sha256");
-  for await (const bytes of createReadStream(path, { signal })) {
-    signal?.throwIfAborted();
-    digest.update(bytes);
-  }
-  return digest.digest("hex");
+  await pipeline(createReadStream(path), digest, { signal });
+  return digest.read().toString("hex");
 }
 
 function sameCodexExecutableFile(
@@ -154,13 +148,13 @@ async function awaitExecutableCheck<T>(
 ): Promise<T> {
   if (!signal) return check;
   const aborted = Promise.withResolvers<never>();
-  const onAbort = () => aborted.reject(signal.reason);
-  signal.addEventListener("abort", onAbort, { once: true });
-  if (signal.aborted) onAbort();
+  const listener = addAbortListener(signal, () =>
+    aborted.reject(signal.reason),
+  );
   try {
     return await Promise.race([check, aborted.promise]);
   } finally {
-    signal.removeEventListener("abort", onAbort);
+    listener[Symbol.dispose]();
   }
 }
 
