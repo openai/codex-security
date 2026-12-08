@@ -265,7 +265,11 @@ def test_sealed_sarif_protected_from_replacement_but_exportable(sealed_scan, art
     sarif_path = sealed_scan / "exports/results.sarif"
     sarif_path.parent.mkdir()
     sarif = FINALIZER.build_sarif_projection(sealed_scan)
-    compact = json.dumps(sarif, separators=(",", ":")).encode()
+    # A previously sealed export carries the scan ID in GitHub's category field.
+    legacy = copy.deepcopy(sarif)
+    run = legacy["runs"][0]
+    run["automationDetails"] = {"id": run["properties"].pop("codexSecurityScanId")}
+    compact = json.dumps(legacy, separators=(",", ":")).encode()
     sarif_path.write_bytes(compact)
     artifact = sealed_scan / artifact_path
     if artifact != sarif_path:
@@ -291,4 +295,6 @@ def test_sealed_sarif_protected_from_replacement_but_exportable(sealed_scan, art
     assert stderr.getvalue() == ""
     assert sarif_path.read_bytes() == compact
     assert sarif_path.samefile(artifact)
+    assert sarif["runs"][0]["properties"]["codexSecurityScanId"] == manifest["scan"]["id"]
+    assert "automationDetails" not in sarif["runs"][0]
     assert json.loads(FINALIZER.build_findings_export(sealed_scan, "sarif")) == sarif
