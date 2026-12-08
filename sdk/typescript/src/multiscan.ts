@@ -1248,12 +1248,8 @@ async function loadCampaign(
           saved.checkoutOccupied ||
           (saved.reservationDenied ??
             saved.error === BatchCostPool.exhaustedMessage));
-      const preflight =
-        saved.attempt === 0 && preScan && previous && !previous.scan;
-      if (
-        !preflight &&
-        (!Number.isSafeInteger(saved.attempt) || saved.attempt < 1)
-      )
+      const minimum = preScan && previous && !previous.scan ? 0 : 1;
+      if (!Number.isSafeInteger(saved.attempt) || saved.attempt < minimum)
         throw new Error("Expected a positive integer receipt attempt");
       if (saved.status !== "completed" && saved.status !== "failed")
         throw new Error("Expected a completed or failed receipt status");
@@ -1294,7 +1290,6 @@ async function loadCampaign(
         { cause },
       );
     }
-    if (saved.attempt === 0) continue;
     receipts.set(id, {
       maxAttempt: Math.max(previous?.maxAttempt ?? 0, saved.attempt),
       scan: preScan ? previous?.scan : saved,

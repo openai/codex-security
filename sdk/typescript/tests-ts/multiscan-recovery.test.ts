@@ -825,15 +825,18 @@ describe("multiscan", () => {
     "recovery applies the %s threshold to a sealed high finding despite a stale receipt flag",
     async (severity) => {
       const { paths } = await repositoryFixture("policy-recovery", "repo");
-      const configured = options(paths, client(rejecting("Interrupted scan")), {
-        maxAttempts: 1,
+      const run = mock<SecurityClient["run"]>(async (_checkout, scan = {}) => {
+        const result = await completedScan(scan.outputDir!);
+        result.manifest.scan.status = "failed";
+        return Object.assign(result, { cost });
+      });
+      const configured = options(paths, client(run), {
+        maxTotalCostUsd: cost.estimatedUsd,
         scanPrompt: "Shared scan instructions.",
         scanOptionsByMode: { standard: { failureSeverity: severity } },
       });
-      await runMultiscan(configured);
-      await mkdir(join(paths.output, "artifacts", "repo", "attempt-1"), {
-        recursive: true,
-      });
+      const { resultsPath } = await runMultiscan(configured);
+      expect((await results(resultsPath))[1]?.["reservationDenied"]).toBe(true);
       const result = await runMultiscan({
         ...configured,
         recoverScan: async (scanDir, prompts) => {
@@ -847,22 +850,22 @@ describe("multiscan", () => {
         failed: 0,
         policyFailed: severity === "high",
       });
-      const receipt = (await results(result.resultsPath)).at(-1);
+      const receipt = (await results(resultsPath)).at(-1);
       expect(receipt).toMatchObject({
         attempt: 1,
-        policyFailed: result.policyFailed,
+        policyFailed: severity === "high",
       });
       await appendFile(
-        result.resultsPath,
+        resultsPath,
         JSON.stringify({ ...receipt, policyFailed: !result.policyFailed }) +
           "\n",
       );
-
       expect(await runMultiscan(configured)).toMatchObject({
         completed: 1,
         skipped: 1,
         policyFailed: severity === "high",
       });
+      expect(run).toHaveBeenCalledTimes(1);
     },
   );
 
@@ -889,26 +892,6 @@ describe("multiscan", () => {
   };
   const incomplete = "Multiscan repository coverage is incomplete.";
   const previousStatus = "completed_with_incomplete_coverage";
-
-  test("recovers the saved attempt after the shared pool denies a retry", async () => {
-    const { paths } = await repositoryFixture("repo");
-    const run = mock<SecurityClient["run"]>(async (_checkout, scan = {}) => {
-      const result = await completedScan(scan.outputDir!);
-      result.manifest.scan.status = "failed";
-      return Object.assign(result, { cost });
-    });
-    const configured = options(paths, client(run), {
-      maxTotalCostUsd: cost.estimatedUsd,
-    });
-    const { resultsPath } = await runMultiscan(configured);
-    expect((await results(resultsPath))[1]?.["reservationDenied"]).toBe(true);
-    const recovered = await runMultiscan({
-      ...configured,
-      recoverScan: (dir) => completedScan(dir),
-    });
-    expect(recovered.completed).toBe(1);
-    expect(run).toHaveBeenCalledTimes(1);
-  });
 
   test("retains the cost of a partial result exactly once across missing and restored inputs", async () => {
     const { paths } = await repositoryFixture("sealed");
