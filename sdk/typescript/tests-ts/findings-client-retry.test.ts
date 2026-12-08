@@ -102,7 +102,9 @@ test.each([
       status: 308,
       message: expect.stringContaining("leaves the configured service origin"),
     });
-    expect(f.request).toHaveBeenCalledTimes(2);
+    expect(f.request.mock.calls.map(([, options]) => options.redirect)).toEqual(
+      ["manual", "manual"],
+    );
     expect(f.request.mock.calls[1]![0].href).toBe(origin + "/next");
     expect(cancel).toHaveBeenCalledTimes(1);
     expect(f.wait).not.toHaveBeenCalled();
