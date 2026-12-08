@@ -67,28 +67,27 @@ test("a separately selected workbench resolves canonical standalone targets", as
   const alternate = await dirs.create("alternate-workbench-");
   const child = path.join(alternate, "child");
   await fs.symlink(root, child, "junction");
-  const redirect = async () => ({ targetPath: alternate });
-  for (const plugin of [alternate, child + path.sep + ".."]) {
-    const { standaloneArtifactContext: selected } = await importStorage(plugin);
-    const context = await selected(root, redirect, false, root, "temporary");
-    assert.equal(context.repoRoot, alternate);
+  const throughParent = child + path.sep + "..";
+  const redirected = path.dirname(root);
+  const redirect = async () => ({ targetPath: redirected });
+  async function loadResolver(plugin: string) {
+    const { standaloneArtifactContext: select } = await importStorage(plugin);
+    return async (target = root) =>
+      (await select(target, redirect, false, root, "temporary")).repoRoot;
+  }
+
+  for (const plugin of [alternate, throughParent]) {
+    const inspect = await loadResolver(plugin);
+    assert.equal(await inspect(), redirected);
   }
   const alias = path.join(alternate, "selected");
-  await fs.symlink(path.dirname(root), alias, "junction");
-  const { standaloneArtifactContext: selected } = await importStorage(alias);
-  const inspect = () => selected(root, redirect, false, root, "temporary");
-  assert.equal((await inspect()).repoRoot, root);
+  await fs.symlink(redirected, alias, "junction");
+  const inspect = await loadResolver(alias);
+  assert.equal(await inspect(), root);
+  assert.equal(await inspect(throughParent), redirected);
   await fs.unlink(alias);
   await fs.symlink(root, alias, "junction");
-  assert.equal((await inspect()).repoRoot, alternate);
-  const throughParent = await standaloneArtifactContext(
-    child + path.sep + "..",
-    async () => ({ targetPath: path.dirname(root) }),
-    false,
-    root,
-    "temporary",
-  );
-  assert.equal(throughParent.repoRoot, path.dirname(root));
+  assert.equal(await inspect(), redirected);
 });
 
 test("a repository can store persistent artifacts in a sibling, including one sharing its name prefix", async (t) => {
