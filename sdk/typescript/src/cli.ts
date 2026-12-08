@@ -1299,6 +1299,7 @@ interface ScanArguments extends ResolvedScanSettings {
   showCost?: boolean;
   headless?: boolean;
   dryRun: boolean;
+  defaultPreview?: boolean;
   parentScanId?: string;
   expectedPluginVersion?: string;
 }
@@ -5798,6 +5799,7 @@ export async function main(
             showCost: options.showCost,
             headless: options.headless,
             dryRun: options.dryRun,
+            defaultPreview: useDefaultOutput(format),
             mock: options.mock,
           });
         } catch (error) {
@@ -5806,16 +5808,9 @@ export async function main(
           outcome = { exitCode: 2, error: message };
         }
 
-        if (!options.dryRun)
-          return finishScanCommand(outcome, format, incurError);
-        if (
-          useDefaultOutput(format) &&
-          outcome.data?.["mode"] === "standard" &&
-          outcome.exitCode === 0
-        )
-          outcome.data["checkpointNote"] =
-            "Standard scans can save the first incomplete draft with a usable threat model and zero validated findings.";
-        return finishScan(outcome, format, incurError);
+        return options.dryRun
+          ? finishScan(outcome, format, incurError)
+          : finishScanCommand(outcome, format, incurError);
       },
     }).command("import", {
       usage: [{ suffix: "FILE [options]" }],
@@ -13254,6 +13249,12 @@ async function executeScan(
       data: {
         dryRun: true,
         ...effectivePreflight,
+        ...(arguments_.defaultPreview && effectivePreflight.mode === "standard"
+          ? {
+              checkpointNote:
+                "Standard scans can save the first incomplete draft with a usable threat model and zero validated findings.",
+            }
+          : {}),
         ...(effectivePreflight.maxCostUsd === undefined
           ? {}
           : {
