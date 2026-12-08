@@ -168,9 +168,10 @@ test("uses the configured embedding model and preserves response indexes", async
   ]);
 });
 
+// 14,336 tokens including JSON punctuation. The two chunks weigh 8,192 and 6,144 (4:3).
+const longFinding = { title: " evidence".repeat(14_332) } as Finding;
+
 test("a long finding crossing the request budget keeps its bytes and pools vectors by chunk size", async () => {
-  // 14,336 tokens including JSON punctuation. The two chunks weigh 8,192 and 6,144 (4:3).
-  const finding = { title: " evidence".repeat(14_332) } as Finding;
   const sizes: number[] = [];
   const authorizations: string[] = [];
   const chunks: number[][] = [];
@@ -195,7 +196,7 @@ test("a long finding crossing the request budget keeps its bytes and pools vecto
       });
     },
   });
-  const result = await embed(Array(21).fill(finding));
+  const result = await embed(Array(21).fill(longFinding));
   expect(authorizations).toEqual(["Bearer key-1", "Bearer key-2"]);
   expect(observations).toEqual([
     batch("completed", 17, sizes[0]),
@@ -207,8 +208,30 @@ test("a long finding crossing the request budget keeps its bytes and pools vecto
     expect(result[i]!.vector.slice(0, 2)).toEqual([0.8, 0.6]);
     const pair = chunks.slice(i * 2, i * 2 + 2);
     expect(pair.map((chunk) => chunk.length)).toEqual([8192, 6144]);
-    expect(encoding.decode(pair.flat())).toBe(JSON.stringify(finding));
+    expect(encoding.decode(pair.flat())).toBe(JSON.stringify(longFinding));
   }
+});
+
+test("splits bulk requests at the provider input count limit", async () => {
+  const { embed, observations } = provider({
+    request: async (_, init) => {
+      const input: number[][] = JSON.parse(String(init.body)).input;
+      const embedding = vector(input[0]!.length === 6144 ? 1 : 0);
+      const response = new Response();
+      response.json = async () => ({
+        model: EMBEDDING_MODEL,
+        data: input.map((_, index) => ({ index, embedding })),
+      });
+      return response;
+    },
+  });
+  // 2,048 findings produce 2,049 inputs. The final finding spans both requests.
+  const findings = Array<Finding>(2047).fill({ findingId: "a" } as Finding);
+  const results = await embed([...findings, longFinding]);
+  expect(results).toHaveLength(2048);
+  expect(results[2046]!.vector).toEqual(vector(0));
+  expect(results[2047]!.vector.slice(0, 2)).toEqual([0.8, 0.6]);
+  expect(observations.map(({ inputCount }) => inputCount)).toEqual([2048, 1]);
 });
 
 test("omitted and invalid provider usage stay unknown", async () => {
@@ -241,19 +264,18 @@ test.each(["throw", "reject", "pending"])(
   },
 );
 
-test("an invalid provider response reports its measured usage; a transport error preserves its diagnostic", async () => {
-  const invalid = provider({
-    request: async () =>
-      Response.json({
-        model: "wrong-model",
-        data,
-        usage: { prompt_tokens: 23 },
-      }),
+test.each([
+  [{ usage: { prompt_tokens: 23 } }, 23],
+  [{ model: "text-embedding-3-small" }, null],
+] as const)("rejects invalid model metadata %j", async (metadata, tokens) => {
+  const { embed, observations } = provider({
+    request: async () => Response.json({ data, ...metadata }),
   });
-  await expect(invalid.embed()).rejects.toMatchObject({
-    code: "embedding_failed",
-  });
-  expect(invalid.observations).toEqual([batch("failed", 23)]);
+  await expect(embed()).rejects.toMatchObject({ code: "embedding_failed" });
+  expect(observations).toEqual([batch("failed", tokens)]);
+});
+
+test("a transport error preserves its diagnostic", async () => {
   const failed = provider({ request: rejecting("ECONNREFUSED") });
   await expect(failed.embed()).rejects.toMatchObject({
     code: "embedding_failed",
