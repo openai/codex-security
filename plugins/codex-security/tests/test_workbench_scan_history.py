@@ -1574,18 +1574,33 @@ def test_replacing_reverse_comparison_removes_only_that_link_and_preserves_triag
     clear_link({frozenset(ids)})
 
 
-@pytest.mark.parametrize("same_origin", [True, False])
+@pytest.mark.parametrize(
+    "origin, clone_origin, same_origin",
+    [
+        (
+            "https://user:token@GITHUB.com/example/project.git",
+            "git@github.com:example/project",
+            True,
+        ),
+        (
+            "https://user:token@GITHUB.com/example/project.git",
+            "git@github.com:example/other",
+            False,
+        ),
+        ("https://[2001:db8::1]:444/project.git", "https://[2001:db8::1:444]/project.git", False),
+        ("https://[2001:db8::1]/project.git", "git@[2001:0db8:0:0:0:0:0:1]:project", True),
+    ],
+)
 def test_explicit_clone_comparisons_require_a_shared_origin_with_or_without_birth_metadata(
-    tmp_path, monkeypatch, same_origin
+    tmp_path, monkeypatch, origin, clone_origin, same_origin
 ):
     import workbench_target_state as state_api
 
     repo, clone = tmp_path / "repository", tmp_path / "clone"
     revision = initialize_git_repository(repo)
-    git_in(repo, "remote", "add", "origin", "https://user:token@GITHUB.com/example/project.git")
+    git_in(repo, "remote", "add", "origin", origin)
     git_in(tmp_path, "clone", "-q", str(repo), str(clone))
-    name = "project" if same_origin else "other"
-    git_in(clone, "remote", "set-url", "origin", f"git@github.com:example/{name}")
+    git_in(clone, "remote", "set-url", "origin", clone_origin)
     state = tmp_path / "state"
     record = partial(create_cli_scan, state, tmp_path / "results", target_revision=revision)
 

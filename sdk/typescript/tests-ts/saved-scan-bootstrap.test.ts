@@ -1342,6 +1342,36 @@ posix(
   },
 );
 
+test("latest matches bracketed IPv6 clone origins and distinguishes ports", async () => {
+  const f = await workspace(true);
+  const clone = join(f.root, "clone");
+  git(
+    f.repository,
+    "remote",
+    "add",
+    "origin",
+    "https://[2001:db8::1]:444/project.git",
+  );
+  git(f.repository, "clone", "--quiet", f.repository, clone);
+  git(
+    clone,
+    "remote",
+    "set-url",
+    "origin",
+    "https://[2001:db8::1:444]/project.git",
+  );
+  const [local, other] = await f.complete([f.repository, clone]);
+  expect(await f.select("latest")).toBe(local!.scanId);
+  git(
+    f.repository,
+    "remote",
+    "set-url",
+    "origin",
+    "git@[2001:0db8:0:0:0:0:1:444]:project",
+  );
+  expect(await f.select("latest")).toBe(other!.scanId);
+});
+
 test("latest enforces component scope across linked worktrees and same-origin clones", async () => {
   const f = await workspace(true);
   const a = join(f.repository, "a");

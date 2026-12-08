@@ -602,6 +602,10 @@ function compareOrderKeys(left: string, right: string): number {
 // Match the workbench history's host/path identity across HTTPS and SSH origins.
 function repositoryOrigin(remote: string | null): string | null {
   if (!remote) return null;
+  // Parse bracketed SCP hosts as SSH authorities to keep the address colons intact.
+  if (!/[?#]/.test(remote)) {
+    remote = remote.replace(/^((?:[^@/:\s]+@)?\[[^\]]+\]):/u, "ssh://$1/");
+  }
   let host: string;
   let path: string;
   if (remote.includes("://")) {
@@ -617,7 +621,7 @@ function repositoryOrigin(remote: string | null): string | null {
       parsed.hash
     )
       return null;
-    host = parsed.hostname.replace(/^\[|\]$/g, "");
+    host = parsed.hostname;
     if (
       parsed.port &&
       parsed.port !== (parsed.protocol === "https:" ? "443" : "22")
