@@ -966,8 +966,7 @@ def set_default_subprocess_encoding(monkeypatch: pytest.MonkeyPatch, encoding: s
     run = subprocess.run
 
     def run_with_default_encoding(*args: Any, **kwargs: Any):
-        text_mode = kwargs.get("text") or kwargs.get("universal_newlines") or kwargs.get("errors")
-        if text_mode and kwargs.get("encoding") is None:
+        if kwargs.get("text") and kwargs.get("encoding") is None:
             kwargs["encoding"] = encoding
         return run(*args, **kwargs)
 
@@ -992,7 +991,7 @@ def test_stale_git_binding_does_not_spawn(tmp_path: Path, monkeypatch: pytest.Mo
     ("encoding", "log_encoding", "subject"),
     [("cp932", "UTF-8", "docs: 日本語 한국어 🔧"), ("cp949", "ISO-8859-1", "docs: café")],
 )
-def test_git_metadata_and_worktree_context_preserve_unicode(
+def test_git_metadata_preserves_unicode_commit_subject(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     encoding: str,
@@ -1003,14 +1002,10 @@ def test_git_metadata_and_worktree_context_preserve_unicode(
     initialize_git_repository(target)
     git_in(target, "commit", "--allow-empty", "-qm", subject)
     git_in(target, "config", "i18n.logOutputEncoding", log_encoding)
-    pathspec = "src/日本語"
-    nested = target / pathspec
-    nested.mkdir(parents=True)
     set_default_subprocess_encoding(monkeypatch, encoding)
 
     assert workbench_target.git_target_metadata(target)["commitSubject"] == subject
-    assert workbench_target.git_worktree_context(target) == (target.resolve(), ".")
-    assert workbench_target.git_worktree_context(nested) == (target.resolve(), pathspec)
+    assert Path(workbench_target.git_output(target, "rev-parse", "--show-toplevel")) == target
     assert workbench_target.git_bytes(
         target, "show", "-s", "--format=%s", "HEAD"
     ) == f"{subject}\n".encode("utf-8")

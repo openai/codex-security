@@ -1457,7 +1457,7 @@ def copy_git_worktree_files(
             _, nested_junctions = copy_git_worktree_files(source_path, destination_path, excluded)
             junctions.update(relative / path for path in nested_junctions)
             nested_worktrees.append(relative)
-            (destination_path / ".git").write_text(f"gitdir: {nested_git_dir}\n", encoding="utf-8")
+            (destination_path / ".git").write_bytes(os.fsencode(f"gitdir: {nested_git_dir}\n"))
         else:
             raise SystemExit(f"Unsupported Git working-tree file type: {relative}")
     if _WINDOWS:

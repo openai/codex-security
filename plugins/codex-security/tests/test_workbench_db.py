@@ -919,7 +919,9 @@ def test_finding_remediation_rejects_apply_after_checkout_changes(tmp_path: Path
     git_in(repository, "add", "nested-target/README.md")
     git_in(repository, "commit", "-qm", "add nested target")
     revision = git_head(repository)
-    nested_repository = target / "untracked-repository"
+    # Linux checkouts can contain raw Latin-1 names alongside UTF-8 names.
+    nested_name = os.fsdecode(b"caf\xe9") if sys.platform == "linux" else "café"
+    nested_repository = target / nested_name
     initialize_git_repository(nested_repository)
     workspace_id = str(create_saved_workspace(state_dir, target)["id"])
     started = start_delivered_scan(
