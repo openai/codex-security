@@ -1455,8 +1455,9 @@ function createIdRestorer<T extends JsonObject>(
   normalize: (rows: T[]) => T[],
 ) {
   let published: Map<string, { id: string; content: JsonObject }[]> | undefined;
+  const hasId = (row: T) => typeof row.id === "string";
   return (rows: T[]) => {
-    if (rows.every((row) => typeof row.id === "string")) return rows;
+    if (rows.every(hasId)) return rows;
     const candidates = (published ??= Map.groupBy(
       saved.flatMap(({ id, ...row }) => {
         if (typeof id !== "string") return [];
@@ -1467,7 +1468,7 @@ function createIdRestorer<T extends JsonObject>(
     ));
     const used = new Set(rows.map((row) => row.id));
     const restored = rows.map((row) => {
-      if (typeof row.id === "string") return row;
+      if (hasId(row)) return row;
       const original = content(row);
       if (original === undefined) return row;
       const match = candidates
@@ -1481,10 +1482,11 @@ function createIdRestorer<T extends JsonObject>(
       used.add(match.id);
       return { ...row, id: match.id };
     });
+    if (restored.every(hasId)) return restored;
     // Retain explicit duplicate IDs so closure checks can still detect ambiguity.
     const normalized = normalize(restored);
     return restored.map((row, index) =>
-      typeof row.id === "string" ? row : normalized[index]!,
+      hasId(row) ? row : normalized[index]!,
     );
   };
 }

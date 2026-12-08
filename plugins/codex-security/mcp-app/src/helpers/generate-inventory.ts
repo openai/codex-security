@@ -72,10 +72,8 @@ export interface InventoryOptions {
   excludePaths?: readonly string[];
 }
 
-function inventoryExclusionMatcher(exclusions: readonly string[]) {
-  const matches = scanScopeMatcher(exclusions);
-  return (path: string) =>
-    matches(path.replace(/^\.\//u, "").replace(/\/$/u, ""));
+function excluded(path: string, matches?: (path: string) => boolean): boolean {
+  return matches?.(path.replace(/^\.\//u, "").replace(/\/$/u, "")) ?? false;
 }
 
 function scanExclusions(): string[] {
@@ -291,9 +289,10 @@ export async function generateInventory(
   const outputPath = expandHome(options.out, home),
     inventory = command === "generate-in-scope-files";
   const output = inventory ? inventoryOutput(outputPath) : outputPath;
-  const excluded = inventoryExclusionMatcher(
-    options.excludePaths ?? scanExclusions(),
-  );
+  const excludePaths = options.excludePaths ?? scanExclusions();
+  const exclusions = excludePaths.length
+    ? scanScopeMatcher(excludePaths)
+    : undefined;
   const rankRows = new Map<
     string,
     { path: string; area?: string; preview?: string }
@@ -369,7 +368,7 @@ export async function generateInventory(
       ]);
     }
     for (const path of decodePosixBytes(bytes).split("\0").filter(Boolean)) {
-      if (excluded(path)) continue;
+      if (excluded(path, exclusions)) continue;
       if (path.split("/").some((part) => sourceMetadata.has(part))) continue;
       if (/[\r\n]/u.test(path))
         throw new Error(
@@ -399,7 +398,9 @@ export async function generateInventory(
         throw error;
       },
     );
-    const selectedChanges = changes.filter(({ path }) => !excluded(path));
+    const selectedChanges = changes.filter(
+      ({ path }) => !excluded(path, exclusions),
+    );
     const refs = selectedChanges.filter(
       ({ status }) => mode === "revisions" || status === "D",
     );
@@ -461,7 +462,7 @@ export async function generateInventory(
           continue;
         }
         if (name.split("/").some((part) => sourceMetadata.has(part))) continue;
-        if (excluded(name)) continue;
+        if (excluded(name, exclusions)) continue;
         rankRows.set(name, { path: name });
       }
     }
