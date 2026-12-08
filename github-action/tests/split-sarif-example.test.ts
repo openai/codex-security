@@ -25,9 +25,9 @@ test('split publishing scans only a live default-branch push with read-only GitH
   assert.deepEqual(checkout.with, {ref:'${{ github.sha }}', 'persist-credentials':false});
 });
 
-function run(command: string, environment: Record<string, string>) {
+function run(command: string, environment: Record<string, string>, cwd = process.cwd()) {
   return spawnSync('/bin/bash', ['--noprofile', '--norc', '-e', '-o', 'pipefail', '-c', command], {
-    encoding:'utf8', env:{PATH:process.env.PATH, ...environment},
+    cwd, encoding:'utf8', env:{PATH:process.env.PATH, ...environment},
   });
 }
 
@@ -67,7 +67,7 @@ test('a fresh publisher rejects revision mismatches and selects the exact artifa
   const upload = action(publish, 'github/codeql-action/upload-sarif');
   assert.equal(upload.with.sha, '${{ github.sha }}');
   assert.equal(upload.with.ref, '${{ github.ref }}');
-  assert.equal(upload.with.sarif_file, '${{ steps.report.outputs.path }}');
+  assert.equal(upload.with.sarif_file, download.with.path);
 });
 
 test('a retried publisher accepts only the original scan attempt’s staged file', async t => {
@@ -76,18 +76,17 @@ test('a retried publisher accepts only the original scan attempt’s staged file
   mkdirSync(directory);
   const source = join(root, 'results.sarif');
   writeFileSync(source, '{"runs":[]}');
-  const verify = step(publish, 'report');
+  const verify = publish.steps.find((entry: Record<string, string>) => entry['working-directory']);
+  assert.equal(verify['working-directory'], action(publish, 'actions/download-artifact').with.path);
   assert.equal(scan.outputs['sarif-name'], scan.env.SARIF_NAME);
   assert.equal(verify.env.SARIF_NAME, '${{ needs.scan.outputs.sarif-name }}');
   const filename = (runId: string, attempt: string) => scan.env.SARIF_NAME
     .replace('${{ github.run_id }}', runId).replace('${{ github.run_attempt }}', attempt);
   const name = filename('42', '1');
   const expected = join(directory, name);
-  const output = join(root, 'outputs');
   const check = (reportName = name, runId = '42') => run(verify.run, {
-    RUNNER_TEMP: root, GITHUB_OUTPUT: output, GITHUB_RUN_ID: runId,
-    GITHUB_RUN_ATTEMPT: '2', SARIF_NAME: reportName,
-  }).status;
+    GITHUB_RUN_ID: runId, GITHUB_RUN_ATTEMPT: '2', SARIF_NAME: reportName,
+  }, directory).status;
   assert.notEqual(check(), 0);
   const stage = step(scan, 'stage');
   assert.equal(stage.env.SARIF_PATH, '${{ steps.security.outputs.sarif-path }}');
@@ -98,7 +97,6 @@ test('a retried publisher accepts only the original scan attempt’s staged file
   assert.notEqual(check(name, '43'), 0);
   assert.notEqual(check('../results.sarif'), 0);
   assert.equal(check(), 0);
-  assert.equal(readFileSync(output, 'utf8'), `path=${expected}\n`);
   writeFileSync(join(directory, '.extra'), 'x');
   assert.notEqual(check(), 0);
   rmSync(join(directory, '.extra'));
