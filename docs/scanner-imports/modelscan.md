@@ -1,36 +1,29 @@
 # Import ModelScan findings locally
 
-Run [ModelScan](https://github.com/protectai/modelscan) from the root of the
-Git checkout containing your serialized models. Use `-p .` or a relative path
-to a directory or file. Save the JSON report outside the checkout.
+Run [ModelScan](https://github.com/protectai/modelscan) from the Git checkout
+root with `-p .` or a relative file or directory path. Exit status 1 means it
+found issues. Set `SOURCE_REPOSITORY_URL` to the HTTP(S) URL of a fetch remote.
 
 ```sh
 report_dir=$(mktemp -d "${TMPDIR:-/tmp}/modelscan.XXXXXX")
 modelscan -p . -r json -o "$report_dir/modelscan.json"
-```
-
-Exit status 1 means ModelScan found issues. Set `SOURCE_REPOSITORY_URL` to
-the checkout's HTTP(S) clone URL. It must match a Git fetch remote, and each
-reported model file must resolve to a file in the checkout.
-
-```sh
 codex-security publish findings "$report_dir/modelscan.json" \
   --provider modelscan --to local --repository . \
   --source-repository-url "$SOURCE_REPOSITORY_URL" \
   --source-key "example/project/models" --dry-run --format json
 ```
 
-Review the preview and remove `--dry-run` to save. Run
-`codex-security findings imported . --format json` to read the stored evidence.
-See the [example report](../../examples/modelscan/report.json).
+Review the preview, then replace `--dry-run` with `--yes` to save. Read the
+result with `codex-security findings imported . --format json`.
+[Example report](../../examples/modelscan/report.json)
 
-Within a source key, the model file, archive member, scanner, module and
-operator identify a finding. Reusing the key updates matching findings and
-keeps omitted findings. An archive finding links to the outer file and names
-the member in its description.
+Each source must identify one file inside the checkout. For an archive, the
+location links to the file and the description names the member. If colons
+make two filenames possible, the import fails.
 
-ModelScan reports each Keras Lambda layer separately. Identical records count
-as one input to the preview. Each finding retains the native record and its
-`occurrences` count in `evidence.source_data`. Conflicting records with the same
-identity are excluded. The preview includes the original `issue_count` and
-scanner `errors` in `report`.
+Within a source key, the file, member, scanner, module and operator identify a
+finding. Reimports update matches and keep omitted findings. Identical issues
+such as repeated Keras Lambda layers share one finding with the native issue
+and its `occurrences` in `evidence.source_data`. Conflicting issues with the
+same identity are excluded. The preview retains the original `issue_count`
+and scanner `errors` in `report`.

@@ -1,16 +1,13 @@
 import { createHash } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
+import type { LocalReaderReport } from "./external-findings-read.js";
 import { CodexSecurityError } from "./errors.js";
-import type {
-  ExternalFindings,
-  ExternalSourceRepository,
-} from "./external-findings.js";
+import type { ExternalFindings } from "./external-findings.js";
 import {
   repositoryUrlKey,
   validateExternalEvidence,
 } from "./external-import-contract.js";
-import { isGitHubCloudHost } from "./git-remote.js";
 import {
   array,
   normalizeRecords,
@@ -23,11 +20,17 @@ import {
   text,
 } from "./scanner-import.js";
 import {
+  hostedSource,
   declaredScannerRepositoryUrl,
   validScannerRepositoryUrl,
 } from "./scanner-repository-url.js";
 
-export const crowdstrikeReportFormat = "crowdstrike-fcs-iac/v1";
+export const crowdstrike = {
+  label: "CrowdStrike",
+  format: "crowdstrike-fcs-iac/v1",
+  read: readCrowdStrikeFindings,
+  checkout: crowdstrikeCheckout,
+};
 
 type NativeRecord = Record<string, unknown>;
 
@@ -108,33 +111,18 @@ function detectionLine(detection: NativeRecord): number | null {
 }
 
 /** Check repository claims, and that each finding's file is the scanned version in the selected checkout. */
-export async function crowdstrikeCheckout(
-  input: ExternalFindings,
-  declared: string | undefined,
-  references: readonly ExternalSourceRepository[],
-  repository: string,
-): Promise<ExternalSourceRepository | undefined> {
-  if (input.report?.["format"] !== crowdstrikeReportFormat)
-    throw new CodexSecurityError(
-      "CrowdStrike imports require a report from the crowdstrike reader.",
-    );
+async function crowdstrikeCheckout({
+  report,
+  rows,
+  urls: declarations,
+  repository,
+}: LocalReaderReport) {
   // Only a declared URL binds the checkout to its fetch remotes. A git:: report's
   // own repository is recorded and must agree with it.
-  const declarations: unknown[] = [
-    declared,
-    input.report["repositoryUrl"],
-    ...references.map(({ url }) => url),
-  ];
-  const reportScan = gitScan(input.report["git_scan"]);
+  const reportScan = gitScan(report["git_scan"]);
   const claims = [...declarations, reportScan && gitScanRepository(reportScan)];
   const files = new Map<string, Set<unknown>>();
-  for (const { evidence } of input.findings) {
-    validateExternalEvidence(evidence, "local");
-    const data = evidence.source_data;
-    if (data?.["format"] !== crowdstrikeReportFormat)
-      throw new CodexSecurityError(
-        "CrowdStrike findings must retain their native detection.",
-      );
+  for (const { evidence, data } of rows) {
     const scan = gitScan(data["git_scan"]);
     claims.push(
       data["repository_url"],
@@ -187,15 +175,7 @@ export async function crowdstrikeCheckout(
   const url = urls[0];
   if (url === undefined || declarations.every((claim) => claim == null))
     return undefined;
-  const { hostname } = new URL(url);
-  return {
-    url,
-    platform: isGitHubCloudHost(hostname)
-      ? "github"
-      : hostname === "gitlab.com"
-        ? "gitlab"
-        : undefined,
-  };
+  return hostedSource(url);
 }
 
 /** Read a saved FCS CLI 4.x IaC JSON report. */
@@ -273,7 +253,7 @@ export async function readCrowdStrikeFindings(
               : "CrowdStrike FCS CLI",
           },
           source_data: structuredClone({
-            format: crowdstrikeReportFormat,
+            format: crowdstrike.format,
             fcs_version: version,
             ...(repositoryUrl && { repository_url: repositoryUrl }),
             ...(scan !== undefined && { git_scan: scan }),
@@ -297,7 +277,7 @@ export async function readCrowdStrikeFindings(
     "local",
     {
       report: {
-        format: crowdstrikeReportFormat,
+        format: crowdstrike.format,
         ...(declared && { repositoryUrl: declared }),
         ...(scan !== undefined && { git_scan: scan }),
         fcs_version: version,

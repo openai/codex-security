@@ -24,7 +24,7 @@ const checkout = () =>
 
 test("repeated Keras layers share a stable local finding and retain their count", async () => {
   await using fixture = await checkout();
-  await writeFile(join(fixture.repository, "encoder.keras"), "synthetic model");
+  await writeFile(join(fixture.repository, "encoder.keras"), "");
   await fixture.writeJson({ ...example, issues: [issue, issue] });
   const preview = await localOnlyPreview(fixture, source);
   expect(preview.report).toMatchObject({ issue_count: 2 });
@@ -48,17 +48,19 @@ test("file and directory scans resolve to the same checkout-relative identity", 
       issues: [{ ...issue, source }],
     });
   const path = "models/encoder.h5";
-  const { findings } = await scan(".", "/project", path);
-  expect(findings[0]?.evidence.locations).toMatchObject([{ path }]);
+  const {
+    findings: [first],
+  } = await scan(".", "/project", path);
+  expect(first?.evidence.locations?.[0]?.path).toBe(path);
   for (const [input, absolute] of [
     ["./models/", "/project/models"],
     ["models\\", "D:\\project\\models"],
     [path, "/project/models"],
   ] as const) {
-    const next = await scan(input, absolute, "encoder.h5");
-    expect(next.findings[0]?.source_finding_id).toBe(
-      findings[0]!.source_finding_id,
-    );
+    const {
+      findings: [row],
+    } = await scan(input, absolute, "encoder.h5");
+    expect(row?.source_finding_id).toBe(first!.source_finding_id);
   }
   await expect(scan("/models", "/models", path)).rejects.toThrow(
     "relative --path",
@@ -85,18 +87,16 @@ test("normalized imports verify the native identity, location and checkout", asy
   await using fixture = await checkout();
   await fixture.writeJson(example);
   await expect(fixture.prepare()).rejects.toThrow('"encoder.keras" is not in');
-  await writeFile(join(fixture.repository, "encoder.keras"), "synthetic model");
+  await writeFile(join(fixture.repository, "encoder.keras"), "");
   const { preview } = await fixture.prepare();
+  const reject = (input: typeof preview) =>
+    expect(fixture.prepareNormalized(input)).rejects.toThrow("native issue");
   const moved = structuredClone(preview);
   moved.findings[0]!.evidence.locations = [{ path: "other.keras" }];
-  await expect(fixture.prepareNormalized(moved)).rejects.toThrow(
-    "native issue",
-  );
+  await reject(moved);
   const renamed = structuredClone(preview);
   renamed.findings[0]!.source_finding_id = "other";
-  await expect(fixture.prepareNormalized(renamed)).rejects.toThrow(
-    "native issue",
-  );
+  await reject(renamed);
   const foreign = "https://github.com/example/other";
   await expect(
     fixture.prepareNormalized(preview, { sourceRepositoryUrl: foreign }),
@@ -117,3 +117,18 @@ test("a model under a directory link must resolve inside the selected checkout",
     '"models/encoder.keras" is not in',
   );
 });
+
+test.skipIf(process.platform === "win32")(
+  "distinguishes literal POSIX filenames from archive members",
+  async () => {
+    await using fixture = await checkout();
+    const source = "layer\\encoder.keras:config.json";
+    await fixture.writeJson({ ...example, issues: [{ ...issue, source }] });
+    await writeFile(join(fixture.repository, source), "");
+    const { preview } = await fixture.prepare();
+    const { evidence } = preview.findings[0]!;
+    expect(evidence.locations?.[0]?.path).toBe(source);
+    await writeFile(join(fixture.repository, "layer\\encoder.keras"), "");
+    await expect(fixture.prepare()).rejects.toThrow("Ambiguous");
+  },
+);

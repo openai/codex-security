@@ -6,11 +6,14 @@ import type {
 import { readScannerJson, sarifRunRepositories } from "./scanner-import.js";
 import type { Provider } from "./external-import-models.js";
 import { CodexSecurityError } from "./errors.js";
-import { readTenableFindings } from "./tenable-findings.js";
-import { readCrowdStrikeFindings } from "./crowdstrike-findings.js";
-import { readTenzaiFindings } from "./tenzai-findings.js";
-import { readModelScanFindings } from "./modelscan-findings.js";
-import type { ExternalImportTarget } from "./external-import-contract.js";
+import { tenable } from "./tenable-findings.js";
+import { crowdstrike } from "./crowdstrike-findings.js";
+import { tenzai } from "./tenzai-findings.js";
+import { modelscan } from "./modelscan-findings.js";
+import {
+  type ExternalImportTarget,
+  validateExternalEvidence,
+} from "./external-import-contract.js";
 import { dependabotRepository } from "./github-dependabot-findings.js";
 import {
   normalizeSnykFile,
@@ -40,14 +43,63 @@ import { isRecord } from "./record.js";
 import { readWizSelection, wizFindingRepository } from "./wiz-findings.js";
 import { normalizeArmorCodeFindings } from "./armorcode-findings.js";
 
-/** Readers whose findings Cloud does not accept, with their display names. */
-export const LOCAL_ONLY_PROVIDERS = {
-  tenable: "Tenable",
-  crowdstrike: "CrowdStrike",
-  tenzai: "Tenzai",
-  modelscan: "ModelScan",
-} as const;
+/** Common checks for native local-only reports, including normalized SDK reimports. */
+export function localReaderReport(
+  { label, format }: { label: string; format: string },
+  input: ExternalFindings,
+  declared: string | undefined,
+  references: readonly ExternalSourceRepository[],
+  repository: string,
+) {
+  const report = input.report;
+  if (report?.["format"] !== format)
+    throw new CodexSecurityError(
+      "Expected a report from the " + label + " reader.",
+    );
+  const rows = input.findings.map(({ source_finding_id: id, evidence }) => {
+    validateExternalEvidence(evidence, "local");
+    const data = evidence.source_data;
+    if (data?.["format"] !== format)
+      throw new CodexSecurityError(
+        label + " findings must retain native evidence.",
+      );
+    return { id, evidence, data };
+  });
+  const urls: unknown[] = [
+    declared,
+    report["repositoryUrl"],
+    ...references.map((ref) => ref.url),
+  ];
+  return { report, rows, urls, repository };
+}
+
+export type LocalReaderReport = ReturnType<typeof localReaderReport>;
+
+/** Native readers with a checkout binding and local-only storage. */
+export const LOCAL_ONLY_PROVIDERS = { tenable, crowdstrike, tenzai, modelscan };
 type LocalOnlyProvider = keyof typeof LOCAL_ONLY_PROVIDERS;
+
+export function isLocalOnly(provider: string): provider is LocalOnlyProvider {
+  return Object.hasOwn(LOCAL_ONLY_PROVIDERS, provider);
+}
+
+const localFormats = new Map(
+  (Object.keys(LOCAL_ONLY_PROVIDERS) as LocalOnlyProvider[]).map((provider) => [
+    LOCAL_ONLY_PROVIDERS[provider].format,
+    provider,
+  ]),
+);
+
+/** Check the native provider even when a caller relabels a normalized report or row. */
+export function checkReaderFormat(format: unknown, provider?: string): void {
+  if (typeof format !== "string") return;
+  const reader = localFormats.get(format);
+  if (!reader || reader === provider) return;
+  if (provider === undefined) requireCloudReader({ provider: reader });
+  throw new CodexSecurityError(
+    `Retained ${LOCAL_ONLY_PROVIDERS[reader].label} evidence requires the ${reader} provider.`,
+  );
+}
 
 export type LocalFindingProvider = Provider | LocalOnlyProvider;
 
@@ -85,9 +137,9 @@ export function requireCloudReader(
 ): asserts options is ExternalFindingsReaderOptions & {
   provider: CloudFindingsReader;
 } {
-  if (Object.hasOwn(LOCAL_ONLY_PROVIDERS, options.provider))
+  if (isLocalOnly(options.provider))
     throw new CodexSecurityError(
-      `${LOCAL_ONLY_PROVIDERS[options.provider as LocalOnlyProvider]} findings require a local import (--to local).`,
+      `${LOCAL_ONLY_PROVIDERS[options.provider].label} findings require a local import (--to local).`,
     );
 }
 
@@ -195,32 +247,23 @@ export function snykFileRepositories(input: unknown) {
 /** @internal Read vendor evidence for the local and Cloud import entrypoints. */
 export async function readExternalFindings(
   path: string,
-  options: ExternalFindingsReaderOptions,
+  options: ExternalFindingsReaderOptions & { repository?: string },
   target: ExternalImportTarget = "cloud",
   references: readonly ExternalSourceRepository[] = [],
 ): Promise<ReadExternalFindings> {
   const { provider } = options;
   const url = options.sourceRepositoryUrl ?? "";
-  if (provider === "tenable") {
+  if (isLocalOnly(provider)) {
     if (target === "cloud") requireCloudReader(options);
-    return { findings: await readTenableFindings(path, url) };
-  }
-  if (provider === "tenzai") {
-    if (target === "cloud") requireCloudReader(options);
-    return { findings: await readTenzaiFindings(path, url) };
-  }
-  if (provider === "modelscan") {
-    if (target === "cloud") requireCloudReader(options);
-    return { findings: await readModelScanFindings(path, url) };
-  }
-  if (provider === "crowdstrike") {
-    if (target === "cloud") requireCloudReader(options);
-    return {
-      findings: await readCrowdStrikeFindings(
-        path,
-        options.sourceRepositoryUrl,
-      ),
-    };
+    const findings =
+      provider === "crowdstrike"
+        ? await crowdstrike.read(path, options.sourceRepositoryUrl)
+        : await LOCAL_ONLY_PROVIDERS[provider].read(
+            path,
+            url,
+            options.repository,
+          );
+    return { findings };
   }
   if (provider === "sonar") {
     const findings = await readSonarFindings(path, url, target);
