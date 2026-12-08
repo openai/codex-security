@@ -2468,7 +2468,7 @@ export class ScanCostTracker {
       }
     }
 
-    const workerReceipts = await readWorkerReceiptUsage(
+    const workerReceipts = await readWorkerReceipts(
       this.#options.workerReceipts,
       this.#workerReceipts,
     );
@@ -3155,43 +3155,7 @@ export class ScanCostTracker {
   }
 }
 
-/** @internal */
-export async function* workerUsageReceipts(
-  { directory, scanId }: NonNullable<ScanCostTrackerOptions["workerReceipts"]>,
-  errors?: unknown[],
-) {
-  const directoryInfo = await lstat(directory);
-  if (
-    !directoryInfo.isDirectory() ||
-    relative(resolve(directory), await realpath(directory)) !== ""
-  )
-    throw new Error(
-      `Worker usage directory must use a canonical directory: ${directory}`,
-    );
-  for (const entry of await readdir(directory, { withFileTypes: true })) {
-    if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
-    let receipt: unknown;
-    try {
-      receipt = JSON.parse(await readFile(join(directory, entry.name), "utf8"));
-    } catch (error) {
-      if (!isMissingFile(error)) errors?.push(error);
-      continue;
-    }
-    if (
-      !isRecord(receipt) ||
-      receipt["schemaVersion"] !== 1 ||
-      receipt["source"] !== "codex_sdk" ||
-      receipt["usageScope"] !== "thread_cumulative" ||
-      receipt["scanId"] !== scanId ||
-      typeof receipt["attemptId"] !== "string" ||
-      entry.name !== `${receipt["attemptId"]}.json`
-    )
-      continue;
-    yield [receipt["attemptId"], receipt] as const;
-  }
-}
-
-async function readWorkerReceiptUsage(
+async function readWorkerReceipts(
   store: ScanCostTrackerOptions["workerReceipts"],
   retained: Map<string, WorkerReceipt>,
 ): Promise<{
@@ -3209,12 +3173,40 @@ async function readWorkerReceiptUsage(
     errors: [] as unknown[],
   };
   if (store === undefined) return result;
+  const { directory, scanId } = store;
   try {
-    for await (const [attemptId, receipt] of workerUsageReceipts(
-      store,
-      result.errors,
-    )) {
-      retained.set(attemptId, {
+    const directoryInfo = await lstat(directory);
+    if (
+      !directoryInfo.isDirectory() ||
+      relative(resolve(directory), await realpath(directory)) !== ""
+    )
+      throw new Error(
+        `Worker usage directory must use a canonical directory: ${directory}`,
+      );
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+      let receipt: unknown;
+      try {
+        receipt = JSON.parse(
+          await readFile(join(directory, entry.name), "utf8"),
+        );
+      } catch (error) {
+        if (isMissingFile(error)) continue;
+        throw error;
+      }
+      if (
+        !isRecord(receipt) ||
+        receipt["schemaVersion"] !== 1 ||
+        receipt["source"] !== "codex_sdk" ||
+        receipt["usageScope"] !== "thread_cumulative" ||
+        receipt["scanId"] !== scanId ||
+        typeof receipt["attemptId"] !== "string" ||
+        entry.name !== `${receipt["attemptId"]}.json` ||
+        attempts.has(receipt["attemptId"])
+      )
+        continue;
+      attempts.add(receipt["attemptId"]);
+      retained.set(receipt["attemptId"], {
         threadId:
           typeof receipt["threadId"] === "string" ? receipt["threadId"] : null,
         usage: tokenUsage(receipt["usage"]),
@@ -3248,21 +3240,18 @@ async function readWorkerReceiptUsage(
   return result;
 }
 
-export async function* sessionFiles(
-  directory: string,
-  skipUnreadable = false,
-): AsyncGenerator<string> {
+export async function* sessionFiles(directory: string): AsyncGenerator<string> {
   let entries;
   try {
     entries = await readdir(directory, { withFileTypes: true });
   } catch (error) {
-    if (skipUnreadable || isMissingFile(error)) return;
+    if (isMissingFile(error)) return;
     throw error;
   }
   for (const entry of entries) {
     const path = join(directory, entry.name);
     if (entry.isDirectory()) {
-      yield* sessionFiles(path, skipUnreadable);
+      yield* sessionFiles(path);
     } else if (
       entry.isFile() &&
       (entry.name.endsWith(".jsonl") || entry.name.endsWith(".jsonl.zst"))

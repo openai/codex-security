@@ -201,11 +201,6 @@ is no exclusions. Requested exclusions are recorded in `result.manifest.scan.sco
 | `maxCostUsd`                                | Stop at an estimated model cost; see [cost limits](#progress-and-cost).        |
 | `signal`                                    | An `AbortSignal` to cancel the scan.                                           |
 
-Use `await result.readRolloutSessionIndex()` for local scan session metadata.
-To keep private events, set `retainRolloutSessions: true` for each run.
-After a failure, call `readRolloutSessionIndex(scanDir, scanId)` with the
-values from `onScanRegistered`. [Saved scan logs](cli.md#scan-history-and-reruns)
-
 The exported `ScanOptions` type describes all options and callbacks. For full
 CLI behavior, see [scan options and output](cli.md#scan-options-and-output).
 
@@ -436,6 +431,11 @@ and the plugin version used at launch. Missing fields stay unknown.
 
 If `run()` rejects before you receive a registration, record the error separately
 from saved scan outcomes. The caller may have missed the registration receipt.
+
+Keep the `scanId` from `onLifecycle` to look up worker relationships after
+`run()` settles, including after a failure. Import `readScanSessions` from
+`@openai/codex-security` and call `await readScanSessions(scanId)` using the
+same local state directory.
 
 Use `onProgress` for scan progress and `onMeasurement` for observed token/cost
 subtotals, coverage, and collection time. `onCost` and `onUsage` report complete

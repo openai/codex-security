@@ -12,7 +12,9 @@ import subprocess
 import sys
 import tempfile
 import uuid
-from contextlib import contextmanager
+from collections import deque
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -51,6 +53,7 @@ class RolloutUsage:
     warnings: set[str]
     tokens_updated_at: datetime | None
     rate_limits: dict[str, dict[str, Any]]
+    parent_thread_id: str | None = None
 
 
 def stored_scan_cost_fields(value: str | None) -> dict[str, Any]:
@@ -245,8 +248,10 @@ def _usage_quality(
 def collect_scan_usage_safely(
     connection: sqlite3.Connection, scan: sqlite3.Row, **options: Any
 ) -> dict[str, Any]:
+    """Collect terminal usage and retain observed lineage in the local workbench."""
+    session_index: dict[str, tuple[str | None, bool]] = {}
     try:
-        return collect_scan_usage(connection, scan, **options)
+        usage = collect_scan_usage(connection, scan, session_index=session_index, **options)
     except (Exception, SystemExit) as exc:
         try:
             print(f"Could not collect scan token usage: {exc}", file=sys.stderr)
@@ -254,6 +259,25 @@ def collect_scan_usage_safely(
             # A closed diagnostic stream must not replace the unavailable-usage result.
             pass
         return _unavailable_usage("usage_collection_failed")
+    try:
+        with connection:
+            connection.executemany(
+                """
+                INSERT INTO scan_rollout_sessions (scan_id, thread_id, parent_thread_id, recorded)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(scan_id, thread_id) DO UPDATE SET
+                    parent_thread_id = coalesce(parent_thread_id, excluded.parent_thread_id),
+                    recorded = max(recorded, excluded.recorded)
+                """,
+                [
+                    (scan["id"], thread, parent, recorded)
+                    for thread, (parent, recorded) in session_index.items()
+                ],
+            )
+    except (sqlite3.Error, UnicodeError) as exc:
+        with suppress(OSError):
+            print(f"Could not save scan session identities: {exc}", file=sys.stderr)
+    return usage
 
 
 def collect_scan_usage(
@@ -264,6 +288,7 @@ def collect_scan_usage(
     validation_thread_id: str | None = None,
     completed_at: str | None = None,
     completed_turn_id: str | None = None,
+    session_index: dict[str, tuple[str | None, bool]] | None = None,
 ) -> dict[str, Any]:
     """Count attributable session receipts during the scan window and report missing coverage.
 
@@ -290,6 +315,13 @@ def collect_scan_usage(
     receipts, missing_receipts, receipt_scope = _worker_usage_receipts(
         scan, started_at, stopped_at, warnings
     )
+    if session_index is not None:
+        dedicated = set(_execution_threads(scan, workers))
+        dedicated.update(
+            key.removeprefix("thread:") for key in receipt_scope if key.startswith("thread:")
+        )
+        recorded = dedicated.union(roots)
+        session_index.update(dict.fromkeys(recorded, (None, True)))
     state_database = _codex_state_database()
     sessions: list[RolloutSession] = []
     missing_thread_ids: set[str] = set()
@@ -320,7 +352,7 @@ def collect_scan_usage(
 
     rate_limits: dict[str, dict[str, Any]] = {}
     tokens_updated_at = None
-    accepted_thread_ids: set[str] = set()
+    accepted_parents: dict[str, str | None] = {}
     measured_threads: dict[str, dict[str, int]] = {}
     complete_native_thread_ids: set[str] = set()
     excluded_thread_ids: set[str] = set()
@@ -330,7 +362,7 @@ def collect_scan_usage(
             continue
         if (
             session.parent_thread_id is not None
-            and session.parent_thread_id not in accepted_thread_ids
+            and session.parent_thread_id not in accepted_parents
         ):
             missing_thread_ids.add(session.thread_id)
             warnings.add("thread_lineage_incomplete")
@@ -365,7 +397,7 @@ def collect_scan_usage(
         ):
             missing_thread_ids.add(session.thread_id)
             continue
-        accepted_thread_ids.add(session.thread_id)
+        accepted_parents[session.thread_id] = usage.parent_thread_id
         for key, snapshot in usage.rate_limits.items():
             if key not in rate_limits or snapshot["observedAt"] > rate_limits[key]["observedAt"]:
                 rate_limits[key] = snapshot
@@ -380,13 +412,23 @@ def collect_scan_usage(
                 tokens_updated_at or usage.tokens_updated_at, usage.tokens_updated_at
             )
 
+    if session_index is not None:
+        for thread in _parents_first(accepted_parents):
+            parent = accepted_parents[thread]
+            if parent in dedicated:
+                dedicated.add(thread)
+            if thread in dedicated or thread in recorded:
+                session_index[thread] = (
+                    parent if parent in session_index else None,
+                    thread in recorded,
+                )
+
     runtime_receipts_used = False
     for receipt_thread_id, receipt in receipts.items():
         native = measured_threads.get(receipt_thread_id)
         extends_native = native is None or receipt.tokens["totalTokens"] > native["totalTokens"]
         if native is None or _token_quality(receipt.tokens) > _token_quality(native):
             measured_threads[receipt_thread_id] = receipt.tokens
-            accepted_thread_ids.add(receipt_thread_id)
             runtime_receipts_used = True
             if extends_native:
                 complete_native_thread_ids.discard(receipt_thread_id)
@@ -402,7 +444,7 @@ def collect_scan_usage(
     if unresolved_receipts:
         missing_thread_ids.update(unresolved_receipts)
         warnings.add("worker_usage_unavailable")
-    if not accepted_thread_ids:
+    if not accepted_parents and not receipts:
         return _unavailable_usage("scan_thread_unavailable", warnings=warnings)
     if not measured_threads:
         reason = (
@@ -559,13 +601,46 @@ def _scan_threads(
     return owners, workers
 
 
-def scan_thread_fields(connection: sqlite3.Connection, scan: sqlite3.Row) -> dict[str, list[str]]:
-    owners, workers = _scan_threads(connection, scan)
+def _execution_threads(scan: sqlite3.Row, workers: list[str | None]) -> list[str]:
     # CLI recipes identify dedicated executions; Desktop continuations can be shared.
     execution = scan["continuation_thread_id"] if scan["recipe_json"] is not None else None
+    return _thread_ids(execution, *workers)
+
+
+def _parents_first(parents: dict[str, str | None]) -> Iterator[str]:
+    children: dict[str | None, list[str]] = {}
+    for thread, parent in parents.items():
+        children.setdefault(parent if parent in parents else None, []).append(thread)
+    pending = deque(children.get(None, ()))
+    while pending:
+        thread = pending.popleft()
+        yield thread
+        pending.extend(children.get(thread, ()))
+
+
+def scan_thread_fields(connection: sqlite3.Connection, scan: sqlite3.Row) -> dict[str, Any]:
+    owners, workers = _scan_threads(connection, scan)
+    threads = _thread_ids(*owners, *workers)
+    parents: dict[str, str | None] = dict.fromkeys(threads)
+    recorded = set(threads)
+    for thread, parent, registered in connection.execute(
+        "SELECT thread_id, parent_thread_id, recorded FROM scan_rollout_sessions WHERE scan_id = ? ORDER BY thread_id",
+        (scan["id"],),
+    ):
+        parents[thread] = parent
+        if registered:
+            recorded.add(thread)
     return {
-        "threadIds": _thread_ids(*owners, *workers),
-        "executionThreadIds": _thread_ids(execution, *workers),
+        "threadIds": threads,
+        "executionThreadIds": _execution_threads(scan, workers),
+        "rolloutSessions": [
+            {
+                "threadId": thread,
+                "parentThreadId": parents[thread],
+                "attribution": "recorded" if thread in recorded else "inferred",
+            }
+            for thread in _parents_first(parents)
+        ],
     }
 
 
@@ -980,6 +1055,7 @@ def _read_rollout_usage(
                     warnings.add("thread_identity_mismatch")
                     return result
                 recorded_parent = _session_parent_thread_id(payload)
+                result.parent_thread_id = recorded_parent
                 if session.parent_thread_id is not None:
                     if recorded_parent != session.parent_thread_id:
                         warnings.add("thread_identity_mismatch")

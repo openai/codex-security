@@ -364,9 +364,9 @@ async function runInstalledSdk(pluginRoot, executable) {
       snapshotDigest,
     });
     assert.equal(result.threadId, owner);
-    const index = await sdk.readRolloutSessionIndex(result.scanDir, scanId);
-    for (const threadId of [owner, ...workerIds])
-      assert.ok(index.rootThreadIds.includes(threadId), threadId);
+    const sessions = await sdk.readScanSessions(scanId, { environment: f.env });
+    const savedIds = sessions.map(({ threadId }) => threadId);
+    assert.deepEqual(new Set(savedIds), new Set([owner, ...workerIds]));
     assert.equal(result.manifest.scan.status, "completed");
     assert.ok(result.manifest.scan.artifacts.length);
     assert.equal(result.manifest.scan.id, scanId);

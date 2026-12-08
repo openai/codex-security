@@ -601,5 +601,12 @@
       "ALTER TABLE scans ADD COLUMN finalized_review_json TEXT;",
       "ALTER TABLE scans ADD COLUMN completed_scope_file_count INTEGER CHECK (completed_scope_file_count >= 0);"
     ]
+  },
+  {
+    "version": 83,
+    "name": "retain scan rollout session identities",
+    "statements": [
+      "CREATE TABLE scan_rollout_sessions (\n    scan_id TEXT NOT NULL REFERENCES scans(id) ON DELETE CASCADE,\n    thread_id TEXT NOT NULL,\n    parent_thread_id TEXT,\n    recorded INTEGER NOT NULL CHECK (recorded IN (0, 1)),\n    PRIMARY KEY (scan_id, thread_id)\n);"
+    ]
   }
 ]

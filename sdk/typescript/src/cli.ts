@@ -342,10 +342,6 @@ import {
   type PublishScanResult,
 } from "./publish.js";
 import type { ScanResult } from "./result.js";
-import {
-  readRolloutSessionIndex,
-  ROLLOUT_SESSION_INDEX_RELATIVE_PATH,
-} from "./rollout-session-index.js";
 import { importScan, type ImportScanOptions } from "./import-scan.js";
 import {
   bundledPluginRoot,
@@ -591,9 +587,6 @@ const PROVIDER_OPTION = z
   .describe("Inference provider for scans.");
 const positiveInteger = z.number().int().positive();
 
-const RETAIN_ROLLOUT_SESSIONS_OPTION = optInFlag(
-  "Keep private copies of this scan’s session events in its artifacts.",
-);
 const ARCHIVE_EXISTING_OPTION = optInFlag(
   "Archive existing results; requires --output-dir.",
 );
@@ -1284,7 +1277,6 @@ export function resolveCliPath(directory: string, value: string): AbsolutePath {
 }
 
 interface ScanArguments extends ResolvedScanSettings {
-  retainRolloutSessions?: boolean;
   rubricPath?: string;
   severityRubric?: ScanOptions["severityRubric"];
   rerunInputIdentity?: JsonValue;
@@ -3263,15 +3255,13 @@ export async function main(
         return presentHistory(
           await history(getScan, async (value) => {
             const { scan, recipe, parentScanId } = value;
-            const saved = scan as ScanLogSource;
             await showHistoryNavigation(
-              saved,
+              scan as ScanLogSource,
               format,
               requestedId === "latest" ? "latest completed scan" : undefined,
             );
             return {
-              ...saved,
-              ...(await rolloutSessionIndexOutput(saved)),
+              ...(scan as JsonObject),
               ...(recipe === undefined ? {} : { recipe }),
               ...(parentScanId === undefined ? {} : { parentScanId }),
             };
@@ -3348,7 +3338,6 @@ export async function main(
         scanId: z.string().min(1).describe("Interrupted scan identifier."),
       }),
       options: z.object({
-        retainRolloutSessions: RETAIN_ROLLOUT_SESSIONS_OPTION,
         showCost: SHOW_COST_OPTION,
         verbose: VERBOSE_OPTION,
       }),
@@ -3394,7 +3383,6 @@ export async function main(
           }
           scanArguments.verbose = options.verbose;
           scanArguments.showCost = options.showCost;
-          scanArguments.retainRolloutSessions = options.retainRolloutSessions;
         } catch (error) {
           const message = errorMessage(error);
           errorOutput.write(`codex-security: ${diagnosticLines(message)}\n`);
@@ -3421,7 +3409,6 @@ export async function main(
         ),
       }),
       options: z.object({
-        retainRolloutSessions: RETAIN_ROLLOUT_SESSIONS_OPTION,
         showCost: SHOW_COST_OPTION,
         scanPromptFile: optionalValue("--scan-prompt-file").describe(
           "Supply additional scan instructions; required when the saved scan used them.",
@@ -3523,7 +3510,6 @@ export async function main(
           );
           scanArguments.verbose = options.verbose;
           scanArguments.showCost = options.showCost;
-          scanArguments.retainRolloutSessions = options.retainRolloutSessions;
           scanArguments.parentScanId = parentScanId;
         } catch (error) {
           const message = errorMessage(error);
@@ -5659,7 +5645,6 @@ export async function main(
           provider: PROVIDER_OPTION.describe(
             "Override the configured provider; if omitted, use configured provider or openai.",
           ),
-          retainRolloutSessions: RETAIN_ROLLOUT_SESSIONS_OPTION,
           outputDir: optionalValue("--output-dir").describe(
             "New/empty artifact directory outside the enclosing Git worktree (default: Codex Security state; CODEX_SECURITY_STATE_DIR).",
           ),
@@ -5804,7 +5789,6 @@ export async function main(
             verbose: options.verbose,
             repository: args.repository,
             archiveExisting: options.archiveExisting,
-            retainRolloutSessions: options.retainRolloutSessions,
             pluginPath: options.pluginPath,
             pythonPath: options.python,
             patch: options.patch,
@@ -6678,7 +6662,6 @@ export async function main(
         ),
       }),
       options: z.object({
-        retainRolloutSessions: RETAIN_ROLLOUT_SESSIONS_OPTION,
         config: PROJECT_CONFIG_OPTION,
         recover: optInFlag(
           "Recover failed or interrupted attempts in an existing campaign, preserving their artifacts and checkouts.",
@@ -6817,7 +6800,6 @@ export async function main(
             workers: options.workers,
             mode: settings.mode,
             maxAttempts: options.maxAttempts,
-            retainRolloutSessions: options.retainRolloutSessions,
             maxTotalCostUsd: options.maxTotalCost,
             ...(settings.maxCostUsd === undefined
               ? {}
@@ -6923,8 +6905,6 @@ export async function main(
                         onTelemetry: prompts.onTelemetry,
                         onMeasurement: prompts.onMeasurement,
                         resumeScanId: scan.scanId,
-                        retainRolloutSessions:
-                          options.retainRolloutSessions || undefined,
                         outputDir: scanDir,
                         safetyIdentifier: recipe.safetyIdentifier,
                         postScanPrompt:
@@ -12213,22 +12193,6 @@ async function withTerminalErrorsHandled<T>(
   }
 }
 
-async function rolloutSessionIndexOutput({
-  scanDir,
-  scanId,
-}: Pick<ScanLogSource, "scanDir" | "scanId">) {
-  if (typeof scanDir !== "string" || typeof scanId !== "string") return;
-  const index = await readRolloutSessionIndex(scanDir, scanId).catch(
-    () => null,
-  );
-  if (!index) return;
-  return {
-    scanDir,
-    scanId,
-    rolloutSessionIndexPath: join(scanDir, ROLLOUT_SESSION_INDEX_RELATIVE_PATH),
-  };
-}
-
 async function executeScan(
   arguments_: ScanArguments,
   errorOutput: Writable,
@@ -12578,7 +12542,6 @@ async function executeScan(
       safetyIdentifier: arguments_.safetyIdentifier,
       ...prompts,
       archiveExisting: arguments_.archiveExisting,
-      retainRolloutSessions: arguments_.retainRolloutSessions || undefined,
       parentScanId: arguments_.parentScanId,
       expectedPluginVersion: arguments_.expectedPluginVersion,
       onTelemetry: (event) =>
@@ -13187,9 +13150,6 @@ async function executeScan(
         // Missing or invalid retained artifacts must not replace the execution error.
       }
     }
-    const index =
-      registeredScan && (await rolloutSessionIndexOutput(registeredScan));
-    if (index) failureData = { ...failureData, ...index };
   }
 
   const registration = {

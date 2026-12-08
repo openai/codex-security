@@ -452,19 +452,7 @@ export async function acquireScanExecutionLock(
   await mkdir(directory, { recursive: true, mode: 0o700 });
   requirePrivateOutputDirectory(await stat(directory), directory);
   const identity = createHash("sha256").update(scanDirectory).digest("hex");
-  const release = await tryAcquireScanFileLock(
-    join(directory, `${identity}.sqlite3`),
-  );
-  if (!release)
-    throw new CodexSecurityError(
-      "This scan is already running in another CLI or SDK call.",
-    );
-  return release;
-}
-
-export async function tryAcquireScanFileLock(path: string) {
-  const existing = await lstat(path).catch(nullIfMissingFileError);
-  if (existing) requireCredentialLockDatabaseFile(existing, path);
+  const path = join(directory, `${identity}.sqlite3`);
   const database = sqliteDatabaseOpener()(path);
   try {
     if (process.platform !== "win32") await chmod(path, 0o600);
@@ -472,7 +460,11 @@ export async function tryAcquireScanFileLock(path: string) {
     database.exec("BEGIN EXCLUSIVE");
   } catch (error) {
     database.close();
-    if (sqliteBusy(error)) return null;
+    if (sqliteBusy(error)) {
+      throw new CodexSecurityError(
+        "This scan is already running in another CLI or SDK call.",
+      );
+    }
     throw error;
   }
   return () => database.close();
@@ -1798,19 +1790,6 @@ export function requireTrustedOutputAncestor(
       `Scan output parent must not be group- or world-writable without the sticky bit: ${path}`,
     );
   }
-}
-
-export function requireTrustedRolloutArtifacts(
-  scan: Stats,
-  artifacts: Stats,
-  path: string,
-): void {
-  if (process.platform === "win32") return;
-  requireTrustedOutputAncestor(scan, dirname(path));
-  // Deep scans create artifacts with the caller's umask. An owner-private
-  // scan prevents other accounts from traversing to its owned artifacts.
-  if ((scan.mode & 0o077) === 0 && scan.uid === artifacts.uid) return;
-  requireTrustedOutputAncestor(artifacts, path);
 }
 
 async function removeEmptyDirectories(
@@ -3212,9 +3191,7 @@ export async function runCodexCommand(
     registrationHandshake = false,
     stdinPrefix,
     cwd,
-    extraInputFds = [],
   }: {
-    extraInputFds?: number[];
     registrationHandshake?: boolean;
     stdinPrefix?: string;
     cwd?: string;
@@ -3239,11 +3216,11 @@ export async function runCodexCommand(
       env: selected?.environment ?? environment,
       stdio: registrationHandshake
         ? ["pipe", "pipe", "pipe", "pipe"]
-        : ["pipe", "pipe", "pipe", ...extraInputFds],
+        : ["pipe", "pipe", "pipe"],
       windowsHide: true,
       signal: commandSignal,
     },
-  ) as ChildProcessWithoutNullStreams;
+  );
   let stdout = "";
   let stderr = "";
   let processError: Error | undefined;

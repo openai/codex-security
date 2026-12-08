@@ -1,10 +1,7 @@
 /// <reference lib="esnext.disposable" preserve="true" />
 import { workbenchArgs } from "./workbench-arguments.js";
 
-import {
-  isNonEmptyString,
-  isSafeNonNegativeInteger as safeInteger,
-} from "./value.js";
+import { isSafeNonNegativeInteger as safeInteger } from "./value.js";
 import {
   explicitlyCanceled,
   hostedScanFailureStatus,
@@ -25,7 +22,6 @@ import {
   rm,
   stat,
   writeFile,
-  type FileHandle,
 } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
@@ -53,7 +49,7 @@ import {
 import { z } from "zod";
 import { readThreatModelPath } from "./artifact-export.js";
 import { scanSkillConfig } from "./scan-skill-paths.js";
-import { asRecord, isRecord } from "./record.js";
+import { isRecord } from "./record.js";
 import {
   STANDALONE_REMEDIATION_EVIDENCE,
   standaloneRemediationText,
@@ -123,16 +119,9 @@ import {
 import type { ScanPricingContext, ScanTokenUsage } from "./cost-model.js";
 import { measuredScanCost, combineMeasurements } from "./scan-measurement.js";
 import { ScanProgressTracker, type DeepScanProgress } from "./scan-progress.js";
-import { findScanSession, isTerminalScanProgress } from "./scan-logs.js";
-import { scanRolloutSessions } from "./rollout-capture.js";
-import { compareTimestamps } from "./timestamps.js";
-import {
-  pinRolloutDirectory,
-  writeRolloutSessionIndex,
-} from "./rollout-session-index.js";
+import { findScanSession } from "./scan-logs.js";
 import {
   DIRECT_DEEP_SCAN_CONTROL_USAGE,
-  deepScanContextPrompt,
   deepScanParentToolOverrides,
   readDeepScanParentConfig,
   runDeepScan,
@@ -429,9 +418,6 @@ const scanLifecycleSchema = z.object({
 export type ScanLifecycle = Readonly<z.infer<typeof scanLifecycleSchema>>;
 
 export interface ScanOptions extends ScanSettings {
-  /** Also retain scan-owned session events alongside the local rollout index. */
-  retainRolloutSessions?: boolean;
-
   /** @internal A bounded batch omits unmetered model calls after the scan. */
   skipFindingMatching?: boolean;
   /** Explicit policy for the initial scan and its workers. */
@@ -959,7 +945,6 @@ export class CodexSecurity {
           signal: undefined,
           auth: undefined,
           archiveExisting: undefined,
-          retainRolloutSessions: undefined,
         },
       }),
     });
@@ -2298,10 +2283,6 @@ export class CodexSecurity {
     const customValidation = {
       status: "pending" as "pending" | "running" | "complete",
     };
-    let turnEndedAt: string | undefined;
-    let saveRollouts:
-      ((savedScan: unknown) => Promise<string | undefined>) | undefined;
-    let pinnedDirectory: FileHandle | undefined;
     let completionCost: ScanCost | ReturnType<typeof measuredScanCost> = null;
     let validationThreadId: string | undefined;
     let nativeTurnFailure: string | undefined;
@@ -2994,10 +2975,6 @@ export class CodexSecurity {
             });
       // The registered recipe now owns the private snapshot, including after completion.
       savedProviderProfile = undefined;
-      if (this.#dependencies.hostedScan === undefined)
-        pinnedDirectory = await pinRolloutDirectory(scanDir).catch(
-          () => undefined,
-        );
       const registeredScanId = registration["scanId"];
       let timeBudgetStartedAt: string | undefined;
       const resumeThreadId =
@@ -3100,25 +3077,24 @@ export class CodexSecurity {
         );
       }
       const scanId = registeredScanId;
-
-      const workerReceipts =
-        mode === "deep"
-          ? {
-              directory: join(
-                await canonicalConfigPath(join(stateDirectory, "codex-home")),
-                "worker-usage",
-                scanId,
-              ),
-              scanId,
-            }
-          : undefined;
       const tracker = new ScanCostTracker({
         codexHome: runtime.codexHome,
         model,
         pricingContext,
         repository: repo,
         scanDirectory: scanDir,
-        workerReceipts,
+        ...(mode === "deep"
+          ? {
+              workerReceipts: {
+                directory: join(
+                  await canonicalConfigPath(join(stateDirectory, "codex-home")),
+                  "worker-usage",
+                  scanId,
+                ),
+                scanId,
+              },
+            }
+          : {}),
         onObservationError: warnTrackingError,
         readBudgetUsage:
           options.maxCostUsd === undefined
@@ -3582,8 +3558,6 @@ export class CodexSecurity {
       const runtimePaths = {
         ...sqliteEnvironment,
         PYTHON: python,
-        CODEX_SECURITY_RETAIN_ROLLOUT_SESSIONS:
-          options.retainRolloutSessions === true ? "1" : "0",
         CODEX_SECURITY_STARTED_AT:
           options.resumeScanId !== undefined &&
           typeof registration["startedAt"] === "string"
@@ -3709,77 +3683,6 @@ export class CodexSecurity {
       checkOpen();
       const thread = openThread(parentCodex, resumeThreadId);
       let scanThreadId = thread.id;
-      // A resumed thread may contain unrelated turns entered before this attachment.
-      const startedAt =
-        resumeThreadId !== undefined
-          ? new Date().toISOString()
-          : (asRecord(registration["lifecycle"]) ?? registration)["startedAt"];
-      const expectedDirectory = pinnedDirectory;
-      if (expectedDirectory && typeof startedAt === "string") {
-        saveRollouts = async (savedScan) => {
-          saveRollouts = undefined;
-          const saved =
-            isRecord(savedScan) && savedScan["scanId"] === scanId
-              ? savedScan
-              : {};
-          const progress = saved["progress"];
-          // A resumed scan can carry an older seal or an empty terminal timestamp.
-          const duringInvocation = (time: unknown): time is string =>
-            typeof time === "string" && compareTimestamps(time, startedAt) >= 0;
-          const recordedEnd = [
-            asRecord(saved["lifecycle"])?.["finishedAt"],
-            saved["canceledAt"],
-            isTerminalScanProgress(progress)
-              ? progress["updatedAt"]
-              : undefined,
-          ].find(duringInvocation);
-          const completedAt = [recordedEnd, turnEndedAt]
-            .filter(duringInvocation)
-            .sort(compareTimestamps)[0];
-          if (completedAt === undefined) return;
-          const recorded = saved["executionThreadIds"];
-          const executionThreadIds = Array.isArray(recorded)
-            ? recorded.filter(isNonEmptyString)
-            : [];
-          if (validationThreadId !== undefined)
-            executionThreadIds.push(validationThreadId);
-          const rootThreadId = scanThreadId ?? executionThreadIds[0];
-          if (!rootThreadId) return;
-          const onWarning = notifyObserver(options, "onWarning");
-          try {
-            const rollouts = await scanRolloutSessions({
-              codexHome: runtimeHome,
-              workerReceipts,
-              rootThreadId,
-              executionThreadIds,
-              rootPrompt: !scanThreadId
-                ? undefined
-                : directDeepScan
-                  ? deepScanContextPrompt(prompt)
-                  : prompt,
-              startedAt,
-              completedAt,
-              // A disconnected attachment can keep writing the same turn after we stop observing it.
-              cutoffUnfinishedTurns:
-                scanTurnStatus !== "completed" ||
-                customValidation.status === "running",
-            });
-            return await writeRolloutSessionIndex({
-              expectedDirectory,
-              stateDirectory,
-              startedAt,
-              scanDir,
-              scanId,
-              ...rollouts,
-              retainEvents: options.retainRolloutSessions === true,
-              signal,
-              onWarning,
-            });
-          } catch {
-            onWarning("Could not save the rollout session index.");
-          }
-        };
-      }
       if (postScanPrompt?.trim()) {
         runPostScan = () => {
           if (
@@ -3847,7 +3750,6 @@ export class CodexSecurity {
         pricingContext,
         onTurnStatus: (status, message) => {
           scanTurnStatus = status;
-          turnEndedAt = new Date().toISOString();
           // A later caller abort during iterator cleanup cannot undo a reported failure.
           if (
             status === "failed" &&
@@ -3944,9 +3846,6 @@ export class CodexSecurity {
                       ...attempts,
                       reconnectDetails(message),
                     ),
-                }).finally(() => {
-                  // Custom validation is the last scan-owned turn, even if it fails.
-                  turnEndedAt = new Date().toISOString();
                 });
                 checkOpen();
                 if (turn.status !== "completed")
@@ -4052,7 +3951,6 @@ export class CodexSecurity {
       stopHeadDriftMonitor?.();
       activeScan = null;
       const completedScan = completion["scan"];
-      const rolloutSessionIndexPath = await saveRollouts?.(completedScan);
       notifyScanLifecycle(options, completedScan);
       await finalizeScanUsage(
         scanId,
@@ -4275,11 +4173,8 @@ export class CodexSecurity {
           "onWarning",
         )(`Could not update repository findings: ${errorMessage(error)}`);
       }
-      result.rolloutSessionIndexPath = rolloutSessionIndexPath;
       return result;
     } catch (error) {
-      // A disconnected stream can leave the scan running without a terminal event.
-      if (scanTurnStatus !== null) turnEndedAt ??= new Date().toISOString();
       // Capture who stopped the scan before cleanup can fire another signal.
       const callerCancellation =
         callerSignal.aborted && Object.is(signal.reason, callerSignal.reason)
@@ -4358,9 +4253,7 @@ export class CodexSecurity {
               terminalTurnStatus,
             );
           activeScan = null;
-          const completedScan = completion["scan"];
-          const rolloutSessionIndexPath = await saveRollouts?.(completedScan);
-          notifyScanLifecycle(options, completedScan);
+          notifyScanLifecycle(options, completion["scan"]);
           runPostScan = null;
           const result = await collectResult(
             {
@@ -4378,6 +4271,7 @@ export class CodexSecurity {
             budgetRecovery.pythonPath,
             budgetRecovery.protectedRoot,
           );
+          const completedScan = completion["scan"];
           const targetWarnings = new Set(
             Array.isArray(completion["targetWarnings"])
               ? completion["targetWarnings"].filter(
@@ -4401,11 +4295,9 @@ export class CodexSecurity {
                 : undefined,
             );
           }
-          result.rolloutSessionIndexPath = rolloutSessionIndexPath;
           return result;
         } catch {}
       }
-      let savedScan: unknown;
       if (activeScan !== null && scanTurnStatus !== null) {
         try {
           const cleanupOptions = { ...activeScan.options, signal: undefined };
@@ -4413,17 +4305,19 @@ export class CodexSecurity {
             cleanupOptions,
             workbenchArgs("get-scan", { scanId: activeScan.id }),
           );
-          savedScan = saved["scan"];
-          const progress = asRecord(savedScan)?.["progress"];
+          const completedScan = saved["scan"];
+          const progress = isRecord(completedScan)
+            ? completedScan["progress"]
+            : undefined;
           if (isRecord(progress) && progress["status"] === "complete") {
             const scanId = activeScan.id;
             activeScan = null;
-            notifyScanLifecycle(options, savedScan);
+            notifyScanLifecycle(options, completedScan);
             if (terminalTurnStatus !== null)
               await finalizeScanUsage(
                 scanId,
                 cleanupOptions,
-                savedScan,
+                completedScan,
                 terminalTurnStatus,
               );
           }
@@ -4453,7 +4347,6 @@ export class CodexSecurity {
           }),
         ).catch(() => null);
         if (saved?.["scanId"] === activeScan.id) {
-          savedScan ??= saved;
           failure = new ScanInterruptedError(
             `${errorMessage(failure)}\nResume when connected: codex-security scans resume ${activeScan.id}`,
             scanDir,
@@ -4483,7 +4376,7 @@ export class CodexSecurity {
           const measured =
             measuredScanCost(snapshot?.measurement ?? latestMeasurement) ??
             snapshot?.cost;
-          const stopped = await stopRegisteredScan(
+          await stopRegisteredScan(
             workbench,
             activeScan,
             options,
@@ -4499,11 +4392,8 @@ export class CodexSecurity {
                 : snapshot?.cost),
           );
           activeScan = null;
-          if (!isTerminalScanProgress(asRecord(savedScan)?.["progress"]))
-            savedScan = stopped ?? savedScan;
         } catch {}
       }
-      await saveRollouts?.(savedScan);
       stopHeadDriftMonitor?.();
       if (runPostScan !== null && !signal.aborted) {
         scanProgressTracker?.stop();
@@ -4544,7 +4434,6 @@ export class CodexSecurity {
             ? undefined
             : cleanupSdkDirectory(stagedPluginDirectory),
           savedProviderProfile?.cleanup(),
-          pinnedDirectory?.close(),
         ])) {
           if (cleanup.status === "rejected") {
             warnCleanupFailed(options, cleanup.reason);
@@ -7208,7 +7097,7 @@ async function stopRegisteredScan(
   canceled: boolean,
   error: unknown,
   cost?: Readonly<ScanCost> | ReturnType<typeof measuredScanCost>,
-): Promise<unknown> {
+): Promise<void> {
   const cleanupOptions = { ...activeScan.options, signal: undefined };
   const costArgs = cost ? ["--cost-json", JSON.stringify(cost)] : [];
   if (canceled) {
@@ -7221,11 +7110,9 @@ async function stopRegisteredScan(
       ]);
       // A workspace can already display a replacement when cancellation returns.
       const results = stopped["results"];
-      if (isRecord(results) && results["scanId"] === activeScan.id) {
+      if (isRecord(results) && results["scanId"] === activeScan.id)
         notifyScanLifecycle(options, results, true);
-        return results;
-      }
-      observeSettledScan(options, activeScan);
+      else observeSettledScan(options, activeScan);
       return;
     } catch (cause) {
       // Older external workbenches can only persist cost on a failed scan.
@@ -7244,7 +7131,6 @@ async function stopRegisteredScan(
     ...costArgs,
   ]);
   notifyScanLifecycle(options, failed["scan"], true);
-  return failed["scan"];
 }
 
 function observeSettledScan(

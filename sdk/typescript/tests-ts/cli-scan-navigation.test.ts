@@ -1,10 +1,9 @@
 import { mkdir, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { Writable } from "node:stream";
 import { stripVTControlCharacters } from "node:util";
 import { describe, expect, test } from "bun:test";
 import { main } from "../src/cli.js";
-import { ROLLOUT_SESSION_INDEX_RELATIVE_PATH } from "../src/rollout-session-index.js";
 import { ScanResult } from "../src/result.js";
 import type { JsonObject } from "../src/config.js";
 import {
@@ -220,64 +219,13 @@ describe("scan navigation", () => {
     expect(cli.stderr.text()).toContain("failed or active scans");
   });
 
-  test("locates the session index after an early failure and on history lookup", async () => {
-    await using temp = await scopedTemporaryDirectory(
-      "scan-rollout-navigation-",
-    );
-    const scanDir = temp.path;
-    const scanId = latestId;
-    const indexPath = join(scanDir, ROLLOUT_SESSION_INDEX_RELATIVE_PATH);
-    await mkdir(dirname(indexPath), { recursive: true, mode: 0o700 });
-    const index = {
-      schemaVersion: 1,
-      scanId,
-      rootThreadIds: ["coordinator"],
-      sessions: [{ threadId: "coordinator", parentThreadId: null }],
-    };
-    await writeFile(indexPath, JSON.stringify(index), { mode: 0o600 });
-    const deps = dependencies({
-      onTurn: (_repository, options) => {
-        expect(options.retainRolloutSessions).toBe(true);
-        options.onScanRegistered?.({ scanId, scanDir, startedAt });
-        throw new Error("fixture failed before producing a manifest");
-      },
-      onWorkbench: () => ({
-        scan: { scanId, scanDir, progress: { status: "failed" } },
-      }),
-    });
-    const expected = { scanId, scanDir, rolloutSessionIndexPath: indexPath };
-    const failed = createCliTest(main);
-    expect(
-      await failed.runCli(
-        ["scan", "--json", "--full-output", "--retain-rollout-sessions"],
-        deps,
-      ),
-    ).toBe(2);
-    expect(JSON.parse(failed.stdout.text())).toMatchObject({
-      ok: false,
-      data: expected,
-    });
-    const history = createCliTest(main);
-    expect(
-      await history.runCli(["scans", "show", scanId, "--json"], deps),
-    ).toBe(0);
-    expect(JSON.parse(history.stdout.text())).toMatchObject(expected);
-  });
-
   test("completion navigation uses the complete scan ID without changing JSON", async () => {
     const result = new ScanResult({ ...fakeResult(["high"]), threadId: "" });
     result.manifest.scan.id = completedId;
-    result.rolloutSessionIndexPath = join(
-      result.scanDir,
-      ROLLOUT_SESSION_INDEX_RELATIVE_PATH,
-    );
-    const deps = dependencies({
-      result,
-      onTurn: (_repository, options) =>
-        expect(options.retainRolloutSessions).toBeUndefined(),
-    });
     const cli = createCliTest(main);
-    expect(await cli.runCli(["scan", "--json"], deps)).toBe(0);
+    expect(await cli.runCli(["scan", "--json"], dependencies({ result }))).toBe(
+      0,
+    );
     expect(JSON.parse(cli.stdout.text())).toEqual(result.toJSON());
     expect(cli.stderr.text()).toContain(`Scan ${completedId} · complete`);
     expect(cli.stderr.text()).toContain(

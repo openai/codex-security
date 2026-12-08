@@ -343,9 +343,6 @@ export class DeepScanWorkerRunner {
               author: workerLabel,
             },
           },
-          onInputDigest: (digest) => {
-            receipt.inputSha256 = digest;
-          },
           onAttribution: (value) => {
             attribution = value;
             logStarted();

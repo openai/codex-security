@@ -1,7 +1,6 @@
 import { captureCodexTurn } from "./support/codex.js";
 import { readReviewState } from "./support/review-state.js";
 import { once } from "node:events";
-import { readRolloutSessionIndex } from "../src/rollout-session-index.js";
 import { readJsonLines } from "./support/json.js";
 import { createServer, type Socket } from "node:net";
 import {
@@ -124,7 +123,6 @@ import {
   commandOutput,
   nativeCommand,
   completedCommand,
-  writeSessionEvents,
   writeSession as writeUsageSession,
 } from "./support/usage-rollout.js";
 import { importScan } from "../src/import-scan.js";
@@ -389,114 +387,6 @@ describe("CodexSecurity orchestration", () => {
         "safetyIdentifier must",
       );
   });
-
-  test.each([
-    ["complete", "metadata"],
-    ["complete", "events"],
-    ["failed", "events"],
-    ["canceled", "events"],
-    ["failed", "expired"],
-    ["complete", "blocked"],
-    ["failed", "blocked"],
-  ] as const)(
-    "publishes the index before follow-up (%s, %s)",
-    async (outcome, storage) => {
-      const { root, repository, codexHome, scanDir } = await scanDirectories();
-      const directory = join(scanDir, "artifacts", "rollout-sessions");
-      const path = join(directory, "index.json");
-      if (storage === "blocked") {
-        await mkdir(join(scanDir, "artifacts"), { recursive: true });
-        await writeFile(directory, "existing file");
-      }
-      const scanId = "scan_example_001";
-      const ids = ["thread-1", "worker"];
-      const startedAt = "2026-01-01T12:00:00Z";
-      const saved = {
-        scanId,
-        executionThreadIds: ["worker"],
-        threadIds: ["owner"],
-      };
-      const followUp = "Run the configured follow-up.";
-      const controller = new AbortController();
-      let published: boolean | undefined;
-      const warnings: string[] = [];
-      await using client = TestClient.withDependencies({
-        ...scanRuntimeDependencies(codexHome, scanDir),
-        runWorkbench: async (_options, args, input): Promise<JsonObject> => {
-          if (args[0] === "register-cli-scan")
-            return { ...mockScanRegistration(args, input), startedAt };
-          if (args[0] === "cancel-scan")
-            return {
-              results: { ...saved, canceledAt: "2026-01-01T12:02:00Z" },
-            };
-          if (args[0] === "complete-scan" || args[0] === "fail-scan")
-            return { scan: saved };
-          return mockWorkbench(args, input);
-        },
-        createCodex: codexFactory(async (prompt: string) => {
-          if (prompt === followUp) {
-            published = existsSync(path);
-            return { events: completedEvents() };
-          }
-          if (storage === "events" || storage === "metadata") {
-            const timestamp = "2026-01-01T12:01:00Z";
-            for (const id of [...ids, "owner"]) {
-              const rows = [
-                { type: "task_started", turn_id: id },
-                { type: "user_message", message: prompt },
-                { type: "agent_message", message: `diagnostic from ${id}` },
-              ].map((payload) => ({ type: "event_msg", timestamp, payload }));
-              await writeSessionEvents(codexHome, id, rows, { timestamp });
-            }
-          }
-          if (outcome === "canceled") {
-            controller.abort();
-            controller.signal.throwIfAborted();
-          }
-          if (outcome === "failed")
-            return { events: completedEvents("thread-1", failedEvents()) };
-          await copyCompletedScan(root);
-          return { events: completedEvents() };
-        }, "thread-1"),
-      });
-      const result = client.run(repository, {
-        retainRolloutSessions: storage === "metadata" ? undefined : true,
-        signal: controller.signal,
-        postScanPrompt: followUp,
-        onWarning: (warning) => warnings.push(warning),
-      });
-      if (outcome === "complete") {
-        const scan = await result;
-        const expected = storage === "blocked" ? undefined : path;
-        expect(scan.rolloutSessionIndexPath).toBe(expected);
-        expect(scan.toJSON()["rolloutSessionIndexPath"]).toBe(expected);
-      } else {
-        await expect(result).rejects.toThrow(
-          outcome === "failed" ? "Could not draft fixes." : /interrupted/iu,
-        );
-      }
-      if (outcome !== "canceled") expect(published).toBe(storage !== "blocked");
-      if (storage === "blocked") {
-        expect(await readFile(directory, "utf8")).toBe("existing file");
-        expect(warnings).toContain("Could not save the rollout session index.");
-        return;
-      }
-      const index = (await readRolloutSessionIndex(scanDir, scanId))!;
-      expect(index.rootThreadIds).toEqual(ids);
-      expect(index.sessions.map(({ threadId }) => threadId)).toEqual(
-        storage === "expired" ? [] : ids,
-      );
-      for (const { threadId, eventSegments } of index.sessions) {
-        if (storage === "metadata") expect(eventSegments).toBeUndefined();
-        else {
-          const log = join(directory, eventSegments![0]!.path);
-          expect(await readFile(log, "utf8")).toContain(
-            `diagnostic from ${threadId}`,
-          );
-        }
-      }
-    },
-  );
 
   test.each([
     [

@@ -20,7 +20,6 @@ import type { ThreadEvent } from "@openai/codex-sdk";
 import type { ScanActivity } from "../src/scan-activity.js";
 import {
   appendRecord,
-  appendRecords,
   basicUsage,
   completedMessage,
   legacyMessage,
@@ -847,23 +846,16 @@ describe("custom validation", () => {
       expect(pending.scan).not.toHaveProperty("artifacts");
       expect(f.finishCommands()).toEqual([]);
       // The completed turn includes tokens beyond the latest saved usage.
-      const timestamp = new Date(Date.now() - 1).toISOString();
       const rollout = await writeSession(
         codexHome,
         "validation-thread",
         basicUsage(20, 5),
-        { cwd: join(scanDir, "artifacts"), timestamp },
+        { cwd: join(scanDir, "artifacts") },
       );
-      await appendRecords(rollout, [
-        { type: "event_msg", timestamp, payload: { type: "task_started" } },
-        { ...legacyMessage(note), timestamp },
-        { type: "event_msg", timestamp, payload: { type: "task_complete" } },
-        legacyMessage("later manual validation"),
-      ]);
+      await appendRecord(rollout, legacyMessage(note));
       return responseEvents(output, note);
     };
     const completed = await f.run({
-      retainRolloutSessions: true,
       validationPromptFile: file,
       maxTimeMinutes: 5,
       severityRubric,
@@ -935,20 +927,6 @@ describe("custom validation", () => {
     expect(completed.manifest.scan.artifacts.map((a) => a.path)).toEqual(
       expect.arrayContaining([resultName, candidatesPath]),
     );
-    const index = await completed.readRolloutSessionIndex();
-    const validator = index?.sessions.find(
-      ({ threadId }) => threadId === "validation-thread",
-    );
-    const events = await readFile(
-      join(
-        scanDir,
-        "artifacts/rollout-sessions",
-        validator!.eventSegments![0]!.path,
-      ),
-      "utf8",
-    );
-    expect(events).toContain(note);
-    expect(events).not.toContain("later manual validation");
     expect(await f.receipt()).toMatchObject(output);
     const report = await f.report();
     expect(report).toContain(validation.counterevidence_or_proof_gap);

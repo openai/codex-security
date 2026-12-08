@@ -31,7 +31,7 @@ import {
   trustedParentSandboxWithDenials,
 } from "./support/fake-codex-fixture.ts";
 import { readJson, writeJson } from "./support/json.ts";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import {
   assertConfigOverrides,
   assertFlagPair,
@@ -82,7 +82,6 @@ try {
   await test("Deep worker lifecycle", async (t) => {
     await check(t, testWorkerCancellation, "worker cancellation");
     await check(t, testWorkerTerminalEvents);
-    await check(t, testRetainedWorkerInputDigest);
     await check(t, testCompletedWorkerSettlesWithoutWaitingForProcessExit);
     if (process.platform !== "win32") {
       await check(t, testStreamTerminationWithoutTerminalEventFails);
@@ -2557,49 +2556,6 @@ async function withWorkerFixture<Result>(
   }
 }
 
-async function testRetainedWorkerInputDigest() {
-  return withWorkerFixture(async (fixture, promptPath, workingDirectory) => {
-    await writeFile(promptPath, "original worker prompt\n");
-    const executor = new CodexSdkWorkerExecutor({
-      model: "gpt-5.6-sol",
-      reasoningEffort: "ultra",
-      parentSandbox: trustedParentSandbox,
-    });
-    const onInputDigest = mock.fn();
-    const attemptId = randomUUID();
-    const request = workerRequest(promptPath, workingDirectory, {
-      attemptId,
-      onInputDigest,
-      subagents: 3,
-      resumeThreadId: "fixture-existing-thread",
-      continuationPrompt: "continue the existing worker\n",
-    });
-    const retentionFlag = "CODEX_SECURITY_RETAIN_ROLLOUT_SESSIONS";
-    const previous = process.env[retentionFlag];
-    try {
-      process.env[retentionFlag] = "1";
-      await executor.run(request);
-      const marked = (await readJson(fixture.markerPath)).stdin;
-      assert.equal(
-        marked,
-        request.continuationPrompt + "\n\nWorker attempt ID: " + attemptId,
-      );
-      assert.deepEqual(onInputDigest.mock.calls[0]?.arguments, [
-        createHash("sha256").update(marked).digest("hex"),
-      ]);
-      process.env[retentionFlag] = "0";
-      await executor.run(request);
-      assert.equal(onInputDigest.mock.callCount(), 1);
-      assert.equal(
-        (await readJson(fixture.markerPath)).stdin,
-        request.continuationPrompt,
-      );
-    } finally {
-      restoreEnv(retentionFlag, previous);
-    }
-  });
-}
-
 async function testWorkerTerminalEvents() {
   const quota = "Quota exceeded. Check your plan and billing details.";
   const policy = "Request blocked by cyberPolicy.";
@@ -2659,22 +2615,6 @@ async function testWorkerTerminalEvents() {
         message: ipcFrameError.replace("76008279", "76008280"),
       },
     ]);
-    const turn_id = "fixture-turn";
-    const failed = { type: "turn.failed", error: { message: policy } };
-    for (const stream of [
-      [{ type: "turn.started", turn_id }, failed],
-      [{ ...failed, turn_id }],
-    ]) {
-      const onUsage = mock.fn();
-      await writeFile(prompt, "STREAM_EVENTS\n" + JSON.stringify(stream));
-      await assert.rejects(runWorker(prompt, output, { onUsage }), {
-        message: policy,
-      });
-      assert.deepEqual(
-        onUsage.mock.calls.map((call) => call.arguments),
-        [[null, turn_id]],
-      );
-    }
     for (const [message, permanent, resumeThreadId] of [
       [policy, true, undefined],
       ["Error running remote compact task: " + quota, true, "prior"],

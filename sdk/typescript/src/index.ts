@@ -84,6 +84,7 @@ export type {
   ComponentPlan,
   ComponentPlanningOptions,
 } from "./component-plan.js";
+export { readScanSessions, type ScanSession } from "./saved-scan.js";
 export { estimateScanCost } from "./cost.js";
 export type {
   ScanAccountRateLimit,
@@ -300,11 +301,6 @@ export type {
   PublishScanResult,
 } from "./publish.js";
 export { ScanResult } from "./result.js";
-export {
-  readRolloutSessionIndex,
-  ROLLOUT_SESSION_INDEX_RELATIVE_PATH,
-  type RolloutSessionIndex,
-} from "./rollout-session-index.js";
 export type {
   RepositoryFinding,
   ScanResultOptions,

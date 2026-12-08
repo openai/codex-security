@@ -5,9 +5,31 @@ import { resolve } from "node:path";
 import type { JsonObject } from "./config.js";
 import { CodexSecurityError } from "./errors.js";
 import { isRecord as isJsonObject } from "./record.js";
-import { expandHome } from "./runtime.js";
+import { bundledPluginRoot, expandHome } from "./runtime.js";
+import { savedScanWorkbench } from "./saved-scan-bootstrap.js";
 
 export type SavedScan = JsonObject & { scanId: string; scanDir: string };
+
+export type ScanSession = {
+  threadId: string;
+  parentThreadId: string | null;
+  attribution: "recorded" | "inferred";
+};
+
+/** Read the saved thread associations for a scan ID reported by onLifecycle. */
+export async function readScanSessions(
+  scanId: string,
+  options: { environment?: NodeJS.ProcessEnv; signal?: AbortSignal } = {},
+): Promise<ScanSession[]> {
+  const workbench = await savedScanWorkbench(scanId, {
+    environment: options.environment ?? process.env,
+    pluginRoot: await bundledPluginRoot(),
+    currentDirectory: process.cwd(),
+    signal: options.signal,
+  });
+  const { scan } = await workbench(workbenchArgs("get-scan", { scanId }));
+  return (scan as { rolloutSessions: ScanSession[] }).rolloutSessions;
+}
 
 export interface SavedScanDependencies {
   currentDirectory(): string;

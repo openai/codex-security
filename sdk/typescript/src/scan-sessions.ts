@@ -35,7 +35,6 @@ function uuid7Order(value: unknown): bigint | null {
 
 export function sessionParentThreadId(
   metadata: Readonly<Record<string, unknown>>,
-  includeForks = true,
 ): string | null {
   const source = metadata["source"];
   const subagent = isRecord(source) ? source["subagent"] : undefined;
@@ -43,7 +42,7 @@ export function sessionParentThreadId(
   for (const parent of [
     isRecord(spawn) ? spawn["parent_thread_id"] : undefined,
     metadata["parent_thread_id"],
-    includeForks ? metadata["forked_from_id"] : undefined,
+    metadata["forked_from_id"],
   ]) {
     if (typeof parent === "string" && parent !== "") return parent;
   }

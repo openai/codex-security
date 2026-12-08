@@ -2511,6 +2511,20 @@ codex-security scans show SCAN_ID
 codex-security scans logs SCAN_ID
 ```
 
+`scans show SCAN_ID --json` lists `rolloutSessions` with a `threadId`, a
+`parentThreadId` (`null` when unknown) and an `attribution`. A `recorded`
+thread has a workbench association or worker receipt. An `inferred` worker
+descends from a dedicated scan thread and started its first task during the
+scan. Relationships saved at completion, failure or cancellation survive
+expiry of the native logs.
+
+To keep the events, export them before the logs expire. This command saves the
+thread history, which can include prompts and source code, in a private file.
+
+```sh
+log_file=$(mktemp) && codex-security scans logs SCAN_ID --json > "$log_file"
+```
+
 For a completed local scan, `scans show` labels the source file inventory as
 `SOURCE FILES` and the closed worklist items as `SOURCE REVIEW TASKS` when those
 counts were saved. The file count is labeled `(estimated)` unless scan completion
@@ -2564,21 +2578,6 @@ History lives in `$CODEX_SECURITY_STATE_DIR/workbench.sqlite3`, or
 `$CODEX_HOME/state/plugins/codex-security/workbench.sqlite3`. Keep it private,
 writable, and outside the target repository. Session logs may contain sensitive
 data even though scan recipes do not store credentials.
-
-To find a local scan’s coordinator and worker threads after its native logs
-expire, run `scans show SCAN_ID --json` and open `rolloutSessionIndexPath`.
-Scan JSON and failure output with `--json --full-output` also include the path
-when available. The private index lists IDs from the scan and its worker
-receipts in `rootThreadIds`, including threads whose native logs have expired.
-In `sessions`, threads with those IDs are `recorded`. Descendants identified
-by parent and time are `inferred` and may belong to another turn.
-
-Pass `--retain-rollout-sessions` to `scan` or `bulk-scan` to save attributable
-JSONL events alongside the index in `artifacts/rollout-sessions/`. These files
-can contain prompts, source code and tool output. Repeat the flag for
-`scans rerun`, `scans resume` or `bulk-scan --recover`. A session with
-ambiguous turn ownership has only metadata. If capture fails for one session,
-the exporter continues with the others. Capture is independent of scan success.
 
 Keep the same state directory across linked worktrees. Changing it selects
 separate history, artifacts, and a dedicated Codex sign-in. `--scan-root`
