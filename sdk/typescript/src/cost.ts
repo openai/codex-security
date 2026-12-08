@@ -2387,6 +2387,22 @@ export class ScanCostTracker {
     if (polling && performance.now() - this.#lastBudgetPoll < 1_000) return;
     const measured = await readBudgetUsage(this.#threadId);
     this.#lastBudgetPoll = performance.now();
+    // The index can lag a final SDK receipt for a thread it covers.
+    for (const id of this.#overflowedThreads) {
+      if (
+        measured.coverageScope?.includes(`thread:${id}`) ??
+        id === this.#threadId
+      ) {
+        this.#updateCost({
+          ...measured,
+          complete: false,
+          warnings: [
+            ...new Set(["token_usage_overflow", ...(measured.warnings ?? [])]),
+          ],
+        });
+        return;
+      }
+    }
     this.#updateCost(measured);
   }
 

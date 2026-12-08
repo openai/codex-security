@@ -727,6 +727,37 @@ test.each([
   },
 );
 
+test("a successful budget read cannot clear overflow from a newer receipt in its scope", async () => {
+  const tracker = costTracker(await codexHome(), {
+    maxCostUsd: 1,
+    readBudgetUsage: (threadId) =>
+      readScanBudgetUsage(
+        async () => ({
+          ...ownedPythonUsage,
+          inputTokens: 10,
+          outputTokens: 2,
+          totalTokens: 12,
+          coverage: "complete",
+          coverageScope: [`thread:${threadId}`],
+        }),
+        "scan",
+        threadId,
+      ),
+  });
+  tracker.start(scanThreadId);
+  tracker.recordUsage(inexact, "unrelated");
+  expect((await tracker.refresh()).measurement.coverage).toBe("complete");
+  expect(await tracker.stop(inexact)).toMatchObject({
+    usage: null,
+    cost: null,
+    measurement: {
+      coverage: "partial",
+      usage: { total_tokens: 12 },
+      warnings: ["token_usage_overflow"],
+    },
+  });
+});
+
 test("failed collection preserves a newly overflowed thread before any successful refresh", async () => {
   const tracker = costTracker(await codexHome(), {
     readBudgetUsage: async () => {

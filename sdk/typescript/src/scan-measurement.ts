@@ -71,8 +71,22 @@ export function combineMeasurements(
 export function measuredScanCost(
   measurement: Readonly<ScanUsageMeasurement> | null,
 ) {
-  if (measurement?.usage == null) return null;
+  if (measurement === null) return null;
   const tokens = measurement.usage;
+  // The workbench accepts up to 32 diagnostic codes across all stages.
+  const warnings = measurement.warnings?.slice(0, 32);
+  if (tokens === null) {
+    if (!warnings?.includes("token_usage_overflow")) return null;
+    // An unavailable receipt prevents a stale rollout from restoring a finite total.
+    return {
+      usage: {
+        source: "codex_runtime",
+        coverage: "unavailable",
+        threadCount: 0,
+        warnings,
+      },
+    };
+  }
   return {
     usage: {
       source: "codex_runtime",
@@ -80,10 +94,7 @@ export function measuredScanCost(
       observedAt: measurement.observedAt,
       threadCount: measurement.threadCount,
       missingThreadCount: measurement.missingThreadCount,
-      // The workbench accepts up to 32 diagnostic codes across all stages.
-      ...(measurement.warnings?.length
-        ? { warnings: measurement.warnings.slice(0, 32) }
-        : {}),
+      ...(warnings?.length ? { warnings } : {}),
       ...(measurement.coverageScope === undefined
         ? {}
         : { coverageScope: measurement.coverageScope }),

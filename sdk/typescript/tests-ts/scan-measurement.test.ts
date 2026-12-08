@@ -18,7 +18,9 @@ test("combined usage retains its newest observation through delayed reconciliati
     [newer, older],
   ]) {
     const combined = combineMeasurements(stages, model);
-    expect(measuredScanCost(combined)?.usage.observedAt).toBe(newer.observedAt);
+    expect(measuredScanCost(combined)?.usage).toMatchObject({
+      observedAt: newer.observedAt,
+    });
   }
 });
 

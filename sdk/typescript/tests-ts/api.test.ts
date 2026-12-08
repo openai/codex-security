@@ -6864,6 +6864,32 @@ if __name__ == "__main__":
     }
   });
 
+  test("sends an overflowing final receipt to scan completion despite a stale rollout", async () => {
+    const { root, repository, codexHome, scanDir } = await scanDirectories();
+    const commands: Array<readonly string[]> = [];
+    await writeUsageSession(codexHome, "thread-1", basicUsage(10, 2));
+    const { createCodex } = captureCodexTurn(async function* () {
+      yield { type: "thread.started", thread_id: "thread-1" };
+      await copyCompletedScan(root);
+      yield completedTurn(basicUsage(Number.MAX_SAFE_INTEGER, 2));
+    });
+    await using client = TestClient.withDependencies({
+      ...scanRuntimeDependencies(codexHome, scanDir),
+      runWorkbench: recordingWorkbench(commands),
+      createCodex,
+    });
+    const result = await client.run(repository);
+    expect(result.cost).toBeNull();
+    expect(costReceipt(commands, "complete-scan")).toEqual({
+      usage: {
+        source: "codex_runtime",
+        coverage: "unavailable",
+        threadCount: 0,
+        warnings: ["token_usage_overflow"],
+      },
+    });
+  });
+
   const prices = [
     {
       model: "gpt-6-cyber",
