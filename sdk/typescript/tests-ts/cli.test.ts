@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { errorMonitor } from "node:events";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { resolving } from "./support/promises.js";
@@ -1191,9 +1192,11 @@ CodexSecurity.prototype.run = async (repository, options) => {
           },
         },
       });
-      await expect(
+      // Bun's synchronous rejects matcher can stall the Windows pipe reader.
+      await assert.rejects(
         client.request("tools/call", { name: "scans_list", arguments: {} }),
-      ).rejects.toThrow(/-32602.*Tool scans_list not found/u);
+        /-32602.*Tool scans_list not found/u,
+      );
       const metadata = await client.request("tools/call", {
         name: "info",
         arguments: {},
