@@ -395,8 +395,9 @@ test.each([
   [json, plain, undefined, false],
   [plain, json, undefined, true],
   [json, plain, json, true],
+  [plain, json, plain, false],
 ] as const)(
-  "rebinds a shared page from %s to %s with part MIME %s",
+  "rebinds a shared page from %s to %s with part MIME %p",
   async (rejected, surviving, mimeType, publishesLeaf) => {
     const { follow, records, diagnostics } = capture();
     const parent = "sample://capture/parent";
@@ -426,7 +427,9 @@ test.each([
         ],
       };
     });
-    expect(reads).toEqual([primary, next, shared, parent, leaf]);
+    const expectedReads = [primary, next, shared, parent];
+    if (mimeType !== plain) expectedReads.push(leaf);
+    expect(reads).toEqual(expectedReads);
     expect(diagnostics).toHaveLength(1);
     const expected = [next, parent, shared];
     if (publishesLeaf) expected.push(leaf);
