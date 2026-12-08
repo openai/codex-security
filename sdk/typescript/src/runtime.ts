@@ -1100,11 +1100,11 @@ else:
     runpy.run_path(sys.argv[0], run_name="__main__")
 `;
 
-async function progressReaderState(
+async function progressReaderLaunch(
   options: Omit<WorkbenchCommandOptions, "python">,
   args: readonly string[],
   input?: string,
-): Promise<string | undefined> {
+) {
   if (
     input !== undefined ||
     args.length !== 4 ||
@@ -1119,7 +1119,11 @@ async function progressReaderState(
     options.stateDirectory ?? codexSecurityStateDirectory(options.environment);
   const path = await realpath(state, { encoding: "buffer" });
   // Python can open state directories whose resolved POSIX names contain raw bytes.
-  return isUtf8(path) ? path.toString() : undefined;
+  if (!isUtf8(path)) return;
+  return {
+    stateDirectory: path.toString(),
+    args: [join(options.pluginRoot, "mcp", "scan-progress.mjs"), args[2]!],
+  };
 }
 
 export async function runWorkbench(
@@ -1138,9 +1142,9 @@ export async function runWorkbench(
     input?: string,
     registrationHandshake = false,
   ): Promise<string> => {
-    const progressState = await progressReaderState(options, arguments_, input);
+    const reader = await progressReaderLaunch(options, arguments_, input);
     const native =
-      progressState !== undefined ||
+      reader !== undefined ||
       nativeLocalDedupe ||
       [
         "database-info",
@@ -1180,20 +1184,19 @@ export async function runWorkbench(
           signal: options.signal,
         }));
     const stateDirectory = native
-      ? (progressState ??
+      ? (reader?.stateDirectory ??
         options.stateDirectory ??
         codexSecurityStateDirectory(options.environment))
       : undefined;
     // Validate one JSON document before framing its unchanged source as payload.
     if (nativeLocalDedupe && input !== undefined) JSON.parse(input);
-    const nodeArgs =
-      progressState !== undefined
-        ? [join(options.pluginRoot, "mcp", "scan-progress.mjs"), arguments_[2]!]
-        : [join(options.pluginRoot, "mcp", "helpers.mjs"), ...arguments_];
     const result = await runCodexCommand(
       { command },
       native
-        ? nodeArgs
+        ? (reader?.args ?? [
+            join(options.pluginRoot, "mcp", "helpers.mjs"),
+            ...arguments_,
+          ])
         : [
             "-I",
             "-X",
