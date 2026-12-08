@@ -105,8 +105,8 @@ def reconcile_completed_scan_cost(
         )
 
 
-def _retain_rate_limit(limits: dict[str, dict[str, Any]], snapshot: dict[str, Any]) -> None:
-    if snapshot.get("primary") is None and snapshot.get("secondary") is None:
+def _retain_rate_limit(limits: dict[str, dict[str, Any]], snapshot: dict[str, Any] | None) -> None:
+    if not snapshot or not (snapshot.get("primary") or snapshot.get("secondary")):
         return
     key = snapshot["limitId"]
     if key not in limits or snapshot["observedAt"] >= limits[key]["observedAt"]:
@@ -1171,9 +1171,8 @@ def _read_rollout_usage(
                 and not past_scan_end(timestamp, current_turn_id)
             )
             if in_window:
-                rate_limits = _rate_limit_snapshot(payload.get("rate_limits"), timestamp)
-                if rate_limits is not None:
-                    _retain_rate_limit(result.rate_limits, rate_limits)
+                limit = _rate_limit_snapshot(payload.get("rate_limits"), timestamp)
+                _retain_rate_limit(result.rate_limits, limit)
             if "info" in payload and payload["info"] is None:
                 continue
             snapshot = _token_snapshot(payload)
