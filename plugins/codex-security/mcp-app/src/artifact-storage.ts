@@ -305,7 +305,7 @@ async function tryReadSupplementalFile(
   }
   try {
     const file = reader.openFile(relativePath);
-    if (file) return await file.readAll().finally(file.close);
+    if (file) return await file.readAndClose();
   } finally {
     reader.close();
   }

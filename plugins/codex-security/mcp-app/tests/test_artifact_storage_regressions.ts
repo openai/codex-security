@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import syncFs, { promises as fs } from "node:fs";
-import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import { test } from "node:test";
 
@@ -46,18 +45,14 @@ test(
     const mock = t.mock.method(
       syncFs,
       "read",
-      (_fd: number, _options: unknown, done: (error: Error) => void) => {
+      (...args: Parameters<typeof syncFs.read>) => {
         syncFs.renameSync(name + ".next", name);
+        const done = args.at(-1) as (error: Error) => void;
         setImmediate(() => done(failure));
       },
     );
-    syncBuiltinESMExports();
-    try {
-      await assert.rejects(read({ root }, input, noWorkbench), failure);
-    } finally {
-      mock.mock.restore();
-      syncBuiltinESMExports();
-    }
+    await assert.rejects(read({ root }, input, noWorkbench), failure);
+    mock.mock.restore();
     const result = await read({ root }, input, noWorkbench);
     assert.equal(result.content, "replacement");
   },

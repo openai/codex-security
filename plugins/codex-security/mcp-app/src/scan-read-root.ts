@@ -1,11 +1,10 @@
-import { promisify } from "node:util";
 import {
   closeSync,
   constants,
   fstatSync,
   lstatSync,
   openSync,
-  read,
+  createReadStream,
   readSync,
   realpathSync,
   type BigIntStats,
@@ -42,16 +41,13 @@ function heldFile(descriptor: number) {
       if (fd !== undefined) closeSync(fd);
       fd = undefined;
     },
-    async readAll() {
+    async readAndClose() {
       if (fd === undefined) throw new Error("Scan file is closed");
-      const readChunk = promisify(read);
+      const stream = createReadStream("", { fd });
+      fd = undefined; // The stream owns the descriptor until EOF or failure.
       const chunks: Buffer[] = [];
-      while (true) {
-        const buffer = Buffer.allocUnsafe(64 * 1024);
-        const { bytesRead } = await readChunk(fd, { buffer });
-        if (!bytesRead) return Buffer.concat(chunks);
-        chunks.push(buffer.subarray(0, bytesRead));
-      }
+      for await (const chunk of stream) chunks.push(chunk);
+      return Buffer.concat(chunks);
     },
   };
 }
