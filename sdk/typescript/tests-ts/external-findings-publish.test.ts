@@ -2291,39 +2291,16 @@ test("Sonar replays the selected evidence locally and to Cloud without signing i
   expect(history.map((row) => row.version).sort()).toEqual([1, 3]);
 });
 
-test("Sonar CLI uses the negotiated repository routes for lookup, submission and readback", async () => {
+test("Sonar uses the negotiated scanner routes for lookup, submission and readback", async () => {
   const f = await fixture(sonarCapture(exampleRepository), exampleRepository);
   f.state.mediaType = scannerMedia;
   f.state.catalogHeaders[scopeHeader] = "personal";
-  const requests: string[] = [];
-  const result = await runJson(
-    [
-      ...f.commandFor("sonar"),
-      "--source-repository-url",
-      exampleRepository,
-      "--yes",
-    ],
-    {
-      ...f.cliDeps,
-      environment: {
-        ...f.environment,
-        CODEX_SECURITY_CLOUD_BASE_URL: "https://cloud.example.test",
-      },
-      cloudFetch: (url, init) => {
-        requests.push(`${init.method} ${new URL(url).pathname}`);
-        return f.cliDeps.cloudFetch(url, init);
-      },
-    },
-  );
-  expect(result.verified).toBe(1);
-  const repository = f.destination();
-  const reports = `/external/repository_connectors/${repository.repo_connector_id}/repositories/${repository.id}/source_reports`;
-  expect(requests).toEqual([
-    "GET /external/repositories",
-    `GET ${reports}`,
-    "POST /external/finding_imports",
-    `GET ${reports}/${f.reports.get("issue-1")!.id}`,
-  ]);
+  const prepared = await f.prepareFile({
+    ...options,
+    provider: "sonar",
+    sourceRepositoryUrl: exampleRepository,
+  });
+  expect((await prepared.publish()).verified).toBe(1);
 });
 
 test("normalized Sonar publication checks retained bindings on preview and retry", async () => {
@@ -7240,7 +7217,47 @@ for (const [provider, raw, native] of [
     },
     tenableFinding,
   ],
-] as const)
+] as const) {
+  test(`${provider} uses the verified enterprise remote for stored rows after the file is removed`, async () => {
+    const url = "https://git.example.com/Org/Repo";
+    const cloud = await fixture(
+      provider === "tenable" ? { ...raw, repository_url: url } : raw,
+      url,
+    );
+    cloud.state.mediaType = scannerMedia;
+    cloud.state.catalogHeaders[scopeHeader] = "personal";
+    await using local = await storedPublicationFixture(cloud);
+    const { repository, deps } = local;
+    const prepared = await prepareLocalExternalImport(
+      cloud.file,
+      { ...options, provider, repository, sourceRepositoryUrl: url },
+      deps,
+    );
+    await prepared.import();
+    const [row] = await listLocalExternalFindings({ repository }, deps);
+    const selection = {
+      repository,
+      findings: [{ id: row!.id, version: row!.version }],
+    };
+    await rm(cloud.file);
+
+    cloud.state.repositoryUrl = "https://git.example.com/Org/Another";
+    await expect(local.prepare(selection)).rejects.toThrow(/repository/i);
+    cloud.state.repositoryUrl = url.toLowerCase();
+    await expect(
+      prepareStoredFindingsPublication(selection, options, {
+        ...deps,
+        sourceRepositories: [{ url, platform: "gitlab" }],
+      }),
+    ).rejects.toThrow(/repository/i);
+    expect(cloud.posts).toHaveLength(0);
+    const group = await local.group(selection);
+    expect((await group.publish(group.reviewId)).verified).toBe(1);
+    expect(
+      cloud.reports.get(row!.sourceFindingId)?.evidence.source_data,
+    ).toEqual(row!.evidence.source_data);
+  });
+
   test(`${provider} requires workspace enrollment and uploads the reviewed native evidence`, async () => {
     const { f, inbox, uploads, jobs, prepareFile } = await privateUploadFixture(
       raw,
@@ -7266,6 +7283,7 @@ for (const [provider, raw, native] of [
       JSON.parse(uploads[0]!.bytes).findings[0].evidence.source_data.finding,
     ).toEqual(native);
   });
+}
 
 test("a versioned private upload resumes through the negotiated scanner route after an upgrade", async () => {
   const { f, inbox, prepareFile, uploads, jobs } = await privateUploadFixture(

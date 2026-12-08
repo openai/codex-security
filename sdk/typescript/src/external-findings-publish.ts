@@ -57,7 +57,6 @@ import {
   readExternalFindings,
   semgrepSarifRepositories,
   snykFileRepositories,
-  type ExternalFindingsReader,
 } from "./external-findings-read.js";
 import { canonicalJson, isRecord } from "./record.js";
 import { notify } from "./value.js";
@@ -129,7 +128,8 @@ import {
   cloudRepositoryUrlKey,
   validateImportRequest,
   SCANNER_IMPORT_MEDIA_TYPE,
-  importResponseMediaType,
+  scannerImportAccept,
+  negotiateScannerImportMedia,
   checkScannerImportMedia,
   validateExternalEvidence,
   validateExternalReport,
@@ -162,9 +162,7 @@ export interface NormalizedExternalPublicationOptions {
 }
 
 /** File readers accepted by the Cloud publisher. */
-export interface ExternalPublicationOptions extends LocalExternalImportOptions {
-  provider: ExternalFindingsReader;
-}
+export interface ExternalPublicationOptions extends LocalExternalImportOptions {}
 
 /** Optional transport, account, cancellation, and progress hooks. */
 export interface ExternalPublicationDependencies {
@@ -1117,16 +1115,6 @@ async function preparePublicationInput(
     if (!parsed.findings.length) throw new NoPublishableFindingsError(parsed);
   }
   if (typeof supplied !== "function") checkSelection(supplied);
-  const sourceRepository =
-    options.provider === "tenable"
-      ? tenableSourceRepository
-      : options.provider === "tenzai"
-        ? tenzaiSourceRepository
-        : undefined;
-  const verifiedSource =
-    sourceRepository && typeof supplied !== "function"
-      ? sourceRepository(supplied.current, declaredUrl, readerSources, "cloud")
-      : undefined;
   const crowdstrike =
     options.provider === "crowdstrike" && typeof supplied !== "function"
       ? await prepareCrowdStrikeCloudReport(
@@ -1139,6 +1127,19 @@ async function preparePublicationInput(
         )
       : undefined;
   if (crowdstrike) validatePublicationFindings(crowdstrike.report);
+  let verifiedSource = crowdstrike?.source;
+  if (typeof supplied !== "function") {
+    const args = [
+      supplied.current,
+      declaredUrl,
+      readerSources,
+      "cloud",
+    ] as const;
+    if (options.provider === "tenable")
+      verifiedSource = tenableSourceRepository(...args);
+    if (options.provider === "tenzai")
+      verifiedSource = tenzaiSourceRepository(...args);
+  }
   progress({ phase: "discovering", completed: 0 });
   const apiBaseUrl = cloudBaseUrl(environment);
   const cloudApiUrl = `${apiBaseUrl}/external`;
@@ -1148,14 +1149,7 @@ async function preparePublicationInput(
     dependencies.credentials ??
     (() => readCloudCredentials(environment, dependencies.signal))
   )();
-  // Older deployments still accept their existing JSON providers and versioned jobs.
-  const requiresScannerMedia = [
-    "armorcode",
-    "crowdstrike",
-    "tenable",
-    "tenzai",
-  ].includes(options.provider);
-  let mediaType: string | undefined;
+  let mediaType = scannerImportAccept(options.provider);
   let importScope: "personal" | "workspace" | undefined;
   let canStartJob = false;
   let repositorySeverities: string[] | undefined;
@@ -1176,14 +1170,9 @@ async function preparePublicationInput(
     body?: FindingImportRequest,
   ): Promise<unknown> {
     const repositoryCatalog = endpoint.startsWith("/repositories?");
-    const accept = repositoryCatalog
-      ? requiresScannerMedia
-        ? SCANNER_IMPORT_MEDIA_TYPE
-        : SCANNER_IMPORT_MEDIA_TYPE + ", application/json;q=0.9"
-      : mediaType!;
     const response = await transport(
       `/external${endpoint}`,
-      accept,
+      mediaType,
       body && JSON.stringify(body),
       repositoryCatalog
         ? { [jobVersionHeader]: requestedJobVersion }
@@ -1206,16 +1195,7 @@ async function preparePublicationInput(
       throw new CloudImportError(response.status, message);
     }
     if (repositoryCatalog) {
-      const selected = importResponseMediaType(response);
-      if (
-        (selected !== SCANNER_IMPORT_MEDIA_TYPE &&
-          (requiresScannerMedia || selected !== "application/json")) ||
-        (mediaType !== undefined && selected !== mediaType)
-      )
-        throw new CodexSecurityError(
-          "Cloud returned an unexpected scanner import representation.",
-        );
-      mediaType = selected;
+      mediaType = negotiateScannerImportMedia(response, mediaType);
       if (mediaType !== "application/json") {
         importScope = scannerImportScope(response, importScope);
       }
@@ -1241,7 +1221,7 @@ async function preparePublicationInput(
           ? providerJobVersion
           : undefined;
     } else {
-      checkScannerImportMedia(response, mediaType!);
+      checkScannerImportMedia(response, mediaType);
     }
     return response.json();
   }
@@ -1527,8 +1507,8 @@ async function preparePublicationInput(
     );
   if (
     readerSources.some(({ platform, url }) => {
-      // Saved Tenable URLs on custom Enterprise hosts have no local SCM hint.
-      if (options.provider === "tenable" && platform === undefined)
+      // Stored Tenable and Tenzai URLs on custom hosts have no local SCM hint.
+      if (verifiedSource && !crowdstrike && platform === undefined)
         return catalogKey(url) !== catalogKey(approvedUrl);
       const source = normalizeHostedGitRepositoryUrl(
         url,
@@ -1612,13 +1592,6 @@ async function preparePublicationInput(
           `Finding ${JSON.stringify(id)} belongs to ${JSON.stringify(url)}, which does not match the selected Cloud repository ${JSON.stringify(destination.url)}. Verify the source repository mapping before publishing.`,
         );
     }
-    if (
-      crowdstrike &&
-      catalogKey(crowdstrike.source.url) !== catalogKey(approvedUrl)
-    )
-      throw new CodexSecurityError(
-        "CrowdStrike's source repository does not match the selected Cloud repository.",
-      );
     if (
       verifiedSource &&
       catalogKey(verifiedSource.url) !== catalogKey(approvedUrl)
@@ -1923,7 +1896,7 @@ async function preparePublicationInput(
                 sourceCheckpoint: checkpoint.sourceCheckpoint,
                 repository: binding.repository,
                 jobId: checkpoint.jobId,
-                mediaType: mediaType!,
+                mediaType,
                 jobApiVersion:
                   mediaType === SCANNER_IMPORT_MEDIA_TYPE
                     ? undefined
@@ -2091,8 +2064,7 @@ async function preparePublicationInput(
     semgrepPartialScopeDigest: bindSemgrepScope
       ? suppliedSemgrepScopeDigest()
       : saved?.semgrepPartialScopeDigest,
-    approvedRepositoryUrl:
-      hosted || crowdstrike || verifiedSource ? approvedUrl : undefined,
+    approvedRepositoryUrl: hosted || verifiedSource ? approvedUrl : undefined,
   };
   if (
     saved?.approvedRepositoryPlatform ||

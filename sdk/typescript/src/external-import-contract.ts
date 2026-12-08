@@ -7,6 +7,7 @@ import type {
   ExternalFindingEvidence,
   FindingImportRequest,
   FindingImportReceipt,
+  Provider,
   ImportRepositoryPage,
   ImportRepository,
   SourceReportPage,
@@ -16,24 +17,39 @@ import type {
 export const SCANNER_IMPORT_MEDIA_TYPE =
   "application/vnd.openai.codex-security.scanner-imports.v1+json";
 
-export function importResponseMediaType(
+// Older deployments support only JSON for the original providers.
+const legacyAccept = SCANNER_IMPORT_MEDIA_TYPE + ", application/json;q=0.9";
+
+export function scannerImportAccept(provider: Provider) {
+  return ["armorcode", "crowdstrike", "tenable", "tenzai"].includes(provider)
+    ? SCANNER_IMPORT_MEDIA_TYPE
+    : legacyAccept;
+}
+
+/** Pin the first catalog page's representation for pagination and publication. */
+export function negotiateScannerImportMedia(
   response: Response,
-): string | undefined {
-  return response.headers
+  accept: string,
+) {
+  const selected = response.headers
     .get("Content-Type")
     ?.split(";", 1)[0]
     ?.trim()
     .toLowerCase();
+  if (
+    (selected === SCANNER_IMPORT_MEDIA_TYPE ||
+      selected === "application/json") &&
+    (accept === selected || accept === legacyAccept)
+  )
+    return selected;
+  throw new CodexSecurityError(
+    "Cloud returned an unexpected scanner import representation.",
+  );
 }
 
 export function checkScannerImportMedia(response: Response, expected: string) {
-  if (
-    expected === SCANNER_IMPORT_MEDIA_TYPE &&
-    importResponseMediaType(response) !== expected
-  )
-    throw new CodexSecurityError(
-      "Cloud returned an unexpected scanner import representation.",
-    );
+  if (expected === SCANNER_IMPORT_MEDIA_TYPE)
+    negotiateScannerImportMedia(response, expected);
 }
 
 const ajv = new Ajv2020({
