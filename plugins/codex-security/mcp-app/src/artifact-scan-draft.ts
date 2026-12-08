@@ -1594,7 +1594,8 @@ function reconcileResolvedDeferred(
         activeDeferred.push(structuredClone(row));
     }
   }
-  const observedIds = new Set(activeDeferred.flatMap(coverageIds));
+  const activeIds = new Set(activeDeferred.flatMap(coverageIds));
+  const observedIds = new Set(activeIds);
   // Equal timestamps cannot prove that a closure followed pending work.
   const pendingByTime = new Map<string, Set<string>>();
   const tiedPending = new Map<ScanDraftInput, Set<string>>();
@@ -1607,8 +1608,17 @@ function reconcileResolvedDeferred(
     tiedPending.set(source.input, pending);
   }
   const historical = sources.flatMap((source) => source.reviewState.deferred);
+  const historicalIds = new Set(historical.flatMap(coverageIds));
   const candidateRows = historical.filter((row) => !genericDeferred(row));
   const candidateIds = new Set(candidateRows.flatMap(coverageIds));
+  const pendingCandidateIds = new Set(
+    candidateRows
+      .filter(
+        (row) =>
+          !resolvedCandidateIds.has((row.candidateId ?? row.id) as string),
+      )
+      .flatMap(coverageIds),
+  );
   const closures = new Map<
     string,
     NonNullable<DraftCoverage["resolvedDeferred"]>[number]
@@ -1649,30 +1659,20 @@ function reconcileResolvedDeferred(
       throw new Error(
         `scan draft: reviewState.resolvedDeferred cannot close ambiguous saved deferred work: ${id}.`,
       );
-    if (candidateIds.has(id)) {
-      if (
-        candidateRows
-          .filter((row) => row.id === id || row.candidateId === id)
-          .every((row) =>
-            resolvedCandidateIds.has((row.candidateId ?? row.id) as string),
-          )
-      ) {
-        // The ordinary candidate outcome resolves this work; keep closures generic-only.
-        closures.delete(id);
-        continue;
-      }
+    if (pendingCandidateIds.has(id))
       throw new Error(
         `scan draft: reviewState.resolvedDeferred cannot close candidate ${id}; record its finding or disposition.`,
       );
+    if (candidateIds.has(id)) {
+      // The ordinary candidate outcome resolves this work; keep closures generic-only.
+      closures.delete(id);
+      continue;
     }
-    if (
-      !closureSources.has(id) &&
-      !historical.some((row) => row.id === id || row.candidateId === id)
-    )
+    if (!closureSources.has(id) && !historicalIds.has(id))
       throw new Error(
         `scan draft: reviewState.resolvedDeferred names no saved generic deferral: ${id}.`,
       );
-    if (activeDeferred.some((row) => row.id === id || row.candidateId === id))
+    if (activeIds.has(id))
       throw new Error(
         `scan draft: resolved deferred work is still active: ${id}.`,
       );
@@ -1740,6 +1740,7 @@ function reconcileDeferredSurfaces(
       source,
     })),
   );
+  if (!current.length && !inheritedSurfaces.length) return resolved;
   const observations = new Map(
     savedSources.map((source) => [source.input, source]),
   );
