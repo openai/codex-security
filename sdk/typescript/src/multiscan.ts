@@ -37,6 +37,7 @@ import {
   readKnowledgeBaseSnapshot,
   type KnowledgeBaseSnapshot,
 } from "./knowledge-base.js";
+import { localFetchProtectionRoots } from "./local-git-metadata.js";
 import { type DocumentRoots, resolveScanPrompts } from "./prompt-files.js";
 import {
   requireSecureOutputAncestry,
@@ -46,7 +47,6 @@ import {
 import {
   DiffTarget,
   gitOutput,
-  gitProtectionRoots,
   nullIfMissingPath,
   UNSUPPORTED_GIT_ENVIRONMENT,
   resolveTargetPath,
@@ -191,20 +191,22 @@ export async function runMultiscan(
       "Bulk scans do not support diff or working-tree scopes because their checkouts are clean, shallow snapshots. Use repository or path scopes instead.",
     );
   }
+  const localSources = new Set(
+    tasks.map((task) => task.repository).filter(isAbsolute),
+  );
   // Direct input paths need no source discovery. Prompts and knowledge share the result.
   let pendingRoots: Promise<DocumentRoots> | undefined;
   const documentRoots = () =>
-    (pendingRoots ??= bulkDocumentRoots(tasks, options.signal));
+    (pendingRoots ??= bulkDocumentRoots(localSources, options.signal));
   const requestedOutput = resolve(options.outputDir);
-  const localSources = [
-    ...new Set(tasks.map((task) => task.repository).filter(isAbsolute)),
-  ];
-  const worktrees = await Promise.all(
-    localSources.map((source) => gitProtectionRoots(source, options.signal)),
-  );
+  const sourceRoots: string[] = [];
+  for (const source of localSources) {
+    sourceRoots.push(
+      ...(await localFetchProtectionRoots(source, options.signal)),
+    );
+  }
   const executableRoots = (output: string) => [
-    ...localSources,
-    ...worktrees.flat(),
+    ...sourceRoots,
     join(output, "checkouts"),
     join(output, "recovery-checkouts"),
   ];
@@ -282,12 +284,11 @@ export async function runMultiscan(
 }
 
 async function bulkDocumentRoots(
-  tasks: readonly MultiscanTask[],
+  sources: ReadonlySet<string>,
   signal?: AbortSignal,
 ): Promise<DocumentRoots> {
   const roots: string[] = [];
-  for (const repository of new Set(tasks.map((task) => task.repository))) {
-    if (!isAbsolute(repository)) continue;
+  for (const repository of sources) {
     const source = await realpath(repository).catch(nullIfMissingPath);
     if (source === null) {
       // Git also accepts an omitted .git suffix; wholly missing rows fail at checkout.

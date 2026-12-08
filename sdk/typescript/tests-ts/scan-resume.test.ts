@@ -1363,7 +1363,9 @@ test.each([
       postScanPrompt: "Run these exact saved post-scan instructions.\n",
     };
     const f = await interruptedScan({ bulk, settings, resolvedDeep: true });
-    const sourceTools = join(f.root, "source", "bin");
+    const source = join(f.root, "source.git");
+    if (bulk) await rename(join(f.root, "source"), source);
+    const sourceTools = join(source, "bin");
     const operatorTools = await temporaryDirectory();
     await mkdir(sourceTools, { recursive: true });
     const gitMarker = join(f.root, "git-ran");

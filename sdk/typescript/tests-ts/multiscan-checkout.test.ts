@@ -558,11 +558,18 @@ describe("multiscan", () => {
     const paths = await fixture();
     const first = await repository(paths.root, "first");
     const second = await repository(paths.root, "second");
+    const linked = join(paths.root, "linked");
+    git(second.path, "worktree", "add", "--detach", linked, second.revision);
+    // Fetch skips the malformed checkout and follows the suffixed gitfile.
+    const alias = await repository(paths.root, "alias");
+    await writeFile(join(alias.path, ".git", "HEAD"), "invalid\n");
+    const metadata = git(linked, "rev-parse", "--absolute-git-dir");
+    await writeFile(`${alias.path}.git`, `gitdir: ${metadata}\n`);
     await writeFile(
       paths.input,
-      `id,repository,revision\nfirst,${first.path},${first.revision}\nsecond,${join(second.path, ".git")},${second.revision}\n`,
+      `id,repository,revision\nfirst,${first.path},${first.revision}\nsecond,${join(second.path, ".git")},${second.revision}\nlinked,alias,${second.revision}\n`,
     );
-    const shimDirectories = [first.path, second.path].map((root) =>
+    const shimDirectories = [first.path, second.path, linked].map((root) =>
       join(root, "node_modules", ".bin"),
     );
     const shimMarker = join(paths.root, "shim-ran");
@@ -576,8 +583,8 @@ describe("multiscan", () => {
       );
     }
     if (process.platform !== "win32") {
-      const operatorBin = join(paths.root, "operator-bin");
-      await mkdir(operatorBin);
+      // The fully specified first source takes precedence over this sibling.
+      const { path: operatorBin } = await repository(paths.root, "first.git");
       await executable(
         join(second.path, "sh"),
         '#!/bin/sh\n: > "$SHIM_MARKER"\nexec /bin/sh "$@"\n',
@@ -635,7 +642,7 @@ describe("multiscan", () => {
         await expect(access(interpreterMarker)).rejects.toThrow();
         await access(gitMarker);
       }
-      expect(summary).toMatchObject({ completed: 2, failed: 0 });
+      expect(summary).toMatchObject({ completed: 3, failed: 0 });
     } finally {
       process.chdir(previousDirectory);
     }

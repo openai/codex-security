@@ -1032,7 +1032,7 @@ export async function gitOutput(
     );
 }
 
-function unavailableGitMarkerPath(
+export function unavailableGitMarkerPath(
   error: unknown,
   search: "nearest" | "outermost",
 ): boolean {
