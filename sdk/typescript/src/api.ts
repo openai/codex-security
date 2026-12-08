@@ -1,4 +1,3 @@
-import { providerModelPricing } from "./cost-model.js";
 /// <reference lib="esnext.disposable" preserve="true" />
 import { workbenchArgs } from "./workbench-arguments.js";
 
@@ -117,7 +116,11 @@ import {
   type ScanUsageObservation,
   type ScanWorkerEvent,
 } from "./cost.js";
-import type { ScanPricingContext, ScanTokenUsage } from "./cost-model.js";
+import {
+  providerModelPricing,
+  type ScanPricingContext,
+  type ScanTokenUsage,
+} from "./cost-model.js";
 import { measuredScanCost, combineMeasurements } from "./scan-measurement.js";
 import { ScanProgressTracker, type DeepScanProgress } from "./scan-progress.js";
 import { findScanSession } from "./scan-logs.js";
