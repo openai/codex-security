@@ -483,21 +483,22 @@ function validateEvidence(items: Graph["evidence"], assessment: string): void {
   if (offsets.at(-1) !== assessment.length) offsets.push(assessment.length);
   for (const { id, quote, startLine, endLine, paths = [] } of items.values()) {
     if (!nonempty(quote)) fail(id, "quotation required");
-    if (!quote.isWellFormed() || !assessment.includes(quote))
+    const validRange =
+      typeof startLine === "bigint" &&
+      typeof endLine === "bigint" &&
+      startLine >= 1 &&
+      startLine <= endLine &&
+      endLine < offsets.length;
+    const inRange =
+      validRange &&
+      assessment
+        .slice(offsets[Number(startLine) - 1], offsets[Number(endLine)])
+        .includes(quote);
+    if (!quote.isWellFormed() || (!inRange && !assessment.includes(quote)))
       fail(id, "quotation is not exact assessment text");
     if (startLine !== undefined || endLine !== undefined) {
-      if (
-        typeof startLine !== "bigint" ||
-        typeof endLine !== "bigint" ||
-        startLine < 1 ||
-        startLine > endLine ||
-        endLine >= offsets.length
-      )
-        fail(id, "invalid assessment line range");
-      const first = offsets[Number(startLine) - 1],
-        last = offsets[Number(endLine)];
-      if (!assessment.slice(first, last).includes(quote))
-        fail(id, "quotation outside stated range");
+      if (!validRange) fail(id, "invalid assessment line range");
+      if (!inRange) fail(id, "quotation outside stated range");
     }
     if (!resolved(paths)) fail(id, "paths must be an array of strings");
     for (const path of paths)
