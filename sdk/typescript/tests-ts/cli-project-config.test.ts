@@ -152,20 +152,21 @@ async function bulkInventory(
   return csv;
 }
 
-test.each([undefined, "settings/starter.json"])(
+test.each([undefined, "settings/starter.json", "link/../starter.json"])(
   "init writes a valid unpinned starter and refuses overwrites: %s",
   async (file) => {
-    const input = await fixture({});
+    const { root, repository } = await fixture({});
+    await symlink(join(repository, "src"), join(root, "link"), "junction");
     const args = ["init", ...(file === undefined ? [] : [file]), "--json"];
     const output = captureCli(main, "stdout");
     const deps = dependencies({
-      currentDirectory: input.root,
+      currentDirectory: root,
       onConfig: throwing("No runtime for init"),
     });
     expect(await output.run(args, deps)).toBe(0);
-    const path = join(input.root, file ?? "codex-security.yaml");
-    expect(JSON.parse(output.text())).toEqual({ path });
+    const path = `${root}/${file ?? "codex-security.yaml"}`;
     const selected = await readProjectConfig(path);
+    expect(JSON.parse(output.text())).toEqual({ path: selected.path });
     expect(selected.input).toEqual({});
     const contents = await readFile(path, "utf8");
     expect(await runCapturedCli(main, args, deps)).toBe(2);
