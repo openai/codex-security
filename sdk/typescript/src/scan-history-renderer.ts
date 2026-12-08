@@ -224,8 +224,8 @@ export function renderScanHistory(
     const repositoryPaths = new Set(
       scans.map((scan) => String(scan["targetPath"])),
     );
-    const multipleRepositories =
-      options.repository === undefined && repositoryPaths.size > 1;
+    // A repository filter can include scans from linked worktrees.
+    const multipleRepositories = repositoryPaths.size > 1;
     const wide = width >= (multipleRepositories ? 97 : 80);
     const repositoryLabel = (path: string): string => {
       const name = basename(clean(path));

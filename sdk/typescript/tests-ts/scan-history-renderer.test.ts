@@ -260,6 +260,28 @@ describe("scan history renderer", () => {
     },
   );
 
+  test.each([60, 100])(
+    "labels scans from linked checkouts in repository-filtered history at %i columns",
+    (columns) => {
+      const current = join(sep, "demo", "current");
+      const linked = join(sep, "demo", "release");
+      const scans = [current, linked].map((targetPath, index) => ({
+        ...scan,
+        targetPath,
+        scanId: String(index + 1).repeat(36),
+        startedAt: "2026-07-24",
+        findingCount: 0,
+      }));
+      const result = renderScanHistory({ scans }, "list", {
+        ...plain,
+        columns,
+        repository: current,
+      });
+      expect(result).toContain("release");
+      if (columns >= 97) expect(result).toContain("REPOSITORY");
+    },
+  );
+
   test("shows a single source file in scope and one finding", () => {
     const scans = [{ ...scan, findingCount: 1, startedAt: "2026-07-24" }];
     const list = renderScanHistory({ scans }, "list", {
