@@ -848,9 +848,10 @@ def build_report_markdown(
         lines.extend([f"- Scan context: {context}"])
     for exclusion in explicit_exclusions:
         if isinstance(exclusion, dict):
+            pattern = exclusion.get("pattern")
+            label = _path_text(pattern) if isinstance(pattern, str) and pattern else "unspecified"
             limitations.append(
-                f"Excluded {_text(exclusion.get('pattern'), 'unspecified')}: "
-                f"{_text(exclusion.get('reason'), 'reason not recorded')}"
+                f"Excluded {label}: {_text(exclusion.get('reason'), 'reason not recorded')}"
             )
     lines.extend(_bullet_section("Limitations and exclusions:", limitations))
     summary_count_lines = (
