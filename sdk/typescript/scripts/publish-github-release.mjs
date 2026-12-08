@@ -131,11 +131,16 @@ export function publishGitHubRelease(env, workspace, run = runCommand) {
   const generated = JSON.parse(output(generatedResult));
   if (typeof generated.body !== "string")
     throw new Error("Generated GitHub release notes must be a string.");
-  const tagged = run(
-    "git",
-    ["show", `${sha}:.github/release-notes.md`],
-    "ignore",
-  );
+  const notesPath = ".github/release-notes.md";
+  const tagged = run("git", ["show", `${sha}:${notesPath}`], "ignore");
+  if (
+    tagged.status !== 0 &&
+    output(run("git", ["ls-tree", "--full-tree", sha, "--", notesPath])).trim()
+  ) {
+    throw new Error(`Unable to read reviewed release notes at ${sha}.`, {
+      cause: tagged.error,
+    });
+  }
   const generatedNotes = generated.body.replace(/(?:\r?\n)+$/u, "");
   if (generatedNotes.length === 0)
     throw new Error("Generated GitHub release notes must not be empty.");
