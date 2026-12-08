@@ -58,7 +58,7 @@ jobs:
             esac
           fi
           current_labels="$(
-            gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/labels" \
+            gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/labels" --paginate \
               --jq '.[].name'
           )"
 

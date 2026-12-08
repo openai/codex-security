@@ -458,7 +458,12 @@ gh() {
   local endpoint="$1"
   case "$method $endpoint" in
     "GET $issue") jq -r "$3" <<< "$ISSUE" ;;
-    "GET $issue/labels") jq -r "$3" <<< "$LABELS" ;;
+    "GET $issue/labels")
+      if [[ "$2" == --paginate ]]; then
+        jq -r "$4" <<< "$LABELS"
+      else
+        jq -r ".[0:30] | $3" <<< "$LABELS"
+      fi ;;
     "GET $issue/timeline?per_page=100")
       [[ "$2" == --paginate ]] || return 65
       jq -r "$4" <<< "$EVENTS" ;;
@@ -2185,6 +2190,19 @@ PATH="$RUNNER_TEMP:$PATH" verify`,
       expect(result.mutations).toEqual(expected);
     },
   );
+
+  test("preserves a manual release category on the second page of labels", async () => {
+    const history: LabelHistory = Array.from({ length: 30 }, (_, index) => [
+      `other-${index}`,
+      "reviewer",
+    ]);
+    const result = await runReleaseLabels("feat: new option", [
+      ...history,
+      ["bug", "reviewer"],
+    ]);
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.mutations).toEqual([]);
+  });
 
   test("applies skip-release-notes after concurrent label creation", async () => {
     const result = await runReleaseLabels("chore(release): 0.1.24", [], true);
