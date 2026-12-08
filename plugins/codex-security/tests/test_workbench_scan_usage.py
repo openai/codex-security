@@ -1502,14 +1502,16 @@ def test_cli_completion_refresh_preserves_native_detail_and_sdk_subtotal(tmp_pat
     scan.index_thread(thread, path)
     args = ("--thread-id", thread, "--turn-id", turn)
     initial = scan.complete(*args)["scan"]["usage"]
-    older = (at - timedelta(seconds=1)).astimezone(timezone(timedelta(hours=1)))
+    # One nanosecond after the native reading, expressed in another time zone.
+    local = at.astimezone(timezone(timedelta(hours=-1)))
+    later = local.strftime("%Y-%m-%dT%H:%M:%S.%f001-01:00")
     runtime = {
         "source": "codex_runtime",
         "coverage": "complete",
         "observedAt": datetime.now().astimezone().isoformat(),
         "threadCount": 1,
         "coverageScope": [f"thread:{thread}"],
-        "accountRateLimits": [{**initial["accountRateLimits"][0], "observedAt": older.isoformat()}],
+        "accountRateLimits": [{**initial["accountRateLimits"][0], "observedAt": later}],
         **_counts(input_tokens, 0, 6),
     }
     refreshed = scan.command("complete-scan", "--cost-json", json.dumps({"usage": runtime}))[
@@ -1519,7 +1521,7 @@ def test_cli_completion_refresh_preserves_native_detail_and_sdk_subtotal(tmp_pat
     assert refreshed["completion"] == initial["completion"]
     assert refreshed["coverage"] == "partial"
     assert refreshed["warnings"] == ["turn_in_progress"]
-    assert refreshed["accountRateLimits"] == initial["accountRateLimits"]
+    assert refreshed["accountRateLimits"] == runtime["accountRateLimits"]
     if input_tokens == 15:
         for key in ("byRole", "window", "tokensUpdatedAt"):
             assert refreshed[key] == initial[key]
@@ -1528,7 +1530,7 @@ def test_cli_completion_refresh_preserves_native_detail_and_sdk_subtotal(tmp_pat
     assert finalized["completion"] == {**initial["completion"], "finalized": True}
     assert finalized["coverage"] == "complete"
     assert not finalized.get("warnings")
-    assert finalized["accountRateLimits"] == initial["accountRateLimits"]
+    assert finalized["accountRateLimits"] == runtime["accountRateLimits"]
 
 
 def test_finalized_completion_identity_survives_unknown_usage_scope(scan) -> None:
