@@ -54,6 +54,7 @@ from workbench.saved_coverage import (
     _has_candidate_metadata,
     _inherit_coverage_sources,
     _merge_tied_parent_observations,
+    _normalize_worker_attempt_claims,
     _parent_observation_content,
     _project_worker_closure,
     _projected_worker_closure_sources,
@@ -708,6 +709,10 @@ def merge_saved_results(
             latest_reducer_key = candidate_key
             latest_reducer = result_path
 
+    for draft in (parent, *drafts_by_path.values()):
+        if draft is not None:
+            _normalize_worker_attempt_claims(draft["reviewState"])
+
     if parent_heads:
         latest_observation = max(observed for observed, _ in parent_heads)
         for observed, parent_path in parent_heads:
@@ -1338,7 +1343,7 @@ def merge_saved_results(
                 candidate_id = provenance.get("candidateId")
                 if (
                     isinstance(source_owner, str)
-                    and type(attempt) is int
+                    and isinstance(attempt, int)
                     and isinstance(candidate_id, str)
                     and (source_owner, attempt, candidate_id) in accepted_pending_candidates
                 ):
