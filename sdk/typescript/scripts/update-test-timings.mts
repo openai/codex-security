@@ -92,9 +92,6 @@ if (
   const reports = await Promise.all(
     paths.map((path) => readFile(path, "utf8")),
   );
-  const updated = updateTestTimings(previous, platform, reports);
-  await writeFile(
-    target,
-    await format(JSON.stringify(updated), { parser: "json" }),
-  );
+  const json = JSON.stringify(updateTestTimings(previous, platform, reports));
+  await writeFile(target, await format(json, { parser: "json" }));
 }

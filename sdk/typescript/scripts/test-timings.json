@@ -1,130 +1,130 @@
 {
   "action-release-workflow.test.ts": {
-    "linux": 1.8,
-    "darwin": 7.5,
-    "win32": 20.1
+    "linux": 1.5,
+    "darwin": 7.7,
+    "win32": 21.6
   },
   "api-attribution-concurrency.test.ts": {
-    "linux": 0.9,
-    "darwin": 1.7,
-    "win32": 4
+    "linux": 1,
+    "darwin": 2.2,
+    "win32": 4.7
   },
   "api-audit-admission.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
-  "api-credentials.test.ts": { "linux": 2.3, "darwin": 6.9, "win32": 9.1 },
-  "api-cyber-access.test.ts": { "linux": 0.1, "darwin": 0.2, "win32": 1.1 },
+  "api-credentials.test.ts": { "linux": 1.2, "darwin": 2.2, "win32": 5.5 },
+  "api-cyber-access.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.5 },
   "api-deep-scan-advisory-routing.test.ts": {
     "linux": 0.1,
     "darwin": 0.2,
     "win32": 1.1
   },
   "api-deep-scan-runtime-routing.test.ts": {
-    "linux": 0.8,
-    "darwin": 2.6,
+    "linux": 0.9,
+    "darwin": 2.4,
     "win32": 2.6
   },
-  "api-direct-deep-scan.test.ts": { "linux": 0.9, "darwin": 1.8, "win32": 2.7 },
-  "api-events.test.ts": { "linux": 5.5, "darwin": 6.7, "win32": 7.9 },
+  "api-direct-deep-scan.test.ts": { "linux": 0.9, "darwin": 1.4, "win32": 3.1 },
+  "api-events.test.ts": { "linux": 5.5, "darwin": 7.5, "win32": 10.1 },
   "api-file-profile-replay.test.ts": {
-    "linux": 6.1,
-    "darwin": 8.7,
-    "win32": 15.6
+    "linux": 3.9,
+    "darwin": 7.8,
+    "win32": 9.7
   },
   "api-integration.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
-  "api-login.test.ts": { "linux": 0.4, "darwin": 0.9, "win32": 0.9 },
+  "api-login.test.ts": { "linux": 0.3, "darwin": 1, "win32": 0.9 },
   "api-operation-registration.test.ts": {
     "linux": 0.1,
     "darwin": 0.1,
     "win32": 0.1
   },
-  "api-patch.test.ts": { "linux": 0.2, "darwin": 0.7, "win32": 2.1 },
-  "api-policy.test.ts": { "linux": 16, "darwin": 35.5, "win32": 87.3 },
-  "api-post-scan.test.ts": { "linux": 7.5, "darwin": 8, "win32": 12.7 },
-  "api-preflight-config.test.ts": { "linux": 0.1, "darwin": 0.2, "win32": 1.2 },
+  "api-patch.test.ts": { "linux": 0.2, "darwin": 0.6, "win32": 2.5 },
+  "api-policy.test.ts": { "linux": 13, "darwin": 28.8, "win32": 113.5 },
+  "api-post-scan.test.ts": { "linux": 7.2, "darwin": 11.2, "win32": 13.1 },
+  "api-preflight-config.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.5 },
   "api-provider-isolation.test.ts": {
-    "linux": 69,
-    "darwin": 76.4,
-    "win32": 100.3
+    "linux": 14.8,
+    "darwin": 12.6,
+    "win32": 32.3
   },
-  "api-runtime-storage.test.ts": { "linux": 0.2, "darwin": 0.4, "win32": 6.8 },
-  "api-severity-rubric.test.ts": {
-    "linux": 9.2,
-    "darwin": 14.5,
-    "win32": 15.8
-  },
-  "api-time-budget.test.ts": { "linux": 0.6, "darwin": 0.5, "win32": 1.2 },
+  "api-runtime-storage.test.ts": { "linux": 0.2, "darwin": 0.4, "win32": 7.4 },
+  "api-severity-rubric.test.ts": { "linux": 5.5, "darwin": 5.3, "win32": 9.9 },
+  "api-time-budget.test.ts": { "linux": 0.5, "darwin": 0.6, "win32": 1.6 },
   "api-usage-finalization.test.ts": {
-    "linux": 0.4,
-    "darwin": 0.7,
-    "win32": 1.5
+    "linux": 0.3,
+    "darwin": 0.5,
+    "win32": 1.6
   },
-  "api-usage.test.ts": { "linux": 2.1, "darwin": 4.5, "win32": 4.5 },
+  "api-usage.test.ts": { "linux": 2.1, "darwin": 5.2, "win32": 5.4 },
   "api-validation-evidence.test.ts": {
-    "linux": 29.6,
-    "darwin": 69.8,
-    "win32": 67.4
+    "linux": 12.2,
+    "darwin": 30.7,
+    "win32": 28.4
   },
   "api-validation-guidance.test.ts": {
-    "linux": 21.3,
-    "darwin": 33.7,
-    "win32": 37.7
+    "linux": 7.1,
+    "darwin": 8.1,
+    "win32": 13.8
   },
   "api-validation-persistence.test.ts": {
-    "linux": 39.7,
-    "darwin": 71.8,
-    "win32": 66.1
+    "linux": 27.8,
+    "darwin": 27.6,
+    "win32": 56.5
   },
-  "api-validation-usage.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.5 },
-  "api-validation.test.ts": { "linux": 0.4, "darwin": 0.8, "win32": 2.6 },
-  "api-workflow.test.ts": { "linux": 18.3, "darwin": 29.6, "win32": 32.2 },
-  "api.test.ts": { "linux": 45.6, "darwin": 61.9, "win32": 108 },
-  "armorcode-findings.test.ts": { "linux": 0.4, "darwin": 0.9, "win32": 1.1 },
-  "artifact-export.test.ts": { "linux": 2.2, "darwin": 4.6, "win32": 3 },
+  "api-validation-usage.test.ts": { "linux": 0.1, "darwin": 0.2, "win32": 0.7 },
+  "api-validation.test.ts": { "linux": 0.3, "darwin": 0.8, "win32": 2.8 },
+  "api-workflow.test.ts": { "linux": 17.3, "darwin": 26.8, "win32": 38.4 },
+  "api.test.ts": { "linux": 44.7, "darwin": 71.1, "win32": 129.4 },
+  "armorcode-findings.test.ts": { "linux": 0.4, "darwin": 0.5, "win32": 1.3 },
+  "artifact-export.test.ts": { "linux": 2.1, "darwin": 3.8, "win32": 2.8 },
   "auth-status-concurrency.test.ts": {
-    "linux": 3.8,
-    "darwin": 4.6,
-    "win32": 3.1
+    "linux": 1.5,
+    "darwin": 1.7,
+    "win32": 1.1
   },
-  "auth-status-scan.test.ts": { "linux": 0.3, "darwin": 0.7, "win32": 0.8 },
-  "auth.test.ts": { "linux": 2.2, "darwin": 4.1, "win32": 4.1 },
+  "auth-status-scan.test.ts": { "linux": 0.3, "darwin": 0.8, "win32": 0.8 },
+  "auth.test.ts": { "linux": 1.5, "darwin": 2.8, "win32": 1 },
   "azure-pipelines-example.test.ts": {
     "linux": 0.1,
     "darwin": 0.1,
-    "win32": 0.4
+    "win32": 0.5
   },
   "bedrock-oss-pricing.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
-  "bind-repo-scopes.test.ts": { "linux": 2.7, "darwin": 3.4, "win32": 10.6 },
+  "bind-repo-scopes.test.ts": { "linux": 2.1, "darwin": 3, "win32": 9.3 },
   "blackduck-findings.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
   "blackduck-repository-import.test.ts": {
     "linux": 1.3,
-    "darwin": 2.2,
-    "win32": 6.5
+    "darwin": 1.4,
+    "win32": 6.9
   },
-  "build-plugin.test.ts": { "linux": 5.7, "darwin": 12.7, "win32": 13.9 },
+  "build-plugin.test.ts": { "linux": 5.6, "darwin": 11.5, "win32": 13.3 },
   "bulk-scan-discovery.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
-  "candidate-normalizer.test.ts": { "linux": 8.4, "darwin": 8.3, "win32": 8.6 },
-  "check-markdown.test.ts": { "linux": 2.2, "darwin": 2.4, "win32": 3 },
-  "checkmarx-import.test.ts": { "linux": 1.5, "darwin": 2.4, "win32": 4.6 },
+  "candidate-normalizer.test.ts": {
+    "linux": 8.3,
+    "darwin": 10.1,
+    "win32": 8.5
+  },
+  "check-markdown.test.ts": { "linux": 1.8, "darwin": 2.7, "win32": 3.6 },
+  "checkmarx-import.test.ts": { "linux": 1.5, "darwin": 2.1, "win32": 4.7 },
   "checkmarx-one.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
-  "checkmarx-repository.test.ts": { "linux": 0.5, "darwin": 1.1, "win32": 4.7 },
+  "checkmarx-repository.test.ts": { "linux": 0.5, "darwin": 1.2, "win32": 4.9 },
   "checkmarx-xml.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
   "classify-scan-severity.test.ts": {
-    "linux": 37.2,
-    "darwin": 35.2,
-    "win32": 44.4
+    "linux": 30.7,
+    "darwin": 41.5,
+    "win32": 54.3
   },
   "classify-severity-records.test.ts": {
+    "linux": 0.2,
+    "darwin": 0.2,
+    "win32": 0.3
+  },
+  "classify-severity.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
+  "cli-authentication.test.ts": { "linux": 5.1, "darwin": 4, "win32": 12.7 },
+  "cli-classify-severity.test.ts": {
     "linux": 0.1,
     "darwin": 0.1,
     "win32": 0.1
   },
-  "classify-severity.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
-  "cli-authentication.test.ts": { "linux": 6.4, "darwin": 9.8, "win32": 17.6 },
-  "cli-classify-severity.test.ts": {
-    "linux": 0.1,
-    "darwin": 0.2,
-    "win32": 0.1
-  },
-  "cli-cloud-publish.test.ts": { "linux": 1.3, "darwin": 0.9, "win32": 1.9 },
+  "cli-cloud-publish.test.ts": { "linux": 1.3, "darwin": 0.8, "win32": 2.3 },
   "cli-daybreak.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
   "cli-dedupe.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
   "cli-deep-scan-summary.test.ts": {
@@ -132,148 +132,148 @@
     "darwin": 0.1,
     "win32": 0.1
   },
-  "cli-diagnostics.test.ts": { "linux": 1.2, "darwin": 1.4, "win32": 1.2 },
+  "cli-diagnostics.test.ts": { "linux": 1.3, "darwin": 1.2, "win32": 1.4 },
   "cli-error-diagnostics.test.ts": {
-    "linux": 0.4,
-    "darwin": 0.4,
-    "win32": 0.5
+    "linux": 0.3,
+    "darwin": 0.6,
+    "win32": 0.6
   },
-  "cli-export.test.ts": { "linux": 5.6, "darwin": 8.1, "win32": 10.8 },
+  "cli-export.test.ts": { "linux": 4.2, "darwin": 7.8, "win32": 9.9 },
   "cli-external-imports.test.ts": { "linux": 0.1, "win32": 0.1, "darwin": 0.1 },
-  "cli-feedback.test.ts": { "linux": 1, "darwin": 1.5, "win32": 2.9 },
-  "cli-findings-aliases.test.ts": { "linux": 5.1, "darwin": 6.7, "win32": 3.4 },
-  "cli-help.test.ts": { "linux": 0.6, "darwin": 0.7, "win32": 0.7 },
+  "cli-feedback.test.ts": { "linux": 1.1, "darwin": 1.4, "win32": 2.9 },
+  "cli-findings-aliases.test.ts": { "linux": 4.7, "darwin": 6.7, "win32": 3.5 },
+  "cli-help.test.ts": { "linux": 0.4, "darwin": 0.3, "win32": 0.7 },
   "cli-history-paths.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
-  "cli-import-continuum.test.ts": { "linux": 0.2, "darwin": 0.2, "win32": 0.1 },
+  "cli-import-continuum.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.2 },
   "cli-import-snyk.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
-  "cli-integrations.test.ts": { "linux": 15.6, "darwin": 14.4, "win32": 29.5 },
-  "cli-large-findings.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
-  "cli-launcher.test.ts": { "linux": 3.4, "darwin": 3.7, "win32": 1.1 },
-  "cli-local-import.test.ts": { "linux": 2.4, "darwin": 3.4, "win32": 4.9 },
-  "cli-output-directory.test.ts": { "linux": 0.1, "darwin": 0.3, "win32": 0.7 },
-  "cli-patch-results.test.ts": { "linux": 3, "darwin": 7.2, "win32": 61.2 },
-  "cli-patch-trust.test.ts": { "linux": 3.6, "darwin": 3.9, "win32": 5.8 },
-  "cli-patch.test.ts": { "linux": 4.7, "darwin": 16.8, "win32": 73.2 },
-  "cli-policy.test.ts": { "linux": 3.7, "darwin": 4.3, "win32": 12.3 },
-  "cli-project-config.test.ts": { "linux": 1.8, "darwin": 5.9, "win32": 6.9 },
-  "cli-publish.test.ts": { "linux": 0.8, "darwin": 0.5, "win32": 0.8 },
+  "cli-integrations.test.ts": { "linux": 13, "darwin": 15.7, "win32": 32.9 },
+  "cli-large-findings.test.ts": { "linux": 0.2, "darwin": 0.2, "win32": 0.1 },
+  "cli-launcher.test.ts": { "linux": 3.4, "darwin": 4, "win32": 1.1 },
+  "cli-local-import.test.ts": { "linux": 2.4, "darwin": 3.4, "win32": 6.5 },
+  "cli-output-directory.test.ts": { "linux": 0.1, "darwin": 0.3, "win32": 0.9 },
+  "cli-patch-results.test.ts": { "linux": 1.4, "darwin": 4.6, "win32": 25.5 },
+  "cli-patch-trust.test.ts": { "linux": 3.5, "darwin": 4.6, "win32": 4.9 },
+  "cli-patch.test.ts": { "linux": 4.7, "darwin": 13, "win32": 72.5 },
+  "cli-policy.test.ts": { "linux": 2.9, "darwin": 5.8, "win32": 12.2 },
+  "cli-project-config.test.ts": { "linux": 1.6, "darwin": 2.4, "win32": 7.2 },
+  "cli-publish.test.ts": { "linux": 0.7, "darwin": 0.6, "win32": 0.8 },
   "cli-saved-finding-evidence.test.ts": {
-    "linux": 3.8,
-    "darwin": 8.8,
-    "win32": 10.6
+    "linux": 4.6,
+    "darwin": 9.7,
+    "win32": 13.2
   },
-  "cli-scan-failures.test.ts": { "linux": 1.1, "darwin": 0.9, "win32": 1.4 },
-  "cli-scan-import.test.ts": { "linux": 2.9, "darwin": 3.9, "win32": 6.5 },
-  "cli-scan-logs.test.ts": { "linux": 4.2, "darwin": 4.2, "win32": 4.5 },
+  "cli-scan-failures.test.ts": { "linux": 1, "darwin": 1.3, "win32": 1.6 },
+  "cli-scan-import.test.ts": { "linux": 2.5, "darwin": 5.2, "win32": 6.3 },
+  "cli-scan-logs.test.ts": { "linux": 3.6, "darwin": 4.6, "win32": 4.1 },
   "cli-scan-navigation.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.2 },
-  "cli-scan-output.test.ts": { "linux": 0.8, "darwin": 0.8, "win32": 1 },
+  "cli-scan-output.test.ts": { "linux": 0.7, "darwin": 0.7, "win32": 0.8 },
   "cli-scan-patch-settings.test.ts": {
-    "linux": 1.3,
-    "darwin": 1.6,
-    "win32": 2.7
+    "linux": 2.4,
+    "darwin": 5.6,
+    "win32": 7.9
   },
   "cli-scan-prompts.test.ts": { "linux": 0.2, "darwin": 0.8, "win32": 0.8 },
   "cli-scan-validation.test.ts": {
-    "linux": 11.6,
-    "darwin": 17.8,
-    "win32": 22.2
+    "linux": 9.9,
+    "darwin": 11.4,
+    "win32": 18.4
   },
-  "cli-show-cost.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.2 },
+  "cli-show-cost.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
   "cli-signals.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
   "cli-skill-chatgpt-provider-auth.test.ts": {
-    "linux": 0.2,
-    "darwin": 0.4,
-    "win32": 1.1
+    "linux": 0.1,
+    "darwin": 0.3,
+    "win32": 0.5
   },
   "cli-skill-native-config.test.ts": {
-    "linux": 10.9,
-    "darwin": 23.1,
-    "win32": 46.8
+    "linux": 7.1,
+    "darwin": 14.1,
+    "win32": 26.1
   },
-  "cli-skills.test.ts": { "linux": 6.7, "darwin": 4.6, "win32": 9.1 },
-  "cli-suggest-owners.test.ts": { "linux": 0.4, "darwin": 0.6, "win32": 1.7 },
-  "cli-verify-fix-output-isolation.test.ts": { "linux": 15.2, "darwin": 23.5 },
-  "cli-verify-fix.test.ts": { "linux": 1.4, "darwin": 1.2, "win32": 0.9 },
-  "cli-workbench.test.ts": { "linux": 0.2, "darwin": 0.3, "win32": 0.2 },
-  "cli.test.ts": { "linux": 5.2, "darwin": 9.4, "win32": 10.1 },
-  "cloud-publish.test.ts": { "linux": 1.1, "darwin": 1.1, "win32": 1.3 },
-  "codeowners.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
+  "cli-skills.test.ts": { "linux": 2.7, "darwin": 2.9, "win32": 4.2 },
+  "cli-suggest-owners.test.ts": { "linux": 0.3, "darwin": 0.6, "win32": 1.8 },
+  "cli-verify-fix-output-isolation.test.ts": { "linux": 5.9, "darwin": 4.9 },
+  "cli-verify-fix.test.ts": { "linux": 0.7, "darwin": 0.6, "win32": 0.6 },
+  "cli-workbench.test.ts": { "linux": 0.2, "darwin": 0.2, "win32": 0.2 },
+  "cli.test.ts": { "linux": 5.4, "darwin": 7.9, "win32": 10.1 },
+  "cloud-publish.test.ts": { "linux": 1.1, "darwin": 0.8, "win32": 1.3 },
+  "codeowners.test.ts": { "linux": 0.1, "darwin": 0.2, "win32": 0.1 },
   "codex-dependency-pins.test.ts": {
     "linux": 0.1,
     "win32": 0.1,
     "darwin": 0.1
   },
   "codex-process-cancellation.test.ts": {
-    "linux": 4.6,
-    "darwin": 7.5,
-    "win32": 2.6
+    "linux": 4.8,
+    "darwin": 7.4,
+    "win32": 2.3
   },
-  "codex-review.test.ts": { "linux": 3.8, "darwin": 4.8, "win32": 8.5 },
+  "codex-review.test.ts": { "linux": 3.2, "darwin": 5, "win32": 9.1 },
   "command-words.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
-  "compact-diff-scan.test.ts": { "linux": 6.8, "darwin": 11.1, "win32": 26 },
-  "component-scan.test.ts": { "linux": 3.5, "darwin": 8.5, "win32": 17 },
+  "compact-diff-scan.test.ts": { "linux": 5.5, "darwin": 12.4, "win32": 25.4 },
+  "component-scan.test.ts": { "linux": 3.7, "darwin": 6.8, "win32": 16.7 },
   "config-approval-policy.test.ts": {
     "linux": 0.1,
     "darwin": 0.1,
     "win32": 0.1
   },
-  "config.test.ts": { "linux": 1.1, "darwin": 2.5, "win32": 15.1 },
+  "config.test.ts": { "linux": 1, "darwin": 1.4, "win32": 18.9 },
   "container-ci-workflow.test.ts": {
     "linux": 0.1,
     "darwin": 0.1,
     "win32": 0.1
   },
-  "container-entrypoint.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
+  "container-entrypoint.test.ts": { "linux": 0.1, "darwin": 0.2, "win32": 0.1 },
   "container-release-workflow.test.ts": {
-    "linux": 1.2,
-    "darwin": 4.1,
-    "win32": 26.5
+    "linux": 1.1,
+    "darwin": 5.6,
+    "win32": 26.4
   },
-  "continuum-findings.test.ts": { "linux": 2.6, "darwin": 3.7, "win32": 5.4 },
+  "continuum-findings.test.ts": { "linux": 2, "darwin": 3.5, "win32": 5.4 },
   "continuum-validation-provider.test.ts": {
-    "linux": 0.4,
-    "darwin": 1.1,
-    "win32": 5.4
+    "linux": 0.5,
+    "darwin": 1.4,
+    "win32": 5.7
   },
   "continuum-validation-replay.test.ts": {
     "linux": 1.4,
-    "darwin": 4.1,
-    "win32": 15.8
+    "darwin": 4.3,
+    "win32": 20.1
   },
-  "contract.property.test.ts": { "linux": 2.3, "win32": 2.3, "darwin": 2.1 },
-  "contract.test.ts": { "linux": 10.3, "darwin": 13.5, "win32": 11.7 },
+  "contract.property.test.ts": { "linux": 2.1, "win32": 2.3, "darwin": 1.8 },
+  "contract.test.ts": { "linux": 9.1, "darwin": 7.5, "win32": 12.1 },
   "cost-context.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
   "cost-model.property.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
-  "cost-node.test.ts": { "linux": 1.9, "darwin": 2.4, "win32": 2.2 },
-  "cost.test.ts": { "linux": 0.7, "darwin": 1.3, "win32": 2.7 },
+  "cost-node.test.ts": { "linux": 1.6, "darwin": 2.2, "win32": 2.8 },
+  "cost.test.ts": { "linux": 0.7, "darwin": 1.1, "win32": 1.8 },
   "coverage-presentation.test.ts": {
     "linux": 0.1,
     "darwin": 0.1,
     "win32": 0.1
   },
-  "crowdstrike-import.test.ts": { "linux": 1.4, "darwin": 1.7, "win32": 4.7 },
-  "custom-publish.test.ts": { "linux": 0.8, "darwin": 0.8, "win32": 1.2 },
+  "crowdstrike-import.test.ts": { "linux": 1.5, "darwin": 1.8, "win32": 4.7 },
+  "custom-publish.test.ts": { "linux": 0.8, "darwin": 0.7, "win32": 1.2 },
   "custom-validation-example.test.ts": {
     "linux": 0.4,
-    "darwin": 1.1,
-    "win32": 0.6
+    "darwin": 0.9,
+    "win32": 0.5
   },
-  "custom-validation.test.ts": { "linux": 16.5, "darwin": 31.7, "win32": 45.2 },
-  "dedupe-records.test.ts": { "linux": 0.8, "darwin": 0.7, "win32": 1 },
+  "custom-validation.test.ts": { "linux": 7.5, "darwin": 9.2, "win32": 24.8 },
+  "dedupe-records.test.ts": { "linux": 0.8, "darwin": 0.9, "win32": 0.9 },
   "deduplication-retry.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
   "deep-config.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
   "deep-progress.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
-  "deep-review-input.test.ts": { "linux": 3.9, "darwin": 4.6, "win32": 8.6 },
-  "deep-scan-workbench.test.ts": { "linux": 3.4, "darwin": 5.3, "win32": 9.1 },
+  "deep-review-input.test.ts": { "linux": 3.9, "darwin": 5, "win32": 8.6 },
+  "deep-scan-workbench.test.ts": { "linux": 2.8, "darwin": 6.2, "win32": 9 },
   "deep-scan-worker-recovery.test.ts": {
     "linux": 0.2,
-    "darwin": 0.2,
+    "darwin": 0.3,
     "win32": 0.3
   },
   "deep-scan-worker-shutdown.test.ts": {
     "linux": 34.5,
-    "darwin": 24.1,
-    "win32": 15.6
+    "darwin": 19.8,
+    "win32": 16.7
   },
   "dependency-advisory.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
   "dependency-attempt-store.test.ts": {
@@ -288,13 +288,13 @@
   },
   "dependency-caller-scope.test.ts": {
     "linux": 0.1,
-    "darwin": 0.1,
+    "darwin": 0.2,
     "win32": 0.7
   },
   "dependency-coordinator-recovery.test.ts": {
-    "linux": 0.4,
+    "linux": 0.3,
     "darwin": 0.5,
-    "win32": 0.8
+    "win32": 0.9
   },
   "dependency-coordinator.test.ts": {
     "linux": 0.1,
@@ -303,8 +303,8 @@
   },
   "dependency-evidence-cli.test.ts": {
     "linux": 1.2,
-    "darwin": 2.5,
-    "win32": 8.2
+    "darwin": 2.1,
+    "win32": 7.2
   },
   "dependency-evidence-sources.test.ts": {
     "linux": 0.1,
@@ -316,11 +316,11 @@
     "darwin": 0.1,
     "win32": 0.1
   },
-  "dependency-hosted.test.ts": { "linux": 1.8, "darwin": 3.8, "win32": 16.6 },
+  "dependency-hosted.test.ts": { "linux": 1.4, "darwin": 4.2, "win32": 21 },
   "dependency-investigation-workspace.test.ts": {
     "linux": 0.3,
-    "darwin": 0.5,
-    "win32": 1.1
+    "darwin": 0.3,
+    "win32": 1.2
   },
   "dependency-linked-resources.test.ts": {
     "linux": 0.1,
@@ -329,7 +329,7 @@
   },
   "dependency-report-output.test.ts": {
     "linux": 0.3,
-    "darwin": 0.3,
+    "darwin": 0.2,
     "win32": 0.3
   },
   "dependency-report-path.test.ts": {
@@ -348,9 +348,9 @@
     "win32": 0.1
   },
   "dependency-resource-native.test.ts": {
-    "linux": 2.2,
-    "darwin": 5.2,
-    "win32": 11.2
+    "linux": 2,
+    "darwin": 3.3,
+    "win32": 10.8
   },
   "dependency-review-queue.test.ts": {
     "linux": 0.1,
@@ -358,21 +358,21 @@
     "win32": 0.1
   },
   "dependency-reviewed-check.test.ts": {
-    "linux": 2.7,
-    "darwin": 10.1,
-    "win32": 38.3
+    "linux": 2.6,
+    "darwin": 9.6,
+    "win32": 49.2
   },
   "dependency-source-evidence.test.ts": {
     "linux": 0.1,
     "darwin": 0.2,
-    "win32": 0.8
+    "win32": 0.6
   },
   "dependency-source-identity.test.ts": {
     "linux": 0.1,
-    "darwin": 0.4,
-    "win32": 2.7
+    "darwin": 0.5,
+    "win32": 2.3
   },
-  "dependency-stack.test.ts": { "linux": 1.6, "darwin": 3.2, "win32": 15.8 },
+  "dependency-stack.test.ts": { "linux": 1.4, "darwin": 3.2, "win32": 15.8 },
   "dependency-version-tools.test.ts": {
     "linux": 0.1,
     "darwin": 0.1,
@@ -383,59 +383,59 @@
     "darwin": 0.1,
     "win32": 0.1
   },
-  "diff-rank-input.test.ts": { "linux": 1.5, "darwin": 4.4, "win32": 7.2 },
-  "direct-deep-scan.test.ts": { "linux": 0.2, "darwin": 0.7, "win32": 0.7 },
+  "diff-rank-input.test.ts": { "linux": 1.4, "darwin": 4.7, "win32": 8.5 },
+  "direct-deep-scan.test.ts": { "linux": 0.3, "darwin": 0.7, "win32": 0.9 },
   "effort-forwarding.test.ts": { "linux": 0.1, "darwin": 0.2, "win32": 0.2 },
   "embedding-tokenizer-build.test.ts": {
     "linux": 0.1,
-    "darwin": 0.2,
+    "darwin": 0.1,
     "win32": 0.1
   },
   "endor-findings.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
   "errors.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
   "external-findings-import.test.ts": {
-    "linux": 2.1,
-    "darwin": 2.5,
-    "win32": 4.9
+    "linux": 1.6,
+    "darwin": 3.3,
+    "win32": 6
   },
   "external-findings-local-limits.test.ts": {
-    "linux": 1.9,
-    "darwin": 2.4,
-    "win32": 3.3
+    "linux": 1.6,
+    "darwin": 1.4,
+    "win32": 3.7
   },
   "external-findings-local.test.ts": {
-    "linux": 8.3,
-    "darwin": 12.6,
+    "linux": 8.9,
+    "darwin": 14.5,
     "win32": 44.3
   },
   "external-findings-publish.test.ts": {
-    "linux": 22.2,
-    "darwin": 29.2,
-    "win32": 53.1
+    "linux": 22.7,
+    "darwin": 27.7,
+    "win32": 45.7
   },
-  "feedback.test.ts": { "linux": 0.4, "darwin": 0.3, "win32": 0.7 },
+  "feedback.test.ts": { "linux": 0.4, "darwin": 0.5, "win32": 1.1 },
   "finding-catalogue.test.ts": { "linux": 1, "darwin": 0.8, "win32": 0.7 },
   "finding-deduplication.test.ts": {
-    "linux": 0.6,
-    "darwin": 0.4,
-    "win32": 0.8
+    "linux": 0.5,
+    "darwin": 0.3,
+    "win32": 0.9
   },
-  "finding-embeddings.test.ts": { "linux": 2.6, "darwin": 3.2, "win32": 2 },
-  "finding-preview.test.ts": { "linux": 6.7, "darwin": 15.5, "win32": 46.9 },
+  "finding-embeddings.test.ts": { "linux": 2.7, "darwin": 2.4, "win32": 2.3 },
+  "finding-preview.test.ts": { "linux": 5.8, "darwin": 18.1, "win32": 42 },
   "finding-prompt.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
   "finding-workflow-integration.test.ts": {
-    "linux": 38,
-    "darwin": 67.5,
-    "win32": 61.2
+    "linux": 31.9,
+    "darwin": 52.6,
+    "win32": 58.8
   },
-  "finding-workflow.test.ts": { "linux": 2.3, "darwin": 4.1, "win32": 5 },
+  "finding-workflow.test.ts": { "linux": 2, "darwin": 3.6, "win32": 4.2 },
   "findings-client-retry.test.ts": {
     "linux": 0.1,
     "darwin": 0.1,
     "win32": 0.1
   },
-  "findings-import.test.ts": { "linux": 0.5, "darwin": 0.9, "win32": 0.8 },
-  "findings-store.test.ts": { "linux": 5.4, "darwin": 6.6, "win32": 10.7 },
+  "findings-import.test.ts": { "linux": 0.6, "darwin": 0.7, "win32": 0.6 },
+  "findings-store.test.ts": { "linux": 5.5, "darwin": 7, "win32": 11 },
   "git-remote.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
   "github-actions-example.test.ts": {
     "linux": 0.1,
@@ -450,59 +450,55 @@
   },
   "github-dependabot-local.test.ts": {
     "linux": 1.1,
-    "darwin": 1.7,
-    "win32": 2.9
+    "darwin": 1.8,
+    "win32": 3
   },
   "github-findings-local.test.ts": {
     "linux": 0.6,
     "darwin": 1.2,
-    "win32": 2.8
+    "win32": 2.7
   },
-  "github-findings.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
-  "github.test.ts": { "linux": 0.1, "darwin": 0.2, "win32": 0.2 },
-  "host-protocol-node.test.ts": { "linux": 5.1, "darwin": 5, "win32": 7.1 },
-  "hosted-remediation.test.ts": { "linux": 1.7, "darwin": 2.9, "win32": 9 },
-  "hosted-scan.test.ts": { "linux": 48.9, "darwin": 88.8, "win32": 186.5 },
-  "hosted-scanner-http.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
-  "import-scan.test.ts": { "linux": 15.1, "darwin": 28.9, "win32": 34.7 },
+  "github-findings.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.2 },
+  "github.test.ts": { "linux": 0.1, "darwin": 0.3, "win32": 0.2 },
+  "host-protocol-node.test.ts": { "linux": 5.4, "darwin": 5.9, "win32": 6.5 },
+  "hosted-remediation.test.ts": { "linux": 1.2, "darwin": 2.7, "win32": 6.9 },
+  "hosted-scan.test.ts": { "linux": 44.5, "darwin": 106.2, "win32": 183.5 },
+  "hosted-scanner-http.test.ts": { "linux": 0.1, "darwin": 0.2, "win32": 0.1 },
+  "import-scan.test.ts": { "linux": 15.5, "darwin": 27.3, "win32": 37.9 },
   "inspector-findings.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
   "inspector-repository-import.test.ts": {
     "linux": 1.6,
-    "darwin": 3,
-    "win32": 9.6
+    "darwin": 2.4,
+    "win32": 11
   },
-  "inventory-input.test.ts": { "linux": 21.1, "win32": 26.9, "darwin": 40.1 },
+  "inventory-input.test.ts": { "linux": 20.9, "win32": 29.6, "darwin": 30.5 },
   "invoice-desk-workflow.test.ts": {
-    "linux": 0.2,
-    "darwin": 0.4,
-    "win32": 0.9
+    "linux": 0.3,
+    "darwin": 0.3,
+    "win32": 0.8
   },
-  "knowledge-base.test.ts": { "linux": 1.2, "darwin": 2.3, "win32": 4.4 },
+  "knowledge-base.test.ts": { "linux": 1.7, "darwin": 1.2, "win32": 4.1 },
   "linear.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
-  "local-dedupe-routing.test.ts": { "linux": 4.4, "darwin": 5.4, "win32": 5.2 },
-  "local-dedupe.test.ts": { "linux": 22.4, "darwin": 31.5, "win32": 34.7 },
-  "local-finding-report.test.ts": { "linux": 1.1, "darwin": 1.6, "win32": 3.2 },
-  "mcp-launcher.test.ts": { "linux": 0.7, "darwin": 1.6, "win32": 35.2 },
-  "mock-scan.test.ts": { "linux": 15.8, "darwin": 28.3, "win32": 38.5 },
-  "multiscan-checkout.test.ts": { "linux": 6.9, "darwin": 19.9, "win32": 28.9 },
-  "multiscan-recovery.test.ts": {
-    "linux": 20.7,
-    "darwin": 52.6,
-    "win32": 53.7
-  },
-  "multiscan.test.ts": { "linux": 15.9, "darwin": 40.4, "win32": 43 },
+  "local-dedupe-routing.test.ts": { "linux": 4, "darwin": 4.9, "win32": 5.8 },
+  "local-dedupe.test.ts": { "linux": 24.8, "darwin": 35.5, "win32": 42.9 },
+  "local-finding-report.test.ts": { "linux": 0.9, "darwin": 1.4, "win32": 3 },
+  "mcp-launcher.test.ts": { "linux": 0.8, "darwin": 1.3, "win32": 40.3 },
+  "mock-scan.test.ts": { "linux": 13.1, "darwin": 31.3, "win32": 43.2 },
+  "multiscan-checkout.test.ts": { "linux": 7.7, "darwin": 21.2, "win32": 26.3 },
+  "multiscan-recovery.test.ts": { "linux": 21.4, "darwin": 55.6, "win32": 67 },
+  "multiscan.test.ts": { "linux": 14.7, "darwin": 41.3, "win32": 47.7 },
   "opengrep-findings-local.test.ts": {
     "linux": 0.9,
-    "darwin": 1.1,
-    "win32": 2.2
+    "darwin": 1.4,
+    "win32": 2.6
   },
   "opengrep-findings.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
-  "operation-telemetry.test.ts": { "linux": 0.9, "darwin": 2.3, "win32": 8.5 },
+  "operation-telemetry.test.ts": { "linux": 0.7, "darwin": 2, "win32": 7.8 },
   "package-provenance.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
   "package-public-content.test.ts": {
     "linux": 1.2,
-    "darwin": 1.4,
-    "win32": 1.1
+    "darwin": 1.5,
+    "win32": 1.2
   },
   "package-smoke-timeouts.test.ts": {
     "linux": 0.1,
@@ -511,44 +507,40 @@
   },
   "package-tar-entries.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
   "package-tar-listing.test.ts": {
-    "linux": 7.1,
-    "darwin": 15.7,
-    "win32": 19.8
+    "linux": 8.1,
+    "darwin": 16.5,
+    "win32": 20.2
   },
-  "patch-publication.test.ts": { "linux": 0.1, "darwin": 0.3, "win32": 0.7 },
-  "patch-risk-contract.test.ts": {
-    "linux": 26.4,
-    "darwin": 31.9,
-    "win32": 55.6
-  },
-  "patch-tui.test.ts": { "linux": 3, "darwin": 4, "win32": 6.8 },
+  "patch-publication.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
+  "patch-risk-contract.test.ts": { "linux": 4.5, "darwin": 3.4, "win32": 18.4 },
+  "patch-tui.test.ts": { "linux": 2.4, "darwin": 3, "win32": 5.9 },
   "plugin-apps.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
   "plugin-finding-detail-contract.test.ts": {
-    "linux": 0.5,
-    "darwin": 0.3,
+    "linux": 0.3,
+    "darwin": 0.2,
     "win32": 0.4
   },
-  "plugin-report-limits.test.ts": { "linux": 0.3, "darwin": 0.7, "win32": 0.4 },
-  "project-config.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.2 },
-  "provider-profile.test.ts": { "linux": 2, "darwin": 3.6, "win32": 5.8 },
+  "plugin-report-limits.test.ts": { "linux": 0.4, "darwin": 0.3, "win32": 0.6 },
+  "project-config.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
+  "provider-profile.test.ts": { "linux": 1.2, "darwin": 3.3, "win32": 3.2 },
   "publication-check.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
   "publication-events.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
   "publication-integration.test.ts": {
-    "linux": 11.2,
-    "darwin": 15.4,
-    "win32": 19
+    "linux": 10.2,
+    "darwin": 14.4,
+    "win32": 19.8
   },
-  "publication-store.test.ts": { "linux": 9.5, "darwin": 14, "win32": 20.7 },
-  "publication.test.ts": { "linux": 1, "darwin": 0.8, "win32": 1.2 },
-  "publish.test.ts": { "linux": 2.8, "darwin": 3.5, "win32": 3.1 },
+  "publication-store.test.ts": { "linux": 10, "darwin": 14, "win32": 19.6 },
+  "publication.test.ts": { "linux": 0.8, "darwin": 0.8, "win32": 1.2 },
+  "publish.test.ts": { "linux": 2.8, "darwin": 2.6, "win32": 3.2 },
   "published-install-smoke.test.ts": {
     "linux": 0.1,
     "darwin": 0.2,
     "win32": 0.3
   },
   "python-executable.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 2.1 },
-  "release-automation.test.ts": { "linux": 5.6, "darwin": 21.9, "win32": 49.4 },
-  "release-pr.test.ts": { "linux": 4.6, "darwin": 47.1, "win32": 120 },
+  "release-automation.test.ts": { "linux": 6.8, "darwin": 20.6, "win32": 49.2 },
+  "release-pr.test.ts": { "linux": 4.7, "darwin": 52.1, "win32": 105.9 },
   "release-progress-workflow.test.ts": {
     "linux": 0.1,
     "darwin": 0.1,
@@ -557,9 +549,9 @@
   "repository-findings-worktrees.test.ts": {
     "linux": 0.1,
     "darwin": 0.1,
-    "win32": 0.3
+    "win32": 0.2
   },
-  "request-metadata.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.5 },
+  "request-metadata.test.ts": { "linux": 0.2, "darwin": 0.4, "win32": 0.4 },
   "result.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
   "runtime-mcp-source-environment.test.ts": {
     "linux": 0.1,
@@ -568,25 +560,25 @@
   },
   "runtime-plugin-activation.test.ts": {
     "linux": 1,
-    "darwin": 2,
-    "win32": 9.8
+    "darwin": 2.4,
+    "win32": 9.6
   },
   "runtime-zip-descriptor.test.ts": {
-    "linux": 0.3,
-    "darwin": 0.5,
+    "linux": 0.4,
+    "darwin": 0.3,
     "win32": 0.5
   },
-  "runtime.test.ts": { "linux": 17.3, "darwin": 21.8, "win32": 30.5 },
+  "runtime.test.ts": { "linux": 17.3, "darwin": 18, "win32": 32.6 },
   "sandbox-probe.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
   "saved-continuum-assessment.test.ts": {
     "linux": 1.1,
-    "darwin": 1.3,
-    "win32": 2.3
+    "darwin": 1.6,
+    "win32": 2.9
   },
   "saved-scan-bootstrap.test.ts": {
-    "linux": 41.5,
-    "darwin": 85,
-    "win32": 93.2
+    "linux": 39,
+    "darwin": 91.6,
+    "win32": 94.5
   },
   "scan-activity.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
   "scan-comparison.property.test.ts": {
@@ -594,9 +586,13 @@
     "darwin": 0.1,
     "win32": 0.1
   },
-  "scan-comparison.test.ts": { "linux": 2.7, "darwin": 4.3, "win32": 6.5 },
-  "scan-dashboard.test.ts": { "linux": 0.6, "darwin": 0.7, "win32": 0.6 },
-  "scan-directory-identity.test.ts": { "linux": 1, "darwin": 1, "win32": 1 },
+  "scan-comparison.test.ts": { "linux": 2.8, "darwin": 4.8, "win32": 8.4 },
+  "scan-dashboard.test.ts": { "linux": 0.5, "darwin": 0.7, "win32": 0.6 },
+  "scan-directory-identity.test.ts": {
+    "linux": 1,
+    "darwin": 0.6,
+    "win32": 0.8
+  },
   "scan-execution-lock.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
   "scan-history-renderer.test.ts": {
     "linux": 0.1,
@@ -605,88 +601,88 @@
   },
   "scan-logs-node.test.ts": { "linux": 0.1, "darwin": 0.2, "win32": 0.2 },
   "scan-logs.test.ts": { "linux": 0.1, "darwin": 0.2, "win32": 0.3 },
-  "scan-matching-e2e.test.ts": { "linux": 3.3, "darwin": 6.4, "win32": 9.7 },
-  "scan-mcp-startup.test.ts": { "linux": 2, "darwin": 2.7, "win32": 4.2 },
+  "scan-matching-e2e.test.ts": { "linux": 3.9, "darwin": 7.3, "win32": 10.2 },
+  "scan-mcp-startup.test.ts": { "linux": 2.1, "darwin": 2.9, "win32": 4.4 },
   "scan-measurement.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
   "scan-owner-suggestions.test.ts": {
-    "linux": 0.2,
-    "darwin": 0.7,
-    "win32": 2.7
+    "linux": 0.1,
+    "darwin": 0.4,
+    "win32": 1.4
   },
   "scan-progress.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
-  "scan-recipe.test.ts": { "linux": 7.7, "darwin": 12.1, "win32": 22 },
-  "scan-recovery.test.ts": { "linux": 4.1, "darwin": 8.3, "win32": 12.5 },
-  "scan-resume.test.ts": { "linux": 51.1, "darwin": 110.5, "win32": 179.9 },
+  "scan-recipe.test.ts": { "linux": 7.5, "darwin": 14.5, "win32": 20.4 },
+  "scan-recovery.test.ts": { "linux": 4.3, "darwin": 8.3, "win32": 16.1 },
+  "scan-resume.test.ts": { "linux": 43.6, "darwin": 112.1, "win32": 174.7 },
   "scan-skill-paths.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
   "scanner-import-contract.test.ts": {
     "linux": 1.6,
-    "darwin": 2.6,
-    "win32": 2.7
+    "darwin": 2.5,
+    "win32": 3.3
   },
   "scanner-import.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
-  "script-entrypoints.test.ts": { "linux": 1.3, "darwin": 1.8, "win32": 1.6 },
+  "script-entrypoints.test.ts": { "linux": 1.3, "darwin": 2.4, "win32": 2.2 },
   "sdk-project-config.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
-  "sdk-scan-prompts.test.ts": { "linux": 1.4, "darwin": 2.7, "win32": 4.6 },
+  "sdk-scan-prompts.test.ts": { "linux": 1.3, "darwin": 2.8, "win32": 3.7 },
   "sealed-contract-validation.test.ts": {
-    "linux": 7.9,
-    "darwin": 5.5,
-    "win32": 7.6
+    "linux": 6.7,
+    "darwin": 5.9,
+    "win32": 8.3
   },
   "security-policy-diff.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
   "security-policy-helper.test.ts": {
-    "linux": 4.8,
-    "darwin": 4.6,
-    "win32": 10.7
+    "linux": 4.9,
+    "darwin": 5.1,
+    "win32": 12.2
   },
-  "security-policy.test.ts": { "linux": 5.4, "darwin": 10.5, "win32": 30.9 },
+  "security-policy.test.ts": { "linux": 5.2, "darwin": 6.6, "win32": 25.5 },
   "semgrep-findings-local.test.ts": {
     "linux": 2.7,
-    "darwin": 3.5,
-    "win32": 8.1
+    "darwin": 3.7,
+    "win32": 8.3
   },
   "semgrep-findings.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
   "semgrep-guardian-findings.test.ts": {
     "linux": 1.8,
-    "darwin": 2.2,
-    "win32": 4.1
+    "darwin": 2.4,
+    "win32": 4.2
   },
   "semgrep-platform-collector.test.ts": {
-    "linux": 3.9,
-    "darwin": 5.9,
-    "win32": 13.1
+    "linux": 4.4,
+    "darwin": 6.7,
+    "win32": 13.5
   },
   "semgrep-platform-normalization.test.ts": {
     "linux": 1.1,
-    "darwin": 1.8,
-    "win32": 2.7
+    "darwin": 1.6,
+    "win32": 3.4
   },
   "semgrep-platform-selection-file.test.ts": {
-    "linux": 2.1,
-    "darwin": 5.9,
-    "win32": 25
+    "linux": 2.3,
+    "darwin": 3.8,
+    "win32": 18.5
   },
   "semgrep-platform-selection.test.ts": {
     "linux": 0.1,
     "darwin": 0.1,
     "win32": 0.3
   },
-  "session-lines.test.ts": { "linux": 0.5, "darwin": 0.4, "win32": 0.5 },
+  "session-lines.test.ts": { "linux": 0.4, "darwin": 0.6, "win32": 0.5 },
   "severity-review.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
   "shell.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
-  "skeleton.test.ts": { "linux": 0.1, "darwin": 0.3, "win32": 0.8 },
-  "snyk-findings-local.test.ts": { "linux": 2.5, "darwin": 4.1, "win32": 5.7 },
+  "skeleton.test.ts": { "linux": 0.1, "darwin": 0.4, "win32": 0.7 },
+  "snyk-findings-local.test.ts": { "linux": 2.3, "darwin": 3.4, "win32": 6.5 },
   "snyk-findings.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
-  "snyk-rest-boundaries.test.ts": { "linux": 1.6, "darwin": 2.5, "win32": 5.8 },
-  "snyk-rest-findings.test.ts": { "linux": 3.1, "darwin": 3.7, "win32": 7.7 },
+  "snyk-rest-boundaries.test.ts": { "linux": 1.9, "darwin": 2.8, "win32": 5.8 },
+  "snyk-rest-findings.test.ts": { "linux": 2.6, "darwin": 4.6, "win32": 9.9 },
   "snyk-rest-response-scope.test.ts": {
-    "linux": 1.7,
-    "darwin": 2.5,
-    "win32": 4
+    "linux": 1.4,
+    "darwin": 2.3,
+    "win32": 4.2
   },
-  "snyk-rest-scm-proof.test.ts": { "linux": 1.7, "darwin": 3, "win32": 6.9 },
-  "sonar-collector.test.ts": { "linux": 1.3, "darwin": 4.2, "win32": 16.4 },
-  "sonar-findings.test.ts": { "linux": 0.3, "darwin": 0.6, "win32": 2.4 },
-  "sonar-import.test.ts": { "linux": 2.4, "darwin": 4.3, "win32": 17.4 },
+  "snyk-rest-scm-proof.test.ts": { "linux": 1.8, "darwin": 1.9, "win32": 7 },
+  "sonar-collector.test.ts": { "linux": 1.3, "darwin": 4.4, "win32": 22.5 },
+  "sonar-findings.test.ts": { "linux": 0.3, "darwin": 0.7, "win32": 2.4 },
+  "sonar-import.test.ts": { "linux": 2.7, "darwin": 5.3, "win32": 22.7 },
   "stored-finding-projection.test.ts": {
     "linux": 0.1,
     "darwin": 0.1,
@@ -697,60 +693,55 @@
     "darwin": 0.1,
     "win32": 0.1
   },
-  "suggest-owners.test.ts": { "linux": 1.2, "darwin": 5.6, "win32": 22.6 },
+  "suggest-owners.test.ts": { "linux": 1.3, "darwin": 5.7, "win32": 19.7 },
   "target-drift.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.3 },
-  "targets.test.ts": { "linux": 1.6, "darwin": 4.8, "win32": 19.3 },
-  "tenable-import.test.ts": { "linux": 0.6, "darwin": 1.1, "win32": 1.9 },
-  "tenzai-import.test.ts": { "linux": 0.6, "darwin": 0.9, "win32": 2.6 },
-  "test-reports.test.ts": { "linux": 1.6, "darwin": 2.1, "win32": 2.8 },
-  "test-shards.test.ts": { "linux": 1.6, "darwin": 1.9, "win32": 2 },
-  "test-timings.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
+  "targets.test.ts": { "linux": 1.6, "darwin": 5.5, "win32": 17.1 },
+  "tenable-import.test.ts": { "linux": 0.7, "darwin": 1.5, "win32": 2.5 },
+  "tenzai-import.test.ts": { "linux": 0.6, "darwin": 1, "win32": 2.1 },
+  "test-reports.test.ts": { "linux": 1.3, "darwin": 2.2, "win32": 3 },
+  "test-shards.test.ts": { "linux": 1.3, "darwin": 2.2, "win32": 2.2 },
+  "test-timings.test.ts": { "linux": 0.2, "darwin": 0.3, "win32": 0.3 },
   "threat-model-visualize.test.ts": {
-    "linux": 0.3,
+    "linux": 0.5,
     "darwin": 0.3,
-    "win32": 0.5
+    "win32": 0.4
   },
   "timestamps.test.ts": { "linux": 0.1, "win32": 0.1, "darwin": 0.1 },
-  "tracking-source.test.ts": { "linux": 6.2, "darwin": 5.6, "win32": 13.6 },
+  "tracking-source.test.ts": { "linux": 4.9, "darwin": 9, "win32": 13 },
   "trivy-findings-local.test.ts": {
-    "linux": 2.8,
+    "linux": 2.7,
     "darwin": 5.5,
-    "win32": 20.4
+    "win32": 18.7
   },
   "trivy-findings.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
-  "trusted-executable.test.ts": { "linux": 0.5, "darwin": 1.1, "win32": 0.3 },
-  "update-notice.test.ts": { "linux": 0.2, "darwin": 0.3, "win32": 0.9 },
+  "trusted-executable.test.ts": { "linux": 0.5, "darwin": 0.6, "win32": 0.4 },
+  "update-notice.test.ts": { "linux": 0.1, "darwin": 0.3, "win32": 0.9 },
   "validation-provider-config.test.ts": {
     "linux": 0.1,
     "darwin": 0.1,
-    "win32": 0.2
+    "win32": 0.1
   },
   "validation-provider-report.test.ts": {
     "linux": 0.1,
     "darwin": 0.1,
     "win32": 0.1
   },
-  "validation-records.test.ts": { "linux": 0.2, "darwin": 0.3, "win32": 0.2 },
+  "validation-records.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.2 },
   "veracode-findings.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
   "veracode-repository-import.test.ts": {
     "linux": 0.8,
-    "darwin": 1.4,
+    "darwin": 1.5,
     "win32": 3.2
   },
   "vertex-pricing.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
-  "windows-scan-output.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 23.8 },
-  "wiz-findings-local.test.ts": { "linux": 1.7, "darwin": 2.2, "win32": 3.2 },
-  "wiz-findings.test.ts": { "linux": 5.3, "darwin": 6.4, "win32": 6.7 },
-  "workbench-arguments.test.ts": { "linux": 0.9, "darwin": 1.4, "win32": 2.2 },
+  "windows-scan-output.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 21.3 },
+  "wiz-findings-local.test.ts": { "linux": 1.7, "darwin": 2.3, "win32": 4.1 },
+  "wiz-findings.test.ts": { "linux": 5.4, "darwin": 3.4, "win32": 7.7 },
+  "workbench-arguments.test.ts": { "linux": 1, "darwin": 1.4, "win32": 2.5 },
   "workbench-compressed-usage.test.ts": {
-    "linux": 0.4,
-    "darwin": 0.5,
-    "win32": 2
-  },
-  "workbench-node-runtime.test.ts": {
-    "linux": 0.2,
-    "darwin": 0.6,
-    "win32": 0.5
+    "linux": 2.3,
+    "darwin": 2.2,
+    "win32": 6.1
   },
   "worker-progress.property.test.ts": {
     "linux": 0.1,
@@ -758,5 +749,5 @@
     "win32": 0.1
   },
   "worker-progress.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
-  "workflow-quality.test.ts": { "linux": 0.2, "darwin": 0.8, "win32": 1.3 }
+  "workflow-quality.test.ts": { "linux": 0.2, "darwin": 0.6, "win32": 1.5 }
 }
