@@ -963,14 +963,11 @@ export async function prepareLocalImport(
     "local",
     options.provider,
   );
+  const formats = new Set([current.report?.["format"]]);
+  for (const finding of current.findings)
+    formats.add(finding.evidence?.source_data?.["format"]);
   for (const { provider, name, format } of localOnlyReaders)
-    if (
-      options.provider !== provider &&
-      (current.report?.["format"] === format ||
-        current.findings.some(
-          (row) => row.evidence?.source_data?.["format"] === format,
-        ))
-    )
+    if (options.provider !== provider && formats.has(format))
       throw new CodexSecurityError(
         `Retained ${name} evidence requires the ${provider} provider.`,
       );

@@ -55,16 +55,19 @@ export const LOCAL_ONLY_PROVIDERS = {
   tenable: {
     name: "Tenable",
     format: tenableReportFormat,
+    read: (path: string, url = "") => readTenableFindings(path, url),
     checkout: tenableSourceRepository,
   },
   crowdstrike: {
     name: "CrowdStrike",
     format: crowdstrikeReportFormat,
+    read: readCrowdStrikeFindings,
     checkout: crowdstrikeCheckout,
   },
   tenzai: {
     name: "Tenzai",
     format: tenzaiReportFormat,
+    read: (path: string, url = "") => readTenzaiFindings(path, url),
     checkout: tenzaiSourceRepository,
   },
 } as const;
@@ -228,20 +231,12 @@ export async function readExternalFindings(
   references: readonly ExternalSourceRepository[] = [],
 ): Promise<ReadExternalFindings> {
   const { provider } = options;
-  const url = options.sourceRepositoryUrl ?? "";
-  if (target === "cloud") requireCloudReader({ provider });
-  if (provider === "tenable")
-    return { findings: await readTenableFindings(path, url) };
-  if (provider === "tenzai")
-    return { findings: await readTenzaiFindings(path, url) };
-  if (provider === "crowdstrike") {
-    return {
-      findings: await readCrowdStrikeFindings(
-        path,
-        options.sourceRepositoryUrl,
-      ),
-    };
+  if (isLocalOnly(provider)) {
+    if (target === "cloud") requireCloudReader(options);
+    const { read } = LOCAL_ONLY_PROVIDERS[provider];
+    return { findings: await read(path, options.sourceRepositoryUrl) };
   }
+  const url = options.sourceRepositoryUrl ?? "";
   if (provider === "sonar") {
     const findings = await readSonarFindings(path, url, target);
     const binding = findings.report?.["repositoryUrl"];
