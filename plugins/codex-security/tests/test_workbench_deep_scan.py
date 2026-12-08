@@ -511,6 +511,25 @@ def test_heartbeat_protects_only_its_generation_from_competing_coordinators(tmp_
     assert not (deep.directory / "artifacts/02_discovery/in_scope_files.txt").exists()
 
 
+def test_a_linked_heartbeat_does_not_renew_the_expired_generation(tmp_path):
+    deep = start_target_scan(tmp_path)
+    generation = deep.claim()["deepScan"]["coordinatorGeneration"]
+    deep.expire()
+    saved = tmp_path / "saved-heartbeat.json"
+    saved.write_text(
+        json.dumps(
+            {
+                "coordinatorGeneration": generation,
+                "updatedAt": datetime.now(timezone.utc).isoformat(),
+            }
+        )
+    )
+    heartbeat = deep.directory / f"artifacts/deep_discovery/coordinator-heartbeat-{generation}.json"
+    heartbeat.parent.mkdir(parents=True, exist_ok=True)
+    heartbeat.symlink_to(saved)
+    assert deep.claim()["coordinatorDisposition"] == "adopted"
+
+
 def test_legacy_generation_with_active_worker_observes_grace_then_adopts(tmp_path: Path) -> None:
     deep = start_target_scan(tmp_path)
     deep.dispatch_discovery_worker("legacy-active", succeed=False)
@@ -621,6 +640,22 @@ def test_paused_discovery_resumes_after_restart_with_original_handoff_claim(tmp_
     assert parent["failureMessage"] is None
 
 
+def seed_interrupted_publication(tmp_path):
+    deep = start_target_scan(tmp_path)
+    deep.claim()
+    source = deep.dispatch_discovery_worker("accepted", coordinator_generation=2)
+    reducer = new_worker(deep.directory, "crashed-reducer")
+    deep.seed_legacy_reducer(reducer, [source.id])
+    deep.upsert_worker(reducer, kind="dedup", coordinator_generation=2)
+    ledger = deep.directory / "artifacts/02_discovery/candidate_ledger.jsonl"
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    snapshot = reducer.artifacts / "canonical" / ledger.name
+    snapshot.parent.mkdir()
+    snapshot.write_bytes(b"draft")
+    backup_path = ledger.with_name(f".{ledger.name}.old.backup")
+    return deep, source, reducer, ledger, snapshot, backup_path
+
+
 @pytest.mark.parametrize(
     "installed, backup, committed, expected",
     [
@@ -644,18 +679,7 @@ def test_paused_discovery_resumes_after_restart_with_original_handoff_claim(tmp_
 def test_adoption_recovers_the_ledger_selected_before_a_reducer_crash(
     tmp_path, installed, backup, committed, expected
 ):
-    deep = start_target_scan(tmp_path)
-    deep.claim()
-    source = deep.dispatch_discovery_worker("accepted", coordinator_generation=2)
-    reducer = new_worker(deep.directory, "crashed-reducer")
-    deep.seed_legacy_reducer(reducer, [source.id])
-    deep.upsert_worker(reducer, kind="dedup", coordinator_generation=2)
-    ledger = deep.directory / "artifacts/02_discovery/candidate_ledger.jsonl"
-    ledger.parent.mkdir(parents=True, exist_ok=True)
-    snapshot = reducer.artifacts / "canonical" / ledger.name
-    snapshot.parent.mkdir()
-    snapshot.write_bytes(b"draft")
-    backup_path = ledger.with_name(f".{ledger.name}.old.backup")
+    deep, source, reducer, ledger, snapshot, backup_path = seed_interrupted_publication(tmp_path)
     if backup is not None:
         backup_path.write_bytes(backup)
     if installed == "hardlink":
@@ -675,6 +699,28 @@ def test_adoption_recovers_the_ledger_selected_before_a_reducer_crash(
     else:
         assert ledger.read_bytes() == expected
     assert not backup_path.exists()
+
+
+@pytest.mark.parametrize("linked", ["directory", "snapshot", "backup", "ledger"])
+def test_adoption_preserves_the_interrupted_publication_until_its_files_are_restored(
+    tmp_path, linked
+):
+    deep, _, _, ledger, snapshot, backup = seed_interrupted_publication(tmp_path)
+    ledger.write_bytes(b"draft")
+    backup.write_bytes(b"previous")
+    files = {"directory": ledger.parent, "snapshot": snapshot, "backup": backup, "ledger": ledger}
+    entry = files[linked]
+    saved = entry.rename(tmp_path / "saved")
+    entry.symlink_to(saved, target_is_directory=saved.is_dir())
+    deep.expire()
+
+    assert "inside the scan directory" in deep.claim(check=False)["stderr"]
+    assert ledger.read_bytes() == snapshot.read_bytes() == b"draft"
+    assert backup.read_bytes() == b"previous"
+    entry.unlink()
+    saved.rename(entry)
+    assert deep.claim()["coordinatorDisposition"] == "adopted"
+    assert ledger.read_bytes() == b"previous"
 
 
 @pytest.mark.parametrize(
