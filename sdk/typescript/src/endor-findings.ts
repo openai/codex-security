@@ -7,6 +7,7 @@ import type { ExternalFindings } from "./external-findings.js";
 import { asRecord } from "./record.js";
 import {
   array,
+  locationLine,
   normalizeRecords,
   readScannerJson,
   record,
@@ -151,16 +152,7 @@ export function normalizeEndorObjects(
         );
         const path = relativePath(location["relative_path"]);
         if (path === null) return [];
-        const line = location["start_line"];
-        return [
-          {
-            path,
-            line:
-              typeof line === "number" && Number.isSafeInteger(line) && line > 0
-                ? line
-                : null,
-          },
-        ];
+        return [{ path, line: locationLine(location["start_line"]) }];
       });
       const locations = [
         ...paths
@@ -310,15 +302,7 @@ export function normalizeEndorSarif(
         const line = hasCodeLocations
           ? record(physical["region"] ?? {}, "Endor region")["startLine"]
           : null;
-        return [
-          {
-            path,
-            line:
-              typeof line === "number" && Number.isSafeInteger(line) && line > 0
-                ? line
-                : null,
-          },
-        ];
+        return [{ path, line: locationLine(line) }];
       });
       return validateExternalEvidence(
         {
