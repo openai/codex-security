@@ -11,7 +11,12 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from report_projection import code_evidence_rows, merged_root_cause
+from report_projection import (
+    CODE_EVIDENCE_KEYS,
+    code_evidence_catalogs,
+    code_evidence_rows,
+    merged_root_cause,
+)
 from workbench_constants import (
     FINDING_ATTACK_PATH_PREVIEW_BYTES,
     FINDING_CODE_EVIDENCE_LIMIT,
@@ -221,12 +226,10 @@ def merged_bounded_code_evidence(value: dict[str, Any]) -> tuple[str | None, Any
     eligible snippet per ID. Return (None, None) if both keys are absent.
     If neither value is a list, preserve the first supplied value.
     """
-    evidence_keys = [key for key in ("codeEvidence", "code_evidence") if key in value]
-    if not evidence_keys:
-        return None, None
-    catalogs = [value[key] for key in evidence_keys if isinstance(value[key], list)]
+    key = next((key for key in CODE_EVIDENCE_KEYS if key in value), None)
+    catalogs = list(code_evidence_catalogs(value))
     if not catalogs:
-        return evidence_keys[0], value[evidence_keys[0]]
+        return key, value[key] if key else None
     bounded = {}
     for item in code_evidence_rows(*catalogs):
         if not isinstance(item.get("id"), str) or not item["id"].strip():
@@ -252,7 +255,7 @@ def merged_bounded_code_evidence(value: dict[str, Any]) -> tuple[str | None, Any
         bounded[item["id"]] = evidence
         if len(bounded) >= FINDING_CODE_EVIDENCE_LIMIT:
             break
-    return evidence_keys[0], list(bounded.values())
+    return key, list(bounded.values())
 
 
 def json_size(value: Any) -> int:

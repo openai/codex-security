@@ -232,6 +232,21 @@ def _bullet_section(heading: str, items: list[str]) -> list[str]:
     return ["", heading, *(f"- {item}" for item in items)] if items else []
 
 
+CODE_EVIDENCE_KEYS = ("codeEvidence", "code_evidence")
+_EVIDENCE_REF_KEYS = ("evidenceRefs", "evidence_refs")
+
+
+def _evidence_refs(section: dict[str, Any]) -> Iterator[str]:
+    for key in _EVIDENCE_REF_KEYS:
+        yield from _string_values(section.get(key))
+
+
+def code_evidence_catalogs(section: dict[str, Any]) -> Iterator[list]:
+    for key in CODE_EVIDENCE_KEYS:
+        if isinstance(catalog := section.get(key), list):
+            yield catalog
+
+
 def code_evidence_rows(*catalogs: Any) -> Iterator[dict[str, Any]]:
     """Yield evidence objects with nonblank code in their original order."""
     for items in catalogs:
@@ -241,7 +256,7 @@ def code_evidence_rows(*catalogs: Any) -> Iterator[dict[str, Any]]:
 
 def embedded_code_evidence(section: dict[str, Any]) -> Iterator[dict[str, Any]]:
     """Collect code evidence from both supported field spellings."""
-    return code_evidence_rows(section.get("codeEvidence"), section.get("code_evidence"))
+    return code_evidence_rows(*code_evidence_catalogs(section))
 
 
 def _code_evidence_catalog(finding: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -257,12 +272,7 @@ def _section_code_evidence(
 ) -> list[dict[str, Any]]:
     unique: dict[tuple[str, str], dict[str, Any]] = {}
     for section in sections:
-        referenced = (
-            catalog[ref]
-            for key in ("evidenceRefs", "evidence_refs")
-            for ref in _string_values(section.get(key))
-            if ref in catalog
-        )
+        referenced = (catalog[ref] for ref in _evidence_refs(section) if ref in catalog)
         for item in chain(referenced, embedded_code_evidence(section)):
             unique.setdefault((str(item.get("id", "")), item["code"]), item)
     return list(unique.values())
@@ -299,13 +309,7 @@ def merged_root_cause(value: dict[str, Any]) -> tuple[str | None, Any]:
     }
     for detail in details:
         for field, item in detail.items():
-            if field in (
-                "evidenceRefs",
-                "evidence_refs",
-                "codeEvidence",
-                "code_evidence",
-                "language",
-            ):
+            if field in CODE_EVIDENCE_KEYS or field in _EVIDENCE_REF_KEYS or field == "language":
                 continue
             if field in text_fields and (not isinstance(item, str) or not item.strip()):
                 continue
@@ -313,22 +317,13 @@ def merged_root_cause(value: dict[str, Any]) -> tuple[str | None, Any]:
             if current in (None, "", [], {}) or (isinstance(current, str) and not current.strip()):
                 merged[field] = item
 
-    evidence_values = [
-        detail[field]
-        for detail in details
-        for field in ("evidenceRefs", "evidence_refs")
-        if field in detail
-    ]
-    if evidence_values:
+    if any(key in detail for detail in details for key in _EVIDENCE_REF_KEYS):
         merged["evidenceRefs"] = list(
-            dict.fromkeys(item for evidence in evidence_values for item in _string_values(evidence))
+            dict.fromkeys(ref for detail in details for ref in _evidence_refs(detail))
         )
 
     embedded_evidence = [
-        item
-        for detail in details
-        for field in ("codeEvidence", "code_evidence")
-        for item in (detail.get(field, []) if isinstance(detail.get(field), list) else [])
+        item for detail in details for catalog in code_evidence_catalogs(detail) for item in catalog
     ]
     if embedded_evidence:
         merged["codeEvidence"] = embedded_evidence
