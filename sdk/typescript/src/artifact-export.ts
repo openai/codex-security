@@ -4,7 +4,7 @@ import { realpath as callbackRealpath } from "node:fs";
 import { lstat, realpath } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { Writable as NodeWritable } from "node:stream";
-import { pipeline } from "node:stream/promises";
+import { finished, pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
 import type { JsonObject } from "./config.js";
 import { resolveConfigPath } from "./config-path.js";
@@ -178,16 +178,13 @@ export async function runArtifactHelper(
   invocation.stderr.on("data", (chunk: string) => {
     stderr = `${stderr}${chunk}`.slice(-64 * 1024);
   });
-  const stopHelper = () => {
-    if (!invocation.killed) invocation.kill();
-  };
   const forwarded =
     options.output === undefined
       ? (async () => {
           invocation.stdout.setEncoding("utf8");
           for await (const chunk of invocation.stdout) stdout += chunk;
         })()
-      : writeArtifactOutput(options.output, invocation.stdout, stopHelper);
+      : writeArtifactOutput(options.output, invocation.stdout);
   let status: number;
   try {
     [status] = await Promise.all([
@@ -201,7 +198,7 @@ export async function runArtifactHelper(
     ]);
   } catch (error) {
     invocation.stdout.destroy();
-    stopHelper();
+    invocation.kill();
     throw error;
   }
   if (status !== 0) {
@@ -479,7 +476,6 @@ export async function exportArtifact(
 export async function writeArtifactOutput(
   output: ArtifactOutput,
   value: string | Uint8Array | AsyncIterable<Uint8Array>,
-  stopProducer?: () => void,
 ): Promise<void> {
   const destination = new NodeWritable({
     write(chunk, _encoding, callback) {
@@ -503,16 +499,18 @@ export async function writeArtifactOutput(
   const forwardError = (error: Error): void => {
     destination.destroy(error);
   };
-  // Pipeline teardown can wait for the producer to close its stdout pipe.
-  if (stopProducer) destination.once("error", stopProducer);
   if (output instanceof NodeWritable) output.once("error", forwardError);
   try {
-    await pipeline(
+    const source =
       typeof value === "string" || value instanceof Uint8Array
         ? [value]
-        : value,
-      destination,
-    );
+        : value;
+    // An exporter may wait for the destination before producing another chunk.
+    // Observe write failures before pipeline waits for the source to close.
+    await Promise.all([
+      finished(destination, { cleanup: true }),
+      pipeline(source, destination),
+    ]);
   } finally {
     if (output instanceof NodeWritable) {
       output.removeListener("error", forwardError);

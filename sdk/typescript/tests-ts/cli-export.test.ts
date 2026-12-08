@@ -525,9 +525,12 @@ describe("CLI", () => {
     );
   });
 
-  test("stops the producer before closing its pipe after a failed write", async () => {
-    const pipe = new PassThrough();
-    const destroyedWhenStopped: boolean[] = [];
+  test("reports a failed write while the producer's pipe is still closing", async () => {
+    const pipe = new PassThrough({
+      destroy(error, done) {
+        setImmediate(() => done(error));
+      },
+    });
     pipe.write("A");
     const failure = new Error("destination closed");
     const output = new Writable({
@@ -535,13 +538,8 @@ describe("CLI", () => {
         setImmediate(() => done(failure));
       },
     });
-    await expect(
-      writeArtifactOutput(output, pipe, () =>
-        destroyedWhenStopped.push(pipe.destroyed),
-      ),
-    ).rejects.toBe(failure);
-    expect(destroyedWhenStopped).toEqual([false]);
-    expect(pipe.destroyed).toBe(true);
+    await expect(writeArtifactOutput(output, pipe)).rejects.toBe(failure);
+    expect(pipe.closed).toBe(false);
   });
 
   test.each([
