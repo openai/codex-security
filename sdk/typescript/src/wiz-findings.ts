@@ -334,42 +334,54 @@ function records(payload: unknown): FindingInput {
       "Wiz repository inventory has another page. Finish the selected inventory before publishing.",
     );
   if (Array.isArray(inventory?.["nodes"])) {
-    // Resolve all platform hints before comparing URLs. A later GITHUB row
-    // can make a case variant of an earlier URL equivalent.
-    const entries = [];
-    for (const entry of inventory["nodes"]) {
+    const entries = inventory["nodes"].flatMap((entry) => {
       const node = asRecord(entry);
       const repository = asRecord(node?.["repository"]);
       const id = text(repository?.["id"]);
       const url = text(repository?.["url"]);
-      if (!id || !url) continue;
-      entries.push({ id, url });
-      const name = text(repository?.["name"]);
-      const platform = text(node?.["platform"]);
-      const previous = repositories.get(id);
-      if (previous?.platform && platform && previous.platform !== platform)
+      return id && url
+        ? [
+            {
+              id,
+              name: text(repository?.["name"]),
+              url,
+              platform: text(node?.["platform"]),
+            },
+          ]
+        : [];
+    });
+    // Resolve provider hints before comparing URLs, so duplicate row order cannot
+    // discard a known platform or reject a case variant before its GITHUB hint.
+    for (const entry of entries) {
+      const previous = repositories.get(entry.id);
+      if (
+        previous?.platform &&
+        entry.platform &&
+        previous.platform !== entry.platform
+      )
         throw new Error(
-          `Repository inventory contains conflicting platforms for ${JSON.stringify(id)}.`,
+          `Repository inventory contains conflicting platforms for ${JSON.stringify(entry.id)}.`,
         );
-      // Choose stable aliases regardless of export order.
-      repositories.set(id, {
-        id,
-        url: previous && previous.url < url ? previous.url : url,
+      repositories.set(entry.id, {
+        ...entry,
+        // Equivalent inventory aliases must produce the same evidence when the
+        // export reorders its rows. Keep a stable supplied URL and nonempty name.
+        url: previous && previous.url < entry.url ? previous.url : entry.url,
         name:
-          previous?.name && (!name || previous.name < name)
+          previous?.name && (!entry.name || previous.name < entry.name)
             ? previous.name
-            : name,
-        platform: platform ?? previous?.platform ?? null,
+            : entry.name,
+        platform: entry.platform ?? previous?.platform ?? null,
       });
     }
-    for (const { id, url } of entries) {
-      const resolved = repositories.get(id)!;
+    for (const entry of entries) {
+      const resolved = repositories.get(entry.id)!;
       if (
-        inventoryRepositoryUrlKey(url, resolved.platform) !==
+        inventoryRepositoryUrlKey(entry.url, resolved.platform) !==
         inventoryRepositoryUrlKey(resolved.url, resolved.platform)
       )
         throw new Error(
-          `Repository inventory contains conflicting URLs for ${JSON.stringify(id)}.`,
+          `Repository inventory contains conflicting URLs for ${JSON.stringify(entry.id)}.`,
         );
     }
   }
