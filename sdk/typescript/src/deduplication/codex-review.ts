@@ -44,9 +44,9 @@ import {
   missingSubmissionPrompt,
   sourceReviewInstructions,
 } from "./deduplication-prompts.js";
-import { retryDelay, waitForRetry } from "./retry.js";
+import { isRetryableHttpStatus, retryDelay, waitForRetry } from "./retry.js";
 import type { DeduplicationReviewRequest } from "./review.js";
-import { isReviewRefusal } from "./refusal.js";
+import { isReviewRefusal, transportErrorVariants } from "./refusal.js";
 import {
   emitDiagnostic,
   type DeduplicationDiagnosticObserver,
@@ -130,23 +130,18 @@ function transientCodexError(info: unknown): boolean {
     info === "usageLimitExceeded" ||
     info === "rateLimitExceeded" ||
     info === "serverOverloaded" ||
+    info === "policyCapacityUnavailable" ||
     info === "internalServerError"
   )
     return true;
   if (info === null || typeof info !== "object") return false;
-  for (const variant of [
-    "httpConnectionFailed",
-    "responseStreamConnectionFailed",
-    "responseStreamDisconnected",
-    "responseTooManyFailedAttempts",
-  ]) {
+  for (const variant of transportErrorVariants) {
     const detail = (info as Record<string, unknown>)[variant];
     if (detail === null || typeof detail !== "object") continue;
     const status = (detail as { httpStatusCode?: unknown }).httpStatusCode;
     return (
       status === null ||
-      (typeof status === "number" &&
-        [408, 429, 500, 502, 503, 504].includes(status))
+      (typeof status === "number" && isRetryableHttpStatus(status))
     );
   }
   return false;

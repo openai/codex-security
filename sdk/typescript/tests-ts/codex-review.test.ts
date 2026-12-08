@@ -407,6 +407,13 @@ test.each([
     ] as const;
   }),
   [
+    "unavailable flex capacity",
+    failedTurn(flagged, "flexUnavailable"),
+    "model",
+    modelReason,
+    flagged,
+  ],
+  [
     "unknown model error",
     failedTurn("Unknown failure", "other"),
     "model",
@@ -443,6 +450,10 @@ test.each([
     failedTurn("Rate limit exceeded", "usageLimitExceeded"),
   ],
   ["rateLimitExceeded", failedTurn("Rate limit reached", "rateLimitExceeded")],
+  [
+    "policyCapacityUnavailable",
+    failedTurn(flagged, "policyCapacityUnavailable"),
+  ],
   [
     "serverOverloaded",
     failedTurn("Selected model is at capacity.", "serverOverloaded"),
@@ -496,6 +507,11 @@ test.each([
     "missing submissions",
     { turns: [textOnly, outageTurn] },
     failure("no-submission", 6, noVerdict + ".", noVerdict),
+  ],
+  [
+    "restricted capacity on request",
+    failedRequest(flagged, "policyCapacityUnavailable"),
+    failure("transport", 3, rejected, flagged),
   ],
   [
     "turn errors",

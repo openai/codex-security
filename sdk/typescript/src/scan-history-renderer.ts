@@ -2,6 +2,7 @@ import { basename, relative } from "node:path";
 import stringWidth from "string-width";
 import { cliShellLabel, quoteCliPath } from "./cli-argument.js";
 import { fitCell, graphemes } from "./terminal-columns.js";
+import { asRecord } from "./record.js";
 import type { JsonObject } from "./config.js";
 import {
   formatCoverageScopeParts,
@@ -58,6 +59,18 @@ function findingSeverity(finding: JsonObject): string {
   return clean(
     typeof severity === "string" ? severity : (severity as JsonObject)["level"],
   ).toUpperCase();
+}
+
+export function savedScanTimestamps(scan: JsonObject) {
+  const { startedAt, finishedAt: finish } = asRecord(scan["lifecycle"]) ?? {};
+  const start = typeof startedAt === "string" ? startedAt : scan["startedAt"];
+  const updated = scan["updatedAt"];
+  const times: [string, string][] = [];
+  if (typeof start === "string") times.push(["started", start]);
+  if (typeof finish === "string") times.push(["finished", finish]);
+  if (typeof updated === "string" && updated !== start && updated !== finish)
+    times.push(["updated", updated]);
+  return times;
 }
 
 export function renderScanHistory(
@@ -208,10 +221,17 @@ export function renderScanHistory(
     const latest = scans.find(
       (scan) => (scan["progress"] as JsonObject)["status"] === "complete",
     )?.["findingCount"];
+    const repositoryPaths = new Set(
+      scans.map((scan) => String(scan["targetPath"])),
+    );
     const multipleRepositories =
-      options.repository === undefined &&
-      new Set(scans.map((scan) => scan["targetPath"])).size > 1;
+      options.repository === undefined && repositoryPaths.size > 1;
     const wide = width >= (multipleRepositories ? 97 : 80);
+    const repositoryLabel = (path: string): string => {
+      const name = basename(clean(path));
+      return wide && multipleRepositories ? fitCell(name, 18, "") : name;
+    };
+    const repositoriesByLabel = Map.groupBy(repositoryPaths, repositoryLabel);
     lines.push(
       `  ${strong(clean(repository))}  ${accent("·")}  ${scans.length} ${scans.length === 1 ? "scan" : "scans"}${latest === undefined ? "" : `  ${accent("·")}  latest: ${clean(latest)} finding${latest === 1 ? "" : "s"}`}`,
       "",
@@ -231,20 +251,25 @@ export function renderScanHistory(
       );
       const started = clean(scan["startedAt"]).slice(0, 10);
       const findings = clean(scan["findingCount"]);
-      const scanRepository = basename(clean(scan["targetPath"]));
+      const repositoryPath = String(scan["targetPath"]);
+      const label = repositoryLabel(repositoryPath);
+      const ambiguous = repositoriesByLabel.get(label)!.length > 1;
       if (wide) {
         lines.push(
-          `  ${clean(scan["scanId"]).padEnd(36)} ${started.padEnd(10)} ${clean(scan["mode"]).padEnd(8)}${multipleRepositories ? ` ${fitCell(scanRepository, 18, "")}` : ""} ${findings.padEnd(8)} ${statusLabel}`,
+          `  ${clean(scan["scanId"]).padEnd(36)} ${started.padEnd(10)} ${clean(scan["mode"]).padEnd(8)}${multipleRepositories ? ` ${label}` : ""} ${findings.padEnd(8)} ${statusLabel}`,
         );
+        if (ambiguous) wrap([repositoryPath], 4);
       } else {
         lines.push(`  ${clean(scan["scanId"])}`);
         const separator = `  ${accent("·")}  `;
         const summary = `${findings} finding${scan["findingCount"] === 1 ? "" : "s"}${separator}${statusLabel}`;
-        const location = multipleRepositories
-          ? `${scanRepository}${separator}`
-          : "";
+        const scanRepository = ambiguous ? clean(repositoryPath) : label;
+        const location =
+          multipleRepositories || ambiguous
+            ? `${scanRepository}${separator}`
+            : "";
         const line = `    ${started}${separator}${location}${summary}`;
-        if (multipleRepositories && stringWidth(line) > width) {
+        if (location && stringWidth(line) > width) {
           lines.push(`    ${started}${separator}${summary}`);
           wrap([scanRepository], 4);
         } else {
@@ -301,11 +326,8 @@ export function renderScanHistory(
       `  ${strong(clean(basename(result["targetPath"] as string)))}  ${accent("·")}  ${clean(result["scanId"])}`,
       `  ${paint(`${status === "complete" ? "✓" : "●"} ${status.toUpperCase()}`, statusColor)}  ${accent("·")}  ${clean(result["mode"])}`,
     );
-    if (typeof result["startedAt"] === "string") {
-      lines.push(`  ${strong("STARTED")}  ${clean(result["startedAt"])}`);
-    } else if (typeof result["updatedAt"] === "string") {
-      lines.push(`  ${strong("UPDATED")}  ${clean(result["updatedAt"])}`);
-    }
+    for (const [label, time] of savedScanTimestamps(result))
+      lines.push(`  ${strong(label.toUpperCase())}  ${clean(time)}`);
     const canonicalCoverage = result["coverage"] as
       | (CoverageSummary & {
           deferredReview?: { reason: string; paths: string[] }[];
