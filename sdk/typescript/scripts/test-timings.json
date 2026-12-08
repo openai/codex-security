@@ -39,11 +39,6 @@
     "darwin": 1.4,
     "win32": 16.7
   },
-  "api-environment.test.ts": {
-    "linux": 0.1,
-    "darwin": 0.1,
-    "win32": 0.1
-  },
   "api-events.test.ts": {
     "linux": 9,
     "darwin": 10.3,
