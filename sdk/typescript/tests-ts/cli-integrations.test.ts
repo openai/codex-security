@@ -269,12 +269,16 @@ describe("integration command dispatch", () => {
     const profile = join(temp.path, "custom-profile");
     const { home, run } = await isolatedCli(temp.path, { CODEX_HOME: profile });
     await mkdir(profile);
-    const result = await run("mcp", "add", "--json");
+    const httpsUrl = "hTtPs://mcp.example.invalid/MCP?mode=ReadOnly";
+    const result = await run("mcp", "add", "--command", httpsUrl, "--json");
     expect(result.status, result.stderr).toBe(0);
     expect(JSON.parse(result.stdout).agents).toEqual(["Codex"]);
-    expect(await readFile(join(profile, "config.toml"), "utf8")).toContain(
-      "mcp_servers.codex-security",
+    const config = Bun.TOML.parse(
+      await readFile(join(profile, "config.toml"), "utf8"),
     );
+    expect(config).toMatchObject({
+      mcp_servers: { "codex-security": { url: httpsUrl } },
+    });
     expect(await readdir(home)).toEqual([]);
   });
 
@@ -298,7 +302,13 @@ describe("integration command dispatch", () => {
     await writeFile(server, "");
     await writeFile(`${server} --mcp`, "");
     const args = ["--mcp", "", "two words", "--json", "one=two"];
+    const httpUrl = "HTTP://mcp.example.invalid/MCP?mode=ReadOnly";
+    const nonAsciiScheme = "httpſ://mcp.example.invalid";
     for (const [launcher, expected] of [
+      // Re-register the command entry produced by older versions for this URL.
+      [[`--exec=${httpUrl}`], { command: httpUrl, args: [] }],
+      [[`--command=${httpUrl}`], { url: httpUrl }],
+      [[`--command=${nonAsciiScheme}`], { command: nonAsciiScheme, args: [] }],
       [
         ["--exec", executable, ...args.map((value) => `--arg=${value}`)],
         { command: executable, args },
