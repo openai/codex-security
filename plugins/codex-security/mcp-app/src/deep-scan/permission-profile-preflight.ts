@@ -186,9 +186,7 @@ async function readParentRollout(
 ) {
   let position = 0;
   let context: JsonRecord | undefined;
-  let finished = false;
-  let refusal: string | undefined;
-  let pending: Promise<void> | undefined;
+  let outcome: Promise<string | undefined> | undefined;
 
   async function refresh(initial = false) {
     const input = createReadStream(path, { start: position, encoding: "utf8" });
@@ -213,15 +211,9 @@ async function readParentRollout(
           if (!watchRefusal) return;
         }
         if (!watchRefusal || entry?.type !== "event_msg") continue;
-        if (
-          payload.type === "task_complete" ||
-          payload.type === "turn_aborted"
-        ) {
-          if (payload.type === "task_complete")
-            refusal = parentPolicyRefusal(payload.error);
-          finished = true;
-          return;
-        }
+        if (payload.type === "task_complete")
+          return parentPolicyRefusal(payload.error);
+        if (payload.type === "turn_aborted") return;
       }
       // Retry a partial tail, but keep inspecting records after a damaged line.
       if (!incomplete) position += input.bytesRead;
@@ -231,23 +223,17 @@ async function readParentRollout(
       lines.close();
       input.destroy();
     }
+    // Share reads across workers. Only terminal records keep a cached outcome.
+    outcome = undefined;
   }
 
-  await refresh(true);
-  async function readRefusal() {
-    if (!finished) {
-      pending ??= refresh().finally(() => {
-        pending = undefined;
-      });
-      await pending;
-    }
-    return refusal;
-  }
+  outcome = refresh(true);
+  await outcome;
   const program = context?.cyber_access_program;
   return {
     cyberAccessProgram:
       typeof program === "string" ? (program as CyberAccessProgram) : undefined,
-    readRefusal: watchRefusal ? readRefusal : undefined,
+    readRefusal: watchRefusal ? () => (outcome ??= refresh()) : undefined,
   };
 }
 

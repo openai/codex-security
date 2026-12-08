@@ -453,8 +453,6 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         request.kind === "compare"
           ? request.prompt
           : await fs.readFile(request.promptPath, "utf8");
-      const refusal = await this.readParentRefusal?.();
-      if (refusal) throw new DeepScanNonRetryableError(refusal);
       const codexOptions = {
         codexPathOverride: executablePathForSpawn(executable.path),
         env: childEnv,
@@ -503,6 +501,8 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
       }
 
       try {
+        const refusal = await this.readParentRefusal?.();
+        if (refusal) throw new DeepScanNonRetryableError(refusal);
         // Detect updates during preflight before starting a fresh or resumed worker.
         await verifyBoundCodexExecutable(executable, controller.signal);
         const { events } = await thread.runStreamed(input, {
