@@ -165,7 +165,7 @@ import {
   resolveScannerDefaults,
   resolveScannerRepository,
 } from "./scanner-defaults.js";
-import { prepareStoredFindingsPublication } from "./stored-findings-publication.js";
+import { prepareStoredImportPublication } from "./stored-findings-publication.js";
 import { prepareLocalExternalImport } from "./external-findings-import.js";
 import { continuumRowErrors } from "./private-finding-import.js";
 import {
@@ -4443,6 +4443,7 @@ export async function main(
   });
   function findingsCommand(verb: "import" | "upload", collector?: string) {
     const local = verb === "import";
+    const file = z.string().describe("Saved scanner report.");
     return Cli.command({
       description: local
         ? "Save scanner evidence locally without contacting Cloud."
@@ -4476,16 +4477,7 @@ export async function main(
         ? "Preview with --dry-run. Use findings imports to find a saved batch for upload."
         : "Preview the account, repository and visibility with --dry-run. Use --import-id from the original checkout to upload a saved batch.",
       destructive: true,
-      args: z.object({
-        file: z
-          .string()
-          .optional()
-          .describe(
-            local
-              ? "Saved scanner report."
-              : "Saved scanner report. Omit when using --import-id.",
-          ),
-      }),
+      args: z.object({ file: local ? file : file.optional() }),
       options: z.object({
         repository: local
           ? optionValue("--repository")
@@ -4690,30 +4682,11 @@ export async function main(
                 throw new CodexSecurityError(
                   "--import-id cannot be combined with a file, --provider, --source-key or reader options.",
                 );
-              const { groups, excluded } =
-                await prepareStoredFindingsPublication(
-                  { repository: directory, importId },
-                  { repository: await resolveRepository() },
-                  cloudDependencies,
-                );
-              const [group] = groups;
-              if (!group)
-                throw new NoPublishableFindingsError({
-                  read: excluded.length,
-                  findings: [],
-                  excluded: excluded.map(
-                    ({ sourceFindingId, reason }, index) => ({
-                      position: index + 1,
-                      source_finding_id: sourceFindingId,
-                      reason,
-                    }),
-                  ),
-                });
-              // An import ID pins one provider and source key in one checkout.
-              if (groups.length !== 1)
-                throw new CodexSecurityError(
-                  "A saved import must contain exactly one source.",
-                );
+              const group = await prepareStoredImportPublication(
+                { repository: directory, importId },
+                { repository: await resolveRepository() },
+                cloudDependencies,
+              );
               prepared = {
                 preview: group.preview,
                 publish: () => group.publish(group.reviewId),

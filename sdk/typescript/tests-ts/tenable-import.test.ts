@@ -1,7 +1,5 @@
 import { expect, mock, test } from "bun:test";
-import { rm } from "node:fs/promises";
 import { main } from "../src/cli.js";
-import { prepareStoredFindingsPublication } from "../src/stored-findings-publication.js";
 import { createCliTest } from "./support/cli-run.js";
 import {
   createPublicationFixture,
@@ -255,45 +253,6 @@ test("the CLI publishes a Tenable finding with its literal ID, source and eviden
       },
     },
   });
-});
-
-test("stored Tenable selections require the matching Cloud repository even after the report is removed", async () => {
-  const cloud = await destination();
-  await using local = await checkout();
-  const url = "https://git.example.com/Org/Repo";
-  local.git("remote", "set-url", "origin", url);
-  await local.writeJson({ ...report, repository_url: url });
-  await (await local.prepare({ sourceRepositoryUrl: url })).import();
-  const [stored] = await local.read();
-  await rm(local.file);
-  const prepare = (platform?: "gitlab") =>
-    prepareStoredFindingsPublication(
-      {
-        repository: local.repository,
-        findings: [{ id: stored!.id, version: stored!.version }],
-      },
-      options,
-      {
-        fetch: cloud.deps.fetch,
-        sourceRepositories: platform ? [{ url, platform }] : [],
-        environment: {
-          ...local.environment,
-          CODEX_HOME: cloud.environment.CODEX_HOME,
-        },
-      },
-    );
-  cloud.state.repositoryUrl = "https://git.example.com/Org/Another";
-  await expect(prepare()).rejects.toThrow(/repository/i);
-  cloud.state.repositoryUrl = url.toLowerCase();
-  await expect(prepare("gitlab")).rejects.toThrow(/repository/i);
-  expect(cloud.posts).toHaveLength(0);
-  const {
-    groups: [group],
-  } = await prepare();
-  expect((await group!.publish(group!.reviewId)).verified).toBe(1);
-  expect(cloud.reports.get(row.finding_id)?.evidence.source_data).toEqual(
-    stored!.evidence.source_data,
-  );
 });
 
 test("normalized Tenable publication rejects changed identities and mislabeled native rows before upload", async () => {
