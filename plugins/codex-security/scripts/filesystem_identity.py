@@ -3,33 +3,32 @@
 from __future__ import annotations
 
 import argparse
-import ctypes
 import os
-import struct
 import sys
 from pathlib import Path
+
+if sys.platform == "darwin":
+    import struct
+    from ctypes import CDLL, c_char_p, c_size_t, c_ulong, c_void_p, create_string_buffer
+
+    _getattrlist = CDLL(None).getattrlist
+    _getattrlist.argtypes = (c_char_p, c_char_p, c_void_p, c_size_t, c_ulong)
+    # <sys/attr.h>: five bitmaps. ATTR_VOL_INFO makes ATTR_CMN_CRTIME refer
+    # to the volume's creation time. Also request ATTR_VOL_UUID.
+    _volume_attrs = struct.pack("=HH5I", 5, 0, 0x00000200, 0x80000000 | 0x00040000, 0, 0, 0)
+    _volume_reply = struct.Struct("=Iqq16s")  # byte count, timespec, uuid_t
+else:
+    _getattrlist = None
 
 
 def volume_identity(path: Path) -> tuple[str, int] | None:
     """Read the UUID and creation time in nanoseconds of the macOS volume containing path."""
-    if sys.platform != "darwin":
+    if _getattrlist is None:
         return None
-    # With ATTR_VOL_INFO, ATTR_CMN_CRTIME requests the volume's own creation time.
-    creation_time = 0x00000200
-    volume_attrs = 0x80000000 | 0x00040000  # ATTR_VOL_INFO | ATTR_VOL_UUID
-    # struct attrlist in <sys/attr.h> has a bitmap count, a reserved field,
-    # then common, volume, directory, file and fork attribute masks.
-    attrs = struct.pack("=HH5I", 5, 0, creation_time, volume_attrs, 0, 0, 0)
-    reply = struct.Struct("=Iqq16s")  # byte count, timespec, uuid_t
-    buffer = ctypes.create_string_buffer(reply.size)
-    try:
-        status = ctypes.CDLL(None).getattrlist(
-            os.fsencode(path), attrs, buffer, ctypes.c_size_t(reply.size), ctypes.c_ulong(0)
-        )
-    except (AttributeError, OSError):
-        return None
-    length, seconds, nanos, uuid = reply.unpack(buffer)
-    if status != 0 or length != reply.size or not any(uuid):
+    buffer = create_string_buffer(_volume_reply.size)
+    status = _getattrlist(os.fsencode(path), _volume_attrs, buffer, _volume_reply.size, 0)
+    length, seconds, nanos, uuid = _volume_reply.unpack(buffer)
+    if status != 0 or length != _volume_reply.size or not any(uuid):
         return None
     if seconds <= 0 or not 0 <= nanos < 1_000_000_000:
         return None

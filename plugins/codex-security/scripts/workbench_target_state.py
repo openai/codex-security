@@ -16,6 +16,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from decimal import Decimal
 from fractions import Fraction
+from functools import cache
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -315,11 +316,9 @@ def _repository_identity_details(
             previous_device = device
             previous_value, value = value, digest(3, common_uuid, objects[0])
             if common == objects:
-                digests = {device: previous_value}
+                legacy_digest = cache(digest)
                 for generation, saved_device in legacy_scans:
-                    if saved_device not in digests:
-                        digests[saved_device] = digest(2, saved_device, saved_device)
-                    if digests[saved_device] == generation:
+                    if legacy_digest(2, saved_device, saved_device) == generation:
                         previous_value, previous_device = generation, saved_device
                         break
     return GitRepositoryIdentity(
