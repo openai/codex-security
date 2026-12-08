@@ -28,7 +28,7 @@ async function client() {
 }
 
 test.each(["validate", "patch"] as const)(
-  "%s reserves its operation before serializing a finding",
+  "%s reserves its operation and reads the finding once for serialization",
   async (method) => {
     await using security = await client();
     const gate = Promise.withResolvers<void>();
@@ -42,20 +42,25 @@ test.each(["validate", "patch"] as const)(
     );
     let nested: Promise<unknown> | undefined;
     let pending: Promise<unknown> | undefined;
+    let reads = 0;
     try {
       pending = security[method]({
         repositoryPath: "/synthetic-outer-never-read",
-        finding: {
-          toJSON() {
-            nested = security[method === "validate" ? "patch" : "validate"]({
-              repositoryPath: "/synthetic-inner-never-read",
-              finding: "Synthetic finding",
-            });
-            return { title: "Synthetic outer finding" };
-          },
+        get finding() {
+          reads++;
+          return {
+            toJSON() {
+              nested = security[method === "validate" ? "patch" : "validate"]({
+                repositoryPath: "/synthetic-inner-never-read",
+                finding: "Synthetic finding",
+              });
+              return { title: "Synthetic outer finding" };
+            },
+          };
         },
       });
       expect(nested).toBeDefined();
+      expect(reads).toBe(1);
       expect(normalize).toHaveBeenCalledTimes(1);
       await expect(nested!).rejects.toThrow(busy);
       let closed = false;

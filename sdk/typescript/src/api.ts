@@ -1044,9 +1044,9 @@ export class CodexSecurity {
 
   async #validate(options: ValidationOptions): Promise<ValidationResult> {
     const signal = this.#operationSignal(options.signal);
-    if (options.validationProvider !== undefined) {
+    const configured = options.validationProvider;
+    if (configured !== undefined) {
       throwIfAborted(signal);
-      const configured = options.validationProvider;
       const provider: ValidationProvider =
         typeof (configured as { validate?: unknown }).validate === "function"
           ? (configured as ValidationProvider)
@@ -1056,9 +1056,7 @@ export class CodexSecurity {
       let assessment: ValidationProviderAssessment;
       try {
         assessment = await provider.validate(
-          typeof options.finding === "string"
-            ? options.finding
-            : (options.finding as Record<string, unknown>),
+          options.finding as string | Record<string, unknown>,
           {
             repositoryPath: options.repositoryPath,
             signal,
@@ -1569,14 +1567,11 @@ export class CodexSecurity {
     };
     try {
       throwIfPatchAborted(signal);
+      const input = options.finding;
       const finding =
-        typeof options.finding === "string"
-          ? standaloneFindingForPrompt(
-              standaloneRemediationText(options.finding),
-            )
-          : standaloneRemediationText(
-              standaloneFindingForPrompt(options.finding),
-            );
+        typeof input === "string"
+          ? standaloneFindingForPrompt(standaloneRemediationText(input))
+          : standaloneRemediationText(standaloneFindingForPrompt(input));
       if (options.model !== undefined && options.model.trim().length === 0) {
         throw new ConfigurationError("Patch model must be a nonempty string.");
       }
