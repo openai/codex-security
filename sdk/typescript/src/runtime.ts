@@ -1101,19 +1101,35 @@ else:
     runpy.run_path(sys.argv[0], run_name="__main__")
 `;
 
-async function bundledWorkbenchStateDirectory(
-  options: Omit<WorkbenchCommandOptions, "python">,
-): Promise<string | undefined> {
-  if (!(await sameFile(options.pluginRoot, await bundledPluginRoot())))
-    return undefined;
+export async function setScanThread(
+  workbench: typeof runWorkbench,
+  options: Parameters<typeof runWorkbench>[0],
+  binding: {
+    scanId: string;
+    threadId: string;
+    timeBudgetStartedAt?: string | undefined;
+  },
+): Promise<JsonObject> {
+  const command = "set-scan-thread";
+  const python = () => workbench(options, workbenchArgs(command, binding));
+  if (
+    process.versions["bun"] ||
+    !(await sameFile(options.pluginRoot, await bundledPluginRoot()))
+  )
+    return python();
+
   const state =
     options.stateDirectory ?? codexSecurityStateDirectory(options.environment);
   const path = await realpath(state, { encoding: "buffer" }).catch(
     nullIfMissingFileError,
   );
-  if (path === null) return state;
   // Python can open state directories whose resolved POSIX names contain raw bytes.
-  return isUtf8(path) ? path.toString() : undefined;
+  if (path && !isUtf8(path)) return python();
+  return workbench(
+    { ...options, stateDirectory: path?.toString() ?? state },
+    [command],
+    JSON.stringify(binding),
+  );
 }
 
 export async function runWorkbench(
@@ -1121,32 +1137,21 @@ export async function runWorkbench(
   args: readonly string[],
   input?: string,
 ): Promise<JsonObject> {
-  let bundledStateDirectory: string | undefined;
   const script = join(options.pluginRoot, "scripts", "workbench_db.py");
   const signal = options.signal;
   // Explicitly selected external plugins retain their own workbench protocol.
   const nativeLocalDedupe =
     args[0] === "local-dedupe" &&
     (await sameFile(options.pluginRoot, await bundledPluginRoot()));
-  if (
-    args[0] === "set-scan-thread" &&
-    args.length === 1 &&
-    input !== undefined
-  ) {
-    if (!process.versions["bun"])
-      bundledStateDirectory = await bundledWorkbenchStateDirectory(options);
-    if (bundledStateDirectory === undefined) {
-      args = workbenchArgs("set-scan-thread", JSON.parse(input));
-      input = undefined;
-    }
-  }
   const run = async (
     arguments_: readonly string[],
     input?: string,
     registrationHandshake = false,
   ): Promise<string> => {
     const native =
-      bundledStateDirectory !== undefined ||
+      (arguments_[0] === "set-scan-thread" &&
+        arguments_.length === 1 &&
+        input !== undefined) ||
       nativeLocalDedupe ||
       [
         "database-info",
@@ -1186,8 +1191,7 @@ export async function runWorkbench(
           signal: options.signal,
         }));
     const stateDirectory = native
-      ? (bundledStateDirectory ??
-        options.stateDirectory ??
+      ? (options.stateDirectory ??
         codexSecurityStateDirectory(options.environment))
       : undefined;
     // Validate one JSON document before framing its unchanged source as payload.

@@ -314,6 +314,7 @@ import {
   resolvePluginPython,
   resolveScanOutputPath,
   runWorkbench,
+  setScanThread,
   setCodexSecurityCredentialLogout,
   type CodexCommand,
   type PluginInstall,
@@ -3777,17 +3778,13 @@ export class CodexSecurity {
             tracker.recordUsage(DIRECT_DEEP_SCAN_CONTROL_USAGE, threadId);
           tracker.start(threadId);
           try {
-            await workbench(
-              workbenchOptions,
-              ["set-scan-thread"],
-              JSON.stringify({
-                scanId,
-                threadId,
-                ...(registration["canSaveTimeBudgetStart"] === true && {
-                  timeBudgetStartedAt,
-                }),
+            await setScanThread(workbench, workbenchOptions, {
+              scanId,
+              threadId,
+              ...(registration["canSaveTimeBudgetStart"] === true && {
+                timeBudgetStartedAt,
               }),
-            );
+            });
           } catch (error) {
             notifyObserver(
               options,

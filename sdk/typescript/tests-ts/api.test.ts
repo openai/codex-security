@@ -2109,7 +2109,7 @@ if __name__ == "__main__":
     const git = Bun.which("git")!;
     let registration: JsonObject | undefined;
     let receipt: JsonObject | undefined;
-    let assignedThread: unknown;
+    let assignedThread: readonly string[] | undefined;
     let primaryPrompt = "";
     const instructions = "Focus on authentication and authorization.";
     const followUp = "Draft fixes for confirmed findings.";
@@ -2144,8 +2144,7 @@ if __name__ == "__main__":
         }),
         runWorkbench: async (options, args, input) => {
           gitBindings.add(options.environment["CODEX_SECURITY_GIT"]);
-          if (args[0] === "set-scan-thread")
-            assignedThread = JSON.parse(input!);
+          if (args[0] === "set-scan-thread") assignedThread = args;
           if (args[0] === "register-cli-scan")
             registration = JSON.parse(input!);
           if (args[0] === "prepare-scan-completion")
@@ -2231,10 +2230,8 @@ if __name__ == "__main__":
     expect(primaryPrompt).not.toContain("false_positive_feedback.json");
     expect(primaryPrompt).toContain(instructions);
     expect(prompt).toBe(followUp);
-    expect(assignedThread).toMatchObject({
-      scanId: "scan_example_001",
-      threadId: "thread-1",
-    });
+    expect(assignedThread).toContain("scan_example_001");
+    expect(assignedThread).toContain("thread-1");
     expect(registration).toMatchObject({
       userContext: instructions,
       recipe: {
