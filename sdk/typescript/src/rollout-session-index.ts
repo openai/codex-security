@@ -90,23 +90,25 @@ async function readIndex(
     );
   requireUnique(index.rootThreadIds);
   requireUnique(index.sessions.map(({ threadId }) => threadId));
-  const eventPaths = index.sessions.flatMap(({ eventSegments = [] }) => {
-    for (let i = 1; i < eventSegments.length; i++) {
-      if (
-        compareTimestamps(
-          eventSegments[i - 1]!.startedAt,
-          eventSegments[i]!.startedAt,
-        ) >= 0
-      )
+  const eventPaths: string[] = [];
+  for (const session of index.sessions) {
+    const available = [];
+    let previous: string | undefined;
+    for (const segment of session.eventSegments ?? []) {
+      if (previous && compareTimestamps(previous, segment.startedAt) >= 0)
         throw new CodexSecurityError(
           "Rollout event segments must have distinct, chronological invocation times.",
         );
+      previous = segment.startedAt;
+      eventPaths.push(segment.path);
+      const file = join(directory, segment.path);
+      if (await privateRolloutFile(file).catch(nullIfMissingFile))
+        available.push(segment);
     }
-    return eventSegments.map(({ path }) => path);
-  });
+    if (available.length) session.eventSegments = available;
+    else delete session.eventSegments;
+  }
   requireUnique(eventPaths);
-  for (const filename of eventPaths)
-    await privateRolloutFile(join(directory, filename));
   return index;
 }
 

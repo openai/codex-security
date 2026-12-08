@@ -8,6 +8,7 @@ import {
   rmdir,
   stat,
   symlink,
+  unlink,
   writeFile,
 } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
@@ -374,7 +375,7 @@ test("metadata retries and failed refreshes preserve published events and unrela
   );
 });
 
-test("retains disjoint invocations chronologically and reads each invocation only once", async () => {
+test("retains disjoint invocations chronologically and retries only absent segments", async () => {
   const scanDir = await temporaryDirectory();
   const opened: string[] = [];
   const archive = (start: string, childIdentified = true) =>
@@ -410,6 +411,13 @@ test("retains disjoint invocations chronologically and reads each invocation onl
   await Promise.all([archive(startedAt), archive(startedAt)]);
   await archive(later);
   expect(opened).toEqual([later, startedAt]);
+  const saved = await readRolloutSessionIndex(scanDir, scanId);
+  const first = saved!.sessions[0]!.eventSegments![0]!;
+  await unlink(join(dirname(path), first.path));
+  const pruned = await readRolloutSessionIndex(scanDir, scanId);
+  expect(pruned!.sessions[0]).toEqual(previous!.sessions[0]);
+  await archive(startedAt);
+  expect(opened).toEqual([later, startedAt, startedAt]);
   const published = await readRolloutSessionIndex(scanDir, scanId);
   const segments = published!.sessions[0]!.eventSegments!;
   expect(segments.map((segment) => segment.startedAt)).toEqual([
