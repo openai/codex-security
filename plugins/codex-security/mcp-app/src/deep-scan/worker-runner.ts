@@ -15,8 +15,8 @@ import {
 } from "./errors.js";
 import { renderDiscoveryPrompt, reviewInstructions } from "./templates.js";
 import {
+  createWorkerUsageReceipt,
   writeWorkerUsageReceipt,
-  type WorkerUsageReceipt,
 } from "./usage-receipt.js";
 import {
   isMissingWorkerResult,
@@ -240,20 +240,11 @@ export class DeepScanWorkerRunner {
       let attribution: WorkerAttribution = { attemptId };
       let startLogged = false;
       let finishedAt: number | undefined;
-      const receipt: WorkerUsageReceipt = {
-        schemaVersion: 1,
-        source: "codex_sdk",
-        usageScope: "thread_cumulative",
-        ...identity,
-        attemptId,
-        attempt,
-        resumed: resumableThreadId !== undefined,
-        ...(resumableThreadId ? { threadId: resumableThreadId } : {}),
-        startedAt: new Date(started).toISOString(),
-        observedAt: new Date(started).toISOString(),
-        outcome: "running",
-        usage: null,
-      };
+      const receipt = createWorkerUsageReceipt(
+        { ...identity, attemptId, attempt },
+        new Date(started).toISOString(),
+        resumableThreadId,
+      );
       const logStarted = () => {
         if (startLogged) return;
         startLogged = true;

@@ -2806,6 +2806,7 @@ def scan_result(
             scan["progress_updated_at"],
             review_updated_at,
             finding_management_updated_at(connection, scan["id"]) or "",
+            key=scan_history.activity_timestamp_key,
         ),
         "userContext": scan["user_context"],
         "warnings": json.loads(scan["completion_warnings_json"]),

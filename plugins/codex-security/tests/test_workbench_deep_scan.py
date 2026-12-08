@@ -1483,6 +1483,52 @@ def test_target_continuation_does_not_reuse_another_threads_app_scan(
     assert headless["deepScan"]["scanId"] != app_scan_id
 
 
+def test_idle_preflight_stops_requiring_consent_and_can_still_be_rejoined(tmp_path: Path) -> None:
+    first = start_target_scan(tmp_path)
+    generation = first.claim()["deepScan"]["coordinatorGeneration"]
+    target = tmp_path / "second"
+    target.mkdir()
+    launch = partial(
+        begin_target_scan,
+        first.state_dir,
+        first.codex_home,
+        target,
+        tmp_path / "scans",
+        thread_id="second",
+    )
+
+    def assert_warns_about_first():
+        pending = launch()
+        assert pending["confirmationRequired"]
+        assert [scan["scanId"] for scan in pending["otherRunningDeepScans"]] == [first.id]
+
+    with workbench_transaction(first.state_dir) as db:
+        old = "2000-01-01T00:00:00Z"
+        db.execute(
+            "UPDATE scans SET started_at = ?, updated_at = ? WHERE id = ?", (old, old, first.id)
+        )
+    first.expire(seconds=95 * 3600)
+    assert_warns_about_first()
+
+    first.expire(seconds=97 * 3600)
+    heartbeat = (
+        first.directory / f"artifacts/deep_discovery/coordinator-heartbeat-{generation}.json"
+    )
+    heartbeat.parent.mkdir(parents=True, exist_ok=True)
+    now = datetime.now(timezone.utc).isoformat()
+    heartbeat.write_text(json.dumps({"coordinatorGeneration": generation, "updatedAt": now}))
+    assert_warns_about_first()
+
+    heartbeat.unlink()
+    result = launch()
+    assert not result.get("confirmationRequired")
+    assert result["startDisposition"] == "created"
+    assert result["deepScan"]["targetPath"] == str(target.resolve())
+    rejoined = target_request(tmp_path)()
+    assert rejoined["startDisposition"] == "joined"
+    assert rejoined["deepScan"]["scanId"] == first.id
+
+
 def test_competing_native_launches_require_consent_for_the_current_scans(tmp_path: Path) -> None:
     state = tmp_path / "state"
     root = tmp_path / "scans"
