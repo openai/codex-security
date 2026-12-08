@@ -50,17 +50,17 @@ test("a grouped handoff counts once and keeps both candidate locations in JSON",
 });
 
 test("Markdown renders saved identifiers literally and keeps links and code spans", () => {
-  const names = "__proto__ _only_ src/pkg/__init__.py";
+  const names = "_only_ src/pkg/__init__.py merge_deep __proto__";
   const url = "https://example.org/_next_/guide";
   const addresses =
     "www.module.merge(__proto__) www._role@example.org team.__role@éxample.org";
-  const reason = `${names} merge_deep \`read __len__ here\` [www.module.__proto__](${url}) ${addresses}`;
+  const reason = `${names}=\`read __len__ here\` [www.module.__proto__](${url}) ${addresses}`;
   const model = prepareDependencyReport(
     repositoryReport(report([], [unresolved(1, { reason })])),
   );
   const markdown = renderPreparedDependencyReportMarkdown(model);
   const html = Bun.markdown.html(markdown, { autolinks: true });
-  expect(html).toContain(`${names} merge_deep <code>read __len__ here</code>`);
+  expect(html).toContain(`${names}=<code>read __len__ here</code>`);
   expect(html).toContain(`<a href="${url}"`);
   expect(markdown).toContain(addresses);
 });
