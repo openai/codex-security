@@ -1,5 +1,4 @@
-import { writeJsonLines } from "./support/json.js";
-import { cp, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { zstdCompressSync } from "node:zlib";
@@ -11,7 +10,10 @@ import {
   readScanLogs,
 } from "../src/scan-logs.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
-import { legacyMessage, parentMetadata } from "./support/usage-rollout.js";
+import {
+  legacyMessage,
+  writeSessionEvents as writeSession,
+} from "./support/usage-rollout.js";
 
 const { temporaryDirectory: temporaryHome, cleanup } = createApiTestFixtures(
   "codex-security-scan-logs-",
@@ -29,34 +31,6 @@ function parentScan() {
 
 function readParentLogs(codexHome: string | readonly string[]) {
   return readScanLogs({ scanId: "scan-1", threadId: "parent", codexHome });
-}
-
-async function writeSession(
-  home: string,
-  threadId: string,
-  events: Record<string, unknown>[] = [],
-  {
-    parent,
-    timestamp,
-    cwd,
-  }: { parent?: string; timestamp?: string; cwd?: string } = {},
-) {
-  const directory = join(home, "sessions", "2026", "08", "11");
-  await mkdir(directory, { recursive: true });
-  const path = join(directory, `rollout-${threadId}.jsonl`);
-  await writeJsonLines(path, [
-    {
-      type: "session_meta",
-      payload: {
-        id: threadId,
-        ...(timestamp === undefined ? {} : { timestamp }),
-        ...(cwd === undefined ? {} : { cwd }),
-        ...(parent === undefined ? {} : parentMetadata(parent, "source")),
-      },
-    },
-    ...events,
-  ]);
-  return path;
 }
 
 function commandEvent(command: string, id: string, timestamp?: string) {
@@ -99,6 +73,20 @@ const desktop = {
 const allowMissingRoot = { allowMissingRoot: true };
 
 describe("saved scan logs", () => {
+  test("reads an indexed verifier after its parent log expires", async () => {
+    const home = await temporaryHome();
+    await writeSession(home, "parent");
+    const worker = await writeSession(home, "worker", [], { parent: "parent" });
+    await writeSession(home, "verifier", [], { parent: "worker" });
+    const { sessions } = await readSavedScanLogs(parentScan(), home);
+    unlinkSync(worker);
+    await writeSession(home, "later", [], { parent: "verifier" });
+    const logs = await readSavedScanLogs(parentScan(), home, {
+      rolloutSessions: sessions,
+    });
+    expect(ids(logs)).toEqual(["parent", "verifier"]);
+  });
+
   test("prefers a complete active copy, then an archived compressed extension preserving every event", async () => {
     const first = await temporaryHome();
     const second = await temporaryHome();
@@ -119,25 +107,16 @@ describe("saved scan logs", () => {
       ]),
     );
     unlinkSync(path);
-    await cp(join(compressed, "sessions"), join(archive, "archived_sessions"), {
-      recursive: true,
-    });
     expect(await findScanSession(compressed, "parent")).toMatchObject({
       path: path + ".zst",
     });
+    const archived = join(archive, "archived_sessions", "rollout.jsonl.zst");
+    await mkdir(join(archive, "archived_sessions"));
+    await rename(path + ".zst", archived);
     const live = await readParentLogs([first, second]);
     expect(live.sessions.map((s) => s.path)).toEqual([active]);
     const result = await readParentLogs([archive, first, second]);
-    expect(result.sessions.map((s) => s.path)).toEqual([
-      join(
-        archive,
-        "archived_sessions",
-        "2026",
-        "08",
-        "11",
-        "rollout-parent.jsonl.zst",
-      ),
-    ]);
+    expect(result.sessions.map((s) => s.path)).toEqual([archived]);
     expect(result.events.slice(1).map((e) => e["event"])).toEqual([a, b, b, c]);
   });
 
@@ -496,6 +475,12 @@ describe("saved scan logs", () => {
     const read = () => readSavedScanLogs(desktop, home, allowMissingRoot);
     const complete = await read();
     const frame = zstdCompressSync(await readFile(owner));
+    // A duplicate with a good header can fail before its first extra event.
+    const duplicate = join(home, "archived_sessions", "rollout.jsonl.zst");
+    await mkdir(join(home, "archived_sessions"));
+    await writeFile(duplicate, Buffer.concat([frame, frame.subarray(0, 6)]));
+    expect(await read()).toEqual(complete);
+    unlinkSync(duplicate);
     await writeFile(owner + ".zst", frame.subarray(0, 6));
     expect(await read()).toEqual(complete);
     expect((await findScanSession(home, "worker"))?.threadId).toBe("worker");

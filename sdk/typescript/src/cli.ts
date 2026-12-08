@@ -3309,8 +3309,11 @@ export async function main(
                 configuredCodexHome(dependencies.environment),
               ],
               {
+                rolloutSessions: scan.rolloutSessions,
                 allowMissingRoot: Boolean(
-                  scan.threadIds?.length || scan.executionThreadIds?.length,
+                  scan.threadIds?.length ||
+                  scan.executionThreadIds?.length ||
+                  scan.rolloutSessions?.length,
                 ),
               },
             );

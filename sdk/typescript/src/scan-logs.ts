@@ -17,12 +17,14 @@ import {
 } from "./scan-sessions.js";
 import { compareTimestamps } from "./timestamps.js";
 import { shortArchivePrefix } from "./scan-archive-path.js";
+import type { ScanSession } from "./saved-scan.js";
 
 interface ScanLogOptions {
   scanId: string;
   threadId?: string;
   threadIds?: readonly string[];
   executionThreadIds?: readonly string[];
+  rolloutSessions?: readonly Pick<ScanSession, "threadId">[];
   codexHome: string | readonly string[];
   scanDirectory?: string;
   startedAt?: string;
@@ -36,6 +38,7 @@ export type ScanLogSource = JsonObject & {
   continuationThreadId?: string;
   threadIds?: string[];
   executionThreadIds?: string[];
+  rolloutSessions?: ScanSession[];
   mode?: string;
   scanDir?: string;
   logCompletedAt?: string | null;
@@ -63,7 +66,7 @@ export function savedScanLogBoundaries(scan: ScanLogSource) {
 export function readSavedScanLogs(
   scan: ScanLogSource,
   codexHome: string | readonly string[],
-  options: { allowMissingRoot?: boolean } = {},
+  options: Pick<ScanLogOptions, "allowMissingRoot" | "rolloutSessions"> = {},
 ) {
   const threadId = scan.continuationThreadId;
   if (!threadId && !options.allowMissingRoot) {
@@ -77,7 +80,7 @@ export function readSavedScanLogs(
     threadIds: scan.threadIds,
     executionThreadIds: scan.executionThreadIds ?? [],
     codexHome,
-    allowMissingRoot: options.allowMissingRoot,
+    ...options,
     scanDirectory: scan.mode === "deep" ? scan.scanDir : undefined,
     startedAt: scan.lifecycle?.startedAt,
     ...savedScanLogBoundaries(scan),
@@ -234,6 +237,13 @@ export async function readScanLogs(options: ScanLogOptions) {
       traversed.add(session.threadId);
     }
   }
+  // A worker can outlive its parent's file. Include saved IDs without
+  // widening traversal to other tasks in those threads.
+  for (const { threadId } of options.rolloutSessions ?? []) {
+    const session = logs.get(threadId)?.[0];
+    if (session && !startsAfterCompletion(session.timestamp))
+      included.add(threadId);
+  }
   // A damaged header might belong to a missing owner or registered worker.
   if (damage.error && (!included.size || !included.isSubsetOf(logs)))
     throw damage.error;
@@ -313,7 +323,7 @@ async function extendsSessionLog(
   previousPath: string,
   path: string,
 ): Promise<boolean> {
-  const events = sessionEvents(path);
+  const events = sessionEvents(path, {});
   try {
     for await (const previous of sessionEvents(previousPath)) {
       const next = await events.next();
@@ -341,7 +351,7 @@ async function* sessionEvents(path: string, damage?: HeaderDamage) {
   } catch (error) {
     const code = asRecord(error)?.["code"];
     if (code === "ENOENT") return;
-    // Only header lookup can defer an fzstd decoder error (numeric code).
+    // Defer decoder errors during selection. Reading a selected body is strict.
     if (!damage || !path.endsWith(".zst") || typeof code !== "number")
       throw error;
     damage.error ??= error;
