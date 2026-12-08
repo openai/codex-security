@@ -582,22 +582,21 @@ function hostedSourceReferences(
     : sources;
 }
 
+const retainedReportProviders = new Map<unknown, string>([
+  [tenableReportFormat, "Tenable"],
+  [crowdstrikeReportFormat, "CrowdStrike"],
+  [tenzaiReportFormat, "Tenzai"],
+]);
+
 function checkFindingProvider(
   input: ExternalFindings,
   provider: Provider,
 ): void {
   function checkFormat(format: unknown) {
-    if (format === tenableReportFormat && provider !== "tenable")
+    const name = retainedReportProviders.get(format);
+    if (name && provider !== name.toLowerCase())
       throw new CodexSecurityError(
-        "Retained Tenable evidence requires the tenable provider.",
-      );
-    if (format === crowdstrikeReportFormat && provider !== "crowdstrike")
-      throw new CodexSecurityError(
-        "Retained CrowdStrike evidence requires the crowdstrike provider.",
-      );
-    if (format === tenzaiReportFormat && provider !== "tenzai")
-      throw new CodexSecurityError(
-        "Retained Tenzai evidence requires the tenzai provider.",
+        `Retained ${name} evidence requires the ${name.toLowerCase()} provider.`,
       );
     if (format === guardianSelectionFormat && provider !== "semgrep")
       throw new CodexSecurityError(
