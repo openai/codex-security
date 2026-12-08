@@ -609,25 +609,18 @@ function repositoryOrigin(remote: string | null): string | null {
   let host: string;
   let path: string;
   if (remote.includes("://")) {
-    let parsed: URL;
+    // Require an unambiguous authority and keep the path literal for Git.
+    const target = /^(?:https|ssh):\/\/[^/?#\\\t\r\n]+(\/[^?#]*)/i.exec(remote);
+    if (!target) return null;
     try {
-      parsed = new URL(remote);
+      const url = new URL(remote);
+      if (url.search || url.hash) return null;
+      host =
+        url.protocol === "ssh:" && url.port === "22" ? url.hostname : url.host;
     } catch {
       return null;
     }
-    if (
-      !["https:", "ssh:"].includes(parsed.protocol) ||
-      parsed.search ||
-      parsed.hash
-    )
-      return null;
-    host = parsed.hostname;
-    if (
-      parsed.port &&
-      parsed.port !== (parsed.protocol === "https:" ? "443" : "22")
-    )
-      host += `:${parsed.port}`;
-    path = remote.match(/^[^:]+:\/\/[^/?#]*([^?#]*)/)?.[1] ?? "";
+    path = target[1]!;
   } else {
     const colon = remote.indexOf(":");
     if (colon < 0 || /[?#]/.test(remote)) return null;

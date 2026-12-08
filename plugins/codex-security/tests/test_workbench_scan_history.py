@@ -1589,6 +1589,7 @@ def test_replacing_reverse_comparison_removes_only_that_link_and_preserves_triag
         ),
         ("https://[2001:db8::1]:444/project.git", "https://[2001:db8::1:444]/project.git", False),
         ("https://[2001:db8::1]/project.git", "git@[2001:0db8:0:0:0:0:0:1]:project", True),
+        ("git@[2001:db8::1]:project", "git@[2001:db8::1]:pro\tject", False),
     ],
 )
 def test_explicit_clone_comparisons_require_a_shared_origin_with_or_without_birth_metadata(

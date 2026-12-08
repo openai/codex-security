@@ -239,16 +239,18 @@ function addDetachedWorktree(repository: string, linked: string) {
 }
 
 const origin = "https://example.test/team/components.git";
-function cloneWithMatchingOrigin(repository: string, clone: string) {
-  git(repository, "remote", "add", "origin", origin);
+function setOrigin(repository: string, url: string) {
+  git(repository, "remote", "set-url", "origin", url);
+}
+function cloneWithOrigins(
+  repository: string,
+  clone: string,
+  source: string,
+  destination: string,
+) {
+  git(repository, "remote", "add", "origin", source);
   git(repository, "clone", "--quiet", repository, clone);
-  git(
-    clone,
-    "remote",
-    "set-url",
-    "origin",
-    "git@example.test:team/components.git",
-  );
+  setOrigin(clone, destination);
 }
 async function commitComponents(repository: string, ...dirs: string[]) {
   for (const dir of dirs) {
@@ -1345,31 +1347,18 @@ posix(
 test("latest matches bracketed IPv6 clone origins and distinguishes ports", async () => {
   const f = await workspace(true);
   const clone = join(f.root, "clone");
-  git(
+  cloneWithOrigins(
     f.repository,
-    "remote",
-    "add",
-    "origin",
-    "https://[2001:db8::1]:444/project.git",
-  );
-  git(f.repository, "clone", "--quiet", f.repository, clone);
-  git(
     clone,
-    "remote",
-    "set-url",
-    "origin",
+    "https://[2001:db8::1]:444/project.git",
     "https://[2001:db8::1:444]/project.git",
   );
   const [local, other] = await f.complete([f.repository, clone]);
   expect(await f.select("latest")).toBe(local!.scanId);
-  git(
-    f.repository,
-    "remote",
-    "set-url",
-    "origin",
-    "git@[2001:0db8:0:0:0:0:1:444]:project",
-  );
+  setOrigin(f.repository, "git@[2001:0db8:0:0:0:0:1:444]:project");
   expect(await f.select("latest")).toBe(other!.scanId);
+  setOrigin(clone, "https://[2001:db8::1:444]\\@elsewhere.test/project.git");
+  expect(await f.select("latest")).toBe(local!.scanId);
 });
 
 test("latest enforces component scope across linked worktrees and same-origin clones", async () => {
@@ -1379,7 +1368,12 @@ test("latest enforces component scope across linked worktrees and same-origin cl
   const linked = join(f.root, "linked");
   addDetachedWorktree(f.repository, linked);
   const clone = join(f.root, "clone");
-  cloneWithMatchingOrigin(f.repository, clone);
+  cloneWithOrigins(
+    f.repository,
+    clone,
+    origin,
+    "git@example.test:team/components.git",
+  );
   const [local, remote] = await f.complete([
     a,
     join(clone, "a"),

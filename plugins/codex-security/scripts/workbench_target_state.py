@@ -330,14 +330,16 @@ def repository_origin(target: Path) -> tuple[str, str] | None:
     if "?" not in remote and "#" not in remote:
         remote = re.sub(r"^((?:[^@/:\s]+@)?\[[^\]]+\]):", r"ssh://\1/", remote)
     if "://" in remote:
+        # URL parsers strip tabs and newlines that Git passes literally in SSH paths.
+        target = re.match(r"^(?:https|ssh)://[^/?#\\\t\r\n]+(/[^?#]*)", remote, re.IGNORECASE)
+        if target is None:
+            return None
         try:
             parsed = urlsplit(remote)
             port = parsed.port
         except ValueError:
             return None
-        if parsed.scheme not in {"https", "ssh"} or parsed.hostname is None:
-            return None
-        if parsed.query or parsed.fragment:
+        if parsed.hostname is None or parsed.query or parsed.fragment:
             return None
         host = parsed.hostname
         if ":" in host:
@@ -347,7 +349,7 @@ def repository_origin(target: Path) -> tuple[str, str] | None:
                 return None
         if port is not None and port != {"https": 443, "ssh": 22}[parsed.scheme]:
             host = f"{host}:{port}"
-        path = parsed.path
+        path = target[1]
     else:
         authority, separator, path = remote.partition(":")
         if not separator or "?" in path or "#" in path:
