@@ -1,9 +1,9 @@
 import { expect, mock, test } from "bun:test";
 import { prepareLocalExternalImport } from "../src/external-findings-import.js";
 import { readTenableFindings } from "../src/tenable-findings.js";
+import { asset, repositoryUrl, row, selection } from "./support/tenable.js";
 import { localReportFixture } from "./external-findings-local-helpers.js";
 import { fileReader, localOnlyPreview } from "./support/local-only-import.js";
-import { asset, repositoryUrl, row, selection } from "./support/tenable.js";
 
 const report = {
   ...selection,
