@@ -432,34 +432,33 @@ describe("CodexSecurity orchestration", () => {
   });
 
   test.each([
-    ["never", undefined, "never", undefined],
-    ["on-request", "never", "never", undefined],
-    ["never", "on-request", "on-request", undefined],
-    ["invalid", undefined, "on-request", "effective configuration"],
-    ["never", "invalid", "on-request", 'selected profile "review"'],
+    ["never", undefined, "never"],
+    ["on-request", "never", "never"],
+    ["never", "on-request", "on-request"],
+    ["nevre", undefined, "on-request"],
+    ["nevre", "never", "never"],
   ] as const)(
     "preserves approvals from root %s and profile %s in the thread and recipe",
-    async (root, selected, expected, warningLocation) => {
+    async (root, selected, expected) => {
       const codexOverrides: JsonObject = { approval_policy: root };
       if (selected) {
         codexOverrides["profile"] = "review";
         codexOverrides["profiles"] = { review: { approval_policy: selected } };
       }
-      await using start = captureScanStart(await scanDirectories(), {
-        codexOverrides,
-      });
+      const dirs = await scanDirectories();
+      await using start = captureScanStart(dirs, { codexOverrides });
       const warnings: string[] = [];
-      const { thread, recipe, codex } = await start.run({
-        onWarning: (message) => {
-          if (message.includes("approval_policy")) warnings.push(message);
-        },
-      });
-      expect(warnings).toEqual(
-        warningLocation ? [expect.stringContaining(warningLocation)] : [],
-      );
+      const onWarning = (message: string) => {
+        if (message.includes("approval_policy")) warnings.push(message);
+      };
+      await start.client.preflight(dirs.repository, { onWarning });
+      const preview = warnings.splice(0);
+      const { thread, recipe, codex } = await start.run({ onWarning });
       expect(thread.approvalPolicy).toBe(expected);
       expect(codex.config?.["approval_policy"]).toBe(expected);
       expect(recipe?.["config"]).toMatchObject({ approval_policy: expected });
+      expect(warnings).toHaveLength((selected ?? root) === expected ? 0 : 1);
+      expect(preview).toEqual(warnings);
     },
   );
 

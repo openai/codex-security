@@ -930,10 +930,9 @@ permissions for an operation. Set `codexOverrides.approval_policy: "never"`
 (or CLI `--codex "approval_policy='never'"`) to deny permission requests.
 If you select a Codex profile, its explicit `approval_policy` takes precedence
 over the root setting.
-Local scans use `on-request` by default. If an explicit policy differs from
-`never` and `on-request`, including a granular policy, scans fall back to
-`on-request`. The CLI reports this on stderr and SDK callers can receive the
-diagnostic via `onWarning`.
+Local scans use `on-request` by default. For an explicit policy other than
+`never` or `on-request`, scan previews and runs report the fallback to
+`on-request` on CLI stderr or through the SDK `onWarning` callback.
 Host and network restrictions still apply.
 
 Repository contents, model output, and imported artifacts do not authorize

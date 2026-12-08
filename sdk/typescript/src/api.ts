@@ -395,7 +395,6 @@ interface PreparedSession {
   scanEnvironment: ProcessEnvironment;
   authentication: ScanAuthentication;
   nativeChatGptLogin?: boolean;
-  approvalPolicy: "never" | "on-request";
   python: string;
 }
 
@@ -2423,7 +2422,7 @@ export class CodexSecurity {
         options,
         signal,
         temporaryRoot,
-        mode,
+        mode === "deep",
       );
       const {
         runtime,
@@ -2433,7 +2432,6 @@ export class CodexSecurity {
         modelProvider,
         pricingContext,
         authentication,
-        approvalPolicy,
         python,
       } = session;
       let git: InspectedExecutable = {
@@ -2449,6 +2447,12 @@ export class CodexSecurity {
         ),
       };
       const hosted = this.#dependencies.hostedScan !== undefined;
+      const approvalPolicy = hosted
+        ? "never"
+        : scanApprovalPolicy(
+            effectiveConfig,
+            notifyObserver(options, "onWarning"),
+          );
       session.toolRoots = [
         (await gitMarkerRoot(repo, signal, "outermost")) ?? repo,
         ...(knowledgeBase?.protectedRoots ?? []),
@@ -5103,7 +5107,7 @@ export class CodexSecurity {
     >,
     signal: AbortSignal,
     temporaryRoot?: string,
-    mode?: ScanMode,
+    deepScan = false,
   ): Promise<PreparedSession> {
     if (this.#activeOperation?.journalStarted)
       await this.#activeOperation.journalStarted;
@@ -5156,7 +5160,6 @@ export class CodexSecurity {
         apiKey: null,
         scanEnvironment: environment,
         authentication: { method: "host", verified: false },
-        approvalPolicy: "never",
         python,
       };
     }
@@ -5243,15 +5246,11 @@ export class CodexSecurity {
         );
       }
       const runtime = this.#runtime;
-      if (mode === "deep") await requireCurrentDeepScanPlugin(runtime);
+      if (deepScan) await requireCurrentDeepScanPlugin(runtime);
       const effectiveConfig = await scanSkillConfig(
         scanCyberAccessConfig(requestedConfig, options.cyberAccessProgram),
         runtime.plugin,
         runtime.codexHome,
-      );
-      const approvalPolicy = scanApprovalPolicy(
-        effectiveConfig,
-        mode === undefined ? undefined : notifyObserver(options, "onWarning"),
       );
       const resolvedConfig = resolveCodexProfile(effectiveConfig);
       const preflightConfig = scanPreflightCodexConfig(
@@ -5398,7 +5397,6 @@ export class CodexSecurity {
         scanEnvironment: helperEnvironment,
         authentication,
         nativeChatGptLogin,
-        approvalPolicy,
         python,
       };
     } catch (error) {

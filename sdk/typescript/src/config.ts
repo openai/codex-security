@@ -333,19 +333,17 @@ export function scanApprovalPolicy(
   config: Readonly<JsonObject>,
   onWarning?: (warning: string) => void,
 ): "never" | "on-request" {
-  const profilePolicy = selectedScanProfile(config)?.["approval_policy"];
-  const configured = profilePolicy ?? config["approval_policy"];
-  if (configured === "never") return "never";
-  if (onWarning && configured != null && configured !== "on-request") {
-    const location =
-      profilePolicy == null
-        ? "the effective configuration"
-        : `the selected profile ${JSON.stringify(config["profile"])}`;
+  const configured = selectedSetting(config, "approval_policy");
+  const policy = configured === "never" ? "never" : "on-request";
+  if (onWarning && configured != null && configured !== policy) {
+    const profile = config["profile"];
+    const context =
+      profile == null ? "" : ` with profile ${JSON.stringify(profile)}`;
     onWarning(
-      `Ignoring approval_policy=${JSON.stringify(configured)} in ${location}. Scans use on-request unless you select never.`,
+      `Ignoring approval_policy=${JSON.stringify(configured)}${context}. Local scans use ${policy} unless you select never.`,
     );
   }
-  return "on-request";
+  return policy;
 }
 
 /** @internal */
