@@ -2454,21 +2454,18 @@ def _merged_code_evidence(finding: dict[str, Any]) -> list[dict[str, Any]]:
     return list(catalog.values())
 
 
+def _root_cause_sections(finding: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    for key in ("rootCause", "root_cause"):
+        if isinstance(section := finding.get(key), dict):
+            yield section
+
+
 def _finding_evidence_strength(finding: dict[str, Any]) -> int:
     evidence = _merged_code_evidence(finding)
-    seen_ids = {
-        item["id"] for item in evidence if isinstance(item.get("id"), str) and item["id"].strip()
-    }
-    seen_codes = {
-        item["code"]
-        for item in evidence
-        if isinstance(item.get("code"), str) and item["code"].strip()
-    }
+    seen_ids = {item["id"] for item in evidence}
+    seen_codes = {item["code"] for item in report_projection.code_evidence_rows(evidence)}
     strength = len(evidence)
-    for section_name in ("rootCause", "root_cause"):
-        section = finding.get(section_name)
-        if not isinstance(section, dict):
-            continue
+    for section in _root_cause_sections(finding):
         for item in report_projection.embedded_code_evidence(section):
             code = item["code"]
             if code in seen_codes:
@@ -2494,37 +2491,27 @@ def _sarif_locations(finding: dict[str, Any]) -> list[dict[str, Any]]:
         *(location for location in finding["locations"] if location is not primary),
     ]
     evidence_rows = _merged_code_evidence(finding)
-    _, root_cause = report_projection.merged_root_cause(finding)
-    if isinstance(root_cause, dict):
-        evidence_rows.extend(report_projection.embedded_code_evidence(root_cause))
+    for section in _root_cause_sections(finding):
+        evidence_rows.extend(report_projection.embedded_code_evidence(section))
     for evidence in evidence_rows:
-        path = evidence.get("path")
-        start_line = evidence.get("startLine")
-        if (
-            not isinstance(path, str)
-            or not isinstance(start_line, int)
-            or isinstance(start_line, bool)
-            or start_line < 1
-        ):
+        nested = evidence.get("location")
+        loc = nested if isinstance(nested, dict) and "path" not in evidence else evidence
+        start, end = loc.get("startLine"), loc.get("endLine")
+        if type(start) is not int or start < 1:
             continue
         try:
-            path = _require_safe_relative_path(path, "SARIF evidence location")
+            path = _require_safe_relative_path(loc.get("path"), "SARIF evidence location")
         except ContractError:
             continue
         identity = evidence.get("id")
-        role = f"evidence:{identity}" if isinstance(identity, str) and identity else "evidence"
         locations.append(
             {
                 "path": path,
-                "startLine": start_line,
-                "endLine": (
-                    evidence["endLine"]
-                    if isinstance(evidence.get("endLine"), int)
-                    and not isinstance(evidence["endLine"], bool)
-                    and evidence["endLine"] >= start_line
-                    else start_line
-                ),
-                "role": role,
+                "startLine": start,
+                "endLine": end if type(end) is int and end >= start else start,
+                "role": f"evidence:{identity}"
+                if isinstance(identity, str) and identity
+                else "evidence",
             }
         )
     unique: dict[tuple[str, int, int], dict[str, Any]] = {}

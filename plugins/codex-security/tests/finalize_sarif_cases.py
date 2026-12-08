@@ -48,11 +48,12 @@ class FinalizerSarifCases:
         ]
         finding["code_evidence"] = [evidence("legacy.py", 37, 39)]
         finding["rootCause"] = {
-            "summary": "The guard is missing.",
             "codeEvidence": [evidence("sink.py", 30), evidence("guard.py", 7, 9)],
         }
         finding["root_cause"] = {
-            "code_evidence": [{"path": "older guard.py", "startLine": 8, "code": "check()"}],
+            "code_evidence": [
+                {"location": {"path": "older guard.py", "startLine": 8}, "code": "check()"}
+            ],
         }
         run = FINALIZER.build_sarif(self.manifest, {"findings": [finding]})["runs"][0]
         (result,) = run["results"]
