@@ -3624,6 +3624,7 @@ function retainLatestRateLimit(
   limits: Map<string, ScanAccountRateLimit>,
   limit: ScanAccountRateLimit,
 ): void {
+  if (!limit.primary && !limit.secondary) return;
   if (limit.observedAt >= (limits.get(limit.limitId)?.observedAt ?? ""))
     limits.set(limit.limitId, limit);
 }

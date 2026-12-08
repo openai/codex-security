@@ -15,15 +15,12 @@ import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from fractions import Fraction
 from pathlib import Path
 from typing import Any, Mapping
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from finalize_scan_contract import parse_timestamp
 from snapshot_sqlite import readonly_sqlite_uri
 from workbench.storage import archive_source_directory, worker_usage_directory
-from workbench_target_state import _timestamp_ns
 
 TOKEN_FIELDS = {
     "input_tokens": "inputTokens",
@@ -108,12 +105,20 @@ def reconcile_completed_scan_cost(
         )
 
 
+def _retain_rate_limit(limits: dict[str, dict[str, Any]], snapshot: dict[str, Any]) -> None:
+    if snapshot.get("primary") is None and snapshot.get("secondary") is None:
+        return
+    key = snapshot["limitId"]
+    if key not in limits or snapshot["observedAt"] >= limits[key]["observedAt"]:
+        limits[key] = snapshot
+
+
 def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     """Reconcile overlapping measurements without summing the same execution twice."""
 
     merged: dict[str, Any] = {}
     latest_coverage: dict[str, Any] | None = None
-    rate_limits: dict[str, tuple[int | Fraction | float, dict[str, Any]]] = {}
+    rate_limits: dict[str, dict[str, Any]] = {}
     for observation in observations:
         if isinstance(observation.get("cost"), dict):
             merged["cost"] = observation["cost"]
@@ -121,11 +126,7 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
         if not isinstance(usage, dict):
             continue
         for snapshot in usage.get("accountRateLimits", []):
-            key = snapshot["limitId"]
-            instant = _timestamp_ns(snapshot.get("observedAt"))
-            order = instant if instant is not None else -math.inf
-            if key not in rate_limits or order >= rate_limits[key][0]:
-                rate_limits[key] = order, snapshot
+            _retain_rate_limit(rate_limits, snapshot)
         previous = merged.get("usage")
         if previous is None or _usage_quality(usage) >= _usage_quality(previous):
             merged["usage"] = usage
@@ -185,7 +186,7 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     if rate_limits:
         merged["usage"] = {
             **merged["usage"],
-            "accountRateLimits": [snapshot for _, snapshot in rate_limits.values()],
+            "accountRateLimits": list(rate_limits.values()),
         }
     return merged
 
@@ -239,8 +240,12 @@ def _token_quality(usage: Mapping[str, Any]) -> tuple[int, bool]:
 def _usage_quality(
     usage: Mapping[str, Any], *, observed_at: datetime | None = None
 ) -> tuple[int, bool, datetime]:
-    at = observed_at or _timestamp(usage.get("observedAt"))
-    return (*_token_quality(usage), at or datetime.min.replace(tzinfo=timezone.utc))
+    return (
+        *_token_quality(usage),
+        observed_at
+        or _timestamp(usage.get("observedAt"))
+        or datetime.min.replace(tzinfo=timezone.utc),
+    )
 
 
 def collect_scan_usage_safely(
@@ -1168,12 +1173,7 @@ def _read_rollout_usage(
             if in_window:
                 rate_limits = _rate_limit_snapshot(payload.get("rate_limits"), timestamp)
                 if rate_limits is not None:
-                    key = rate_limits["limitId"]
-                    if (
-                        key not in result.rate_limits
-                        or rate_limits["observedAt"] >= result.rate_limits[key]["observedAt"]
-                    ):
-                        result.rate_limits[key] = rate_limits
+                    _retain_rate_limit(result.rate_limits, rate_limits)
             if "info" in payload and payload["info"] is None:
                 continue
             snapshot = _token_snapshot(payload)
@@ -1475,7 +1475,11 @@ def _timestamp(value: object) -> datetime | None:
     if not isinstance(value, str) or not value:
         return None
     try:
-        parsed = parse_timestamp(value)
+        parsed = (
+            datetime.fromisoformat(value.removesuffix("Z") + "+00:00")
+            if value.endswith("Z")
+            else datetime.fromisoformat(value)
+        )
         return parsed.astimezone(timezone.utc) if parsed.tzinfo is not None else None
     except (ValueError, OverflowError):
         return None

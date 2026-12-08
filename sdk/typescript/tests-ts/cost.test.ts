@@ -812,7 +812,7 @@ describe("live scan cost tracking", () => {
     const limitAt = "2026-07-26T12:01:00.000Z";
     const tokensAt = "2026-07-26T12:02:00.000Z";
     const later = "2026-07-26T12:03:00.000Z";
-    const limit = (timestamp: string, usedPercent: number) => ({
+    const limit = (timestamp: string, usedPercent: number | null) => ({
       type: "event_msg",
       timestamp,
       payload: {
@@ -820,7 +820,10 @@ describe("live scan cost tracking", () => {
         info: null,
         rate_limits: {
           limit_id: "codex",
-          secondary: { used_percent: usedPercent, window_minutes: 10_080 },
+          secondary:
+            usedPercent === null
+              ? null
+              : { used_percent: usedPercent, window_minutes: 10_080 },
         },
       },
     });
@@ -853,6 +856,7 @@ describe("live scan cost tracking", () => {
         { ...receipt, timestamp: tokensAt },
         { ...receipt, timestamp: later },
         limit(older, 3),
+        limit(later, null),
       ]);
       expect((await tracker.refresh()).usage).toEqual(ownedSdkUsage);
       await tracker.refresh();

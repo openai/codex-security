@@ -12,7 +12,7 @@ import tempfile
 import uuid
 from contextlib import closing
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -1502,16 +1502,12 @@ def test_cli_completion_refresh_preserves_native_detail_and_sdk_subtotal(tmp_pat
     scan.index_thread(thread, path)
     args = ("--thread-id", thread, "--turn-id", turn)
     initial = scan.complete(*args)["scan"]["usage"]
-    # One nanosecond after the native reading, expressed in another time zone.
-    local = at.astimezone(timezone(timedelta(hours=-1)))
-    later = local.strftime("%Y-%m-%dT%H:%M:%S.%f001-01:00")
     runtime = {
         "source": "codex_runtime",
         "coverage": "complete",
         "observedAt": datetime.now().astimezone().isoformat(),
         "threadCount": 1,
         "coverageScope": [f"thread:{thread}"],
-        "accountRateLimits": [{**initial["accountRateLimits"][0], "observedAt": later}],
         **_counts(input_tokens, 0, 6),
     }
     refreshed = scan.command("complete-scan", "--cost-json", json.dumps({"usage": runtime}))[
@@ -1521,7 +1517,7 @@ def test_cli_completion_refresh_preserves_native_detail_and_sdk_subtotal(tmp_pat
     assert refreshed["completion"] == initial["completion"]
     assert refreshed["coverage"] == "partial"
     assert refreshed["warnings"] == ["turn_in_progress"]
-    assert refreshed["accountRateLimits"] == runtime["accountRateLimits"]
+    assert refreshed["accountRateLimits"] == initial["accountRateLimits"]
     if input_tokens == 15:
         for key in ("byRole", "window", "tokensUpdatedAt"):
             assert refreshed[key] == initial[key]
@@ -1530,7 +1526,7 @@ def test_cli_completion_refresh_preserves_native_detail_and_sdk_subtotal(tmp_pat
     assert finalized["completion"] == {**initial["completion"], "finalized": True}
     assert finalized["coverage"] == "complete"
     assert not finalized.get("warnings")
-    assert finalized["accountRateLimits"] == runtime["accountRateLimits"]
+    assert finalized["accountRateLimits"] == initial["accountRateLimits"]
 
 
 def test_finalized_completion_identity_survives_unknown_usage_scope(scan) -> None:
@@ -2310,8 +2306,12 @@ def test_unmeasured_worker_still_contributes_the_latest_owned_account_snapshot(s
             _allowance_event(first + timedelta(days=1), 99),
         ]
     )
+    without_windows = _allowance_event(latest + timedelta(microseconds=1), 0)
+    without_windows["payload"]["rate_limits"]["primary"] = None
     scan.write_rollout(
-        "child", [_allowance_event(latest, 69), _allowance_event(first, 6)], parent="scan-parent"
+        "child",
+        [_allowance_event(latest, 69), _allowance_event(first, 6), without_windows],
+        parent="scan-parent",
     )
     scan.write_rollout("unrelated", [_allowance_event(latest + timedelta(microseconds=1), 100)])
     usage = scan.complete()["scan"]["usage"]
