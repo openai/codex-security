@@ -52,8 +52,12 @@ async function scanAt(t: TestContext, stage: "worker" | "finish" | "cleanup") {
     gates.push(point);
     return point;
   }
-  const { targetPath, scanRoot, writeConfig, runWorkbench: run } =
-    await createWorkbenchFixture(t);
+  const {
+    targetPath,
+    scanRoot,
+    writeConfig,
+    runWorkbench: run,
+  } = await createWorkbenchFixture(t);
   await writeConfig(
     "[deep_scan]\nworkers = 1\nmax_discovery_runs = 1\n" +
       (stage === "worker" ? "" : "max_time_hours = 1e-12\n"),
