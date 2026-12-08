@@ -1472,18 +1472,13 @@ ${script}`,
       "test",
       "macos-review-items",
     ]);
-    expect(
-      jobs["macos-review-items"]?.steps?.find(
-        (step) => step.name === "Download verified package",
-      )?.with?.["artifact-ids"],
-    ).toBe("${{ needs.verify.outputs.artifact-id }}");
     expect(jobs["publish"]?.name).toBe(combinedPublisher);
     expect(jobs["publish"]?.environment).toBe("npm");
     expect(jobs["publish"]?.permissions).toEqual({
       contents: "read",
       "id-token": "write",
     });
-    for (const id of ["publish", "recover"]) {
+    for (const id of ["macos-review-items", "publish", "recover"]) {
       expect(
         jobs[id]?.steps?.find(
           (step) => step.name === "Download verified package",
