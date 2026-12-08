@@ -1736,7 +1736,7 @@ def test_nested_source_excerpt_reads_the_scanned_git_revision_when_path_is_intac
     scan_id, directory = started["scanId"], Path(started["scanDir"])
     assert started["contract"]["target"]["allowedKinds"] == ["git_revision"]
     assert "requiredSnapshotDigest" not in started["contract"]["target"]
-    write_completed_contract(
+    documents = write_completed_contract(
         directory,
         scan_id,
         target,
@@ -1744,6 +1744,11 @@ def test_nested_source_excerpt_reads_the_scanned_git_revision_when_path_is_intac
         target_kind="git_revision",
         target_revision="wrong-revision",
     )
+    # The preferred citation resolves to the same file, beyond its last line.
+    documents["findings"]["findings"][0]["locations"].append(
+        {"path": relative_path, "startLine": 99, "role": "root_control"}
+    )
+    (directory / "findings.json").write_text(json.dumps(documents["findings"]))
     completed = scan_command(state, "complete-scan", scan_id)
     assert completed["scan"]["progress"]["status"] == "complete"
     scanned = json.loads((directory / "scan-manifest.json").read_text())["scan"]["target"]
@@ -1787,11 +1792,10 @@ def commit_source_fixture(target: Path, source: bytes) -> str:
         ),
         ("first\r\r\n", "1  first\n2  ", 2),
         ("\r\n", "1  ", 1),
+        pytest.param("é" * 8_000 + "\nnearby\ncited", "2  nearby\n3  cited", 3, id="large-context"),
     ],
 )
-def test_source_excerpt_counts_only_cr_lf_and_crlf_as_lines(
-    tmp_path, workbench_api, source, expected, last
-):
+def test_source_excerpt_at_last_source_line(tmp_path, workbench_api, source, expected, last):
     target = tmp_path / "target"
     revision = commit_source_fixture(target, source.encode())
     scan = {"target_revision": revision, "target_snapshot_digest": None, "diff_target_kind": None}
@@ -1868,6 +1872,29 @@ def test_patch_digest_accepts_file_becoming_read_only(tmp_path: Path, monkeypatc
             {"scan_dir": str(tmp_path)}, path.name, "sha256:" + hashlib.sha256(patch).hexdigest()
         )
     assert path.stat().st_mode & 0o777 == 0o400
+
+
+@pytest.mark.cross_platform
+@pytest.mark.parametrize(
+    ("suffix", "expected"),
+    [
+        ("a€".encode(), "a"),
+        ("🧪".encode(), ""),
+        ("€".encode(), "€"),
+        ("€!".encode(), "€"),
+        (b"a\xe2", "a�"),
+        (b"\xffabc", "�ab"),
+    ],
+)
+def test_patch_preview_utf8_boundary(tmp_path, workbench_api, suffix, expected):
+    prefix = "x" * (workbench_api["remediation_state"].PATCH_PREVIEW_BYTES - 3)
+    patch = prefix.encode() + suffix
+    truncated = len(suffix) > 3
+    (tmp_path / "remediation.patch").write_bytes(patch)
+    digest = f"sha256:{hashlib.sha256(patch).hexdigest()}"
+    preview, stats = workbench_api["patch_artifact_preview"](tmp_path, "remediation.patch", digest)
+    assert stats["previewTruncated"] is truncated
+    assert preview == prefix + expected + ("\n... patch preview truncated ..." if truncated else "")
 
 
 @pytest.mark.cross_platform

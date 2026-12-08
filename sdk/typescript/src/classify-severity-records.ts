@@ -1,6 +1,6 @@
 import { SCAN_SEVERITIES } from "./scan-settings.js";
-import { defaultSeverityRubric } from "./default-severity-rubric.js";
-import { createHash, randomUUID } from "node:crypto";
+import { bundledSeverityRubric } from "./severity-rubric.js";
+import { hash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { abortable } from "./targets.js";
 import { notify } from "./value.js";
@@ -135,29 +135,21 @@ export type ClassifySeverityRecordsResult = RecordsResultBinding &
       }
   );
 
-function sha256(value: string): string {
-  return createHash("sha256").update(value, "utf8").digest("hex");
-}
-
 function validateRecords(
   input: ClassifySeverityRecordsInput,
   requestedRuns?: number,
 ) {
   const classificationRuns = reviewRunsOption.parse(requestedRuns);
   const data = classifySeverityRecordsInputSchema.parse(structuredClone(input));
-  const rubric = data.rubric ?? {
-    revision: 1,
-    markdown: defaultSeverityRubric,
-    sha256: sha256(defaultSeverityRubric),
-  };
-  if (sha256(rubric.markdown) !== rubric.sha256)
+  const rubric = data.rubric ?? bundledSeverityRubric;
+  if (hash("sha256", rubric.markdown) !== rubric.sha256)
     throw new Error("Rubric SHA-256 does not match its exact UTF-8 Markdown.");
   const ids = new Set<string>();
   for (const record of data.records) {
     if (ids.has(record.id))
       throw new Error("Canonical record IDs must be unique.");
     ids.add(record.id);
-    if (sha256(record.findingJson) !== record.inputSha256)
+    if (hash("sha256", record.findingJson) !== record.inputSha256)
       throw new Error("Finding SHA-256 does not match its exact UTF-8 JSON.");
     const report = reportSchema.parse(JSON.parse(record.findingJson));
     if (report.findingId !== record.id)

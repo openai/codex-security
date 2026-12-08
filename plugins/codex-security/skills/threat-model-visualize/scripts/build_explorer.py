@@ -196,7 +196,7 @@ def validate(model, assessment_bytes: bytes):
 
     def step_number(step, steps, label):
         require(
-            isinstance(step, int) and not isinstance(step, bool) and 1 <= step <= len(steps),
+            type(step) is int and 1 <= step <= len(steps),
             f"{label} must be a one-based scenario step",
         )
         return step
@@ -443,7 +443,7 @@ def validate(model, assessment_bytes: bytes):
         if "startLine" in e or "endLine" in e:
             a, b = e.get("startLine"), e.get("endLine")
             require(
-                isinstance(a, int) and isinstance(b, int) and 1 <= a <= b <= len(lines),
+                type(a) is int and type(b) is int and 1 <= a <= b <= len(lines),
                 f"{e['id']}: invalid assessment line range",
             )
             require(
