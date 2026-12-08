@@ -1773,7 +1773,7 @@ def register_cli_scan(
 
 
 def set_scan_thread(connection: sqlite3.Connection, args: argparse.Namespace) -> dict[str, Any]:
-    if args.validation_thread_id:
+    if getattr(args, "validation_thread_id", None):
         connection.execute("BEGIN IMMEDIATE")
         with connection:
             scan = require_scan(connection, args.scan_id)
