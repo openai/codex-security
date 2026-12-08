@@ -49,12 +49,6 @@ def _has_identity_text(value: Any) -> bool:
     )
 
 
-def explicit_candidate_id_values(finding: dict[str, Any]) -> Iterator[Any]:
-    for field in ("provenance", "extensions"):
-        if isinstance(metadata := finding.get(field), dict):
-            yield metadata.get("candidateId")
-
-
 def markdown_threat_model_content(model: dict[str, Any]) -> str | None:
     """Return nonblank authored content for a Markdown model, otherwise None."""
     content = model.get("content")
@@ -123,6 +117,12 @@ def _path_text(value: str, *, ensure_ascii: bool = False) -> str:
 
 def _cell(value: Any) -> str:
     return _text(value, "none").replace("|", "\\|").replace("\n", "<br>")
+
+
+def explicit_candidate_id_values(finding: dict[str, Any]) -> Iterator[Any]:
+    for field in ("provenance", "extensions"):
+        if isinstance(metadata := finding.get(field), dict):
+            yield metadata.get("candidateId")
 
 
 def _deep_report_id(finding: dict[str, Any]) -> str:
