@@ -26,3 +26,16 @@ def test_schema_references_preserve_constraints_siblings_and_cycle_errors() -> N
         FINALIZER._validate_schema_node("no", {**reference, "pattern": "^yes$"}, "value", root)
     with pytest.raises(RecursionError):
         FINALIZER._validate_schema_node("yes", {"$ref": "#"}, "value")
+
+
+def test_schema_pattern_preserves_literals_and_partial_matches() -> None:
+    FINALIZER._validate_schema_node("prefix.$\n", {"pattern": r"\.[$]\n$"}, "value")
+
+
+@pytest.mark.parametrize(
+    ("pattern", "value"),
+    [(r"digest$|other", "digest\n"), (r"^artifacts/.+$", "artifacts/a\u2028b")],
+)
+def test_schema_pattern_line_terminators(pattern: str, value: str) -> None:
+    with pytest.raises(FINALIZER.ContractError, match="schema pattern"):
+        FINALIZER._validate_schema_node(value, {"pattern": pattern}, "value")
