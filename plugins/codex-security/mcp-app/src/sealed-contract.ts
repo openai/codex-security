@@ -666,28 +666,6 @@ export async function requireSealedScanFile(
   });
 }
 
-export async function digestSealedScanFiles(
-  scanDirectory: string,
-  relativePaths: readonly string[],
-  expected: ReadonlyMap<string, string>,
-) {
-  return withVerifiedScanRoot(scanDirectory, undefined, async (root) => {
-    const digests = [];
-    for (const path of relativePaths) {
-      const digest = await sha256ScanFile(root, path, path);
-      const seal = expected.get(path);
-      if (seal !== undefined && seal !== digest.sha256) {
-        throw new ContractValidationError(
-          `The sealed file ${path} changed before the hosted receipt was created.`,
-        );
-      }
-      digests.push(digest);
-      if (digest.bytes === 0) await setImmediate();
-    }
-    return digests;
-  });
-}
-
 export async function readSealedScanFile(
   scanDirectory: string,
   relativePath: string,
@@ -905,6 +883,28 @@ async function sha256ScanFile(
     bytes += chunk.byteLength;
   });
   return { path: relativePath, sha256: digest.digest("hex"), bytes };
+}
+
+export async function digestSealedScanFiles(
+  scanDirectory: string,
+  relativePaths: readonly string[],
+  expected: ReadonlyMap<string, string>,
+) {
+  return withVerifiedScanRoot(scanDirectory, undefined, async (root) => {
+    const digests = [];
+    for (const path of relativePaths) {
+      const digest = await sha256ScanFile(root, path, path);
+      const seal = expected.get(path);
+      if (seal !== undefined && seal !== digest.sha256) {
+        throw new ContractValidationError(
+          `The sealed file ${path} changed before the hosted receipt was created.`,
+        );
+      }
+      digests.push(digest);
+      if (digest.bytes === 0) await setImmediate();
+    }
+    return digests;
+  });
 }
 
 async function readJson(
