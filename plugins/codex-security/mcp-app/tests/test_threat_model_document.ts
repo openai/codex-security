@@ -99,7 +99,7 @@ test("terminal Deep drafts inherit an omitted model and honor an explicit replac
 });
 
 for (const kind of ["working_tree", "commit"]) {
-  test(`diff threat model includes its saved ${kind} snapshot`, async () => {
+  test(`diff threat model includes its saved ${kind} snapshot and comparison revisions`, async () => {
     const root = await temporaryDirectory("threatmodel-diff-");
     try {
       const { context, draft } = draftFixture(root, "diff");
@@ -123,6 +123,9 @@ for (const kind of ["working_tree", "commit"]) {
       );
       const document = await readFile(join(root, "threatmodel.md"), "utf8");
       assert.ok(document.includes(`Snapshot: ${digest}`), document);
+      const { baseRevision, headRevision } = manifest.scan.target;
+      assert.ok(document.includes(`- Diff base: ${baseRevision}\n`), document);
+      assert.ok(document.includes(`- Revision: ${headRevision}\n`), document);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

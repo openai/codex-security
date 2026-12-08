@@ -191,6 +191,7 @@ def threat_model_provenance(manifest: dict[str, Any]) -> dict[str, Any]:
         "scanId": scan.get("id"),
         "target": target.get("displayName"),
         "revision": target.get("revision") or target.get("headRevision"),
+        **({"baseRevision": target["baseRevision"]} if target.get("baseRevision") else {}),
         "snapshotDigest": target.get("snapshotDigest"),
         "scanScope": scan.get("scope"),
         "status": status,

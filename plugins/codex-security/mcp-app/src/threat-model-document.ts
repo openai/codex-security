@@ -48,6 +48,9 @@ async function writeCurrentThreatModelDocument(
       "threat model document",
     );
     const target = asRecord(document?.target);
+    const diffTarget = target?.kind === "git_diff" ? target : undefined;
+    const baseRevision = diffTarget?.baseRevision;
+    const headRevision = diffTarget?.headRevision;
     const snapshotDigest =
       target?.snapshotDigest ??
       asRecord(context.targetContract?.target)?.requiredSnapshotDigest;
@@ -60,7 +63,12 @@ async function writeCurrentThreatModelDocument(
         source: context.layout,
         scanId: context.scanId,
         target: context.repoRoot,
-        revision: context.targetRevision,
+        baseRevision:
+          typeof baseRevision === "string" ? baseRevision : undefined,
+        revision:
+          typeof headRevision === "string"
+            ? headRevision
+            : context.targetRevision,
         snapshotDigest:
           typeof snapshotDigest === "string" ? snapshotDigest : undefined,
         status: context.status ?? "running",

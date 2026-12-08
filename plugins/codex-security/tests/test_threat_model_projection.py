@@ -59,6 +59,23 @@ class ThreatModelProjectionTest(ScanFixtureTestCase):
         self.assertEqual(description["provenance"]["snapshotDigest"], snapshot_digest)
         self.assertIsNone(description["path"])
 
+    def test_saved_diff_threat_model_keeps_the_comparison_base_and_head(self) -> None:
+        scan = self.manifest["scan"]
+        scan["threatModel"] = {"summary": "Queue boundaries."}
+        target = scan["target"]
+        target.pop("revision")
+        base, head = "a" * 40, "b" * 40
+        target.update(kind="git_diff", baseRevision=base, headRevision=head)
+        self.write_sealed_scan()
+
+        export = FINALIZER.build_threat_model_export(self.scan_dir)
+        self.assertEqual((self.scan_dir / "threatmodel.md").read_bytes(), export)
+        self.assertIn(f"- Diff base: {base}".encode(), export.splitlines())
+        self.assertIn(f"- Revision: {head}".encode(), export.splitlines())
+        provenance = FINALIZER.describe_threat_model(self.scan_dir)["provenance"]
+        self.assertEqual(provenance["baseRevision"], base)
+        self.assertEqual(provenance["revision"], head)
+
     def test_rejects_blank_markdown_before_sealing(self):
         self.manifest["scan"]["threatModel"] = {"format": "markdown", "content": " \n\t"}
         self.write_scan()

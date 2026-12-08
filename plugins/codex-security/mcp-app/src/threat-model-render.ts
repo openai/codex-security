@@ -19,6 +19,7 @@ const fields = [
   ["source", "Source"],
   ["scanId", "Scan"],
   ["target", "Target"],
+  ["baseRevision", "Diff base"],
   ["revision", "Revision"],
   ["snapshotDigest", "Snapshot"],
   ["status", "Result status"],
@@ -29,6 +30,7 @@ export interface ThreatModelRenderInput {
     source?: string;
     scanId?: string;
     target?: string;
+    baseRevision?: string;
     revision?: string;
     snapshotDigest?: string;
     status?: string;
