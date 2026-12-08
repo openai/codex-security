@@ -300,6 +300,7 @@ class CapabilityReviewTests(unittest.TestCase):
             ("NUL.js",),
             ("package.json/child.js",),
             ("dir/child.js", "DIR"),
+            ("bin/one.js", "BIN/two.js"),
         ]:
             entries = [record("package/" + path, b"x") for path in paths]
             with self.subTest(paths=paths), self.assertRaises(ValueError):

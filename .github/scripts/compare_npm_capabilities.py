@@ -269,11 +269,12 @@ def package_files(data: bytes):
             files[relative] = contents
             if member.mode & 0o111:
                 executable.add(relative)
-    for path in paths:
+    spellings = paths.copy()
+    for alias, path in paths.items():
         while "/" in path:
-            path = path.rsplit("/", 1)[0]
-            if paths.get(path) in files:
-                raise ValueError("Archive uses a file as a directory")
+            alias, path = alias.rsplit("/", 1)[0], path.rsplit("/", 1)[0]
+            if spellings.setdefault(alias, path) != path or path in files:
+                raise ValueError("Archive uses an ambiguous directory path")
     return paths.values(), files, executable
 
 
@@ -295,33 +296,26 @@ def package(data: bytes, expected: str, expected_name: str, version: str) -> dic
     ):
         raise ValueError("Archive manifest does not match requested package identity")
     capabilities = manifest_capabilities(manifest, members, files)
-    signals, categories = source_indicators(files)
     return {
         "name": expected_name,
         "version": version,
         "capabilities": capabilities,
-        "signals": signals,
-        "digests": {
-            name: hashlib.sha256(data).hexdigest() for name, data in files.items()
-        },
-        "native": {
-            name
-            for name, data in files.items()
-            if PurePosixPath(name).suffix.lower() in EXEC_SUFFIXES
-            or native_header(data)
-        },
         "executable": executable,
         "members": len(members),
-        "categories": categories,
+        **file_capabilities(files),
     }
 
 
-def source_indicators(files: dict[str, memoryview]):
-    signals: dict[tuple[str, str, str], dict] = {}
+def file_capabilities(files: dict[str, memoryview]):
+    digests, native = {}, set()
+    signals: dict[tuple[str, str, str], int] = {}
     categories: dict[str, set[str]] = {}
     match_count = 0
     for filename, contents in files.items():
         suffix = PurePosixPath(filename).suffix.lower()
+        digests[filename] = hashlib.sha256(contents).hexdigest()
+        if suffix in EXEC_SUFFIXES or native_header(contents):
+            native.add(filename)
         if suffix not in SOURCE_SUFFIXES and not NODE_SHEBANG.match(contents):
             continue
         text = str(contents, "utf-8", "replace")
@@ -335,18 +329,16 @@ def source_indicators(files: dict[str, memoryview]):
                 if match_count > MAX_MATCHES:
                     raise ValueError("Archive exceeds static-match limit")
                 token = match.group(0).strip()[:256]
-                key = category, filename, token
-                if key not in signals:
-                    categories.setdefault(filename, set()).add(category)
-                    signals[key] = {
-                        "category": category,
-                        "file": filename,
-                        "line": line,
-                        "signal": token,
-                    }
+                categories.setdefault(filename, set()).add(category)
+                signals.setdefault((category, filename, token), line)
                 if len(signals) > MAX_SIGNALS:
                     raise ValueError("Archive exceeds static-signal limit")
-    return signals, categories
+    return {
+        "digests": digests,
+        "native": native,
+        "signals": signals,
+        "categories": categories,
+    }
 
 
 def changed_map(old: dict, new: dict) -> dict:
@@ -498,7 +490,15 @@ def compare(old: dict, new: dict) -> dict:
     old_caps, new_caps = old["capabilities"], new["capabilities"]
 
     def added_signals(before, after):
-        return [after[k] for k in sorted(after.keys() - before.keys())]
+        return [
+            {
+                "category": kind,
+                "file": file,
+                "line": after[kind, file, token],
+                "signal": token,
+            }
+            for kind, file, token in sorted(after.keys() - before.keys())
+        ]
 
     names = old["digests"].keys() | new["digests"].keys()
     changed_files = [
