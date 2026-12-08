@@ -1,4 +1,11 @@
-import { copyFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  copyFile,
+  mkdir,
+  readFile,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { delimiter, dirname, join } from "node:path";
 import { afterEach, expect, test } from "bun:test";
 import { bunTestTimeout } from "../scripts/bun-test-timeout.mts";
@@ -13,8 +20,7 @@ const defaultTimeoutMs = process.platform === "win32" ? "120000" : "30000";
 
 async function runner(timings: TestTimings = {}) {
   const root = join(await directories.create("sdk-shard-"), "sdk/typescript");
-  const scripts = join(root, "scripts");
-  await mkdir(scripts, { recursive: true });
+  await mkdir(join(root, "scripts"), { recursive: true });
   await mkdir(join(root, "tests-ts"));
   for (const name of [
     "run-ci-tests.mts",
@@ -23,12 +29,14 @@ async function runner(timings: TestTimings = {}) {
   ]) {
     await copyFile(
       new URL(`../scripts/${name}`, import.meta.url),
-      join(scripts, name),
+      join(root, "scripts", name),
     );
   }
-  await writeFile(join(scripts, "test-timings.json"), JSON.stringify(timings));
+  await writeFile(
+    join(root, "scripts", "test-timings.json"),
+    JSON.stringify(timings),
+  );
   const file = (name: string) => join(root, "tests-ts", name);
-  const runnerPath = join(scripts, "run-ci-tests.mts");
   const run = (
     selection: string,
     options: string[] = [],
@@ -36,7 +44,12 @@ async function runner(timings: TestTimings = {}) {
   ) =>
     runCommand(
       node,
-      ["--experimental-strip-types", runnerPath, selection, ...options],
+      [
+        "--experimental-strip-types",
+        join(root, "scripts", "run-ci-tests.mts"),
+        selection,
+        ...options,
+      ],
       {
         timeout: 30_000,
         env: {
@@ -125,8 +138,10 @@ test("${name} timeout=" + process.env.CODEX_SECURITY_TEST_TIMEOUT_MS, () => {});
   }
   const excluded = 'throw new Error("Unexpected test");';
   await writeFile(file("windows-machine-policy.test.ts"), excluded);
-  await mkdir(file("fixtures.test.ts"));
-  await writeFile(file("fixtures.test.ts/nested.test.ts"), excluded);
+  const fixtures = file("fixtures.test.ts");
+  await mkdir(fixtures);
+  await writeFile(join(fixtures, "nested.test.ts"), excluded);
+  await symlink(fixtures, file("linked.test.ts"), "junction");
   for (const [shard, options, expected] of [
     [1, [], [`slow.test.ts timeout=${defaultTimeoutMs}`]],
     [
