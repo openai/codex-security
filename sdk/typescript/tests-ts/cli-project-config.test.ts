@@ -25,6 +25,7 @@ import { rejecting, throwing } from "./support/errors.js";
 import {
   createCliTest,
   captureCli,
+  failingOutput,
   runCapturedCli,
 } from "./support/cli-run.js";
 
@@ -243,6 +244,18 @@ test("info warns on stderr when scans override a selected approval policy", asyn
   expect(stderr.text()).toMatch(
     /warning: .*approval_policy=.*granular.*review.*on-request/,
   );
+});
+
+test("info returns JSON when the approval warning fails to write", async () => {
+  const input = await fixture({ codex: { approval_policy: "nevre" } });
+  const { stdout } = createCliTest(main);
+  const stderr = failingOutput("async");
+  const args = ["info", "-c", input.config, "--json"];
+  expect(
+    await main(args, stdout.stream, stderr.stream, input.dependencies()),
+  ).toBe(0);
+  await stderr.check();
+  expect(JSON.parse(stdout.text()).model).toBeString();
 });
 
 test("info resolves a config and its sources without a target, prompt reads, or runtime", async () => {
