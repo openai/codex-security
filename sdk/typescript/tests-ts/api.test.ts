@@ -8815,14 +8815,17 @@ if __name__ == "__main__":
   });
 
   test.each(["ChatGPT", "an API key", "a personal access token"])(
-    "accepts keyring login with %s and does not cache its account type",
+    "accepts keyring login with %s despite a startup warning and does not cache its account type",
     async (credential) => {
       const f = await scanDirectories();
       const login = join(f.root, "active-login");
       await writeFile(login, credential);
+      const warning =
+        "WARNING: could not create PATH aliases in unauthenticated-home";
       const status = mock(() =>
         nativeScript(`
       if (process.argv.slice(1).join(" ") !== "login status" || process.env.CODEX_HOME !== ${JSON.stringify(f.codexHome)}) process.exit(1);
+      console.error(${JSON.stringify(warning)});
       console.log("Logged in using " + require("node:fs").readFileSync(${JSON.stringify(login)},"utf8"));
     `),
       );
@@ -8845,7 +8848,7 @@ if __name__ == "__main__":
         await writeFile(login, "an API key");
         expect(await start.client.account()).toEqual({
           authenticated: true,
-          details: "Logged in using an API key",
+          details: `Logged in using an API key\n${warning}`,
         });
       }
       // Keyring status establishes availability. The next scan has no fresh account type.
