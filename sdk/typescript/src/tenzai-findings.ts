@@ -110,44 +110,51 @@ export async function collectTenzaiFindings(
     "TENZAI_SERVICE_ACCOUNT_TOKEN",
   );
   const org = scannerEnvironmentValue(environment, "TENZAI_ORG_ID");
-  const { signal, getJson } = hostedScannerHttp(dependencies, options.signal);
+  const { signal, getJson } = hostedScannerHttp(
+    dependencies,
+    options.signal,
+    JSON.parse,
+  );
   const testId = testUuid(options.testId);
   const wanted = options.findingIds?.slice();
   const get = async (path: string) => {
     const url = new URL(`/v1/tests/${testId}${path}`, origin);
     if (org) url.searchParams.set("org_id", org);
-    return record(
-      await getJson(url, `Bearer ${token}`, JSON.parse),
-      "Tenzai response",
-    );
+    return record(await getJson(url, `Bearer ${token}`), "Tenzai response");
   };
   const test = await get("");
   if (requiredText(test["id"], "Tenzai Test ID").toLowerCase() !== testId)
     throw new CodexSecurityError("Tenzai returned a different Test.");
 
   const byId = new Map<string, Record<string, unknown>>();
-  let total: unknown;
+  let first: Record<string, unknown> | undefined;
   for (let page = 1; ; page++) {
-    const document = await get(`/findings?page=${page}&size=100`);
-    total ??= document["total"];
-    if (typeof total !== "number" || total !== document["total"])
+    const response = await get(`/findings?page=${page}&size=100`);
+    first ??= response;
+    const { total, pages } = first;
+    if (
+      typeof total !== "number" ||
+      !Number.isSafeInteger(total) ||
+      response["total"] !== total ||
+      response["pages"] !== pages ||
+      (response["page"] !== undefined && response["page"] !== page)
+    )
       throw new CodexSecurityError(
-        "Tenzai findings changed across pages. Retry collection.",
+        "Tenzai pagination changed. Retry collection.",
       );
-    const items = array(document["items"], "Tenzai findings");
+    const items = array(response["items"], "Tenzai findings");
     for (const value of items) {
       const row = record(value, "Tenzai finding");
       const id = requiredText(row["id"], "Tenzai finding ID").toLowerCase();
       if (byId.has(id))
-        throw new CodexSecurityError(
-          "Tenzai repeated findings. Retry collection.",
-        );
+        throw new CodexSecurityError("Tenzai repeated a finding ID.");
       byId.set(id, row);
     }
-    if (byId.size === total) break;
-    if (byId.size > total || !items.length)
+    const last = page === pages || (pages === 0 && total === 0);
+    if (byId.size === total && (pages === undefined || last)) break;
+    if (last || !items.length || byId.size >= total)
       throw new CodexSecurityError(
-        "Tenzai returned an incomplete findings list. Retry collection.",
+        "Tenzai returned an incomplete findings list.",
       );
   }
   signal?.throwIfAborted();

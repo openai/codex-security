@@ -225,6 +225,7 @@ async function scannerHttpError(
 export function hostedScannerHttp(
   dependencies: HostedScannerHttpOptions,
   callerSignal?: AbortSignal,
+  parse = parseHostedScannerJson,
 ) {
   const { signal: transportSignal } = dependencies;
   const signal =
@@ -233,11 +234,7 @@ export function hostedScannerHttp(
       : (callerSignal ?? transportSignal);
   signal?.throwIfAborted();
   const request = dependencies.fetch?.bind(dependencies) ?? fetch;
-  async function getJson(
-    url: URL,
-    authorization: string,
-    parse = parseHostedScannerJson,
-  ): Promise<unknown> {
+  async function getJson(url: URL, authorization: string): Promise<unknown> {
     signal?.throwIfAborted();
     if (/[\0\r\n]/u.test(authorization))
       throw new Error("Scanner API token cannot contain a NUL or line break.");

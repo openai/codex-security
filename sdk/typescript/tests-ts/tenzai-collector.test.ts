@@ -12,36 +12,34 @@ const second = {
   id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
   displayId: "FIND-2",
 };
+const first = { page: 1, pages: 2, total: 2, items: [finding] };
+const last = { ...first, page: 2, items: [second] };
 const environment = {
   TENZAI_API_URL: "https://tenzai.example.test",
   TENZAI_SERVICE_ACCOUNT_TOKEN: "synthetic",
   TENZAI_ORG_ID: "50000000-0000-4000-8000-000000000001",
 };
-function service(...pages: { items: readonly unknown[]; total: number }[]) {
+function service(...pages: object[]) {
   const replies = [{ id: testId, applicationId: finding.appId }, ...pages];
+  let page = 0;
   return {
     environment,
     async fetch(url: URL, init: RequestInit) {
-      const base = `/v1/tests/${testId}`;
-      const page = pages.length + 1 - replies.length;
-      expect(url.origin).toBe(environment.TENZAI_API_URL);
-      expect(url.pathname).toBe(page ? `${base}/findings` : base);
-      if (page) expect(url.searchParams.get("page")).toBe(String(page));
-      expect(url.searchParams.get("org_id")).toBe(environment.TENZAI_ORG_ID);
-      expect(init.method).toBe("GET");
-      expect(new Headers(init.headers).get("authorization")).toBe(
-        "Bearer synthetic",
+      const path = page ? `/findings?page=${page}&size=100&` : "?";
+      expect(url.href).toBe(
+        `${environment.TENZAI_API_URL}/v1/tests/${testId}${path}org_id=${environment.TENZAI_ORG_ID}`,
       );
-      return Response.json(replies.shift());
+      expect(init).toMatchObject({
+        method: "GET",
+        headers: { authorization: "Bearer synthetic" },
+      });
+      return Response.json(replies[page++]);
     },
   };
 }
 
 test("import tenzai collects native JSON for all pages", async () => {
-  const remote = service(
-    { total: 2, items: [finding] },
-    { total: 2, items: [second] },
-  );
+  const remote = service(first, last);
   const cli = createCliTest(main);
   const status = await cli.runCli(
     ["import", "tenzai", "0WCfTonfsFCDyJRADVk41d", "--format", "json"],
@@ -72,23 +70,22 @@ test("rejects a query before authenticating", async () => {
 });
 
 test.each([
-  [{ total: 2, items: [{ ...second, id: "different" }] }, second.id],
-  [{ total: 2, items: [] }, "incomplete"],
-  [{ total: 2, items: [finding] }, "repeated"],
-  [{ total: 3, items: [second] }, "changed"],
-  [{ total: 2, items: [{ ...second, testId: second.id }] }, "one Test"],
-  [{ total: 2, items: [{ ...second, appId: second.id }] }, "one Test"],
-  [
-    { total: 2, items: [{ ...second, displayId: finding.displayId }] },
-    "2 findings matching",
-  ],
+  [{ items: [{ ...second, id: "different" }] }, second.id],
+  [{ items: [] }, "incomplete"],
+  [{ items: [finding] }, "repeated"],
+  [{ page: 3 }, "changed"],
+  [{ pages: 3 }, "changed"],
+  [{ total: 3 }, "changed"],
+  [{ items: [{ ...second, testId: second.id }] }, "one Test"],
+  [{ items: [{ ...second, appId: second.id }] }, "one Test"],
+  [{ items: [{ ...second, displayId: "FIND-1" }] }, "2 findings matching"],
 ] as const)(
   "rejects a selection with a conflicting second page %#",
   async (next, error) => {
     await expect(
       collectTenzaiFindings(
         { testId, findingIds: [finding.displayId, second.id] },
-        service({ total: 2, items: [finding] }, next),
+        service(first, { ...last, ...next }),
       ),
     ).rejects.toThrow(error);
   },

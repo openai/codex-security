@@ -11,14 +11,10 @@ to this reader.
 
 ## Collect a Test with Codex Security
 
-Give `import tenzai` the Test UUID or the 22-character ID from its console
-link. It collects every page. Use `--format json` to save the native array.
-
-The command reads the Test and its findings at `https://api.tenzai.io`. For a
-regional deployment, set `TENZAI_API_URL` to the trusted HTTPS API origin of
-your workspace. For a tenant with multiple organizations, set `TENZAI_ORG_ID`
-to the application's organization UUID. Supply a service account token with
-read access to that application, scoped to the collection command.
+Collect all pages by Test UUID or 22-character console ID. Use a token with
+read access to the application. For regional deployments, set `TENZAI_API_URL`
+to the trusted HTTPS origin (default `https://api.tenzai.io`). Multi-organization
+tenants must also set `TENZAI_ORG_ID` to the application's organization UUID.
 
 ```sh
 report_dir=$(mktemp -d "${TMPDIR:-/tmp}/tenzai.XXXXXX")
@@ -26,11 +22,9 @@ TENZAI_SERVICE_ACCOUNT_TOKEN="$read_token" codex-security import tenzai "$TENZAI
   --format json > "$report_dir/tenzai-findings.json"
 ```
 
-For a Test covering multiple repositories, use the SDK to collect only the
-finding UUIDs or display IDs you verified for this checkout. For example,
-`await collectTenzaiFindings({ testId, token, findingIds: ["FIND-123", "FIND-456"] })`
-returns those findings in order and rejects a missing or ambiguous ID.
-Save the array as JSON and continue with [local preview](#preview-and-save).
+To select verified UUIDs or display IDs in order, save the array returned by
+`await collectTenzaiFindings({ testId, token, findingIds: ["FIND-123", "FIND-456"] })`.
+Missing or ambiguous IDs fail collection. Continue with [local preview](#preview-and-save).
 
 ## Export with the Tenzai CLI
 
@@ -50,12 +44,12 @@ tenzai --output json --no-ui-links finding list \
 
 ## Preview and save
 
-Set `TENZAI_APP_ID` and `TENZAI_TEST_ID` to the application and Test UUIDs for
-the stable source key below. A Test can cover multiple sources, and its
-native export lacks an authoritative repository URL. Verify in
-Tenzai that every finding in your file belongs to this checkout. Set
-`SOURCE_REPOSITORY_URL` to its HTTP(S) clone URL. The URL must match a
-configured Git fetch remote of the checkout.
+For the source key, use the application and Test UUIDs even if you collected by console ID.
+Verify in Tenzai that every selected finding belongs to this source repository.
+A Test can cover multiple sources. Select only the findings for the checkout
+you intend to assess. Set `SOURCE_REPOSITORY_URL` to its verified HTTP(S) clone
+URL. It must match a configured Git fetch remote of the selected checkout.
+The native export does not independently identify that repository.
 
 ```sh
 codex-security publish findings "$report_dir/tenzai-findings.json" \
