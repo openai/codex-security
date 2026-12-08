@@ -1,4 +1,3 @@
-import { posix } from "node:path";
 import {
   type ExternalImportTarget,
   validateExternalEvidenceFields,
@@ -6,9 +5,8 @@ import {
 } from "./external-import-contract.js";
 import { isRecord } from "./record.js";
 import {
-  isDirectoryPath,
+  nativeRepositoryPath,
   record,
-  relativePath,
   requiredText,
   strings,
   text,
@@ -61,16 +59,8 @@ export function position(value: unknown, label: string): number {
   return value;
 }
 
-// Validate both POSIX filenames and Windows separators before a reader emits a path.
-export function nativeResultPath(
-  raw: string,
-  relative = relativePath(raw),
-): string | null {
-  if (relative === null || isDirectoryPath(raw)) return null;
-  const path = posix.normalize(raw);
-  return relativePath(posix.normalize(path.replaceAll("\\", "/")))
-    ? path
-    : null;
+export function nativeResultPath(raw: string): string | null {
+  return nativeRepositoryPath(raw)?.path ?? null;
 }
 
 /** Parse the native code-result fields shared by Semgrep and OpenGrep. */
