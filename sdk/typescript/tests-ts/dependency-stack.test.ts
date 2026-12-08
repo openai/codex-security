@@ -202,7 +202,8 @@ async function checkStackProcess(layout: "nested" | "sibling" | "symlink") {
   const home = join(dir.path, "user");
   const work = join(dir.path, "work");
   const target = join(dir.path, "target");
-  const state = join(dir.path, "state");
+  // A sibling sharing the home's name prefix still needs its own deny rule.
+  const state = join(dir.path, layout === "sibling" ? "user-state" : "state");
   await Promise.all([home, work, target, state].map((path) => mkdir(path)));
   let stateDirectory = layout === "nested" ? undefined : state;
   if (layout === "symlink") {
