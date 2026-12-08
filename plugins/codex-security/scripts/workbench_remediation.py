@@ -10,10 +10,9 @@ import os
 import re
 import sqlite3
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from contextlib import AbstractContextManager, ExitStack, suppress
 from datetime import datetime, timedelta, timezone
-from itertools import chain, pairwise
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -62,21 +61,40 @@ def patch_artifact_preview(
         return None, None
     digest = hashlib.sha256()
     preview = bytearray()
-
-    def lines(patch: BinaryIO) -> Iterator[bytes]:
-        # Hash every byte, retaining only the preview and the start of each line.
-        at_start = True
-        while chunk := patch.readline(1024 * 1024):
-            digest.update(chunk)
-            if len(preview) <= PATCH_PREVIEW_BYTES:
-                preview.extend(chunk[: PATCH_PREVIEW_BYTES + 1 - len(preview)])
-            if at_start:
-                yield chunk
-            at_start = chunk.endswith(b"\n")
-
+    additions = 0
+    deletions = 0
+    file_count = 0
+    old_headers = 0
+    new_headers = 0
+    remaining = 0
+    mail = False
+    at_line_start = True
     try:
         with open_scan_file(scan_dir, relative_path) as patch:
-            stats = _patch_stats(lines(patch))
+            while chunk := patch.readline(1024 * 1024):
+                if not preview:
+                    mail = bool(_FORMAT_PATCH_FROM.match(chunk))
+                digest.update(chunk)
+                if len(preview) <= PATCH_PREVIEW_BYTES:
+                    preview.extend(chunk[: PATCH_PREVIEW_BYTES + 1 - len(preview)])
+                if at_line_start:
+                    if chunk.startswith(b"diff --git "):
+                        file_count += 1
+                        remaining = 0
+                    elif hunk := _HUNK_HEADER.match(chunk):
+                        with suppress(ValueError):
+                            remaining = int(hunk[1] or b"1") + int(hunk[2] or b"1")
+                    elif remaining <= 0 and chunk.startswith(b"+++ "):
+                        new_headers += 1
+                    elif remaining <= 0 and chunk.startswith(b"--- "):
+                        old_headers += 1
+                    elif remaining > 0 or not mail:
+                        additions += chunk.startswith(b"+")
+                        deletions += chunk.startswith(b"-")
+                        # Context consumes one line on each side of the hunk.
+                        if remaining > 0 and not chunk.startswith(b"\\ "):
+                            remaining -= 1 if chunk.startswith((b"+", b"-")) else 2
+                at_line_start = chunk.endswith(b"\n")
     except SystemExit:
         return None, None
     if f"sha256:{digest.hexdigest()}" != expected_digest:
@@ -87,60 +105,12 @@ def patch_artifact_preview(
     preview_text, _ = codecs.utf_8_decode(preview, "replace", not preview_truncated)
     if preview_truncated:
         preview_text = f"{preview_text}\n... patch preview truncated ..."
-    return preview_text, {**stats, "previewTruncated": preview_truncated}
-
-
-def _patch_stats(lines: Iterator[bytes]) -> dict[str, int]:
-    first = next(lines, b"")
-    mail = bool(_FORMAT_PATCH_FROM.fullmatch(first))
-    additions = deletions = files = remaining = 0
-    added = removed = 0
-    git_header = None
-    pending_file = False
-    for raw, following in pairwise(chain([first], lines, [b""])):
-        line = raw.rstrip(b"\r\n")
-        if line.startswith(b"diff --git "):
-            git_header = "bare"
-            remaining = 0
-            pending_file = mail
-            files += not mail
-            continue
-        if remaining > 0:
-            if line.startswith(b"\\"):
-                continue
-            added += line.startswith(b"+")
-            removed += line.startswith(b"-")
-            remaining -= 1 if line.startswith((b"+", b"-")) else 2
-            # A commit message may quote a diff. Git applies complete hunks
-            # even before the generated diffstat or after a signature.
-            if not mail or remaining == 0:
-                files += pending_file
-                pending_file = False
-                additions += added
-                deletions += removed
-                added = removed = 0
-            continue
-        if hunk := _HUNK_HEADER.match(line):
-            added = removed = 0
-            with suppress(ValueError):
-                remaining = _hunk_count(hunk[1]) + _hunk_count(hunk[2])
-        elif line.startswith(b"--- ") and following.startswith(b"+++ "):
-            if not git_header:
-                pending_file = mail
-                files += not mail
-        elif git_header and re.match(_GIT_FILE_METADATA, line):
-            git_header = "extended"
-            if _STANDALONE_GIT_CHANGE.match(line):
-                files += pending_file
-                pending_file = False
-            continue
-        elif git_header == "bare" and not mail and line.startswith((b"+", b"-")):
-            # Legacy previews can contain changes immediately after a bare Git header.
-            additions += line.startswith(b"+")
-            deletions += line.startswith(b"-")
-            continue
-        git_header = None
-    return {"additions": additions, "deletions": deletions, "fileCount": files}
+    return preview_text, {
+        "additions": additions,
+        "deletions": deletions,
+        "fileCount": file_count or min(old_headers, new_headers),
+        "previewTruncated": preview_truncated,
+    }
 
 
 def reverse_reviewed_patch(
@@ -280,15 +250,6 @@ def latest_attempt(connection: sqlite3.Connection, occurrence_id: str) -> sqlite
 _FORMAT_PATCH_FROM = re.compile(
     rb"From (?:[0-9a-f]{40}|[0-9a-f]{64}) Mon Sep 17 00:00:00 2001\r?\n"
 )
-_GIT_FILE_METADATA = (
-    rb"index |--- |@@ |old mode|new mode|new file|deleted file"
-    rb"|(?:dis)?similarity index|(?:rename|copy) |GIT binary patch|Binary files |Files |Only in "
-)
-# These metadata changes count as files even without a text hunk.
-_STANDALONE_GIT_CHANGE = re.compile(
-    rb"new mode |new file mode |deleted file mode |rename to |copy to |GIT binary patch"
-    rb"|(?:Binary files|Files) .* differ$"
-)
 _HUNK_HEADER = re.compile(rb"@@ -[0-9]+(?:,([0-9]+))? \+[0-9]+(?:,([0-9]+))? @@")
 _QUOTED_GIT_PATH = rb'"((?:[^"\\]|\\(?:[abfnrtv"\\]|[0-3][0-7]{2}))*)"'
 _SUBMODULE_SUMMARY_END = re.compile(
@@ -298,11 +259,6 @@ _SUBMODULE_SUMMARY_END = re.compile(
 _SUBMODULE_ERROR = (
     "A remediation patch cannot update Git submodules. Regenerate without gitlink changes."
 )
-
-
-def _hunk_count(digits: bytes | None) -> int:
-    # An omitted count means one. Git also accepts counts padded with leading zeros.
-    return 1 if digits is None else int(digits.lstrip(b"0") or b"0")
 
 
 def _git_path(field: bytes) -> bytes:
@@ -355,7 +311,8 @@ def _patch_file_sections(patch: bytes, incomplete: str) -> tuple[bytes, int]:
                 # With --no-stat Git can retain a quoted header as the preimage of
                 # the first change. Ignore it only for the same in-place file edit.
                 file = re.compile(
-                    rb"(?m)^diff --git [^\n]+\n(?=" + _GIT_FILE_METADATA + rb")"
+                    rb"(?m)^diff --git [^\n]+\n(?=index |--- |@@ |old mode|new mode|new file|deleted file"
+                    rb"|(?:dis)?similarity index|(?:rename|copy) |GIT binary patch|Binary files |Files |Only in )"
                 ).search(patch, start)
                 if (
                     file
@@ -451,8 +408,8 @@ def _patch_file_sections(patch: bytes, incomplete: str) -> tuple[bytes, int]:
                 continue
             git_paths = b""
         if hunk:
-            old_lines = _hunk_count(hunk[1])
-            new_lines = _hunk_count(hunk[2])
+            old_lines = int(hunk[1] or b"1")
+            new_lines = int(hunk[2] or b"1")
         elif (
             line.startswith((b"Binary files ", b"Files "))
             and line.endswith(b" differ")
