@@ -1,10 +1,8 @@
 import assert from "node:assert/strict";
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { mkdir, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
-import { createWorkbenchRunner } from "./deep_scan_coverage_fixture.ts";
+import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
 import type { DeepScanCoordinator } from "../src/deep-scan/coordinator.ts";
 import {
   recordCodexSecurityWorkerScanDraft,
@@ -20,7 +18,6 @@ import {
   threadId,
   workbench,
 } from "./deep_scan_server_fixture.ts";
-import { temporaryDirectory } from "./support/temporary-directories.ts";
 
 const timeout = { timeout: 30_000 };
 const failureMessage = "fixture parent failure";
@@ -41,42 +38,33 @@ function rejected(result: Result, message: string) {
 }
 
 async function scanAt(t: TestContext, stage: "worker" | "finish" | "cleanup") {
-  const root = await temporaryDirectory("deep-scan-terminal-race-", true);
-  const target = join(root, "target");
-  const config = join(root, "codex-home", "codex-security");
   const gates: ReturnType<typeof pausePoint>[] = [];
   let coordinator: DeepScanCoordinator;
   let started: Promise<Result>;
+  // Release the coordinator before the shared workbench removes its files.
   t.after(async () => {
     for (const gate of gates) gate.release();
     coordinator?.cancel("fixture cleanup");
     await started?.catch(() => {});
-    await rm(root, { recursive: true, force: true });
   });
   function gate() {
     const point = pausePoint();
     gates.push(point);
     return point;
   }
-  await mkdir(target);
-  await writeFile(join(target, "fixture.py"), "value = 1\n");
-  await mkdir(config, {
-    recursive: true,
-  });
-  await writeFile(
-    join(config, "config.toml"),
+  const { targetPath, scanRoot, writeConfig, runWorkbench: run } =
+    await createWorkbenchFixture(t);
+  await writeConfig(
     "[deep_scan]\nworkers = 1\nmax_discovery_runs = 1\n" +
       (stage === "worker" ? "" : "max_time_hours = 1e-12\n"),
-    { mode: 0o600 },
   );
-  const run = createWorkbenchRunner(root, false);
   const held = gate();
   const before: Record<string, () => Promise<void>> = {};
   const after: Record<string, () => Promise<void>> = {};
   const calls: string[] = [];
   let scanId: string;
   let finished = false;
-  workbench.root = join(root, "scans");
+  workbench.root = scanRoot;
   workbench.run = async (args: string[]) => {
     const cmd = args[0];
     calls.push(cmd);
@@ -124,7 +112,7 @@ async function scanAt(t: TestContext, stage: "worker" | "finish" | "cleanup") {
     return coordinator;
   });
   const { call, start } = await connect(t);
-  started = start(target);
+  started = start(targetPath);
   const ready = stage === "worker" ? workerReady.promise : held.entered;
   await Promise.race([
     ready,
