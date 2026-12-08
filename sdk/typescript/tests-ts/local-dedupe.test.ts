@@ -4,7 +4,8 @@ import { getEventListeners } from "node:events";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { writeFile, mkdir } from "node:fs/promises";
 import { join } from "node:path";
-import { onTestFinished, expect, mock, test } from "bun:test";
+import * as timers from "node:timers/promises";
+import { onTestFinished, expect, mock, spyOn, test } from "bun:test";
 import {
   LocalDeduplication,
   type FindingEmbeddingBinding,
@@ -206,9 +207,17 @@ test("the primary key and custom endpoint survive a copied Windows environment",
   });
 });
 
-test("directory dedupe reports usage for the first embedding and reuses it on retry", async () => {
+test("directory dedupe recovers from throttling and a lost connection, then reuses the measured embedding", async () => {
   const f = await fixture();
-  const request = mockEmbeddingApi();
+  const cancel = mock(() => new Promise<void>(() => {}));
+  const request = mockEmbeddingApi()
+    .mockResolvedValueOnce(
+      new Response(new ReadableStream({ cancel }), {
+        status: 429,
+        headers: { "Retry-After": "5" },
+      }),
+    )
+    .mockRejectedValueOnce(new TypeError("connection lost"));
   const onEmbeddingUsage = mock();
   const run = () =>
     f.dedupe(
@@ -218,7 +227,17 @@ test("directory dedupe reports usage for the first embedding and reuses it on re
         reviewer: emptyNeighborhoodReviewer(),
       },
     );
-  expect((await run()).deduplicationStatus).toBe("completed");
+  {
+    using timer = spyOn(timers, "setTimeout").mockResolvedValue(undefined);
+    expect((await run()).deduplicationStatus).toBe("completed");
+    const waits = timer.mock.calls.map(([ms]) => ms);
+    expect(waits).toHaveLength(2);
+    expect(waits[0]).toBe(5_000);
+    expect(waits[1]).toBeGreaterThanOrEqual(2_000);
+    expect(waits[1]).toBeLessThanOrEqual(4_000);
+  }
+  expect(cancel).toHaveBeenCalledTimes(1);
+  expect(request).toHaveBeenCalledTimes(3);
   expect(onEmbeddingUsage).toHaveBeenCalledWith({
     model: EMBEDDING_MODEL,
     inputCount: 1,
@@ -227,7 +246,7 @@ test("directory dedupe reports usage for the first embedding and reuses it on re
     durationMs: expect.any(Number),
   });
   expect((await run()).deduplicationStatus).toBe("completed");
-  expect(request).toHaveBeenCalledTimes(1);
+  expect(request).toHaveBeenCalledTimes(3);
   expect(onEmbeddingUsage).toHaveBeenCalledTimes(1);
 });
 
