@@ -3,7 +3,6 @@ import { appendFileSync, readFileSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 import { isMain } from "../../sdk/typescript/scripts/is-main.mjs";
 
-const utf8 = { encoding: "utf8" };
 const successful = (job) =>
   job.status === "completed" && job.conclusion === "success";
 
@@ -183,7 +182,12 @@ if (isMain(import.meta.url)) {
   const sha = env.GITHUB_SHA;
   function api(path) {
     const endpoint = `repos/${env.GITHUB_REPOSITORY}/${path}`;
-    return JSON.parse(execFileSync("gh", ["api", endpoint], utf8));
+    return JSON.parse(
+      execFileSync("gh", ["api", endpoint], {
+        encoding: "utf8",
+        maxBuffer: Infinity,
+      }),
+    );
   }
   const input = {
     pr,
