@@ -149,7 +149,8 @@ export async function readScanLogs(options: ScanLogOptions) {
     );
   }
 
-  const logEnd = options.logCompletedAt;
+  const logEnd =
+    typeof options.logCompletedAt === "string" ? options.logCompletedAt : null;
   const recordedStart = sessionStartedAt(options.startedAt);
   const logStart = sessionStartedAt(logEnd) === null ? null : recordedStart;
   const compareToLogEnd = (timestamp: unknown) =>
