@@ -165,7 +165,8 @@ export function tenzaiSourceRepository(
     if (
       data?.["format"] !== tenzaiReportFormat ||
       finding["id"] !== source_finding_id ||
-      finding["testId"] !== evidence.source_scan_id ||
+      (evidence.source_scan_id != null &&
+        evidence.source_scan_id !== finding["testId"]) ||
       (report &&
         (finding["testId"] !== report["testId"] ||
           (finding["appId"] != null && finding["appId"] !== report["appId"])))

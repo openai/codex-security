@@ -84,12 +84,10 @@ test("Tenzai keeps informational and unknown severities and does not substitute 
   expect(findings[1]!.evidence.severity).toBe("unknown");
 });
 
-test("a local Tenzai preview retains runtime evidence and accepts a single updated finding", async () => {
+test("a local Tenzai preview retains runtime evidence and updates an older row without a scan ID", async () => {
   await using fixture = await checkout();
   await fixture.writeJson([finding]);
   const preview = await localPreview(fixture, source);
-  const prepared = await fixture.prepareNormalized(preview);
-  expect((await prepared.import()).counts.created).toBe(1);
   const { evidence } = preview.findings[0]!;
   expect(evidence).toMatchObject({
     title: finding.name,
@@ -100,6 +98,9 @@ test("a local Tenzai preview retains runtime evidence and accepts a single updat
   });
   expect(evidence.description).toContain(finding.impact);
   expect(evidence.description).toContain("Check ownership.");
+  delete evidence.source_scan_id;
+  const prepared = await fixture.prepareNormalized(preview);
+  expect((await prepared.import()).counts.created).toBe(1);
   await fixture.writeJson({
     ...finding,
     name: "Revised finding",
@@ -112,7 +113,11 @@ test("a local Tenzai preview retains runtime evidence and accepts a single updat
       provider: "tenzai",
       sourceKey: source.sourceKey,
       version: 2,
-      evidence: { title: "Revised finding", severity: "medium" },
+      evidence: {
+        title: "Revised finding",
+        severity: "medium",
+        source_scan_id: finding.testId,
+      },
       assessment: { state: "not_assessed" },
     },
   ]);
