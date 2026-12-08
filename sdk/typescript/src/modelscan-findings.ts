@@ -38,7 +38,12 @@ async function checkoutEntry(checkout: string, path: string) {
   const candidate = join(checkout, path);
   try {
     const actual = await realpath(candidate);
-    if (isWithin(checkout, actual)) return await stat(actual);
+    if (!isWithin(checkout, actual))
+      throw new CodexSecurityError(
+        JSON.stringify(path) +
+          " resolves outside the selected ModelScan checkout.",
+      );
+    return await stat(actual);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENAMETOOLONG") throw error;
     // Only stop extending the name if its spelling is too long. Its final

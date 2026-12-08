@@ -81,11 +81,14 @@ test("file and directory scans resolve to the same checkout-relative identity", 
 
 test("a model under a directory link must resolve inside the selected checkout", async () => {
   await using fixture = await checkout();
+  const directory =
+    process.platform === "win32" ? "models" : "encoder.pt:models";
+  await writeFile(join(fixture.repository, "encoder.pt"), "");
   await writeFile(join(fixture.root, "encoder.keras"), "synthetic model");
-  await symlink(fixture.root, join(fixture.repository, "models"), "junction");
+  await symlink(fixture.root, join(fixture.repository, directory), "junction");
   await fixture.writeJson({
     ...example,
-    issues: [{ ...issue, source: `models/${issue.source}` }],
+    issues: [{ ...issue, source: `${directory}/${issue.source}` }],
   });
   await expect(fixture.prepare()).rejects.toThrow(
     "selected ModelScan checkout",
