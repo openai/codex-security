@@ -30,16 +30,6 @@ function verifyIdentity(before: BigIntStats, after: BigIntStats) {
     throw new Error("Scan path changed while opening");
 }
 
-async function* readChunks(fd: number, nextBuffer: () => Buffer) {
-  const readChunk = promisify(read);
-  while (true) {
-    const buffer = nextBuffer();
-    const { bytesRead } = await readChunk(fd, { buffer });
-    if (!bytesRead) return;
-    yield buffer.subarray(0, bytesRead);
-  }
-}
-
 function heldFile(descriptor: number) {
   let fd: number | undefined = descriptor;
   return {
@@ -50,16 +40,17 @@ function heldFile(descriptor: number) {
       const buffer = Buffer.allocUnsafe(
         Math.min(64 * 1024, contents.length + 1),
       );
+      const readChunk = promisify(read);
       let offset = 0;
-      for await (const chunk of readChunks(fd, () =>
-        buffer.subarray(0, contents.length - offset + 1),
-      )) {
+      while (true) {
+        const length = Math.min(buffer.length, contents.length - offset + 1);
+        const { bytesRead } = await readChunk(fd, { buffer, length });
         signal?.throwIfAborted();
-        const end = offset + chunk.length;
-        if (!chunk.equals(contents.subarray(offset, end))) return null;
-        offset = end;
+        if (!bytesRead) return offset === contents.length ? before : null;
+        const expected = contents.subarray(offset, offset + bytesRead);
+        if (!buffer.subarray(0, bytesRead).equals(expected)) return null;
+        offset += bytesRead;
       }
-      return offset === contents.length ? before : null;
     },
     read(size: number) {
       if (fd === undefined) throw new Error("Scan file is closed");
