@@ -1100,9 +1100,13 @@ else:
     runpy.run_path(sys.argv[0], run_name="__main__")
 `;
 
-async function bundledWorkbenchStateDirectory(
+async function bundledReviewStateDirectory(
   options: Omit<WorkbenchCommandOptions, "python">,
+  input: string | undefined,
 ): Promise<string | undefined> {
+  if (input === undefined || process.versions["bun"]) return undefined;
+  const action = JSON.parse(input)?.action;
+  if (action !== "get-review" && action !== "save-review") return undefined;
   if (!(await sameFile(options.pluginRoot, await bundledPluginRoot())))
     return undefined;
   const state =
@@ -1120,21 +1124,8 @@ export async function runWorkbench(
   args: readonly string[],
   input?: string,
 ): Promise<JsonObject> {
-  let bundledStateDirectory: string | undefined;
   const script = join(options.pluginRoot, "scripts", "workbench_db.py");
   const signal = options.signal;
-  if (
-    args[0] === "finding-workflow" &&
-    input !== undefined &&
-    !process.versions["bun"]
-  ) {
-    const action = JSON.parse(input)?.action;
-    if (action === "get-review" || action === "save-review") {
-      bundledStateDirectory = await bundledWorkbenchStateDirectory(options);
-      if (bundledStateDirectory !== undefined)
-        args = ["finding-workflow-review"];
-    }
-  }
   // Explicitly selected external plugins retain their own workbench protocol.
   const nativeLocalDedupe =
     args[0] === "local-dedupe" &&
@@ -1144,13 +1135,19 @@ export async function runWorkbench(
     input?: string,
     registrationHandshake = false,
   ): Promise<string> => {
+    const reviewDirectory =
+      arguments_[0] === "finding-workflow"
+        ? await bundledReviewStateDirectory(options, input)
+        : undefined;
+    if (reviewDirectory !== undefined) arguments_ = ["finding-workflow-review"];
+    const preserveJson =
+      nativeLocalDedupe || arguments_[0] === "finding-workflow-review";
     const native =
-      nativeLocalDedupe ||
+      preserveJson ||
       [
         "database-info",
         "store-findings",
         "list-stored-findings",
-        "finding-workflow-review",
         "store-external-findings",
         "read-external-findings",
         "list-external-imports",
@@ -1185,12 +1182,13 @@ export async function runWorkbench(
           signal: options.signal,
         }));
     const stateDirectory = native
-      ? (bundledStateDirectory ??
+      ? (reviewDirectory ??
         options.stateDirectory ??
         codexSecurityStateDirectory(options.environment))
       : undefined;
     // Validate one JSON document before framing its unchanged source as payload.
-    if (nativeLocalDedupe && input !== undefined) JSON.parse(input);
+    if (preserveJson && reviewDirectory === undefined && input !== undefined)
+      JSON.parse(input);
     const result = await runCodexCommand(
       { command },
       native
@@ -1223,7 +1221,7 @@ export async function runWorkbench(
           : {}),
       }),
       // The SDK owns configuration normalization; the helper receives its resolved location.
-      nativeLocalDedupe
+      preserveJson
         ? `{"stateDirectory":${JSON.stringify(stateDirectory)},"payload":${input ?? "null"}}`
         : native
           ? JSON.stringify(
