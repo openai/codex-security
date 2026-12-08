@@ -184,7 +184,11 @@ export async function localFetchProtectionRoots(
       if (storage !== directory) {
         // Git enters the selected directory before reading worktree metadata.
         const admin = await abortable(() => realGitPath(directory), signal);
-        const marker = await metadataPointer(join(admin, "gitdir"), "", context);
+        const marker = await metadataPointer(
+          join(admin, "gitdir"),
+          "",
+          context,
+        );
         if (marker !== null) sources.add(dirname(marker));
       }
       break;
