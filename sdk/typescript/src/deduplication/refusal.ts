@@ -1,3 +1,10 @@
+export const transportErrorVariants = Object.freeze([
+  "httpConnectionFailed",
+  "responseStreamConnectionFailed",
+  "responseStreamDisconnected",
+  "responseTooManyFailedAttempts",
+] as const);
+
 /** Recognize policy blocks and explicit refusal responses, not ordinary review failures. */
 export function isReviewRefusal(
   message: string,
@@ -17,12 +24,9 @@ export function isReviewRefusal(
   if (
     codexErrorInfo !== null &&
     typeof codexErrorInfo === "object" &&
-    [
-      "httpConnectionFailed",
-      "responseStreamConnectionFailed",
-      "responseStreamDisconnected",
-      "responseTooManyFailedAttempts",
-    ].some((variant) => Object.hasOwn(codexErrorInfo, variant))
+    transportErrorVariants.some((variant) =>
+      Object.hasOwn(codexErrorInfo, variant),
+    )
   )
     return false;
   const text = message.trim();
