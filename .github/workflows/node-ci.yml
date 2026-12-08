@@ -381,7 +381,6 @@ jobs:
           python -m pip install --disable-pip-version-check --no-input
           --ignore-installed --require-hashes --only-binary=:all:
           -r plugins/codex-security/requirements-test.lock.txt
-          -c plugins/codex-security/requirements-test.txt
       - name: Install ripgrep
         if: runner.os == 'Linux'
         run: .github/scripts/install-ripgrep.sh

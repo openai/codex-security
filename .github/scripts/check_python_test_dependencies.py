@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Reproduce the universal plugin test lock with its recorded artifact cutoff."""
 
 import argparse
@@ -23,14 +22,8 @@ HEADER = f"# Regenerate: {UPDATE} --cutoff "
 
 
 def source_pins() -> str:
-    data = SOURCE.read_bytes()
-    # pip also reads the source as a constraints file. Exclude directives that
-    # change how pip interprets it relative to the resolver's input.
-    for line in data.split(b"\n", 2)[:2]:
-        if line.startswith(b"#") and re.search(rb"coding[:=]\s*[-\w.]+", line):
-            raise ValueError(f"{SOURCE} must use UTF-8 without a coding declaration")
     pins = []
-    for raw in data.decode("utf-8").splitlines():
+    for raw in SOURCE.read_text(encoding="utf-8").splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
@@ -74,8 +67,7 @@ def compile_lock(cutoff: str, offline: bool = False) -> bytes:
     ]
     if offline:
         command.append("--offline")
-    pins = source_pins()
-    resolved = subprocess.check_output([*command, "-"], input=pins.encode())
+    resolved = subprocess.check_output([*command, "-"], input=source_pins().encode())
     return f"{HEADER}{cutoff}\n\n".encode() + resolved
 
 

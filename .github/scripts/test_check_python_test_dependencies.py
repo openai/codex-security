@@ -111,11 +111,10 @@ class DependencyLockTests(unittest.TestCase):
             deps.update(CUTOFF)
         self.assertEqual(deps.LOCK.read_text(), "existing")
 
-    def test_rejects_pip_options_and_alternate_decoding_in_source(self):
+    def test_rejects_options_and_substitutions_in_source(self):
         for source in [
             "tool==1.0 ; python_version > '3' --hash=sha256:abc",
             "tool==1.0 ; python_version > '3' " + "$" + "{EXTRA}",
-            "# coding: unicode_escape\n# notes\\ntool==1.0",
             "-r other.txt",
         ]:
             with self.subTest(source=source), self.assertRaises(ValueError):
