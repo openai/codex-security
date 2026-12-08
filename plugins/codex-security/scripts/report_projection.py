@@ -147,26 +147,22 @@ def _deep_report_id(finding: dict[str, Any]) -> str:
     )
 
 
-def _candidate_worker(finding: dict[str, Any]) -> str | None:
+def _deep_candidate_key(finding: dict[str, Any]) -> str | tuple[str | None, str]:
+    candidate = next(filter(_has_identity_text, explicit_candidate_id_values(finding)), None)
+    if candidate is None:
+        return _deep_report_id(finding)
     provenance = finding.get("provenance")
     if not isinstance(provenance, dict):
-        return None
+        return None, candidate
     # The reducer keeps the first worker:index source as its representative.
     sources = provenance.get("sourceFindingIds") or provenance.get("sourceFindings")
     if isinstance(sources, list) and sources:
         first = sources[0]
         source = first.get("id") if isinstance(first, dict) else first
         if isinstance(source, str) and (match := re.fullmatch(r"(.+):[0-9]+", source)):
-            return match[1]
+            return match[1], candidate
     owner = provenance.get("workerId")
-    return owner if _has_identity_text(owner) else None
-
-
-def _deep_candidate_key(finding: dict[str, Any]) -> tuple[str | None, str]:
-    for candidate in explicit_candidate_id_values(finding):
-        if _has_identity_text(candidate):
-            return _candidate_worker(finding), candidate
-    return None, _deep_report_id(finding)
+    return owner if _has_identity_text(owner) else None, candidate
 
 
 def _has_deep_child_metadata(finding: dict[str, Any]) -> bool:
@@ -846,7 +842,7 @@ def build_report_markdown(
         )
     deep_presentation = uses_deep_presentation(coverage, findings)
     deep_finding_groups: dict[
-        tuple[str | None, str], list[tuple[int, dict[str, Any], str | None]]
+        str | tuple[str | None, str], list[tuple[int, dict[str, Any], str | None]]
     ] = {}
     if deep_presentation:
         for entry in numbered_findings:

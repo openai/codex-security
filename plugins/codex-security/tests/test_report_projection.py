@@ -368,11 +368,13 @@ def test_projection_groups_deep_candidates_within_the_originating_worker():
             ("a2", {"sourceFindings": [{"id": "a:1", "finding": original}]}, candidate),
             ("b1", {**candidate, "workerId": "b"}, {}),
             ("b2", {**candidate, "sourceFindingIds": ["b:2"]}, {}),
+            ("unattributed", candidate, {}),
+            ("local", {}, {}),
         ]
     ]
     markdown = PROJECTION.build_report_markdown(manifest, findings, coverage)
-    assert "| Reportable DSS findings | 2 |" in markdown
-    assert "| Report instances | 4 |" in markdown
+    assert "| Reportable DSS findings | 4 |" in markdown
+    assert "| Report instances | 6 |" in markdown
     assert "| [a1](#finding-1)<br>[a2](#finding-2) |" in markdown
     assert "| [b1](#finding-3)<br>[b2](#finding-4) |" in markdown
 
