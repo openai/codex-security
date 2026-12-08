@@ -30,9 +30,16 @@ function verifyIdentity(before: BigIntStats, after: BigIntStats) {
     throw new Error("Scan path changed while opening");
 }
 
+const readChunk = promisify(read);
+
 function heldFile(descriptor: number) {
   let fd: number | undefined = descriptor;
   return {
+    read(size: number) {
+      if (fd === undefined) throw new Error("Scan file is closed");
+      const buffer = Buffer.allocUnsafe(size);
+      return buffer.subarray(0, readSync(fd, buffer, 0, size, null));
+    },
     async matchContents(contents: Uint8Array, signal?: AbortSignal) {
       if (fd === undefined) throw new Error("Scan file is closed");
       const before = identity(fd);
@@ -40,7 +47,6 @@ function heldFile(descriptor: number) {
       const buffer = Buffer.allocUnsafe(
         Math.min(64 * 1024, contents.length + 1),
       );
-      const readChunk = promisify(read);
       let offset = 0;
       while (true) {
         const length = Math.min(buffer.length, contents.length - offset + 1);
@@ -51,11 +57,6 @@ function heldFile(descriptor: number) {
         if (!buffer.subarray(0, bytesRead).equals(expected)) return null;
         offset += bytesRead;
       }
-    },
-    read(size: number) {
-      if (fd === undefined) throw new Error("Scan file is closed");
-      const buffer = Buffer.allocUnsafe(size);
-      return buffer.subarray(0, readSync(fd, buffer, 0, size, null));
     },
     close() {
       if (fd !== undefined) closeSync(fd);
