@@ -14,13 +14,14 @@ async function savedRequest(t: TestContext, original: string | null) {
     await createWorkbenchFixture(t);
   const owner = { targetPath, scanRoot, scope: ".", threadId: "owner" };
   const other = { ...owner, threadId: "other" };
-  async function start(args: Record<string, string>, context?: string | null) {
-    const input = context ?? undefined;
-    const fields = { ...args, userContextStdin: input !== undefined };
+  async function start(
+    args: Record<string, string>,
+    context: string | null = null,
+  ) {
     const { deepScan, startDisposition: disposition } = await command(
       "begin-deep-scan",
-      fields,
-      input,
+      { ...args, userContextStdin: context !== null },
+      context ?? undefined,
     );
     const { scanId, scanDir, userContext } = deepScan;
     return { scanId, scanDir, userContext, disposition };
