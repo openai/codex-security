@@ -63,23 +63,6 @@ export interface TenzaiCollectionOptions {
   signal?: AbortSignal;
 }
 
-function tenzaiOrigin(configured: string): string {
-  const url = URL.parse(configured);
-  if (
-    url === null ||
-    url.protocol !== "https:" ||
-    url.username ||
-    url.password ||
-    url.search ||
-    url.hash ||
-    url.pathname !== "/"
-  )
-    throw new CodexSecurityError(
-      "TENZAI_API_URL must be an HTTPS origin without a path.",
-    );
-  return url.origin;
-}
-
 function sameTenzaiId(a: unknown, b: unknown) {
   return (
     typeof a === "string" &&
@@ -88,9 +71,11 @@ function sameTenzaiId(a: unknown, b: unknown) {
   );
 }
 
-function testScope(rows: Record<string, unknown>[]) {
-  let testId: string | null = null;
-  let appId: string | null = null;
+function testScope(
+  rows: Iterable<Record<string, unknown>>,
+  testId: string | null = null,
+  appId: string | null = null,
+) {
   for (const row of rows) {
     const test = requiredText(row["testId"], "Tenzai Test ID");
     const app =
@@ -113,10 +98,12 @@ export async function collectTenzaiFindings(
   dependencies: HostedScannerHttpOptions = {},
 ): Promise<Record<string, unknown>[]> {
   const environment = dependencies.environment ?? process.env;
-  const origin = tenzaiOrigin(
+  const origin = URL.parse(
     scannerEnvironmentValue(environment, "TENZAI_API_URL") ??
       "https://api.tenzai.io",
   );
+  if (origin?.protocol !== "https:" || origin.href !== `${origin.origin}/`)
+    throw new CodexSecurityError("TENZAI_API_URL must be an HTTPS origin.");
   const token = requiredText(
     options.token ??
       scannerEnvironmentValue(environment, "TENZAI_SERVICE_ACCOUNT_TOKEN"),
@@ -126,14 +113,14 @@ export async function collectTenzaiFindings(
   const { signal, getJson } = hostedScannerHttp(dependencies, options.signal);
   const testId = testUuid(options.testId);
   const wanted = options.findingIds?.slice();
-  async function get(path: string) {
+  const get = async (path: string) => {
     const url = new URL(`/v1/tests/${testId}${path}`, origin);
     if (org) url.searchParams.set("org_id", org);
     return record(
       await getJson(url, `Bearer ${token}`, JSON.parse),
       "Tenzai response",
     );
-  }
+  };
   const test = await get("");
   if (requiredText(test["id"], "Tenzai Test ID").toLowerCase() !== testId)
     throw new CodexSecurityError("Tenzai returned a different Test.");
@@ -164,10 +151,14 @@ export async function collectTenzaiFindings(
       );
   }
   signal?.throwIfAborted();
-  const collected = [...byId.values()];
-  testScope([{ testId, appId: test["applicationId"] }, ...collected]);
-  if (!wanted) return collected;
-  const byDisplayId = Map.groupBy(collected, (row) => row["displayId"]);
+  const app = test["applicationId"];
+  testScope(
+    byId.values(),
+    testId,
+    app == null ? null : requiredText(app, "Tenzai application ID"),
+  );
+  if (!wanted) return [...byId.values()];
+  const byDisplayId = Map.groupBy(byId.values(), (row) => row["displayId"]);
   const selection = new Set<Record<string, unknown>>();
   for (const id of wanted) {
     const matches = new Set(byDisplayId.get(id));

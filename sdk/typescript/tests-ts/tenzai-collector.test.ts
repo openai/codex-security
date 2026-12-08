@@ -52,11 +52,7 @@ test("import tenzai collects native JSON for all pages", async () => {
 });
 
 test("collectTenzaiFindings keeps the requested selection while collecting", async () => {
-  const findingIds = [
-    second.id.toUpperCase(),
-    finding.displayId,
-    second.displayId,
-  ];
+  const findingIds = [second.id.toUpperCase(), "FIND-1", "FIND-2"];
   const collect = () =>
     collectTenzaiFindings(
       { testId, findingIds },
@@ -66,6 +62,13 @@ test("collectTenzaiFindings keeps the requested selection while collecting", asy
   findingIds.length = 0;
   expect(await pending).toEqual([second, finding]);
   expect(await collect()).toEqual([]);
+});
+
+test("rejects a query before authenticating", async () => {
+  const environment = { TENZAI_API_URL: "https://example.test/?" };
+  await expect(
+    collectTenzaiFindings({ testId }, { environment }),
+  ).rejects.toThrow("HTTPS origin");
 });
 
 test.each([
