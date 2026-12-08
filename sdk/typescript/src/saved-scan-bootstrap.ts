@@ -601,29 +601,27 @@ function compareOrderKeys(left: string, right: string): number {
 
 // Match the workbench history's host/path identity across HTTPS and SSH origins.
 function repositoryOrigin(remote: string | null): string | null {
-  if (!remote) return null;
+  // Git can pass even a trailing ? or # literally to the SSH server.
+  if (!remote || /[?#]/.test(remote)) return null;
   // Parse bracketed SCP hosts as SSH authorities to keep the address colons intact.
-  if (!/[?#]/.test(remote)) {
-    remote = remote.replace(/^((?:[^@/:\s]+@)?\[[^\]]+\]):/u, "ssh://$1/");
-  }
+  remote = remote.replace(/^((?:[^@/:\s]+@)?\[[^\]]+\]):/u, "ssh://$1/");
   let host: string;
   let path: string;
   if (remote.includes("://")) {
     // Require an unambiguous authority and keep the path literal for Git.
-    const target = /^(?:https|ssh):\/\/[^/?#\\\t\r\n]+(\/[^?#]*)/i.exec(remote);
-    if (!target) return null;
+    const urlPrefix = /^(?:https|ssh):\/\/[^/\\\t\r\n]+\//i.exec(remote);
+    if (!urlPrefix) return null;
     try {
       const url = new URL(remote);
-      if (url.search || url.hash) return null;
       host =
         url.protocol === "ssh:" && url.port === "22" ? url.hostname : url.host;
     } catch {
       return null;
     }
-    path = target[1]!;
+    path = remote.slice(urlPrefix[0].length);
   } else {
     const colon = remote.indexOf(":");
-    if (colon < 0 || /[?#]/.test(remote)) return null;
+    if (colon < 0) return null;
     host = remote.slice(0, colon).split("@").at(-1)!;
     path = remote.slice(colon + 1);
   }

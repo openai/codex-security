@@ -1357,8 +1357,14 @@ test("latest matches bracketed IPv6 clone origins and distinguishes ports", asyn
   expect(await f.select("latest")).toBe(local!.scanId);
   setOrigin(f.repository, "git@[2001:0db8:0:0:0:0:1:444]:project");
   expect(await f.select("latest")).toBe(other!.scanId);
-  setOrigin(clone, "https://[2001:db8::1:444]\\@elsewhere.test/project.git");
-  expect(await f.select("latest")).toBe(local!.scanId);
+  for (const remote of [
+    "https://[2001:db8::1:444]\\@elsewhere.test/project.git",
+    "ssh://[2001:db8::1:444]/project.git?",
+    "ssh://[2001:db8::1:444]/project.git#",
+  ]) {
+    setOrigin(clone, remote);
+    expect(await f.select("latest")).toBe(local!.scanId);
+  }
 });
 
 test("latest enforces component scope across linked worktrees and same-origin clones", async () => {

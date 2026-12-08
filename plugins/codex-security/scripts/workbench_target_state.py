@@ -324,22 +324,22 @@ def repository_identity(target: Path | str) -> str | None:
 
 def repository_origin(target: Path) -> tuple[str, str] | None:
     remote = git_output(target, "remote", "get-url", "origin")
-    if remote is None:
+    # Git can pass even a trailing ? or # literally to the SSH server.
+    if remote is None or "?" in remote or "#" in remote:
         return None
     # Parse bracketed SCP hosts as SSH authorities to keep the address colons intact.
-    if "?" not in remote and "#" not in remote:
-        remote = re.sub(r"^((?:[^@/:\s]+@)?\[[^\]]+\]):", r"ssh://\1/", remote)
+    remote = re.sub(r"^((?:[^@/:\s]+@)?\[[^\]]+\]):", r"ssh://\1/", remote)
     if "://" in remote:
         # URL parsers strip tabs and newlines that Git passes literally in SSH paths.
-        target = re.match(r"^(?:https|ssh)://[^/?#\\\t\r\n]+(/[^?#]*)", remote, re.IGNORECASE)
-        if target is None:
+        url_prefix = re.match(r"^(?:https|ssh)://[^/\\\t\r\n]+/", remote, re.IGNORECASE)
+        if url_prefix is None:
             return None
         try:
             parsed = urlsplit(remote)
             port = parsed.port
         except ValueError:
             return None
-        if parsed.hostname is None or parsed.query or parsed.fragment:
+        if parsed.hostname is None:
             return None
         host = parsed.hostname
         if ":" in host:
@@ -349,10 +349,10 @@ def repository_origin(target: Path) -> tuple[str, str] | None:
                 return None
         if port is not None and port != {"https": 443, "ssh": 22}[parsed.scheme]:
             host = f"{host}:{port}"
-        path = target[1]
+        path = remote[url_prefix.end() :]
     else:
         authority, separator, path = remote.partition(":")
-        if not separator or "?" in path or "#" in path:
+        if not separator:
             return None
         host = authority.rsplit("@", 1)[-1]
     path = path.strip("/").removesuffix(".git")
