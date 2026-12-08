@@ -930,7 +930,7 @@ export async function runSecurityPolicyStages(
     const entry = await lstat(path).catch(nullIfMissingFile);
     if (entry && !entry.isFile())
       throw new Error("threatmodel.md: expected a regular non-symlink file");
-    await writePrivateFile(path, content, "sync-and-replace", { signal });
+    await writePrivateFile(path, content, "replace", { signal });
   };
   const saveCheckpoint = async (): Promise<string | null> => {
     await outputBinding?.verify();
@@ -941,10 +941,7 @@ export async function runSecurityPolicyStages(
     await outputBinding?.verify();
     const warning = await saveModelDocument().catch((error) => {
       signal.throwIfAborted();
-      const reason = errorMessage(error);
-      return pinned
-        ? `Automatic threat model save failed: ${reason}. Saved canonical content can be exported with \`codex-security export <result-dir> --artifact threat-model\`.`
-        : `Could not save threatmodel.md; the retained threat model remains exportable: ${reason}`;
+      return `Automatic threat model save failed: ${errorMessage(error)}. Saved canonical content can be exported with \`codex-security export <result-dir> --artifact threat-model\`.`;
     });
     if (warning) notify(() => options.onWarning?.(warning));
     signal.throwIfAborted();

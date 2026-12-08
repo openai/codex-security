@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 export async function writePrivateFile(
   path: string,
   contents: string,
-  operation: "create" | "replace" | "sync-and-replace",
+  operation: "create" | "replace",
   { signal, suffix = "" }: { signal?: AbortSignal; suffix?: string },
 ): Promise<void> {
   signal?.throwIfAborted();
@@ -18,7 +18,7 @@ export async function writePrivateFile(
     try {
       await file.chmod(0o600);
       await file.writeFile(contents, { signal });
-      if (operation === "sync-and-replace") await file.sync();
+      if (operation === "replace") await file.sync();
     } finally {
       await file.close();
     }

@@ -555,7 +555,7 @@ export async function writePrivateConfig(
   contents: string,
 ): Promise<void> {
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-  await writePrivateFile(path, contents, "sync-and-replace", {
+  await writePrivateFile(path, contents, "replace", {
     suffix: ".config.toml",
   });
 }
