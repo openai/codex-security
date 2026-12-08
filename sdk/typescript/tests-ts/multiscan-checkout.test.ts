@@ -631,6 +631,12 @@ describe("multiscan", () => {
       ]);
       const admin = Buffer.concat([Buffer.from(metadata), Buffer.of(0xff)]);
       await rename(metadata, admin);
+      // The backlink requires all 40 Linux symlink hops from inside the admin
+      // directory. Looking it up through the gitfile alias needs a 41st hop.
+      const backlink = Buffer.concat([admin, Buffer.from("/gitdir")]);
+      await rename(backlink, join(paths.root, "backlink"));
+      await symlink(".", join(paths.root, "hop"));
+      await symlink(join(paths.root, "hop/".repeat(39), "backlink"), backlink);
       await symlink(admin, metadata);
       await mkdir(raw);
       await symlink(admin, Buffer.concat([raw, Buffer.from("/link")]));

@@ -90,12 +90,10 @@ async function metadataPointer(
       target = resolve(directory, value.slice(2));
     } else if (isAbsolute(value)) target = resolve(context.directory, value);
   }
+  // read_gitfile_gently validates the literal target before resolving it.
+  if (fetchSources && prefix) return target;
   const resolved = await readIfPresent(() => realGitPath(target), signal);
-  if (fetchSources && resolved !== null) {
-    if (resolved !== target) fetchSources.add(target);
-    // read_gitfile_gently validates the literal target before resolving it.
-    if (prefix) return target;
-  }
+  if (resolved !== null && resolved !== target) fetchSources?.add(target);
   return resolved;
 }
 
@@ -184,11 +182,9 @@ export async function localFetchProtectionRoots(
       }
       sources.add(source).add(directory).add(storage);
       if (storage !== directory) {
-        const marker = await metadataPointer(
-          `${directory}${sep}gitdir`,
-          "",
-          context,
-        );
+        // Git enters the selected directory before reading worktree metadata.
+        const admin = await abortable(() => realGitPath(directory), signal);
+        const marker = await metadataPointer(join(admin, "gitdir"), "", context);
         if (marker !== null) sources.add(dirname(marker));
       }
       break;
