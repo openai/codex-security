@@ -36,32 +36,29 @@ const USAGE_LIMIT_MESSAGES = new Set([
 ]);
 
 function isAccessDenied(reason: string): boolean {
-  // Codex exec wraps 403 bodies in a status and optional request metadata.
+  // Codex exec wraps HTTP 403 bodies. Read the whole JSON object before the metadata.
   const forbidden =
     /^unexpected status 403 Forbidden: (\s*\{.*\}\s*|.*?)(?:, (?:url|cf-ray|request id|auth error(?: code)?): \S|$)/s.exec(
       reason,
     );
   const body = forbidden?.[1] ?? reason;
-  if (body.trimStart().startsWith("{")) {
-    try {
-      const { detail, error } = JSON.parse(body);
-      const detailCode = forbidden && detail?.code;
-      const code = typeof detailCode === "string" ? detailCode : error?.code;
-      if (typeof code === "string")
-        return (
-          code === "access_program_not_enabled" ||
-          code === "invalid_access_program" ||
-          code === "unsupported_access_program"
-        );
-    } catch {
-      // Codex can truncate a 403 body while keeping its auth header.
-    }
+  let code: unknown;
+  try {
+    const { detail, error } = JSON.parse(body);
+    code =
+      forbidden && typeof detail?.code === "string" ? detail.code : error?.code;
+  } catch {
+    // Codex can render a plain message or truncate the JSON body.
   }
   return (
+    code === "access_program_not_enabled" ||
+    code === "invalid_access_program" ||
+    code === "unsupported_access_program" ||
     body === "Your workspace inference hook blocked this request." ||
     body === "The requested access program is not enabled." ||
     body === "The requested access program cannot be used with this model." ||
     (forbidden !== null &&
+      typeof code !== "string" &&
       reason.endsWith(", auth error code: access_program_not_enabled"))
   );
 }
