@@ -250,12 +250,10 @@ equivalent("a BOM is authored Markdown", {
 });
 
 function invalid(field: string, ...models: unknown[]) {
-  for (const threatModel of models)
-    examples.push({
-      name: `invalid ${field} in ${JSON.stringify(threatModel)}`,
-      input: { threatModel },
-      expected: { invalidField: field },
-    });
+  for (const model of models) {
+    const name = `invalid ${field} in ${JSON.stringify(model)}`;
+    equivalent(name, model, undefined, { invalidField: field });
+  }
 }
 const legacy = { ...markdownModel, origin: "legacy-import" };
 const structured = { ...legacy, summary: "Queue" };
@@ -317,19 +315,18 @@ print(json.dumps([project(row) for row in json.load(sys.stdin)]))
       const projection = projections[index];
       if ("invalidField" in expected) {
         assert.ok(typeof projection === "object");
-        const { error: message } = projection;
-        assert.ok(
-          message.startsWith(`threatModel.${expected.invalidField}:`),
-          message,
-        );
-        assert.throws(() => renderThreatModel(input), { message });
-      } else {
-        const markdown: string = renderThreatModel(input);
-        assert.equal(markdown, projection);
-        if (expected.prefix) assert.ok(markdown.startsWith(expected.prefix));
-        for (const part of expected.includes ?? [])
-          assert.ok(markdown.includes(part), `Missing ${JSON.stringify(part)}`);
+        const field = `threatModel.${expected.invalidField}:`;
+        assert.ok(projection.error.startsWith(field), projection.error);
+        assert.throws(() => renderThreatModel(input), {
+          message: projection.error,
+        });
+        return;
       }
+      const markdown: string = renderThreatModel(input);
+      assert.equal(markdown, projection);
+      if (expected.prefix) assert.ok(markdown.startsWith(expected.prefix));
+      for (const part of expected.includes ?? [])
+        assert.ok(markdown.includes(part), `Missing ${JSON.stringify(part)}`);
     });
   }
 });
