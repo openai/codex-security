@@ -138,6 +138,9 @@ def test_keeps_only_renderable_legacy_evidence_fields():
 
 
 def test_reserves_diagnostics_and_writeup_amid_oversized_core_fields():
+    slug = "a" * 252
+    writeup = {"reportPath": f"findings/{slug}/{slug}.md"}
+    assert bounded({"writeup": writeup, "remediationTests": ["x" * 15_500]})["writeup"] == writeup
     long = "x" * 20_000
     finding = {
         "attackPath": {
@@ -159,7 +162,7 @@ def test_reserves_diagnostics_and_writeup_amid_oversized_core_fields():
             "futureMetadata": long,
             "counterEvidence": ["Mitigation"],
         },
-        "writeup": {"reportPath": "findings/x/x.md", "extra": long},
+        "writeup": {**writeup, "extra": long},
         "evidenceExcerpt": long,
     }
 
@@ -171,7 +174,7 @@ def test_reserves_diagnostics_and_writeup_amid_oversized_core_fields():
     assert result["attackPath"]["preconditions"] == ["Extraction"]
     assert result["validation"]["method"] == "Traversal"
     assert result["validation"]["counterEvidence"] == ["Mitigation"]
-    assert result["writeup"] == {"reportPath": "findings/x/x.md"}
+    assert result["writeup"] == writeup
     assert len(result["codeEvidence"]) == 4
     for item in result["codeEvidence"]:
         assert item["role"] == "user_input"

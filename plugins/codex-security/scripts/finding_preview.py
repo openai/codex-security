@@ -36,10 +36,6 @@ def bounded_finding_details(value: Any) -> dict[str, Any]:
     if not isinstance(value, dict):
         return {}
     core: dict[str, Any] = {}
-    writeup = value.get("writeup")
-    if isinstance(writeup, dict) and isinstance(writeup.get("reportPath"), str):
-        core["writeup"] = {"reportPath": writeup["reportPath"]}
-
     root_key, root_cause = merged_root_cause(value)
     for key, maximum_bytes, priority_keys, reserved_fields in (
         (
@@ -158,6 +154,10 @@ def bounded_finding_details(value: Any) -> dict[str, Any]:
         metadata[key] = bounded_json_value(item, metadata_budget // (len(metadata) - index))
         metadata_budget -= json_size(metadata[key])
 
+    writeup = value.get("writeup")
+    if isinstance(writeup, dict) and isinstance(writeup.get("reportPath"), str):
+        metadata["writeup"] = {"reportPath": writeup["reportPath"]}
+
     guidance_keys = ("remediationTests", "preventiveControls")
     guidance = {key: value[key] for key in guidance_keys if isinstance(value.get(key), list)}
     # Non-list guidance comes last, with controls before tests.
@@ -169,17 +169,12 @@ def bounded_finding_details(value: Any) -> dict[str, Any]:
         key: [items[0][:1]] if items and isinstance(items[0], str) else []
         for key, items in guidance.items()
     }
-    projected_core = {}
     for selected_guidance in (complete_guidance, minimum_guidance):
-        reserved = json_size(selected_guidance) - 1 if selected_guidance else 0
-        if metadata:
-            reserved += json_size(metadata) - 1
-        if reserved >= FINDING_DETAILS_PREVIEW_BYTES:
-            continue
-        projected_core = bounded_json_value(
-            core, FINDING_DETAILS_PREVIEW_BYTES - reserved, max_depth=5
-        )
-        if all(key in projected_core for key in core):
+        fixed = {**metadata, **selected_guidance}
+        reserved = json_size(fixed) - 1 if fixed else 0
+        budget = FINDING_DETAILS_PREVIEW_BYTES - reserved
+        projected_core = bounded_json_value(core, budget, max_depth=5) or {}
+        if projected_core.keys() == core.keys():
             break
     ordered_guidance = dict(sorted(guidance.items(), key=lambda entry: bool(entry[1])))
     return bounded_json_value(
