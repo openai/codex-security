@@ -2,7 +2,7 @@ import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { firstNativeSessionLine, sessionLines } from "./session-lines.js";
 import { parseJson } from "./value.js";
-import { isRecord } from "./record.js";
+import { asRecord, isRecord } from "./record.js";
 import { sessionFiles } from "./cost.js";
 import { CodexSecurityError } from "./errors.js";
 import type { JsonObject } from "./config.js";
@@ -83,28 +83,11 @@ export function readSavedScanLogs(
 
 type SessionLog = NonNullable<Awaited<ReturnType<typeof findScanSession>>>;
 
-async function* scanSessions(
-  codexHome: string,
-  directory = "sessions",
-  damage?: { error?: Error },
-) {
-  for await (const path of sessionFiles(join(codexHome, directory))) {
-    let first;
-    try {
-      first = await firstSessionEvent(path);
-    } catch (error) {
-      // fzstd reports decoder failures with numeric error codes.
-      if (
-        !damage ||
-        !path.endsWith(".zst") ||
-        !(error instanceof Error) ||
-        !("code" in error) ||
-        typeof error.code !== "number"
-      )
-        throw error;
-      damage.error ??= error;
-      continue;
-    }
+type HeaderDamage = { error?: unknown };
+
+async function* scanSessions(directory: string, damage: HeaderDamage) {
+  for await (const path of sessionFiles(directory)) {
+    const first = await firstSessionEvent(path, damage);
     if (first?.["type"] !== "session_meta" || !isRecord(first["payload"]))
       continue;
     const metadata = first["payload"];
@@ -126,9 +109,14 @@ async function* scanSessions(
 }
 
 export async function findScanSession(codexHome: string, threadId: string) {
-  for await (const session of scanSessions(codexHome)) {
+  const damage: HeaderDamage = {};
+  for await (const session of scanSessions(
+    join(codexHome, "sessions"),
+    damage,
+  )) {
     if (session.threadId === threadId) return session;
   }
+  if (damage.error) throw damage.error;
   return null;
 }
 
@@ -139,10 +127,10 @@ export async function readScanLogs(options: ScanLogOptions) {
       ? [options.codexHome]
       : options.codexHome,
   );
-  const damage: { error?: Error } = {};
+  const damage: HeaderDamage = {};
   for (const directory of ["sessions", "archived_sessions"]) {
     for (const home of homes) {
-      for await (const session of scanSessions(home, directory, damage)) {
+      for await (const session of scanSessions(join(home, directory), damage)) {
         const copies = logs.get(session.threadId);
         if (copies === undefined) logs.set(session.threadId, [session]);
         else copies.push(session);
@@ -337,30 +325,33 @@ async function extendsSessionLog(
   }
 }
 
-async function firstSessionEvent(path: string) {
-  const line = await firstNativeSessionLine(path);
-  if (line !== undefined) {
-    const event = parseJson(() => line);
-    if (isRecord(event)) return event;
-  }
-  // Also handles metadata split across frames and malformed prefix lines.
-  for await (const event of sessionEvents(path)) return event;
+function sessionEvent(line: string) {
+  return asRecord(parseJson(() => line));
 }
 
-async function* sessionEvents(
-  path: string,
-): AsyncGenerator<Record<string, unknown>> {
+async function firstSessionEvent(path: string, damage: HeaderDamage) {
+  const line = await firstNativeSessionLine(path);
+  if (line !== undefined) {
+    const event = sessionEvent(line);
+    if (event) return event;
+  }
+  // Also handles metadata split across frames and malformed prefix lines.
+  for await (const event of sessionEvents(path, damage)) return event;
+}
+
+async function* sessionEvents(path: string, damage?: HeaderDamage) {
   try {
     for await (const line of sessionLines(path)) {
       if (line.trim() === "") continue;
-      try {
-        const event: unknown = JSON.parse(line);
-        if (isRecord(event)) yield event;
-      } catch {
-        continue;
-      }
+      const event = sessionEvent(line);
+      if (event) yield event;
     }
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    const code = asRecord(error)?.["code"];
+    if (code === "ENOENT") return;
+    // Only header lookup can defer an fzstd decoder error (numeric code).
+    if (!damage || !path.endsWith(".zst") || typeof code !== "number")
+      throw error;
+    damage.error ??= error;
   }
 }

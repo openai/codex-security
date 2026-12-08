@@ -498,27 +498,20 @@ describe("saved scan logs", () => {
     const frame = zstdCompressSync(await readFile(owner));
     await writeFile(owner + ".zst", frame.subarray(0, 6));
     expect(await read()).toEqual(complete);
+    expect((await findScanSession(home, "worker"))?.threadId).toBe("worker");
+    const truncated = /EOF|unexpected end|truncated/i;
     unlinkSync(owner);
-    await expect(read()).rejects.toThrow(/EOF|unexpected end|truncated/i);
-  });
+    await expect(read()).rejects.toThrow(truncated);
 
-  test("rejects a truncated final frame in the selected compressed rollout", async () => {
-    const home = await temporaryHome();
-    const path = await writeSession(home, "parent");
+    // A readable header still requires a complete body when its session is selected.
     const tail = zstdCompressSync(
       JSON.stringify(legacyMessage("reply")) + "\n",
     );
     await writeFile(
-      path + ".zst",
-      Buffer.concat([
-        zstdCompressSync(await readFile(path)),
-        tail.subarray(0, -1),
-      ]),
+      owner + ".zst",
+      Buffer.concat([frame, tail.subarray(0, -1)]),
     );
-    unlinkSync(path);
-    await expect(readParentLogs(home)).rejects.toThrow(
-      /EOF|unexpected end|truncated/i,
-    );
+    await expect(read()).rejects.toThrow(truncated);
   });
 
   test("does not parse unrelated saved session bodies even when selecting between copies", async () => {
