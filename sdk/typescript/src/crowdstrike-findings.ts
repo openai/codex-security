@@ -178,18 +178,21 @@ export async function crowdstrikeCheckout(
     input.report["repositoryUrl"],
     ...references.map(({ url }) => url),
   ];
-  const claims = [...declarations];
+  const claims = new Set(declarations);
+  const checkedScans = new Set<string>();
   let boundGitScan = false;
   function checkScan(scan: string | undefined) {
-    const source = scan && gitScanSource(scan);
+    if (!scan || checkedScans.has(scan)) return;
+    checkedScans.add(scan);
+    const source = gitScanSource(scan);
     if (!source) {
-      if (scan && cloudPrefix !== undefined)
+      if (cloudPrefix !== undefined)
         throw new CodexSecurityError(
           "CrowdStrike Cloud imports require a verified HTTPS Git scan URL.",
         );
       return;
     }
-    claims.push(source.url);
+    claims.add(source.url);
     if (cloudPrefix === undefined) return;
     if (gitScanDirectory(source.directory) !== cloudPrefix)
       throw new CodexSecurityError(
@@ -208,7 +211,8 @@ export async function crowdstrikeCheckout(
       );
     const scan = gitScan(data["git_scan"]);
     checkScan(scan);
-    claims.push(data["repository_url"], evidence.details?.repository?.url);
+    claims.add(data["repository_url"]);
+    claims.add(evidence.details?.repository?.url);
     // Check the retained detection's file, and that the shown location is the same.
     const detection = record(data["detection"], "CrowdStrike detection");
     const file = detectionPath(detection, scan);
@@ -227,7 +231,7 @@ export async function crowdstrikeCheckout(
       (files.get(file) ?? new Set()).add(detection["file_sha256"]),
     );
   }
-  const urls = claims
+  const urls = [...claims]
     .filter((claim) => claim != null)
     .map((claim) =>
       declaredScannerRepositoryUrl(claim, "CrowdStrike", "local"),
