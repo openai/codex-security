@@ -121,17 +121,19 @@ export async function sendFeedback(
       once: true,
     });
     child.once("exit", releaseCanceledPipes);
+    let pendingId = 1;
     lines.on("line", (line) => {
       try {
         const message = JSON.parse(line) as {
           id?: number;
           method?: string;
           error?: { message: string };
-          result?: { threadId?: string };
+          result?: { threadId?: unknown };
         };
-        if (message.method !== undefined || message.id === undefined) return;
+        if (message.method !== undefined || message.id !== pendingId) return;
         if (message.error) throw new CodexSecurityError(message.error.message);
         if (message.id === 1) {
+          pendingId = 2;
           send({ method: "initialized" });
           send({
             id: 2,
@@ -162,9 +164,9 @@ export async function sendFeedback(
               },
             },
           });
-        } else if (message.id === 2) {
+        } else {
           const feedbackId = message.result?.threadId;
-          if (!feedbackId)
+          if (typeof feedbackId !== "string" || !feedbackId.trim())
             throw new CodexSecurityError("Codex did not return a feedback ID.");
           uploaded.resolve(feedbackId);
         }
