@@ -71,7 +71,10 @@ export function routingSettings(
 }
 
 function unnumbered(text: string) {
-  return text.replace(/\r\n/gu, "\n").replace(/^\s*\d+\t/gmu, "");
+  // Consume each run of blank lines once, even when no line number follows.
+  return text
+    .replace(/\r\n/gu, "\n")
+    .replace(/^\s*(\d+\t)?/gmu, (prefix, number) => (number ? "" : prefix));
 }
 
 /** Recognize returned production content, not a filename or a claimed choice. */
