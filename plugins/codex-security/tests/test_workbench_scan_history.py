@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from test_workbench_completion_binding import _diff_draft
 from test_workbench_db import HEAD_CHANGED_WARNING, commit_source_fixture
 from test_workbench_deep_scan import begin_target_scan
 from test_workbench_prompt_only_scan import start_prompt_only_scan
@@ -1057,6 +1058,38 @@ def test_cli_scan_comparison_tracks_stable_findings_without_copying_triage(tmp_p
 
 def finding_summary(state, scan):
     return call_workbench(state, "scan-finding-summary", "--scan-id", scan["scanId"])
+
+
+@pytest.mark.parametrize(
+    ("prior_path", "inventory", "expected"),
+    [
+        ("src/extract.py", "README.md", 0),
+        ("README.md", "README.md", 1),
+        ("README.md", None, 0),
+    ],
+)
+def test_completion_summary_limits_absences_to_diff_inventory(
+    tmp_path, prior_path, inventory, expected
+):
+    draft, diff = _diff_draft(tmp_path, "range")
+    before = create_cli_scan(
+        draft.state,
+        tmp_path / "results",
+        tmp_path / "target",
+        target_revision=diff["headRevision"],
+        locations=[{"path": prior_path, "startLine": 1, "role": "sink"}],
+    )
+    draft.set_findings()
+    if inventory is not None:
+        path = draft.directory / "artifacts" / "02_discovery" / "in_scope_files.txt"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(inventory + "\n")
+    draft.run()
+    after = {"scanId": draft.scan_id}
+    summary = finding_summary(draft.state, after)
+    assert summary["previousScanId"] == before["scanId"]
+    assert summary["notObserved"] == expected
+    assert compare_scan_pair(draft.state, before, after)["summary"]["not_observed"] == expected
 
 
 def test_completion_summary_pins_comparison_and_open_inventory_to_selected_pair(tmp_path):

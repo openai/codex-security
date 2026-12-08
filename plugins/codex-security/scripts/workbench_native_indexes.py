@@ -165,6 +165,7 @@ def scan_finding_summary(
         json.loads(cached["result_json"]) if cached else None
     )
     coverage = read_coverage(scan) if previous_id else {}
+    diff_paths = scan_history.diff_inventory(scan) if previous_id else None
     before = scan_history._scan_findings(connection, previous_id) if previous_id else {}
     after = scan_history._scan_findings(connection, scan_id)
     severities: dict[str, int] = {}
@@ -183,7 +184,9 @@ def scan_finding_summary(
             unmatched_after = True
         if finding["status"] != "open" or not (previous or current):
             continue
-        status, _ = scan_history.comparison_status(previous, current, uncertain, scan, coverage)
+        status, _ = scan_history.comparison_status(
+            previous, current, uncertain, scan, coverage, diff_paths
+        )
         if current:
             severity = scan_history.most_severe_occurrence(current)["severity"]
             severities[severity] = severities.get(severity, 0) + 1
