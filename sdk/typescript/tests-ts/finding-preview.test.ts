@@ -65,9 +65,9 @@ test(
     await using root = await scopedTemporaryDirectory("source-scope-upgrade-");
     const path = join(root.path, "workbench.sqlite3");
     const timestamp = "2026-08-01T00:00:00Z";
-    const upgrade = (...limit: string[]) =>
-      JSON.parse(runFixture("migrate", path, timestamp, ...limit));
-    expect(upgrade("42")).toBeNull();
+    const migrate = (step: "seed" | "expect-conflict" | "upgrade") =>
+      runFixture("migrate", path, timestamp, step);
+    migrate("seed");
     using db = new DatabaseSync(path, { enableForeignKeyConstraints: false });
     db.prepare(
       `INSERT INTO scans (id, workspace_id, target_path, target_revision, scope, mode, scan_dir,
@@ -90,16 +90,12 @@ test(
       "INSERT INTO schema_migrations VALUES (43, 'unrelated migration', ?)",
     ).run(timestamp);
     const conflicting = snapshot();
-    expect(upgrade()).toEqual({
-      systemExit: expect.stringContaining(
-        "unsupported source-scope migration history",
-      ),
-    });
+    migrate("expect-conflict");
     expect(snapshot()).toEqual(conflicting);
     db.exec("DELETE FROM schema_migrations WHERE version = 43");
     expect(snapshot()).toEqual(original);
 
-    expect(upgrade()).toBeNull();
+    migrate("upgrade");
     const upgraded = snapshot();
     expect(
       upgraded.history.filter((row) => Number(row["version"]) < 43),
@@ -112,7 +108,7 @@ test(
     expect(upgraded.scans).toMatchObject([
       { ...original.scans[0], source_scopes_json: null },
     ]);
-    expect(upgrade()).toBeNull();
+    migrate("upgrade");
     expect(snapshot()).toEqual(upgraded);
   },
   timeout,

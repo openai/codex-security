@@ -24,21 +24,21 @@ os.environ.pop("GIT_REPLACE_REF_BASE", None)
 sys.path.insert(0, sys.argv[1])
 
 if sys.argv[2] == "migrate":
+    from contextlib import nullcontext
+    from unittest import TestCase
+
     from workbench_schema import MIGRATIONS, apply_migrations
 
-    path, timestamp, *limit = sys.argv[3:]
-    through = int(limit[0]) if limit else MIGRATIONS[-1][0]
-    selected = tuple(m for m in MIGRATIONS if m[0] <= through)
+    path, timestamp, step = sys.argv[3:]
+    selected = tuple(m for m in MIGRATIONS if m[0] <= 42) if step == "seed" else MIGRATIONS
+    conflict = TestCase().assertRaisesRegex(
+        SystemExit, "unsupported source-scope migration history"
+    )
     with closing(sqlite3.connect(path)) as connection:
         connection.row_factory = sqlite3.Row
-        try:
+        with conflict if step == "expect-conflict" else nullcontext():
             apply_migrations(connection, selected, lambda: timestamp, lambda _: None)
-        except SystemExit as error:
-            result = {"systemExit": str(error)}
-        else:
-            result = None
         assert not connection.in_transaction
-    print(json.dumps(result))
     sys.exit(0)
 
 import workbench_source_excerpt as excerpts
