@@ -30,7 +30,6 @@ including file names that begin with a dash.
 - [Choose an import command](#import-vendor-findings-locally) to save a scan,
   collect upstream alerts, or store vendor evidence locally or in Cloud.
 - [Inspect saved scans and rerun them](#scan-history-and-reruns),
-  [diff two saved scans](#diffing-saved-scans),
   [classify severity](#classify-finding-severity), or
   [suggest owners](#suggest-finding-owners).
 - [Validate and patch findings](#validate-and-patch-findings) or
@@ -2469,7 +2468,7 @@ in the workbench, without changing sealed report timestamps.
 | `scans rerun [SCAN_ID]`                               | Rerun a saved recipe in its checkout.                                            |
 | `scans match --all`                                   | Match completed scans in this repository generation, including linked worktrees. |
 | `scans compare [BEFORE] [AFTER]`                      | Compare scans; defaults to latest two completed.                                 |
-| `scans diff BEFORE AFTER`                             | Offline identity-only diff of two saved scans; no model calls.                   |
+| `scans diff BEFORE AFTER`                             | Compare two completed scans offline using recorded IDs and saved matches.        |
 | `findings list [REPOSITORY]`                          | List open findings.                                                              |
 | `findings imported [REPOSITORY]`                      | Read locally imported, unassessed vendor evidence.                               |
 | `findings false-positive OCCURRENCE_ID --reason TEXT` | Dismiss a finding while the reason applies.                                      |
@@ -2620,38 +2619,6 @@ original producer version. Unsupported artifacts are rejected without rewriting 
 For bulk scans, use [bulk recovery](#recovering-failed-or-interrupted-bulk-scans)
 to update campaign receipts. Individual resume does not update `results.jsonl`.
 
-### Diffing saved scans
-
-List recorded finding IDs offline using two completed scan IDs or explicit paths.
-IDs read the saved catalog rows. A directory or its `findings.json` uses the
-sealed contract. A detached `./findings.json` and legacy catalog rows without a
-recorded seal are readable with `completionVerified: false`. For a legacy scan
-with its original artifacts, pass the directory to verify completion.
-
-```bash
-codex-security scans diff SCAN_A SCAN_B
-codex-security scans diff ./scan-a ./scan-b --json
-```
-
-The diff groups occurrences by the recorded `findingId`. Each ID appears in
-`before_only`, `after_only` or `both`. A record with a missing or blank ID
-appears individually under `missing_id`, with its scan side and available
-occurrence ID. An ID present in both scans shows the later title and location.
-Recorded target IDs must agree.
-
-The ID depends on the target, rule, anchor and optional instance. When a draft
-omits the anchor, the writer can derive it from a scan-local candidate ID or
-title. Two different sites can share a candidate ID such as `candidate-1` and
-appear under `both`. A title change at the same site can produce one ID on
-each side. Use `scans compare` to assess root causes across comparable scopes.
-`completionVerified` describes the input scans. A successful diff exits `0`
-for every combination of counts. Missing, incomplete or unreadable inputs
-exit `2`.
-
-The SDK's `diffScanFindings(before, after)` accepts two `ScanDiffInput` objects
-with `scanId`, optional `targetId` and `findings`. It returns the same statuses
-and counts. The caller verifies the provenance and completion of these inputs.
-
 ### Matching saved scans
 
 Use `scans compare BEFORE AFTER` to compare a pair. A cache miss can use the model
@@ -2664,6 +2631,16 @@ or unknown. An absent finding in the later scope is not observed; absence alone
 does not verify remediation. A finding is resolved only after it was explicitly
 closed as already fixed. Excluded paths and uncertain matches remain unknown.
 One comparison ID is compared with the latest completed scan.
+
+Use `scans diff BEFORE AFTER` with two scan IDs from `scans list` to compare
+completed scans of the same repository without calling a model or saving
+matching decisions. It uses the same statuses and coverage checks as
+`scans compare`. On an uncached pair, it groups occurrences by recorded
+finding ID and previously confirmed links. If a finding has a different ID
+in each scan and no saved link, it can appear as `new` and `not_observed`.
+Run `scans compare` to assess whether those occurrences share a root cause.
+Different sites can also appear as `persisting` when drafts derive the same
+finding ID from a shared title or scan-local candidate ID.
 
 ```bash
 codex-security scans match --all --force --model gpt-6.1-sol --effort high

@@ -217,7 +217,6 @@ import {
   classifyScanDirectorySeverityInternal,
 } from "./classify-scan-severity.js";
 import {
-  readCompletedScan,
   resolveCompletedScan,
   resolveWorkflowScan,
   type SavedScan,
@@ -387,11 +386,6 @@ import {
   type ScanComparisonOptions,
   type ScanMatchingPlan,
 } from "./scan-comparison.js";
-import {
-  diffScanFindings,
-  tryLoadScanDiffFromPath,
-  type ScanDiffInput,
-} from "./scan-diff.js";
 import { scanActivitiesFromEvent } from "./scan-activity.js";
 import {
   OperationTelemetry,
@@ -3536,7 +3530,7 @@ export async function main(
         "Match findings across completed scans. Uncached matches can use the model and save decisions.",
       usage: [{ suffix: "--all [options]" }],
       examples: [{ options: { all: true } }],
-      hint: "For a pair, use scans compare BEFORE AFTER. For an offline identity-only diff, use scans diff BEFORE AFTER. The older scans match BEFORE AFTER spelling also works.",
+      hint: "For a pair, use scans compare BEFORE AFTER. The older scans match BEFORE AFTER spelling also works.",
       destructive: true,
       args: z.object({
         beforeId: optionalArgument.describe("Earlier saved scan identifier."),
@@ -3616,79 +3610,25 @@ export async function main(
     })
     .command("diff", {
       description:
-        "List the finding IDs recorded in each of two saved scans, without model calls.",
-      examples: [
-        {
-          args: { beforeId: "./scan-a", afterId: "./scan-b" },
-          description: "Diff two sealed scan directories.",
-        },
-      ],
-      hint: "Shows IDs in BEFORE only, AFTER only or both, and records missing an ID. Use scans compare for root-cause matching.",
+        "Compare two completed scans using recorded finding IDs and saved matches, without calling a model.",
       args: z.object({
-        beforeId: z
-          .string()
-          .min(1)
-          .describe(
-            "Earlier saved scan identifier, ./directory, or findings.json path.",
-          ),
-        afterId: z
-          .string()
-          .min(1)
-          .describe(
-            "Later saved scan identifier, ./directory, or findings.json path.",
-          ),
+        beforeId: z.string().min(1).describe("Earlier saved scan identifier."),
+        afterId: z.string().min(1).describe("Later saved scan identifier."),
       }),
-      output: z.record(z.string(), z.unknown()).optional(),
+      output: z.record(z.string(), z.unknown()),
       async run({ args, format }) {
         return presentHistory(
-          await history(async () => {
-            const before = await loadScanDiffInput(args.beforeId);
-            const after = await loadScanDiffInput(args.afterId);
-            return {
-              ...diffScanFindings(before, after),
-              completionVerified:
-                before.completionVerified && after.completionVerified,
-            };
-          }),
-          "diff",
+          await history(
+            workbenchArgs("compare-scans", {
+              beforeScanId: args.beforeId,
+              afterScanId: args.afterId,
+            }),
+          ),
+          "compare",
           format,
         );
       },
     });
-  const loadScanDiffInput = async (
-    reference: string,
-  ): Promise<ScanDiffInput & { completionVerified: boolean }> => {
-    const fromPath = await tryLoadScanDiffFromPath(
-      reference,
-      dependencies.currentDirectory(),
-      dependencies.environment,
-    );
-    if (fromPath !== undefined) return fromPath;
-    const scan = await readCompletedScan(reference, dependencies);
-    // The saved rows belong to this scan even after its artifact directory moves or is reused.
-    const findings: unknown =
-      scan["findingsTruncated"] === true
-        ? await Array.fromAsync(
-            workbenchFindings(
-              ["list-findings", "--scan-id", scan.scanId],
-              dependencies,
-            ),
-          )
-        : scan["findings"];
-    if (!Array.isArray(findings) || !findings.every(isJsonObject)) {
-      throw new CodexSecurityError(
-        `Could not read findings for scan ${scan.scanId}.`,
-      );
-    }
-    const target = asRecord(scan["contract"])?.["target"];
-    const targetId = asRecord(target)?.["targetId"];
-    return {
-      scanId: scan.scanId,
-      findings,
-      completionVerified: Boolean(scan["sealManifestDigest"]),
-      ...(typeof targetId === "string" && { targetId }),
-    };
-  };
   const reportPublicationError = (error: unknown, signal: unknown): void => {
     if (signal === "SIGINT" || signal === "SIGTERM") {
       const reason =

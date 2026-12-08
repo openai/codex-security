@@ -289,9 +289,3 @@ export function storage(key: () => Promise<string>) {
     process.env["CODEX_SECURITY_EMBEDDINGS_URL"],
   );
 }
-
-const scanDiff = sdk.diffScanFindings(
-  { scanId: "before", findings: [] },
-  { scanId: "after", findings: [] },
-);
-void scanDiff.summary.after_only;

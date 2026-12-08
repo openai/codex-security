@@ -10,7 +10,7 @@ import {
 } from "./coverage-presentation.js";
 
 export type HistoryCommand =
-  "list" | "show" | "findings" | "compare" | "diff" | "match-all";
+  "list" | "show" | "findings" | "compare" | "match-all";
 type RendererOptions = {
   columns?: number;
   color?: boolean;
@@ -24,10 +24,6 @@ type RendererOptions = {
 const STALE_SCAN_MILLISECONDS = 24 * 60 * 60 * 1_000;
 
 const STATUS_STYLES: Record<string, { color: number; icon: string }> = {
-  after_only: { color: 36, icon: "+" },
-  before_only: { color: 36, icon: "−" },
-  both: { color: 36, icon: "●" },
-  missing_id: { color: 35, icon: "?" },
   resolved: { color: 32, icon: "✓" },
   reopened: { color: 31, icon: "↻" },
   new: { color: 31, icon: "+" },
@@ -61,9 +57,7 @@ function clean(value: unknown): string {
 function findingSeverity(finding: JsonObject): string {
   const severity = finding["severity"];
   return clean(
-    typeof severity === "string"
-      ? severity
-      : ((severity as JsonObject | null)?.["level"] ?? ""),
+    typeof severity === "string" ? severity : (severity as JsonObject)["level"],
   ).toUpperCase();
 }
 
@@ -96,7 +90,6 @@ export function renderScanHistory(
     show: "SCAN DETAILS",
     findings: "REPOSITORY FINDINGS",
     compare: "SCAN COMPARISON",
-    diff: "SCAN DIFF",
     "match-all": "MATCH RESULTS",
   };
   const lines = [
@@ -149,8 +142,6 @@ export function renderScanHistory(
     const label = severity === "INFORMATIONAL" ? "INFO" : severity;
     const badge = paint(label.padEnd(8), SEVERITY_COLORS[severity] ?? 37);
     wrap(title, 14, `    ${badge}  `);
-    if (command === "diff" && typeof entry["findingId"] === "string")
-      wrap(entry["findingId"], 14);
     const before = entry["beforeOccurrenceIds"] as string[] | undefined;
     const after = entry["afterOccurrenceIds"] as string[] | undefined;
     const grouped =
@@ -171,12 +162,8 @@ export function renderScanHistory(
     const path =
       entry["path"] ??
       entry["locationPath"] ??
-      (location?.["path"]
-        ? `${location["path"]}${location["startLine"] ? `:${location["startLine"]}` : ""}`
-        : "");
-    if (path || grouped || knownSince) {
-      lines.push(`              ${dim(clean(path))}${grouped}${knownSince}`);
-    }
+      `${location?.["path"]}${location?.["startLine"] ? `:${location["startLine"]}` : ""}`;
+    lines.push(`              ${dim(clean(path))}${grouped}${knownSince}`);
     const showLinkedFindings = command !== "show" || options.showLinkedFindings;
     if (matches?.length && showLinkedFindings) {
       lines.push(`              ${accent("↔")} ${strong("LINKED FINDINGS")}`);
@@ -522,7 +509,7 @@ export function renderScanHistory(
         finding(entry);
       }
     }
-  } else if (command === "compare" || command === "diff") {
+  } else if (command === "compare") {
     if (result["repository"]) {
       lines.push(
         `  ${strong(clean(basename(result["repository"] as string)))}`,
@@ -531,12 +518,6 @@ export function renderScanHistory(
     lines.push(
       `  ${clean(result["beforeScanId"]).slice(0, 8)} → ${clean(result["afterScanId"]).slice(0, 8)}`,
     );
-    const identity = result["identity"] as JsonObject | undefined;
-    if (command === "diff" && typeof identity?.["rule"] === "string") {
-      wrap(identity["rule"], 2);
-      if (result["completionVerified"] === false)
-        wrap("Scan completion is unverified for at least one input.", 2);
-    }
     const groups = Map.groupBy(result["findings"] as JsonObject[], (entry) =>
       entry["status"] === "unknown" &&
       entry["reason"] ===

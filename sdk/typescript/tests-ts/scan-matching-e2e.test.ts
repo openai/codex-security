@@ -215,12 +215,20 @@ test("matches sealed scan history end to end without merging related findings", 
     return finding!;
   };
 
+  const diff = () => cli("scans", "diff", second.scanId, fourth.scanId);
+  expect(await diff()).toMatchObject({
+    beforeScanId: second.scanId,
+    afterScanId: fourth.scanId,
+    summary: { new: 1, not_observed: 1, persisting: 0 },
+  });
+  expect(threads).toHaveLength(0);
   const model = ["--model", "chosen", "--effort", "high"];
   expect(await cli("scans", "compare", second.scanId, ...model)).toMatchObject({
     beforeScanId: second.scanId,
     afterScanId: fourth.scanId,
     summary: { persisting: 1 },
   });
+  expect(await diff()).toMatchObject({ summary: { persisting: 1 } });
   // The links a→b and b→e answer an unsaved a→e comparison without a model turn.
   expect(
     await cli("scans", "match", first.scanId, fourth.scanId, "--all=false"),
