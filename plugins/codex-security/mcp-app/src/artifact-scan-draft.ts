@@ -694,7 +694,18 @@ export function workerCoverageReceiptLocation(
   return { context, components };
 }
 
-function authoredSurface(surface: JsonObject, workerOutput?: string) {
+// Attempts and copies in a later output retain the original worker-local name.
+function localWorkerReceipt(ref: string, workerPrefix: string) {
+  if (!ref.startsWith(workerPrefix)) return;
+  const path = ref.slice(workerPrefix.length);
+  const owner = /^(?:output|attempts\/[^/]+)\//u.exec(path);
+  if (!owner) return;
+  return path
+    .slice(owner[0].length)
+    .replace(/^(?:artifacts\/archived-receipts\/[^/]+\/)+/u, "");
+}
+
+function authoredSurface(surface: JsonObject, workerPrefix?: string) {
   const { provenance, receiptRefs, ...fields } = surface;
   const { scanReceiptRefs, ...authoredProvenance } = isObject(provenance)
     ? provenance
@@ -703,12 +714,12 @@ function authoredSurface(surface: JsonObject, workerOutput?: string) {
     ...fields,
     receiptRefs: ((receiptRefs as string[] | undefined) ?? []).map((ref) => {
       const path = posix.normalize(ref);
-      // Only this worker's output has a local spelling in its original draft.
-      return workerOutput &&
-        path.startsWith(workerOutput) &&
-        !(Array.isArray(scanReceiptRefs) && scanReceiptRefs.includes(ref))
-        ? path.slice(workerOutput.length)
-        : path;
+      if (
+        !workerPrefix ||
+        (Array.isArray(scanReceiptRefs) && scanReceiptRefs.includes(ref))
+      )
+        return path;
+      return localWorkerReceipt(path, workerPrefix) ?? path;
     }),
     provenance: authoredProvenance,
   };
@@ -760,22 +771,11 @@ async function qualifyWorkerReceipts(
         } catch {
           // A newly written local receipt wins; otherwise retain its saved owner.
         }
-        const retained = previousRefs.find((saved) => {
-          if (previousShared.includes(saved)) return false;
-          if (saved.startsWith(activePrefix)) {
-            let original = saved.slice(activePrefix.length);
-            while (original.startsWith("artifacts/archived-receipts/")) {
-              const archived = original.slice(
-                "artifacts/archived-receipts/".length,
-              );
-              original = archived.slice(archived.indexOf("/") + 1);
-            }
-            return original === localRef;
-          }
-          if (!saved.startsWith(archivePrefix)) return false;
-          const archived = saved.slice(archivePrefix.length);
-          return archived.slice(archived.indexOf("/") + 1) === localRef;
-        });
+        const retained = previousRefs.find(
+          (saved) =>
+            !previousShared.includes(saved) &&
+            localWorkerReceipt(saved, workerPrefix) === localRef,
+        );
         if (retained !== undefined) return retained;
         if (ref.startsWith(activePrefix)) return ref;
         try {
@@ -862,7 +862,7 @@ async function preserveScanDraft(
     ? assignCoverageIds(
         submitted,
         sources,
-        context.layout === "worker" ? activePrefix : undefined,
+        context.layout === "worker" ? workerPrefix : undefined,
       )
     : input;
   input = observation;
@@ -3263,14 +3263,14 @@ function buildCoverage(
 function assignCoverageIds(
   input: ScanDraftInput,
   saved: ScanDraftInput[] = [],
-  workerOutput?: string,
+  workerPrefix?: string,
 ): ScanDraftInput {
   const { surfaces, deferred } = input.reviewState;
   return {
     ...input,
     reviewState: {
       ...input.reviewState,
-      surfaces: normalizeSurfaces(surfaces, saved, workerOutput),
+      surfaces: normalizeSurfaces(surfaces, saved, workerPrefix),
       deferred: normalizeDeferred(deferred, saved),
     },
   };
@@ -3332,14 +3332,14 @@ function coverageIdAllocator(
 function normalizeSurfaces(
   surfaces: DraftCoverage["surfaces"],
   saved: ScanDraftInput[] = [],
-  workerOutput?: string,
+  workerPrefix?: string,
 ): DraftCoverage["surfaces"] {
   const reserved = new Set(surfaces.flatMap(coverageIds));
   const allocate = coverageIdAllocator(
     "surface",
     saved,
     (id, preferred) => id !== preferred && reserved.has(id),
-    (row) => canonicalJson(authoredSurface(row, workerOutput)),
+    (row) => canonicalJson(authoredSurface(row, workerPrefix)),
   );
   return surfaces.map((row) => ({
     ...row,

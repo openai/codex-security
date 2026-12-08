@@ -674,3 +674,22 @@ for (const [disposition, archived] of [
     }
   });
 }
+
+test("archiving a worker preserves a generated surface ID and its local receipt", async () => {
+  const f = await fixture();
+  const ref = "artifacts/evidence.txt";
+  const id = "surface-0123456789abcdef";
+  await receipt(f.root, ref, "Unrelated parent");
+  await receipt(f.workerRoot, ref, "Worker");
+  await f.write(draft([ref], { id }));
+  for (const attempt of ["attempt-01", "attempt-02"]) {
+    const archive = path.join(path.dirname(f.workerRoot), "attempts", attempt);
+    await archiveDirectory(f.workerRoot, archive);
+    const saved = await f.write(draft([ref], { id: undefined }));
+    const rows = saved.reviewState.surfaces;
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].id, id);
+    const owned = path.join(f.root, rows[0].receiptRefs[0]);
+    assert.equal(await readFile(owned, "utf8"), "Worker");
+  }
+});
