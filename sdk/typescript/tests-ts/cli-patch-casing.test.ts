@@ -262,7 +262,7 @@ for (const mode of [
             : mode === "other parent"
               ? join(directory, "src", "README")
               : join(directory, nativeName);
-      return Buffer.from(resolved);
+      return Buffer.from(resolved).toString("latin1");
     }) as typeof fs.realpathSync.native;
     if (!retainedCase)
       mock.module("node:fs", () => ({
@@ -271,13 +271,13 @@ for (const mode of [
         lstatSync: lookup,
         ...(precomposed && {
           // Simulate a volume enumerating NFD while the Git tree stores NFC.
-          readdirSync(path: fs.PathLike, options: { encoding: "buffer" }) {
+          readdirSync(path: fs.PathLike, options: { encoding: "latin1" }) {
             const names = originalList(path, options);
-            if (String(path) !== directory || options?.encoding !== "buffer")
+            if (String(path) !== directory || options?.encoding !== "latin1")
               return names;
             return names.map((name) =>
-              name.equals(Buffer.from(storedName))
-                ? Buffer.from(nativeName)
+              name === Buffer.from(storedName).toString("latin1")
+                ? Buffer.from(nativeName).toString("latin1")
                 : name,
             );
           },

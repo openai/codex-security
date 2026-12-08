@@ -8,22 +8,22 @@ export function canonicalPatchPath(root: string, key: string): string {
     process.platform === "win32" ? key.replaceAll("/", sep) : key
   ).split(sep);
   let directory = Buffer.from(root);
+  const child = (name: string) =>
+    Buffer.concat([directory, Buffer.from(sep + name, "latin1")]);
   for (let index = 0; index < parts.length; index++) {
-    const part = Buffer.from(parts[index]!, "latin1");
-    const path = Buffer.concat([directory, Buffer.from(sep), part]);
+    const part = parts[index]!;
+    const path = child(part);
     let ambiguous = false;
     try {
       const metadata = lstatSync(path, { bigint: true, throwIfNoEntry: false });
       if (!metadata) break;
-      const names = readdirSync(directory, { encoding: "buffer" }).map((name) =>
-        Buffer.from(name),
-      );
-      if (!names.some((name) => name.equals(part))) {
+      const names = readdirSync(directory, { encoding: "latin1" });
+      if (!names.includes(part)) {
         const matches = names.filter((name) => {
-          const candidate = lstatSync(
-            Buffer.concat([directory, Buffer.from(sep), name]),
-            { bigint: true, throwIfNoEntry: false },
-          );
+          const candidate = lstatSync(child(name), {
+            bigint: true,
+            throwIfNoEntry: false,
+          });
           return (
             candidate?.dev === metadata.dev && candidate.ino === metadata.ino
           );
@@ -33,31 +33,22 @@ export function canonicalPatchPath(root: string, key: string): string {
           ambiguous = true;
           name = undefined;
           if (!metadata.isSymbolicLink()) {
-            const resolved = realpathSync.native(path, { encoding: "buffer" });
+            const resolved = realpathSync.native(path, { encoding: "latin1" });
             const parent = realpathSync.native(directory, {
-              encoding: "buffer",
+              encoding: "latin1",
             });
-            const prefix =
-              parent.at(-1) === sep.charCodeAt(0)
-                ? parent
-                : Buffer.concat([parent, Buffer.from(sep)]);
-            name = matches.find((candidate) =>
-              resolved.equals(Buffer.concat([prefix, candidate])),
-            );
+            const prefix = parent.endsWith(sep) ? parent : parent + sep;
+            name = matches.find((candidate) => resolved === prefix + candidate);
           }
           if (!name)
             throw new Error(
               `Cannot determine the filesystem spelling of patch path ${Buffer.from(key, "latin1").toString("utf8")}. Report its exact spelling before publishing.`,
             );
         }
-        if (name) parts[index] = name.toString("latin1");
+        if (name) parts[index] = name;
       }
       if (!metadata.isDirectory()) break;
-      directory = Buffer.concat([
-        directory,
-        Buffer.from(sep),
-        Buffer.from(parts[index]!, "latin1"),
-      ]);
+      directory = part === parts[index] ? path : child(parts[index]!);
     } catch (error) {
       if (
         !ambiguous &&
