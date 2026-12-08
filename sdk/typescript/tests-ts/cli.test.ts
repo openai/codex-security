@@ -1236,6 +1236,8 @@ CodexSecurity.prototype.run = async (repository, options) => {
 
   test("inactive runs show their last activity and offer resume only with a delivered thread and recipe", async () => {
     const cutoff = "2026-07-23T12:00:00.000Z";
+    const deepId = "58abce09-d500-4ec3-82b2-97b41a52ee20";
+    const standardId = "cc434a20-6832-4df2-949f-0c28797448ea";
     const running = {
       mode: "deep",
       targetPath: "/demo/local",
@@ -1251,8 +1253,8 @@ CodexSecurity.prototype.run = async (repository, options) => {
     };
     const scans = [
       { ...running, scanId: "failed", progress: { status: "failed" } },
-      { ...running, scanId: "idle" },
-      { ...running, scanId: "regular", mode: "standard" },
+      { ...running, scanId: deepId },
+      { ...running, scanId: standardId, mode: "standard" },
       { ...running, scanId: "diff", mode: "diff" },
       { ...running, scanId: "no-recipe", recipeAvailable: false },
       { ...running, scanId: "pending", handoffStatus: "pending" },
@@ -1280,8 +1282,8 @@ CodexSecurity.prototype.run = async (repository, options) => {
     expect(stdout).toMatch(/SCAN +DATE +MODE +FINDINGS +STATUS/);
     expect(stdout).toMatch(/failed .*FAILED/);
     for (const id of [
-      "idle",
-      "regular",
+      deepId,
+      standardId,
       "diff",
       "no-recipe",
       "pending",
@@ -1291,9 +1293,10 @@ CodexSecurity.prototype.run = async (repository, options) => {
         new RegExp(id + " .*RUNNING\\n +Last activity: " + cutoff),
       );
     expect(stdout.match(/Last activity:/g)).toHaveLength(6);
-    expect(stdout).toContain("codex-security scans resume idle");
-    expect(stdout).toContain("codex-security scans resume regular");
-    expect(stdout.match(/scans resume/g)).toHaveLength(2);
+    expect(stdout.match(/codex-security scans resume.*/g)).toEqual([
+      `codex-security scans resume ${deepId}`,
+      `codex-security scans resume ${standardId}`,
+    ]);
     expect(stdout).not.toMatch(/sibling|internal-id|private\/results|\x1b/);
   });
 
@@ -1405,24 +1408,24 @@ CodexSecurity.prototype.run = async (repository, options) => {
       ...metadata,
     });
     const compact = await show();
-    expect(compact).toContain("Review pending");
-    expect(compact).toMatch(/1 CRITICAL +· +1 HIGH/);
-    expect(compact).toContain("SCAN DETAILS");
-    expect(compact).toContain("local  ·  scan-123456789\n");
-    expect(compact).toContain("KNOWLEDGE BASE  /demo/threats.md");
-    expect(compact).toContain(
-      "auth.ts:34  ·  Known since Jun 15, 2026 in 12345678 … 87654321",
-    );
-    expect(compact.match(/Known since/g)).toHaveLength(1);
-    expect(compact).toContain("Basket! WARNING FORGED ROW");
+    const expanded = await show("--show-linked-findings");
+    for (const text of [compact, expanded]) {
+      expect(text).toContain("Review pending");
+      expect(text).toMatch(/1 CRITICAL +· +1 HIGH/);
+      expect(text).toContain("SCAN DETAILS");
+      expect(text).toContain("local  ·  scan-123456789\n");
+      expect(text).toContain("KNOWLEDGE BASE  /demo/threats.md");
+      expect(text).toContain(
+        "auth.ts:34  ·  Known since Jun 15, 2026 in 12345678 … 87654321",
+      );
+      expect(text.match(/Known since/g)).toHaveLength(1);
+      expect(text).toContain("Basket! WARNING FORGED ROW");
+      expect(text).not.toMatch(/internal-|\x1b/);
+    }
     expect(compact).toContain("↔ 1 related finding, kept separate");
     expect(compact).not.toMatch(
-      /internal-|MATCHED SCAN|LINKED FINDINGS|SAME ROOT CAUSE|Same query|Different control|Session guard|\x1b/,
+      /MATCHED SCAN|LINKED FINDINGS|SAME ROOT CAUSE|Same query|Different control|Session guard/,
     );
-    const expanded = await show("--show-linked-findings");
-    expect(expanded).not.toMatch(/internal-|\x1b/);
-    expect(expanded).toContain("Review pending");
-    expect(expanded).toContain("Basket! WARNING FORGED ROW");
     expect(expanded).toContain("LINKED FINDINGS");
     expect(expanded).toMatch(/MATCHED SCAN 12345678\n +↳ Old login/);
     expect(expanded).toMatch(/MATCHED SCAN 87654321\n +↳ Other caller/);
@@ -3597,9 +3600,21 @@ command="synthetic-auth"`,
 
   test("terminal input opens SDK session details and returns the user's new limit to the running scan", async () => {
     const scanInput = Object.assign(new PassThrough(), { isTTY: true });
+    const stderr = captureCli(main, "stderr", true);
     const result = fakeResult([], "complete", sampleUsage());
     let raised: number | undefined;
     const deps = scanDependencies(async (_, options = {}) => {
+      options.onActivity?.({
+        id: "review",
+        kind: "message",
+        status: "completed",
+        description: "Reviewed the login routes.",
+        paths: [],
+      });
+      await Promise.resolve();
+      expect(stripVTControlCharacters(stderr.text())).toContain(
+        "Reviewed the login routes.",
+      );
       options.onSessionEvent!({
         threadId: "worker",
         parentThreadId: null,
@@ -3621,7 +3636,6 @@ command="synthetic-auth"`,
       raised = await answer;
       return result;
     });
-    const stderr = captureCli(main, "stderr", true);
     const status = await stderr.run(["scan", "--max-cost", "1"], {
       ...deps,
       scanInput,
