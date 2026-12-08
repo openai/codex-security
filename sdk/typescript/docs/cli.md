@@ -295,6 +295,9 @@ comparisons, and deduplication preserve that selection. Relative helper paths an
 `auth.cwd` resolve from `CODEX_HOME` (default `~/.codex`). Comparisons and reviews
 also honor the selected command provider in that home's `config.toml`.
 
+Add `--dry-run` to check a file profile's model, provider and credential source.
+If the filename is wrong, the scan can still select the defaults.
+
 For OrcaRouter, save this profile in `$CODEX_HOME/orcarouter.config.toml`
 (default `~/.codex/orcarouter.config.toml`), then run
 `codex-security scan . --codex 'profile="orcarouter"'`. Sign in to the 1Password CLI and
@@ -332,16 +335,9 @@ Codex profile file can use the default model. An explicit
 `--provider openai` selects OpenAI. Omit `--provider` to retain the configured
 provider.
 
-For Morse, copy the provider TOML from its Codex setup guide into
-`$CODEX_HOME/morse.config.toml` (default `~/.codex/morse.config.toml`) and
-export `MORSE_API_KEY`. [Morse Codex setup](https://trymorse.ai/inference/docs/tools/codex#set-up)
-
-```bash
-codex-security scan . --codex "profile='morse'" --dry-run --json
-```
-
-Check that `modelProvider` is `morse`, `model` matches the profile and
-`authentication.source` is `MORSE_API_KEY`. Remove `--dry-run` to scan.
+For Morse, save its provider TOML in `$CODEX_HOME/morse.config.toml` and
+export `MORSE_API_KEY`. Run `codex-security scan . --codex "profile='morse'"`.
+[Morse Codex setup](https://trymorse.ai/inference/docs/tools/codex#set-up)
 
 For Opper, save this profile in `$CODEX_HOME/opper.config.toml`
 (default `~/.codex/opper.config.toml`). Opper requires `web_search = "disabled"`.
