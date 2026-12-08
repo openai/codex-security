@@ -256,19 +256,22 @@ test("catalog reads, planning and scan turns use the saved login for workspace p
     name: "Disabled Daybreak",
     contents: "[features]\ncli_daybreak=false\n",
   };
-  let workspacePolicies = [policy];
+  let workspaceDisablesDaybreak = true;
   using server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     async fetch(request) {
       const path = new URL(request.url).pathname;
       requests.push({ path, headers: new Headers(request.headers) });
-      if (path === bundle || path === projectBundle)
+      if (path === bundle || path === projectBundle) {
+        const disabled =
+          path === bundle
+            ? workspaceDisablesDaybreak
+            : !workspaceDisablesDaybreak;
         return Response.json({
-          requirements_toml: {
-            enterprise_managed: path === bundle ? workspacePolicies : [policy],
-          },
+          requirements_toml: { enterprise_managed: disabled ? [policy] : [] },
         });
+      }
       if (path !== inference) return new Response(null, { status: 404 });
       if (request.method !== "POST") return new Response(null, { status: 426 });
       programs.push((await request.json()).access_programs?.cyber);
@@ -319,43 +322,47 @@ test("catalog reads, planning and scan turns use the saved login for workspace p
   ).rejects.toThrow("synthetic inference");
   expect(programs).toEqual(["standard"]);
 
-  // Only the project endpoint disables Daybreak for this scan.
-  workspacePolicies = [];
-  await unlink(policyCache);
-  const dependencies = await scanFixture();
-  let beforeTurn = requests.length;
-  await using client = new TestClient(
-    {
-      codexOverrides: {
-        ...projectRoutes,
-        model: "gpt-test",
-        model_catalog_json: catalog,
+  for (const disabled of [true, false]) {
+    workspaceDisablesDaybreak = disabled;
+    await unlink(policyCache);
+    const dependencies = await scanFixture();
+    const beforeScan = programs.length;
+    let beforeTurn = requests.length;
+    await using client = new TestClient(
+      {
+        codexOverrides: {
+          ...projectRoutes,
+          model: "gpt-test",
+          model_catalog_json: catalog,
+        },
       },
-    },
-    {
-      ...dependencies,
-      createCodex: DEFAULT_DEPENDENCIES.createCodex,
-      prepareRuntime: async () => ({
-        ...preparedRuntime(home),
-        environment: dependencies.environment,
-      }),
-      runWorkbench: async (_, args, input) => {
-        if (args[0] === "register-cli-scan") {
-          // Force exec to fetch policy again after discovery chose a program.
-          await unlink(policyCache);
-          beforeTurn = requests.length;
-        }
-        return mockWorkbench(args, input);
+      {
+        ...dependencies,
+        createCodex: DEFAULT_DEPENDENCIES.createCodex,
+        prepareRuntime: async () => ({
+          ...preparedRuntime(home),
+          environment: dependencies.environment,
+        }),
+        runWorkbench: async (_, args, input) => {
+          if (args[0] === "register-cli-scan") {
+            // Force exec to fetch policy again after discovery chose a program.
+            await unlink(policyCache);
+            beforeTurn = requests.length;
+          }
+          return mockWorkbench(args, input);
+        },
       },
-    },
-  );
-  await expect(client.run(repository, { auth: "api-key" })).rejects.toThrow(
-    "synthetic inference",
-  );
-  const turnRoutes = requests.slice(beforeTurn).map(({ path }) => path);
-  expect(turnRoutes).toContain(bundle);
-  expect(turnRoutes).not.toContain(projectBundle);
-  expect(programs).toEqual(["standard", "daybreak_blue"]);
+    );
+    await expect(client.run(repository, { auth: "api-key" })).rejects.toThrow(
+      "synthetic inference",
+    );
+    const turnRoutes = requests.slice(beforeTurn).map(({ path }) => path);
+    expect(turnRoutes).toContain(bundle);
+    expect(turnRoutes).not.toContain(projectBundle);
+    expect(programs.slice(beforeScan)).toEqual([
+      disabled ? "standard" : "daybreak_blue",
+    ]);
+  }
   for (const { path, headers } of requests) {
     if (path === bundle) {
       expect(headers.get("authorization")).toBe(
