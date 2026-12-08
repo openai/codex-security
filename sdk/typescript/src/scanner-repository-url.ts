@@ -1,11 +1,15 @@
+import { CodexSecurityError } from "./errors.js";
+import { isGitHubCloudHost } from "./git-remote.js";
 import type { Provider } from "./external-import-models.js";
 import {
   type ExternalImportTarget,
+  validateExternalEvidence,
   cloudRepositoryUrlKey,
   repositoryUrlKey,
 } from "./external-import-contract.js";
 import type {
   ExternalFinding,
+  ExternalFindings,
   ExternalSourceRepository,
 } from "./external-findings.js";
 import { requiredText } from "./scanner-import.js";
@@ -64,6 +68,54 @@ export function declaredScannerRepositoryUrl(
       `${provider} --source-repository-url requires an HTTP(S) repository path without credentials, query, fragment, or ambiguous path segments.`,
     );
   return source;
+}
+
+export function scannerRepositoryBinding(
+  declared: unknown,
+  scanner: string,
+  target: ExternalImportTarget,
+) {
+  const url = declaredScannerRepositoryUrl(declared, scanner, target);
+  const key = target === "cloud" ? cloudRepositoryUrlKey : repositoryUrlKey;
+  const expected = key(url);
+  function check(claim: unknown) {
+    if (claim === url) return url;
+    const actual = declaredScannerRepositoryUrl(claim, scanner, target);
+    if (key(actual) !== expected)
+      throw new CodexSecurityError(
+        `${scanner} repository URL does not match --source-repository-url.`,
+      );
+    return actual;
+  }
+
+  return {
+    url,
+    check,
+    validateReport(
+      input: Pick<ExternalFindings, "findings" | "report">,
+      references: readonly ExternalSourceRepository[],
+    ) {
+      if (input.report) check(input.report["repositoryUrl"]);
+      for (const ref of references) check(ref.url);
+      for (const { evidence } of input.findings) {
+        validateExternalEvidence(evidence, target);
+        const claim = evidence.details?.repository?.url;
+        if (claim !== undefined) check(claim);
+      }
+    },
+  };
+}
+
+export function hostedSourceRepository(url: string): ExternalSourceRepository {
+  const { hostname } = new URL(url);
+  return {
+    url,
+    platform: isGitHubCloudHost(hostname)
+      ? "github"
+      : hostname === "gitlab.com"
+        ? "gitlab"
+        : undefined,
+  };
 }
 
 /** Check the repository declared for each retained native scope. */
