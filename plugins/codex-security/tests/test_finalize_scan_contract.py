@@ -234,7 +234,7 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         with template.open("w", encoding="utf-8-sig", newline="") as file:
             writer = csv.DictWriter(file, fieldnames=headers)
             writer.writeheader()
-            writer.writerow(defaults)
+            writer.writerows([{}, defaults, {"Application": "  "}])
         first = self.findings["findings"][0]
         first["taxonomy"]["cwe"] = ["=bad", "CWE-" + "9" * 252, "cwe-22"]
         self.findings["findings"].append(
@@ -2170,8 +2170,11 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
                 self.write_scan()
                 self.assert_finalization_fails(r"coverage.*deferred")
 
+    @pytest.mark.cross_platform
     def test_preserves_safe_deferred_paths(self) -> None:
         paths = [
+            "src/queue  options.py",
+            "src/queue,extra.py",
             ".",
             "././",
             "./src/./parser.ts",
@@ -2188,6 +2191,8 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         self.coverage["deferred"] = [{"id": "review", "reason": "Incomplete.", "paths": paths}]
         _, _, coverage = self.write_sealed_scan()
         self.assertEqual(coverage["deferred"][0]["paths"], paths)
+        report = (self.scan_dir / "report.md").read_text(encoding="utf-8")
+        self.assertIn('Paths: `"src/queue  options.py"`, `"src/queue,extra.py"`, .', report)
 
     def test_rejects_coverage_scope_mismatch(self) -> None:
         self.coverage["includePaths"] = ["other/"]
