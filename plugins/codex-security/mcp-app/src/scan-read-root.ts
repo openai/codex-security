@@ -43,14 +43,10 @@ function heldFile(descriptor: number) {
   };
 }
 
-export function openScanReadRoot(
-  path: string,
-  binding: "path" | "parent" = "path",
-) {
-  const directoryFlags =
-    binding === "parent"
-      ? fileFlags | constants.O_DIRECTORY
-      : searchDirectoryFlags;
+export function openScanReadRoot(path: string, readable = false) {
+  const directoryFlags = readable
+    ? fileFlags | constants.O_DIRECTORY
+    : searchDirectoryFlags;
   const bytes = fsPath(path);
   const root = metadata(path);
   if (!root.isDirectory()) throw new Error("Expected a scan directory");
@@ -154,7 +150,7 @@ export function scanRestorationIdentity(path: string) {
     resolve(path) !== path
   )
     return null;
-  const root = openScanReadRoot(path, "parent");
+  const root = openScanReadRoot(path, true);
   try {
     const { dev, ino } = root.verify();
     // Node's bigint stats can represent unsigned inode numbers as negative.
