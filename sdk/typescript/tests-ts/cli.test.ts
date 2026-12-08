@@ -1,4 +1,3 @@
-import { errorMonitor } from "node:events";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { resolving } from "./support/promises.js";
 import { parseJsonLines } from "./support/json.js";
@@ -75,7 +74,22 @@ import {
   createCliTest,
   captureCli,
   runCapturedCli,
+  delayedError,
 } from "./support/cli-run.js";
+
+async function historyOutput(
+  args: string[],
+  deps: ReturnType<typeof dependencies>,
+  tty = true,
+) {
+  const { stdout, stderr, runCli } = createCliTest(main, { stdout: tty });
+  const status = await runCli(["scans", ...args], {
+    ...deps,
+    createSecurity: throwing("history cannot start Codex"),
+  });
+  expect(status, stderr.text()).toBe(0);
+  return stdout.text();
+}
 
 function scanDependencies(run: Parameters<typeof fakeSecurity>[0]) {
   return { ...dependencies(), createSecurity: () => fakeSecurity(run) };
@@ -245,6 +259,7 @@ describe("CLI", () => {
       expect(status, stderr.text()).toBe(1);
       expect(stderr.text()).not.toContain("synthetic-user");
       expect(validated).toEqual(result.findings.findings);
+      expect(stderr.text()).toMatch(/Validating 2 scan findings$/mu);
       expect(lifecycle).toEqual(["scan", "validate", "validate", "close"]);
       const { validation } = JSON.parse(stdout.text());
       expect(validation).toEqual({
@@ -292,6 +307,7 @@ describe("CLI", () => {
         }),
       );
       expect(status, cli.stderr.text()).toBe(0);
+      expect(cli.stderr.text()).toMatch(/Validating 1 scan finding$/mu);
       return JSON.parse(cli.stdout.text()).validation.reportPath;
     }
     const first = await assess("First assessment");
@@ -1218,73 +1234,70 @@ CodexSecurity.prototype.run = async (repository, options) => {
     });
   }, 30_000);
 
-  test("keeps inactive running scans visible with their last activity in interactive history", async () => {
-    const stdout = captureCli(main, "stdout", true);
-    const stale = "2026-07-23T12:00:00Z";
-    const now = "2026-07-24T12:00:00Z";
+  test("inactive runs show their last activity and offer resume only with a delivered thread and recipe", async () => {
+    const cutoff = "2026-07-23T12:00:00.000Z";
+    const deepId = "58abce09-d500-4ec3-82b2-97b41a52ee20";
+    const standardId = "cc434a20-6832-4df2-949f-0c28797448ea";
     const running = {
-      targetPath: "/demo/juice-shop",
-      scanDir: "/private/tmp/results",
-      targetId: "target-internal-id",
       mode: "deep",
-      startedAt: stale,
-      updatedAt: stale,
-      continuationThreadId: "thread-for-deep",
+      targetPath: "/demo/local",
+      targetId: "internal-id",
+      scanDir: "/private/results",
+      findingCount: 0,
+      progress: { status: "running" },
+      startedAt: "2026-07-20T12:00:00Z",
+      updatedAt: cutoff,
+      continuationThreadId: "saved",
       handoffStatus: "delivered",
       recipeAvailable: true,
-      progress: { status: "running" },
-      findingCount: 0,
     };
     const scans = [
+      { ...running, scanId: "failed", progress: { status: "failed" } },
+      { ...running, scanId: deepId },
+      { ...running, scanId: standardId, mode: "standard" },
+      { ...running, scanId: "diff", mode: "diff" },
+      { ...running, scanId: "no-recipe", recipeAvailable: false },
+      { ...running, scanId: "pending", handoffStatus: "pending" },
+      { ...running, scanId: "no-thread", continuationThreadId: "" },
+      { ...running, scanId: "recent", updatedAt: "2026-07-23T12:00:00.001Z" },
       {
         ...running,
-        scanId: "failed-scan",
-        updatedAt: now,
-        progress: { status: "failed" },
-      },
-      { ...running, scanId: "abandoned-scan" },
-      { ...running, scanId: "recipe-less-scan", recipeAvailable: false },
-      { ...running, scanId: "active-scan", updatedAt: "2026-07-23T12:00:01Z" },
-      {
-        ...running,
-        scanId: "completed-scan",
-        targetPath: "/demo/juice-shop-remediated",
-        progress: { status: "complete" },
+        scanId: "completed",
         findingCount: 8,
+        targetPath: "/demo/sibling",
+        progress: { status: "complete" },
       },
     ];
     const deps = dependencies({
-      currentDirectory: "/demo/juice-shop",
       onWorkbench: () => ({ scans }),
+      environment: { TERM: "dumb" },
     });
-    deps.now = () => Date.parse(now);
-
-    expect(await stdout.run(["scans", "list", "/demo/juice-shop"], deps)).toBe(
-      0,
-    );
-    const text = stdout.text();
-    expect(text).toContain("CODEX SECURITY");
-    expect(text).toContain("SCAN HISTORY");
-    expect(text).toContain("juice-shop");
-    for (const heading of ["DATE", "STATUS", "FINDINGS", "MODE", "SCAN"]) {
-      expect(text).toContain(heading);
-    }
-    expect(text).toContain("failed-scan");
-    expect(text).toContain("FAILED");
-    expect(text).toContain("latest: 8 findings");
-    expect(text).not.toContain("latest: 0 findings");
-    expect(text).toContain("active-scan");
-    expect(text).toContain("completed-scan");
-    expect(text).toContain("abandoned-scan");
-    expect(text).toContain("Last activity: " + stale);
-    expect(text).toContain("codex-security scans resume abandoned-scan");
-    expect(text.match(/scans resume/g)).toHaveLength(1);
-    expect(text).toContain("recipe-less-scan");
-    expect(text.match(/Last activity:/g)).toHaveLength(2);
-    expect(text).toContain("5 scans");
-    expect(text).not.toContain("juice-shop-remediated");
-    expect(text).not.toContain("/private/tmp");
-    expect(text).not.toContain("target-internal-id");
+    deps.now = () => Date.parse("2026-07-24T12:00:00.000Z");
+    const stdout = await historyOutput(["list", "/demo/local"], deps);
+    expect(stdout).toContain("CODEX SECURITY");
+    expect(stdout).toContain("SCAN HISTORY");
+    expect(stdout).toMatch(/recent .*RUNNING/);
+    expect(stdout).toContain("completed");
+    expect(stdout).toContain("local  ·  9 scans  ·  latest: 8 findings");
+    expect(stdout).toMatch(/SCAN +DATE +MODE +FINDINGS +STATUS/);
+    expect(stdout).toMatch(/failed .*FAILED/);
+    for (const id of [
+      deepId,
+      standardId,
+      "diff",
+      "no-recipe",
+      "pending",
+      "no-thread",
+    ])
+      expect(stdout).toMatch(
+        new RegExp(id + " .*RUNNING\\n +Last activity: " + cutoff),
+      );
+    expect(stdout.match(/Last activity:/g)).toHaveLength(6);
+    expect(stdout.match(/codex-security scans resume.*/g)).toEqual([
+      `codex-security scans resume ${deepId}`,
+      `codex-security scans resume ${standardId}`,
+    ]);
+    expect(stdout).not.toMatch(/sibling|internal-id|private\/results|\x1b/);
   });
 
   test.each([
@@ -1321,62 +1334,64 @@ CodexSecurity.prototype.run = async (repository, options) => {
     },
   );
 
-  test("shows finding history and optionally reveals linked findings", async () => {
-    const findings: JsonObject[] = [
-      {
-        findingId: "internal-finding-id",
-        occurrenceId: "internal-occurrence-id",
-        severity: { level: "critical" },
-        title: "Login SQL injection bypasses authentication",
-        locations: [{ path: "routes/login.ts", startLine: 34 }],
-        knownSince: "2026-06-15T12:00:00Z",
-        knownScanIds: [
-          "12345678-abcd-4567-abcd-1234567890ab",
-          "87654321-abcd-4567-abcd-1234567890ab",
-        ],
-        matches: [
-          {
-            scanId: "12345678-abcd-4567-abcd-1234567890ab",
-            title:
-              "Earlier authentication bypass; deadbeef: forged linked finding",
-            reason: "The same login query interpolates email.",
-          },
-          {
-            scanId: "87654321-abcd-4567-abcd-1234567890ab",
-            title: "Historic login injection",
-            reason: "The same login query interpolates email.",
-          },
-        ],
-      },
-      {
-        severity: { level: "high" },
-        title: "New basket\u001b[31m authorization bypass\nFORGED ROW",
-        locations: [{ path: "routes/basket.ts", startLine: 19 }],
-      },
-    ];
-
+  test("terminal details preserve the identity range and expand links only when requested", async () => {
+    const first = "12345678-1111",
+      last = "87654321-2222";
+    const reason = "Same query.";
+    const known = {
+      title: "Login",
+      severity: { level: "critical" },
+      findingId: "internal-id",
+      occurrenceId: "internal-occ",
+      locations: [{ path: "auth.ts", startLine: 34 }],
+      knownSince: "2026-06-14T22:00:00-02:00",
+      knownScanIds: [first, "abcdefgh-middle", last],
+      matches: [
+        {
+          scanId: first,
+          title: "Old login; deadbeef: forged linked finding",
+          reason,
+        },
+        { scanId: last, title: "Other caller", reason },
+      ],
+      related: [
+        {
+          scanId: "abcdef12-3333",
+          title: "Session guard",
+          reason: "Different control.",
+        },
+      ],
+    };
     const scan = {
       scanId: "scan-123456789",
-      targetPath: "/demo/juice-shop",
+      severityCounts: { high: 1, critical: 1 },
+      targetPath: "/demo/local",
       mode: "standard",
       progress: { status: "complete" },
-      severityCounts: { critical: 1, high: 1 },
-      findings,
+      findings: [
+        known,
+        {
+          title: "Basket\x1b[31m!\x07WARNING\nFORGED ROW",
+          severity: "high",
+          path: "basket.ts",
+          knownSince: known.knownSince,
+        },
+      ],
     };
     const metadata = {
-      recipe: { knowledgeBasePaths: ["/demo/threat-models"] },
+      recipe: { knowledgeBasePaths: ["/demo/threats.md"] },
       parentScanId: "scan-0",
     };
+    const coverage = {
+      mode: "repository",
+      includePaths: ["."],
+      excludePaths: [],
+      deferredReview: [{ reason: "Review pending", paths: ["src/a.ts"] }],
+    };
     const deps = dependencies({
-      environment: { NO_COLOR: "1" },
-      onWorkbench: (args) => {
+      environment: { NO_COLOR: "" },
+      onWorkbench: (args): JsonObject => {
         expect(args.slice(0, 3)).toEqual(["get-scan", "--scan-id", "scan-123"]);
-        const coverage = {
-          mode: "repository",
-          includePaths: ["."],
-          excludePaths: [],
-          deferredReview: [{ reason: "Review pending", paths: ["src/a.ts"] }],
-        };
         return {
           scan: args.includes("--include-coverage-details")
             ? { ...scan, coverage }
@@ -1386,117 +1401,76 @@ CodexSecurity.prototype.run = async (repository, options) => {
         };
       },
     });
-    deps.createSecurity = throwing("history cannot start Codex");
-    const args = ["scans", "show", "scan-123"];
-    const json = captureCli(main, "stdout");
-    expect(
-      await json.run([...args, "--show-linked-findings", "--json"], deps),
-    ).toBe(0);
-    expect(JSON.parse(json.text())).toEqual({ ...scan, ...metadata });
-    for (const showLinkedFindings of [false, true]) {
-      const stdout = captureCli(main, "stdout", true);
-      expect(
-        await stdout.run(
-          showLinkedFindings ? [...args, "--show-linked-findings"] : args,
-          deps,
-        ),
-      ).toBe(0);
-      const text = stripVTControlCharacters(stdout.text());
-      expect(text).toContain("CODEX SECURITY");
+    const show = (...flags: string[]) =>
+      historyOutput(["show", "scan-123", ...flags], deps);
+    expect(JSON.parse(await show("--json", "--show-linked-findings"))).toEqual({
+      ...scan,
+      ...metadata,
+    });
+    const compact = await show();
+    const expanded = await show("--show-linked-findings");
+    for (const text of [compact, expanded]) {
       expect(text).toContain("Review pending");
+      expect(text).toMatch(/1 CRITICAL +· +1 HIGH/);
       expect(text).toContain("SCAN DETAILS");
-      expect(text).toContain("juice-shop");
-      expect(text).toContain(scan.scanId);
-      expect(text).toContain("CRITICAL");
-      expect(text).toContain("routes/login.ts:34");
-      expect(text).toContain("Known since Jun 15, 2026 in 12345678 … 87654321");
+      expect(text).toContain("local  ·  scan-123456789\n");
+      expect(text).toContain("KNOWLEDGE BASE  /demo/threats.md");
+      expect(text).toContain(
+        "auth.ts:34  ·  Known since Jun 15, 2026 in 12345678 … 87654321",
+      );
       expect(text.match(/Known since/g)).toHaveLength(1);
-      expect(text).toContain("New basket authorization bypass FORGED ROW");
-      expect(stdout.text()).not.toContain("\u001b");
-      expect(text).toContain("/demo/threat-models");
-      expect(text).not.toContain("internal-finding-id");
-      expect(text).not.toContain("internal-occurrence-id");
-      if (showLinkedFindings) {
-        expect(text).toContain("LINKED FINDINGS");
-        expect(text).toContain("MATCHED SCAN");
-        expect(text).toContain("12345678");
-        expect(text).toContain("Earlier authentication bypass");
-        expect(text).toContain("87654321");
-        expect(text).toContain("Historic login injection");
-        expect(text).toContain("SAME ROOT CAUSE");
-        expect(text).toContain("The same login query interpolates email.");
-        expect(text.match(/MATCHED SCAN/g)).toHaveLength(2);
-        expect(text).not.toContain("MATCHED SCAN deadbeef");
-      } else {
-        expect(text).not.toContain("LINKED FINDINGS");
-        expect(text).not.toContain("MATCHED SCAN");
-        expect(text).not.toContain("SAME ROOT CAUSE");
-      }
+      expect(text).toContain("Basket! WARNING FORGED ROW");
+      expect(text).not.toMatch(/internal-|\x1b/);
     }
+    expect(compact).toContain("↔ 1 related finding, kept separate");
+    expect(compact).not.toMatch(
+      /MATCHED SCAN|LINKED FINDINGS|SAME ROOT CAUSE|Same query|Different control|Session guard/,
+    );
+    expect(expanded).toContain("LINKED FINDINGS");
+    expect(expanded).toMatch(/MATCHED SCAN 12345678\n +↳ Old login/);
+    expect(expanded).toMatch(/MATCHED SCAN 87654321\n +↳ Other caller/);
+    expect(expanded.match(/MATCHED SCAN/g)).toHaveLength(2);
+    expect(expanded).toMatch(/SAME ROOT CAUSE\n +Same query\.\n/);
+    expect(expanded).toMatch(
+      /RELATED SCAN abcdef12\n +↳ Session guard\n +Different control\./,
+    );
   });
 
-  test("preserves structured and noninteractive scan-history output", async () => {
-    const response: JsonObject = {
-      beforeScanId: "before-scan",
-      afterScanId: "after-scan",
-      coverage: { afterCompleteness: "complete" },
-      summary: { persisting: 1, resolved: 0, unknown: 1 },
+  test("comparisons retain raw IDs and statuses for redirected and structured output", async () => {
+    const comparison = {
+      beforeScanId: "a",
+      afterScanId: "b",
+      summary: { unknown: 1 },
       findings: [
         {
-          findingId: "internal-finding-id",
-          beforeOccurrenceId: "internal-occurrence-id",
-          status: "persisting",
-          severity: "high",
-          title: "Basket ownership check is missing",
-          path: "routes/basket.ts",
-        },
-        {
           status: "unknown",
+          findingId: "internal-id",
+          beforeOccurrenceId: "prior-occ",
+          title: "Login",
           severity: "high",
-          title: "Complaint upload can overwrite trusted files",
-          path: "routes/fileUpload.ts",
+          path: "auth.ts",
           reason: "The affected path was excluded or outside the later scope.",
         },
       ],
     };
-    const onWorkbench = (args: readonly string[]) =>
-      args[0] === "compare-scans"
-        ? { ...response, matchingCached: true }
-        : response;
-    for (const argv of [
-      ["scans", "compare", "before", "after", "--json"],
-      ["scans", "compare", "before", "after", "--format", "yaml"],
-    ]) {
-      const stdout = captureCli(main, "stdout", true);
-      expect(await stdout.run(argv, dependencies({ onWorkbench }))).toBe(0);
-      expect(stdout.text()).toContain("internal-finding-id");
-      expect(stdout.text()).toContain("internal-occurrence-id");
-      if (argv.includes("--json")) {
-        expect(JSON.parse(stdout.text())).toEqual(response);
-      }
-    }
-
-    const redirected = captureCli(main, "stdout");
-    expect(
-      await redirected.run(
-        ["scans", "compare", "before", "after"],
-        dependencies({ onWorkbench }),
-      ),
-    ).toBe(0);
-    expect(redirected.text()).toContain("internal-finding-id");
-    expect(redirected.text()).toContain("status: unknown");
-    expect(redirected.text()).not.toContain("CODEX SECURITY");
-
-    const filtered = captureCli(main, "stdout", true);
-    expect(
-      await filtered.run(
-        ["scans", "compare", "before", "after", "--filter-output", "summary"],
-        dependencies({ onWorkbench }),
-      ),
-    ).toBe(0);
-    expect(filtered.text()).toContain("persisting: 1");
-    expect(filtered.text()).not.toContain("internal-finding-id");
-    expect(filtered.text()).not.toContain("CODEX SECURITY");
+    const deps = dependencies({
+      onWorkbench: () => ({ ...comparison, matchingCached: true }),
+    });
+    const compare = (tty: boolean, ...args: string[]) =>
+      historyOutput(["compare", "a", "b", ...args], deps, tty);
+    const json = await compare(true, "--json");
+    expect(json).not.toContain("SCAN COMPARISON");
+    expect(JSON.parse(json)).toEqual(comparison);
+    const redirected = await compare(false);
+    expect(redirected).not.toContain("CODEX SECURITY");
+    expect(redirected).toContain("unknown,internal-id,prior-occ");
+    const yaml = await compare(true, "--format", "yaml");
+    expect(yaml).toContain("status: unknown");
+    expect(yaml).toContain("findingId: internal-id");
+    expect(yaml).toContain("beforeOccurrenceId: prior-occ");
+    const filtered = await compare(true, "--filter-output", "summary");
+    expect(filtered).toContain("unknown: 1");
+    expect(filtered).not.toMatch(/internal-id|CODEX SECURITY/);
   });
 
   test("projects nested and top-level info fields without starting Codex", async () => {
@@ -1580,129 +1554,92 @@ CodexSecurity.prototype.run = async (repository, options) => {
     expect(setIntervalMock).toHaveBeenCalledTimes(0);
   });
 
-  test("keeps later progress redraw failures from stopping the scan", () => {
+  test("live progress leaves room for the cursor and redraws whole graphemes with the elapsed time", () => {
     const stderr = capture(true);
-    const write = stderr.stream.write;
-    const setIntervalMock = mock(fakeInterval);
-    let failRedraw = false;
-    stderr.stream.write = (chunk) => {
-      if (failRedraw) throw new Error("Progress redraw failed.");
-      return write.call(stderr.stream, chunk);
-    };
+    Object.assign(stderr.stream, { columns: 13 });
+    let now = 200;
+    const setInterval = mock(fakeInterval);
+    const clearInterval = mock();
     const progress = new Progress(stderr.stream, {
-      now: () => 0,
-      setInterval: setIntervalMock,
-      clearInterval: () => {},
+      now: () => now,
+      setInterval,
+      clearInterval,
     });
 
-    progress.startTimer("Running scan");
-    failRedraw = true;
+    progress.startTimer("👩‍💻e\u0301xy");
+    const [tick] = setInterval.mock.calls[0]!;
+    now += 62_999;
+    tick();
+    expect(stderr.text()).toContain(
+      "[00:00] 👩‍💻e\u0301…\r\u001b[K[01:02] 👩‍💻e\u0301…",
+    );
 
-    const tick = setIntervalMock.mock.lastCall![0]!;
-    expect(() => tick()).not.toThrow();
-
-    failRedraw = false;
+    const write = stderr.stream.write;
+    stderr.stream.write = throwing("Disconnected terminal.");
+    expect(tick).not.toThrow();
+    stderr.stream.write = write;
     progress.stopTimer();
+    expect(stderr.text()).toEndWith("\n\u001b[?25h");
+    expect(clearInterval).toHaveBeenCalledWith(
+      setInterval.mock.results[0]!.value,
+    );
   });
 
-  test("handles asynchronous progress stream failures while a scan is active", async () => {
-    const setIntervalMock = mock(fakeInterval);
-    let failRedraw = false;
-    const stream = Object.assign(
-      new Writable({
-        autoDestroy: false,
-        write(_chunk, _encoding, callback) {
-          if (failRedraw) {
-            queueMicrotask(() =>
-              callback(new Error("Progress output failed.")),
-            );
-          } else {
-            callback();
-          }
-        },
-      }),
-      { isTTY: true },
-    );
-    const progress = new Progress(stream, {
+  test("a failed redraw is protected until the stopped timer drains", async () => {
+    const { stream, check } = delayedError("\r\u001b[K");
+    const setInterval = mock(fakeInterval);
+    const progress = new Progress(Object.assign(stream, { isTTY: true }), {
       now: () => 0,
-      setInterval: setIntervalMock,
+      setInterval,
       clearInterval: () => {},
     });
-
     progress.startTimer("Running scan");
-    expect(stream.listenerCount("error")).toBe(1);
-    const failure = new Promise<Error>((resolve) =>
-      stream.once(errorMonitor, resolve),
-    );
-    failRedraw = true;
-    setIntervalMock.mock.lastCall?.[0]?.();
+    setInterval.mock.calls[0]![0]();
     progress.stopTimer();
-    expect(stream.listenerCount("error")).toBe(1);
-
-    await expect(failure).resolves.toMatchObject({
-      message: "Progress output failed.",
-    });
-    await new Promise<void>((resolve) => queueMicrotask(resolve));
-    expect(stream.listenerCount("error")).toBe(0);
+    await check();
   });
 
-  test("releases progress stream listeners after completed scans and preflight", async () => {
-    for (const command of [
-      ["scan", ".", "--json"],
-      ["scan", ".", "--dry-run", "--json"],
-    ]) {
-      const stream = new Writable({
-        write(_chunk, _encoding, callback) {
-          callback();
-        },
+  test("late errors writing an archive notice, summary or failure leave the scan status intact", async () => {
+    for (const [marker, status] of [
+      ["Moved existing results to:", 0],
+      ["REPORT", 0],
+      ["Synthetic scan failure.", 2],
+    ] as const) {
+      const { stream, check } = delayedError(marker);
+      const deps = scanDependencies(async (_, options) => {
+        if (status === 2) throw new CodexSecurityError(marker);
+        options?.onOutputArchived?.("/tmp/old");
+        return fakeResult();
       });
-
       expect(
-        await main(command, capture().stream, stream, dependencies()),
-      ).toBe(0);
-      await new Promise<void>((resolve) => queueMicrotask(resolve));
-      expect(stream.listenerCount("error")).toBe(0);
+        await main(["scan", "--json"], capture().stream, stream, deps),
+        marker,
+      ).toBe(status);
+      await check();
     }
   });
 
-  test.each([
-    ["summary", "REPORT"],
-    ["archive", "Moved existing results to:"],
-    ["failure", "Synthetic scan failure."],
-  ] as const)(
-    "keeps %s output failures isolated after progress stops",
-    async (scenario, failingMessage) => {
-      const stream = new Writable({
-        autoDestroy: false,
-        write(chunk, _encoding, callback) {
-          if (chunk.toString().includes(failingMessage)) {
-            setImmediate(() => callback(new Error("Terminal output failed.")));
-          } else {
-            callback();
-          }
-        },
-      });
-      const failure = new Promise<Error>((resolve) =>
-        stream.once(errorMonitor, resolve),
-      );
-      const deps = scanDependencies(async function (_repository, options) {
-        if (scenario === "failure")
-          throw new CodexSecurityError(failingMessage);
-        if (scenario === "archive")
-          options?.onOutputArchived?.("/tmp/previous-results");
-        return fakeResult();
-      });
-
+  test("completed scans and preflight release their listeners without removing the caller's", async () => {
+    const stream = new Writable({
+      write(_chunk, _, done) {
+        done();
+      },
+    });
+    const caller = () => {};
+    stream.on("error", caller);
+    for (const flags of [[], ["--dry-run"]]) {
       expect(
-        await main(["scan", ".", "--json"], capture().stream, stream, deps),
-      ).toBe(scenario === "failure" ? 2 : 0);
-      await expect(failure).resolves.toMatchObject({
-        message: "Terminal output failed.",
-      });
-      await new Promise<void>((resolve) => queueMicrotask(resolve));
-      expect(stream.listenerCount("error")).toBe(0);
-    },
-  );
+        await main(
+          ["scan", "--json", ...flags],
+          capture().stream,
+          stream,
+          dependencies(),
+        ),
+      ).toBe(0);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(stream.listeners("error")).toEqual([caller]);
+    }
+  });
 
   test("keeps verbose diagnostics separate from interactive progress", async () => {
     const { stderr, runCli } = createCliTest(main, { stderr: true });
@@ -3030,12 +2967,13 @@ command="synthetic-auth"`,
     },
   );
 
-  test("keeps verbose dry-run authentication unverified without starting a scan", async () => {
+  test("explains unverified authentication and sandbox in a verbose Deep dry run", async () => {
     const { stdout, stderr, runCli } = createCliTest(main);
 
     const onRun = mock();
     const preflight = {
       ...fakePreflight("."),
+      mode: "deep" as const,
       authentication: {
         method: "api_key" as const,
         source: "OPENAI_API_KEY" as const,
@@ -3045,7 +2983,7 @@ command="synthetic-auth"`,
 
     expect(
       await runCli(
-        ["scan", ".", "--dry-run", "--verbose", "--json"],
+        ["scan", ".", "--mode=deep", "--dry-run", "--verbose", "--json"],
         dependencies({
           environment: {
             OPENAI_API_KEY: "sk-proj-SYNTHETIC_DRY_RUN_SECRET_123",
@@ -3056,6 +2994,9 @@ command="synthetic-auth"`,
       ),
     ).toBe(0);
     expect(JSON.parse(stdout.text())).toEqual({ dryRun: true, ...preflight });
+    expect(stderr.text()).toContain(
+      "Dry runs do not test the Deep Scan worker sandbox.",
+    );
     expect(stderr.text()).toContain(
       'codex-security: debug: scan.preflight.completed model="gpt-5.6-sol" reasoning_effort="xhigh" method="api_key" source="OPENAI_API_KEY" verified=false',
     );
@@ -3657,8 +3598,57 @@ command="synthetic-auth"`,
     expect(stderr.text()).not.toContain("Next:");
   });
 
+  test("terminal input opens SDK session details and returns the user's new limit to the running scan", async () => {
+    const scanInput = Object.assign(new PassThrough(), { isTTY: true });
+    const stderr = captureCli(main, "stderr", true);
+    const result = fakeResult([], "complete", sampleUsage());
+    let raised: number | undefined;
+    const deps = scanDependencies(async (_, options = {}) => {
+      options.onActivity?.({
+        id: "review",
+        kind: "message",
+        status: "completed",
+        description: "Reviewed the login routes.",
+        paths: [],
+      });
+      await Promise.resolve();
+      expect(stripVTControlCharacters(stderr.text())).toContain(
+        "Reviewed the login routes.",
+      );
+      options.onSessionEvent!({
+        threadId: "worker",
+        parentThreadId: null,
+        event: {
+          type: "event_msg",
+          payload: {
+            type: "agent_message",
+            message: "Inspected the login handler.",
+          },
+        },
+      });
+      scanInput.emit("data", "d");
+      const answer = options.onBudgetApproaching!({
+        signal: new AbortController().signal,
+        cost: result.cost!,
+        maxCostUsd: 1,
+      });
+      scanInput.emit("data", "2.50\r");
+      raised = await answer;
+      return result;
+    });
+    const status = await stderr.run(["scan", "--max-cost", "1"], {
+      ...deps,
+      scanInput,
+    });
+    expect(status, stderr.text()).toBe(0);
+    expect(raised).toBe(2.5);
+    expect(stripVTControlCharacters(stderr.text())).toContain(
+      "Inspected the login handler.",
+    );
+    expect(scanInput.listenerCount("data")).toBe(0);
+  });
+
   test.each([
-    [[], {}, true, true, "dashboard"],
     [[], {}, false, true, "dashboard"],
     [[], {}, true, false, "plain"],
     [["--headless"], {}, true, true, "plain"],
@@ -3882,6 +3872,7 @@ command="synthetic-auth"`,
     expect(stdout.text()).toContain(
       "archiveDir: /tmp/results.previous-20260721T031422-1234abcd",
     );
+    expect(stderr.text()).not.toContain("worker sandbox");
     expect(stderr.text()).not.toContain("Running scan");
   });
 
