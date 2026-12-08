@@ -241,7 +241,8 @@ export async function owners(repository: string, findings: sdk.OwnerFinding[]) {
   ] satisfies Owner[];
   const report = await sdk.suggestOwners(repository, findings);
   report.schemaVersion satisfies 2;
-  for (const { owner } of report.results) {
+  for (const { owner, suggestions } of report.results) {
+    suggestions satisfies sdk.OwnerCandidate[];
     owner satisfies Owner;
     if (owner)
       ("handle" in owner ? owner.handle : owner.email) satisfies string;

@@ -47,13 +47,17 @@ test("resolves exported findings against the selected Git checkout and reports l
   initGitFixture(repository, {
     "src/extract.py": "# extractor",
     "lost.py": "",
-    CODEOWNERS: "/src/ @example/maintainers",
+    CODEOWNERS: "/src/ @example/maintainers @reviewer",
   });
   const revision = git(repository, "rev-parse", "HEAD");
   const identified = {
     findingId: finding.findingId,
     occurrenceId: finding.occurrenceId,
     status: "identified",
+    suggestions: [
+      { owner: { handle: "example/maintainers" } },
+      { owner: { handle: "reviewer" } },
+    ],
     owner: { kind: "group", provider: "github", handle: "example/maintainers" },
     evidence: [
       {

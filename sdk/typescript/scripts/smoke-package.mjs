@@ -354,6 +354,16 @@ await withInstalledConsumer(installArgs, async (consumer, npm) => {
     "Installed package must contain its declared CLI launcher.",
   );
 
+  run(
+    process.execPath,
+    [
+      join(packageRoot, "scripts", "fixtures", "package-owners.mjs"),
+      installedRoot,
+      consumer,
+    ],
+    { cwd: consumer },
+  );
+
   const shim = join(
     consumer,
     "node_modules",

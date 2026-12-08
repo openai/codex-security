@@ -150,17 +150,20 @@ describe("bundled plugin build", () => {
 
   test("builds the MCP runtime from source without an npm launcher", async () => {
     const root = join(await temporaryDirectory(), "plugin with spaces");
-    const sourceRepository = join(root, "repository");
-    const ordinarySource = join(sourceRepository, "plugins", "codex-security");
+    const ordinaryRepository = join(root, "repository");
     const manifestLength = join(
-      ordinarySource,
+      ordinaryRepository,
+      "plugins",
+      "codex-security",
       "mcp-app",
       "package.json",
     ).length;
-    const source =
+    // Keep SDK imports relative to plugins/codex-security valid on long Windows paths.
+    const sourceRepository =
       process.platform === "win32"
-        ? ordinarySource + "p".repeat(Math.max(0, 263 - manifestLength))
-        : ordinarySource;
+        ? ordinaryRepository + "p".repeat(Math.max(0, 263 - manifestLength))
+        : ordinaryRepository;
+    const source = join(sourceRepository, "plugins", "codex-security");
     // The source build shares the host validation adapters with the SDK;
     // the installed plugin still contains only self-contained runtime bundles.
     const sharedSdk = join(sourceRepository, "sdk", "typescript");

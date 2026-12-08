@@ -1,7 +1,10 @@
 import { expect, test } from "bun:test";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { codeownersForPath, parseCodeowners } from "../src/codeowners.js";
+import {
+  codeownersForPath,
+  parseCodeowners,
+} from "../../../plugins/codex-security/mcp-app/src/owners/codeowners.js";
 
 test.each([
   ["*.ts", "src/a.ts", true],
@@ -37,7 +40,10 @@ test.each([
 });
 
 test("Node rejects Unicode aliases of ASCII owners and bounds overlapping wildcard matches", async () => {
-  const module = new URL("../src/codeowners.ts", import.meta.url).href;
+  const module = new URL(
+    "../../../plugins/codex-security/mcp-app/src/owners/codeowners.ts",
+    import.meta.url,
+  ).href;
   // Isolate backtracking regressions from the runner's event loop.
   await promisify(execFile)(
     "node",
