@@ -117,24 +117,23 @@ test("saves a header-only export and rejects overwriting it", () => {
   capture([chunk], output, { directory });
 });
 
-test("rejects mixed assets, duplicate IDs and inconsistent or missing headers", () => {
-  const mixed = csv({ ...finding, asset_id: otherId });
-  const duplicate = csv({ ...finding, finding_name: "Conflicting title" });
-  const { state: _, ...missing } = finding;
-  const reversed = Object.fromEntries(Object.entries(finding).reverse());
-  const flags = ["--path-column", "not_exported"];
-  capture([chunk, mixed], "different or missing asset_id");
-  capture([chunk, duplicate], "duplicate finding_id");
-  capture([chunk, csv(reversed)], "column names or order differ");
-  capture([chunk, csv(missing)], "missing CSV columns: state");
-  capture([chunk], "missing CSV columns: not_exported", { flags });
-});
-
-test("requires exactly one matching code repository", () => {
-  const assets = [{ ...asset, asset_class: "DEVICE" }];
-  capture([chunk], "asset ID was not found", { assets: [device] });
-  capture([chunk], "multiple inventory rows", { assets: [asset, asset] });
-  capture([chunk], "must have asset_class CODE_REPOSITORY", { assets });
+const { state: _, ...missing } = finding;
+const reversed = Object.fromEntries(Object.entries(finding).reverse());
+const mixed = csv({ ...finding, asset_id: otherId });
+const duplicate = csv({ ...finding, finding_name: "Conflicting title" });
+const flags = ["--path-column", "not_exported"];
+const assets = [{ ...asset, asset_class: "DEVICE" }];
+test.each([
+  ["different or missing asset_id", [chunk, mixed], {}],
+  ["duplicate finding_id", [chunk, duplicate], {}],
+  ["column names or order differ", [chunk, csv(reversed)], {}],
+  ["missing CSV columns: state", [chunk, csv(missing)], {}],
+  ["missing CSV columns: not_exported", [chunk], { flags }],
+  ["asset ID was not found", [chunk], { assets: [device] }],
+  ["multiple inventory rows", [chunk], { assets: [asset, asset] }],
+  ["must have asset_class CODE_REPOSITORY", [chunk], { assets }],
+])("rejects a capture: %s", (message, chunks, options) => {
+  capture(chunks, message, options);
 });
 
 test.each([
