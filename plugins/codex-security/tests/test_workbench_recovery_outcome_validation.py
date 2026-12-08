@@ -41,10 +41,9 @@ def test_failed_scan_offers_recovery_when_only_markdown_is_missing(publication_s
     assert not report.exists()
     for name in (writeup, portfolio, "findings.json", *scan.manifest()["preservedSources"]):
         path = scan.scan_dir / name
-        saved = path.read_bytes()
-        path.unlink()
+        hidden = path.rename(path.with_suffix(".hidden"))
         assert not scan.needs_recovery(), name
-        path.write_bytes(saved)
+        hidden.rename(path)
 
     recovered = scan.recover()
     assert report.read_bytes() == expected

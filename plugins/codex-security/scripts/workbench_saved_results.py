@@ -12,7 +12,7 @@ import re
 import sqlite3
 import sys
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -22,19 +22,21 @@ from finalize_scan_contract import (
     ScanLocalIOError,
     _populate_unsealed_artifact_envelope,
     _populate_unsealed_manifest_envelope,
+    _prepare_derived_writeups,
     _prepare_scan_finalization,
     _read_saved_threat_model,
     _read_scan_local_json,
     _read_scan_local_json_bytes,
+    _read_sealed_scan,
     _recover_unsealed_coverage,
     _recover_unsealed_findings,
     _remove_scan_local_file_if_exists,
+    _require_hardening_portfolio_file,
     _validate_completion_binding,
     _write_prepared_scan_finalization,
     finalize_scan,
     manifest_is_sealed,
     open_scan_local_file_descriptor,
-    read_report_recovery_inputs,
     write_scan_local_bytes,
     write_threat_model_projection_if_possible,
 )
@@ -222,20 +224,17 @@ def _saved_results_need_publication(db: Any, connection: Any, scan: Any) -> bool
                 _restore_checkpoint_head(checkpoint_heads, published_heads, published_sources, path)
         if current_sources != published_sources or checkpoint_heads != published_heads:
             return True
-        try:
+        with suppress(FileNotFoundError):
             (scan_dir / db.ARTIFACTS["markdownReport"]).lstat()
-        except FileNotFoundError:
-            pass
-        else:
             return False
         db.require_recorded_manifest_digest(scan, scan_dir)
-        manifest, coverage = read_report_recovery_inputs(scan_dir)
+        manifest, findings, coverage, _ = _read_sealed_scan(scan_dir, None, "report recovery")
         db.verify_manifest_binding(scan, manifest)
-        if coverage["mode"] != db.expected_coverage_mode(scan):
-            return False
+        _require_hardening_portfolio_file(scan_dir, manifest["scan"])
+        _prepare_derived_writeups(scan_dir, findings)
         _recovery_source_digests(db, connection, scan, verified_manifest=manifest)
-        return True
-    except (ContractError, OSError, SystemExit, ValueError):
+        return coverage["mode"] == db.expected_coverage_mode(scan)
+    except (OSError, SystemExit, ValueError):
         return False
 
 
@@ -293,6 +292,8 @@ def _recovery_source_digests(
     parent_context: dict[str, str] = {}
     source_times = _frozen_source_times(scan_dir, scan["id"], recovery_sources, parent_context)
     for relative, expected_digest in recovery_sources.items():
+        if _is_source_order_snapshot(relative):
+            continue  # _frozen_source_times already checked this digest.
         try:
             _, digest, observed = _read_saved_result(
                 scan_dir, relative, scan["id"], kind=paths.get(relative)
@@ -301,8 +302,7 @@ def _recovery_source_digests(
             raise ContractError("Frozen stopped-scan checkpoint set is incomplete.") from exc
         if digest != expected_digest:
             raise ContractError("checkpoint changed after the scan stopped")
-        if not _is_source_order_snapshot(relative):
-            source_times.setdefault(relative, observed)
+        source_times.setdefault(relative, observed)
 
     if verified_manifest is not None:
         return recovery_sources, include_parent, checkpoint_heads
