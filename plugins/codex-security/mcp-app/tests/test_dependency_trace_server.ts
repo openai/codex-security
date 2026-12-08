@@ -252,6 +252,21 @@ test(
   },
 );
 
+test("source discovery matches JavaScript dollar signs", native, async (t) => {
+  const symbol = "$fs$rename$";
+  const { session } = await fixture(t, {
+    "consumer.js": `import api from 'image_lib';\napi.${symbol}();`,
+  });
+  const result = await run(await session(false), {
+    ...saveRequest,
+    symbol,
+    rules: nativeRules(symbol, "javascript"),
+  });
+  assert.equal(result.coverage.complete, true);
+  assert.equal(result.trace.length, 1);
+  assert.equal(result.trace[0].calleeText, symbol);
+});
+
 test("dependency tools preserve whitespace in exact checkout names", async (t) => {
   const path = " app/package.json";
   const { session: create } = await fixture(t, {
