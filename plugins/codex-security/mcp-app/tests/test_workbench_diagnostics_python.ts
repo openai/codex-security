@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
 import { test, type TestContext } from "node:test";
 import { importSource } from "./import-module.ts";
 import {
@@ -13,19 +12,17 @@ const longMessage =
 const legacyMessage = `${"Saved diagnostic. ".repeat(100)}\n...[truncated; sha256:${"0".repeat(64)}]`;
 
 test("standard failure replay retains a saved legacy diagnostic", async (t) => {
-  const { command, targetPath, scanRoot, openDatabase } =
-    await createWorkbenchFixture(t);
-  const workspaceId = randomUUID();
-  const setup = { workspaceId, targetPath, scope: ".", mode: "standard" };
-  await command("create-workspace", setup);
-  await command("save-workspace", setup);
-  const { results } = await command("start-scan", { workspaceId, scanRoot });
-  const { scanId } = results;
-  openDatabase()
-    .prepare("UPDATE scans SET handoff_status = 'delivered' WHERE id = ?")
-    .run(scanId);
+  const { command, request } = await createWorkbenchFixture(t);
+  const { scan: started } = await command("start-prompt-only-scan", {
+    ...request,
+    mode: "standard",
+  });
   for (const message of [legacyMessage, "Different later error"]) {
-    const { scan } = await command("fail-scan", { scanId, message });
+    const { scan } = await command("fail-scan", {
+      scanId: started.scanId,
+      modelThreadId: request.threadId,
+      message,
+    });
     assert.equal(scan.failureMessage, legacyMessage);
   }
 });
