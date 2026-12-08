@@ -33,6 +33,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { errorMonitor } from "node:events";
 import {
   accessSync,
+  type BigIntStats,
   constants,
   createReadStream,
   existsSync,
@@ -179,9 +180,9 @@ import {
 import { validateInspectorProjectMapping } from "./inspector-findings.js";
 import {
   listLocalFindingPublications,
-  resolveLocalImportCheckout,
   readLocalImportHistory,
   selectLocalExternalFindings,
+  resolveLocalImportCheckout,
   readLocalExternalFindings,
   type LocalExternalImportPreview,
   type StoredExternalFinding,
@@ -4509,7 +4510,10 @@ export async function main(
       });
     },
   });
-  function findingsCommand(verb: "import" | "upload", collector?: string) {
+  function findingsCommand(
+    verb: "import" | "upload",
+    collector?: { name: string; checkoutIdentity: BigIntStats },
+  ) {
     const local = verb === "import";
     const file = local
       ? z.string().describe("Saved scanner report.")
@@ -4823,7 +4827,10 @@ export async function main(
                   return (
                     dependencies.prepareLocalExternalImport ??
                     prepareLocalExternalImport
-                  )(report, publicationOptions, readerDependencies);
+                  )(report, publicationOptions, {
+                    ...readerDependencies,
+                    checkoutIdentity: collector?.checkoutIdentity,
+                  });
                 }
                 return prepareExternalPublication(report, publicationOptions, {
                   ...cloudDependencies,
@@ -4842,7 +4849,7 @@ export async function main(
                   showExclusions(preview.excluded);
                   showFindingSample(preview.findings);
                   writeDiagnostic(
-                    `${collector ? `Collected from: ${collector}` : `Evidence file: ${diagnosticValue(report)}`}\nThese findings are not assessed by Codex. Use --dry-run --json for full evidence.\n`,
+                    `${collector ? `Collected from: ${collector.name}` : `Evidence file: ${diagnosticValue(report)}`}\nThese findings are not assessed by Codex. Use --dry-run --json for full evidence.\n`,
                   );
                 };
                 const disposition = externalImportDisposition(preview);
@@ -5116,56 +5123,61 @@ export async function main(
             yes,
             sourceRepositoryUrl,
           } = selected;
-          const cwd = dependencies.currentDirectory();
-          const { protectedRoot } = await resolveLocalImportCheckout(
-            resolveInputPath(repository, cwd),
-            { cwd, environment: dependencies.environment },
-          );
-          const capture = await withProtectedExecutableRoots(
-            protectedRoot,
-            async () => definition.run({ ...context, options: selected }),
-          );
-          if (exitCode !== 0 || capture === undefined) return capture;
-          const rows =
-            name === "continuum" && isJsonObject(capture)
-              ? capture["issues"]
-              : capture;
-          if (Array.isArray(rows) && !rows.length) {
-            if (!context.formatExplicit && useDefaultOutput(context.format))
-              renderedOutput = "No findings collected. Nothing was stored.\n";
-            return {
-              read: 0,
-              findings: [],
-              excluded: [],
-              imported: false,
-              dryRun,
-            };
-          }
-          // Run the same file reader over a private capture, outside the checkout.
-          const directory = await createIsolatedRuntimeHome(protectedRoot);
-          try {
-            const file = join(directory, "report.json");
-            await writeFile(file, JSON.stringify(capture), {
-              mode: 0o600,
-              flag: "wx",
+          const { repository: checkout, protectedRoot: roots } =
+            await resolveLocalImportCheckout(repository, {
+              environment: dependencies.environment,
+              cwd: dependencies.currentDirectory(),
             });
-            return await findingsCommand("import", name).run({
+          const checkoutIdentity = await lstat(checkout, { bigint: true });
+          return withProtectedExecutableRoots(roots, async () => {
+            const capture = await definition.run({
               ...context,
-              args: { file },
-              options: {
-                // The importer also protects the checkout containing a selected symlink.
-                repository,
-                provider: name === "github-advisories" ? "github" : name,
-                sourceKey,
-                sourceRepositoryUrl,
-                dryRun,
-                yes,
-                rememberSource: false,
-              },
+              options: selected,
             });
-          } finally {
-            await cleanupSdkDirectory(directory);
-          }
+            if (exitCode !== 0 || capture === undefined) return capture;
+            const rows =
+              name === "continuum" && isJsonObject(capture)
+                ? capture["issues"]
+                : capture;
+            if (Array.isArray(rows) && !rows.length) {
+              if (!context.formatExplicit && useDefaultOutput(context.format))
+                renderedOutput = "No findings collected. Nothing was stored.\n";
+              return {
+                read: 0,
+                findings: [],
+                excluded: [],
+                imported: false,
+                dryRun,
+              };
+            }
+            // Run the same file reader over a private capture, outside the checkout.
+            const directory = await createIsolatedRuntimeHome(roots);
+            try {
+              const file = join(directory, "report.json");
+              await writeFile(file, JSON.stringify(capture), {
+                mode: 0o600,
+                flag: "wx",
+              });
+              return await findingsCommand("import", {
+                name,
+                checkoutIdentity,
+              }).run({
+                ...context,
+                args: { file },
+                options: {
+                  repository: checkout,
+                  provider: name === "github-advisories" ? "github" : name,
+                  sourceKey,
+                  sourceRepositoryUrl,
+                  dryRun,
+                  yes,
+                  rememberSource: false,
+                },
+              });
+            } finally {
+              await cleanupSdkDirectory(directory);
+            }
+          });
         },
       });
       return this;
