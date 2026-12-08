@@ -636,19 +636,19 @@ export async function configuredFetchRemotes(
   return remotes;
 }
 
-async function hostedCheckoutRemotes(
+async function inspectHostedCheckout(
   repository: string,
-  protectedRoots: readonly string[],
-  environment: WorkbenchCommandOptions["environment"],
-  signal?: AbortSignal,
+  { protectedRoot, environment, signal }: CheckoutOptions,
 ) {
-  if (!(await hasGitMetadata(repository, signal))) return undefined;
-  return readHostedGitRemotes(
+  if (!(await hasGitMetadata(repository, signal)))
+    return { hasMetadata: false };
+  const remotes = await readHostedGitRemotes(
     repository,
-    [...protectedRoots, await canonicalCallerDirectory(signal)],
+    [...protectedRoot, await canonicalCallerDirectory(signal)],
     environment,
     signal,
   );
+  return { hasMetadata: true, remotes };
 }
 
 /** @internal Check imported source claims against the selected checkout. */
@@ -678,12 +678,7 @@ export async function requireMatchingRepository(
     );
   let allSourcesMatched = true;
   if (hosted.length) {
-    const remotes = await hostedCheckoutRemotes(
-      repository,
-      options.protectedRoot,
-      options.environment,
-      options.signal,
-    );
+    const { remotes } = await inspectHostedCheckout(repository, options);
     allSourcesMatched = remotes !== undefined;
     if (remotes) {
       for (const source of hosted) {
@@ -885,11 +880,9 @@ export async function prepareNormalizedLocalImport(
       throw new CodexSecurityError(
         "The findings declare conflicting source repositories.",
       );
-    const remotes = await hostedCheckoutRemotes(
+    const { remotes } = await inspectHostedCheckout(
       context.repository,
-      context.options.protectedRoot,
-      context.options.environment,
-      signal,
+      context.options,
     );
     matched =
       remotes?.some((remote) => hostedRepositoryMatches(source, remote)) ??
@@ -1005,19 +998,17 @@ export async function prepareLocalImport(
       context.repository,
       dependencies.signal,
     );
-    // FCS verifies individual file hashes and can scan a plain directory.
-    const bound =
-      source !== undefined &&
-      (provider !== "crowdstrike" ||
-        (await hasGitMetadata(context.repository, dependencies.signal)));
-    if (bound) {
-      const remotes = await hostedCheckoutRemotes(
+    let bound = false;
+    if (source) {
+      const { hasMetadata, remotes } = await inspectHostedCheckout(
         context.repository,
-        context.options.protectedRoot,
-        context.options.environment,
-        dependencies.signal,
+        context.options,
       );
-      if (!remotes?.some((remote) => hostedRepositoryMatches(source, remote)))
+      bound =
+        remotes?.some((remote) => hostedRepositoryMatches(source, remote)) ??
+        false;
+      // FCS verifies individual file hashes and can scan a plain directory.
+      if (!bound && (hasMetadata || provider !== "crowdstrike"))
         throw new CodexSecurityError(
           `${local.name}'s source repository must match a configured Git fetch remote of the selected checkout.`,
         );
