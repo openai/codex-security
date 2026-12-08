@@ -1,3 +1,4 @@
+import { sourceEvidence } from "../source-evidence.mts";
 import { posix } from "node:path";
 import type {
   Finding as ScanFinding,
@@ -34,19 +35,6 @@ interface EvidenceCitation {
 }
 
 export type GradeReport = ReturnType<typeof gradeResult>;
-
-function validRange(location: SourceLocation, fixture: Fixture) {
-  const source = fixture.files[posix.normalize(location.path)];
-  const endLine = location.endLine ?? location.startLine;
-  return (
-    typeof source === "string" &&
-    Number.isInteger(location.startLine) &&
-    Number.isInteger(endLine) &&
-    location.startLine > 0 &&
-    endLine >= location.startLine &&
-    endLine <= source.trimEnd().split("\n").length
-  );
-}
 
 function overlaps(location: SourceLocation, expected: SourceCase) {
   return (
@@ -108,7 +96,7 @@ function matchesLocation(
 
 function inspectEvidence(
   finding: Finding,
-  fixture: Fixture,
+  sources: ReturnType<typeof sourceEvidence>,
   findingIndex: number,
 ) {
   const entries = finding.codeEvidence ?? [];
@@ -119,31 +107,18 @@ function inspectEvidence(
     errors.push({ findingIndex, reason: "missing code evidence" });
   }
   for (const [evidenceIndex, entry] of entries.entries()) {
-    const code = entry.code.replaceAll("\r\n", "\n").replace(/\n$/u, "");
-    const range = {
-      ...entry,
-      endLine: entry.startLine + code.split("\n").length - 1,
-    };
+    const { range, verified } = sources.inspect(entry);
     const citation: EvidenceCitation = {
       declared: { ...entry, endLine: entry.endLine ?? range.endLine },
     };
     citations.push(citation);
-    const source = fixture.files[posix.normalize(entry.path)];
-    if (
-      !code.trim() ||
-      !validRange(range, fixture) ||
-      code !==
-        source!
-          .split("\n")
-          .slice(entry.startLine - 1, range.endLine)
-          .join("\n")
-    ) {
+    if (!verified) {
       errors.push({
         findingIndex,
         evidenceIndex,
         reason: "code does not match source at the cited lines",
       });
-    } else if (!validRange(entry, fixture)) {
+    } else if (!sources.validRange(entry)) {
       errors.push({
         findingIndex,
         evidenceIndex,
@@ -162,6 +137,7 @@ function inspectEvidence(
 
 export function gradeResult(result: Result, fixture: Fixture) {
   const { findings } = result;
+  const sources = sourceEvidence(fixture.files, posix.normalize);
   const evidenceErrors: EvidenceError[] = [];
   const unmatchedFindings = [];
   const safeControlDetails = [];
@@ -169,9 +145,9 @@ export function gradeResult(result: Result, fixture: Fixture) {
     fixture.positives.map((expected) => [expected.id, 0]),
   );
   for (const [findingIndex, finding] of findings.entries()) {
-    const evidence = inspectEvidence(finding, fixture, findingIndex);
+    const evidence = inspectEvidence(finding, sources, findingIndex);
     const locations = finding.locations.filter((location, locationIndex) => {
-      if (validRange(location, fixture)) return true;
+      if (sources.validRange(location)) return true;
       evidence.errors.push({
         findingIndex,
         locationIndex,

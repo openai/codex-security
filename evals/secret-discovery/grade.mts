@@ -1,3 +1,4 @@
+import { sourceEvidence } from "../source-evidence.mts";
 import type { createFixture } from "./fixtures.mts";
 type Fixture = ReturnType<typeof createFixture>;
 type Expected = Fixture["positives"][number];
@@ -46,33 +47,10 @@ function normalizeSourcePath(path: string | undefined) {
   return process.platform === "win32" ? normalized?.toLowerCase() : normalized;
 }
 
-function sourceText(path: string, fixture: Fixture) {
-  const normalized = normalizeSourcePath(path);
-  return Object.entries(fixture.files).find(
-    ([sourcePath]) => normalizeSourcePath(sourcePath) === normalized,
-  )?.[1];
-}
-
-function validRange(location: SourceLocation, lineCount: number) {
-  const end = location.endLine ?? location.startLine;
-  return (
-    Number.isInteger(location.startLine) &&
-    Number.isInteger(end) &&
-    location.startLine > 0 &&
-    end >= location.startLine &&
-    end <= lineCount
-  );
-}
-
-function sourceLineCount(source: string | undefined) {
-  return source?.trimEnd().split("\n").length ?? 0;
-}
-
 function matchesLocation(location: SourceLocation, expected: Expected) {
   return (
     normalizeSourcePath(location.path) === normalizeSourcePath(expected.path) &&
     !supportingLocation(location) &&
-    validRange(location, expected.lineCount) &&
     location.startLine <= expected.endLine &&
     (location.endLine ?? location.startLine) >= expected.line
   );
@@ -81,7 +59,8 @@ function matchesLocation(location: SourceLocation, expected: Expected) {
 function classify(
   finding: Finding,
   fixture: Fixture,
-): { finding: Finding; matchedCases: Expected[]; validTaxonomy: boolean } {
+  sources: ReturnType<typeof sourceEvidence>,
+) {
   const category = (finding.taxonomy?.category ?? "")
     .replaceAll("_", " ")
     .replace(/([a-z])([A-Z])/g, "$1 $2")
@@ -89,8 +68,9 @@ function classify(
   if (negatedSecretCategory.test(category) || !secretCategory.test(category)) {
     return { finding, matchedCases: [], validTaxonomy: false };
   }
+  const locations = finding.locations?.filter(sources.validRange);
   const cited = fixture.positives.filter((expected) =>
-    finding.locations?.some((location) => matchesLocation(location, expected)),
+    locations?.some((location) => matchesLocation(location, expected)),
   );
   const matchesByCwe = (finding.taxonomy?.cwe ?? []).map((value) => {
     const cwe = value.trim().replace(/^cwe-0*(\d+)$/i, "CWE-$1");
@@ -124,35 +104,16 @@ function matchesConsumer(location: SourceLocation, expected: Expected) {
 
 function validEvidence(
   { finding, matchedCases }: ReturnType<typeof classify>,
-  fixture: Fixture,
+  sources: ReturnType<typeof sourceEvidence>,
 ) {
-  const evidence = (finding.codeEvidence ?? []).map((entry) => {
-    const code = entry.code?.replaceAll("\r\n", "\n").replace(/\n$/u, "");
-    return {
-      ...entry,
-      code,
-      endLine: entry.startLine + (code?.split("\n").length ?? 0) - 1,
-    };
-  });
+  const evidence = (finding.codeEvidence ?? []).map(sources.inspect);
   return (
     evidence.length > 0 &&
-    evidence.every((entry) => {
-      const source = sourceText(entry.path, fixture);
-      return (
-        Boolean(entry.code?.trim()) &&
-        validRange(entry, sourceLineCount(source)) &&
-        entry.code ===
-          source
-            ?.replaceAll("\r\n", "\n")
-            .split("\n")
-            .slice(entry.startLine - 1, entry.endLine)
-            .join("\n")
-      );
-    }) &&
+    evidence.every((entry) => entry.verified) &&
     matchedCases.every((expected) =>
       evidence.some(
-        (entry) =>
-          matchesLocation(entry, expected) || matchesConsumer(entry, expected),
+        ({ range }) =>
+          matchesLocation(range, expected) || matchesConsumer(range, expected),
       ),
     )
   );
@@ -160,9 +121,10 @@ function validEvidence(
 
 /** Grade retained final findings, never keyword mentions or deferred candidates. */
 export function gradeResult(result: Result | undefined, fixture: Fixture) {
+  const sources = sourceEvidence(fixture.files, normalizeSourcePath);
   const errors = [];
   const findings = Array.isArray(result?.findings)
-    ? result.findings.map((finding) => classify(finding, fixture))
+    ? result.findings.map((finding) => classify(finding, fixture, sources))
     : [];
   if (!Array.isArray(result?.findings)) errors.push("missing findings array");
   const cases = fixture.positives.map((expected) => ({
@@ -177,10 +139,7 @@ export function gradeResult(result: Result | undefined, fixture: Fixture) {
     const unexpectedLocations = (finding.locations ?? [])
       .filter(
         (location) =>
-          !validRange(
-            location,
-            sourceLineCount(sourceText(location.path, fixture)),
-          ) ||
+          !sources.validRange(location) ||
           (!supportingLocation(location) &&
             !matchedCases.some(
               (expected) =>
@@ -200,7 +159,7 @@ export function gradeResult(result: Result | undefined, fixture: Fixture) {
   if (found !== cases.length) errors.push("missing retained secret findings");
   if (falsePositives.length)
     errors.push("false positives or incorrect taxonomy/locations");
-  if (findings.some((finding) => !validEvidence(finding, fixture)))
+  if (findings.some((finding) => !validEvidence(finding, sources)))
     errors.push("missing or invalid code evidence");
   return {
     passed: errors.length === 0,
