@@ -1,12 +1,15 @@
 # syntax=docker/dockerfile:1@sha256:87999aa3d42bdc6bea60565083ee17e86d1f3339802f543c0d03998580f9cb89
 
-FROM node:26.13-bookworm-slim@sha256:0042e17d232a87a2cd485be1da7900fca4d10a4ad11b29e9285da1d2e54798c9 AS base
+FROM node:26.13-bookworm-slim@sha256:0042e17d232a87a2cd485be1da7900fca4d10a4ad11b29e9285da1d2e54798c9 AS toolchain
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS base
 
 RUN apt-get update \
-    && apt-get install --no-install-recommends --yes ca-certificates git openssh-client python3 \
+    && apt-get upgrade --no-install-recommends --yes \
+    && apt-get install --no-install-recommends --yes ca-certificates git libatomic1 openssh-client python3 \
     && rm -rf /var/lib/apt/lists/*
 
 FROM base AS package
+COPY --from=toolchain /usr/local/ /usr/local/
 WORKDIR /build/sdk/typescript
 
 COPY package.json /build/package.json
@@ -27,6 +30,8 @@ RUN pnpm run types \
     && node scripts/check-package.mjs /build/package/*.tgz
 
 FROM base AS runtime
+COPY --from=toolchain /usr/local/bin/node /usr/local/bin/node
+COPY --from=toolchain /usr/local/LICENSE /usr/local/LICENSE
 
 LABEL org.opencontainers.image.title="Codex Security" \
       org.opencontainers.image.description="Codex Security scanner" \
@@ -52,27 +57,27 @@ CMD ["--help"]
 # Release builds supply a verified npm tarball and a frozen runtime lock.
 FROM runtime AS scanner-release
 RUN --mount=type=bind,from=release-inputs,target=/tmp/scanner,rw \
+    --mount=type=bind,from=toolchain,source=/usr/local/lib/node_modules/npm,target=/tmp/npm \
     cd /tmp/scanner \
-    && npm ci --ignore-scripts --include=optional --no-audit --no-fund \
+    && node /tmp/npm/bin/npm-cli.js ci --ignore-scripts --include=optional --no-audit --no-fund \
     && node node_modules/@openai/codex/bin/codex.js --version \
     && mkdir /opt/codex-security \
     && mv node_modules /opt/codex-security/ \
     && ln -s /opt/codex-security/node_modules/.bin/codex-security /usr/local/bin/codex-security \
     && ln -s /opt/codex-security/node_modules/.bin/cs /usr/local/bin/cs \
-    && npm cache clean --force
+    && rm -rf /root/.npm
 ENV HOME=/state CODEX_HOME=/state
 USER 10001:10001
 
 # Local and pull request builds package the current checkout.
 FROM runtime AS scanner
-COPY --from=package /build/package/ /tmp/codex-security-package/
-
-RUN npm install --global --include=optional --no-audit --no-fund \
+RUN --mount=type=bind,from=package,source=/build/package,target=/tmp/codex-security-package \
+    --mount=type=bind,from=toolchain,source=/usr/local/lib/node_modules/npm,target=/tmp/npm \
+    node /tmp/npm/bin/npm-cli.js install --global --include=optional --no-audit --no-fund \
         /tmp/codex-security-package/*.tgz \
     && node /usr/local/lib/node_modules/@openai/codex-security/node_modules/@openai/codex/bin/codex.js --version \
     && codex-security --version \
     && codex-security bulk-scan --help \
-    && rm -rf /tmp/codex-security-package \
-    && npm cache clean --force
+    && rm -rf /root/.npm
 ENV HOME=/state CODEX_HOME=/state
 USER 10001:10001

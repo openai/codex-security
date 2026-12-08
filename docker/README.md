@@ -4,6 +4,10 @@ Each scanner release publishes two images to `ghcr.io/openai/codex-security`
 from the same verified npm tarball and runtime dependency lock. Both run the
 scanner CLI and use the runner's local SQLite database for saved-scan deduplication.
 
+Debian builds use npm to install the scanner. The runtime ships Node.js and the
+bundled Codex CLI. Workflows that invoke npm or npx inside the container need
+to provide those tools separately.
+
 | Tag                                       | Image                             | Platforms             |
 | ----------------------------------------- | --------------------------------- | --------------------- |
 | `X.Y.Z`, `sha-<scanner-commit>`, `latest` | Debian                            | Linux amd64 and arm64 |
