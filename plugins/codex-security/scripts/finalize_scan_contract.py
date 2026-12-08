@@ -21,6 +21,7 @@ from collections import deque
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from functools import cache
 from itertools import chain
 from pathlib import Path, PurePosixPath
 from typing import Any, NamedTuple, TextIO
@@ -33,7 +34,8 @@ import servicenow_avit
 import threat_model_projection
 from legacy_findings import (
     _legacy_sealed_findings_for_validation,
-    _normalize_legacy_string_list_fields,
+    evidence_reference_fields,
+    legacy_strings,
 )
 from posix_scan_local_files import (
     descriptor_relative_writes_available as _descriptor_relative_writes_available,
@@ -1229,10 +1231,10 @@ def _recover_unsealed_findings(
     if findings.get("scanId") != scan_id:
         raise ContractError("findings.scanId: must match manifest scan id")
 
-    recovered: list[dict[str, Any]] = []
+    # Replacing a weaker finding must preserve the ID's original position.
+    recovered: dict[str, dict[str, Any]] = {}
     discarded: list[str] = []
-    finding_positions: dict[str, int] = {}
-    writeup_paths: set[str] = set()
+    writeup_owners: dict[str, str] = {}
     evidence_schema = None
     for index, finding in enumerate(_require_list(findings, "findings", "findings")):
         context = f"findings.findings[{index}]"
@@ -1250,12 +1252,9 @@ def _recover_unsealed_findings(
                 finding = _recover_code_evidence(
                     finding, evidence_schema, context, evidence_warnings
                 )
-            compatible_findings = _legacy_sealed_findings_for_validation({"findings": [finding]})[
-                "findings"
-            ]
-            compatible_finding = compatible_findings[0]
-            normalized_legacy_details = compatible_finding != finding
-            finding = compatible_finding
+            original = finding
+            finding = _legacy_sealed_findings_for_validation({"findings": [finding]})["findings"][0]
+            normalized_fields = ["legacy finding details"] if finding != original else []
             identity = _require_dict(finding, "identity", context)
             fields: list[tuple[dict[str, Any], str, str, str]] = [
                 (finding, "ruleId", context, "rule identifier"),
@@ -1263,7 +1262,6 @@ def _recover_unsealed_findings(
             ]
             if "instance" in identity:
                 fields.append((identity, "instance", f"{context}.identity", "instance"))
-            normalized_fields = ["legacy finding details"] if normalized_legacy_details else []
             taxonomy = finding.get("taxonomy")
             if isinstance(taxonomy, dict) and "cwe" not in taxonomy:
                 taxonomy["cwe"] = []
@@ -1306,20 +1304,12 @@ def _recover_unsealed_findings(
                 {"scanId": scan_id, "findings": [finding]},
             )
             finding_id = finding["findingId"]
-            previous_position = finding_positions.get(finding_id)
             _validate_finding(finding, context)
             if "writeup" in finding:
                 try:
                     _validate_schema_node(finding["writeup"], writeup_schema, f"{context}.writeup")
                     report_path = finding["writeup"]["reportPath"]
-                    previous_writeup = (
-                        recovered[previous_position].get("writeup")
-                        if previous_position is not None
-                        else None
-                    )
-                    if report_path in writeup_paths and (
-                        previous_writeup is None or previous_writeup["reportPath"] != report_path
-                    ):
+                    if writeup_owners.get(report_path, finding_id) != finding_id:
                         raise ContractError(f"{context}.writeup.reportPath: duplicate report path")
                     _require_scan_local_file(scan_dir, report_path, f"{context}.writeup.reportPath")
                 except ContractError as exc:
@@ -1347,47 +1337,40 @@ def _recover_unsealed_findings(
             discarded.append(warning)
             continue
 
-        if previous_position is not None:
-            previous = recovered[previous_position]
-            strongest, earlier = (
-                (previous, finding)
-                if _finding_strength(finding) <= _finding_strength(previous)
-                else (finding, previous)
-            )
-            if strongest != earlier:
-                original = copy.deepcopy(earlier)
-                older = original["provenance"].pop("previousFindings", [])
-                if not isinstance(strongest["provenance"].get("previousFindings"), list):
-                    strongest["provenance"]["previousFindings"] = []
-                history = strongest["provenance"]["previousFindings"]
-                for record in [*(older if isinstance(older, list) else []), original]:
+        previous = recovered.get(finding_id)
+        if previous is not None:
+            stronger = _finding_strength(finding) > _finding_strength(previous)
+            winner, loser = (finding, previous) if stronger else (previous, finding)
+            if winner != loser:
+                # Each contender is a private copy from the legacy adapter. Move
+                # the losing record and its prior observations into the winner.
+                older = loser["provenance"].pop("previousFindings", [])
+                if not isinstance(winner["provenance"].get("previousFindings"), list):
+                    winner["provenance"]["previousFindings"] = []
+                history = winner["provenance"]["previousFindings"]
+                for record in chain(older if isinstance(older, list) else (), (loser,)):
                     if record not in history:
                         history.append(record)
-            if _finding_strength(finding) <= _finding_strength(previous):
+            if not stronger:
                 warnings.append(
                     f"Skipped malformed finding {index + 1}: duplicate logical finding."
                 )
                 continue
-            previous_writeup = previous.get("writeup")
-            if previous_writeup is not None:
-                writeup_paths.discard(previous_writeup["reportPath"])
-            recovered[previous_position] = finding
+            if "writeup" in previous:
+                del writeup_owners[previous["writeup"]["reportPath"]]
             warnings.append(
                 f"Recovered finding {index + 1}: retained stronger duplicate logical finding."
             )
-        else:
-            finding_positions[finding_id] = len(recovered)
-            recovered.append(finding)
-
+        recovered[finding_id] = finding
         if "writeup" in finding:
-            writeup_paths.add(finding["writeup"]["reportPath"])
+            writeup_owners[finding["writeup"]["reportPath"]] = finding_id
         warnings.extend(evidence_warnings)
         if normalized_fields:
             warnings.append(
                 f"Recovered finding {index + 1}: normalized {', '.join(normalized_fields)}."
             )
 
-    findings["findings"] = recovered
+    findings["findings"] = list(recovered.values())
     return discarded
 
 
@@ -1872,33 +1855,15 @@ def _validate_finding(finding: dict[str, Any], context: str) -> None:
                     f"{evidence_context}.path",
                 )
 
-    referenced_sections = [
-        (section_name, finding.get(section_name))
-        for section_name in ("rootCause", "root_cause", "validation", "attackPath")
-    ]
-    attack_path = finding.get("attackPath")
-    if isinstance(attack_path, dict):
-        referenced_sections.extend(
-            (f"attackPath.{section_name}", attack_path.get(section_name))
-            for section_name in ("dataFlow", "dataflow", "data_flow", "reachability")
-        )
-    for section_name, section in referenced_sections:
-        if not isinstance(section, dict):
-            continue
-        for refs_key in ("evidenceRefs", "evidence_refs"):
-            if refs_key not in section:
-                continue
-            refs = section[refs_key]
-            if not isinstance(refs, list) or any(
-                not isinstance(ref, str) or not ref for ref in refs
-            ):
-                raise ContractError(f"{context}.{section_name}.{refs_key}: expected strings")
-            unknown_refs = sorted(set(refs) - evidence_ids)
-            if unknown_refs:
-                raise ContractError(
-                    f"{context}.{section_name}.{refs_key}: unknown code-evidence ids: "
-                    + ", ".join(unknown_refs)
-                )
+    for path, section, key in evidence_reference_fields(finding):
+        refs = section[key]
+        if not isinstance(refs, list) or any(not isinstance(ref, str) or not ref for ref in refs):
+            raise ContractError(f"{context}.{path}: expected strings")
+        unknown_refs = sorted(set(refs) - evidence_ids)
+        if unknown_refs:
+            raise ContractError(
+                f"{context}.{path}: unknown code-evidence ids: " + ", ".join(unknown_refs)
+            )
 
     provenance = _require_dict(finding, "provenance", context)
     _require_str(provenance, "source", f"{context}.provenance")
@@ -2004,6 +1969,12 @@ def _require_unique_artifact_path(artifact: Any, context: str, collision_keys: s
     return path
 
 
+def _require_terminal_status(scan: dict[str, Any], expected: str) -> None:
+    status = scan.get("status")
+    if status not in ("completed", "failed", "canceled", "interrupted"):
+        raise _required_field_error(status, "manifest.scan.status", expected)
+
+
 def _validate_manifest(manifest: dict[str, Any]) -> None:
     if manifest.get("documentType") != "codex-security.scan-manifest":
         raise ContractError("manifest.documentType: expected codex-security.scan-manifest")
@@ -2012,8 +1983,7 @@ def _validate_manifest(manifest: dict[str, Any]) -> None:
     scan = _require_dict(manifest, "scan", "manifest")
     for key in ("id", "startedAt", "completedAt"):
         _require_str(scan, key, "manifest.scan")
-    if scan.get("status") not in {"completed", "failed", "canceled", "interrupted"}:
-        raise ContractError("manifest.scan.status: expected a terminal scan outcome")
+    _require_terminal_status(scan, "a terminal scan outcome")
     if scan["status"] == "completed" and scan.get("complete") is False:
         raise ContractError("manifest.scan: cannot validate an incomplete scan as completed")
     producer = _require_dict(scan, "producer", "manifest.scan")
@@ -2133,6 +2103,14 @@ def _resolve_schema_reference(
     return target
 
 
+@cache
+def _schema_pattern(pattern: str) -> re.Pattern[str]:
+    # Match ECMAScript line terminators and end anchors outside escapes and character classes.
+    tokens = r"\\.|\[(?:\\.|[^\]\\])*\]|[.$]"
+    replacements = {".": r"[^\r\n\u2028\u2029]", "$": r"\Z"}
+    return re.compile(re.sub(tokens, lambda match: replacements.get(match[0], match[0]), pattern))
+
+
 def _matches_sealed_path_exclusion(value: str, one_of: Any) -> bool:
     # The empty alternative always matches, so a path must not match the second one.
     if not isinstance(one_of, list) or len(one_of) != 2 or one_of[0] != {}:
@@ -2144,7 +2122,7 @@ def _matches_sealed_path_exclusion(value: str, one_of: Any) -> bool:
         and excluded["$comment"] == "invalidSealedDeferredPath"
         and excluded["type"] == "string"
         and isinstance(excluded["pattern"], str)
-        and re.search(excluded["pattern"], value) is not None
+        and _schema_pattern(excluded["pattern"]).search(value) is not None
     )
 
 
@@ -2195,7 +2173,7 @@ def _validate_schema_node(
             raise ContractError(f"{context}: string is too short")
         if "maxLength" in schema and len(value) > schema["maxLength"]:
             raise ContractError(f"{context}: string is too long")
-        if "pattern" in schema and not re.search(schema["pattern"], value):
+        if "pattern" in schema and not _schema_pattern(schema["pattern"]).search(value):
             raise ContractError(f"{context}: string does not match schema pattern")
         if _matches_sealed_path_exclusion(value, schema.get("oneOf")):
             raise ContractError(f"{context}: string matches excluded schema pattern")
@@ -2241,11 +2219,11 @@ def _validate_schema_node(
             try:
                 _validate_schema_node(value, condition, context, root_schema)
             except ContractError:
-                pass
+                branch = schema.get("else")
             else:
-                then_schema = schema.get("then")
-                if isinstance(then_schema, dict):
-                    _validate_schema_node(value, then_schema, context, root_schema)
+                branch = schema.get("then")
+            if isinstance(branch, dict):
+                _validate_schema_node(value, branch, context, root_schema)
         for key in schema.get("required", []):
             if key not in value:
                 raise ContractError(
@@ -2476,21 +2454,18 @@ def _merged_code_evidence(finding: dict[str, Any]) -> list[dict[str, Any]]:
     return list(catalog.values())
 
 
+def _root_cause_sections(finding: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    for key in ("rootCause", "root_cause"):
+        if isinstance(section := finding.get(key), dict):
+            yield section
+
+
 def _finding_evidence_strength(finding: dict[str, Any]) -> int:
     evidence = _merged_code_evidence(finding)
-    seen_ids = {
-        item["id"] for item in evidence if isinstance(item.get("id"), str) and item["id"].strip()
-    }
-    seen_codes = {
-        item["code"]
-        for item in evidence
-        if isinstance(item.get("code"), str) and item["code"].strip()
-    }
+    seen_ids = {item["id"] for item in evidence}
+    seen_codes = {item["code"] for item in report_projection.code_evidence_rows(evidence)}
     strength = len(evidence)
-    for section_name in ("rootCause", "root_cause"):
-        section = finding.get(section_name)
-        if not isinstance(section, dict):
-            continue
+    for section in _root_cause_sections(finding):
         for item in report_projection.embedded_code_evidence(section):
             code = item["code"]
             if code in seen_codes:
@@ -2515,32 +2490,28 @@ def _sarif_locations(finding: dict[str, Any]) -> list[dict[str, Any]]:
         primary,
         *(location for location in finding["locations"] if location is not primary),
     ]
-    for evidence in _merged_code_evidence(finding):
-        path = evidence.get("path")
-        start_line = evidence.get("startLine")
-        if (
-            not isinstance(path, str)
-            or not isinstance(start_line, int)
-            or isinstance(start_line, bool)
-            or start_line < 1
-        ):
+    evidence_rows = _merged_code_evidence(finding)
+    for section in _root_cause_sections(finding):
+        evidence_rows.extend(report_projection.embedded_code_evidence(section))
+    for evidence in evidence_rows:
+        nested = evidence.get("location")
+        loc = nested if isinstance(nested, dict) and "path" not in evidence else evidence
+        start, end = loc.get("startLine"), loc.get("endLine")
+        if type(start) is not int or start < 1:
             continue
         try:
-            path = _require_safe_relative_path(path, "SARIF evidence location")
+            path = _require_safe_relative_path(loc.get("path"), "SARIF evidence location")
         except ContractError:
             continue
+        identity = evidence.get("id")
         locations.append(
             {
                 "path": path,
-                "startLine": start_line,
-                "endLine": (
-                    evidence["endLine"]
-                    if isinstance(evidence.get("endLine"), int)
-                    and not isinstance(evidence["endLine"], bool)
-                    and evidence["endLine"] >= start_line
-                    else start_line
-                ),
-                "role": f"evidence:{evidence['id']}",
+                "startLine": start,
+                "endLine": end if type(end) is int and end >= start else start,
+                "role": f"evidence:{identity}"
+                if isinstance(identity, str) and identity
+                else "evidence",
             }
         )
     unique: dict[tuple[str, int, int], dict[str, Any]] = {}
@@ -2633,7 +2604,11 @@ def _sarif_result(
 
 
 def build_sarif(
-    manifest: dict[str, Any], findings: dict[str, Any], source_root: Path | None = None
+    manifest: dict[str, Any],
+    findings: dict[str, Any],
+    source_root: Path | None = None,
+    *,
+    coverage_mode: str | None = None,
 ) -> dict[str, Any]:
     scan = manifest["scan"]
     target = scan["target"]
@@ -2654,21 +2629,27 @@ def build_sarif(
                 ],
             }
         },
-        "automationDetails": {"id": scan["id"]},
         "results": [
             _sarif_result(finding, rule_index[finding["ruleId"]], line_hash_cache)
             for finding in ordered_findings
         ],
         "properties": {
             "codexSecuritySchemaVersion": manifest["schemaVersion"],
+            # upload-sarif sets the workflow category only when automationDetails is absent.
+            "codexSecurityScanId": scan["id"],
             "codexSecurityTargetKind": target["kind"],
         },
     }
-    if target["kind"] == "git_revision" and target.get("remote") and target.get("revision"):
+    revision = None
+    if target["kind"] == "git_revision":
+        revision = target.get("revision")
+    elif target["kind"] == "git_diff" and coverage_mode in ("commit", "branch_diff"):
+        revision = target.get("headRevision")
+    if target.get("remote") and isinstance(revision, str) and revision:
         run["versionControlProvenance"] = [
             {
                 "repositoryUri": target["remote"],
-                "revisionId": target["revision"],
+                "revisionId": revision,
             }
         ]
     return {
@@ -2815,7 +2796,7 @@ def build_sarif_projection(
         if not source_root_is_directory:
             raise ContractError("source root: expected an existing directory")
     manifest, findings, coverage, _ = _read_sealed_scan(scan_dir, schema_dir, "SARIF projection")
-    sarif = build_sarif(manifest, findings, source_root)
+    sarif = build_sarif(manifest, findings, source_root, coverage_mode=coverage["mode"])
     execution_successful = manifest["scan"]["status"] == "completed"
     messages = [item["reason"] for item in coverage["deferred"]]
     for warning in manifest["scan"].get("warnings", []):
@@ -2940,8 +2921,7 @@ def build_csv_projection(findings: dict[str, Any], coverage: dict[str, Any]) -> 
 
 def _avit_fields(finding: dict[str, Any]) -> dict[str, str]:
     attack_path = dict(finding.get("attackPath") or {})
-    _normalize_legacy_string_list_fields(attack_path, ("steps",))
-    steps = "\n".join(attack_path.get("steps", []))
+    steps = "\n".join(legacy_strings(attack_path.get("steps")))
     return servicenow_avit.finding_fields(
         finding, _sarif_primary_location(finding), csv_cell(steps)
     )
@@ -3169,8 +3149,7 @@ def _prepare_scan_finalization(
 
     if manifest.get("schemaVersion") != SCHEMA_VERSION:
         raise ContractError(f"manifest.schemaVersion: expected {SCHEMA_VERSION}")
-    if scan.get("status") not in {"completed", "failed", "canceled", "interrupted"}:
-        raise ContractError("manifest.scan.status: expected a terminal scan outcome before sealing")
+    _require_terminal_status(scan, "a terminal scan outcome before sealing")
     if (
         expected_coverage_mode is not None
         and completion_binding is not None

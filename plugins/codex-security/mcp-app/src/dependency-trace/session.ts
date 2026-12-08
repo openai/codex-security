@@ -8,7 +8,7 @@ import {
   type ServiceResolution,
 } from "./graph.js";
 import { findProjectReferences, localProvider } from "./provider.js";
-import { boundTraceResponse, traceResponse } from "./response.js";
+import { boundTraceResponse, traceResponse, traceSearch } from "./response.js";
 import {
   graphQuerySchema,
   serviceInputSchema,
@@ -25,21 +25,24 @@ type GraphChange =
   | { answer: ServiceResolution }
   | { observations: Parameters<EvidenceGraph["recordObservations"]> };
 
-export const dependencyGraphTools = {
-  trace_codex_security_code: {
+const dependencyGraphTools = {
+  "trace-code": {
     description:
       "Search source files and dependency manifests in this checkout. Use source_terms with a required symbol and optional directory paths to select files for OpenGrep. When supplying exact files, omit source_terms. The graph retains cited dependency declarations, candidate calls, and same-file flows.",
     schema: traceInputSchema,
+    search: traceSearch,
   },
-  resolve_codex_security_services: {
+  "resolve-services": {
     description:
       "Request service lookup for checkout-relative files through the configured service catalogs. A project by itself searches local configuration for source references.",
     schema: serviceInputSchema,
+    search: () => ({ source: "Service catalog resolution" }),
   },
-  query_codex_security_graph: {
+  "query-graph": {
     description:
       "Read the graph and service lookup status. Search names or give a node ID for static paths and citations. Sampled stacks are separate witnesses: select a witness to inspect ordered frames, or node plus witness for its adjacent observed calls. Calls from different witnesses do not form an observed path; missing sampled calls do not prove absence.",
     schema: graphQuerySchema,
+    search: () => ({ source: "Dependency evidence graph" }),
   },
 };
 
@@ -119,9 +122,11 @@ export async function createDependencyGraphSession(
   }
 
   return {
-    boundTraceResponse,
     tools: Object.entries(dependencyGraphTools).map(
-      ([name, { description, schema }]) => ({
+      ([name, { description, schema, search }]) => ({
+        search,
+        ...(schema === traceInputSchema &&
+          fullTraceReply && { bound: boundTraceResponse }),
         name,
         description,
         inputSchema: z.toJSONSchema(schema, { io: "input" }),
@@ -130,7 +135,7 @@ export async function createDependencyGraphSession(
     async call(name: string, args: unknown, signal?: AbortSignal) {
       journal?.(apply);
       switch (name) {
-        case "trace_codex_security_code": {
+        case "trace-code": {
           const request = traceInputSchema.parse(args);
           const paths = request.paths?.map((path) =>
             safeRelativePath(path, "Trace scope", true),
@@ -149,7 +154,7 @@ export async function createDependencyGraphSession(
           const response = reply(traceResponse(result));
           return fullTraceReply ? response : boundTraceResponse(response);
         }
-        case "resolve_codex_security_services": {
+        case "resolve-services": {
           const { paths, project } = catalogInput(args);
           if (paths !== undefined) {
             if (catalogConfigured) update({ paths, project });
@@ -160,7 +165,7 @@ export async function createDependencyGraphSession(
             ...(await findProjectReferences(root, project!, signal)),
           });
         }
-        case "query_codex_security_graph": {
+        case "query-graph": {
           const { node, witness, search } = graphQuerySchema.parse(args);
           return boundGraphResponse(
             reply(graph.query(node, { witness, search })),

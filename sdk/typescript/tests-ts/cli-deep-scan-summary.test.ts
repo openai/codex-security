@@ -36,12 +36,6 @@ async function summary(
 describe("deep scan completion summary", () => {
   test.each([
     [
-      "review limit while finding issues",
-      {},
-      "40 review rounds. The latest review still found new issues",
-      "--max-discovery-runs greater than 40",
-    ],
-    [
       "completed review limit even if finalization outlasts the deadline",
       { completedAt: "2026-01-05T00:01:00Z" },
       "40 review rounds. The latest review still found new issues",
@@ -127,6 +121,9 @@ describe("deep scan completion summary", () => {
   });
 
   test("uses the overall cost limit even if discovery stopped earlier", async () => {
+    const onWorkbench = mock(
+      throwing("The exceeded cost limit is already known"),
+    );
     const text = await summary(
       {
         result: fakeResult([], "partial", {
@@ -134,10 +131,11 @@ describe("deep scan completion summary", () => {
           cached_input_tokens: 200,
           output_tokens: 30,
         }),
-        onWorkbench: throwing("The exceeded cost limit is already known"),
+        onWorkbench,
       },
       ["--mode", "deep", "--max-cost", "0.004"],
     );
+    expect(onWorkbench).not.toHaveBeenCalled();
     expect(text).toContain("Reached the $0.004 cost limit");
     expect(text).toContain("higher --max-cost");
     expect(text).not.toContain("--max-discovery-runs");

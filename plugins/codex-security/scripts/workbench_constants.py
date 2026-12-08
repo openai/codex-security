@@ -16,7 +16,14 @@ PHASE_PROGRESS_UNITS = (
 FINDING_SEVERITIES = ("critical", "high", "medium", "low", "informational")
 FINDING_STATUSES = ("open", "closed")
 FINDING_CLOSE_REASONS = ("already_fixed", "wont_fix", "false_positive")
-REMEDIATION_UPDATE_STATES = ("generated", "applied", "verifying", "verified", "failed")
+REMEDIATION_TRANSITIONS = {
+    "generated": ("generate", {"requested", "generated", "failed"}),
+    "applied": ("apply", {"generated", "applied", "failed"}),
+    "verifying": ("verify", {"applied", "verifying", "verified", "failed"}),
+    "verified": ("verify", {"verifying", "verified", "failed"}),
+    "failed": (None, {"requested", "generated", "applied", "verifying", "failed"}),
+}
+REMEDIATION_UPDATE_STATES = tuple(REMEDIATION_TRANSITIONS)
 EXPORT_FORMATS = ("csv", "json", "sarif")
 ARTIFACTS = {
     "findings": "findings.json",
@@ -33,7 +40,7 @@ FINDING_DETAILS_PREVIEW_BYTES = 16_000
 FINDING_ROOT_CAUSE_PREVIEW_BYTES = 2_000
 FINDING_VALIDATION_PREVIEW_BYTES = 3_000
 FINDING_ATTACK_PATH_PREVIEW_BYTES = 4_000
-FINDING_CODE_EVIDENCE_LIMIT = 4
+FINDING_CODE_EVIDENCE_RESERVED_ROWS = 4
 FINDING_CODE_EVIDENCE_SNIPPET_BYTES = 1_500
 FINDING_EVIDENCE_EXCERPT_BYTES = 8_000
 FINDING_LOCATION_ORDER_SQL = "CASE WHEN role = 'root_control' THEN 0 ELSE 1 END, sort_order"

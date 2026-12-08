@@ -59,12 +59,12 @@ const distModules = [
   "exploitability/report/audit",
   "exploitability/report/model",
   "exploitability/report/path",
-  "exploitability/report/reader",
   "exploitability/report/renderer",
   "exploitability/report/schema",
   "exploitability/report/synthesis",
   "exploitability/report/text",
   "exploitability/report/ui",
+  "exploitability/schemas",
   "exploitability/source-identity",
   "exploitability/version-tools",
   "classify-scan-severity",
@@ -153,6 +153,7 @@ const distModules = [
   "provider-profile",
   "scan-modes",
   "scan-settings",
+  "scan-cyber-access",
   "scan-owner-suggestions",
   "scan-time-budget",
   "errors",
@@ -250,6 +251,7 @@ const distModules = [
   "terminal-stream",
   "thread-source",
   "timestamps",
+  "token-usage",
   "trusted-executable",
   "value",
   "version",
@@ -258,8 +260,8 @@ const distModules = [
 ];
 
 export const packageDistFiles = [
+  "package/dist/scan-policy-catalog.json",
   "package/dist/server/embedding-tokenizer.cdx.json",
-  "package/dist/exploitability/graph-session.js",
   ...distModules.flatMap((module) =>
     ["js", "js.map", "d.ts", "d.ts.map"].map(
       (extension) => `package/dist/${module}.${extension}`,

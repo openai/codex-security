@@ -49,6 +49,7 @@ import {
 import { z } from "zod";
 import { readThreatModelPath } from "./artifact-export.js";
 import { scanSkillConfig } from "./scan-skill-paths.js";
+import { resolveScanCyberAccessProgram } from "./scan-cyber-access.js";
 import { isRecord } from "./record.js";
 import {
   STANDALONE_REMEDIATION_EVIDENCE,
@@ -61,6 +62,7 @@ import {
   createProviderProfile,
   privateReplayOverrides,
   providerPreflightCommand,
+  workspacePolicyConfig,
   type ProviderProfile,
 } from "./provider-profile.js";
 
@@ -82,11 +84,13 @@ import {
   shellEnvironmentReference,
 } from "./codex-prompt.js";
 import {
-  CODEX_AUTH_CONFIG_KEYS,
+  codexAuthConfig,
+  DAYBREAK_FEATURES,
   EXTERNAL_CODEX_PROVIDERS,
   inlineToml,
+  isBedrockProvider,
   isExternalModelProvider,
-  hasCommandAuth,
+  validateScanCyberAccessProgram,
   mergedCodexConfig,
   resolveCodexProfile,
   resolveCommandAuthConfig,
@@ -97,8 +101,10 @@ import {
   scanCyberAccessConfig,
   scanModelConfiguration,
   scanModelProvider,
-  scanProviderEnvKey,
+  scanProviderAuth,
+  splitCodexConfig,
   structuredCodexConfig,
+  hasCommandAuth,
   type CodexSecurityConfig,
   type JsonObject,
   type ScanModelConfiguration,
@@ -288,9 +294,10 @@ import {
   logoutCredentialHome,
   executablePathForSpawn,
   expandHome,
-  importAmbientAuth,
+  type importAmbientAuth,
+  importManagedAmbientAuth,
   prepareCodexSecurityCredentialHome,
-  preserveCodexSecurityPluginRegistration,
+  preserveCredentialHomeSettings,
   pluginExecutionEnvironment,
   SDK_NODE_SEARCH_PATH,
   sdkNodeSearchPath,
@@ -324,6 +331,7 @@ import {
 } from "./runtime.js";
 import {
   enclosingGitWorktreeRoot,
+  pathAncestors,
   normalizeRepository,
   normalizeTarget,
   normalizeExcludedPaths,
@@ -373,7 +381,8 @@ interface PreparedRuntime {
   providerProfile?: ProviderProfile;
   plugin: PluginInstall;
   environment: Record<string, string>;
-  credentialsAvailable: boolean;
+  // API-key use invalidates the cached stored credential check. Recheck under the home lock.
+  credentialsAvailable: boolean | null;
 }
 
 interface PreparedSession {
@@ -458,6 +467,7 @@ export interface ScanOptions extends ScanSettings {
     scanId: string;
     scanDir: string;
     startedAt?: string;
+    cyberAccessProgram?: ScanSettings["cyberAccessProgram"];
   }) => void;
   onAuthentication?: (authentication: ScanAuthentication) => void;
   onTrustedAccessStatus?: (status: ScanTrustedAccessStatus) => void;
@@ -799,6 +809,7 @@ interface ClientDependencies {
   prepareScanArtifactRestorer?: typeof prepareScanArtifactRestorer;
   repositoryRevision?: typeof repositoryRevision;
   resolveCodexCommand?: () => CodexCommand;
+  resolveScanCyberAccessProgram?: typeof resolveScanCyberAccessProgram;
   probeCodexSandbox?: typeof probeCodexSandbox;
   runWorkbench?: typeof runWorkbench;
   matchFindings?: typeof matchScanFindingsInternal;
@@ -813,6 +824,7 @@ export const DEFAULT_DEPENDENCIES: ClientDependencies = {
     nativeProfile === undefined
       ? new Codex(options)
       : createProfileCodex(options, nativeProfile),
+  resolveScanCyberAccessProgram,
   environment: process.env,
 };
 
@@ -841,15 +853,15 @@ export class CodexSecurity {
   readonly #surface: CodexSecuritySurface;
   readonly #onDeepScanDiagnostic: CodexSecurityRuntimeOptions["onDeepScanDiagnostic"];
   readonly #loginHandles = new Set<CodexLoginHandle>();
-  readonly #abortController = new AbortController();
   readonly #loginPreparation = new AbortController();
-  #activeOperation: Promise<unknown> | null = null;
-  #operationTelemetry: OperationTelemetry | null = null;
-  #operationTelemetryStart: Promise<void> | null = null;
+  #activeOperation: {
+    controller: AbortController;
+    done: Promise<void>;
+    journal?: OperationTelemetry | null;
+    journalStarted?: Promise<void>;
+  } | null = null;
   #runtime: PreparedRuntime | null = null;
-  #runtimeCredentialSource: "api_key" | "stored_credentials" | null = null;
-  #closed = false;
-  #closePromise: Promise<void> | null = null;
+  #closed: Promise<void> | null = null;
 
   public constructor(config?: CodexSecurityConfig);
   /** @internal */
@@ -904,10 +916,7 @@ export class CodexSecurity {
     workflowId: string,
   ): Promise<ScanResult> {
     this.#requireOpen();
-    const signal = AbortSignal.any([
-      this.#abortController.signal,
-      ...(options.signal ? [options.signal] : []),
-    ]);
+    const signal = this.#operationSignal(options.signal);
     const local = await this.#prepareLocalInputs(
       repository,
       { ...options, outputDir: undefined, archiveExisting: false },
@@ -960,6 +969,7 @@ export class CodexSecurity {
       ScanResultOptions,
       | "threadId"
       | "turnResult"
+      | "requestedCyberAccessProgram"
       | "sarifPath"
       | "repositoryFindings"
       | "ownerSuggestionsPath"
@@ -978,6 +988,7 @@ export class CodexSecurity {
           metadata ??= {
             threadId: (scan["continuationThreadId"] as string) ?? "",
             turnResult: { status: "completed" },
+            requestedCyberAccessProgram: savedCyberAccessProgram(recipe),
           };
         else local.retryRecipe = isRecord(recipe) ? recipe : {};
       }
@@ -1015,6 +1026,7 @@ export class CodexSecurity {
       metadata = {
         threadId: result.threadId,
         turnResult: result.turnResult,
+        requestedCyberAccessProgram: result.requestedCyberAccessProgram,
         sarifPath: result.sarifPath,
         repositoryFindings: result.repositoryFindings,
         ownerSuggestionsPath: result.ownerSuggestionsPath,
@@ -1043,10 +1055,7 @@ export class CodexSecurity {
   }
 
   async #validate(options: ValidationOptions): Promise<ValidationResult> {
-    const signal = AbortSignal.any([
-      this.#abortController.signal,
-      ...(options.signal === undefined ? [] : [options.signal]),
-    ]);
+    const signal = this.#operationSignal(options.signal);
     if (options.validationProvider !== undefined) {
       throwIfAborted(signal);
       const configured = options.validationProvider;
@@ -1112,12 +1121,7 @@ export class CodexSecurity {
         await this.#operationTelemetry?.activatePersistence(
           inputs.protectedRoots,
         );
-      const temporaryRoot = await realpath(tmpdir());
-      requireOutputOutsideRepositories(
-        inputs.protectedRoots,
-        temporaryRoot,
-        "temporary",
-      );
+      const temporaryRoot = await checkedTemporaryRoot(inputs.protectedRoots);
       if (snapshot !== undefined) {
         knowledgeBase = await prepareKnowledgeBase(snapshot, signal);
       }
@@ -1190,11 +1194,7 @@ export class CodexSecurity {
       const privateStatePaths: string[] = [];
       const outputRoot =
         inputs.outputDir === null
-          ? await preparePersistentOutputRoot(
-              inputs.stateDirectory,
-              "validations",
-              basename(inputs.repository),
-            )
+          ? await prepareDefaultArtifactRoot(inputs, "validations")
           : temporaryRoot;
       const knowledgeBasePath = knowledgeBase?.path;
       // Codex resolves file-backed instructions in its validation working directory.
@@ -1227,17 +1227,14 @@ export class CodexSecurity {
           join(runtime.codexHome, "AGENTS.override.md"),
           join(runtime.codexHome, "AGENTS.md"),
         ];
-        let directory = await canonicalConfigPath(
+        const location = await canonicalConfigPath(
           inputs.outputDir ?? outputRoot,
         );
-        for (;;) {
+        for (const directory of pathAncestors(location)) {
           candidates.push(
             join(directory, ".codex", "config.toml"),
             ...names.map((name) => join(directory, name)),
           );
-          const parent = dirname(directory);
-          if (parent === directory) break;
-          directory = parent;
         }
         for (const path of candidates) {
           try {
@@ -1570,10 +1567,7 @@ export class CodexSecurity {
   }
 
   async #patch(options: PatchOptions): Promise<PatchResult> {
-    const signal = AbortSignal.any([
-      this.#abortController.signal,
-      ...(options.signal === undefined ? [] : [options.signal]),
-    ]);
+    const signal = this.#operationSignal(options.signal);
     let repository = "";
     let tracker: ScanCostTracker | null = null;
     let finalUsage: unknown;
@@ -1608,12 +1602,7 @@ export class CodexSecurity {
       );
       repository = inputs.repository;
       throwIfPatchAborted(signal, repository);
-      const temporaryRoot = await realpath(tmpdir());
-      requireOutputOutsideRepository(
-        inputs.protectedRoot,
-        temporaryRoot,
-        "temporary",
-      );
+      const temporaryRoot = await checkedTemporaryRoot(inputs.protectedRoots);
       const session = await this.#prepareSession(
         inputs,
         options,
@@ -1832,7 +1821,9 @@ export class CodexSecurity {
       scanCodexHome(this.#dependencies.environment),
     );
     const model = scanModelConfiguration(configuration);
-    const modelProvider = scanModelProvider(configuration);
+    const { modelProvider, commandAuth, providerEnvKey } =
+      scanProviderAuth(configuration);
+    validateScanCyberAccessProgram(modelProvider, options.cyberAccessProgram);
     validateScanCostLimit(
       options.maxCostUsd,
       model.model,
@@ -1864,9 +1855,9 @@ export class CodexSecurity {
         this.#dependencies.environment,
         options.auth,
         modelProvider,
-        hasCommandAuth(configuration),
+        commandAuth,
         true,
-        scanProviderEnvKey(configuration),
+        providerEnvKey,
       ),
       ...model,
       ...(typeof modelProvider === "string" ? { modelProvider } : {}),
@@ -1932,10 +1923,7 @@ export class CodexSecurity {
     options: { signal?: AbortSignal } = {},
   ): Promise<string> {
     return await this.#trackOperation(async () => {
-      const signal = AbortSignal.any([
-        this.#abortController.signal,
-        ...(options.signal === undefined ? [] : [options.signal]),
-      ]);
+      const signal = this.#operationSignal(options.signal);
       return formatSecurityPolicyText(
         await securityPolicyDiff(draft, undefined, signal),
         true,
@@ -1949,9 +1937,8 @@ export class CodexSecurity {
   ): Promise<SecurityPolicyDraft> {
     const budgetController = new AbortController();
     const signal = AbortSignal.any([
-      this.#abortController.signal,
+      this.#operationSignal(options.signal),
       budgetController.signal,
-      ...(options.signal === undefined ? [] : [options.signal]),
     ]);
     let outputDir = "";
     let knowledgeBase: PreparedKnowledgeBase | null = null;
@@ -1975,12 +1962,7 @@ export class CodexSecurity {
         signal,
         inputs.gitMetadataPaths,
       );
-      const temporaryRoot = await realpath(tmpdir());
-      requireOutputOutsideRepositories(
-        inputs.protectedRoots,
-        temporaryRoot,
-        "temporary",
-      );
+      const temporaryRoot = await checkedTemporaryRoot(inputs.protectedRoots);
       const session = await this.#prepareSession(
         inputs,
         options,
@@ -2076,6 +2058,9 @@ export class CodexSecurity {
                 ),
               ),
             );
+      // The Windows sandbox creates directories for missing exact deny paths.
+      if (runtime.configPath !== undefined)
+        await writeCodexConfig(runtime.configPath, session.preflightConfig);
       const policyFilesystem = policyFilesystemPermissions(
         [
           session.runtimeHome,
@@ -2289,16 +2274,14 @@ export class CodexSecurity {
     this.#requireOpen();
     if (options.mock) return await this.#runMock(repository, options);
     const costAbortController = new AbortController();
-    const callerSignal = AbortSignal.any([
-      this.#abortController.signal,
-      ...(options.signal === undefined ? [] : [options.signal]),
-    ]);
+    const callerSignal = this.#operationSignal(options.signal);
     const signal = AbortSignal.any([callerSignal, costAbortController.signal]);
     const budgetAbortController = new AbortController();
     const budgetSignal = AbortSignal.any([
       signal,
       budgetAbortController.signal,
     ]);
+    let cyberAccessProgram = options.cyberAccessProgram;
     let maxCostUsd = options.maxCostUsd;
     let latestCost: Readonly<ScanCost> | null = null;
     let latestCostComplete = false;
@@ -2420,12 +2403,7 @@ export class CodexSecurity {
         this.#runtime === null ||
         options.knowledgeBasePaths?.length
       ) {
-        temporaryRoot = await realpath(tmpdir());
-        requireOutputOutsideRepository(
-          protectedRoot,
-          temporaryRoot,
-          "temporary",
-        );
+        temporaryRoot = await checkedTemporaryRoot(inputs.protectedRoots);
       }
       if (options.knowledgeBasePaths?.length) {
         if (
@@ -2505,19 +2483,10 @@ export class CodexSecurity {
       const scanOutputRoot =
         requestedOutput === null &&
         this.#dependencies.prepareOutputDir === undefined
-          ? await preparePersistentOutputRoot(
-              stateDirectory,
-              "scans",
-              basename(repo),
-            )
+          ? await prepareDefaultArtifactRoot(inputs, "scans")
           : temporaryRoot;
-      if (scanOutputRoot !== undefined) {
-        requireOutputOutsideRepository(
-          protectedRoot,
-          scanOutputRoot,
-          scanOutputRoot === temporaryRoot ? "temporary" : "output",
-        );
-      }
+      if (scanOutputRoot !== undefined && scanOutputRoot !== temporaryRoot)
+        requireOutputOutsideRepository(protectedRoot, scanOutputRoot);
       scanDir =
         options.resumeScanId !== undefined
           ? requestedOutput!
@@ -2574,28 +2543,25 @@ export class CodexSecurity {
       const sqliteHome = workerRuntimeConfig["sqlite_home"];
       const sqliteEnvironment: Record<string, string> =
         typeof sqliteHome === "string" ? { CODEX_SQLITE_HOME: sqliteHome } : {};
-      const workerSnapshot: JsonObject = {
-        ...workerRuntimeConfig,
-        responses_api_metadata: codexSecurityRequestContext(effectiveConfig, {
+      workerRuntimeConfig["responses_api_metadata"] =
+        codexSecurityRequestContext(effectiveConfig, {
           ...this.#operationTelemetry?.context,
           surface: this.#surface,
           command: "scan",
           pluginVersion: runtime.plugin.version,
           mode,
-        }).metadata,
-        ...(workerEnvironment === undefined
-          ? {}
-          : { environment: workerEnvironment }),
-      };
-      delete workerSnapshot["model_providers"];
-      if (runtime.providerProfile !== undefined) {
-        workerSnapshot["native_profile"] = runtime.providerProfile.name;
-      }
+        }).metadata;
       if (deepScanConfiguration !== undefined) {
+        // Provider definitions stay in the private native profile.
+        const { model_providers, ...workerSnapshot } = workerRuntimeConfig;
+        if (workerEnvironment)
+          workerSnapshot["environment"] = workerEnvironment;
+        if (runtime.providerProfile)
+          workerSnapshot["native_profile"] = runtime.providerProfile.name;
         await writeDeepScanConfig(
           runtime.deepScanConfigPath!,
           deepScanConfiguration,
-          workerSnapshot,
+          workspacePolicyConfig(workerSnapshot, session.apiKey, "inference"),
         );
       }
       checkOpen();
@@ -2603,16 +2569,7 @@ export class CodexSecurity {
       const canonicalShellPluginRoot = await realpath(
         runtime.plugin.pluginRoot,
       );
-      const pluginRelativeToHome = relative(
-        runtimeHome,
-        canonicalShellPluginRoot,
-      );
-      if (
-        pluginRelativeToHome === "" ||
-        (!pluginRelativeToHome.startsWith(`..${sep}`) &&
-          pluginRelativeToHome !== ".." &&
-          !isAbsolute(pluginRelativeToHome))
-      ) {
+      if (isWithin(runtimeHome, canonicalShellPluginRoot)) {
         throw new OutputDirectoryError(
           `Shell-visible plugin root must be outside CODEX_HOME: ${canonicalShellPluginRoot}`,
         );
@@ -2664,7 +2621,7 @@ export class CodexSecurity {
         options.resumeScanId === undefined &&
         environmentValue(runtime.environment, "CODEX_MCP_NODE_PATH") ===
           undefined &&
-        (modelProvider === "amazon-bedrock" ||
+        (isBedrockProvider(modelProvider) ||
           authentication.method === "api_key" ||
           (authentication.method === "stored_credentials" &&
             authentication.credentialType === "api_key")) &&
@@ -2963,13 +2920,69 @@ export class CodexSecurity {
         failureMessage: "Could not save the Codex Security scan",
       };
       checkOpen();
-      const registration =
+      const resumeRegistration =
         options.resumeScanId !== undefined
           ? await workbench(workbenchOptions, [
               "get-cli-scan-resume",
               "--scan-id",
               options.resumeScanId,
             ])
+          : undefined;
+      const discover = this.#dependencies.resolveScanCyberAccessProgram;
+      if (resumeRegistration || inputs.retryRecipe) {
+        const savedProgram = savedCyberAccessProgram(
+          resumeRegistration?.["recipe"] ?? inputs.retryRecipe,
+        );
+        if (cyberAccessProgram && cyberAccessProgram !== savedProgram) {
+          throw new ConfigurationError(
+            "The Cyber access program cannot change when continuing a saved scan.",
+          );
+        }
+        validateScanCyberAccessProgram(modelProvider, savedProgram);
+        cyberAccessProgram = savedProgram;
+      } else if (
+        cyberAccessProgram === undefined &&
+        discover &&
+        (modelProvider ?? "openai") === "openai"
+      ) {
+        // An empty sibling inherits the replacement output's project layers.
+        const archiveWorkspace =
+          options.archiveExisting && (await readdir(scanDir)).length > 0
+            ? await prepareOutputDir(undefined, "catalog", dirname(scanDir))
+            : undefined;
+        try {
+          cyberAccessProgram = await discover({
+            command: this.#codexCommand(),
+            cwd: archiveWorkspace ?? scanDir,
+            nativeProfile: runtime.providerProfile !== undefined,
+            environment: definedEnvironment({
+              ...environmentWithGit(workerProviderEnvironment, git),
+              CODEX_HOME: runtimeHome,
+            }),
+            config: workerRuntimeConfig,
+            model,
+            signal,
+            onWarning: notifyObserver(options, "onWarning"),
+          });
+        } finally {
+          if (archiveWorkspace !== undefined)
+            await cleanupSdkDirectory(archiveWorkspace);
+        }
+      }
+      if (cyberAccessProgram !== undefined) {
+        // A continuation restores the selection. A new rerun uses the caller's original choice.
+        if (options.cyberAccessProgram === undefined)
+          recipe["requestedCyberAccessProgram"] = cyberAccessProgram;
+        preflightConfig["codex_security"] = {
+          cyber_access_program: cyberAccessProgram,
+        };
+      }
+      if (runtime.configPath !== undefined)
+        await writeCodexConfig(runtime.configPath, preflightConfig);
+      checkOpen();
+      const registration =
+        resumeRegistration !== undefined
+          ? resumeRegistration
           : await workbench(
               workbenchOptions,
               workbenchArgs("register-cli-scan", {
@@ -3331,6 +3344,7 @@ export class CodexSecurity {
       )({
         scanId,
         scanDir,
+        ...(cyberAccessProgram === undefined ? {} : { cyberAccessProgram }),
         ...(typeof registration["startedAt"] === "string"
           ? { startedAt: registration["startedAt"] }
           : {}),
@@ -3544,7 +3558,7 @@ export class CodexSecurity {
         prompt += `\nExclude these literal repository-relative paths and all their descendants from review: ${jsonForPrompt(options.excludePaths)}. Exclusions take precedence over requested paths. Pass the same exclusions to every reviewer and worker. You may read excluded files as supporting context, but the affected operation must be in scope. Do not report findings located only in excluded paths. Inventory helpers apply the host-supplied exclusions automatically.`;
       if (
         standard &&
-        modelProvider !== "amazon-bedrock" &&
+        !isBedrockProvider(modelProvider) &&
         authentication.method === "stored_credentials"
       ) {
         const fileStore =
@@ -3661,10 +3675,7 @@ export class CodexSecurity {
         skipGitRepoCheck: true,
         approvalPolicy,
       };
-      const turnOptions: TurnOptions = {
-        signal,
-        cyberAccessProgram: options.cyberAccessProgram,
-      };
+      const turnOptions: TurnOptions = { signal, cyberAccessProgram };
       const postScanPrompt = options.postScanPrompt;
       const openThread = (client: CodexClientLike, id: unknown) => {
         if (typeof id !== "string") return client.startThread(threadOptions);
@@ -4139,10 +4150,7 @@ export class CodexSecurity {
           )(`Could not run post-scan instructions: ${errorMessage(error)}`);
         }
       }
-      const inferenceRuntimeConfig: JsonObject = {
-        ...structuredClone(workerRuntimeConfig),
-        responses_api_metadata: workerSnapshot["responses_api_metadata"]!,
-      };
+      const inferenceRuntimeConfig = structuredClone(workerRuntimeConfig);
       const inferenceFeatures = inferenceRuntimeConfig["features"];
       if (isRecord(inferenceFeatures)) delete inferenceFeatures["plugins"];
       const inferenceOptions = {
@@ -4157,7 +4165,7 @@ export class CodexSecurity {
           },
         },
         model,
-        cyberAccessProgram: options.cyberAccessProgram,
+        cyberAccessProgram,
         signal,
       };
       if (options.ownerSuggestions) {
@@ -4188,6 +4196,7 @@ export class CodexSecurity {
           )(`Could not generate owner suggestions: ${errorMessage(error)}`);
         }
       }
+      result.requestedCyberAccessProgram = cyberAccessProgram;
       if (this.#dependencies.hostedScan !== undefined) return result;
       try {
         const runWorkbench = (args: readonly string[], input?: string) =>
@@ -4328,6 +4337,7 @@ export class CodexSecurity {
             budgetRecovery.pythonPath,
             budgetRecovery.protectedRoot,
           );
+          result.requestedCyberAccessProgram = cyberAccessProgram;
           const completedScan = completion["scan"];
           const targetWarnings = new Set(
             Array.isArray(completion["targetWarnings"])
@@ -4514,7 +4524,7 @@ export class CodexSecurity {
           command,
           environment,
           apiKey,
-          this.#abortController.signal,
+          this.#operationSignal(),
         );
         if (!result.success) {
           throw new CodexSecurityError(
@@ -4581,12 +4591,12 @@ export class CodexSecurity {
             ambientHome,
             authentication.codexHome,
           ),
-        this.#abortController.signal,
+        this.#operationSignal(),
       );
       return await accountStatus(
         await this.#providerPreflightCommand(),
         authentication.environment,
-        this.#abortController.signal,
+        this.#operationSignal(),
       );
     });
   }
@@ -4594,7 +4604,7 @@ export class CodexSecurity {
   public async logout(): Promise<void> {
     await this.#trackOperation(async () => {
       const { codexHome, environment } = await this.#authentication();
-      const signal = this.#abortController.signal;
+      const signal = this.#operationSignal();
       this.#requireOpen();
       await withCredentialHomeLock(
         codexHome,
@@ -4607,7 +4617,6 @@ export class CodexSecurity {
             () => {
               if (this.#runtime !== null)
                 this.#runtime.credentialsAvailable = false;
-              this.#runtimeCredentialSource = null;
             },
           );
         },
@@ -4618,13 +4627,12 @@ export class CodexSecurity {
   }
 
   public async close(): Promise<void> {
-    if (this.#closePromise !== null) return await this.#closePromise;
-    this.#closed = true;
+    if (this.#closed !== null) return await this.#closed;
     const completion = Promise.withResolvers<void>();
     // Abort listeners can reenter close before finishClose reaches its first await.
-    this.#closePromise = completion.promise;
+    this.#closed = completion.promise;
     void this.#finishClose().then(completion.resolve, completion.reject);
-    await this.#closePromise;
+    await this.#closed;
   }
 
   async #finishClose(): Promise<void> {
@@ -4632,13 +4640,12 @@ export class CodexSecurity {
     const loginHandles = [...this.#loginHandles];
     // A login waiting on the credential home does not yet have a child handle.
     this.#loginPreparation.abort();
-    if (activeOperation !== null) this.#abortController.abort();
+    activeOperation?.controller.abort();
     for (const handle of loginHandles) handle.cancel();
-    await Promise.allSettled(
-      [activeOperation, ...loginHandles.map((handle) => handle.wait())].filter(
-        (operation): operation is Promise<unknown> => operation !== null,
-      ),
-    );
+    await Promise.allSettled([
+      ...(activeOperation ? [activeOperation.done] : []),
+      ...loginHandles.map((handle) => handle.wait()),
+    ]);
     const runtime = this.#runtime;
     this.#runtime = null;
     const cleanupErrors: unknown[] = [];
@@ -4719,8 +4726,19 @@ export class CodexSecurity {
     source: "api_key" | "stored_credentials",
   ): Promise<void> {
     await setCodexSecurityCredentialLogout(codexHome, false);
-    if (this.#runtime !== null) this.#runtime.credentialsAvailable = true;
-    this.#runtimeCredentialSource = source;
+    if (this.#runtime !== null)
+      this.#runtime.credentialsAvailable = source === "api_key" ? null : true;
+  }
+
+  #operationSignal(external?: AbortSignal) {
+    const signal = this.#activeOperation!.controller.signal;
+    return external === undefined
+      ? signal
+      : AbortSignal.any([signal, external]);
+  }
+
+  get #operationTelemetry() {
+    return this.#activeOperation?.journal ?? null;
   }
 
   async #trackOperation<T>(
@@ -4738,29 +4756,26 @@ export class CodexSecurity {
         "A Codex Security operation is already in progress.",
       );
     }
-    const callerSignal = telemetry?.options.signal
-      ? AbortSignal.any([
-          this.#abortController.signal,
-          telemetry.options.signal,
-        ])
-      : this.#abortController.signal;
-    const activeOperation = Promise.withResolvers<void>();
-    this.#activeOperation = activeOperation.promise;
-    let journal: OperationTelemetry | null = null;
-    let journalStarted: Promise<void> | null = null;
-    let invoked = false;
+    const controller = new AbortController();
+    let callerSignal = controller.signal;
+    const { promise, resolve } = Promise.withResolvers<void>();
+    this.#activeOperation = { done: promise, controller };
+    const active = this.#activeOperation;
+    let pending: Promise<T> | undefined;
     const release = () => {
-      if (this.#activeOperation === activeOperation.promise) {
-        this.#operationTelemetry = null;
-        this.#operationTelemetryStart = null;
-        this.#activeOperation = null;
-      }
-      activeOperation.resolve();
+      if (this.#activeOperation === active) this.#activeOperation = null;
+      resolve();
     };
     try {
+      callerSignal = this.#operationSignal(telemetry?.options.signal);
       if (telemetry !== undefined) {
+        const warn = (error: unknown) =>
+          notifyObserver(
+            telemetry.options,
+            "onWarning",
+          )(`Could not start operation telemetry: ${errorMessage(error)}`);
         try {
-          journal = (
+          active.journal = (
             this.#dependencies.createOperationTelemetry ??
             ((options) => new OperationTelemetry(options))
           )({
@@ -4794,28 +4809,16 @@ export class CodexSecurity {
                 "onWarning",
               )(`Could not save operation telemetry: ${errorMessage(error)}`),
           });
-          this.#operationTelemetry = journal;
-          journalStarted =
-            journal?.start().catch((error: unknown) => {
-              notifyObserver(
-                telemetry.options,
-                "onWarning",
-              )(`Could not start operation telemetry: ${errorMessage(error)}`);
-            }) ?? null;
-          this.#operationTelemetryStart = journalStarted;
+          active.journalStarted = active.journal?.start().catch(warn);
         } catch (error) {
-          notifyObserver(
-            telemetry.options,
-            "onWarning",
-          )(`Could not start operation telemetry: ${errorMessage(error)}`);
+          warn(error);
         }
       }
       // Preserve synchronous serialization and operation-slot registration.
-      const pending = operation();
-      invoked = true;
+      pending = operation();
       const result = await pending;
-      await journalStarted;
-      await journal?.finish(
+      await active.journalStarted;
+      await active.journal?.finish(
         "completed",
         result instanceof ScanResult
           ? {
@@ -4830,13 +4833,13 @@ export class CodexSecurity {
       );
       return result;
     } catch (error) {
-      const status = journal?.nativeTurnFailed
+      const status = active.journal?.nativeTurnFailed
         ? "failed"
         : hostedScanFailureStatus(error, callerSignal);
       const canceled = status === "canceled";
-      if (!invoked) release();
-      await journalStarted;
-      await journal?.finish(
+      if (pending === undefined) release();
+      await active.journalStarted;
+      await active.journal?.finish(
         status === "acceptance_unknown"
           ? "unresolved"
           : canceled
@@ -5055,7 +5058,11 @@ export class CodexSecurity {
     if (session.safetyIdentifier !== undefined) {
       environment[SAFETY_IDENTIFIER_ENV] = session.safetyIdentifier;
     }
-    const sdkCodexConfig = structuredCodexConfig(config ?? sessionConfig);
+    const sdkCodexConfig = workspacePolicyConfig(
+      structuredCodexConfig(config ?? sessionConfig),
+      apiKey,
+      "inference",
+    );
     // Windows configures sandbox ACL access for named roots, including private sources.
     const sourceReadRoot =
       process.platform === "win32" && command === "scan"
@@ -5165,8 +5172,8 @@ export class CodexSecurity {
     temporaryRoot?: string,
     deepScan = false,
   ): Promise<PreparedSession> {
-    if (this.#operationTelemetryStart !== null)
-      await this.#operationTelemetryStart;
+    if (this.#activeOperation?.journalStarted)
+      await this.#activeOperation.journalStarted;
     if (this.#dependencies.hostedScan !== undefined) {
       // Hosted scans use only the explicitly selected bundle and configuration.
       // No local auth, Codex subprocess, provider profile, or ambient config.
@@ -5199,7 +5206,6 @@ export class CodexSecurity {
         },
       };
       this.#runtime = runtime;
-      await writeCodexConfig(configPath, preflightConfig);
       const python = await resolvePluginPython({
         environment,
         protectedRoot,
@@ -5233,11 +5239,12 @@ export class CodexSecurity {
         ),
         scanCodexHome(this.#dependencies.environment),
       );
-      const commandAuth = hasCommandAuth(requestedConfig);
-      const modelProvider = scanModelProvider(requestedConfig);
+      const providerAuth = scanProviderAuth(requestedConfig);
+      const { modelProvider, commandAuth } = providerAuth;
+      validateScanCyberAccessProgram(modelProvider, options.cyberAccessProgram);
       const providerEnvKey = commandAuth
         ? undefined
-        : scanProviderEnvKey(requestedConfig);
+        : providerAuth.providerEnvKey;
       let authentication = scanAuthentication(
         this.#dependencies.environment,
         options.auth,
@@ -5291,11 +5298,9 @@ export class CodexSecurity {
                   ),
                 options.auth,
                 requestedConfig,
+                providerAuth,
               );
         this.#requireOpen();
-        this.#runtimeCredentialSource = this.#runtime.credentialsAvailable
-          ? "stored_credentials"
-          : null;
       } else if (this.#dependencies.prepareRuntime === undefined) {
         await this.#refreshPersistentRuntime(
           this.#runtime,
@@ -5312,21 +5317,12 @@ export class CodexSecurity {
         runtime.codexHome,
       );
       const approvalPolicy = scanApprovalPolicy(effectiveConfig);
-      const preflightConfig = scanPreflightCodexConfig(effectiveConfig);
       const resolvedConfig = resolveCodexProfile(effectiveConfig);
+      const preflightConfig = scanPreflightCodexConfig(
+        effectiveConfig,
+        resolvedConfig,
+      );
       const providers = resolvedConfig["model_providers"];
-      if (runtime.configPath !== undefined) {
-        await writeCodexConfig(runtime.configPath, {
-          ...preflightConfig,
-          ...(options.cyberAccessProgram === undefined
-            ? {}
-            : {
-                codex_security: {
-                  cyber_access_program: options.cyberAccessProgram,
-                },
-              }),
-        });
-      }
       const runtimeHome = await realpath(runtime.codexHome);
       requireOutputOutsideRepositories(protectedRoots, runtimeHome, "runtime");
       await runtime.providerProfile?.cleanup();
@@ -5353,7 +5349,7 @@ export class CodexSecurity {
       checkOpen();
       if (
         authentication.method === "stored_credentials" &&
-        this.#runtimeCredentialSource === "api_key"
+        runtime.credentialsAvailable === null
       ) {
         const ambientHome = scanCodexHome(this.#dependencies.environment);
         runtime.credentialsAvailable = await initialCredentialsAvailable(
@@ -5361,14 +5357,11 @@ export class CodexSecurity {
           ambientHome,
           runtime.codexHome,
         );
-        this.#runtimeCredentialSource = runtime.credentialsAvailable
-          ? "stored_credentials"
-          : null;
       }
       await releaseCredentialHome?.();
       releaseCredentialHome = null;
       if (providerEnvKey === undefined && apiKey !== null) {
-        this.#runtimeCredentialSource = "api_key";
+        runtime.credentialsAvailable = null;
       }
       let nativeChatGptLogin: boolean | undefined;
       if (
@@ -5382,9 +5375,6 @@ export class CodexSecurity {
         );
         nativeChatGptLogin = /^Logged in using ChatGPT$/im.test(status.details);
         runtime.credentialsAvailable = status.authenticated;
-        this.#runtimeCredentialSource = status.authenticated
-          ? "stored_credentials"
-          : null;
       }
       if (
         !runtime.credentialsAvailable &&
@@ -5507,11 +5497,7 @@ export class CodexSecurity {
     mergedConfig: JsonObject,
   ): Promise<void> {
     throwIfAborted(signal);
-    const config = await preserveCodexSecurityPluginRegistration(
-      runtime.codexHome,
-      sharedCredentialCodexConfig(mergedConfig, runtime.codexHome),
-    );
-    await writeCredentialHomeConfig(runtime.codexHome, config);
+    await writeSharedCredentialConfig(runtime.codexHome, mergedConfig);
     runtime.plugin = await bootstrapPlugin(
       runtime.codexHome,
       runtime.plugin.pluginRoot,
@@ -5586,22 +5572,14 @@ export class CodexSecurity {
     repository: string,
     options: ScanOptions,
   ): Promise<ScanResult> {
-    const signal = AbortSignal.any([
-      this.#abortController.signal,
-      ...(options.signal ? [options.signal] : []),
-    ]);
+    const signal = this.#operationSignal(options.signal);
     const local = await this.#prepareLocalInputs(repository, options, signal);
     options = {
       ...options,
       ...local.prompts,
       excludePaths: local.excludePaths,
     };
-    const temporaryRoot = await realpath(tmpdir());
-    requireOutputOutsideRepository(
-      local.protectedRoot,
-      temporaryRoot,
-      "temporary",
-    );
+    const temporaryRoot = await checkedTemporaryRoot(local.protectedRoots);
     const workspace = await mkdtemp(
       join(temporaryRoot, "codex-security-mock-"),
     );
@@ -5643,11 +5621,7 @@ export class CodexSecurity {
       }
       const outputRoot =
         local.outputDir === null
-          ? await preparePersistentOutputRoot(
-              local.stateDirectory,
-              "scans",
-              basename(local.repository),
-            )
+          ? await prepareDefaultArtifactRoot(local, "scans")
           : undefined;
       scanDir = await prepareScanRegistrationOutput(
         local.outputDir ?? undefined,
@@ -5971,11 +5945,11 @@ export class CodexSecurity {
     validateLocation: (path: string) => void,
     auth: ScanAuthMode | undefined,
     requestedConfig: JsonObject,
+    providerAuth: ReturnType<typeof scanProviderAuth>,
   ): Promise<PreparedRuntime> {
-    const modelProvider = scanModelProvider(requestedConfig);
-    const providerEnvKey = scanProviderEnvKey(requestedConfig);
+    const { modelProvider, commandAuth, providerEnvKey } = providerAuth;
     const processEnvironment = selectedScanEnvironment(
-      hasCommandAuth(requestedConfig)
+      commandAuth
         ? withoutOpenAiApiKeys(this.#dependencies.environment)
         : this.#dependencies.environment,
       auth,
@@ -6000,11 +5974,7 @@ export class CodexSecurity {
           process.platform === "win32",
         );
       const ambientHome = scanCodexHome(processEnvironment);
-      const codexConfig = await preserveCodexSecurityPluginRegistration(
-        codexHome,
-        sharedCredentialCodexConfig(requestedConfig, codexHome),
-      );
-      await writeCredentialHomeConfig(codexHome, codexConfig);
+      await writeSharedCredentialConfig(codexHome, requestedConfig);
       const configPath = join(bootstrapWorkspace, "config-preflight.toml");
       throwIfAborted(signal);
       const codexCommand =
@@ -6029,9 +5999,9 @@ export class CodexSecurity {
           ? undefined
           : join(deepScanConfigDirectory, "deep-scan-config.toml");
       const credentialsAvailable =
-        hasCommandAuth(requestedConfig) ||
+        commandAuth ||
         providerEnvKey !== undefined ||
-        modelProvider === "amazon-bedrock"
+        isBedrockProvider(modelProvider)
           ? false
           : await initialCredentialsAvailable(
               processEnvironment,
@@ -6129,7 +6099,7 @@ export async function initialCredentialsAvailable(
   environment: ProcessEnvironment,
   ambientHome: string,
   isolatedHome: string,
-  importer: typeof importAmbientAuth = importAmbientAuth,
+  importer: typeof importAmbientAuth = importManagedAmbientAuth,
 ): Promise<boolean> {
   if (environmentApiKey(environment) !== null) return false;
   if (!(await codexSecurityCredentialAllowsAmbientImport(isolatedHome))) {
@@ -6224,7 +6194,7 @@ export async function runScanEvents(
           options.onTurnStatus?.("failed", turnFailureMessage(event["error"]));
         if (
           !tacStatusReported &&
-          options.modelProvider !== "amazon-bedrock" &&
+          !isBedrockProvider(options.modelProvider) &&
           options.authentication?.method !== "aws_credentials"
         ) {
           const tacStatus = trustedAccessStatusFromEvent(event);
@@ -6611,7 +6581,7 @@ function scanPrompt(
     `For a Codex Security skill invoked by the assigned workflow, remove any codex-security: prefix from its name, read ${shellEnvironmentReference("CODEX_SECURITY_PLUGIN_ROOT", "/skills/<skill-name>/SKILL.md")}, and follow that file. Resolve its relative references from its directory. Give delegated workers the same readable skill paths. Load only skills required by the assigned workflow.`,
     "The following SDK scan runtime instructions supply startup, progress, checkpoint storage and completion for this scan. Run non-interactively in this terminal/chat workflow.",
     ...ownership,
-    ...(modelProvider === "amazon-bedrock"
+    ...(isBedrockProvider(modelProvider)
       ? [
           "This scan uses Amazon Bedrock with AWS authentication. Skip the ChatGPT account Daybreak access advisory, including get_codex_security_daybreak_access and get_tac_status; it does not check Bedrock model access or access to local scan results. OpenAI login is not required for this scan. Report any actual provider error unchanged.",
         ]
@@ -6742,6 +6712,13 @@ async function targetInstruction(
   return `Scan target: staged and unstaged working-tree changes against ${target.base}.`;
 }
 
+function savedCyberAccessProgram(recipe: unknown) {
+  if (isRecord(recipe))
+    return ScanSettingsSchema.shape.cyberAccessProgram.parse(
+      recipe["cyberAccessProgram"] ?? recipe["requestedCyberAccessProgram"],
+    );
+}
+
 function scanRecipe({
   repository,
   target,
@@ -6809,6 +6786,25 @@ async function prepareScanOutputDir(
   );
   if (output !== null) validateLocation(output);
   return output;
+}
+
+async function checkedTemporaryRoot(
+  protectedRoots: readonly string[],
+): Promise<string> {
+  const path = await realpath(tmpdir());
+  requireOutputOutsideRepositories(protectedRoots, path, "temporary");
+  return path;
+}
+
+function prepareDefaultArtifactRoot(
+  { stateDirectory, repository }: LocalScanInputs,
+  category: "scans" | "validations",
+): Promise<string> {
+  return preparePersistentOutputRoot(
+    stateDirectory,
+    category,
+    basename(repository),
+  );
 }
 
 function turnPricingMetadata(context?: ScanPricingContext) {
@@ -6974,7 +6970,7 @@ export function scanAuthentication(
     );
   }
   if (commandAuth) return { method: "command", verified: false };
-  if (modelProvider === "amazon-bedrock") {
+  if (isBedrockProvider(modelProvider)) {
     const sources = [
       "AWS_BEARER_TOKEN_BEDROCK",
       "AWS_ACCESS_KEY_ID",
@@ -7092,6 +7088,31 @@ function withoutProviderKey(
   return child;
 }
 
+/** @internal Validate helper authentication and select its credential environment. */
+export function scanHelperEnvironment(
+  environment: ProcessEnvironment,
+  auth: ScanAuthMode | undefined,
+  config: JsonObject,
+) {
+  const { modelProvider, commandAuth, providerEnvKey } =
+    scanProviderAuth(config);
+  scanAuthentication(
+    environment,
+    auth,
+    modelProvider,
+    commandAuth,
+    false,
+    providerEnvKey,
+  );
+  return selectedScanEnvironment(
+    environment,
+    auth,
+    modelProvider,
+    providerEnvKey,
+    config,
+  );
+}
+
 /** @internal */
 export function selectedScanEnvironment(
   environment: ProcessEnvironment,
@@ -7104,7 +7125,7 @@ export function selectedScanEnvironment(
     ? EXTERNAL_CODEX_PROVIDERS[modelProvider].env_key
     : null;
   const selectedProviderKey = providerEnvKey ?? standardProviderKey;
-  const bedrockProvider = modelProvider === "amazon-bedrock";
+  const bedrockProvider = isBedrockProvider(modelProvider);
   if (auth !== "chatgpt" && selectedProviderKey === null && !bedrockProvider) {
     return environment;
   }
@@ -7516,24 +7537,28 @@ function policyCodexConfig(config: JsonObject): JsonObject {
   };
 }
 
-function sharedCredentialCodexConfig(
-  config: JsonObject,
+async function writeSharedCredentialConfig(
   credentialHome: string,
-): JsonObject {
+  config: JsonObject,
+): Promise<void> {
   // Providers stay in private session profiles. Codex merges provider tables, so
   // persisting them here would mix credentials from concurrent scans.
   const shared: JsonObject = {
     approval_policy: scanApprovalPolicy(config),
     features: { plugins: true },
+    ...codexAuthConfig(resolveCodexProfile(config)),
   };
-  const resolved = resolveCodexProfile(config);
-  for (const key of CODEX_AUTH_CONFIG_KEYS) {
-    if (resolved[key] !== undefined) shared[key] = resolved[key];
-  }
-  return scanRuntimeCodexConfig(shared, credentialHome);
+  const updated = await preserveCredentialHomeSettings(
+    credentialHome,
+    scanRuntimeCodexConfig(shared, credentialHome),
+  );
+  await writeCredentialHomeConfig(credentialHome, updated);
 }
 
-export function scanPreflightCodexConfig(config: JsonObject): JsonObject {
+export function scanPreflightCodexConfig(
+  config: JsonObject,
+  resolved = resolveCodexProfile(config),
+): JsonObject {
   const safeString = (value: unknown): value is string =>
     typeof value === "string" &&
     value.length > 0 &&
@@ -7547,9 +7572,7 @@ export function scanPreflightCodexConfig(config: JsonObject): JsonObject {
       "goals",
       "multi_agent",
       "enable_fanout",
-      "cli_daybreak",
-      "api_key_cyber_access_programs",
-      "api_key_model_discovery",
+      ...DAYBREAK_FEATURES,
       "shell_tool",
       "unified_exec",
     ]) {
@@ -7640,7 +7663,6 @@ export function scanPreflightCodexConfig(config: JsonObject): JsonObject {
     }
     return result;
   };
-  const resolved = resolveCodexProfile(config);
   const result = executionConfig(
     safeProfileName(config["profile"]) ? config : resolved,
   );
@@ -7656,9 +7678,7 @@ export function scanPreflightCodexConfig(config: JsonObject): JsonObject {
   const resolvedFeatures = capabilityFeatures(resolved["features"]);
   for (const key of [
     "code_mode",
-    "cli_daybreak",
-    "api_key_cyber_access_programs",
-    "api_key_model_discovery",
+    ...DAYBREAK_FEATURES,
     "shell_tool",
     "unified_exec",
   ]) {
@@ -7696,7 +7716,7 @@ export function scanPreflightCodexConfig(config: JsonObject): JsonObject {
     result["model_providers"] = {
       [modelProvider]: { ...EXTERNAL_CODEX_PROVIDERS[modelProvider] },
     };
-  } else if (modelProvider === "amazon-bedrock") {
+  } else if (isBedrockProvider(modelProvider)) {
     const providers = resolved["model_providers"];
     const provider = isRecord(providers) ? providers[modelProvider] : undefined;
     const aws = isRecord(provider) ? provider["aws"] : undefined;
@@ -7803,21 +7823,24 @@ function selectedWorkerRuntimeConfig(
 ): JsonObject {
   const provider =
     typeof selectedProvider === "string" ? selectedProvider : undefined;
-  const resolved = resolveCodexProfile(config);
-  resolveNestedConfigPaths(resolved, workingDirectory);
+  const { resolved, structured } = splitCodexConfig(config);
   const providers = resolved["model_providers"];
+  resolveNestedConfigPaths(structured, workingDirectory);
   const providerEnvironment =
     nativeProviderEnvironment ??
     declaredProviderEnvironment(providers, environment);
   // Workers use separate directories; preserve the parent scan's native paths.
   for (const key of [...MODEL_FILE_SETTINGS, "sqlite_home"]) {
-    const file = resolved[key];
+    const file = structured[key];
     if (typeof file === "string") {
-      resolved[key] = resolve(workingDirectory, expandHome(file, environment));
+      structured[key] = resolve(
+        workingDirectory,
+        expandHome(file, environment),
+      );
     }
   }
   return {
-    ...structuredCodexConfig(resolved),
+    ...structured,
     ...(provider === undefined ? {} : { model_provider: provider }),
     ...(Object.keys(providerEnvironment).length === 0
       ? {}
