@@ -3063,6 +3063,31 @@ export async function main(
   const evidenceEnvironment = { environment: dependencies.environment };
   const checkout = (path?: string) =>
     resolveInputPath(path ?? ".", dependencies.currentDirectory());
+  async function scanHistoryPath(requested: string) {
+    let stored = requested;
+    try {
+      stored = await resolveParentTraversal(requested);
+      await realpath(stored);
+      return requested; // Display aliases for checkouts that still exist.
+    } catch {
+      return stored;
+    }
+  }
+  async function scanFindings(target: {
+    repository: string;
+    occurrenceId?: string;
+  }) {
+    const findings = await listRepositoryFindings(
+      dependencies.runWorkbench,
+      target,
+      target.occurrenceId === undefined ? "open" : "all",
+    );
+    if (!findings)
+      throw new CodexSecurityError(
+        "Repository findings are unavailable for the requested checkout.",
+      );
+    return findings;
+  }
   const historyRepository = z
     .string()
     .optional()
@@ -3157,15 +3182,10 @@ export async function main(
           return { kind: "imported", finding, uploads };
         }
       } else {
-        const rows = await listRepositoryFindings(
-          dependencies.runWorkbench,
-          { repository, occurrenceId: id },
-          "all",
-        );
-        if (!rows)
-          throw new CodexSecurityError(
-            "Repository findings are unavailable for the requested checkout.",
-          );
+        const rows = await scanFindings({
+          repository: await scanHistoryPath(repository),
+          occurrenceId: id,
+        });
         const finding = rows.find((row) => row["occurrenceId"] === id);
         if (finding) return { kind: "scan", finding };
       }
@@ -3211,30 +3231,13 @@ export async function main(
     args: z.object({ repository: historyRepository }),
     output: z.record(z.string(), z.unknown()).optional(),
     async run({ args, format }) {
-      const requestedPath = checkout(args.repository);
-      const storedPath = await resolveParentTraversal(requestedPath).catch(
-        () => undefined,
+      const requestedRepository = await scanHistoryPath(
+        checkout(args.repository),
       );
-      const canonicalPath =
-        storedPath === undefined
-          ? undefined
-          : await realpath(storedPath).catch(() => undefined);
-      const requestedRepository =
-        canonicalPath === undefined
-          ? (storedPath ?? requestedPath)
-          : requestedPath;
       const scanned = await history(async () => {
-        const findings = await listRepositoryFindings(
-          dependencies.runWorkbench,
-          {
-            repository: requestedRepository,
-          },
-        );
-        if (findings === undefined) {
-          throw new CodexSecurityError(
-            "Repository findings are unavailable for the requested checkout.",
-          );
-        }
+        const findings = await scanFindings({
+          repository: requestedRepository,
+        });
         let missingRepositoryHistory = false;
         if (findings.length === 0 && useInteractiveHistory(format)) {
           const saved = await dependencies.runWorkbench(
