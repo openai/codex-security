@@ -1206,9 +1206,8 @@ codex-security scan . --diff origin/main --max-time 15
 codex-security scan . --mode deep --max-time 90
 ```
 
-When a scan has a time budget, `scan --dry-run` shows the resolved
-`maxTimeMinutes` and a `timeLimitNote` explaining which work the budget
-covers. This includes the default discovery limit for Deep scans.
+For scans with a time budget, including Deep scans with the default limit,
+`scan --dry-run` shows `maxTimeMinutes` and explains its scope in `timeLimitNote`.
 
 `--max-time` accepts positive fractional **minutes**. Standard scans have no
 time allowance by default. When selected, it is advisory: spend the available

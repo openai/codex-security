@@ -13257,8 +13257,8 @@ async function executeScan(
         ...(effectivePreflight.maxTimeMinutes !== undefined && {
           timeLimitNote:
             effectivePreflight.mode === "deep"
-              ? "Deep Scan stops discovery at the deadline. It can finish merging completed results and writing the report afterward."
-              : "The Standard scan budget is advisory. The scan may finish early and should stop opening investigations at the deadline. It can finish writing the report afterward.",
+              ? "Deep Scan stops discovery at the deadline. Merging completed results and writing the report can continue afterward."
+              : "The Standard scan budget is advisory. Scans may finish early and should stop opening investigations at the deadline. Reporting can continue afterward.",
         }),
         ...(arguments_.projectConfig === undefined
           ? {}
