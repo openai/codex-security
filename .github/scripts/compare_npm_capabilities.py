@@ -506,7 +506,7 @@ def compare(old: dict, new: dict) -> dict:
     }
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("name", help="npm package name")
     parser.add_argument("old_version")
@@ -517,7 +517,7 @@ def main() -> None:
     parser.add_argument(
         "--new-integrity", required=True, help="SRI from the new reviewed lockfile"
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     def inspect(version, integrity):
         return package(download(args.name, version), integrity, args.name, version)

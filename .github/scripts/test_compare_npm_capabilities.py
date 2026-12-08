@@ -11,6 +11,7 @@ import unittest
 import zlib
 from contextlib import redirect_stdout
 from email.message import Message
+from functools import partial
 from http.client import IncompleteRead
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -24,8 +25,8 @@ def sri(data, algorithm="sha512"):
     return algorithm + "-" + base64.b64encode(digest).decode()
 
 
-def record(name, contents=b"", *, mode=0o644, pax=None):
-    member = tarfile.TarInfo(name)
+def record(path, contents=b"", *, mode=0o644, pax=None, root="package"):
+    member = tarfile.TarInfo(f"{root}/{path}")
     member.size = len(contents)
     member.mode = mode
     member.pax_headers = pax or {}
@@ -43,11 +44,12 @@ def edit_header(entry, offset, value):
 
 def manifest(version="1.0.0", root="package", **fields):
     value = {"name": "example", "version": version, **fields}
-    return record(root + "/package.json", json.dumps(value).encode())
+    return record("package.json", json.dumps(value).encode(), root=root)
 
 
-def archive(*entries):
-    return gzip.compress(b"".join(entries) + bytes(1024))
+def archive(*entries, manifest_entry=None, **fields):
+    first = manifest(**fields) if manifest_entry is None else manifest_entry
+    return gzip.compress(first + b"".join(entries) + bytes(1024))
 
 
 def inspect(data, version="1.0.0", name="example"):
@@ -55,8 +57,7 @@ def inspect(data, version="1.0.0", name="example"):
 
 
 def snapshot(files, **fields):
-    members = [record("package/" + path, data) for path, data in files.items()]
-    data = archive(manifest(**fields), *members)
+    data = archive(*(record(path, data) for path, data in files.items()), **fields)
     return inspect(data, name=fields.get("name", "example"))
 
 
@@ -190,14 +191,13 @@ class CapabilityReviewTests(unittest.TestCase):
                 self.assertEqual(hooks.get("install", {}).get("new"), expected)
 
     def test_reports_changes_with_source_locations_and_lifecycle_hooks(self):
-        old = inspect(archive(manifest(), record("package/index.js", b"process.env.A")))
+        old = snapshot({"index.js": b"process.env.A"})
         scripts = {"postinstall": "node setup.js", "prepublish": "build"}
         new = archive(
-            manifest("1.1.0", scripts={**scripts, "test": "tests"}),
-            record(
-                "package/index.js", b"import fs from 'node:fs';\nfetch('/'); fetch('/')"
-            ),
-            record("package/addon.node", b"native", mode=0o755),
+            record("index.js", b"import fs from 'node:fs';\nfetch('/'); fetch('/')"),
+            record("addon.node", b"native", mode=0o755),
+            version="1.1.0",
+            scripts={**scripts, "test": "tests"},
         )
         result = review.compare(old, inspect(new, "1.1.0"))
         hooks = result["manifest_changes"]["lifecycle"]
@@ -217,7 +217,7 @@ class CapabilityReviewTests(unittest.TestCase):
         )
 
     def test_verifies_archive_hash_and_manifest_identity(self):
-        data = archive(manifest())
+        data = archive()
         review.package(data, sri(data, "sha256"), "example", "1.0.0")
         with self.assertRaisesRegex(ValueError, "SRI mismatch"):
             review.package(data + b"x", sri(data), "example", "1.0.0")
@@ -225,7 +225,7 @@ class CapabilityReviewTests(unittest.TestCase):
             review.package(data, sri(data), "other", "1.0.0")
 
     def test_limits_compressed_expanded_and_manifest_bytes(self):
-        data = archive(manifest(), record("package/big.js", b"x" * 50000))
+        data = archive(record("big.js", b"x" * 50000))
         for setting, ceiling in (
             ("MAX_COMPRESSED", 4),
             ("MAX_UNCOMPRESSED", 10000),
@@ -238,8 +238,8 @@ class CapabilityReviewTests(unittest.TestCase):
                 inspect(data)
 
     def test_adjacent_gzip_members_and_invalid_stream_boundaries(self):
-        prefix = gzip.compress(record("package/code.js", b"eval('x')"))
-        tail = archive(manifest())
+        prefix = gzip.compress(record("code.js", b"eval('x')"))
+        tail = archive()
         self.assertIn("code.js", inspect(prefix + tail + bytes(64))["digests"])
         flags = tail[:3] + bytes([tail[3] | 32]) + tail[4:]
         for invalid in (
@@ -252,14 +252,14 @@ class CapabilityReviewTests(unittest.TestCase):
                 inspect(invalid)
 
     def test_rejects_tar_records_hidden_after_terminator_or_bad_checksum(self):
-        hidden = record("package/extra.js", b"eval('hidden')")
-        bad = b"x" + record("package/bad.js")[1:]
+        hidden = record("extra.js", b"eval('hidden')")
+        bad = b"x" + record("bad.js")[1:]
         for separator in (bytes(512), bad, bytes(1024)):
             with self.assertRaisesRegex(ValueError, "terminator|checksum"):
-                inspect(archive(manifest(), separator, hidden))
+                inspect(archive(separator, hidden))
 
     def test_rejects_ambiguous_headers_and_extensions(self):
-        member = record("package/hidden", record("package/extra.js", b"eval('hidden')"))
+        member = record("hidden", record("extra.js", b"eval('hidden')"))
         for offset, value in [
             (0, b"package/hidden/"),
             (0, b"package/\xff"),
@@ -273,19 +273,19 @@ class CapabilityReviewTests(unittest.TestCase):
                 self.subTest(offset=offset, value=value),
                 self.assertRaises(ValueError),
             ):
-                inspect(archive(manifest(), edit_header(member, offset, value)))
+                inspect(archive(edit_header(member, offset, value)))
         for pax in (
             {"GNU.sparse.map": "4194304,0", "GNU.sparse.size": "4194304"},
             {"path": "package/" + "x" * 10000},
         ):
             with self.assertRaisesRegex(ValueError, "extension"):
-                inspect(archive(manifest(), record("package/x.js", pax=pax)))
+                inspect(archive(record("x.js", pax=pax)))
 
     def test_npm_strip_one_root_timestamps_and_large_regular_members(self):
         timestamps = b"15245630055\0" * 2
         data = archive(
-            edit_header(manifest(root="node"), 476, timestamps),
-            record("node/large.bin", bytes(5 * 1024 * 1024)),
+            record("large.bin", bytes(5 * 1024 * 1024), root="node"),
+            manifest_entry=edit_header(manifest(root="node"), 476, timestamps),
         )
         self.assertEqual(set(inspect(data)["digests"]), {"package.json", "large.bin"})
 
@@ -302,58 +302,40 @@ class CapabilityReviewTests(unittest.TestCase):
             ("dir/child.js", "DIR"),
             ("bin/one.js", "BIN/two.js"),
         ]:
-            entries = [record("package/" + path, b"x") for path in paths]
+            entries = [record(path, b"x") for path in paths]
             with self.subTest(paths=paths), self.assertRaises(ValueError):
-                inspect(archive(manifest(), *entries))
+                inspect(archive(*entries))
 
     def test_requires_utf8_json_for_npm_manifest(self):
         text = '{"name":"example","version":"1.0.0"}'
         for value in (text.encode("utf-16"), (text[:-1] + ',"x":NaN}').encode()):
             with self.assertRaises(ValueError):
-                inspect(archive(record("package/package.json", value)))
+                inspect(archive(manifest_entry=record("package.json", value)))
 
     def test_cli_reports_uninspected_on_invalid_manifest_or_incomplete_fetch(self):
-        nested = (
-            b'{"name":"example","version":"1.1.0","bin":'
-            + b"[" * 1500
-            + b"0"
-            + b"]" * 1500
-            + b"}"
-        )
-        old = archive(manifest())
+        deep_array = b"[" * 1500 + b"0" + b"]" * 1500
+        nested = b'{"name":"example","version":"1.1.0","bin":' + deep_array + b"}"
+        old = archive()
+        candidate = partial(archive, version="1.1.0")
+        args = ["example", "1.0.0", "1.1.0", "--old-integrity", sri(old)]
+        tool = record("bin/tool")
         for response in (
-            archive(record("package/package.json", nested)),
-            archive(manifest("1.1.0", bin=[None])),
-            archive(manifest("1.1.0", directories={"bin": "bin\0"})),
-            archive(
-                manifest("1.1.0", bin=[r"tools\."], directories={"bin": "bin"}),
-                record("package/bin/tool"),
-            ),
-            archive(
-                manifest("1.1.0", bin=["tools/__proto__"], directories={"bin": "bin"}),
-                record("package/bin/tool"),
-            ),
-            archive(manifest("1.1.0", bin={"example": {"nested": "value"}})),
+            candidate(manifest_entry=record("package.json", nested)),
+            candidate(bin=[None]),
+            candidate(directories={"bin": "bin\0"}),
+            candidate(tool, bin=[r"tools\."], directories={"bin": "bin"}),
+            candidate(tool, bin=["tools/__proto__"], directories={"bin": "bin"}),
+            candidate(bin={"example": {"nested": "value"}}),
             IncompleteRead(b""),
         ):
-            args = [
-                "compare",
-                "example",
-                "1.0.0",
-                "1.1.0",
-                "--old-integrity",
-                sri(old),
-                "--new-integrity",
-                sri(response if isinstance(response, bytes) else old),
-            ]
+            integrity = sri(response if isinstance(response, bytes) else old)
             output = io.StringIO()
             with (
-                patch("sys.argv", args),
                 patch.object(review, "download", side_effect=[old, response]),
                 redirect_stdout(output),
                 self.assertRaises(SystemExit) as exit_status,
             ):
-                review.main()
+                review.main([*args, "--new-integrity", integrity])
             self.assertEqual(exit_status.exception.code, 1)
             self.assertEqual(json.loads(output.getvalue())["status"], "uninspected")
 
