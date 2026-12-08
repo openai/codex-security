@@ -3070,6 +3070,31 @@ export async function main(
   const evidenceEnvironment = { environment: dependencies.environment };
   const checkout = (path?: string) =>
     resolveInputPath(path ?? ".", dependencies.currentDirectory());
+  async function scanHistoryPath(requested: string) {
+    let stored = requested;
+    try {
+      stored = await resolveParentTraversal(requested);
+      await realpath(stored);
+      return requested; // Display aliases for checkouts that still exist.
+    } catch {
+      return stored;
+    }
+  }
+  async function scanFindings(target: {
+    repository: string;
+    occurrenceId?: string;
+  }) {
+    const findings = await listRepositoryFindings(
+      dependencies.runWorkbench,
+      target,
+      target.occurrenceId === undefined ? "open" : "all",
+    );
+    if (!findings)
+      throw new CodexSecurityError(
+        "Repository findings are unavailable for the requested checkout.",
+      );
+    return findings;
+  }
   const historyRepository = z
     .string()
     .optional()
@@ -3164,15 +3189,10 @@ export async function main(
           return { kind: "imported", finding, uploads };
         }
       } else {
-        const rows = await listRepositoryFindings(
-          dependencies.runWorkbench,
-          { repository, occurrenceId: id },
-          "all",
-        );
-        if (!rows)
-          throw new CodexSecurityError(
-            "Repository findings are unavailable for the requested checkout.",
-          );
+        const rows = await scanFindings({
+          repository: await scanHistoryPath(repository),
+          occurrenceId: id,
+        });
         const finding = rows.find((row) => row["occurrenceId"] === id);
         if (finding) return { kind: "scan", finding };
       }
@@ -3218,30 +3238,13 @@ export async function main(
     args: z.object({ repository: historyRepository }),
     output: z.record(z.string(), z.unknown()).optional(),
     async run({ args, format }) {
-      const requestedPath = checkout(args.repository);
-      const storedPath = await resolveParentTraversal(requestedPath).catch(
-        () => undefined,
+      const requestedRepository = await scanHistoryPath(
+        checkout(args.repository),
       );
-      const canonicalPath =
-        storedPath === undefined
-          ? undefined
-          : await realpath(storedPath).catch(() => undefined);
-      const requestedRepository =
-        canonicalPath === undefined
-          ? (storedPath ?? requestedPath)
-          : requestedPath;
       const scanned = await history(async () => {
-        const findings = await listRepositoryFindings(
-          dependencies.runWorkbench,
-          {
-            repository: requestedRepository,
-          },
-        );
-        if (findings === undefined) {
-          throw new CodexSecurityError(
-            "Repository findings are unavailable for the requested checkout.",
-          );
-        }
+        const findings = await scanFindings({
+          repository: requestedRepository,
+        });
         let missingRepositoryHistory = false;
         if (findings.length === 0 && useInteractiveHistory(format)) {
           const saved = await dependencies.runWorkbench(
@@ -5009,37 +5012,11 @@ export async function main(
       Options extends z.ZodObject,
       Output extends z.ZodType,
     >(
-      name:
-        | "github"
-        | "github-advisories"
-        | "snyk"
-        | "semgrep"
-        | "continuum"
-        | "sonar",
+      name: "github" | "github-advisories" | "snyk" | "semgrep" | "continuum",
       definition: Cli.FileCommand<Args, undefined, Options, Output>,
     ) {
       imports.command(name, definition);
       type CollectorOptions = Parameters<typeof definition.run>[0]["options"];
-      // Sonar already records a reviewed capture and saves the selected versions.
-      // Its dedicated Cloud option belongs only to the original command.
-      if (name === "sonar") {
-        const schema: z.ZodObject = definition.options!;
-        collect.command(name, {
-          ...definition,
-          hint: "Uses the active Sonar CLI login. Preview with --dry-run, then use the returned capture path to confirm that selection locally.",
-          options: schema.omit({ to: true }),
-          examples: definition.examples?.map((example) => ({ ...example })),
-          run: (context) =>
-            definition.run({
-              ...context,
-              options: {
-                ...context.options,
-                to: "local",
-              } as CollectorOptions & { to: "local" },
-            }),
-        });
-        return this;
-      }
       // Keep credentials, selectors, validation and pagination on the same path
       // as the raw collector. Output filtering applies only to the receipt.
       const options = definition.options!.safeExtend({
@@ -5574,8 +5551,11 @@ export async function main(
           ),
         );
       },
-    })
-    .command("sonar", {
+    });
+
+  // Sonar owns its reviewed capture and imports it directly.
+  function sonarCommand(mode: "collect" | "import") {
+    return Cli.command({
       usage: [
         { suffix: "[--sonar-project KEY] [options]" },
         { suffix: "CAPTURE [options]" },
@@ -5586,7 +5566,10 @@ export async function main(
         { options: { sonarProject: "PROJECT_KEY", dryRun: true } },
         { args: { capture: "../reports/sonar.json" } },
       ],
-      hint: "Uses the active sonar CLI login. --to cloud also publishes the locally imported selection to the connected Cloud repository. --dry-run saves a private evidence copy for live and saved inputs and prints its path for confirmation.",
+      hint:
+        mode === "collect"
+          ? "Uses the active Sonar CLI login. Preview with --dry-run, then use the returned capture path to confirm that selection locally."
+          : "Uses the active sonar CLI login. --to cloud also publishes the locally imported selection to the connected Cloud repository. --dry-run saves a private evidence copy for live and saved inputs and prints its path for confirmation.",
       destructive: true,
       args: z.object({
         capture: optionalArgument.describe(
@@ -5609,10 +5592,14 @@ export async function main(
         sourceRepositoryUrl: optionalValue("--source-repository-url").describe(
           "Verified repository URL when Sonar has no SCM binding.",
         ),
-        to: z
-          .enum(["local", "cloud"])
-          .default("local")
-          .describe("Store locally, or also publish to Codex Security Cloud."),
+        ...(mode === "import" && {
+          to: z
+            .enum(["local", "cloud"])
+            .default("local")
+            .describe(
+              "Store locally, or also publish to Codex Security Cloud.",
+            ),
+        }),
         dryRun: optInFlag(
           "Save a private evidence copy and preview the selected findings and destinations.",
         ),
@@ -5648,6 +5635,8 @@ export async function main(
                 exitCode,
               });
             }
+            const to =
+              mode === "import" && options.to === "cloud" ? "cloud" : "local";
             const prepared = await prepareSonarImport(
               {
                 cwd: dependencies.currentDirectory(),
@@ -5657,7 +5646,7 @@ export async function main(
                 pullRequest: options.sonarPullRequest,
                 issueKeys: options.sonarIssue,
                 sourceRepositoryUrl: options.sourceRepositoryUrl,
-                to: options.to,
+                to,
                 dryRun: options.dryRun,
                 yes: options.yes,
               },
@@ -5697,7 +5686,7 @@ export async function main(
                 `Cloud: ${cloud.findings.length} ready, ${cloud.excluded.length} excluded.`,
               );
             }
-            if (options.to === "cloud" && local.read === 0)
+            if (to === "cloud" && local.read === 0)
               note("No Sonar findings to publish to Cloud.");
             if (cloudError)
               note(`Cloud unavailable: ${diagnosticValue(cloudError)}`);
@@ -5795,6 +5784,9 @@ export async function main(
         });
       },
     });
+  }
+  imports.command("sonar", sonarCommand("import"));
+  collect.command("sonar", sonarCommand("collect"));
   const withLoginEnvironment = async (
     run: (
       environment: NodeJS.ProcessEnv & { CODEX_HOME: string },
