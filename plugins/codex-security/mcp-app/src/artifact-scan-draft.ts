@@ -769,32 +769,34 @@ async function preserveScanDraft(
   const currentCheckpointName = scanDraftCheckpointName(input);
   const requiresClosureValidation =
     resolvedDeferred(input.reviewState).length > 0;
-  let previousState: Awaited<ReturnType<typeof readPreviousScanDraft>>;
-  let current: SavedScanDraft[];
-  let archived: SavedScanDraft[];
+  let previousState:
+    Awaited<ReturnType<typeof readPreviousScanDraft>> | { error: unknown };
+  let current: SavedScanDraft[] = [];
+  let archived: SavedScanDraft[] = [];
   try {
-    previousState = await readPreviousScanDraft(context);
-    if (previousState.input && previousState.input.scanId !== input.scanId)
-      throw new Error(
-        "scan checkpoint: saved result belongs to a different scan.",
-      );
     current = await readSavedCheckpoints(
       context,
       "current",
       currentCheckpointName,
     );
     archived = worker ? await readArchivedWorkerCheckpoints(context) : [];
+    previousState = await readPreviousScanDraft(context);
+    if (previousState.input && previousState.input.scanId !== input.scanId)
+      throw new Error(
+        "scan checkpoint: saved result belongs to a different scan.",
+      );
+    const previous = previousState.input;
+    if (previous)
+      current.unshift({
+        input: previous,
+        modifiedMs: previousState.modifiedMs,
+      });
   } catch (error) {
-    // Failed source reads must still preserve valid submitted progress.
-    if (worker && !requiresClosureValidation) {
-      await qualifyWorkerReceipts(context, input);
-      await saveScanDraftCheckpoint(context, input, false);
-    }
-    throw error;
-  }
-  const previous = previousState.input;
-  if (previous) {
-    current.unshift({ input: previous, modifiedMs: previousState.modifiedMs });
+    if (!worker || requiresClosureValidation) throw error;
+    // Recover IDs and receipt owners from readable checkpoints before rethrowing.
+    // Without history leave IDs unassigned so the next write can restore them.
+    input = submitted;
+    previousState = { error };
   }
   current.sort(
     (left, right) =>
@@ -890,6 +892,7 @@ async function preserveScanDraft(
     if (!requiresClosureValidation)
       await saveScanDraftCheckpoint(context, input, false);
   }
+  if ("error" in previousState) throw previousState.error;
   // Older checkpoints can omit IDs already assigned in their published output.
   const hasId = (row: JsonObject) => typeof row.id === "string";
   for (const { reviewState } of sources) {

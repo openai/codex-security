@@ -685,7 +685,15 @@ test("archiving a worker preserves a generated surface ID and its local receipt"
   for (const attempt of ["attempt-01", "attempt-02"]) {
     const archive = path.join(path.dirname(f.workerRoot), "attempts", attempt);
     await archiveDirectory(f.workerRoot, archive);
-    const saved = await f.write(draft([ref], { id: undefined }));
+    const retry = draft([ref], { id: undefined });
+    if (attempt === "attempt-02") {
+      const resultPath = path.join(f.workerRoot, "result.json");
+      await writeFile(resultPath, "{broken");
+      await assert.rejects(f.write(retry), /stored JSON is malformed/);
+      await rm(resultPath);
+      await f.write(workerDraft([]));
+    }
+    const saved = await f.write(retry);
     const rows = saved.reviewState.surfaces;
     assert.equal(rows.length, 1);
     assert.equal(rows[0].id, id);

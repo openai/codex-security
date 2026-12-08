@@ -1335,6 +1335,14 @@ for (const layout of ["standard", "worker"] as const) {
       surfaces: [{ ...surface, id: surfaceId }],
       deferred: [{ ...task, id: taskId }],
     });
+    if (layout === "worker") {
+      const previous = await readFile(f.findingsPath);
+      await writeFile(f.findingsPath, "{broken");
+      await assert.rejects(f.write(retry), /stored JSON is malformed/);
+      await writeFile(f.findingsPath, previous);
+      const recovered = await f.writeReviewState({});
+      assert.deepEqual(recovered.reviewState, initial.reviewState);
+    }
     const saved = await f.write(retry);
     assert.deepEqual(saved.reviewState, initial.reviewState);
     const receipt = draftApi.scanDraftToolResponse(saved, retry);
