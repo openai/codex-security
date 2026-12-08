@@ -2039,22 +2039,20 @@ def test_saved_worker_usage_recovers_after_receipt_directory_failure(deep, block
     retry = deep.fail("--cost-json", json.dumps({"usage": usage}))["scan"]["usage"]
     assert retry["coverageScope"] == ["thread:scan-parent", "worker-receipts"]
     assert retry["coverage"] == "partial"
+
+    receipt = deep.receipt("worker", _tokens(100))
+    receipt.write_text("[" * 10_000 + "]" * 10_000)
+    unreadable = deep.fail()["scan"]["usage"]
+    assert unreadable["coverage"] == "partial"
+    assert unreadable["totalTokens"] == 12
+    assert unreadable["coverageScope"] == ["thread:scan-parent", f"worker-attempt:{receipt.stem}"]
+
     deep.receipt("worker", _tokens(100))
     deep.write_rollout("worker", [_token_event(deep.started_at, 100)], parent="scan-parent")
     recovered = deep.fail()["scan"]["usage"]
     assert recovered["coverage"] == "complete"
     assert recovered["totalTokens"] == 112
     assert "worker-receipts" not in recovered["coverageScope"]
-
-
-def test_nested_invalid_receipt_preserves_measured_parent_usage(deep) -> None:
-    path = deep.receipt("worker", _tokens(1))
-    path.write_text("[" * 10_000 + "]" * 10_000)
-    deep.write_parent_rollout([_token_event(deep.started_at, 10, 2)])
-    usage = deep.fail()["scan"]["usage"]
-    assert usage["coverage"] == "partial"
-    assert usage["totalTokens"] == 12
-    assert usage["coverageScope"] == ["thread:scan-parent", f"worker-attempt:{path.stem}"]
 
 
 def test_cumulative_worker_receipts_count_once_without_native_database(deep):
