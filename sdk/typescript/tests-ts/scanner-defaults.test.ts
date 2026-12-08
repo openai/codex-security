@@ -13,6 +13,7 @@ import { importedAlert } from "./support/github-import-fixtures.js";
 import { semgrepSarif } from "./support/semgrep-import-fixtures.js";
 import { sonarCapture } from "./support/sonar-import-fixtures.js";
 import { snykRestFixture } from "./support/snyk-rest-fixtures.js";
+import { trivyReport } from "./support/trivy-import-fixtures.js";
 import { continuumIssueExport } from "./support/continuum-import-fixtures.js";
 
 const remote = "https://github.com/example/project";
@@ -92,16 +93,17 @@ test("saved collector scopes use the same source on replay and change across pro
   const snyk = await f.resolve("snyk");
   await f.write(snykRestFixture("code"));
   expect((await f.resolve("snyk")).sourceKey).not.toBe(snyk.sourceKey);
+  const url = "https://git.example.test/Example/Project";
   const semgrep = (ref: string) => ({
     format: "semgrep-platform-selection/v1",
     deployment: "demo",
-    project: { id: "10", name: "example/project", url: remote },
+    project: { id: "10", name: "Example/Project", url },
     ref,
     product: "sast",
     findings: [
       JSON.stringify({
         ref,
-        repository: { url: remote },
+        repository: { url: url.toLowerCase() },
         rule: { name: "demo.rule" },
         id: 123,
       }),
@@ -109,6 +111,12 @@ test("saved collector scopes use the same source on replay and change across pro
   });
   await f.write(semgrep("refs/heads/main"));
   const key = (await f.resolve("semgrep")).sourceKey;
+  expect(key).toBe(
+    stableId("semgrep-platform", ["demo", "10", "refs/heads/main", "sast"]),
+  );
+  expect(
+    (await f.resolve("semgrep", { sourceKey: "override" })).sourceKey,
+  ).toBe("override");
   await f.write(semgrep("refs/heads/topic"));
   expect((await f.resolve("semgrep")).sourceKey).not.toBe(key);
   await f.write({ ...continuumIssueExport(), sourceRepositoryUrl: remote });
@@ -117,15 +125,11 @@ test("saved collector scopes use the same source on replay and change across pro
 
 test("Trivy requires a corroborated repository scan or an explicit scan root", async () => {
   await using f = await fixture();
-  const report = {
-    SchemaVersion: 2,
-    ArtifactType: "repository",
-    ArtifactName: remote,
-    Metadata: { RepoURL: remote, Branch: "main" },
-    Results: [],
-  };
-  await f.write(report);
+  const report = { ...trivyReport(), ArtifactName: remote };
+  await f.write({ ...report, Results: [] });
   const key = (await f.resolve("trivy")).sourceKey;
+  await f.write(report);
+  expect((await f.resolve("trivy")).sourceKey).toBe(key);
   await f.write({ ...report, ArtifactType: "filesystem" });
   await expect(f.resolve("trivy")).rejects.toThrow("--trivy-scan-root");
   expect((await f.resolve("trivy", { trivyScanRoot: "." })).sourceKey).toBe(
