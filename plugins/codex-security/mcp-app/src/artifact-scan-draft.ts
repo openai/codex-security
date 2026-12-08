@@ -762,7 +762,10 @@ async function preserveScanDraft(
   submitted: ScanDraftInput,
 ) {
   const worker = context.layout === "worker";
-  let input = assignCoverageIds(submitted);
+  const workerPrefix = worker
+    ? `artifacts/deep_discovery/workers/${basename(dirname(context.root))}/`
+    : undefined;
+  let input = assignCoverageIds(submitted, undefined, workerPrefix);
   requireFiniteNumbers(input);
   if (worker) validateWorkerReport(input);
   const warnings: string[] = [];
@@ -809,10 +812,8 @@ async function preserveScanDraft(
     surfaces: sources.flatMap(({ reviewState }) => reviewState.surfaces),
     deferred: sources.flatMap(({ reviewState }) => reviewState.deferred),
   };
-  const workerPrefix = `artifacts/deep_discovery/workers/${basename(dirname(context.root))}/`;
-  const activePrefix = `${workerPrefix}output/`;
   const observation = sources.length
-    ? assignCoverageIds(submitted, saved, worker ? workerPrefix : undefined)
+    ? assignCoverageIds(submitted, saved, workerPrefix)
     : input;
   input = observation;
   let result = structuredClone(input);
@@ -821,9 +822,10 @@ async function preserveScanDraft(
     { context: ArtifactContext; components: string[] }
   >();
   const copiedArchiveRefs = new Map<string, string>();
-  const archivePrefix = `${workerPrefix}attempts/`;
   const scanRoot = dirname(dirname(dirname(dirname(dirname(context.root)))));
   for (const source of archived) {
+    const activePrefix = `${workerPrefix}output/`;
+    const archivePrefix = `${workerPrefix}attempts/`;
     for (const row of source.input.reviewState.surfaces as JsonObject[]) {
       if (!Array.isArray(row.receiptRefs)) continue;
       const shared = isObject(row.provenance)
@@ -903,7 +905,7 @@ async function preserveScanDraft(
       saved.surfaces,
       (row) => ({ ...row, receiptRefs: row.receiptRefs ?? [] }),
     );
-    const normalizedSurfaces = normalizeSurfaces(surfaces);
+    const normalizedSurfaces = normalizeSurfaces(surfaces, [], workerPrefix);
     // Retain explicit duplicate IDs so closure checks can still detect ambiguity.
     reviewState.surfaces = surfaces.map((row, index) =>
       hasId(row) ? row : normalizedSurfaces[index]!,
@@ -3208,14 +3210,15 @@ function coverageIdAllocator(
         historical.set(signature, ids);
       }
     }
-    const ids = historical?.get(key(row));
+    const signature = key(row);
+    const ids = historical?.get(signature);
     if (ids) {
       for (const id of ids) {
         ids.delete(id);
         if (!taken(id)) return id;
       }
     }
-    return `${type}-${sha256Text(canonicalJson(row)).slice(0, 16)}`;
+    return `${type}-${sha256Text(signature).slice(0, 16)}`;
   };
   return (row: JsonObject, supplied: unknown) => {
     const preferred = typeof supplied === "string" ? supplied : undefined;

@@ -477,6 +477,21 @@ test("losing a local receipt cannot silently approve a review using unrelated sh
   );
 });
 
+test("retrying a fresh worker draft after a malformed result keeps one follow-up", async () => {
+  const f = await fixture();
+  const ref = "artifacts/api.md";
+  await receipt(f.workerRoot, ref, "Worker evidence");
+  const input = draft([ref], { id: undefined, disposition: "needs_follow_up" });
+  const resultPath = path.join(f.workerRoot, "result.json");
+  await writeFile(resultPath, "{broken");
+  await assert.rejects(f.write(input), /stored JSON is malformed/);
+  await rm(resultPath);
+
+  const { reviewState } = await f.write(input);
+  assert.equal(reviewState.surfaces.length, 1);
+  assert.deepEqual(reviewState.surfaces[0].receiptRefs, [`${f.prefix}/${ref}`]);
+});
+
 test("a draft preserved after a malformed result keeps its local receipt after loss", async () => {
   const f = await fixture();
   const ref = "artifacts/evidence.txt";
