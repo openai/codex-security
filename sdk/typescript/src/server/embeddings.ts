@@ -1,7 +1,7 @@
 import { errorMessage } from "../errors.js";
 import type { Finding } from "../models.js";
 import { VERSION } from "../version.js";
-import { createEmbeddingEncoder } from "./embedding-tokenizer.js";
+import { encodeEmbedding } from "./embedding-tokenizer.js";
 import { FindingsError } from "./errors.js";
 import type { FindingEmbedding } from "./storage.js";
 
@@ -38,8 +38,6 @@ interface Chunk {
 }
 
 export class OpenAiFindingEmbedder implements FindingEmbedder {
-  private readonly encode = createEmbeddingEncoder();
-
   constructor(
     private readonly apiKey:
       string | (() => string | Promise<string>) | undefined,
@@ -67,7 +65,7 @@ export class OpenAiFindingEmbedder implements FindingEmbedder {
     let chunks: Chunk[] = [];
     let requestTokens = 0;
     for (const [findingIndex, finding] of findings.entries()) {
-      const tokens = this.encode(JSON.stringify(finding));
+      const tokens = encodeEmbedding(JSON.stringify(finding));
       for (let start = 0; start < tokens.length; start += MAX_INPUT_TOKENS) {
         const chunk = tokens.slice(start, start + MAX_INPUT_TOKENS);
         if (

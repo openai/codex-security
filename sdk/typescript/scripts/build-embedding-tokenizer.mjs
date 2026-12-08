@@ -1,8 +1,7 @@
 import { build } from "esbuild";
 import { valid } from "semver";
-import { execFileSync } from "node:child_process";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 
 const output = "dist/server/embedding-tokenizer";
 const bundle = await build({
@@ -14,7 +13,6 @@ const bundle = await build({
   sourcemap: true,
   sourcesContent: false,
   metafile: true,
-  write: false,
 });
 
 // Inventory the modules actually included. pnpm can nest multiple node_modules
@@ -48,15 +46,6 @@ if (required.size) {
     `Missing tokenizer bundle inputs: ${[...required].join(", ")}.`,
   );
 }
-// The SDK build cleans dist and tsc emits an unbundled tokenizer at the same path.
-if (process.argv.includes("--compile-sdk")) {
-  execFileSync(process.execPath, ["--run", "build:typescript"], {
-    stdio: "inherit",
-  });
-}
-await mkdir(dirname(output), { recursive: true });
-for (const file of bundle.outputFiles)
-  await writeFile(file.path, file.contents);
 await writeFile(
   output + ".cdx.json",
   JSON.stringify(

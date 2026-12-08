@@ -1,22 +1,26 @@
-import { copyFile, readFile, symlink } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { expect, test } from "bun:test";
-import { runCommand, writeSource } from "./support/shell.js";
-import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
-test("the SDK build preserves tokenizer outputs when inventory validation fails", async () => {
-  await using fixture = await scopedTemporaryDirectory("embedding-tokenizer-");
-  const cwd = fixture.path;
-  writeSource(cwd, "src/server/embedding-tokenizer.ts", "export {};");
-  const bundle = "dist/server/embedding-tokenizer.js";
-  writeSource(cwd, bundle, "previous build");
-  const sdk = join(import.meta.dirname, "..");
-  for (const file of ["package.json", "tsconfig.json", "tsconfig.build.json"])
-    await copyFile(join(sdk, file), join(cwd, file));
-  for (const dir of ["scripts", "node_modules"])
-    await symlink(join(sdk, dir), join(cwd, dir), "junction");
-  const result = await runCommand("node", ["--run", "build"], { cwd });
-  expect(result.status).toBe(1);
-  expect(result.stderr).toContain("Missing tokenizer bundle inputs");
-  expect(await readFile(join(cwd, bundle), "utf8")).toBe("previous build");
+test("rejects a tokenizer build with no inventoried packages", async () => {
+  const root = await mkdtemp(join(tmpdir(), "embedding-tokenizer-"));
+  try {
+    await mkdir(join(root, "src/server"), { recursive: true });
+    await writeFile(
+      join(root, "src/server/embedding-tokenizer.ts"),
+      "export {};",
+    );
+    const build = fileURLToPath(
+      new URL("../scripts/build-embedding-tokenizer.mjs", import.meta.url),
+    );
+    await expect(
+      promisify(execFile)("node", [build], { cwd: root }),
+    ).rejects.toThrow("Missing tokenizer bundle inputs");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

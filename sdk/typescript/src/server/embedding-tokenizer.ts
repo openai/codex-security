@@ -25,7 +25,9 @@
 import { Tiktoken } from "js-tiktoken/lite";
 import cl100kBase from "js-tiktoken/ranks/cl100k_base";
 
-export function createEmbeddingEncoder(): (text: string) => number[] {
-  const encoding = new Tiktoken(cl100kBase);
-  return (text) => encoding.encode(text, [], []);
+let encoding: Tiktoken | undefined;
+
+export function encodeEmbedding(text: string): number[] {
+  encoding ??= new Tiktoken(cl100kBase);
+  return encoding.encode(text, [], []);
 }
