@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer";
 import { notify } from "./value.js";
 import { execFile as execFileCallback } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -2587,18 +2588,6 @@ async function checkoutRevision(
       const symlinks =
         (await git("config", "--bool", "core.symlinks").catch(allowMissing)) !==
         "false";
-      const comparisonPath = (name: string) =>
-        ignoreCase ? name.toLowerCase() : name;
-      const unicodeCandidates = (names: Iterable<string>) => {
-        const candidates = new Map<string, string[]>();
-        for (const name of names) {
-          const key = comparisonPath(name).normalize("NFC");
-          const matches = candidates.get(key);
-          if (matches) matches.push(name);
-          else candidates.set(key, [name]);
-        }
-        return candidates;
-      };
       const pathAliases = new Map<string, Promise<boolean>>();
       const sameFilesystemPath = (tracked: string, requested: string) => {
         const key = JSON.stringify([tracked, requested]);
@@ -2610,17 +2599,17 @@ async function checkoutRevision(
         return result;
       };
       const tree = await gitOutput(["ls-tree", "-r", "-z", task.revision]);
-      const links = new Map<string, string>();
-      const unicodeLinkNames: string[] = [];
+      const linkNames: string[] = [];
       for (const row of tree.toString("latin1").split("\0")) {
         if (!symlinks || !row.startsWith("120000 ")) continue;
         const bytes = Buffer.from(row.slice(row.indexOf("\t") + 1), "latin1");
-        const name = bytes.toString("utf8");
-        const key = comparisonPath(name);
-        if (!links.has(key)) links.set(key, name);
-        if (Buffer.from(name).equals(bytes)) unicodeLinkNames.push(name);
+        if (isUtf8(bytes)) linkNames.push(bytes.toString());
       }
-      const unicodeLinks = unicodeCandidates(unicodeLinkNames);
+      const findLink = retainedNameLookup(
+        linkNames,
+        ignoreCase,
+        sameFilesystemPath,
+      );
       const aliases = new Set<string>();
       const requiredDirectories = new Set<string>();
       const canonicalTrackedPath = async (
@@ -2664,17 +2653,7 @@ async function checkoutRevision(
               : canonicalTrackedPath(candidate, visited);
           }
           const requestedName = relative(path, ancestor).split(sep).join("/");
-          const key = comparisonPath(requestedName);
-          let name = links.get(key);
-          if (name === undefined) {
-            for (const candidate of unicodeLinks.get(key.normalize("NFC")) ??
-              []) {
-              if (await sameFilesystemPath(candidate, requestedName)) {
-                name = candidate;
-                break;
-              }
-            }
-          }
+          const name = await findLink(requestedName);
           if (name !== undefined) {
             if (visited.has(name))
               throw new Error(
@@ -2713,17 +2692,11 @@ async function checkoutRevision(
           selectedPaths.add(selected.split(sep).join("/") || ".");
       }
       const restoreAll = selectedPaths.has(".");
-      // Latin-1 gives each raw Git byte a distinct key on case-sensitive filesystems.
-      const scopeKey = (bytes: Buffer) =>
-        ignoreCase
-          ? bytes.toString("utf8").toLowerCase()
-          : bytes.toString("latin1");
-      const scopes = new Set(
-        [...selectedPaths, ...aliases].map((name) =>
-          scopeKey(Buffer.from(name)),
-        ),
+      const findScope = retainedNameLookup(
+        [...selectedPaths, ...aliases],
+        ignoreCase,
+        (selected, tracked) => sameFilesystemPath(tracked, selected),
       );
-      const unicodeScopes = unicodeCandidates([...selectedPaths, ...aliases]);
       const selectedForRestore = async (name: Buffer) => {
         if (restoreAll) return true;
         for (
@@ -2732,13 +2705,13 @@ async function checkoutRevision(
           end = name.lastIndexOf(47, end - 1)
         ) {
           const prefix = name.subarray(0, end);
-          if (scopes.has(scopeKey(prefix))) return true;
-          const decoded = prefix.toString("utf8");
-          if (!Buffer.from(decoded).equals(prefix)) continue;
-          const key = comparisonPath(decoded).normalize("NFC");
-          for (const candidate of unicodeScopes.get(key) ?? []) {
-            if (await sameFilesystemPath(decoded, candidate)) return true;
-          }
+          // A raw Git name can fall within a selected directory. Compare only
+          // prefixes representable by the UTF-8 scope in the campaign request.
+          if (
+            isUtf8(prefix) &&
+            (await findScope(prefix.toString())) !== undefined
+          )
+            return true;
         }
         return false;
       };
@@ -2794,6 +2767,25 @@ async function checkoutRevision(
     if (createdHead) await rm(join(gitDirectory, "HEAD"), { force: true });
     throw error;
   }
+}
+
+function retainedNameLookup(
+  names: readonly string[],
+  ignoreCase: boolean,
+  samePath: (candidate: string, requested: string) => Promise<boolean>,
+) {
+  const spelling = (name: string) => (ignoreCase ? name.toLowerCase() : name);
+  const index = Map.groupBy(names, (name) => spelling(name).normalize("NFC"));
+  return async (requested: string) => {
+    const key = spelling(requested);
+    const candidates = index.get(key.normalize("NFC"));
+    if (!candidates) return undefined;
+    const exact = candidates.find((candidate) => spelling(candidate) === key);
+    if (exact !== undefined) return exact;
+    for (const candidate of candidates)
+      if (await samePath(candidate, requested)) return candidate;
+    return undefined;
+  };
 }
 
 async function retainedPathAliases(

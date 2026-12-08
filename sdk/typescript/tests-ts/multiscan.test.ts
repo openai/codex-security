@@ -2459,21 +2459,31 @@ test("final native recovery restores a locally pinned commit with an unavailable
 });
 
 (process.platform === "darwin" ? test.skip : testPosix)(
-  "final native recovery forwards non-UTF-8 deleted filenames as raw bytes",
+  "restores opaque Git names only within the selected directory",
   async () => {
     const paths = await fixture();
     const source = await repository(paths.root, "byte-path-source");
-    const suffix = Buffer.from([
-      0x62, 0x79, 0x74, 0x65, 0x2d, 0xff, 0x2e, 0x74, 0x78, 0x74,
-    ]);
-    const bytePath = (root: string) =>
-      Buffer.concat([Buffer.from(join(root, "src") + sep), suffix]);
-    await writeFile(bytePath(source.path), "Synthetic bytes.\n");
-    await pinRecoveryTask(paths, source, "Byte-valued tracked path", "src");
+    const selected = "src/byte-\ufffd";
+    const bytePath = (root: string, directory: string) =>
+      Buffer.concat([
+        Buffer.from(join(root, directory, "byte-")),
+        Buffer.from([0xff]),
+      ]);
+    await mkdir(join(source.path, selected));
+    await writeFile(bytePath(source.path, selected), "included");
+    await symlink("app.ts", bytePath(source.path, "src"));
+    await pinRecoveryTask(paths, source, "Byte-valued tracked paths", selected);
     const campaign = await completedCampaign(paths);
-    await cloneWithoutScope(paths, source);
+    const checkout = await cloneWithoutScope(paths, source);
+    git(checkout, "config", "core.ignorecase", "true");
 
     await campaign.expectReused();
+    expect(await readFile(bytePath(checkout, selected), "utf8")).toBe(
+      "included",
+    );
+    await expect(lstat(bytePath(checkout, "src"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
   },
 );
 
