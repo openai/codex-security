@@ -237,10 +237,10 @@ def _preview_evidence_rows(primary: Any, alias: Any) -> Iterator[dict[str, Any]]
         key = item.get("id")
         if not isinstance(key, str) or not key.strip() or key in seen:
             continue
-        code = bounded_json_text(item["code"], FINDING_CODE_EVIDENCE_SNIPPET_BYTES)
-        if len(seen) >= FINDING_CODE_EVIDENCE_RESERVED_ROWS and code != item["code"]:
-            return
         seen.add(key)
+        code = bounded_json_text(item["code"], FINDING_CODE_EVIDENCE_SNIPPET_BYTES)
+        if len(seen) > FINDING_CODE_EVIDENCE_RESERVED_ROWS and code != item["code"]:
+            continue
         evidence = {**item, "code": code}
         for field in ("explanation", "label", "language", "path", "role"):
             text = evidence.get(field)
