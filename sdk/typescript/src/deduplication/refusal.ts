@@ -11,13 +11,9 @@ export function isReviewRefusal(
       codexErrorInfo === "misalignmentPolicyViolation"
     );
 
-  const text = message.trim();
-  const reason = text.replace(/^Error running remote compact task: /u, "");
-  if (
-    reason === "This content was flagged for possible biological risk." ||
-    reason === "The input was rejected by the content policy."
-  )
-    return true;
+  const text = message
+    .trim()
+    .replace(/^Error running remote compact task: /u, "");
   const policyRefusal =
     /\b(?:cybersecurity|cyber|content|safety)[ _-]*policy\s*:\s*(?:(?:this|the|your)\s+)?(?:request|review)\s+(?:(?:is|was|has been)\s+)?(?:refused|blocked)\b([\s\S]*)$/iu.exec(
       text,
@@ -30,6 +26,8 @@ export function isReviewRefusal(
     );
   }
   return [
+    /^This content was flagged for possible biological risk\.$/u,
+    /^The input was rejected by the content policy\.$/u,
     /\bflagged for possible cybersecurity risk\b/iu,
     /\bflagged for potentially high-risk cyber activity\b/iu,
     /\bcyber[_\s-]?policy\b/iu,

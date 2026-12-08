@@ -984,6 +984,7 @@ test.each([
   "Request blocked by a safety policy violation.",
   "Safety policy violation",
   "Content policy refusal",
+  "Error running remote compact task: Content policy violation",
   "The review has been blocked under the safety policy.",
   "This request was refused under the safety policy",
   "Request flagged for potentially high-risk cyber activity.",
