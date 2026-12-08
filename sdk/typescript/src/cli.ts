@@ -6841,7 +6841,6 @@ export async function main(
                         signal: controller.signal,
                       });
                       return {
-                        alreadyCompleted: true,
                         manifest: contract.manifest,
                         findings: contract.findings,
                         cost:

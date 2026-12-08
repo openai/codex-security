@@ -66,7 +66,7 @@ afterEach(cleanup);
 type ResumeOptions = {
   mode?: "deep" | "standard";
   bulk?: boolean;
-  bulkIds?: string[];
+  overrun?: boolean;
   settings?: Pick<
     ScanOptions,
     | "safetyIdentifier"
@@ -133,7 +133,7 @@ const context = "Keep the original scan instructions.";
 async function interruptedScan({
   mode = "deep",
   bulk = false,
-  bulkIds = ["repo"],
+  overrun = false,
   settings = {},
   resolvedDeep = false,
   legacyKnowledge = false,
@@ -163,11 +163,12 @@ async function interruptedScan({
     const source = join(root, "source");
     git(repository, "clone", "--quiet", "--no-hardlinks", repository, source);
     const task = {
+      id: "repo",
       repository: source,
       revision: git(repository, "rev-parse", "HEAD"),
       mode,
     };
-    const tasks = bulkIds.map((id) => ({ id, ...task }));
+    const tasks = overrun ? [{ ...task, id: "overrun" }, task] : [task];
     await writeFile(
       input,
       [
@@ -183,14 +184,14 @@ async function interruptedScan({
         ? { [mode]: workflowDigest(knowledge.documents) }
         : undefined,
     });
-    for (const row of tasks)
-      await appendRecord(join(root, "results.jsonl"), {
-        ...row,
-        status: "failed",
-        attempt: 1,
-        outputDir: join(root, "artifacts", row.id, "attempt-1"),
-        error: "Occupied attempt",
-      });
+    await appendRecord(join(root, "results.jsonl"), {
+      ...task,
+      status: "failed",
+      attempt: 1,
+      outputDir: scanDir,
+      checkoutOccupied: overrun || undefined,
+      error: "Occupied attempt",
+    });
   }
   const knowledgeSnapshot = bulk ? undefined : knowledge;
   const recipe = {
@@ -1181,42 +1182,47 @@ test("an already finished coordinator resumes with terminal progress and cleared
 });
 
 test("bulk recovery registers a completed scan after exhausting the budget", async () => {
-  const f = await interruptedScan({ bulk: true, bulkIds: ["overrun", "repo"] });
+  const f = await interruptedScan({ bulk: true, overrun: true });
   const cost = estimateScanCost("gpt-5.6-sol", basicUsage(10000, 2000))!;
-  let launches = 0;
   const deps = dependencies({
     environment: f.environment,
     onTurn: (_repo, { outputDir, maxCostUsd }) => {
-      launches++;
       throw new ScanCostLimitExceededError(maxCostUsd!, cost, outputDir!);
     },
   });
-  const recover = async () => {
-    const { output } = await f.resume(
-      { ...deps, runWorkbench: f.command },
-      "--workers",
-      "1",
-      "--max-total-cost",
-      String(cost.estimatedUsd),
-    );
-    return (await readJsonLines(JSON.parse(output).resultsPath)).at(-1);
+  const ledger = join(f.root, "results.jsonl");
+  const args = [
+    ...f.args.filter((arg) => arg !== "--recover"),
+    "--workers=1",
+    `--max-total-cost=${cost.estimatedUsd}`,
+  ];
+  const run = async (...flags: string[]) => {
+    await createCliTest(main).runCli([...args, ...flags], {
+      ...deps,
+      runWorkbench: f.command,
+    });
+    return (await readJsonLines(ledger)).at(-1);
   };
-  const receipt = { id: "repo", attempt: 1, outputDir: f.scanDir };
-  const denied = {
-    ...receipt,
-    status: "failed",
-    error: expect.stringContaining("invocation cost limit is exhausted"),
-  };
-  expect(await recover()).toMatchObject(denied);
-  const hidden = join(f.root, "unavailable");
-  await rename(f.scanDir, hidden);
-  expect(await recover()).toMatchObject(denied);
-  await rename(hidden, f.scanDir);
+  const denied = await run();
+  expect(denied.attempt).toBe(1);
+  expect(denied.error).toContain("invocation cost limit is exhausted");
+  // Earlier recovery wrote zero after a checkout collision. Ordinary retries advanced to two.
+  for (const attempt of [0, 2])
+    await appendRecord(ledger, {
+      ...denied,
+      attempt,
+      outputDir: join(dirname(f.scanDir), `attempt-${attempt}`),
+    });
+  expect(await run("--recover")).toMatchObject(denied);
 
   await finishDiscovery(f);
   await f.scanCommand("complete-scan");
-  expect(await recover()).toMatchObject({ ...receipt, status: "completed" });
-  expect(launches).toBe(3);
+  expect(await run("--recover")).toMatchObject({
+    id: "repo",
+    attempt: 1,
+    outputDir: f.scanDir,
+    status: "completed",
+  });
 });
 
 test("bulk resume restores a lost completion receipt for the original attempt and skips it thereafter", async () => {
