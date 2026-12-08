@@ -499,6 +499,7 @@ describe("saved scan logs", () => {
     // The window descriptor makes the portable decoder throw an uncoded RangeError.
     await writeFile(owner + ".zst", Buffer.from("28b52ffd00a8", "hex"));
     expect(await read()).toEqual(complete);
+    await expect(findScanSession(home, "missing")).rejects.toThrow(RangeError);
     await writeFile(owner + ".zst", frame.subarray(0, 6));
     expect(await read()).toEqual(complete);
     expect((await findScanSession(home, "worker"))?.threadId).toBe("worker");
