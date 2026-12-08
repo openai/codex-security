@@ -19,8 +19,8 @@ function eventContext(head = 'a'.repeat(40), eventName = 'pull_request', base = 
   };
 }
 
-async function fixture(t: TestContext) {
-  const path = await testDirectory(t);
+async function fixture(t: TestContext, name = '') {
+  const path = join(await testDirectory(t), name);
   const run = await initGitFixture(path);
   run('remote','add','origin','https://github.com/example/repo.git');
   await mkdir(join(path,'src')); await writeFile(join(path,'src/app.ts'),'export const n = 1;\n');
@@ -82,18 +82,19 @@ test('target resolution checks the configured SSH origin against the triggering 
 });
 test('every origin URL must identify the same repository', async t => {
   const f = await fixture(t);
-  f.run('remote', 'set-url', '--add', 'origin', 'git@github.com:example/repo.git');
-  assert.equal((await resolveTarget(f.inputs(), f.event(f.base))).scannedSha, f.base);
-  f.run('remote', 'set-url', '--add', 'origin', 'https://github.com/example/other.git');
-  f.run('remote', 'set-url', '--add', 'origin', 'ssh://git@github.com/example/repo.git');
-  await assert.rejects(resolveTarget(f.inputs(), f.event(f.base)), /origin does not match/);
-  f.run('config', '--add', 'remote.origin.url', '');
+  const add = (url: string) => f.run('config', '--add', 'remote.origin.url', url);
+  const target = () => resolveTarget(f.inputs(), f.event(f.base));
   const current = 'git@github.com:example/repo.git';
-  f.run('config', '--add', 'remote.origin.url', current);
-  const target = resolveTarget(f.inputs(), f.event(f.base));
+  add(current);
+  assert.equal((await target()).scannedSha, f.base);
+  add('https://github.com/example/other.git');
+  add('ssh://git@github.com/example/repo.git');
+  await assert.rejects(target(), /origin does not match/);
+  add('');
+  add(current);
   if (f.run('remote', 'get-url', '--all', 'origin') === current)
-    assert.equal((await target).scannedSha, f.base);
-  else await assert.rejects(target, /origin does not match/);
+    assert.equal((await target()).scannedSha, f.base);
+  else await assert.rejects(target(), /origin does not match/);
 });
 test('checkout roots follow filesystem paths and retain trailing spaces', async t => {
   const f = await fixture(t);
@@ -109,22 +110,15 @@ test('checkout roots follow filesystem paths and retain trailing spaces', async 
   }
 });
 test('checkout aliases and Git worktrees reject a raw-byte sibling', {skip: process.platform !== 'linux'}, async t => {
-  const workspace = await testDirectory(t);
-  const checkout = join(workspace, '\uFFFD');
-  await mkdir(checkout);
-  const run = await initGitFixture(checkout);
-  run('remote', 'add', 'origin', 'https://github.com/example/repo.git');
-  run('commit', '--allow-empty', '-m', 'base');
-  const event = eventContext(run('rev-parse', 'HEAD'), 'schedule');
-  const select = (path: string) => resolveTarget(parseInputs(() => '', path), event);
-
+  const f = await fixture(t, '\uFFFD');
+  const workspace = dirname(f.path);
   const raw = Buffer.concat([Buffer.from(workspace + '/'), Buffer.from([0xff])]);
   const alias = join(workspace, 'selected');
   await mkdir(raw);
   await symlink(raw, alias);
-  await assert.rejects(select(alias), /UTF-8/);
-  await appendFile(join(checkout, '.git', 'config'), Buffer.concat([Buffer.from('[core]\nworktree = '), raw, Buffer.from('\n')]));
-  await assert.rejects(select(checkout), /checkout root/);
+  await assert.rejects(resolveTarget(f.inputs({repository: alias}), f.event(f.base)), /UTF-8/);
+  await appendFile(join(f.path, '.git', 'config'), Buffer.concat([Buffer.from('[core]\nworktree = '), raw, Buffer.from('\n')]));
+  await assert.rejects(resolveTarget(f.inputs(), f.event(f.base)), /checkout root/);
 });
 test('origins must match the event host, SSH endpoint and literal repository path', () => {
   for (const origin of ['https://ssh.github.com/example/repo.git', 'ssh://git@ssh.github.com:22/example/repo.git',

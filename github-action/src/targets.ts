@@ -111,15 +111,12 @@ export async function resolveTarget(inputs: Inputs, event: EventContext): Promis
   if (configKeys.some(key => /^credential\.|^http\..*extraheader$|^include\.path$|^includeif\..*\.path$|^core\.sshcommand$|^url\..*\.insteadof$/.test(key)))
     throw new Error('The checkout retains Git authentication or external configuration. Use actions/checkout with persist-credentials: false and a dedicated clean job. Credential values have not been printed.');
   // Git fetch uses the first URL; config --get returns only the last one.
-  let origins = (await git(repository, ['config', '--no-includes', '--null', '--get-all', 'remote.origin.url'])).slice(0, -1).split('\0');
-  const reset = origins.lastIndexOf('');
-  if (reset >= 0) {
-    // Use the suffix only if this Git version treats the empty entry as a reset.
-    const current = origins.slice(reset + 1);
-    const effective = await git(repository, ['remote', 'get-url', '--all', 'origin']);
-    if (current.length && effective === current.join('\n') + '\n') origins = current;
-  }
-  if (!origins.every(url => originMatches(url, event.repository, event.serverUrl)))
+  const configured = (await git(repository, ['config', '--no-includes', '--null', '--get-all', 'remote.origin.url'])).slice(0, -1).split('\0');
+  const reset = configured.lastIndexOf('');
+  const origins = configured.slice(reset + 1);
+  // Older Git versions keep earlier URLs after an empty entry. Check which URLs Git will use.
+  const validReset = reset < 0 || await git(repository, ['remote', 'get-url', '--all', 'origin']) === origins.join('\n') + '\n';
+  if (!validReset || !origins.length || !origins.every(url => originMatches(url, event.repository, event.serverUrl)))
     throw new Error('The checkout origin does not match GITHUB_SERVER_URL and GITHUB_REPOSITORY. Cross-repository checkouts are not supported.');
   const scannedSha = await commit(repository, 'HEAD');
   const pr = event.eventName === 'pull_request' ? event.payload.pull_request : undefined;
