@@ -19,16 +19,6 @@ from finalize_scan_contract import (
 )
 
 
-def _coverage_worker_attempt(record: Any) -> tuple[str, int] | None:
-    if not isinstance(record, dict):
-        return None
-    worker_id, attempt = record.get("workerId"), record.get("attempt")
-    # JSON booleans and floats can compare equal to an integer worker attempt.
-    if isinstance(worker_id, str) and type(attempt) is int:
-        return worker_id, attempt
-    return None
-
-
 def _has_candidate_metadata(row: dict[str, Any]) -> bool:
     return any(key in row for key in ("candidateId", "candidate", "finding"))
 
@@ -36,6 +26,22 @@ def _has_candidate_metadata(row: dict[str, Any]) -> bool:
 def _coverage_rows(coverage: dict[str, Any], field: str) -> list[Any]:
     rows = coverage.get(field, [])
     return rows if isinstance(rows, list) else []
+
+
+def _normalize_worker_attempt_claims(coverage: dict[str, Any]) -> None:
+    # True and 1.0 equal attempt 1 even inside whole rows. Null keeps the
+    # malformed claim distinct from legacy rows with no attempt field.
+    for field in ("surfaces", "deferred", "explicitExclusions", "openQuestions", "reviews"):
+        for row in _coverage_rows(coverage, field):
+            if not isinstance(row, dict):
+                continue
+            claim = row if field == "reviews" else row.get("provenance")
+            if (
+                isinstance(claim, dict)
+                and isinstance(claim.get("workerId"), str)
+                and isinstance(claim.get("attempt"), (bool, float))
+            ):
+                claim["attempt"] = None
 
 
 def _inherit_coverage_sources(
@@ -304,14 +310,11 @@ class SavedCoverageProjection:
 
     def retained_record(self, coverage, field, item, canonical_record):
         item = canonical_record(field, item)
-        worker_attempt = _coverage_worker_attempt(item.get("provenance"))
         if field == "surfaces":
             # Canonical IDs can change while source content and ownership stay the same.
             item = {key: value for key, value in item.items() if key != "id"}
         for record in _coverage_rows(coverage, field):
             if not isinstance(record, dict):
-                continue
-            if _coverage_worker_attempt(record.get("provenance")) != worker_attempt:
                 continue
             original = dict(canonical_record(field, record))
             if "id" not in item:
@@ -345,23 +348,25 @@ class SavedCoverageProjection:
             or worker["merge_state"] != "merged"
         ):
             return False
-        worker_attempt = (worker["id"], worker["attempt"])
         return any(
-            _coverage_worker_attempt(review) == worker_attempt
+            isinstance(review, dict)
+            and review.get("workerId") == worker["id"]
+            and review.get("attempt") == worker["attempt"]
             for review in _coverage_rows(canonical, "reviews")
         )
 
     def repair_reviewed_surface(self, coverage, canonical, worker, source, surface):
         if not self.is_reviewed_worker(canonical, worker):
             return None
-        worker_attempt = (worker["id"], worker["attempt"])
         published = next(
             (
                 row
-                for row in _coverage_rows(canonical, "surfaces")
+                for row in canonical.get("surfaces", [])
                 if isinstance(row, dict)
-                and _coverage_worker_attempt(row.get("provenance")) == worker_attempt
-                and row["provenance"].get("sourceId") == surface.get("id")
+                and isinstance(provenance := row.get("provenance"), dict)
+                and provenance.get("workerId") == worker["id"]
+                and provenance.get("attempt") == worker["attempt"]
+                and provenance.get("sourceId") == surface.get("id")
                 and row.get("disposition") == surface.get("disposition")
             ),
             None,

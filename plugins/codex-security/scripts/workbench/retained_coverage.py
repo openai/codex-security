@@ -51,10 +51,10 @@ from workbench.retained_records import (
 from workbench.saved_coverage import (
     SavedCoverageProjection,
     _coverage_rows,
-    _coverage_worker_attempt,
     _has_candidate_metadata,
     _inherit_coverage_sources,
     _merge_tied_parent_observations,
+    _normalize_worker_attempt_claims,
     _parent_observation_content,
     _project_worker_closure,
     _projected_worker_closure_sources,
@@ -642,13 +642,15 @@ def merge_saved_results(
             result["id"] = f"{prefix}-deferred-{index}"
             if isinstance(item.get("surfaceIds"), list):
                 surface_ids: dict[str, str] = {}
-                worker_attempt = (worker["id"], worker["attempt"])
                 for surface in _coverage_rows(projected_coverage, "surfaces"):
                     if not isinstance(surface, dict) or not isinstance(surface.get("id"), str):
                         continue
                     provenance = surface.get("provenance", {})
-                    if _coverage_worker_attempt(provenance) == worker_attempt and isinstance(
-                        provenance.get("sourceId"), str
+                    if (
+                        isinstance(provenance, dict)
+                        and provenance.get("workerId") == worker["id"]
+                        and provenance.get("attempt") == worker["attempt"]
+                        and isinstance(provenance.get("sourceId"), str)
                     ):
                         surface_ids.setdefault(provenance["sourceId"], surface["id"])
                 source_surface_ids: dict[str, tuple[int, dict[str, Any]]] = {}
@@ -704,6 +706,10 @@ def merge_saved_results(
         if latest_reducer_key is None or candidate_key > latest_reducer_key:
             latest_reducer_key = candidate_key
             latest_reducer = result_path
+
+    for draft in (parent, *drafts_by_path.values()):
+        if draft is not None:
+            _normalize_worker_attempt_claims(draft["reviewState"])
 
     if parent_heads:
         latest_observation = max(observed for observed, _ in parent_heads)
@@ -1330,14 +1336,16 @@ def merge_saved_results(
             # claimed provenance cannot overturn an accepted worker finding.
             provenance = item.get("provenance")
             if owner is None and isinstance(provenance, dict):
-                worker_attempt = _coverage_worker_attempt(provenance)
+                source_owner = provenance.get("workerId")
+                attempt = provenance.get("attempt")
                 candidate_id = provenance.get("candidateId")
                 if (
-                    worker_attempt is not None
+                    isinstance(source_owner, str)
+                    and isinstance(attempt, int)
                     and isinstance(candidate_id, str)
-                    and (*worker_attempt, candidate_id) in accepted_pending_candidates
+                    and (source_owner, attempt, candidate_id) in accepted_pending_candidates
                 ):
-                    return worker_attempt[0], candidate_id
+                    return source_owner, candidate_id
         candidate_id = (
             _deferred_candidate_id(item, owner, ambiguous_deferred)
             if any(key in item for key in ("candidate", "finding"))
@@ -2850,7 +2858,9 @@ def merge_saved_results(
             if project_coverage:
                 reviews = coverage.setdefault("reviews", [])
                 if isinstance(reviews, list) and not any(
-                    _coverage_worker_attempt(review) == (worker_id, worker["attempt"])
+                    isinstance(review, dict)
+                    and review.get("workerId") == worker_id
+                    and review.get("attempt") == worker["attempt"]
                     for review in reviews
                 ):
                     reviews.append(

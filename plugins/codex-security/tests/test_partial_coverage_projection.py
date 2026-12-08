@@ -97,20 +97,10 @@ def stopped_coverage(stop_scan):
 
 
 @pytest.mark.parametrize(
-    ("has_head", "newer_parent", "provenance_attempt", "review_attempt"),
-    [
-        (False, True, 1, 1),
-        (False, False, 1, 1),
-        (True, True, 1, 1),
-        (True, False, 1, 1),
-        pytest.param(False, True, True, 1, id="boolean-provenance"),
-        pytest.param(True, True, 1.0, 1, id="float-provenance"),
-        pytest.param(False, True, 1, True, id="boolean-review"),
-        pytest.param(True, True, 1, 1.0, id="float-review"),
-    ],
+    ("has_head", "newer_parent"), [(False, True), (False, False), (True, True), (True, False)]
 )
 def test_parent_candidate_outcome_compares_headless_worker_chronology(
-    publication_scan, stopped_coverage, has_head, newer_parent, provenance_attempt, review_attempt
+    publication_scan, stopped_coverage, has_head, newer_parent
 ):
     scan = publication_scan()
     result = scan.add_worker()
@@ -120,66 +110,38 @@ def test_parent_candidate_outcome_compares_headless_worker_chronology(
     task = {"id": "worker-task", "candidateId": candidate, "reason": "Validate worker evidence."}
     draft = scan.worker_draft(completeness="partial", surfaces=[surface], deferred=[task])
     write_result_draft(result, draft, mtime_ns=300)
+    originals = {result: result.read_bytes()}
     if has_head:
         checkpoint = write_checkpoint(result.parent / "checkpoints", draft, mtime_ns=300)
-        select_checkpoint(result.parent, checkpoint, mtime_ns=300)
+        head = select_checkpoint(result.parent, checkpoint, mtime_ns=300)
+        originals.update({path: path.read_bytes() for path in (checkpoint, head)})
     (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
-    rejection = projected_row(
-        worker_id,
-        {**surface, "label": "Parent reviewed candidate", "disposition": "rejected"},
-        "parent-rejection",
-    )
-    rejection["provenance"]["attempt"] = provenance_attempt
+    rejection = {
+        **surface,
+        "id": "parent-rejection",
+        "label": "Parent reviewed candidate",
+        "disposition": "rejected",
+        "provenance": {
+            "workerId": worker_id,
+            "attempt": 1,
+            "candidateId": candidate,
+            "sourceId": surface["id"],
+        },
+    }
     parent_coverage(
         scan,
         mtime_ns=400 if newer_parent else 200,
         surfaces=[rejection],
-        reviews=[partial_review(worker_id, review_attempt)],
+        reviews=[partial_review(worker_id)],
     )
     coverage = stopped_coverage(scan)
     pending = [row for row in coverage["deferred"] if row.get("reason") == task["reason"]]
-    assert [
-        row["completeness"]
-        for row in coverage["reviews"]
-        if row.get("workerId") == worker_id
-        and type(row.get("attempt")) is int
-        and row["attempt"] == 1
-    ] == ["partial"]
-    needs_follow_up = not (newer_parent and type(provenance_attempt) is int)
-    assert len(pending) == int(needs_follow_up)
-    dispositions = [
-        row["disposition"] for row in coverage["surfaces"] if row.get("label") == surface["label"]
-    ]
-    assert ("needs_follow_up" in dispositions) is needs_follow_up
-
-
-@pytest.mark.parametrize("has_source", [False, True])
-@pytest.mark.parametrize("provenance_attempt", [1, True, 1.0], ids=["integer", "boolean", "float"])
-def test_recovery_links_deferred_to_saved_surface_only_for_integer_attempt(
-    publication_scan, stopped_coverage, provenance_attempt, has_source
-):
-    scan = publication_scan()
-    result = scan.add_worker()
-    worker_id = result.parent.name
-    source = review_surface("source-surface", "Saved boundary")
-    deferred = pending_review("pending", "Verify saved boundary.", source["id"])
-    draft = scan.worker_draft(
-        completeness="partial", surfaces=[source] if has_source else [], deferred=[deferred]
-    )
-    write_result_draft(result, draft, mtime_ns=300)
-    surface = projected_row(worker_id, source, "surface-1")
-    expected_surface = surface["id"] if has_source else source["id"]
-    if type(provenance_attempt) is int:
-        expected_surface = "saved-surface"
-    surface["provenance"]["attempt"] = provenance_attempt
-    surface["id"] = "saved-surface"
-    parent_coverage(
-        scan, mtime_ns=200, surfaces=[surface], deferred=[], reviews=[partial_review(worker_id)]
-    )
-    coverage = stopped_coverage(scan)
-    pending = [row for row in coverage["deferred"] if row.get("reason") == deferred["reason"]]
-    assert len(pending) == 1
-    assert pending[0]["surfaceIds"] == [expected_surface]
+    assert len(pending) == int(not newer_parent)
+    assert any(
+        row.get("label") == surface["label"] and row.get("disposition") == "needs_follow_up"
+        for row in coverage["surfaces"]
+    ) is (not newer_parent)
+    assert all(path.read_bytes() == contents for path, contents in originals.items())
 
 
 @pytest.mark.parametrize(
@@ -481,45 +443,61 @@ def test_missing_projection_keeps_surface_links_and_independent_reviews(
     assert "completeness" not in coverage
 
 
-@pytest.mark.parametrize("attempt", [1, 2])
-def test_previous_attempt_resolution_does_not_clear_current_gap(
-    publication_scan, attempt, stopped_coverage
+@pytest.mark.parametrize(
+    ("worker_attempt", "claimed_attempt", "pending_count"), [(1, 1, 0), (2, 1, 1), (1, True, 1)]
+)
+def test_parent_resolution_requires_matching_worker_attempt(
+    publication_scan, stopped_coverage, worker_attempt, claimed_attempt, pending_count
 ):
     scan = publication_scan()
-    result = scan.add_worker(attempt=attempt)
+    result = scan.add_worker(attempt=worker_attempt)
     worker_id = result.parent.name
     deferred = {"candidateId": "candidate-1", "reason": "Validate the current attempt."}
-    result.write_text(json.dumps(scan.worker_draft(completeness="partial", deferred=[deferred])))
-    original = result.read_bytes()
-    parent_path = scan.scan_dir / "coverage.json"
-    parent_path.write_text(
-        json.dumps(
-            {
-                **scan.coverage,
-                "reviews": [{"workerId": worker_id, "attempt": 1, "completeness": "complete"}],
-                "surfaces": [
-                    {
-                        "id": "resolved",
-                        "label": "Earlier disposition",
-                        "disposition": "rejected",
-                        "candidateId": "projected-candidate",
-                        "receiptRefs": [],
-                        "provenance": {
-                            "workerId": worker_id,
-                            "attempt": 1,
-                            "candidateId": "candidate-1",
-                        },
-                    }
-                ],
-            }
-        )
+    draft = scan.worker_draft(completeness="partial", deferred=[deferred])
+    write_result_draft(result, draft, mtime_ns=100)
+    surface = review_surface(
+        "resolved", "Parent disposition", "rejected", candidate_id=deferred["candidateId"]
     )
-    os.utime(result, ns=(100, 100))
-    os.utime(parent_path, ns=(200, 200))
+    rejection = projected_row(worker_id, surface, "surface-1")
+    rejection["provenance"]["attempt"] = claimed_attempt
+    parent_coverage(
+        scan,
+        mtime_ns=200,
+        surfaces=[rejection],
+        reviews=[{"workerId": worker_id, "attempt": 1, "completeness": "complete"}],
+    )
     coverage = stopped_coverage(scan)
     pending = [item for item in coverage["deferred"] if item.get("reason") == deferred["reason"]]
-    assert len(pending) == (0 if attempt == 1 else 1)
-    assert result.read_bytes() == original
+    assert len(pending) == pending_count
+
+
+@pytest.mark.parametrize("has_source", [False, True])
+@pytest.mark.parametrize("attempt", [1, True, 1.0], ids=["integer", "boolean", "float"])
+def test_recovery_links_deferred_to_saved_surface_only_for_integer_attempt(
+    publication_scan, stopped_coverage, attempt, has_source
+):
+    scan = publication_scan()
+    result = scan.add_worker()
+    worker_id = result.parent.name
+    source = review_surface("source-surface", "Saved boundary")
+    deferred = pending_review("pending", "Verify saved boundary.", source["id"])
+    draft = scan.worker_draft(
+        completeness="partial", surfaces=[source] if has_source else [], deferred=[deferred]
+    )
+    write_result_draft(result, draft, mtime_ns=300)
+    saved = projected_row(worker_id, source, "saved-surface")
+    saved["provenance"]["attempt"] = attempt
+    review = partial_review(worker_id, attempt)
+    parent_coverage(scan, mtime_ns=200, surfaces=[saved], reviews=[review])
+    coverage = stopped_coverage(scan)
+    fallback = projected_row(worker_id, source, "surface-1") if has_source else source
+    expected = saved if type(attempt) is int else fallback
+    pending = [
+        row["surfaceIds"] for row in coverage["deferred"] if row.get("reason") == deferred["reason"]
+    ]
+    assert pending == [[expected["id"]]]
+    reviews = [row for row in coverage["reviews"] if type(row["attempt"]) is int]
+    assert reviews == [partial_review(worker_id)]
 
 
 @pytest.mark.parametrize("selected_checkpoint", [False, True])
