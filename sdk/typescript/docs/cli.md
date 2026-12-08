@@ -295,8 +295,8 @@ comparisons, and deduplication preserve that selection. Relative helper paths an
 `auth.cwd` resolve from `CODEX_HOME` (default `~/.codex`). Comparisons and reviews
 also honor the selected command provider in that home's `config.toml`.
 
-Add `--dry-run` to check a file profile's model, provider and credential source.
-If the filename is wrong, the scan can still select the defaults.
+Preview a file profile with `--dry-run --json`. Check `modelProvider` and `model`.
+A missing file can select the defaults. `authentication.source` can name an unset key.
 
 For OrcaRouter, save this profile in `$CODEX_HOME/orcarouter.config.toml`
 (default `~/.codex/orcarouter.config.toml`), then run
@@ -319,11 +319,10 @@ args = ["read", "op://Private/OrcaRouter/credential"]
 
 This profile was tested up to the outgoing Responses request using a local service.
 
-For Standard Compute, save its manual Codex configuration in
-`$CODEX_HOME/standardcompute.config.toml` and add `web_search = "disabled"` at
+Save [Standard Compute's manual Codex settings](https://docs.standardcompute.com/agents/codex#manual-configuration)
+in `$CODEX_HOME/standardcompute.config.toml`. Add `web_search = "disabled"` at
 the top to match its launcher. Export `STANDARD_COMPUTE_API_KEY` and run
-`codex-security scan . --codex "profile='standardcompute'"`.
-[Standard Compute manual configuration](https://docs.standardcompute.com/agents/codex#manual-configuration)
+`codex-security scan . --codex 'profile="standardcompute"'`.
 
 For other providers, set their key and select a model the provider supports:
 
