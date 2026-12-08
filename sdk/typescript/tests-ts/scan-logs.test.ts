@@ -18,6 +18,7 @@ import {
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 import {
   legacyMessage,
+  responseMessage,
   writeSessionEvents as writeSession,
 } from "./support/usage-rollout.js";
 
@@ -39,28 +40,48 @@ function readParentLogs(codexHome: string | readonly string[]) {
   return readScanLogs({ scanId: "scan-1", threadId: "parent", codexHome });
 }
 
-async function receiptFixture() {
+async function rolloutFixture(start = "001", end = "010") {
   const home = await temporaryHome();
   const directory = join(home, "worker-usage", "scan");
   await mkdir(directory, { recursive: true });
-  return { home, directory, workerReceipts: { directory, scanId: "scan" } };
-}
-
-function writeReceipt(
-  directory: string,
-  attemptId: string,
-  fields: Record<string, unknown>,
-) {
-  return writeJson(join(directory, attemptId + ".json"), {
-    schemaVersion: 1,
-    source: "codex_sdk",
-    usageScope: "thread_cumulative",
-    kind: "discovery",
-    scanId: "scan",
-    threadId: "worker",
-    attemptId,
-    ...fields,
-  });
+  return {
+    home,
+    directory,
+    write(
+      id: string,
+      time: string,
+      rows: readonly unknown[] = [],
+      metadata?: Parameters<typeof writeSession>[3],
+    ) {
+      return writeSession(home, id, rows, { timestamp: at(time), ...metadata });
+    },
+    receipt(attemptId: string, time: string, fields: Record<string, unknown>) {
+      return writeJson(join(directory, attemptId + ".json"), {
+        schemaVersion: 1,
+        source: "codex_sdk",
+        usageScope: "thread_cumulative",
+        kind: "discovery",
+        scanId: "scan",
+        threadId: "worker",
+        attemptId,
+        startedAt: at(time),
+        ...fields,
+      });
+    },
+    async read(
+      options: Partial<Parameters<typeof scanRolloutSessions>[0]> = {},
+    ) {
+      const { sessions } = await scanRolloutSessions({
+        rootThreadId: "root",
+        startedAt: at(start),
+        completedAt: at(end),
+        workerReceipts: { directory, scanId: "scan" },
+        codexHome: home,
+        ...options,
+      });
+      return sessions;
+    },
+  };
 }
 
 async function retainedEvents(...sessions: ScanRolloutSession[]) {
@@ -95,28 +116,22 @@ function commandEvent(command: string, id: string, timestamp?: string) {
 
 const at = (fraction: string) => "2026-08-11T12:00:00." + fraction + "Z";
 
-function readRollouts(
-  codexHome: string,
-  start: string,
-  end: string,
-  options: Partial<Parameters<typeof scanRolloutSessions>[0]>,
-) {
-  return scanRolloutSessions({
-    rootThreadId: "root",
-    ...options,
-    codexHome,
-    startedAt: at(start),
-    completedAt: at(end),
-  });
-}
+const activity = (id: string, fraction?: string) =>
+  commandEvent(id, id, fraction && at(fraction));
 
-const task = (fraction: string, type: string, turnId?: string) => ({
+const task = (
+  fraction: string,
+  type: string,
+  turnId?: string,
+  parent?: string,
+) => ({
   timestamp: at(fraction),
   type: "event_msg",
   payload: {
     type,
     started_at: Date.parse(at(fraction)) / 1000,
     ...(turnId && { turn_id: turnId }),
+    ...(parent && { turn_attribution: { parent_turn_id: parent } }),
   },
 });
 
@@ -191,9 +206,9 @@ const desktop = {
 };
 const allowMissingRoot = { allowMissingRoot: true };
 
-describe("saved scan logs", () => {
+describe("rollout capture", () => {
   test("retains a resumed turn without compaction history or host-only sender context", async () => {
-    const home = await temporaryHome();
+    const { write, read } = await rolloutFixture("003", "008");
     const previous = injected("prior request", "001");
     const prompt = user("scan prompt", "004");
     const delivery = {
@@ -202,54 +217,37 @@ describe("saved scan logs", () => {
       payload: { type: "function_call_output", output: "current delivery" },
       metadata: { history_sequence: 42 },
     };
-    const command = commandEvent("scan activity", "tail", at("006"));
+    const command = activity("tail", "006");
     const complete = task("007", "task_complete");
-    await writeSession(home, "root", [
+    await write("root", "000", [
       task("000", "task_started"),
       previous,
       task("002", "task_complete"),
       task("003", "task_started"),
       prompt,
       {
-        type: "response_item",
-        timestamp: at("005"),
+        ...responseMessage("summary of prior request"),
         metadata: { compaction_output: true },
-        payload: {
-          type: "message",
-          role: "assistant",
-          content: [{ type: "output_text", text: "summary of prior request" }],
-        },
       },
       {
         type: "compacted",
-        timestamp: at("005"),
-        payload: {
-          message: "earlier summary",
-          replacement_history: [previous.payload],
-        },
+        payload: { replacement_history: [previous.payload] },
       },
-      {
-        ...delivery,
-        metadata: { inherited_user_message: true },
-      },
+      { ...delivery, metadata: { inherited_user_message: true } },
       {
         ...delivery,
         metadata: {
           ...delivery.metadata,
           sender_user_messages: { text: "earlier sender request" },
-          image_replay_sources: [
-            { original_data_url: "original unsanitized image" },
-          ],
+          image_replay_sources: [{ original_data_url: "image" }],
           delivered_assistant_message: "host copy of a message",
         },
       },
       command,
       complete,
     ]);
-    const [root] = await readRollouts(home, "003", "008", {
-      rootPrompt: "scan prompt",
-    });
-    expect(await retainedEvents(root!)).toEqual([
+    const sessions = await read({ rootPrompt: "scan prompt" });
+    expect(await retainedEvents(...sessions)).toEqual([
       prompt,
       delivery,
       command,
@@ -258,7 +256,7 @@ describe("saved scan logs", () => {
   });
 
   test("captures the reply past skill instructions injected into the scan turn", async () => {
-    const home = await temporaryHome();
+    const { write, read } = await rolloutFixture();
     const rootPrompt = "$synthetic-skill Scan the directory.";
     const prompt = nativeUser(rootPrompt, "002", "root", "scan");
     const skill = (turnId: string, time: string) =>
@@ -266,181 +264,137 @@ describe("saved scan logs", () => {
         turn_id: turnId,
         content_item_kinds: ["skills.selected_skill_instructions"],
       });
-    const reply = commandEvent("scan activity", "inside", at("004"));
-    await writeSession(home, "root", [
+    const reply = activity("inside", "004");
+    await write("root", "000", [
       task("001", "task_started", "scan"),
       prompt,
       skill("scan", "003"),
       reply,
       skill("other", "005"),
-      commandEvent("later activity", "outside", at("006")),
+      activity("outside", "006"),
     ]);
-    const [session] = await readRollouts(home, "000", "007", { rootPrompt });
-    expect(await retainedEvents(session!)).toEqual([prompt, reply]);
+    const sessions = await read({ rootPrompt });
+    expect(await retainedEvents(...sessions)).toEqual([prompt, reply]);
   });
 
-  const timelyInput = user("scan prompt", "002");
-  const annotatedInput = nativeUser("scan prompt", "002", "root", "turn", [
-    { byte_range: { start: 0, end: 4 }, placeholder: "private context" },
+  const prompt = user("scan prompt", "002");
+  const steer = user("scan prompt", "003");
+  const late = user("scan prompt", "004");
+  const annotated = nativeUser("scan prompt", "002", "root", "turn", [
+    { byte_range: { start: 0, end: 4 }, placeholder: "context" },
   ]);
-  const attachedInput = {
-    ...timelyInput,
-    payload: { ...timelyInput.payload, images: ["data:image/png;base64,AA=="] },
+  const image = {
+    ...prompt,
+    payload: { ...prompt.payload, images: ["data:image/png;base64,AA=="] },
   };
   test.each([
-    [
-      "matching native text with annotations",
-      false,
-      [annotatedInput],
-      "003",
-      [],
-    ],
-    ["matching legacy text with an image", false, [attachedInput], "003", []],
-    ["late input", false, [], "004", []],
-    ["late input after interruption", true, [], "004", []],
-    ["same-text steer", false, [timelyInput], "003", [timelyInput]],
-    [
-      "steer after another request",
-      false,
-      [user("another request", "002")],
-      "003",
-      [],
-    ],
-    [
-      "steer after a reply",
-      false,
-      [commandEvent("other work", "head", at("002"))],
-      "003",
-      [],
-    ],
+    ["annotations", [annotated, steer], []],
+    ["image", [image, steer], []],
+    ["late input", [late], []],
+    ["late input after interruption", [late], []],
+    ["same-text steer", [prompt, steer], [prompt]],
+    ["steer after another request", [user("other", "002"), steer], []],
+    ["steer after a reply", [activity("head"), steer], []],
   ] as const)(
     "stops coordinator capture at %s",
-    async (_case, cutoffUnfinishedTurns, prior, boundary, expected) => {
-      const home = await temporaryHome();
-      await writeSession(home, "root", [
+    async (reason, inputs, expected) => {
+      const { write, read } = await rolloutFixture("000", "004");
+      await write("root", "000", [
         task("001", "task_started"),
-        ...prior,
-        user("scan prompt", boundary),
-        commandEvent("later activity", "tail", at("005")),
+        ...inputs,
+        activity("tail", "005"),
       ]);
-      const [root] = await readRollouts(home, "000", "004", {
+      const sessions = await read({
         rootPrompt: "scan prompt",
-        cutoffUnfinishedTurns,
+        cutoffUnfinishedTurns: reason === "late input after interruption",
       });
-      expect(await retainedEvents(root!)).toEqual([...expected]);
+      expect(await retainedEvents(...sessions)).toEqual([...expected]);
     },
   );
 
   test("marks a worker from a later root turn as inferred without capturing its events", async () => {
-    const home = await temporaryHome();
-    await writeSession(
-      home,
-      "root",
-      [
-        task("001", "task_started"),
-        user("scan request", "002"),
-        task("003", "task_complete"),
-        task("004", "task_started"),
-        user("other work", "005"),
-      ],
-      { timestamp: at("000") },
-    );
-    await writeSession(
-      home,
-      "other-child",
-      [
-        task("007", "task_started"),
-        commandEvent("other work", "call", at("008")),
-      ],
-      { parent: "root", timestamp: at("006") },
-    );
-    const sessions = await readRollouts(home, "001", "010", {
-      rootPrompt: "scan request",
-    });
-    expect(
-      sessions.map(({ threadId, attribution }) => [threadId, attribution]),
-    ).toEqual([
-      ["root", "recorded"],
-      ["other-child", "inferred"],
+    const { write, read } = await rolloutFixture();
+    await write("root", "000", [
+      task("001", "task_started"),
+      user("scan request", "002"),
+      task("003", "task_complete"),
+      task("004", "task_started"),
+      user("other work", "005"),
     ]);
-    expect(await Array.fromAsync(sessions[1]!.events())).toEqual([]);
+    await write(
+      "other-child",
+      "006",
+      [task("007", "task_started"), activity("call", "008")],
+      { parent: "root" },
+    );
+    const [root, child] = await read({ rootPrompt: "scan request" });
+    expect(root).toMatchObject({ threadId: "root", attribution: "recorded" });
+    expect(child).toMatchObject({
+      threadId: "other-child",
+      attribution: "inferred",
+    });
+    expect(await retainedEvents(child!)).toEqual([]);
   });
 
   test("indexes execution threads and exports their finishing turns without unrelated history", async () => {
-    const home = await temporaryHome();
+    const { home, write, read } = await rolloutFixture("001", "0035");
     await writeFile(join(home, "archived_sessions"), "unlistable");
-    await writeSession(home, "desktop-owner", [], { timestamp: at("000") });
-    for (const [id, parent, created] of [
-      ["sibling", "desktop-owner", "002"],
-      ["early", "root", "000"],
-      ["late", "root", "0035"],
-      ["late-grandchild", "late", "0038"],
-    ] as const)
-      await writeSession(home, id, [], { parent, timestamp: at(created) });
-    await writeSession(
-      home,
-      "personal-fork",
-      [injected("unrelated user fork", "002")],
-      {
-        parent: "root",
-        parentField: "forked_from_id",
-        timestamp: at("002"),
-      },
-    );
-    await writeSession(
-      home,
+    await write("desktop-owner", "000");
+    await write("sibling", "002", [], { parent: "desktop-owner" });
+    await write("early", "000", [], { parent: "root" });
+    await write("late", "0035", [], { parent: "root" });
+    await write("late-grandchild", "0038", [], { parent: "late" });
+    await write("personal-fork", "002", [], {
+      parent: "root",
+      parentField: "forked_from_id",
+    });
+    await write(
       "root",
+      "000",
       [
         task("000", "task_started"),
-        commandEvent("earlier run", "old", at("0012")),
+        activity("old", "0012"),
         task("0015", "task_started"),
         user(" SDK request ", "0015"),
-        commandEvent("primary", "main"),
-        commandEvent("final response", "final", at("004")),
+        activity("main"),
+        activity("final", "004"),
         task("0041", "task_complete"),
-        commandEvent("later unmarked event", "later", at("0042")),
+        activity("later", "0042"),
         task("005", "task_started"),
-        commandEvent("follow-up", "post"),
+        activity("post"),
       ],
-      { parent: "desktop-owner", timestamp: at("000") },
+      { parent: "desktop-owner" },
     );
-    await writeSession(
-      home,
+    await write(
       "worker",
+      "002",
       [
         { type: "session_meta", payload: { id: "root" } },
         task("0018", "task_started"),
-        commandEvent("inherited from root", "copied"),
+        activity("copied"),
         task("0022", "task_started"),
         injected("native setup", "0022"),
         user("own work", "0022"),
-        commandEvent("worker event", "work"),
+        activity("work"),
         injected("late steer", "0033"),
-        commandEvent("private steer result", "steer"),
+        activity("steer"),
       ],
-      { parent: "root", timestamp: at("002") },
+      { parent: "root" },
     );
-    // A steer can arrive after the submitted user item and before the first reply.
-    await writeSession(
-      home,
+    await write(
       "grandchild",
+      "003",
       [
         task("003", "task_started", "child-turn"),
         injected("worker input", "003"),
         nativeUser("worker input", "003", "grandchild", "child-turn"),
         injected("private steer", "0031"),
         nativeUser("private steer", "0031", "grandchild", "child-turn"),
-        commandEvent("private result", "steered", at("0032")),
+        activity("steered", "0032"),
       ],
-      {
-        parent: "worker",
-        parentField: "parent_thread_id",
-        timestamp: at("003"),
-      },
+      { parent: "worker", parentField: "parent_thread_id" },
     );
-    const sessions = await readRollouts(home, "001", "0035", {
-      rootPrompt: " SDK request ",
-    });
+    const sessions = await read({ rootPrompt: " SDK request " });
     expect(sessions.map((s) => [s.threadId, s.parentThreadId])).toEqual([
       ["root", null],
       ["worker", "root"],
@@ -453,143 +407,127 @@ describe("saved scan logs", () => {
   });
 
   test("isolates the submitted turn on a reused coordinator when native clock ticks collide", async () => {
-    const home = await temporaryHome();
-    await writeSession(
-      home,
-      "root",
-      [
-        task("000", "task_started"),
-        user("historical", "000"),
-        commandEvent("old", "old"),
-        task("001", "task_started"),
-        user("concurrent", "001"),
-        commandEvent("outside", "outside"),
-        task("001", "task_started", "scan-turn"),
-        injected("scan", "001"),
-        user("scan", "001"),
-        commandEvent("inside", "inside"),
-        {
-          type: "event_msg",
-          timestamp: at("003"),
-          payload: { type: "item_started", turn_id: "another-turn" },
-        },
-        commandEvent("outside", "mismatched"),
-        task("003", "task_complete"),
-        user("orphan", "003"),
-        commandEvent("outside", "orphan", "2026-08-11T12:00:00.003Z"),
-        task("003", "task_started"),
-        user("unrelated", "003"),
-        commandEvent("outside", "late"),
-        task("004", "task_started"),
-        user("follow-up", "004"),
-        commandEvent("outside", "post"),
-      ],
-      { timestamp: at("000") },
-    );
+    const { write, read } = await rolloutFixture("001", "004");
+    await write("root", "000", [
+      task("001", "task_started"),
+      user("concurrent", "001"),
+      activity("outside"),
+      task("001", "task_started", "scan-turn"),
+      injected("scan", "001"),
+      user("scan", "001"),
+      activity("inside"),
+      task("003", "item_started", "another-turn"),
+      activity("mismatched"),
+      task("003", "task_complete"),
+      user("orphan", "003"),
+      activity("orphan", "003"),
+      task("003", "task_started"),
+      user("unrelated", "003"),
+      activity("late"),
+    ]);
     for (const [id, created] of [
       ["at-start", "001"],
       ["good", "002"],
       ["at-finish", "003"],
     ] as const)
-      await writeSession(
-        home,
-        id,
-        [task("0025", "task_started"), commandEvent("child event", id)],
-        { parent: "root", timestamp: at(created) },
-      );
-    const sessions = await readRollouts(home, "001", "004", {
-      rootPrompt: "scan",
-    });
+      await write(id, created, [task("003", "task_started"), activity(id)], {
+        parent: "root",
+      });
+    const sessions = await read({ rootPrompt: "scan" });
     expect(responses(await retainedEvents(...sessions))).toEqual([
       injected("scan", "001").payload,
-      commandEvent("inside", "inside").payload,
-      commandEvent("child event", "good").payload,
+      activity("inside").payload,
+      activity("good").payload,
     ]);
   });
 
-  test("retains only the exact injected context without turn markers and withholds ambiguous inputs", async () => {
-    const home = await temporaryHome();
-    await writeSession(
-      home,
-      "injected",
-      [
-        injected("private", "001"),
-        injected("scan", "002"),
-        commandEvent("unmarked", "private", at("003")),
-        injected("post", "004"),
-      ],
-      { timestamp: at("000") },
-    );
-    await writeSession(
-      home,
-      "ambiguous",
-      [
-        task("001", "task_started", "first"),
-        user("scan", "001"),
-        commandEvent("ambiguous", "private"),
-        task("002", "task_started", "second"),
-        user("scan", "002"),
-        commandEvent("ambiguous", "private2"),
-      ],
-      { timestamp: at("000") },
-    );
-    for (const rootThreadId of ["injected", "ambiguous"]) {
-      const [session] = await readRollouts(home, "001", "004", {
-        rootThreadId,
-        rootPrompt: "scan",
-      });
-      expect(await retainedEvents(session!)).toEqual(
-        rootThreadId === "injected" ? [injected("scan", "002")] : [],
+  test("retains only the exact injected context without turn markers", async () => {
+    const { write, read } = await rolloutFixture();
+    const content = injected("scan", "002");
+    await write("root", "000", [
+      injected("private", "001"),
+      content,
+      activity("private", "003"),
+      injected("post", "004"),
+    ]);
+    const sessions = await read({ rootPrompt: "scan" });
+    expect(await retainedEvents(...sessions)).toEqual([content]);
+  });
+
+  test("captures spawned and follow-up worker turns attributed to the scan turn", async () => {
+    const { write, read } = await rolloutFixture();
+    await write("root", "000", [
+      task("001", "task_started", "scan-turn"),
+      user("scan", "002"),
+      task("009", "task_complete"),
+    ]);
+    const rows = [];
+    for (const [time, id, parent] of [
+      ["003", "spawned", "scan-turn"],
+      ["005", "other", "unrelated"],
+      ["007", "follow-up", "scan-turn"],
+    ] as const) {
+      rows.push(
+        task(time, "task_started", id, parent),
+        activity(id, time),
+        task(time, "task_complete", id),
       );
     }
+    await write("child", "003", rows, { parent: "root" });
+    const sessions = await read({ rootPrompt: "scan" });
+    expect(callIds(await retainedEvents(...sessions))).toEqual([
+      "spawned",
+      "follow-up",
+    ]);
+  });
+
+  test("withholds ambiguous inputs across turns", async () => {
+    const { write, read } = await rolloutFixture();
+    await write(
+      "root",
+      "000",
+      ["001", "002"].flatMap((time) => [
+        task(time, "task_started", time),
+        user("scan", time),
+        activity(time),
+      ]),
+    );
+    const sessions = await read({ rootPrompt: "scan" });
+    expect(await retainedEvents(...sessions)).toEqual([]);
   });
 
   test("retains standalone Deep comparisons only for receipts belonging to this invocation", async () => {
-    const { home, directory, workerReceipts } = await receiptFixture();
+    const { home, directory, write, receipt, read } = await rolloutFixture(
+      "001",
+      "009",
+    );
+    const cwd = join(home, "scan", "artifacts", "deep_discovery");
     await writeFile(join(directory, "broken.json"), "{");
-    for (const [id, scanId, startedAt] of [
-      ["comparison", "scan", at("002")],
-      ["wrong-scan", "other", at("002")],
-      ["previous", "scan", at("000")],
-      ["post-scan", "scan", at("009")],
+    for (const [id, scanId, start] of [
+      ["comparison", "scan", "002"],
+      ["wrong-scan", "other", "002"],
+      ["previous", "scan", "000"],
+      ["post-scan", "scan", "009"],
+      ["unrelated", null, "002"],
     ] as const) {
-      await writeReceipt(directory, id, {
-        kind: "compare",
-        scanId,
-        threadId: id,
-        startedAt,
-      });
-    }
-    for (const id of [
-      "comparison",
-      "wrong-scan",
-      "previous",
-      "post-scan",
-      "unrelated",
-    ]) {
-      await writeSession(
-        home,
+      if (scanId)
+        await receipt(id, start, { kind: "compare", scanId, threadId: id });
+      await write(
         id,
+        "002",
         [
           task("003", "task_started"),
-          commandEvent("native result", id, at("004")),
+          activity(id, "004"),
           task("005", "task_complete"),
           task("009", "task_started"),
-          commandEvent("later work", "later", at("010")),
+          activity("later", "010"),
         ],
-        {
-          timestamp: at("002"),
-          cwd: join(home, "scan", "artifacts", "deep_discovery"),
-        },
+        { cwd },
       );
     }
-    const sessions = await readRollouts(home, "001", "009", {
-      workerReceipts,
-    });
+    const sessions = await read();
     expect(sessions.map(({ threadId }) => threadId)).toEqual(["comparison"]);
-    expect(responses(await retainedEvents(...sessions))).toEqual([
-      commandEvent("native result", "comparison")["payload"],
-    ]);
+    expect(callIds(await retainedEvents(...sessions))).toEqual(["comparison"]);
   });
 
   test.each([
@@ -600,7 +538,7 @@ describe("saved scan logs", () => {
   ] as const)(
     "exports only proven turns in a retried discovery session (receipt IDs for %s)",
     async (receiptIds, expected) => {
-      const { home, directory, workerReceipts } = await receiptFixture();
+      const { write, receipt, read } = await rolloutFixture();
       const events = [];
       for (const [turnId, start, end] of [
         ["failed-attempt", "001", "003"],
@@ -611,16 +549,10 @@ describe("saved scan logs", () => {
         const hasId =
           receiptIds === "both" ||
           (receiptIds === "retry only" && turnId === "retry");
-        await writeReceipt(directory, turnId, {
+        await receipt(turnId, start, {
           scanId: turnId === "manual" ? "other-scan" : "scan",
           turnId: hasId ? turnId : undefined,
-          ...(hasId &&
-            failed && {
-              observedAt: at(end),
-              inputSha256: sha256("submitted " + turnId),
-            }),
           outcome: failed ? "failed" : "succeeded",
-          startedAt: at(start),
         });
         if (
           receiptIds === "neither with only the manual turn retained" &&
@@ -630,38 +562,26 @@ describe("saved scan logs", () => {
         events.push(
           task(start, "task_started", turnId),
           user("submitted " + turnId, start),
-          commandEvent("result", turnId, at(start)),
-          {
-            type: "event_msg",
-            timestamp: at(end),
-            payload: {
-              type: "item_completed",
-              thread_id: "worker",
-              turn_id: "unrelated",
-              item: { type: "AgentMessage" },
-            },
-          },
-          commandEvent("unrelated response", "unrelated", at(end)),
+          activity(turnId, start),
+          task(end, "item_completed", "unrelated"),
+          activity("unrelated", end),
           task(end, failed ? "turn_aborted" : "task_complete"),
         );
       }
-      await writeSession(home, "worker", events, { timestamp: at("001") });
+      await write("worker", "001", events);
       for (const [id, start] of [
         ["first-child", "002"],
         ["manual-child", "004"],
         ["retry-child", "006"],
       ] as const) {
-        await writeSession(
-          home,
+        await write(
           id,
-          [task(start, "task_started"), commandEvent("result", id, at(start))],
-          { parent: "worker", timestamp: at(start) },
+          start,
+          [task(start, "task_started"), activity(id, start)],
+          { parent: "worker" },
         );
       }
-      const sessions = await readRollouts(home, "001", "010", {
-        executionThreadIds: ["worker"],
-        workerReceipts,
-      });
+      const sessions = await read({ executionThreadIds: ["worker"] });
       expect(sessions.map(({ threadId }) => threadId)).toContain("worker");
       const retained = await retainedEvents(...sessions);
       expect(JSON.stringify(retained)).not.toMatch(/submitted |unrelated/u);
@@ -670,16 +590,16 @@ describe("saved scan logs", () => {
   );
 
   test.each([
-    "distinct",
-    "mixed native and digest",
-    "replayed",
-    "late",
-    "wrong thread",
-    "outside receipt",
+    ["distinct", ["first", "retry"]],
+    ["mixed native and digest", ["first", "retry"]],
+    ["replayed", []],
+    ["late", ["retry"]],
+    ["wrong thread", ["retry"]],
+    ["outside receipt", ["retry"]],
   ] as const)(
     "binds failed discovery retries to their native submitted input (%s)",
-    async (scenario) => {
-      const { home, directory, workerReceipts } = await receiptFixture();
+    async (scenario, expected) => {
+      const { write, receipt, read } = await rolloutFixture();
       const events = [];
       for (const [id, start, end] of [
         ["first", "001", "003"],
@@ -689,22 +609,22 @@ describe("saved scan logs", () => {
         const attempt =
           scenario === "replayed" && id === "manual" ? "first" : id;
         const text = `private input\n\nWorker attempt ID: ${attempt}`;
-        const started = taskStarted(id, at(start));
         if (id !== "manual")
-          await writeReceipt(directory, id, {
-            ...(scenario === "mixed native and digest" &&
-              id === "first" && { turnId: id }),
+          await receipt(id, start, {
+            turnId:
+              scenario === "mixed native and digest" && id === "first"
+                ? id
+                : undefined,
             resumed: id === "retry",
             outcome: "failed",
-            startedAt: at(start),
             observedAt: at(
               scenario === "outside receipt" && id === "first" ? start : end,
             ),
             inputSha256: sha256(text),
           });
-        events.push(started, injected(text, start));
+        events.push(task(start, "task_started", id), injected(text, start));
         if (scenario === "late" && id === "first")
-          events.push(commandEvent("other work", "earlier", at(start)));
+          events.push(activity("earlier", start));
         events.push(
           nativeUser(
             text,
@@ -717,77 +637,53 @@ describe("saved scan logs", () => {
             timestamp: at(start),
             payload: { message: "private input from earlier history" },
           },
-          commandEvent("result", id, at(start)),
-          ...(id === "retry"
-            ? [commandEvent("outside receipt", "late", at(end))]
-            : []),
-          task(end, "task_complete"),
+          activity(id, start),
         );
+        if (id === "retry") events.push(activity("late", end));
+        events.push(task(end, "task_complete"));
       }
-      await writeSession(home, "worker", events, { timestamp: at("001") });
-      const sessions = await readRollouts(home, "001", "011", {
-        // Failed registration can leave the host receipts as the only thread binding.
-        workerReceipts,
-      });
+      await write("worker", "001", events);
+      const sessions = await read();
       expect(
         sessions.map(({ threadId, attribution }) => [threadId, attribution]),
       ).toEqual([["worker", "recorded"]]);
       const retained = await retainedEvents(...sessions);
-      expect(callIds(retained)).toEqual(
-        scenario === "distinct" || scenario === "mixed native and digest"
-          ? ["first", "retry"]
-          : scenario === "replayed"
-            ? []
-            : ["retry"],
-      );
+      expect(callIds(retained)).toEqual([...expected]);
       expect(JSON.stringify(retained)).not.toContain("private input");
     },
   );
 
   test("rejects annotated worker input without a receipt", async () => {
-    const { home, workerReceipts } = await receiptFixture();
+    const { write, read } = await rolloutFixture();
     const tagged =
       "submitted\n\nWorker attempt ID: 00000000-0000-0000-0000-000000000000";
-    await writeSession(
-      home,
-      "worker",
-      [
-        task("001", "task_started", "attempt"),
-        nativeUser(tagged, "002", "worker", "attempt", [
-          { byte_range: { start: 0, end: 5 } },
-        ]),
-        commandEvent("result", "unproven", at("003")),
-        task("005", "task_complete"),
-      ],
-      { timestamp: at("001") },
-    );
-    const sessions = await readRollouts(home, "001", "010", {
-      executionThreadIds: ["worker"],
-      workerReceipts,
-    });
+    await write("worker", "001", [
+      task("001", "task_started", "attempt"),
+      nativeUser(tagged, "002", "worker", "attempt", [
+        { byte_range: { start: 0, end: 5 } },
+      ]),
+      activity("unproven", "003"),
+      task("005", "task_complete"),
+    ]);
+    const sessions = await read({ executionThreadIds: ["worker"] });
     expect(callIds(await retainedEvents(...sessions))).toEqual([]);
   });
 
   test("keeps registered worker lineages when the execution root rollout is missing", async () => {
-    const home = await temporaryHome();
-    const startedAt = at("001");
-    await writeSession(home, "worker", [], { timestamp: startedAt });
-    await writeSession(home, "child", [], {
-      parent: "worker",
-      timestamp: startedAt,
-    });
-    await writeSession(home, "other", [], { timestamp: startedAt });
+    const { home, write, read } = await rolloutFixture();
+    await write("worker", "001");
+    await write("child", "001", [], { parent: "worker" });
+    await write("other", "001");
     await writeFile(
       join(home, "sessions", "rollout-corrupt.jsonl.zst"),
       "corrupt",
     );
-    const sessions = await readRollouts(home, "001", "010", {
-      rootThreadId: "missing",
-      executionThreadIds: ["worker"],
-    });
+    const sessions = await read({ executionThreadIds: ["worker"] });
     expect(sessions.map((s) => s.threadId)).toEqual(["worker", "child"]);
   });
+});
 
+describe("saved scan logs", () => {
   test("prefers a complete active copy, then an archived compressed extension preserving every event", async () => {
     const first = await temporaryHome();
     const second = await temporaryHome();
@@ -1182,6 +1078,16 @@ describe("saved scan logs", () => {
     const read = () => readSavedScanLogs(desktop, home, allowMissingRoot);
     const complete = await read();
     const frame = zstdCompressSync(await readFile(owner));
+    // A readable archive header with a truncated second frame cannot prove an extension.
+    const archivedCopy = join(
+      home,
+      "archived_sessions",
+      "rollout-owner.jsonl.zst",
+    );
+    await mkdir(join(home, "archived_sessions"));
+    await writeFile(archivedCopy, Buffer.concat([frame, frame.subarray(0, 6)]));
+    expect(await read()).toEqual(complete);
+    unlinkSync(archivedCopy);
     await writeFile(owner + ".zst", frame.subarray(0, 6));
     expect(await read()).toEqual(complete);
     expect((await findScanSession(home, "worker"))?.threadId).toBe("worker");
@@ -1212,7 +1118,7 @@ describe("saved scan logs", () => {
     await writeSession(copy, "other", [privateEvent, privateEvent]);
     const parse = spyOn(JSON, "parse");
     try {
-      const index = await scanRolloutSessions({
+      const { sessions: index } = await scanRolloutSessions({
         rootThreadId: "parent",
         codexHome: [home, copy],
         startedAt: before,

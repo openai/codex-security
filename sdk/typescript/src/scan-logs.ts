@@ -46,12 +46,8 @@ export type ScanLogSource = JsonObject & {
 export function isTerminalScanProgress(
   value: unknown,
 ): value is Record<string, unknown> {
-  return (
-    isRecord(value) &&
-    (value["status"] === "complete" ||
-      value["status"] === "failed" ||
-      value["status"] === "canceled")
-  );
+  const status = asRecord(value)?.["status"];
+  return status === "complete" || status === "failed" || status === "canceled";
 }
 
 export function savedScanLogBoundaries(scan: ScanLogSource) {
@@ -97,6 +93,7 @@ export function readSavedScanLogs(
 export type SessionLog = NonNullable<
   Awaited<ReturnType<typeof findScanSession>>
 >;
+type SessionCopies = [SessionLog, ...SessionLog[]];
 
 type HeaderDamage = { error?: unknown };
 
@@ -173,7 +170,7 @@ export async function selectSessionCopies(
   options: ScanLogOptions,
   window?: RolloutWindow,
 ) {
-  const logs = new Map<string, [SessionLog, ...SessionLog[]]>();
+  const logs = new Map<string, SessionCopies>();
   const homes = new Set(
     typeof options.codexHome === "string"
       ? [options.codexHome]
@@ -287,13 +284,15 @@ export async function selectSessionCopies(
   // A damaged header might belong to a missing owner or registered worker.
   if (!window && damage.error && (!included.size || !included.isSubsetOf(logs)))
     throw damage.error;
-  return [...included].flatMap((id) => {
+  const selected = new Map<string, SessionCopies>();
+  for (const id of included) {
     const copies = logs.get(id);
-    return copies ? [copies] : [];
-  });
+    if (copies) selected.set(id, copies);
+  }
+  return selected;
 }
 
-export async function completeSession(copies: [SessionLog, ...SessionLog[]]) {
+export async function completeSession(copies: SessionCopies) {
   let session = copies[0];
   for (const copy of copies.slice(1)) {
     if (await extendsSessionLog(session.path, copy.path)) session = copy;
@@ -301,61 +300,54 @@ export async function completeSession(copies: [SessionLog, ...SessionLog[]]) {
   return session;
 }
 
-export async function* ownSessionEvents(session: SessionLog, verify = false) {
+export async function* ownSessionEvents(
+  session: SessionLog,
+  options: { verify?: boolean; logCompletedAt?: string | null },
+) {
+  const { verify, logCompletedAt } = options;
   let replaying = false;
-  let first = true;
-  for await (const event of sessionEvents(session.path, undefined, verify)) {
+  let checkHeader = verify;
+  for await (const event of sessionEvents(session.path, options)) {
     const payload = event["payload"];
     const meta = event["type"] === "session_meta" && isRecord(payload);
-    if (verify && first && (!meta || payload["id"] !== session.threadId)) {
+    if (checkHeader && (!meta || payload["id"] !== session.threadId)) {
       throw new CodexSecurityError(
         "The selected rollout changed before export.",
       );
     }
-    first = false;
+    checkHeader = false;
     if (meta) replaying = payload["id"] !== session.threadId;
-    if (replaying) {
-      if (
-        event["type"] !== "event_msg" ||
-        !isRecord(payload) ||
-        payload["type"] !== "task_started" ||
-        !sessionOwnsTurn(session, payload)
-      )
-        continue;
+    if (
+      event["type"] === "event_msg" &&
+      isRecord(payload) &&
+      payload["type"] === "task_started"
+    ) {
+      if (replaying && !sessionOwnsTurn(session, payload)) continue;
+      // Keep the finishing turn's late reply, then stop before the next turn.
+      if (startsAfterCompletion(event["timestamp"], logCompletedAt)) return;
       replaying = false;
     }
-    yield event;
+    if (!replaying) yield event;
   }
-  if (verify && first)
+  if (checkHeader)
     throw new CodexSecurityError("The selected rollout is unavailable.");
 }
 
 export async function readScanLogs(options: ScanLogOptions) {
-  const sessions: SessionLog[] = [];
+  const sessions = [];
   const events: Record<string, unknown>[] = [];
-  for (const copies of await selectSessionCopies(options)) {
+  for (const copies of (await selectSessionCopies(options)).values()) {
     const session = await completeSession(copies);
-    sessions.push(session);
-    for await (const event of ownSessionEvents(session)) {
-      const payload = event["payload"];
-      if (
-        event["type"] === "event_msg" &&
-        isRecord(payload) &&
-        payload["type"] === "task_started" &&
-        startsAfterCompletion(event["timestamp"], options.logCompletedAt)
-      )
-        break;
-      events.push({ threadId: session.threadId, event });
+    const { threadId, parentThreadId, path } = session;
+    sessions.push({ threadId, parentThreadId, path });
+    for await (const event of ownSessionEvents(session, options)) {
+      events.push({ threadId, event });
     }
   }
   return {
     scanId: options.scanId,
     threadId: options.threadId ?? null,
-    sessions: sessions.map(({ threadId, parentThreadId, path }) => ({
-      threadId,
-      parentThreadId,
-      path,
-    })),
+    sessions,
     events,
   };
 }
@@ -391,7 +383,8 @@ async function extendsSessionLog(
   previousPath: string,
   path: string,
 ): Promise<boolean> {
-  const events = sessionEvents(path);
+  // A decoder error before the first additional event leaves the current copy preferred.
+  const events = sessionEvents(path, { damage: {} });
   try {
     for await (const previous of sessionEvents(previousPath)) {
       const next = await events.next();
@@ -407,25 +400,24 @@ async function firstSessionEvent(path: string, damage: HeaderDamage) {
   const event = parseSessionLine(await firstNativeSessionLine(path));
   if (event) return event;
   // Also handles metadata split across frames and malformed prefix lines.
-  for await (const event of sessionEvents(path, damage)) return event;
+  for await (const event of sessionEvents(path, { damage })) return event;
 }
 
 async function* sessionEvents(
   path: string,
-  damage?: HeaderDamage,
-  strict = false,
+  { verify, damage }: { verify?: boolean; damage?: HeaderDamage } = {},
 ) {
   try {
     for await (const line of sessionLines(path)) {
       const event = parseSessionLine(line);
       if (event) yield event;
-      else if (strict && line.trim())
+      else if (verify && line.trim())
         throw new CodexSecurityError("The rollout contains an invalid event.");
     }
   } catch (error) {
     const code = asRecord(error)?.["code"];
     if (code === "ENOENT") return;
-    // Only header lookup can defer an fzstd decoder error (numeric code).
+    // Only discovery and copy comparison can defer an fzstd decoder error (numeric code).
     if (!damage || !path.endsWith(".zst") || typeof code !== "number")
       throw error;
     damage.error ??= error;
