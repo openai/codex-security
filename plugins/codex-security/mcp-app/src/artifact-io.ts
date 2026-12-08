@@ -1,5 +1,6 @@
 import { canonicalDirectory } from "./artifact-context.js";
 import { decodeUtf8 } from "./helpers/utf8.js";
+import { isRecord } from "./record.js";
 import type { ZodType, ZodError } from "zod/v4";
 import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
@@ -119,16 +120,20 @@ export async function readArtifactJsonObject(
   label: string,
 ): Promise<Record<string, unknown>> {
   const source = await readArtifactBytes(context, components, label);
+  return parseJsonObject(source, label);
+}
+
+export function parseJsonObject(source: Buffer, label: string) {
   let value: unknown;
   try {
     value = JSON.parse(decodeUtf8(source));
   } catch {
     throw new Error(label + ": stored JSON is malformed.");
   }
-  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+  if (!isRecord(value)) {
     throw new Error(label + ": stored JSON must contain an object.");
   }
-  return value as Record<string, unknown>;
+  return value;
 }
 
 export async function readArtifactJsonl<Row>(
@@ -150,7 +155,7 @@ export async function readArtifactJsonl<Row>(
     } catch {
       throw new Error(label + ": row " + (index + 1) + " is not valid JSON.");
     }
-    if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    if (!isRecord(value)) {
       throw new Error(
         label + ": row " + (index + 1) + " must be a JSON object.",
       );
