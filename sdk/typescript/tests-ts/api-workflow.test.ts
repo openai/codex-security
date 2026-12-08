@@ -37,6 +37,8 @@ test.each(["model interruption", "lost receipt"] as const)(
   "recovers a workflow across clients after %s",
   async (scenario) => {
     const lostReceipt = scenario === "lost receipt";
+    const program = lostReceipt ? undefined : "daybreak_blue";
+    const resolveProgram = mock(async () => program);
     const root = await temporaryDirectory();
     const repository = join(root, "repository");
     const home = join(root, "codex-home");
@@ -87,6 +89,7 @@ test.each(["model interruption", "lost receipt"] as const)(
       await using client = TestClient.withDependencies({
         environment,
         prepareRuntime: async () => prepared,
+        resolveScanCyberAccessProgram: resolveProgram,
         prepareOutputDir: async () =>
           phase === "interrupt" ? temporaryDirectory() : scanDir,
         createOperationTelemetry: (config) => new OperationTelemetry(config),
@@ -146,6 +149,8 @@ test.each(["model interruption", "lost receipt"] as const)(
     }
     using python = spyOn(runtime, "resolvePluginPython");
     const result = await run("reload");
+    expect(resolveProgram).toHaveBeenCalledTimes(1);
+    expect(result.requestedCyberAccessProgram).toBe(program);
     expect(python).toHaveBeenCalledWith(
       expect.objectContaining({ protectedRoot: repository }),
     );
