@@ -123,6 +123,7 @@ def _completed_scans(
         else ("1", ())
     )
     generation_column = "scans.repository_generation" if identities.supports_generation else "NULL"
+    launch_kind_column = "scans.launch_kind" if "launch_kind" in identities.scan_columns else "NULL"
     completion_column = (
         "scans.completion_sequence" if "completion_sequence" in identities.scan_columns else "NULL"
     )
@@ -134,6 +135,7 @@ def _completed_scans(
             f"""
             SELECT scans.target_id, scans.id, scans.started_at,
                 {generation_column} AS repository_generation,
+                {launch_kind_column} AS launch_kind,
                 {completed_at_column} AS completed_at,
                 {completion_column} AS completion_sequence
             FROM scans
@@ -150,7 +152,6 @@ def scan_finding_summary(
     connection: sqlite3.Connection,
     scan: sqlite3.Row,
     read_coverage: Callable[[sqlite3.Row], dict[str, Any]],
-    verify_previous: Callable[[sqlite3.Row], dict[str, Any]],
 ) -> dict[str, Any]:
     """Summarize open identities observed in this scan and its immediate predecessor."""
     identities = RepositoryIdentityCache(connection)
@@ -179,6 +180,7 @@ def scan_finding_summary(
     severities: dict[str, int] = {}
     counts = {"new": 0, "persisting": 0, "unknown": 0, "notObserved": 0}
     unmatched_before = False
+    unmatched_after = False
     for finding in _indexed_findings(
         connection, identities=identities, scan_scope=scope, history=history
     ):
@@ -187,6 +189,8 @@ def scan_finding_summary(
         current = [after[key] for key in members if key in after]
         if previous and not current:
             unmatched_before = True
+        if current and not previous:
+            unmatched_after = True
         if finding["status"] != "open" or not (previous or current):
             continue
         status, _ = scan_history.comparison_status(previous, current, uncertain, scan, coverage)
@@ -197,17 +201,15 @@ def scan_finding_summary(
         elif status == "not_observed":
             counts["notObserved"] += 1
 
-    # Automatic matching skips scans whose sealed artifacts are unavailable.
-    # A changed identity in that case can look like a new finding and a missing one.
-    if cached is None and unmatched_before and counts["new"]:
-        previous_scan = connection.execute(
-            "SELECT * FROM scans WHERE id = ?", (previous_id,)
-        ).fetchone()
-        try:
-            verify_previous(previous_scan)
-        except SystemExit:
-            previous_id = None
-            counts.update(unknown=counts["new"], new=0, notObserved=0)
+    # Matching saves a comparison even when it finds no links. Without one,
+    # unmatched identities on both sides could be the same finding renamed.
+    # Two mock scans use deterministic identities and skip semantic matching.
+    mock_pair = (
+        len(history) > 1 and history[-2]["launch_kind"] == history[-1]["launch_kind"] == "mock"
+    )
+    if cached is None and unmatched_before and unmatched_after and not mock_pair:
+        previous_id = None
+        counts.update(unknown=counts["new"], new=0, notObserved=0)
     return {"previousScanId": previous_id, "severities": severities, **counts}
 
 

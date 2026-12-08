@@ -4168,12 +4168,10 @@ export class CodexSecurity {
           });
         }
         if (previousFindings !== undefined || options.skipFindingMatching) {
-          await attachRepositoryFindings(
-            result,
+          result.repositoryFindings = (await listRepositoryFindings(
             runWorkbench,
             targetId,
-            options.includeFindingSummary,
-          );
+          )) as RepositoryFinding[] | undefined;
         }
       } catch (error) {
         notifyObserver(
@@ -4181,6 +4179,7 @@ export class CodexSecurity {
           "onWarning",
         )(`Could not update repository findings: ${errorMessage(error)}`);
       }
+      await attachFindingSummary(result, options, workbench, workbenchOptions);
       return result;
     } catch (error) {
       // Capture who stopped the scan before cleanup can fire another signal.
@@ -4240,6 +4239,10 @@ export class CodexSecurity {
         !callerSignal.aborted
       ) {
         try {
+          const recoveredWorkbench = {
+            ...activeScan.options,
+            signal: callerSignal,
+          };
           const completion = await workbench(
             { ...activeScan.options, signal: undefined },
             [
@@ -4303,6 +4306,12 @@ export class CodexSecurity {
                 : undefined,
             );
           }
+          await attachFindingSummary(
+            result,
+            options,
+            workbench,
+            recoveredWorkbench,
+          );
           return result;
         } catch {}
       }
@@ -5726,12 +5735,11 @@ export class CodexSecurity {
         local.protectedRoot,
       );
       // Stable fixture identities are indexed by complete-scan without model matching.
-      await attachRepositoryFindings(
-        result,
+      result.repositoryFindings = (await listRepositoryFindings(
         (args) => workbench(workbenchOptions, args),
         targetId,
-        options.includeFindingSummary,
-      );
+      )) as RepositoryFinding[] | undefined;
+      await attachFindingSummary(result, options, workbench, workbenchOptions);
       return result;
     } catch (error) {
       if (activeScan !== undefined) {
@@ -6001,19 +6009,15 @@ export class CodexSecurity {
   }
 }
 
-async function attachRepositoryFindings(
+async function attachFindingSummary(
   result: ScanResult,
-  workbench: (args: readonly string[]) => Promise<JsonObject>,
-  targetId: string,
-  includeSummary?: boolean,
+  options: ScanOptions,
+  workbench: typeof runWorkbench,
+  workbenchOptions: WorkbenchCommandOptions,
 ): Promise<void> {
-  result.repositoryFindings = (await listRepositoryFindings(
-    workbench,
-    targetId,
-  )) as RepositoryFinding[] | undefined;
-  if (!includeSummary || result.repositoryFindings === undefined) return;
+  if (!options.includeFindingSummary) return;
   try {
-    const summary = await workbench([
+    const summary = await workbench(workbenchOptions, [
       "scan-finding-summary",
       "--scan-id",
       result.manifest.scan.id,

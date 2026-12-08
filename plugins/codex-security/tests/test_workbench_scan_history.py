@@ -198,6 +198,7 @@ def create_cli_scan(
     target_revision: str | None = None,
     current_timestamps: bool = False,
     surface: str = "cli",
+    mock: bool = False,
     run=call_workbench,
 ) -> dict[str, Any]:
     scan_dir = root / str(uuid.uuid4())
@@ -208,6 +209,8 @@ def create_cli_scan(
         "repository": str(repository.resolve()),
         "target": target or {"kind": "paths" if paths else "repository", "paths": paths or []},
     }
+    if mock:
+        recipe["mock"] = True
     arguments = [
         "register-cli-scan",
         "--scan-dir",
@@ -1111,24 +1114,52 @@ def test_completion_summary_pins_comparison_and_open_inventory_to_selected_pair(
         assert db.execute("SELECT COUNT(*) FROM scan_comparisons").fetchone() == (2,)
 
 
-def test_completion_summary_uses_saved_evidence_when_previous_artifact_is_unavailable(tmp_path):
+def test_completion_summary_distinguishes_skipped_matching_from_saved_empty_result(tmp_path):
     state, repo = empty_history_paths(tmp_path)
     record = partial(create_cli_scan, state, tmp_path / "results", repo)
     before, after = record(), record(identity_anchor="renamed")
     previous_id = first_finding(state, before)["occurrenceId"]
     current_id = first_finding(state, after)["occurrenceId"]
-    assert finding_summary(state, after)["new"] == 1
-    # The matcher skips a pair if it cannot verify the prior finding document.
-    (Path(before["scanDir"]) / "findings.json").unlink()
     summary = finding_summary(state, after)
     assert summary["severities"] == {"high": 1}
     assert summary["previousScanId"] is None
     assert summary["new"] == summary["notObserved"] == 0
+    save_scan_matches(state, before, after)
+    (Path(before["scanDir"]) / "findings.json").unlink()
+    summary = finding_summary(state, after)
+    assert summary["new"] == summary["notObserved"] == 1
     save_scan_matches(state, before, after, confirmed_match(previous_id, current_id))
     assert finding_summary(state, after)["persisting"] == 1
     empty = record(finding=False)
     assert finding_summary(state, empty)["notObserved"] == 1
     assert finding_summary(state, record(finding=False))["notObserved"] == 0
+
+
+def test_completion_summary_considers_dismissed_occurrences_when_matching_was_skipped(tmp_path):
+    state, repo = empty_history_paths(tmp_path)
+    record = partial(create_cli_scan, state, tmp_path / "results", repo)
+    record()
+    stable = record()
+    assert finding_summary(state, stable)["persisting"] == 1
+    after = record(identity_anchor="renamed")
+    current_id = first_finding(state, after)["occurrenceId"]
+    close_finding(state, current_id, "false_positive", "Path is contained.")
+    summary = finding_summary(state, after)
+    assert summary["severities"] == {}
+    assert summary["previousScanId"] is None
+    assert summary["notObserved"] == 0
+
+
+def test_unmatched_identities_require_a_comparison_unless_both_scans_are_mock(tmp_path):
+    state, repo = empty_history_paths(tmp_path)
+    record = partial(create_cli_scan, state, tmp_path / "results", repo)
+    record()
+    mock = record(identity_anchor="first", mock=True)
+    assert finding_summary(state, mock)["previousScanId"] is None
+    summary = finding_summary(state, record(identity_anchor="second", mock=True))
+    assert summary["previousScanId"] == mock["scanId"]
+    assert summary["new"] == summary["notObserved"] == 1
+    assert finding_summary(state, record())["previousScanId"] is None
 
 
 def history_with_mixed_timestamps(tmp_path, anchors):
