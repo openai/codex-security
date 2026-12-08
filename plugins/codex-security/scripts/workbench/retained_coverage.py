@@ -92,6 +92,30 @@ from workbench_target import committed_diff_snapshot_digest
 from workbench_validation import javascript_utf8
 
 
+def _worker_candidate_from_provenance(
+    owner: str | None,
+    provenance: object,
+    accepted_pending_candidates: set[tuple[str, int, str]],
+) -> tuple[str, str] | None:
+    """Match parent-authored provenance to a worker attempt without bool/int collisions."""
+    if owner is not None or not isinstance(provenance, dict):
+        return None
+    source_owner = provenance.get("workerId")
+    attempt = provenance.get("attempt")
+    candidate_id = provenance.get("candidateId")
+    if (
+        not isinstance(source_owner, str)
+        or type(attempt) is not int
+        or not isinstance(candidate_id, str)
+    ):
+        return None
+    return (
+        (source_owner, candidate_id)
+        if (source_owner, attempt, candidate_id) in accepted_pending_candidates
+        else None
+    )
+
+
 def merge_saved_results(
     scan_dir: Path,
     scan_id: str,
@@ -1331,18 +1355,10 @@ def merge_saved_results(
         else:
             # A later parent can complete a known worker proof gap, but its
             # claimed provenance cannot overturn an accepted worker finding.
-            provenance = item.get("provenance")
-            if owner is None and isinstance(provenance, dict):
-                source_owner = provenance.get("workerId")
-                attempt = provenance.get("attempt")
-                candidate_id = provenance.get("candidateId")
-                if (
-                    isinstance(source_owner, str)
-                    and isinstance(attempt, int)
-                    and isinstance(candidate_id, str)
-                    and (source_owner, attempt, candidate_id) in accepted_pending_candidates
-                ):
-                    return source_owner, candidate_id
+            if candidate := _worker_candidate_from_provenance(
+                owner, item.get("provenance"), accepted_pending_candidates
+            ):
+                return candidate
         candidate_id = (
             _deferred_candidate_id(item, owner, ambiguous_deferred)
             if any(key in item for key in ("candidate", "finding"))

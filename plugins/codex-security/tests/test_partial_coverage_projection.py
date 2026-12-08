@@ -1300,3 +1300,25 @@ def test_deferred_projection_preserves_each_referenced_source_surface(
         assert row["surfaceIds"] == [projected[task["surfaceIds"][0]]["id"]]
         assert row["provenance"]["workerId"] == worker_id
     assert result.read_bytes() == original
+
+
+def test_provenance_attempt_requires_non_boolean_integer():
+    from workbench import retained_coverage
+
+    accepted = {("worker-a", 1, "candidate-a")}
+    provenance = {
+        "workerId": "worker-a",
+        "candidateId": "candidate-a",
+    }
+    assert (
+        retained_coverage._worker_candidate_from_provenance(
+            None, {**provenance, "attempt": 1}, accepted
+        )
+        == ("worker-a", "candidate-a")
+    )
+    assert (
+        retained_coverage._worker_candidate_from_provenance(
+            None, {**provenance, "attempt": True}, accepted
+        )
+        is None
+    )
