@@ -59,18 +59,14 @@ function heldFile(descriptor: number) {
   };
 }
 
-export function openScanReadRoot(
-  path: string,
-  binding: "path" | "parent" = "path",
-) {
-  const directoryFlags =
-    binding === "parent"
-      ? fileFlags | constants.O_DIRECTORY
-      : searchDirectoryFlags;
+export function openScanReadRoot(path: string, readable = false) {
+  const directoryFlags = readable
+    ? fileFlags | constants.O_DIRECTORY
+    : searchDirectoryFlags;
   const bytes = fsPath(path);
   const root = metadata(path);
   if (!root.isDirectory()) throw new Error("Expected a scan directory");
-  if (binding === "parent") verifyCanonical();
+  if (readable) verifyCanonical();
   const rootFd = windows ? undefined : openSync(bytes, directoryFlags);
   let closed = false;
 
@@ -139,28 +135,33 @@ export function openScanReadRoot(
     }
   }
 
+  function withLeaf<T>(
+    parts: string[],
+    parents: BigIntStats[],
+    use: (path: string) => T,
+  ): T {
+    const leaf = holdLeaf(parts, parents);
+    try {
+      return use(leaf.path);
+    } finally {
+      leaf.close();
+    }
+  }
+
   return {
     // The caller validates the portable relative path before opening it.
     openFile(relativePath: string) {
       const parents = [verify()];
       const parts = relativePath.split("/");
       let fd: number | undefined;
-      function inspectLeaf(open: boolean) {
-        const leaf = holdLeaf(parts, parents);
-        try {
-          const info = metadata(leaf.path);
-          if (open) {
-            if (!info.isFile())
-              throw new Error("Expected a regular non-symlink scan file");
-            fd = openSync(fsPath(leaf.path), fileFlags);
-          }
-          return info;
-        } finally {
-          leaf.close();
-        }
-      }
       try {
-        const leaf = inspectLeaf(true);
+        const leaf = withLeaf(parts, parents, (current) => {
+          const info = metadata(current);
+          if (!info.isFile())
+            throw new Error("Expected a regular non-symlink scan file");
+          fd = openSync(fsPath(current), fileFlags);
+          return info;
+        });
         const opened = identity(fd!);
         if (!opened.isFile())
           throw new Error("Expected a regular non-symlink scan file");
@@ -168,7 +169,9 @@ export function openScanReadRoot(
         // Compare full path identities again below on every platform.
         if (leaf.ino !== opened.ino || (!windows && leaf.dev !== opened.dev))
           throw new Error("Scan file changed while opening");
-        verifyIdentity(leaf, inspectLeaf(false));
+        withLeaf(parts, parents, (current) =>
+          verifyIdentity(leaf, metadata(current)),
+        );
         verify();
         return heldFile(fd!);
       } catch (error) {
@@ -180,7 +183,7 @@ export function openScanReadRoot(
     },
     // The caller validates the relative path and keeps the root open until publication.
     prepareWrite(relativePath: string) {
-      if (!linux || binding !== "parent" || closed)
+      if (!linux || !readable || closed)
         throw new Error("Expected an open, readable Linux directory");
       verifyDescriptorPath(rootFd!, root);
       try {

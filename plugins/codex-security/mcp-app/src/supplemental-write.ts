@@ -76,7 +76,7 @@ export async function tryWriteSupplementalFile(
   } catch {
     return false;
   }
-  const root = openScanReadRoot(directory, "parent");
+  const root = openScanReadRoot(directory, true);
   try {
     const leaf = root.prepareWrite(relativePath);
     await publish(leaf.path, relativePath, bytes).finally(leaf.close);
