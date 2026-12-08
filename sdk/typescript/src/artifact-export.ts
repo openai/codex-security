@@ -478,14 +478,15 @@ export async function writeArtifactOutput(
   value: string | Uint8Array | AsyncIterable<Uint8Array>,
 ): Promise<void> {
   const stream = output instanceof Writable ? output : undefined;
-  let writing = false;
+  let writePending = false;
   const destination = new Writable({
     write(chunk, _encoding, callback) {
       try {
         if (stream) {
-          writing = true;
+          writePending = true;
           stream.write(chunk, (error) => {
-            writing = false;
+            // Stdio can still be writable here, before it emits the write error.
+            if (!error) writePending = false;
             callback(error);
             if (destination.destroyed) detachIfIdle();
           });
@@ -499,7 +500,7 @@ export async function writeArtifactOutput(
           );
         }
       } catch (error) {
-        writing = false;
+        writePending = false;
         callback(error instanceof Error ? error : new Error(String(error)));
       }
     },
@@ -513,7 +514,7 @@ export async function writeArtifactOutput(
   function detachIfIdle() {
     // A producer can fail during a write. A write can fail before its
     // stream emits the error from asynchronous destruction.
-    if (!writing && stream?.writable) detach?.();
+    if (!writePending && stream?.writable) detach?.();
   }
   destination.once("close", detachIfIdle);
   const source =
