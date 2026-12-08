@@ -207,6 +207,7 @@ class SarifProjectionTest(TestCase):
             {"path": "./src//control.py", "startLine": 20, "role": "root_control"},
             {"path": "./src/write.py", "startLine": 30, "role": "sink"},
         ]
+        sink = {"id": "duplicate", "path": "src/write.py", "startLine": 30, "code": "write()"}
         self.finding["codeEvidence"] = [
             {
                 "id": "template",
@@ -215,7 +216,7 @@ class SarifProjectionTest(TestCase):
                 "endLine": 45,
                 "code": "emit()",
             },
-            {"id": "duplicate", "path": "src/write.py", "startLine": 30, "code": "write()"},
+            sink,
             {
                 "id": "other-span",
                 "path": "src/write.py",
@@ -239,6 +240,23 @@ class SarifProjectionTest(TestCase):
                 ("source", "duplicate-id.py", 90, 91),
             )
         ]
+        self.finding["rootCause"] = {
+            "codeEvidence": [
+                sink,
+                {
+                    "id": "guard",
+                    "path": "guard.py",
+                    "startLine": 7,
+                    "endLine": 9,
+                    "code": "write()",
+                },
+            ],
+        }
+        self.finding["root_cause"] = {
+            "code_evidence": [
+                {"location": {"path": "older guard.py", "startLine": 8}, "code": "check()"}
+            ],
+        }
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             (root / "src").mkdir()
@@ -247,6 +265,7 @@ class SarifProjectionTest(TestCase):
         (run,) = sarif["runs"]
         (result,) = run["results"]
         self.assertNotIn("relatedLocations", result)
+        self.assertNotIn("check()", result["message"]["text"])
         self.assertEqual(
             result["partialFingerprints"]["primaryLocationLineHash"], "41499a4b14756ba2:1"
         )
@@ -261,6 +280,8 @@ class SarifProjectionTest(TestCase):
             ("old.py", 40, 40, "evidence:no-end"),
             ("old.py", 48, 48, "evidence:reversed"),
             ("old.py", 59, 59, "evidence:text-end"),
+            ("guard.py", 7, 9, "evidence:guard"),
+            ("older%20guard.py", 8, 8, "evidence"),
         ]
         self.assertEqual(
             result["locations"],
