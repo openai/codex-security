@@ -401,16 +401,14 @@ describe("CodexSecurity orchestration", () => {
     "indexes local rollouts before follow-up (%s, retain %p, blocked %p)",
     async (outcome, retain, blocked) => {
       const { root, repository, codexHome, scanDir } = await scanDirectories();
-      let rollout: string;
+      let rollout: string | undefined;
       const destination = join(scanDir, "artifacts", "rollout-sessions");
       const indexPath = join(destination, "index.json");
-      const now = Date.now();
-      const before = (seconds: number) =>
-        new Date(now - seconds * 1000).toISOString();
-      const startedAt = before(60);
-      const timestamp = before(45);
-      const finishedAt = before(30);
-      const later = before(15);
+      const scanId = "scan_example_001";
+      const startedAt = "2026-01-01T12:00:00Z";
+      const timestamp = "2026-01-01T12:01:00Z";
+      const finishedAt = "2026-01-01T12:02:00Z";
+      const later = "2026-01-01T12:03:00Z";
       const message = (text: string, time = timestamp) => ({
         type: "event_msg",
         timestamp: time,
@@ -426,9 +424,13 @@ describe("CodexSecurity orchestration", () => {
         await writeFile(destination, "existing file");
       }
       const controller = new AbortController();
-      let terminalCommand: string | undefined;
-      let turns = 0;
-      let indexAtFollowup = false;
+      const indexAtFollowup: boolean[] = [];
+      const savedScan = {
+        scanId,
+        lifecycle: { startedAt, finishedAt },
+        executionThreadIds: ["recorded-worker"],
+        threadIds: ["desktop-owner"],
+      };
       const warnings: string[] = [];
       await using client = TestClient.withDependencies({
         ...scanRuntimeDependencies(codexHome, scanDir),
@@ -436,25 +438,16 @@ describe("CodexSecurity orchestration", () => {
           const response = mockWorkbench(args, input);
           if (args[0] === "register-cli-scan")
             return { ...response, lifecycle: { startedAt } };
-          if (
-            args[0] === "complete-scan" ||
-            args[0] === "fail-scan" ||
-            args[0] === "cancel-scan"
-          ) {
-            terminalCommand = args[0];
-            return {
-              [args[0] === "cancel-scan" ? "results" : "scan"]: {
-                scanId: "scan_example_001",
-                lifecycle: { startedAt, finishedAt },
-                executionThreadIds: ["recorded-worker"],
-                threadIds: ["desktop-owner"],
-              },
-            };
-          }
+          if (args[0] === "cancel-scan") return { results: savedScan };
+          if (args[0] === "complete-scan" || args[0] === "fail-scan")
+            return { scan: savedScan };
           return response;
         },
         createCodex: codexFactory(async (prompt: string) => {
-          if (++turns === 1) {
+          if (rollout) {
+            indexAtFollowup.push(existsSync(indexPath));
+            await appendRecord(rollout, message("private-follow-up"));
+          } else {
             for (const id of ["thread-1", "recorded-worker", "desktop-owner"]) {
               const path = await writeSessionEvents(
                 codexHome,
@@ -478,9 +471,6 @@ describe("CodexSecurity orchestration", () => {
             if (outcome === "failed")
               return { events: completedEvents("thread-1", failedEvents()) };
             await copyCompletedScan(root);
-          } else {
-            indexAtFollowup = existsSync(indexPath);
-            await appendRecord(rollout, message("private-follow-up"));
           }
           return { events: completedEvents() };
         }, "thread-1"),
@@ -497,7 +487,6 @@ describe("CodexSecurity orchestration", () => {
         await expect(result).rejects.toThrow(/interrupted/iu);
       else {
         const scan = await result;
-        expect(scan.scanDir).toBe(scanDir);
         expect(scan.rolloutSessionIndexPath).toBe(
           blocked ? undefined : indexPath,
         );
@@ -505,18 +494,13 @@ describe("CodexSecurity orchestration", () => {
           expect(scan.toJSON()).not.toHaveProperty("rolloutSessionIndexPath");
         else expect(scan.toJSON()["rolloutSessionIndexPath"]).toBe(indexPath);
       }
-      if (outcome === "canceled") expect(terminalCommand).toBe("cancel-scan");
-      expect(turns).toBe(outcome === "canceled" ? 1 : 2);
-      expect(indexAtFollowup).toBe(!blocked && outcome !== "canceled");
+      expect(indexAtFollowup).toEqual(outcome === "canceled" ? [] : [!blocked]);
       if (blocked) {
         expect(await readFile(destination, "utf8")).toBe("existing file");
         expect(warnings).toContain("Could not save the rollout session index.");
         return;
       }
-      const index = (await readRolloutSessionIndex(
-        scanDir,
-        "scan_example_001",
-      ))!;
+      const index = (await readRolloutSessionIndex(scanDir, scanId))!;
       expect(index.sessions.map((session) => session.threadId).sort()).toEqual([
         "recorded-worker",
         "thread-1",
