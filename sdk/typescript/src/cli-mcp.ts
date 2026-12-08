@@ -9,7 +9,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { dirname, join } from "node:path";
 import { splitCommand } from "./command-words.js";
 import { isRecord } from "./record.js";
 import { isWithin } from "./trusted-executable.js";
@@ -56,34 +56,23 @@ function mcpServerConfig(
   if (/^https?:\/\//i.test(value)) return { url: value, type: "http" };
   // Preserve an existing literal path with spaces. Otherwise a path starts
   // a command line and can be followed by positional arguments or flags.
-  const tokens = splitCommand(value, "literal");
-  const explicitPath = /^(?:\/|~(?:\/|$)|\.{1,2}\/|[A-Za-z]:[\\/]|\\\\)/u.test(
-    value,
-  );
-  const first = value.split(explicitPath ? /\s/u : /[ \t\r\n]/u, 1)[0]!;
-  // A project filename matching a quoted relative command line must not
-  // override its parsed executable or arguments.
-  const literalRelativePath =
-    basename(first) !== first &&
-    !/^["']/u.test(first) &&
-    (!tokens || !/["']/u.test(value));
-  if (explicitPath || literalRelativePath) {
-    if (existsSync(value) && (explicitPath || !existsSync(first)))
-      return { command: value, args: [] };
-    // Quotes can be literal filename characters, e.g. an apostrophe in a path.
-    if (
-      (explicitPath && (!tokens || !/["']/u.test(first))) ||
-      (first !== tokens?.[0] && existsSync(first))
-    ) {
-      const args = splitCommand(value.slice(first.length).trim(), "literal");
-      if (args) return { command: first, args };
-    }
-  }
+  const isPath = /^(?:\/|~(?:\/|$)|\.{1,2}\/|[A-Za-z]:[\\/]|\\\\)/u.test(value);
+  const windowsRelative =
+    process.platform === "win32" && /^\.{1,2}\\/u.test(value);
+  const argsAt = isPath ? value.search(/\s/u) : 0;
+  if (argsAt === -1 || ((isPath || windowsRelative) && existsSync(value)))
+    return { command: value, args: [] };
+  const words = value.slice(argsAt).trim();
+  // Quotes group launcher words. Keep backslashes literal, including in
+  // unquoted Windows paths that occur alongside a quoted argument.
+  const tokens = splitCommand(words, "literal");
   if (!tokens?.length)
     throw new Error(
       "Invalid --command quoting. Use --exec and --arg for literal values.",
     );
-  return { command: tokens[0]!, args: tokens.slice(1) };
+  return isPath
+    ? { command: value.slice(0, argsAt), args: tokens }
+    : { command: tokens[0]!, args: tokens.slice(1) };
 }
 
 async function ampSettings(

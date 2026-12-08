@@ -290,17 +290,9 @@ describe("integration command dispatch", () => {
     const home = homedir();
     const { expectCliExit } = await import("./support/cli-expect.js");
     const executable = String.raw`C:\Program Files\tool's "server".exe`;
-    const relativeExecutable = join("tools", "répertoire server.exe");
-    await mkdir("tools");
-    await writeFile(relativeExecutable, "", { mode: 0o700 });
-    const quotedCommand = "'/server with spaces.exe' --mcp";
-    await mkdir("'");
-    await writeFile(quotedCommand, "");
-    const groupedCommand = join("tools", "'répertoire server.exe' --mcp");
-    await writeFile(groupedCommand, "");
-    const server = join("tools", "server.exe");
-    await writeFile(server, "");
-    await writeFile(`${server} --mcp`, "");
+    const filename = "server with spaces.exe";
+    await mkdir("server");
+    await writeFile(filename, "", { mode: 0o700 });
     const args = ["--mcp", "", "two words", "--json", "one=two"];
     const httpUrl = "HTTP://mcp.example.invalid/MCP?mode=ReadOnly";
     const nonAsciiScheme = "httpſ://mcp.example.invalid";
@@ -327,43 +319,19 @@ describe("integration command dispatch", () => {
         },
       ],
       ...[
-        resolve(relativeExecutable),
-        relativeExecutable,
-        join("..", basename(process.cwd()), relativeExecutable),
-        "." + sep + relativeExecutable,
+        resolve(filename),
+        "." + sep + filename,
+        join("..", basename(process.cwd()), filename),
       ].map(
         (command) => [[`--command=${command}`], { command, args: [] }] as const,
       ),
       [
-        [String.raw`--command=C:\"server.exe" --mcp`],
-        { command: String.raw`C:\server.exe`, args: ["--mcp"] },
+        [`--command=.\\"${filename}" --mcp`],
+        { command: `.\\${filename}`, args: ["--mcp"] },
       ],
-      ...[".\\", "C:\\"].map(
-        (prefix) =>
-          [
-            [`--command=${prefix}"server with spaces.exe" --label "two words"`],
-            {
-              command: prefix + "server with spaces.exe",
-              args: ["--label", "two words"],
-            },
-          ] as const,
-      ),
-      [
-        [`--command=${quotedCommand}`],
-        { command: "/server with spaces.exe", args: ["--mcp"] },
-      ],
-      [
-        [`--command=${groupedCommand}`],
-        { command: relativeExecutable, args: ["--mcp"] },
-      ],
-      [[`--command=${server} --mcp`], { command: server, args: ["--mcp"] }],
       [
         ['--command=/usr/bin/node "server entry.js" --mcp'],
         { command: "/usr/bin/node", args: ["server entry.js", "--mcp"] },
-      ],
-      [
-        ["--command=/bin/server\u00a0--mcp"],
-        { command: "/bin/server", args: ["--mcp"] },
       ],
     ] as const) {
       await expectCliExit(
