@@ -316,21 +316,35 @@ describe("CodexSecurity policy API", () => {
     expect(await readdir(f.outputDir)).toEqual([]);
   });
 
-  test.skipIf(process.platform !== "linux")(
-    "binds the policy directory before announcing it to the caller",
-    async () => {
-      await using f = await setup();
-      const generation = f.generate({
-        onOutputDirReady: (directory) => {
-          renameSync(directory, join(f.root, "archived"));
-          mkdirSync(directory, { mode: 0o700 });
+  test
+    .skipIf(process.platform !== "linux")
+    .each(["announcement", "policy turn"])(
+    "rejects output directory substitution during %s",
+    async (when) => {
+      const files = await fixture();
+      const archived = join(files.root, "archived");
+      function substitute() {
+        renameSync(files.outputDir, archived);
+        mkdirSync(files.outputDir, { mode: 0o700 });
+      }
+      await using f = createPolicyClient(files, {
+        stream: async function* (stage) {
+          if (stage === "policy") substitute();
+          yield* policyEvents(stage, stageResult(stage));
         },
+      });
+      const generation = f.generate({
+        onOutputDirReady: when === "announcement" ? substitute : undefined,
       });
       await expect(generation).rejects.toThrow(
         "Policy output directory changed",
       );
-      expect(f.threads).toHaveLength(0);
-      expect(await readdir(f.outputDir)).toEqual([]);
+      expect(await readdir(files.outputDir)).toEqual([]);
+      if (when === "announcement") expect(f.threads).toHaveLength(0);
+      else
+        expect(await policyCheckpoint({ outputDir: archived })).toMatchObject({
+          status: "threat_model_ready",
+        });
     },
   );
 
