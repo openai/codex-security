@@ -2066,36 +2066,31 @@ ${verify}`,
       "package-manager-cache": false,
     });
     const root = directories.create("release npm ");
-    const version = "11.12.1";
-    const cli = `#!/usr/bin/env node\nconsole.log(process.env.TEST_NPM_VERSION ?? "${version}");\n`;
-    writeSource(root, "package/bin/npm-cli.js", cli);
-    const packed = await runShell(
-      "chmod +x package/bin/npm-cli.js && tar -czf download.tgz package",
-      {},
-      { cwd: root },
-    );
-    expect(packed.status, packed.stderr).toBe(0);
-    const archive = readFileSync(join(root, "download.tgz"));
     const script = ".github/scripts/release-npm.sh";
-    const installer = readFileSync(
-      new URL(`../../../${script}`, import.meta.url),
-      "utf8",
+    writeSource(
+      root,
+      script,
+      readFileSync(new URL(`../../../${script}`, import.meta.url), "utf8"),
     );
-    const digest = createHash("sha512").update(archive).digest("base64");
-    writeSource(root, script, `${installer}\nrelease_npm_sha512='${digest}'\n`);
     const result = await runShell(
-      `set -eu
+      `set -euo pipefail
 RUNNER_TEMP="$PWD"
 GITHUB_PATH="$PWD/path"
+source ${script}
+mkdir -p package/bin
+echo "#!/usr/bin/env node" > package/bin/npm-cli.js
+echo "console.log(process.env.TEST_NPM_VERSION ?? '$release_npm_version')" >> package/bin/npm-cli.js
+chmod +x package/bin/npm-cli.js
+tar -czf download.tgz package
 curl() {
-  [[ "\${!#}" == "https://openai.firewall.socket.dev/npm/npm/-/npm-${version}.tgz" ]] || return 1
+  [[ "\${!#}" == "https://openai.firewall.socket.dev/npm/npm/-/npm-$release_npm_version.tgz" ]] || return 1
   cat download.tgz
 }
 npm() { echo "Unexpected package manager invocation" >&2; return 1; }
-source ${script}
-release_npm_sha512=wrong
 if install_release_npm || [[ -e "$release_npm_bin/package" ]]; then exit 1; fi
 rm -r "$release_npm_bin"
+digest=$(openssl dgst -sha512 -binary download.tgz | openssl base64 -A)
+echo "release_npm_sha512=$digest" >> ${script}
 ${install!.run}
 unset -f npm
 export PATH="$(cat "$GITHUB_PATH"):$PATH"
