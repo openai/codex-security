@@ -22,6 +22,9 @@ beforeAll(async () => {
   environment = {
     ...process.env,
     GH_TOKEN: undefined,
+    EVENT_NAME: "pull_request",
+    BASE_CHANGED: "false",
+    CI_RESULTS: "{}",
     GITHUB_EVENT_NAME: "workflow_dispatch",
     GITHUB_EVENT_PATH: join(root, "event.json"),
     GITHUB_REPOSITORY: "example/project",
@@ -68,6 +71,7 @@ beforeAll(async () => {
 
 const version = "sdk/typescript/scripts/release-automation.mjs";
 const target = ".github/scripts/invoice-desk-target.mjs";
+const ciGate = ".github/scripts/check-ci-results.mjs";
 const mcp = "plugins/codex-security/mcp-app/scripts/build_mcp_app.mjs";
 const standalone = [mcp, "app.mjs"];
 const scripts = [
@@ -77,6 +81,9 @@ const scripts = [
   "sdk/typescript/scripts/build-plugin.mjs",
   "sdk/typescript/scripts/smoke-published-package.mjs",
   ".github/scripts/invoice-desk-source.mjs",
+  ".github/scripts/select-ci-checks.mjs",
+  ".github/scripts/verify-pr-source.mjs",
+  ciGate,
   target,
   ...standalone,
 ];
@@ -124,6 +131,8 @@ test.each(scripts)("runs %s via a symlink", async (script) => {
       );
     else if (script === mcp)
       expect(result.stderr).toContain("Usage: node scripts/build_mcp_app.mjs");
+    else if (script === ciGate)
+      expect(result.stderr).toContain("classify-changes (missing result)");
     else expect(result.stderr).toContain("SCRIPT_MAIN_REACHED");
     expect(result.status).toBe(script === version || script === target ? 0 : 1);
   }
