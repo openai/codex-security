@@ -571,7 +571,10 @@ describe("multiscan", () => {
         Buffer.from(`${paths.root}/`),
         Buffer.from([0xff]),
       ]);
-      await symlink(metadata, raw);
+      const admin = Buffer.concat([Buffer.from(metadata), Buffer.of(0xff)]);
+      await rename(metadata, admin);
+      await symlink(admin, metadata);
+      await symlink(admin, raw);
       await writeFile(gitfile, "gitdir: \xff\n", "latin1");
     } else {
       await writeFile(gitfile, `gitdir: ${metadata}\n`);

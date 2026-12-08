@@ -1,14 +1,14 @@
-import { constants, createReadStream } from "node:fs";
+import { constants } from "node:fs";
 import {
   access,
   lstat,
+  open,
   readFile,
   readlink,
   realpath,
   stat,
 } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
-import { buffer } from "node:stream/consumers";
 import { environmentEntry } from "./auth.js";
 import { abortReason } from "./errors.js";
 import { canonicalConfigPath } from "./runtime.js";
@@ -46,6 +46,16 @@ async function bareMetadataRoots(
   return roots;
 }
 
+// Git metadata paths use raw POSIX filename bytes. Use one code unit per byte
+// for path operations until every pointer (including commondir and gitdir) resolves.
+const encoding = process.platform === "win32" ? "utf8" : "latin1";
+const gitPath = (path: string) => Buffer.from(path).toString(encoding);
+const pathBytes = (path: string) => Buffer.from(path, encoding);
+const realGitPath = (path: string) => realpath(pathBytes(path), encoding);
+
+const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const sourcePath = (path: string) => utf8.decode(pathBytes(path));
+
 interface MetadataContext {
   directory: string;
   environment: NodeJS.ProcessEnv;
@@ -59,13 +69,10 @@ async function metadataPointer(
   context: MetadataContext,
 ): Promise<string | null> {
   const { signal, fetchSources } = context;
-  const metadata = await readIfPresent(() => stat(path), signal);
+  const file = pathBytes(path);
+  const metadata = await readIfPresent(() => stat(file), signal);
   if (!metadata?.isFile()) return null;
-  // On POSIX, Git follows pointer bytes before resolving links. Keep one
-  // character per byte through dirname and NUL handling until realpath.
-  const encoding =
-    fetchSources && process.platform !== "win32" ? "latin1" : "utf8";
-  const text = await abortable(() => readFile(path, encoding), signal);
+  const text = await abortable(() => readFile(file, encoding), signal);
   if (!text.startsWith(prefix) || (prefix === "" && text.length === 0))
     return null;
   const payload = text.slice(prefix.length).replace(/[\r\n]+$/u, "");
@@ -73,9 +80,7 @@ async function metadataPointer(
   // Git checks emptiness before consuming the path as a NUL-terminated string.
   const value = payload.split("\0", 1)[0]!;
   // Preserve filesystem traversal through links before '..'.
-  const encode = (name: string) => Buffer.from(name).toString(encoding);
-  const base = encode(dirname(path));
-  let target = isAbsolute(value) ? value : `${base}${sep}${value}`;
+  let target = isAbsolute(value) ? value : `${dirname(path)}${sep}${value}`;
   if (process.platform === "win32") {
     const drive = /^[A-Za-z]:(?![\\/])/u.exec(value)?.[0].toUpperCase();
     if (drive !== undefined) {
@@ -86,23 +91,18 @@ async function metadataPointer(
       target = resolve(directory, value.slice(2));
     } else if (isAbsolute(value)) target = resolve(context.directory, value);
   }
-  const lookup = fetchSources ? fetchRealpath : realpath;
-  const canonical = (name: string) =>
-    readIfPresent(() => lookup(Buffer.from(name, encoding)), signal);
-  const resolved = await canonical(target);
-  if (fetchSources && resolved && encode(resolved) !== target) {
+  const resolved = await readIfPresent(() => realGitPath(target), signal);
+  if (fetchSources && resolved && resolved !== target) {
     // A linked .git marker can name a worktree outside the canonical storage.
-    const parent = await canonical(dirname(target));
-    const root = parent && (await gitMarkerRoot(parent, signal, "outermost"));
-    if (root) fetchSources.add(root);
+    const parent = await readIfPresent(
+      () => realGitPath(dirname(target)),
+      signal,
+    );
+    const root =
+      parent && (await gitMarkerRoot(sourcePath(parent), signal, "outermost"));
+    if (root) fetchSources.add(gitPath(root));
   }
   return resolved;
-}
-
-const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-
-async function fetchRealpath(path: string | Buffer): Promise<string> {
-  return utf8.decode(await realpath(path, { encoding: "buffer" }));
 }
 
 async function metadataStorage(
@@ -113,13 +113,16 @@ async function metadataStorage(
   if (!(await readIfPresent(() => hasHead(directory, !!fetchSources), signal)))
     return null;
   const commonMarker = join(directory, "commondir");
-  const hasCommon = await readIfPresent(() => lstat(commonMarker), signal);
+  const hasCommon = await readIfPresent(
+    () => lstat(pathBytes(commonMarker)),
+    signal,
+  );
   const storage = hasCommon
     ? await metadataPointer(commonMarker, "", context)
     : directory;
   if (storage === null) return null;
   for (const name of ["objects", "refs"]) {
-    const path = join(storage, name);
+    const path = pathBytes(join(storage, name));
     if (fetchSources) {
       // Git checks search access here, including repositories with packed refs.
       await abortable(() => access(path, constants.X_OK), signal);
@@ -133,7 +136,7 @@ async function metadataStorage(
 }
 
 async function hasHead(directory: string, validate: boolean) {
-  const head = join(directory, "HEAD");
+  const head = pathBytes(join(directory, "HEAD"));
   const entry = await lstat(head);
   if (!entry.isFile() && !entry.isSymbolicLink()) return false;
   if (!validate) return true;
@@ -143,7 +146,9 @@ async function hasHead(directory: string, validate: boolean) {
     return target.startsWith("refs/") || target.startsWith(`refs${sep}`);
   }
   // Git's validate_headref inspects the first 255 bytes.
-  const header = await buffer(createReadStream(head, { end: 254 }));
+  const header = Buffer.alloc(255);
+  const file = await open(head, "r");
+  await file.read(header).finally(() => file.close());
   return /^(?:ref:[ \t\r\n]*refs\/|[0-9a-fA-F]{40})/u.test(header.toString());
 }
 
@@ -152,7 +157,8 @@ export async function localFetchProtectionRoots(
   repository: string,
   signal?: AbortSignal,
 ): Promise<string[]> {
-  const sources = new Set([repository]);
+  const requested = gitPath(repository);
+  const sources = new Set([requested]);
   const context = {
     directory: process.cwd(),
     environment: process.env,
@@ -160,18 +166,18 @@ export async function localFetchProtectionRoots(
     fetchSources: sources,
   };
   // Git's enter_repo tries each spelling with and without a worktree marker.
-  const candidates = [repository, `${repository}.git`].flatMap((source) => [
+  const candidates = [requested, `${requested}.git`].flatMap((source) => [
     { source, path: `${source}${sep}.git` },
     { source, path: source },
   ]);
   for (const { source, path } of candidates) {
     try {
-      const entry = await abortable(() => stat(path), signal);
+      const entry = await abortable(() => stat(pathBytes(path)), signal);
       if (path !== source) sources.add(source);
       // Match Git's gitfile size bound, including for a local bundle source.
       if (entry.isFile() && entry.size > 1024 * 1024) break;
       const directory = entry.isDirectory()
-        ? await abortable(() => fetchRealpath(path), signal)
+        ? await abortable(() => realGitPath(path), signal)
         : await metadataPointer(path, "gitdir: ", context);
       const storage = directory && (await metadataStorage(directory, context));
       if (!directory || !storage) {
@@ -180,7 +186,10 @@ export async function localFetchProtectionRoots(
         continue;
       }
       sources.add(source);
-      if (directory !== path) sources.add(directory);
+      // Standard worktree administration lives inside the protected common
+      // directory and can itself have a non-UTF-8 filename.
+      if (directory !== path && !directory.startsWith(`${storage}${sep}`))
+        sources.add(directory);
       if (storage !== directory) {
         sources.add(storage);
         const gitdir = join(directory, "gitdir");
@@ -193,10 +202,11 @@ export async function localFetchProtectionRoots(
       if (!unavailableGitMarkerPath(error, "outermost")) throw error;
     }
   }
+  const paths = [...sources].map(sourcePath);
   const roots = await Promise.all(
-    [...sources].map((source) => gitProtectionRoots(source, signal)),
+    paths.map((path) => gitProtectionRoots(path, signal)),
   );
-  return [...sources, ...roots.flat()];
+  return [...new Set([...paths, ...roots.flat()])];
 }
 
 export async function localGitProtectionRoots(
@@ -218,7 +228,9 @@ export async function localGitProtectionRoots(
   async function protectStorage(directory: string, root: string) {
     const storage = await metadataStorage(directory, context);
     if (storage === null) return;
-    roots.add(directory).add(storage);
+    roots
+      .add(pathBytes(directory).toString())
+      .add(pathBytes(storage).toString());
     if (process.platform === "win32" && root !== context.directory) {
       // Git rereads commondir after changing to the discovered repository root.
       const config = { ...context, directory: await canonical(root) };
@@ -234,7 +246,7 @@ export async function localGitProtectionRoots(
   for (const path of paths) {
     for (const root of await bareMetadataRoots(path, signal)) {
       roots.add(root);
-      await protectStorage(root, root);
+      await protectStorage(gitPath(root), root);
     }
     for (const directory of pathAncestors(path)) {
       signal?.throwIfAborted();
@@ -243,8 +255,8 @@ export async function localGitProtectionRoots(
       if (metadata !== null) {
         roots.add(directory);
         const gitDirectory = metadata.isDirectory()
-          ? await abortable(() => realpath(marker), signal)
-          : await metadataPointer(marker, "gitdir: ", context);
+          ? await abortable(() => realpath(marker, encoding), signal)
+          : await metadataPointer(gitPath(marker), "gitdir: ", context);
         if (gitDirectory !== null)
           await protectStorage(gitDirectory, directory);
       }
