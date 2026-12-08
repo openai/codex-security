@@ -54,8 +54,7 @@ export class ScanProgressTracker {
   #timer: NodeJS.Timeout | null = null;
   #pending: Promise<void> | null = null;
   readonly #abortController = new AbortController();
-  #lastDeepProgress: DeepScanProgress | null = null;
-  #lastScanProgress: string | null = null;
+  readonly #lastProgress = { scan: "", deep: "" };
 
   public constructor(options: ScanProgressTrackerOptions) {
     this.#options = options;
@@ -85,34 +84,26 @@ export class ScanProgressTracker {
     return this.#pending;
   }
 
+  #changed<T>(kind: "scan" | "deep", progress: T | null): progress is T {
+    if (progress === null) return false;
+    const key = JSON.stringify(progress);
+    if (key === this.#lastProgress[kind]) return false;
+    this.#lastProgress[kind] = key;
+    return true;
+  }
+
   async #publishProgress(signal: AbortSignal) {
     try {
       const result = await this.#options.read(signal);
       if (signal.aborted) return;
       if (this.#options.onProgress !== undefined) {
         const progress = scanProgressFromWorkbench(result);
-        if (progress !== null) {
-          const key = JSON.stringify(progress);
-          if (key !== this.#lastScanProgress) {
-            this.#lastScanProgress = key;
-            this.#options.onProgress(progress);
-          }
-        }
+        if (this.#changed("scan", progress)) this.#options.onProgress(progress);
       }
-      if (this.#options.onDeepProgress === undefined) return;
+      if (signal.aborted || this.#options.onDeepProgress === undefined) return;
       const progress = deepScanProgressFromWorkbench(result);
-      if (
-        signal.aborted ||
-        progress === null ||
-        (progress.completed === this.#lastDeepProgress?.completed &&
-          progress.active === this.#lastDeepProgress?.active &&
-          progress.maximum === this.#lastDeepProgress?.maximum &&
-          progress.consolidating === this.#lastDeepProgress?.consolidating)
-      ) {
-        return;
-      }
-      this.#lastDeepProgress = progress;
-      this.#options.onDeepProgress(progress);
+      if (this.#changed("deep", progress))
+        this.#options.onDeepProgress(progress);
     } catch (error) {
       if (signal.aborted) return;
       throw error;

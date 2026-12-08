@@ -43,7 +43,11 @@ describe("Deep Scan progress", () => {
     const progress: DeepScanProgress[] = [];
     const tracker = new ScanProgressTracker({
       read: async () => workbenchResult(stored),
-      onDeepProgress: (update) => progress.push(update),
+      onDeepProgress: (update) => {
+        progress.push({ ...update });
+        // Consumer edits must leave the next poll's comparison intact.
+        update.completed++;
+      },
     });
     await tracker.refresh();
     for (const update of updates) {
