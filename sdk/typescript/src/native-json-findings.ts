@@ -59,16 +59,17 @@ export function position(value: unknown, label: string): number {
   return value;
 }
 
-export function nativeResultPath(raw: string): string | null {
-  return nativeRepositoryPath(raw)?.path ?? null;
+type NativeScanner = "Semgrep" | "OpenGrep";
+
+export function nativeResultPath(raw: string | null, origin: NativeScanner) {
+  const candidate = nativeRepositoryPath(raw);
+  if (!candidate) return null;
+  // Semgrep retains the scanner's spelling. OpenGrep groups normalized locations.
+  return origin === "Semgrep" ? raw : candidate.path;
 }
 
 /** Parse the native code-result fields shared by Semgrep and OpenGrep. */
-export function parseNativeJsonResult(
-  value: unknown,
-  origin: "Semgrep" | "OpenGrep",
-  projectPath: (raw: string) => string | null,
-) {
+export function parseNativeJsonResult(value: unknown, origin: NativeScanner) {
   const result = record(value, `${origin} result`);
   const extra = record(result["extra"], `${origin} extra`);
   const rawMetadata = extra["metadata"];
@@ -100,12 +101,13 @@ export function parseNativeJsonResult(
   if (endLine < line || (endLine === line && endColumn < column))
     throw new Error(`${origin} source range ends before it starts.`);
   return {
+    origin,
     result,
     extra,
     metadata,
     rule,
     rawPath,
-    path: projectPath(rawPath),
+    path: nativeResultPath(rawPath, origin),
     line,
     column,
     endLine,
@@ -116,7 +118,6 @@ export function parseNativeJsonResult(
 export function projectNativeJsonResult(
   parsed: ReturnType<typeof parseNativeJsonResult>,
   options: {
-    origin: string;
     repositoryUrl: string;
     severity: (value: unknown) => string;
     sourceData: (result: Record<string, unknown>) => Record<string, unknown>;
@@ -124,24 +125,24 @@ export function projectNativeJsonResult(
     additionalCloudBytes?: number;
   },
 ) {
-  const { result, extra, metadata, rule, path, line, endLine } = parsed;
+  const { origin, result, extra, metadata, rule, path, line, endLine } = parsed;
   const lines = extra["lines"];
   const evidence = validateExternalEvidenceFields(
     {
       title: rule,
-      description: messageText(extra["message"], options.origin),
+      description: messageText(extra["message"], origin),
       severity: options.severity(extra["severity"]),
       locations: path ? [{ path, line }] : [],
       details: {
         kind: "sast",
         repository: { url: options.repositoryUrl },
-        scanner_origin: options.origin,
+        scanner_origin: origin,
         rule: { id: rule },
         weakness_ids: weaknessIds(metadata["cwe"]),
         code: {
           end_line: path ? endLine : null,
           snippet:
-            options.origin === "OpenGrep" && typeof lines === "string"
+            origin === "OpenGrep" && typeof lines === "string"
               ? lines
               : ungatedText(lines),
         },
