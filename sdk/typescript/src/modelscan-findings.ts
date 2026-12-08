@@ -1,9 +1,11 @@
 import { realpath, stat } from "node:fs/promises";
 import { join, posix } from "node:path";
-import type { LocalReaderReport } from "./external-findings-read.js";
 import { CodexSecurityError } from "./errors.js";
-import type { ExternalFindings } from "./external-findings.js";
-import { validateExternalEvidence } from "./external-import-contract.js";
+import type { ExternalSourceRepository } from "./external-findings.js";
+import {
+  repositoryUrlKey,
+  validateExternalEvidence,
+} from "./external-import-contract.js";
 import { canonicalJson } from "./record.js";
 import {
   array,
@@ -17,15 +19,13 @@ import {
   stableId,
   text,
 } from "./scanner-import.js";
-import { hostedSource, localScannerUrl } from "./scanner-repository-url.js";
+import {
+  hostedSource,
+  declaredScannerRepositoryUrl,
+} from "./scanner-repository-url.js";
 import { isWithin } from "./trusted-executable.js";
 
-export const modelscan = {
-  label: "ModelScan",
-  format: "modelscan-json/v1",
-  read: readModelScanFindings,
-  checkout: modelscanCheckout,
-};
+export const modelscanReportFormat = "modelscan-json/v1";
 type Issue = Record<string, unknown>;
 type ModelFile = { path: string; member: string | null };
 
@@ -34,55 +34,58 @@ function sourcePath(value: unknown, separator: unknown) {
   return separator === "/" ? path : path.replaceAll("\\", "/");
 }
 
-// ModelScan resolves sources relative to the scanned directory or the parent of a scanned file.
-async function scanScope(summary: Issue, checkout?: string) {
-  const absolute = requiredText(
-    summary["absolute_path"],
-    "ModelScan absolute_path",
-  );
-  const separator = absolute.startsWith("/") ? "/" : "\\";
-  const input = sourcePath(summary["input_path"], separator);
+function sourceUrl(url: unknown) {
+  return declaredScannerRepositoryUrl(url, "ModelScan", "local");
+}
+
+async function checkoutEntry(checkout: string, path: string) {
+  if (process.platform === "win32" && /[\\:]/u.test(path)) return;
+  const actual = await realpath(join(checkout, path)).catch(() => null);
+  if (actual && isWithin(checkout, actual)) return stat(actual);
+}
+
+// ModelScan paths are relative to the directory input or the parent of a file input.
+async function modelLocator(
+  repository: string,
+  input: string,
+  separator: string,
+) {
+  const checkout = await realpath(repository);
   if (!relativePath(input))
     throw new CodexSecurityError(
       "Run ModelScan from the checkout root with a relative --path.",
     );
-  const path = posix.normalize(input).replace(/\/$/u, "");
-  const directory =
-    sourcePath(absolute, separator).endsWith("/" + path) &&
-    !(checkout && (await checkoutFile(checkout, path)));
-  const root = directory ? path : posix.dirname(path);
-  return { scan_root: root === "." ? "" : root, separator };
-}
-
-async function checkoutFile(checkout: string, path: string) {
-  if (process.platform === "win32" && /[\\:]/u.test(path)) return false;
-  const actual = await realpath(join(checkout, path)).catch(() => null);
-  return actual && isWithin(checkout, actual) && (await stat(actual)).isFile();
-}
-
-// ModelScan writes archive:member. Either component may itself contain colons.
-async function modelFile(name: string, root: string, checkout?: string) {
-  if (/^[a-z]:/iu.test(name)) return;
-  let file: ModelFile | undefined;
-  for (const { index } of name.matchAll(/:|$/gu)) {
-    const part = name.slice(0, index);
-    if (!part.includes(":") && !repositoryFilePath(part)) return;
-    if (!relativePath(part)) break;
-    const path = posix.join(root, part);
-    if (checkout && !(await checkoutFile(checkout, path))) continue;
-    if (file)
-      throw new CodexSecurityError(
-        "Ambiguous ModelScan archive source: " + JSON.stringify(name),
-      );
-    file = { path, member: name.slice(index + 1) || null };
-    if (!checkout || process.platform === "win32") break;
-  }
-  if (!file)
+  const path = posix.normalize(input);
+  const entry = await checkoutEntry(checkout, path);
+  if (!entry)
     throw new CodexSecurityError(
-      JSON.stringify(posix.join(root, name)) +
-        " is not in the selected ModelScan checkout.",
+      "ModelScan input is outside or missing from the checkout.",
     );
-  return file;
+  const root = entry.isFile() ? posix.dirname(path) : path;
+  return async (issue: Issue) => {
+    // ModelScan writes archive:member. Either component may itself contain colons.
+    const name = sourcePath(issue["source"], separator);
+    if (/^[a-z]:/iu.test(name)) return;
+    let file: ModelFile | undefined;
+    for (const { index } of name.matchAll(/:|$/gu)) {
+      const part = name.slice(0, index);
+      if (!part.includes(":") && !repositoryFilePath(part)) return;
+      if (!relativePath(part)) break;
+      const candidate = posix.join(root, part);
+      if (entry.isFile() && candidate !== path) continue;
+      if (!(await checkoutEntry(checkout, candidate))?.isFile()) continue;
+      if (file)
+        throw new CodexSecurityError(
+          "Ambiguous ModelScan archive source: " + JSON.stringify(name),
+        );
+      file = { path: candidate, member: name.slice(index + 1) || null };
+    }
+    if (!file)
+      throw new CodexSecurityError(
+        JSON.stringify(name) + " is not in the selected ModelScan checkout.",
+      );
+    return file;
+  };
 }
 
 function issueId(issue: Issue, file?: ModelFile) {
@@ -103,17 +106,36 @@ function issueId(issue: Issue, file?: ModelFile) {
 export async function readModelScanFindings(
   path: string,
   sourceRepositoryUrl: string,
-  repository?: string,
-): Promise<ExternalFindings> {
-  const repositoryUrl = localScannerUrl(modelscan.label, [sourceRepositoryUrl]);
+  repository: string,
+  references: readonly ExternalSourceRepository[],
+) {
+  const repositoryUrl = sourceUrl(sourceRepositoryUrl);
+  if (
+    references.some(
+      (ref) =>
+        repositoryUrlKey(sourceUrl(ref.url)) !==
+        repositoryUrlKey(repositoryUrl),
+    )
+  )
+    throw new CodexSecurityError(
+      "ModelScan repository URL does not match --source-repository-url.",
+    );
   const document = record(await readScannerJson(path), "ModelScan report");
   const summary = record(document["summary"], "ModelScan summary");
-  const checkout = repository && (await realpath(repository));
+  const separator = requiredText(
+    summary["absolute_path"],
+    "ModelScan absolute_path",
+  ).startsWith("/")
+    ? "/"
+    : "\\";
+  const input_path = sourcePath(summary["input_path"], separator);
+  const locate = await modelLocator(repository, input_path, separator);
   const scope = {
-    format: modelscan.format,
+    format: modelscanReportFormat,
     repositoryUrl,
     modelscan_version: text(summary["modelscan_version"]),
-    ...(await scanScope(summary, checkout)),
+    input_path,
+    separator,
   };
   const issues = array(document["issues"], "ModelScan issues").map((issue) =>
     record(issue, "ModelScan issue"),
@@ -122,11 +144,10 @@ export async function readModelScanFindings(
   // Identical findings occur for repeated Keras Lambda layers.
   for (const group of Map.groupBy(issues, canonicalJson).values()) {
     const issue = group[0]!;
-    const source = sourcePath(issue["source"], scope.separator);
-    const file = await modelFile(source, scope.scan_root, checkout);
+    const file = await locate(issue);
     rows.push({ issue, file, occurrences: group.length });
   }
-  return normalizeRecords(
+  const findings = normalizeRecords(
     rows,
     ({ issue, file, occurrences }) => {
       const { path, member } = file!;
@@ -151,36 +172,5 @@ export async function readModelScanFindings(
       },
     },
   );
-}
-
-async function modelscanCheckout({
-  report,
-  rows,
-  urls,
-  repository,
-}: LocalReaderReport) {
-  const root = report["scan_root"];
-  if (typeof root !== "string" || (root && !relativePath(root)))
-    throw new CodexSecurityError("Expected a ModelScan scan root.");
-  const checkout = await realpath(repository);
-  for (const { id, evidence, data } of rows) {
-    const issue = record(data["issue"], "ModelScan retained issue");
-    const source = sourcePath(issue["source"], report["separator"]);
-    const file = await modelFile(source, root, checkout);
-    const { locations, details } = evidence;
-    if (
-      !file ||
-      data["scan_root"] !== root ||
-      data["separator"] !== report["separator"] ||
-      id !== issueId(issue, file) ||
-      locations?.length !== 1 ||
-      locations[0]?.path !== file.path
-    )
-      throw new CodexSecurityError(
-        "ModelScan identity and location must match the native issue.",
-      );
-    urls.push(data["repositoryUrl"]);
-    if (details?.repository) urls.push(details.repository.url);
-  }
-  return hostedSource(localScannerUrl(modelscan.label, urls));
+  return { findings, sourceRepositories: [hostedSource(repositoryUrl)] };
 }

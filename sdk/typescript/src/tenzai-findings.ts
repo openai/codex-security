@@ -1,7 +1,12 @@
-import type { LocalReaderReport } from "./external-findings-read.js";
 import { CodexSecurityError } from "./errors.js";
-import type { ExternalFindings } from "./external-findings.js";
-import { validateExternalEvidence } from "./external-import-contract.js";
+import type {
+  ExternalFindings,
+  ExternalSourceRepository,
+} from "./external-findings.js";
+import {
+  repositoryUrlKey,
+  validateExternalEvidence,
+} from "./external-import-contract.js";
 import { asRecord } from "./record.js";
 import {
   array,
@@ -12,14 +17,9 @@ import {
   scannerSeverity,
   text,
 } from "./scanner-import.js";
-import { localScannerUrl } from "./scanner-repository-url.js";
+import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
 
-export const tenzai = {
-  label: "Tenzai",
-  format: "tenzai-test-findings/v1",
-  read: readTenzaiFindings,
-  checkout: tenzaiSourceRepository,
-};
+export const tenzaiReportFormat = "tenzai-test-findings/v1";
 
 function testScope(rows: Record<string, unknown>[]) {
   const tests = new Set(
@@ -65,7 +65,11 @@ export async function readTenzaiFindings(
   path: string,
   sourceRepositoryUrl: string,
 ): Promise<ExternalFindings> {
-  const repositoryUrl = localScannerUrl(tenzai.label, [sourceRepositoryUrl]);
+  const repositoryUrl = declaredScannerRepositoryUrl(
+    sourceRepositoryUrl,
+    "Tenzai",
+    "local",
+  );
   const rows = reportRows(await readScannerJson(path)).map((row) =>
     record(row, "Tenzai finding"),
   );
@@ -102,7 +106,7 @@ export async function readTenzaiFindings(
           locations: [],
           source_scan_id: scope.testId,
           source_data: {
-            format: tenzai.format,
+            format: tenzaiReportFormat,
             finding: structuredClone(finding),
           },
         },
@@ -111,24 +115,49 @@ export async function readTenzaiFindings(
     },
     (finding) => requiredText(finding["id"], "Tenzai finding ID"),
     "local",
-    { report: { format: tenzai.format, repositoryUrl, ...scope } },
+    { report: { format: tenzaiReportFormat, repositoryUrl, ...scope } },
   );
 }
 
 /** Keep normalized reimports bound to their native finding and declared repository. */
-function tenzaiSourceRepository({ report, rows, urls }: LocalReaderReport) {
-  const findings = rows.map(({ id, data }) => {
-    const finding = record(data["finding"], "Tenzai retained finding");
+export function tenzaiSourceRepository(
+  input: ExternalFindings,
+  declared: string | undefined,
+  references: readonly ExternalSourceRepository[],
+): ExternalSourceRepository {
+  const url = declaredScannerRepositoryUrl(declared, "Tenzai", "local");
+  if (input.report?.["format"] !== tenzaiReportFormat)
+    throw new CodexSecurityError(
+      "Tenzai imports require a report from the tenzai reader.",
+    );
+  for (const claim of [
+    input.report["repositoryUrl"],
+    ...references.map((ref) => ref.url),
+  ]) {
     if (
-      finding["id"] !== id ||
-      finding["testId"] !== report["testId"] ||
-      (finding["appId"] != null && finding["appId"] !== report["appId"])
+      repositoryUrlKey(
+        declaredScannerRepositoryUrl(claim, "Tenzai", "local"),
+      ) !== repositoryUrlKey(url)
+    )
+      throw new CodexSecurityError(
+        "Tenzai repository URL does not match --source-repository-url.",
+      );
+  }
+  const rows = input.findings.map(({ source_finding_id, evidence }) => {
+    validateExternalEvidence(evidence, "local");
+    const data = evidence.source_data;
+    const finding = record(data?.["finding"], "Tenzai retained finding");
+    if (
+      data?.["format"] !== tenzaiReportFormat ||
+      finding["id"] !== source_finding_id ||
+      finding["testId"] !== input.report!["testId"] ||
+      (finding["appId"] != null && finding["appId"] !== input.report!["appId"])
     )
       throw new CodexSecurityError(
         "Tenzai findings must retain their native identity, Test and application.",
       );
     return finding;
   });
-  testScope(findings);
-  return { url: localScannerUrl(tenzai.label, urls) };
+  testScope(rows);
+  return { url };
 }

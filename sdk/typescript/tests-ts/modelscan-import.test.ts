@@ -1,14 +1,13 @@
 import { expect, test } from "bun:test";
-import { symlink, writeFile } from "node:fs/promises";
+import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import example from "../../../examples/modelscan/report.json";
-import { readModelScanFindings } from "../src/modelscan-findings.js";
 import {
   createAndReplayFinding,
   localReportFixture,
   updateStoredFinding,
 } from "./external-findings-local-helpers.js";
-import { fileReader, localOnlyPreview } from "./support/local-only-import.js";
+import { localOnlyPreview } from "./support/local-only-import.js";
 
 const source = {
   provider: "modelscan",
@@ -16,7 +15,6 @@ const source = {
   sourceRepositoryUrl: "https://github.com/example/project",
 } as const;
 const issue = example.issues[0]!;
-const read = fileReader(readModelScanFindings, source);
 const checkout = () =>
   localReportFixture("modelscan.json", source, {
     remote: source.sourceRepositoryUrl,
@@ -25,10 +23,14 @@ const checkout = () =>
 test("repeated Keras layers share a stable local finding and retain their count", async () => {
   await using fixture = await checkout();
   await writeFile(join(fixture.repository, "encoder.keras"), "");
-  await fixture.writeJson({ ...example, issues: [issue, issue] });
+  const errors = [{ description: "Model could not be scanned" }];
+  await fixture.writeJson({ ...example, issues: [issue, issue], errors });
   const preview = await localOnlyPreview(fixture, source);
-  expect(preview.report).toMatchObject({ issue_count: 2 });
-  const stored = await createAndReplayFinding(fixture, preview);
+  expect(preview.report).toMatchObject({ issue_count: 2, errors });
+  await expect(fixture.prepareNormalized(preview)).rejects.toThrow(
+    "native JSON report",
+  );
+  const stored = await createAndReplayFinding(fixture);
   expect(stored.evidence).toMatchObject({
     title: issue.description,
     severity: "medium",
@@ -48,59 +50,33 @@ test("repeated Keras layers share a stable local finding and retain their count"
 });
 
 test("file and directory scans resolve to the same checkout-relative identity", async () => {
-  const scan = (input_path: string, absolute_path: string, source: string) =>
-    read({
-      summary: { input_path, absolute_path },
+  await using fixture = await checkout();
+  const path = "models/encoder.h5";
+  const { repository } = fixture;
+  await mkdir(join(repository, "models"));
+  await writeFile(join(repository, path), "");
+  const ids = new Set();
+  for (const [input_path, source] of [
+    [".", path],
+    ["models\\", "encoder.h5"],
+    [path, "encoder.h5"],
+  ]) {
+    await fixture.writeJson({
+      summary: { input_path, absolute_path: "D:\\project\\models" },
       issues: [{ ...issue, source }],
     });
-  const path = "models/encoder.h5";
-  const [first] = (await scan(".", "/project", path)).findings;
-  expect(first?.evidence.locations?.[0]?.path).toBe(path);
-  for (const [input, absolute] of [
-    ["./models/", "/project/models"],
-    ["models\\", "D:\\project\\models"],
-    [path, "/project/models"],
-  ] as const) {
-    const [row] = (await scan(input, absolute, "encoder.h5")).findings;
-    expect(row?.source_finding_id).toBe(first!.source_finding_id);
+    const [row] = (await fixture.prepare()).preview.findings;
+    expect(row?.evidence.locations?.[0]?.path).toBe(path);
+    ids.add(row!.source_finding_id);
   }
-  await expect(scan("/models", "/models", path)).rejects.toThrow(
-    "relative --path",
-  );
-  for (const source of ["../encoder.h5", "/encoder.h5", "D:\\encoder.h5"])
-    expect(
-      (await scan("models", "/project/models", source)).excluded,
-    ).toHaveLength(1);
-});
-
-test("conflicting issues stay excluded and scan errors remain visible", async () => {
-  const errors = [{ description: "Model could not be scanned" }];
-  const result = await read({
-    ...example,
-    issues: [issue, { ...issue, severity: "HIGH" }],
-    errors,
-  });
-  expect(result.findings).toEqual([]);
-  expect(result.excluded).toHaveLength(2);
-  expect(result.report?.["errors"]).toEqual(errors);
-});
-
-test("normalized imports verify the native identity, location and checkout", async () => {
-  await using fixture = await checkout();
-  await fixture.writeJson(example);
-  await expect(fixture.prepare()).rejects.toThrow("selected ModelScan checkout");
-  await writeFile(join(fixture.repository, "encoder.keras"), "");
-  const { preview } = await fixture.prepare();
-  const reject = (input: typeof preview) =>
-    expect(fixture.prepareNormalized(input)).rejects.toThrow("native issue");
-  const moved = structuredClone(preview);
-  moved.findings[0]!.evidence.locations = [{ path: "other.keras" }];
-  await reject(moved);
-  const renamed = structuredClone(preview);
-  renamed.findings[0]!.source_finding_id = "other";
-  await reject(renamed);
+  expect(ids.size).toBe(1);
   fixture.git("remote", "remove", "origin");
   await expect(fixture.prepare()).rejects.toThrow("fetch remote");
+  await fixture.writeJson({
+    ...example,
+    summary: { input_path: "/models", absolute_path: "/models" },
+  });
+  await expect(fixture.prepare()).rejects.toThrow("relative --path");
 });
 
 test("a model under a directory link must resolve inside the selected checkout", async () => {

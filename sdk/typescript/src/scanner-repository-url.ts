@@ -1,5 +1,4 @@
 import { isGitHubCloudHost } from "./git-remote.js";
-import { CodexSecurityError } from "./errors.js";
 import type { Provider } from "./external-import-models.js";
 import {
   type ExternalImportTarget,
@@ -68,31 +67,6 @@ export function declaredScannerRepositoryUrl(
   return source;
 }
 
-export function localScannerUrl(label: string, [first, ...claims]: unknown[]) {
-  const url = declaredScannerRepositoryUrl(first, label, "local");
-  const expected = repositoryUrlKey(url);
-  for (const claim of new Set(claims)) {
-    const other = declaredScannerRepositoryUrl(claim, label, "local");
-    if (repositoryUrlKey(other) !== expected)
-      throw new CodexSecurityError(
-        label + " repository URL does not match --source-repository-url.",
-      );
-  }
-  return url;
-}
-
-export function hostedSource(url: string): ExternalSourceRepository {
-  const { hostname } = new URL(url);
-  return {
-    url,
-    platform: isGitHubCloudHost(hostname)
-      ? "github"
-      : hostname === "gitlab.com"
-        ? "gitlab"
-        : undefined,
-  };
-}
-
 /** Check the repository declared for each retained native scope. */
 export function repositoryScopeValidator(
   scanner: { provider: Provider; label: string; scope: string },
@@ -150,5 +124,17 @@ export function repositoryScopeValidator(
         `${scanner.label} occurrences must belong to the same ${scanner.scope} and source repository.`,
       );
     return repositories;
+  };
+}
+
+export function hostedSource(url: string): ExternalSourceRepository {
+  const { hostname } = new URL(url);
+  return {
+    url,
+    platform: isGitHubCloudHost(hostname)
+      ? "github"
+      : hostname === "gitlab.com"
+        ? "gitlab"
+        : undefined,
   };
 }
