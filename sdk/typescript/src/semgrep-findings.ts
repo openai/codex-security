@@ -20,7 +20,6 @@ import type {
 } from "./external-findings.js";
 import {
   messageText,
-  nativeResultPath,
   parseNativeJsonResult,
   position,
   projectNativeJsonResult,
@@ -30,6 +29,7 @@ import {
 } from "./native-json-findings.js";
 import {
   array,
+  nativeRepositoryPath,
   normalizeRecords,
   optionalArray,
   readScannerJson,
@@ -304,7 +304,7 @@ export function normalizeSemgrepSarif(
         artifact["uriBaseId"] !== "%SRCROOT%" &&
         typeof artifact["uri"] === "string" &&
         /^[a-z][a-z\d+.-]*:/iu.test(artifact["uri"]);
-      const path = absoluteUri ? null : nativeResultPath(rawPath, "Semgrep");
+      const path = absoluteUri ? null : nativeRepositoryPath(rawPath)?.raw;
       return validateExternalEvidence(
         {
           title: ruleId,

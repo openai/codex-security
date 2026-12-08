@@ -39,13 +39,6 @@ export function endorRepositoryUrls(
   return sarifRunRepositories(run, "Endor").map((ref) => ref.url);
 }
 
-function exceedsObjectCount(value: unknown, length: number): boolean {
-  return (
-    (typeof value === "number" || typeof value === "string") &&
-    Number(value) > length
-  );
-}
-
 function endorListObjects(root: Record<string, unknown>): unknown[] {
   const list = record(root["list"], "Endor list");
   const response = record(list["response"] ?? {}, "Endor list response");
@@ -68,13 +61,13 @@ function endorListObjects(root: Record<string, unknown>): unknown[] {
     root["count_response"] ?? {},
     "Endor count response",
   );
-  if (
-    exceedsObjectCount(total, values.length) ||
-    exceedsObjectCount(count, values.length)
-  )
-    throw new Error(
-      "Endor list.objects contains fewer findings than the summary reports. Supply a complete export or an explicitly selected array.",
-    );
+  for (const reported of [total, count]) {
+    const size = typeof reported === "string" ? Number(reported) : reported;
+    if (typeof size === "number" && size > values.length)
+      throw new Error(
+        "Endor list.objects contains fewer findings than the summary reports. Supply a complete export or an explicitly selected array.",
+      );
+  }
   if (values.length) return values;
 
   // Protobuf can omit an empty repeated field. Recognize only its known

@@ -274,7 +274,7 @@ export function nativeRepositoryPath(value: unknown, directory = false) {
     return null;
   const path = posix.normalize(raw);
   const portable = posix.normalize(path.replaceAll("\\", "/"));
-  return relativePath(portable) ? { path, portable } : null;
+  return relativePath(portable) ? { raw, path, portable } : null;
 }
 
 export function repositoryFilePath(value: unknown): string | null {

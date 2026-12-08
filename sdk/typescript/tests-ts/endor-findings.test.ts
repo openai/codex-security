@@ -131,8 +131,9 @@ test("recognizes complete empty Endor responses including omitted protobuf objec
       project({
         list: {
           objects: [item],
-          response: { next_page_token: token, next_page_id: "" },
+          response: { next_page_token: token, next_page_id: "", total_size: 1 },
         },
+        count_response: { count: "1" },
       }).source_finding_id,
     ).toBe(item.uuid);
   }
@@ -147,6 +148,14 @@ test.each([
     "Endor list.objects",
   ],
   [{ list: {}, count_response: { count: "13" } }, "summary"],
+  [
+    { list: { objects: [endorFinding()], response: { total_size: 2 } } },
+    "complete export",
+  ],
+  [
+    { list: { objects: [endorFinding()] }, count_response: { count: "2" } },
+    "complete export",
+  ],
   [
     { list: { objects: [] }, group_response: { groups: { example: {} } } },
     "summary",
@@ -165,19 +174,6 @@ test.each([
   expect(() =>
     normalizeEndorFindings({ list: { objects: [endorFinding()], response } }),
   ).toThrow("another page");
-});
-
-test.each([
-  (count: number) => ({
-    list: { objects: [endorFinding()], response: { total_size: count } },
-  }),
-  (count: number) => ({
-    list: { objects: [endorFinding()] },
-    count_response: { count: String(count) },
-  }),
-])("checks the declared result count when objects are present", (report) => {
-  expect(normalizeEndorFindings(report(1)).read).toBe(1);
-  expect(() => normalizeEndorFindings(report(2))).toThrow("complete export");
 });
 
 test("prefers reported SAST lines over manifest paths and deduplicates locations across both analysis types", () => {

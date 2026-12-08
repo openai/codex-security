@@ -59,17 +59,11 @@ export function position(value: unknown, label: string): number {
   return value;
 }
 
-type NativeScanner = "Semgrep" | "OpenGrep";
-
-export function nativeResultPath(raw: string | null, origin: NativeScanner) {
-  const candidate = nativeRepositoryPath(raw);
-  if (!candidate) return null;
-  // Semgrep retains the scanner's spelling. OpenGrep groups normalized locations.
-  return origin === "Semgrep" ? raw : candidate.path;
-}
-
 /** Parse the native code-result fields shared by Semgrep and OpenGrep. */
-export function parseNativeJsonResult(value: unknown, origin: NativeScanner) {
+export function parseNativeJsonResult(
+  value: unknown,
+  origin: "Semgrep" | "OpenGrep",
+) {
   const result = record(value, `${origin} result`);
   const extra = record(result["extra"], `${origin} extra`);
   const rawMetadata = extra["metadata"];
@@ -92,6 +86,7 @@ export function parseNativeJsonResult(value: unknown, origin: NativeScanner) {
     );
   const rule = requiredText(result["check_id"], `${origin} check_id`);
   const rawPath = requiredText(result["path"], `${origin} path`);
+  const location = nativeRepositoryPath(rawPath);
   const start = record(result["start"], `${origin} start`);
   const end = record(result["end"], `${origin} end`);
   const line = position(start["line"], "Start line");
@@ -107,7 +102,8 @@ export function parseNativeJsonResult(value: unknown, origin: NativeScanner) {
     metadata,
     rule,
     rawPath,
-    path: nativeResultPath(rawPath, origin),
+    // Semgrep retains the scanner's spelling. OpenGrep groups normalized locations.
+    path: (origin === "Semgrep" ? location?.raw : location?.path) ?? null,
     line,
     column,
     endLine,
