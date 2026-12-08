@@ -124,32 +124,38 @@ describe("CLI signals", () => {
     expect(signals.listeners.get("SIGTERM")?.size).toBe(0);
   });
 
-  test("lets a later repeated signal escape cleanup while suppressing delivery duplicates", async () => {
+  test("forces exit at 500 ms from the first interrupt and ignores delivery at 499 ms", async () => {
     const { stderr, runCli } = createCliTest(main, { stderr: true });
 
     const signals = new FakeSignals();
-    const forced: string[] = [];
+    const forced: { signal: string; at: number; listeners: number }[] = [];
     const synchronousWrites: string[] = [];
-    let now = 0;
+    let now = 1000;
     const deps = dependencies({ signals });
     deps.now = () => now;
     deps.writeSynchronously = (_stream, value) => synchronousWrites.push(value);
-    deps.forceExit = (signal) => forced.push(signal);
+    deps.forceExit = (signal) =>
+      forced.push({
+        signal,
+        at: now,
+        listeners:
+          (signals.listeners.get("SIGINT")?.size ?? 0) +
+          (signals.listeners.get("SIGTERM")?.size ?? 0),
+      });
     deps.createSecurity = () =>
       fakeSecurity(async () => {
         signals.emit("SIGINT");
+        now = 1499;
         signals.emit("SIGINT");
-        expect(forced).toEqual([]);
-        now = 1_000;
+        now = 1500;
         signals.emit("SIGINT");
         return fakeResult();
       });
 
     expect(await runCli(["scan", "."], deps)).toBe(130);
-    expect(forced).toEqual(["SIGINT"]);
+    expect(forced).toEqual([{ signal: "SIGINT", at: 1500, listeners: 0 }]);
     expect(synchronousWrites).toEqual(["\u001B[?25h"]);
     expect(stderr.text()).toContain("\u001B[?25h");
-    expect(signals.listeners.get("SIGINT")?.size).toBe(0);
   });
 
   test("forces exit for a different signal within the debounce window even if terminal restoration fails", async () => {

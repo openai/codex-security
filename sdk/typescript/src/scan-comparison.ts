@@ -34,7 +34,7 @@ import {
   deepMerge,
   hasCommandAuth,
   isExternalModelProvider,
-  scanProviderEnvKey,
+  scanProviderAuth,
   mergedCodexConfig,
   readCodexFileProfile,
   normalizeLegacyWindowsSandboxOverride,
@@ -574,7 +574,8 @@ async function startReadOnlyCodexThread(
     suppliedConfig["windows"] === undefined
       ? (homeExecutionConfig["windows"] ?? DEFAULT_CODEX_CONFIG["windows"])
       : resolveCodexProfile(config ?? {})["windows"];
-  const commandAuth = hasCommandAuth(providerConfig);
+  const { modelProvider, commandAuth, providerEnvKey } =
+    scanProviderAuth(providerConfig);
   if (
     commandAuth &&
     options.auth !== undefined &&
@@ -609,10 +610,9 @@ async function startReadOnlyCodexThread(
   const effectiveFeatures = resolveCodexProfile(
     scanCyberAccessConfig(providerConfig, options.cyberAccessProgram),
   )["features"] as JsonObject | undefined;
-  const modelProvider = scanModelProvider(providerConfig);
   const nativeKey =
     !commandAuth && !isExternalModelProvider(modelProvider)
-      ? scanProviderEnvKey(providerConfig)
+      ? providerEnvKey
       : undefined;
   const environment = await comparisonEnvironment(
     source,
