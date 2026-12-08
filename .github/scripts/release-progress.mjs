@@ -49,20 +49,14 @@ function status(value) {
 }
 
 function jobStatus(jobs, run) {
-  const failed = jobs.find((job) =>
-    ["failure", "cancelled", "timed_out", "action_required"].includes(
-      job.conclusion,
-    ),
-  );
-  if (failed) return status(failed);
-  if (jobs.length === 0)
+  if (!jobs.length)
     return run?.status === "completed" ? "Not reached" : "Not started";
-  const unfinished = jobs.find((job) => job.status !== "completed");
-  if (unfinished) return status(unfinished);
   const ran = jobs.filter((job) => job.conclusion !== "skipped");
-  const unsuccessful = ran.find((job) => job.conclusion !== "success");
-  if (unsuccessful) return status(unsuccessful);
-  return ran.length ? "Passed" : "Skipped";
+  const failures = ["failure", "cancelled", "timed_out", "action_required"];
+  const failed = ran.find((job) => failures.includes(job.conclusion));
+  const unfinished = ran.find((job) => job.status !== "completed");
+  const other = ran.find((job) => job.conclusion !== "success");
+  return status(failed ?? unfinished ?? other ?? ran[0] ?? jobs[0]);
 }
 
 export function renderProgress(
