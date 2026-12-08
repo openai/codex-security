@@ -1,0 +1,10 @@
+{
+  "apko": {
+    "version": "1.4.13",
+    "sha256": "2377cd4a2efed58905da580f835fbdf2a6ed4ad0f10ff541827153a42d491cee"
+  },
+  "melange": {
+    "version": "0.61.1",
+    "sha256": "4f2d104f1149e4bcf63c7f7a71deeae385d453c3bdf0f987c9c2d16a2efdd7da"
+  }
+}

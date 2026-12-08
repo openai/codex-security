@@ -120,6 +120,16 @@ jobs:
     if: fromJSON(needs.classify-changes.outputs.required).container-validate
     uses: ./.github/workflows/container-validate.yml
 
+  wolfi-build:
+    needs: classify-changes
+    if: fromJSON(needs.classify-changes.outputs.required).wolfi-build
+    permissions:
+      contents: read
+      attestations: read
+    uses: ./.github/workflows/wolfi-build.yml
+    with:
+      release-version: ""
+
   package:
     if: fromJSON(needs.classify-changes.outputs.required).package
     name: build and check package
@@ -468,6 +478,7 @@ jobs:
         plugin-host,
         plugin-source,
         container-validate,
+        wolfi-build,
         workflow-quality,
         windows-test,
       ]

@@ -1,12 +1,18 @@
 #!/usr/bin/env bash
 # Build and verify a local linux/amd64 image from the public Wolfi repository.
 set -euo pipefail
+root=$(cd "$(dirname "$0")" && pwd -P)
+read -r apko_version melange_version < <(python3 -c '
+import json, sys
+tools = json.load(open(sys.argv[1]))
+print(tools["apko"]["version"], tools["melange"]["version"])
+' "$root/tools.json")
 
 usage() {
-  cat <<'EOF'
+  cat <<EOF
 Usage: ./build.sh [NEW_OUTPUT_DIR]   (default: ./build next to this script)
-Requires Linux with an x86_64-capable melange/bubblewrap runner, melange 0.61.1,
-apko 1.4.13, Python 3.9+, OpenSSL, and npm 11 for payload staging.
+Requires Linux with an x86_64-capable melange/bubblewrap runner, melange $melange_version,
+apko $apko_version, Python 3.9+, OpenSSL, and npm 11 for payload staging.
 APKO and MELANGE optionally name the installed tool executables.
 STAGED_PAYLOAD optionally names an absolute path to an already staged payload
 matching the payload_sha256 in build-inputs.json. All OS packages come from packages.wolfi.dev.
@@ -16,11 +22,13 @@ EOF
 die() { printf '%s\n' "$*" >&2; exit 1; }
 [[ ${1:-} != -h && ${1:-} != --help ]] || { usage; exit 0; }
 [[ $# -le 1 && ${1:-} != -* ]] || { usage >&2; exit 2; }
-root=$(cd "$(dirname "$0")" && pwd -P)
 out=${1:-"$root/build"}
 apko=${APKO:-apko}; melange=${MELANGE:-melange}
-"$apko" version | grep -Eq '^GitVersion:[[:space:]]+v1\.4\.13$' || die 'Expected apko 1.4.13'
-"$melange" version | grep -Eq '^GitVersion:[[:space:]]+v0\.61\.1$' || die 'Expected melange 0.61.1'
+check_version() {
+  "$1" version | awk -v version="v$2" '$1 == "GitVersion:" && $2 == version && NF == 2 { ok=1 } END { exit !ok }'
+}
+check_version "$apko" "$apko_version" || die "Expected apko $apko_version"
+check_version "$melange" "$melange_version" || die "Expected melange $melange_version"
 python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3,9) else "Python 3.9+ required")'
 if [[ -n ${STAGED_PAYLOAD:-} ]]; then
   [[ $STAGED_PAYLOAD == /* && -f $STAGED_PAYLOAD ]] || die 'STAGED_PAYLOAD must be an existing absolute file path'
@@ -48,37 +56,9 @@ if [[ -n ${SCANNER_TARBALL:-} ]]; then
   stamp=$(git -C "$root" show -s --format=%cI "$SCANNER_SHA")
 fi
 # Authenticate the upstream indexes with the reviewed Wolfi key.
-python3 -c 'import hashlib, json, pathlib, sys
-actual = hashlib.sha256(pathlib.Path("wolfi-signing.rsa.pub").read_bytes()).hexdigest()
-if actual != json.load(open("build-inputs.json"))["wolfi_key_sha256"]: sys.exit("Unexpected Wolfi signing key")'
-
-# Verify the lock's origin, architecture, control/data checksums and exact keyring.
-check_lock() {
-  python3 - "$1" "$2" <<'PY'
-import hashlib, json, sys
-from pathlib import Path
-m=json.loads(Path("build-inputs.json").read_text()); which=sys.argv[1]; snap=m["snapshots"][which]
-c=json.loads(Path(sys.argv[2]).read_text())["contents"]; local_spec=m["local_package"]
-rows=[]; local=[]
-for p in c["packages"]:
-    n=p["name"]; v=p["version"]; filename=f"{n}-{v}.apk"
-    if p["architecture"]!="x86_64": raise ValueError(f"Unexpected architecture: {n}")
-    if p["url"]=="./packages/x86_64/"+filename: local.append(n+"="+v)
-    else:
-        if p["url"]!=m["repository"]+"/x86_64/"+filename: raise ValueError(f"Unexpected package URL: {n}")
-        rows.append({k:v for k,v in p.items() if k!="url"})
-rows.sort(key=lambda r:r["name"])
-digest=hashlib.sha256(json.dumps(rows,sort_keys=True,separators=(",",":")).encode()).hexdigest()
-if digest!=snap["lock_identity_sha256"] or local!=([] if which=="builder" else [local_spec]):
-    raise ValueError(f"{which}: package identities differ from the public snapshot")
-keys={(Path(k["name"]).name,k["content"]) for k in c["keyring"]}
-expected={"wolfi-signing.rsa.pub":Path("wolfi-signing.rsa.pub").read_text()}
-if which=="runtime": expected["melange.rsa.pub"]=Path("melange.rsa.pub").read_text()
-if keys!=set(expected.items()): raise ValueError(f"{which}: unrecognized or missing APK signing keys")
-PY
-}
+python3 "$root/lock_identity.py" key
 "$apko" lock builder.yaml --arch x86_64 --output builder.lock.json --cache-dir "$scratch/cache"
-check_lock builder builder.lock.json
+python3 "$root/lock_identity.py" builder builder.lock.json
 # Sign an index over exactly the APK bytes authenticated by the builder lock.
 snapshot=$scratch/builder-repo
 python3 "$root/snapshot-builder.py" builder.lock.json "$snapshot"
@@ -126,7 +106,7 @@ pins=$(python3 -c 'import json; print(",".join(p["name"]+"="+p["version"] for p 
   --repository-append "$snapshot" --keyring-append "$out/melange.rsa.pub" --package-append "$pins" \
   --build-date "$stamp" --apk-cache-dir "$scratch/guest-apk-cache" --cache-dir "$scratch/melange-cache"
 "$apko" lock apko.yaml --arch x86_64 --output image.lock.json --cache-dir "$scratch/cache"
-check_lock runtime image.lock.json
+python3 "$root/lock_identity.py" runtime image.lock.json
 tag=codex-security:wolfi
 "$apko" build apko.yaml "$tag" .image.unverified.tar --arch x86_64 --lockfile image.lock.json \
   --cache-dir "$scratch/cache" --vcs=false --sbom-path ./sbom --build-date "$stamp"

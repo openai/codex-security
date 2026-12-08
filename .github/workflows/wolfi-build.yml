@@ -16,26 +16,6 @@ on:
       tag: {value: "${{ jobs.build.outputs.tag }}"}
       sbom-sha: {value: "${{ jobs.build.outputs.sbom-sha }}"}
       existing: {value: "${{ jobs.build.outputs.existing }}"}
-  pull_request:
-    paths:
-      - Dockerfile
-      - .dockerignore
-      - Dockerfile.dockerignore
-      - .github/workflows/container-validate.yml
-      - docker/verify-container-sandbox.sh
-      - .github/workflows/publish-wolfi.yml
-      - .github/workflows/wolfi-build.yml
-      - docker/wolfi/**
-      - LICENSE
-      - docker/prepare-release-package.mjs
-      - docker/entrypoint.sh
-      - docker/git-credential.sh
-      - docker/codex-security.apparmor
-      - docker/codex-security-seccomp.json
-      - github-action/scripts/setup-ubuntu-sandbox.sh
-      - sdk/typescript/scripts/is-main.mjs
-      - sdk/typescript/scripts/package-provenance.mjs
-      - sdk/typescript/scripts/release-automation.mjs
 
 permissions:
   contents: read

@@ -88,10 +88,10 @@ using refreshed OS pins, follow the [container backfill instructions](../README.
 
 ### Wolfi-only OS updates
 
-Choose an existing `X.Y.Z-wolfi-amd64` release. Update the OS pins and increment
-`image_revision` in [build-inputs.json](build-inputs.json) in the same PR. After
-it merges, run the following on protected `main`, substituting the scanner version
-for `X.Y.Z`.
+Choose an existing `X.Y.Z-wolfi-amd64` release. The [OS update PR](#automated-updates)
+increments `image_revision` in [build-inputs.json](build-inputs.json). For a manual
+update, increment it in the same PR as the pins. After merge, run the following
+on protected `main`, substituting the scanner version for `X.Y.Z`.
 
 ```sh
 gh workflow run publish-wolfi.yml --repo openai/codex-security --ref main -f release-version=X.Y.Z
@@ -132,3 +132,44 @@ updating the lock digests. Review native source and notice pins when scanner
 dependencies change. Coordinated builds take the scanner version, source commit,
 and integrity from the verified release. Run the native smoke test after
 changing either the scanner payload or OS packages.
+
+### Automated updates
+
+[Update Wolfi dependencies](../../.github/workflows/wolfi-update.yml) checks
+protected `main` daily and on manual dispatch. It maintains two independent
+pull requests when updates are available.
+
+- **OS packages.** The updater checks the existing hashes, reads the signed
+  x86_64 index from apko's cache and selects higher `-rN` revisions of the
+  pinned upstream versions. Both the indexed build time and the APK's HTTP
+  `Last-Modified` time must be at least seven days old. It resolves the
+  proposed builder and runtime pins, updates their hashes and increments
+  `image_revision` once. The run summary lists other upstream versions and
+  revisions skipped because they introduce a new dependency.
+  Missing pins, changed package identities and new transitive dependencies
+  require manual review. Signing keys and the scanner fixture stay fixed.
+- **Build tools.** The updater checks recent immutable apko and melange
+  releases within the pinned major versions. The release and its assets must
+  be at least seven days old. It compares the Linux amd64 archive checksum
+  with GitHub's asset digest and updates [tools.json](tools.json).
+
+The writer uses the [release PR credentials](../../RELEASING.md#rolling-release-prs).
+With the default GitHub token, allow Actions to create PRs and approve CI when
+prompted. Review the changes and complete the disclosure checklist. The
+required `ci` check includes the [Wolfi build and smoke tests](../../.github/workflows/wolfi-build.yml)
+on these PRs. Merging does not publish an image.
+
+To reproduce an OS proposal on Linux amd64, run the following in a clean
+checkout with Python, jq, curl and tar installed.
+
+```sh
+tools=$(mktemp -d)
+bash docker/wolfi/install-tools.sh "$tools" apko
+APKO="$tools/apko" python3 docker/wolfi/update-packages.py
+git diff -- docker/wolfi
+```
+
+For a confirmed security fix, pass `--security-fix NAME=VERSION` to the
+package updater once per affected APK. Only those exact revisions are proposed
+and the cooldown is waived. Cite the public advisory in a separate PR.
+The scheduled workflow never uses this exception.

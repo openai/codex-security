@@ -1,0 +1,153 @@
+name: Update Wolfi dependencies
+
+on:
+  schedule:
+    - cron: '17 9 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wolfi-update
+  cancel-in-progress: false
+
+jobs:
+  packages:
+    if: &main github.repository == 'openai/codex-security' && github.ref == 'refs/heads/main' && github.ref_protected
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      candidate: ${{ steps.export.outputs.candidate }}
+    env:
+      FILES: &packages builder.yaml apko.yaml build-inputs.json
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Resolve public Wolfi packages
+        shell: bash
+        run: |
+          bash docker/wolfi/install-tools.sh "$RUNNER_TEMP/bin" apko
+          APKO="$RUNNER_TEMP/bin/apko" python3 docker/wolfi/update-packages.py |
+            sed 's/^/    /' | tee -a "$GITHUB_STEP_SUMMARY"
+      - &export
+        name: Export changed proposal as data
+        id: export
+        working-directory: docker/wolfi
+        shell: bash
+        run: |
+          read -ra files <<< "$FILES"
+          if git diff --quiet HEAD -- "${files[@]}"; then exit 0; fi
+          python3 - "${files[@]}" >> "$GITHUB_OUTPUT" <<'PY'
+          import json, sys
+          from pathlib import Path
+          print("candidate=" + json.dumps({name: Path(name).read_text() for name in sys.argv[1:]}))
+          PY
+
+  tools:
+    if: *main
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      candidate: ${{ steps.export.outputs.candidate }}
+    env:
+      FILES: &tools tools.json
+    steps:
+      - *checkout
+      - name: Check apko and melange releases
+        run: python3 docker/wolfi/update-tools.py
+      - *export
+
+  packages-pr:
+    needs: packages
+    if: needs.packages.outputs.candidate != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: &writer
+      contents: write
+      pull-requests: write
+    env:
+      FILES: *packages
+      KIND: packages
+      CHANGES: >-
+        Review the builder and runtime APK pins and their lock identities.
+        Incrementing `image_revision` reserves a revision for a separately approved OS update to an existing scanner release.
+    steps: &propose
+      - *checkout
+      - name: Stage only the expected files on the original main commit
+        working-directory: docker/wolfi
+        shell: bash
+        env:
+          CANDIDATE: ${{ needs[env.KIND].outputs.candidate }}
+        run: |
+          read -ra files <<< "$FILES"
+          for file in "${files[@]}"; do
+            jq -ej --arg file "$file" '.[$file] | strings' <<< "$CANDIDATE" > "$file"
+          done
+          git add -- "${files[@]}"
+          git diff --cached --check
+      - name: Create repository-scoped App token
+        id: app-token
+        if: vars.RELEASE_APP_CLIENT_ID != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Maintain one pull request per update type
+        working-directory: docker/wolfi
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+        run: |
+          branch="automation/wolfi-$KIND"
+          ref="refs/heads/$branch"
+          title="chore(deps): update Wolfi $KIND"
+          email='41898282+github-actions[bot]@users.noreply.github.com'
+          gh auth setup-git
+          git fetch --no-tags --depth=1 origin refs/heads/main
+          git diff --quiet HEAD FETCH_HEAD -- . || { echo 'Wolfi inputs changed on main. Rerun the updater.' >&2; exit 1; }
+
+          # Keep the existing head and its CI approvals when only unrelated files changed.
+          old=$(git ls-remote --heads origin "$ref" | cut -f1)
+          if [[ -n "$old" ]]; then
+            git fetch --no-tags --depth=1 origin "$old"
+            if [[ $(git show -s --format='%ce %s' "$old") != "$email $title" ]]; then
+              echo "Refusing to replace manual edits on $branch." >&2
+              exit 1
+            fi
+          fi
+          read -ra files <<< "$FILES"
+          if [[ -z "$old" ]] || ! git diff --cached --quiet "$old" -- "${files[@]}"; then
+            git -c user.name='github-actions[bot]' -c user.email="$email" commit -m "$title"
+            git push --force-with-lease="$ref:$old" origin "HEAD:$ref"
+          fi
+
+          pr=$(gh pr list --base main --head "$branch" --json isCrossRepository,number --jq '.[] | select(.isCrossRepository == false) | .number')
+          if [[ -n "$pr" ]]; then exit 0; fi
+          {
+            printf '## Summary\n\nRefresh the pinned Wolfi %s.\n\n## Changes\n\n%s\n\n' "$KIND" "$CHANGES"
+            echo '## Testing'
+            echo 'The updater and `git diff --check` passed. Approve CI if prompted and verify the Wolfi build and offline smoke test before merging.'
+            echo '## Risk and rollout'
+            echo 'Merging updates the recipe only. Publication requires a separate release approval. A maintainer must complete the disclosure review.'
+            sed -n '/^## Public disclosure review/,$p' "$GITHUB_WORKSPACE/.github/PULL_REQUEST_TEMPLATE.md"
+          } > "$RUNNER_TEMP/body"
+          gh pr create --base main --head "$branch" --title "$title" --body-file "$RUNNER_TEMP/body" --label dependencies
+
+  tools-pr:
+    needs: tools
+    if: needs.tools.outputs.candidate != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: *writer
+    env:
+      FILES: *tools
+      KIND: tools
+      CHANGES: Review the apko and melange versions and archive digests in `tools.json`.
+    steps: *propose
