@@ -80,3 +80,28 @@ export function failingOutput(kind: "sync" | "async") {
     },
   };
 }
+
+export function delayedError(marker: string) {
+  const error = new Error("Disconnected terminal.");
+  let failWrite: (() => void) | undefined;
+  const stream = new Writable({
+    autoDestroy: false,
+    write(chunk, _, done) {
+      if (chunk.toString().includes(marker)) failWrite = () => done(error);
+      else done();
+    },
+  });
+  let protectedAtFailure = false;
+  stream.once("error", (failure) => {
+    protectedAtFailure = failure === error && stream.listenerCount("error") > 0;
+  });
+  async function check() {
+    assert.ok(failWrite, marker);
+    await setImmediate();
+    failWrite();
+    await setImmediate();
+    assert.equal(protectedAtFailure, true, marker);
+    assert.equal(stream.listenerCount("error"), 0, marker);
+  }
+  return { stream, check };
+}

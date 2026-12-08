@@ -38,15 +38,12 @@ const repositoryPath = pattern(
   "^(?:\\./)?(?!/)(?![A-Za-z]:)(?![\\s\\S]*\\\\)(?![\\s\\S]*(?:^|/)\\.\\.?(/|$))(?![\\s\\S]*//)(?![\\s\\S]*[\\u0000-\\u001f\\u007f])(?![\\s\\S]*\\/$)[\\s\\S]+$",
 );
 
+// Reject blank IDs in both runtimes, including Python’s NEL and JavaScript’s BOM.
 const candidateId = z
   .string()
   .min(1)
   .max(512)
-  .regex(
-    new RegExp(
-      "^(?!\\.{1,2}$)(?!.*[\\u0000-\\u001f\\u007f])(?=.*\\S)[^/\\\\]+$",
-    ),
-  );
+  .regex(/^(?!\.{1,2}$)(?![\s\u0085\ufeff]+$)[^/\\\u0000-\u001f\u007f]+$/);
 
 const page = z.strictObject({
   cursor: z.string().regex(new RegExp("^(?:0|[1-9][0-9]*)$")).optional(),
