@@ -150,13 +150,18 @@ const nativeUser = (
     },
   },
 });
-const injected = (text: string, fraction: string) => ({
+const injected = (
+  text: string,
+  fraction: string,
+  metadata?: Record<string, unknown>,
+) => ({
   type: "response_item",
   timestamp: at(fraction),
   payload: {
     type: "message",
     role: "user",
     content: [{ type: "input_text", text }],
+    ...(metadata && { internal_chat_message_metadata_passthrough: metadata }),
   },
 });
 
@@ -250,6 +255,28 @@ describe("saved scan logs", () => {
       command,
       complete,
     ]);
+  });
+
+  test("captures the reply past skill instructions injected into the scan turn", async () => {
+    const home = await temporaryHome();
+    const rootPrompt = "$synthetic-skill Scan the directory.";
+    const prompt = nativeUser(rootPrompt, "002", "root", "scan");
+    const skill = (turnId: string, time: string) =>
+      injected("<skill>synthetic instructions</skill>", time, {
+        turn_id: turnId,
+        content_item_kinds: ["skills.selected_skill_instructions"],
+      });
+    const reply = commandEvent("scan activity", "inside", at("004"));
+    await writeSession(home, "root", [
+      task("001", "task_started", "scan"),
+      prompt,
+      skill("scan", "003"),
+      reply,
+      skill("other", "005"),
+      commandEvent("later activity", "outside", at("006")),
+    ]);
+    const [session] = await readRollouts(home, "000", "007", { rootPrompt });
+    expect(await retainedEvents(session!)).toEqual([prompt, reply]);
   });
 
   const timelyInput = user("scan prompt", "002");

@@ -177,8 +177,23 @@ async function* retainedTurnEvents(
     if (item?.["type"] === "UserMessage")
       input = userText(item["content"], "text");
     else if (task === "user_message") input = plainUserText(payload, "message");
-    else if (type === "response_item" && payload["role"] === "user")
+    else if (type === "response_item" && payload["role"] === "user") {
       input = userText(payload["content"], "input_text");
+      // Codex injects the selected skill after the submitted UserMessage.
+      const source = asRecord(
+        payload["internal_chat_message_metadata_passthrough"],
+      );
+      const kinds = source?.["content_item_kinds"];
+      if (
+        input !== null &&
+        turn?.id &&
+        source?.["turn_id"] === turn.id &&
+        Array.isArray(kinds) &&
+        kinds.length === 1 &&
+        kinds[0] === "skills.selected_skill_instructions"
+      )
+        continue;
+    }
 
     if (input !== undefined) {
       // Several user-role setup records can precede the native submitted
