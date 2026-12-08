@@ -159,7 +159,7 @@ import {
   type ExternalPublicationProgress,
   type ExternalPublicationResult,
 } from "./external-findings-publish.js";
-import { prepareStoredFindingsPublication } from "./stored-findings-publication.js";
+import { prepareStoredImportPublication } from "./stored-findings-publication.js";
 import { prepareLocalExternalImport } from "./external-findings-import.js";
 import { continuumRowErrors } from "./private-finding-import.js";
 import {
@@ -4436,6 +4436,7 @@ export async function main(
   });
   for (const verb of ["import", "upload"] as const) {
     const local = verb === "import";
+    const file = z.string().describe("Saved scanner report.");
     const previewOptions = {
       repository: local ? "." : "https://github.com/example/project",
       dryRun: true,
@@ -4473,16 +4474,7 @@ export async function main(
           : "Use a file or pass --import-id from the original checkout. Preview the account, repository, visibility and exclusions with --dry-run before confirming.") +
         " Reuse --source-key for the same scanner source. Gzip files are supported. See https://github.com/openai/codex-security/blob/main/docs/scanner-imports/README.md.",
       destructive: true,
-      args: z.object({
-        file: z
-          .string()
-          .optional()
-          .describe(
-            local
-              ? "Saved scanner report."
-              : "Saved scanner report. Omit when using --import-id.",
-          ),
-      }),
+      args: z.object({ file: local ? file : file.optional() }),
       options: z
         .object({
           repository: local
@@ -4669,30 +4661,11 @@ export async function main(
                 throw new CodexSecurityError(
                   "--import-id cannot be combined with a file, --provider, --source-key or reader options.",
                 );
-              const { groups, excluded } =
-                await prepareStoredFindingsPublication(
-                  { repository: directory, importId },
-                  { repository: options.repository },
-                  cloudDependencies,
-                );
-              const [group] = groups;
-              if (!group)
-                throw new NoPublishableFindingsError({
-                  read: excluded.length,
-                  findings: [],
-                  excluded: excluded.map(
-                    ({ sourceFindingId, reason }, index) => ({
-                      position: index + 1,
-                      source_finding_id: sourceFindingId,
-                      reason,
-                    }),
-                  ),
-                });
-              // An import ID pins one provider and source key in one checkout.
-              if (groups.length !== 1)
-                throw new CodexSecurityError(
-                  "A saved import must contain exactly one source.",
-                );
+              const group = await prepareStoredImportPublication(
+                { repository: directory, importId },
+                { repository: options.repository },
+                cloudDependencies,
+              );
               prepared = {
                 preview: group.preview,
                 publish: () => group.publish(group.reviewId),
