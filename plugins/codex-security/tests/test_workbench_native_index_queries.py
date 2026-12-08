@@ -468,24 +468,47 @@ def test_newer_attempt_leads_repository_until_both_scans_complete(
 
 
 @pytest.mark.parametrize("in_transaction", [False, True])
-def test_repository_index_keeps_one_scan_cohort(
-    workbench_api, indexed_collections, tmp_path, in_transaction
+@pytest.mark.parametrize("view", ["repositories", "findings", "feedback"])
+def test_history_reads_keep_one_scan_cohort(
+    workbench_api, indexed_collections, tmp_path, in_transaction, view
 ):
     source, targets = indexed_collections
-    query = workbench_api["native_indexes"].list_repositories
+    indexes = workbench_api["native_indexes"]
+    target = {
+        "id": "current",
+        "target_id": stable_target_id(targets[0]),
+        "target_path": str(targets[0]),
+    }
+
+    def read(db):
+        if view == "repositories":
+            return indexes.list_repositories(db)["repositories"]
+        if view == "findings":
+            return indexes.list_global_findings(db, query_args())["findings"]
+        return workbench_api["get_scan_feedback"](db, target)["falsePositives"]
+
+    def dismiss(db, scan):
+        add_occurrence(db, scan, scan, finding_id="reviewed", path="src/control.py")
+        db.execute(
+            "INSERT INTO finding_triage(occurrence_id,status,close_reason,note,updated_at) "
+            "VALUES (?, 'closed', 'false_positive', 'Checked', ?)",
+            (scan, NOW),
+        )
+
     database = tmp_path / "history.sqlite"
     fresh = tmp_path / "fresh"
     with source:
         workbench_api["ensure_security_target"](source, str(fresh))
+        dismiss(source, SCAN_IDS[0])
     with closing(sqlite3.connect(database)) as reader, closing(sqlite3.connect(database)) as writer:
         source.backup(reader)
-        reader.row_factory = sqlite3.Row
+        reader.row_factory = writer.row_factory = sqlite3.Row
         assert reader.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
-        before = query(reader)
+        before = read(reader)
         if in_transaction:
             reader.execute("BEGIN")
 
-        # Commit after reading a saved row, while the list is still being assembled.
+        # Publish a new scan with a new finding and an existing dismissal mid-read.
         def publish(cursor, row):
             if SCAN_IDS[0] in row and not writer.total_changes:
                 with writer:
@@ -494,20 +517,25 @@ def test_repository_index_keeps_one_scan_cohort(
                         (str(targets[0]),),
                     )
                     index_scan(writer, "latest", targets[0])
+                    dismiss(writer, "latest")
+                    add_occurrence(writer, "latest", "new-finding")
                     index_scan(writer, "first", fresh)
                     add_occurrence(writer, "first", "first-finding")
             return sqlite3.Row(cursor, row)
 
         reader.row_factory = publish
-        assert query(reader) == before
+        assert read(reader) == before
         assert writer.total_changes
         assert reader.in_transaction is in_transaction
         reader.commit()
-        after = {r["displayName"]: r for r in query(reader)["repositories"]}
-        assert after["renamed"]["latestScan"]["scanId"] == "latest"
-        assert after["renamed"]["scanCount"] == 2
-        assert after["fresh"]["latestScan"]["scanId"] == "first"
-        assert after["fresh"]["scanCount"] == after["fresh"]["openFindingsCount"] == 1
+        after = read(reader)
+        assert after == read(writer) != before
+        if view == "repositories":
+            by_name = {r["displayName"]: r for r in after}
+            assert by_name["renamed"]["latestScan"]["scanId"] == "latest"
+            assert by_name["renamed"]["scanCount"] == 2
+            assert by_name["fresh"]["latestScan"]["scanId"] == "first"
+            assert by_name["fresh"]["scanCount"] == by_name["fresh"]["openFindingsCount"] == 1
 
 
 def test_repository_latest_keeps_sqlite_millisecond_ties(workbench_api, indexed_collections):

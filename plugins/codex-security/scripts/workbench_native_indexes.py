@@ -5,7 +5,7 @@ import os
 import sqlite3
 import sys
 from collections.abc import Iterator
-from functools import cache
+from functools import cache, wraps
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -22,6 +22,23 @@ from workbench_target_state import RepositoryIdentityCache, RepositoryScanScope
 from workbench_validation import bounded_output_text, timestamp_key
 
 
+def history_snapshot(query):
+    """Use one read snapshot for all queries that make up a finding history response."""
+
+    @wraps(query)
+    def read(connection, *args, **kwargs):
+        if connection.in_transaction:
+            return query(connection, *args, **kwargs)
+        connection.execute("BEGIN")
+        try:
+            return query(connection, *args, **kwargs)
+        finally:
+            connection.execute("ROLLBACK")
+
+    return read
+
+
+@history_snapshot
 def list_global_findings(
     connection: sqlite3.Connection,
     args: argparse.Namespace,
@@ -278,6 +295,7 @@ def _finding_preview(group, identities, latest_by_repository, selected):
     }
 
 
+@history_snapshot
 def list_repositories(
     connection: sqlite3.Connection,
     args: argparse.Namespace | None = None,
@@ -296,7 +314,7 @@ def list_repositories(
         LEFT JOIN scan_lifecycles AS lifecycle ON lifecycle.scan_id = scans.id
         ORDER BY julianday(upper(scans.started_at)) DESC, scans.id DESC, targets.id
         """
-    ).fetchall():
+    ):
         target_id = row["repository_id"]
         if target_id not in by_target:
             by_target[target_id] = {
