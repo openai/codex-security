@@ -642,6 +642,12 @@ lifecycle(
     const next = await fixture.connect(60_000);
     const byTarget = await next.success(startTool, target, later);
     assert.equal(byTarget.resumeAvailable, true);
+    const progress = await next.call(
+      "update_codex_security_scan_progress",
+      { scanId, phase: "validation" },
+      later,
+    );
+    assert.match(toolError(progress), /Resume the paused Deep Scan/);
     const resumed = await next.success(startTool, { scanId }, later);
     assert.equal(resumed.scanId, scanId);
     assert.equal(resumed.completion.scan.reportAvailable, true);

@@ -28,7 +28,10 @@ export class DeepScanNonRetryableError extends Error {
 
 class DeepScanUsageLimitError extends DeepScanNonRetryableError {}
 
-export function shouldPauseForUsageLimit(run: DeepScanRunState, error: unknown) {
+export function shouldPauseForUsageLimit(
+  run: DeepScanRunState,
+  error: unknown,
+) {
   return !run.sdkOwnsCompletion && error instanceof DeepScanUsageLimitError;
 }
 

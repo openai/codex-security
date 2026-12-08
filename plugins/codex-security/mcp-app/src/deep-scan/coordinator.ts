@@ -430,7 +430,9 @@ export class DeepScanCoordinator {
         const failed = await this.options.store.fail(
           this.state.scanId,
           persistedMessage,
-          shouldPauseForUsageLimit(this.state, error) ? "usage_limit" : "failed",
+          shouldPauseForUsageLimit(this.state, error)
+            ? "usage_limit"
+            : "failed",
         );
         if (this.canceled || this.externallyFailed) return;
         this.state = failed;

@@ -294,10 +294,15 @@ def update_progress(
             coordinator = connection.execute(
                 "SELECT * FROM deep_scan_runs WHERE scan_id = ?", (scan_id,)
             ).fetchone()
-            if coordinator is not None and (
-                coordinator["status"] == "running" or args.coordinator_generation is not None
-            ):
-                require_current_coordinator(coordinator, args)
+            if coordinator is not None:
+                if coordinator["status"] == "interrupted":
+                    raise SystemExit("Resume the paused Deep Scan before updating progress.")
+                running = coordinator["status"] == "running"
+                if running or args.coordinator_generation is not None:
+                    require_current_coordinator(coordinator, args)
+                if running and scan["recipe_json"] is None:
+                    # Plugin worker settings belong to the coordinator lease.
+                    model = reasoning_effort = None
         elif args.coordinator_generation is not None:
             raise SystemExit("Coordinator leases apply only to Deep Scan progress.")
         require_current_continuation(
