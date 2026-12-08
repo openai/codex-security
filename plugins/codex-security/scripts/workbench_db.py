@@ -2660,17 +2660,24 @@ def list_findings(connection: sqlite3.Connection, args: argparse.Namespace) -> d
     scan = require_scan(connection, args.scan_id)
     backfill_legacy_finding_details(connection, scan)
     limit = args.limit
+    occurrence_hash = getattr(args, "occurrence_hash", None)
     rows = scan_history.finding_occurrence_rows(
         connection,
         scan["id"],
         offset=args.offset,
         limit=limit,
+        occurrence_hash=occurrence_hash,
         query=args.query,
         severity=args.severity,
+        sort=getattr(args, "sort", None),
         status=args.status,
     )
     conditions, values = scan_history.finding_occurrence_conditions(
-        scan["id"], query=args.query, severity=args.severity, status=args.status
+        scan["id"],
+        query=args.query,
+        severity=args.severity,
+        status=args.status,
+        occurrence_hash=occurrence_hash,
     )
     total = connection.execute(
         f"""
