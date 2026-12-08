@@ -963,21 +963,19 @@ export async function prepareLocalImport(
     "local",
     options.provider,
   );
-  for (const [format, provider] of localReportProviders)
-    if (
-      options.provider !== provider &&
-      (current.report?.["format"] === format ||
-        current.findings.some(
-          (row) => row.evidence?.source_data?.["format"] === format,
-        ))
-    )
+  function checkLocalFormat(format: unknown) {
+    const provider = localReportProviders.get(format);
+    if (provider && provider !== options.provider)
       throw new CodexSecurityError(
         `Retained ${LOCAL_ONLY_PROVIDERS[provider]} evidence requires the ${provider} provider.`,
       );
+  }
+  checkLocalFormat(current.report?.["format"]);
   checkTrivyReportProvider(options.provider, current.report);
   let dependabotSource: string | undefined;
   validateFindingIds(current);
   for (const finding of current.findings) {
+    checkLocalFormat(finding.evidence.source_data?.["format"]);
     checkRetainedTrivyProvider(options.provider, finding, "local");
     if (options.provider !== "github") continue;
     const native = dependabotRepository(finding);

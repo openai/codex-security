@@ -26,7 +26,6 @@ import {
 import { isWithin } from "./trusted-executable.js";
 
 export const modelscanReportFormat = "modelscan-json/v1";
-type Issue = Record<string, unknown>;
 type ModelFile = { path: string; member: string | null };
 
 function sourceUrl(url: unknown) {
@@ -53,7 +52,10 @@ async function checkoutEntry(checkout: string, path: string) {
 }
 
 // ModelScan paths are relative to the directory input or the parent of a file input.
-async function modelLocator(repository: string, summary: Issue) {
+async function modelLocator(
+  repository: string,
+  summary: Record<string, unknown>,
+) {
   const absolute = requiredText(
     summary["absolute_path"],
     "ModelScan absolute_path",
@@ -75,14 +77,14 @@ async function modelLocator(repository: string, summary: Issue) {
       "ModelScan input is outside or missing from the checkout.",
     );
   const root = entry.isFile() ? posix.dirname(path) : path;
-  return async (issue: Issue) => {
+  return async (source: unknown) => {
     // ModelScan writes archive:member. Either component may itself contain colons.
-    const name = sourcePath(issue["source"]);
-    if (/^[a-z]:/iu.test(name)) return;
+    const name = sourcePath(source);
+    if (/^[a-z]:/iu.test(name) || !repositoryFilePath(name.split(":", 1)[0]))
+      return;
     let file: ModelFile | undefined;
     for (const { index } of name.matchAll(/:|$/gu)) {
       const part = name.slice(0, index);
-      if (!part.includes(":") && !repositoryFilePath(part)) return;
       if (!relativePath(part)) break;
       const candidate = posix.join(root, part);
       if (entry.isFile() && candidate !== path) continue;
@@ -110,21 +112,6 @@ async function modelLocator(repository: string, summary: Issue) {
   };
 }
 
-function issueId(issue: Issue, file?: ModelFile) {
-  if (!file)
-    throw new CodexSecurityError(
-      "ModelScan issue source must be a relative file path.",
-    );
-  return stableId("modelscan", [
-    file.path,
-    file.member,
-    requiredText(issue["scanner"], "ModelScan scanner"),
-    requiredText(issue["module"], "ModelScan module"),
-    requiredText(issue["operator"], "ModelScan operator"),
-  ]);
-}
-
-/** Resolve a saved ModelScan JSON report against the scanned checkout. */
 export async function readModelScanFindings(
   path: string,
   sourceRepositoryUrl: string,
@@ -132,13 +119,8 @@ export async function readModelScanFindings(
   references: readonly ExternalSourceRepository[],
 ) {
   const repositoryUrl = sourceUrl(sourceRepositoryUrl);
-  if (
-    references.some(
-      (ref) =>
-        repositoryUrlKey(sourceUrl(ref.url)) !==
-        repositoryUrlKey(repositoryUrl),
-    )
-  )
+  const key = repositoryUrlKey(repositoryUrl);
+  if (references.some(({ url }) => repositoryUrlKey(sourceUrl(url)) !== key))
     throw new CodexSecurityError(
       "ModelScan repository URL does not match --source-repository-url.",
     );
@@ -158,14 +140,13 @@ export async function readModelScanFindings(
   // Identical findings occur for repeated Keras Lambda layers.
   for (const group of Map.groupBy(issues, canonicalJson).values()) {
     const issue = group[0]!;
-    const file = await locate(issue);
-    rows.push({ issue, file, occurrences: group.length });
+    const file = await locate(issue["source"]);
+    rows.push({ issue, ...file, occurrences: group.length });
   }
   const findings = normalizeRecords(
     rows,
-    ({ issue, file, occurrences }) => {
-      const { path, member } = file!;
-      return validateExternalEvidence(
+    ({ issue, path, member, occurrences }) =>
+      validateExternalEvidence(
         {
           title: requiredText(issue["description"], "ModelScan description"),
           severity: scannerSeverity(text(issue["severity"])?.toLowerCase()),
@@ -174,9 +155,20 @@ export async function readModelScanFindings(
           source_data: { ...scope, issue, occurrences },
         },
         "local",
-      );
+      ),
+    ({ issue, path, member }) => {
+      if (!path)
+        throw new CodexSecurityError(
+          "ModelScan issue source must be a relative file path.",
+        );
+      return stableId("modelscan", [
+        path,
+        member,
+        requiredText(issue["scanner"], "ModelScan scanner"),
+        requiredText(issue["module"], "ModelScan module"),
+        requiredText(issue["operator"], "ModelScan operator"),
+      ]);
     },
-    ({ issue, file }) => issueId(issue, file),
     "local",
     {
       report: {
