@@ -228,7 +228,7 @@ def merged_bounded_code_evidence(value: dict[str, Any]) -> tuple[str | None, Any
     If neither value is a list, preserve the first supplied value.
     """
     key = next((key for key in CODE_EVIDENCE_KEYS if key in value), None)
-    catalogs = list(code_evidence_catalogs(value))
+    catalogs = code_evidence_catalogs(value)
     if not catalogs:
         return key, value[key] if key else None
     bounded = {}

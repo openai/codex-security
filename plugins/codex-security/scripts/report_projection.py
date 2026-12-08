@@ -32,6 +32,10 @@ WRITEUP_REPORT_PATH_RE = re.compile(r"^findings/([a-z0-9][a-z0-9._-]*)/\1\.md$")
 INLINE_CODE_RE = r"(?<!`)`[^`\n]+`(?!`)"
 ENTITY_AMP_RE = re.compile(r"&(?=(?:#[0-9]+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]*);)")
 WWW_LINK_RE = re.compile(r"(?<![^\s*_~(])(?i:www)\.[^\s<>]+")
+MARKDOWN_PUNCTUATION = r"[\\`*_\[\]<>]"
+MARKDOWN_ESCAPE_RE = re.compile(
+    f"(?P<code>{INLINE_CODE_RE})|{MARKDOWN_PUNCTUATION}|{ENTITY_AMP_RE.pattern}"
+)
 
 
 class ReportProjectionError(ValueError):
@@ -70,15 +74,13 @@ def _autolink_ampersands(value: str) -> set[int]:
 def _escape_markdown(value: str) -> str:
     # GFM autolinks preserve backslashes literally, even inside query strings.
     literal_ampersands = _autolink_ampersands(value)
-    punctuation = r"[\\`*_\[\]<>]|" + ENTITY_AMP_RE.pattern
-    pattern = f"(?P<code>{INLINE_CODE_RE})|{punctuation}"
 
     def escape(match: re.Match[str]) -> str:
         if match.lastgroup == "code" or match.start() in literal_ampersands:
             return match[0]
         return "\\" + match[0]
 
-    return re.sub(pattern, escape, value)
+    return MARKDOWN_ESCAPE_RE.sub(escape, value)
 
 
 def _text(value: Any, fallback: str) -> str:
@@ -111,7 +113,7 @@ def _path_text(value: str, *, ensure_ascii: bool = False) -> str:
     label = _path_label(value, ensure_ascii=ensure_ascii)
     if label != value or ENTITY_AMP_RE.search(value):
         return _inline_code(label)
-    return re.sub(r"([\\`*_\[\]<>])", r"\\\1", value)
+    return re.sub(MARKDOWN_PUNCTUATION, r"\\\g<0>", value)
 
 
 def _cell(value: Any) -> str:
@@ -241,10 +243,8 @@ def _evidence_refs(section: dict[str, Any]) -> Iterator[str]:
         yield from _string_values(section.get(key))
 
 
-def code_evidence_catalogs(section: dict[str, Any]) -> Iterator[list]:
-    for key in CODE_EVIDENCE_KEYS:
-        if isinstance(catalog := section.get(key), list):
-            yield catalog
+def code_evidence_catalogs(section: dict[str, Any]) -> list[list[Any]]:
+    return [section[key] for key in CODE_EVIDENCE_KEYS if isinstance(section.get(key), list)]
 
 
 def code_evidence_rows(*catalogs: Any) -> Iterator[dict[str, Any]]:
