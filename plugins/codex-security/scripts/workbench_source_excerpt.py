@@ -126,11 +126,15 @@ def _numbered_excerpt(lines: list[str], start_line: int, end_line: object) -> st
         excerpt_start + MAX_LINES - 1,
     )
     width = len(str(excerpt_end))
-    excerpt = "\n".join(
-        f"{line_number:>{width}}  {lines[line_number - 1]}"
+    numbered = [
+        f"{line_number:>{width}}  {lines[line_number - 1][:MAX_BYTES]}".encode()
         for line_number in range(excerpt_start, excerpt_end + 1)
-    )
-    return excerpt.encode("utf-8")[:MAX_BYTES].decode("utf-8", errors="ignore")
+    ]
+    cited = start_line - excerpt_start
+    while cited and len(b"\n".join(numbered[: cited + 1])) > MAX_BYTES:
+        numbered.pop(0)
+        cited -= 1
+    return b"\n".join(numbered)[:MAX_BYTES].decode("utf-8", errors="ignore")
 
 
 def scanned_source_text(repository: Path, object_id: str) -> str | None:
