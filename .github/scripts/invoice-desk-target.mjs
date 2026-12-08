@@ -55,6 +55,7 @@ if (isMain(import.meta.url)) {
       JSON.parse(
         execFileSync("gh", ["api", `repos/${repository}/pulls/${number}`], {
           encoding: "utf8",
+          maxBuffer: Infinity,
         }),
       ),
   );

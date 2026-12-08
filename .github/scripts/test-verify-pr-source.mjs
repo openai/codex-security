@@ -291,6 +291,13 @@ test("the classifier and gate qualify a depth-one merge, publish only verified I
       if (action !== "api" || !endpoint.startsWith(repository))
         throw new Error("Unexpected gh request: " + args.join(" "));
       const replies = pages[endpoint.slice(repository.length)];
+      if (endpoint.includes("/runs?")) {
+        // Exercise a real child process: a full GitHub history page can exceed 1 MiB.
+        const response = { ...replies[0], metadata: "x".repeat(1024 * 1024) };
+        return exec(process.execPath, ["-e", "process.stdin.pipe(process.stdout)"], {
+          ...options[0], input: JSON.stringify(response),
+        });
+      }
       return JSON.stringify(endpoint.includes("/jobs?") ? replies.shift() : replies[0]);
     };
     require("node:module").syncBuiltinESMExports();
