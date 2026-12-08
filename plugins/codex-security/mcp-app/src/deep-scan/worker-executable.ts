@@ -27,7 +27,7 @@ import { DeepScanNonRetryableError } from "./errors.js";
 
 export interface BoundCodexExecutable {
   readonly path: string;
-  readonly identity: BigIntStats;
+  identity: BigIntStats;
   readonly sha256?: string;
 }
 
@@ -110,7 +110,11 @@ async function matchesPinnedExecutable(
     const current = await codexExecutableIdentity(path);
     signal?.throwIfAborted();
     if (!sameCodexExecutableFile(current, identity)) return false;
-    if (current.ctimeNs === observedTime) return true;
+    if (current.ctimeNs === observedTime) {
+      // Reuse this verified change time across subsequent worker launches.
+      executable.identity = current;
+      return true;
+    }
     if (sha256 === undefined) return false;
     // Windows can advance change time on first execution without changing bytes.
     // Require the pinned digest and stable metadata on both sides of the read.
