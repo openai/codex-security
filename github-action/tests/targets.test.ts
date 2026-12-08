@@ -80,6 +80,27 @@ test('target resolution checks the configured SSH origin against the triggering 
   await assert.rejects(resolveTarget(f.inputs(), enterpriseEvent), /origin does not match/);
   await assert.rejects(resolveTarget(f.inputs({scope:'repository'}), {...schedule, repository:'example/other'}), /origin does not match/);
 });
+test('origin validation includes the primary fetch URL when several URLs are configured', async t => {
+  const f = await fixture(t);
+  const primary = 'https://github.com/example/other.git';
+  f.run('remote', 'set-url', 'origin', primary);
+  f.run('remote', 'set-url', '--add', 'origin', 'git@github.com:example/repo.git');
+  assert.equal(f.run('remote', 'get-url', 'origin'), primary);
+  await assert.rejects(resolveTarget(f.inputs(), f.event(f.base)), /origin does not match/);
+  f.run('remote', 'set-url', 'origin', 'https://github.com/example/repo.git', primary);
+  assert.equal((await resolveTarget(f.inputs(), f.event(f.base))).scannedSha, f.base);
+});
+test('checkout roots retain literal trailing spaces', async t => {
+  const f = await fixture(t);
+  const workspace = await testDirectory(t);
+  const checkout = join(workspace, 'selected ');
+  f.run('worktree', 'add', '--detach', checkout, f.base);
+  for (const input of ['', checkout]) {
+    const inputs = parseInputs(key => key === 'repository' ? input : '', checkout);
+    const target = await resolveTarget(inputs, f.event(f.base, 'schedule'));
+    assert.equal(target.repository, checkout);
+  }
+});
 test('origins must match the event host, SSH endpoint and literal repository path', () => {
   for (const origin of ['https://ssh.github.com/example/repo.git', 'ssh://git@ssh.github.com:22/example/repo.git',
     'ssh://git@ssh.github.com:443/other/repo.git', 'ssh://other@ssh.github.com:443/example/repo.git',

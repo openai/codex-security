@@ -47,7 +47,7 @@ export function parseInputs(read: (name: string) => string, workspace: string) {
     ? choice('cyber-access-program', ['standard', 'daybreak_blue', 'daybreak_red'], 'standard')
     : undefined;
   return {
-    repository: str('repository', workspace), scope, paths, diffBase, mode, cyberAccessProgram,
+    repository: read('repository') || workspace, scope, paths, diffBase, mode, cyberAccessProgram,
     provider, model, effort: str('effort', 'xhigh'),
     maxCost: num('max-cost', false, Number.MIN_VALUE), maxTimeHours, failOnSeverity,
     verbose: bool('verbose', true), dryRun,

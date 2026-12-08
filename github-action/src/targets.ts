@@ -96,14 +96,16 @@ export function originMatches(url: string, repository: string, serverUrl: string
 export async function resolveTarget(inputs: Inputs, event: EventContext): Promise<Target> {
   validateEvent(event);
   const repository = await realpath(resolve(inputs.repository));
-  if ((await git(repository, ['rev-parse', '--show-toplevel'])).trim() !== repository)
+  if ((await git(repository, ['rev-parse', '--show-toplevel'])).replace(/\n$/, '') !== repository)
     throw new Error('repository must point to the checkout root. Use paths for folders within it.');
   const configKeys = (await git(repository, ['config', '--show-scope', '--no-includes', '--name-only', '--list']))
     .toLowerCase().split('\n').filter(key => /^(?:local|worktree)\t/.test(key)).map(key => key.slice(key.indexOf('\t') + 1));
   if (configKeys.some(key => /^credential\.|^http\..*extraheader$|^include\.path$|^includeif\..*\.path$|^core\.sshcommand$|^url\..*\.insteadof$/.test(key)))
     throw new Error('The checkout retains Git authentication or external configuration. Use actions/checkout with persist-credentials: false and a dedicated clean job. Credential values have not been printed.');
-  const origin = (await git(repository, ['config', '--no-includes', '--get', 'remote.origin.url'])).trim();
-  if (!originMatches(origin, event.repository, event.serverUrl)) throw new Error('The checkout origin does not match GITHUB_SERVER_URL and GITHUB_REPOSITORY. Cross-repository checkouts are not supported.');
+  // Git fetch uses the first URL; config --get returns only the last one.
+  const origins = (await git(repository, ['config', '--no-includes', '--null', '--get-all', 'remote.origin.url'])).slice(0, -1).split('\0');
+  if (!origins.every(url => originMatches(url, event.repository, event.serverUrl)))
+    throw new Error('The checkout origin does not match GITHUB_SERVER_URL and GITHUB_REPOSITORY. Cross-repository checkouts are not supported.');
   const scannedSha = await commit(repository, 'HEAD');
   const pr = event.eventName === 'pull_request' ? event.payload.pull_request : undefined;
   if (pr && scannedSha !== pr.head.sha) throw new Error('PR scans must check out github.event.pull_request.head.sha, not the merge commit.');
