@@ -542,9 +542,16 @@ describe("saved scan logs", () => {
       payload: { output: "x".repeat(2 * 1024 * 1024 + 1) },
     };
     const path = await writeSession(home, "parent", [event]);
-    await writeFile(path, `not json\n42\n${await readFile(path, "utf8")}`);
-    expect((await readParentLogs(home)).events.at(-1)?.["event"]).toEqual(
-      event,
+    const invalid = "not json\n \n42\nnull\n[]\n";
+    const lines = await readFile(path, "utf8");
+    await writeFile(
+      path,
+      invalid + lines.replaceAll("\n", "\n" + invalid) + "\n" + invalid,
     );
+    const logs = await readParentLogs(home);
+    expect(logs.events.map(({ event }) => event)).toEqual([
+      { type: "session_meta", payload: { id: "parent" } },
+      event,
+    ]);
   });
 });

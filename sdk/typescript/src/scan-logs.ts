@@ -1,7 +1,10 @@
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { firstNativeSessionLine, sessionLines } from "./session-lines.js";
-import { parseJson } from "./value.js";
+import {
+  firstNativeSessionLine,
+  parseSessionLine,
+  sessionLines,
+} from "./session-lines.js";
 import { asRecord, isRecord } from "./record.js";
 import { sessionFiles } from "./cost.js";
 import { CodexSecurityError } from "./errors.js";
@@ -285,8 +288,9 @@ function belongsToScan(
   startedAt: number,
   options: ScanLogOptions,
 ): boolean {
+  const cwd = session.workingDirectory;
   if (
-    session.workingDirectory === null ||
+    cwd === null ||
     session.startedAt === null ||
     session.startedAt < startedAt
   ) {
@@ -297,14 +301,10 @@ function belongsToScan(
       ? compareTimestamps(session.timestamp, options.logCompletedAt) < 0
       : options.completedAt == null ||
         session.startedAt < Date.parse(options.completedAt);
-  if (!beforeCompletion) return false;
-
-  for (const directoryRoot of directories) {
-    if (isScanArtifactDirectory(directoryRoot, session.workingDirectory)) {
-      return true;
-    }
-  }
-  return false;
+  return (
+    beforeCompletion &&
+    directories.some((root) => isScanArtifactDirectory(root, cwd))
+  );
 }
 
 // Prefer a longer copy only when it preserves every event in the earlier copy.
@@ -325,16 +325,9 @@ async function extendsSessionLog(
   }
 }
 
-function sessionEvent(line: string) {
-  return asRecord(parseJson(() => line));
-}
-
 async function firstSessionEvent(path: string, damage: HeaderDamage) {
-  const line = await firstNativeSessionLine(path);
-  if (line !== undefined) {
-    const event = sessionEvent(line);
-    if (event) return event;
-  }
+  const event = parseSessionLine(await firstNativeSessionLine(path));
+  if (event) return event;
   // Also handles metadata split across frames and malformed prefix lines.
   for await (const event of sessionEvents(path, damage)) return event;
 }
@@ -342,8 +335,7 @@ async function firstSessionEvent(path: string, damage: HeaderDamage) {
 async function* sessionEvents(path: string, damage?: HeaderDamage) {
   try {
     for await (const line of sessionLines(path)) {
-      if (line.trim() === "") continue;
-      const event = sessionEvent(line);
+      const event = parseSessionLine(line);
       if (event) yield event;
     }
   } catch (error) {
