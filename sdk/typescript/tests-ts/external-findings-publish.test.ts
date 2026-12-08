@@ -1,7 +1,6 @@
 import { sonarCapture } from "./support/sonar-import-fixtures.js";
 import {
   createPublicationFixture,
-  importScopeHeader,
   normalized,
   options,
   publicationFailure,
@@ -77,20 +76,14 @@ import {
   normalizeGitHubCodeScanningAlerts,
   readGitHubFindings,
 } from "../src/github-findings.js";
-import {
-  privateJobVersions,
-  privateReport,
-} from "../src/private-finding-import.js";
+import { privateReport } from "../src/private-finding-import.js";
 import { normalizeWizJson, readVendorFindings } from "../src/wiz-findings.js";
 import { normalizeOpenGrepFindings } from "../src/opengrep-findings.js";
 import {
-  SCANNER_IMPORT_MEDIA_TYPE,
   validateExternalEvidence,
   validateImportRequest,
   validateRepositories,
 } from "../src/external-import-contract.js";
-import { readTenableFindings } from "../src/tenable-findings.js";
-import { tenableReport } from "./support/tenable-import-fixtures.js";
 import type {
   FindingImportReceipt,
   FindingImportRequest,
@@ -633,15 +626,6 @@ test("a reset retains the saved request until SQLite records its accepted receip
   const [receiptId] = cloud.receipts.keys();
   cloud.state.marker = "generation-2";
   cloud.reports.clear();
-  cloud.state.catalogHeaders = {
-    [importScopeHeader]: "workspace",
-    [privateProvidersHeader]: "wiz",
-  };
-  await expect(local.prepare(group.selection)).rejects.toThrow(
-    /different Cloud destination/,
-  );
-  expect(await local.history()).toEqual([]);
-  cloud.state.catalogHeaders = { [importScopeHeader]: "personal" };
   await expect(local.prepare(group.selection)).rejects.toThrow(
     "receipt write interrupted",
   );
@@ -747,10 +731,7 @@ test.each([true, false])(
     if (advertised)
       expect(first.preview.excluded[0]?.reason).toContain('severity "unknown"');
     await f.loseResponse(first);
-    f.state.catalogHeaders = {
-      [importScopeHeader]: "personal",
-      ...(!advertised && { [header]: severities }),
-    };
+    f.state.catalogHeaders = advertised ? {} : { [header]: severities };
     const retry = await f.prepareFile();
     expect(retry.preview.resumed).toBe(true);
     expect(retry.preview.requests).toEqual(first.preview.requests);
@@ -796,7 +777,7 @@ test("readback can qualify a literal colon in the path and its manifest while th
           changed === "manifest" ? "./other.json" : "./" + path;
         if (changed === "raw") source_data.original_path = "./" + path;
         if (changed === "URL") locations[1].path = "./" + other;
-        return Response.json(report, { headers: response.headers });
+        return Response.json(report);
       },
     });
   for (const field of ["path", "manifest", "raw", "URL"])
@@ -813,7 +794,6 @@ test("repository severity restrictions exclude unsupported rows before lookups; 
   report.structuredContent.findings[0]!["severity"] = "UNSPECIFIED";
   const { f, prepareFile } = await privateUploadFixture(report, "semgrep");
   f.state.catalogHeaders = {
-    [importScopeHeader]: "personal",
     "Codex-Security-Repository-Import-Severities": "high",
   };
   await expect(prepareFile()).rejects.toMatchObject({
@@ -830,7 +810,6 @@ test("repository severity restrictions exclude unsupported rows before lookups; 
   });
   expect(f.state.catalogReads).toBe(1);
   expect(f.state.sourceLookups).toEqual([]);
-  f.state.catalogHeaders[importScopeHeader] = "workspace";
   f.state.catalogHeaders[privateProvidersHeader] = "semgrep";
   const { preview } = await prepareFile();
   expect(preview.privateImport?.format).toBe("security.findings.v1");
@@ -1165,14 +1144,10 @@ async function privateUploadFixture<
 ) {
   const f = await fixture(raw, repositoryUrl);
   const settings = { ...options, provider };
-  f.state.catalogHeaders[importScopeHeader] = "workspace";
-  if (jobVersion !== undefined) {
-    f.state.catalogMediaType = "application/json";
-  }
   f.state.catalogHeaders[privateProvidersHeader] = provider;
   f.state.catalogHeaders[jobVersionHeader] = String(jobVersion ?? 2);
-  const jobsPath = () =>
-    `${f.state.catalogMediaType === SCANNER_IMPORT_MEDIA_TYPE ? "" : jobVersion ? `/v${jobVersion}` : ""}/finding-imports/jobs`;
+  const prefix = jobVersion ? `/v${jobVersion}` : "";
+  const jobsPath = `${prefix}/finding-imports/jobs`;
   const inbox = {
     version: "original-inbox",
     formats: ["security.findings.v1"],
@@ -1189,10 +1164,7 @@ async function privateUploadFixture<
     "import_" + hash("sha256", jobs.at(-1)!.request_id).slice(0, 32);
   const receipt = (status: string) =>
     Response.json(privateJobReceipt(jobs.at(-1)!, jobId(), status), {
-      headers: {
-        "Retry-After": "0",
-        "Content-Type": f.state.catalogMediaType,
-      },
+      headers: { "Retry-After": "0" },
     });
   const fileId = "aifile_" + "a".repeat(32);
   const deps = {
@@ -1208,9 +1180,7 @@ async function privateUploadFixture<
         return new Response(null, { status: 401 });
       expect(init.redirect).toBe("error");
       if (path === "/external/repositories")
-        expect(headers.get(jobVersionHeader)).toBe(
-          String(privateJobVersions[provider] ?? 2),
-        );
+        expect(headers.get(jobVersionHeader)).toBe(String(jobVersion ?? 2));
       if (pathname.endsWith("/finding-imports/context")) {
         const exactSource =
           searchParams.get("provider") === provider &&
@@ -1230,14 +1200,14 @@ async function privateUploadFixture<
           ? Response.json(privateFileMetadata(fileId, prior.bytes))
           : new Response(null, { status: 404 });
       }
-      if (path === jobsPath()) {
+      if (path === jobsPath) {
         expect(init.method).toBe("POST");
         jobs.push(JSON.parse(String(init.body)));
         if (inbox.status === "interrupted")
           throw new Error("Lost job response");
         return receipt(inbox.status);
       }
-      if (jobs.length && path === `${jobsPath()}/${jobId()}`) {
+      if (jobs.length && path === `${jobsPath}/${jobId()}`) {
         expect(init.method).toBe("GET");
         polls.push(jobId());
         if (inbox.status === "unavailable")
@@ -1271,269 +1241,6 @@ async function privateUploadFixture<
     prepareFile,
   };
 }
-
-const tenableOptions = {
-  ...options,
-  provider: "tenable" as const,
-  sourceRepositoryUrl: tenableReport.repository_url,
-};
-
-test("Tenable replays the approved native occurrence and retains scanner state", async () => {
-  const capture = {
-    ...tenableReport,
-    findings: [{ ...tenableReport.findings[0]!, state: "FIXED" }],
-  };
-  const f = await fixture(capture, capture.repository_url);
-  await f.loseResponse(await f.prepareFile(tenableOptions));
-  f.state.repositoryUrl = "https://github.com/example/renamed";
-  const { findings, read, excluded } = await readTenableFindings(
-    f.file,
-    capture.repository_url,
-    "cloud",
-  );
-  const retry = await prepareNormalizedExternalPublication(
-    { findings, read, excluded },
-    tenableOptions,
-    f.deps,
-  );
-  expect(retry.preview.resumed).toBe(true);
-  expect((await retry.publish()).verified).toBe(1);
-  expect(f.posts[1]).toBe(f.posts[0]);
-  expect(f.reports.get("00017")).toMatchObject({
-    source: { provider: "tenable", source_key: options.sourceKey },
-    source_finding_id: "00017",
-    assessment: { state: "not_assessed" },
-    evidence: {
-      locations: [{ path: "src/app.ts", line: 7 }],
-      source_data: { asset: capture.asset, finding: capture.findings[0] },
-    },
-  });
-});
-
-test("stored Tenable publication checks the catalog and retains the selected version receipt", async () => {
-  const cloud = await fixture(tenableReport, tenableReport.repository_url);
-  await using local = await storedPublicationFixture(cloud);
-  const imported = await prepareLocalExternalImport(
-    cloud.file,
-    { ...tenableOptions, repository: local.repository },
-    local.deps,
-  );
-  await imported.import();
-  const [row] = await listLocalExternalFindings(
-    { repository: local.repository },
-    local.deps,
-  );
-  const selection = {
-    repository: local.repository,
-    findings: [{ id: row!.id, version: row!.version }],
-  };
-  const original = await cloud.prepareFile(tenableOptions);
-  await rm(cloud.file);
-  cloud.state.repositoryUrl = "https://github.com/example/another";
-  await expect(local.prepare(selection)).rejects.toThrow(/repository/i);
-  expect(cloud.posts).toHaveLength(0);
-  cloud.state.repositoryUrl = tenableReport.repository_url;
-  const group = await local.group(selection);
-  expect(group.preview.findings).toEqual(original.preview.findings);
-  expect((await group.publish(group.reviewId)).verified).toBe(1);
-  expect(await local.history()).toMatchObject([
-    { ...selection.findings[0], outcome: "created" },
-  ]);
-});
-
-test("Tenable rejects conflicting retained identity or repository evidence before upload", async () => {
-  const url = tenableReport.repository_url;
-  const other = "https://github.com/example/another";
-  const f = await fixture(tenableReport, other);
-  await expect(f.prepareFile(tenableOptions)).rejects.toThrow(/repository/i);
-  f.state.repositoryUrl = url;
-  const parsed = await readTenableFindings(f.file, url, "cloud");
-  for (const [mutate, reason] of [
-    [
-      (input: ExternalFindings) =>
-        (input.findings[0]!.source_finding_id = "17"),
-      /finding ID|identity/i,
-    ],
-    [
-      (input: ExternalFindings) => (input.report!["repositoryUrl"] = other),
-      /repository/i,
-    ],
-    [
-      (input: ExternalFindings) =>
-        (input.findings[0]!.evidence.details = {
-          kind: "sast",
-          repository: { url: other },
-        }),
-      /repository/i,
-    ],
-    [
-      (input: ExternalFindings) => {
-        const data = input.findings[0]!.evidence.source_data!;
-        const asset_id = "20000000-0000-4000-8000-000000000002";
-        data["asset"] = { ...tenableReport.asset, asset_id };
-        data["finding"] = { ...tenableReport.findings[0], asset_id };
-      },
-      /asset/i,
-    ],
-  ] as const) {
-    const input = structuredClone(parsed);
-    mutate(input);
-    await expect(
-      prepareNormalizedExternalPublication(input, tenableOptions, f.deps),
-    ).rejects.toThrow(reason);
-  }
-  for (const input of [parsed, { ...parsed, report: undefined }])
-    await expect(
-      prepareNormalizedExternalPublication(input, options, f.deps),
-    ).rejects.toThrow(/tenable/i);
-  expect(f.posts).toHaveLength(0);
-});
-
-test("Tenable rejects conflicting custom-host casing before authentication", async () => {
-  const url = "https://git.example.test/Team/Repo";
-  const f = await fixture({ ...tenableReport, repository_url: url }, url);
-  const parsed = await readTenableFindings(f.file, url, "cloud");
-  const credentials = mock(async () => {
-    throw new Error("Unexpected credential read");
-  });
-  const deps = { ...f.deps, credentials };
-  const settings = {
-    ...tenableOptions,
-    sourceRepositoryUrl: "https://git.example.test/Team/repo",
-  };
-  await expect(
-    prepareExternalPublication(f.file, settings, deps),
-  ).rejects.toThrow(/repository/i);
-  await expect(
-    prepareNormalizedExternalPublication(parsed, settings, deps),
-  ).rejects.toThrow(/repository/i);
-  expect(credentials).not.toHaveBeenCalled();
-});
-
-test.each([
-  ["no account capabilities", {}],
-  ["scope alone", { [importScopeHeader]: "personal" }],
-  [
-    "personal catalog",
-    { "Codex-Security-Repository-Import-Severities": "high" },
-  ],
-  [
-    "another provider",
-    { [privateProvidersHeader]: "wiz", [jobVersionHeader]: "3" },
-  ],
-  ["no job version", { [privateProvidersHeader]: "tenable" }],
-  [
-    "wrong job version",
-    { [privateProvidersHeader]: "tenable", [jobVersionHeader]: "2" },
-  ],
-] as [string, Record<string, string>][])(
-  "legacy Tenable discovery stops before transferring evidence with %s",
-  async (_, headers) => {
-    const f = await fixture(tenableReport, tenableReport.repository_url);
-    f.state.catalogMediaType = "application/json";
-    f.state.catalogHeaders = headers;
-    const fetch = mock(f.deps.fetch);
-    await expect(
-      prepareExternalPublication(f.file, tenableOptions, { ...f.deps, fetch }),
-    ).rejects.toThrow(/invalid import scope|import is unavailable/i);
-    expect(fetch).toHaveBeenCalledTimes(1);
-    expect(f.posts).toHaveLength(0);
-  },
-);
-
-test("Tenable requires structured private support and recovers an accepted upload", async () => {
-  const { f, inbox, uploads, jobs, prepareFile } = await privateUploadFixture(
-    tenableReport,
-    "tenable",
-    tenableReport.repository_url,
-  );
-  const prepare = () =>
-    prepareFile({ sourceRepositoryUrl: tenableReport.repository_url });
-  inbox.formats = ["wiz.vulnerability_json.v1"];
-  await expect(prepare()).rejects.toThrow(/security\.findings\.v1|format/i);
-  inbox.formats.push("security.findings.v1");
-  const approved = await prepare();
-  await expect(approved.publish()).rejects.toThrow(
-    "Interrupted private upload",
-  );
-  expect(JSON.parse(uploads[0]!.bytes)).toMatchObject({
-    format: "security.findings.v1",
-    findings: [
-      {
-        source_finding_id: "00017",
-        evidence: {
-          source_data: {
-            asset: tenableReport.asset,
-            finding: tenableReport.findings[0],
-          },
-        },
-      },
-    ],
-  });
-  inbox.recoverUpload = true;
-  expect((await (await prepare()).publish()).privateJob?.status).toBe(
-    "completed",
-  );
-  expect(uploads).toHaveLength(1);
-  expect(jobs).toMatchObject([
-    {
-      source: { provider: "tenable" },
-      input: { format: "security.findings.v1" },
-    },
-  ]);
-  expect(f.posts).toHaveLength(0);
-});
-
-test("a throttled private upload reports its retry interval and reuses the request ID", async () => {
-  const { inbox, deps, jobs, settings, f } = await privateUploadFixture(
-    tenableReport,
-    "tenable",
-    tenableReport.repository_url,
-  );
-  inbox.interruptUpload = false;
-  const requestIds: string[] = [];
-  const prepare = () =>
-    prepareExternalPublication(
-      f.file,
-      { ...settings, sourceRepositoryUrl: tenableReport.repository_url },
-      {
-        ...deps,
-        async fetch(url, init) {
-          if (new URL(url).pathname.endsWith("/finding-imports/files")) {
-            requestIds.push(String((init.body as FormData).get("request_id")));
-            if (requestIds.length === 1)
-              return Response.json(
-                { error: { message: "Slow down" } },
-                { status: 429, headers: { "Retry-After": "17" } },
-              );
-          }
-          return deps.fetch(url, init);
-        },
-      },
-    );
-  await expect((await prepare()).publish()).rejects.toThrow("Retry-After: 17");
-  expect((await prepare()).preview.resumed).toBe(true);
-  expect((await (await prepare()).publish()).privateJob?.status).toBe(
-    "completed",
-  );
-  expect(requestIds).toEqual([expect.any(String), requestIds[0]]);
-  expect(jobs).toHaveLength(1);
-});
-
-test("the CLI publishes the selected Tenable occurrence", async () => {
-  const f = await fixture(tenableReport, tenableReport.repository_url);
-  const result = await runJson(
-    [
-      ...f.commandFor("tenable"),
-      "--source-repository-url",
-      tenableReport.repository_url,
-      "--yes",
-    ],
-    f.cliDeps,
-  );
-  expect(result).toMatchObject({ status: "complete", verified: 1 });
-  expect(f.reports.get("00017")?.source.provider).toBe("tenable");
-});
 
 test("a Snyk private upload resumes after a rename and still checks supplemental SDK repository claims", async () => {
   const { url, capture, report } = privateSnykProject();
@@ -1826,7 +1533,7 @@ test("an undefined optional Snyk context permits generic SDK evidence", async ()
   ).rejects.toThrow("Expected a versioned Snyk REST report context");
 });
 
-test("a Guardian supply-chain file binds its occurrence to the selected repository and ref", async () => {
+test("a Guardian supply-chain file stays bound to the approved repository and ref across a rename", async () => {
   const capture = await guardianCapture();
   const id = "09007199254740993";
   const report = {
@@ -1870,28 +1577,9 @@ test("a Guardian supply-chain file binds its occurrence to the selected reposito
   ).rejects.toThrow(/original Guardian finding/);
   expect(f.posts).toHaveLength(0);
   await f.loseResponse(await f.prepareFile());
-  const renamed = "https://github.com/example/renamed";
-  f.state.repositoryUrl = renamed;
+  f.state.repositoryUrl = "https://github.com/example/renamed";
   await f.verifyReplay(await f.prepareFile());
-
-  const normalized = normalizeSemgrepFindings(report, {}, "local");
-  const normalizedFixture = await hostedFixture(
-    "semgrep",
-    report,
-    capture.sourceRepositoryUrl,
-  );
-  const withoutHeader = { ...normalized, report: undefined };
-  await normalizedFixture.loseResponse(
-    await normalizedFixture.prepareNormalized(withoutHeader),
-  );
-  normalizedFixture.state.repositoryUrl = renamed;
-  await normalizedFixture.verifyReplay(
-    await normalizedFixture.prepareNormalized(withoutHeader),
-  );
-
-  const fresh = await hostedFixture("semgrep", report, renamed);
-  await expect(fresh.prepareFile()).rejects.toThrow(/repository/iu);
-  expect(fresh.posts).toHaveLength(0);
+  await expect(f.prepareFile()).rejects.toThrow(/repository/iu);
 });
 
 test("a saved selection with Guardian evidence cannot resume under another provider", async () => {
@@ -2225,21 +1913,17 @@ test("Semgrep Cloud validates a normalized report's monitored scope on import an
   });
   await f.verifyReplay(await f.prepareNormalized(normalized));
 
-  const projectTicket = (title: string, scoped = true) =>
+  const projectTicket = (title: string) =>
     f.prepareNormalized({
-      ...(scoped
-        ? { ...normalized, semgrepPlatformScope }
-        : { read: 1, excluded: [] }),
+      ...normalized,
+      semgrepPlatformScope,
       findings: [
         { source_finding_id: "ticket", evidence: { title, severity: "high" } },
       ],
     });
   const original = await projectTicket("Initial title");
   await f.loseResponse(original);
-  for (const scoped of [true, false])
-    await expect(projectTicket("New title", scoped)).rejects.toThrow(
-      "pending hosted Cloud request",
-    );
+  expect((await projectTicket("New title")).preview.resumed).toBe(false);
   const again = await projectTicket("Initial title");
   expect(again.preview.requests).toEqual(original.preview.requests);
 });
@@ -2569,12 +2253,12 @@ test("Sonar replays the selected evidence locally and to Cloud without signing i
   });
   expect(posted.items[0].source_finding_id).toBe("issue-1");
   const repository = f.destination();
-  const reportsPath = `/external/repository_connectors/${repository.repo_connector_id}/repositories/${repository.id}/source_reports`;
+  const reportsPath = `/external/v2/repository_connectors/${repository.repo_connector_id}/repositories/${repository.id}/source_reports`;
   expect(paths).toEqual(
     new Set([
       "/external/repositories",
       reportsPath,
-      "/external/finding_imports",
+      "/external/v2/finding_imports",
       `${reportsPath}/${f.reports.get("issue-1")!.id}`,
     ]),
   );
@@ -3082,10 +2766,7 @@ test.each(["repository", "private"])(
       "continuum",
       continuumRepository,
     );
-    if (route === "repository") {
-      f.state.catalogMediaType = SCANNER_IMPORT_MEDIA_TYPE;
-      f.state.catalogHeaders = { [importScopeHeader]: "personal" };
-    }
+    if (route === "repository") f.state.catalogHeaders = {};
     const prepare = () =>
       prepareNormalizedExternalPublication(input, settings, deps);
     expect((await prepare()).preview.resumed).toBe(false);
@@ -3582,7 +3263,7 @@ test("publishing an Inspector retry adopts its project map without changing the 
     "Supply the verified Inspector project binding",
   );
   await expect(withoutMap.publish()).rejects.toThrow(
-    "Supply the verified Inspector project binding again to resume",
+    "Another publication prepared this input",
   );
   expect((await (await prepare(mappedOptions)).publish()).verified).toBe(1);
   expect(f.posts).toEqual([body, body, body]);
@@ -3881,7 +3562,7 @@ test("interactive publication summarizes the input and confirms exclusions befor
     cloudUrl:
       "https://chatgpt.com/mcp-app/connector_openai_defense_factory/open_defense_factory#/repositories/" +
       options.repository +
-      "/findings?source=imported",
+      "/findings",
   });
 });
 
@@ -4507,7 +4188,9 @@ test.each([false, true])(
         if (init.method !== "POST" || !response.ok) return response;
         const receipt = (await response.json()) as FindingImportReceipt;
         receipt.results.reverse();
-        return Response.json(receipt, { headers: response.headers });
+        return new Response(JSON.stringify(receipt), {
+          headers: { "Content-Type": "application/json" },
+        });
       },
     };
     let prepared = await prepareExternalPublication(f.file, options, deps);
@@ -4547,7 +4230,9 @@ test.each(["duplicate", "missing", "unexpected"])(
         if (invalid === "missing") receipt.results.pop();
         if (invalid === "unexpected")
           receipt.results[0]!.client_id = "unexpected-client";
-        return Response.json(receipt, { headers: response.headers });
+        return new Response(JSON.stringify(receipt), {
+          headers: { "Content-Type": "application/json" },
+        });
       },
     };
     await expect(
@@ -4663,10 +4348,10 @@ test.each([
     fetch: async (url, init) => {
       const response = await f.deps.fetch(url, init);
       if (new URL(url).pathname.includes("/source_reports/")) {
-        return Response.json(
-          { ...(await response.json()), [field]: value },
-          { headers: response.headers },
-        );
+        return Response.json({
+          ...(await response.json()),
+          [field]: value,
+        });
       }
       return response;
     },
@@ -4901,71 +4586,57 @@ test("readback retry preserves acknowledged findings and scanner diagnostics", a
   expect(retried.report?.["errors"]).toEqual(input.errors);
 });
 
-test.each(["stable", "scope", "media type"] as const)(
-  "discovery checks the repository and import contract on each page (%s)",
-  async (change) => {
-    const f = await fixture(blackDuckBomReport());
-    const repository = `${f.destination().url}.git`;
-    const queries: URLSearchParams[] = [];
-    const prepared = prepareExternalPublication(
-      f.file,
-      {
-        ...options,
-        repository,
-        provider: "blackduck",
-        sourceRepositoryUrl: f.destination().url,
-      },
-      {
-        ...f.deps,
-        fetch: async (input, init) => {
-          const url = new URL(input);
-          if (!url.pathname.endsWith("/repositories"))
-            return f.deps.fetch(input, init);
-          queries.push(url.searchParams);
-          const first = queries.length === 1;
-          return Response.json(
-            {
-              object: "page",
-              data: first ? [] : [f.destination()],
-              has_more: first,
-              next: first ? "next-page" : null,
-            },
-            {
-              headers: {
-                [importScopeHeader]:
-                  change === "scope" && first ? "workspace" : "personal",
-                "Content-Type":
-                  change === "media type" && !first
-                    ? "application/json"
-                    : SCANNER_IMPORT_MEDIA_TYPE,
-                "Codex-Security-Repository-Import-Severities":
-                  "high,medium,low",
-              },
-            },
-          );
-        },
-      },
-    );
-    if (change === "stable") {
-      const { preview } = await prepared;
-      expect(preview.privateImport).toBeUndefined();
-      expect(preview.destination.id).toBe(options.repository);
-    } else {
-      await expect(prepared).rejects.toThrow(
-        "invalid import scope or representation",
-      );
-    }
-    expect(queries.map((query) => query.get("repository"))).toEqual([
+test("each discovery page requests the repository and refreshes its private import capabilities", async () => {
+  const f = await fixture(blackDuckBomReport());
+  const repository = `${f.destination().url}.git`;
+  const queries: URLSearchParams[] = [];
+  const prepared = await prepareExternalPublication(
+    f.file,
+    {
+      ...options,
       repository,
-      repository,
-    ]);
-    expect(queries.map((query) => query.get("page"))).toEqual([
-      null,
-      "next-page",
-    ]);
-    expect(f.posts).toHaveLength(0);
-  },
-);
+      provider: "blackduck",
+      sourceRepositoryUrl: f.destination().url,
+    },
+    {
+      ...f.deps,
+      fetch: async (input, init) => {
+        const url = new URL(input);
+        if (!url.pathname.endsWith("/repositories"))
+          return f.deps.fetch(input, init);
+        queries.push(url.searchParams);
+        const first = queries.length === 1;
+        return Response.json(
+          {
+            object: "page",
+            data: first ? [] : [f.destination()],
+            has_more: first,
+            next: first ? "next-page" : null,
+          },
+          {
+            headers: first
+              ? {
+                  "Codex-Security-Private-Import-Job-Version": "3",
+                  "Codex-Security-Private-Import-Providers": "blackduck",
+                }
+              : {},
+          },
+        );
+      },
+    },
+  );
+  expect(prepared.preview.privateImport).toBeUndefined();
+  expect(prepared.preview.destination.id).toBe(options.repository);
+  expect(queries.map((query) => query.get("repository"))).toEqual([
+    repository,
+    repository,
+  ]);
+  expect(queries.map((query) => query.get("page"))).toEqual([
+    null,
+    "next-page",
+  ]);
+  expect(f.posts).toHaveLength(0);
+});
 
 test("repository URLs and IDs share the same resumable destination", async () => {
   const f = await fixture();
@@ -5054,7 +4725,7 @@ test("a separate Cloud app URL follows the resolved repository without changing 
       },
     },
   );
-  const link = `http://localhost:4200/security?preview=true#/repositories/${options.repository}/findings?source=imported`;
+  const link = `http://localhost:4200/security?preview=true#/repositories/${options.repository}/findings`;
   expect(prepared.preview.cloudUrl).toBe(link);
   expect((await prepared.publish()).cloudUrl).toBe(link);
   expect(
@@ -6694,30 +6365,6 @@ test("a held primitive retry cannot republish after a newer boxed approval", asy
 });
 
 const sonarReport = sonarCapture(exampleRepository);
-test("the legacy personal JSON catalog still accepts Sonar repository imports", async () => {
-  const f = await fixture(sonarReport, exampleRepository);
-  f.state.catalogMediaType = "application/json";
-  f.state.catalogHeaders = {
-    "Codex-Security-Repository-Import-Severities":
-      "high,medium,low,informational",
-  };
-  const paths: string[] = [];
-  const prepared = await prepareExternalPublication(
-    f.file,
-    { ...options, provider: "sonar", sourceRepositoryUrl: exampleRepository },
-    {
-      ...f.deps,
-      fetch(url, init) {
-        paths.push(new URL(url).pathname);
-        return f.deps.fetch(url, init);
-      },
-    },
-  );
-  expect((await prepared.publish()).verified).toBe(1);
-  expect(paths).toContain("/backend-api/aardvark/external/v2/finding_imports");
-  expect(JSON.parse(f.posts[0]!).source.provider).toBe("sonar");
-});
-
 const trivy = trivyReport();
 const endorSource = endorFinding();
 const boundEndorSarif = endorSarif();
@@ -6818,14 +6465,6 @@ for (const [provider, jobVersion, raw, sourceData, sourceRepositoryUrl, id] of [
   ],
   ["trivy", 3, trivy, { vulnerability: trivy.Results[0]!.Vulnerabilities[0] }],
   [
-    "tenable",
-    3,
-    tenableReport,
-    { asset: tenableReport.asset, finding: tenableReport.findings[0] },
-    tenableReport.repository_url,
-    "00017",
-  ],
-  [
     "veracode",
     3,
     veracodePolicyPage(),
@@ -6863,7 +6502,7 @@ for (const [provider, jobVersion, raw, sourceData, sourceRepositoryUrl, id] of [
     const { inbox, uploads, jobs, prepareFile } = await privateUploadFixture(
       raw,
       provider,
-      provider === "tenable" ? sourceRepositoryUrl : undefined,
+      undefined,
       jobVersion,
     );
     inbox.interruptUpload = false;
@@ -6918,15 +6557,9 @@ test("a private import recovers lost upload and job responses on the original ve
   const { f, inbox, uploads, jobs, polls, prepareFile } =
     await privateUploadFixture(sonarReport, "sonar", undefined, 3);
   const prepare = () => prepareFile({ sourceRepositoryUrl: exampleRepository });
-  f.state.catalogHeaders = {
-    "Codex-Security-Repository-Import-Severities": "high,medium,low",
-  };
+  delete f.state.catalogHeaders[privateProvidersHeader];
   const direct = await prepare();
-  f.state.catalogHeaders = {
-    [importScopeHeader]: "workspace",
-    [privateProvidersHeader]: "sonar",
-    [jobVersionHeader]: "3",
-  };
+  f.state.catalogHeaders[privateProvidersHeader] = "sonar";
   f.state.environmentId = null;
   const initial = await prepare();
   await expect(initial.publish()).rejects.toThrow("Interrupted private upload");
@@ -6935,7 +6568,7 @@ test("a private import recovers lost upload and job responses on the original ve
   );
   expect(f.posts).toHaveLength(0);
 
-  f.state.catalogHeaders[privateProvidersHeader] = "wiz";
+  delete f.state.catalogHeaders[privateProvidersHeader];
   inbox.recoverUpload = true;
   inbox.status = "interrupted";
   const retry = await prepare();
@@ -6971,45 +6604,6 @@ test("a private import recovers lost upload and job responses on the original ve
   });
   expect(polls).toEqual([id, id, id]);
   expect(uploads).toHaveLength(1);
-});
-
-test("an accepted legacy job can be read through the negotiated API without resubmission", async () => {
-  const { f, inbox, uploads, jobs, polls, prepareFile } =
-    await privateUploadFixture(sonarReport, "sonar", undefined, 3);
-  inbox.interruptUpload = false;
-  const prepare = () => prepareFile({ sourceRepositoryUrl: exampleRepository });
-  const original = await (await prepare()).publish();
-  f.state.catalogMediaType = SCANNER_IMPORT_MEDIA_TYPE;
-  f.state.catalogHeaders = { [importScopeHeader]: "workspace" };
-  const resumed = await (await prepare()).publish();
-  expect(resumed.privateJob?.id).toBe(original.privateJob?.id);
-  expect(polls.at(-1)).toBe(original.privateJob?.id);
-  expect(jobs).toHaveLength(1);
-  expect(uploads).toHaveLength(1);
-});
-
-test("an untagged private checkpoint needs an advertised legacy version and rejects unsupported tags", async () => {
-  const { f, inbox, uploads, prepareFile } = await privateUploadFixture(
-    tenableReport,
-    "tenable",
-    tenableReport.repository_url,
-  );
-  const prepare = () =>
-    prepareFile({ sourceRepositoryUrl: tenableReport.repository_url });
-  const failure = await publicationFailure(await prepare());
-  const path = failure.result.savedSubmission!;
-  const saved = JSON.parse(await readFile(path, "utf8"));
-  expect(saved.jobApiVersion).toBeUndefined();
-  f.state.catalogMediaType = "application/json";
-  f.state.catalogHeaders = { [privateProvidersHeader]: "tenable" };
-  await expect(prepare()).rejects.toThrow(/unavailable|contract/i);
-  expect(uploads).toHaveLength(1);
-  await writeFile(path, JSON.stringify({ ...saved, jobApiVersion: 4 }));
-  f.state.catalogHeaders[jobVersionHeader] = "3";
-  await expect(prepare()).rejects.toThrow(/private|checkpoint|saved|invalid/i);
-  await writeFile(path, JSON.stringify(saved));
-  inbox.recoverUpload = true;
-  expect((await prepare()).preview.resumed).toBe(true);
 });
 
 test.each([
@@ -7106,10 +6700,7 @@ test.each(["failed", "cancelled"])(
     inbox.status = status;
     const original = await (await prepare()).publish();
     const id = original.privateJob!.id;
-    f.state.catalogHeaders = {
-      [importScopeHeader]: "workspace",
-      [privateProvidersHeader]: "wiz",
-    };
+    f.state.catalogHeaders = {};
     const readOnly = await prepare();
     expect(readOnly.preview.privateImport?.retryOfJobId).toBeUndefined();
     expect((await readOnly.publish()).privateJob).toMatchObject({ id, status });
@@ -7123,7 +6714,6 @@ test.each(["failed", "cancelled"])(
 
     inbox.version = version;
     f.state.catalogHeaders[privateProvidersHeader] = "sonar";
-    f.state.catalogHeaders[jobVersionHeader] = "3";
     const retry = await prepare();
     expect(retry.preview).toMatchObject({
       resumed: false,

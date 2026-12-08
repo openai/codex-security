@@ -7,10 +7,7 @@ import {
   prepareExternalPublication,
   prepareNormalizedExternalPublication,
 } from "../../src/external-findings-publish.js";
-import type {
-  LocalFindingProvider,
-  LOCAL_ONLY_PROVIDERS,
-} from "../../src/external-findings-read.js";
+import type { LOCAL_ONLY_PROVIDERS } from "../../src/external-findings-read.js";
 import type { localReportFixture } from "../external-findings-local-helpers.js";
 import { dependencies } from "../cli-fixtures.js";
 import { createCliTest } from "./cli-run.js";
@@ -18,7 +15,7 @@ import { writeJson } from "./json.js";
 import { scopedTemporaryDirectory } from "./temporary-directories.js";
 
 type Source = {
-  provider: LocalFindingProvider;
+  provider: keyof typeof LOCAL_ONLY_PROVIDERS;
   sourceKey: string;
   sourceRepositoryUrl: string;
 };
@@ -37,7 +34,7 @@ export function fileReader(
   };
 }
 
-export async function localPreview(
+export async function localOnlyPreview(
   {
     file,
     repository,
@@ -72,15 +69,6 @@ export async function localPreview(
   });
   expect(preview.findings).toHaveLength(1);
 
-  return preview;
-}
-
-export async function localOnlyPreview(
-  fixture: Awaited<ReturnType<typeof localReportFixture>>,
-  source: Source & { provider: keyof typeof LOCAL_ONLY_PROVIDERS },
-): Promise<ExternalFindings> {
-  const preview = await localPreview(fixture, source);
-  const { environment, repository, file } = fixture;
   const unexpected = mock(async () => {
     throw new Error("Unexpected Cloud access");
   });

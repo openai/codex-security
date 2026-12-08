@@ -784,9 +784,9 @@ the original review IDs. Report a terminal partial result with its exclusions
 and errors. If the approved ID was lost or the preview changed, show the new
 preview for review.
 `listLocalFindingPublications({ repository, id })` returns receipts for a
-stored version, including completed private inbox job IDs. Stored Tenable
-findings can be published to a supported Cloud destination using their
-native Code Repository evidence. Custom provider names support local import.
+stored version, including completed private inbox job IDs. Custom provider
+names and Tenable can be used locally. Cloud eligibility follows its provider
+contract and the selected destination.
 
 For a saved scanner report, call `prepareLocalExternalImport` for a checkout
 or `prepareExternalPublication` for a connected Cloud repository. Review the
@@ -833,12 +833,6 @@ Omit `issueKeys` to collect the project's open security issues. An empty list is
 If you know the source repository, pass its Git URL in `options.sourceRepositoryUrl`
 to check the Sonar binding before fetching issues.
 
-For a Tenable One Code Repository export, pass the verified repository URL in
-`options.sourceRepositoryUrl` when preparing a file import. Normalized Cloud
-imports check that URL, when supplied, against the native evidence. Use the
-same source key and native finding IDs when retrying. See the
-[Tenable guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/tenable.md).
-
 For AWS Continuum, use `readContinuumFindings(path, sourceRepositoryUrl)` with a
 saved issue export, single-finding capture, or native finding response. Use
 `normalizeContinuumFindings(input, sourceRepositoryUrl)` with parsed JSON.
@@ -864,9 +858,6 @@ Checkmarx findings scoped to one scan and its repository.
 
 Use `collectSelectedSemgrepGuardianFindings` with a connected Guardian MCP client to
 [capture selected Code or Supply Chain findings](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/semgrep.md#import-selected-guardian-findings) using the user's Guardian sign-in.
-Save the returned capture and prepare it with `provider: "semgrep"` for local
-import or a supported Cloud destination. Stored Guardian findings retain their
-native evidence and can also be selected for later Cloud publication.
 Use `normalizeSelectedSemgrepPlatformFindings` for selected SAST findings from saved
 Semgrep Web API responses. See the [Semgrep SDK example](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/semgrep.md#import-selected-semgrep-platform-sast-findings-with-the-sdk).
 Use `selectSemgrepPlatformFindings` to [save a selection for the local CLI](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/semgrep.md#existing-platform-findings).

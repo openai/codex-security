@@ -13,10 +13,7 @@ import {
   type PreparedExternalPublication,
 } from "../../src/external-findings-publish.js";
 import type { ExternalFindings } from "../../src/external-findings.js";
-import {
-  SCANNER_IMPORT_MEDIA_TYPE,
-  validateImportRequest,
-} from "../../src/external-import-contract.js";
+import { validateImportRequest } from "../../src/external-import-contract.js";
 import type {
   FindingImportReceipt,
   SourceReport,
@@ -28,7 +25,6 @@ export const options = {
   provider: "wiz" as const,
   sourceKey: "tenant-example/vulnerability-finding",
 };
-export const importScopeHeader = "Codex-Security-Import-Scope";
 export const normalized = (id = "vendor-1", severity = "high") => ({
   source_finding_id: id,
   evidence: {
@@ -104,11 +100,7 @@ async function fixture(
     brokenReadback: false,
     throttle: false,
     catalogReads: 0,
-    catalogMediaType: SCANNER_IMPORT_MEDIA_TYPE,
-    catalogHeaders: { [importScopeHeader]: "personal" } as Record<
-      string,
-      string
-    >,
+    catalogHeaders: {} as Record<string, string>,
     sourceLookups: [] as string[],
     postBudget: Infinity,
     conflictingFindingId: undefined as string | undefined,
@@ -124,9 +116,7 @@ async function fixture(
     import_environment_id: state.environmentId,
   });
   function json(response: ServerResponse, value: unknown, status = 200) {
-    if (!response.hasHeader("Content-Type"))
-      response.setHeader("Content-Type", "application/json");
-    response.writeHead(status);
+    response.writeHead(status, { "Content-Type": "application/json" });
     response.end(JSON.stringify(value));
   }
   const server = createServer(async (incoming, response) => {
@@ -143,10 +133,6 @@ async function fixture(
       const url = new URL(incoming.url!, "http://localhost");
       if (url.pathname.endsWith("/repositories")) {
         state.catalogReads++;
-        expect(incoming.headers.accept).toBe(
-          `${SCANNER_IMPORT_MEDIA_TYPE}, application/json;q=0.9`,
-        );
-        response.setHeader("Content-Type", state.catalogMediaType);
         for (const [name, value] of Object.entries(state.catalogHeaders))
           response.setHeader(name, value);
         return json(response, {
@@ -156,10 +142,6 @@ async function fixture(
           next: null,
         });
       }
-      expect(incoming.headers.accept).toBe(state.catalogMediaType);
-      if (incoming.method === "POST")
-        expect(incoming.headers["content-type"]).toBe(state.catalogMediaType);
-      response.setHeader("Content-Type", state.catalogMediaType);
       if (url.pathname.endsWith("/source_reports")) {
         const id = url.searchParams.get("source_finding_id")!;
         state.sourceLookups.push(id);
