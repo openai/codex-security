@@ -808,8 +808,9 @@ test.each([
       coverage: "partial",
       usage: first,
       missingThreadCount: 1,
-      warnings: ["token_usage_overflow"],
+      warnings: ["token_record_incomplete"],
     });
+    expect(tracker.fallbackSnapshot(first).cost).toBeNull();
     const total = basicUsage(60, 4);
     await appendRecord(
       path,

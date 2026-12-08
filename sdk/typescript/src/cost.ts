@@ -2420,7 +2420,11 @@ export class ScanCostTracker {
 
   public fallbackSnapshot(usage: unknown): ScanCostSnapshot {
     const { measurement } = this.#snapshot;
-    if (measurement.warnings?.includes("token_usage_overflow"))
+    if (
+      measurement.warnings?.includes("token_usage_overflow") ||
+      (this.#options.readBudgetUsage === undefined &&
+        measurement.warnings?.includes("token_record_incomplete"))
+    )
       return this.#snapshot;
     const { model, pricingContext } = this.#options;
     return {
@@ -2764,12 +2768,12 @@ export class ScanCostTracker {
     // A cumulative total from an earlier receipt or archive cannot cover a
     // later, inexact total for the same thread.
     for (const thread of this.#overflowedThreads) usages.set(thread, null);
-    let overflowed =
-      this.#overflowedThreads.size > 0 || workerReceipts.overflowed;
+    const warnings = new Set<string>();
     for (const [threadId, session] of legacyCoverage) {
       if (session.legacyCoverage === "missing") {
         incomplete.add(threadId);
-        overflowed = true;
+        // A native total can resolve a missing delta in a fork's legacy counters.
+        warnings.add("token_record_incomplete");
       }
     }
     const sum = new TokenUsageSum();
@@ -2785,6 +2789,12 @@ export class ScanCostTracker {
       sum.add(value);
     }
     const usage = sum.usage;
+    if (
+      sum.overflowed ||
+      this.#overflowedThreads.size ||
+      workerReceipts.overflowed
+    )
+      warnings.add("token_usage_overflow");
     if (collectionErrors.length > 0)
       missingThreadCount = Math.max(1, missingThreadCount);
     const complete = missingThreadCount === 0 && usage !== null;
@@ -2796,9 +2806,7 @@ export class ScanCostTracker {
           complete,
           threadCount,
           missingThreadCount,
-          ...((sum.overflowed || overflowed) && {
-            warnings: ["token_usage_overflow"],
-          }),
+          ...(warnings.size && { warnings: [...warnings] }),
           coverageScope:
             collectionErrors.length === 0
               ? [
