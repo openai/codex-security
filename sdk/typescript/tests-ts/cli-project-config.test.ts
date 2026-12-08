@@ -24,6 +24,7 @@ import { copyCompletedScanFixture } from "./plugin-root.js";
 import { rejecting, throwing } from "./support/errors.js";
 import {
   createCliTest,
+  failingOutput,
   captureCli,
   runCapturedCli,
 } from "./support/cli-run.js";
@@ -163,6 +164,27 @@ test.each([undefined, "settings/starter.json", "link/../starter.json"])(
     const contents = await readFile(path, "utf8");
     expect(await runCapturedCli(main, args, deps)).toBe(2);
     expect(await readFile(path, "utf8")).toBe(contents);
+  },
+);
+
+test.each(["sync", "async"] as const)(
+  "init reports successful creation despite a %s preview diagnostic failure",
+  async (kind) => {
+    const input = await fixture({});
+    const stderr = failingOutput(kind);
+    const { stdout } = createCliTest(main);
+    expect(
+      await main(
+        ["init", "starter.json"],
+        stdout.stream,
+        stderr.stream,
+        input.dependencies(),
+      ),
+    ).toBe(0);
+    await stderr.check();
+    const path = join(input.repository, "starter.json");
+    expect(stdout.text()).toContain(path);
+    expect((await readProjectConfig(path)).input).toEqual({});
   },
 );
 

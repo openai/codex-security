@@ -8111,14 +8111,17 @@ export async function main(
           if (useDefaultOutput(format)) {
             if (output.isTTY)
               renderedOutput = `Created ${escapeTerminalText(path)}\n${preview}\n`;
-            else errorOutput.write(`${preview}\n`);
+            else writeOptionalDiagnostic(errorOutput, `${preview}\n`);
           }
           return { path };
         } catch (error) {
           exitCode = 2;
-          errorOutput.write(`codex-security: ${diagnosticLines(error)}\n`);
+          writeOptionalDiagnostic(
+            errorOutput,
+            `codex-security: ${diagnosticLines(error)}\n`,
+          );
           if ((error as NodeJS.ErrnoException).code === "EEXIST" && preview)
-            errorOutput.write(`${preview}\n`);
+            writeOptionalDiagnostic(errorOutput, `${preview}\n`);
           throw error;
         }
       },
