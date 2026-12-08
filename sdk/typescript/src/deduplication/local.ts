@@ -19,7 +19,6 @@ import {
   EMBEDDING_MODEL,
   EMBEDDING_DIMENSIONS,
   EMBEDDINGS_URL,
-  type CustomEmbeddingModel,
   type FindingEmbedder,
   type EmbeddingUsageObserver,
 } from "../server/embeddings.js";
@@ -37,25 +36,22 @@ export interface FindingEmbeddingBinding {
   readonly cacheNamespace: string;
 }
 
-// A custom model has its own vector length, so it is required with the name.
-function customEmbeddingModel(
-  environment: NodeJS.ProcessEnv,
-): CustomEmbeddingModel | undefined {
-  const name = environmentEntry(
-    environment,
+function customEmbeddingModel(env: NodeJS.ProcessEnv) {
+  const model = environmentEntry(
+    env,
     "CODEX_SECURITY_EMBEDDINGS_MODEL",
   )?.trim();
-  const dimensions = environmentEntry(
-    environment,
+  const size = environmentEntry(
+    env,
     "CODEX_SECURITY_EMBEDDINGS_DIMENSIONS",
   )?.trim();
-  if (!name && !dimensions) return undefined;
-  const length = Number(dimensions);
-  if (!name || !Number.isSafeInteger(length) || length <= 0)
+  if (!model && !size) return;
+  const dimensions = Number(size);
+  if (!model || !Number.isSafeInteger(dimensions) || dimensions <= 0)
     throw new CodexSecurityError(
       "Set CODEX_SECURITY_EMBEDDINGS_MODEL with CODEX_SECURITY_EMBEDDINGS_DIMENSIONS, a positive vector length.",
     );
-  return { name, dimensions: length };
+  return { model, dimensions };
 }
 
 /** Direct workbench adapter. Importing it starts no HTTP or MCP server. */
@@ -80,7 +76,7 @@ export class LocalDeduplication {
       EMBEDDINGS_URL;
     const custom = embedding ? undefined : customEmbeddingModel(environment);
     this.embedding = embedding ?? {
-      model: custom?.name ?? EMBEDDING_MODEL,
+      model: custom?.model ?? EMBEDDING_MODEL,
       dimensions: custom?.dimensions ?? EMBEDDING_DIMENSIONS,
       cacheNamespace: endpoint,
       embedder: new OpenAiFindingEmbedder(
@@ -101,6 +97,7 @@ export class LocalDeduplication {
       model: this.embedding.model,
       dimensions: this.embedding.dimensions,
       namespace: this.embedding.cacheNamespace,
+      ...(custom && { input: "text" }),
     });
   }
 

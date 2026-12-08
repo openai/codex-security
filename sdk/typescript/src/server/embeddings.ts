@@ -32,13 +32,6 @@ export type EmbeddingUsageObserver = (
   observation: Readonly<EmbeddingUsageObservation>,
 ) => void;
 
-/** A model other than the default, named by the provider. */
-export interface CustomEmbeddingModel {
-  name: string;
-  /** Length of each vector the provider returns for this model. */
-  dimensions: number;
-}
-
 interface Chunk {
   findingIndex: number;
   input: number[] | string;
@@ -46,7 +39,9 @@ interface Chunk {
 }
 
 export class OpenAiFindingEmbedder implements FindingEmbedder {
-  private readonly encode = createEmbeddingEncoder();
+  private readonly encode;
+  private readonly model;
+  private readonly dimensions;
 
   constructor(
     private readonly apiKey:
@@ -58,17 +53,23 @@ export class OpenAiFindingEmbedder implements FindingEmbedder {
     private readonly url: string = EMBEDDINGS_URL,
     private readonly signal?: AbortSignal,
     private readonly onUsage?: EmbeddingUsageObserver,
-    // The default model receives cl100k_base tokens. A custom model receives
-    // each finding as text, because its tokenizer is unknown.
-    private readonly custom?: CustomEmbeddingModel,
-  ) {}
-
-  private get model(): string {
-    return this.custom?.name ?? EMBEDDING_MODEL;
+    custom?: { model: string; dimensions: number },
+  ) {
+    this.model = custom?.model ?? EMBEDDING_MODEL;
+    this.dimensions = custom?.dimensions ?? EMBEDDING_DIMENSIONS;
+    this.encode = custom ? undefined : createEmbeddingEncoder();
   }
 
-  private get dimensions(): number {
-    return this.custom?.dimensions ?? EMBEDDING_DIMENSIONS;
+  private *inputs(finding: Finding) {
+    const json = JSON.stringify(finding);
+    // The remote provider owns tokenization for a custom model.
+    if (!this.encode) {
+      yield json;
+      return;
+    }
+    const tokens = this.encode(json);
+    for (let start = 0; start < tokens.length; start += MAX_INPUT_TOKENS)
+      yield tokens.slice(start, start + MAX_INPUT_TOKENS);
   }
 
   async embed(findings: readonly Finding[]): Promise<FindingEmbedding[]> {
@@ -80,35 +81,22 @@ export class OpenAiFindingEmbedder implements FindingEmbedder {
       );
     }
 
-    const vectors = findings.map(() => Array<number>(this.dimensions).fill(0));
+    const vectors: number[][] = findings.map(() => []);
     let chunks: Chunk[] = [];
     let requestTokens = 0;
     for (const [findingIndex, finding] of findings.entries()) {
-      if (this.custom) {
-        if (chunks.length === MAX_REQUEST_INPUTS) {
-          await this.embedChunks(chunks, vectors);
-          chunks = [];
-        }
-        chunks.push({
-          findingIndex,
-          input: JSON.stringify(finding),
-          weight: 1,
-        });
-        continue;
-      }
-      const tokens = this.encode(JSON.stringify(finding));
-      for (let start = 0; start < tokens.length; start += MAX_INPUT_TOKENS) {
-        const chunk = tokens.slice(start, start + MAX_INPUT_TOKENS);
+      for (const input of this.inputs(finding)) {
+        const weight = typeof input === "string" ? 1 : input.length;
         if (
           chunks.length === MAX_REQUEST_INPUTS ||
-          requestTokens + chunk.length > MAX_REQUEST_TOKENS
+          requestTokens + weight > MAX_REQUEST_TOKENS
         ) {
           await this.embedChunks(chunks, vectors);
           chunks = [];
           requestTokens = 0;
         }
-        chunks.push({ findingIndex, input: chunk, weight: chunk.length });
-        requestTokens += chunk.length;
+        chunks.push({ findingIndex, input, weight });
+        requestTokens += weight;
       }
     }
     if (chunks.length > 0) await this.embedChunks(chunks, vectors);
@@ -173,7 +161,7 @@ export class OpenAiFindingEmbedder implements FindingEmbedder {
         },
         body: JSON.stringify({
           model: this.model,
-          ...(this.custom ? {} : { dimensions: EMBEDDING_DIMENSIONS }),
+          dimensions: this.encode ? this.dimensions : undefined,
           encoding_format: "float",
           input: chunks.map(({ input }) => input),
         }),
@@ -240,9 +228,9 @@ export class OpenAiFindingEmbedder implements FindingEmbedder {
       seen.add(index);
       const chunk = chunks[index]!;
       const vector = vectors[chunk.findingIndex]!;
-      for (let dimension = 0; dimension < vector.length; dimension++) {
+      for (let dimension = 0; dimension < embedding.length; dimension++) {
         vector[dimension] =
-          vector[dimension]! + embedding[dimension]! * chunk.weight;
+          (vector[dimension] ?? 0) + embedding[dimension]! * chunk.weight;
       }
     }
   }

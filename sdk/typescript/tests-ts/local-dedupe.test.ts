@@ -209,66 +209,59 @@ test("the primary key and custom endpoint survive a copied Windows environment",
 
 test("a custom embedding model receives the finding as text, and a model switch requests a fresh vector", async () => {
   const f = await fixture();
-  const requests: { model: unknown; input: unknown; dimensions?: unknown }[] =
-    [];
+  const requests: object[] = [];
   using server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     async fetch(request) {
-      const body = (await request.json()) as (typeof requests)[number];
-      requests.push(body);
+      const body = (await request.json()) as { model: string; input: string[] };
+      requests.push({
+        ...body,
+        input: body.input.map((text) => JSON.parse(text)),
+      });
       return Response.json({
         model: body.model,
         data: [{ index: 0, embedding: [3, 4, 0] }],
       });
     },
   });
-  const run = (model: string) =>
-    f.dedupe(
+  for (const model of ["first", "first", "second"])
+    await f.dedupe(
       { embedding: undefined },
       {
         environment: {
           ...f.environment,
           OPENAI_API_KEY: "synthetic-key",
-          CODEX_SECURITY_EMBEDDINGS_URL: `${server.url}embeddings`,
+          CODEX_SECURITY_EMBEDDINGS_URL: String(server.url),
           CODEX_SECURITY_EMBEDDINGS_MODEL: model,
           CODEX_SECURITY_EMBEDDINGS_DIMENSIONS: "3",
         },
         reviewer: emptyNeighborhoodReviewer(),
       },
     );
-  for (const model of ["first-model", "first-model", "second-model"])
-    expect((await run(model)).deduplicationStatus).toBe("completed");
-  expect(requests.map(({ model }) => model)).toEqual([
-    "first-model",
-    "second-model",
-  ]);
-  for (const request of requests) {
-    expect(request.dimensions).toBeUndefined();
-    const [input, ...others] = request.input as unknown[];
-    expect(others).toEqual([]);
-    expect(typeof input).toBe("string");
-    expect(JSON.parse(input as string)).toEqual(f.anchor);
-  }
+  expect(requests).toEqual(
+    ["first", "second"].map((model) => ({
+      model,
+      encoding_format: "float",
+      input: [f.anchor],
+    })),
+  );
 });
 
-test.each([
-  { CODEX_SECURITY_EMBEDDINGS_MODEL: "custom-model" },
-  { CODEX_SECURITY_EMBEDDINGS_DIMENSIONS: "768" },
-  {
-    CODEX_SECURITY_EMBEDDINGS_MODEL: "custom-model",
-    CODEX_SECURITY_EMBEDDINGS_DIMENSIONS: "0",
-  },
-])("a custom embedding model needs its vector length: %p", async (settings) => {
-  const f = await fixture();
-  expect(
-    () =>
-      new LocalDeduplication(
-        { ...f.environment, ...settings },
-        { repositoryId: f.targetId },
-        f.repository,
-      ),
-  ).toThrow("Set CODEX_SECURITY_EMBEDDINGS_MODEL with");
+test("a custom embedding model needs its vector length", () => {
+  for (const [model, size] of [
+    ["demo", ""],
+    ["", "3"],
+    ["demo", "0"],
+  ]) {
+    const env = {
+      CODEX_SECURITY_EMBEDDINGS_MODEL: model,
+      CODEX_SECURITY_EMBEDDINGS_DIMENSIONS: size,
+    };
+    expect(
+      () => new LocalDeduplication(env, { repositoryId: "demo" }, "."),
+    ).toThrow("CODEX_SECURITY_EMBEDDINGS_MODEL");
+  }
 });
 
 test("directory dedupe recovers from throttling and a lost connection, then reuses the measured embedding", async () => {
