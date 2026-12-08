@@ -1,3 +1,4 @@
+import { resolveNpmTar } from "./package-smoke-npm.mjs";
 import { assertPublicText } from "./package-public-content.mjs";
 
 const blockSize = 512;
@@ -53,16 +54,52 @@ function paxAttributes(contents) {
   return attributes;
 }
 
+const tar = await resolveNpmTar();
+
+function readNpmInventory(bytes, entries, files) {
+  const pending = new Set(entries.map(({ path }) => path));
+  const npmFiles = new Map();
+  let valid = true;
+  let finished = false;
+  const reject = () => {
+    valid = false;
+  };
+  // npm's reader consumes this uncompressed buffer synchronously. Require a
+  // complete, warning-free list with the same unique members and file bytes.
+  const parser = tar.t({
+    sync: true,
+    onwarn: reject,
+    onentry(entry) {
+      const { path, type } = entry;
+      if (!pending.delete(path)) reject();
+      if (type === "Directory" && path.endsWith("/")) return;
+      if (type !== "File" && type !== "OldFile") return reject();
+      const chunks = [];
+      entry.on("data", (chunk) => chunks.push(chunk));
+      entry.on("end", () => {
+        const contents =
+          chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
+        if (!files.get(path)?.equals(contents)) reject();
+        npmFiles.set(path, contents);
+      });
+    },
+  });
+  parser.on("ignoredEntry", reject);
+  parser.on("end", () => {
+    finished = true;
+  });
+  parser.end(bytes);
+  return { npmFiles, matchesNpm: finished && valid && pending.size === 0 };
+}
+
 export function readTarArchive(archiveBytes) {
   const entries = [];
   const archiveFiles = new Map();
   const archiveMetadata = [];
-  const npmFiles = new Map();
   let offset = 0;
   const globalAttributes = new Map();
   const nextAttributes = new Map();
   let nextName;
-  let nextNpmPath;
 
   while (offset + blockSize <= archiveBytes.byteLength) {
     const header = archiveBytes.subarray(offset, offset + blockSize);
@@ -126,20 +163,15 @@ export function readTarArchive(archiveBytes) {
         header,
         archiveBytes.subarray(contentsEnd, nextOffset),
       );
-      npmFiles.set(nextNpmPath ?? headerPath, contents);
       archiveFiles.set(path, contents);
     }
 
     if (extended) {
       if (longName) {
         nextName = headerText(contents, 0, contents.length);
-        nextNpmPath = nextName;
       } else {
         const destination = type === 0x67 ? globalAttributes : nextAttributes;
         for (const [key, value] of paxAttributes(contents)) {
-          // npm merges local PAX paths and GNU long names in record order.
-          if (destination === nextAttributes && key === "path")
-            nextNpmPath = value || undefined;
           if (destination === globalAttributes && value === "")
             destination.delete(key);
           else destination.set(key, value);
@@ -149,7 +181,6 @@ export function readTarArchive(archiveBytes) {
       entries.push({ path, size });
       nextAttributes.clear();
       nextName = undefined;
-      nextNpmPath = undefined;
     }
     offset = nextOffset;
   }
@@ -160,6 +191,6 @@ export function readTarArchive(archiveBytes) {
     entries,
     files: archiveFiles,
     metadata: archiveMetadata,
-    npmFiles,
+    ...readNpmInventory(archiveBytes, entries, archiveFiles),
   };
 }

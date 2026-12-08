@@ -386,6 +386,38 @@ describe("npm package tar listings", () => {
     );
   });
 
+  const readmePath = "package/README.md";
+  const readme = (name: string) => tarRecord(Buffer.from("hello"), { name });
+  const globalSize = paxExtension({ size: "2" }, 0x67);
+  test.each([
+    ["two zero blocks", [archive(), readme(readmePath)]],
+    [
+      "a global path",
+      [paxExtension({ path: readmePath }, 0x67), readme("other")],
+    ],
+    [
+      "a global size on the local header",
+      [
+        globalSize,
+        paxExtension({ path: readmePath, size: "5" }),
+        readme("other"),
+      ],
+    ],
+    [
+      "a truncated file body",
+      [globalSize, paxExtension({ size: "5" }), readme(readmePath)],
+    ],
+  ] as const)(
+    "rejects an inventory mismatch caused by %s",
+    async (_, members) => {
+      const bytes = packageTar({
+        overrides: { [readmePath]: Buffer.alloc(0) },
+        additionalRecords: [...members],
+      });
+      expectCheck(await checkArchive(bytes), "differ from the npm inventory");
+    },
+  );
+
   test("checks package paths before expanding an unexpected Brotli asset", async () => {
     const unexpected = tarRecord(Buffer.from("Malformed compressed bytes."), {
       name: "package/unexpected.br",

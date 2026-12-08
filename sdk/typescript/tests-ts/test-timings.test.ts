@@ -20,7 +20,7 @@ test("refreshes one platform from all supplied reports and preserves the snapsho
       <testcase file="tests-ts/not-run.test.ts"><skipped /></testcase>
       <testcase file="tests-ts/quick.test.ts" time="0" />
     </testsuite></testsuites>`,
-    '<testcase file="names&amp;paths.test.ts" time="100"/>',
+    '<testcase file="names&amp;paths.test.ts" time="100.4"/>',
     '<testcase file="names&amp;paths.test.ts"><skipped/></testcase>',
   ];
   const windows = updateTestTimings(previous, "win32", reports);
@@ -47,7 +47,7 @@ test("refreshes one platform from all supplied reports and preserves the snapsho
   const updated = await readFile(snapshot, "utf8");
   const expected = {
     "added.test.ts": { linux: 0.2 },
-    "names&paths.test.ts": { darwin: 20, linux: 6, win32: 53 },
+    "names&paths.test.ts": { darwin: 20, linux: 6, win32: 53.2 },
     "quick.test.ts": { win32: 0.1, linux: 0.1 },
     "skipped.test.ts": { linux: 8, win32: 7 },
     "untouched.test.ts": { darwin: 3 },

@@ -80,7 +80,7 @@ test("balances by platform, estimating unknown files from the remaining history"
     ["a", "b", "d"],
     ["c", "new"],
   ]);
-  expect(partitionTests(files, 2, {}, "darwin")).toEqual([
+  expect(partitionTests(files, 2, { a: { linux: 10 } }, "darwin")).toEqual([
     ["a", "c", "new"],
     ["b", "d"],
   ]);

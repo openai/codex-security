@@ -58,8 +58,9 @@ assertPublicPackageContents(
   Buffer.concat(storedArchive.metadata),
 );
 
+if (!storedArchive.matchesNpm)
+  throw new Error("npm tarball contents differ from the npm inventory.");
 const npmManifest = storedArchive.npmFiles.get("package/package.json");
-if (npmManifest === undefined) invalidTarEntry();
 const packageJson = JSON.parse(npmManifest.toString("utf8"));
 if (
   packageJson.name !== "@openai/codex-security" ||
@@ -227,11 +228,7 @@ for (const [path, name] of [
     throw new Error(`npm package ${name} launcher is not executable.`);
   }
 }
-if (
-  [storedArchive.files, storedArchive.npmFiles].some((files) =>
-    files.get(posixMcpLauncher)?.includes("\r\n"),
-  )
-) {
+if (storedArchive.files.get(posixMcpLauncher).includes("\r\n")) {
   throw new Error("npm package POSIX MCP launcher contains CRLF line endings.");
 }
 
@@ -326,14 +323,6 @@ assertPublicPackageContents(archiveFiles);
 assertPublicText(
   storedArchive.metadata.map((part) => part.toString("utf8")).join(""),
 );
-for (const path of archiveFiles.keys()) {
-  if (
-    /\.(?:png|br(?:\.part-[0-9]+)?)$/iu.test(path) &&
-    !storedArchive.npmFiles.has(path)
-  )
-    invalidTarEntry();
-}
-assertPublicPackageContents(storedArchive.npmFiles);
 
 if (args.length === 1) {
   const smoke = spawnSync(

@@ -51,7 +51,7 @@ test("reads V7, POSIX and GNU members at their declared byte offsets", () => {
       sizeField: octal(5, 12, " \0"),
     }),
     padded,
-    Buffer.alloc(2 * blockSize),
+    Buffer.alloc(blockSize),
     file("end", {
       name: "last",
       sizeField: octal(3, 12, "\0"),
@@ -75,6 +75,43 @@ test("reads V7, POSIX and GNU members at their declared byte offsets", () => {
   expect(text(result.npmFiles)).toEqual(expected);
 });
 
+test("npm retains a file when a global size shortens a local PAX comment", () => {
+  const result = read(
+    paxExtension({ size: "5" }, 0x67),
+    paxExtension({ comment: "hello" }),
+    file("hello"),
+  );
+  expect(result.matchesNpm).toBe(true);
+});
+
+test("detects a duplicate npm member even when the final path and bytes agree", () => {
+  const name = Buffer.alloc(blockSize);
+  name.write("ok");
+  const member = file("ab", { name: "ok" });
+  // npm applies the global size to the GNU long name and sees the embedded member.
+  const result = read(
+    paxExtension({ size: "2" }, 0x67),
+    tarRecord(Buffer.concat([name, member]), {
+      name: "././@LongLink",
+      type: 0x4c,
+    }),
+    member,
+  );
+  expect(result.entries).toEqual([{ path: "ok", size: 2 }]);
+  expect(text(result.npmFiles)).toEqual({ ok: "ab" });
+  expect(result.matchesNpm).toBe(false);
+});
+
+test("two consecutive zero blocks end the npm inventory", () => {
+  const { files, npmFiles } = read(
+    file("first"),
+    Buffer.alloc(2 * blockSize),
+    file("tail", { name: "last" }),
+  );
+  expect(text(files)).toEqual({ [readmePath]: "first", last: "tail" });
+  expect(text(npmFiles)).toEqual({ [readmePath]: "first" });
+});
+
 test("resolves local PAX and GNU names in both archive and npm views", () => {
   const { files, npmFiles } = read(
     paxExtension({ path: "logical" }),
@@ -94,11 +131,12 @@ test("resolves local PAX and GNU names in both archive and npm views", () => {
 
 test("applies global PAX attributes until reset and local overrides to one member", () => {
   const placeholder = { sizeField: octal(0, 12) };
-  const { entries, files, npmFiles } = read(
+  const { entries, files } = read(
     paxExtension(
       { path: longPath, size: "2", "SCHILY.xattr.user.note": "sparse" },
       0x67,
     ),
+    file("ab", placeholder),
     paxExtension({ path: "package/LICENSE", size: "3" }),
     file("abc", placeholder),
     file("ok", placeholder),
@@ -106,13 +144,16 @@ test("applies global PAX attributes until reset and local overrides to one membe
     file("tail", { name: "last" }),
   );
   expect(entries).toEqual([
+    { path: longPath, size: 2 },
     { path: "package/LICENSE", size: 3 },
     { path: longPath, size: 2 },
     { path: "last", size: 4 },
   ]);
-  const shared = { "package/LICENSE": "abc", last: "tail" };
-  expect(text(files)).toEqual({ ...shared, [longPath]: "ok" });
-  expect(text(npmFiles)).toEqual({ ...shared, [readmePath]: "ok" });
+  expect(text(files)).toEqual({
+    "package/LICENSE": "abc",
+    [longPath]: "ok",
+    last: "tail",
+  });
 });
 
 test("rejects malformed members and unsupported types", () => {
