@@ -133,12 +133,11 @@ describe("bundled plugin build", () => {
     expect(shipped).toEqual(expect.arrayContaining(required));
     const paths = shipped.filter(
       (path) =>
-        required.includes(path) ||
         (path.startsWith("scripts/") && path.endsWith(".py")) ||
         path.startsWith("schemas/") ||
         path.startsWith("examples/legacy-completed-scan/"),
     );
-    for (const path of paths) {
+    for (const path of [...required, ...paths]) {
       expect(await readFile(join(PLUGIN_ROOT, path)), path).toEqual(
         await readFile(join(plugin, path)),
       );
