@@ -1,8 +1,7 @@
 import { readFile, writeFile } from "node:fs/promises";
-import { resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import { format } from "prettier";
 import { SaxesParser } from "saxes";
+import { isMain } from "./is-main.mjs";
 import type { TestTimings } from "./test-shards.mts";
 
 export function updateTestTimings(
@@ -74,10 +73,7 @@ export function updateTestTimings(
   );
 }
 
-if (
-  process.argv[1] &&
-  fileURLToPath(import.meta.url) === resolve(process.argv[1])
-) {
+if (isMain(import.meta.url)) {
   const [platform, ...paths] = process.argv.slice(2);
   if (
     !paths.length ||
