@@ -1235,6 +1235,7 @@ test("bulk recovery registers a completed scan after exhausting the budget", asy
   const cost = estimateScanCost("gpt-5.6-sol", basicUsage(10000, 2000))!;
   const deps = dependencies({
     environment: f.environment,
+    onWorkbench: f.command,
     onTurn: (_repo, { outputDir, maxCostUsd }) => {
       throw new ScanCostLimitExceededError(maxCostUsd!, cost, outputDir!);
     },
@@ -1246,10 +1247,7 @@ test("bulk recovery registers a completed scan after exhausting the budget", asy
     `--max-total-cost=${cost.estimatedUsd}`,
   ];
   const run = async (...flags: string[]) => {
-    await createCliTest(main).runCli([...args, ...flags], {
-      ...deps,
-      runWorkbench: f.command,
-    });
+    await createCliTest(main).runCli([...args, ...flags], deps);
     return (await readJsonLines(ledger)).at(-1);
   };
   const denied = await run();

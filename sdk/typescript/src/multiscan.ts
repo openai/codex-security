@@ -112,11 +112,10 @@ type MultiscanKnowledge = Partial<
   >
 >;
 
-type MultiscanAttemptResult = Pick<
-  ScanResult,
-  "manifest" | "cost" | "findings"
-> &
-  Partial<Pick<ScanResult, "threatModelPath">> & { usage?: JsonObject };
+type AttemptResult = Pick<ScanResult, "manifest" | "cost" | "findings"> & {
+  threatModelPath?: ScanResult["threatModelPath"];
+  usage?: JsonObject;
+};
 
 export interface MultiscanOptions extends ScanPromptSettings {
   inputPath: string;
@@ -137,7 +136,7 @@ export interface MultiscanOptions extends ScanPromptSettings {
         /** @internal Preserve correlation when the resumed SDK has no saved binding. */
         telemetryContext?: { operationId: string; parentAttemptId?: string };
       },
-  ): Promise<MultiscanAttemptResult | undefined>;
+  ): Promise<AttemptResult | undefined>;
   maxCostUsd?: number;
   maxTotalCostUsd?: number;
   // Prompts are shared across modes and prepared from the top-level options.
@@ -580,7 +579,7 @@ async function runCampaign(
         let checkoutOccupied = false;
         try {
           await ensureOutputDirectory(artifactRoot);
-          let result: MultiscanAttemptResult | undefined;
+          let result: AttemptResult | undefined;
           if (
             options.recoverScan !== undefined &&
             retry === 0 &&
@@ -595,13 +594,8 @@ async function runCampaign(
                 task.id,
                 `attempt-${attempt}`,
               );
-              const retained = await lstat(retainedCheckout).catch(
-                (error: NodeJS.ErrnoException) => {
-                  if (error.code !== "ENOENT") throw error;
-                  return undefined;
-                },
-              );
-              if (retained !== undefined) protectedRoot = retainedCheckout;
+              if (await lstat(retainedCheckout).catch(undefinedIfMissingFile))
+                protectedRoot = retainedCheckout;
               attemptedResume = true;
               if (knowledge?.failure !== undefined) {
                 knowledgeBaseFailure = true;
@@ -1259,12 +1253,8 @@ async function readReceipts(
           saved.checkoutOccupied ||
           (saved.reservationDenied ??
             saved.error === BatchCostPool.exhaustedMessage));
-      const preflight =
-        saved.attempt === 0 && preScan && previous && !previous.scan;
-      if (
-        !preflight &&
-        (!Number.isSafeInteger(saved.attempt) || saved.attempt < 1)
-      )
+      const minimum = preScan && previous && !previous.scan ? 0 : 1;
+      if (!Number.isSafeInteger(saved.attempt) || saved.attempt < minimum)
         throw new Error("Expected a positive integer receipt attempt");
     } catch (cause) {
       throw new Error(
@@ -1272,7 +1262,6 @@ async function readReceipts(
         { cause },
       );
     }
-    if (saved.attempt === 0) continue;
     receipts.set(id, {
       maxAttempt: Math.max(previous?.maxAttempt ?? 0, saved.attempt),
       scan: preScan ? previous?.scan : saved,
