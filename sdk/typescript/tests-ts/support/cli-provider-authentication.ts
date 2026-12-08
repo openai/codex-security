@@ -45,7 +45,7 @@ export async function runProviderSkill(
       { mode: 0o600 },
     );
   }
-  const { stderr, runCli } = createCliTest(main);
+  const { stdout, stderr, runCli } = createCliTest(main);
 
   const status = await runCli(
     [
@@ -95,6 +95,7 @@ export async function runProviderSkill(
   }
   return {
     status,
+    stdout: stdout.text(),
     stderr: stderr.text(),
     launch: records[0],
     requests: records.slice(1),
