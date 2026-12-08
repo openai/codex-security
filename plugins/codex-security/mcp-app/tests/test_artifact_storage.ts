@@ -435,15 +435,12 @@ test("scan and standalone storage agree on named homes, relative settings and al
     path.join(relative, "padded", "scans", "repository"),
   );
 });
-for (const build of ["source", "packaged"])
+for (const server of [sourceServer, undefined])
   test(
-    `an unwritable default state reports the failing directory and leaves the checkout intact (${build})`,
+    `an unwritable default state reports the failing directory and leaves the checkout intact (${server ? "source" : "packaged"})`,
     { skip: windows || process.getuid?.() === 0 },
     async (t) => {
-      const { root, repo, connect } = await artifactFixture(
-        t,
-        build === "source" ? sourceServer : undefined,
-      );
+      const { root, repo, connect } = await artifactFixture(t, server);
       const home = path.join(root, "readonly-home");
       const dir = path.join(home, "state", "plugins", "codex-security");
       const alias = path.join(root, "repository-alias");

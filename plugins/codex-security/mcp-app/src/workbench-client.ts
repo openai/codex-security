@@ -30,12 +30,12 @@ export async function scanRoot(): Promise<string> {
   const override = CONFIGURED_SCAN_ROOT || process.env.CODEX_SECURITY_STATE_DIR;
   const base = override || process.env.CODEX_HOME || home;
   // The workbench expands relative paths from PLUGIN_ROOT and follows links
-  // before '..'. Use the shared state selector for normalized absolute inputs.
+  // before '..'. Only handle normalized local absolute paths here.
   if (
-    usesLoadedWorkbench() &&
     base &&
     resolve(base) === base &&
-    (!windows || /^[a-z]:\\/i.test(base))
+    !base.startsWith("\\") &&
+    usesLoadedWorkbench()
   ) {
     try {
       const path = override || codexSecurityStateDirectory();
