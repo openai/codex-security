@@ -146,12 +146,13 @@ check runs the [image smoke tests](../../.github/workflows/wolfi-build.yml).
 [Publication](#wolfi-only-os-updates) needs separate approval. Review scanner
 sources, notices and signing keys independently of OS updates.
 
-To reproduce an OS proposal on Linux amd64 with Python, jq, curl and tar, run
+Run `python3 docker/wolfi/update.py tools` for a local tool proposal.
+For an OS proposal on Linux amd64 with Python, jq, curl and tar, run
 
 ```sh
 tools=$(mktemp -d)
 bash docker/wolfi/install-tools.sh "$tools" apko
-APKO="$tools/apko" python3 docker/wolfi/update-packages.py
+APKO="$tools/apko" python3 docker/wolfi/update.py packages
 git diff -- docker/wolfi
 ```
 

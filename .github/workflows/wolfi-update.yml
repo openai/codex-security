@@ -16,78 +16,68 @@ defaults:
     working-directory: docker/wolfi
 
 jobs:
-  packages:
-    if: &main github.repository == 'openai/codex-security' && github.ref == 'refs/heads/main' && github.ref_protected
+  resolve:
+    if: github.repository == 'openai/codex-security' && github.ref == 'refs/heads/main' && github.ref_protected
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    outputs: &proposal
-      candidate: ${{ steps.export.outputs.candidate }}
-    env:
-      FILES: &packages builder.yaml apko.yaml build-inputs.json
+    strategy: &updates
+      fail-fast: false
+      matrix:
+        include:
+          - kind: packages
+            files: builder.yaml apko.yaml build-inputs.json
+            changes: Review both APK snapshots. The new image revision is for a separately approved OS update.
+          - kind: tools
+            files: tools.json
+            changes: Review the apko and melange versions and archive digests.
+    outputs:
+      packages: ${{ steps.export.outcome == 'success' && steps.export.outputs.packages || '' }}
+      tools: ${{ steps.export.outcome == 'success' && steps.export.outputs.tools || '' }}
     steps:
       - &checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Resolve public Wolfi packages
-        run: |
-          bash install-tools.sh "$RUNNER_TEMP/bin" apko
-          APKO="$RUNNER_TEMP/bin/apko" python3 update-packages.py |
-            sed 's/^/    /' | tee -a "$GITHUB_STEP_SUMMARY"
-      - &export
-        name: Export changed proposal as data
+      - name: Resolve and export changed pins
         id: export
+        env:
+          KIND: ${{ matrix.kind }}
         run: |
-          git diff --quiet HEAD -- . && exit 0
-          args=()
-          for file in $FILES; do args+=(--rawfile "$file" "$file"); done
-          candidate=$(jq -cn "${args[@]}" '$ARGS.named')
-          echo "candidate=$candidate" >> "$GITHUB_OUTPUT"
+          if [[ $KIND == packages ]]; then
+            export APKO="$RUNNER_TEMP/bin/apko"
+            bash install-tools.sh "$RUNNER_TEMP/bin" apko
+          fi
+          python3 update.py "$KIND" | sed 's/^/    /' | tee -a "$GITHUB_STEP_SUMMARY"
 
-  tools:
-    if: *main
+  propose:
+    needs: resolve
+    if: ${{ !cancelled() && (needs.resolve.outputs.packages || needs.resolve.outputs.tools) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    outputs: *proposal
-    env:
-      FILES: &tools tools.json
-    steps:
-      - *checkout
-      - name: Check apko and melange releases
-        run: python3 update-tools.py
-      - *export
-
-  packages-pr:
-    needs: packages
-    if: needs.packages.outputs.candidate != ''
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions: &writer
+    strategy: *updates
+    permissions:
       contents: write
       pull-requests: write
     env:
-      FILES: *packages
-      KIND: packages
-      CHANGES: >-
-        Review the builder and runtime APK pins and their lock identities.
-        Incrementing `image_revision` reserves a revision for a separately approved OS update to an existing scanner release.
-    steps: &propose
+      FILES: ${{ matrix.files }}
+      KIND: ${{ matrix.kind }}
+      CANDIDATE: ${{ needs.resolve.outputs[matrix.kind] }}
+    steps:
       - *checkout
       - name: Create repository-scoped App token
         id: app-token
-        if: vars.RELEASE_APP_CLIENT_ID != ''
+        if: env.CANDIDATE != '' && vars.RELEASE_APP_CLIENT_ID != ''
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
-          repositories: ${{ github.event.repository.name }}
           permission-contents: write
           permission-pull-requests: write
       - name: Maintain one pull request per update type
+        if: env.CANDIDATE != ''
         env:
+          CHANGES: ${{ matrix.changes }}
           GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
-          CANDIDATE: ${{ needs[env.KIND].outputs.candidate }}
         run: |
           # Only filenames declared above can be written, regardless of the job output.
           read -ra files <<< "$FILES"
@@ -109,10 +99,8 @@ jobs:
           old=$(git ls-remote --heads origin "$ref" | cut -f1)
           if [[ -n "$old" ]]; then
             git fetch --no-tags --depth=1 origin "$old"
-            if [[ $(git show -s --format='%ce %s' "$old") != "$email $title" ]]; then
-              echo "Refusing to replace manual edits on $branch." >&2
-              exit 1
-            fi
+            [[ $(git show -s --format='%ce %s' "$old") == "$email $title" ]] ||
+              { echo "Refusing to replace manual edits on $branch." >&2; exit 1; }
           fi
           if [[ -z "$old" ]] || ! git diff --cached --quiet "$old" -- "${files[@]}"; then
             git -c user.name='github-actions[bot]' -c user.email="$email" commit -m "$title"
@@ -123,22 +111,7 @@ jobs:
           [[ -z "$pr" ]] || exit 0
           {
             printf '## Summary\n\nRefresh the pinned Wolfi %s.\n\n## Changes\n\n%s\n\n' "$KIND" "$CHANGES"
-            echo '## Testing'
-            echo 'The updater and `git diff --check` passed. Approve CI if prompted and verify the Wolfi build and offline smoke test before merging.'
-            echo '## Risk and rollout'
-            echo 'Merging updates the recipe only. Publication requires a separate release approval. A maintainer must complete the disclosure review.'
+            printf '## Testing\n\nThe updater passed. Approve CI if prompted. CI requires the Wolfi smoke test.\n\n'
+            printf '## Risk and rollout\n\nComplete the disclosure review before merging. Publication requires separate approval.\n\n'
             sed -n '/^## Public disclosure review/,$p' "$GITHUB_WORKSPACE/.github/PULL_REQUEST_TEMPLATE.md"
-          } > "$RUNNER_TEMP/body"
-          gh pr create --base main --head "$branch" --title "$title" --body-file "$RUNNER_TEMP/body" --label dependencies
-
-  tools-pr:
-    needs: tools
-    if: needs.tools.outputs.candidate != ''
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions: *writer
-    env:
-      FILES: *tools
-      KIND: tools
-      CHANGES: Review the apko and melange versions and archive digests in `tools.json`.
-    steps: *propose
+          } | gh pr create --base main --head "$branch" --title "$title" --label dependencies --body-file -
