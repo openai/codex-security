@@ -8,6 +8,7 @@ import os
 import sqlite3
 import sys
 from collections.abc import Iterable, Iterator
+from contextlib import nullcontext
 from fractions import Fraction
 from functools import cache
 from itertools import chain
@@ -114,47 +115,36 @@ def preserve_sealed_completion(
     return binding
 
 
-def _windows_resume_checkout(scan: sqlite3.Row) -> Path:
+def require_resume_target(scan: sqlite3.Row) -> Path:
+    """Check the saved checkout and its contents before resuming a review."""
     from workbench_scan_start import scan_target_identity
 
+    windows = os.name == "nt"
     replaced = "Cannot resume: the original checkout is missing or was replaced."
     try:
-        repository = require_remediation_target(scan["target_path"])
+        if windows:
+            repository = require_remediation_target(scan["target_path"])
+            binding = verified_windows_checkout(scan, repository, replaced_message=replaced)
+        else:
+            repository = require_scan_target_identity(scan)
+            binding = nullcontext()
     except SystemExit as exc:
         raise SystemExit(replaced) from exc
-    with verified_windows_checkout(scan, repository, replaced_message=replaced):
-        expected = (scan["target_revision"], scan["target_snapshot_digest"])
-        current = scan_target_identity(
-            repository, None, expected_digest=scan["target_snapshot_digest"]
-        )
-        if current[:2] != expected:
-            raise SystemExit("Cannot resume: the original checkout revision or contents changed.")
-    return repository
 
-
-def require_resume_target(scan: sqlite3.Row) -> Path:
-    """Require the original checkout and contents before reusing saved review work."""
-    if os.name == "nt":
-        try:
-            return _windows_resume_checkout(scan)
-        except OSError as exc:
-            raise SystemExit(f"Cannot verify the original Windows checkout: {exc}") from exc
-
-    from workbench_scan_start import scan_target_identity
-
+    expected = (scan["target_revision"], scan["target_snapshot_digest"])
     try:
-        repository = require_scan_target_identity(scan)
-    except SystemExit as exc:
-        raise SystemExit(
-            "Cannot resume: the original checkout is missing or was replaced."
-        ) from exc
-    if scan_target_identity(repository, None, expected_digest=scan["target_snapshot_digest"]) != (
-        scan["target_revision"],
-        scan["target_snapshot_digest"],
-        scan["target_device"],
-        scan["target_inode"],
-    ):
-        raise SystemExit("Cannot resume: the original checkout revision or contents changed.")
+        with binding:
+            current = scan_target_identity(repository, None, expected_digest=expected[1])
+            if current[:2] != expected or (
+                not windows and current[2:] != (scan["target_device"], scan["target_inode"])
+            ):
+                raise SystemExit(
+                    "Cannot resume: the original checkout revision or contents changed."
+                )
+    except OSError as exc:
+        if windows:
+            raise SystemExit(f"Cannot verify the original Windows checkout: {exc}") from exc
+        raise
     return repository
 
 

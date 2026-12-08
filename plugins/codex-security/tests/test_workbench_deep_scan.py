@@ -1933,17 +1933,11 @@ def test_concurrent_quota_resume_during_checkout_verification(tmp_path, monkeypa
     monkeypatch.setattr(module, "require_resume_target", concurrent_resume)
     with closing(deep.db()) as db:
         db.row_factory = sqlite3.Row
-        result = module.begin_deep_scan_for_scan(
-            db,
-            deep.id,
-            "thread-deep-scan",
-            argparse.Namespace(
-                scan_id=deep.id,
-                thread_id="thread-deep-scan",
-                claim_token=None,
-                join_only=False,
-            ),
+        thread = "thread-deep-scan"
+        args = argparse.Namespace(
+            scan_id=deep.id, thread_id=thread, claim_token=None, join_only=False
         )
+        result = module.begin_deep_scan_for_scan(db, deep.id, thread, args)
     assert result["startDisposition"] == "joined"
     assert result["deepScan"]["status"] == "interrupted"
     assert result["deepScan"]["error"] == "second interruption"

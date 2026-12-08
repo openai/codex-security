@@ -377,13 +377,16 @@ def budget_exhausted_candidates(scan: sqlite3.Row, scan_dir: Path) -> list[dict[
     return candidates
 
 
-def resumable_interruption(run: sqlite3.Row, scan: sqlite3.Row) -> bool:
+def can_pause_for_quota(scan: sqlite3.Row) -> bool:
     return (
-        run["status"] == "interrupted"
-        and scan["recipe_json"] is None
+        scan["recipe_json"] is None
         and scan["status"] == "running"
         and scan["seal_manifest_digest"] is None
     )
+
+
+def resumable_interruption(run: sqlite3.Row, scan: sqlite3.Row) -> bool:
+    return run["status"] == "interrupted" and can_pause_for_quota(scan)
 
 
 def deep_scan_state(connection: sqlite3.Connection, scan_id: str) -> dict[str, Any]:
@@ -1115,7 +1118,6 @@ def claim_deep_scan_coordinator_locked(
                 "cancel_requested = 0 WHERE scan_id = ?",
                 (scan_id,),
             )
-            recover_expired_coordinator(connection, run, timestamp)
             disposition = "adopted"
         elif args.coordinator_generation is not None:
             require_current_coordinator(run, args)
@@ -1129,10 +1131,10 @@ def claim_deep_scan_coordinator_locked(
             }
         else:
             adopted = run["coordinator_generation"] > 1 or run["phase"] != "setup"
-            if adopted:
-                recover_expired_coordinator(connection, run, timestamp)
             disposition = "adopted" if adopted else "claimed"
 
+        if disposition == "adopted":
+            recover_expired_coordinator(connection, run, timestamp)
         connection.execute(
             """
             UPDATE deep_scan_runs
@@ -1793,42 +1795,6 @@ def fail_deep_scan_locked(
         require_current_coordinator(run, args)
         scan = dependencies().require_scan(connection, scan_id)
         recorded_manifest = archived_deep_path(Path(scan["scan_dir"]), run["manifest_path"])
-        usage_limit = args.deep_status == "usage_limit"
-        terminal_status = "failed" if usage_limit else args.deep_status
-        if (
-            usage_limit
-            and scan["recipe_json"] is None
-            and not args.manifest_path
-            and not args.staged_manifest_path
-            and recorded_manifest is None
-            and scan["status"] == "running"
-            and scan["seal_manifest_digest"] is None
-            and run["status"] in {"running", "interrupted"}
-        ):
-            if run["status"] == "interrupted":
-                if run["error_message"] != message:
-                    raise SystemExit("Deep Scan interruption reason is immutable until resumed.")
-                connection.commit()
-                return deep_scan_result(connection, scan_id)
-            message = run["error_message"] or message
-            timestamp = dependencies().now()
-            connection.execute(
-                "UPDATE deep_scan_workers SET status = 'canceled', "
-                "error_message = 'coordinator_shutdown: ' || COALESCE(error_message, ?), "
-                "completed_at = ?, updated_at = ? WHERE scan_id = ? "
-                "AND (status IN ('queued', 'running') "
-                "OR (status = 'failed' AND error_message = ?))",
-                (message, timestamp, timestamp, scan_id, message),
-            )
-            connection.execute(
-                "UPDATE deep_scan_runs SET status = 'interrupted', cancel_requested = 1, "
-                "error_message = ?, updated_at = ? WHERE scan_id = ?",
-                (message, timestamp, scan_id),
-            )
-            connection.execute("UPDATE scans SET updated_at = ? WHERE id = ?", (timestamp, scan_id))
-            connection.commit()
-            # Retain checkpoint/worker artifacts without sealing an unfinished scan.
-            return deep_scan_result(connection, scan_id)
         manifest_path = None
         if args.manifest_path:
             manifest_path = (
@@ -1843,13 +1809,21 @@ def fail_deep_scan_locked(
             )
         elif recorded_manifest == str(Path(scan["scan_dir"]) / "scan-manifest.json"):
             manifest_path = recorded_manifest
+        pause = (
+            args.deep_status == "usage_limit"
+            and can_pause_for_quota(scan)
+            and run["status"] in {"running", "interrupted"}
+            and not (manifest_path or recorded_manifest or args.staged_manifest_path)
+        )
+        terminal_status = args.deep_status
+        if terminal_status == "usage_limit":
+            terminal_status = "interrupted" if pause else "failed"
         if run["status"] in {"failed", "interrupted"} or scan["status"] == "failed":
             if (
                 run["status"] == terminal_status
-                and scan["status"] == "failed"
                 and run["error_message"] == message
                 and recorded_manifest == manifest_path
-                and scan["failure_message"] == message
+                and (pause or (scan["status"] == "failed" and scan["failure_message"] == message))
             ):
                 connection.commit()
                 return deep_scan_result(connection, scan_id)
@@ -1881,15 +1855,29 @@ def fail_deep_scan_locked(
             )
             promotion = promote_staged_file(staged_manifest_path, manifest_path)
         timestamp = dependencies().now()
+        phase, ended = (run["phase"], None) if pause else ("terminal", timestamp)
         connection.execute(
             """
             UPDATE deep_scan_runs
-            SET status = ?, phase = 'terminal', cancel_requested = 1,
+            SET status = ?, phase = ?, cancel_requested = 1,
                 error_message = ?, manifest_path = ?, completed_at = ?, updated_at = ?
             WHERE scan_id = ?
             """,
-            (terminal_status, message, manifest_path, timestamp, timestamp, scan_id),
+            (terminal_status, phase, message, manifest_path, ended, timestamp, scan_id),
         )
+        if pause:
+            # Retain accepted results and mark unfinished attempts for lease recovery.
+            connection.execute(
+                "UPDATE deep_scan_workers SET status = 'canceled', "
+                "error_message = 'coordinator_shutdown: ' || COALESCE(error_message, ?), "
+                "completed_at = ?, updated_at = ? WHERE scan_id = ? "
+                "AND (status IN ('queued', 'running') "
+                "OR (status = 'failed' AND error_message = ?))",
+                (message, timestamp, timestamp, scan_id, message),
+            )
+            connection.execute("UPDATE scans SET updated_at = ? WHERE id = ?", (timestamp, scan_id))
+            connection.commit()
+            return deep_scan_result(connection, scan_id)
         cancel_active_workers(connection, scan_id, timestamp)
         if not saved_results.mark_running_scan_failed(connection, scan_id, message, timestamp):
             raise SystemExit("Deep Scan failure could not be persisted to its parent scan.")

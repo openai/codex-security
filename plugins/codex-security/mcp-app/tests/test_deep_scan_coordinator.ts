@@ -1413,71 +1413,74 @@ async function testRestartRestoresDispatchOrderAfterMixedResults(
   assert.equal(executor.discoveryCalls, 0);
 }
 
-async function testComparisonStopCondition(
-  t: TestContext,
-  mode: "quota" | "sdk-quota" | "deadline",
-) {
-  const { fixture, store } = await coordinatorFixture(
-    twoRunConfig({ workers: 2 }),
-  );
-  let discoveries = 0;
-  if (mode === "deadline") t.mock.timers.enable({ apis: ["setTimeout"] });
-  let comparisons = 0;
-  store.run.sdkOwnsCompletion = mode === "sdk-quota";
-  const executor: CodexWorkerExecutor = {
-    async run({ promptPath, workingDirectory }) {
-      discoveries++;
-      const label = await workerIdFromPrompt(promptPath);
-      const draft = standardScanDraft(store.run.scanId, "candidate-1", label);
-      draft.findings[0].title = label;
-      await writeJson(path.join(workingDirectory, "result.json"), draft);
-      return { threadId: randomUUID() };
-    },
-    async compareFindings(_prompt, _cwd, signal) {
-      comparisons++;
-      if (mode !== "deadline" && comparisons === 1)
-        throw codexWorkerTurnError(
-          "You’ve hit your usage limit. Try again later.",
-        );
-      if (mode === "deadline") t.mock.timers.tick(500);
-      signal.throwIfAborted();
-      return JSON.stringify({
-        uncertain: [],
-        defects: [
-          {
-            path: "fixture.py",
-            operation: "query",
-            failure: "check",
-            reports: [0, 1].map((id) => ({ id, evidence: 0 })),
-          },
-        ],
-      });
-    },
-  };
-  let terminal = await runCoordinator(fixture, store, executor, {
-    run: store.run,
-    ...(mode === "deadline" && { discoveryTimeoutMs: 500 }),
-  });
-  if (mode === "quota") {
-    assert.equal(terminal?.status, "interrupted");
-    assert.equal(store.iterations.length, 0);
-    store.run = { ...(await store.get()), status: "running", error: undefined };
-    terminal = await runCoordinator(fixture, store, executor, {
+for (const mode of ["quota", "sdk-quota", "deadline"] as const) {
+  test(`${mode} during comparison preserves accepted reviews`, async (t) => {
+    const { fixture, store } = await coordinatorFixture(
+      twoRunConfig({ workers: 2 }),
+    );
+    let discoveries = 0;
+    if (mode === "deadline") t.mock.timers.enable({ apis: ["setTimeout"] });
+    let comparisons = 0;
+    store.run.sdkOwnsCompletion = mode === "sdk-quota";
+    const executor: CodexWorkerExecutor = {
+      async run({ promptPath, workingDirectory }) {
+        discoveries++;
+        const label = await workerIdFromPrompt(promptPath);
+        const draft = standardScanDraft(store.run.scanId, "candidate-1", label);
+        draft.findings[0].title = label;
+        await writeJson(path.join(workingDirectory, "result.json"), draft);
+        return { threadId: randomUUID() };
+      },
+      async compareFindings(_prompt, _cwd, signal) {
+        comparisons++;
+        if (mode !== "deadline" && comparisons === 1)
+          throw codexWorkerTurnError(
+            "You’ve hit your usage limit. Try again later.",
+          );
+        if (mode === "deadline") t.mock.timers.tick(500);
+        signal.throwIfAborted();
+        return JSON.stringify({
+          uncertain: [],
+          defects: [
+            {
+              path: "fixture.py",
+              operation: "query",
+              failure: "check",
+              reports: [0, 1].map((id) => ({ id, evidence: 0 })),
+            },
+          ],
+        });
+      },
+    };
+    let terminal = await runCoordinator(fixture, store, executor, {
       run: store.run,
+      ...(mode === "deadline" && { discoveryTimeoutMs: 500 }),
     });
-  }
-  assert.equal(comparisons, mode === "quota" ? 2 : 1);
-  assert.equal(discoveries, 2);
-  assert.equal(store.iterations.length, 1);
-  assert.equal(store.iterations[0].workerIds.length, 2);
-  assert.equal(
-    terminal?.status,
-    mode === "sdk-quota" ? "failed" : "succeeded",
-    terminal?.error,
-  );
-  const checkpoint = await readJson(store.iterations[0].resultPath);
-  assert.equal(checkpoint.findings.length, mode === "sdk-quota" ? 2 : 1);
-  if (mode === "sdk-quota") assert.match(terminal.error ?? "", /usage limit/);
+    if (mode === "quota") {
+      assert.equal(terminal?.status, "interrupted");
+      assert.equal(store.iterations.length, 0);
+      store.run = {
+        ...(await store.get()),
+        status: "running",
+        error: undefined,
+      };
+      terminal = await runCoordinator(fixture, store, executor, {
+        run: store.run,
+      });
+    }
+    assert.equal(comparisons, mode === "quota" ? 2 : 1);
+    assert.equal(discoveries, 2);
+    assert.equal(store.iterations.length, 1);
+    assert.equal(store.iterations[0].workerIds.length, 2);
+    assert.equal(
+      terminal?.status,
+      mode === "sdk-quota" ? "failed" : "succeeded",
+      terminal?.error,
+    );
+    const checkpoint = await readJson(store.iterations[0].resultPath);
+    assert.equal(checkpoint.findings.length, mode === "sdk-quota" ? 2 : 1);
+    if (mode === "sdk-quota") assert.match(terminal.error ?? "", /usage limit/);
+  });
 }
 
 test("a result committed just before the deadline is included even when acceptance returns after it", async (t) => {
@@ -1679,9 +1682,6 @@ after(() => temporaryDirectories.cleanup());
 test("Deep Scan lifecycle", testDeepScanLifecycle);
 test(testWorkerUsageWithoutHostDirectory);
 test(testSharedReceiptSurvivesWorkerRetry);
-for (const mode of ["quota", "sdk-quota", "deadline"] as const)
-  test(`${mode} during comparison preserves the committed checkpoint`, (t) =>
-    testComparisonStopCondition(t, mode));
 for (const limit of [1, 2])
   test(`restart replays mixed outcomes in dispatch order with error limit ${limit}`, () =>
     testRestartRestoresDispatchOrderAfterMixedResults(limit));

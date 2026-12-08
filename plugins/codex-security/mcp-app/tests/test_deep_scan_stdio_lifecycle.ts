@@ -627,19 +627,18 @@ lifecycle(
     await fixture.workerMode("quota");
     const first = await fixture.connect(60_000);
     const target = { targetPath: fixture.targetPath };
-    const original = { model: "gpt-5.6-sol", reasoning_effort: "high" };
+    const model = "gpt-5.6-sol";
     const later = {
       [turnMetadata]: { model: "gpt-6.1-sol", reasoning_effort: "max" },
     };
-    const { id, scanId } = await first.start(target, {
-      [turnMetadata]: original,
+    const pause = await first.success(startTool, target, {
+      [turnMetadata]: { model, reasoning_effort: "high" },
     });
-    const response = await first.rpc.waitForResponse(id);
-    assert.match(response.result.content[0].text, /usage limit/);
-    const paused = await fixture.deep(scanId);
-    assert.equal(paused.status, "interrupted");
-    assert.equal(response.result.structuredContent.resumeAvailable, true);
-    assert.equal(paused.completionSequence, 1);
+    const { scanId } = pause;
+    assert.match(pause.instructions, /usage limit/);
+    assert.equal(pause.status, "interrupted");
+    assert.equal(pause.resumeAvailable, true);
+    assert.equal((await fixture.deep(scanId)).completionSequence, 1);
     assert.equal((await fixture.scan(scanId)).reportAvailable, false);
     await first.rpc.stop();
 
@@ -659,13 +658,7 @@ lifecycle(
     assert.equal(resumed.completedAudits, 2);
     const workers = await fixture.starts();
     assert.equal(workers.length, 3);
-    checkWorker(
-      fixture,
-      workers[2],
-      scanId,
-      original.model,
-      original.reasoning_effort,
-    );
+    checkWorker(fixture, workers[2], scanId, model, "high");
   },
 );
 
