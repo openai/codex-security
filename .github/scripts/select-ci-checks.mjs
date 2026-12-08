@@ -8,6 +8,7 @@ const documentation =
 const ordinarySource =
   /^(?:sdk\/typescript\/(?:src|tests-ts)|plugins\/codex-security\/mcp-app\/(?:src|tests))\/.*\.ts$/;
 const pythonTest = /^plugins\/codex-security\/tests\/test_[^/]*\.py$/;
+const sdkTest = /^sdk\/typescript\/tests-ts\/.*\.ts$/;
 const actionFiles =
   /^(?:action\.yml|github-action\/(?:README\.md|(?:runtime\/)?package(?:-lock)?\.json|dist\/(?:index|post)\.cjs|(?:src|scripts|tests)\/[^/]+\.(?:mjs|ts)))$/;
 const evalFiles =
@@ -73,8 +74,7 @@ export function selectChecks(paths, options) {
   const allUbuntuVersions = full || pythonTestsOnly;
   const source = full || scope === "source";
   const sdkTestsOnly =
-    scope === "source" &&
-    paths.every((path) => path.startsWith("sdk/typescript/tests-ts/"));
+    scope === "source" && paths.every((path) => sdkTest.test(path));
   const sourceBeyondSdkTests = source && !sdkTestsOnly;
   const action =
     full ||
