@@ -151,23 +151,27 @@ test("Cloud receipts are scoped to the approved account, host and exact reposito
       { environment: f.environment },
     )
   ).import();
-  for (const [accountId, host] of [
-    ["synthetic-account", base],
-    ["different-account", base],
-    ["synthetic-account", "https://other.example.test"],
+  const inbox = base + "/finding-imports";
+  const legacy = base + "/external";
+  for (const [accountId, cloudApiUrl] of [
+    ["synthetic-account", inbox],
+    ["synthetic-account", legacy],
+    ["different-account", inbox],
+    ["synthetic-account", base + "/other/external"],
+    ["synthetic-account", "https://other.example.test/finding-imports"],
   ] as const)
     await recordExternalFindingPublications(
       {
         repository: local.repository,
         accountId,
-        cloudApiUrl: host + "/finding-imports",
+        cloudApiUrl,
         destinationId: repository,
         entries: [
           {
             id: saved.findings[0]!.id,
             version: 1,
-            outcome: "private_job",
-            receiptId: job("a").id,
+            outcome: cloudApiUrl === legacy ? "created" : "private_job",
+            receiptId: cloudApiUrl === legacy ? "legacy-upload" : job("a").id,
           },
         ],
       },
@@ -183,8 +187,12 @@ test("Cloud receipts are scoped to the approved account, host and exact reposito
   const result = JSON.parse(
     await run(["--cloud", "--repository", repository], 0, local.repository),
   );
-  expect(result.imports[0].uploads).toHaveLength(1);
-  expect(result.imports[0].uploads[0].accountId).toBe("synthetic-account");
+  const uploads = result.imports[0].uploads;
+  expect(uploads).toHaveLength(2);
+  for (const cloudApiUrl of [inbox, legacy])
+    expect(uploads).toContainEqual(
+      expect.objectContaining({ cloudApiUrl, accountId: "synthetic-account" }),
+    );
   expect(result.cloud.jobs.map((j: { id: string }) => j.id)).toEqual([
     job("a").id,
   ]);

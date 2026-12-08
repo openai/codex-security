@@ -3198,11 +3198,14 @@ export async function main(
             })
           : [];
         if (cloud) {
+          const receiptUrls = ["external", "finding-imports"].map(
+            (endpoint) => new URL(endpoint, cloud.cloudApiUrl).href,
+          );
           for (const entry of imports)
             entry.uploads = entry.uploads.filter(
               (upload) =>
                 upload.accountId === cloud.accountId &&
-                upload.cloudApiUrl === cloud.cloudApiUrl &&
+                receiptUrls.includes(upload.cloudApiUrl) &&
                 (!cloud.repository ||
                   upload.destinationId === cloud.repository.id),
             );
