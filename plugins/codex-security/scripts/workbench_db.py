@@ -48,6 +48,7 @@ from finalize_scan_contract import (
     ContractError,
     RecoverableContractError,
     _prepare_scan_finalization,
+    _read_scan_local_json_bytes,
     _write_prepared_scan_finalization,
     finalize_scan,
     manifest_is_sealed,
@@ -1080,13 +1081,31 @@ def published_manifest_digest(scan_dir: Path, manifest: dict[str, Any]) -> str:
     return expected
 
 
-def require_recorded_manifest_digest(scan: sqlite3.Row, scan_dir: Path) -> None:
+def require_recorded_manifest_digest(
+    scan: sqlite3.Row, scan_dir: Path, *, raw: bytes | None = None
+) -> None:
     """Raise SystemExit if the saved manifest differs from the digest recorded when the scan was sealed."""
     expected = scan["seal_manifest_digest"]
     if expected is None:
         return
-    if scan_local_file_digest(scan_dir, ARTIFACTS["manifest"]) != expected:
+    actual = (
+        scan_local_file_digest(scan_dir, ARTIFACTS["manifest"])
+        if raw is None
+        else f"sha256:{hashlib.sha256(raw).hexdigest()}"
+    )
+    if actual != expected:
         raise SystemExit("The sealed scan manifest changed after completion.")
+
+
+def require_recorded_manifest_binding(scan: sqlite3.Row, scan_dir: Path) -> None:
+    """Check the saved scan's identity and recorded digest against the same manifest bytes."""
+    name = ARTIFACTS["manifest"]
+    try:
+        manifest, raw = _read_scan_local_json_bytes(scan_dir, name, name)
+    except (ContractError, OSError) as exc:
+        raise SystemExit(str(exc)) from exc
+    require_recorded_manifest_digest(scan, scan_dir, raw=raw)
+    verify_manifest_binding(scan, manifest)
 
 
 def pin_legacy_manifest_digest(
@@ -2847,8 +2866,7 @@ def backfill_legacy_finding_details(connection: sqlite3.Connection, scan: sqlite
 
     try:
         scan_dir = require_canonical_scan_directory(Path(scan["scan_dir"]))
-        require_recorded_manifest_digest(scan, scan_dir)
-        verify_manifest_binding(scan, read_json_object(scan_dir / ARTIFACTS["manifest"]))
+        require_recorded_manifest_binding(scan, scan_dir)
         manifest, findings_document, _ = finalize_scan(
             scan_dir,
             expected_coverage_mode=expected_coverage_mode(scan),
