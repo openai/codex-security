@@ -40,10 +40,16 @@ export async function copyCompletedScan(destination: string, revision: string) {
 
 export async function initGitFixture(cwd: string) {
   await mkdir(cwd, {recursive: true});
-  const git = (...args: string[]) => execFileSync('/usr/bin/git', [
+  const env = gitEnvironment();
+  const windows = process.platform === 'win32';
+  if (windows) {
+    env.PATH = process.env.PATH;
+    env.SystemRoot = process.env.SystemRoot;
+  }
+  const git = (...args: string[]) => execFileSync(windows ? 'git.exe' : '/usr/bin/git', [
     '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
     '-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgsign=false', ...args,
-  ], {cwd, env: gitEnvironment(), encoding: 'utf8', stdio: 'pipe'}).trim();
+  ], {cwd, env, encoding: 'utf8', stdio: 'pipe'}).trim();
   git('init', '-q', '-b', 'main');
   return git;
 }
