@@ -204,6 +204,11 @@ is no exclusions. Requested exclusions are recorded in `result.manifest.scan.sco
 The exported `ScanOptions` type describes all options and callbacks. For full
 CLI behavior, see [scan options and output](cli.md#scan-options-and-output).
 
+PDF text extraction runs in the caller's process. When accepting untrusted
+documents, convert PDFs to UTF-8 text in a separate process with memory and
+time limits. Pass the text files to `knowledgeBasePaths` and keep the
+original PDFs out of any directories you select.
+
 Set `ownerSuggestions: true` or run `codex-security scan --owner-suggestions`
 to write `owner-suggestions.json` beside a completed committed Git scan. Project
 files can set `scan.owner_suggestions: true`. The report uses the scan's finding

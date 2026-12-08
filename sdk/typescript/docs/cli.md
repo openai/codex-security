@@ -720,7 +720,14 @@ must stay inside it. For bulk scans with bare or separate Git storage, use
 canonical paths for shared documents and prompt files.
 
 For DOCX files, put guidance in the main document body (`word/document.xml`).
-Extraction reads that part and preserves ordinary and positional tabs between words.
+The archive must contain exactly one such part, with a valid checksum and an
+uncompressed size of at most 25 MiB. Extraction preserves ordinary and
+positional tabs between words.
+
+Even a small PDF can require substantial memory and CPU to extract text.
+This also applies to PDFs found inside a selected directory. For untrusted PDFs,
+extract the text in a separate process with memory and time limits, then pass
+the resulting UTF-8 files to `--knowledge-base`.
 
 Use `--output-dir DIR` to choose where a scan saves its results. The directory
 must be empty and outside the scanned directory and enclosing Git worktree.
