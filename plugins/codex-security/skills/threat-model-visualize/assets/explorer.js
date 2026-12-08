@@ -306,12 +306,18 @@ document.addEventListener('click', event => {
     render();
   } else if (t.hasAttribute('data-node')) {
     state.node = t.dataset.node; render(); $('inspector').scrollIntoView({block:'nearest'});
+    if (event.detail === 0) $('close-inspector').focus({preventScroll:true});
   } else if (t.hasAttribute('data-evidence')) showEvidence(t.dataset.evidence);
   else if (t.id === 'previous') { state.step--; render(); }
   else if (t.id === 'next') { state.step++; render(); }
   else if (t.id === 'full') { state.step = -1; state.tab = 'path'; render(); }
   else if (t.id === 'edge-context') { state.context = !state.context; render(); }
-  else if (t.id === 'close-inspector') { state.node = null; render(); }
+  else if (t.id === 'close-inspector') {
+    const node = state.node;
+    state.node = null;
+    render();
+    if (node) restoreFocus('[data-node="' + CSS.escape(node) + '"]');
+  }
 });
 document.addEventListener('change', event => {
   if (event.target.id === 'route-select') {

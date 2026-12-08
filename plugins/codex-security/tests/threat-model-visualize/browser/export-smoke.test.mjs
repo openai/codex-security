@@ -130,6 +130,14 @@ test('downloaded SVG preserves the selected route and unverified detection basis
     await send('Input.dispatchMouseEvent', {type: 'mousePressed', x, y, button: 'left', clickCount: 1});
     await send('Input.dispatchMouseEvent', {type: 'mouseReleased', x, y, button: 'left', clickCount: 1});
   }
+  await evaluate('document.querySelector("[data-node=gateway]").focus()');
+  await send('Input.dispatchKeyEvent', {type: 'keyDown', key: 'Enter', code: 'Enter'});
+  await send('Input.dispatchKeyEvent', {type: 'keyUp', key: 'Enter', code: 'Enter'});
+  assert.equal(await evaluate('document.activeElement.id'), 'close-inspector',
+    'Keyboard activation should move focus to the newly opened inspector');
+  await click('#close-inspector');
+  assert.equal(await evaluate('document.activeElement.dataset.node'), 'gateway',
+    'Closing the inspector should return focus to the invoking component');
   await click('[data-scenario="H1"]');
   await node('#route-select');
   await evaluate(`(() => {
