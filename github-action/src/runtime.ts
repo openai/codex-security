@@ -1,6 +1,6 @@
 import { which } from '@actions/io';
 import fs from 'node:fs';
-import { access, chmod, copyFile, lstat, mkdir, mkdtemp, readFile, realpath, symlink, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, lstat, mkdir, mkdtemp, readFile, realpath, symlink, writeFile } from 'node:fs/promises';
 import { delimiter, isAbsolute, join, resolve, sep } from 'node:path';
 import { runProcess, safeLogLines } from './process.ts';
 import { cleanupRuntime, MARKER, ROOT_PREFIX } from './runtime-cleanup.ts';
@@ -104,7 +104,7 @@ async function runnerConfigurationFile(name: 'NPM_CONFIG_USERCONFIG' | 'NODE_EXT
   if (!isAbsolute(path)) throw new Error(`${name} must be an absolute path.`);
   const file = await regularFile(path);
   // npm silently falls back to its default registry for an unreadable user config.
-  await access(file, fs.constants.R_OK);
+  await fs.promises.access(file, fs.constants.R_OK);
   return file;
 }
 

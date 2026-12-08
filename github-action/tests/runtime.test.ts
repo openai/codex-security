@@ -39,8 +39,6 @@ test('tool discovery preserves the selected PATH launcher spelling', async (t) =
   await assert.rejects(resolveTool('python3'), /python3/);
 });
 
-const actionRoot = fileURLToPath(new URL('../', import.meta.url));
-
 async function installationFixture(t: TestContext) {
   preserveEnvironment(t);
   const root = await testDirectory(t);
@@ -77,7 +75,7 @@ NODE
   process.env.RUNNER_ENVIRONMENT = 'self-hosted';
   process.env.PATH = `${relative(process.cwd(), bin)}:`;
   async function install(useRunnerNpmConfig?: boolean) {
-    const runtime = await setupRuntime({actionRoot, tempRoot:root, repository, provider:'openrouter', model:'example/model', useRunnerNpmConfig});
+    const runtime = await setupRuntime({actionRoot:fileURLToPath(new URL('../', import.meta.url)), tempRoot:root, repository, provider:'openrouter', model:'example/model', useRunnerNpmConfig});
     const invocation = JSON.parse(await readFile(join(runtime.root, 'install', 'npm-invocation.json'), 'utf8'));
     const sandboxInvocation = JSON.parse(await readFile(join(repository, 'sandbox-invocation.json'), 'utf8'));
     return {runtime, invocation, sandboxInvocation};
@@ -131,10 +129,11 @@ test('uses selected runner files only for npm installation', async t => {
   const {root, install} = await installationFixture(t);
   const userConfig = join(root, 'runner auth.npmrc');
   const ca = join(root, 'runner ca.pem');
-  await writeFile(userConfig, 'registry=https://registry.example.invalid/\n', {mode:0o600});
   await writeFile(ca, '', {mode:0o600});
   process.env.NPM_CONFIG_USERCONFIG = userConfig;
   process.env.NODE_EXTRA_CA_CERTS = ca;
+  await assert.rejects(install(true), {code: 'ENOENT', path: userConfig});
+  await writeFile(userConfig, 'registry=https://registry.example.invalid/\n', {mode:0o600});
   const {runtime, invocation, sandboxInvocation} = await install(true);
   assert.ok(invocation.args.includes(`--userconfig=${userConfig}`));
   assert.ok(!invocation.args.includes('--registry=https://registry.npmjs.org/'));
@@ -144,12 +143,6 @@ test('uses selected runner files only for npm installation', async t => {
     assert.equal(env.NODE_EXTRA_CA_CERTS, undefined);
   }
   await cleanupRuntime(runtime.root, root);
-});
-
-test('an invalid selected npm config fails before npm can fall back to its default registry', async t => {
-  const {root, install} = await installationFixture(t);
-  process.env.NPM_CONFIG_USERCONFIG = join(root, 'missing.npmrc');
-  await assert.rejects(install(true), /ENOENT.*missing\.npmrc/);
 });
 
 test('a failed CLI installation reports both npm streams and removes its partial runtime', async t => {

@@ -54782,7 +54782,7 @@ async function runnerConfigurationFile(name) {
   if (path6 === void 0) return void 0;
   if (!(0, import_node_path4.isAbsolute)(path6)) throw new Error(`${name} must be an absolute path.`);
   const file = await regularFile(path6);
-  await (0, import_promises3.access)(file, import_node_fs.default.constants.R_OK);
+  await import_node_fs.default.promises.access(file, import_node_fs.default.constants.R_OK);
   return file;
 }
 function captureRunnerPath(value = process.env.PATH ?? "/usr/bin:/bin", cwd = process.cwd()) {
@@ -81154,7 +81154,7 @@ var metadata = {
     }
   }
 };
-var access3 = {
+var access2 = {
   parameterPath: ["options", "access"],
   mapper: {
     serializedName: "x-ms-blob-public-access",
@@ -83104,7 +83104,7 @@ var createOperationSpec = {
     requestId,
     accept1,
     metadata,
-    access3,
+    access2,
     defaultEncryptionScope,
     preventEncryptionScopeOverride
   ],
@@ -83251,7 +83251,7 @@ var setAccessPolicyOperationSpec = {
     accept,
     version2,
     requestId,
-    access3,
+    access2,
     leaseId,
     ifModifiedSince,
     ifUnmodifiedSince
