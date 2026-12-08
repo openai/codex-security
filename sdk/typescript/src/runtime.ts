@@ -1398,6 +1398,7 @@ export async function validateDirectoryLinks(
 ): Promise<void> {
   const directories = [dirname(requested)];
   const visited = new Set<string>();
+  const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   while (directories.length > 0) {
     let directory = directories.pop()!;
     while (dirname(directory) !== directory && !visited.has(directory)) {
@@ -1410,11 +1411,16 @@ export async function validateDirectoryLinks(
       if (entry && trustedAncestry && process.platform !== "win32")
         requireTrustedOutputAncestor(entry, directory);
       if (entry?.isSymbolicLink()) {
-        const parent = await realpath(
-          await resolveParentTraversal(dirname(directory)),
+        const parent = utf8.decode(
+          await realpath(await resolveParentTraversal(dirname(directory)), {
+            encoding: "buffer",
+          }),
         );
         validateLocation(join(parent, basename(directory)));
-        directories.push(resolveTargetPath(await readlink(directory), parent));
+        const target = utf8.decode(
+          await readlink(directory, { encoding: "buffer" }),
+        );
+        directories.push(resolveTargetPath(target, parent));
       }
       directory = dirname(directory);
     }

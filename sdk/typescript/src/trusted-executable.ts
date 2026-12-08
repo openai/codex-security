@@ -41,6 +41,10 @@ const campaignScope = new AsyncLocalStorage<{
   ) => ToolPathView;
 }>();
 
+export function protectedExecutableRoots(): readonly string[] {
+  return campaignScope.getStore()?.roots ?? [];
+}
+
 function canonicalRoot(root: string): Promise<string> {
   return realpath(root).catch(() => resolve(root));
 }
@@ -66,10 +70,6 @@ async function campaignPathHelper() {
   if (typeof project !== "function")
     throw new Error("The bundled plugin is missing campaign tool lookup.");
   return project;
-}
-
-export function protectedExecutableRoots(): readonly string[] {
-  return campaignScope.getStore()?.roots ?? [];
 }
 
 /** Include every selected source when a campaign launches tools from a new checkout. */

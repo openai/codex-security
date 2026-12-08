@@ -177,6 +177,7 @@ import {
 import { validateInspectorProjectMapping } from "./inspector-findings.js";
 import {
   listLocalFindingPublications,
+  resolveLocalImportCheckout,
   readLocalImportHistory,
   selectLocalExternalFindings,
   readLocalExternalFindings,
@@ -5059,21 +5060,13 @@ export async function main(
             sourceRepositoryUrl,
           } = selected;
           const cwd = dependencies.currentDirectory();
-          const requested = resolveInputPath(repository, cwd);
-          const checkout = await realpath(
-            await resolveParentTraversal(requested),
+          const { protectedRoot } = await resolveLocalImportCheckout(
+            resolveInputPath(repository, cwd),
+            { cwd, environment: dependencies.environment },
           );
-          const roots = [
-            checkout,
-            ...(await commandGitProtectionRoots(
-              checkout,
-              dependencies.environment,
-              undefined,
-              { cwd, requestedPaths: [resolve(requested)] },
-            )),
-          ];
-          const capture = await withProtectedExecutableRoots(roots, async () =>
-            definition.run({ ...context, options: selected }),
+          const capture = await withProtectedExecutableRoots(
+            protectedRoot,
+            async () => definition.run({ ...context, options: selected }),
           );
           if (exitCode !== 0 || capture === undefined) return capture;
           const rows =
@@ -5092,7 +5085,7 @@ export async function main(
             };
           }
           // Run the same file reader over a private capture, outside the checkout.
-          const directory = await createIsolatedRuntimeHome(roots);
+          const directory = await createIsolatedRuntimeHome(protectedRoot);
           try {
             const file = join(directory, "report.json");
             await writeFile(file, JSON.stringify(capture), {
