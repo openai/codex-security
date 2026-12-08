@@ -26,14 +26,7 @@ const fields = [
 ] as const;
 export interface ThreatModelRenderInput {
   threatModel: unknown;
-  provenance?: {
-    source?: string;
-    scanId?: string;
-    target?: string;
-    baseRevision?: string;
-    revision?: string;
-    snapshotDigest?: string;
-    status?: string;
+  provenance?: Partial<Record<(typeof fields)[number][0], string>> & {
     provisional?: boolean;
     scanScope?: {
       includePaths: readonly string[];

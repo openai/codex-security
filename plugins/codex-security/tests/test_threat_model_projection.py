@@ -59,23 +59,6 @@ class ThreatModelProjectionTest(ScanFixtureTestCase):
         self.assertEqual(description["provenance"]["snapshotDigest"], snapshot_digest)
         self.assertIsNone(description["path"])
 
-    def test_saved_diff_threat_model_keeps_the_comparison_base_and_head(self) -> None:
-        scan = self.manifest["scan"]
-        scan["threatModel"] = {"summary": "Queue boundaries."}
-        target = scan["target"]
-        target.pop("revision")
-        base, head = "a" * 40, "b" * 40
-        target.update(kind="git_diff", baseRevision=base, headRevision=head)
-        self.write_sealed_scan()
-
-        export = FINALIZER.build_threat_model_export(self.scan_dir)
-        self.assertEqual((self.scan_dir / "threatmodel.md").read_bytes(), export)
-        self.assertIn(f"- Diff base: {base}".encode(), export.splitlines())
-        self.assertIn(f"- Revision: {head}".encode(), export.splitlines())
-        provenance = FINALIZER.describe_threat_model(self.scan_dir)["provenance"]
-        self.assertEqual(provenance["baseRevision"], base)
-        self.assertEqual(provenance["revision"], head)
-
     def test_rejects_blank_markdown_before_sealing(self):
         self.manifest["scan"]["threatModel"] = {"format": "markdown", "content": " \n\t"}
         self.write_scan()
@@ -208,13 +191,27 @@ class ThreatModelProjectionTest(ScanFixtureTestCase):
         self.assertEqual((self.scan_dir / "scan-manifest.json").read_bytes(), before)
         self.assertFalse((self.scan_dir / "threatmodel.md").exists())
 
-    def test_finalization_preserves_markdown_summary_and_embeds_it_in_report(self) -> None:
+    def test_finalization_preserves_diff_summary_and_revisions(self) -> None:
         body = "# Existing threat model\n\n## Assumptions\n\nPrivate inputs stay isolated.\n"
+        scan = self.manifest["scan"]
         model = {"summary": body}
-        self.manifest["scan"]["threatModel"] = model
+        scan["threatModel"] = model
+        scan["target"].pop("revision")
+        scan["target"].update(kind="git_diff", baseRevision="base", headRevision="head")
         self.write_sealed_scan()
         self.assertEqual(self.read_json("scan-manifest.json")["scan"]["threatModel"], model)
-        self.assertIn(body, (self.scan_dir / "threatmodel.md").read_text(encoding="utf-8"))
+        path = self.scan_dir / "threatmodel.md"
+        document = path.read_bytes()
+        self.assertIn(body.encode(), document)
+        self.assertIn(b"- Diff base: base\n- Revision: head\n", document)
+        path.write_bytes(document.replace(b"- Diff base: base\n", b""))
+        description = FINALIZER.describe_threat_model(self.scan_dir)
+        self.assertEqual(description["path"], str(path))
+        self.assertEqual(description["provenance"]["baseRevision"], "base")
+        self.assertEqual(description["provenance"]["revision"], "head")
+        self.assertEqual(FINALIZER.build_threat_model_export(self.scan_dir), document)
+        path.write_bytes(document.replace(b"Diff base: base", b"Diff base: other"))
+        self.assertIsNone(FINALIZER.describe_threat_model(self.scan_dir)["path"])
         report = (self.scan_dir / "report.md").read_text(encoding="utf-8")
         self.assertIn("Private inputs stay isolated.", report)
         self.assertIn("Existing threat model", report)

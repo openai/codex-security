@@ -186,17 +186,20 @@ def threat_model_provenance(manifest: dict[str, Any]) -> dict[str, Any]:
     status = scan.get("status")
     if status == "completed" and not manifest_is_sealed(scan):
         status = "draft"
-    return {
+    provenance = {
         "source": "scan",
         "scanId": scan.get("id"),
         "target": target.get("displayName"),
         "revision": target.get("revision") or target.get("headRevision"),
-        **({"baseRevision": target["baseRevision"]} if target.get("baseRevision") else {}),
         "snapshotDigest": target.get("snapshotDigest"),
         "scanScope": scan.get("scope"),
         "status": status,
         "provisional": status != "completed",
     }
+    if target.get("kind") == "git_diff" and target.get("baseRevision"):
+        provenance["baseRevision"] = target["baseRevision"]
+        provenance["revision"] = target.get("headRevision") or target.get("revision")
+    return provenance
 
 
 def _render_threat_model(model: dict[str, Any], provenance: dict[str, Any]) -> bytes:
@@ -206,35 +209,32 @@ def _render_threat_model(model: dict[str, Any], provenance: dict[str, Any]) -> b
         raise ContractError(f"threat model projection failed: {exc}") from exc
 
 
+def _sealed_artifact_paths(scan: dict[str, Any]) -> set[str]:
+    return {
+        _require_portable_relative_path(artifact["path"], "sealed artifact path")
+        for artifact in scan["artifacts"]
+    }
+
+
 def _read_saved_threat_model(
     scan_dir: Path, *, validate_seal: bool = True, schema_dir: Path | None = None
 ) -> tuple[dict[str, Any], bytes] | None:
     """Read canonical content first; old documents are a read-only compatibility path."""
     scan_dir = _require_scan_directory(scan_dir)
-    saved_provenance: dict[str, Any] | None = None
+    provenance: dict[str, Any] | None = None
     sealed_artifact_paths: set[str] | None = None
-    scan_manifest_path = scan_dir / "scan-manifest.json"
-    filename = (
-        "scan-manifest.json"
-        if scan_manifest_path.exists() or scan_manifest_path.is_symlink()
-        else "policy-draft.json"
-    )
-    manifest_path = scan_dir / filename
-    if manifest_path.exists() or manifest_path.is_symlink():
+    manifest_path = scan_dir / "scan-manifest.json"
+    is_scan = manifest_path.exists() or manifest_path.is_symlink()
+    if not is_scan:
+        manifest_path = scan_dir / "policy-draft.json"
+    if is_scan or manifest_path.exists() or manifest_path.is_symlink():
+        filename = manifest_path.name
         manifest = _read_scan_local_json(scan_dir, filename, filename)
-        scan = (
-            _require_dict(manifest, "scan", "manifest")
-            if filename == "scan-manifest.json"
-            else manifest
-        )
-        if validate_seal and filename == "scan-manifest.json" and manifest_is_sealed(scan):
+        scan = _require_dict(manifest, "scan", "manifest") if is_scan else manifest
+        if validate_seal and is_scan and manifest_is_sealed(scan):
             if "threatModel" not in scan:
                 _validate_manifest(manifest)
-                recorded_paths = {
-                    _require_portable_relative_path(artifact["path"], "sealed artifact path")
-                    for artifact in scan["artifacts"]
-                }
-                if recorded_paths.isdisjoint(_LEGACY_THREAT_MODEL_PATHS):
+                if _sealed_artifact_paths(scan).isdisjoint(_LEGACY_THREAT_MODEL_PATHS):
                     validate_against_schema(
                         manifest,
                         (schema_dir or Path(__file__).resolve().parent.parent / "schemas")
@@ -243,36 +243,29 @@ def _read_saved_threat_model(
                     return None
             manifest, _, _, _ = _read_sealed_scan(scan_dir, schema_dir, "threat model export")
             scan = manifest["scan"]
-            sealed_artifact_paths = {
-                _require_portable_relative_path(artifact["path"], "sealed artifact path")
-                for artifact in scan["artifacts"]
-            }
+            sealed_artifact_paths = _sealed_artifact_paths(scan)
         provenance = threat_model_provenance(manifest)
-        saved_provenance = provenance
         if "threatModel" in scan:
-            model = _require_dict(
-                scan,
-                "threatModel",
-                "manifest.scan" if filename == "scan-manifest.json" else "policy draft",
-            )
+            context = "manifest.scan" if is_scan else "policy draft"
+            model = _require_dict(scan, "threatModel", context)
             contents = _render_threat_model(model, provenance)
-            path = scan_dir / "threatmodel.md"
             current_path = None
             try:
                 descriptor = open_scan_local_file_descriptor(
                     scan_dir, "threatmodel.md", "Saved threat model"
                 )
                 with os.fdopen(descriptor, "rb") as handle:
-                    if handle.read() == contents:
-                        current_path = str(path)
+                    saved = handle.read()
+                # Older diff documents omitted only the base line. Compare the entire projection.
+                if saved == contents or (
+                    "baseRevision" in provenance
+                    and saved == _render_threat_model(model, provenance | {"baseRevision": None})
+                ):
+                    current_path = str(scan_dir / "threatmodel.md")
             except (ContractError, OSError):
                 # An unavailable projection does not invalidate the canonical model.
                 pass
-            return {
-                "threatModel": model,
-                "provenance": provenance,
-                "path": current_path,
-            }, contents
+            return {"threatModel": model, "provenance": provenance, "path": current_path}, contents
     for filename in _LEGACY_THREAT_MODEL_PATHS:
         if sealed_artifact_paths is not None and filename not in sealed_artifact_paths:
             continue
@@ -295,7 +288,7 @@ def _read_saved_threat_model(
         if body.strip():
             return {
                 "threatModel": {"format": "markdown", "content": body},
-                "provenance": saved_provenance
+                "provenance": provenance
                 or {"source": filename, "status": "unknown", "provisional": True},
                 "path": str(path),
             }, contents
@@ -2697,10 +2690,7 @@ def _supplementary_artifact_refs(scan: dict[str, Any], coverage: dict[str, Any])
 
 
 def _validate_sealed_coverage_receipts(scan: dict[str, Any], coverage: dict[str, Any]) -> None:
-    artifact_paths = {
-        _require_portable_relative_path(artifact["path"], "sealed artifact path")
-        for artifact in scan["artifacts"]
-    }
+    artifact_paths = _sealed_artifact_paths(scan)
     for ref, context in _supplementary_artifact_refs(scan, coverage).items():
         if ref not in artifact_paths:
             raise ContractError(f"{context} is missing from sealed artifacts: {ref}")
