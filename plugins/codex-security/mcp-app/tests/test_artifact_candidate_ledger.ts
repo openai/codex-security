@@ -249,6 +249,10 @@ test("corrupt ledger input prevents replacement", async () => {
   for (const [input, expected] of [
     [jsonLines([eligible, eligible]), /repeats candidate a/],
     [jsonLines([eligible]) + "{bad\n", /row 2 is not valid JSON/],
+    [
+      Buffer.from(jsonLines([{ ...eligible, summary: "\xff" }]), "latin1"),
+      /utf-8/iu,
+    ],
   ] as const) {
     await writeFile(ledger, input);
     await assert.rejects(
@@ -257,7 +261,7 @@ test("corrupt ledger input prevents replacement", async () => {
       }),
       expected,
     );
-    assert.equal(await readFile(ledger, "utf8"), input);
+    assert.deepEqual(await readFile(ledger), Buffer.from(input));
   }
 });
 

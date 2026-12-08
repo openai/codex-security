@@ -1,4 +1,5 @@
 import type { JsonObject } from "./types.js";
+import { decodeUtf8 } from "./helpers/utf8.js";
 import { normalizedScanRelativePath } from "./contract-values.js";
 import {
   coverageReceiptComponents,
@@ -16,9 +17,9 @@ import type { RunArtifactWorkbench } from "./artifact-context.js";
 import {
   artifactDestination,
   artifactSourcePath,
+  readArtifactBytes,
+  readArtifactBytesWithMetadata,
   readArtifactJsonObject,
-  readArtifactText,
-  readArtifactTextWithMetadata,
   replaceArtifactJson,
 } from "./artifact-io.js";
 import { artifactSchemaDocuments } from "./artifact-contracts.js";
@@ -569,8 +570,8 @@ export async function saveScanDraftCheckpoint(
     "scan checkpoint",
   );
   try {
-    const existing = await fs.readFile(destination, "utf8");
-    if (existing !== contents)
+    const existing = await fs.readFile(destination);
+    if (!existing.equals(Buffer.from(contents)))
       throw new Error(
         "scan checkpoint: existing content does not match its digest.",
       );
@@ -593,12 +594,17 @@ export async function hasScanDraftCheckpoint(
   context: ArtifactContext,
   input: JsonObject,
 ): Promise<boolean> {
-  const saved = await readOptionalArtifactTextWithMetadata(context, [
+  const saved = await readOptionalArtifactBytesWithMetadata(context, [
     "checkpoints",
     scanDraftCheckpointName(input),
   ]);
   const { handoffClaimToken: _claim, ...snapshot } = input;
-  if (saved?.contents === JSON.stringify(snapshot, null, 2) + "\n") return true;
+  if (
+    saved?.contents.equals(
+      Buffer.from(JSON.stringify(snapshot, null, 2) + "\n"),
+    )
+  )
+    return true;
   const includePaths = context.includePaths ?? [context.scope || "."];
   if (includePaths.includes(".") && !context.excludePaths?.length) return false;
   // Older writers checkpointed inherited findings before applying the bound scope.
@@ -2011,7 +2017,7 @@ async function readCheckpointHead(
       `scan checkpoint: ${kind} checkpoint head is not a safe file.`,
     );
   const label = `${kind} scan checkpoint head`;
-  const saved = await readArtifactTextWithMetadata(
+  const saved = await readArtifactBytesWithMetadata(
     context,
     ["checkpoint-head.json"],
     label,
@@ -2085,7 +2091,7 @@ async function readSavedCheckpoints(
     }
     const label = `${kind} scan checkpoint`;
     const draft = parseJsonObject(
-      await readArtifactText(context, ["checkpoints", entry.name], label),
+      await readArtifactBytes(context, ["checkpoints", entry.name], label),
       label,
     );
     let input: ScanDraftInput;
@@ -2138,7 +2144,7 @@ async function readPreviousScanDraft(
   context: ArtifactContext,
 ): Promise<{ input?: ScanDraftInput; digest: string; modifiedMs: number }> {
   if (context.layout === "worker") {
-    const saved = await readOptionalArtifactTextWithMetadata(context, [
+    const saved = await readOptionalArtifactBytesWithMetadata(context, [
       "result.json",
     ]);
     let input: ScanDraftInput | undefined;
@@ -2207,7 +2213,7 @@ async function readPreviousScanDocuments(context: ArtifactContext) {
     "coverage.json",
   ] as const;
   const saved = await Promise.all(
-    names.map((name) => readOptionalArtifactTextWithMetadata(context, [name])),
+    names.map((name) => readOptionalArtifactBytesWithMetadata(context, [name])),
   );
   const contents = saved.map((record) => record?.contents);
   return {
@@ -2299,7 +2305,7 @@ async function readArchivedWorkerCheckpoints(
     if (head) {
       checkpointHead = parsePersistedScanDraft(
         parseJsonObject(
-          await readArtifactText(
+          await readArtifactBytes(
             attemptContext,
             ["checkpoints", head.checkpoint],
             "archived scan checkpoint head",
@@ -2316,7 +2322,7 @@ async function readArchivedWorkerCheckpoints(
       if (!resultMetadata.isFile()) {
         throw new Error("scan checkpoint: archived result is not a safe file.");
       }
-      const saved = await readArtifactTextWithMetadata(
+      const saved = await readArtifactBytesWithMetadata(
         attemptContext,
         ["result.json"],
         "archived scan result",
@@ -2426,12 +2432,12 @@ async function lstatIfExists(
   }
 }
 
-async function readOptionalArtifactTextWithMetadata(
+async function readOptionalArtifactBytesWithMetadata(
   context: ArtifactContext,
   components: readonly string[],
-): Promise<{ contents: string; modifiedMs: number } | undefined> {
+): Promise<{ contents: Buffer; modifiedMs: number } | undefined> {
   try {
-    return await readArtifactTextWithMetadata(
+    return await readArtifactBytesWithMetadata(
       context,
       components,
       "previous scan draft",
@@ -2448,10 +2454,10 @@ async function readOptionalArtifactTextWithMetadata(
   }
 }
 
-function parseJsonObject(contents: string, label: string): JsonObject {
+function parseJsonObject(contents: Buffer, label: string): JsonObject {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(contents);
+    parsed = JSON.parse(decodeUtf8(contents));
   } catch {
     throw new Error(`${label}: stored JSON is malformed.`);
   }
@@ -2459,7 +2465,7 @@ function parseJsonObject(contents: string, label: string): JsonObject {
 }
 
 function draftDigest(
-  documents: ReadonlyArray<readonly [string, string | undefined]>,
+  documents: ReadonlyArray<readonly [string, Buffer | undefined]>,
 ): string {
   const digest = createHash("sha256");
   for (const [name, contents] of documents) {
@@ -3396,7 +3402,7 @@ async function readExistingHardeningPortfolio(
 ): Promise<{ portfolioPath: "hardening/hardening.md" } | undefined> {
   const label = "scan draft hardening portfolio";
   try {
-    await readArtifactText(context, ["hardening", "hardening.md"], label);
+    await readArtifactBytes(context, ["hardening", "hardening.md"], label);
   } catch (error) {
     if (
       error instanceof Error &&

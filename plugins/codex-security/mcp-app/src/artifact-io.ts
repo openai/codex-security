@@ -1,4 +1,5 @@
 import { canonicalDirectory } from "./artifact-context.js";
+import { decodeUtf8 } from "./helpers/utf8.js";
 import type { ZodType, ZodError } from "zod/v4";
 import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
@@ -41,14 +42,14 @@ export interface ArtifactPage {
 /**
  * Components are fixed, internal operation constants, not model-facing paths.
  */
-export async function readArtifactText(
+export async function readArtifactBytes(
   context: ArtifactContext,
   components: readonly string[],
   label: string,
-): Promise<string> {
+): Promise<Buffer> {
   const canonical = await artifactSourcePath(context, components, label);
   try {
-    return await fs.readFile(canonical, "utf8");
+    return await fs.readFile(canonical);
   } catch (error) {
     throw new Error(
       `${label}: the requested artifact cannot be read: ${error instanceof Error ? error.message : String(error)}`,
@@ -57,16 +58,16 @@ export async function readArtifactText(
   }
 }
 
-export async function readArtifactTextWithMetadata(
+export async function readArtifactBytesWithMetadata(
   context: ArtifactContext,
   components: readonly string[],
   label: string,
-): Promise<{ contents: string; modifiedMs: number }> {
+): Promise<{ contents: Buffer; modifiedMs: number }> {
   const canonical = await artifactSourcePath(context, components, label);
   try {
     const handle = await fs.open(canonical, "r");
     try {
-      const contents = await handle.readFile("utf8");
+      const contents = await handle.readFile();
       const metadata = await handle.stat();
       return { contents, modifiedMs: Number(metadata.mtimeMs) };
     } finally {
@@ -117,10 +118,10 @@ export async function readArtifactJsonObject(
   components: readonly string[],
   label: string,
 ): Promise<Record<string, unknown>> {
-  const source = await readArtifactText(context, components, label);
+  const source = await readArtifactBytes(context, components, label);
   let value: unknown;
   try {
-    value = JSON.parse(source);
+    value = JSON.parse(decodeUtf8(source));
   } catch {
     throw new Error(label + ": stored JSON is malformed.");
   }
@@ -136,7 +137,9 @@ export async function readArtifactJsonl<Row>(
   label: string,
   rowSchema: ZodType<Row>,
 ): Promise<Row[]> {
-  const source = await readArtifactText(context, components, label);
+  const source = decodeUtf8(
+    await readArtifactBytes(context, components, label),
+  );
   const rows: Row[] = [];
   for (const [index, line] of source.split(/\r?\n/u).entries()) {
     if (!line.trim()) continue;

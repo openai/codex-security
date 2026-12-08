@@ -178,8 +178,8 @@ test(async function testSafeJsonAndJsonl() {
     try {
       await chmod(destination, 0o000);
       for (const read of [
-        io.readArtifactText,
-        io.readArtifactTextWithMetadata,
+        io.readArtifactBytes,
+        io.readArtifactBytesWithMetadata,
       ]) {
         await assert.rejects(
           read(context, components, "discovery_candidates"),
