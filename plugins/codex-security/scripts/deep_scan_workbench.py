@@ -16,7 +16,11 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import workbench_saved_results as saved_results
 from deep_scan_config import MAX_TIME_HOURS, resolve_deep_scan_setup
-from finalize_scan_contract import ContractError, open_scan_local_file_descriptor
+from finalize_scan_contract import (
+    ContractError,
+    _read_scan_local_json,
+    open_scan_local_file_descriptor,
+)
 from workbench.handoff import require_current_continuation, require_tokenless_scan_owner
 from workbench.storage import (
     archived_deep_path,
@@ -1030,13 +1034,12 @@ def coordinator_lease_is_live(
         )
     heartbeat_time = _parse_timestamp(str(run["updated_at"]))
     heartbeat_path = (
-        Path(scan["scan_dir"])
-        / "artifacts"
-        / "deep_discovery"
-        / f"coordinator-heartbeat-{run['coordinator_generation']}.json"
+        f"artifacts/deep_discovery/coordinator-heartbeat-{run['coordinator_generation']}.json"
     )
     try:
-        heartbeat = json.loads(heartbeat_path.read_text(encoding="utf-8"))
+        heartbeat = _read_scan_local_json(
+            Path(scan["scan_dir"]), heartbeat_path, "Coordinator heartbeat"
+        )
         if heartbeat["coordinatorGeneration"] == run["coordinator_generation"]:
             heartbeat_time = max(heartbeat_time, _parse_timestamp(heartbeat["updatedAt"]))
     except (OSError, KeyError, TypeError, ValueError):
@@ -1191,13 +1194,17 @@ def recover_candidate_ledger_publication(connection: sqlite3.Connection, scan_id
     """Reconcile ledger backups with reducer snapshots after an interrupted publication."""
     scan = dependencies().require_scan(connection, scan_id)
     ledger = Path(scan["scan_dir"]) / "artifacts" / "02_discovery" / "candidate_ledger.jsonl"
-    backups = sorted(
-        ledger.parent.glob(f".{ledger.name}.*.backup"),
-        key=lambda backup: backup.stat().st_mtime_ns,
-        reverse=True,
-    )
-    if not ledger.exists() and not backups:
+    if not ledger.parent.exists():
         return
+    deep_scan_path(scan, str(ledger.parent), "Candidate ledger directory", kind="directory")
+    backups = list(ledger.parent.glob(f".{ledger.name}.*.backup"))
+    if os.path.lexists(ledger):
+        deep_scan_path(scan, str(ledger), "Candidate ledger", kind="file")
+    elif not backups:
+        return
+    for backup in backups:
+        deep_scan_path(scan, str(backup), "Candidate ledger backup", kind="file")
+    backups.sort(key=lambda backup: backup.stat().st_mtime_ns, reverse=True)
     reducers = connection.execute(
         """
         SELECT status, artifact_dir
@@ -1212,6 +1219,7 @@ def recover_candidate_ledger_publication(connection: sqlite3.Connection, scan_id
         snapshot = Path(reducer["artifact_dir"]) / "canonical" / ledger.name
         if not snapshot.exists():
             continue
+        deep_scan_path(scan, str(snapshot), "Candidate ledger snapshot", kind="file")
         published = publication_matches_snapshot(ledger, snapshot)
         interrupted = reducer["status"] != "succeeded"
         if not published and not (interrupted and backups and not ledger.exists()):
