@@ -339,7 +339,7 @@ export async function scanRolloutSessions(
     executionThreadIds?: readonly string[];
     workerReceipts?: { directory: string; scanId: string };
   },
-): Promise<ScanRolloutSession[]> {
+) {
   const registered = new Set([
     options.rootThreadId,
     ...(options.executionThreadIds ?? []),
@@ -421,23 +421,26 @@ export async function scanRolloutSessions(
       ? { match, events }
       : null;
   }
-  return sessions.map(([{ threadId, parentThreadId }]) => ({
-    attribution: registered.has(threadId) ? "recorded" : "inferred",
-    threadId,
-    parentThreadId:
-      parentThreadId &&
-      (registered.has(parentThreadId) || byId.has(parentThreadId))
-        ? parentThreadId
-        : null,
-    async *events() {
-      const selected = await capture(threadId);
-      if (!selected) return;
-      const match = newTurnMatch();
-      yield* selected.events(match);
-      if (!isDeepStrictEqual(match, selected.match))
-        throw new CodexSecurityError(
-          "The selected rollout turn changed before export.",
-        );
-    },
-  }));
+  const available = sessions.map<ScanRolloutSession>(
+    ([{ threadId, parentThreadId }]) => ({
+      attribution: registered.has(threadId) ? "recorded" : "inferred",
+      threadId,
+      parentThreadId:
+        parentThreadId &&
+        (registered.has(parentThreadId) || byId.has(parentThreadId))
+          ? parentThreadId
+          : null,
+      async *events() {
+        const selected = await capture(threadId);
+        if (!selected) return;
+        const match = newTurnMatch();
+        yield* selected.events(match);
+        if (!isDeepStrictEqual(match, selected.match))
+          throw new CodexSecurityError(
+            "The selected rollout turn changed before export.",
+          );
+      },
+    }),
+  );
+  return { rootThreadIds: [...registered], sessions: available };
 }
