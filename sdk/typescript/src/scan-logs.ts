@@ -248,7 +248,10 @@ export async function readScanLogs(options: ScanLogOptions) {
   }
   const events: Record<string, unknown>[] = [];
   const logStart =
-    sessionStartedAt(options.logCompletedAt) === null ? null : recordedStart;
+    options.completedAt === null ||
+    sessionStartedAt(options.logCompletedAt) !== null
+      ? recordedStart
+      : null;
   // A scan can begin and finish inside a turn. Keep both boundary turns.
   for (const session of sessions) {
     let firstTurn: number | undefined;
