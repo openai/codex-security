@@ -44,6 +44,7 @@ import workbench_saved_results as saved_results
 import workbench_scan_history as scan_history
 import workbench_scan_usage as scan_usage
 from finalize_scan_contract import (
+    EXPORT_PATHS,
     PRODUCER_NAME,
     ContractError,
     RecoverableContractError,
@@ -2719,14 +2720,13 @@ def scan_result(
         (scan["id"],),
     )
     scan_dir = Path(scan["scan_dir"])
-    paths = {row["kind"]: row["path"] for row in artifact_rows if row["kind"] in ARTIFACTS}
-    paths["sarifReport"] = scan_dir / "exports" / "results.sarif"
+    paths = {kind: Path(path) for kind, path in artifact_rows if kind in ARTIFACTS}
+    paths["sarifReport"] = scan_dir / EXPORT_PATHS["sarif"]
     artifacts = {}
     for kind, candidate in paths.items():
         try:
-            relative = Path(candidate).relative_to(scan_dir)
-            path = artifact_path(scan_dir, str(relative), required=False)
-        except (OSError, RuntimeError, SystemExit, ValueError):
+            path = artifact_path(scan_dir, str(candidate.relative_to(scan_dir)), required=False)
+        except (OSError, SystemExit, ValueError):
             continue
         if path is not None:
             artifacts[kind] = str(path)

@@ -16,6 +16,7 @@ from typing import Any
 # Some plugin hosts launch Python with safe-path isolation enabled.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from finalize_scan_contract import (
+    EXPORT_PATHS,
     ContractError,
     SealedArtifactError,
     build_threat_model_export,
@@ -357,12 +358,10 @@ def export_findings(
             write_sarif_projection(scan_dir)
         except ContractError as exc:
             raise SystemExit(str(exc)) from exc
-        path = db.artifact_path(scan_dir, "exports/results.sarif", required=True)
+        path = db.artifact_path(scan_dir, EXPORT_PATHS["sarif"], required=True)
     else:
         path = write_csv_export(db, connection, scan, findings_document)
     del findings_document
-    if path is None:
-        raise SystemExit(f"Could not export Codex Security findings as {args.format.upper()}.")
     return {
         "export": {"format": args.format, "path": str(path)},
         "scan": db.scan_result(connection, scan),
@@ -400,7 +399,7 @@ def write_csv_export(
         values["path"] = row["relative_path"]
         values["candidate_id"] = candidate_ids_by_occurrence.get(row["occurrence_id"])
         writer.writerow(csv_cell(values[column]) for column in columns)
-    relative = "exports/findings.csv"
+    relative = EXPORT_PATHS["csv"]
     try:
         write_export_output(
             scan_dir,

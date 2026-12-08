@@ -516,6 +516,35 @@ def test_export_validation_checks_binding_without_writing_or_pinning_legacy_arti
 
 
 @pytest.mark.cross_platform
+@pytest.mark.parametrize(
+    ("probe", "kind"), [("resolve", "sarifReport"), ("is_file", "markdownReport")]
+)
+def test_get_scan_omits_only_inaccessible_artifacts(tmp_path, monkeypatch, probe, kind):
+    state, target, scan_id, directory = empty_target_scan(tmp_path)
+    write_completed_contract(directory, scan_id, target)
+    scan_command(state, "complete-scan", scan_id)
+    read = partial(call_workbench, state, "get-scan", "--scan-id", scan_id)
+    before = read()["scan"]
+    available = before["artifacts"].copy()
+    blocked = Path(available.pop(kind))
+    original = getattr(Path, probe)
+
+    def deny(path, *args, **kwargs):
+        if path == blocked:
+            raise PermissionError("artifact access denied")
+        return original(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, probe, deny)
+        assert read()["scan"] == {
+            **before,
+            "artifacts": available,
+            "reportAvailable": "markdownReport" in available,
+        }
+    assert read()["scan"] == before
+
+
+@pytest.mark.cross_platform
 def test_completed_findings_export_inside_scan_directory(tmp_path: Path) -> None:
     state_dir, target = empty_target_paths(tmp_path)
     source = target / "src/extract.py"
