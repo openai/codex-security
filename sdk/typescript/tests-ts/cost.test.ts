@@ -812,7 +812,7 @@ describe("live scan cost tracking", () => {
     const limitAt = "2026-07-26T12:01:00.000Z";
     const tokensAt = "2026-07-26T12:02:00.000Z";
     const later = "2026-07-26T12:03:00.000Z";
-    const limit = (timestamp: string, usedPercent: number | null) => ({
+    const limit = (timestamp: string, usedPercent: number) => ({
       type: "event_msg",
       timestamp,
       payload: {
@@ -820,10 +820,7 @@ describe("live scan cost tracking", () => {
         info: null,
         rate_limits: {
           limit_id: "codex",
-          secondary:
-            usedPercent === null
-              ? null
-              : { used_percent: usedPercent, window_minutes: 10_080 },
+          secondary: { used_percent: usedPercent, window_minutes: 10_080 },
         },
       },
     });
@@ -852,11 +849,13 @@ describe("live scan cost tracking", () => {
         "response",
         ownedSdkUsage,
       );
+      const tokens = legacyUsageRecord(ownedSdkUsage);
+      Object.assign(tokens.payload, { rate_limits: {} });
       await appendRecords(path, [
         { ...receipt, timestamp: tokensAt },
         { ...receipt, timestamp: later },
         limit(older, 3),
-        limit(later, null),
+        { ...tokens, timestamp: later },
       ]);
       expect((await tracker.refresh()).usage).toEqual(ownedSdkUsage);
       await tracker.refresh();

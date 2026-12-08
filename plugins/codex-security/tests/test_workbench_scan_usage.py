@@ -1263,8 +1263,10 @@ def test_completion_preserves_large_legacy_cost(scan, delayed_cache_counts: bool
     ["complete", "missing-worker", "missing-turn", "unavailable", "unavailable-turn"],
 )
 def test_completion_reconciles_supplied_usage_with_native_evidence(scan, native_state: str) -> None:
-    counted = scan.started_at
-    events = [_token_event(counted, 15, 6), _allowance_event(counted, 6)]
+    counted = scan.started_at + timedelta(microseconds=1)
+    tokens = _token_event(counted, 15, 6)
+    tokens["payload"]["rate_limits"] = {"primary": None, "secondary": None}
+    events = [_allowance_event(scan.started_at, 6), tokens]
     if native_state == "missing-turn":
         events.extend(
             _event(counted, "event_msg", {"type": kind, "turn_id": "unmeasured-turn"})
@@ -1314,6 +1316,7 @@ def test_completion_reconciles_supplied_usage_with_native_evidence(scan, native_
     assert datetime.fromisoformat(usage["window"]["startedAt"]) == scan.started_at
     assert datetime.fromisoformat(usage["tokensUpdatedAt"]) == counted
     assert usage["accountRateLimits"][0]["primary"]["usedPercent"] == 6
+    assert usage["accountRateLimits"][0]["observedAt"] == scan.started_at.isoformat()
     assert usage["coverage"] == ("complete" if native_state == "complete" else "partial")
     if native_state == "missing-worker":
         assert usage["missingThreadCount"] == 1
@@ -2306,12 +2309,8 @@ def test_unmeasured_worker_still_contributes_the_latest_owned_account_snapshot(s
             _allowance_event(first + timedelta(days=1), 99),
         ]
     )
-    without_windows = _allowance_event(latest + timedelta(microseconds=1), 0)
-    without_windows["payload"]["rate_limits"]["primary"] = None
     scan.write_rollout(
-        "child",
-        [_allowance_event(latest, 69), _allowance_event(first, 6), without_windows],
-        parent="scan-parent",
+        "child", [_allowance_event(latest, 69), _allowance_event(first, 6)], parent="scan-parent"
     )
     scan.write_rollout("unrelated", [_allowance_event(latest + timedelta(microseconds=1), 100)])
     usage = scan.complete()["scan"]["usage"]
