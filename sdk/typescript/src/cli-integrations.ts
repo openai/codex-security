@@ -279,9 +279,23 @@ export function completeCli(
     return [cliName, ...(cliOptions.aliases ?? [])]
       .map((name) => Completions.register(shell, name))
       .join("\n");
-  const index = Number(process.env["_COMPLETE_INDEX"] ?? words.length - 1);
+  let index = Number(process.env["_COMPLETE_INDEX"] ?? words.length - 1);
   if (!Number.isSafeInteger(index) || index < 0 || index > words.length)
     return "";
+  const [, attachedFlag, attachedValue] =
+    /^(--[\w-]+)=(.*)$/su.exec(words[index] ?? "") ?? [];
+  if (attachedFlag !== undefined && attachedValue !== undefined) {
+    words.splice(index, 1, attachedFlag, attachedValue);
+    index++;
+  } else if (
+    shell === "bash" &&
+    words[index - 1] === "=" &&
+    /^--[\w-]+$/u.test(words[index - 2] ?? "")
+  ) {
+    // Some Bash versions report the equals sign as a separate word.
+    index--;
+    words.splice(index, 1);
+  }
   integrationGroups(cli, cliOptions);
   const commands = Cli.toCommands.get(cli)!;
   // Ask the completion engine which options the current leaf accepts.
@@ -300,7 +314,18 @@ export function completeCli(
       format: z.enum(cliOutputFormats(reportFormat)),
     }),
   });
-  return Completions.format(shell, candidates);
+  if (attachedFlag === undefined) return Completions.format(shell, candidates);
+  // Bash replaces the value after "=". The other callbacks replace the word.
+  const prefix = shell === "bash" ? "" : `${attachedFlag}=`;
+  return Completions.format(
+    shell,
+    candidates
+      // The engine can fall back to subcommands for an unrecognized option.
+      .filter(
+        ({ description, noSpace }) => description === undefined && !noSpace,
+      )
+      .map((candidate) => ({ ...candidate, value: prefix + candidate.value })),
+  );
 }
 
 /** Incur dispatches its built-in writers before schema and version. Serve

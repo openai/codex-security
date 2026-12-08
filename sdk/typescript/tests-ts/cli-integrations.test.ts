@@ -134,6 +134,11 @@ describe("integration command dispatch", () => {
     ["bash", "codex-security scan --mode d --mcp --format=invalid", 3, "deep"],
     ["bash", "cs scan --mode", 3, "standard\vdeep"],
     ["bash", "cs exploitability check --format ht", undefined, "html"],
+    ["zsh", "cs info --format=ya --help", 2, "--format=yaml"],
+    ["bash", "cs info --format=ya", undefined, "yaml"],
+    ["bash", "cs info --format = ya", 4, "yaml"],
+    ["fish", "cs skills add --scope=pro", undefined, "--scope=project"],
+    ["nushell", "cs info --format=js", undefined, '"value":"--format=json"'],
     ["fish", "cs scans sh", undefined, "show\t"],
     ["nushell", "cs sk", undefined, '"value":"skills"'],
   ] as const)(
@@ -154,6 +159,14 @@ describe("integration command dispatch", () => {
       expect(await readdir(project)).toEqual([]);
     },
   );
+
+  test("does not offer subcommands as attached option values", async () => {
+    await using temp = await scopedTemporaryDirectory("cli-shell-word-");
+    const { run } = await isolatedCli(temp.path, { COMPLETE: "nushell" });
+    const result = await run("--", "cs", "--unknown=sk");
+    expect(result.status).toBe(0);
+    expect(result.stdout).toBe("[]");
+  });
 
   test("empty completion callbacks emit the shell registration script", async () => {
     await using temp = await scopedTemporaryDirectory("cli-shell-script-");
