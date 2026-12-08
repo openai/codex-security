@@ -403,7 +403,8 @@ def resolve_finding_identity_collisions(
     valid_finding,
 ):
     """Reserve published identities before allocating separate instances to siblings."""
-    identities: dict[bytes, list[tuple[str, dict[str, Any] | None, str | None]]] = {}
+    identities = {}
+    next_suffix = {}
     reserved_identities = {_semantic_identity_key(finding) for finding in identity_order}
     # A restored historical anchor may coincide with a sibling's authored identity.
     positions = sorted(
@@ -427,31 +428,31 @@ def resolve_finding_identity_collisions(
             include_candidate=stopped or position not in published_identity_positions,
         )
         group = retained_groups.get(position)
+        variants = identities.setdefault(key, {})
         previous = next(
             (
-                entry
-                for entry in identities.get(key, [])
-                if entry[0] == variant and not distinct_finding_groups(group, entry[1])
+                row
+                for row in variants.get(variant, ())
+                if not distinct_finding_groups(group, row[0])
             ),
             None,
         )
-        if previous is not None and previous[2] is not None:
-            if identity.get("instance") != previous[2]:
-                finding.setdefault("provenance", {}).setdefault(
-                    "preservedIdentity", copy.deepcopy(identity)
-                )
-                identity["instance"] = previous[2]
-        elif previous is None and key in identities:
-            finding.setdefault("provenance", {}).setdefault(
-                "preservedIdentity", copy.deepcopy(identity)
-            )
-            base_instance = identity.get("instance", "saved")
-            suffix = 2
+        instance = previous[1] if previous is not None else None
+        if previous is None and variants:
+            base = identity.get("instance", "saved")
+            # Reserved slots only grow, so resume at the next untried suffix.
+            suffix = next_suffix.get((key, str(base)), 2)
             while True:
-                identity["instance"] = f"{base_instance}-{suffix}"
-                distinct = _semantic_identity_key(finding)
+                instance = f"{base}-{suffix}"
+                suffix += 1
+                distinct = _semantic_identity_key(finding, {**identity, "instance": instance})
                 if distinct not in reserved_identities:
                     reserved_identities.add(distinct)
                     break
-                suffix += 1
-        identities.setdefault(key, []).append((variant, group, identity.get("instance")))
+            next_suffix[key, str(base)] = suffix
+        if instance is not None and instance != identity.get("instance"):
+            finding.setdefault("provenance", {}).setdefault(
+                "preservedIdentity", copy.deepcopy(identity)
+            )
+            identity["instance"] = instance
+        variants.setdefault(variant, []).append((group, identity.get("instance")))

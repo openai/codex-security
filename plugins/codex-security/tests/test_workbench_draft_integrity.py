@@ -71,6 +71,13 @@ def unseal_draft(scan_dir):
     return coverage
 
 
+def tie_checkpoint_to_draft(scan_dir, checkpoint):
+    timestamp = checkpoint.stat().st_mtime_ns
+    select_checkpoint(scan_dir, checkpoint, mtime_ns=timestamp)
+    for name in ("findings.json", "coverage.json", "scan-manifest.json"):
+        os.utime(scan_dir / name, ns=(timestamp, timestamp))
+
+
 def stop_draft(state, home, scan_id, *, deep=False, retry=False):
     command = "fail-deep-scan" if deep else "fail-scan"
     args = ("--message", "Stopped for test")
@@ -894,16 +901,7 @@ def test_tied_parent_checkpoint_keeps_identityless_semantic_rows(tmp_path: Path,
         surfaces=[{"label": "Semantic review", "disposition": "needs_follow_up"}],
     )
     checkpoint = write_checkpoint(scan_dir / "checkpoints", semantic)
-    head = scan_dir / "checkpoint-head.json"
-    head.write_text(json.dumps({"checkpoint": checkpoint.name}))
-    for saved in (
-        checkpoint,
-        head,
-        path,
-        scan_dir / "coverage.json",
-        scan_dir / "scan-manifest.json",
-    ):
-        os.utime(saved, ns=(200, 200))
+    tie_checkpoint_to_draft(scan_dir, checkpoint)
 
     stop_draft(state, home, scan_id, retry=retry)
 
@@ -944,16 +942,7 @@ def test_tied_parent_completion_coalesces_only_distinct_observations(
         scan_dir / "checkpoints",
         saved_draft(scan_id, findings=[checkpoint_finding], complete=checkpoint_complete),
     )
-    head = scan_dir / "checkpoint-head.json"
-    head.write_text(json.dumps({"checkpoint": checkpoint.name}))
-    for saved in (
-        checkpoint,
-        head,
-        path,
-        scan_dir / "coverage.json",
-        scan_dir / "scan-manifest.json",
-    ):
-        os.utime(saved, ns=(200, 200))
+    tie_checkpoint_to_draft(scan_dir, checkpoint)
 
     result = run_workbench(
         state,
