@@ -2138,7 +2138,12 @@ PATH="$RUNNER_TEMP:$PATH" verify`,
     },
   );
 
+  const firstPage: LabelHistory = Array.from({ length: 30 }, (_, index) => [
+    `other-${index}`,
+    "reviewer",
+  ]);
   test.each([
+    ["feat: page-two override", [...firstPage, ["bug", "reviewer"]], []],
     [
       "fix: correction",
       [
@@ -2190,19 +2195,6 @@ PATH="$RUNNER_TEMP:$PATH" verify`,
       expect(result.mutations).toEqual(expected);
     },
   );
-
-  test("preserves a manual release category on the second page of labels", async () => {
-    const history: LabelHistory = Array.from({ length: 30 }, (_, index) => [
-      `other-${index}`,
-      "reviewer",
-    ]);
-    const result = await runReleaseLabels("feat: new option", [
-      ...history,
-      ["bug", "reviewer"],
-    ]);
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.mutations).toEqual([]);
-  });
 
   test("applies skip-release-notes after concurrent label creation", async () => {
     const result = await runReleaseLabels("chore(release): 0.1.24", [], true);
