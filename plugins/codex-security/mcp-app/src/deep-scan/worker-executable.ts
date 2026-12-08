@@ -41,11 +41,11 @@ export async function bindCodexExecutable(
     process.arch,
     originalCwd,
   );
-  const identity = await codexExecutableIdentity(path);
+  const identity = await codexExecutableIdentity(path, signal);
   signal?.throwIfAborted();
   if (process.platform !== "win32") return { path, identity };
   const sha256 = await codexExecutableDigest(path, signal);
-  const after = await codexExecutableIdentity(path);
+  const after = await codexExecutableIdentity(path, signal);
   signal?.throwIfAborted();
   if (
     !sameCodexExecutableFile(after, identity) ||
@@ -65,7 +65,7 @@ export async function verifyBoundCodexExecutable(
   try {
     while (true) {
       signal?.throwIfAborted();
-      const current = await codexExecutableIdentity(path);
+      const current = await codexExecutableIdentity(path, signal);
       signal?.throwIfAborted();
       if (!sameCodexExecutableFile(current, identity) || digest !== sha256)
         break;
@@ -114,8 +114,31 @@ function sameCodexExecutableFile(
   );
 }
 
-async function codexExecutableIdentity(path: string): Promise<BigIntStats> {
-  const metadata = await fs.stat(path, { bigint: true });
+// A caller can stop waiting for shared work or a filesystem stat that cannot be canceled.
+export async function awaitExecutableCheck<T>(
+  check: Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (!signal) return check;
+  const aborted = Promise.withResolvers<never>();
+  const onAbort = () => aborted.reject(signal.reason);
+  signal.addEventListener("abort", onAbort, { once: true });
+  if (signal.aborted) onAbort();
+  try {
+    return await Promise.race([check, aborted.promise]);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
+async function codexExecutableIdentity(
+  path: string,
+  signal?: AbortSignal,
+): Promise<BigIntStats> {
+  const metadata = await awaitExecutableCheck(
+    fs.stat(path, { bigint: true }),
+    signal,
+  );
   if (!metadata.isFile() || metadata.size === 0n) {
     throw new Error("Codex executable is not a non-empty file.");
   }

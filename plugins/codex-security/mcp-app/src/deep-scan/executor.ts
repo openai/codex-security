@@ -40,6 +40,7 @@ import type {
   DeepScanConfig,
 } from "./types.js";
 import {
+  awaitExecutableCheck,
   bindCodexExecutable,
   environmentVariable,
   snapshotWorkerEnvironment,
@@ -136,23 +137,14 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
           },
         ),
       });
-      const aborted = Promise.withResolvers<never>();
-      const onAbort = () => aborted.reject(signal.reason);
-      signal.addEventListener("abort", onAbort, { once: true });
-      if (signal.aborted) onAbort();
       try {
-        const executable = await Promise.race([
-          binding.promise,
-          aborted.promise,
-        ]);
+        const executable = await awaitExecutableCheck(binding.promise, signal);
         signal.throwIfAborted();
         return executable;
       } catch (error) {
         signal.throwIfAborted();
         // Another worker's cancellation does not cancel this caller's first lookup.
         if (!binding.signal.aborted) throw error;
-      } finally {
-        signal.removeEventListener("abort", onAbort);
       }
     }
   }

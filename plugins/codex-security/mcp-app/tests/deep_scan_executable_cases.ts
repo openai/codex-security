@@ -12,6 +12,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { assertFlagPair, assertConfigOverrides } from "./assertions.ts";
@@ -273,6 +274,7 @@ export async function testExecutorExecutablePinning() {
         const controller = new AbortController();
         const reason = { message: "synthetic worker cancellation", phase };
         const originalStat = fs.stat;
+        let settled = false;
         fs.stat = (async (...args: Parameters<typeof fs.stat>) => {
           const result = await originalStat(...args);
           if (
@@ -280,6 +282,8 @@ export async function testExecutorExecutablePinning() {
             (phase === "binding" || existsSync(fixture.preflightMarkerPath))
           ) {
             controller.abort(reason);
+            await nextTurn();
+            settled = true;
           }
           return result;
         }) as typeof fs.stat;
@@ -291,6 +295,11 @@ export async function testExecutorExecutablePinning() {
               }),
             ),
             (error) => error === reason,
+          );
+          assert.equal(
+            settled,
+            false,
+            `${phase}: aborted check was still pending`,
           );
         } finally {
           fs.stat = originalStat;
@@ -315,11 +324,11 @@ export async function testExecutorExecutablePinning() {
         const waiting = Promise.withResolvers<void>();
         const originalStat = fs.stat;
         const originalAdd = waiter.signal.addEventListener;
-        let held = false;
+        let reads = 0;
         fs.stat = (async (...args: Parameters<typeof fs.stat>) => {
+          const firstRead = args[0] === fixture.executablePath && ++reads === 1;
           const result = await originalStat(...args);
-          if (args[0] === fixture.executablePath && !held) {
-            held = true;
+          if (firstRead) {
             entered.resolve();
             await release.promise;
           }
@@ -352,11 +361,20 @@ export async function testExecutorExecutablePinning() {
             canceled === "owner" ? first : second,
             (err) => err === reason,
           );
-          release.resolve();
+          // An aborted owner can still have an outstanding filesystem read.
+          // Its waiter must start a fresh binding before that read settles.
+          if (canceled === "owner") {
+            await nextTurn();
+            assert.ok(reads > 1, "waiter retries the canceled lookup");
+          } else {
+            release.resolve();
+          }
           const surviving = await (canceled === "owner" ? second : first);
           assert.equal(surviving.threadId, "fixture-thread-id");
+          release.resolve();
           // Completing and then canceling the original caller cannot invalidate the pin.
           (canceled === "owner" ? waiter : owner).abort();
+          process.env.CODEX_CLI_PATH = `${fixture.executablePath}.missing`;
           assert.equal((await run()).threadId, "fixture-thread-id");
         } finally {
           release.resolve();
