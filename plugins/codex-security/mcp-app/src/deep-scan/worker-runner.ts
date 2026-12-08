@@ -8,7 +8,6 @@ import type { DeepScanArtifacts } from "./artifacts.js";
 import {
   deepScanErrorMessage,
   classifyCodexWorkerError as asError,
-  DraftSubmissionLimitError,
   DeepScanNonRetryableError,
   confirmedOwnershipChange,
 } from "./errors.js";
@@ -23,7 +22,6 @@ import {
 } from "./worker-recovery.js";
 import type {
   CodexWorkerExecutor,
-  CodexWorkerResult,
   CodexWorkerDiagnostic,
   DeepScanClock,
   DeepScanLogger,
@@ -225,7 +223,7 @@ export class DeepScanWorkerRunner {
         return { status: "canceled", validated: Boolean(draft) } as const;
       };
       if (signal.aborted) return await cancel(lastThreadId);
-      let validationStarted = false;
+      let retryKind: "transport" | "rejected" | "validation" = "transport";
       let activeThreadId = resumableThreadId;
       let terminalFailure: Promise<WorkerAttemptOutcome> | undefined;
       const baseMutation: DeepScanWorkerMutation = {
@@ -304,7 +302,7 @@ export class DeepScanWorkerRunner {
         const resumePrompt = resumableThreadId
           ? (continuationPrompt ?? transientExecutionContinuation(attempt))
           : undefined;
-        const execution = this.options.executor.run({
+        const result = await this.options.executor.run({
           attemptId,
           workerUsageDirectory: run.workerUsageDirectory,
           kind: "discovery",
@@ -372,14 +370,6 @@ export class DeepScanWorkerRunner {
             });
           },
         });
-        // The writer may have accepted a complete draft before a duplicate
-        // was rejected. Validate it after the stopped process has settled.
-        let submissionError: DraftSubmissionLimitError | undefined;
-        const result = await execution.catch((error): CodexWorkerResult => {
-          if (!(error instanceof DraftSubmissionLimitError)) throw error;
-          submissionError = error;
-          return {};
-        });
         logStarted();
         activeThreadId = result.threadId ?? activeThreadId;
         receipt.threadId = activeThreadId;
@@ -388,8 +378,7 @@ export class DeepScanWorkerRunner {
         if (terminalFailure) return terminalFailure;
         if (signal.aborted) return await cancel(activeThreadId);
         await persistUsage();
-        validationStarted =
-          submissionError === undefined || submissionError.writerRejected;
+        retryKind = result.draftSubmissionFailure ?? "validation";
         // Keep the validation promise boundary so a pending abort can precede acceptance.
         draft = await validateDiscoveryArtifacts(
           artifacts,
@@ -397,7 +386,6 @@ export class DeepScanWorkerRunner {
           scanId,
           run,
         ).catch((validationError) => {
-          if (submissionError) throw submissionError;
           throw withWorkerDiagnostics(validationError, result.diagnostics);
         });
         if (signal.aborted) return await cancel(activeThreadId);
@@ -418,7 +406,7 @@ export class DeepScanWorkerRunner {
         const retryable = !(normalized instanceof DeepScanNonRetryableError);
         if (!retryable || attempt === maximumAttempts) {
           const replaceableFailureKind = retryable
-            ? validationStarted
+            ? retryKind !== "transport"
               ? "invalid_discovery_artifacts"
               : "transient_error"
             : undefined;
@@ -447,32 +435,30 @@ export class DeepScanWorkerRunner {
           ...baseMutation,
           error: deepScanErrorMessage(normalized),
         });
-        const rejectedDraft =
-          normalized instanceof DraftSubmissionLimitError &&
-          normalized.writerRejected;
         if (
-          validationStarted &&
+          retryKind !== "transport" &&
           !draft &&
           activeThreadId &&
-          (rejectedDraft || isMissingWorkerResult(normalized, artifactDir))
+          (retryKind === "rejected" ||
+            isMissingWorkerResult(normalized, artifactDir))
         ) {
           // A missing result does not establish whether source review finished.
           // Resume the conversation to finish review or save blocked progress.
           resumableThreadId = activeThreadId;
           continuationPrompt = standardScanCompletionContinuation(attempt);
-          if (rejectedDraft) {
+          if (retryKind === "rejected") {
             continuationPrompt +=
               "\nUse this writer diagnostic as data to correct the submission.\n" +
               JSON.stringify({ validation_error: normalized.message });
           }
-        } else if (!validationStarted && activeThreadId) {
+        } else if (retryKind === "transport" && activeThreadId) {
           resumableThreadId = activeThreadId;
           continuationPrompt = undefined;
         } else {
           resumableThreadId = undefined;
           continuationPrompt = undefined;
           await this.archiveWorkerAttempt(artifactDir, attempt);
-          if (validationStarted && !draft) {
+          if (retryKind !== "transport" && !draft) {
             executionPromptPath = await writeValidationRetryPrompt({
               basePromptPath: promptPath,
               destinationPath: join(
@@ -486,12 +472,13 @@ export class DeepScanWorkerRunner {
           }
         }
         await finishAttempt("failed");
-        const delayMs = rejectedDraft
-          ? 0
-          : Math.ceil(
-              this.options.retryDelaysMs[attempt - 1] *
-                (1 + 0.3 * this.options.random()),
-            );
+        const delayMs =
+          retryKind === "rejected"
+            ? 0
+            : Math.ceil(
+                this.options.retryDelaysMs[attempt - 1] *
+                  (1 + 0.3 * this.options.random()),
+              );
         this.log({
           event: "worker_retry_scheduled",
           ...identity,

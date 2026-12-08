@@ -200,7 +200,11 @@ function toml(value) {
   throw new Error("Codex config overrides must contain finite TOML values");
 }
 
-async function* execute(options, args, input, signal) {
+async function* execute(options, args, input, parentSignal) {
+  const stream = new AbortController();
+  const signal = parentSignal
+    ? AbortSignal.any([parentSignal, stream.signal])
+    : stream.signal;
   const env = { ...(options.env ?? process.env) };
   env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE ||= "codex_sdk_ts";
   if (options.apiKey) env.CODEX_API_KEY = options.apiKey;
@@ -227,15 +231,15 @@ async function* execute(options, args, input, signal) {
   // iterator is waiting for output from a worker that ignores that signal.
   let force;
   function scheduleForceKill() {
-    force ??= setTimeout(() => {
+    force = setTimeout(() => {
       child.kill("SIGKILL");
       lines.close();
       child.stdout.destroy();
       child.stderr.destroy();
     }, 1_000);
   }
-  if (signal?.aborted) scheduleForceKill();
-  else signal?.addEventListener("abort", scheduleForceKill, { once: true });
+  if (signal.aborted) scheduleForceKill();
+  else signal.addEventListener("abort", scheduleForceKill, { once: true });
   child.stdin.end(input);
   try {
     for await (const line of lines) yield line;
@@ -250,11 +254,7 @@ async function* execute(options, args, input, signal) {
     if (inputError) throw inputError;
   } finally {
     lines.close();
-    if (child.exitCode === null && child.signalCode === null && !child.killed)
-      child.kill();
-    signal?.removeEventListener("abort", scheduleForceKill);
-    // A consumer may abandon the iterator without aborting its signal.
-    scheduleForceKill();
+    stream.abort();
     await closed;
     clearTimeout(force);
   }

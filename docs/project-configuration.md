@@ -426,13 +426,11 @@ Counts retain their existing bounds; zero subagents is valid, and discovery time
 cannot exceed 96 hours. `stop_after_no_new` counts consecutive discovery runs
 without new findings and resets when new findings appear.
 
-`stop_after_consecutive_errors` (default 3) stops discovery after that many
-consecutive unsuccessful workers. Within each attempt it also limits consecutive
-failed draft submissions reported by Codex. A successful submission resets
-the count. At the limit, the host stops the worker and checks for a valid
-complete draft. If the draft needs correction and another attempt is available,
-the worker resumes with the writer’s diagnostic. Transport failures use the
-normal retry delay.
+`stop_after_consecutive_errors` (default 3) limits consecutive failed workers
+and consecutive failed draft submissions within each attempt. At the submission
+limit, the host stops the worker and checks for a complete draft. If another
+attempt is needed and available, the worker resumes immediately after a writer
+rejection and after the usual delay for a transport failure.
 
 `scan.max_time_minutes` accepts positive fractional minutes: an optional advisory
 allowance in Standard, or the enforced discovery limit in Deep (default and

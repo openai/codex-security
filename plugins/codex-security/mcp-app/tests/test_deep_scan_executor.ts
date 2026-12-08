@@ -82,6 +82,11 @@ try {
   await test("Deep worker lifecycle", async (t) => {
     await check(t, testWorkerCancellation, "worker cancellation");
     await check(t, testWorkerTerminalEvents);
+    await check(
+      t,
+      testDraftSubmissionLimit,
+      "only accepted drafts reset an attempt's failure streak",
+    );
     await check(t, testCompletedWorkerSettlesWithoutWaitingForProcessExit);
     if (process.platform !== "win32") {
       await check(t, testStreamTerminationWithoutTerminalEventFails);
@@ -2554,6 +2559,61 @@ async function withWorkerFixture<Result>(
   } finally {
     restoreSpawn();
   }
+}
+
+async function testDraftSubmissionLimit() {
+  const tool = {
+    type: "mcp_tool_call",
+    server: "cs_artifacts",
+    tool: "record_codex_security_scan_draft",
+  };
+  const saved = { ...tool, status: "completed" };
+  const rejected = {
+    ...tool,
+    status: "failed",
+    result: {
+      content: [{ type: "text", text: "Invalid input at threatModel" }],
+    },
+  };
+  const disconnected = {
+    ...tool,
+    status: "failed",
+    error: { message: "Disconnected" },
+  };
+  await withWorkerFixture(async (_fixture, prompt, output) => {
+    const executor = new CodexSdkWorkerExecutor({
+      parentSandbox: trustedParentSandbox,
+      deepScanConfig: {
+        workers: 1,
+        subagents: 0,
+        stopAfterNoNew: 1,
+        stopAfterConsecutiveErrors: 2,
+        maxDiscoveryRuns: 1,
+      },
+    });
+    let index = 0;
+    async function run(...items: object[]) {
+      const file = prompt + ++index;
+      const events = items.map((item) => ({ type: "item.completed", item }));
+      await writeFile(
+        file,
+        "STREAM_EVENTS COMPLETE_THEN_HANG\n" + JSON.stringify(events),
+      );
+      return executor.run(workerRequest(file, output));
+    }
+    const [failed, successful, transient] = await Promise.all([
+      run(rejected, { ...saved, tool: "read_deep_scan_peer_notes" }, rejected),
+      run(rejected, saved, rejected, { ...rejected, server: "other" }),
+      run(rejected, disconnected),
+    ]);
+    assert.equal(failed.draftSubmissionFailure, "rejected");
+    assert.equal(
+      failed.diagnostics?.at(-1)?.message,
+      "Invalid input at threatModel",
+    );
+    assert.equal(successful.draftSubmissionFailure, undefined);
+    assert.equal(transient.draftSubmissionFailure, "transport");
+  });
 }
 
 async function testWorkerTerminalEvents() {

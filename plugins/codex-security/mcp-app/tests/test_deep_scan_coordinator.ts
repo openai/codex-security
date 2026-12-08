@@ -49,6 +49,7 @@ import {
   createCoordinator,
   runCoordinator,
   recordingClock,
+  recordCodexSecurityWorkerScanDraft,
   type TestWorker,
 } from "./deep_scan_coordinator_fixture.ts";
 
@@ -514,6 +515,66 @@ for (const diagnostic of [
       realpath(path.resolve(retry.workingDirectory, "../attempts/attempt-01")),
       { code: "ENOENT" },
     );
+  });
+}
+
+for (const draftSubmissionFailure of ["rejected", "transport"] as const) {
+  test(`a worker stopped after a ${draftSubmissionFailure} submission resumes its partial draft and accepts its complete draft`, async () => {
+    const { fixture, store } = await coordinatorFixture();
+    const { scanId, targetPath } = fixture.run;
+    const executor = new FakeExecutor({ missingResults: 2 });
+    const sleeps: number[] = [];
+    const { drafts, onComplete } = captureDrafts();
+    const terminal = await runCoordinator(
+      fixture,
+      store,
+      {
+        async run(request) {
+          const result = await executor.run(request);
+          const complete = executor.discoveryCalls === 2;
+          await recordCodexSecurityWorkerScanDraft(
+            {
+              root: request.workingDirectory,
+              layout: "worker",
+              scanId,
+              repoRoot: targetPath,
+            },
+            {
+              ...standardScanDraft(
+                scanId,
+                complete ? undefined : "retained",
+                "worker",
+              ),
+              complete,
+            },
+          );
+          return {
+            ...result,
+            draftSubmissionFailure,
+            diagnostics: [
+              {
+                code: "artifact_tool_failed",
+                message: "Invalid input at threatModel",
+              },
+            ],
+          };
+        },
+      },
+      {
+        onComplete,
+        clock: recordingClock(sleeps),
+        random: () => 0,
+        retryDelaysMs: [60_000],
+      },
+    );
+    assert.equal(terminal.status, "succeeded", terminal.error);
+    const [first, retry] = executor.attempts;
+    assert.equal(retry.resumeThreadId, first.threadId);
+    if (draftSubmissionFailure === "rejected") {
+      assert.deepEqual(sleeps, [0]);
+      assert.match(retry.continuationPrompt!, /Invalid input at threatModel/);
+    } else assert.deepEqual(sleeps, [60_000]);
+    assert.equal(drafts[0].findings.length, 1);
   });
 }
 

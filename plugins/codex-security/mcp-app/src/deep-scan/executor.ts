@@ -42,7 +42,6 @@ import { workerTokenUsage } from "./usage-receipt.js";
 import {
   classifyCodexWorkerError,
   codexWorkerTurnError,
-  DraftSubmissionLimitError,
   DeepScanNonRetryableError,
 } from "./errors.js";
 import {
@@ -115,9 +114,8 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
   ) {}
 
   async run(request: CodexWorkerRequest): Promise<CodexWorkerResult> {
-    const { threadId, turnId, usage, diagnostics } =
-      await this.runTurn(request);
-    return { threadId, turnId, usage, ...(diagnostics && { diagnostics }) };
+    const { finalResponse, ...result } = await this.runTurn(request);
+    return result;
   }
 
   async compareFindings(
@@ -513,6 +511,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         });
         const diagnostics: CodexWorkerDiagnostic[] = [];
         let failedSubmissions = 0;
+        let draftSubmissionFailure: CodexWorkerResult["draftSubmissionFailure"];
         let turnId: string | undefined;
         const turn = await readCodexSessionTurn({
           thread,
@@ -552,17 +551,18 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
                 item.server === "cs_artifacts" &&
                 item.tool === "record_codex_security_scan_draft"
               ) {
-                // The stream also reports schema errors rejected before the writer runs.
                 if (item.status === "completed") failedSubmissions = 0;
                 if (item.status === "failed") failedSubmissions++;
                 if (failedSubmissions >= submissionErrorLimit) {
-                  const error = new DraftSubmissionLimitError(
-                    `Deep Scan worker stopped after ${failedSubmissions} consecutive failed draft submissions: ${artifactFailureMessages(item).join(" ")}`,
-                    isRecord(item.result),
-                  );
-                  // Stop this attempt even if turn.completed is already buffered.
-                  controller.abort(error);
-                  throw error;
+                  draftSubmissionFailure = isRecord(item.result)
+                    ? "rejected"
+                    : "transport";
+                  diagnostics.length = 0;
+                  diagnostics.push({
+                    code: "artifact_tool_failed",
+                    message: `Deep Scan worker stopped after ${failedSubmissions} consecutive failed draft submissions.`,
+                  });
+                  await events.return(undefined);
                 }
               }
               appendItemDiagnostic(diagnostics, item);
@@ -579,7 +579,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
             }
           },
         });
-        if (turn.status !== "completed") {
+        if (turn.status !== "completed" && !draftSubmissionFailure) {
           const detail = turn.lastStreamError
             ? `: ${turn.lastStreamError}`
             : "";
@@ -589,6 +589,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         }
         return {
           finalResponse: turn.finalResponse,
+          ...(draftSubmissionFailure && { draftSubmissionFailure }),
           threadId: turn.threadId ?? thread.id ?? undefined,
           ...(turnId === undefined ? {} : { turnId }),
           usage: readUsage(turn.usage),
@@ -787,35 +788,31 @@ function appendItemDiagnostic(
       item.server === "codex_security_artifacts") &&
     typeof item.tool === "string"
   ) {
-    for (const message of artifactFailureMessages(item)) {
+    const messages = [
+      ...(isRecord(item.error) ? [item.error.message] : []),
+      ...(isRecord(item.result) && Array.isArray(item.result.content)
+        ? item.result.content.flatMap((content) =>
+            isRecord(content) && content.type === "text" ? [content.text] : [],
+          )
+        : []),
+    ].filter(
+      (message): message is string =>
+        typeof message === "string" && message.length > 0,
+    );
+    const reason = isRecord(item.result)
+      ? "returned an error"
+      : isRecord(item.error)
+        ? "transport failed"
+        : "failed";
+    for (const message of messages.length > 0
+      ? messages
+      : [`Codex worker artifact tool ${item.tool} ${reason}.`]) {
       appendUniqueDiagnostic(diagnostics, {
         code: "artifact_tool_failed",
         message,
       });
     }
   }
-}
-
-function artifactFailureMessages(item: Record<string, unknown>): string[] {
-  const messages = [
-    ...(isRecord(item.error) ? [item.error.message] : []),
-    ...(isRecord(item.result) && Array.isArray(item.result.content)
-      ? item.result.content.flatMap((content) =>
-          isRecord(content) && content.type === "text" ? [content.text] : [],
-        )
-      : []),
-  ].filter(
-    (message): message is string =>
-      typeof message === "string" && message.length > 0,
-  );
-  const reason = isRecord(item.result)
-    ? "returned an error"
-    : isRecord(item.error)
-      ? "transport failed"
-      : "failed";
-  return messages.length
-    ? [...new Set(messages)]
-    : [`Codex worker artifact tool ${item.tool} ${reason}.`];
 }
 
 function isCodeModeFrameError(message: string): boolean {
