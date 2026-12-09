@@ -7194,6 +7194,36 @@ if __name__ == "__main__":
       };
     }
 
+    test.each(["partial", "unavailable", "complete"])(
+      "reports final %s coverage when the budget estimate stays the same",
+      async (coverage) => {
+        using f = await budgetFixture();
+        const { createCodex } = captureCodexTurn(async function* (signal) {
+          yield thread;
+          await f.spend({
+            ...measuredScanUsage(2000, 0, 0),
+            coverage: coverage === "complete" ? "partial" : "complete",
+          });
+          await f.spend({ ...measuredScanUsage(2000, 0, 0), coverage });
+          signal.throwIfAborted();
+        });
+        await using client = TestClient.withDependencies({
+          ...f.dependencies,
+          createCodex,
+        });
+        await expect(
+          client.run(f.repository, { maxCostUsd }),
+        ).rejects.toMatchObject({
+          name: ScanCostLimitExceededError.name,
+          cost: { estimatedUsd: 0.01 },
+          message:
+            coverage === "complete"
+              ? expect.not.stringContaining("partial")
+              : expect.stringContaining("partial, total unknown"),
+        });
+      },
+    );
+
     test("shares one cleanup failure across closes reentered from the budget abort listener", async () => {
       using f = await budgetFixture();
       const prepared = preparedRuntime(f.codexHome);

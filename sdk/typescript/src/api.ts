@@ -4282,14 +4282,14 @@ export class CodexSecurity {
       // The final reading can change usage coverage without changing the price.
       if (
         failure instanceof ScanCostLimitExceededError &&
-        verifiedCost &&
-        verifiedCost.estimatedUsd >= failure.cost.estimatedUsd
+        (!verifiedCost ||
+          verifiedCost.estimatedUsd >= failure.cost.estimatedUsd)
       ) {
         failure = new ScanCostLimitExceededError(
           failure.maxCostUsd,
-          verifiedCost,
+          verifiedCost ?? failure.cost,
           scanDir,
-          snapshot.measurement.coverage === "complete",
+          snapshot?.measurement.coverage === "complete",
         );
       }
       if (
