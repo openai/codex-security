@@ -3210,8 +3210,8 @@ async function readWorkerReceipts(
           await readFile(join(directory, entry.name), "utf8"),
         );
       } catch (error) {
-        if (isMissingFile(error)) continue;
-        throw error;
+        if (!isMissingFile(error)) result.errors.push(error);
+        continue;
       }
       if (
         !isRecord(receipt) ||
@@ -3989,16 +3989,22 @@ function subtractTokenUsage(
   usage: ScanTokenUsage,
   inherited: ScanTokenUsage,
 ): ScanTokenUsage | null {
+  const unknownWrites =
+    usage.cache_write_input_tokens_reported === false ||
+    inherited.cache_write_input_tokens_reported === false;
+  // An omitted count is a lower bound. Only writes beyond the parent's
+  // maximum possible writes can be attributed to the fork.
+  const parentWrites =
+    inherited.cache_write_input_tokens_reported === false
+      ? inherited.input_tokens - inherited.cached_input_tokens
+      : inherited.cache_write_input_tokens;
+  const writes = usage.cache_write_input_tokens - parentWrites;
   return tokenUsage({
     input_tokens: usage.input_tokens - inherited.input_tokens,
     cached_input_tokens:
       usage.cached_input_tokens - inherited.cached_input_tokens,
-    cache_write_input_tokens:
-      usage.cache_write_input_tokens - inherited.cache_write_input_tokens,
-    ...(usage.cache_write_input_tokens_reported === false ||
-    inherited.cache_write_input_tokens_reported === false
-      ? { cache_write_input_tokens_reported: false }
-      : {}),
+    cache_write_input_tokens: unknownWrites ? Math.max(0, writes) : writes,
+    ...(unknownWrites ? { cache_write_input_tokens_reported: false } : {}),
     output_tokens: usage.output_tokens - inherited.output_tokens,
     reasoning_output_tokens:
       usage.reasoning_output_tokens - inherited.reasoning_output_tokens,
