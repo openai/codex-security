@@ -8,6 +8,10 @@ import type { FindingEmbedding } from "./storage.js";
 export const EMBEDDING_MODEL = "text-embedding-3-large";
 export const EMBEDDING_DIMENSIONS = 1536;
 export const EMBEDDINGS_URL = "https://api.openai.com/v1/embeddings";
+export const DEFAULT_EMBEDDING = {
+  model: EMBEDDING_MODEL,
+  dimensions: EMBEDDING_DIMENSIONS,
+} as const;
 const MAX_INPUT_TOKENS = 8192;
 const MAX_REQUEST_TOKENS = 300_000;
 const MAX_REQUEST_INPUTS = 2048;
@@ -59,8 +63,9 @@ export class OpenAiFindingEmbedder implements FindingEmbedder {
     private readonly onUsage?: EmbeddingUsageObserver,
     custom?: { model: string; dimensions: number },
   ) {
-    this.model = custom?.model ?? EMBEDDING_MODEL;
-    this.dimensions = custom?.dimensions ?? EMBEDDING_DIMENSIONS;
+    const { model, dimensions } = custom ?? DEFAULT_EMBEDDING;
+    this.model = model;
+    this.dimensions = dimensions;
     this.encode = custom ? undefined : createEmbeddingEncoder();
   }
 
@@ -69,7 +74,7 @@ export class OpenAiFindingEmbedder implements FindingEmbedder {
     if (!this.apiKey) {
       throw new FindingsError(
         "embedding_unavailable",
-        "Set OPENAI_API_KEY or CODEX_API_KEY to generate embeddings.",
+        "Set CODEX_SECURITY_EMBEDDINGS_API_KEY, OPENAI_API_KEY or CODEX_API_KEY to generate embeddings.",
       );
     }
 

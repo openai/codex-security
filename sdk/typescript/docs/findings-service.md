@@ -116,8 +116,8 @@ Changing the namespace, model, or dimensions refreshes cached vectors. Do not
 put credentials in the namespace. The local cache keeps one vector per finding;
 switching spaces replaces it, and concurrent runs with different spaces may
 need a retry. `embedding` cannot be combined with `findingsUrl`, whose service
-owns embedding preparation. Without a binding, the existing OpenAI adapter and
-endpoint setting apply.
+owns embedding preparation. Without a binding, the built-in adapter uses the
+[local embedding settings](#local-embeddings-and-backups).
 
 For a sealed scan directory outside local history, supply the checkout:
 
@@ -191,14 +191,11 @@ The default concurrency is 8. Set `--concurrency N` or SDK `concurrency: N` to
 change it; use 1 for serial execution.
 
 Reviews run on the SDK/CLI host using its Codex sign-in or environment API key.
-For the built-in OpenAI provider, an available `OPENAI_API_KEY` (or fallback
-`CODEX_API_KEY`) is also used to
-authenticate reviews, even when Codex is already signed in. The built-in
-embedding adapter uses the same key selection. An embedding-only key therefore
-does not select ChatGPT authentication for reviews. A custom SDK embedding
-adapter can own separate embedding credentials while reviews use the host's
-normal Codex authentication. Review credentials are not sent to the findings
-service. Each review receives complete
+For the built-in OpenAI provider, `OPENAI_API_KEY` or `CODEX_API_KEY` takes
+precedence over an existing sign-in. To keep using a sign-in, leave those keys
+unset and put the embedding credential in `CODEX_SECURITY_EMBEDDINGS_API_KEY`
+or a custom SDK embedding adapter. Review credentials are not sent to the
+findings service. Each review receives complete
 original findings and may inspect the approved local checkout. Reviews preserve
 severity and priority rather than reassessing them. The baseline filesystem is
 read-only and excludes credentials and Codex state. Screening denies approval
@@ -305,30 +302,38 @@ Without an override, the CLI uses its default state directory. Back up the
 entire state directory with no scans or deduplication running. Existing
 append-only migrations retain finding identities and scan history.
 
-With the default built-in adapter, new embeddings require `OPENAI_API_KEY` or
-`CODEX_API_KEY`;
-`OPENAI_API_KEY` takes precedence. ChatGPT login alone is insufficient.
+The built-in adapter sends a bearer token to `CODEX_SECURITY_EMBEDDINGS_URL`.
+Set `CODEX_SECURITY_EMBEDDINGS_API_KEY` to use separate credentials for
+embeddings. When unset, the adapter sends `OPENAI_API_KEY` or, if unavailable,
+`CODEX_API_KEY` to the endpoint. Only use an endpoint you trust with the key
+and complete findings. Codex still reviews candidate pairs using its own
+configured provider and credentials.
+
 `CODEX_SECURITY_EMBEDDINGS_URL` selects a
 full embeddings endpoint URL (default `https://api.openai.com/v1/embeddings`).
-The endpoint must support the OpenAI embeddings request and response protocol,
+By default, the endpoint must support the OpenAI embeddings request and response protocol,
 including `text-embedding-3-large`, 1,536-dimensional float vectors, and token
-array inputs. Requests encode the complete finding JSON with `cl100k_base` and
-send the API key as a bearer token. Long inputs are combined without truncation.
+array inputs. Requests encode the complete finding JSON with `cl100k_base`.
+Long inputs are combined without truncation.
 Cached compatible vectors avoid new requests.
 
 To use another embedding model, set `CODEX_SECURITY_EMBEDDINGS_MODEL` to its
 name and `CODEX_SECURITY_EMBEDDINGS_DIMENSIONS` to the length of the vectors it
-returns. Set both together. The API key is still required and is sent as a
-bearer token. Requests then send each finding's JSON as one text input, without
-`dimensions`, and the response must name the same model. A different model,
+returns. Set both together. Requests then send each finding's JSON as one text
+input, without `dimensions`, and the response must name the same model.
+Custom models use their own tokenizers. The provider may reject or truncate
+findings that exceed its context window. A different model,
 length or endpoint starts a new vector space, so deduplication requests fresh
 vectors instead of reusing cached ones.
+
+For a local endpoint that ignores authentication, use a placeholder for
+embeddings and keep your usual Codex sign-in or API key for review.
 
 ```bash
 CODEX_SECURITY_EMBEDDINGS_URL=http://localhost:11434/v1/embeddings \
 CODEX_SECURITY_EMBEDDINGS_MODEL=nomic-embed-text \
 CODEX_SECURITY_EMBEDDINGS_DIMENSIONS=768 \
-OPENAI_API_KEY=local \
+CODEX_SECURITY_EMBEDDINGS_API_KEY=local \
 codex-security dedupe --scan SCAN_ID
 ```
 
@@ -427,8 +432,9 @@ the callback before each HTTP batch; the caller handles token acquisition.
 Cancellation prevents a new callback or HTTP request. Direct embedder callers
 still await a key callback that has already started.
 Pass `fetch` as the second argument and the full endpoint URL as the third.
-The fourth argument accepts an `AbortSignal`; the fifth accepts an
-`EmbeddingUsageObserver`.
+The fourth argument accepts an `AbortSignal`, the fifth accepts an
+`EmbeddingUsageObserver`, and the sixth accepts `{ model, dimensions }` for
+a custom model using text inputs.
 By default, the saved-scan deduplication APIs use environment credentials. A
 custom SDK `embedding` binding can supply an adapter with its own credentials,
 including an `OpenAiFindingEmbedder` with a renewable key callback.

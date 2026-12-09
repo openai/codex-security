@@ -942,6 +942,7 @@ test.each([
       CODEX_HOME: join(root, "ambient"),
       CODEX_SECURITY_STATE_DIR: join(root, "state"),
       OPENAI_API_KEY: "synthetic-openai-key",
+      CODEX_SECURITY_EMBEDDINGS_API_KEY: "synthetic-embedding-key",
       OPENROUTER_API_KEY: "synthetic-openrouter-key",
     };
     await mkdir(environment.CODEX_HOME, { mode: 0o700 });
@@ -973,6 +974,10 @@ test.each([
           repositoryRevision: async () => "deadbeef",
           createCodex: async (options) => {
             const worker = await workerRuntimeSettings(options.env!);
+            for (const env of [options.env, worker.environment])
+              expect(
+                env?.["CODEX_SECURITY_EMBEDDINGS_API_KEY"],
+              ).toBeUndefined();
             const profile = worker.nativeProfile
               ? await readProviderProfile(
                   options.env!["CODEX_HOME"]!,

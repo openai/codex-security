@@ -217,6 +217,7 @@ test("a custom embedding model receives the finding as text, and a model switch 
       const body = (await request.json()) as { model: string; input: string[] };
       requests.push({
         ...body,
+        authorization: request.headers.get("authorization"),
         input: body.input.map((text) => JSON.parse(text)),
       });
       return Response.json({
@@ -225,13 +226,18 @@ test("a custom embedding model receives the finding as text, and a model switch 
       });
     },
   });
-  const run = (model: string, dimensions = "3") =>
+  const run = (
+    model: string,
+    dimensions = "3",
+    key = "synthetic-embedding-key",
+  ) =>
     f.dedupe(
       { embedding: undefined },
       {
         environment: {
           ...f.environment,
-          OPENAI_API_KEY: "synthetic-key",
+          OPENAI_API_KEY: "synthetic-review-key",
+          CODEX_SECURITY_EMBEDDINGS_API_KEY: key,
           CODEX_SECURITY_EMBEDDINGS_URL: String(server.url),
           CODEX_SECURITY_EMBEDDINGS_MODEL: model,
           CODEX_SECURITY_EMBEDDINGS_DIMENSIONS: dimensions,
@@ -239,14 +245,20 @@ test("a custom embedding model receives the finding as text, and a model switch 
         reviewer: emptyNeighborhoodReviewer(),
       },
     );
-  for (const model of ["first", "first", "second"]) await run(model);
+  await run("first");
+  await run("first", "3", "rotated-embedding-key");
+  await run("second");
   const error = "CODEX_SECURITY_EMBEDDINGS_MODEL";
   await expect(run("")).rejects.toThrow(error);
   await expect(run("first", "")).rejects.toThrow(error);
   await expect(run("first", "0")).rejects.toThrow(error);
+  await expect(run("third", "3", "")).rejects.toThrow(
+    "CODEX_SECURITY_EMBEDDINGS_API_KEY",
+  );
   expect(requests).toEqual(
     ["first", "second"].map((model) => ({
       model,
+      authorization: "Bearer synthetic-embedding-key",
       encoding_format: "float",
       input: [f.anchor],
     })),

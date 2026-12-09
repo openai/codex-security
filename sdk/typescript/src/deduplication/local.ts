@@ -16,8 +16,7 @@ import {
 } from "../runtime.js";
 import {
   OpenAiFindingEmbedder,
-  EMBEDDING_MODEL,
-  EMBEDDING_DIMENSIONS,
+  DEFAULT_EMBEDDING,
   EMBEDDINGS_URL,
   type FindingEmbedder,
   type EmbeddingUsageObserver,
@@ -76,14 +75,17 @@ export class LocalDeduplication {
       EMBEDDINGS_URL;
     const custom = embedding ? undefined : customEmbeddingModel(environment);
     this.embedding = embedding ?? {
-      model: custom?.model ?? EMBEDDING_MODEL,
-      dimensions: custom?.dimensions ?? EMBEDDING_DIMENSIONS,
+      ...(custom ?? DEFAULT_EMBEDDING),
       cacheNamespace: endpoint,
       embedder: new OpenAiFindingEmbedder(
-        [
-          environmentEntry(environment, "OPENAI_API_KEY"),
-          environmentEntry(environment, "CODEX_API_KEY"),
-        ].find((value) => value?.trim()),
+        environmentEntry(
+          environment,
+          "CODEX_SECURITY_EMBEDDINGS_API_KEY",
+        )?.trim() ??
+          [
+            environmentEntry(environment, "OPENAI_API_KEY"),
+            environmentEntry(environment, "CODEX_API_KEY"),
+          ].find((value) => value?.trim()),
         embeddingRequest,
         endpoint,
         signal,
