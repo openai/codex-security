@@ -7086,6 +7086,7 @@ if __name__ == "__main__":
 
   test.each([
     ["turn.failed", "Scan failed", 2],
+    ["error", "This request has been flagged for possible biological risk.", 1],
     ["turn.failed", refusal, 1],
     ["error", `Error running remote compact task: ${refusal}`, 1],
     ["error", `Command failed: ${refusal}`, 2],
