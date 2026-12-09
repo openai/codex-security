@@ -1168,30 +1168,30 @@ export class ScanDashboard {
 
   #costLines(): string[] {
     if (!this.#showCost) return [];
-    if (
-      this.#cost === null &&
-      this.#options.maxCostUsd === undefined &&
-      estimateScanCost(
-        this.#options.model?.model,
-        { input_tokens: 0, output_tokens: 0 },
-        this.#options.pricingContext,
-      ) === null
-    ) {
-      return [];
+    const limit = this.#options.maxCostUsd;
+    let cost: string;
+    if (this.#cost === null) {
+      if (limit === undefined) {
+        if (
+          estimateScanCost(
+            this.#options.model?.model,
+            { input_tokens: 0, output_tokens: 0 },
+            this.#options.pricingContext,
+          ) === null
+        )
+          return [];
+        return wrapActivity(
+          "  COST     ",
+          this.#usageCoverage === null ? "waiting for usage" : "unavailable",
+          this.#width(),
+        );
+      }
+      cost = `— / ${formatUsd(limit)}`;
+    } else {
+      cost = formatScanCost(this.#cost);
+      if (limit !== undefined)
+        cost += `; short-context budget baseline: ${formatUsd(this.#cost.estimatedUsd)} / ${formatUsd(limit)} · ${budgetBar(this.#cost.estimatedUsd, limit)}`;
     }
-    if (
-      this.#cost === null &&
-      this.#options.maxCostUsd === undefined &&
-      this.#usageCoverage !== null
-    ) {
-      return wrapActivity("  COST     ", "unavailable", this.#width());
-    }
-    const cost =
-      this.#cost === null
-        ? this.#options.maxCostUsd === undefined
-          ? "waiting for usage"
-          : `— / ${formatUsd(this.#options.maxCostUsd)}`
-        : `${formatScanCost(this.#cost)}${this.#options.maxCostUsd === undefined ? "" : `; short-context budget baseline: ${formatUsd(this.#cost.estimatedUsd)} / ${formatUsd(this.#options.maxCostUsd)} · ${budgetBar(this.#cost.estimatedUsd, this.#options.maxCostUsd)}`}`;
     return wrapActivity(
       "  COST     ",
       `${cost}${this.#usageCoverage === "partial" ? " (partial)" : this.#usageCoverage === "unavailable" ? " (usage unavailable)" : ""}`,
