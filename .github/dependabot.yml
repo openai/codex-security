@@ -70,12 +70,12 @@ updates:
       exclude:
         - "openai/*"
     groups:
-      shared-actions:
-        group-by: dependency-name
-        patterns:
-          - actions/setup-node
-          - pnpm/action-setup
-          - taiki-e/install-action
+      setup-node:
+        patterns: [actions/setup-node]
+      action-setup:
+        patterns: [pnpm/action-setup]
+      install-action:
+        patterns: [taiki-e/install-action]
     commit-message:
       prefix: ci
 
