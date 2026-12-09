@@ -69,6 +69,25 @@ async function fixture(homeName?: string) {
   return { ...credentials, scan };
 }
 
+async function inlineFixture(overrides: Record<string, unknown>) {
+  const { scan, environment } = await fixture();
+  const path = join(scan, "scan-manifest.json");
+  const manifest = JSON.parse(await readFile(path, "utf8"));
+  delete manifest.scan.coverageRef;
+  delete manifest.scan.sealedAt;
+  manifest.scan.artifacts = manifest.scan.artifacts.filter(
+    (entry: { path: string }) => entry.path !== "coverage.json",
+  );
+  Object.assign(manifest.scan, {
+    mode: "repository",
+    review: { excludedPaths: ["generated/**"] },
+    ...overrides,
+  });
+  await rm(join(scan, "coverage.json"));
+  await writeFile(path, JSON.stringify(manifest));
+  return { scan, environment, metadata: manifest.scan };
+}
+
 function receiptResponse() {
   return Promise.resolve(Response.json(receipt));
 }
@@ -166,6 +185,7 @@ describe("Cloud publication", () => {
     });
     const payload = JSON.parse(String(fetch.mock.lastCall?.[1].body));
     expect(payload.findings).toEqual(findings);
+    expect(payload.scan).not.toHaveProperty("coverageRef");
     expect(payload).toMatchObject({
       schemaVersion: "1.0",
       scan: {
@@ -175,6 +195,8 @@ describe("Cloud publication", () => {
         startedAt: "1970-01-01T00:00:00.000Z",
         completedAt: "1970-01-01T00:00:00.000Z",
         sealedAt: "1970-01-01T00:00:00.000Z",
+        mode: "repository",
+        review: { excludedPaths: [] },
         target: { kind: "directory_snapshot", displayName: "findings.csv" },
         artifacts: expect.arrayContaining([
           expect.objectContaining({
@@ -303,6 +325,86 @@ describe("Cloud publication", () => {
     ).rejects.toThrow("sealed artifact changed");
     expect(fetchMock).not.toHaveBeenCalled();
   });
+
+  test.each(["repository", "deep_repository", "scoped_path"])(
+    "publishes inline %s review metadata without a coverage file",
+    async (mode) => {
+      const { scan, environment, metadata } = await inlineFixture({
+        mode,
+        scope: {
+          includePaths: [mode === "scoped_path" ? "src" : "."],
+          excludePaths: ["generated/**"],
+        },
+      });
+      const fetch = mock((_url: string, _options: RequestInit) =>
+        receiptResponse(),
+      );
+      await publishScanToCloud(scan, { environment, fetch });
+      expect(fetch).toHaveBeenCalledTimes(1);
+      const payload = JSON.parse(String(fetch.mock.lastCall?.[1].body));
+      expect(payload.scan).toEqual({
+        ...metadata,
+        sealedAt: metadata.completedAt,
+      });
+    },
+  );
+
+  test.each([
+    ["missing mode", { mode: undefined }],
+    ["unknown mode", { mode: "unknown" }],
+    ["missing review", { review: undefined }],
+    ["null review", { review: null }],
+    ["missing exclusions", { review: {} }],
+    ["non-array exclusions", { review: { excludedPaths: "src" } }],
+    ["non-string exclusion", { review: { excludedPaths: [42] } }],
+  ] as const)(
+    "rejects an inline report with %s before upload",
+    async (_, fields) => {
+      const { scan, environment } = await inlineFixture(fields);
+      const fetch = mock(receiptResponse);
+      await expect(
+        publishScanToCloud(scan, { environment, fetch }),
+      ).rejects.toThrow("schema validation failed");
+      expect(fetch).not.toHaveBeenCalled();
+    },
+  );
+
+  test.each([
+    [
+      "missing referenced coverage",
+      { coverageRef: "coverage.json" },
+      "coverage.json",
+    ],
+    ["mismatched ID", { id: "another-scan" }, "scan IDs do not match"],
+    [
+      "unsafe scope",
+      { scope: { includePaths: ["../outside"], excludePaths: [] } },
+      "manifest.scan.scope.includePaths",
+    ],
+    [
+      "incorrect hash",
+      {
+        artifacts: [
+          {
+            path: "findings.json",
+            sha256: "0".repeat(64),
+            mediaType: "application/json",
+          },
+        ],
+      },
+      "sealed artifact changed",
+    ],
+  ] as const)(
+    "checks inline scan integrity before upload (%s)",
+    async (_, fields, error) => {
+      const { scan, environment } = await inlineFixture(fields);
+      const fetch = mock(receiptResponse);
+      await expect(
+        publishScanToCloud(scan, { environment, fetch }),
+      ).rejects.toThrow(error);
+      expect(fetch).not.toHaveBeenCalled();
+    },
+  );
 
   test("posts validated findings and scan provenance with only ChatGPT access credentials", async () => {
     const { scan, environment } = await fixture(
