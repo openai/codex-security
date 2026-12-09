@@ -168,7 +168,9 @@ export async function loadSealedContract(
     const review = coverage
       ? {
           // Tracking also validates synthetic coverage for inline reports.
-          ...(hasCoverage ? { deferredCount: coverage.deferred.length } : {}),
+          ...(hasCoverage && Array.isArray(coverage.deferred)
+            ? { deferredCount: coverage.deferred.length }
+            : {}),
           excludedPaths: (coverage.explicitExclusions ?? []).map(
             (entry) => entry.pattern,
           ),
