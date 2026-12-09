@@ -1,5 +1,5 @@
 import { isUtf8 } from "node:buffer";
-import { existsSync, statSync } from "node:fs";
+import { existsSync, lstatSync, statSync } from "node:fs";
 import { readFile, realpath } from "node:fs/promises";
 import {
   basename,
@@ -26,7 +26,8 @@ import {
   type ProjectConfigInput,
   type ProjectScope,
 } from "./project-config-schema.js";
-import { expandHomeForLookup, resolveInputPath } from "./runtime.js";
+import { asRecord, isRecord } from "./record.js";
+import { resolveInputPath } from "./runtime.js";
 import {
   DEFAULT_SCAN_AUTH,
   DEFAULT_SCAN_MODE,
@@ -36,7 +37,7 @@ import {
   type ResolvedScanSettings,
   type ScanSettings,
 } from "./scan-settings.js";
-import { DiffTarget, type ScanTarget } from "./targets.js";
+import { DiffTarget, pathAncestors, type ScanTarget } from "./targets.js";
 
 const validateProjectConfig = new Ajv({
   allErrors: true,
@@ -44,8 +45,7 @@ const validateProjectConfig = new Ajv({
 
 export interface ProjectConfigSource {
   path?: string;
-  selectedPath?: string;
-  resolvedPath?: string;
+  executableSourcePaths?: string[];
   directory: string;
   input: ProjectConfigInput;
 }
@@ -139,31 +139,34 @@ export function resolveProjectConfig(
   );
 }
 
+/** Resolve directory aliases through parent traversals while retaining the selected filename. */
+export async function resolveConfigParent(path: string): Promise<string> {
+  if (!path.split(sep).includes("..")) return path;
+  const parent = await realpath(dirname(path), { encoding: "buffer" });
+  if (!isUtf8(parent))
+    throw new Error(
+      "The resolved configuration directory is not a valid UTF-8 path.",
+    );
+  return resolve(parent.toString(), basename(path));
+}
+
 export async function readProjectConfig(
   file: string,
   directory = process.cwd(),
 ): Promise<ProjectConfigSource> {
-  const selected = expandHomeForLookup(file);
-  const requested = isAbsolute(selected)
-    ? selected
-    : `${directory || "."}${sep}${selected}`;
-  const traversesParent = sep === "/" && requested.split("/").includes("..");
-  const selectedPath = resolve(directory, selected);
-  let path = traversesParent ? requested : selectedPath;
+  let path: string = resolveInputPath(file, directory);
+  const selectedPath = resolve(path);
   const extension = projectConfigExtension(path);
   let text: string;
   let resolvedPath: string;
   try {
-    // Resolve the parent through the filesystem while retaining the selected filename.
-    if (traversesParent) {
-      const parent = await realpath(dirname(path), { encoding: "buffer" });
-      if (!isUtf8(parent))
-        throw new Error(
-          "The resolved configuration directory is not a valid UTF-8 path.",
-        );
-      path = resolve(parent.toString(), basename(path));
-    }
-    resolvedPath = await realpath(path);
+    path = await resolveConfigParent(path);
+    const file = await realpath(path, { encoding: "buffer" });
+    if (!isUtf8(file))
+      throw new Error(
+        "The resolved configuration file is not a valid UTF-8 path.",
+      );
+    resolvedPath = file.toString();
     text = await readFile(resolvedPath, "utf8");
   } catch (error) {
     throw new ConfigurationError(
@@ -191,8 +194,7 @@ export async function readProjectConfig(
   requireProjectConfig(value, path);
   return {
     path,
-    ...(selectedPath === path ? {} : { selectedPath }),
-    ...(path === resolvedPath ? {} : { resolvedPath }),
+    executableSourcePaths: [...new Set([selectedPath, path, resolvedPath])],
     directory: dirname(path),
     input: value,
   };
@@ -289,20 +291,63 @@ function outputPath(value: string, directory: string): AbsolutePath {
   if (parent < 0) return requested;
   const prefix = parts.slice(0, parent + 1).join(sep);
   try {
-    // Keep a redirected traversal intact for output validation.
-    const selected = statSync(prefix, { bigint: true, throwIfNoEntry: false });
-    if (selected !== undefined) {
-      const lexical = statSync(resolve(prefix), {
+    // Keep redirected traversals and blocking entries visible to output validation.
+    for (const ancestor of pathAncestors(prefix)) {
+      const selected = lstatSync(ancestor, {
         bigint: true,
         throwIfNoEntry: false,
       });
-      if (selected.dev !== lexical?.dev || selected.ino !== lexical.ino)
+      if (!selected) continue;
+      if (!selected.isDirectory()) return requested;
+      const lexical = statSync(resolve(ancestor), { bigint: true });
+      if (selected.dev !== lexical.dev || selected.ino !== lexical.ino)
         return requested;
+      break;
     }
   } catch {
     return requested;
   }
   return resolve(requested) as AbsolutePath;
+}
+
+function nativeConfigSources(project?: JsonObject, cli?: JsonObject) {
+  type Table = Record<string, unknown>;
+  type Layer = "default" | "project" | "cli";
+  const sources: Record<Layer, Record<string, Layer>> = {
+    default: {},
+    project: {},
+    cli: {},
+  };
+  const contains = (values: Table, key: string) =>
+    Object.prototype.propertyIsEnumerable.call(values, key);
+  const table = (values: Table, key: string) =>
+    contains(values, key) ? asRecord(values[key]) : undefined;
+
+  function visit(
+    prefix: string,
+    defaults: Table = {},
+    project: Table = {},
+    cli: Table = {},
+  ) {
+    const settings = { ...defaults, ...project, ...cli };
+    for (const [key, value] of Object.entries(settings)) {
+      const path = `${prefix}.${key}`;
+      if (isRecord(value)) {
+        // A CLI table replacing a project scalar can restore nested defaults.
+        visit(path, table(defaults, key), table(project, key), table(cli, key));
+      } else if (contains(cli, key)) {
+        sources.cli[path] = "cli";
+      } else if (contains(project, key)) {
+        sources.project[path] = "project";
+      } else {
+        sources.default[path] = "default";
+      }
+    }
+  }
+
+  visit("codex", DEFAULT_CODEX_CONFIG, project, cli);
+  // Literal dotted keys can share a flattened name. Apply higher layers last.
+  return { ...sources.default, ...sources.project, ...sources.cli };
 }
 
 export function resolveScanSettings(
@@ -375,44 +420,10 @@ export function resolveScanSettings(
     file?.codex ?? {},
     overrides.codexOverrides ?? {},
   );
-  const nativeSourceTree = (
-    value: JsonObject,
-    source: ConfigurationSource,
-  ): JsonObject =>
-    Object.fromEntries(
-      Object.entries(value).map(([key, item]) => [
-        key,
-        item !== null && typeof item === "object" && !Array.isArray(item)
-          ? nativeSourceTree(item, source)
-          : source,
-      ]),
-    );
-  const recordNativeSources = (
-    value: JsonObject,
-    source: ConfigurationSource,
-    prefix: "codex" | `codex.${string}` = "codex",
-  ) => {
-    for (const [key, item] of Object.entries(value)) {
-      const path: `codex.${string}` = `${prefix}.${key}`;
-      if (item !== null && typeof item === "object" && !Array.isArray(item)) {
-        recordNativeSources(item, source, path);
-      } else if (item === source) {
-        sources[path] = source;
-      }
-    }
-  };
-  // Match the value merge: defaults beneath the combined project/CLI overrides.
-  const nativeSources = mergeCodexOverrides(
-    nativeSourceTree(DEFAULT_CODEX_CONFIG, "default"),
-    mergeCodexOverrides(
-      nativeSourceTree(file?.codex ?? {}, "project"),
-      nativeSourceTree(overrides.codexOverrides ?? {}, "cli"),
-    ),
+  Object.assign(
+    sources,
+    nativeConfigSources(file?.codex, overrides.codexOverrides),
   );
-  // Literal dotted keys can share a flattened name; retain layer precedence.
-  for (const source of ["default", "project", "cli"] as const) {
-    recordNativeSources(nativeSources, source);
-  }
   const knowledgeBasePaths =
     pathSetting("knowledgeBasePaths", scan?.knowledge_base, (paths, base) =>
       paths.map((path) => resolveInputPath(path, base)),
@@ -456,12 +467,8 @@ export function resolveScanSettings(
       codexOverrides,
       ...(project?.path
         ? {
-            executableSourcePaths: [
-              ...new Set([
-                ...(project.selectedPath ? [project.selectedPath] : []),
-                project.path,
-                ...(project.resolvedPath ? [project.resolvedPath] : []),
-              ]),
+            executableSourcePaths: project.executableSourcePaths ?? [
+              project.path,
             ],
           }
         : {}),

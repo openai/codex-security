@@ -31,6 +31,7 @@ import { rejecting, throwing } from "./support/errors.js";
 import {
   createCliTest,
   captureCli,
+  failingOutput,
   runCapturedCli,
   selectionPrompt,
 } from "./support/cli-run.js";
@@ -180,24 +181,43 @@ async function bulkInventory(
   return csv;
 }
 
-test.each([undefined, "settings/starter.json"])(
+test.each([undefined, "settings/starter.json", "link/../starter.json"])(
   "init writes a valid unpinned starter and refuses overwrites: %s",
   async (file) => {
-    const input = await fixture({});
+    const { root, repository } = await fixture({});
+    await symlink(join(repository, "src"), join(root, "link"), "junction");
     const args = ["init", ...(file === undefined ? [] : [file]), "--json"];
     const output = captureCli(main, "stdout");
     const deps = dependencies({
-      currentDirectory: input.root,
+      currentDirectory: root,
       onConfig: throwing("No runtime for init"),
     });
     expect(await output.run(args, deps)).toBe(0);
-    const path = join(input.root, file ?? "codex-security.yaml");
-    expect(JSON.parse(output.text())).toEqual({ path });
+    const path = `${root}/${file ?? "codex-security.yaml"}`;
     const selected = await readProjectConfig(path);
+    expect(JSON.parse(output.text())).toEqual({ path: selected.path });
     expect(selected.input).toEqual({});
     const contents = await readFile(path, "utf8");
     expect(await runCapturedCli(main, args, deps)).toBe(2);
     expect(await readFile(path, "utf8")).toBe(contents);
+  },
+);
+
+test.each(["sync", "async"] as const)(
+  "init preserves the created path and overwrite error when stderr fails (%s)",
+  async (kind) => {
+    const deps = dependencies({ currentDirectory: await temporaryDirectory() });
+    for (const [args, status, expected] of [
+      [["init"], 0, "codex-security.yaml"],
+      [["init", "--json", "--full-output"], 2, "EEXIST"],
+    ] as const) {
+      const { stdout } = createCliTest(main);
+      const stderr = failingOutput(kind);
+      const code = await main(args, stdout.stream, stderr.stream, deps);
+      await stderr.check();
+      expect(code).toBe(status);
+      expect(stdout.text()).toContain(expected);
+    }
   },
 );
 
@@ -1357,6 +1377,7 @@ test("dry-run uses the real SDK without initializing its runtime and reports pro
     maxDiscoveryRuns: 40,
     maxTimeHours: 96,
     maxTimeMinutes: 5760,
+    timeLimitNote: expect.stringMatching(/stops discovery.*merging/i),
     projectConfig: {
       path: input.config,
       sources: {
@@ -1377,10 +1398,13 @@ test("dry-run uses the real SDK without initializing its runtime and reports pro
 
 test("reports a fractional standard time limit only when provided", async () => {
   const input = await fixture({});
-  expect(await dryRun(input)).not.toHaveProperty("maxTimeMinutes");
+  const plan = await dryRun(input);
+  expect(plan).not.toHaveProperty("maxTimeMinutes");
+  expect(plan).not.toHaveProperty("timeLimitNote");
   expect(await dryRun(input, ["--max-time", "2.5"])).toMatchObject({
     mode: "standard",
     maxTimeMinutes: 2.5,
+    timeLimitNote: expect.stringMatching(/advisory.*investigations/i),
   });
 });
 

@@ -5,6 +5,7 @@ import {
   type ScanPricingContext,
   type ScanTokenUsage,
 } from "./cost-model.js";
+import { compareTimestamps } from "./timestamps.js";
 
 export function measurementFromUsage(
   value: unknown,
@@ -44,6 +45,13 @@ export function combineMeasurements(
         : values.every((value) => value.coverage === "complete")
           ? "complete"
           : "partial",
+    ...(values.length > 0 && {
+      observedAt: values.reduce((latest, stage) =>
+        compareTimestamps(stage.observedAt, latest.observedAt) > 0
+          ? stage
+          : latest,
+      ).observedAt,
+    }),
     threadCount: values.reduce((sum, value) => sum + value.threadCount, 0),
     missingThreadCount: values.reduce(
       (sum, value) => sum + value.missingThreadCount,
