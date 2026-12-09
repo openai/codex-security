@@ -171,12 +171,26 @@ for (const platform of ["linux", "win32"]) {
   });
 }
 
-const { sampleFile, PREVIEW_READ_BYTES } = await importSource(
+const { previewForBytes, sampleFile, PREVIEW_READ_BYTES } = await importSource(
   "src/helpers/source-preview.ts",
   {
     define,
   },
 );
+
+test("single-line previews keep indentation and respect UTF-8 byte limits after trimming blank lines", () => {
+  const line = "  single source line 😀";
+  const padding = " ".repeat(PREVIEW_READ_BYTES - 64);
+  for (const text of [line, padding + "\r\n" + line, line + "\n" + padding]) {
+    const data = Buffer.from(text);
+    const size = Buffer.byteLength(line);
+    assert.deepEqual(previewForBytes(data, size), [line, false]);
+    assert.deepEqual(previewForBytes(data, size - 1), [
+      line.slice(0, -2),
+      false,
+    ]);
+  }
+});
 
 test("distinct inode numbers above the double precision limit remain distinct", async (t) => {
   const original = fs.statSync;
@@ -215,6 +229,15 @@ test("UTF-16 binary checks ignore zeros across code unit boundaries", async () =
     "src/helpers/source-preview.ts",
     { define },
   );
+  // An odd first read keeps a split unit across subsequent even reads.
+  const sampler = createSourceSampler();
+  const prefix = Buffer.alloc(PREVIEW_READ_BYTES + 1, 1);
+  prefix.set([0xff, 0xfe]);
+  assert.ok(sampler.consume(prefix));
+  for (const chunk of [[0, 1], [1, 0], []])
+    assert.ok(sampler.consume(Buffer.from(chunk)));
+  assert.equal(sampler.consume(Buffer.from([0])), false);
+
   // Both byte orders have adjacent zero bytes between characters.
   const text = Buffer.from("\ufeffaĀa", "utf16le");
   for (const bytes of [text, Buffer.from(text).swap16()]) {
