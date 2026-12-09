@@ -17,6 +17,7 @@ const truncated =
 test("SastBench accepts plain JSON or complete line-delimited blocks after malformed blocks", () => {
   for (const output of [
     json,
+    answer({ ...finding, evidence: [] }),
     fenced.replaceAll("\n", "\r\n"),
     "```typescript\n{}\n```\n" + fenced.replace("```json", "```"),
     truncated + "\n```\n" + fenced,
@@ -58,6 +59,10 @@ test("the assertion and counters require the selected verdict to match the schem
     answer({ ...finding, evidence: [42] }),
     answer({ ...finding, boundary_assessment: {} }),
     answer({ ...finding, proof_gaps: undefined }),
+    answer({ ...finding, reachable_path: ["Start", " "] }),
+    answer({ ...finding, evidence: ["Observation", "\t"] }),
+    answer({ ...finding, counterevidence: [""] }),
+    answer({ ...finding, proof_gaps: [" \n"] }),
     "```json\n" + answer({ ...finding, evidence: null }) + "\n```\n" + fenced,
   ]) {
     assert.match(grade(output, { vars, test }).reason, /Invalid triage result/);
