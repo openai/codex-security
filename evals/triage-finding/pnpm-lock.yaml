@@ -25,6 +25,9 @@ importers:
       '@openai/codex-sdk':
         specifier: 0.174.0
         version: 0.174.0
+      ajv:
+        specifier: 8.20.0
+        version: 8.20.0
       promptfoo:
         specifier: 0.126.0
         version: 0.126.0(@openai/codex-sdk@0.174.0)(@types/json-schema@7.0.15)(@types/node@25.9.1)

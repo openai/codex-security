@@ -6,6 +6,7 @@ import { pathToFileURL } from "node:url";
 import fs from "node:fs";
 import path from "node:path";
 import { parse } from "yaml";
+import { answer, scannerFinding } from "./sastbench-fixture.mts";
 import { beforeAll } from "../assertions/sastbench-metrics.mts";
 
 const sastbenchRoot = path.resolve(import.meta.dirname, "..");
@@ -175,14 +176,10 @@ try {
           async callApi(id: string) {
             if (id === "unavailable") return { error: "worker offline" };
             if (id === "malformed") return { output: "invalid output" };
-            const finding = {
+            const json = answer({
+              ...scannerFinding,
               input_id: id,
-              source_type: "scanner_ticket",
               verdict: id.split("-")[1],
-            };
-            const json = JSON.stringify({
-              schema_version: "triage-finding/v0",
-              findings: [finding],
             });
             return { output: "```json\n" + json + "\n```" };
           },

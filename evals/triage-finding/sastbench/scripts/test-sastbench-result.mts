@@ -3,16 +3,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { parseCaseOutcome } from "./sastbench-result.mts";
 import { afterEach } from "../assertions/sastbench-metrics.mts";
+import grade from "../assertions/sastbench-verdict.mts";
+import { answer, scannerFinding as finding } from "./sastbench-fixture.mts";
 
-const id = "sastbench-000001";
-const finding = {
-  input_id: id,
-  source_type: "scanner_ticket",
-  verdict: "confirmed",
-  evidence: ['Inline ```code``` with "quotes" and \\ escapes'],
-};
-const answer = (...findings: unknown[]) =>
-  JSON.stringify({ schema_version: "triage-finding/v0", findings });
+const id = finding.input_id;
 const json = answer(finding);
 const fenced = "Summary\n\n   ```json\n" + json + "\n   ```";
 const verdict = (output: string) => parseCaseOutcome(output, id).verdict;
@@ -52,6 +46,31 @@ test("a benchmark row requires exactly one matching scanner finding and a suppor
     () => verdict(answer({ ...finding, verdict: "unexpected" })),
     /unsupported verdict/,
   );
+});
+
+test("the assertion and counters require the selected verdict to match the schema", () => {
+  const vars = { case_id: id };
+  const test = {
+    metadata: { ground_truth: "true_positive", sample_weight: 2.5 },
+  };
+  for (const output of [
+    answer({ ...finding, evidence: undefined }),
+    answer({ ...finding, evidence: [42] }),
+    answer({ ...finding, boundary_assessment: {} }),
+    answer({ ...finding, proof_gaps: undefined }),
+    "```json\n" + answer({ ...finding, evidence: null }) + "\n```\n" + fenced,
+  ]) {
+    assert.match(grade(output, { vars, test }).reason, /Invalid triage result/);
+    const { namedScores, metadata } = afterEach({
+      test,
+      result: { vars, response: { output } },
+    }).result;
+    assert.equal(metadata.sastbench.status, "invalid_output");
+    assert.equal(namedScores.invalid_output, 2.5);
+    assert.equal(namedScores.strict_fn, 2.5);
+    assert.equal(namedScores.decided_cases, 0);
+    assert.equal(namedScores.confirmed_total, 0);
+  }
 });
 
 test("a truncated answer records a weighted parse error and preserves the original result", () => {
