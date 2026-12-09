@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import copy
-from pathlib import Path
 
 import pytest
 from workbench_test_support import load_script
@@ -51,15 +50,28 @@ def canonical_documents() -> tuple[dict[str, object], dict[str, object], dict[st
     return manifest, findings, coverage
 
 
-def test_report_points_to_distinct_worker_models_in_the_manifest(monkeypatch) -> None:
-    monkeypatch.syspath_prepend(Path(PROJECTION.__file__).parent)
+@pytest.mark.parametrize("external", [False, True], ids=["inline", "coverage"])
+@pytest.mark.parametrize("distinct", [False, True], ids=["same-model", "additional-model"])
+def test_report_points_to_saved_distinct_worker_models(external, distinct):
     manifest, findings, coverage = canonical_documents()
-    manifest["scan"].update(
-        review={},
-        reviewState={"reviews": [{"workerId": "worker", "threatModel": {"summary": "Job state"}}]},
-    )
+    scan = manifest["scan"]
+    reviews = [
+        {"workerId": "same", "threatModel": copy.deepcopy(scan["threatModel"])},
+        {"workerId": "unrecorded"},
+    ]
+    if distinct:
+        reviews.append({"workerId": "other", "threatModel": {"summary": "Job state"}})
+    if external:
+        scan["coverageRef"] = "coverage.json"
+        coverage["reviews"] = reviews
+        reference = "`reviews` in the [coverage record](coverage.json)"
+    else:
+        scan["reviewState"] = {"reviews": reviews}
+        reference = "`scan.reviewState.reviews` in the [scan manifest](scan-manifest.json)"
+
     markdown = PROJECTION.build_report_markdown(manifest, findings, coverage)
-    assert "scan.reviewState.reviews" in markdown
+
+    assert (reference in markdown) == distinct
 
 
 def report_with_finding(**fields: object) -> str:
@@ -344,6 +356,29 @@ def test_projection_groups_deep_reports_by_candidate_id(mode):
         assert f'<a id="finding-{index}"></a>' in markdown
 
 
+def test_projection_groups_deep_candidates_within_the_originating_worker():
+    manifest, findings, coverage = canonical_documents()
+    coverage["mode"] = "deep_repository"
+    original = findings["findings"][0]
+    candidate = {"candidateId": "local"}
+    findings["findings"] = [
+        {**original, "occurrenceId": name, "provenance": provenance, "extensions": extensions}
+        for name, provenance, extensions in [
+            ("a1", {**candidate, "sourceFindingIds": ["a:0", "b:0"]}, {"candidateId": "old"}),
+            ("a2", {"sourceFindings": [{"id": "a:1", "finding": original}]}, candidate),
+            ("b1", {**candidate, "workerId": "b"}, {}),
+            ("b2", {**candidate, "sourceFindingIds": ["b:2"]}, {}),
+            ("unattributed", candidate, {}),
+            ("local", {}, {}),
+        ]
+    ]
+    markdown = PROJECTION.build_report_markdown(manifest, findings, coverage)
+    assert "| Reportable DSS findings | 4 |" in markdown
+    assert "| Report instances | 6 |" in markdown
+    assert "| [a1](#finding-1)<br>[a2](#finding-2) |" in markdown
+    assert "| [b1](#finding-3)<br>[b2](#finding-4) |" in markdown
+
+
 def test_projection_uses_legacy_annotations_to_distinguish_reports_with_the_same_id():
     manifest, findings, coverage = canonical_documents()
     coverage["mode"] = "deep_repository"
@@ -370,6 +405,7 @@ def test_projection_keeps_standard_findings_table_unchanged() -> None:
     coverage["inventoryStrategy"] = "scoped_path"
     finding = findings["findings"][0]
     finding["title"] = "Parser boundary [SCAN-001-parser]"
+    finding["provenance"] = {"candidateId": "parent", "sourceFindingIds": ["reviewer:0"]}
     finding["extensions"] = {"ledgerRowId": "SCAN-001-parser"}
 
     markdown = PROJECTION.build_report_markdown(manifest, findings, coverage)
@@ -445,51 +481,60 @@ def test_escapes_supplied_links_and_raw_html_without_breaking_internal_anchor():
 def test_projection_normalizes_target_and_quotes_scope_control_characters() -> None:
     manifest, findings, coverage = canonical_documents()
     manifest["scan"]["target"]["displayName"] = "repo\n## Injected target heading"
-    manifest["scan"]["scope"]["includePaths"] = ["src\n## Injected path heading"]
-    coverage["includePaths"] = ["src\n## Injected path heading"]
+    path = "src\n## Injected path heading"
+    coverage["includePaths"] = [path]
+    coverage["explicitExclusions"] = [{"pattern": path, "reason": "Generated\nfiles"}]
 
     markdown = PROJECTION.build_report_markdown(manifest, findings, coverage)
 
     assert "\n## Injected target heading" not in markdown
     assert "\n## Injected path heading" not in markdown
     assert "# Security Review: repo ## Injected target heading" in markdown
-    assert '- Included paths: `"src\\n## Injected path heading"`' in markdown
+    label = '`"src\\n## Injected path heading"`'
+    assert f"- Included paths: {label}" in markdown
+    assert f"- Excluded {label}: Generated files" in markdown
 
 
 @pytest.mark.parametrize(
     ("path", "marker"),
-    [
-        (" ", "`"),
-        ("a  b", "`"),
-        (" a`b ", "``"),
-        ("a``b,c", "```"),
-    ],
+    [(" ", "`"), ("a  b", "`"), (" a`b ", "``"), ("a``b,c", "```")],
 )
-def test_projection_preserves_ambiguous_literal_paths(path: str, marker: str) -> None:
+@pytest.mark.parametrize("inline", [False, True])
+def test_projection_preserves_ambiguous_literal_paths(path: str, marker: str, inline: bool) -> None:
     manifest, findings, coverage = canonical_documents()
-    coverage["includePaths"] = [path]
-    coverage["excludePaths"] = [path]
-    findings["findings"][0]["locations"] = [{"path": path, "startLine": 1}]
-    findings["findings"][0]["codeEvidence"] = [
-        {"id": "source", "label": "Source", "path": path, "startLine": 1, "code": "source()"}
-    ]
-    findings["findings"][0]["rootCause"] = {"evidenceRefs": ["source"]}
+    scope = {"includePaths": [path], "excludePaths": [path]}
+    review = {"explicitExclusions": [{"pattern": path, "reason": "Generated"}]}
+    if inline:
+        manifest["scan"].update(scope=scope, review={}, reviewState=review)
+    else:
+        coverage.update(scope, **review)
+    finding = findings["findings"][0]
+    location = {"path": path, "startLine": 1}
+    finding["locations"] = [location]
+    finding["codeEvidence"] = [{"id": "source", "label": "Source", "code": "source()", **location}]
+    finding["rootCause"] = {"evidenceRefs": ["source"]}
 
     markdown = PROJECTION.build_report_markdown(manifest, findings, coverage)
 
-    assert f'- Included paths: {marker}"{path}"{marker}' in markdown
-    assert f'- Excluded paths: {marker}"{path}"{marker}' in markdown
-    assert f'| Affected lines | {marker}"{path}"{marker}:1 |' in markdown
+    label = f'{marker}"{path}"{marker}'
+    assert f"- Included paths: {label}" in markdown
+    assert f"- Excluded paths: {label}" in markdown
+    assert f"- Excluded {label}: Generated" in markdown
+    assert f"| Affected lines | {label}:1 |" in markdown
     assert f'{marker}"{path}":1{marker}' in markdown
 
 
 def test_projection_distinguishes_repeated_spaces_from_ordinary_path_spacing() -> None:
     manifest, findings, coverage = canonical_documents()
-    coverage["includePaths"] = ["a  b", "a b", " ", "  "]
+    scan = manifest["scan"]
+    scan["scope"]["includePaths"] = ["a  b", "a b", " ", "  "]
+    scan["review"] = {"excludedPaths": ["src/generated  reports/*.json", "src/fixtures/"]}
 
     markdown = PROJECTION.build_report_markdown(manifest, findings, coverage)
 
     assert '- Included paths: `"a  b"`, a b, `" "`, `"  "`' in markdown
+    assert '- Excluded `"src/generated  reports/*.json"`: Excluded from review' in markdown
+    assert "- Excluded src/fixtures/: Excluded from review" in markdown
 
 
 def test_projection_keeps_printable_non_ascii_in_quoted_paths() -> None:
@@ -618,6 +663,19 @@ def test_deep_projection_counts_omitted_informational_findings() -> None:
     assert "This report omits details for 2 informational findings." in markdown
     assert r"Parser \| boundary" in markdown
     assert "Informational detail" not in markdown
+
+
+@pytest.mark.parametrize("status", ["completed", "failed", "canceled", "interrupted"])
+def test_report_labels_retained_findings_as_partial_after_a_stop(status: str) -> None:
+    manifest, findings, coverage = canonical_documents()
+    manifest["scan"]["status"] = status
+
+    markdown = PROJECTION.build_report_markdown(manifest, findings, coverage)
+
+    _, findings_section = markdown.split("## Findings", 1)
+    assert "#finding-1" in findings_section
+    intro = findings_section.split("| Finding", 1)[0]
+    assert ("partial review" in intro) == (status != "completed")
 
 
 def test_projection_does_not_claim_completed_gates_for_stopped_scan() -> None:

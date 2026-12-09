@@ -91,7 +91,8 @@ import {
   preparePersistentOutputRoot,
   prepareScanArtifactRestorer,
   prepareScanRegistrationOutput,
-  preserveCodexSecurityPluginRegistration,
+  preserveCredentialHomeSettings,
+  importManagedAmbientAuth,
   environmentWithGit,
   requireOutputDirectoryOwnership,
   preparePolicyOutputDirectory,
@@ -975,6 +976,37 @@ for await (const line of createInterface({ input: process.stdin })) {
     );
   });
 
+  test.each([undefined, "https://workspace.example.test"])(
+    "a login imported into the managed home carries its own workspace policy route (%s)",
+    async (url) => {
+      const root = await temporaryDirectory();
+      const home = join(root, "managed");
+      await mkdir(home, { mode: 0o700 });
+      const target = join(home, "config.toml");
+      await writeFile(
+        target,
+        'model = "managed-model"\nchatgpt_base_url = "https://previous.example.test"',
+      );
+      const source = join(root, "config.toml");
+      if (url) await writeFile(source, `chatgpt_base_url = "${url}"`);
+      const login = '{"token":"synthetic"}';
+      await writeFile(join(root, "auth.json"), login);
+      expect(await importManagedAmbientAuth(root, home)).toBe(true);
+
+      // Once imported, the managed login owns its route even when ambient settings change.
+      await writeFile(
+        source,
+        'chatgpt_base_url = "https://other.example.test"',
+      );
+      expect(await importManagedAmbientAuth(root, home)).toBe(true);
+      expect(await readFile(join(home, "auth.json"), "utf8")).toBe(login);
+      expect(Bun.TOML.parse(await readFile(target, "utf8"))).toEqual({
+        model: "managed-model",
+        ...(url && { chatgpt_base_url: url }),
+      });
+    },
+  );
+
   test.each(["hard link", "portable copy"])(
     "overlapping ambient imports keep the login published first by %s",
     async (method) => {
@@ -982,6 +1014,10 @@ for await (const line of createInterface({ input: process.stdin })) {
       const home = join(root, "isolated");
       const source = join(root, "auth.json");
       const target = join(home, "auth.json");
+      await writeFile(
+        join(root, "config.toml"),
+        'chatgpt_base_url = "https://workspace.example.test"',
+      );
       if (process.platform !== "win32")
         await symlink(join(root, "linked.json"), source);
       const login = '{"token":"winner"}';
@@ -1197,9 +1233,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       "stat",
     );
     const config = { model: "comparison-model" };
-    expect(await preserveCodexSecurityPluginRegistration(home, config)).toEqual(
-      config,
-    );
+    expect(await preserveCredentialHomeSettings(home, config)).toEqual(config);
   });
 
   test("requires a matching version and uses the installer's returned path", async () => {

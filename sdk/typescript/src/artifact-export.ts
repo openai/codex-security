@@ -3,8 +3,8 @@ import { spawn } from "node:child_process";
 import { realpath as callbackRealpath } from "node:fs";
 import { lstat, realpath } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve } from "node:path";
-import { Writable as NodeWritable } from "node:stream";
-import { pipeline } from "node:stream/promises";
+import { finished as watchFinished, Writable } from "node:stream";
+import { finished, pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
 import type { JsonObject } from "./config.js";
 import { resolveConfigPath } from "./config-path.js";
@@ -482,11 +482,19 @@ export async function writeArtifactOutput(
   output: ArtifactOutput,
   value: string | Uint8Array | AsyncIterable<Uint8Array>,
 ): Promise<void> {
-  const destination = new NodeWritable({
+  const stream = output instanceof Writable ? output : undefined;
+  let writePending = false;
+  const destination = new Writable({
     write(chunk, _encoding, callback) {
       try {
-        if (output instanceof NodeWritable) {
-          output.write(chunk, callback);
+        if (stream) {
+          writePending = true;
+          stream.write(chunk, (error) => {
+            // Stdio can still be writable here, before it emits the write error.
+            if (!error) writePending = false;
+            callback(error);
+            if (destination.destroyed) detachIfIdle();
+          });
         } else if (output.write(chunk)) {
           callback();
         } else {
@@ -497,26 +505,31 @@ export async function writeArtifactOutput(
           );
         }
       } catch (error) {
+        writePending = false;
         callback(error instanceof Error ? error : new Error(String(error)));
       }
     },
   });
-  const forwardError = (error: Error): void => {
-    destination.destroy(error);
-  };
-  if (output instanceof NodeWritable) output.once("error", forwardError);
-  try {
-    await pipeline(
-      typeof value === "string" || value instanceof Uint8Array
-        ? [value]
-        : value,
-      destination,
-    );
-  } finally {
-    if (output instanceof NodeWritable) {
-      output.removeListener("error", forwardError);
-    }
+  const detach =
+    stream &&
+    watchFinished(stream, { readable: false }, (error) => {
+      detach?.();
+      destination.destroy(error ?? undefined);
+    });
+  function detachIfIdle() {
+    // A producer can fail during a write. A write can fail before its
+    // stream emits the error from asynchronous destruction.
+    if (!writePending && stream?.writable) detach?.();
   }
+  destination.once("close", detachIfIdle);
+  const source =
+    typeof value === "string" || value instanceof Uint8Array ? [value] : value;
+  // An exporter may wait for the destination before producing another chunk.
+  // Observe write failures before pipeline waits for the source to close.
+  await Promise.all([
+    finished(destination, { cleanup: true }),
+    pipeline(source, destination),
+  ]);
 }
 
 export function exportEnvironment(
