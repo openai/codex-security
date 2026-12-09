@@ -126,6 +126,30 @@ export function tokenUsage(value: unknown): ScanTokenUsage | null {
   return isRecord(value) ? normalizeTokenUsage(value) : null;
 }
 
+export function subtractTokenUsage(
+  usage: ScanTokenUsage,
+  inherited: ScanTokenUsage,
+  // Only writes above the previous upper bound are known to be new.
+  parentWrites = inherited.cache_write_input_tokens_reported === false
+    ? inherited.input_tokens - inherited.cached_input_tokens
+    : inherited.cache_write_input_tokens,
+): ScanTokenUsage | null {
+  const unknownWrites =
+    usage.cache_write_input_tokens_reported === false ||
+    inherited.cache_write_input_tokens_reported === false;
+  const writes = usage.cache_write_input_tokens - parentWrites;
+  return tokenUsage({
+    input_tokens: usage.input_tokens - inherited.input_tokens,
+    cached_input_tokens:
+      usage.cached_input_tokens - inherited.cached_input_tokens,
+    cache_write_input_tokens: unknownWrites ? Math.max(0, writes) : writes,
+    ...(unknownWrites ? { cache_write_input_tokens_reported: false } : {}),
+    output_tokens: usage.output_tokens - inherited.output_tokens,
+    reasoning_output_tokens:
+      usage.reasoning_output_tokens - inherited.reasoning_output_tokens,
+  });
+}
+
 function providerModelPricing(
   model: string,
   context?: ScanPricingContext | string | null,
@@ -216,7 +240,10 @@ export function estimateScanCost(
   };
 }
 
-export function formatTokenUsage(value: unknown): string | null {
+export function formatTokenUsage(
+  value: unknown,
+  totalLabel: "total" | "subtotal" = "total",
+): string | null {
   const usage = tokenUsage(value);
   if (usage === null) return null;
   const writes =
@@ -233,7 +260,7 @@ export function formatTokenUsage(value: unknown): string | null {
       [usage.cached_input_tokens, "cache reads"],
       [writes, "cache writes"],
       [usage.output_tokens, "output"],
-      [usage.total_tokens, "total"],
+      [usage.total_tokens, totalLabel],
     ] as const
   )
     .map(
@@ -258,8 +285,17 @@ export function formatScanCost(cost: Readonly<ScanCost>): string {
 }
 
 export function formatScanCosts(costs: readonly Readonly<ScanCost>[]): string {
+  const cacheWrites = costs.some(
+    (cost) => cost.cacheWriteInputTokensReported === false,
+  )
+    ? ", cache writes unknown"
+    : "";
   if (costs.some((cost) => cost.estimatedUsdRange === undefined)) {
-    return `${formatUsd(costs.reduce((sum, cost) => sum + cost.estimatedUsd, 0))} (legacy estimate, context unknown)`;
+    const baseline = costs.reduce((sum, cost) => sum + cost.estimatedUsd, 0);
+    const label = costs.some((cost) => cost.estimatedUsdRange !== undefined)
+      ? "includes legacy estimate, upper estimate unavailable"
+      : "legacy estimate, context unknown";
+    return `${formatUsd(baseline)} (${label}${cacheWrites})`;
   }
   const minimum = costs.reduce(
     (sum, cost) => sum + cost.estimatedUsdRange!.min,
@@ -268,11 +304,6 @@ export function formatScanCosts(costs: readonly Readonly<ScanCost>[]): string {
   const maximum = costs.some((cost) => cost.estimatedUsdRange!.max === null)
     ? null
     : costs.reduce((sum, cost) => sum + cost.estimatedUsdRange!.max!, 0);
-  const cacheWrites = costs.some(
-    (cost) => cost.cacheWriteInputTokensReported === false,
-  )
-    ? ", cache writes unknown"
-    : "";
   if (maximum === null) {
     return `at least ${formatUsd(minimum)} (standard, upper estimate unavailable${cacheWrites})`;
   }
