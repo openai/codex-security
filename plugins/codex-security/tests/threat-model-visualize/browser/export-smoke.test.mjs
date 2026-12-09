@@ -138,19 +138,26 @@ test('inspector keyboard navigation preserves the selected route and detection b
     select.dispatchEvent(new Event('change', {bubbles: true}));
   })()`);
   assert.equal(await evaluate('document.querySelector("#route-select").value'), 'alternate-route');
-  await click('[data-panel="controls"]');
-  await evaluate(`new Promise(resolve => {
-    window.addEventListener('hashchange', () => resolve(), {once: true});
-    location.hash = '#scenario=H1&route=alternate-route';
-  })`);
-  assert.equal(await evaluate('document.activeElement.dataset.panel'), 'path');
+  async function press(key, modifiers = 0) {
+    for (const type of ['keyDown', 'keyUp'])
+      await send('Input.dispatchKeyEvent', {type, key, code: key, modifiers, windowsVirtualKeyCode: key === 'Tab' ? 9 : undefined});
+  }
+  for (const target of ['panel', 'tab']) {
+    await click('[data-panel="controls"]');
+    if (target === 'panel') await press('Tab');
+    assert.equal(await evaluate('document.activeElement.id'), target + '-controls');
+    await evaluate(`new Promise(resolve => {
+      window.addEventListener('hashchange', () => resolve(), {once: true});
+      location.hash = '#scenario=H1&route=alternate-route';
+    })`);
+    assert.equal(await evaluate('document.activeElement.id'), target + '-path');
+  }
   for (const [key, selected, modifiers = 0] of [
     ['ArrowLeft', 'path', 1], // Alt+Left belongs to the browser.
     ['ArrowRight', 'controls'], ['ArrowRight', 'path'],
     ['End', 'controls'], ['Home', 'path'], ['ArrowLeft', 'controls'],
   ]) {
-    for (const type of ['keyDown', 'keyUp'])
-      await send('Input.dispatchKeyEvent', {type, key, code: key, modifiers});
+    await press(key, modifiers);
     const tabs = await evaluate(`[...document.querySelectorAll('[role=tab]')].map(tab => {
       const panel = document.getElementById(tab.getAttribute('aria-controls'));
       return {id: tab.dataset.panel, focused: tab === document.activeElement, tabIndex: tab.tabIndex,

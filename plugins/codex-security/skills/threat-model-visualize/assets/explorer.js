@@ -71,10 +71,10 @@ function readHash() {
   state.context = Array.isArray(M.overviewEdges) && q.get('context') === '1';
   render();
 }
-function focusTarget() {
-  const el = document.activeElement;
+function focusTarget(el) {
   if (!el) return null;
   if (el.hasAttribute('data-panel')) return '#tab-' + state.tab;
+  if (el.getAttribute('role') === 'tabpanel') return '#panel-' + state.tab;
   for (const key of ['data-scenario','data-step','data-node','data-control','data-control-inspect'])
     if (el.hasAttribute(key)) return '[' + key + '="' + CSS.escape(el.getAttribute(key)) + '"]';
   return el.id ? '#' + CSS.escape(el.id) : null;
@@ -158,8 +158,8 @@ function renderTrace(view, resolvedRoute) {
     (s.severity ? ' · ' + esc(s.severity) + ' severity' : '');
   return `<span class="badge">${esc(s.status)}${rating}</span><h2 class="trace-title">${esc(s.title)}</h2><div class="panel-tabs" role="tablist" aria-label="Inspector view">${tabs}</div>${panels}${context}`;
 }
-function render(focus = focusTarget()) {
-  const panel = document.querySelector('.detail-panel'), scroll = panel.scrollTop;
+function render(active = document.activeElement) {
+  const focus = focusTarget(active), panel = document.querySelector('.detail-panel'), scroll = panel.scrollTop;
   const view = currentView();
   const {scenario:s, route, roles, inspected, proposal, blocker, stop} = view;
   state.route = route?.id || null;
@@ -305,7 +305,7 @@ document.addEventListener('click', event => {
     state.scenario = t.dataset.scenario || null; state.route = null; state.source = null; state.step = -1; state.control = null; state.proposal = null; state.node = null; state.tab = 'path';
     document.querySelector('.detail-panel').scrollTop = 0; render();
   } else if (t.hasAttribute('data-step')) { state.step = Number(t.dataset.step); render(); }
-  else if (t.hasAttribute('data-panel')) { state.tab = t.dataset.panel; render('#' + t.id); }
+  else if (t.hasAttribute('data-panel')) { state.tab = t.dataset.panel; render(t); }
   else if (t.hasAttribute('data-control-inspect')) { state.control = t.dataset.controlInspect; state.tab = 'controls'; document.querySelector('.detail-panel').scrollTop = 0; render(); }
   else if (t.hasAttribute('data-control')) {
     const c = currentView().applicable.find(c => c.id === t.dataset.control);
@@ -331,7 +331,7 @@ $('trace').addEventListener('keydown', event => {
   const next = {Home:'path', End:'controls', ArrowLeft:other, ArrowRight:other}[key];
   if (!next) return;
   event.preventDefault();
-  if (next !== state.tab) $('tab-' + next).click();
+  if (next !== state.tab) { state.tab = next; render(); }
 });
 document.addEventListener('change', event => {
   if (event.target.id === 'route-select') {
