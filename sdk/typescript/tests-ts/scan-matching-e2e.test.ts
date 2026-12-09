@@ -315,5 +315,31 @@ test("matches sealed scan history end to end without merging related findings", 
   });
   expect(linkedComparison["related"]).toBeUndefined();
   expect((await detail())["related"]).toBeUndefined();
+  // Reject the entire write if a later projection names another scan's finding.
+  const save = (previous: Occurrence) =>
+    workbench(
+      [
+        "save-scan-comparison",
+        "--before-scan-id",
+        first.scanId,
+        "--after-scan-id",
+        third.scanId,
+        "--matches-json-stdin",
+      ],
+      JSON.stringify({
+        comparisons: {
+          [first.scanId]: confirmed([a], c, "Revised control"),
+          [second.scanId]: confirmed([previous], c),
+        },
+      }),
+    );
+  await expect(save(a)).rejects.toThrow("distinct scan findings");
+  expect(await compare()).toEqual(linkedComparison);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    expect(await save(b)).toEqual({ saved: 2 });
+    expect((await compare())["findings"]).toContainEqual(
+      expect.objectContaining({ matchReason: "Revised control" }),
+    );
+  }
   expect(await digest()).toEqual(originalArtifacts);
 });

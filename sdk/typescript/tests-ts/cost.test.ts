@@ -3302,6 +3302,12 @@ describe("live scan cost tracking", () => {
       }
     }
     await writeFile(latest, "{invalid");
+    const denied = Object.assign(new Error("EACCES"), { code: "EACCES" });
+    using _reading = spyOn(filesystem, "readdir").mockRejectedValueOnce(denied);
+    await expect(tracker.refresh()).rejects.toMatchObject({
+      errors: [denied, expect.any(SyntaxError)],
+    });
+    expectUnknownScope();
     await expect(tracker.refresh()).rejects.toBeInstanceOf(SyntaxError);
     expectUnknownScope();
     await filesystem.rm(latest);
@@ -3310,7 +3316,7 @@ describe("live scan cost tracking", () => {
     expect((await tracker.refresh()).measurement).toMatchObject(known);
     await filesystem.rename(directory + "-gone", directory);
 
-    await save("latest", "worker", basicUsage(1_200, 12));
+    await save("latest", "worker", basicUsage(1_000, 10));
     await save("unknown", "other-worker", basicUsage(0, 0));
     await writeSession(home, "worker", basicUsage(1_200, 12));
     await writeSession(home, "other-worker", basicUsage(0, 0));
