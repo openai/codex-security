@@ -248,6 +248,23 @@ test('scheduled complete report-only scan succeeds', async (t) => {
   assert.match(result.summary, /\*\*Scan completed\. Findings are reported without failing the job\.\*\*/);
 });
 
+for (const [max, expected] of [
+  [0.125001, '$0.1250'],
+  [0.25, '$0.1250–$0.2500'],
+  [null, '$0.1250 (upper estimate unavailable)'],
+] as const) {
+  test(`scan log and summary agree on estimated cost: ${expected}`, async (t) => {
+    const app = await harness(t);
+    app.configure({scanResult: value => {
+      value.cost.estimatedUsdRange = {min: 0.125, max};
+    }});
+    const result = await app.run();
+    assert.ok(result.summary.includes(`**Estimated cost:** ${expected}`));
+    assert.ok(result.logs.includes(`Estimated cost: ${expected}.`));
+    assert.equal(result.outputs['estimated-cost'], '0.125');
+  });
+}
+
 test('Bedrock findings below the threshold pass with an explicit outcome', async (t) => {
   const app = await harness(t); app.setInput('fail-on-severity', 'critical');
   app.setInput('provider', 'amazon-bedrock'); app.setInput('model', 'openai.synthetic-model');
