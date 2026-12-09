@@ -591,20 +591,28 @@ def list_scans(
             )
         else:
             order = "scans.started_at COLLATE scan_start NULLS LAST"
-    if limit is not None:
-        total = connection.execute(
-            f"SELECT COUNT(*) FROM ({SCAN_SUMMARY_QUERY} {where})", values
-        ).fetchone()[0]
-        values.extend((limit + 1, args.offset))
-    rows = connection.execute(
-        f"""
-        {SCAN_SUMMARY_QUERY}
-        {where}
-        ORDER BY {worktree_order} {order}, scans.id
-        {pagination}
-        """,
-        values,
-    ).fetchall()
+    # Keep the count and page on one SQLite snapshot even if a scan is renamed.
+    start_snapshot = limit is not None and not connection.in_transaction
+    if start_snapshot:
+        connection.execute("BEGIN")
+    try:
+        if limit is not None:
+            total = connection.execute(
+                f"SELECT COUNT(*) FROM ({SCAN_SUMMARY_QUERY} {where})", values
+            ).fetchone()[0]
+            values.extend((limit + 1, args.offset))
+        rows = connection.execute(
+            f"""
+            {SCAN_SUMMARY_QUERY}
+            {where}
+            ORDER BY {worktree_order} {order}, scans.id
+            {pagination}
+            """,
+            values,
+        ).fetchall()
+    finally:
+        if start_snapshot:
+            connection.rollback()
     scans = [scan_summary(row) for row in rows[:limit]]
     if worktree_order:
         for scan in scans:
