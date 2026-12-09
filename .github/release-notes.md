@@ -150,6 +150,9 @@
 - summarize Invoice Desk reports in TypeScript ([#3044](https://github.com/openai/codex-security/pull/3044))
 - show the first Standard scan checkpoint in dry runs ([#3022](https://github.com/openai/codex-security/pull/3022))
 - explain the time budget in scan dry runs ([#3036](https://github.com/openai/codex-security/pull/3036))
+- add split SARIF publishing example ([#3031](https://github.com/openai/codex-security/pull/3031))
+- distinguish inventory from reviews in the component dashboard ([#3061](https://github.com/openai/codex-security/pull/3061))
+- expose the installed CLI version as a step output ([#3035](https://github.com/openai/codex-security/pull/3035))
 
 </details>
 

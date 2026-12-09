@@ -435,7 +435,7 @@ import { commandGitProtectionRoots } from "./local-git-metadata.js";
 import type { PatchSelection } from "./patch-tui.js";
 import {
   scanPhaseLabel as scanPhase,
-  scanProgressCount,
+  formatScanProgressCount,
   type ScanProgress,
   type ScanWorkerStatus,
 } from "./worker-progress.js";
@@ -13958,23 +13958,6 @@ function printScanSummary(
   if (deepScanStop?.nextStep !== undefined) {
     errorOutput.write(`\n  ${deepScanStop.nextStep}\n`);
   }
-}
-
-function formatScanProgressCount(
-  progress: ScanProgress,
-  style: "phase" | "status",
-): string {
-  const { label, completed, total } = scanProgressCount(progress);
-  const totalText = total.toLocaleString("en-US");
-  if (label === "files" && completed === 0) {
-    return style === "phase"
-      ? `${totalText} ${total === 1 ? "file" : "files"} inventoried`
-      : `File inventory: ${totalText}`;
-  }
-  const ratio = `${completed.toLocaleString("en-US")}/${totalText}`;
-  return style === "phase"
-    ? `${ratio} ${label}`
-    : `${label === "reviews" ? "Reviews" : "Files"}: ${ratio}`;
 }
 
 function componentScanEventLine(

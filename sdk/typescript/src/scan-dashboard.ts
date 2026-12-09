@@ -49,6 +49,7 @@ import {
 import type { ScanMode } from "./targets.js";
 import {
   scanPhaseLabel,
+  formatScanProgressCount,
   scanProgressCount,
   type ScanProgress,
 } from "./worker-progress.js";
@@ -974,15 +975,11 @@ export class ScanDashboard {
     const visible = this.#components
       .slice(first, first + rows)
       .map(({ receipt, dashboard }) => {
-        const count =
-          dashboard.#files === null
-            ? null
-            : scanProgressCount(dashboard.#files);
         const progress =
           dashboard.#componentReviews ??
-          (count === null
+          (dashboard.#files === null
             ? "—"
-            : `${formatCount(count.completed)}/${formatCount(count.total)} ${count.label}`);
+            : formatScanProgressCount(dashboard.#files, "component"));
         const status =
           receipt.status === "started"
             ? dashboard.#stage
