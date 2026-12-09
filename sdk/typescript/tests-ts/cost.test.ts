@@ -990,24 +990,30 @@ describe("live scan cost tracking", () => {
     "subtracts the largest inherited counter within one replay (new replay: %p)",
     async (newReplay) => {
       const home = await codexHome();
-      await writeSession(home, scanThreadId, basicUsage(1000, 100));
+      const parent = { ...basicUsage(1000, 100), cache_write_input_tokens: 12 };
+      await writeSession(home, scanThreadId, parent);
       const rollout = ownershipRollout([lowerUuid7Turn]);
       // After the 1,100-token parent snapshot, replay a smaller total
       // immediately before the worker's first turn.
       rollout.splice(
-        -3,
-        0,
+        -4,
+        1,
+        legacyUsageRecord(parent),
         ...(newReplay
           ? [{ type: "session_meta", payload: { id: "other" } }]
           : []),
         legacyUsageRecord(basicUsage(500, 50)),
       );
+      // The worker omits writes from its cumulative snapshot.
+      rollout.splice(-2, 1, legacyUsageRecord(basicUsage(1100, 110)));
       await writeRollout(home, childUuid7Thread, rollout);
       const tracker = costTracker(home);
       tracker.start(scanThreadId);
-      expect((await tracker.stop()).usage).toMatchObject(
-        newReplay ? basicUsage(1600, 160) : basicUsage(1100, 110),
-      );
+      expect((await tracker.stop()).usage).toMatchObject({
+        ...(newReplay ? basicUsage(1600, 160) : basicUsage(1100, 110)),
+        cache_write_input_tokens: 12,
+        cache_write_input_tokens_reported: false,
+      });
     },
   );
 
@@ -1846,6 +1852,56 @@ describe("live scan cost tracking", () => {
         input_tokens: 1_250,
         output_tokens: 12,
       });
+    },
+  );
+
+  test.each([
+    [10, null, 10],
+    [null, 20, 0],
+    [null, 110, 10],
+  ] as const)(
+    "counts only attributable cache writes across a fork (%p to %p, %p known)",
+    async (before, after, expected) => {
+      const home = await codexHome();
+      const inherited = {
+        ...basicUsage(100, 10),
+        ...(before !== null && { cache_write_input_tokens: before }),
+      };
+      await writeSession(home, scanThreadId, inherited);
+      await writeRollout(home, "worker", [
+        {
+          type: "session_meta",
+          payload: {
+            id: "worker",
+            timestamp: "2026-07-26T12:02:00.250Z",
+            ...parentMetadata(scanThreadId, "source"),
+          },
+        },
+        { type: "session_meta", payload: { id: scanThreadId, source: "exec" } },
+        legacyUsageRecord(inherited),
+        {
+          type: "event_msg",
+          payload: { type: "task_started", started_at: 1_785_067_320 },
+        },
+        legacyUsageRecord({
+          ...basicUsage(140, 18),
+          ...(after !== null && { cache_write_input_tokens: after }),
+        }),
+      ]);
+      const tracker = new ScanCostTracker({
+        codexHome: home,
+        model: "gpt-5.6-terra",
+      });
+      tracker.start(scanThreadId);
+      const snapshot = await tracker.stop();
+      expect(snapshot.usage).toMatchObject({
+        input_tokens: 140,
+        output_tokens: 18,
+        total_tokens: 158,
+        cache_write_input_tokens: expected,
+        cache_write_input_tokens_reported: false,
+      });
+      expect(snapshot.cost?.cacheWriteInputTokensReported).toBe(false);
     },
   );
 
