@@ -1739,6 +1739,22 @@ def test_only_reported_cache_writes_can_invalidate_a_price(scan, writes) -> None
     assert stale is (writes is not None)
 
 
+@pytest.mark.parametrize("priced_writes", [0, 12])
+def test_stale_price_respects_observed_worker_writes(scan, priced_writes):
+    cost = scan_cost(
+        "fixture-model", input_tokens=40, cache_write=priced_writes, output_tokens=5, usd=0.012
+    )
+    scan.fail("--cost-json", json.dumps(cost))
+    at = scan.started_at
+    scan.write_parent_rollout([_token_event(at, 20, 2, writes=10)])
+    scan.write_rollout("child", [_token_event(at, 20, 3, writes=None)], parent="scan-parent")
+    usage = scan.fail()["scan"]["usage"]
+    assert usage["cacheWriteInputTokens"] == 10
+    assert usage["cacheWriteInputTokensReported"] is False
+    stale = "cost_estimate_covers_earlier_usage" in usage.get("warnings", [])
+    assert stale is (priced_writes == 0)
+
+
 def test_failed_scan_reconciles_runtime_subtotals_without_double_counting(scan) -> None:
     runtime = {
         "coverage": "partial",
