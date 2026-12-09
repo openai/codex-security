@@ -61,7 +61,29 @@ test("checkout, directory and file imports update one finding for repeated layer
     ...example,
     summary: { input_path: "/models", absolute_path: "/models" },
   });
-  await expect(fixture.prepare()).rejects.toThrow("relative --path");
+  await expect(fixture.prepare()).rejects.toThrow(
+    "checkout-relative input_path",
+  );
+});
+
+test("a single-file report splits at the selected filename and rejects other sources", async () => {
+  await using fixture = await checkout();
+  const filename = "encoder.pt";
+  await writeFile(join(fixture.repository, filename), "");
+  const member = "layer:".repeat(10_000) + "weights.pkl";
+  const report = (source: string) =>
+    fixture.writeJson({
+      summary: { ...example.summary, input_path: filename },
+      issues: [{ ...issue, source }],
+    });
+  await report(filename + ":" + member);
+  const [finding] = (await fixture.prepare()).preview.findings;
+  expect(finding?.evidence).toMatchObject({
+    locations: [{ path: filename }],
+    description: "Found in archive member " + member + ".",
+  });
+  await report(filename + ".bak:" + member);
+  await expect(fixture.prepare()).rejects.toThrow("ModelScan input file");
 });
 
 test("a model under a directory link must resolve inside the selected checkout", async () => {

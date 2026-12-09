@@ -248,7 +248,7 @@ function validateLocalFindings(
     if (!provider || provider === reader) return;
     if (provider === "modelscan")
       throw new CodexSecurityError(
-        "Import ModelScan findings from the native JSON report.",
+        "Use a saved native JSON report from a trusted scan environment to import ModelScan findings.",
       );
     if (reader)
       throw new CodexSecurityError(
