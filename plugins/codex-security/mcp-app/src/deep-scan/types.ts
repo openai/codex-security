@@ -116,6 +116,8 @@ export interface CodexWorkerDiagnostic {
 export interface CodexWorkerExecutor {
   validateModelFileInputs?(signal: AbortSignal): Promise<void>;
   run(request: CodexWorkerRequest): Promise<CodexWorkerResult>;
+  watchParentTurn?(threadId: string): void;
+  readParentRefusal?(): Promise<string | undefined>;
   compareFindings?(
     prompt: string,
     workingDirectory: string,
