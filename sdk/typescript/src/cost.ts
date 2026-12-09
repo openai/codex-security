@@ -3409,10 +3409,13 @@ function readSessionEvent(
     // Native thread totals include compaction and any earlier turns. They are
     // scoped to thread_id, unlike inherited legacy token_count snapshots.
     const total = tokenUsage(payload["thread_token_usage"]);
+    const responses = session.responseUsage;
     const recorded =
-      total !== null && total.total_tokens >= session.responseUsage.total_tokens
+      total !== null &&
+      total.total_tokens >= responses.total_tokens &&
+      !losesCacheWriteDetail(responses, total)
         ? total
-        : session.responseUsage;
+        : responses;
     if (
       session.usage === null ||
       recorded.total_tokens >= session.usage.total_tokens
@@ -3606,7 +3609,7 @@ function readSessionEvent(
   if (measured) session.usage = ownUsage;
 }
 
-// A legacy counter can replay the same usage without the cache-write field.
+// Native thread totals and legacy replays can omit cache writes for the same usage.
 function losesCacheWriteDetail(
   previous: ScanTokenUsage,
   next: ScanTokenUsage,
