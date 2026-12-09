@@ -1284,7 +1284,8 @@ resume and rerun do not depend on later changes to legacy defaults.
 ### Runtime configuration and worker limits
 
 Scans use an isolated Codex configuration. The default model and effort are
-`gpt-5.6-sol` and `xhigh`. Multi-agent v2 allows nine concurrent threads: the
+`gpt-5.6-sol` and `xhigh`. The [patch step](#choose-a-patch-model) can use a
+different model. Multi-agent v2 allows nine concurrent threads: the
 parent and up to eight delegated workers. That limit is separate from Deep Scan
 and bulk worker counts.
 
@@ -3094,7 +3095,8 @@ completed scan across linked worktrees. `scans show latest` prefers the current
 worktree. To patch the scan you inspected, pass its ID with `--scan SCAN_ID`.
 
 Patching supports JSON for saved findings, literal text, and files. Each finding
-gets a saved Codex desktop task. `--model` and `--effort` control the model.
+gets a saved Codex desktop task. See [Choose a patch model](#choose-a-patch-model)
+for defaults and overrides.
 Saved-scan patching and fix verification use the complete sealed finding evidence
 and exclude findings that are currently closed in triage.
 
@@ -3149,6 +3151,62 @@ and add instructions. Headless runs use the severity threshold. The interactive 
 medium, then low findings, preserving scan order within each severity.
 Patch results are `verified`, `no_change`, `blocked`, or
 `failed`. Verified/already-fixed findings no longer fail the severity threshold.
+
+### Choose a patch model
+
+Patching focuses on fixing a known vulnerability while preserving valid
+behavior. With the built-in OpenAI provider, the CLI prefers `gpt-6.2-astra`
+for `patch` and the patch step of `scan --patch` when you haven't chosen a
+model. Discovery and validation keep their usual settings.
+
+Codex must list Astra for your login or API project with support for the
+selected reasoning effort and Cyber access program. If the CLI can't confirm
+compatibility, it keeps the usual model (`gpt-5.6-sol` by default). The CLI
+prints the model, effort and reason for its automatic choice on stderr.
+It uses that choice for all findings in the batch and for `--assess-patch-risk`.
+Cost and latency may differ from the scan.
+
+`scan --patch` keeps the scan's [Cyber access program](#select-a-cyber-access-program).
+For example, if bundled Codex automatically selects Daybreak Blue for the
+scan and Astra is available only with Standard, the patch keeps the scan
+model on Blue. If `--codex daybreak=true` leaves the program up to Codex
+and the scan doesn't report which program it used, the patch also keeps
+the scan model. Use `--cyber-access-program daybreak_blue` or
+`--cyber-access-program daybreak_red` on the scan to choose a program
+explicitly and allow a compatible patch model. Choosing a model doesn't
+grant Daybreak access.
+For API keys, check the [required approval and request program](https://developers.openai.com/api/docs/guides/daybreak#choose-the-model-and-access-program)
+for the model and the project that owns the key. Access checks still apply.
+The CLI won't switch programs or try another model if a request is refused.
+
+An explicit model set with `--model` or `--codex` takes precedence. For
+`scan --patch`, a model set in the scan's project file or selected profile
+also applies to both steps, even when it matches the scan default. Setting
+`--effort` alone leaves automatic model selection enabled.
+
+```bash
+# Let the CLI choose a model for each step.
+codex-security scan . --patch
+
+# Pin the same model for both steps.
+codex-security scan . --patch --model gpt-5.6-sol
+
+# Ask Codex to use Daybreak when patching saved findings.
+codex-security patch --scan SCAN_ID --codex daybreak=true
+```
+
+To pin different models, run the commands separately. Replace `SCAN_ID` with
+the completed scan's ID. `patch --scan` reads saved findings and uses its
+own authentication and Daybreak settings.
+
+```bash
+codex-security scan . --model gpt-5.6-sol
+codex-security patch --scan SCAN_ID --model gpt-6.2-astra
+```
+
+This preference applies only to local CLI patching. Custom providers, the
+[SDK](sdk.md#generate-and-verify-a-patch), and the plugin inside Codex keep
+their existing model settings.
 
 ### Create or resume a draft pull request
 

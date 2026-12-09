@@ -1017,16 +1017,27 @@ describe("scan and patch workflow", () => {
       { status: "verified" },
     ]);
   });
-  test("assesses only verified saved patch changes against the initial worktree", async () => {
-    const fixtures = await publicationFixtures(initialPatchFiles);
+  test("reuses the selected model to patch findings and assess only verified changes", async () => {
+    const fixtures = await publicationFixtures(initialPatchFiles, [
+      "high",
+      "medium",
+    ]);
     const cwd = fixtures.currentDirectory;
     await writeFile(join(cwd, "src/finding-1.ts"), "user edit\n");
     let risk: Awaited<ReturnType<typeof readRiskArtifact>> | undefined;
+    let calls = 0;
     const outcome = await runWorkflow([...savedPatch, "--assess-patch-risk"], {
       ...fixtures,
       onRepositoryCommand: runGitRepositoryCommand,
       onCodex: async (...args) => {
         const output = args[1];
+        calls += 1;
+        if (calls === 1)
+          output?.appServer?.onAutomaticPatchModel?.(
+            "synthetic-selected-model",
+            "available",
+          );
+        else expect(args[0]).toContain('model="synthetic-selected-model"');
         if (
           output?.appServer?.prompt.includes(
             "$codex-security:assess-patch-risk",
@@ -1036,11 +1047,16 @@ describe("scan and patch workflow", () => {
           output.stdout.write(patchRiskAssessment().report);
           return 0;
         }
+        if (calls === 2) {
+          completePatch(output, { status: "no_change", files: [] });
+          return 0;
+        }
         await writeFile(join(cwd, "unrelated.ts"), "concurrent edit\n");
         return fixtures.onCodex(...args);
       },
     });
     expect(outcome.exitCode, outcome.stderr).toBe(0);
+    expect(calls).toBe(3);
     expect(risk?.files).toEqual(["src/finding-1.ts"]);
     expect(risk?.patch).toContain("-user edit\n+fixed\n");
     expect(JSON.parse(outcome.stdout).patchRisk.report).toContain(summary);
