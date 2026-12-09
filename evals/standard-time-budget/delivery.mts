@@ -233,12 +233,26 @@ function equalRevisionCost(groups: Score[][]) {
     suffix[i] = total;
     total = addCosts(revisions[i].costs, total);
   }
+  function perConfirmed(arm: keyof Costs) {
+    const spend = total[arm];
+    if (spend === null) return null;
+    // Match the sum of revision means used for spend, including empty scans.
+    let confirmed = 0;
+    for (const group of groups) {
+      const count = group.reduce((sum, score) => sum + score[arm].confirmed, 0);
+      confirmed += count / group.length;
+    }
+    return ratio(spend, confirmed);
+  }
+
   let prefix: Costs = zero;
   return {
     baselineMeanUsd:
       total.baseline === null ? null : total.baseline / revisions.length,
     candidateMeanUsd:
       total.candidate === null ? null : total.candidate / revisions.length,
+    baselinePerConfirmedUsd: perConfirmed("baseline"),
+    candidatePerConfirmedUsd: perConfirmed("candidate"),
     changeFraction: change(total),
     omissions: revisions.map(({ costs, ...revision }, i) => {
       const changeWithoutRevision = change(addCosts(prefix, suffix[i]));

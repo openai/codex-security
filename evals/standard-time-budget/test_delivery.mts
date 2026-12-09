@@ -114,6 +114,10 @@ test("repeated scans can reverse the cost comparison across revisions", () => {
   assert.equal(costs.baselineMeanUsd, 1);
   assert.equal(costs.candidateMeanUsd, 1.25);
   assert.equal(costs.changeFraction, 0.25);
+  assert.equal(result.baseline.costPerConfirmedUsd, 0.25);
+  assert.equal(result.candidate.costPerConfirmedUsd, 3.5 / 15);
+  assert.equal(costs.baselinePerConfirmedUsd, 0.25);
+  assert.equal(costs.candidatePerConfirmedUsd, 0.5);
   assert.deepEqual(costs.omissions, [
     { repository: "sample", revision: "a", pairs: 3, changeWithoutRevision: 1 },
     {
@@ -176,6 +180,8 @@ test("separate repositories with the same revision and keep missing retry costs 
   assert.equal(result.equalRevisionCost.baselineMeanUsd, 1);
   assert.equal(result.equalRevisionCost.candidateMeanUsd, null);
   assert.equal(result.equalRevisionCost.changeFraction, null);
+  assert.equal(result.equalRevisionCost.baselinePerConfirmedUsd, 0.25);
+  assert.equal(result.equalRevisionCost.candidatePerConfirmedUsd, null);
   assert.equal(result.equalRevisionCost.omissions.length, 2);
   assert.equal(
     result.equalRevisionCost.omissions[0].changeWithoutRevision,
@@ -187,8 +193,11 @@ test("separate repositories with the same revision and keep missing retry costs 
 test("a single free control has no relative change or sensitivity estimate", () => {
   const input = pair();
   input.baseline.costsUsd = [0];
+  input.candidate.reviews = [review("a", 13), review("noise", 2, false)];
   const costs = summarizeDelivery([input], 12).equalRevisionCost;
   assert.equal(costs.baselineMeanUsd, 0);
+  assert.equal(costs.baselinePerConfirmedUsd, 0);
+  assert.equal(costs.candidatePerConfirmedUsd, null);
   assert.equal(costs.changeFraction, null);
   assert.equal(costs.omissions[0].changeWithoutRevision, null);
 });
