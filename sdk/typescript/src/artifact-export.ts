@@ -277,7 +277,7 @@ export async function runArtifactExport(
       ...(arguments_.output === "-" && output !== undefined ? { output } : {}),
     },
   );
-  if (arguments_.format === "servicenow-avit" && result.stderr) {
+  if (artifact === "findings" && result.stderr) {
     diagnostics.write(result.stderr);
   }
   return (arguments_.output === "-" && output === undefined) ||

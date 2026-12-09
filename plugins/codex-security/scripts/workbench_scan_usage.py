@@ -175,7 +175,11 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     ):
         warnings = set(usage.get("warnings", []))
         warnings.discard(cost_warning)
-        if usage["totalTokens"] > cost["inputTokens"] + cost["outputTokens"]:
+        priced_tokens = cost["inputTokens"] + cost["outputTokens"]
+        # A late cache breakdown can change the price without adding tokens.
+        if usage["totalTokens"] > priced_tokens or (
+            usage["totalTokens"] == priced_tokens and not _cost_matches_usage(cost, usage)
+        ):
             warnings.add(cost_warning)
         if warnings != set(usage.get("warnings", [])):
             updated = {**usage}
@@ -270,7 +274,7 @@ def _best_usage(readings: list[dict[str, Any]]) -> dict[str, Any]:
     # Let recency choose the breakdown before comparing partial write counts.
     best = max(tied, key=_observed_at)
     for reading in tied:
-        if _prefer_usage(reading, best, on_tie=False):
+        if _prefer_usage(reading, best):
             best = reading
     return best
 
@@ -279,9 +283,7 @@ def _observed_at(usage: Mapping[str, Any]) -> datetime:
     return _timestamp(usage.get("observedAt")) or datetime.min.replace(tzinfo=timezone.utc)
 
 
-def _prefer_usage(
-    candidate: Mapping[str, Any], previous: Mapping[str, Any], *, on_tie: bool
-) -> bool:
+def _prefer_usage(candidate: Mapping[str, Any], previous: Mapping[str, Any]) -> bool:
     current = _token_quality(candidate)
     prior = _token_quality(previous)
     if current != prior:
@@ -291,7 +293,7 @@ def _prefer_usage(
     if not current[1] and all(candidate.get(key) == previous.get(key) for key in fields):
         if candidate["cacheWriteInputTokens"] != previous["cacheWriteInputTokens"]:
             return candidate["cacheWriteInputTokens"] > previous["cacheWriteInputTokens"]
-    return on_tie
+    return False
 
 
 def collect_scan_usage_safely(
@@ -436,7 +438,7 @@ def collect_scan_usage(
     for receipt_thread_id, receipt in receipts.items():
         native = measured_threads.get(receipt_thread_id)
         extends_native = native is None or receipt.tokens["totalTokens"] > native["totalTokens"]
-        if native is None or _prefer_usage(receipt.tokens, native, on_tie=False):
+        if native is None or _prefer_usage(receipt.tokens, native):
             measured_threads[receipt_thread_id] = receipt.tokens
             accepted_thread_ids.add(receipt_thread_id)
             runtime_receipts_used = True
@@ -526,7 +528,7 @@ def _worker_usage_receipts(
     except (OSError, RuntimeError, ValueError):
         warnings.add("worker_usage_receipt_unavailable")
         return {}, {"worker-receipts"}, {"worker-receipts"}
-    receipts: dict[str, RolloutUsage] = {}
+    readings: dict[str, list[dict[str, Any]]] = {}
     missing: set[str] = set()
     attempts: set[str] = set()
     scope: set[str] = set()
@@ -563,13 +565,9 @@ def _worker_usage_receipts(
             if tokens is None:
                 missing.add(thread_id)
                 continue
-            previous = receipts.get(thread_id)
-            if previous is None or _prefer_usage(
-                tokens,
-                previous.tokens,
-                on_tie=previous.tokens_updated_at is None or observed > previous.tokens_updated_at,
-            ):
-                receipts[thread_id] = RolloutUsage(tokens, set(), observed, {})
+            readings.setdefault(thread_id, []).append(
+                {**tokens, "observedAt": receipt["observedAt"]}
+            )
         except (OSError, UnicodeError, ValueError) as exc:
             warnings.add("worker_usage_receipt_unavailable")
             missing.add(f"worker-attempt:{path.stem}")
@@ -579,6 +577,11 @@ def _worker_usage_receipts(
             except OSError:
                 # The receipt warning and missing-attempt scope are already retained.
                 pass
+    receipts = {}
+    for thread_id, candidates in readings.items():
+        best = _best_usage(candidates)
+        observed = _timestamp(best.pop("observedAt"))
+        receipts[thread_id] = RolloutUsage(best, set(), observed, {})
     return receipts, missing, scope
 
 

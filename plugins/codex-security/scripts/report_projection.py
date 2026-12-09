@@ -11,6 +11,8 @@ from collections.abc import Iterator
 from itertools import chain
 from typing import Any
 
+from review_state import deferred_review_count
+
 SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "informational": 4}
 CONFIDENCE_ORDER = {"high": 0, "medium": 1, "low": 2}
 REPORTABLE_SEVERITIES = {"critical", "high", "medium", "low"}
@@ -800,11 +802,12 @@ def _has_distinct_model(reviews: object, canonical: dict[str, Any]) -> bool:
     )
 
 
-def deferred_review_note(scan: dict[str, Any]) -> str | None:
-    """Legacy reports already list individual deferred items from coverage.json."""
-    if "coverageRef" not in scan and (count := scan.get("review", {}).get("deferredCount")):
-        return f"Deferred review items: {count}"
-    return None
+def deferred_review_note(
+    scan: dict[str, Any], coverage: dict[str, Any] | None = None
+) -> str | None:
+    """Pass coverage only for exports that do not list individual legacy items."""
+    count = deferred_review_count(scan, coverage or {})
+    return f"Deferred review items: {count}" if count else None
 
 
 def build_report_markdown(
