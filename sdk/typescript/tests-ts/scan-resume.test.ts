@@ -2106,6 +2106,8 @@ test
     "knowledge",
     "legacy-knowledge",
     "legacy-model-instructions",
+    "legacy-agent",
+    "legacy-telemetry",
     "legacy-skill",
     "legacy-profile-skill",
     "legacy-home-skill",
@@ -2116,7 +2118,10 @@ test
     const { checkout, source, bin, python } = await modelInputCheckout(
       sourceKind.includes("skill") ? "SKILL.md" : undefined,
     );
-    const configuredSources = { executableSourcePaths: [source] };
+    const configuredSources = {
+      executableSourcePaths: [source],
+      executableSourceRoots: [checkout],
+    };
     const skills = { config: [{ path: source, enabled: true }] };
     const recipes = {
       config: configuredSources,
@@ -2127,6 +2132,10 @@ test
       },
       "legacy-knowledge": { knowledgeBasePaths: [source] },
       "legacy-skill": { config: { skills } },
+      "legacy-agent": {
+        config: { agents: { reviewer: { config_file: source } } },
+      },
+      "legacy-telemetry": { config: telemetryOverrides(source) },
       "legacy-home-skill": {
         config: {
           skills: {
@@ -2153,7 +2162,12 @@ test
     const f = await interruptedScan({ settings: recipes[sourceKind] });
     await sealWithOriginalPlugin(f);
     await rm(f.repository, { recursive: true });
-    if (sourceKind === "skill-without-marker" || sourceKind === "knowledge")
+    const legacy = sourceKind.startsWith("legacy-");
+    if (
+      legacy ||
+      sourceKind === "skill-without-marker" ||
+      sourceKind === "knowledge"
+    )
       await rm(join(checkout, ".git"), { recursive: true });
     const environment = {
       ...f.environment,
@@ -2172,7 +2186,11 @@ test
         ...f.resumeOptions,
         requireSealedResume: true,
       }),
-    ).rejects.toThrow("interpreter is unavailable or unusable");
+    ).rejects.toThrow(
+      legacy
+        ? "absolute trusted interpreter"
+        : "interpreter is unavailable or unusable",
+    );
     await expectUnprobed(python);
   },
 );
@@ -2347,6 +2365,7 @@ test.skipIf(process.platform === "win32").each([
   async (command, source, selection) => {
     const {
       source: instructions,
+      checkout,
       bin,
       python,
     } = await modelInputCheckout(source === "skill" ? "SKILL.md" : undefined);
@@ -2355,8 +2374,12 @@ test.skipIf(process.platform === "win32").each([
     const recipes = {
       "legacy prompt": { pythonDiscoveryRoots: undefined },
       "legacy native profile": legacyNativeProfileRecipe(),
-      config: { config: { model_instructions_file: instructions } },
+      config: {
+        executableSourceRoots: [checkout],
+        config: { model_instructions_file: instructions },
+      },
       skill: {
+        executableSourceRoots: [checkout],
         config: { skills: { config: [{ path: instructions, enabled: true }] } },
       },
     };

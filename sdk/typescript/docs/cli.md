@@ -2650,9 +2650,9 @@ target is removed.
 
 For Deep scans that predate these records, automatic Python discovery skips interpreters
 in Git checkouts and continues searching `PATH`. To select a trusted interpreter
-in a checkout explicitly, set `PYTHON` to its absolute path. If the saved native
-Codex profile omitted inherited sources, use the managed runtime or set `PYTHON`
-to an absolute interpreter path outside Git checkouts.
+in a checkout explicitly, set `PYTHON` to its absolute path. If a saved profile or
+file input lacks its original checkout boundaries, recovery skips `PATH`. Use
+the managed runtime or set `PYTHON` to a trusted absolute path outside Git checkouts.
 
 Running scans omit turns that ended before registration. After completion,
 saved logs keep the full launching and finishing turns, including the final
