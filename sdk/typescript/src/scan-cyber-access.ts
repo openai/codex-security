@@ -1,0 +1,419 @@
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import type { CyberAccessProgram } from "@openai/codex-sdk";
+import {
+  configuredCodexHome,
+  environmentEntry,
+  withoutOpenAiApiKeys,
+} from "./auth.js";
+import {
+  daybreakAccountType,
+  daybreakFeatures,
+  modelCyberAccessPrograms,
+  type AppServerRequest,
+} from "./cli-daybreak.js";
+import {
+  nativeCodexLaunch,
+  resolveBundledCodexExecutable,
+  isBundledExecutable,
+} from "./codex-sdk-environment.js";
+import {
+  DAYBREAK_FEATURES,
+  CODEX_AUTH_CONFIG_KEYS,
+  inlineToml,
+  writeCodexConfig,
+  type JsonObject,
+  type JsonValue,
+} from "./config.js";
+import { ConfigurationError } from "./errors.js";
+import {
+  nativePermissionPreflight,
+  preflightConfigOverrides,
+  providerPreflightCommand,
+  workspacePolicyConfig,
+} from "./provider-profile.js";
+import { asRecord, isRecord } from "./record.js";
+import {
+  cleanupSdkDirectory,
+  expandHome,
+  prepareOutputDir,
+  type CodexCommand,
+} from "./runtime.js";
+import { notify } from "./value.js";
+
+interface ScanCyberAccessOptions {
+  command: CodexCommand;
+  cwd: string;
+  environment: Record<string, string>;
+  config: JsonObject;
+  model: string;
+  nativeProfile?: boolean;
+  signal: AbortSignal;
+  onWarning?: (message: string) => void;
+}
+
+const networkFeatures = [
+  "respect_system_proxy",
+  "system_proxy_fallback",
+  "psp",
+];
+const catalogFeatures = [
+  ...DAYBREAK_FEATURES,
+  "secret_auth_storage",
+  ...networkFeatures,
+];
+const endpoints = ["chatgpt_base_url", "openai_base_url"];
+const catalogSettings = [
+  ...CODEX_AUTH_CONFIG_KEYS,
+  ...endpoints,
+  "auth_keyring_backend",
+  "model",
+  "daybreak",
+  "model_catalog_json",
+  "project_root_markers",
+  "features",
+  ...catalogFeatures.map((key) => `features.${key}`),
+];
+
+function pickSettings(
+  source: JsonValue | undefined,
+  keys: string[],
+): JsonObject {
+  if (!isRecord(source)) return {};
+  return Object.fromEntries(
+    Object.entries(source).filter(
+      ([key, value]) => value != null && keys.includes(key),
+    ),
+  );
+}
+
+// Keep the original order of literal dotted flags and tables. A native profile
+// replaces the entire feature table, whereas the SDK emits individual leaves.
+function catalogConfig(source: JsonObject, nativeProfile = false): JsonObject {
+  const config = pickSettings(source, catalogSettings);
+  const features = config["features"];
+  if (isRecord(features)) {
+    const selected = pickSettings(features, catalogFeatures);
+    if (
+      nativeProfile ||
+      Object.keys(selected).length ||
+      !Object.keys(features).length
+    )
+      config["features"] = selected;
+    else delete config["features"];
+  }
+  return config;
+}
+
+function openAiProvider(providers: unknown) {
+  return asRecord(asRecord(providers)?.["openai"]);
+}
+
+type ConfigLayer = {
+  name: { type: string };
+  config: JsonObject;
+  disabledReason?: string | null;
+};
+
+const managedLayers = new Set([
+  "enterpriseManaged",
+  "legacyManagedConfigTomlFromMdm",
+  "legacyManagedConfigTomlFromFile",
+]);
+
+/** These workspace routing controls cannot be reproduced by a separate API-key identity. */
+function hasManagedRoute(policy: JsonObject, layers: ConfigLayer[]) {
+  const required = asRecord(policy["featureRequirements"]);
+  const network = asRecord(asRecord(policy["application"])?.["network"]);
+  if (
+    policy["chatgptBaseUrl"] != null ||
+    policy["enforceResidency"] != null ||
+    network?.["enabled"] === true ||
+    networkFeatures.some((name) => required?.[name] != null)
+  )
+    return true;
+  return layers.some(({ name, config }) => {
+    if (!managedLayers.has(name.type)) return false;
+    const features = asRecord(config["features"]);
+    return (
+      [
+        ...endpoints,
+        "model_catalog_json",
+        "cli_auth_credentials_store",
+        "application",
+        "network",
+      ].some((key) => config[key] != null) ||
+      networkFeatures.some((key) => features?.[key] != null)
+    );
+  });
+}
+
+// An omitted program can default to Red. Make a conservative fallback visible
+// because it also overrides server-side Blue defaults on some models.
+function fallbackProgram(
+  model: string,
+  warn: ScanCyberAccessOptions["onWarning"],
+): CyberAccessProgram {
+  const message = `Could not verify Cyber access programs for ${model}. Requesting Standard. To require Daybreak Blue, select it explicitly.`;
+  notify(() => warn?.(message));
+  return "standard";
+}
+
+async function catalogProgram(
+  model: string,
+  request: AppServerRequest,
+  warn: ScanCyberAccessOptions["onWarning"],
+): Promise<CyberAccessProgram> {
+  const programs = await modelCyberAccessPrograms(model, request);
+  if (programs?.includes("daybreakBlue")) return "daybreak_blue";
+  if (programs?.includes("standard")) return "standard";
+  if (programs?.includes("daybreakRed"))
+    throw new ConfigurationError(
+      `Model ${model} requires Daybreak Red. Choose a model that supports Standard or Daybreak Blue, or explicitly select --cyber-access-program daybreak_red.`,
+    );
+  return fallbackProgram(model, warn);
+}
+
+// Finish selection here when possible. Otherwise return only the settings needed
+// to reopen the catalog after the workspace policy client has closed.
+async function readWorkspaceCatalog(
+  request: AppServerRequest,
+  { cwd, model, onWarning, environment, config }: ScanCyberAccessOptions,
+  route: { apiKey?: string; url?: string; masked: boolean },
+) {
+  const { apiKey, masked } = route;
+  const response = await request("config/read", { cwd, includeLayers: masked });
+  const settings = response["config"];
+  if (
+    !isRecord(settings) ||
+    settings["daybreak"] === true ||
+    (settings["model_provider"] ?? "openai") !== "openai"
+  )
+    return { program: undefined };
+  const { requirements } = await request("configRequirements/read", {});
+  const policy = isRecord(requirements) ? requirements : {};
+  if ((policy["modelProvider"] ?? "openai") !== "openai")
+    return { program: undefined };
+  const features = {
+    ...pickSettings(settings["features"], catalogFeatures),
+    ...pickSettings(policy["featureRequirements"], catalogFeatures),
+  };
+  const flags = await daybreakFeatures(request);
+  const enabled = (name: string) => features[name] ?? flags.get(name);
+  const accountType = apiKey ? "apiKey" : await daybreakAccountType(request);
+  if (accountType === "apiKey") {
+    if (
+      Array.isArray(policy["allowedLoginMethods"]) &&
+      !policy["allowedLoginMethods"].includes("api")
+    )
+      return { program: undefined };
+    if (enabled("api_key_cyber_access_programs") !== true)
+      throw new ConfigurationError(
+        "Cannot request Standard or Daybreak Blue with API-key Cyber access program forwarding disabled. Enable features.api_key_cyber_access_programs to avoid an implicit server default.",
+      );
+  } else if (accountType !== "chatgpt") return { program: undefined };
+
+  if (settings["daybreak"] === false || enabled("cli_daybreak") === false)
+    return { program: "standard" as const };
+  if (typeof settings["model"] === "string") model = settings["model"];
+  if (!apiKey && !masked)
+    return { program: await catalogProgram(model, request, onWarning) };
+
+  const layers = ((response["layers"] ?? []) as ConfigLayer[]).filter(
+    ({ config, disabledReason }) => !disabledReason && isRecord(config),
+  );
+  const file =
+    typeof policy["modelCatalogJson"] === "string"
+      ? fileURLToPath(policy["modelCatalogJson"])
+      : masked
+        ? layers.find(
+            ({ name, config }) =>
+              name.type !== "sessionFlags" &&
+              typeof config["model_catalog_json"] === "string",
+          )?.config["model_catalog_json"]
+        : settings["model_catalog_json"];
+  const catalogFile =
+    typeof file === "string"
+      ? resolve(cwd, expandHome(file, environment))
+      : undefined;
+  const required = openAiProvider(policy["modelProviders"]);
+  const provider = required ?? openAiProvider(settings["model_providers"]);
+  const nativeUrl = provider?.["model_catalog_url"];
+  const catalogUrl = required ? nativeUrl : (route.url ?? nativeUrl);
+  if (!apiKey) {
+    // A private provider URL cannot be passed through app-server argv.
+    if (!catalogFile && catalogUrl !== nativeUrl)
+      return { program: fallbackProgram(model, onWarning) };
+    return { model, catalogFile };
+  }
+  const store = policy["cliAuthCredentialsStore"];
+  if (
+    (store != null && store !== "ephemeral") ||
+    (!catalogFile &&
+      (enabled("api_key_model_discovery") === false ||
+        hasManagedRoute(policy, layers)))
+  )
+    return { program: fallbackProgram(model, onWarning) };
+
+  const projectConfig: JsonObject = {
+    ...pickSettings(settings, [
+      ...catalogSettings,
+      "analytics",
+      "responses_api_metadata",
+    ]),
+    ...pickSettings(config, endpoints),
+    features: { ...features, plugins: false },
+    cli_auth_credentials_store: "ephemeral",
+    model_provider: "openai",
+    model_catalog_json: catalogFile ?? null,
+    project_root_markers: [],
+  };
+  if (!catalogFile && typeof catalogUrl === "string")
+    projectConfig["model_providers"] = {
+      openai: { model_catalog_url: catalogUrl },
+    };
+  return { model, projectConfig, apiKey };
+}
+
+/** Discover the selected model's programs using the scan's identity before its first turn. */
+export async function resolveScanCyberAccessProgram(
+  options: ScanCyberAccessOptions,
+): Promise<CyberAccessProgram | undefined> {
+  const { command, cwd, environment, config: resolved, signal } = options;
+  const provider = openAiProvider(resolved["model_providers"]);
+  // The launcher has already resolved its profile. Re-serializing into TOML
+  // here would move dotted overrides before the tables they override.
+  if (
+    command.args?.length ||
+    !isBundledExecutable(command.command) ||
+    resolved["daybreak"] === true ||
+    (resolved["model_provider"] ?? "openai") !== "openai" ||
+    provider?.["auth"] != null ||
+    environmentEntry(environment, "OPENAI_FEDERATION_RULE_ID") !== undefined ||
+    environmentEntry(environment, "OPENAI_IDENTITY_TOKEN_FILE") !== undefined
+  )
+    return undefined;
+
+  signal.throwIfAborted();
+  const apiKey = environmentEntry(environment, "CODEX_API_KEY");
+  const launch = await nativeCodexLaunch(
+    resolveBundledCodexExecutable(),
+    withoutOpenAiApiKeys(environment),
+  );
+  const env = launch.environment!;
+  if (!environmentEntry(env, "CODEX_INTERNAL_ORIGINATOR_OVERRIDE"))
+    env["CODEX_INTERNAL_ORIGINATOR_OVERRIDE"] = "codex_sdk_ts";
+  const projected = catalogConfig(
+    { ...resolved, model: options.model },
+    options.nativeProfile,
+  );
+  if (typeof projected["model_catalog_json"] === "string")
+    projected["model_catalog_json"] = resolve(
+      cwd,
+      expandHome(projected["model_catalog_json"], env),
+    );
+  // Native Codex merges provider fields across layers, retaining inherited URLs.
+  const configuredUrl = provider?.["model_catalog_url"];
+  const url = typeof configuredUrl === "string" ? configuredUrl : undefined;
+  const masked =
+    (Boolean(apiKey) || url !== undefined) && !projected["model_catalog_json"];
+  const scratch = await prepareOutputDir(
+    undefined,
+    "catalog",
+    configuredCodexHome(env),
+  );
+  try {
+    const sqliteHome = join(scratch, "sqlite");
+    for (const name of Object.keys(env))
+      if (name.toUpperCase() === "CODEX_SQLITE_HOME") delete env[name];
+    env["CODEX_SQLITE_HOME"] = sqliteHome;
+    // The policy preflight receives provider names only. Its saved login must never see a project key's route.
+    const providers = { ...asRecord(resolved["model_providers"]) };
+    delete providers["openai"];
+    const policyCommand = await providerPreflightCommand(
+      { command: launch.command },
+      {
+        ...pickSettings(resolved, ["model_provider", "responses_api_metadata"]),
+        model_providers: providers as JsonObject,
+      },
+    );
+    const policyOverrides = await preflightConfigOverrides(
+      {
+        ...workspacePolicyConfig(projected, apiKey, "preflight"),
+        ...pickSettings(resolved, ["analytics", "analytics.enabled"]),
+        sqlite_home: sqliteHome,
+        // A catalog read needs no background refresh of the user's plugins.
+        "features.plugins": false,
+      },
+      options.nativeProfile,
+    );
+    const native = await nativePermissionPreflight();
+    const probe = <T>(
+      overrides: string[],
+      operation: (request: AppServerRequest) => Promise<T>,
+      projectEnv?: Record<string, string>,
+    ): Promise<T> =>
+      native.withPreflightClient(
+        {
+          codexPath: launch.command,
+          ...(projectEnv
+            ? { cwd: scratch, env: projectEnv }
+            : { cwd, env, commandArgs: policyCommand.args }),
+          configOverrides: overrides,
+          signal,
+          context: "scan-catalog",
+        },
+        (client: { request: AppServerRequest }) =>
+          operation(client.request.bind(client)),
+      );
+
+    // Native startup requires a nonempty catalog. This offline file lets the
+    // workspace report policy before the selected credentials load their catalog.
+    const policyCatalog = fileURLToPath(
+      new URL("./scan-policy-catalog.json", import.meta.url),
+    );
+    const overrides = masked
+      ? [...policyOverrides, `model_catalog_json=${inlineToml(policyCatalog)}`]
+      : policyOverrides;
+    const workspace = await probe(overrides, (request) =>
+      readWorkspaceCatalog(request, options, { apiKey, url, masked }),
+    );
+    if ("program" in workspace) return workspace.program;
+    const readProgram = (request: AppServerRequest) =>
+      catalogProgram(workspace.model, request, options.onWarning);
+    if ("catalogFile" in workspace) {
+      if (workspace.catalogFile)
+        policyOverrides.push(
+          `model_catalog_json=${inlineToml(workspace.catalogFile)}`,
+        );
+      return await probe(policyOverrides, readProgram);
+    }
+
+    // The project route stays in a private file and the key only travels over stdin.
+    await writeCodexConfig(
+      join(scratch, "config.toml"),
+      workspace.projectConfig,
+    );
+    const isolated = { ...env };
+    for (const name of Object.keys(isolated))
+      if (["CODEX_ACCESS_TOKEN", "CODEX_HOME"].includes(name.toUpperCase()))
+        delete isolated[name];
+    isolated["CODEX_HOME"] = scratch;
+    return await probe(
+      [],
+      async (request) => {
+        await request("account/login/start", {
+          type: "apiKey",
+          apiKey: workspace.apiKey,
+        });
+        return readProgram(request);
+      },
+      isolated,
+    );
+  } catch (error) {
+    signal.throwIfAborted();
+    throw error;
+  } finally {
+    await cleanupSdkDirectory(scratch);
+  }
+}

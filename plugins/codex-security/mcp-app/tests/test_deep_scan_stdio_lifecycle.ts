@@ -15,7 +15,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { withDatabase } from "./support/workbench-database.ts";
 import { text } from "node:stream/consumers";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -933,12 +933,7 @@ async function createFixture(t: TestContext) {
     assert.match(record.signal, /^SIG(?:INT|TERM)$/);
   }
   function query(sql: string, id: string) {
-    const db = new DatabaseSync(path.join(stateDir, "workbench.sqlite3"));
-    try {
-      return { ...db.prepare(sql).get(id) };
-    } finally {
-      db.close();
-    }
+    return withDatabase(stateDir, (db) => ({ ...db.prepare(sql).get(id) }));
   }
   return {
     env,

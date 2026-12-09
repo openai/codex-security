@@ -131,6 +131,10 @@ import { VERSION } from "../src/version.js";
 import { createProviderProfile } from "../src/provider-profile.js";
 import { nodeCommand, gitText } from "./support/shell.js";
 import { useTestPython } from "./support/python.js";
+import {
+  scanRegistrationArguments,
+  workbenchCommand,
+} from "./support/workbench-command.js";
 import { fail, rejecting, throwing } from "./support/errors.js";
 
 const pythonExecutable = useTestPython();
@@ -570,7 +574,7 @@ describe("CodexSecurity orchestration", () => {
   test("rejects invalid settings during preflight", async () => {
     const { repository } = await repositoryDirectories();
     const invalid: [JsonObject, ScanOptions, string | RegExp][] = [
-      [{ model: "unpriced" }, { maxCostUsd: 1 }, "cost limit is not available"],
+      [{ model: "unpriced" }, { maxCostUsd: 1 }, /unpriced.*token prices/],
       [{ model: "" }, {}, /model/i],
       [{ model_reasoning_effort: false }, {}, /reasoning effort/i],
       [
@@ -824,6 +828,38 @@ describe("CodexSecurity orchestration", () => {
     }
   });
 
+  test.each([
+    ["amazon-bedrock", "openai.gpt-6-cyber"],
+    ["amazon-bedrock-runtime", "us.openai.gpt-6-cyber"],
+  ] as const)(
+    "%s uses AWS credentials and rejects a Cyber program that cannot override the model ID",
+    async (provider, model) => {
+      const { repository } = await repositoryDirectories();
+      const fixture = localClient(
+        {
+          codexOverrides: {
+            profile: "selected",
+            model_provider: "openai",
+            profiles: { selected: { model_provider: provider, model } },
+          },
+        },
+        { AWS_PROFILE: "synthetic", OPENAI_API_KEY: "competing" },
+      );
+      await using client = fixture.client;
+      await expect(client.preflight(repository)).resolves.toMatchObject({
+        model,
+        modelProvider: provider,
+        authentication: { method: "aws_credentials", source: "AWS_PROFILE" },
+      });
+      const options = { cyberAccessProgram: "standard" } as const;
+      for (const operation of ["preflight", "run"] as const)
+        await expect(client[operation](repository, options)).rejects.toThrow(
+          "provisioned model ID",
+        );
+      expect(fixture.prepareRuntime).not.toHaveBeenCalled();
+    },
+  );
+
   test("uses the selected Bedrock profile for authentication and cost limits", async () => {
     const { root, repository, codexHome, scanDir } = await scanDirectories();
     const createCodex = mock(completedCodex(root));
@@ -909,14 +945,15 @@ describe("CodexSecurity orchestration", () => {
   });
 
   test.each([
-    ["missing", {}],
+    ["missing", {}, /openai\.gpt-5\.6-cyber\. Set the Bedrock billing region/],
     [
       "unsupported",
       { AWS_REGION: "us-gov-west-1", AWS_DEFAULT_REGION: "us-gov-east-1" },
+      /openai\.gpt-5\.6-cyber in us-gov-west-1.*token prices/,
     ],
   ] as const)(
     "rejects Bedrock budgets when the billing region is %s",
-    async (_reason, environment) => {
+    async (_reason, environment, message) => {
       const { repository } = await repositoryDirectories();
       const fixture = localClient(
         {
@@ -930,7 +967,7 @@ describe("CodexSecurity orchestration", () => {
       await using client = fixture.client;
       await expect(
         client.preflight(repository, { maxCostUsd: 1 }),
-      ).rejects.toThrow("cost limit is not available for the configured model");
+      ).rejects.toThrow(message);
       await expect(client.preflight(repository)).resolves.toMatchObject({
         model: "openai.gpt-5.6-cyber",
       });
@@ -1428,11 +1465,18 @@ describe("CodexSecurity orchestration", () => {
     expect(fixture.prepareRuntime).not.toHaveBeenCalled();
   });
 
-  test.each(["revision", "registration", "cancellation", "mock"] as const)(
+  test.each([
+    "revision",
+    "catalog",
+    "registration",
+    "cancellation",
+    "mock",
+  ] as const)(
     "keeps existing output when %s prevents scan registration",
     async (failurePoint) => {
       const { root, repository, codexHome, scanDir } = await scanDirectories();
       await writeFile(join(scanDir, "previous.txt"), "previous scan\n");
+      let catalogDirectory: string | undefined;
       const cancellation = new AbortController();
       await using client = new TestClient(
         { pluginPath: PLUGIN_ROOT },
@@ -1444,6 +1488,13 @@ describe("CodexSecurity orchestration", () => {
               throw new Error("fixture revision rejected");
             if (failurePoint === "cancellation") cancellation.abort();
             return null;
+          },
+          resolveScanCyberAccessProgram: async ({ cwd }) => {
+            catalogDirectory = cwd;
+            expect(dirname(cwd)).toBe(dirname(scanDir));
+            expect(await readdir(cwd)).toEqual([]);
+            if (failurePoint === "catalog") throw new Error("Red-only model");
+            return "daybreak_blue";
           },
           runWorkbench: async () => {
             throw new Error("fixture registration rejected");
@@ -1458,7 +1509,10 @@ describe("CodexSecurity orchestration", () => {
           signal: cancellation.signal,
           mock: failurePoint === "mock",
         }),
-      ).rejects.toThrow();
+      ).rejects.toThrow(
+        failurePoint === "catalog" ? "Red-only model" : undefined,
+      );
+      if (catalogDirectory) expect(existsSync(catalogDirectory)).toBe(false);
       expect(await readFile(join(scanDir, "previous.txt"), "utf8")).toBe(
         "previous scan\n",
       );
@@ -1487,8 +1541,14 @@ describe("CodexSecurity orchestration", () => {
           prepareRuntime: async () => preparedRuntime(codexHome),
           resolvePluginPython: async () => "/managed/python",
           repositoryRevision: async () => null,
+          resolveScanCyberAccessProgram: async () => "daybreak_blue",
           runWorkbench: async (_options, args, input): Promise<JsonObject> => {
-            if (args[0] === "register-cli-scan") registration = args;
+            if (args[0] === "register-cli-scan") {
+              registration = args;
+              const recipe = JSON.parse(input!).recipe;
+              expect(recipe.cyberAccessProgram).toBeUndefined();
+              expect(recipe.requestedCyberAccessProgram).toBe("daybreak_blue");
+            }
             const result = await runWorkbench(
               {
                 ..._options,
@@ -1504,7 +1564,12 @@ describe("CodexSecurity orchestration", () => {
             }
             return result;
           },
-          createCodex: codexFactory(scanDidNotStart),
+          createCodex: codexFactory(
+            async (_prompt: string, turn: { cyberAccessProgram?: string }) => {
+              expect(turn.cyberAccessProgram).toBe("daybreak_blue");
+              return scanDidNotStart();
+            },
+          ),
         },
       );
 
@@ -1545,6 +1610,7 @@ describe("CodexSecurity orchestration", () => {
     { boundary: "preparation", cancel: "close", mode: "mock" },
     { boundary: "preparation", cancel: "signal", mode: "import" },
     { boundary: "empty", cancel: "close", mode: "real" },
+    { boundary: "fresh transaction", cancel: "signal", mode: "real" },
     { boundary: "commit", cancel: "close", mode: "real" },
     { boundary: "commit", cancel: "signal", mode: "mock" },
     { boundary: "commit", cancel: "signal", mode: "import" },
@@ -1568,29 +1634,20 @@ describe("CodexSecurity orchestration", () => {
         TMP: process.env["TMP"],
         CODEX_SECURITY_STATE_DIR: join(root, "state"),
       };
-      const workbenchOptions = { python, pluginRoot: PLUGIN_ROOT, environment };
+      const workbench = workbenchCommand(python, () => environment);
       const guardCreated =
         boundary === "fresh guard" || boundary === "empty archive guard";
       const deep = guardCreated || boundary === "before fresh guard";
-      const archiveExisting = !deep || boundary === "empty archive guard";
+      const fresh = boundary === "fresh transaction";
+      const archiveExisting =
+        (!deep && !fresh) || boundary === "empty archive guard";
       let previousId: string | undefined;
-      if (boundary !== "empty" && !deep) {
-        const previous = await runWorkbench(workbenchOptions, [
-          "register-cli-scan",
-          "--repository",
-          repository,
-          "--scan-dir",
-          scanDir,
-          "--recipe-json",
-          JSON.stringify({
-            repository,
-            target: { kind: "repository", paths: [] },
-            mode: "standard",
-            config: {},
-          }),
-        ]);
+      if (archiveExisting && boundary !== "empty" && !deep) {
+        const previous = await workbench(
+          scanRegistrationArguments(repository, scanDir),
+        );
         previousId = previous["scanId"] as string;
-        await runWorkbench(workbenchOptions, [
+        await workbench([
           "fail-scan",
           "--scan-id",
           previousId,
@@ -1623,7 +1680,7 @@ describe("CodexSecurity orchestration", () => {
       const afterRename = boundary === "commit" || boundary === "rollback";
       const hook = guardCreated
         ? "register_windows_resume_output"
-        : afterRename
+        : afterRename || fresh
           ? "insert_running_scan"
           : "capture_source_scopes";
       const framedArgument = "--fixture-message=出力\0literal\nsecond line";
@@ -1649,6 +1706,8 @@ def wait_at_boundary():
             connection.recv(1)
 
 def paused(*args, **options):
+    if ${JSON.stringify(hook)} == "insert_running_scan":
+        assert args[0].in_transaction
     wait_at_boundary()
     if ${JSON.stringify(boundary)} == "rollback":
         raise RuntimeError("synthetic registration failure after rename")
@@ -1700,8 +1759,12 @@ if __name__ == "__main__":
         return runWorkbench(options, [...args, framedArgument], submitted);
       };
       const controller = new AbortController();
+      const endpoint = "https://models.example.test/v1";
       const client = new TestClient(
-        { pluginPath: pluginRoot },
+        {
+          pluginPath: pluginRoot,
+          ...(fresh && { codexOverrides: { openai_base_url: endpoint } }),
+        },
         {
           environment,
           prepareRuntime: async () => {
@@ -1763,6 +1826,12 @@ if __name__ == "__main__":
         expect(
           await readFile(join(root, "registration-input.json"), "utf8"),
         ).toBe(submitted!);
+        const profileHome = runtime.codexSecurityCredentialHome(environment);
+        if (fresh) {
+          const { name } = JSON.parse(submitted!).recipe.providerProfile;
+          const snapshot = join(profileHome, `${name}.config.json`);
+          expect(await readFile(snapshot, "utf8")).toContain(endpoint);
+        }
         // Terminating the paused child can reset its socket on Windows. Still
         // wait for close, and preserve the deadline and other socket errors.
         deadline.throwIfAborted();
@@ -1798,9 +1867,16 @@ if __name__ == "__main__":
         expect(error).toBeInstanceOf(Error);
         expect((error as Error).message).toMatch(/closed|interrupted/);
         await closing;
-        const scans = (await runWorkbench(workbenchOptions, ["list-scans"]))[
-          "scans"
-        ] as Array<{ scanId: string; scanDir: string }>;
+        if (fresh) {
+          const profiles = (await readdir(profileHome)).filter((name) =>
+            name.endsWith(".config.json"),
+          );
+          expect(profiles).toEqual([]);
+        }
+        const scans = (await workbench(["list-scans"]))["scans"] as Array<{
+          scanId: string;
+          scanDir: string;
+        }>;
         const registrations = scans.filter(
           (scan) => scan.scanId !== previousId,
         );
@@ -1826,20 +1902,9 @@ if __name__ == "__main__":
           expect(await readdir(scanDir)).toEqual(
             guardCreated ? [".codex-security-resume"] : [],
           );
-          const retry = await runWorkbench(workbenchOptions, [
-            "register-cli-scan",
-            "--repository",
-            repository,
-            "--scan-dir",
-            scanDir,
+          const retry = await workbench([
+            ...scanRegistrationArguments(repository, scanDir, "deep"),
             ...(guardCreated ? ["--archive-existing"] : []),
-            "--recipe-json",
-            JSON.stringify({
-              repository,
-              target: { kind: "repository", paths: [] },
-              mode: "deep",
-              config: {},
-            }),
           ]);
           expect(retry["scanId"]).toBeString();
           expect(retry["scanId"]).not.toBe(scans[0]?.scanId);
@@ -7129,6 +7194,41 @@ if __name__ == "__main__":
         [Symbol.dispose]: () => starting.mockRestore(),
       };
     }
+
+    test.each([
+      { coverage: "partial", input: 2000 },
+      { coverage: "partial", input: 1000 },
+      { coverage: "unavailable", input: 2000 },
+      { coverage: "complete", input: 2000 },
+    ])(
+      "reports $coverage coverage at budget stop with $input final input tokens",
+      async ({ coverage, input }) => {
+        using f = await budgetFixture();
+        const { createCodex } = captureCodexTurn(async function* (signal) {
+          yield thread;
+          await f.spend({
+            ...measuredScanUsage(2000, 0, 0),
+            coverage: coverage === "complete" ? "partial" : "complete",
+          });
+          await f.spend({ ...measuredScanUsage(input, 0, 0), coverage });
+          signal.throwIfAborted();
+        });
+        await using client = TestClient.withDependencies({
+          ...f.dependencies,
+          createCodex,
+        });
+        await expect(
+          client.run(f.repository, { maxCostUsd }),
+        ).rejects.toMatchObject({
+          name: ScanCostLimitExceededError.name,
+          cost: { estimatedUsd: 0.01 },
+          message:
+            coverage === "complete"
+              ? expect.not.stringContaining("partial")
+              : expect.stringContaining("partial, total unknown"),
+        });
+      },
+    );
 
     test("shares one cleanup failure across closes reentered from the budget abort listener", async () => {
       using f = await budgetFixture();

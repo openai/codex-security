@@ -9,7 +9,6 @@ import hashlib
 import json
 import math
 import os
-import re
 import sqlite3
 import stat
 import sys
@@ -54,6 +53,7 @@ from finalize_scan_contract import (
     open_scan_local_file_descriptor,
 )
 from finding_preview import bounded_finding_details
+from report_projection import WRITEUP_REPORT_PATH_RE
 from windows_scan_local_files import pin_replay_metadata
 from workbench import handoff
 from workbench.storage import (
@@ -135,7 +135,6 @@ from workbench_target import (
     git_command,
     git_output,
     git_revision,
-    git_submodule_entries,
     git_target_metadata,
     git_worktree_context,
     rejected_checkout_roots,
@@ -172,7 +171,6 @@ from workbench_validation import (
 
 FINDING_ARTIFACT_DIRECTORIES_LIMIT = 80
 FINDING_ARTIFACTS_LIMIT = 40
-FINDING_WRITEUP_REPORT_PATH = re.compile(r"^findings/([a-z0-9][a-z0-9._-]*)/\1\.md$")
 
 
 def now() -> str:
@@ -2277,7 +2275,6 @@ def require_reviewed_patch_applied(
         repository, pathspec = git_worktree_context(target)
         if git_dir is None:
             raise SystemExit("Could not inspect the selected Git working tree.")
-        excluded += tuple(path for path, _ in git_submodule_entries(target))
     with (
         tempfile.TemporaryDirectory(prefix="codex-security-remediation-") as temporary,
         ExitStack() as pins,
@@ -2297,7 +2294,9 @@ def require_reviewed_patch_applied(
             checkout = checkout_root
             junctions = copy_directory_excluding(target, checkout, excluded)
         else:
-            _, junctions = copy_git_worktree_files(target, checkout_root, excluded)
+            _, junctions = copy_git_worktree_files(
+                target, checkout_root, excluded, deinitialize_gitlinks=True
+            )
         short, replay_root = remediation_state.reverse_reviewed_patch(
             target,
             checkout_root,
@@ -2636,18 +2635,36 @@ def get_scan(connection: sqlite3.Connection, args: argparse.Namespace) -> dict[s
 def list_findings(connection: sqlite3.Connection, args: argparse.Namespace) -> dict[str, Any]:
     scan = require_scan(connection, args.scan_id)
     backfill_legacy_finding_details(connection, scan)
+    # Keep the rows, total and related findings on one snapshot after any legacy writes.
+    if connection.in_transaction:
+        return _finding_page(connection, scan, args)
+    with connection:
+        connection.execute("BEGIN")
+        return _finding_page(connection, scan, args)
+
+
+def _finding_page(
+    connection: sqlite3.Connection, scan: sqlite3.Row, args: argparse.Namespace
+) -> dict[str, Any]:
     limit = args.limit
+    occurrence_hash = getattr(args, "occurrence_hash", None)
     rows = scan_history.finding_occurrence_rows(
         connection,
         scan["id"],
         offset=args.offset,
         limit=limit,
+        occurrence_hash=occurrence_hash,
         query=args.query,
         severity=args.severity,
+        sort=getattr(args, "sort", None),
         status=args.status,
     )
     conditions, values = scan_history.finding_occurrence_conditions(
-        scan["id"], query=args.query, severity=args.severity, status=args.status
+        scan["id"],
+        query=args.query,
+        severity=args.severity,
+        status=args.status,
+        occurrence_hash=occurrence_hash,
     )
     total = connection.execute(
         f"""
@@ -2780,6 +2797,7 @@ def scan_result(
             scan["progress_updated_at"],
             review_updated_at,
             finding_management_updated_at(connection, scan["id"]) or "",
+            key=scan_history.activity_timestamp_key,
         ),
         "userContext": scan["user_context"],
         "warnings": json.loads(scan["completion_warnings_json"]),
@@ -2979,47 +2997,32 @@ def finding_result(
 
 def finding_artifact_paths(scan_dir: Path, details: dict[str, Any]) -> list[str]:
     writeup = details.get("writeup")
-    if not isinstance(writeup, dict):
+    report_path = writeup.get("reportPath") if isinstance(writeup, dict) else None
+    if not isinstance(report_path, str) or not WRITEUP_REPORT_PATH_RE.fullmatch(report_path):
         return []
-    report_path = writeup.get("reportPath")
-    if (
-        not isinstance(report_path, str)
-        or FINDING_WRITEUP_REPORT_PATH.fullmatch(report_path) is None
-    ):
-        return []
-    report_relative = PurePosixPath(report_path)
-    artifacts = []
-    if scan_local_regular_file(scan_dir, report_path):
-        artifacts.append(report_path)
+    artifacts = [report_path] if scan_local_regular_file(scan_dir, report_path) else []
 
-    poc_relative = report_relative.parent / "poc"
-    poc_root = scan_dir.joinpath(*poc_relative.parts)
-    try:
-        if not stat.S_ISDIR(poc_root.stat(follow_symlinks=False).st_mode):
-            return artifacts
-    except OSError:
-        return artifacts
-
-    for directories_seen, (current_directory, directory_names, file_names) in enumerate(
-        os.walk(poc_root, topdown=True, followlinks=False), start=1
-    ):
-        if directories_seen > FINDING_ARTIFACT_DIRECTORIES_LIMIT:
-            break
-        current_path = Path(current_directory)
-        directory_names[:] = [
-            name for name in sorted(directory_names) if not (current_path / name).is_symlink()
-        ]
-        for file_name in sorted(file_names):
-            candidate = current_path / file_name
-            try:
-                relative_path = candidate.relative_to(scan_dir).as_posix()
-            except ValueError:
-                continue
-            if not scan_local_regular_file(scan_dir, relative_path):
-                continue
-            artifacts.append(relative_path)
-            if len(artifacts) >= FINDING_ARTIFACTS_LIMIT:
-                return artifacts
+    # Appending to the bounded list visits siblings before their descendants.
+    directories = [PurePosixPath(report_path).parent / "poc"]
+    visited = 0
+    while visited < len(directories):
+        directory = directories[visited]
+        visited += 1
+        root = scan_dir / directory
+        if os.path.islink(root):
+            continue
+        _, children, files = next(os.walk(root), (None, [], []))
+        for name in sorted(files):
+            path = (directory / name).as_posix()
+            if scan_local_regular_file(scan_dir, path):
+                artifacts.append(path)
+                if len(artifacts) >= FINDING_ARTIFACTS_LIMIT:
+                    return artifacts
+        for name in sorted(children):
+            if len(directories) >= FINDING_ARTIFACT_DIRECTORIES_LIMIT:
+                break
+            if not os.path.islink(root / name):
+                directories.append(directory / name)
     return artifacts
 
 
