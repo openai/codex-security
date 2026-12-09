@@ -16,28 +16,29 @@ export function cloudFindingsUrl(
   const api = new URL(cloudBaseUrl(environment));
   if (configured === undefined && api.href !== DEFAULT_CLOUD_BASE_URL)
     return undefined;
-  const url = URL.parse(configured?.trim() ?? `${api.origin}${CLOUD_APP_PATH}`);
+  const url = httpUrl(configured ?? api.origin + CLOUD_APP_PATH);
   if (!url)
     throw new CodexSecurityError(
-      "CODEX_SECURITY_CLOUD_WEB_URL must be an absolute HTTP(S) Cloud app URL.",
-    );
-  if (!isHttpUrlWithoutCredentials(url))
-    throw new CodexSecurityError(
-      "CODEX_SECURITY_CLOUD_WEB_URL must be an HTTP(S) Cloud app URL without credentials.",
+      "CODEX_SECURITY_CLOUD_WEB_URL must be an absolute HTTP(S) URL without credentials.",
     );
   url.hash = `/repositories/${encodeURIComponent(repositoryId)}/findings`;
   return url.href;
 }
 
-function isHttpUrlWithoutCredentials(url: URL): boolean {
-  return (
-    ["https:", "http:"].includes(url.protocol) && !url.username && !url.password
-  );
+function httpUrl(value: string): URL | undefined {
+  const url = URL.parse(value.trim());
+  if (
+    url &&
+    !url.username &&
+    !url.password &&
+    ["https:", "http:"].includes(url.protocol)
+  )
+    return url;
 }
 
 function parseCloudApiUrl(value: string, variable: string): string {
-  const url = URL.parse(value);
-  if (!url || !isHttpUrlWithoutCredentials(url) || url.href.includes("#"))
+  const url = httpUrl(value);
+  if (!url || url.href.includes("#"))
     throw new CodexSecurityError(
       `${variable} must be an absolute HTTP(S) URL without credentials or a fragment.`,
     );
@@ -58,7 +59,7 @@ export function cloudBaseUrl(environment: NodeJS.ProcessEnv): string {
   const variable = "CODEX_SECURITY_CLOUD_BASE_URL";
   const configured = environment[variable];
   if (configured === undefined) return DEFAULT_CLOUD_BASE_URL;
-  const base = parseCloudApiUrl(configured.trim(), variable);
+  const base = parseCloudApiUrl(configured, variable);
   if (base.includes("?"))
     throw new CodexSecurityError(`${variable} must be a URL without a query.`);
   return base.replace(/\/+$/u, "");
@@ -66,7 +67,7 @@ export function cloudBaseUrl(environment: NodeJS.ProcessEnv): string {
 
 export function cloudPublishUrl(environment: NodeJS.ProcessEnv): string {
   const variable = "CODEX_SECURITY_CLOUD_PUBLISH_URL";
-  const configured = environment[variable]?.trim();
-  if (configured) return parseCloudApiUrl(configured, variable);
+  const configured = environment[variable];
+  if (configured?.trim()) return parseCloudApiUrl(configured, variable);
   return `${cloudBaseUrl(environment)}/cli/findings`;
 }

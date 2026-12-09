@@ -420,15 +420,19 @@ describe("Cloud publication", () => {
     const { scan, home, environment } = await fixture();
     await rm(join(home, "auth.json"));
     const fetch = mock(receiptResponse);
-    await expect(
-      publishScanToCloud(scan, {
-        environment: {
-          ...environment,
-          CODEX_SECURITY_CLOUD_PUBLISH_URL: "http://127.0.0.1.example.test",
-        },
-        fetch,
-      }),
-    ).rejects.toThrow("CODEX_SECURITY_CLOUD_PUBLISH_URL requires HTTPS");
+    for (const endpoint of [
+      "http://127.0.0.1.example.test",
+      "https://user:pass@example.test",
+      "https://example.test/#",
+    ]) {
+      const env = {
+        ...environment,
+        CODEX_SECURITY_CLOUD_PUBLISH_URL: endpoint,
+      };
+      await expect(
+        publishScanToCloud(scan, { environment: env, fetch }),
+      ).rejects.toThrow("CODEX_SECURITY_CLOUD_PUBLISH_URL");
+    }
     expect(fetch).not.toHaveBeenCalled();
   });
 
