@@ -49,6 +49,7 @@ import {
 import type { ScanMode } from "./targets.js";
 import {
   scanPhaseLabel,
+  formatScanProgressCount,
   scanProgressCount,
   type ScanProgress,
 } from "./worker-progress.js";
@@ -974,15 +975,11 @@ export class ScanDashboard {
     const visible = this.#components
       .slice(first, first + rows)
       .map(({ receipt, dashboard }) => {
-        const count =
-          dashboard.#files === null
-            ? null
-            : scanProgressCount(dashboard.#files);
         const progress =
           dashboard.#componentReviews ??
-          (count === null
+          (dashboard.#files === null
             ? "—"
-            : `${formatCount(count.completed)}/${formatCount(count.total)} ${count.label}`);
+            : formatScanProgressCount(dashboard.#files, "component"));
         const status =
           receipt.status === "started"
             ? dashboard.#stage
@@ -1083,14 +1080,22 @@ export class ScanDashboard {
     const costs = this.#components.flatMap(({ dashboard }) =>
       dashboard.#cost === null ? [] : [dashboard.#cost],
     );
-    const partial = this.#components.some(
-      ({ dashboard }) => dashboard.#usageCoverage !== "complete",
-    );
-    const lines = [
-      (costs.length ? formatScanCosts(costs) : "waiting for usage") +
-        (partial ? " (partial)" : ""),
-      "component scans only",
-    ];
+    let summary: string;
+    if (costs.length) {
+      const partial = this.#components.some(
+        ({ dashboard }) =>
+          dashboard.#cost === null || dashboard.#usageCoverage !== "complete",
+      );
+      summary = formatScanCosts(costs) + (partial ? " (partial)" : "");
+    } else {
+      const waiting = this.#components.every(
+        ({ dashboard, receipt }) =>
+          dashboard.#usageCoverage === null &&
+          (receipt.status === "pending" || receipt.status === "started"),
+      );
+      summary = waiting ? "waiting for usage" : "unavailable";
+    }
+    const lines = [summary, "component scans only"];
     if (this.#options.maxTotalCostUsd !== undefined)
       lines.push(`${formatUsd(this.#options.maxTotalCostUsd)} total limit`);
     const perComponent = this.#components[0]?.receipt.maxCostUsd;

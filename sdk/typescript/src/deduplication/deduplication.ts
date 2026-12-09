@@ -34,6 +34,8 @@ async function runQueued(
   concurrency: number,
   signal?: AbortSignal,
 ): Promise<void> {
+  // Pop the fixed batch in input order without shifting every remaining job.
+  pending.reverse();
   let failure: { error: unknown } | undefined;
   await new Promise<void>((resolve) => {
     let running = 0;
@@ -53,7 +55,7 @@ async function runQueued(
         !signal?.aborted &&
         running < concurrency
       ) {
-        const job = ready.shift() ?? pending.shift();
+        const job = ready.shift() ?? pending.pop();
         if (job === undefined) break;
         running++;
         void run(job);

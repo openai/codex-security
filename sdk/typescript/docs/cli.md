@@ -1115,6 +1115,10 @@ codex-security scan-components /path/to/project \
   --workers 4 --output-dir /path/outside/project/results
 ```
 
+In the component table, `—/3 files` means three files are in scope and the
+scan has yet to report a completed file review. The table shows `1/3 files`
+when the scan reports one reviewed file.
+
 Use `-c FILE` to share scan settings, including Deep mode, context, cost limits,
 and severity policy. Component plans override the file's scope. Use `--auto` to
 propose a split, then review the saved plan:
@@ -1173,6 +1177,11 @@ Automatic planning and post-scan prompts must run separately.
 `--model` and `--effort` also apply to matching. `--auth` applies throughout.
 Planning and matching reject ambient command providers that conflict with explicit ChatGPT
 or API-key auth. SDK-selected command providers retain their authentication.
+
+In `summary.json` and `findings.json`, `deduplication.confirmedGroups` counts distinct groups
+with multiple source occurrences. If three components report the same issue,
+two matching decisions can produce one confirmed group. For individual
+decisions, see `deduplication.matches` in `findings.json`.
 
 From TypeScript, use `runComponentScans({ repository, outputDir, components })`.
 Use `auto: true`, `planOnly: true`, and `scanOptions.auth` for the corresponding
@@ -1545,7 +1554,9 @@ any `cost` estimate. `byRole` separates parent tokens from combined worker token
 `tokensUpdatedAt` records the newest token receipt. Partial coverage means some
 work could not be measured, including in-flight turns or missing earlier attempts.
 The parent can continue after report completion, so final CLI tokens can exceed
-the saved measurement window.
+the saved measurement window. When a workflow reuses a completed scan, its
+JSON result reports `cost: null` if the saved usage is partial or the estimate
+covers only an earlier reading. Scan history retains the observed subtotal.
 
 During a scan, progress shows when Codex reported the displayed token and cost
 totals, in UTC. If the report has no timestamp, progress says so.
@@ -1567,6 +1578,9 @@ For managed OpenAI models on Vertex AI, see [Google Cloud Vertex AI cost estimat
 The short/long-context range estimates usage at published rates. Other service
 tiers, account discounts, and ChatGPT subscription allowance are outside that
 estimate. Models without known prices have no estimate.
+The component dashboard marks the subtotal as partial if any component lacks
+a price or complete usage. If no component has an estimate, it shows
+`unavailable` once a measurement arrives or a component finishes.
 
 JSON, history, and bulk receipts include `cost.estimatedUsdRange` (`min`, `max`,
 and `context: "unknown"`). A null maximum means no upper estimate is available.
@@ -1747,6 +1761,8 @@ replacement checkouts without a matching marker are preserved.
 Completed results are skipped only when their saved contract and seal are valid
 and the manifest records a completed scan. Damaged or unsuccessful results get a
 new attempt, including with `--recover`, while the old artifacts remain available.
+When reusing an older completed result, the CLI shows its saved coverage warning
+alongside any other run warnings. The result still counts as completed.
 Missing or invalid plugin schemas stop resume without starting another scan.
 Changes to project configuration, extracted knowledge-base text, staged document
 filenames, direct Codex overrides, or explicit `--plugin-path`/`--python` selections
@@ -1790,6 +1806,10 @@ New attempts use `recovery-checkouts/<id>/attempt-<n>`. Recovery defaults to fou
 workers and one recovery/new attempt per repository. A resume connection failure
 stops only that repository for this invocation. Failed recovery checkouts remain;
 fresh completed checkouts are removed after recording their result.
+
+Warnings from resumed scans appear in progress output and in each attempt's
+`results.jsonl` entry. The final summary includes warnings from completed
+attempts only.
 
 Same-scan resume needs the original checkout, session logs, and state directory.
 Recovery cannot reconstruct deleted checkpoints or fix execution failures.
@@ -2185,7 +2205,10 @@ failures, returning `2` if any fail. Cancellation returns results so far with
 Save receipts: Cloud does not store them in local history. IDs are Cloud finding
 IDs in request order. Uploads are not retried automatically. A missing receipt
 can still mean the upload succeeded; check Cloud before retrying and do not
-resend a confirmed upload.
+resend a confirmed upload. If a single upload from history fails after the
+request starts, the CLI prints the selected scan ID on stderr. Once you confirm
+the upload was rejected, run `codex-security publish scan --scan SCAN_ID --to cloud`
+with that full ID. Reusing `latest` could select a newer scan.
 
 ## Publish completed scans to Linear
 
@@ -2522,8 +2545,9 @@ For a completed local scan, `scans show` labels the source file inventory as
 `SOURCE FILES` and the closed worklist items as `SOURCE REVIEW TASKS` when those
 counts were saved. The file count is labeled `(estimated)` unless scan completion
 recorded it from the scoped inventory. `DEFERRED REVIEW` lists paths and reasons
-from verified finalized review evidence. If that evidence is unavailable, the
-command still shows the scan status and saved findings.
+from verified finalized review evidence. If only the sealed count is available,
+it shows how many items were deferred. If neither is available, the command
+still shows the scan status and saved findings.
 
 Completion summaries include that ID and the saved results directory. Failure
 summaries include the same navigation when the current run was registered, plus
@@ -3223,6 +3247,12 @@ guidance by top-level command. To check the installed files, use the same
 depth with `skills list`, for example `skills list --depth 0 --json`. Each
 entry includes its canonical `SKILL.md` locations in the current project and
 user profile.
+
+Incur 0.11 tracks generated skills separately for each project. If you installed
+project skills with an earlier version, sync once at the original depth before
+changing it. For example, run `codex-security skills add --scope project --depth 1`
+before switching from the default to `--depth 0`. This lets the installer remove
+the old per-command skills when it creates the combined skill.
 
 `mcp add` registers detected compatible clients. If it finds none in the
 selected scope, choose a client with `--agent NAME` (repeatable), or register
