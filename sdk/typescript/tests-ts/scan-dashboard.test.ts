@@ -681,7 +681,8 @@ function components(names: string[]): ComponentReceipt[] {
 }
 
 test("component costs distinguish unpriced usage from pending and priced scans", () => {
-  using t = terminal({ presentation: "components", showCost: true }, 110, 20);
+  const model = { model: "gpt-5.6-sol", reasoningEffort: "high" };
+  using t = terminal({ presentation: "components", showCost: true, model });
   const receipts = components(["API", "Web"]);
   t.dashboard.setComponents(receipts);
   expect(t.frame()).toContain("waiting for usage");
@@ -694,6 +695,9 @@ test("component costs distinguish unpriced usage from pending and priced scans",
     t.dashboard.updateComponent({ ...receipt, status: "started", measurement });
   expect(t.frame()).toMatch(/COST\s+unavailable/);
   expect(t.frame()).not.toContain("waiting for usage");
+  t.send("\r");
+  expect(t.frame()).toMatch(/COST\s+unavailable/);
+  t.send("b");
 
   for (const [index, receipt] of receipts.entries()) {
     t.dashboard.recordComponentEvent({

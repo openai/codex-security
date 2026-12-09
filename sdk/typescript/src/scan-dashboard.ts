@@ -1189,7 +1189,9 @@ export class ScanDashboard {
     const cost =
       this.#cost === null
         ? this.#options.maxCostUsd === undefined
-          ? "waiting for usage"
+          ? this.#usageCoverage === null
+            ? "waiting for usage"
+            : "unavailable"
           : `— / ${formatUsd(this.#options.maxCostUsd)}`
         : `${formatScanCost(this.#cost)}${this.#options.maxCostUsd === undefined ? "" : `; short-context budget baseline: ${formatUsd(this.#cost.estimatedUsd)} / ${formatUsd(this.#options.maxCostUsd)} · ${budgetBar(this.#cost.estimatedUsd, this.#options.maxCostUsd)}`}`;
     return wrapActivity(

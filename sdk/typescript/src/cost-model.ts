@@ -155,8 +155,17 @@ export function estimateScanCost(
   context?: ScanPricingContext | string | null,
 ): ScanCost | null {
   if (model === undefined) return null;
+  return priceTokenUsage(model, tokenUsage(usage), context);
+}
+
+/** @internal Combined stages can limit uncertainty to part of the uncached input. */
+export function priceTokenUsage(
+  model: string,
+  normalized: ScanTokenUsage | null,
+  context?: ScanPricingContext | string | null,
+  unclassifiedInput?: number,
+): ScanCost | null {
   const rate = providerModelPricing(model, context);
-  const normalized = tokenUsage(usage);
   if (rate === undefined || normalized === null) return null;
   const { short, long, unitsPerUsd, source, asOf } = rate;
   const {
@@ -174,8 +183,12 @@ export function estimateScanCost(
     unknownWrites: boolean,
   ) {
     // Unclassified input may include writes. Account for them only in the upper bound.
+    const possibleWrites = unknownWrites
+      ? (unclassifiedInput ?? uncachedTokens)
+      : 0;
     const units =
-      uncachedTokens * (unknownWrites ? Math.max(input, write) : input) +
+      uncachedTokens * input +
+      possibleWrites * Math.max(write - input, 0) +
       cachedInputTokens * read +
       cacheWriteInputTokens * write +
       outputTokens * output;

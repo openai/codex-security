@@ -1450,7 +1450,7 @@ def _usage_counts(usage: object) -> dict[str, int] | None:
     ):
         result["cacheWriteInputTokens"] = legacy_writes
     result["totalTokens"] = result["inputTokens"] + result["outputTokens"]
-    if (
+    if result["inputTokens"] != result["cachedInputTokens"] and (
         usage.get("cache_write_input_tokens_reported") is False
         or usage.get("cache_write_input_tokens") is None
         and usage.get("cache_write_tokens") is None

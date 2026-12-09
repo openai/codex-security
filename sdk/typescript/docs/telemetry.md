@@ -146,7 +146,9 @@ await security.run(repository, {
 The observation contains `usage`, `cost`, `coverage`, `observedAt`, measured
 `threadCount`, and `missingThreadCount`. Coverage is `complete`, `partial`, or
 `unavailable`. An incompletely measured thread can contribute to both thread
-counts. Complete coverage means all discovered threads are accounted for;
+counts. An interrupted turn can leave usage partial even with zero missing
+threads. Its `turn_interrupted` warning persists after later successful turns.
+Complete coverage means all discovered threads are accounted for;
 descendants absent from native metadata and worker receipts cannot be detected.
 A newly discovered worker can change complete usage to partial. The
 dashboard updates the qualifier and clears unavailable values. If coverage
@@ -154,6 +156,11 @@ remains partial, the CLI scan summary labels the observed token count and
 any displayed cost estimate as partial. The full totals remain unknown.
 The `onUsage` and `onCost` observers still report only complete totals.
 Budget enforcement still uses known spending subtotals.
+
+Token coverage and price availability are independent. The component dashboard
+marks a subtotal as partial when a component has no price. Use the latest
+`onMeasurement` observation for comparisons that require complete coverage.
+An earlier `onUsage` callback can become stale when a worker is discovered.
 
 Coverage applies to the tracked scan threads, including optional owner evidence
 recorded during the scan. Automatic owner reports validate that evidence without
@@ -204,8 +211,10 @@ unavailable.
 Missing cache-write usage is represented with
 `cache_write_input_tokens_reported: false` in SDK token usage and
 `cacheWriteInputTokensReported: false` in saved usage. Its numeric zero is a
-placeholder, not an observed zero. Worker receipts also treat SDK-defaulted zeroes
-without field-presence evidence as unknown. Known total usage remains usable. Cost is an
+placeholder. When there is no uncached input, writes must be zero. Otherwise
+the SDK and workers treat defaulted cache-write zeroes without field-presence
+evidence as unknown. A matching native rollout
+can resolve this uncertainty. Known total usage remains usable. Cost is an
 estimate with its existing price provenance and uncertainty, not a billing total.
 Late saved usage can exceed an earlier supplied price estimate; the warning
 `cost_estimate_covers_earlier_usage` identifies that cost subtotal.

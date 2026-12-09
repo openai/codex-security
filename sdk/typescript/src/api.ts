@@ -41,6 +41,7 @@ import {
 } from "node:path";
 import {
   Codex,
+  Thread,
   type CodexOptions,
   type ModelReasoningEffort,
   type ThreadOptions,
@@ -126,6 +127,7 @@ import {
   type ScanPricingContext,
   type ScanTokenUsage,
 } from "./cost-model.js";
+import { normalizeTokenUsage } from "./token-usage.js";
 import { measuredScanCost, combineMeasurements } from "./scan-measurement.js";
 import { ScanProgressTracker, type DeepScanProgress } from "./scan-progress.js";
 import { findScanSession } from "./scan-logs.js";
@@ -1484,12 +1486,11 @@ export class CodexSecurity {
         cyberAccessProgram: options.cyberAccessProgram,
         outputSchema,
       });
-      const { status, finalResponse, threadId, usage } = await readCodexTurn({
+      const { status, finalResponse, threadId } = await readCodexTurn({
         thread,
         events,
+        onTurnUsage: (usage) => (finalUsage = usage),
         onEvent: (event) => {
-          if (event.type === "turn.completed")
-            finalUsage = event["usage"] ?? null;
           if (
             event.type === "thread.started" &&
             typeof event["thread_id"] === "string"
@@ -1499,7 +1500,6 @@ export class CodexSecurity {
           throwIfAborted(signal, outputDir);
         },
       });
-      finalUsage = usage;
       throwIfAborted(signal, outputDir);
       if (status !== "completed") {
         throw new CodexSecurityError("Finding validation did not complete.");
@@ -1707,9 +1707,8 @@ export class CodexSecurity {
       const turn = await readCodexTurn({
         thread,
         events,
+        onTurnUsage: (usage) => (finalUsage = usage),
         onEvent: (event) => {
-          if (event.type === "turn.completed")
-            finalUsage = event["usage"] ?? null;
           throwIfPatchAborted(signal, repository);
           if (
             event.type === "thread.started" &&
@@ -1727,7 +1726,6 @@ export class CodexSecurity {
             reconnectDetails(message),
           ),
       });
-      finalUsage = turn.usage;
       throwIfPatchAborted(signal, repository);
       if (turn.status !== "completed") {
         throw new CodexSecurityError("Finding patch did not complete.");
@@ -1946,9 +1944,9 @@ export class CodexSecurity {
     ]);
     let outputDir = "";
     let knowledgeBase: PreparedKnowledgeBase | null = null;
-    let accumulatedCost: ScanCost | null = null;
+    let accumulatedCost: Readonly<ScanCost> | null = null;
     let completeCost = true;
-    const stageMeasurements = new Map<string, Readonly<ScanUsageMeasurement>>();
+    const stageMeasurements: Readonly<ScanUsageMeasurement>[] = [];
     const warn = (message: string): void =>
       notifyObserver(options, "onWarning")(message);
     try {
@@ -2102,29 +2100,12 @@ export class CodexSecurity {
           `permissions.${POLICY_PERMISSION_PROFILE}.filesystem=${inlineToml(policyFilesystem)}`,
         ],
       );
-      const reportCost = (
-        current: Readonly<ScanCost>,
-        complete = true,
-      ): void => {
-        const total = addScanCosts(accumulatedCost, current);
-        if (completeCost && complete) notifyObserver(options, "onCost")(total);
-        if (
-          options.maxCostUsd !== undefined &&
-          total.estimatedUsd > options.maxCostUsd
-        ) {
-          budgetController.abort(
-            new PolicyCostLimitExceededError(
-              `Security-policy generation exceeded its $${options.maxCostUsd} cost limit; partial output remains at ${outputDir}.`,
-            ),
-          );
-        }
-      };
       const outputSchema = securityPolicyStageOutputSchema();
       const run = async (
         stage: SecurityPolicyStage,
         prompt: string,
       ): Promise<SecurityPolicyStageResult> => {
-        const measurementId = randomUUID();
+        const stageIndex = stageMeasurements.length;
         const thread = codex.startThread({
           workingDirectory: outputDir,
           additionalDirectories: policyReadRoots,
@@ -2141,18 +2122,31 @@ export class CodexSecurity {
           scanDirectory: outputDir,
           maxCostUsd: options.maxCostUsd,
           onMeasurement: (measurement) => {
-            stageMeasurements.set(measurementId, measurement);
+            stageMeasurements[stageIndex] = measurement;
+            const total = combineMeasurements(
+              stageMeasurements,
+              model.model,
+              pricingContext,
+            );
             if (this.#operationTelemetry !== null)
-              this.#operationTelemetry.measurement = combineMeasurements(
-                [...stageMeasurements.values()],
-                model.model,
-                pricingContext,
+              this.#operationTelemetry.measurement = total;
+            accumulatedCost = total.cost;
+            if (total.cost === null) return;
+            if (
+              options.maxCostUsd !== undefined &&
+              total.cost.estimatedUsd > options.maxCostUsd
+            ) {
+              budgetController.abort(
+                new PolicyCostLimitExceededError(
+                  `Security-policy generation exceeded its $${options.maxCostUsd} cost limit; partial output remains at ${outputDir}.`,
+                ),
               );
+            }
           },
-          onCost:
-            options.onCost === undefined && options.maxCostUsd === undefined
-              ? undefined
-              : reportCost,
+          onCost: (_cost, complete) => {
+            if (completeCost && complete && accumulatedCost !== null)
+              notifyObserver(options, "onCost")(accumulatedCost);
+          },
           onError: (error) => {
             if (options.maxCostUsd !== undefined) budgetController.abort(error);
             else
@@ -2171,6 +2165,7 @@ export class CodexSecurity {
           const turn = await readCodexTurn({
             thread,
             events,
+            onTurnUsage: (value) => (usage = value),
             onEvent: (event) => {
               if (
                 event.type === "thread.started" &&
@@ -2181,7 +2176,6 @@ export class CodexSecurity {
             },
             onReconnect: warn,
           });
-          usage = turn.usage;
           signal.throwIfAborted();
           if (turn.status !== "completed")
             throw new CodexSecurityError(
@@ -2197,14 +2191,12 @@ export class CodexSecurity {
             return { cost: null };
           });
           stopped = true;
-          if (snapshot.cost === null) {
+          if (snapshot.cost === null || accumulatedCost === null) {
             completeCost = false;
             if (options.maxCostUsd !== undefined)
               throw new CodexSecurityError(
                 "Could not verify the requested policy-generation cost limit.",
               );
-          } else {
-            accumulatedCost = addScanCosts(accumulatedCost, snapshot.cost);
           }
           signal.throwIfAborted();
           try {
@@ -3825,6 +3817,7 @@ export class CodexSecurity {
         workbenchValidated: true,
         model,
         pricingContext,
+        onTurnUsage: (usage) => tracker.recordUsage(usage),
         onTurnStatus: (status, message, refused) => {
           scanTurnStatus = status;
           // A later caller abort during iterator cleanup cannot undo a reported failure.
@@ -3874,7 +3867,6 @@ export class CodexSecurity {
         },
         onFinalize: async (usage) => {
           if (options.validationPrompt !== undefined) {
-            tracker.recordUsage(usage);
             await tracker.refresh().catch(reportTrackingError);
             checkOpen();
             await runCustomValidation({
@@ -3915,6 +3907,11 @@ export class CodexSecurity {
                       outputSchema,
                     })
                   ).events,
+                  onTurnUsage: (usage) =>
+                    tracker.recordUsage(
+                      usage,
+                      validationThreadId ?? validationThread.id,
+                    ),
                   onEvent: (event) => {
                     if (
                       event.type === "thread.started" &&
@@ -3923,11 +3920,6 @@ export class CodexSecurity {
                       validationThreadId = event["thread_id"];
                       // Keep validation in scope even if its stream ends before turn.completed.
                       tracker.recordUsage(null, validationThreadId);
-                    } else if (
-                      event.type === "turn.completed" &&
-                      validationThreadId !== undefined
-                    ) {
-                      tracker.recordUsage(event["usage"], validationThreadId);
                     }
                   },
                   onReconnect: (message, attempts) =>
@@ -3950,7 +3942,6 @@ export class CodexSecurity {
                   );
                 }
                 validationThreadId = turn.threadId ?? undefined;
-                tracker.recordUsage(turn.usage, turn.threadId);
                 await tracker.refresh().catch(reportTrackingError);
                 checkOpen();
                 return turn.finalResponse;
@@ -4080,6 +4071,8 @@ export class CodexSecurity {
       }
       scanProgressTracker?.stop();
       if (runPostScan !== null) {
+        // Error cleanup must not refresh scan usage with follow-up events.
+        costTracker = null;
         const followUp = runPostScan;
         runPostScan = null;
         const completedArtifacts = await Promise.all(
@@ -6192,6 +6185,7 @@ interface ScanEventRunOptions extends Pick<ScanOptions, "onReconnect"> {
   model?: string;
   pricingContext?: ScanPricingContext;
   onFinalize?: (usage: unknown) => Promise<unknown>;
+  onTurnUsage?: (usage: unknown) => void;
   onTurnStatus?: (
     status: "completed" | "failed",
     message?: string,
@@ -6219,6 +6213,7 @@ export async function runScanEvents(
     const turn = await readCodexTurn({
       thread: options.thread,
       events: options.events,
+      onTurnUsage: options.onTurnUsage,
       onTurnStatus: options.onTurnStatus,
       onEvent: async (event) => {
         if (
@@ -6406,6 +6401,7 @@ function codexTurnError(error: unknown): CodexSecurityError {
 async function readCodexTurn(options: {
   thread: Pick<CodexThreadLike, "id">;
   events: AsyncGenerator<ScanEvent>;
+  onTurnUsage?: (usage: unknown) => void;
   onTurnStatus?: ScanEventRunOptions["onTurnStatus"];
   onEvent?: (event: ScanEvent) => Promise<void> | void;
   onReconnect?: (message: string, attempts: [number, number]) => void;
@@ -6435,8 +6431,19 @@ async function readCodexTurn(options: {
     events: transportEvents(),
     onEvent: async (event: ScanEvent) => {
       let message: string | undefined;
-      if (event.type === "turn.completed") options.onTurnStatus?.("completed");
-      else if (event.type === "turn.failed")
+      if (event.type === "turn.completed") {
+        const usage = event["usage"];
+        if (
+          options.thread instanceof Thread &&
+          isRecord(usage) &&
+          normalizeTokenUsage(usage, true)
+            ?.cache_write_input_tokens_reported === false
+        )
+          usage["cache_write_input_tokens_reported"] = false;
+        // Stream cleanup or cancellation can still fail after this receipt.
+        options.onTurnUsage?.(usage ?? null);
+        options.onTurnStatus?.("completed");
+      } else if (event.type === "turn.failed")
         message = turnFailureMessage(event["error"]);
       else if (event.type === "error" && typeof event["message"] === "string")
         message = event["message"];
@@ -6872,36 +6879,6 @@ function validateScanCostLimit(
   throw new CodexSecurityError(
     `A scan cost limit is not available for the configured model: ${model}${location}.${detail}`,
   );
-}
-
-function addScanCosts(
-  previous: Readonly<ScanCost> | null,
-  current: Readonly<ScanCost>,
-): ScanCost {
-  if (previous === null) return { ...current };
-  const { estimatedUsdRange: currentRange, ...currentCost } = current;
-  const previousRange = previous.estimatedUsdRange!;
-  return {
-    ...currentCost,
-    inputTokens: previous.inputTokens + current.inputTokens,
-    cachedInputTokens: previous.cachedInputTokens + current.cachedInputTokens,
-    cacheWriteInputTokens:
-      previous.cacheWriteInputTokens + current.cacheWriteInputTokens,
-    outputTokens: previous.outputTokens + current.outputTokens,
-    estimatedUsd: previous.estimatedUsd + current.estimatedUsd,
-    ...(previous.cacheWriteInputTokensReported === false ||
-    current.cacheWriteInputTokensReported === false
-      ? { cacheWriteInputTokensReported: false }
-      : {}),
-    estimatedUsdRange: {
-      context: "unknown" as const,
-      min: previousRange.min + currentRange!.min,
-      max:
-        previousRange.max === null || currentRange!.max === null
-          ? null
-          : previousRange.max + currentRange!.max,
-    },
-  };
 }
 
 async function requireScanArtifacts(

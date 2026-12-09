@@ -95,7 +95,10 @@ second,${source.path},${source.revision}
     expect(limits).toEqual([2, 2, 2, 2]);
   });
 
-  test("charges observed overruns before dispatching queued repository attempts", async () => {
+  test.each([
+    { total: 6, charges: [5, 2], expected: [2, 1] },
+    { total: 0.05, charges: [0.02, 0.03], expected: [0.05 / 3, 0.05 / 3] },
+  ])("charges overruns (%p)", async ({ total, charges, expected }) => {
     const paths = await fixture();
     const source = await repository(paths.root, "source");
     const rows = ["first", "second", "third"].map(
@@ -111,7 +114,7 @@ second,${source.path},${source.revision}
         paths,
         client(async (_repo, scan = {}) => {
           limits.push(scan.maxCostUsd!);
-          const estimatedUsd = limits.length === 1 ? 5 : 2;
+          const estimatedUsd = charges[limits.length - 1]!;
           throw new ScanCostLimitExceededError(
             scan.maxCostUsd!,
             {
@@ -125,10 +128,10 @@ second,${source.path},${source.revision}
             scan.outputDir!,
           );
         }),
-        { workers: 1, maxAttempts: 1, maxTotalCostUsd: 6 },
+        { workers: 1, maxAttempts: 1, maxTotalCostUsd: total },
       ),
     );
-    expect(limits).toEqual([2, 1]);
+    expect(limits).toEqual([...expected]);
     expect(summary).toMatchObject({ failed: 3 });
     expect((await results(summary.resultsPath)).at(-1)?.["error"]).toContain(
       "invocation cost limit is exhausted",

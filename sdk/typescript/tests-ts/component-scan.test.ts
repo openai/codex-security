@@ -38,6 +38,7 @@ import {
   type ComponentScanEvent,
   type ComponentScanOptions,
 } from "../src/component-scan.js";
+import { formatUsd } from "../src/cost-model.js";
 import * as deepScan from "../src/deep-scan.js";
 import type { Finding, SeverityLevel } from "../src/models.js";
 import { ScanResult } from "../src/result.js";
@@ -416,8 +417,12 @@ test("omits a failed component's stale model link while retaining its model", as
 test.each([
   [9, 2],
   [3, 1],
+  [0.0024, 0.0008],
+  [2.4e-9, 8e-10],
+  // A limit just below 27 nanodollars must not allow three 9-nanodollar scans.
+  [2.6999999999999997e-8, 8.999999999999998e-9],
 ])(
-  "divides a $%i budget across concurrent components",
+  "divides a $%p budget across concurrent components",
   async (total, expected) => {
     const paths = await fixture();
     const config = join(paths.root, "settings.yaml");
@@ -452,7 +457,7 @@ test.each([
       findingCount: 3,
       deduplication: { status: "skipped" },
     });
-    expect(stderr).toContain(`$${expected}.00 per component`);
+    expect(stderr).toContain(`${formatUsd(expected)} per component`);
     expect(matchFindings).not.toHaveBeenCalled();
   },
 );

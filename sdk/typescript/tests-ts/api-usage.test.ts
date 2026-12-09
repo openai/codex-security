@@ -320,6 +320,27 @@ const patchResult = {
   reason: null,
 };
 
+test.each([100, 0])(
+  "SDK cache-write uncertainty with %i input tokens",
+  async (input) => {
+    const fixture = await completedUsageFixture(
+      await temporaryDirectory(),
+      "patch",
+      "valid result",
+      JSON.stringify(patchResult),
+      basicUsage(input, 0),
+    );
+    await using client = fixture.client;
+    const { cost } = await client.patch(fixture.request);
+    const { measurement } = await fixture.readTerminalEvent();
+    expect(measurement?.usage?.total_tokens).toBe(input);
+    expect(
+      measurement?.usage?.cache_write_input_tokens_reported === false,
+    ).toBe(input > 0);
+    expect(cost?.estimatedUsdRange?.max).toBe(input ? 0.0005 : 0);
+  },
+);
+
 for (const operation of ["patch", "validation"] as const) {
   test.each([
     ["valid result", "completed", true],

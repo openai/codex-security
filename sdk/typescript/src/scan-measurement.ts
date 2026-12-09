@@ -1,6 +1,6 @@
 import { addTokenUsage, type ScanUsageMeasurement } from "./cost.js";
 import {
-  estimateScanCost,
+  priceTokenUsage,
   tokenUsage,
   type ScanPricingContext,
   type ScanTokenUsage,
@@ -11,11 +11,12 @@ export function measurementFromUsage(
   value: unknown,
   model: string,
   pricingContext?: ScanPricingContext,
+  unclassifiedInput?: number,
 ): ScanUsageMeasurement {
   const usage = tokenUsage(value);
   return {
     usage,
-    cost: estimateScanCost(model, usage, pricingContext),
+    cost: priceTokenUsage(model, usage, pricingContext, unclassifiedInput),
     coverage: usage === null ? "unavailable" : "complete",
     observedAt: new Date().toISOString(),
     threadCount: usage === null ? 0 : 1,
@@ -30,14 +31,21 @@ export function combineMeasurements(
   pricingContext?: ScanPricingContext,
 ): ScanUsageMeasurement {
   let usage: ScanTokenUsage | null = null;
-  for (const value of values) {
-    if (value.usage !== null) usage = addTokenUsage(usage, value.usage);
+  let unclassifiedInput = 0;
+  for (const { usage: stage } of values) {
+    if (stage === null) continue;
+    usage = addTokenUsage(usage, stage);
+    if (stage.cache_write_input_tokens_reported === false)
+      unclassifiedInput +=
+        stage.input_tokens -
+        stage.cached_input_tokens -
+        stage.cache_write_input_tokens;
   }
   const warnings = [
     ...new Set(values.flatMap((value) => value.warnings ?? [])),
   ].sort();
   return {
-    ...measurementFromUsage(usage, model, pricingContext),
+    ...measurementFromUsage(usage, model, pricingContext, unclassifiedInput),
     ...(warnings.length ? { warnings } : {}),
     coverage:
       usage === null

@@ -817,17 +817,18 @@ def test_only_price_warning_can_accompany_complete_token_coverage(workbench_api,
             workbench_api["parse_scan_cost"](json.dumps(value))
 
 
-@pytest.mark.parametrize("writes", [None, 0, 12])
-def test_completion_distinguishes_missing_cache_writes_from_zero(scan, writes):
+@pytest.mark.parametrize(("cached", "writes"), [(30, None), (30, 0), (30, 12), (120, None)])
+def test_completion_distinguishes_missing_cache_writes_from_zero(scan, cached, writes):
     scan.write_parent_rollout(
-        [_token_event(scan.started_at, 120, 15, cached_input_tokens=30, writes=writes)]
+        [_token_event(scan.started_at, 120, 15, cached_input_tokens=cached, writes=writes)]
     )
-    assert scan.read_usage()["cacheWriteInputTokensReported"] is (writes is not None)
+    known = writes is not None or cached == 120
+    assert scan.read_usage()["cacheWriteInputTokensReported"] is known
     usage = scan.complete()["scan"]["usage"]
     assert usage["coverage"] == "complete"
-    assert usage["cachedInputTokens"] == 30
+    assert usage["cachedInputTokens"] == cached
     assert usage["cacheWriteInputTokens"] == (writes or 0)
-    if writes is None:
+    if not known:
         assert usage["cacheWriteInputTokensReported"] is False
         assert usage["byRole"]["parent"]["cacheWriteInputTokensReported"] is False
     else:

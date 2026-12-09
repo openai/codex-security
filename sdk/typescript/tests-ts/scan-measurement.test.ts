@@ -59,3 +59,31 @@ test("disjoint stage measurements retain the union of known coverage scopes", ()
     ),
   ).not.toHaveProperty("coverageScope");
 });
+
+test("a stage with unknown cache writes only widens its own cost bound", () => {
+  const model = "gpt-5.6-sol";
+  const known = measurementFromUsage(
+    { input_tokens: 100_000, cache_write_input_tokens: 0, output_tokens: 0 },
+    model,
+  );
+  const unknown = measurementFromUsage(
+    { input_tokens: 100, output_tokens: 0 },
+    model,
+  );
+  expect(
+    combineMeasurements([known, unknown], model).cost?.estimatedUsdRange,
+  ).toMatchObject({ min: 0.5005, max: 1.00125 });
+});
+
+test("flat prices give identical policy cost bounds even with unknown writes", () => {
+  const model = "gpt-oss-120b-maas";
+  const pricing = { provider: "gcp" } as const;
+  const stages = [2003, 3003, 4003].map((input_tokens) =>
+    measurementFromUsage({ input_tokens, output_tokens: 100 }, model, pricing),
+  );
+  const { cost } = combineMeasurements(stages, model, pricing);
+  expect(cost?.estimatedUsdRange).toMatchObject({
+    min: 0.00091881,
+    max: 0.00091881,
+  });
+});

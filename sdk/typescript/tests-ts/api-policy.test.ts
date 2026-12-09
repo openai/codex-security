@@ -1001,6 +1001,7 @@ describe("CodexSecurity policy API", () => {
     const observed: SecurityPolicyStage[] = [];
     const costs: number[] = [];
     const result = await f.generate({
+      maxCostUsd: 0.0024,
       onStage: (stage) => observed.push(stage),
       onCost: (cost) => costs.push(cost.estimatedUsd),
       answerQuestions: async () => "Authenticated clients only.",
@@ -1052,6 +1053,7 @@ describe("CodexSecurity policy API", () => {
     expect(result.cost?.pricing?.longContextUsdPerMillionTokens?.input).toBe(
       10,
     );
+    expect(result.cost?.estimatedUsd).toBe(0.0024);
     expect(costs).toEqual([0.0008, 0.0016, result.cost!.estimatedUsd]);
     expect(await readFile(result.draftPath, "utf8")).toBe(POLICY);
     expect(await readFile(result.targetPath, "utf8")).toContain(
@@ -1334,6 +1336,47 @@ describe("CodexSecurity policy API", () => {
       observed.map((event) => event.eventId),
     );
     expect(saved.events.at(-1)).toEqual(observed.at(-1));
+  });
+
+  test("a reasoning-only update preserves usage without repeating cost", async () => {
+    const firstCost = Promise.withResolvers<void>();
+    const onCost = mock(() => firstCost.resolve());
+    await using f = await setup({
+      stream: async function* (stage) {
+        for await (const event of policyEvents(stage)) {
+          if (stage === "architecture" && event.type === "turn.completed") {
+            await firstCost.promise;
+            event.usage.reasoning_output_tokens = 4;
+          }
+          yield event;
+        }
+      },
+    });
+    await writeSession(f.runtime.codexHome, "policy-architecture", {
+      ...basicUsage(100, 10),
+      cache_write_input_tokens: 0,
+    });
+    const onTelemetry = mock();
+    await f.generate({ onCost, onTelemetry });
+    expect(onCost).toHaveBeenCalledTimes(3);
+    expect(
+      onTelemetry.mock.lastCall?.[0].measurement.usage.reasoning_output_tokens,
+    ).toBe(4);
+  });
+
+  test("retains policy usage if a stage exits with an error after completion", async () => {
+    await using f = await setup({
+      stream: async function* (stage) {
+        yield* policyEvents(stage);
+        if (stage !== "architecture") throw new Error("Synthetic exit failure");
+      },
+    });
+    await expect(f.generate()).rejects.toThrow("Synthetic exit failure");
+    const { events } = await readOperationTelemetry(join(f.root, "state"));
+    expect(events.at(-1)).toMatchObject({
+      outcome: "failed",
+      measurement: { threadCount: 2, usage: { total_tokens: 220 } },
+    });
   });
 
   test("stops a policy stage at its measured budget while worker usage is missing", async () => {
