@@ -37,6 +37,24 @@ test("SastBench accepts plain JSON or complete line-delimited blocks after malfo
     assert.throws(() => verdict(output), /parseable triage-finding/);
 });
 
+test("opposite verdict blocks earn no decision in either order", () => {
+  const closed = fenced.replace(
+    json,
+    answer({ ...finding, verdict: "not_actionable" }),
+  );
+  assert.equal(verdict(closed), "not_actionable");
+  for (const output of [fenced + "\n" + closed, closed + "\n" + fenced]) {
+    assert.throws(() => verdict(output), /multiple result blocks/);
+    const row = afterEach({
+      result: { vars: { case_id: id }, response: { output } },
+      test: { metadata: { ground_truth: "true_positive", sample_weight: 2.5 } },
+    }).result;
+    assert.equal(row.namedScores.invalid_output, 2.5);
+    assert.equal(row.namedScores.decided_cases, 0);
+    assert.equal(row.namedScores.strict_tp, 0);
+  }
+});
+
 test("a benchmark row requires exactly one matching scanner finding and a supported verdict", () => {
   assert.throws(() => verdict(answer()), /exactly one finding/);
   assert.throws(() => verdict(answer(finding, finding)), /exactly one finding/);

@@ -86,19 +86,28 @@ function parseTriageJson(candidate: string) {
 export function extractTriageResult(
   output: unknown,
   failureMessage = "Could not find a parseable triage-finding/v0 JSON result",
+  { requireSingle = false } = {},
 ) {
   const text = outputText(output);
   const plain = parseTriageJson(text);
   if (plain) return plain;
+  let selected: TriageResult | undefined;
   let fenceStart = -1;
   for (const match of text.matchAll(/^[\t ]*```([^\r\n]*)\r?$/gm)) {
     if (fenceStart < 0) {
       fenceStart = match.index + match[0].length;
     } else if (/^[\t ]*$/.test(match[1])) {
       const parsed = parseTriageJson(text.slice(fenceStart, match.index));
-      if (parsed) return parsed;
+      if (parsed) {
+        if (!requireSingle) return parsed;
+        if (selected) {
+          throw new Error("Invalid triage result: multiple result blocks");
+        }
+        selected = parsed;
+      }
       fenceStart = -1;
     }
   }
+  if (selected) return selected;
   throw new Error(failureMessage);
 }
