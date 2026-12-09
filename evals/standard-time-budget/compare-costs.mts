@@ -30,25 +30,28 @@ function fixedPrice(usage: unknown, rates: Prices["usdPerMillion"]) {
   if (!usage || typeof usage !== "object") return missing;
   const {
     input_tokens: input,
-    cached_input_tokens: cached,
+    cached_input_tokens: reads,
     output_tokens: output,
   } = usage as Record<string, unknown>;
+  const missingReads = reads == null;
+  const cached = reads ?? 0;
   if (!token(input) || !token(cached) || !token(output) || cached > input) {
     return missing;
   }
   const writeRate = rates.cacheWrite ?? rates.input;
-  const separateWrites = writeRate !== rates.input;
-  const counts = separateWrites
+  const needWrites = missingReads || writeRate !== rates.input;
+  const counts = needWrites
     ? normalizeTokenUsage(usage as Record<string, unknown>)
     : null;
-  if (separateWrites && !counts) return missing;
+  if (needWrites && !counts) return missing;
   const writes = counts?.cache_write_input_tokens ?? 0;
   const remaining = input - cached - writes;
-  // When only some workers reported writes, unclassified input can be
-  // either regular input or writes. Keep the cheaper bound as a subtotal.
-  const incomplete =
+  // Price unclassified tokens at the cheapest rate still possible.
+  const missingWrites =
     counts?.cache_write_input_tokens_reported === false && remaining > 0;
-  const inputRate = incomplete ? Math.min(rates.input, writeRate) : rates.input;
+  let inputRate = rates.input;
+  if (missingWrites) inputRate = Math.min(inputRate, writeRate);
+  if (missingReads) inputRate = Math.min(inputRate, rates.cachedInput);
   return {
     usd: dollars(
       (remaining * inputRate +
@@ -57,7 +60,7 @@ function fixedPrice(usage: unknown, rates: Prices["usdPerMillion"]) {
         output * rates.output) /
         1_000_000,
     ),
-    incomplete,
+    incomplete: missingReads || missingWrites,
   };
 }
 

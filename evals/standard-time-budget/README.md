@@ -52,11 +52,11 @@ node --experimental-strip-types evals/standard-time-budget/compare-costs.mts pat
 Use the same rates for every experiment you compare. By default the input
 rate covers all input except cache reads. To price cache writes separately,
 set `cacheWrite` in `usdPerMillion`, for example to 3. Writes count as input.
-If any input remains unclassified and the rates differ, the comparison
-prices those tokens at the lower rate for the known subtotal and leaves
-the total unknown. Reasoning tokens are already part of output. This is a
-resource comparison at fixed rates, independent of service tiers and
-context pricing.
+If the cache read count is missing, the subtotal still includes measured
+output and known writes. Each unclassified input token contributes the
+lowest applicable rate. The total stays unknown when reads are missing
+or unknown writes could change the price. Reasoning tokens are already
+part of output. The fixed rates ignore service tiers and context pricing.
 
 For actual charges, optionally supply one reconciled USD amount per attempt
 using the attempt directory name from that experiment. Include worker costs
