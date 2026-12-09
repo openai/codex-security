@@ -6,6 +6,7 @@ import json
 import shutil
 from pathlib import Path
 
+import pytest
 from workbench_test_support import load_script
 
 finalizer = load_script("finalize_scan_contract")
@@ -13,7 +14,8 @@ validator = load_script("validate_scan_contract")
 history = load_script("workbench_scan_history")
 
 
-def test_results_without_coverage_file(tmp_path: Path) -> None:
+@pytest.mark.parametrize("count", [0, 1, 2])
+def test_results_without_coverage_file(tmp_path: Path, count: int) -> None:
     scan_dir = (tmp_path / "scan").resolve()
     example = Path(__file__).resolve().parents[1] / "examples" / "completed-scan"
     shutil.copytree(example, scan_dir)
@@ -34,14 +36,17 @@ def test_results_without_coverage_file(tmp_path: Path) -> None:
         }
     ]
     state["completeness"] = "partial"
-    state["deferred"] = [{"id": "task-1", "reason": "Check the background worker"}]
+    state["deferred"] = [
+        {"id": f"task-{i}", "reason": "Check the background worker"} for i in range(count)
+    ]
+    scan["review"] = {"excludedPaths": [], "deferredCount": 99}
     scan["mode"] = state["mode"]
     scan["reviewState"] = state
     (scan_dir / "scan-manifest.json").write_text(json.dumps(manifest))
 
     finalizer.finalize_scan(scan_dir)
     result = validator.validate_contract(scan_dir)
-    expected = {"excludedPaths": ["vendor"]}
+    expected = {"excludedPaths": ["vendor"], "deferredCount": count}
     assert result["review"] == expected
     assert result["manifest"]["scan"]["review"] == expected
     assert "reviewState" not in result["manifest"]["scan"]
@@ -72,3 +77,33 @@ def test_results_without_coverage_file(tmp_path: Path) -> None:
     before = (scan_dir / "scan-manifest.json").read_bytes()
     finalizer.finalize_scan(scan_dir)
     assert (scan_dir / "scan-manifest.json").read_bytes() == before
+    assert (scan_dir / "report.md").read_text() == report
+    run = finalizer.build_sarif_projection(scan_dir)["runs"][0]
+    assert "Check the background worker" not in report
+    assert "Check the background worker" not in json.dumps(run)
+    if count:
+        note = f"Deferred review items: {count}"
+        assert note in report
+        invocation = run["invocations"][0]
+        assert invocation["executionSuccessful"]
+        assert {"level": "warning", "message": {"text": note}} in invocation[
+            "toolExecutionNotifications"
+        ]
+    else:
+        assert "Deferred review items" not in report
+        assert "Deferred review items" not in json.dumps(run)
+
+
+def test_older_inline_reports_do_not_imply_zero_deferred_items(tmp_path: Path) -> None:
+    example = Path(__file__).resolve().parents[1] / "examples" / "completed-scan"
+    scan_dir = shutil.copytree(example, tmp_path / "scan")
+    assert "deferredCount" not in validator.validate_contract(scan_dir)["review"]
+    finalizer.finalize_scan(scan_dir)
+    assert "deferredCount" not in validator.validate_contract(scan_dir)["review"]
+    manifest_path = scan_dir / "scan-manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    for count in (-1, 1.5, True):
+        manifest["scan"]["review"]["deferredCount"] = count
+        manifest_path.write_text(json.dumps(manifest))
+        with pytest.raises(validator.FINALIZER.ContractError, match="deferredCount"):
+            validator.validate_contract(scan_dir)

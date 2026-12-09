@@ -216,7 +216,7 @@ try {
   await assert.rejects(stat(join(result.scanDir, "coverage.json")), {
     code: "ENOENT",
   });
-  assert.deepEqual(result.review, { excludedPaths: [] });
+  assert.deepEqual(result.review, { excludedPaths: [], deferredCount: 0 });
   const { scan } = result.manifest;
   assert.equal(scan.coverageRef, undefined);
   assert.equal(scan.reviewState, undefined);

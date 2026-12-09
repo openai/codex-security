@@ -786,6 +786,7 @@ def test_embedded_and_paged_findings_bound_large_stored_fields(tmp_path: Path) -
             ).fetchone()[0]
         )
         details["evidenceExcerpt"] = "x" * 8_001
+        details["provenance"] = {"é" * 85: "first", "é" * 86: "second", "source": "scan"}
         details["attackPath"] = {"nested": {"value": "\n😀" * 300}}
         connection.execute(
             """
@@ -814,6 +815,7 @@ def test_embedded_and_paged_findings_bound_large_stored_fields(tmp_path: Path) -
     assert len(embedded) == 1
     finding = embedded[0]
     assert finding["attackPath"]["nested"]["value"]
+    assert finding["provenance"] == {"é" * 85: "first", "source": "scan"}
     assert len(json.dumps(finding["attackPath"], separators=(",", ":")).encode()) <= 4_000
     assert len(finding["evidenceExcerpt"].encode()) <= 8_000
     assert len(finding["title"].encode()) <= 512
