@@ -85,6 +85,12 @@ a planned attempt with no saved result.
 Older reports can omit worker usage without indicating the gap. Verify
 coverage before using those totals.
 
+To compare spend per hour and per scan, call
+[`compareHourlySpend`](hourly-spend.mts) with matched hours from the scheduler’s
+start log. Include idle hours and assign each scan and its retry charges to the
+hour of its first start. Reconcile charges with billing records and use `null`
+for missing amounts.
+
 ## Fixture and isolation
 
 The synthetic application covers tenant authorization, SQL injection, file
