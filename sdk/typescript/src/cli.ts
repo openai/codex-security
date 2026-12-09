@@ -13918,6 +13918,7 @@ function printScanSummary(
         : severities.has("medium")
           ? 33
           : 36;
+  const deferred = result.review["deferredCount"];
   const threatModelPath = result.threatModelPath;
   errorOutput.write(
     `\n  ${paint("REPORT", "1;36")}    ${paint(errorMessage(result.reportPath), 4)}\n` +
@@ -13926,6 +13927,11 @@ function printScanSummary(
         : `  ${paint("THREAT MODEL", "1;36")}  ${paint(errorMessage(threatModelPath), 4)}\n`) +
       `\n  ${paint("FINDINGS", 1)}  ${paint(`${findingCount}${findingSummary === "" ? "" : ` (${findingSummary})`}`, findingColor)}\n` +
       `  ${paint("SCOPE", 1)}     ${formatCoverageScope({ mode: result.mode, ...result.manifest.scan.scope, explicitExclusions: result.review.excludedPaths.map((pattern) => ({ pattern, reason: "Excluded from review" })) })}\n` +
+      (typeof deferred === "number" &&
+      Number.isSafeInteger(deferred) &&
+      deferred >= 0
+        ? `  ${paint("DEFERRED", 1)}  ${deferred} review item${deferred === 1 ? "" : "s"}\n`
+        : "") +
       (deepScanStop === undefined
         ? ""
         : `  ${paint("STOPPED", 1)}   ${deepScanStop.reason}\n`) +

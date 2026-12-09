@@ -3296,6 +3296,26 @@ command="synthetic-auth"`,
     expect(stderr.text()).not.toContain("Next:");
   });
 
+  test.each([
+    [0, "0 review items"],
+    [1, "1 review item"],
+    [3, "3 review items"],
+  ] as const)(
+    "shows a deferred review count of %i separately from findings",
+    async (count, expected) => {
+      const { stdout, stderr, runCli } = createCliTest(main);
+      const result = fakeResult();
+      result.review["deferredCount"] = count;
+
+      expect(await runCli(["scan", "--json"], dependencies({ result }))).toBe(
+        0,
+      );
+      expect(JSON.parse(stdout.text())).toEqual(result.toJSON());
+      expect(stderr.text()).toContain("FINDINGS  0\n");
+      expect(stderr.text()).toContain(`DEFERRED  ${expected}\n`);
+    },
+  );
+
   test("styles terminal scan summaries and respects color settings", async () => {
     for (const [environment, color] of [
       [{}, true],
