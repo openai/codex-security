@@ -19,6 +19,7 @@ import {
 import { prepareStandardEval } from "./fixtures.mts";
 import {
   runComparison,
+  saveJson,
   snapshotEvaluator,
   snapshotFiles,
   validateExperiment,
@@ -39,8 +40,6 @@ const pluginRoot = await bundledPluginRoot();
 const reports = fileURLToPath(new URL("./reports/", import.meta.url));
 await mkdir(reports, { recursive: true });
 const reportDirectory = await mkdtemp(join(reports, "run-"));
-const saveJson = (path: string, value: unknown) =>
-  writeFile(path, JSON.stringify(value, null, 2) + "\n");
 console.log(`Eval artifacts: ${reportDirectory}`);
 await withEvalState(
   createIsolatedHome,
@@ -49,7 +48,6 @@ await withEvalState(
     const prepared = await prepareStandardEval(root, pluginRoot);
     await saveJson(join(reportDirectory, "experiment.json"), {
       ...config,
-      reasoningEffort: "xhigh",
       execution: "CodexSecurity.run Standard production pipeline",
       order: "alternating baseline-first and time-aware-first pairs",
       evaluator: await snapshotEvaluator(),
@@ -91,8 +89,6 @@ await withEvalState(
           reportDirectory,
           `pair-${record.pair}-${record.variant}`,
         );
-        if (prompt !== undefined)
-          await writeFile(join(directory, "prompt.txt"), prompt);
         if (semanticResult !== undefined) {
           await saveJson(join(directory, "result.json"), semanticResult);
         }
@@ -102,6 +98,9 @@ await withEvalState(
           summaryPath,
           summarizeExperiment(completedRecords, config.pairs),
         );
+        // A failed prompt export must not erase the attempt from usage and recall.
+        if (prompt !== undefined)
+          await writeFile(join(directory, "prompt.txt"), prompt);
         console.log(
           `${record.variant}: ${record.status}, ${(record.elapsedMs / 1000).toFixed(1)}s`,
         );
