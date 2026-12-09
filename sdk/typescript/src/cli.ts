@@ -3618,7 +3618,7 @@ export async function main(
     .command("diff", {
       description:
         "Compare two completed scans using recorded finding IDs and saved matches, without calling a model.",
-      hint: "Changed IDs can split one issue into two. Reused IDs can group different issues. Use scans compare for model-assisted matching.",
+      hint: "Use scans compare to match changed finding IDs. If an ID was reused, check the finding details in both scans.",
       args: z.object({
         beforeId: z.string().min(1).describe("Earlier saved scan identifier."),
         afterId: z.string().min(1).describe("Later saved scan identifier."),

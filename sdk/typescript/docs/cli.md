@@ -2524,7 +2524,7 @@ in the workbench, without changing sealed report timestamps.
 | `scans rerun [SCAN_ID]`                               | Rerun a saved recipe in its checkout.                                            |
 | `scans match --all`                                   | Match completed scans in this repository generation, including linked worktrees. |
 | `scans compare [BEFORE] [AFTER]`                      | Compare scans; defaults to latest two completed.                                 |
-| `scans diff BEFORE AFTER`                             | Compare two completed scans offline using recorded IDs and saved matches.        |
+| `scans diff BEFORE AFTER`                             | Compare two completed scans without calling a model.                             |
 | `findings list [REPOSITORY]`                          | List open findings.                                                              |
 | `findings imported [REPOSITORY]`                      | Read locally imported, unassessed vendor evidence.                               |
 | `findings false-positive OCCURRENCE_ID --reason TEXT` | Dismiss a finding while the reason applies.                                      |
@@ -2689,12 +2689,13 @@ does not verify remediation. A finding is resolved only after it was explicitly
 closed as already fixed. Excluded paths and uncertain matches remain unknown.
 One comparison ID is compared with the latest completed scan.
 
-Use `scans diff BEFORE AFTER` for an offline comparison of two completed scans
-of the same repository. Pass both IDs from `scans list`. It uses recorded finding
-IDs and saved matches without calling a model or saving new decisions. The same
-coverage and triage rules apply. Without a saved link, a changed ID can make one
-issue appear as both `new` and `not_observed`. Reused IDs can make distinct issues
-look `persisting`. Use `scans compare` to assess whether they share a root cause.
+Use `scans diff BEFORE AFTER` to compare two completed scans of the same
+repository. Pass both IDs from `scans list`, earlier scan first. It uses recorded
+finding IDs and saved matches without calling a model or saving new decisions.
+The same coverage and triage rules apply. If an ID changed, one issue can appear
+as both `new` and `not_observed`. Use `scans compare` to match across changed IDs.
+If an ID was reused, distinct issues can appear as `persisting`. Check the
+finding details in both scans.
 
 ```bash
 codex-security scans match --all --force --model gpt-6.1-sol --effort high
