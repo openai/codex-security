@@ -240,6 +240,10 @@
 - skip discarded scan summaries when listing repositories ([#3346](https://github.com/openai/codex-security/pull/3346))
 - skip loading full recipes when listing scans and repositories ([#3363](https://github.com/openai/codex-security/pull/3363))
 - resume skipped component matching without rescanning ([#3215](https://github.com/openai/codex-security/pull/3215))
+- check each saved scan ID in Cloud upload batches ([#3232](https://github.com/openai/codex-security/pull/3232))
+- preserve cumulative usage IDs while resuming scans ([#3283](https://github.com/openai/codex-security/pull/3283))
+- keep partial cost labels visible on narrow terminals ([#3284](https://github.com/openai/codex-security/pull/3284))
+- check UTF-16 files for binary data without decoding each chunk ([#3351](https://github.com/openai/codex-security/pull/3351))
 
 </details>
 
