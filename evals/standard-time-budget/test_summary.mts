@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { summarizeRuns } from "./summary.mts";
+import { summarizeExperiment, summarizeRuns } from "./summary.mts";
 import { createFixture } from "./fixtures.mts";
 import { gradeResult } from "./grade.mts";
 import type { CompletedRunRecord, RunReport, Variant } from "./experiment.mts";
@@ -35,6 +35,55 @@ function completed(
     },
   };
 }
+
+test("arm subtotals count measured tokens without filling gaps in paired results", () => {
+  const { arms, paired } = summarizeRuns([
+    completed(1, "baseline"),
+    {
+      ...completed(2, "baseline", {
+        expectedCount: 5,
+        foundCount: 1,
+        recall: 0.2,
+      }),
+      usage: {
+        coverage: "partial",
+        knownUsage: {
+          input_tokens: 1000,
+          cached_input_tokens: 400,
+          output_tokens: 200,
+        },
+        missingThreadCount: 1,
+      },
+    },
+    {
+      ...completed(2, "time-aware"),
+      usage: {
+        coverage: "unavailable",
+        knownUsage: null,
+        missingThreadCount: 2,
+      },
+    },
+  ]);
+  assert.equal(arms.baseline.delivery.recall, 1 / 7);
+  assert.equal(arms.baseline.delivery.tokensPerFound, null);
+  assert.equal(arms.baseline.usage.known_tokens, 1320);
+  assert.equal(arms.baseline.usage.total_tokens, null);
+  assert.equal(arms.baseline.usage.missingUsageRuns, 1);
+  assert.equal(arms["time-aware"].usage.known_tokens, null);
+  assert.equal(paired.meanDelta.total_tokens, null);
+});
+
+test("measured zero differs from absent usage", () => {
+  const { arms } = summarizeRuns([
+    {
+      ...completed(1, "baseline"),
+      usage: { input_tokens: 0, output_tokens: 0 },
+    },
+    { ...completed(2, "baseline"), usage: null },
+  ]);
+  assert.equal(arms.baseline.usage.known_tokens, 0);
+  assert.equal(arms["time-aware"].usage.known_tokens, null);
+});
 
 test("treatment deltas include only completed pairs, while arm totals include orphans", () => {
   const matched = { recall: 1, foundCount: 2 };
@@ -99,6 +148,42 @@ test("treatment deltas include only completed pairs, while arm totals include or
   });
 });
 
+test("show missing results even when every recorded pair finished", () => {
+  const first = [completed(1, "baseline"), completed(1, "time-aware")];
+  const initial = summarizeExperiment([], 2);
+  assert.deepEqual(initial.progress, {
+    plannedPairs: 2,
+    missingResults: { baseline: 2, "time-aware": 2 },
+  });
+  const partial = summarizeExperiment(first, 2);
+  assert.equal(partial.paired.excludedPairs, 0);
+  assert.deepEqual(partial.progress.missingResults, {
+    baseline: 1,
+    "time-aware": 1,
+  });
+  const failed = {
+    ...attempt(2, "time-aware"),
+    status: "failed" as const,
+    expectedCount: 2,
+    error: "interrupted",
+  };
+  const interrupted = summarizeExperiment([...first, failed], 2);
+  assert.equal(interrupted.arms["time-aware"].failed, 1);
+  assert.deepEqual(interrupted.progress.missingResults, {
+    baseline: 1,
+    "time-aware": 0,
+  });
+  const final = summarizeExperiment(
+    [...first, failed, completed(2, "baseline")],
+    2,
+  );
+  assert.deepEqual(final.progress.missingResults, {
+    baseline: 0,
+    "time-aware": 0,
+  });
+  assert.equal(final.paired.excludedPairs, 1);
+});
+
 test("a failed run contributes known tokens and latency, and an unmetered success contributes recall", () => {
   const { arms, paired } = summarizeRuns([
     completed(1, "baseline"),
@@ -131,6 +216,7 @@ test("a failed run contributes known tokens and latency, and an unmetered succes
       cached_input_tokens: null,
       output_tokens: 45,
       total_tokens: 255,
+      known_tokens: 255,
       missingUsageRuns: 1,
     },
   });
@@ -140,6 +226,7 @@ test("a failed run contributes known tokens and latency, and an unmetered succes
     cached_input_tokens: null,
     output_tokens: null,
     total_tokens: null,
+    known_tokens: 240,
     missingUsageRuns: 1,
   });
   assert.partialDeepStrictEqual(paired, {
@@ -147,6 +234,20 @@ test("a failed run contributes known tokens and latency, and an unmetered succes
     excludedPairs: 1,
     meanDelta: { recall: 0.25, elapsedMs: 0, total_tokens: null },
   });
+});
+
+test("full recall still identifies reports that need adjudication by arm", () => {
+  const full = { recall: 1, foundCount: 2 };
+  const { arms } = summarizeRuns([
+    completed(1, "baseline", full),
+    completed(1, "time-aware", { ...full, needsAdjudication: true }),
+    completed(2, "time-aware", full),
+    completed(3, "baseline", { ...full, needsAdjudication: true }),
+  ]);
+
+  assert.deepEqual(arms.baseline.pairsNeedingAdjudication, [3]);
+  assert.deepEqual(arms["time-aware"].pairsNeedingAdjudication, [1]);
+  assert.equal(arms["time-aware"].meanRecall, 1);
 });
 
 test("an empty arm and an entirely failed arm have distinct success rates and no measured quality", () => {
