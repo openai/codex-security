@@ -6,7 +6,7 @@ import { SUPPORTED_CLI_VERSION, setupRuntime, cleanupRuntime, runtimeEnvironment
 import { runProcess, safeLogLines } from './process.ts';
 import { analyzeResults, type ScanResults, type Severity } from './results.ts';
 import { collectReports, uploadReports } from './artifacts.ts';
-import { resultSummary, emitAnnotations, plain, resultTitle } from './reporting.ts';
+import { formatEstimatedCost, resultSummary, emitAnnotations, plain, resultTitle } from './reporting.ts';
 
 const SEVERITY_RANK: Record<Severity, number> = { critical: 0, high: 1, medium: 2, low: 3, informational: 4 };
 
@@ -166,7 +166,7 @@ export async function runAction(actionRoot: string, overrides: Partial<Dependenc
         core.info(`Scan: ${result.scanStatus}; findings policy: ${result.policyStatus}; report: ${result.reportStatus}; SARIF upload ready: ${result.sarifUploadReady}.`);
         core.info(`Deferred review items: ${result.deferredCount ?? 'unavailable'}.`);
         core.info(`Findings: ${result.counts ? Object.entries(result.counts).map(([level, count]) => `${level}: ${count}`).join(', ') : 'unavailable'}.`);
-        core.info(`Estimated cost: ${result.estimatedCost === undefined ? 'unavailable' : `$${result.estimatedCost.toFixed(4)}`}.`);
+        core.info(`Estimated cost: ${formatEstimatedCost(result)}.`);
         for (const error of result.errors) log(`Report diagnostic: ${error}`);
         const displayResult = {
           ...result,
