@@ -11,4 +11,4 @@ export function readCodexSessionTurn<Event extends { type: string }>(options: {
   lastStreamError: string | null;
 }>;
 
-export const CYBERSECURITY_POLICY_REFUSAL_MESSAGES: ReadonlySet<string>;
+export function isPolicyRefusal(message: string): boolean;

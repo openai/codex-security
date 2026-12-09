@@ -6410,12 +6410,11 @@ async function readCodexTurn(options: {
   usage: unknown;
   lastStreamError: string | null;
 }> {
-  const { readCodexSessionTurn, CYBERSECURITY_POLICY_REFUSAL_MESSAGES } =
-    await import(
-      pathToFileURL(
-        join(await bundledPluginRoot(), "scripts", "codex_session.mjs"),
-      ).href
-    );
+  const { readCodexSessionTurn, isPolicyRefusal } = await import(
+    pathToFileURL(
+      join(await bundledPluginRoot(), "scripts", "codex_session.mjs"),
+    ).href
+  );
   async function* transportEvents() {
     try {
       yield* options.events;
@@ -6429,32 +6428,26 @@ async function readCodexTurn(options: {
     ...options,
     events: transportEvents(),
     onEvent: async (event: ScanEvent) => {
+      let message: string | undefined;
       if (event.type === "turn.completed") options.onTurnStatus?.("completed");
-      const failed = event.type === "turn.failed";
-      const message = failed
-        ? turnFailureMessage(event["error"])
-        : event.type === "error"
-          ? event["message"]
-          : undefined;
-      if (typeof message === "string") {
-        const refused = CYBERSECURITY_POLICY_REFUSAL_MESSAGES.has(message);
-        if (failed || refused)
-          options.onTurnStatus?.("failed", message, refused);
-      }
+      else if (event.type === "turn.failed")
+        message = turnFailureMessage(event["error"]);
+      else if (event.type === "error" && typeof event["message"] === "string")
+        message = event["message"];
+
+      const refused = message !== undefined && isPolicyRefusal(message);
+      const terminalFailure = event.type === "turn.failed" || refused;
+      if (terminalFailure) options.onTurnStatus?.("failed", message, refused);
       await options.onEvent?.(event);
-      if (failed) throw codexTurnError(message);
-      if (typeof message === "string") {
-        const classification = classifyConnectionFailure(message);
-        if (
-          classification === "unauthorized" ||
-          classification === "forbidden"
-        ) {
-          throw new CodexSecurityError(message);
-        }
-        const reconnect = reconnectAttempt(message);
-        if (reconnect !== null) options.onReconnect?.(message, reconnect);
-        else if (!waitingForNetwork(message)) throw codexTurnError(message);
+      if (message === undefined) return;
+      if (terminalFailure) throw codexTurnError(message);
+      const classification = classifyConnectionFailure(message);
+      if (classification === "unauthorized" || classification === "forbidden") {
+        throw new CodexSecurityError(message);
       }
+      const reconnect = reconnectAttempt(message);
+      if (reconnect !== null) options.onReconnect?.(message, reconnect);
+      else if (!waitingForNetwork(message)) throw codexTurnError(message);
     },
   });
 }
