@@ -101,14 +101,6 @@ Open `evals/standard-time-budget/reports/run-*/summary.json` for the paired comp
   semantic output, grading, usage, elapsed time, and exact failure text.
 - `runs.json` and `summary.json`: all attempts and the paired comparison.
 
-Check each attempt’s `runtimeEvents` in `report.json` or `runs.json` against the
-requested settings, including failed attempts. Session metadata supplies the
-CLI version. Turn contexts supply the model and reasoning effort. Read events
-in order within each worker (`null` identifies the main session). Settings can
-change between turns. Missing fields appear as `null`. An empty list means no
-settings events were observed. Keep those attempts in the analysis and flag
-unverified settings before drawing conclusions about effort.
-
 Elapsed time is monotonic and includes SDK setup, investigation, finalization,
 scan archival, cleanup, and grading, but not subsequent evaluator JSON writing.
 A canonical scan that misses a bug still completed successfully. The runner
@@ -138,6 +130,29 @@ matching is a heuristic, not independent exploit validation.
 Each attempt's top-level `usage` includes delegated
 workers, even when completion or grading fails. Missing usage stays unknown,
 cached input is a subset of input tokens, and no dollar cost is inferred.
+
+## Check observed settings against a trial plan
+
+For a trial that expects the same CLI version, model and effort across workers,
+use [checkRuntime](runtime-check.mts) offline. Pass one planned arm and all its
+attempt reports in order, including failures and retries. For example, from
+this directory with Node 22:
+
+```sh
+node --experimental-strip-types --input-type=module <<'JS'
+import { checkRuntime } from "./runtime-check.mts";
+const plan = { runtimeVersion: "1", model: "example", reasoningEffort: "high" };
+const turns = [{ model: "example", reasoningEffort: "medium" }];
+const sessions = [{ delegated: false, cliVersion: "1", turns }];
+console.log(JSON.stringify(checkRuntime(plan, [{ sessions }, {}])));
+JS
+```
+
+The first attempt reports an effort difference. The second lacks a main
+session. Review differences and missing evidence separately before comparing
+arms. Keep every attempt in cost and recall totals. An empty diagnostic only
+covers observed sessions. It cannot rule out missing workers, verify provider
+behavior or establish that the workload and cache conditions matched.
 
 ## Interpretation and checks
 

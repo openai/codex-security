@@ -3,11 +3,7 @@ import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { GradeReport, Result } from "./grade.mts";
 import type { PreparedStandardEval } from "./fixtures.mts";
-import type {
-  RuntimeEvent,
-  StandardRunner,
-  StandardRunOptions,
-} from "./production.mts";
+import type { StandardRunner, StandardRunOptions } from "./production.mts";
 
 export interface ExperimentConfig {
   model: string;
@@ -30,7 +26,6 @@ interface RunMetadata {
   promptSha256: string | null;
   elapsedMs: number;
   usage: unknown;
-  runtimeEvents?: RuntimeEvent[];
 }
 type RunOutcome =
   | { status: "completed"; report: RunReport; error?: never }
@@ -127,9 +122,7 @@ export async function runComparison({
       signal?.throwIfAborted();
       const startedAt = new Date().toISOString();
       const startedElapsed = elapsedNow();
-      const observation: StandardRunOptions["observation"] = {
-        runtimeEvents: [],
-      };
+      const observation: StandardRunOptions["observation"] = {};
       let outcome: RunOutcome;
       let semanticResult: Result | undefined;
       let cleanupFailure: StateCleanupError | undefined;
@@ -167,7 +160,6 @@ export async function runComparison({
         ...outcome,
         elapsedMs,
         usage: observation.usage ?? null,
-        runtimeEvents: observation.runtimeEvents,
       };
       records.push(record);
       await onResult(record, semanticResult, records, observation.prompt);

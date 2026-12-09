@@ -42,9 +42,7 @@ async function recordSessions(home: string) {
   await writeFile(
     join(sessions, `rollout-${threadId}.jsonl`),
     [
-      `{"type":"session_meta","payload":{"id":"${threadId}","cli_version":"test-cli"}}`,
-      '{"type":"turn_context","payload":{"model":"parent","effort":"high","cwd":"ignored"}}',
-      '{"type":"turn_context","payload":{"model":"parent","effort":"medium"}}',
+      `{"type":"session_meta","payload":{"id":"${threadId}"}}`,
       '{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"output_tokens":20}}}}',
       "",
     ].join("\n"),
@@ -53,7 +51,6 @@ async function recordSessions(home: string) {
     join(sessions, "rollout-worker.jsonl"),
     [
       `{"type":"session_meta","payload":{"id":"worker","parent_thread_id":"${threadId}"}}`,
-      '{"type":"turn_context","payload":{"model":"child"}}',
       '{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":50,"output_tokens":7}}}}',
       "",
     ].join("\n"),
@@ -288,21 +285,6 @@ async function runPair(t: TestContext, attempts: Record<Variant, Attempt>) {
       for (const state of states) assert.ok(!existsSync(state));
       assert.ok(prompt, record.error ?? "missing prompt");
       assert.equal(record.promptSha256, hash("sha256", prompt));
-      assert.deepEqual(
-        record.runtimeEvents?.filter((e) => e.worker === null),
-        [
-          { worker: null, cliVersion: "test-cli" },
-          { worker: null, model: "parent", reasoningEffort: "high" },
-          { worker: null, model: "parent", reasoningEffort: "medium" },
-        ],
-      );
-      assert.deepEqual(
-        record.runtimeEvents?.filter((e) => e.worker !== null),
-        [
-          { worker: 1, cliVersion: null },
-          { worker: 1, model: "child", reasoningEffort: null },
-        ],
-      );
       assert.partialDeepStrictEqual(
         record.usage,
         { input_tokens: 150, output_tokens: 27 },
