@@ -784,6 +784,64 @@ test.each([
   },
 );
 
+test.each([false, true])(
+  "headless component usage follows measurement coverage (show cost: %s)",
+  async (showCost) => {
+    const paths = await fixture();
+    const cost = {
+      model: "gpt-5.6",
+      inputTokens: 100,
+      cachedInputTokens: 10,
+      cacheWriteInputTokens: 0,
+      outputTokens: 20,
+      estimatedUsd: 0.00123,
+    };
+    const { code, stdout, stderr } = await cli(
+      paths,
+      [
+        "--component",
+        "apps/api",
+        "--headless",
+        ...(showCost ? ["--show-cost"] : []),
+      ],
+      {
+        createSecurity: client(async (repository, options) => {
+          options.onMeasurement?.({ ...measurement, cost });
+          options.onMeasurement?.({
+            ...measurement,
+            coverage: "unavailable",
+            usage: null,
+          });
+          options.onMeasurement?.({
+            ...measurement,
+            coverage: "complete",
+            missingThreadCount: 0,
+            cost,
+          });
+          options.onUsage?.(measurement.usage);
+          options.onCost?.(cost);
+          return completed(repository, options);
+        }),
+      },
+    );
+    expect(code).toBe(0);
+    expect(JSON.parse(stdout)).toMatchObject({ completed: 1 });
+    const readings = stderr
+      .split("\n")
+      .filter((line) => line.includes("apps/api | Tokens:"));
+    expect(readings).toHaveLength(3);
+    expect(readings[0]).toContain("120 total (partial)");
+    expect(readings[1]).toContain("Tokens: unavailable");
+    expect(readings[2]).toContain("120 total");
+    expect(readings[2]).not.toContain("partial");
+    expect(stderr.match(/Cost: /g) ?? []).toHaveLength(showCost ? 3 : 0);
+    if (showCost) {
+      expect(stderr).toMatch(/Cost: \$0\.00123.*\(partial\)/u);
+      expect(stderr).toContain("Cost: unavailable");
+    }
+  },
+);
+
 test("CLI escapes component names and errors in headless output and preserves their saved values", async () => {
   const paths = await fixture();
   const name = "API\u001b[2J\nnext\u009bline";
