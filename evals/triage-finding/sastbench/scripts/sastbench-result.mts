@@ -1,6 +1,7 @@
 import {
   extractTriageResult,
   fixHandoffError,
+  rankError,
 } from "../../assertions/output.mts";
 
 export { extractTriageResult };
@@ -28,7 +29,7 @@ export function parseCaseOutcome(output: unknown, expectedInputId: string) {
       `SastBench output has unsupported verdict: ${finding.verdict}`,
     );
   }
-  const error = fixHandoffError(finding);
+  const error = fixHandoffError(finding) ?? rankError(finding);
   if (error) throw new Error(`Invalid triage result: ${error}`);
   if (
     finding.verdict === "confirmed" &&
@@ -36,6 +37,16 @@ export function parseCaseOutcome(output: unknown, expectedInputId: string) {
   ) {
     throw new Error(
       "Invalid triage result: confirmed requires boundary_crossed to be true",
+    );
+  }
+
+  // SastBench grades one finding, so any populated queue starts and ends at 1.
+  if (
+    finding.verdict !== "not_actionable" &&
+    finding.exploitability_stack_rank!.rank !== 1
+  ) {
+    throw new Error(
+      `Invalid triage result: expected rank 1 in the ${finding.verdict} queue`,
     );
   }
   return { verdict: finding.verdict, result };

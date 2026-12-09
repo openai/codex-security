@@ -96,6 +96,8 @@ A provider error counts as `model_error` even if the response includes a verdict
 
 ### Verdict mapping
 
+Each case has one finding. A `confirmed` or `needs_review` finding must rank first in its own queue. A `not_actionable` finding must have a null rank and queue and an empty list of ranking drivers. A mismatch counts as invalid output and earns no decision or abstention credit.
+
 SastBench's `false_positive` label is the benchmark's negative class: it means the supplied scanner alert is expected to be benign. The eval maps `triage-finding` verdicts to SastBench predictions as follows:
 
 | SastBench ground truth | `confirmed`    | `not_actionable` | `needs_review`                                            | Execution or parse error                                  |

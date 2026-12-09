@@ -148,6 +148,11 @@ try {
               boundary_assessment: {
                 boundary_crossed: verdict === "confirmed",
               },
+              exploitability_stack_rank: {
+                drivers: [],
+                rank_queue: verdict === "not_actionable" ? null : verdict,
+                rank: verdict === "not_actionable" ? null : 1,
+              },
               fix_finding_handoff:
                 verdict === "confirmed" ? "Check input validation" : null,
             };
