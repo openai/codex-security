@@ -179,9 +179,51 @@ export function summarizeDelivery(pairs: DeliveryPair[], deadlineMs: number) {
     baseline: summarizeArm(group, "baseline", deadlineMs),
     candidate: summarizeArm(group, "candidate", deadlineMs),
   });
+  const groups = Array.from(
+    Map.groupBy(scores, ({ pair }) =>
+      JSON.stringify([pair.repository, pair.revision]),
+    ).values(),
+    summarize,
+  );
+  function averageRevisions(
+    rate: (
+      arm: ReturnType<typeof summarizeArm>,
+      pairs: number,
+    ) => number | null,
+  ) {
+    let revisions = 0;
+    let baseline = 0;
+    let candidate = 0;
+    for (const group of groups) {
+      const left = rate(group.baseline, group.pairs);
+      const right = rate(group.candidate, group.pairs);
+      if (left === null || right === null) continue;
+      revisions++;
+      baseline += left;
+      candidate += right;
+    }
+    return {
+      revisions,
+      baseline: ratio(baseline, revisions),
+      candidate: ratio(candidate, revisions),
+    };
+  }
+  const precision = averageRevisions((arm) => arm.precision);
   return {
     deadlineMs,
     ...summarize(scores),
+    equalRevisionRecall: {
+      overall: averageRevisions((arm) => arm.overall.recall),
+      critical: averageRevisions((arm) => arm.critical.recall),
+      high: averageRevisions((arm) => arm.high.recall),
+    },
+    equalRevisionPrecision: {
+      ...precision,
+      excluded: groups.length - precision.revisions,
+    },
+    equalRevisionReviewMinutes: averageRevisions(
+      (arm, pairs) => arm.reviewMinutes / pairs,
+    ),
     byRepository: Object.fromEntries(
       Array.from(
         Map.groupBy(scores, (score) => score.pair.repository),

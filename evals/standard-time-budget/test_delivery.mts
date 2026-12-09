@@ -142,6 +142,125 @@ test("separate repositories retain empty controls and unknown ratios", () => {
   assert.equal(result.candidate.costPerConfirmedUsd, 2 / 5);
 });
 
+test("pooled precision can hide more false reports on a rare revision", () => {
+  const repeats = Array.from({ length: 4 }, (_, i) => {
+    const run = pair(String(i));
+    run.baseline.reviews = [review("a"), review("noise", 10, false)];
+    run.candidate.reviews = [review("a"), review("a")];
+    return run;
+  });
+  const rare = pair("rare");
+  rare.revision = "b";
+  rare.baseline.reviews = [review("a")];
+  rare.candidate.reviews = [
+    review("a"),
+    ...["x", "y", "z"].map((id) => review(id, 10, false)),
+  ];
+  const result = summarizeDelivery([...repeats, rare], 10);
+  assert.equal(result.baseline.precision, 5 / 9);
+  assert.equal(result.candidate.precision, 5 / 8);
+  assert.deepEqual(result.equalRevisionPrecision, {
+    revisions: 2,
+    excluded: 0,
+    baseline: 0.75,
+    candidate: 0.625,
+  });
+});
+
+test("compare precision only where both arms delivered by the deadline", () => {
+  const late = pair();
+  late.candidate.reviews = [review("a", 11)];
+  const empty = pair("empty");
+  empty.revision = "b";
+  empty.baseline.reviews = [];
+  const result = summarizeDelivery([late, empty], 10);
+  assert.deepEqual(result.equalRevisionPrecision, {
+    revisions: 0,
+    excluded: 2,
+    baseline: null,
+    candidate: null,
+  });
+  assert.equal(result.candidate.overall.expected, 10);
+  const partial = pair("partial");
+  partial.candidate.completedMs = null;
+  partial.candidate.reviews = [review("noise", 10, false)];
+  const mixed = summarizeDelivery([late, empty, partial], 10);
+  assert.deepEqual(mixed.equalRevisionPrecision, {
+    revisions: 1,
+    excluded: 1,
+    baseline: 1,
+    candidate: 0,
+  });
+});
+
+test("repeated short reviews can hide more work on another revision", () => {
+  const inputs = ["1", "2", "3", "4"].map(pair);
+  for (const input of inputs) {
+    input.baseline.reviews = [review("a"), review("b")];
+  }
+  inputs[0].candidate = { completedMs: null, costsUsd: [1], reviews: [] };
+  inputs[1].candidate.reviews = [review("a")];
+  inputs[2].candidate.reviews = [review("a"), review("b")];
+  inputs[3].revision = "b";
+  inputs[3].candidate.reviews = [
+    review("a"),
+    review("a"),
+    review("noise", 8, false),
+    review("b", 11),
+  ];
+
+  const result = summarizeDelivery(inputs, 10);
+  assert.equal(result.baseline.reviewMinutes, 16);
+  assert.equal(result.candidate.reviewMinutes, 14);
+  assert.deepEqual(result.equalRevisionReviewMinutes, {
+    revisions: 2,
+    baseline: 4,
+    candidate: 5,
+  });
+});
+
+test("pooled recall can hide a loss on a less frequently scanned revision", () => {
+  const inputs = ["1", "2", "3", "4"].map(pair);
+  for (const input of inputs) {
+    input.known = input.known.slice(0, 2);
+    input.baseline.reviews = [review("a")];
+    input.candidate.reviews = [review("a"), review("b")];
+  }
+  const rare = inputs[3];
+  rare.revision = "b";
+  rare.baseline.reviews.push(review("b"));
+  rare.candidate = { completedMs: null, costsUsd: [null], reviews: [] };
+
+  const result = summarizeDelivery(inputs, 10);
+  assert.equal(result.baseline.overall.recall, 5 / 8);
+  assert.equal(result.candidate.overall.recall, 6 / 8);
+  assert.deepEqual(result.equalRevisionRecall, {
+    overall: { revisions: 2, baseline: 0.75, candidate: 0.5 },
+    critical: { revisions: 2, baseline: 1, candidate: 0.5 },
+    high: { revisions: 2, baseline: 0.5, candidate: 0.5 },
+  });
+});
+
+test("each severity includes only revisions with known cases at that severity", () => {
+  const first = pair();
+  first.known = first.known.slice(0, 1);
+  const second = pair("2");
+  second.known = first.known;
+  second.candidate.reviews = [review("a", 11)];
+  const other = pair();
+  other.repository = "other";
+  other.known = other.known.slice(2);
+  const control = pair();
+  control.known = [];
+  control.revision = "control";
+  const result = summarizeDelivery([first, second, other, control], 10);
+  assert.deepEqual(result.equalRevisionRecall, {
+    overall: { revisions: 2, baseline: (1 + 2 / 3) / 2, candidate: 0.75 },
+    critical: { revisions: 1, baseline: 1, candidate: 0.5 },
+    high: { revisions: 0, baseline: null, candidate: null },
+  });
+});
+
 test("reject duplicate pairs and cases, conflicting verdicts and invalid measurements", () => {
   assert.throws(
     () => summarizeDelivery([pair(), pair()], 10),

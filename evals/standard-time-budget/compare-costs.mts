@@ -1,9 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
-import {
-  isSafeNonNegativeInteger as token,
-  normalizeTokenUsage,
-} from "../../sdk/typescript/src/token-usage.ts";
+import { normalizeTokenUsage } from "../../sdk/typescript/src/token-usage.ts";
 import type { RunRecord, Variant } from "./experiment.mts";
 
 type Attempt = Pick<RunRecord, "pair" | "variant" | "status" | "usage">;
@@ -25,30 +22,41 @@ function dollars(value: number) {
   return value;
 }
 
-function fixedPrice(usage: unknown, rates: Prices["usdPerMillion"]) {
+function observedPrice(usage: unknown, rates: Prices["usdPerMillion"]) {
   const missing = { usd: null, incomplete: true };
   if (!usage || typeof usage !== "object") return missing;
+  const sample = usage as Record<string, unknown>;
+  const partial =
+    sample.coverage === "partial" || sample.coverage === "unavailable";
+  const raw = partial ? sample.knownUsage : sample;
+  if (!raw || typeof raw !== "object") return missing;
+  const counters = raw as Record<string, unknown>;
+  const { input_tokens, cached_input_tokens, output_tokens } = counters;
+  const missingReads = cached_input_tokens == null;
+  const writeRate = rates.cacheWrite ?? rates.input;
+  const needWrites = missingReads || writeRate !== rates.input;
+  // Ignore unrelated counters when the write count cannot affect the price.
+  const counts = normalizeTokenUsage(
+    needWrites
+      ? counters
+      : { input_tokens, cached_input_tokens, output_tokens },
+  );
+  if (!counts) return missing;
   const {
     input_tokens: input,
     cached_input_tokens: cached,
+    cache_write_input_tokens: writes,
     output_tokens: output,
-  } = usage as Record<string, unknown>;
-  if (!token(input) || !token(cached) || !token(output) || cached > input) {
-    return missing;
-  }
-  const writeRate = rates.cacheWrite ?? rates.input;
-  const separateWrites = writeRate !== rates.input;
-  const counts = separateWrites
-    ? normalizeTokenUsage(usage as Record<string, unknown>)
-    : null;
-  if (separateWrites && !counts) return missing;
-  const writes = counts?.cache_write_input_tokens ?? 0;
+  } = counts;
   const remaining = input - cached - writes;
-  // When only some workers reported writes, unclassified input can be
-  // either regular input or writes. Keep the cheaper bound as a subtotal.
-  const incomplete =
-    counts?.cache_write_input_tokens_reported === false && remaining > 0;
-  const inputRate = incomplete ? Math.min(rates.input, writeRate) : rates.input;
+  // Price unclassified tokens at the cheapest rate still possible.
+  const missingWrites =
+    needWrites &&
+    counts.cache_write_input_tokens_reported === false &&
+    remaining > 0;
+  let inputRate = rates.input;
+  if (missingWrites) inputRate = Math.min(inputRate, writeRate);
+  if (missingReads) inputRate = Math.min(inputRate, rates.cachedInput);
   return {
     usd: dollars(
       (remaining * inputRate +
@@ -57,23 +65,8 @@ function fixedPrice(usage: unknown, rates: Prices["usdPerMillion"]) {
         output * rates.output) /
         1_000_000,
     ),
-    incomplete,
+    incomplete: partial || missingReads || missingWrites,
   };
-}
-
-function observedPrice(usage: unknown, rates: Prices["usdPerMillion"]) {
-  if (
-    usage &&
-    typeof usage === "object" &&
-    "coverage" in usage &&
-    (usage.coverage === "partial" || usage.coverage === "unavailable")
-  ) {
-    return {
-      ...fixedPrice("knownUsage" in usage ? usage.knownUsage : null, rates),
-      incomplete: true,
-    };
-  }
-  return fixedPrice(usage, rates);
 }
 
 function summarize(

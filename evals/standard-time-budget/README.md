@@ -63,11 +63,11 @@ node --experimental-strip-types evals/standard-time-budget/compare-costs.mts pat
 Use the same rates for every experiment you compare. By default the input
 rate covers all input except cache reads. To price cache writes separately,
 set `cacheWrite` in `usdPerMillion`, for example to 3. Writes count as input.
-If any input remains unclassified and the rates differ, the comparison
-prices those tokens at the lower rate for the known subtotal and leaves
-the total unknown. Reasoning tokens are already part of output. This is a
-resource comparison at fixed rates, independent of service tiers and
-context pricing.
+If the cache read count is missing, the subtotal still includes measured
+output and known writes. Each unclassified input token contributes the
+lowest applicable rate. The total stays unknown when reads are missing
+or unknown writes could change the price. Reasoning tokens are already
+part of output. The fixed rates ignore service tiers and context pricing.
 
 For actual charges, optionally supply one reconciled USD amount per attempt
 using the attempt directory name from that experiment. Include worker costs
@@ -280,6 +280,36 @@ console.log(summarizeDelivery([{
 }], 1000));
 JS
 ```
+
+### Compare precision across revisions
+
+Check `equalRevisionPrecision` alongside pooled precision and recall. Within
+each repository revision, divide confirmed findings by findings delivered
+by the deadline across all repeats. Each issue counts once per arm per pair.
+Average precision for each arm over the same set of revisions with equal weight.
+If either arm delivered nothing on a revision, precision is undefined there.
+`excluded` counts these revisions. Both means are null if none qualify.
+Check the exclusion count before interpreting this conditional comparison.
+All scans still contribute to recall and cost comparisons.
+
+### Compare reviewer time across revisions
+
+Compare total `reviewMinutes` with `equalRevisionReviewMinutes` when repeat
+counts differ. The latter averages minutes per scan within each repository
+revision, then weights each revision equally. Duplicate and late reports
+still take review time. Scans with no reports contribute zero minutes, so
+check recall alongside any apparent savings.
+
+### Compare recall across revisions
+
+Check `equalRevisionRecall` alongside pooled recall. It averages the fraction
+of known cases delivered by the deadline within each repository and revision,
+giving each revision equal weight. This can reveal a loss hidden by repeated
+scans of an easier revision. Failed scans still count and receive credit for
+verified partial results. The overall, critical and high estimates each show
+how many revisions had matching known cases. An estimate is null if none did.
+
+### Interpret delivery and recall
 
 - Measure visibility to an authorized reviewer and completion from each arm's
   scheduled start. Use null completion for failures or unfinished work. Include
