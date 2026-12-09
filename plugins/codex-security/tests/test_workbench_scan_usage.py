@@ -1704,6 +1704,30 @@ def test_stopped_scan_retains_measured_usage(scan, outcome: str) -> None:
     assert "cost" not in stopped
 
 
+@pytest.mark.parametrize(("cached", "writes"), [(10, 0), (0, 10)])
+def test_corrected_cache_counts_invalidate_a_saved_price(scan, cached, writes) -> None:
+    cost = scan_cost("fixture-model", input_tokens=40, output_tokens=5, usd=0.01)
+    scan.fail("--cost-json", json.dumps(cost))
+    scan.write_parent_rollout(
+        [_token_event(scan.started_at, 40, 5, cached_input_tokens=cached, writes=writes)]
+    )
+    reconciled = scan.fail()["scan"]
+    assert reconciled["usage"]["totalTokens"] == 45
+    assert reconciled["usage"]["coverage"] == "complete"
+    assert reconciled["usage"]["warnings"] == ["cost_estimate_covers_earlier_usage"]
+    assert reconciled["cost"] == cost
+
+    refreshed = {
+        **cost,
+        "cachedInputTokens": cached,
+        "cacheWriteInputTokens": writes,
+        "estimatedUsd": 0.02,
+    }
+    updated = scan.fail("--cost-json", json.dumps(refreshed))["scan"]
+    assert updated["cost"] == refreshed
+    assert "cost_estimate_covers_earlier_usage" not in updated["usage"].get("warnings", [])
+
+
 def test_failed_scan_reconciles_runtime_subtotals_without_double_counting(scan) -> None:
     runtime = {
         "coverage": "partial",
