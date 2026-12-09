@@ -174,30 +174,53 @@ function recall(
   return { found, expected, recall: ratio(found, expected) };
 }
 
+function averageRevisions(
+  groups: Score[][],
+  rate: (group: Score[], key: "baseline" | "candidate") => number | null,
+) {
+  let revisions = 0;
+  let baseline = 0;
+  let candidate = 0;
+  for (const group of groups) {
+    const left = rate(group, "baseline");
+    const right = rate(group, "candidate");
+    if (left === null || right === null) continue;
+    revisions++;
+    baseline += left;
+    candidate += right;
+  }
+  return {
+    revisions,
+    baseline: ratio(baseline, revisions),
+    candidate: ratio(candidate, revisions),
+  };
+}
+
 function equalRevisionRecall(groups: Score[][]) {
   function average(severity?: "critical" | "high") {
-    let revisions = 0;
-    let baseline = 0;
-    let candidate = 0;
-    for (const group of groups) {
-      const left = recall(group, "baseline", severity).recall;
-      const right = recall(group, "candidate", severity).recall;
-      if (left === null || right === null) continue;
-      revisions++;
-      baseline += left;
-      candidate += right;
-    }
-    return {
-      revisions,
-      baseline: ratio(baseline, revisions),
-      candidate: ratio(candidate, revisions),
-    };
+    return averageRevisions(
+      groups,
+      (group, key) => recall(group, key, severity).recall,
+    );
   }
   return {
     overall: average(),
     critical: average("critical"),
     high: average("high"),
   };
+}
+
+function equalRevisionPrecision(groups: Score[][]) {
+  const average = averageRevisions(groups, (group, key) => {
+    let confirmed = 0;
+    let delivered = 0;
+    for (const score of group) {
+      confirmed += score[key].confirmed;
+      delivered += score[key].delivered.size;
+    }
+    return ratio(confirmed, delivered);
+  });
+  return { ...average, excluded: groups.length - average.revisions };
 }
 
 function equalRevisionCost(groups: Score[][]) {
@@ -275,6 +298,7 @@ export function summarizeDelivery(pairs: DeliveryPair[], deadlineMs: number) {
     ...summarize(scores),
     equalRevisionCost: equalRevisionCost(revisions),
     equalRevisionRecall: equalRevisionRecall(revisions),
+    equalRevisionPrecision: equalRevisionPrecision(revisions),
     byRepository: Object.fromEntries(
       Array.from(
         Map.groupBy(scores, (score) => score.pair.repository),
