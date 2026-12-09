@@ -133,22 +133,23 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     # partial subtotal can include another worker whose latest receipt overflowed.
     if overflow_observation is not None:
         observations = (overflow_observation,)
+    readings = []
     for observation in observations:
         if isinstance(observation.get("cost"), dict):
             merged["cost"] = observation["cost"]
         usage = observation.get("usage")
         if not isinstance(usage, dict):
             continue
-        previous = merged.get("usage")
-        if previous is None or _usage_quality(usage) >= _usage_quality(previous):
-            merged["usage"] = usage
+        readings.append(usage)
         if usage.get("coverage") not in ("complete", "partial"):
             continue
         latest_coverage = (
             usage if latest_coverage is None else _merge_usage_coverage(latest_coverage, usage)
         )
+    usage = _best_usage(readings) if readings else None
+    if usage is not None:
+        merged["usage"] = usage
     cost = merged.get("cost")
-    usage = merged.get("usage")
     if usage is not None and latest_coverage is not None and latest_coverage is not usage:
         usage = {**usage}
         for field in (
@@ -247,6 +248,19 @@ def _merge_usage_coverage(previous: dict[str, Any], observed: dict[str, Any]) ->
 
 def _token_quality(usage: Mapping[str, Any]) -> tuple[int, bool]:
     return usage.get("totalTokens", -1), usage.get("cacheWriteInputTokensReported") is not False
+
+
+def _best_usage(readings: list[dict[str, Any]]) -> dict[str, Any]:
+    quality = max(map(_token_quality, readings))
+    tied = [item for item in reversed(readings) if _token_quality(item) == quality]
+    # A fresh read of an old rollout can undo a newer token correction.
+    # Compare event times only when all contenders have them. Runtime reports
+    # can carry just the observation time, which also breaks event-time ties.
+    updates = [_timestamp(item.get("tokensUpdatedAt")) for item in tied]
+    if None not in updates:
+        latest = max(updates)
+        tied = [item for item, update in zip(tied, updates, strict=True) if update == latest]
+    return max(tied, key=_usage_quality)
 
 
 def _usage_quality(

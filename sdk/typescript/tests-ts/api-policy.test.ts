@@ -1440,6 +1440,28 @@ describe("CodexSecurity policy API", () => {
     );
   });
 
+  test("keeps both stages' usage when the second stream fails after completion", async () => {
+    await using f = await setup({
+      stream: async function* (stage) {
+        yield* policyEvents(stage);
+        if (stage === "threat_model") throw new Error("stream cleanup failed");
+      },
+    });
+    const observed: OperationTelemetryEvent[] = [];
+    await expect(
+      f.generate({ onTelemetry: (event) => observed.push(event) }),
+    ).rejects.toThrow("stream cleanup failed");
+    expect(observed.at(-1)).toMatchObject({
+      outcome: "failed",
+      measurement: {
+        coverage: "complete",
+        threadCount: 2,
+        usage: { input_tokens: 200, output_tokens: 20 },
+        cost: { estimatedUsd: 0.0016 },
+      },
+    });
+  });
+
   test("allows unavailable usage unless an explicit cost limit needs verification", async () => {
     for (const limited of [false, true]) {
       const observed: OperationTelemetryEvent[] = [];

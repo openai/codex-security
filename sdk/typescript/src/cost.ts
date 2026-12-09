@@ -3264,8 +3264,8 @@ async function readWorkerReceipts(
           await readFile(join(directory, entry.name), "utf8"),
         );
       } catch (error) {
-        if (isMissingFile(error)) continue;
-        throw error;
+        if (!isMissingFile(error)) result.errors.push(error);
+        continue;
       }
       if (
         !isRecord(receipt) ||
