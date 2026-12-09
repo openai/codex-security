@@ -153,6 +153,8 @@ const distModules = [
   "project-config-schema",
   "prompt-files",
   "provider-profile",
+  "provider-tools",
+  "responses-compat-proxy",
   "scan-modes",
   "scan-settings",
   "scan-cyber-access",
