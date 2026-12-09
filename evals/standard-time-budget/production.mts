@@ -49,6 +49,7 @@ export function preflightStandardEval(
 
 export interface StandardRunOptions {
   model: string;
+  reasoningEffort: string;
   pair: number;
   variant: Variant;
   maxTimeMinutes?: number;
@@ -96,7 +97,7 @@ export function createStandardRunner({
         pluginPath: prepared.runtime,
         codexOverrides: {
           model: options.model,
-          model_reasoning_effort: "xhigh",
+          model_reasoning_effort: options.reasoningEffort,
         },
       },
       {

@@ -93,6 +93,44 @@ test("state cleanup failure saves the attempt and stops before the paired arm", 
   );
 });
 
+test("both arms use and record the requested effort even on failure", async (context) => {
+  const root = await temporaryDirectory("time-budget-effort-");
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const prepared = await prepareStandardEval(root, "/synthetic/plugin");
+  for (const reasoningEffort of ["high", "provider-specific", undefined]) {
+    const efforts: unknown[] = [];
+    const records = await runComparison({
+      prepared,
+      config: {
+        model: "eval-model",
+        pairs: 1,
+        budgetMinutes: 5,
+        reasoningEffort,
+      },
+      run: createStandardRunner({
+        stateRoot: join(root, "states"),
+        outputRoot: join(root, String(reasoningEffort)),
+        createClient: (config) => {
+          efforts.push(config.codexOverrides?.model_reasoning_effort);
+          return {
+            run: async () => {
+              throw new Error("Synthetic scan failure");
+            },
+            close: async () => {},
+          };
+        },
+      }),
+    });
+    const expected = reasoningEffort ?? "xhigh";
+    assert.deepEqual(efforts, [expected, expected]);
+    assert.deepEqual(
+      records.map((record) => record.reasoningEffort),
+      efforts,
+    );
+    assert.ok(records.every((record) => record.status === "failed"));
+  }
+});
+
 test("the developer eval preflights API-key authentication and the production budget before staging", async () => {
   assert.throws(
     () => preflightStandardEval({}, 5),

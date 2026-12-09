@@ -49,7 +49,6 @@ await withEvalState(
     const prepared = await prepareStandardEval(root, pluginRoot);
     await saveJson(join(reportDirectory, "experiment.json"), {
       ...config,
-      reasoningEffort: "xhigh",
       execution: "CodexSecurity.run Standard production pipeline",
       order: "alternating baseline-first and time-aware-first pairs",
       evaluator: await snapshotEvaluator(),
