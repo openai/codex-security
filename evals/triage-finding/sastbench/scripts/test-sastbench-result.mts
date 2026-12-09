@@ -4,6 +4,7 @@ import test from "node:test";
 import { parseCaseOutcome } from "./sastbench-result.mts";
 import { afterEach } from "../assertions/sastbench-metrics.mts";
 import grade from "../assertions/sastbench-verdict.mts";
+import triageIo from "../../assertions/triage-io.mts";
 import { answer, scannerFinding as finding } from "./sastbench-fixture.mts";
 
 const id = finding.input_id;
@@ -125,6 +126,15 @@ test("a conflicting review queue earns no decision or abstention credit", () => 
         sample_weight: 2.5,
       },
     };
+    const general = triageIo(output, {
+      vars: {
+        expected_ids: id,
+        expected_source_types: finding.source_type,
+        expected_verdicts: verdict,
+      },
+    });
+    assert.equal(general.pass, false);
+    assert.match(general.reason, /rank/);
     assert.match(grade(output, { vars, test }).reason, /rank/);
     const { namedScores } = afterEach({
       test,

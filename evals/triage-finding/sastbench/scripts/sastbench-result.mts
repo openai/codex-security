@@ -3,6 +3,7 @@ import { Ajv } from "ajv";
 import {
   extractTriageResult,
   fixHandoffError,
+  rankError,
 } from "../../assertions/output.mts";
 
 export { extractTriageResult };
@@ -45,22 +46,14 @@ export function parseCaseOutcome(output: unknown, expectedInputId: string) {
       `Invalid triage result: ${ajv.errorsText(validate.errors)}`,
     );
   }
-  const error = fixHandoffError(finding);
+  const error = fixHandoffError(finding) ?? rankError(finding);
   if (error) throw new Error(`Invalid triage result: ${error}`);
 
   // SastBench grades one finding, so any populated queue starts and ends at 1.
-  const priority = finding.exploitability_stack_rank!;
-  if (finding.verdict === "not_actionable") {
-    if (
-      priority.rank_queue !== null ||
-      priority.rank !== null ||
-      priority.drivers?.length
-    ) {
-      throw new Error(
-        "Invalid triage result: not_actionable must have null rank_queue and rank and no drivers",
-      );
-    }
-  } else if (priority.rank_queue !== finding.verdict || priority.rank !== 1) {
+  if (
+    finding.verdict !== "not_actionable" &&
+    finding.exploitability_stack_rank!.rank !== 1
+  ) {
     throw new Error(
       `Invalid triage result: expected rank 1 in the ${finding.verdict} queue`,
     );

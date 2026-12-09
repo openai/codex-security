@@ -14,6 +14,23 @@ export function fixHandoffError(finding: TriageFinding) {
   }
 }
 
+export function rankError(finding: TriageFinding) {
+  const priority = finding.exploitability_stack_rank;
+  if (finding.verdict === "not_actionable") {
+    if (
+      priority?.rank !== null ||
+      priority.rank_queue !== null ||
+      priority.drivers?.length
+    ) {
+      return "not_actionable finding must use null rank and rank_queue and no drivers";
+    }
+  } else if (priority?.rank_queue !== finding.verdict) {
+    return `rank_queue must match verdict ${finding.verdict}`;
+  } else if (!Number.isInteger(priority.rank) || priority.rank! < 1) {
+    return "actionable or unresolved finding must use a positive integer rank";
+  }
+}
+
 export function gradeFailures(failures: string[], successReason: string) {
   const pass = failures.length === 0;
   return {
