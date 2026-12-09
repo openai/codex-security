@@ -86,6 +86,8 @@ test("reject duplicate attempts and records from a different experiment", async 
   candidate.runs.pop();
   for (const change of [
     { pair: 3 },
+    { status: undefined },
+    { status: "pending" },
     { reasoningEffort: "xhigh" },
     { advisoryBudgetMinutes: 5 },
   ]) {

@@ -39,6 +39,23 @@ test('usage and estimated cost are independent measurements', async t => {
   }
 });
 
+test('unusable token counts do not replace an independent estimate', async t => {
+  const {value, analyze} = await fixture(t);
+  for (const usage of [
+    {output_tokens: 2, cached_input_tokens: 0},
+    {input_tokens: 4, output_tokens: -1, cached_input_tokens: 0},
+    {input_tokens: 4, output_tokens: 2},
+    {input_tokens: 4, output_tokens: 2, cached_input_tokens: null},
+    {input_tokens: 4, output_tokens: 2, cached_input_tokens: 5},
+    {input_tokens: 4, output_tokens: 2, cached_input_tokens: '1'},
+  ]) {
+    Object.assign(value, {turn: {usage}, cost: {estimatedUsd: 0.125}});
+    const result = await analyze();
+    assert.equal(result.usage, undefined);
+    assert.equal(result.estimatedCost, 0.125);
+  }
+});
+
 test('annotations use the CLI finding and prefer its root control over an earlier entry point', async t => {
   const {value, analyze} = await fixture(t);
   const finding = value.findings.findings[0];
@@ -264,5 +281,18 @@ test('review-based reports preserve manifest status and findings without a cover
     assert.equal(result.scanStatus, status === 'completed' ? 'completed' : 'failed');
     assert.equal(result.policyStatus, status === 'completed' ? 'passed' : 'not-evaluated');
     assert.equal(result.sarifUploadReady, status === 'completed');
+  }
+});
+
+test('invalid deferred counts stay unavailable without changing the severity policy', async t => {
+  const {value, analyze} = await fixture(t);
+  delete value.coverage;
+  delete value.manifest.scan.coverageRef;
+  for (const deferredCount of [-1, 0.5, Number.MAX_SAFE_INTEGER + 1, '2', '<b>0</b>']) {
+    Object.assign(value, {review: {excludedPaths: [], deferredCount}});
+    const result = await analyze({exitCode: 1});
+    assert.equal(result.deferredCount, undefined);
+    assert.equal(result.policyStatus, 'failed');
+    assert.equal(result.scanStatus, 'completed');
   }
 });

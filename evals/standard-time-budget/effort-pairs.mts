@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import {
+  isValidAttempt,
   validateExperiment,
   type ExperimentConfig,
   type RunRecord,
@@ -38,10 +39,7 @@ function indexTrial({ experiment, runs }: Trial) {
     const { pair, variant } = run;
     const key = `${pair}-${variant}`;
     if (
-      !Number.isSafeInteger(pair) ||
-      pair < 1 ||
-      pair > pairs ||
-      (variant !== "baseline" && variant !== "time-aware") ||
+      !isValidAttempt(run, pairs) ||
       run.reasoningEffort !== reasoningEffort ||
       run.advisoryBudgetMinutes !==
         (variant === "baseline" ? null : budgetMinutes)

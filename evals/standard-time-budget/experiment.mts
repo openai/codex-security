@@ -54,6 +54,19 @@ interface ComparisonOptions {
   ) => Promise<unknown>;
 }
 
+export function isValidAttempt(
+  { pair, variant, status }: Pick<RunRecord, "pair" | "variant" | "status">,
+  pairs?: number,
+) {
+  return (
+    Number.isSafeInteger(pair) &&
+    pair >= 1 &&
+    (pairs === undefined || pair <= pairs) &&
+    (variant === "baseline" || variant === "time-aware") &&
+    (status === "completed" || status === "failed")
+  );
+}
+
 export function validateExperiment(config: ExperimentConfig) {
   if (typeof config?.model !== "string" || !config.model.trim()) {
     throw new Error("The experiment requires an explicit model.");

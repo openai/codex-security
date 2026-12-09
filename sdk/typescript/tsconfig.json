@@ -4,6 +4,7 @@
     "src/**/*.tsx",
     "tests-ts/**/*.ts",
     "../../.github/scripts/*.mts",
+    "../../docker/wolfi/*.mts",
     "../../examples/custom-validation/*.mts",
     "scripts/compare-test-reports.mts",
     "scripts/run-ci-tests.mts",
