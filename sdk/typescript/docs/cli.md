@@ -961,7 +961,9 @@ for configuration, permissions and limits.
 
 A completed scan means the requested workflow finished. It does not mean every
 file or possible vulnerability was examined. A scan can finish with intentional
-exclusions, deferred review work, or unanswered questions.
+exclusions, deferred review work, or unanswered questions. When the scan reports
+a deferred review count, the completion summary shows it separately from
+findings. A missing count means the number of deferred items is unknown.
 
 To investigate a particular run, use its scan ID explicitly:
 
@@ -1183,8 +1185,9 @@ calls and may produce more components. Planning leaves source unchanged.
 Each component saves artifacts under `component-N/`. Combined `findings.json`
 groups high-confidence root-cause matches, keeping original IDs and the highest
 severity. Uncertain matches stay separate. `summary.json` records component execution and
-matching status; `report.md` links to component reports. Export or publish each
-individual scan folder.
+matching status. For each completed component, `summary.json` and `report.md`
+show the deferred review count (`deferredCount`) when available. A missing count
+means the number is unknown. Export or publish each individual scan folder.
 
 Failures do not stop other components. Failed scans or
 failed matching return `2`; severity-policy violations return `1`. Retry with
@@ -1212,6 +1215,33 @@ From TypeScript, use `runComponentScans({ repository, outputDir, components })`.
 Use `auto: true`, `planOnly: true`, and `scanOptions.auth` for the corresponding
 planning and authentication choices. Custom `createSecurity` clients receive
 absolute targets; saved plans and component receipts retain relative paths.
+
+#### Resume skipped component matching
+
+When `summary.json` reports `deduplication.status` as `skipped`, the group
+count can include the same vulnerability in several components. To combine
+matches without scanning again, pass the combined `findings.json` to the SDK.
+This makes separate model calls **outside the original budget**. Supply the
+original checkout and reapply any authentication or model settings.
+
+```ts
+import { readFile } from "node:fs/promises";
+import { resumeComponentMatching } from "@openai/codex-security";
+
+const saved = JSON.parse(await readFile("results/findings.json", "utf8"));
+const result = await resumeComponentMatching(saved, { repository: "./repo" });
+console.log(
+  result.findings.length,
+  "groups",
+  result.uncertain.length,
+  "uncertain pairs",
+);
+```
+
+Each group retains its sources and the highest severity. Uncertain pairs
+stay separate. The SDK returns results in memory and leaves the original
+files unchanged. If matching fails, retry with the original document.
+A retry repeats matching calls and can incur additional charges.
 
 ### Choose a severity rubric
 
@@ -1570,6 +1600,11 @@ directory name, so `scan .` shows the current directory's name. CI, redirected o
 summaries, and diagnostics go to stderr. Press `d` in the dashboard for details, then `a` for
 all sources, `m` for the main scan, or `1`–`9` for a worker.
 
+In plain progress output, `scan-components` marks token and cost subtotals
+as `(partial)` when some usage is missing. If there is no reading or estimate,
+the corresponding line says `unavailable`. Cost lines still require
+`--show-cost` or a cost limit.
+
 Token totals include input plus output; cache reads and writes are subsets of
 input. Missing cache-write usage makes the uncached/cache-write breakdown
 unavailable. The CLI cannot recover missing information already recorded as zero
@@ -1815,6 +1850,18 @@ codex-security bulk-scan repositories.csv \
   --output-dir /path/outside/repositories/results --recover
 ```
 
+With `--max-total-cost`, the command shows the pending repository count and the
+budget per attempt, including retries. Each invocation divides its own budget.
+For example, recovering two failed rows with `--max-total-cost 12 --max-attempts 2`
+allocates up to $3 per attempt. Per-repository limits and overruns can reduce it.
+
+If the budget runs out before a row starts in this invocation, the summary
+counts it as `deferred`. A previous failure still qualifies for `--recover`.
+The command exits with code 2 and writes no receipt for the denied
+attempt. A failed attempt still counts as `failed` if its retry cannot start.
+Recovery reports never-started rows as `unstarted` within `skipped`. Run again
+without `--recover` to include them.
+
 Recovery requires a matching campaign manifest. It skips completed results
 (including saved results with legacy coverage notes) and repositories never started. For each latest
 failed or interrupted attempt:
@@ -1825,6 +1872,11 @@ failed or interrupted attempt:
   the effective limit after applying both the saved limit and the new budget share.
 - An unavailable, failed, or canceled scan starts a new attempt at the pinned
   revision, preserving old artifacts and checkouts.
+
+When a scan reports deferred review work, its `results.jsonl` receipt includes
+`deferredCount`, the number of review items left unfinished. A completed scan
+can have a positive count. Zero means no items were deferred. A missing count
+means the number is unknown.
 
 Each nonempty committed line in `results.jsonl` must be valid JSON with a string
 task ID from the manifest and a positive safe integer attempt number. For an invalid line,
@@ -2209,7 +2261,9 @@ codex-security publish scan --scan SCAN_ID_A --scan SCAN_ID_B \
 The interactive picker starts with nothing selected; press Space to select and
 Enter to submit. Find IDs with `scans list --json`. Select by full ID, unique
 prefix of at least eight characters, or `latest` for the current repository.
-Local sealed artifacts are required. Dry runs need no login or network access.
+Local sealed artifacts are required. If two saved IDs point to the same
+directory, the CLI checks each ID against the sealed scan and reports any
+mismatch in the batch failures. Dry runs need no login or network access.
 
 Uploads require ChatGPT credentials saved to a file. Set
 `cli_auth_credentials_store = "file"` in Codex `config.toml`, then run
@@ -2711,9 +2765,14 @@ to update campaign receipts. Individual resume does not update `results.jsonl`.
 
 Use `scans compare BEFORE AFTER` to compare a pair. A cache miss can use the model
 and save its matching decisions. Pass `--force` to recompute saved matches.
+If another process changes the saved comparison while matching runs, the save stops with an error unless you use `--force`.
+Use the same scan order as the successful command to read its saved matches.
+Reversing that order recomputes the comparison and can replace the saved matches.
 The older `scans match BEFORE AFTER` spelling is also supported.
 Use `scans match --all` to match completed scans in this repository generation, including linked worktrees.
 The SDK accepts matching plans with inline findings and asks compatible workbenches to send each scan’s findings once.
+If another process saves a pair while `scans match --all` runs without `--force`,
+the current batch stops without overwriting it. Rerun the command to match the remaining pairs.
 Comparisons classify findings as new, persisting, reopened, not observed, resolved,
 or unknown. An absent finding in the later scope is not observed; absence alone
 does not verify remediation. A finding is resolved only after it was explicitly
@@ -2794,6 +2853,10 @@ codex-security export --scan SCAN_ID --export-format json --output findings.json
 Replace `SCAN_ID` with the ID printed by `scan`. If you omit both the results
 directory and `--scan`, `export` uses the current repository's latest completed
 scan.
+
+When a scan records deferred review items, JSON, CSV, and ServiceNow AVIT
+exports print the count to stderr. The exported data stays unchanged.
+SARIF includes deferred review warnings in the report.
 
 JSON preserves the saved findings. CSV marks them open, omits local triage state,
 and retains distinct occurrence IDs. It escapes spreadsheet-formula prefixes and
@@ -3414,3 +3477,11 @@ capabilities, no-new-privileges, and seccomp policy. Hosts that permit nested us
 namespaces do not need it. The legacy Landlock fallback is unsupported.
 See the [Docker guide](https://github.com/openai/codex-security/blob/main/docker/README.md)
 for deployment and source-build instructions.
+
+## Experimental container migration
+
+Run `codex-security optimize-container --experimental --skill` to print a workflow for Codex to prepare a Dockerfile, tests and comparison plan. The CLI validates built images. It does not edit your application, deploy to production or scan for vulnerabilities.
+
+To try the synthetic orders example on a disposable Linux Docker daemon, run `codex-security optimize-container --experimental --demo`. Docker may download the pinned base image. To compare trusted images, run `codex-security optimize-container --experimental --plan plan.json`. Both commands use your active Docker context and return a JSON report on stdout. Review the context, images, probes and plan before running. The opt-in is per invocation and provides no access control.
+
+Docker must be installed outside the current checkout and plan directory. Both actions use the CLI’s trusted executable resolver and filter repository-controlled PATH entries before starting Docker.
