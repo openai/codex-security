@@ -1097,6 +1097,9 @@ def finding_summary(state, scan):
     [
         ("src/extract.py", "README.md", 0),
         ("README.md", "README.md", 1),
+        ("README.md", "./README.md", 1),
+        ("./README.md", "README.md", 1),
+        ("README.md", "src/../README.md", 0),
         ("README.md", None, 0),
     ],
 )

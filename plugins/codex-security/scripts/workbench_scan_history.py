@@ -920,7 +920,7 @@ def most_severe_occurrence(rows: list[sqlite3.Row]) -> sqlite3.Row:
     return min(rows, key=lambda row: SEVERITY_ORDER[row["severity"]])
 
 
-def diff_inventory(scan: sqlite3.Row) -> set[str] | None:
+def diff_inventory(scan: sqlite3.Row) -> set[PurePosixPath] | None:
     """Diff scans can include the repository root while reviewing only changed files."""
     if scan["mode"] != "diff":
         return None
@@ -929,7 +929,9 @@ def diff_inventory(scan: sqlite3.Row) -> set[str] | None:
             Path(scan["scan_dir"]), "artifacts/02_discovery/in_scope_files.txt", "Diff inventory"
         )
         with os.fdopen(descriptor, encoding="utf-8", newline="\n") as inventory:
-            return {line.rstrip("\r\n") for line in inventory}
+            return {
+                PurePosixPath(line.removesuffix("\r\n").removesuffix("\n")) for line in inventory
+            }
     except (ContractError, OSError, UnicodeError):
         # Without the saved inventory we cannot infer absence from a diff.
         return set()
@@ -941,7 +943,7 @@ def comparison_status(
     uncertain: dict[str, str],
     after: sqlite3.Row,
     coverage: dict[str, Any],
-    diff_paths: set[str] | None,
+    diff_paths: set[PurePosixPath] | None,
 ) -> tuple[str, str | None]:
     """Classify one matched identity using the two scans' occurrences and the later scope."""
     if previous_rows and current_rows:
@@ -957,7 +959,7 @@ def comparison_status(
     if current_rows:
         return "new", None
     if not all(
-        (diff_paths is None or row["relative_path"] in diff_paths)
+        (diff_paths is None or PurePosixPath(row["relative_path"]) in diff_paths)
         and scan_covers_path(
             after, target_id=after["target_id"], path=row["relative_path"], coverage=coverage
         )
