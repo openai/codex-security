@@ -9833,8 +9833,10 @@ async function selectSavedFindings(
   let findings = scan.findings ?? [];
   if (scan.findingsTruncated) {
     findings = [];
+    // Triage can move open findings across offsets. Page the fixed scan
+    // order and apply the same status filter as for an inline result.
     for await (const finding of workbenchFindings(
-      ["list-findings", "--scan-id", scan.scanId, "--status", "open"],
+      ["list-findings", "--scan-id", scan.scanId],
       dependencies,
     )) {
       findings.push(finding);
