@@ -721,7 +721,12 @@ async function runCampaign(
             });
           }
           threatModelPath = result.threatModelPath;
-          cost = result.cost;
+          const warnings = result.usage?.["warnings"];
+          const partialPrice =
+            result.usage?.["coverage"] === "partial" ||
+            (Array.isArray(warnings) &&
+              warnings.includes("cost_estimate_covers_earlier_usage"));
+          cost = result.alreadyCompleted && partialPrice ? null : result.cost;
           if (!result.alreadyCompleted) reservation?.record(cost);
           savedUsage = result.usage;
           const failureSeverity = scanSettings?.failureSeverity;

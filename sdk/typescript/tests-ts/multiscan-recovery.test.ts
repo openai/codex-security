@@ -878,6 +878,49 @@ describe("multiscan", () => {
   const incomplete = "Multiscan repository coverage is incomplete.";
   const previousStatus = "completed_with_incomplete_coverage";
 
+  test.each([
+    ["partial", { coverage: "partial" }, false],
+    [
+      "stale",
+      {
+        coverage: "complete",
+        warnings: ["cost_estimate_covers_earlier_usage"],
+      },
+      false,
+    ],
+    ["complete", { coverage: "complete" }, true],
+    ["legacy", undefined, true],
+  ] satisfies [
+    string,
+    { coverage: string; warnings?: string[] } | undefined,
+    boolean,
+  ][])(
+    "bulk recovery reports only whole scan prices for %s usage",
+    async (_, usage, priced) => {
+      const { paths } = await repositoryFixture("recovered-cost", "repo");
+      const configured = options(paths, client(rejecting("Interrupted scan")), {
+        maxAttempts: 1,
+      });
+      await runMultiscan(configured);
+      await mkdir(join(paths.output, "artifacts", "repo", "attempt-1"), {
+        recursive: true,
+      });
+      const result = await runMultiscan({
+        ...configured,
+        recoverScan: async (scanDir) => ({
+          ...(await completedScan(scanDir)),
+          alreadyCompleted: true,
+          cost,
+          ...(usage && { usage }),
+        }),
+      });
+      expect(result.completed).toBe(1);
+      const receipt = (await results(result.resultsPath)).at(-1)!;
+      expect(receipt["usage"]).toEqual(usage);
+      expect(receipt["cost"]).toEqual(priced ? cost : undefined);
+    },
+  );
+
   test("retains the cost of a partial result exactly once across missing and restored inputs", async () => {
     const { paths } = await repositoryFixture("sealed");
     const document = join(paths.root, "context.md");
