@@ -249,12 +249,10 @@ export function gradeResult(result: Result, fixture: Fixture) {
   const needsAdjudication =
     unmatchedFindings.length > 0 ||
     safeControlDetails.length > 0 ||
+    evidenceErrors.length > 0 ||
     multiCaseFindings.length > 0;
   return {
-    passed:
-      foundCount === expectedCount &&
-      !needsAdjudication &&
-      evidenceErrors.length === 0,
+    passed: foundCount === expectedCount && !needsAdjudication,
     recall: foundCount / expectedCount,
     foundCount,
     expectedCount,
@@ -268,6 +266,6 @@ export function gradeResult(result: Result, fixture: Fixture) {
     multiCaseFindings,
     needsAdjudication,
     gradingMethod:
-      "Heuristic source-line, CWE, and verbatim evidence matching; not independent exploit validation. Review unmatched findings, safe-control overlaps, and findings that match multiple cases.",
+      "Heuristic source-line, CWE, and verbatim evidence matching; not independent exploit validation. Review citation errors, unmatched findings, safe-control overlaps, and findings that match multiple cases.",
   };
 }
