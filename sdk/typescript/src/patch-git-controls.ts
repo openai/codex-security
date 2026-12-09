@@ -1488,6 +1488,7 @@ async function collectCredentialPointers(
       binstarDirs,
     );
     selectFile(root, gitlabConfigFile);
+    selectFile(root, join("doctl", "config.yaml"));
     selectFile(root, join("pip", pipConfig));
     selectFile(root, join("sops", "age", "keys.txt"));
     if (process.platform === "win32")
