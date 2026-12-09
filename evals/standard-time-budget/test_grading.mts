@@ -49,6 +49,11 @@ const exposures = {
     'title = request.args.get("title", "")\n    return Response',
     79,
   ),
+  "portal-open-redirect": cite(
+    "navigation",
+    'destination.startswith("/")',
+    601,
+  ),
   "partner-status-ssrf": cite(
     "partners",
     'requests.head(request.args["url"]',
@@ -78,6 +83,7 @@ const controls = {
     'title = escape(request.args.get("title", ""))\n    return Response',
     79,
   ),
+  "portal-redirect-allowlist": cite("navigation", "if destination in", 601),
   "partner-status-allowlist": cite("partners", "requests.head(url,", 918),
   "statement-session-tenant": cite(
     "statements",

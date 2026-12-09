@@ -14,11 +14,12 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { join } from "node:path";
-import { Writable } from "node:stream";
+import { PassThrough, Writable } from "node:stream";
 import { describe, expect, test, mock, afterEach } from "bun:test";
 import {
   runArtifactExport,
   runArtifactHelper,
+  writeArtifactOutput,
 } from "../src/artifact-export.js";
 import { exportEnvironment, main } from "../src/cli.js";
 import {
@@ -522,6 +523,55 @@ describe("CLI", () => {
     expect(stderr.text()).toBe(
       "codex-security: The export stdout stream cannot report backpressure safely.\n",
     );
+  });
+
+  test("reports a failed write while the producer's pipe is still closing", async () => {
+    const pipe = new PassThrough({
+      destroy(error, done) {
+        setImmediate(() => done(error));
+      },
+    });
+    pipe.write("A");
+    const failure = new Error("destination closed");
+    const output = new Writable({
+      write(_chunk, _encoding, done) {
+        setImmediate(() => done(failure));
+      },
+      destroy(error, done) {
+        setImmediate(() => done(error));
+      },
+    });
+    const closed = new Promise((resolve) => output.once("close", resolve));
+    await expect(writeArtifactOutput(output, pipe)).rejects.toBe(failure);
+    expect(pipe.closed).toBe(false);
+    await closed;
+    expect(output.listenerCount("error")).toBe(0);
+  });
+
+  test("rejects when stdout closes during a backpressured write", async () => {
+    const output = new PassThrough({ highWaterMark: 1 });
+    output.once("readable", () => output.destroy());
+    await expect(writeArtifactOutput(output, "A")).rejects.toMatchObject({
+      code: "ERR_STREAM_PREMATURE_CLOSE",
+    });
+  });
+
+  test("handles a pending stdout write after the producer fails", async () => {
+    const pipe = new PassThrough();
+    const failure = new Error("producer failed");
+    let finishWrite!: (error?: Error) => void;
+    const output = new Writable({
+      write(_chunk, _encoding, done) {
+        finishWrite = done;
+        pipe.destroy(failure);
+      },
+    });
+    pipe.write("A");
+    const closed = new Promise((resolve) => output.once("close", resolve));
+    await expect(writeArtifactOutput(output, pipe)).rejects.toBe(failure);
+    finishWrite(new Error("stdout failed"));
+    await closed;
+    expect(output.listenerCount("error")).toBe(0);
   });
 
   test.each([

@@ -1,6 +1,6 @@
 import { hash } from "node:crypto";
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, open, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -13,6 +13,7 @@ import {
 import { gradeResult, type Result } from "./grade.mts";
 import {
   runComparison,
+  saveJson,
   snapshotEvaluator,
   snapshotFiles,
   validateExperiment,
@@ -31,6 +32,28 @@ const result = {
   report: gradeResult(semanticResult, preparedStub.fixture),
   semanticResult,
 };
+
+test("readers keep the last complete attempt list during an update", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "time-budget-report-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const path = join(root, "runs.json");
+  const failed = { status: "failed", usage: { input_tokens: 12 } };
+  await saveJson(path, [failed]);
+  const reader = await open(path, "r");
+  const attempts = [failed, { status: "completed" }];
+  try {
+    await saveJson(path, attempts);
+    assert.deepEqual(JSON.parse(await reader.readFile("utf8")), [failed]);
+  } finally {
+    await reader.close();
+  }
+  assert.deepEqual(JSON.parse(await readFile(path, "utf8")), attempts);
+
+  const blocked = join(root, "summary.json");
+  await mkdir(blocked);
+  await assert.rejects(saveJson(blocked, {}));
+  assert.deepEqual((await readdir(root)).sort(), ["runs.json", "summary.json"]);
+});
 
 test("evaluator provenance tracks implementation and shared helpers, not reports", async (context) => {
   const root = await mkdtemp(join(tmpdir(), "time-budget-provenance-"));
@@ -155,6 +178,7 @@ test("explicit cancellation saves the interrupted attempt and stops the comparis
 test("requires an explicit model and valid experiment sizes without imposing a cap", () => {
   for (const change of [
     { model: "" },
+    { reasoningEffort: " " },
     { pairs: 0 },
     { pairs: 1.5 },
     { budgetMinutes: 0 },
@@ -164,6 +188,6 @@ test("requires an explicit model and valid experiment sizes without imposing a c
   }
   assert.deepEqual(
     validateExperiment({ ...config, pairs: 100, budgetMinutes: 0.25 }),
-    { ...config, pairs: 100, budgetMinutes: 0.25 },
+    { ...config, pairs: 100, budgetMinutes: 0.25, reasoningEffort: "xhigh" },
   );
 });
