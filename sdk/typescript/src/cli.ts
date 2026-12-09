@@ -5097,11 +5097,21 @@ export async function main(
             yes,
             sourceRepositoryUrl,
           } = selected;
+          const location = {
+            environment: dependencies.environment,
+            cwd: dependencies.currentDirectory(),
+          };
           const { repository: checkout, protectedRoot: roots } =
-            await resolveLocalImportCheckout(repository, {
-              environment: dependencies.environment,
-              cwd: dependencies.currentDirectory(),
-            });
+            await resolveLocalImportCheckout(repository, location);
+          // Delegated import also launches tools after collection finishes.
+          const source = context.options["sourceRoot"];
+          if (typeof source === "string" && source !== checkout) {
+            const { protectedRoot } = await resolveLocalImportCheckout(
+              source,
+              location,
+            );
+            roots.push(...protectedRoot);
+          }
           const checkoutIdentity = await lstat(checkout, { bigint: true });
           return withProtectedExecutableRoots(roots, async () => {
             const capture = await definition.run({
