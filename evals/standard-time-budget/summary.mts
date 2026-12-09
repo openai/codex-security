@@ -38,6 +38,25 @@ function sumKnown(values: (number | null)[]) {
     : null;
 }
 
+function reportQuality(records: RunRecord[]) {
+  const counts = {
+    reports: 0,
+    safeControlFindings: 0,
+    duplicateFindings: 0,
+    unmatchedFindings: 0,
+    evidenceErrors: 0,
+  };
+  for (const { report } of records) {
+    if (!report) continue;
+    counts.reports++;
+    counts.safeControlFindings += report.safeControlFindings;
+    counts.duplicateFindings += report.duplicateFindings;
+    counts.unmatchedFindings += report.unmatchedFindings.length;
+    counts.evidenceErrors += report.evidenceErrors.length;
+  }
+  return counts.reports ? counts : null;
+}
+
 function summarizeArm(records: RunRecord[]) {
   const completed = records.filter(
     (record): record is CompletedRunRecord => record.status === "completed",
@@ -61,6 +80,7 @@ function summarizeArm(records: RunRecord[]) {
   const tokens = sumKnown(records.map(totalTokens));
   return {
     delivery: {
+      reportQuality: reportQuality(records),
       foundCount: delivered,
       expectedCount: expected,
       recall: expected ? delivered / expected : null,

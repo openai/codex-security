@@ -99,6 +99,11 @@ zero credit. An arm with no attempts has null recall.
 `tokensPerFound` divides all attempts’ input and output tokens by credited
 cases. It stays null if usage is missing or no cases were found.
 
+`delivery.reportQuality` counts graded reports, including those saved before
+cleanup failed. It totals safe-control findings, duplicates, unmatched findings
+and evidence errors across those reports. These counts can overlap. Unmatched
+findings still need review. With no graded reports, the field is null.
+
 The existing arm quality fields, including `meanRecall`, describe completed
 runs only. These scores measure local grading. The harness does not observe
 when a reviewer can first see a finding.
