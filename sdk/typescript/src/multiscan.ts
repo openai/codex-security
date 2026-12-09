@@ -1252,8 +1252,15 @@ async function readReceipts(
         { cause },
       );
     }
-    if (saved.status === "completed_with_incomplete_coverage")
+    if (saved.status === "completed_with_incomplete_coverage") {
       saved.status = "completed";
+      // Older receipts stored the coverage warning separately from run warnings.
+      if (typeof saved.warning === "string" && saved.warning) {
+        const warnings = Array.isArray(saved.warnings) ? saved.warnings : [];
+        if (!warnings.includes(saved.warning)) warnings.push(saved.warning);
+        saved.warnings = warnings;
+      }
+    }
     const receipt = saved as MultiscanReceipt;
     const id = receipt.id.toLowerCase();
     const previous = receipts.get(id);
