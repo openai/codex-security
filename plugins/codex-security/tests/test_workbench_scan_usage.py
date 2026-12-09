@@ -1739,6 +1739,76 @@ def test_failed_scan_reconciles_runtime_subtotals_without_double_counting(scan) 
     assert reconciled["usage"]["coverage"] == "complete"
     assert "cost_estimate_covers_earlier_usage" not in reconciled["usage"].get("warnings", [])
 
+    # A delayed copy of the original receipt can arrive after the price refresh.
+    replay = scan.fail("--cost-json", json.dumps({"usage": runtime, "cost": cost}))["scan"]
+    assert replay["cost"] == refreshed_cost
+    assert replay["usage"]["totalTokens"] == 58
+    assert replay["usage"]["coverage"] == "complete"
+    assert "cost_estimate_covers_earlier_usage" not in replay["usage"].get("warnings", [])
+    assert replay["failureMessage"] == failed["failureMessage"]
+
+    corrected = {**refreshed_cost, "estimatedUsd": 0.009}
+    assert scan.fail("--cost-json", json.dumps(corrected))["scan"]["cost"] == corrected
+
+
+def test_replayed_estimate_keeps_the_price_for_the_corrected_cache_breakdown(scan) -> None:
+    def receipt(second: int, cached: int, usd: float) -> str:
+        usage = {
+            "coverage": "complete",
+            "source": "codex_runtime",
+            "threadCount": 1,
+            "observedAt": (START + timedelta(seconds=second)).isoformat(),
+            **_counts(40, cached, 5),
+        }
+        cost = scan_cost("fixture-model", input_tokens=40, cached=cached, output_tokens=5, usd=usd)
+        return json.dumps({"usage": usage, "cost": cost})
+
+    original = receipt(1, 0, 0.01)
+    scan.fail("--cost-json", original)
+    scan.fail("--cost-json", receipt(2, 12, 0.009))
+    replay = scan.fail("--cost-json", original)["scan"]
+    assert replay["usage"]["cachedInputTokens"] == 12
+    assert replay["cost"]["cachedInputTokens"] == 12
+    assert replay["cost"]["estimatedUsd"] == 0.009
+
+
+@pytest.mark.parametrize("writes", [None, 0])
+def test_price_correction_respects_only_reported_cache_writes(scan, writes) -> None:
+    scan.write_parent_rollout([_token_event(scan.started_at, 40, 5, writes=writes)])
+    original = scan_cost("fixture-model", input_tokens=40, output_tokens=5, usd=0.01)
+    scan.fail("--cost-json", json.dumps(original))
+
+    corrected = {**original, "cacheWriteInputTokens": 10, "estimatedUsd": 0.012}
+    updated = scan.fail("--cost-json", json.dumps(corrected))["scan"]
+    assert updated["cost"] == (corrected if writes is None else original)
+
+
+@pytest.mark.parametrize("priced_writes", [10, 12])
+def test_replayed_price_cannot_undercut_observed_worker_writes(scan, priced_writes):
+    at = scan.started_at
+    scan.write_parent_rollout([_token_event(at, 20, 2, writes=10)])
+    scan.write_rollout("child", [_token_event(at, 20, 3, writes=None)], parent="scan-parent")
+    original = scan_cost("fixture-model", input_tokens=40, output_tokens=5, usd=0.01)
+    scan.fail("--cost-json", json.dumps(original))
+    corrected = {**original, "cacheWriteInputTokens": priced_writes, "estimatedUsd": 0.012}
+    scan.fail("--cost-json", json.dumps(corrected))
+    replay = scan.fail("--cost-json", json.dumps(original))["scan"]
+    assert replay["usage"]["cacheWriteInputTokens"] == 10
+    assert replay["usage"]["cacheWriteInputTokensReported"] is False
+    assert replay["cost"] == corrected
+
+
+def test_price_refresh_sees_cache_updates_in_the_same_retry(scan) -> None:
+    path = scan.write_parent_rollout([_token_event(scan.started_at, 40, 5, cached_input_tokens=0)])
+    original = scan_cost("fixture-model", input_tokens=40, output_tokens=5, usd=0.01)
+    scan.fail("--cost-json", json.dumps(original))
+
+    _append(path, _token_event(scan.started_at, 40, 5, cached_input_tokens=10))
+    corrected = {**original, "cachedInputTokens": 10, "estimatedUsd": 0.008}
+    refreshed = scan.fail("--cost-json", json.dumps(corrected))["scan"]
+    assert refreshed["usage"]["cachedInputTokens"] == 10
+    assert refreshed["cost"] == corrected
+
 
 def test_scan_accounting_failure_does_not_replace_stopped_outcome(
     scan, workbench_api, monkeypatch: pytest.MonkeyPatch, capsys
