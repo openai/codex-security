@@ -47,19 +47,24 @@ export function preflightStandardEval(
   deepScanOptions({ mode: "standard", maxTimeMinutes: budgetMinutes });
 }
 
+interface GradedResult {
+  report: RunReport;
+  semanticResult: Result;
+}
+
 export interface StandardRunOptions {
   model: string;
   pair: number;
   variant: Variant;
   maxTimeMinutes?: number;
   signal?: AbortSignal;
-  observation: { prompt?: string; usage?: unknown };
+  observation: { prompt?: string; usage?: unknown; archived?: GradedResult };
 }
 
 export type StandardRunner = (
   prepared: PreparedStandardEval,
   options: StandardRunOptions,
-) => Promise<{ report: RunReport; semanticResult: Result }>;
+) => Promise<GradedResult>;
 
 export function createStandardRunner({
   stateRoot,
@@ -124,6 +129,7 @@ export function createStandardRunner({
       },
     );
     let failure: unknown;
+    let graded: GradedResult | undefined;
     try {
       const result = await client.run(prepared.repo, {
         mode: "standard",
@@ -141,7 +147,7 @@ export function createStandardRunner({
         review: result.review,
         threatModel: result.threatModel,
       };
-      return {
+      graded = {
         semanticResult,
         report: {
           ...gradeResult(semanticResult, prepared.fixture),
@@ -153,6 +159,7 @@ export function createStandardRunner({
           ),
         },
       };
+      return graded;
     } catch (error) {
       failure = error;
       throw error;
@@ -165,6 +172,7 @@ export function createStandardRunner({
       }
       try {
         await cp(scanDirectory, archiveDirectory, { recursive: true });
+        if (graded) options.observation.archived = graded;
       } catch (error) {
         failures.push(error);
       }

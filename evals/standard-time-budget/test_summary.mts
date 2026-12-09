@@ -233,3 +233,30 @@ test("delivery counts failed attempts even when completed pairs favor treatment"
     tokensPerFound: 52,
   });
 });
+
+test("cleanup failures retain archived grades only in delivery totals", () => {
+  const one = completed(1, "baseline", { foundCount: 1, recall: 0.5 });
+  const { arms } = summarizeRuns([
+    one,
+    {
+      ...attempt(2, "baseline"),
+      status: "failed",
+      error: "cleanup failed",
+      expectedCount: 2,
+      report: { ...one.report, foundCount: 2, recall: 1 },
+      usage: one.usage,
+    },
+  ]);
+  assert.partialDeepStrictEqual(arms.baseline, {
+    completed: 1,
+    failed: 1,
+    meanRecall: 0.5,
+    foundCount: 1,
+    delivery: {
+      foundCount: 3,
+      expectedCount: 4,
+      recall: 0.75,
+      tokensPerFound: 80,
+    },
+  });
+});
