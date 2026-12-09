@@ -252,8 +252,7 @@ second,${source.path},${source.revision}
       });
       expect(stderr.text()).toContain("$3.00");
       expect(stderr.text()).toContain("Model-based finding matching");
-      expect(stderr.text()).toContain("after cleanup");
-      expect(stderr.text()).toContain("scans compare BEFORE AFTER");
+      expect(stderr.text()).toContain("cannot be matched later by scan ID");
       expect(stderr.text()).toContain("Use --recover");
       expect(stderr.text()).toContain("without --recover");
       const receipts = await results(join(paths.output, "results.jsonl"));

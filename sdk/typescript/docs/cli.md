@@ -1703,11 +1703,10 @@ exceed a limit. The total limit skips model-based matching and owner suggestions
 including during recovery. The CLI shows this notice only when there are
 pending repositories. Reusing completed results leaves saved matches intact.
 
-Independent bulk checkouts usually cannot be compared after cleanup. The same
-remote URL or a new checkout at the same path does not establish that two scans
-share a repository target. If the workbench can verify the same target for two
-completed scans, pass their scan IDs to `codex-security scans compare BEFORE AFTER`.
-An uncached comparison can incur model charges outside the bulk budget.
+Each fresh bulk attempt creates an independent checkout. Two such scans
+cannot be matched later with `scans compare`, even if the source and revision
+are identical. That command requires two completed scans of the same repository
+target. Recreating a checkout at the same path does not restore its identity.
 
 Run post-scan prompts separately. A resumed scan also respects its saved limit
 and includes prior recorded usage in its cost estimate.

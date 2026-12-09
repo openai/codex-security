@@ -6924,8 +6924,7 @@ export async function main(
               if (options.maxTotalCost === undefined) return;
               errorOutput.write(
                 `codex-security: ${formatUsd(options.maxTotalCost)} total limit for this invocation. Pending repositories: ${repositories}. Budget per attempt: ${formatUsd(shareUsd)} across ${attempts} slots before per-scan limits and overruns.\n` +
-                  "Model-based finding matching and owner suggestions are skipped for new and resumed scans.\n" +
-                  "Independent checkouts usually cannot be compared after cleanup. For two completed scans of the same target, use codex-security scans compare BEFORE AFTER (may cost extra).\n",
+                  "Model-based finding matching and owner suggestions are skipped for new and resumed scans. Independent bulk checkouts cannot be matched later by scan ID.\n",
               );
             },
             onProgress: ({
