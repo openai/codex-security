@@ -3618,21 +3618,19 @@ export async function main(
     .command("diff", {
       description:
         "Compare two completed scans using recorded finding IDs and saved matches, without calling a model.",
+      hint: "Changed IDs can split one issue into two. Reused IDs can group different issues. Use scans compare for model-assisted matching.",
       args: z.object({
         beforeId: z.string().min(1).describe("Earlier saved scan identifier."),
         afterId: z.string().min(1).describe("Later saved scan identifier."),
       }),
       output: z.record(z.string(), z.unknown()),
-      async run({ args, format }) {
-        return presentHistory(
-          await history(
-            workbenchArgs("compare-scans", {
-              beforeScanId: args.beforeId,
-              afterScanId: args.afterId,
-            }),
-          ),
-          "compare",
-          format,
+      run({ args, format }) {
+        return history(
+          workbenchArgs("compare-scans", {
+            beforeScanId: args.beforeId,
+            afterScanId: args.afterId,
+          }),
+          (result) => presentHistory(result, "compare", format),
         );
       },
     });

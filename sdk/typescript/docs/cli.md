@@ -2689,15 +2689,12 @@ does not verify remediation. A finding is resolved only after it was explicitly
 closed as already fixed. Excluded paths and uncertain matches remain unknown.
 One comparison ID is compared with the latest completed scan.
 
-Use `scans diff BEFORE AFTER` with two scan IDs from `scans list` to compare
-completed scans of the same repository without calling a model or saving
-matching decisions. It uses the same statuses and coverage checks as
-`scans compare`. On an uncached pair, it groups occurrences by recorded
-finding ID and previously confirmed links. If a finding has a different ID
-in each scan and no saved link, it can appear as `new` and `not_observed`.
-Run `scans compare` to assess whether those occurrences share a root cause.
-Different sites can also appear as `persisting` when drafts derive the same
-finding ID from a shared title or scan-local candidate ID.
+Use `scans diff BEFORE AFTER` for an offline comparison of two completed scans
+of the same repository. Pass both IDs from `scans list`. It uses recorded finding
+IDs and saved matches without calling a model or saving new decisions. The same
+coverage and triage rules apply. Without a saved link, a changed ID can make one
+issue appear as both `new` and `not_observed`. Reused IDs can make distinct issues
+look `persisting`. Use `scans compare` to assess whether they share a root cause.
 
 ```bash
 codex-security scans match --all --force --model gpt-6.1-sol --effort high
