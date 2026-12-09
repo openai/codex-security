@@ -149,22 +149,37 @@ test("matches sealed scan history end to end without merging related findings", 
     "not allowed with argument",
   );
   // A separate writer saves a match while both the single and batch plans are pending.
-  const { stderr, runCli } = createCliTest(main);
-  expect(
-    await runCli(
-      ["scans", "compare", first.scanId, second.scanId, "--json"],
-      dependencies({
-        currentDirectory: repository,
-        environment,
-        onWorkbench: workbench,
-        async onMatch() {
-          await workbench(inline);
-          return { matches: [], uncertain: [] };
-        },
-      }),
-    ),
-  ).toBe(2);
-  expect(stderr.text()).toContain("already saved");
+  for (const reverseExists of [false, true]) {
+    if (reverseExists) {
+      await workbench([
+        "save-scan-comparison",
+        "--before-scan-id",
+        second.scanId,
+        "--after-scan-id",
+        first.scanId,
+        "--matches-json",
+        JSON.stringify({ matches: [], uncertain: [] }),
+      ]);
+    }
+    const { stderr, runCli } = createCliTest(main);
+    expect(
+      await runCli(
+        ["scans", "compare", first.scanId, second.scanId, "--json"],
+        dependencies({
+          currentDirectory: repository,
+          environment,
+          onWorkbench: workbench,
+          async onMatch() {
+            await workbench(inline);
+            return { matches: [], uncertain: [] };
+          },
+        }),
+      ),
+    ).toBe(2);
+    expect(stderr.text()).toContain(
+      reverseExists ? "saved comparison changed" : "already saved",
+    );
+  }
   await expect(
     saveMatchingBatch(pending, { matches: [], uncertain: [] }, { workbench }),
   ).rejects.toThrow("already saved");
