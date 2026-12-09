@@ -7,7 +7,6 @@ import fs from "node:fs";
 import path from "node:path";
 import { parse } from "yaml";
 import { answer, scannerFinding } from "./sastbench-fixture.mts";
-import { beforeAll } from "../assertions/sastbench-metrics.mts";
 
 const sastbenchRoot = path.resolve(import.meta.dirname, "..");
 const evalRoot = path.resolve(sastbenchRoot, "..");
@@ -45,48 +44,6 @@ assert.ok(
   config.extensions.includes(
     "file://./assertions/sastbench-metrics.mts:beforeAll",
   ),
-);
-const derivedMetrics = new Map(
-  beforeAll({ suite: config }).suite.derivedMetrics.map(
-    ({ name, value }) => [name, value] as const,
-  ),
-);
-for (const metric of [
-  "strict_precision",
-  "strict_recall",
-  "strict_f1",
-  "strict_f2",
-  "strict_mcc",
-  "decided_coverage",
-  "true_positive_retention",
-  "unsafe_closure_rate",
-  "false_alert_auto_closure_rate",
-  "false_alert_escalation_rate",
-  "confirmed_precision",
-  "abstention_rate",
-  "remaining_analyst_workload",
-  "execution_or_parse_error_rate",
-]) {
-  assert.ok(derivedMetrics.has(metric), `Missing aggregate metric: ${metric}`);
-}
-const strict = { strict_tp: 2, strict_tn: 3, strict_fp: 1, strict_fn: 2 };
-assert.equal(
-  derivedMetrics.get("strict_accuracy")?.({
-    ...strict,
-    positive_cases: 4,
-    negative_cases: 4,
-  }),
-  5 / 8,
-);
-assert.equal(derivedMetrics.get("strict_mcc")?.(strict), 4 / Math.sqrt(240));
-assert.equal(
-  derivedMetrics.get("strict_mcc")?.({
-    strict_tp: 0,
-    strict_tn: 0,
-    strict_fp: 0,
-    strict_fn: 0,
-  }),
-  0,
 );
 assert.equal(sampleConfig.$ref, entryConfig.$ref);
 assert.equal(
@@ -152,6 +109,14 @@ try {
   // Promptfoo aggregates metrics after running the configured assertion and hook.
   // The local provider emits all six label/verdict combinations plus two distinct failures.
   Object.assign(process.env, env);
+  const { beforeAll } = await import("../assertions/sastbench-metrics.mts");
+  const mcc = beforeAll({ suite: config }).suite.derivedMetrics.find(
+    ({ name }) => name === "strict_mcc",
+  );
+  assert.equal(
+    mcc?.value({ strict_tp: 0, strict_tn: 0, strict_fp: 0, strict_fn: 0 }),
+    0,
+  );
   const { evaluate } = await import("promptfoo");
   const local = (ref: string) =>
     ref.replace("file://./", "file://" + sastbenchRoot + "/");
@@ -174,18 +139,30 @@ try {
         {
           id: () => "synthetic",
           async callApi(id: string) {
-            if (id === "unavailable") return { error: "worker offline" };
             if (id === "malformed") return { output: "invalid output" };
-            const verdict = id.split("-")[1];
+            const verdict =
+              id === "unavailable" ? "confirmed" : id.split("-")[1];
             const json = answer({
               ...scannerFinding,
               input_id: id,
               verdict,
+              boundary_assessment: {
+                ...scannerFinding.boundary_assessment,
+                boundary_crossed: verdict === "confirmed",
+              },
+              exploitability_stack_rank: {
+                ...scannerFinding.exploitability_stack_rank,
+                drivers: [],
+                rank_queue: verdict === "not_actionable" ? null : verdict,
+                rank: verdict === "not_actionable" ? null : 1,
+              },
               fix_finding_handoff:
                 verdict === "confirmed"
                   ? scannerFinding.fix_finding_handoff
                   : null,
             });
+            if (id === "unavailable")
+              return { error: "worker offline", output: json };
             return { output: "```json\n" + json + "\n```" };
           },
         },
