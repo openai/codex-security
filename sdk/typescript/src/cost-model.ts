@@ -67,6 +67,10 @@ const gpt56Sol = directRate(
   [10_000, 1_000, 12_500, 45_000],
   "https://developers.openai.com/api/docs/models/gpt-5.6-sol",
 );
+const solRates = [
+  [2_000, 100, 2_500, 10_000],
+  [4_000, 200, 5_000, 15_000],
+] as const;
 const directPricing: Readonly<Record<string, ReturnType<typeof directRate>>> = {
   "gpt-5.5": gpt55,
   "gpt-5.5-2026-04-23": gpt55,
@@ -76,10 +80,11 @@ const directPricing: Readonly<Record<string, ReturnType<typeof directRate>>> = {
     [4_000, 400, 5_000, 15_000],
     "https://developers.openai.com/api/docs/models/gpt-6-sol",
   ),
-  "gpt-6.1-sol": directRate(
-    "2026-12-04",
-    [2_000, 100, 2_500, 10_000],
-    [4_000, 200, 5_000, 15_000],
+  "gpt-6.1-sol": directRate("2026-12-04", ...solRates),
+  "gpt-6.2-sol": directRate(
+    "2026-12-06",
+    ...solRates,
+    "https://developers.openai.com/api/docs/models/gpt-6.2-sol",
   ),
   "gpt-6-astra": directRate(
     "2026-12-04",
@@ -222,28 +227,24 @@ export function formatTokenUsage(
 ): string | null {
   const usage = tokenUsage(value);
   if (usage === null) return null;
-  const writes =
-    usage.cache_write_input_tokens_reported === false
-      ? null
-      : usage.cache_write_input_tokens;
-  const uncached =
-    writes === null
-      ? null
-      : usage.input_tokens - usage.cached_input_tokens - writes;
-  return (
-    [
-      [uncached, "uncached input"],
-      [usage.cached_input_tokens, "cache reads"],
-      [writes, "cache writes"],
-      [usage.output_tokens, "output"],
-      [usage.total_tokens, totalLabel],
-    ] as const
-  )
-    .map(
-      ([count, label]) =>
-        `${count === null ? "unavailable" : count.toLocaleString("en-US")} ${label}`,
-    )
-    .join(", ");
+  const writes = usage.cache_write_input_tokens;
+  const partialWrites = usage.cache_write_input_tokens_reported === false;
+  const format = (count: number) => count.toLocaleString("en-US");
+  const uncached = partialWrites
+    ? "unavailable"
+    : format(usage.input_tokens - usage.cached_input_tokens - writes);
+  const writeCount = partialWrites
+    ? writes > 0
+      ? `at least ${format(writes)}`
+      : "unavailable"
+    : format(writes);
+  return [
+    `${uncached} uncached input`,
+    `${format(usage.cached_input_tokens)} cache reads`,
+    `${writeCount} cache writes`,
+    `${format(usage.output_tokens)} output`,
+    `${format(usage.total_tokens)} ${totalLabel}`,
+  ].join(", ");
 }
 
 export function formatScanCostTokens(cost: Readonly<ScanCost>): string {
@@ -260,6 +261,17 @@ export function formatScanCost(cost: Readonly<ScanCost>): string {
   return formatScanCosts([cost]);
 }
 
+export function sumScanCostRanges(costs: readonly Readonly<ScanCost>[]) {
+  let min = 0;
+  let max: number | null = 0;
+  for (const cost of costs) {
+    const range = cost.estimatedUsdRange;
+    min += range?.min ?? cost.estimatedUsd;
+    max = max === null || range?.max == null ? null : max + range.max;
+  }
+  return { context: "unknown" as const, min, max };
+}
+
 export function formatScanCosts(costs: readonly Readonly<ScanCost>[]): string {
   const cacheWrites = costs.some(
     (cost) => cost.cacheWriteInputTokensReported === false,
@@ -273,13 +285,7 @@ export function formatScanCosts(costs: readonly Readonly<ScanCost>[]): string {
       : "legacy estimate, context unknown";
     return `${formatUsd(baseline)} (${label}${cacheWrites})`;
   }
-  const minimum = costs.reduce(
-    (sum, cost) => sum + cost.estimatedUsdRange!.min,
-    0,
-  );
-  const maximum = costs.some((cost) => cost.estimatedUsdRange!.max === null)
-    ? null
-    : costs.reduce((sum, cost) => sum + cost.estimatedUsdRange!.max!, 0);
+  const { min: minimum, max: maximum } = sumScanCostRanges(costs);
   if (maximum === null) {
     return `at least ${formatUsd(minimum)} (standard, upper estimate unavailable${cacheWrites})`;
   }

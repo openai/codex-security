@@ -1,6 +1,10 @@
 import { readFileSync } from "node:fs";
 import { Ajv } from "ajv";
-import { extractTriageResult } from "../../assertions/output.mts";
+import {
+  extractTriageResult,
+  fixHandoffError,
+  rankError,
+} from "../../assertions/output.mts";
 
 export { extractTriageResult };
 
@@ -33,6 +37,26 @@ export function parseCaseOutcome(output: unknown, expectedInputId: string) {
   if (!validate(result)) {
     throw new Error(
       `Invalid triage result: ${ajv.errorsText(validate.errors)}`,
+    );
+  }
+  const error = fixHandoffError(finding) ?? rankError(finding);
+  if (error) throw new Error(`Invalid triage result: ${error}`);
+  if (
+    finding.verdict === "confirmed" &&
+    finding.boundary_assessment?.boundary_crossed !== true
+  ) {
+    throw new Error(
+      "Invalid triage result: confirmed requires boundary_crossed to be true",
+    );
+  }
+
+  // SastBench grades one finding, so any populated queue starts and ends at 1.
+  if (
+    finding.verdict !== "not_actionable" &&
+    finding.exploitability_stack_rank!.rank !== 1
+  ) {
+    throw new Error(
+      `Invalid triage result: expected rank 1 in the ${finding.verdict} queue`,
     );
   }
   return { verdict: finding.verdict, result };
