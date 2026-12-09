@@ -1,3 +1,5 @@
+import { feedbackServer } from "./support/feedback-server.js";
+import { writeSessionEvents } from "./support/usage-rollout.js";
 import { Database } from "bun:sqlite";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
@@ -44,6 +46,14 @@ test("selects the latest start in this repository to the microsecond, unless a p
     await mkdir(directory, { mode: 0o700 });
     const scan = await workbench(scanRegistrationArguments(target, directory));
     const id = scan["scanId"] as string;
+    if (name === "latest")
+      await workbench([
+        "set-scan-thread",
+        "--scan-id",
+        id,
+        "--thread-id",
+        "worker",
+      ]);
     using db = new Database(join(state, "workbench.sqlite3"));
     db.query("UPDATE scans SET started_at = ?, status = ? WHERE id = ?").run(
       startedAt,
@@ -70,24 +80,40 @@ test("selects the latest start in this repository to the microsecond, unless a p
     "2026-01-02T00:00:00Z",
     "running",
   );
+  const server = feedbackServer(root.path);
+  await writeSessionEvents(server.home, "worker");
   const deps = dependencies({
     currentDirectory: repository,
+    environment: server.environment,
     onWorkbench: (args) => workbench(args),
   });
-  const recent = await run([...reason, "--include-logs"], deps);
+  deps.sendFeedback = server.send;
+  const recent = await run(
+    ["--reason", "  Scan stopped  ", "--include-logs"],
+    deps,
+  );
   expect(recent.code, recent.stderr).toBe(0);
   expect(JSON.parse(recent.stdout)).toEqual({
-    feedbackId: "report",
+    feedbackId: "feedback-1",
     scanId: latest,
     includedLogs: true,
   });
+  const { params, logs } = await server.receipt();
+  expect(params).toMatchObject({
+    reason: "Scan stopped",
+    tags: { codex_security_scan_id: latest },
+  });
+  expect(logs).toMatchObject([
+    { scanId: latest, sessions: [{ threadId: "worker" }] },
+  ]);
   const named = await run([older.slice(0, -1), ...reason], deps);
   expect(named.code, named.stderr).toBe(0);
   expect(JSON.parse(named.stdout)).toEqual({
-    feedbackId: "report",
+    feedbackId: "feedback-1",
     scanId: older,
     includedLogs: false,
   });
+  expect((await server.receipt()).logs).toEqual([]);
 });
 
 test("preserves the first exact start-time tie across offsets and sub-microsecond precision", async () => {
