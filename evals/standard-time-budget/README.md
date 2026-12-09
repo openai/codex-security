@@ -93,11 +93,11 @@ under the same spending cap. This optional step only assigns work. It makes
 no model calls and leaves the time-budget experiment unchanged.
 
 Freeze one pool per matched revision before grading. Assign each review unit
-an opaque ID and record all four first-pass labels. Review unit and attempt
-IDs must be unique even after trimming surrounding whitespace. Use the
-exact planned unit ID when recording charges. Include units from scans
-rated low risk even if they produced no findings. Pick a unique seed per pair
-in advance and retain it with the inputs so the plan can be replayed.
+an opaque ID and record all four first-pass labels. Review unit IDs must
+be unique after trimming. Record charges against the exact planned unit ID.
+Attempt IDs must be unique and free of surrounding whitespace. Include units
+from scans rated low risk even if they produced no findings. Pick a unique seed
+per pair in advance and retain it with the inputs so the plan can be replayed.
 
 Run this synthetic example from the repository root with Node 22.18 or later.
 

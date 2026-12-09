@@ -66,8 +66,18 @@ test("missing audit and unpriced retry leave the comparison unknown", () => {
 });
 
 test("reject replayed charges, unplanned work and invalid amounts", () => {
+  assert.throws(
+    () =>
+      compareFollowUpSpend(
+        { ...plan, targeted: [...plan.targeted, plan.targeted[0]] },
+        attempts,
+      ),
+    /Duplicate follow-up unit/,
+  );
   for (const change of [
     { attemptId: attempts[0].attemptId },
+    { attemptId: attempts[0].attemptId + " " },
+    { attemptId: " extra" },
     { attemptId: "" },
     { id: "other" },
     { cost: -1 },
@@ -92,17 +102,4 @@ test("known charges can prove an overrun despite an unpriced attempt", () => {
   assert.equal(result.targeted.overBudget, true);
   assert.equal(result.targeted.totalCost, null);
   assert.equal(result.equalSpend, null);
-});
-
-test("a padded replay cannot make unequal charges look equal", () => {
-  const charges = attempts.map((attempt) => ({
-    ...attempt,
-    cost: attempt.arm === "random" && attempt.id === "review" ? 10 : 5,
-  }));
-  assert.equal(compareFollowUpSpend(plan, charges).equalSpend, false);
-  const replay = { ...charges[1], attemptId: charges[1].attemptId + " " };
-  assert.throws(
-    () => compareFollowUpSpend(plan, [...charges, replay]),
-    /unique ID/,
-  );
 });
