@@ -82,6 +82,7 @@ NODE
   const ca = join(root, 'runner ca.pem');
   process.env.NPM_CONFIG_USERCONFIG = userConfig;
   process.env.NODE_EXTRA_CA_CERTS = ca;
+  process.env.NODE_AUTH_TOKEN = process.env.NPM_TOKEN = 'synthetic-ambient-token';
   const install = () => setupRuntime({actionRoot:fileURLToPath(new URL('../', import.meta.url)), tempRoot:root, repository, provider:'openrouter', model:'example/model', useRunnerNpmConfig});
   if (useRunnerNpmConfig) {
     await writeFile(ca, '');
@@ -96,11 +97,13 @@ NODE
   assert.ok(invocation.args.includes('--ignore-scripts'));
   assert.ok(invocation.args.includes('--include=optional'));
   assert.equal(invocation.args.includes('--registry=https://registry.npmjs.org/'), !useRunnerNpmConfig);
-  assert.equal(invocation.args.includes(`--userconfig=${userConfig}`), useRunnerNpmConfig);
+  assert.ok(invocation.args.includes(`--userconfig=${useRunnerNpmConfig ? userConfig : '/dev/null'}`));
   assert.equal(invocation.env.NODE_EXTRA_CA_CERTS, useRunnerNpmConfig ? ca : undefined);
   assert.equal(invocation.env.PATH, `${join(runtime.root, 'bin')}:${captured}`);
   assert.equal(invocation.env.RUNNER_TRACKING_ID, 'synthetic-first-job');
   assert.equal(invocation.env.LD_LIBRARY_PATH, libraryPath);
+  assert.equal(invocation.env.NODE_AUTH_TOKEN, undefined);
+  assert.equal(invocation.env.NPM_TOKEN, undefined);
   assert.equal(invocation.env.OPENAI_API_KEY, undefined);
   assert.equal(invocation.env.ACTIONS_RUNTIME_TOKEN, undefined);
   const credentials = scanCredentials('openai', {OPENAI_API_KEY:'synthetic-scan-key'});
@@ -114,18 +117,19 @@ NODE
   process.env.RUNNER_TRACKING_ID = 'synthetic-later-job';
   process.env.LD_LIBRARY_PATH = '/synthetic-later-library';
   const scanEnv = runtimeEnvironment(runtime, credentials);
-  for (const env of [sandboxInvocation.env, scanEnv]) {
-    assert.equal(env.NPM_CONFIG_USERCONFIG, undefined);
-    assert.equal(env.NODE_EXTRA_CA_CERTS, undefined);
-  }
   assert.equal(scanEnv.PYTHON, 'python3');
   assert.equal(scanEnv.CODEX_MCP_NODE_PATH, join(runtime.root, 'bin', 'node'));
   assert.equal(scanEnv.RUNNER_TRACKING_ID, 'synthetic-first-job');
   assert.equal(scanEnv.LD_LIBRARY_PATH, libraryPath);
-  const child = await runProcess(join(runtime.root, 'bin', 'node'), ['-e', 'console.log(process.env.RUNNER_TRACKING_ID)'],
+  const child = await runProcess(join(runtime.root, 'bin', 'node'), ['-e', 'console.log(JSON.stringify(process.env))'],
     {cwd:root, env:{...scanEnv, RUNNER_TRACKING_ID:undefined}});
   assert.equal(child.exitCode, 0, child.stderr);
-  assert.equal(child.stdout.trim(), 'synthetic-first-job');
+  const childEnv = JSON.parse(child.stdout);
+  assert.equal(childEnv.RUNNER_TRACKING_ID, 'synthetic-first-job');
+  for (const env of [sandboxInvocation.env, childEnv]) {
+    for (const key of ['NPM_CONFIG_USERCONFIG', 'NODE_EXTRA_CA_CERTS', 'NODE_AUTH_TOKEN', 'NPM_TOKEN'])
+      assert.equal(env[key], undefined, key);
+  }
   await cleanupRuntime(runtime.root, root);
 });
 
@@ -301,7 +305,7 @@ const paths = {root:'/private', home:'/private/home', codexHome:'/private/codex'
 
 test('installer and scanner exclude inherited credentials and unsafe configuration', t => {
   const untrusted = ['INPUT_GITHUB_TOKEN','GITHUB_TOKEN','ACTIONS_RUNTIME_TOKEN','GITHUB_OUTPUT','NODE_OPTIONS',
-    'PYTHONPATH','NPM_CONFIG_REGISTRY','NPM_TOKEN','AWS_SECRET_ACCESS_KEY','CODEX_CLI_PATH','CODEX_MCP_NODE_PATH','OPENAI_BASE_URL','HTTPS_PROXY'];
+    'PYTHONPATH','NPM_CONFIG_REGISTRY','AWS_SECRET_ACCESS_KEY','CODEX_CLI_PATH','CODEX_MCP_NODE_PATH','OPENAI_BASE_URL','HTTPS_PROXY'];
   preserveEnvironment(t);
   for (const name of untrusted) process.env[name] = 'untrusted';
   process.env.OPENAI_API_KEY = 'untrusted';

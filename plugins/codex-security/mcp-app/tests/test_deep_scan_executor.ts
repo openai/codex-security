@@ -1,4 +1,3 @@
-import { importSource } from "./import-module.ts";
 import {
   CodexSdkWorkerExecutor,
   resolveCodexPath,
@@ -988,15 +987,6 @@ async function testReportOnlyComparison() {
 }
 
 async function testOpenAiCredentialsReachWorker() {
-  const { runtimeEnvironment: actionScanEnvironment } = await importSource(
-    "../../../github-action/src/runtime.ts",
-    {
-      // The scan environment factory doesn't use the installer's tool resolver.
-      alias: {
-        "@actions/io": "data:text/javascript,export const which = undefined",
-      },
-    },
-  );
   const noAccount = { account: null, requiresOpenaiAuth: true };
   let virtualenv: string | undefined;
   if (process.platform !== "win32") {
@@ -1081,12 +1071,7 @@ async function testOpenAiCredentialsReachWorker() {
       fixture.root,
       entry.nativeProvider === "openai" ? virtualenv : undefined,
     );
-    const installerFiles = {
-      NPM_CONFIG_USERCONFIG: path.join(fixture.root, ".npmrc"),
-      NODE_EXTRA_CA_CERTS: path.join(fixture.root, "registry-ca.pem"),
-    };
     const previousEnvironment = [
-      ...Object.keys(installerFiles),
       "OPENAI_API_KEY",
       "CODEX_API_KEY",
       "OPENAI_FEDERATION_RULE_ID",
@@ -1098,15 +1083,6 @@ async function testOpenAiCredentialsReachWorker() {
     ].map((name) => [name, process.env[name]] as const);
     const originalSpawn = childProcess.spawn;
     try {
-      Object.assign(process.env, installerFiles);
-      const scan = actionScanEnvironment({
-        root: fixture.root,
-        home: runtimeEnvironment.HOME,
-        codexHome,
-        stateDirectory: runtimeEnvironment.CODEX_SECURITY_STATE_DIR,
-      });
-      for (const name of Object.keys(installerFiles))
-        restoreEnv(name, scan[name]);
       restoreEnv("OPENAI_API_KEY", entry.openai);
       restoreEnv("CODEX_API_KEY", entry.codex);
       restoreEnv("OPENAI_FEDERATION_RULE_ID", undefined);
@@ -1216,7 +1192,6 @@ env_key = "CODEX_API_KEY"
         assert.equal(invocation.codexHome, codexHome);
         assertFlagPair(invocation.argv, "--model", "gpt-6.1-sol");
         assert.deepEqual(invocation.runtimeEnvironment, runtimeEnvironment);
-        assert.deepEqual(invocation.installerEnvironment, {});
         if (entry.nativeProvider === "openai" && virtualenv !== undefined) {
           assert.equal(invocation.pythonPrefix, virtualenv);
           assert.equal(

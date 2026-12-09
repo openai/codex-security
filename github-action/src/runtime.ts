@@ -254,18 +254,17 @@ export async function setupRuntime(options: RuntimeOptions): Promise<Runtime> {
     const destination = join(root, 'install');
     await copyFile(packagePath, join(destination, 'package.json'));
     await writeFile(join(destination, 'package-lock.json'), lockBytes, { mode: 0o600, flag: 'wx' });
-    const args = ['ci', '--ignore-scripts', '--include=optional', '--no-audit', '--no-fund', '--loglevel=error'];
-    let userConfig = options.useRunnerNpmConfig ? await runnerConfigurationFile('NPM_CONFIG_USERCONFIG') : undefined;
-    if (!userConfig) {
-      userConfig = join(root, 'npm-user.conf');
-      await writeFile(userConfig, '', { mode: 0o600, flag: 'wx' });
-      args.push(`--registry=${REGISTRY}`);
-    }
+    const [userConfig, caCerts] = options.useRunnerNpmConfig
+      ? await Promise.all([runnerConfigurationFile('NPM_CONFIG_USERCONFIG'), runnerConfigurationFile('NODE_EXTRA_CA_CERTS')])
+      : [];
     const globalConfig = join(root, 'npm-global.conf');
     await writeFile(globalConfig, '', { mode: 0o600, flag: 'wx' });
-    args.push(`--userconfig=${userConfig}`, `--globalconfig=${globalConfig}`, `--cache=${join(root, 'npm-cache')}`);
-    const caCerts = options.useRunnerNpmConfig ? await runnerConfigurationFile('NODE_EXTRA_CA_CERTS') : undefined;
-    const install = await runProcess(npmPath, args, { cwd: destination, env: {...env, NODE_EXTRA_CA_CERTS: caCerts}, timeoutMs: 10 * 60 * 1000, log: options.log });
+    const args = ['ci', '--ignore-scripts', '--include=optional', '--no-audit', '--no-fund', '--loglevel=error',
+      `--userconfig=${userConfig ?? '/dev/null'}`, `--globalconfig=${globalConfig}`, `--cache=${join(root, 'npm-cache')}`];
+    if (!userConfig) args.push(`--registry=${REGISTRY}`);
+    const install = await runProcess(npmPath, args, {
+      cwd: destination, env: {...env, NODE_EXTRA_CA_CERTS: caCerts}, timeoutMs: 10 * 60 * 1000, log: options.log,
+    });
     if (install.exitCode !== 0 || install.timedOut || install.interrupted) {
       // npm can write lockfile diagnostics to stdout.
       const details = safeLogLines([install.stderr, install.stdout].join('\n')).join('\n');
