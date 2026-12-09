@@ -456,20 +456,26 @@ describe("multiscan", () => {
     const { summary } = await bulk();
     const ledger = summary.resultsPath;
     const valid = await readFile(ledger, "utf8");
+    const receipt = JSON.parse(valid);
+    const pending = JSON.stringify({ ...receipt, status: "pending" });
     const damaged = [
       "{",
       "null",
       '{"id":42,"attempt":1}',
       '{"id":"unknown","attempt":1}',
-      JSON.stringify({
-        ...JSON.parse(valid),
-        attempt: "1/../../../../other-scan",
-        outputDir: join(paths.root, "other-scan"),
-        cleanupPending: "recovery-checkout",
-      }),
-      ...[undefined, "1", 0, 1.5, 2 ** 53].map((attempt) =>
-        JSON.stringify({ id: "repo", attempt }),
-      ),
+      pending,
+      ...[
+        {
+          attempt: "1/../../../../other-scan",
+          cleanupPending: "recovery-checkout",
+        },
+        { outputDir: undefined },
+        { outputDir: join(paths.output, "artifacts", "repo", "attempt-2") },
+        { cleanupPending: "typo" },
+        { checkoutOccupied: "false" },
+        { knowledgeBaseFailure: true },
+        ...[undefined, "1", 0, 1.5, 2 ** 53].map((attempt) => ({ attempt })),
+      ].map((fields) => JSON.stringify({ ...receipt, ...fields })),
     ];
     const verify = async (line: string, recover: boolean) => {
       const prefix = Buffer.from(valid + "\n" + line + "\n");
@@ -485,6 +491,7 @@ describe("multiscan", () => {
       expect(await backupFiles(ledger)).toEqual([]);
     };
     await verify("{", false);
+    await verify(pending, false);
     for (const line of damaged) await verify(line, true);
     expect(run).toHaveBeenCalledTimes(1);
   });
@@ -612,7 +619,12 @@ describe("multiscan", () => {
       JSON.stringify({ version: 2, tasks }),
     );
     const tail = '{"id":"failed","status":';
-    const receipt = { ...tasks[0], status: "failed", attempt: 1 };
+    const receipt = {
+      ...tasks[0],
+      status: "failed",
+      attempt: 1,
+      outputDir: join(paths.output, "artifacts", "failed", "attempt-1"),
+    };
     const ledger = join(paths.output, "results.jsonl");
     await writeFile(ledger, JSON.stringify(receipt) + "\n" + tail);
     const run = mock(completeRun);
@@ -809,32 +821,28 @@ describe("multiscan", () => {
     },
   );
 
-  test.each(["high", "low"] as const)(
-    "recovery applies the campaign severity policy to %s findings and retains the outcome",
+  test.each(["high", "critical"] as const)(
+    "recovery applies the %s threshold to a sealed high finding despite a stale receipt flag",
     async (severity) => {
       const { paths } = await repositoryFixture("policy-recovery", "repo");
-      const configured = options(paths, client(rejecting("Interrupted scan")), {
-        maxAttempts: 1,
+      const run = mock<SecurityClient["run"]>(async (_checkout, scan = {}) => {
+        const result = await completedScan(scan.outputDir!);
+        result.manifest.scan.status = "failed";
+        return Object.assign(result, { cost });
+      });
+      const configured = options(paths, client(run), {
+        maxTotalCostUsd: cost.estimatedUsd,
         scanPrompt: "Shared scan instructions.",
-        scanOptionsByMode: { standard: { failureSeverity: "high" } },
+        scanOptionsByMode: { standard: { failureSeverity: severity } },
       });
-      await runMultiscan(configured);
-      await mkdir(join(paths.output, "artifacts", "repo", "attempt-1"), {
-        recursive: true,
-      });
+      const { resultsPath } = await runMultiscan(configured);
+      expect((await results(resultsPath))[1]?.["reservationDenied"]).toBe(true);
       const result = await runMultiscan({
         ...configured,
         recoverScan: async (scanDir, prompts) => {
           expect(prompts.scanPrompt).toBe("Shared scan instructions.");
           await completedScan(scanDir);
-          const recovered = fakeResult([severity]);
-          return {
-            manifest: recovered.manifest,
-            review: recovered.review,
-            mode: recovered.mode,
-            cost: recovered.cost,
-            findings: recovered.findings,
-          };
+          return fakeResult(["high"]);
         },
       });
       expect(result).toMatchObject({
@@ -842,15 +850,22 @@ describe("multiscan", () => {
         failed: 0,
         policyFailed: severity === "high",
       });
-      expect((await results(result.resultsPath)).at(-1)).toMatchObject({
+      const receipt = (await results(resultsPath)).at(-1);
+      expect(receipt).toMatchObject({
         attempt: 1,
         policyFailed: severity === "high",
       });
+      await appendFile(
+        resultsPath,
+        JSON.stringify({ ...receipt, policyFailed: !result.policyFailed }) +
+          "\n",
+      );
       expect(await runMultiscan(configured)).toMatchObject({
         completed: 1,
         skipped: 1,
         policyFailed: severity === "high",
       });
+      expect(run).toHaveBeenCalledTimes(1);
     },
   );
 

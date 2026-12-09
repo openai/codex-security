@@ -25,7 +25,11 @@ import type { CodexSecurity, ScanOptions } from "./api.js";
 import type { CodexSecurityConfig, JsonObject } from "./config.js";
 import { ContractSchemaError, loadContract, readScanFile } from "./contract.js";
 import type { ScanCost, ScanUsageMeasurement } from "./cost.js";
-import { BatchCostPool, batchScanBudget } from "./batch-cost.js";
+import {
+  BatchCostPool,
+  batchScanBudget,
+  ReservationDeniedError,
+} from "./batch-cost.js";
 import { deepScanOptions } from "./deep-config.js";
 import { readThreatModelPath } from "./artifact-export.js";
 import {
@@ -66,7 +70,6 @@ import {
 
 const execFile = promisify(execFileCallback);
 const CHECKOUT_MARKER = ".git/codex-security-campaign-attempt";
-const REQUIRED_ARTIFACTS = ["scan-manifest.json", "findings.json", "report.md"];
 const LOCK_LEASE_MS = 30_000;
 const LOCK_HEARTBEAT_MS = 5_000;
 const WINDOWS_DEVICE_PATH_NAME =
@@ -91,6 +94,7 @@ interface MultiscanReceipt extends MultiscanTask {
   policyFailed?: boolean;
   knowledgeBaseFailure?: true;
   checkoutOccupied?: true;
+  reservationDenied?: true;
   cleanupPending?: "checkout" | "recovery-checkout";
 }
 
@@ -350,17 +354,7 @@ async function runCampaign(
       knowledgeByMode[mode] = { failure: { error } };
     }
   }
-  await ensureManifest(
-    join(output, "manifest.json"),
-    tasks,
-    options,
-    knowledgeByMode,
-  );
-  const receipts = await readReceipts(
-    ledger,
-    new Set(tasks.map((task) => task.id.toLowerCase())),
-    options.recoverScan !== undefined,
-  );
+  const receipts = await loadCampaign(ledger, tasks, options, knowledgeByMode);
   const pending: MultiscanTask[] = [];
   const rejectedCompleted = new Set<string>();
   let completed = 0;
@@ -409,23 +403,17 @@ async function runCampaign(
     const selectedOutputMatches =
       receipt.outputDir === artifactOutput ||
       receipt.outputDir === selectedArtifactOutput;
-    const artifactsPresent =
-      selectedOutputMatches && (await hasArtifacts(artifactOutput));
-    if (
-      completedReceipt &&
-      selectedOutputMatches &&
-      (!(await hasCompletedContract(
+    if (completedReceipt && selectedOutputMatches) {
+      const findings = await loadCompletedFindings(
         artifactOutput,
         await resumePluginRoot(),
         options.signal,
-      )) ||
-        !artifactsPresent)
-    ) {
-      rejectedCompleted.add(artifactOutput);
-      pending.push(task);
-      continue;
-    }
-    if (artifactsPresent) {
+      );
+      if (!findings) {
+        rejectedCompleted.add(artifactOutput);
+        pending.push(task);
+        continue;
+      }
       if (receipt.status === "completed") {
         try {
           if (receipt.cleanupPending === "checkout") {
@@ -460,11 +448,13 @@ async function runCampaign(
           });
         }
       }
-      if (completedReceipt) {
-        policyFailed ||= receipt.policyFailed === true;
-        completed += 1;
-        continue;
-      }
+      policyFailed ||=
+        failsSeverityPolicy(
+          findings,
+          options.scanOptionsByMode?.[task.mode]?.failureSeverity,
+        ) === true;
+      completed += 1;
+      continue;
     }
     pending.push(task);
   }
@@ -513,7 +503,7 @@ async function runCampaign(
           );
         return ++maxAttempt;
       };
-      let recoveryAttempt = history?.scan?.attempt ?? 0;
+      let recoveryAttempt = history?.scan?.attempt ?? 1;
       const artifactRoot = join(output, "artifacts", task.id);
       if (options.recoverScan !== undefined) {
         await ensureOutputDirectory(artifactRoot);
@@ -540,6 +530,7 @@ async function runCampaign(
         let attemptPolicyFailed: boolean | undefined;
         let cost: Readonly<ScanCost> | null = null;
         let measurement: Readonly<ScanUsageMeasurement> | null = null;
+        let reservationDenied: true | undefined;
         let reservation: ReturnType<BatchCostPool["reserve"]> | undefined;
         let savedUsage: JsonObject | undefined;
         const observers: Pick<ScanOptions, "onMeasurement" | "onTelemetry"> = {
@@ -724,12 +715,10 @@ async function runCampaign(
           cost = result.cost;
           if (!result.alreadyCompleted) reservation?.record(cost);
           savedUsage = result.usage;
-          const failureSeverity = scanSettings?.failureSeverity;
-          if (failureSeverity !== undefined) {
-            attemptPolicyFailed = result.findings.findings.some((finding) =>
-              meetsSeverity(finding, failureSeverity),
-            );
-          }
+          attemptPolicyFailed = failsSeverityPolicy(
+            result.findings,
+            scanSettings?.failureSeverity,
+          );
           if (result.manifest.scan.status !== "completed")
             throw new Error(`Multiscan scan ${result.manifest.scan.status}.`);
         } catch (error) {
@@ -737,7 +726,7 @@ async function runCampaign(
           // Recovery retains its resumable attempt and checkout; SDK telemetry records cancellation.
           if (options.signal?.aborted && options.recoverScan !== undefined)
             options.signal.throwIfAborted();
-          if (pool && !reservation) exhaustedBudget = true;
+          if (error instanceof ReservationDeniedError) reservationDenied = true;
           if (error instanceof ScanCostLimitExceededError) {
             cost = error.cost;
             reservation?.record(cost);
@@ -787,6 +776,7 @@ async function runCampaign(
               : {}),
           ...(knowledgeBaseFailure ? { knowledgeBaseFailure: true } : {}),
           ...(checkoutOccupied ? { checkoutOccupied: true } : {}),
+          reservationDenied,
           ...(runWarnings.length === 0 ? {} : { warnings: runWarnings }),
           policyFailed: attemptPolicyFailed,
         };
@@ -815,6 +805,7 @@ async function runCampaign(
         }
         if (
           exhaustedBudget ||
+          reservationDenied ||
           attemptedResume ||
           requiresRecovery ||
           checkoutOccupied
@@ -1220,55 +1211,99 @@ async function ensureManifest(
   }
 }
 
-async function readReceipts(
+async function loadCampaign(
   path: string,
-  campaignIds: ReadonlySet<string>,
-  preserveInterrupted = false,
+  tasks: MultiscanTask[],
+  options: MultiscanOptions,
+  knowledgeByMode: MultiscanKnowledge,
 ): Promise<Map<string, MultiscanHistory>> {
-  let contents: Buffer;
-  try {
-    contents = await readFile(path);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return new Map();
-    throw error;
-  }
+  const campaignIds = new Map(tasks.map(({ id }) => [id.toLowerCase(), id]));
+  const contents =
+    (await readFile(path).catch(undefinedIfMissingFile)) ?? Buffer.alloc(0);
   const end = contents.lastIndexOf(10) + 1;
-  const lines = contents.subarray(0, end).toString("utf8").split("\n");
+  const lines = contents.subarray(0, end).toString("utf8").split(/\r?\n/u);
   const receipts = new Map<string, MultiscanHistory>();
   for (const [index, line] of lines.entries()) {
     if (!line) continue;
     let saved;
+    let id: string;
+    let previous: MultiscanHistory | undefined;
+    let preScan: boolean;
     try {
       saved = JSON.parse(line);
       if (typeof saved?.id !== "string")
         throw new Error("Expected a receipt with a string id");
-      if (!campaignIds.has(saved.id.toLowerCase()))
-        throw new Error("Receipt task id is absent from the campaign manifest");
-      if (!Number.isSafeInteger(saved.attempt) || saved.attempt < 1)
+      id = saved.id.toLowerCase();
+      if (!campaignIds.has(id))
+        throw new Error(
+          "Receipt task id is absent from the requested inventory. If the campaign manifest does not match this inventory, retry with the original inventory",
+        );
+      previous = receipts.get(id);
+      if (saved.status === "completed_with_incomplete_coverage")
+        saved.status = "completed";
+      // Older budget denials lacked a marker and could record attempt zero.
+      preScan =
+        saved.status === "failed" &&
+        (saved.knowledgeBaseFailure ||
+          saved.checkoutOccupied ||
+          (saved.reservationDenied ??
+            saved.error === BatchCostPool.exhaustedMessage));
+      const minimum = preScan && previous && !previous.scan ? 0 : 1;
+      if (!Number.isSafeInteger(saved.attempt) || saved.attempt < minimum)
         throw new Error("Expected a positive integer receipt attempt");
+      if (saved.status !== "completed" && saved.status !== "failed")
+        throw new Error("Expected a completed or failed receipt status");
+      const taskId = campaignIds.get(id)!;
+      const suffix = join("artifacts", taskId, `attempt-${saved.attempt}`);
+      if (
+        typeof saved.outputDir !== "string" ||
+        !isAbsolute(saved.outputDir) ||
+        saved.outputDir.includes("\0") ||
+        !saved.outputDir.endsWith(sep + suffix)
+      )
+        throw new Error(
+          "Expected outputDir to match the receipt task and attempt",
+        );
+      if (
+        saved.cleanupPending !== undefined &&
+        !["checkout", "recovery-checkout"].includes(saved.cleanupPending)
+      )
+        throw new Error(
+          "Expected cleanupPending to be checkout or recovery-checkout",
+        );
+      for (const flag of [
+        "knowledgeBaseFailure",
+        "checkoutOccupied",
+        "reservationDenied",
+      ]) {
+        if (saved[flag] !== undefined && typeof saved[flag] !== "boolean")
+          throw new Error(`Expected a boolean ${flag}`);
+        if (saved[flag] && saved.status !== "failed")
+          throw new Error(`Expected failed status with ${flag}`);
+      }
+      saved.warnings = Array.isArray(saved.warnings)
+        ? saved.warnings.filter((w: unknown) => typeof w === "string")
+        : undefined;
     } catch (cause) {
       throw new Error(
         `${path}:${index + 1}: ${errorMessage(cause)}. Restore a complete ledger backup that includes every committed attempt, or start a separate campaign in a new --output-dir.`,
         { cause },
       );
     }
-    if (saved.status === "completed_with_incomplete_coverage")
-      saved.status = "completed";
-    const receipt = saved as MultiscanReceipt;
-    const id = receipt.id.toLowerCase();
-    const previous = receipts.get(id);
     receipts.set(id, {
-      maxAttempt: Math.max(previous?.maxAttempt ?? 0, receipt.attempt),
-      // Pre-scan failures reserve an attempt but leave the last scan recoverable.
-      scan:
-        receipt.knowledgeBaseFailure || receipt.checkoutOccupied
-          ? previous?.scan
-          : receipt,
+      maxAttempt: Math.max(previous?.maxAttempt ?? 0, saved.attempt),
+      scan: preScan ? previous?.scan : saved,
     });
   }
-  if (contents.at(-1) !== 10) {
+  await ensureManifest(
+    join(dirname(path), "manifest.json"),
+    tasks,
+    options,
+    knowledgeByMode,
+  );
+  if (end < contents.length) {
     const partial = contents.subarray(end);
-    if (preserveInterrupted) {
+    if (options.recoverScan !== undefined) {
       await writeFile(`${path}.interrupted-${randomUUID()}`, partial, {
         flag: "wx",
         mode: 0o600,
@@ -1279,31 +1314,28 @@ async function readReceipts(
   return receipts;
 }
 
-async function hasArtifacts(path: string): Promise<boolean> {
-  try {
-    if (!(await lstat(path)).isDirectory()) return false;
-    for (const artifact of REQUIRED_ARTIFACTS) {
-      if (!(await lstat(join(path, artifact))).isFile()) return false;
-    }
-    return true;
-  } catch {
-    return false;
-  }
+function failsSeverityPolicy(
+  findings: ScanResult["findings"],
+  threshold: ScanSettings["failureSeverity"],
+) {
+  if (threshold === undefined) return;
+  return findings.findings.some((finding) => meetsSeverity(finding, threshold));
 }
 
-async function hasCompletedContract(
+async function loadCompletedFindings(
   path: string,
   pluginRoot: string,
   signal?: AbortSignal,
-): Promise<boolean> {
+) {
   try {
     signal?.throwIfAborted();
     const contract = await loadContract(path, { pluginRoot, signal });
-    return contract.manifest.scan.status === "completed";
+    if (contract.manifest.scan.status !== "completed") return;
+    if ((await lstat(join(path, "report.md"))).isFile())
+      return contract.findings;
   } catch (error) {
     signal?.throwIfAborted();
     if (error instanceof ContractSchemaError) throw error;
-    return false;
   }
 }
 

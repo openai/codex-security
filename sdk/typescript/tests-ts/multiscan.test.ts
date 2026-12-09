@@ -635,6 +635,12 @@ second,${source.path},${source.revision}
       ["completed", warnings[0]],
       ["completed", warnings[1]],
     ]);
+    const [receipt] = await results(initial.resultsPath);
+    await writeFile(
+      initial.resultsPath,
+      JSON.stringify({ ...receipt, warnings: { length: 1 } }) + "\n",
+    );
+    expect((await runMultiscan(configured)).warnings).toBeUndefined();
     expect(run).toHaveBeenCalledTimes(1);
   });
 
@@ -815,6 +821,18 @@ second,${source.path},${source.revision}
     expect(scan).not.toHaveBeenCalled();
 
     await writeFile(document, "Architecture");
+    const ledger = join(paths.output, "results.jsonl");
+    const [failed] = await results(ledger);
+    const preflight = {
+      ...failed,
+      attempt: 0,
+      outputDir: join(paths.output, "artifacts", "repo", "attempt-0"),
+    };
+    const legacy = JSON.stringify(preflight) + "\n";
+    await writeFile(ledger, legacy);
+    await expect(run(knowledge)).rejects.toThrow(ledger + ":1:");
+    expect(JSON.parse(await read()).knowledgeBaseDigests.standard).toBeNull();
+    await writeFile(ledger, JSON.stringify(failed) + "\n" + legacy);
     await run(document, deployment, priorities, document);
     const bound = await read();
     {
