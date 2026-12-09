@@ -163,6 +163,7 @@ const SANDBOX_PROBE_TIMEOUT_MILLISECONDS = 10_000;
 const PLUGIN_HELPER_SECRET_ENVIRONMENT_VARIABLES = new Set([
   "OPENAI_API_KEY",
   "CODEX_API_KEY",
+  "CODEX_SECURITY_EMBEDDINGS_API_KEY",
   "OPENROUTER_API_KEY",
   "FIREWORKS_API_KEY",
   // Existing installations may still export the retired provider's key.
