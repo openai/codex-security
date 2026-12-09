@@ -121,36 +121,35 @@ export function publishGitHubRelease(env, workspace, run = runCommand) {
     "-f",
     `target_commitish=${sha}`,
   ];
-  if (
-    run("git", ["cat-file", "-e", `${sha}:.github/release.yml`], "ignore")
-      .status === 0
-  )
-    notesArgs.push("-f", "configuration_file_path=.github/release.yml");
+  const config = ".github/release.yml";
+  const summary = ".github/release-notes.md";
+  const files = output(
+    run("git", [
+      "ls-tree",
+      "--full-tree",
+      "--name-only",
+      sha,
+      "--",
+      config,
+      summary,
+    ]),
+  ).split("\n");
+  const tagged = files.includes(summary)
+    ? output(run("git", ["show", `${sha}:${summary}`]))
+    : undefined;
+  if (files.includes(config))
+    notesArgs.push("-f", `configuration_file_path=${config}`);
   if (previousTag) notesArgs.push("-f", `previous_tag_name=${previousTag}`);
   const generatedResult = run("gh", notesArgs);
   const generated = JSON.parse(output(generatedResult));
   if (typeof generated.body !== "string")
     throw new Error("Generated GitHub release notes must be a string.");
-  const notesPath = ".github/release-notes.md";
-  const tagged = run("git", ["show", `${sha}:${notesPath}`], "ignore");
-  if (
-    tagged.status !== 0 &&
-    output(run("git", ["ls-tree", "--full-tree", sha, "--", notesPath])).trim()
-  ) {
-    throw new Error(`Unable to read reviewed release notes at ${sha}.`, {
-      cause: tagged.error,
-    });
-  }
   const generatedNotes = generated.body.replace(/(?:\r?\n)+$/u, "");
   if (generatedNotes.length === 0)
     throw new Error("Generated GitHub release notes must not be empty.");
   const notes = composeReleaseNotes(
     generatedNotes,
-    resolveReleaseSummary(
-      version,
-      tagged.status === 0 ? tagged.stdout : undefined,
-      existingNotes,
-    ),
+    resolveReleaseSummary(version, tagged, existingNotes),
   );
   const notesFile = join(workspace, "published-notes.md");
   writeFileSync(notesFile, notes);
