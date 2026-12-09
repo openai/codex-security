@@ -628,6 +628,13 @@ test.each([
   ["invalid.md", new Uint8Array([0xc3, 0x28]), "not valid UTF-8"],
   ["invalid.pdf", "not PDF", "Cannot extract text from knowledge base PDF"],
   [
+    "hidden.docx",
+    docxBody(
+      "<w:p><w:r><w:rPr><w:vanish/></w:rPr><w:t>Hidden</w:t></w:r></w:p>",
+    ),
+    "no extractable text",
+  ],
+  [
     "incomplete.docx",
     zipSync({ "README.md": strToU8("not DOCX") }),
     "Cannot extract text from knowledge base DOCX",
@@ -638,7 +645,7 @@ test.each([
     "Cannot extract text from knowledge base DOCX",
   ],
 ] as const)(
-  "diagnoses malformed knowledge in %s",
+  "diagnoses unusable knowledge in %s",
   async (name, bytes, message) => {
     const path = await document(name, bytes);
     const pending = prepareKnowledgeBase([path]);

@@ -719,7 +719,14 @@ canonical paths for shared documents and prompt files.
 For DOCX files, put guidance in the main document body (`word/document.xml`).
 Extraction reads that part and preserves ordinary and positional tabs between words.
 It skips text marked as hidden directly on a run (`w:vanish`). Text hidden
-through a style can still appear in the extracted context.
+through a style can still appear in the extracted context. If no readable text
+remains, the document is rejected. Remove it from the knowledge base or make
+the intended guidance visible.
+
+If an earlier bulk scan included directly hidden text, the extracted context
+can change after upgrading even when the DOCX file is unchanged. If the saved
+manifest no longer matches, keep the original results and start a new campaign
+in a separate `--output-dir` without `--recover`.
 
 Use `--output-dir DIR` to choose where a scan saves its results. The directory
 must be empty and outside the scanned directory and enclosing Git worktree.
