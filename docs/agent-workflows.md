@@ -103,6 +103,9 @@ download another team's private output if the download checks only the
 identifier. The scan reports the complete sequence alongside the individually
 fixable findings and grades it from the member's starting access.
 
+To skip the extra review for vulnerability chains, run `cs scan . --no-chaining`.
+The scan still validates each finding and assesses its impact.
+
 Open the report at the path in the completion summary. Read the source
 locations and validation evidence for each finding. Check the
 `scan.review.excludedPaths` list in `scan-manifest.json` for additional

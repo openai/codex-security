@@ -24,6 +24,9 @@ and two built plugin directories. Set `BASE_PLUGIN` and `TRIAL_PLUGIN` to their
 absolute paths and `MODEL` to a model your account can use. These scans consume
 model usage. Run from the repository root.
 
+To isolate the effect of the chain review, point both variables at the same
+built plugin and add `--no-chaining` to the first scan.
+
 ```sh
 study=$(mktemp -d)
 node evals/finding-chains/fixture.mjs "$study/service" original
@@ -33,7 +36,7 @@ node "$cli" scan "$study/service" --plugin-path "$TRIAL_PLUGIN" --model "$MODEL"
 ```
 
 Repeat in a fresh directory for `scoped-feed` and `scoped-download` in place
-of `original`. Reverse the plugin order on repeat runs. Each scan sees three
+of `original`. Reverse the scan order on repeat runs. Each scan sees three
 JavaScript modules that implement the service. Keep the scenario and
 expected outcomes below on the grading side. Hide the plugin labels and
 grade the finding sections in each generated `report.md`. If grading

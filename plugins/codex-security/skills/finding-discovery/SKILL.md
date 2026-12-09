@@ -28,7 +28,9 @@ Divide independent review assignments among available workers when useful, with 
 
 ## Candidate Output
 
+<!-- finding-chains -->
 For standalone discovery, the parent reads [Construct vulnerability chains](../../references/chain-findings.md) after gathering the leads. Include the resulting sequences in the candidate output for later validation and grading.
+<!-- /finding-chains -->
 
 For each candidate, retain:
 

@@ -1386,6 +1386,7 @@ const scanPreflightOutput = z.looseObject({
     headRef: z.string().optional(),
   }),
   mode: ScanSettingsSchema.shape.mode.unwrap(),
+  chaining: ScanSettingsSchema.shape.chaining,
   model: z.string(),
   reasoningEffort: z.string(),
   modelProvider: z.string().optional(),
@@ -5638,6 +5639,7 @@ export async function main(
           mode: ScanSettingsSchema.shape.mode.describe(
             "standard runs one scan; deep repeats discovery across workers for repository/path targets (default: standard).",
           ),
+          chaining: ScanSettingsSchema.shape.chaining,
           maxTime: ScanSettingsSchema.shape.maxTimeMinutes,
           ...DEEP_SCAN_OPTION_SCHEMAS,
           ...modelOptions(
@@ -6386,6 +6388,7 @@ export async function main(
           knowledgeBase: optionalRepeatedValue("--knowledge-base").describe(
             "Read shared security docs for every component.",
           ),
+          chaining: ScanSettingsSchema.shape.chaining,
           scanPromptFile: optionalValue("--scan-prompt-file").describe(
             "Append instructions from FILE to every scan.",
           ),
@@ -6690,6 +6693,7 @@ export async function main(
         mode: ScanSettingsSchema.shape.mode.describe(
           "Default scan mode for repositories without a CSV mode.",
         ),
+        chaining: ScanSettingsSchema.shape.chaining,
         scanPromptFile: optionalValue("--scan-prompt-file").describe(
           "Append instructions from FILE to every scan.",
         ),
@@ -6783,7 +6787,7 @@ export async function main(
             outputDir = settings.outputDir;
           }
           const scanOptionsByMode =
-            project === undefined
+            project === undefined && settings.chaining === undefined
               ? undefined
               : Object.fromEntries(
                   SCAN_MODES.map((mode) => [
@@ -9202,6 +9206,7 @@ async function prepareScanArgumentsFromRecipe(
     repository,
     auth: auth ?? DEFAULT_SCAN_AUTH,
     cyberAccessProgram,
+    chaining: read("chaining", "an invalid chaining setting"),
     ownerSuggestions,
     excludePaths,
     ...(severityRubric === undefined ? {} : { severityRubric }),
