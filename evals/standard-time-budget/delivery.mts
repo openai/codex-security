@@ -120,10 +120,22 @@ function summarizeArm(scores: Score[], key: "baseline" | "candidate") {
       else knownCostUsd += measurement(cost);
     }
   }
+  function recall(severity?: "critical" | "high") {
+    let expected = 0;
+    let found = 0;
+    for (const score of scores) {
+      for (const issue of score.pair.known) {
+        if (severity && issue.severity !== severity) continue;
+        expected++;
+        if (score[key].delivered.has(issue.issueId)) found++;
+      }
+    }
+    return { found, expected, recall: ratio(found, expected) };
+  }
   return {
-    overall: recall(scores, key),
-    critical: recall(scores, key, "critical"),
-    high: recall(scores, key, "high"),
+    overall: recall(),
+    critical: recall("critical"),
+    high: recall("high"),
     delivered,
     confirmed,
     precision: ratio(confirmed, delivered),
@@ -157,51 +169,11 @@ function change({ baseline, candidate }: Costs) {
     : null;
 }
 
-function recall(
-  scores: Score[],
-  key: "baseline" | "candidate",
-  severity?: "critical" | "high",
-) {
-  let expected = 0;
-  let found = 0;
-  for (const score of scores) {
-    for (const issue of score.pair.known) {
-      if (severity && issue.severity !== severity) continue;
-      expected++;
-      if (score[key].delivered.has(issue.issueId)) found++;
-    }
-  }
-  return { found, expected, recall: ratio(found, expected) };
-}
-
-function equalRevisionRecall(groups: Score[][]) {
-  function average(severity?: "critical" | "high") {
-    let revisions = 0;
-    let baseline = 0;
-    let candidate = 0;
-    for (const group of groups) {
-      const left = recall(group, "baseline", severity).recall;
-      const right = recall(group, "candidate", severity).recall;
-      if (left === null || right === null) continue;
-      revisions++;
-      baseline += left;
-      candidate += right;
-    }
-    return {
-      revisions,
-      baseline: ratio(baseline, revisions),
-      candidate: ratio(candidate, revisions),
-    };
-  }
-  return {
-    overall: average(),
-    critical: average("critical"),
-    high: average("high"),
-  };
-}
-
-function equalRevisionCost(groups: Score[][]) {
-  const revisions = groups.map((group) => {
+function equalRevisionCost(scores: Score[]) {
+  const groups = Map.groupBy(scores, ({ pair: { repository, revision } }) =>
+    JSON.stringify([repository, revision]),
+  );
+  const revisions = Array.from(groups.values(), (group) => {
     const { repository, revision } = group[0].pair;
     function meanCost(arm: keyof Costs) {
       let total = 0;
@@ -238,7 +210,7 @@ function equalRevisionCost(groups: Score[][]) {
     if (spend === null) return null;
     // Match the sum of revision means used for spend, including empty scans.
     let confirmed = 0;
-    for (const group of groups) {
+    for (const group of groups.values()) {
       const count = group.reduce((sum, score) => sum + score[arm].confirmed, 0);
       confirmed += count / group.length;
     }
@@ -274,11 +246,6 @@ export function summarizeDelivery(pairs: DeliveryPair[], deadlineMs: number) {
     seen.add(key);
     return scorePair(pair, deadlineMs);
   });
-  const revisions = Array.from(
-    Map.groupBy(scores, ({ pair }) =>
-      JSON.stringify([pair.repository, pair.revision]),
-    ).values(),
-  );
   const summarize = (group: Score[]) => ({
     pairs: group.length,
     baseline: summarizeArm(group, "baseline"),
@@ -287,8 +254,7 @@ export function summarizeDelivery(pairs: DeliveryPair[], deadlineMs: number) {
   return {
     deadlineMs,
     ...summarize(scores),
-    equalRevisionCost: equalRevisionCost(revisions),
-    equalRevisionRecall: equalRevisionRecall(revisions),
+    equalRevisionCost: equalRevisionCost(scores),
     byRepository: Object.fromEntries(
       Array.from(
         Map.groupBy(scores, (score) => score.pair.repository),
