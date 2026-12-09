@@ -3,6 +3,8 @@ import { git } from "./git-fixture.js";
 import {
   appendFile,
   mkdir,
+  open,
+  readFile,
   readdir,
   rename,
   writeFile,
@@ -431,6 +433,44 @@ test("deferred journals persist the original start once after path validation", 
     collection: { persisted: 1, writeFailures: 0 },
   });
   expect(saved.events[1]!.collection.persisted).toBe(2);
+});
+
+test("resuming a scan leaves an open binding reader on the previous attempt", async () => {
+  const directory = await temporaryDirectory();
+  const options = { directory, ...journalOptions };
+  const initial = new OperationTelemetry(options);
+  await initial.start();
+  await initial.bindScan("synthetic-scan");
+  await initial.finish("failed");
+
+  const journal = join(directory, "telemetry");
+  const name = (await readdir(journal)).find((name) =>
+    name.endsWith(".binding.json"),
+  )!;
+  const path = join(journal, name);
+  const reader = await open(path, "r");
+  try {
+    const resume = new OperationTelemetry({
+      ...options,
+      resumeScanId: "synthetic-scan",
+    });
+    await resume.start();
+    await resume.bindScan("synthetic-scan");
+    const scope = {
+      operationId: initial.operationId,
+      usageScopeId: initial.attemptId,
+    };
+    expect(JSON.parse(await reader.readFile("utf8"))).toMatchObject({
+      ...scope,
+      attemptId: initial.attemptId,
+    });
+    expect(JSON.parse(await readFile(path, "utf8"))).toMatchObject({
+      ...scope,
+      attemptId: resume.attemptId,
+    });
+  } finally {
+    await reader.close();
+  }
 });
 
 test("counts cumulative resume costs, retries, cached results and interrupted calls", async () => {
