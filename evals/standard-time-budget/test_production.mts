@@ -6,7 +6,6 @@ import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import test from "node:test";
 import { temporaryDirectory } from "../../plugins/codex-security/mcp-app/tests/support/temporary-directories.ts";
-import { summarizeRuns } from "./summary.mts";
 import { runComparison } from "./experiment.mts";
 import {
   createStandardRunner,
@@ -121,14 +120,16 @@ test("the latest coverage replaces earlier totals even when a scan fails", async
     reasoning_output_tokens: 0,
     total_tokens: input,
   });
+  let attempts = 0;
   const records = await runComparison({
     prepared,
-    config: { model: "eval-model", pairs: 1, budgetMinutes: 5 },
+    config: { model: "eval-model", pairs: 2, budgetMinutes: 5 },
     run: createStandardRunner({
       stateRoot: join(root, "states"),
       outputRoot: join(root, "results"),
       createClient: () => ({
         run: async (_, options) => {
+          if (++attempts === 4) throw new Error("Failed before measurement");
           const first = {
             observedAt: new Date(0).toISOString(),
             coverage: "complete" as const,
@@ -145,11 +146,20 @@ test("the latest coverage replaces earlier totals even when a scan fails", async
             missingThreadCount: 1,
             usage: usage(1200),
           });
-          if (options?.maxTimeMinutes) {
-            options.onMeasurement?.({
+          if (attempts === 2) {
+            options?.onMeasurement?.({
               ...first,
               threadCount: 2,
               usage: usage(1400),
+            });
+          }
+          if (attempts === 3) {
+            options?.onMeasurement?.({
+              ...first,
+              coverage: "unavailable",
+              usage: null,
+              threadCount: 0,
+              missingThreadCount: 2,
             });
           }
           throw new Error("Synthetic completion failure");
@@ -164,8 +174,10 @@ test("the latest coverage replaces earlier totals even when a scan fails", async
     missingThreadCount: 1,
   });
   assert.deepEqual(records[1].usage, usage(1400));
-  const { arms } = summarizeRuns(records);
-  assert.equal(arms.baseline.usage.total_tokens, null);
-  assert.equal(arms.baseline.usage.missingUsageRuns, 1);
-  assert.equal(arms["time-aware"].usage.total_tokens, 1400);
+  assert.deepEqual(records[2].usage, {
+    coverage: "unavailable",
+    knownUsage: null,
+    missingThreadCount: 2,
+  });
+  assert.equal(records[3].usage, null);
 });
