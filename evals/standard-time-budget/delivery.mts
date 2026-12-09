@@ -186,14 +186,17 @@ export function summarizeDelivery(pairs: DeliveryPair[], deadlineMs: number) {
     summarize,
   );
   function averageRevisions(
-    rate: (arm: ReturnType<typeof summarizeArm>) => number | null,
+    rate: (
+      arm: ReturnType<typeof summarizeArm>,
+      pairs: number,
+    ) => number | null,
   ) {
     let revisions = 0;
     let baseline = 0;
     let candidate = 0;
     for (const group of groups) {
-      const left = rate(group.baseline);
-      const right = rate(group.candidate);
+      const left = rate(group.baseline, group.pairs);
+      const right = rate(group.candidate, group.pairs);
       if (left === null || right === null) continue;
       revisions++;
       baseline += left;
@@ -218,6 +221,9 @@ export function summarizeDelivery(pairs: DeliveryPair[], deadlineMs: number) {
       ...precision,
       excluded: groups.length - precision.revisions,
     },
+    equalRevisionReviewMinutes: averageRevisions(
+      (arm, pairs) => arm.reviewMinutes / pairs,
+    ),
     byRepository: Object.fromEntries(
       Array.from(
         Map.groupBy(scores, (score) => score.pair.repository),

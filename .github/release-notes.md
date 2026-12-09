@@ -254,6 +254,8 @@
 - bump aws-actions/configure-aws-credentials from 6.2.4 to 6.3.2 in /examples/github-actions ([#3388](https://github.com/openai/codex-security/pull/3388))
 - expose deferred review counts to later workflow steps ([#3327](https://github.com/openai/codex-security/pull/3327))
 - avoid counting parent tokens twice when a fork replays stale usage ([#3328](https://github.com/openai/codex-security/pull/3328))
+- bump github/codeql-action/upload-sarif from 4.38.0 to 4.39.5 in /github-action/examples ([#3389](https://github.com/openai/codex-security/pull/3389))
+- bump github/codeql-action/upload-sarif from 4.38.0 to 4.39.5 in /examples/github-actions ([#3387](https://github.com/openai/codex-security/pull/3387))
 
 </details>
 

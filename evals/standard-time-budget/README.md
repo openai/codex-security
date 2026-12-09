@@ -292,6 +292,14 @@ If either arm delivered nothing on a revision, precision is undefined there.
 Check the exclusion count before interpreting this conditional comparison.
 All scans still contribute to recall and cost comparisons.
 
+### Compare reviewer time across revisions
+
+Compare total `reviewMinutes` with `equalRevisionReviewMinutes` when repeat
+counts differ. The latter averages minutes per scan within each repository
+revision, then weights each revision equally. Duplicate and late reports
+still take review time. Scans with no reports contribute zero minutes, so
+check recall alongside any apparent savings.
+
 ### Compare recall across revisions
 
 Check `equalRevisionRecall` alongside pooled recall. It averages the fraction
