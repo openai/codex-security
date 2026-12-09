@@ -2720,11 +2720,14 @@ def scan_result(
     backfill_legacy_finding_details(connection, scan)
     # Recovery can replace findings and warnings together. Read them from one
     # snapshot after legacy backfill, preserving any transaction the caller owns.
-    if connection.in_transaction:
-        return _scan_result(connection, scan["id"], occurrence_id, model_thread_id)
-    with connection:
+    owns_snapshot = not connection.in_transaction
+    if owns_snapshot:
         connection.execute("BEGIN")
+    try:
         return _scan_result(connection, scan["id"], occurrence_id, model_thread_id)
+    finally:
+        if owns_snapshot:
+            connection.rollback()
 
 
 def _scan_result(
