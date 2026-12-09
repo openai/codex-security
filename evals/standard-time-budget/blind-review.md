@@ -47,9 +47,11 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { prepareReview } from "./blind-review.mts";
 const { DATA, DEADLINE_MS, REVIEW_THROUGH_MS = DEADLINE_MS } = process.env;
 const arms = JSON.parse(readFileSync(DATA + "/arms.json", "utf8"));
-const { packet, key } = prepareReview(
-  arms, Number(DEADLINE_MS), Number(REVIEW_THROUGH_MS)
-);
+const deadline = Number(DEADLINE_MS);
+const end = Number(REVIEW_THROUGH_MS);
+if (!Number.isFinite(deadline) || deadline < 0 || !Number.isFinite(end) || end < deadline)
+  throw new Error("The review window must cover the delivery deadline.");
+const { packet, key } = prepareReview(arms, end);
 for (const [name, value] of Object.entries({ key, packet })) {
   writeFileSync(DATA + "/" + name + ".json", JSON.stringify(value, null, 2),
     { flag: "wx", mode: 0o600 });
@@ -57,6 +59,7 @@ for (const [name, value] of Object.entries({ key, packet })) {
 JS
 ```
 
+Direct callers must check that the review window covers the scoring deadline.
 Keep both cutoffs private. Inspect free text and paths for identifying
 details or hints about the variant before sharing.
 Give the authorized reviewer only `packet.json` and the same source snapshot

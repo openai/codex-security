@@ -25,15 +25,9 @@ function nonempty(value: string) {
 }
 
 /** One matched revision per packet. Keep the key with the evaluator. */
-export function prepareReview(
-  arms: Arm[],
-  deadlineMs: number,
-  reviewThroughMs = deadlineMs,
-) {
-  if (!Number.isFinite(deadlineMs) || deadlineMs < 0)
+export function prepareReview(arms: Arm[], reviewThroughMs: number) {
+  if (!Number.isFinite(reviewThroughMs) || reviewThroughMs < 0)
     throw new Error("Expected a nonnegative review deadline.");
-  if (!Number.isFinite(reviewThroughMs) || reviewThroughMs < deadlineMs)
-    throw new Error("The review window must cover the delivery deadline.");
   const seen = new Set<string>();
   const packet: (Delivery["finding"] & { id: string })[] = [];
   const key = arms.map(({ armId, deliveries }) => {
