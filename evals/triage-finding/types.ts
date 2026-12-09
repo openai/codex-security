@@ -35,9 +35,11 @@ export interface TriageFinding {
   input_id: string;
   source_type: string;
   verdict: string;
+  boundary_assessment?: { boundary_crossed: boolean | null };
   exploitability_stack_rank?: {
     rank: number | null;
     rank_queue: string | null;
+    drivers?: string[];
   };
   fix_finding_handoff?: string | null;
   [key: string]: unknown;

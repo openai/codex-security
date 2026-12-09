@@ -143,6 +143,7 @@ permissions; newly created directories are private to you by default.
 | `findings.findings`               | Findings from this scan.                                         |
 | `reportPath`                      | Path to the Markdown report.                                     |
 | `review.excludedPaths`            | Additional paths the scan excluded.                              |
+| `review.deferredCount`            | Deferred review items at publication, if recorded.               |
 | `repositoryFindings`              | This scan's findings plus earlier open findings, when available. |
 | `sarifPath`                       | SARIF export path, or `null`.                                    |
 | `threatModel` / `threatModelPath` | Saved threat model and document path; either can be `null`.      |
@@ -151,6 +152,10 @@ permissions; newly created directories are private to you by default.
 Read `result.manifest.scan.status` and `result.manifest.scan.scope` alongside
 `result.review.excludedPaths` to see the outcome, the requested scope and any
 additional exclusions. A completed scan can report zero findings within that scope.
+
+For legacy reports with a coverage file, `result.review.deferredCount` counts
+open deferred items. It excludes resolved items. A missing count means the
+number of deferred items is unknown.
 
 If the run retained a draft or checkpoint, its `reviewState.deferred` lists
 unfinished work and `reviewState.openQuestions` lists follow-up questions.
@@ -194,7 +199,7 @@ is no exclusions. Requested exclusions are recorded in `result.manifest.scan.sco
 | `scanPrompt` / `scanPromptFile`             | Additional scan instructions. Inline text takes precedence.                    |
 | `validationPrompt` / `validationPromptFile` | Custom validation instructions for standard scans.                             |
 | `validationProvider`                        | Host-side provider configuration; pass it to `validate()` after `run()`.       |
-| `postScanPrompt` / `postScanPromptFile`     | Follow-up instructions after the scan.                                         |
+| `postScanPrompt` / `postScanPromptFile`     | Follow-up instructions. Skipped on a known primary local Standard refusal.     |
 | `ownerSuggestions`                          | Write optional owner suggestions after a committed scan (default: `false`).    |
 | `outputDir`                                 | Results directory; omit to use the state directory.                            |
 | `archiveExisting`                           | Move previous results aside before reusing `outputDir`.                        |
@@ -889,8 +894,10 @@ Saved-scan deduplication uses local SQLite directly:
 cs dedupe --scan SCAN_ID --json
 ```
 
-The [findings guide](findings-service.md) covers local storage, embedding
-credentials, deduplication, backups, and independently operated HTTP endpoints.
+`deduplicateScan` and `deduplicateScanDirectory` use the same
+[embedding provider settings](findings-service.md#choose-an-embedding-provider).
+Pass an [embedding binding](findings-service.md#use-sqlite-from-the-sdk) to
+choose an adapter per call without changing process-wide settings.
 For an older service deployment, see [migration guidance](findings-service.md#local-service-removal).
 For records stored in your own system, see
 [SDK records deduplication](dedupe-records.md).

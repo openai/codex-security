@@ -96,12 +96,16 @@ A provider error counts as `model_error` even if the response includes a verdict
 
 ### Verdict mapping
 
+Each case has one finding. A `confirmed` or `needs_review` finding must rank first in its own queue. A `not_actionable` finding must have a null rank and queue and an empty list of ranking drivers. A mismatch counts as invalid output and earns no decision or abstention credit.
+
 SastBench's `false_positive` label is the benchmark's negative class: it means the supplied scanner alert is expected to be benign. The eval maps `triage-finding` verdicts to SastBench predictions as follows:
 
 | SastBench ground truth | `confirmed`    | `not_actionable` | `needs_review`                                            | Execution or parse error                                  |
 | ---------------------- | -------------- | ---------------- | --------------------------------------------------------- | --------------------------------------------------------- |
 | `true_positive`        | True positive  | False negative   | Strict false negative; excluded from decided-only metrics | Strict false negative; excluded from decided-only metrics |
 | `false_positive`       | False positive | True negative    | Strict false positive; excluded from decided-only metrics | Strict false positive; excluded from decided-only metrics |
+
+A `confirmed` verdict requires `boundary_assessment.boundary_crossed` to be `true`. SastBench counts a confirmation with a negative or unresolved boundary assessment as invalid output.
 
 Strict metrics count every benchmark row. They count `needs_review` and execution or parse errors as incorrect. Decided-only metrics include only valid `confirmed` and `not_actionable` verdicts.
 
