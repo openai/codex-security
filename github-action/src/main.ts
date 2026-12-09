@@ -6,14 +6,14 @@ import { SUPPORTED_CLI_VERSION, setupRuntime, cleanupRuntime, runtimeEnvironment
 import { runProcess, safeLogLines } from './process.ts';
 import { analyzeResults, type ScanResults, type Severity } from './results.ts';
 import { collectReports, uploadReports } from './artifacts.ts';
-import { resultSummary, emitAnnotations, plain, resultTitle } from './reporting.ts';
+import { formatEstimatedCost, resultSummary, emitAnnotations, plain, resultTitle } from './reporting.ts';
 
 const SEVERITY_RANK: Record<Severity, number> = { critical: 0, high: 1, medium: 2, low: 3, informational: 4 };
 
 export const OUTPUT_NAMES = [
   'sarif-path', 'json-path', 'manifest-path', 'coverage-path', 'results-directory', 'scan-status', 'skip-reason',
-  'policy-status', 'report-status', 'exit-code', 'scanned-sha', 'analysis-ref', 'sarif-upload-ready',
-  'critical-count', 'high-count', 'medium-count', 'low-count', 'informational-count', 'estimated-cost',
+  'policy-status', 'report-status', 'exit-code', 'cli-version', 'scanned-sha', 'analysis-ref', 'sarif-upload-ready',
+  'critical-count', 'high-count', 'medium-count', 'low-count', 'informational-count', 'deferred-count', 'estimated-cost',
 ] as const;
 interface Dependencies {
   setupRuntime: typeof setupRuntime;
@@ -36,6 +36,7 @@ function outputs(result: ScanResults, target: Target, exitCode: number): void {
     'results-directory': result.paths.resultsDirectory, 'scan-status': result.scanStatus, 'policy-status': result.policyStatus,
     'report-status': result.reportStatus, 'exit-code': exitCode, 'scanned-sha': target.scannedSha,
     'analysis-ref': target.analysisRef, 'sarif-upload-ready': result.sarifUploadReady,
+    'deferred-count': result.deferredCount ?? '',
     'estimated-cost': result.estimatedCost ?? '',
   };
   for (const [level, count] of Object.entries(result.counts ?? {})) values[`${level}-count`] = count;
@@ -88,7 +89,8 @@ export async function runAction(actionRoot: string, overrides: Partial<Dependenc
       }
       if (!process.env.RUNNER_TEMP) throw new Error('RUNNER_TEMP is required.');
       tempRoot = await realpath(process.env.RUNNER_TEMP);
-      core.info(`Preparing Codex Security ${SUPPORTED_CLI_VERSION}. Scope: ${inputs.scope}; mode: ${inputs.mode}; effort: ${inputs.effort}.`);
+      const log = (message: string) => safeLogLines(message).forEach(core.info);
+      log(`Preparing Codex Security ${SUPPORTED_CLI_VERSION}. Scope: ${inputs.scope}; mode: ${inputs.mode}; effort: ${inputs.effort}.`);
       const preparationStarted = performance.now();
       let timer = heartbeat('CLI preparation', preparationStarted);
       try {
@@ -98,10 +100,8 @@ export async function runAction(actionRoot: string, overrides: Partial<Dependenc
       core.info(`CLI preparation completed in ${elapsed(preparationStarted)}.`);
       core.saveState('runtime-root', runtime.root);
       core.saveState('runtime-temp-root', tempRoot);
+      core.setOutput('cli-version', SUPPORTED_CLI_VERSION);
       const args = scanArguments(inputs, target, runtime.resultsDirectory);
-      const log = (message: string): void => {
-        for (const line of safeLogLines(message)) core.info(line);
-      };
       log(`Target commit: ${target.scannedSha}.${target.diffBase ? ` Diff: ${target.diffBase}..${target.diffHead}.` : ''}`);
       if (inputs.paths.length) log(`Paths: ${inputs.paths.join(', ')}.`);
       log(`Model: ${inputs.model || '(not specified)'}; estimated cost stop threshold: ${inputs.maxCost === undefined ? 'unset' : `$${inputs.maxCost}`}; findings failure threshold: ${inputs.failOnSeverity}.`);
@@ -164,8 +164,9 @@ export async function runAction(actionRoot: string, overrides: Partial<Dependenc
         }
         outputs(result, target, execution.exitCode);
         core.info(`Scan: ${result.scanStatus}; findings policy: ${result.policyStatus}; report: ${result.reportStatus}; SARIF upload ready: ${result.sarifUploadReady}.`);
+        core.info(`Deferred review items: ${result.deferredCount ?? 'unavailable'}.`);
         core.info(`Findings: ${result.counts ? Object.entries(result.counts).map(([level, count]) => `${level}: ${count}`).join(', ') : 'unavailable'}.`);
-        core.info(`Estimated cost: ${result.estimatedCost === undefined ? 'unavailable' : `$${result.estimatedCost.toFixed(4)}`}.`);
+        core.info(`Estimated cost: ${formatEstimatedCost(result)}.`);
         for (const error of result.errors) log(`Report diagnostic: ${error}`);
         const displayResult = {
           ...result,
