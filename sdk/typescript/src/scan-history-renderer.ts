@@ -610,9 +610,10 @@ export function renderScanHistory(
     }
   } else if (command === "list") {
     const scans = result["scans"] as JsonObject[];
-    const latest = scans.find(
+    const latestScan = scans.find(
       (scan) => (scan["progress"] as JsonObject)["status"] === "complete",
-    )?.["findingCount"];
+    );
+    const latest = latestScan?.["findingCount"];
     const repositoryPaths = new Set(
       scans.map((scan) => String(scan["targetPath"])),
     );
@@ -690,13 +691,12 @@ export function renderScanHistory(
         }
       }
     }
-    if (completed.length > 0) {
-      const latest = completed[0]!;
-      const scanPrefix = clean(latest["scanId"]).slice(0, 8);
+    if (latestScan) {
+      const scanPrefix = clean(latestScan["scanId"]).slice(0, 8);
       const scanQualifiedFindings =
         options.scanRoot !== undefined ||
         (options.currentDirectory !== undefined &&
-          (options.repository ?? latest["targetPath"]) !==
+          (options.repository ?? latestScan["targetPath"]) !==
             options.currentDirectory);
       lines.push(
         "",

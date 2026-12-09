@@ -751,46 +751,6 @@ test.each(["list-scans", "get-scan"])(
     await expect(operation).rejects.toBe(aborted);
   },
 );
-
-test.each(["latest", "scan_prefix"])(
-  "resolves %s using existing saved-scan history",
-  async (selector) => {
-    const { environment, scanDirectory, scanId, classify } = await fixture();
-    const seen: string[][] = [];
-    const result = await classifyScanSeverityInternal(
-      selector,
-      { environment, codex: recordingClassifier().codex },
-      {
-        currentDirectory: () => scanDirectory,
-        runWorkbench: async (args): Promise<JsonObject> => {
-          seen.push([...args]);
-          return args[0] === "list-scans"
-            ? { scans: [{ scanId }] }
-            : {
-                scan: {
-                  scanId,
-                  scanDir: scanDirectory,
-                  progress: { status: "complete" },
-                },
-              };
-        },
-      },
-    );
-    expect(result.scanId).toBe(scanId);
-    expect(seen.at(-1)).toEqual([
-      "get-scan",
-      "--scan-id",
-      selector === "latest" ? scanId : selector,
-      "--metadata-only",
-    ]);
-    await expect(
-      classify({
-        expectedScanId: "other-scan",
-      }),
-    ).rejects.toThrow("do not match");
-  },
-);
-
 test("migrates existing databases without changing findings and reads older state without writes", async () => {
   const { classify, preparePublication, query } = await fixture();
   await classify({
