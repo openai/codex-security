@@ -1783,6 +1783,21 @@ def test_price_correction_respects_only_reported_cache_writes(scan, writes) -> N
     assert updated["cost"] == (corrected if writes is None else original)
 
 
+@pytest.mark.parametrize("priced_writes", [10, 12])
+def test_replayed_price_cannot_undercut_observed_worker_writes(scan, priced_writes):
+    at = scan.started_at
+    scan.write_parent_rollout([_token_event(at, 20, 2, writes=10)])
+    scan.write_rollout("child", [_token_event(at, 20, 3, writes=None)], parent="scan-parent")
+    original = scan_cost("fixture-model", input_tokens=40, output_tokens=5, usd=0.01)
+    scan.fail("--cost-json", json.dumps(original))
+    corrected = {**original, "cacheWriteInputTokens": priced_writes, "estimatedUsd": 0.012}
+    scan.fail("--cost-json", json.dumps(corrected))
+    replay = scan.fail("--cost-json", json.dumps(original))["scan"]
+    assert replay["usage"]["cacheWriteInputTokens"] == 10
+    assert replay["usage"]["cacheWriteInputTokensReported"] is False
+    assert replay["cost"] == corrected
+
+
 def test_price_refresh_sees_cache_updates_in_the_same_retry(scan) -> None:
     path = scan.write_parent_rollout([_token_event(scan.started_at, 40, 5, cached_input_tokens=0)])
     original = scan_cost("fixture-model", input_tokens=40, output_tokens=5, usd=0.01)

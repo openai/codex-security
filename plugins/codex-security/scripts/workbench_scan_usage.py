@@ -200,6 +200,8 @@ def _cost_matches_usage(cost: Mapping[str, Any], usage: Mapping[str, Any]) -> bo
     fields = ["inputTokens", "outputTokens", "cachedInputTokens"]
     if usage.get("cacheWriteInputTokensReported") is not False:
         fields.append("cacheWriteInputTokens")
+    elif cost["cacheWriteInputTokens"] < usage["cacheWriteInputTokens"]:
+        return False
     return all(usage.get(field) == cost[field] for field in fields)
 
 
