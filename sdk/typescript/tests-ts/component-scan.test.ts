@@ -449,11 +449,14 @@ test("resumes skipped matching from saved findings without repeating scans", asy
       expect(options.componentRepository).toBe(repository);
       return after[0]!.occurrenceId === "apps/web"
         ? { matches: [match(["apps/api"], ["apps/web"])], uncertain: [] }
-        : { matches: [], uncertain: [uncertain("apps/api", "shared")] };
+        : { matches: [], uncertain: [uncertain("apps/web", "shared")] };
     }),
   });
   expect(groups(result)).toEqual([["apps/api", "apps/web"], ["shared"]]);
-  expect(result.uncertain).toHaveLength(1);
+  expect(result.uncertain).toEqual([
+    uncertain("apps/api", "shared"),
+    uncertain("apps/web", "shared"),
+  ]);
   expect(run).toHaveBeenCalledTimes(3);
   expect(saved).toEqual(await json(summary.findingsPath!));
 });
