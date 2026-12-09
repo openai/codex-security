@@ -42,8 +42,8 @@ test('usage and estimated cost are independent measurements', async t => {
 test('unusable token counts do not replace an independent estimate', async t => {
   const {value, analyze} = await fixture(t);
   for (const usage of [
-    {output_tokens: 2},
-    {input_tokens: 4, output_tokens: -1},
+    {output_tokens: 2, cached_input_tokens: 0},
+    {input_tokens: 4, output_tokens: -1, cached_input_tokens: 0},
     {input_tokens: 4, output_tokens: 2},
     {input_tokens: 4, output_tokens: 2, cached_input_tokens: null},
     {input_tokens: 4, output_tokens: 2, cached_input_tokens: 5},

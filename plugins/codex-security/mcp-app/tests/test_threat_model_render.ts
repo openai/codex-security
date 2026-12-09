@@ -101,6 +101,7 @@ equivalent(
     source: "- source",
     scanId: "1. scan",
     target: "> workspace",
+    baseRevision: "branch_[base]",
     revision: "``revision``",
     snapshotDigest: "| digest",
     status: "```status",
