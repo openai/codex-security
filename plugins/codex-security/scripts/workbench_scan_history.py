@@ -403,7 +403,13 @@ def _same_repository(
 
 
 SCAN_SUMMARY_COLUMNS = """
-    scans.*,
+    scans.id, scans.name, scans.parent_scan_id, scans.continuation_thread_id,
+    scans.target_id, scans.target_path, scans.target_revision, scans.target_summary,
+    scans.mode, scans.scope, scans.scan_dir, scans.model, scans.reasoning_effort,
+    scans.status, scans.phase, scans.handoff_status, scans.canceled_at,
+    scans.started_at, scans.updated_at, scans.completed_at, scans.log_completed_at,
+    scans.cost_json, scans.completion_warnings_json,
+    scans.recipe_json IS NOT NULL AS recipe_available,
     lifecycle.snapshot AS lifecycle_json,
     progress.reportable_findings_count,
     progress.scope_file_count,
@@ -482,7 +488,7 @@ def scan_summary(row: sqlite3.Row) -> dict[str, Any]:
             "status": "canceled" if row["canceled_at"] else row["status"],
             "updatedAt": row["progress_updated_at"],
         },
-        "recipeAvailable": row["recipe_json"] is not None,
+        "recipeAvailable": bool(row["recipe_available"]),
         "reasoningEffort": row["reasoning_effort"],
         "scanDir": row["scan_dir"],
         "scanId": row["id"],
