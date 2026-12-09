@@ -1349,6 +1349,8 @@ async function collectCredentialPointers(
     selectFile(home, join(".continuum", "anaconda-client"), binstarDirs);
     selectFile(home, ".gnupg", paths.directories);
     selectFile(home, ".oci", paths.directories);
+    selectFile(home, ".sentry", paths.directories);
+    selectFile(home, ".sentryclirc");
     if (process.platform === "win32")
       selectFile(home, join("AppData", "Roaming", "gnupg"), paths.directories);
     protectCodexHome(home, ".codex");
@@ -1476,6 +1478,7 @@ async function collectCredentialPointers(
     );
     selectFile(root, gitlabConfigFile);
     selectFile(root, join("doctl", "config.yaml"));
+    selectFile(root, "sentry", paths.directories);
     selectFile(root, join("pip", pipConfig));
     selectFile(root, join("sops", "age", "keys.txt"));
     if (process.platform === "win32")
