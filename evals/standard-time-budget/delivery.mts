@@ -289,7 +289,7 @@ export function summarizeDelivery(pairs: DeliveryPair[], deadlineMs: number) {
     };
   }
   const precision = averageRevisions((arm) => arm.precision);
-  return {
+  const summary = {
     deadlineMs,
     ...summarize(scores),
     equalRevisionCost: equalRevisionCost(revisions),
@@ -313,6 +313,28 @@ export function summarizeDelivery(pairs: DeliveryPair[], deadlineMs: number) {
     ),
     criticalMisses,
     losses,
+  };
+  const baselineDetections = summary.baseline.critical.found;
+  const repositories = Object.values(summary.byRepository).filter(
+    ({ baseline }) => baseline.critical.found > 0,
+  ).length;
+  const criticalLosses = summary.losses.filter(
+    ({ severity }) => severity === "critical",
+  ).length;
+  return {
+    ...summary,
+    criticalRetention: {
+      baselineDetections,
+      losses: criticalLosses,
+      repositories,
+      // Solve (1 - p)^n = 0.05 only for independent, non-repeated detections.
+      zeroLossUpper95IfIndependent:
+        criticalLosses === 0 &&
+        baselineDetections > 0 &&
+        repositories === baselineDetections
+          ? -Math.expm1(Math.log(0.05) / baselineDetections)
+          : null,
+    },
   };
 }
 
