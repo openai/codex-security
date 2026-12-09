@@ -36,6 +36,20 @@ export function codexWorkerTurnError(message: string): Error {
   return new Error(message);
 }
 
+/** Interpret the error attached to a completed native parent turn. */
+export function parentPolicyRefusal(error: unknown): string | undefined {
+  const { codex_error_info: code, message } = asRecord(error) ?? {};
+  if (typeof message !== "string") return;
+  if (
+    code === "cyber_policy" ||
+    code === "bio_policy" ||
+    code === "misalignment_policy_violation"
+  )
+    return message;
+  if (code != null && code !== "invalid_prompt" && code !== "other") return;
+  if (isPolicyRefusal(message)) return message;
+}
+
 /** A store read confirmed that this coordinator no longer owns the scan. */
 export class DeepScanOwnershipChangedError extends Error {
   constructor(

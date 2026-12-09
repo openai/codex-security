@@ -890,8 +890,10 @@ Saved-scan deduplication uses local SQLite directly:
 cs dedupe --scan SCAN_ID --json
 ```
 
-The [findings guide](findings-service.md) covers local storage, embedding
-credentials, deduplication, backups, and independently operated HTTP endpoints.
+`deduplicateScan` and `deduplicateScanDirectory` use the same
+[embedding provider settings](findings-service.md#choose-an-embedding-provider).
+Pass an [embedding binding](findings-service.md#use-sqlite-from-the-sdk) to
+choose an adapter per call without changing process-wide settings.
 For an older service deployment, see [migration guidance](findings-service.md#local-service-removal).
 For records stored in your own system, see
 [SDK records deduplication](dedupe-records.md).
