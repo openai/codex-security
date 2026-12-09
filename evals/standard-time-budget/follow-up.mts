@@ -117,15 +117,17 @@ export function compareFollowUpSpend(
     if (arm !== "targeted" && arm !== "random") {
       throw new Error("Unknown follow-up arm");
     }
-    const key = attemptId.trim();
-    if (!key || seen.has(key)) {
+    if (!attemptId || attemptId !== attemptId.trim() || seen.has(attemptId)) {
       throw new Error("Supply a unique ID for every attempt across both arms");
     }
-    seen.add(key);
+    seen.add(attemptId);
   }
 
   function summarize(arm: Attempt["arm"]) {
     const planned = new Set(plan[arm]);
+    if (planned.size !== plan[arm].length) {
+      throw new Error("Duplicate follow-up unit in the saved plan");
+    }
     const attempted = new Set<string>();
     let count = 0;
     let knownCost = 0;
