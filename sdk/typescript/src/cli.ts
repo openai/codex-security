@@ -2840,6 +2840,7 @@ export async function main(
         repository: dependencies.currentDirectory(),
         preferWorktree: options.preferWorktree,
         status: status === "complete" ? "complete" : undefined,
+        sort: status === "any" ? "started_desc" : undefined,
         limit: String(count),
       }),
       (value) => {
@@ -2873,6 +2874,8 @@ export async function main(
     );
     return (result["scans"] as WorktreeScan[])[0];
   };
+  const historySelectionHint =
+    "Without an ID, show selects the latest completed scan and logs selects the most recently started scan of any status. Pass the same ID to inspect one run.";
   const resolveHistoryId = async (id: string, status: "complete" | "any") =>
     id === "latest"
       ? (await latestScans(1, status, { preferWorktree: true }))?.[0]?.scanId
@@ -3220,7 +3223,7 @@ export async function main(
     })
     .command("show", {
       description: "Show the results and saved configuration for a scan.",
-      hint: "Without an ID, show selects the latest completed scan; logs selects the latest scan of any status. Pass the same ID to inspect one run.",
+      hint: historySelectionHint,
       args: z.object({
         scanId: optionalArgument.describe(
           "Scan ID, unique prefix, or latest (default: latest completed).",
@@ -3278,7 +3281,7 @@ export async function main(
     })
     .command("logs", {
       description: "Show saved activity for a scan and its workers.",
-      hint: "Without an ID, logs selects the latest scan, including failed and active runs; show selects the latest completed scan. Pass the same ID to inspect one run.",
+      hint: historySelectionHint,
       args: z.object({
         scanId: optionalArgument.describe(
           "Scan ID, unique prefix, or latest (default: latest, any status).",
@@ -3303,7 +3306,7 @@ export async function main(
               scan,
               format,
               requestedId === "latest"
-                ? "latest scan, including failed and active runs"
+                ? "most recently started scan, including failed and active runs"
                 : undefined,
             );
             const logs = await readSavedScanLogs(
