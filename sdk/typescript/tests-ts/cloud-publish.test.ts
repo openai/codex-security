@@ -186,6 +186,42 @@ describe("Cloud publication", () => {
     });
   });
 
+  test.each(["lost response", "HTTP error", "invalid receipt"])(
+    "identifies the CSV upload after failure (%s) and replays it only on request",
+    async (failure) => {
+      const path = await csvFixture();
+      const { environment } = await credentialFixture();
+      const bodies: string[] = [];
+      const cause = new Error("connection reset");
+      const fetch = async (_url: string, options: RequestInit) => {
+        bodies.push(String(options.body));
+        if (bodies.length > 1) return receiptResponse();
+        if (failure === "lost response") throw cause;
+        if (failure === "HTTP error")
+          return new Response(null, { status: 503 });
+        return Response.json({});
+      };
+
+      const upload = publishFindingsCsvToCloud(path, { environment, fetch });
+      await expect(upload).rejects.toThrow(VERSION);
+      if (failure === "lost response") {
+        await expect(upload).rejects.toThrow("not confirmed");
+        await expect(upload).rejects.toMatchObject({ cause });
+      }
+      expect(bodies).toHaveLength(1);
+      const original = bodies[0]!;
+      const scanId = JSON.parse(original).scan.id;
+      await expect(upload).rejects.toThrow(scanId);
+
+      const retry = await publishFindingsCsvToCloud(path, {
+        environment,
+        fetch,
+      });
+      expect(retry.scanId).toBe(scanId);
+      expect(bodies).toEqual([original, original]);
+    },
+  );
+
   test("decodes escaped Deep CSV cells and preserves source triage", async () => {
     const header = csvHeader.replace("title,", "candidate_id,title,");
     const row = [
@@ -361,45 +397,42 @@ describe("Cloud publication", () => {
     const { scan, environment } = await fixture();
     const cloudBase = "https://cloud.example.test/pilot/backend-api/aardvark";
     const urls: string[] = [];
-    const fetch = async (url: string | URL | Request) => {
-      urls.push(String(url));
-      return Response.json(receipt);
+    const fetch = (url: string) => {
+      urls.push(url);
+      return receiptResponse();
     };
     const publishUrl = "https://other-cloud.example.test/publish";
-    for (const settings of [
-      { CODEX_SECURITY_CLOUD_BASE_URL: `${cloudBase}/` },
-      { CODEX_SECURITY_CLOUD_PUBLISH_URL: publishUrl },
-      {
-        CODEX_SECURITY_CLOUD_BASE_URL: cloudBase,
-        CODEX_SECURITY_CLOUD_PUBLISH_URL: publishUrl,
-      },
-    ]) {
+    const loopback = "http://127.1.2.3:8080/%23a%3Fb?route=a%2Fb";
+    for (const endpoint of ["", publishUrl, loopback]) {
       await publishScanToCloud(scan, {
-        environment: { ...environment, ...settings },
+        environment: {
+          ...environment,
+          CODEX_SECURITY_CLOUD_BASE_URL: `${cloudBase}/`,
+          CODEX_SECURITY_CLOUD_PUBLISH_URL: ` ${endpoint} `,
+        },
         fetch,
       });
     }
-    expect(urls).toEqual([`${cloudBase}/cli/findings`, publishUrl, publishUrl]);
+    expect(urls).toEqual([`${cloudBase}/cli/findings`, publishUrl, loopback]);
   });
 
-  test("rejects a remote HTTP Cloud base before reading credentials or sending a scan", async () => {
+  test("rejects unsafe publication URLs before reading credentials", async () => {
     const { scan, home, environment } = await fixture();
     await rm(join(home, "auth.json"));
-    let requests = 0;
-    await expect(
-      publishScanToCloud(scan, {
-        environment: {
-          ...environment,
-          CODEX_SECURITY_CLOUD_BASE_URL:
-            "http://cloud.example.test/backend-api/aardvark",
-        },
-        fetch: async () => {
-          requests++;
-          return Response.json(receipt);
-        },
-      }),
-    ).rejects.toThrow("requires HTTPS");
-    expect(requests).toBe(0);
+    const fetch = mock(receiptResponse);
+    const override = "CODEX_SECURITY_CLOUD_PUBLISH_URL";
+    for (const [key, url] of [
+      ["CODEX_SECURITY_CLOUD_BASE_URL", "http://cloud.example.test"],
+      [override, "http://127.0.0.1.example.test"],
+      [override, "https://user:pass@example.test"],
+      [override, "https://example.test/#"],
+    ] as const) {
+      const env = { ...environment, [key]: url };
+      await expect(
+        publishScanToCloud(scan, { environment: env, fetch }),
+      ).rejects.toThrow(key);
+    }
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   test("reuses the dedicated Codex Security login and honors an explicit logout", async () => {
