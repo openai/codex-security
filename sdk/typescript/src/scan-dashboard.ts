@@ -1179,6 +1179,13 @@ export class ScanDashboard {
     ) {
       return [];
     }
+    if (
+      this.#cost === null &&
+      this.#options.maxCostUsd === undefined &&
+      this.#usageCoverage !== null
+    ) {
+      return wrapActivity("  COST     ", "unavailable", this.#width());
+    }
     const cost =
       this.#cost === null
         ? this.#options.maxCostUsd === undefined
