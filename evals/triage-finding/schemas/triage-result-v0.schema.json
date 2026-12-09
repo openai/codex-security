@@ -244,12 +244,13 @@
               },
               "rationale": {
                 "type": "string",
-                "minLength": 1
+                "pattern": "\\S"
               },
               "drivers": {
                 "type": "array",
                 "items": {
-                  "type": "string"
+                  "type": "string",
+                  "pattern": "\\S"
                 }
               }
             }

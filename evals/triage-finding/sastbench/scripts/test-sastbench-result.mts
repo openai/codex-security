@@ -54,6 +54,20 @@ test("the assertion and counters require the selected verdict to match the schem
     metadata: { ground_truth: "true_positive", sample_weight: 2.5 },
   };
   for (const output of [
+    answer({
+      ...finding,
+      exploitability_stack_rank: {
+        ...finding.exploitability_stack_rank,
+        rationale: " \t\n",
+      },
+    }),
+    answer({
+      ...finding,
+      exploitability_stack_rank: {
+        ...finding.exploitability_stack_rank,
+        drivers: ["Required privileges", " "],
+      },
+    }),
     answer({ ...finding, evidence: undefined }),
     answer({ ...finding, evidence: [42] }),
     answer({ ...finding, boundary_assessment: {} }),
