@@ -1213,6 +1213,33 @@ Use `auto: true`, `planOnly: true`, and `scanOptions.auth` for the corresponding
 planning and authentication choices. Custom `createSecurity` clients receive
 absolute targets; saved plans and component receipts retain relative paths.
 
+#### Resume skipped component matching
+
+When `summary.json` reports `deduplication.status` as `skipped`, the group
+count can include the same vulnerability in several components. To combine
+matches without scanning again, pass the combined `findings.json` to the SDK.
+This makes separate model calls **outside the original budget**. Supply the
+original checkout and reapply any authentication or model settings.
+
+```ts
+import { readFile } from "node:fs/promises";
+import { resumeComponentMatching } from "@openai/codex-security";
+
+const saved = JSON.parse(await readFile("results/findings.json", "utf8"));
+const result = await resumeComponentMatching(saved, { repository: "./repo" });
+console.log(
+  result.findings.length,
+  "groups",
+  result.uncertain.length,
+  "uncertain pairs",
+);
+```
+
+Each group retains its sources and the highest severity. Uncertain pairs
+stay separate. The SDK returns results in memory and leaves the original
+files unchanged. If matching fails, retry with the original document.
+A retry repeats matching calls and can incur additional charges.
+
 ### Choose a severity rubric
 
 Standalone Standard and Deep scans grade findings with the bundled rubric by
@@ -1569,6 +1596,11 @@ directory name, so `scan .` shows the current directory's name. CI, redirected o
 `--headless`, and `--verbose` use plain status lines. Explicitly formatted results go to stdout; progress,
 summaries, and diagnostics go to stderr. Press `d` in the dashboard for details, then `a` for
 all sources, `m` for the main scan, or `1`–`9` for a worker.
+
+In plain progress output, `scan-components` marks token and cost subtotals
+as `(partial)` when some usage is missing. If there is no reading or estimate,
+the corresponding line says `unavailable`. Cost lines still require
+`--show-cost` or a cost limit.
 
 Token totals include input plus output; cache reads and writes are subsets of
 input. Missing cache-write usage makes the uncached/cache-write breakdown
@@ -2209,7 +2241,9 @@ codex-security publish scan --scan SCAN_ID_A --scan SCAN_ID_B \
 The interactive picker starts with nothing selected; press Space to select and
 Enter to submit. Find IDs with `scans list --json`. Select by full ID, unique
 prefix of at least eight characters, or `latest` for the current repository.
-Local sealed artifacts are required. Dry runs need no login or network access.
+Local sealed artifacts are required. If two saved IDs point to the same
+directory, the CLI checks each ID against the sealed scan and reports any
+mismatch in the batch failures. Dry runs need no login or network access.
 
 Uploads require ChatGPT credentials saved to a file. Set
 `cli_auth_credentials_store = "file"` in Codex `config.toml`, then run
@@ -2714,6 +2748,8 @@ and save its matching decisions. Pass `--force` to recompute saved matches.
 The older `scans match BEFORE AFTER` spelling is also supported.
 Use `scans match --all` to match completed scans in this repository generation, including linked worktrees.
 The SDK accepts matching plans with inline findings and asks compatible workbenches to send each scan’s findings once.
+If another process saves a pair while `scans match --all` runs without `--force`,
+the current batch stops without overwriting it. Rerun the command to match the remaining pairs.
 Comparisons classify findings as new, persisting, reopened, not observed, resolved,
 or unknown. An absent finding in the later scope is not observed; absence alone
 does not verify remediation. A finding is resolved only after it was explicitly
