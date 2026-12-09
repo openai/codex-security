@@ -128,9 +128,12 @@ export function createSourceSampler({ preview = true } = {}) {
 }
 
 /** Retain a bounded preview while checking every byte for binary content. */
-export function sampleFile(path: string): [Buffer, boolean] {
+export function sampleFile(
+  path: string,
+  { preview = true } = {},
+): [Buffer, boolean] {
   try {
-    const sampler = createSourceSampler();
+    const sampler = createSourceSampler({ preview });
     for (const chunk of readChunks(path)) if (!sampler.consume(chunk)) break;
     return sampler.finish();
   } catch {

@@ -435,9 +435,13 @@ export async function generateInventory(
           contained = false;
         }
         if (contained) {
-          const [sample, binary] = sampleFile(absolute);
+          const needsPreview =
+            !inventory && (options.previewBytes ?? PREVIEW_BYTES) > 0;
+          const [sample, binary] = sampleFile(absolute, {
+            preview: needsPreview,
+          });
           if (binary) continue;
-          if (!inventory)
+          if (needsPreview)
             preview = previewForBytes(sample, options.previewBytes)[0];
         }
       }

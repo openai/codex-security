@@ -240,9 +240,16 @@ test(
         data.subarray(0, PREVIEW_READ_BYTES),
         false,
       ]);
+      calls = 0;
+      assert.deepEqual(sampleFile(file, { preview: false }), [
+        data.subarray(0, 2),
+        false,
+      ]);
       fs.appendFileSync(file, Buffer.from([0, 0]));
       calls = 0;
       assert.equal(sampleFile(file)[1], true);
+      calls = 0;
+      assert.equal(sampleFile(file, { preview: false })[1], true);
     }
   },
 );
