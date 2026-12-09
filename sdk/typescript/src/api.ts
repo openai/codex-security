@@ -2189,9 +2189,8 @@ export class CodexSecurity {
             warn(
               `Could not track policy-generation cost: ${errorMessage(error)}`,
             );
-            const cost = estimateScanCost(model.model, usage, pricingContext);
-            if (cost !== null) reportCost(cost);
-            return { usage, cost };
+            // Telemetry retains the subtotal, but worker usage may be missing.
+            return { cost: null };
           });
           stopped = true;
           if (snapshot.cost === null) {
