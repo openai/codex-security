@@ -2,7 +2,6 @@ import { afterEach, expect, test } from "bun:test";
 import { git } from "./git-fixture.js";
 import {
   appendFile,
-  cp,
   mkdir,
   readdir,
   readFile,
@@ -17,7 +16,6 @@ import {
   summarizeOperationTelemetry,
   type OperationTelemetryEvent,
 } from "../src/operation-telemetry.js";
-import { PLUGIN_ROOT } from "./plugin-root.js";
 import { TestClient } from "./support/api-client.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 import { workflowFixture } from "./support/workflow-fixture.js";
@@ -172,11 +170,8 @@ test("rejected workflow state paths leave sealed artifacts unchanged", async () 
 test.each([2, 0, undefined])(
   "reports the saved deferred count (%p) in scan receipts",
   async (deferredCount) => {
-    await using fixture = await workflowFixture();
-    const scanDir = join(fixture.root, "inline");
-    await cp(join(PLUGIN_ROOT, "examples", "completed-scan"), scanDir, {
-      recursive: true,
-    });
+    await using fixture = await workflowFixture("completed-scan");
+    const { scanDir } = fixture;
     const path = join(scanDir, "scan-manifest.json");
     const manifest = JSON.parse(await readFile(path, "utf8"));
     manifest.scan.review.deferredCount = deferredCount;
@@ -297,6 +292,31 @@ test("reports corrupt records, including an interrupted final write, while retai
     parseFailures: invalid.length + 1,
   });
 });
+
+test.each([{}, { estimatedUsd: -1 }])(
+  "a saved cost with no valid estimate leaves the attempt unpriced: %p",
+  async (cost) => {
+    const directory = await temporaryDirectory();
+    const journal = new OperationTelemetry({ directory, ...journalOptions });
+    await journal.start();
+    await journal.finish("failed");
+    const { events } = await readOperationTelemetry(directory);
+    await writeFile(
+      join(directory, "telemetry", `${journal.attemptId}.jsonl`),
+      JSON.stringify({
+        ...events[1],
+        measurement: { coverage: "complete", cost },
+      }),
+    );
+    const saved = await readOperationTelemetry(directory);
+    expect(summarizeOperationTelemetry(saved.events)).toMatchObject({
+      attempts: 1,
+      pricedAttempts: 0,
+      observedCostUsd: 0,
+      totalEstimatedCostUsd: null,
+    });
+  },
+);
 
 test("deferred resume failures emit matching in-memory start and terminal events", async () => {
   const directory = join(await temporaryDirectory(), "not-created");
@@ -554,6 +574,39 @@ test("counts cumulative resume costs, retries, cached results and interrupted ca
     findingCount: 2,
   });
   expect(reused?.measurement).toBeUndefined();
+  const priced = events.filter((event) => event.attemptId === retry.attemptId);
+  const cachedPrice = { ...reused!, measurement: measurement(20) };
+  expect(summarizeOperationTelemetry([]).totalEstimatedCostUsd).toBeNull();
+  expect(summarizeOperationTelemetry([cachedPrice])).toMatchObject({
+    pricedAttempts: 0,
+    observedCostUsd: 0,
+    totalEstimatedCostUsd: null,
+  });
+  expect(summarizeOperationTelemetry([...priced, cachedPrice])).toMatchObject({
+    pricedAttempts: 1,
+    totalEstimatedCostUsd: 3,
+  });
+  const terminal = priced.find((event) => event.type === "attempt_finished")!;
+  expect(
+    summarizeOperationTelemetry([{ ...terminal, measurement: measurement(0) }])
+      .totalEstimatedCostUsd,
+  ).toBe(0);
+  expect(
+    summarizeOperationTelemetry([
+      { ...terminal, measurement: { ...measurement(3), coverage: "partial" } },
+    ]).totalEstimatedCostUsd,
+  ).toBeNull();
+  const unpriced = {
+    ...terminal,
+    eventId: "unpriced",
+    attemptId: "unpriced",
+    usageScopeId: "unpriced",
+    measurement: { ...measurement(5), cost: null },
+  };
+  expect(summarizeOperationTelemetry([terminal, unpriced])).toMatchObject({
+    observedCostUsd: 3,
+    totalEstimatedCostUsd: null,
+  });
   for (const receipts of [events, [...events].reverse()]) {
     expect(summarizeOperationTelemetry(receipts.concat(events))).toMatchObject({
       attempts: 5,
@@ -565,6 +618,7 @@ test("counts cumulative resume costs, retries, cached results and interrupted ca
       usageCoverage: { complete: 2, partial: 1, unavailable: 1 },
       pricedAttempts: 3,
       observedCostUsd: 18,
+      totalEstimatedCostUsd: null,
     });
   }
 });
