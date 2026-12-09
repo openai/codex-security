@@ -2960,6 +2960,10 @@ codex-security patch --scan SCAN_ID --severity high --json
 codex-security patch --scan SCAN_ID --assess-patch-risk --create-pr
 ```
 
+If recovery updates a failed scan while `patch` or `verify-fix` reads its
+finding pages, the command stops before acting on a mixed set of findings.
+Retry the command after recovery finishes.
+
 For `validate`, `patch`, and `verify-fix`, an explicit local file URL such as
 `file:///home/reviewer/finding.md` (Windows: `file:///C:/reviews/finding.md`)
 requires the file to exist. A missing file stops the command before the model
