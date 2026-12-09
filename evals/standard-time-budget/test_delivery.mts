@@ -172,3 +172,40 @@ test("planned scoring rejects substitutions and incomplete schedules", () => {
     /Duplicate result pair ID/,
   );
 });
+
+test("a failed pair cannot silently drop a critical case from the frozen list", () => {
+  const phase = plan("1", "2");
+  const frozen = [pair(), pair("2")];
+  const failed = pair("2");
+  failed.candidate = { completedMs: null, costsUsd: [null], reviews: [] };
+  failed.known.shift();
+  const results = [failed, pair()];
+  assert.equal(
+    summarizePlannedDelivery(phase, results, 12).candidate.critical.recall,
+    1,
+  );
+  const score = () => summarizePlannedDelivery(phase, results, 12, frozen);
+  assert.throws(score, /Changed case list/);
+  failed.known.push({ issueId: "a", severity: "low" });
+  assert.throws(score, /Changed case list/);
+  failed.known = pair().known.reverse();
+  assert.equal(score().candidate.critical.recall, 0.5);
+  assert.equal(
+    score().losses.filter((x) => x.severity === "critical").length,
+    1,
+  );
+});
+
+test("frozen lists distinguish an empty scope from a missing list", () => {
+  const input = { ...pair(), known: [] };
+  const score = (lists: DeliveryPair[]) =>
+    summarizePlannedDelivery(plan("1"), [input], 12, lists);
+  assert.equal(score([input]).candidate.overall.recall, null);
+  assert.throws(() => score([]), /Missing or mismatched/);
+  assert.throws(
+    () => score([{ ...input, revision: "other" }]),
+    /Missing or mismatched/,
+  );
+  assert.throws(() => score([input, input]), /Duplicate case list/);
+  assert.throws(() => score([input, pair("2")]), /Unexpected case list/);
+});
