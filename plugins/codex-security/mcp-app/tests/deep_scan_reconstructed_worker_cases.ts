@@ -10,7 +10,7 @@ import {
 } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { createWorkbenchRunner } from "./workbench-command-fixture.ts";
 import { parse as parseToml } from "smol-toml";
 import { assertFlagPair, assertConfigOverrides } from "./assertions.ts";
 import type { DeepWorkerParentSandbox } from "../src/deep-scan/parent-sandbox.js";
@@ -66,7 +66,7 @@ export async function testIsolatedReconstructedWorkers() {
       },
     };
     const fixture = await fakeCodexFixture(expectedProfile);
-    const codexHome = path.join(fixture.root, "home");
+    const codexHome = path.join(fixture.root, "codex-home");
     const configPath = path.join(fixture.root, "scan config.toml");
     const promptPath = path.join(fixture.root, "prompt.md");
     await mkdir(codexHome);
@@ -248,39 +248,7 @@ export async function testIsolatedReconstructedWorkers() {
     assert.deepEqual(legacy.apiFeatures, apiFeatures);
     const targetPath = path.join(fixture.root, "target");
     await mkdir(targetPath);
-    const workbenchPath = fileURLToPath(
-      new URL("../../scripts/workbench_db.py", import.meta.url),
-    );
-    const runWorkbench = async (
-      args: string[],
-      input?: string,
-      options?: { withExecutionSettings?: boolean },
-    ) => {
-      const pythonArgs = options?.withExecutionSettings
-        ? [
-            "-c",
-            "import runpy, sys; script = sys.argv.pop(1); runpy.run_path(script)['main'](with_execution_settings=True)",
-            workbenchPath,
-            ...args,
-          ]
-        : [workbenchPath, ...args];
-      const result = spawnSync(
-        process.env.PYTHON?.trim() || "python3",
-        pythonArgs,
-        {
-          env: {
-            ...process.env,
-            CODEX_HOME: codexHome,
-            CODEX_SECURITY_STATE_DIR: path.join(fixture.root, "state"),
-          },
-          input,
-          encoding: "utf8",
-          timeout: 30_000,
-        },
-      );
-      assert.equal(result.status, 0, result.stderr);
-      return JSON.parse(result.stdout);
-    };
+    const runWorkbench = createWorkbenchRunner(fixture.root);
     const store = new WorkbenchDeepScanStore(runWorkbench);
     const beginInput = {
       targetPath,

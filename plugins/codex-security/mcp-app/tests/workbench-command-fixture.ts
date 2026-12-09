@@ -42,11 +42,16 @@ export function createWorkbenchRunner(
   return async (
     args: string[],
     input?: string | Buffer,
-    format: "json" | "text" = "json",
+    options: "json" | "text" | { withExecutionSettings?: boolean } = "json",
   ) => {
     const command = [workbenchPath, ...args];
     if (interruptFinalization && args[0] === "fail-scan")
       command.unshift("-c", interruptPublication);
+    else if (typeof options === "object" && options.withExecutionSettings)
+      command.unshift(
+        "-c",
+        "import runpy, sys; script = sys.argv.pop(1); runpy.run_path(script)['main'](with_execution_settings=True)",
+      );
     const execution = exec(fixturePython, command, {
       signal,
       env: {
@@ -57,7 +62,7 @@ export function createWorkbenchRunner(
     });
     execution.child.stdin!.end(input);
     const { stdout } = await execution;
-    return format === "text" ? stdout : JSON.parse(stdout);
+    return options === "text" ? stdout : JSON.parse(stdout);
   };
 }
 
