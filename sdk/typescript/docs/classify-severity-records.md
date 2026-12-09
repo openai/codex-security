@@ -91,6 +91,15 @@ A batch on a terminal frame can look like this.
 
 SDK callers can pass `onDiagnostic(code, ordinal)` in the options to `classifySeverityRecords(input, options)` to observe validation, review and vote events. The CLI adds its own invocation and exit records when it serializes them for a host.
 
+SDK hosts can measure how often the first two accepted reviews agree by
+passing `onFirstPairAgreement(agree)` to `classifySeverityRecords`. The
+callback receives one boolean per record that reaches two valid votes.
+It compares normalized levels, so two exclusions agree. Divide the number
+of true values by the number of callbacks. Count retries as separate
+attempts and track failures separately. A third review can still fail
+after an agreement. The callback never changes the requested vote count
+or the CLI diagnostic format.
+
 Hosts should process the optional field before their usual response validation. A host may discard it. Hosts that omit the Node condition receive the original wire format. Older CLIs ignore the condition. A host can use the same launch command during an upgrade. No extra frame or acknowledgment is required.
 
 Each review request drains the events produced since the preceding write. The final frame delivers the remaining events and process outcome. Each batch includes the number of records that could not be serialized. If the process or connection disappears before the next write, its pending records cannot be delivered. Native startup or usage errors can still appear on stderr.

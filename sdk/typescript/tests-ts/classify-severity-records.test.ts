@@ -543,6 +543,70 @@ test("immediate SDK cancellation never starts a queued host review", async () =>
   expect(calls).toBe(0);
 });
 
+test("reports agreement for each validated pair without skipping votes", async () => {
+  const data = input();
+  data.records.push(canonicalRecord("canonical-two"));
+  const agreements: boolean[] = [];
+  let calls = 0;
+  const result = await classifySeverityRecords(data, {
+    onFirstPairAgreement(agree) {
+      agreements.push(agree);
+      throw new Error("observer failed");
+    },
+    reviewRunner: {
+      async run(request) {
+        calls++;
+        const vote = answer(request);
+        return [1, 2, 5].includes(calls)
+          ? { ...vote, decision: "excluded", level: null, rubricLabel: null }
+          : vote;
+      },
+    },
+  });
+  expect(calls).toBe(6);
+  expect(agreements).toEqual([true, false]);
+  expect(result.status).toBe("completed");
+  expect(result.assessments.map((a) => a.level)).toEqual([null, "high"]);
+});
+
+test.each([1, 2, 3])(
+  "observes only validated pairs when review %i fails",
+  async (failure) => {
+    const agreements: boolean[] = [];
+    let calls = 0;
+    const result = await classifySeverityRecords(input(), {
+      onFirstPairAgreement(agree) {
+        agreements.push(agree);
+      },
+      reviewRunner: {
+        async run(request) {
+          return ++calls === failure ? {} : answer(request);
+        },
+      },
+    });
+    expect(result.status).toBe("unresolved");
+    expect(calls).toBe(failure);
+    expect(agreements).toEqual(failure === 3 ? [true] : []);
+  },
+);
+
+test("cancellation from the agreement observer stops the next review", async () => {
+  const controller = new AbortController();
+  let calls = 0;
+  const result = classifySeverityRecords(input(), {
+    signal: controller.signal,
+    onFirstPairAgreement: () => controller.abort(new Error("Stopped at two")),
+    reviewRunner: {
+      async run(request) {
+        calls++;
+        return answer(request);
+      },
+    },
+  });
+  await expect(result).rejects.toThrow("Stopped at two");
+  expect(calls).toBe(2);
+});
+
 test("canonical records use majority voting and highest severity for a three-way tie", async () => {
   for (const [levels, expected] of [
     [["low", "high", "low"], "low"],
