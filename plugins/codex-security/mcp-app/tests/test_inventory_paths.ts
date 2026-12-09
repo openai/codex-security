@@ -8,9 +8,12 @@ import { join } from "node:path";
 import { bundledMcpDefine, importSource } from "./import-module.ts";
 
 const define = bundledMcpDefine("helpers");
-const { runTool } = await importSource("src/helpers/inventory-git.ts", {
-  define,
-});
+const { blobPreviews, runTool } = await importSource(
+  "src/helpers/inventory-git.ts",
+  {
+    define,
+  },
+);
 
 const posix = { skip: process.platform === "win32" };
 const input = Buffer.from([0, 128, 255, 10]);
@@ -307,3 +310,32 @@ test(
     }
   },
 );
+
+test("Git returns only requested preview text and checks the whole blob for binary data", async (t) => {
+  const cwd = directory(t);
+  childProcess.execFileSync("git", ["init", "-q"], { cwd });
+  const blob = (contents: string) =>
+    childProcess
+      .execFileSync("git", ["hash-object", "-w", "--stdin"], {
+        cwd,
+        input: contents,
+        encoding: "utf8",
+      })
+      .trim();
+  const text = blob("résumé\n");
+  const binary = blob("x".repeat(70_000) + "\0");
+  assert.deepEqual(
+    await blobPreviews(cwd, [
+      { name: text, previewBytes: 0 },
+      { name: "missing", previewBytes: 10 },
+      { name: binary, previewBytes: 4 },
+      { name: text, previewBytes: 3 },
+    ]),
+    [
+      { binary: false, preview: "" },
+      undefined,
+      { binary: true, preview: "" },
+      { binary: false, preview: "ré" },
+    ],
+  );
+});

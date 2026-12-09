@@ -3374,7 +3374,9 @@ function readSessionEvent(
         usage !== null &&
         (session.firstReplayCounter ||
           session.inheritedUsage === null ||
-          usage.total_tokens >= session.inheritedUsage.total_tokens)
+          usage.total_tokens > session.inheritedUsage.total_tokens ||
+          (usage.total_tokens === session.inheritedUsage.total_tokens &&
+            !losesCacheWriteDetail(session.inheritedUsage, usage)))
       ) {
         session.inheritedUsage = usage;
         session.firstReplayCounter = false;
@@ -3407,10 +3409,13 @@ function readSessionEvent(
     // Native thread totals include compaction and any earlier turns. They are
     // scoped to thread_id, unlike inherited legacy token_count snapshots.
     const total = tokenUsage(payload["thread_token_usage"]);
+    const responses = session.responseUsage;
     const recorded =
-      total !== null && total.total_tokens >= session.responseUsage.total_tokens
+      total !== null &&
+      total.total_tokens >= responses.total_tokens &&
+      !losesCacheWriteDetail(responses, total)
         ? total
-        : session.responseUsage;
+        : responses;
     if (
       session.usage === null ||
       recorded.total_tokens >= session.usage.total_tokens
@@ -3594,7 +3599,8 @@ function readSessionEvent(
     (session.usage === null ||
       ownUsage.total_tokens > session.usage.total_tokens ||
       (session.responseUsage === null &&
-        ownUsage.total_tokens === session.usage.total_tokens));
+        ownUsage.total_tokens === session.usage.total_tokens &&
+        !losesCacheWriteDetail(session.usage, ownUsage)));
   observeUsageEvent(
     session,
     event["timestamp"],
@@ -3602,6 +3608,23 @@ function readSessionEvent(
     payload["rate_limits"],
   );
   if (measured) session.usage = ownUsage;
+}
+
+// Native thread totals and legacy replays can omit cache writes for the same usage.
+function losesCacheWriteDetail(
+  previous: ScanTokenUsage,
+  next: ScanTokenUsage,
+): boolean {
+  return (
+    next.cache_write_input_tokens_reported === false &&
+    (previous.cache_write_input_tokens > next.cache_write_input_tokens ||
+      (previous.cache_write_input_tokens === next.cache_write_input_tokens &&
+        previous.cache_write_input_tokens_reported !== false)) &&
+    previous.input_tokens === next.input_tokens &&
+    previous.cached_input_tokens === next.cached_input_tokens &&
+    previous.output_tokens === next.output_tokens &&
+    previous.reasoning_output_tokens === next.reasoning_output_tokens
+  );
 }
 
 function observeUsageEvent(

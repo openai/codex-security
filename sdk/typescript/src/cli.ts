@@ -346,7 +346,7 @@ import {
   type PublishScanProgress,
   type PublishScanResult,
 } from "./publish.js";
-import type { ScanResult } from "./result.js";
+import { deferredReviewCount, type ScanResult } from "./result.js";
 import { importScan, type ImportScanOptions } from "./import-scan.js";
 import {
   bundledPluginRoot,
@@ -6900,6 +6900,7 @@ export async function main(
                       return {
                         alreadyCompleted: true,
                         manifest: contract.manifest,
+                        review: contract.review,
                         findings: contract.findings,
                         cost:
                           (scan["cost"] as unknown as ScanCost | undefined) ??
@@ -6977,6 +6978,11 @@ export async function main(
                 }
               : {}),
             signal: controller.signal,
+            onBudget: ({ repositories, attempts, shareUsd }) => {
+              errorOutput.write(
+                `codex-security: Pending repositories: ${repositories}. Budget per attempt: ${formatUsd(shareUsd)} across ${attempts} slots before per-scan limits and overruns.\n`,
+              );
+            },
             onProgress: ({
               repository,
               status,
@@ -6995,9 +7001,21 @@ export async function main(
               );
             },
           });
+          if (result.deferred)
+            errorOutput.write(
+              `codex-security: The budget ran out before ${result.deferred} pending ${result.deferred === 1 ? "row" : "rows"} could start in this invocation. Use --recover to retry failed or interrupted scans. Run without --recover to include unstarted rows.\n`,
+            );
+          if (result.unstarted)
+            errorOutput.write(
+              `codex-security: Repositories skipped because they never started: ${result.unstarted}. Run again without --recover to include them.\n`,
+            );
           exitCode =
             interruptedExitCode(controller.signal) ??
-            (result.failed > 0 ? 2 : result.policyFailed ? 1 : 0);
+            (result.failed > 0 || result.deferred
+              ? 2
+              : result.policyFailed
+                ? 1
+                : 0);
           return { ...result };
         } catch (error) {
           exitCode =
@@ -13997,6 +14015,7 @@ function printScanSummary(
         : severities.has("medium")
           ? 33
           : 36;
+  const deferred = deferredReviewCount(result.review);
   const threatModelPath = result.threatModelPath;
   errorOutput.write(
     `\n  ${paint("REPORT", "1;36")}    ${paint(errorMessage(result.reportPath), 4)}\n` +
@@ -14005,6 +14024,9 @@ function printScanSummary(
         : `  ${paint("THREAT MODEL", "1;36")}  ${paint(errorMessage(threatModelPath), 4)}\n`) +
       `\n  ${paint("FINDINGS", 1)}  ${paint(`${findingCount}${findingSummary === "" ? "" : ` (${findingSummary})`}`, findingColor)}\n` +
       `  ${paint("SCOPE", 1)}     ${formatCoverageScope({ mode: result.mode, ...result.manifest.scan.scope, explicitExclusions: result.review.excludedPaths.map((pattern) => ({ pattern, reason: "Excluded from review" })) })}\n` +
+      (deferred !== undefined
+        ? `  ${paint("DEFERRED", 1)}  ${formatItemCount(deferred, "review item")}\n`
+        : "") +
       (deepScanStop === undefined
         ? ""
         : `  ${paint("STOPPED", 1)}   ${deepScanStop.reason}\n`) +

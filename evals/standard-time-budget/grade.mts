@@ -175,6 +175,7 @@ export function gradeResult(result: Result, fixture: Fixture) {
   const { findings } = result;
   const evidenceErrors: EvidenceError[] = [];
   const unmatchedFindings = [];
+  const multiCaseFindings = [];
   const safeControlDetails = [];
   const matchCounts = new Map(
     fixture.positives.map((expected) => [expected.id, 0]),
@@ -207,6 +208,12 @@ export function gradeResult(result: Result, fixture: Fixture) {
       }
       return grounded && evidence.errors.length === 0;
     });
+    if (matched.length > 1) {
+      multiCaseFindings.push({
+        findingIndex,
+        caseIds: matched.map((expected) => expected.id),
+      });
+    }
     for (const expected of matched) {
       matchCounts.set(expected.id, matchCounts.get(expected.id)! + 1);
     }
@@ -242,7 +249,8 @@ export function gradeResult(result: Result, fixture: Fixture) {
   const needsAdjudication =
     unmatchedFindings.length > 0 ||
     safeControlDetails.length > 0 ||
-    evidenceErrors.length > 0;
+    evidenceErrors.length > 0 ||
+    multiCaseFindings.length > 0;
   return {
     passed: foundCount === expectedCount && !needsAdjudication,
     recall: foundCount / expectedCount,
@@ -258,8 +266,9 @@ export function gradeResult(result: Result, fixture: Fixture) {
     safeControlDetails,
     unmatchedFindings,
     evidenceErrors,
+    multiCaseFindings,
     needsAdjudication,
     gradingMethod:
-      "Heuristic source-line, CWE, and verbatim evidence matching; not independent exploit validation. Review citation errors, unmatched findings, and safe-control overlaps.",
+      "Heuristic source-line, CWE, and verbatim evidence matching; not independent exploit validation. Review citation errors, unmatched findings, safe-control overlaps, and findings that match multiple cases.",
   };
 }

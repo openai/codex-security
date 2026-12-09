@@ -863,6 +863,36 @@ describe("live scan cost tracking", () => {
     }
   });
 
+  test.each([
+    [basicUsage(100, 10), 12, true],
+    [basicUsage(101, 10), 0, false],
+    [basicUsage(99, 11), 0, false],
+    [{ ...basicUsage(100, 10), cached_input_tokens: 5 }, 0, false],
+    [{ ...basicUsage(100, 10), reasoning_output_tokens: 5 }, 0, false],
+    [{ ...basicUsage(100, 10), cache_write_input_tokens: 0 }, 0, true],
+  ] as const)(
+    "keeps earlier cache writes only for a matching legacy replay (%p)",
+    async (next, writes, reported) => {
+      const home = await codexHome();
+      const path = await writeSession(home, scanThreadId, {
+        ...basicUsage(100, 10),
+        cache_write_input_tokens: 12,
+      });
+      await appendRecords(path, [legacyUsageRecord(next)]);
+      const tracker = costTracker(home);
+      tracker.start(scanThreadId);
+      const snapshot = await tracker.stop();
+      expect(snapshot.usage).toMatchObject({
+        input_tokens: next.input_tokens,
+        output_tokens: next.output_tokens,
+        cache_write_input_tokens: writes,
+      });
+      expect(
+        snapshot.measurement.usage?.cache_write_input_tokens_reported !== false,
+      ).toBe(reported);
+    },
+  );
+
   test("keeps receipt cache-write detail when an equal legacy counter omits it", async () => {
     const home = await codexHome();
     const usage = {
@@ -947,6 +977,64 @@ describe("live scan cost tracking", () => {
     }
   });
 
+  test.each([
+    ["matching totals", basicUsage(200, 20), 24, false],
+    ["missing writes on the second response", basicUsage(200, 20), 12, true],
+    [
+      "different reasoning counts",
+      { ...basicUsage(200, 20), reasoning_output_tokens: 5 },
+      undefined,
+      false,
+    ],
+    [
+      "explicit zero",
+      { ...basicUsage(200, 20), cache_write_input_tokens: 0 },
+      0,
+      false,
+    ],
+    ["earlier turns", basicUsage(300, 30), undefined, false],
+    ["different inputs", basicUsage(210, 10), undefined, false],
+    [
+      "different cache reads",
+      { ...basicUsage(200, 20), cached_input_tokens: 10 },
+      undefined,
+      false,
+    ],
+  ] as const)(
+    "reconciles cache writes from native responses with %s",
+    async (_name, total, writes, partial) => {
+      const home = await codexHome();
+      const usage = { ...basicUsage(100, 10), cache_write_input_tokens: 12 };
+      const first = nativeUsageRecord(scanThreadId, "first", usage);
+      await writeRollout(home, scanThreadId, [
+        { type: "session_meta", payload: { id: scanThreadId } },
+        first,
+        first,
+        nativeUsageRecord(
+          scanThreadId,
+          "second",
+          partial ? basicUsage(100, 10) : usage,
+          total,
+        ),
+      ]);
+      const model = "gpt-6-astra";
+      const tracker = new ScanCostTracker({ codexHome: home, model });
+      tracker.start(scanThreadId);
+      const snapshot = await tracker.stop();
+      expect(snapshot.usage).toMatchObject({
+        ...total,
+        cache_write_input_tokens: writes ?? 0,
+      });
+      expect(snapshot.cost).toEqual(
+        estimateScanCost(model, {
+          ...total,
+          cache_write_input_tokens: writes,
+          ...(partial ? { cache_write_input_tokens_reported: false } : {}),
+        }),
+      );
+    },
+  );
+
   test("reports a resumed compaction before the next token count and bills its replay once", async () => {
     // Codex 0.172.0, exec then resume with auto-compaction at 100 tokens.
     // Rows 16, 22 and 34 capture the previous turn, compaction and final response.
@@ -1014,6 +1102,42 @@ describe("live scan cost tracking", () => {
         cache_write_input_tokens: 12,
         cache_write_input_tokens_reported: false,
       });
+    },
+  );
+
+  test.each([0, 12])(
+    "keeps %p parent cache writes when a fork replays the same counter without them",
+    async (writes) => {
+      const home = await codexHome();
+      const parent = {
+        ...basicUsage(1000, 100),
+        cache_write_input_tokens: writes,
+      };
+      await writeSession(home, scanThreadId, parent);
+      const rollout = ownershipRollout([lowerUuid7Turn]);
+      rollout.splice(
+        -4,
+        1,
+        legacyUsageRecord(parent),
+        legacyUsageRecord(basicUsage(1000, 100)),
+      );
+      rollout.splice(
+        -2,
+        1,
+        legacyUsageRecord({
+          ...basicUsage(1100, 110),
+          cache_write_input_tokens: 20,
+        }),
+      );
+      await writeRollout(home, childUuid7Thread, rollout);
+      const tracker = costTracker(home);
+      tracker.start(scanThreadId);
+      const snapshot = await tracker.stop();
+      expect(snapshot.usage).toMatchObject({
+        total_tokens: 1210,
+        cache_write_input_tokens: 20,
+      });
+      expect(snapshot.cost).not.toHaveProperty("cacheWriteInputTokensReported");
     },
   );
 
@@ -1135,7 +1259,7 @@ describe("live scan cost tracking", () => {
       estimatedUsd: 0.004085,
     });
     expect(formatTokenUsage(snapshot.usage)).toContain(
-      "unavailable cache writes",
+      "at least 50 cache writes",
     );
   });
 

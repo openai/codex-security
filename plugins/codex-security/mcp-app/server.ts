@@ -1896,13 +1896,24 @@ export function createCodexSecurityServer(): McpServer {
       annotations: writingAnnotations,
       _meta: appMeta,
     },
-    async ({ scanId, artifact, format }) =>
-      scanActionResult(
-        await workbench("export-findings", { scanId, artifact, format }),
+    async ({ scanId, artifact, format }) => {
+      const result = await workbench("export-findings", {
+        scanId,
+        artifact,
+        format,
+      });
+      const count = asRecord(result.export)?.deferredCount;
+      const summary =
         artifact === "threat-model"
           ? "Exported the saved Codex Security threat model as Markdown."
-          : `Exported Codex Security findings as ${(format ?? "csv").toUpperCase()}.`,
-      ),
+          : `Exported Codex Security findings as ${(format ?? "csv").toUpperCase()}.`;
+      return scanActionResult(
+        result,
+        typeof count === "number" && count > 0
+          ? `${summary} Deferred review items: ${count}`
+          : summary,
+      );
+    },
   );
 
   server.registerTool(
