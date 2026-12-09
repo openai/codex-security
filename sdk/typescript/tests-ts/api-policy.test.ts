@@ -1411,11 +1411,23 @@ describe("CodexSecurity policy API", () => {
     await using f = await setup();
     await writeFile(join(f.root, "codex-home", "sessions"), "not a directory");
     const warnings: string[] = [];
+    const costs = mock();
+    const observed: OperationTelemetryEvent[] = [];
     const result = await f.generate({
       onWarning: (warning) => warnings.push(warning),
+      onCost: costs,
+      onTelemetry: (event) => observed.push(event),
     });
     expect(result.content).toBe(POLICY);
-    expect(result.cost?.inputTokens).toBe(300);
+    expect(result.cost).toBeNull();
+    expect(costs).not.toHaveBeenCalled();
+    expect(observed.at(-1)).toMatchObject({
+      outcome: "completed",
+      measurement: {
+        coverage: "partial",
+        usage: { input_tokens: 300, output_tokens: 30 },
+      },
+    });
     expect(warnings.some((warning) => warning.includes("track"))).toBe(true);
   });
 
@@ -1426,15 +1438,6 @@ describe("CodexSecurity policy API", () => {
     await expect(f.generate({ maxCostUsd: 1 })).rejects.toThrow(
       "Could not verify the requested policy-generation cost limit",
     );
-  });
-
-  test("a collection error preserves an overflowed policy receipt", async () => {
-    await using f = await setup();
-    const unsafe = basicUsage(Number.MAX_SAFE_INTEGER + 1, 0);
-    await writeSession(f.runtime.codexHome, "policy-architecture", unsafe);
-    await writeFile(join(f.runtime.codexHome, "archived_sessions"), "invalid");
-    const result = await f.generate();
-    expect(result.cost).toBeNull();
   });
 
   test("allows unavailable usage unless an explicit cost limit needs verification", async () => {

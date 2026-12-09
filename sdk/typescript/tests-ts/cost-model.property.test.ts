@@ -277,7 +277,13 @@ test("component totals carry uncertainty from any scan, including legacy charges
   const { estimatedUsdRange: _range, pricing: _pricing, ...legacy } = heavy;
   legacy.estimatedUsd = 3;
   expect(formatScanCosts([heavy, legacy, cyber])).toBe(
-    "$186.125 (legacy estimate, context unknown)",
+    "$186.125 (includes legacy estimate, upper estimate unavailable)",
+  );
+  expect(formatScanCosts([legacy, withWrites()])).toBe(
+    "$7.10 (includes legacy estimate, upper estimate unavailable, cache writes unknown)",
+  );
+  expect(formatScanCost(legacy)).toBe(
+    "$3.00 (legacy estimate, context unknown)",
   );
 });
 
