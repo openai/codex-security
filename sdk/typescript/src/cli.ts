@@ -20,10 +20,12 @@ import type {
 import type { DependencyAgentRequest } from "./exploitability/cli.js";
 import { investigationSkill } from "./exploitability/instructions.js";
 import {
+  preflightConfigOverrides,
   providerPreflightCommand,
   restoreProviderProfile,
   withCodexPreflightLock,
 } from "./provider-profile.js";
+import { startXaiAdapter } from "./responses-compat-proxy.js";
 import { isNonEmptyString, notify, parseJson } from "./value.js";
 import { compareTimestamps } from "./timestamps.js";
 
@@ -586,7 +588,9 @@ const PROJECT_CONFIG_OPTION = optionalValue("--config").describe(
 const VALIDATION_PROMPT_OPTION = optionalValue("--validation-prompt-file");
 const POST_SCAN_PROMPT_OPTION = optionalValue(
   "--post-scan-prompt-file",
-).describe("Run FILE after each scan, including failures.");
+).describe(
+  "Send FILE as model instructions after scanning (best effort). Skips setup failures, cancellation, cost exhaustion, and recognized local Standard policy refusals.",
+);
 const EXPORT_DEFAULT_OUTPUTS = ARTIFACT_EXPORT_FILENAMES;
 const PROVIDER_OPTION = z
   .enum(["openai", "openrouter", "fireworks", "amazon-bedrock"])
@@ -1946,6 +1950,7 @@ async function runCodexSkillProcess(
 ): Promise<number> {
   let releaseCredentialHome: (() => Promise<void>) | undefined;
   let stackHome: string | undefined;
+  let adapter: Awaited<ReturnType<typeof startXaiAdapter>>;
   try {
     let apiKey: string | undefined;
     let authentication: ScanAuthentication | null = null;
@@ -2148,6 +2153,20 @@ async function runCodexSkillProcess(
       }
       if (output.appServer === undefined && !output.stackTarget)
         await releaseCredentialHome?.();
+      adapter = await startXaiAdapter(resolved.config, selected, provider);
+      if (adapter) {
+        const routed = mergeCodexOverrides(resolved.overrides, adapter.config);
+        const overrides = await preflightConfigOverrides({
+          features: adapter.config.features,
+        });
+        args = [
+          ...args,
+          ...overrides
+            .concat(modelProviderConfigOverride(routed))
+            .flatMap((value) => ["--config", value]),
+        ];
+        selected = { ...selected, ...adapter.environment };
+      }
       processEnvironment = selected;
     }
     const configuredHome =
@@ -2416,8 +2435,12 @@ async function runCodexSkillProcess(
       }
     }
   } finally {
-    await releaseCredentialHome?.();
-    if (stackHome) await rm(stackHome, { recursive: true, force: true });
+    try {
+      await adapter?.close();
+    } finally {
+      await releaseCredentialHome?.();
+      if (stackHome) await rm(stackHome, { recursive: true, force: true });
+    }
   }
 }
 
@@ -5641,9 +5664,7 @@ export async function main(
           validationPromptFile: VALIDATION_PROMPT_OPTION.describe(
             "Replace final validation with model instructions from FILE; standard mode only.",
           ),
-          postScanPromptFile: POST_SCAN_PROMPT_OPTION.describe(
-            "Send FILE as model instructions after scanning (best effort); skips setup failures, cancellation, and cost exhaustion.",
-          ),
+          postScanPromptFile: POST_SCAN_PROMPT_OPTION,
           diff: optionalValue("--diff").describe(
             "Scan committed changes from this ref to --head; requires a clean, nonsparse checkout, including no untracked files.",
           ),
