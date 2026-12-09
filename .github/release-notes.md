@@ -244,6 +244,7 @@
 - preserve cumulative usage IDs while resuming scans ([#3283](https://github.com/openai/codex-security/pull/3283))
 - keep partial cost labels visible on narrow terminals ([#3284](https://github.com/openai/codex-security/pull/3284))
 - check UTF-16 files for binary data without decoding each chunk ([#3351](https://github.com/openai/codex-security/pull/3351))
+- finish scans when custom coverage omits deferred items ([#3342](https://github.com/openai/codex-security/pull/3342))
 
 </details>
 
