@@ -14,23 +14,6 @@ const truncated =
   '\x60\x60\x60json\n{"schema_version":"triage-finding/v0","findings":[{"evidence":["' +
   '\\"x'.repeat(32_000);
 
-test("SastBench accepts plain JSON or complete line-delimited blocks after malformed blocks", () => {
-  for (const output of [
-    json,
-    fenced.replaceAll("\n", "\r\n"),
-    "```typescript\n{}\n```\n" + fenced.replace("```json", "```"),
-    truncated + "\n```\n" + fenced,
-  ])
-    assert.equal(verdict(output), "confirmed");
-  for (const output of [
-    "Summary: " + json,
-    "```json " + json + "```",
-    "```json\ninvalid\n```\n" + json,
-    "```json\ntruncated output\n".repeat(16_000),
-  ])
-    assert.throws(() => verdict(output), /parseable triage-finding/);
-});
-
 test("the boundary assessment accepts explicit unknowns for unresolved cases", () => {
   const output = answer({
     ...finding,
@@ -48,6 +31,23 @@ test("the boundary assessment accepts explicit unknowns for unresolved cases", (
     fix_finding_handoff: null,
   });
   assert.equal(verdict(output), "needs_review");
+});
+
+test("SastBench accepts plain JSON or complete line-delimited blocks after malformed blocks", () => {
+  for (const output of [
+    json,
+    fenced.replaceAll("\n", "\r\n"),
+    "```typescript\n{}\n```\n" + fenced.replace("```json", "```"),
+    truncated + "\n```\n" + fenced,
+  ])
+    assert.equal(verdict(output), "confirmed");
+  for (const output of [
+    "Summary: " + json,
+    "```json " + json + "```",
+    "```json\ninvalid\n```\n" + json,
+    "```json\ntruncated output\n".repeat(16_000),
+  ])
+    assert.throws(() => verdict(output), /parseable triage-finding/);
 });
 
 test("a benchmark row requires exactly one matching scanner finding and a supported verdict", () => {
