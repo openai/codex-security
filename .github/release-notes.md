@@ -247,6 +247,9 @@
 - finish scans when custom coverage omits deferred items ([#3342](https://github.com/openai/codex-security/pull/3342))
 - keep the first saved match when scan comparisons overlap ([#3321](https://github.com/openai/codex-security/pull/3321))
 - add opt-in container migration validation ([#3397](https://github.com/openai/codex-security/pull/3397))
+- group shared actions and review Incur separately ([#3383](https://github.com/openai/codex-security/pull/3383))
+- resolve a relative scan scope inside the target ([#3183](https://github.com/openai/codex-security/pull/3183))
+- record native biological and content policy blocks as review refusals ([#2872](https://github.com/openai/codex-security/pull/2872))
 
 </details>
 
