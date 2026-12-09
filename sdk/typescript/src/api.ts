@@ -5346,11 +5346,16 @@ export class CodexSecurity {
       pending = operation();
       const result = await pending;
       await active.journalStarted;
+      const deferred =
+        result instanceof ScanResult
+          ? result.review["deferredCount"]
+          : undefined;
       await active.journal?.finish(
         "completed",
         result instanceof ScanResult
           ? {
               findingCount: result.findings.findings.length,
+              ...(safeInteger(deferred) ? { deferredCount: deferred } : {}),
               artifactComplete: result.manifest.scan.status === "completed",
             }
           : telemetry?.command === "validate"

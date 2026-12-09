@@ -6875,6 +6875,11 @@ if __name__ == "__main__":
 
   const prices = [
     {
+      model: "gpt-6.2-sol",
+      provider: "openai",
+      range: { min: 0.0000462, max: 0.0000854 },
+    },
+    {
       model: "gpt-6-cyber",
       provider: "openai",
       range: { min: 0.000464, max: 0.000858 },

@@ -77,8 +77,10 @@ A terminal `reusedResult: true` identifies a cached workflow return. The summary
 counts these as `reusedAttempts`; exclude them from new-work, finding-yield, and
 usage-coverage denominators. Older receipts without the field have unrecorded
 reuse status. Completed scans report the finding count and whether the scan
-manifest records completion. Older receipts can also contain model-reported
-reviewed surface and deferred counts.
+manifest records completion. When the scan reports how many review items it
+deferred, the terminal receipt includes `deferredCount`, including zero. A
+missing count means the number is unknown. Older receipts can also contain
+model-reported reviewed surface and deferred counts.
 
 Resuming a saved scan keeps its operation ID but creates a new attempt ID.
 `usageScopeId` identifies cumulative accounting across those attempts. Do not sum
