@@ -26,7 +26,10 @@ import { runHostedScanProtocol } from "../src/hosted-scan-protocol.js";
 import { runHostProtocol } from "../src/host-protocol.js";
 import { CodexSecurity, runHostedScan } from "../src/index.js";
 import * as config from "../src/config.js";
-import { readOperationTelemetry } from "../src/operation-telemetry.js";
+import {
+  readOperationTelemetry,
+  summarizeOperationTelemetry,
+} from "../src/operation-telemetry.js";
 import * as hostedScan from "../src/hosted-scan.js";
 import * as ownerSuggestions from "../src/suggest-owners.js";
 import {
@@ -1234,6 +1237,31 @@ const remoteError = {
   message: "Recorded remote outcome",
   data: { remoteTurnId: "turn-1" },
 };
+
+test("unpriced hosted failures retain usage without reporting a zero total", async () => {
+  const input = await fixture();
+  input.model = "unpriced-model";
+  await runHostedScan(input, {
+    executor: {
+      run: async (request) =>
+        receipt(request, { status: "failed", usage, error: remoteError }),
+    },
+  });
+
+  const event = await telemetry(input);
+  expect(event).toMatchObject({
+    outcome: "failed",
+    measurement: {
+      coverage: "complete",
+      usage: { total_tokens: 130 },
+      cost: null,
+    },
+  });
+  expect(summarizeOperationTelemetry([event])).toMatchObject({
+    pricedAttempts: 0,
+    totalEstimatedCostUsd: null,
+  });
+});
 
 test.each([
   ["failed", "host-session", undefined, "failed"],

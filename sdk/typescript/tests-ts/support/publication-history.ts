@@ -7,6 +7,7 @@ import { copyCompletedScanFixture, PLUGIN_ROOT } from "../plugin-root.js";
 import { readJson } from "./json.js";
 import { useTestPython } from "./python.js";
 import { writePublicationFindings } from "./sealed-scan.js";
+import { createLegacyWorkbench } from "./workbench-fixtures.js";
 
 const pythonPath = useTestPython(false);
 
@@ -25,7 +26,7 @@ export async function publicationHistory(
   scanId: string,
   {
     count = 2,
-    createDatabase = true,
+    databaseVersion = "current" as number | "current" | "missing",
     seedScan = true,
     stateDirectoryName = "state",
   } = {},
@@ -44,9 +45,9 @@ export async function publicationHistory(
   };
   const workbench = (args: readonly string[], input?: string) =>
     runWorkbench({ python, pluginRoot: PLUGIN_ROOT, environment }, args, input);
-  if (createDatabase) {
-    await mkdir(stateDirectory, { mode: 0o700 });
-    await workbench(["database-info"]);
+  if (databaseVersion !== "missing") {
+    if (databaseVersion === "current") await workbench(["database-info"]);
+    else await createLegacyWorkbench(stateDirectory, databaseVersion);
     if (seedScan) await seedPublicationScan(databasePath, scanDirectory);
   }
   return {
@@ -63,6 +64,7 @@ export async function publicationHistory(
 export async function seedPublicationScan(
   databasePath: string,
   scanDirectory: string,
+  time = "2026-08-01T00:00:00Z",
 ) {
   const { scanId, findings } = await readJson<FindingsDocument>(
     join(scanDirectory, "findings.json"),
@@ -72,7 +74,6 @@ export async function seedPublicationScan(
   using database = new Database(databasePath);
   database.run("PRAGMA foreign_keys = ON");
   const workspaceId = crypto.randomUUID();
-  const time = "2026-08-01T00:00:00Z";
   database.transaction(() => {
     database.run(
       "INSERT INTO workspaces (id, created_at, updated_at) VALUES (?1, ?2, ?2)",

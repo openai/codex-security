@@ -541,10 +541,11 @@ def test_resume_cleanup_cannot_remove_an_existing_or_substituted_child(tmp_path:
     sentinel.write_bytes(b"owned by another operation")
     original.rename(retained)
     with (
-        pytest.raises(FileExistsError),
+        pytest.raises(FileExistsError) as conflict,
         windows_scan_local_files.create_deep_resume_output(output, lambda: False),
     ):
         pytest.fail("An existing child was adopted")
+    assert conflict.value.filename == str(retained)
     retained.rename(original)
     with (
         pytest.raises(PermissionError) as failure,
@@ -613,6 +614,15 @@ def test_workbench_storage_inherits_windows_permissions(deep_registration, tmp_p
         assert dacl(directory) == dacl(ordinary)
 
 
+def test_failed_output_creation_identifies_the_blocking_parent(tmp_path: Path) -> None:
+    blocker = tmp_path / "blocked é"
+    blocker.write_text("existing file")
+    with pytest.raises(OSError) as error:
+        windows_scan_local_files.create_windows_output_directory(blocker / "child")
+    assert error.value.filename == str(blocker)
+    assert error.value.winerror == 267  # ERROR_DIRECTORY
+
+
 @pytest.mark.parametrize("existing", [True, False], ids=["initial-selection", "concurrent-create"])
 def test_generated_target_name_must_be_an_ordinary_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, existing: bool
@@ -629,10 +639,10 @@ def test_generated_target_name_must_be_an_ordinary_directory(
     else:
         open_relative = windows_scan_local_files._relative_output_directory
 
-        def create_competing_directory(parent, basename, disposition):
-            if basename == project.name:
+        def create_competing_directory(parent, path, disposition):
+            if path == segment:
                 make_junction(segment, other)
-            return open_relative(parent, basename, disposition)
+            return open_relative(parent, path, disposition)
 
         monkeypatch.setattr(
             windows_scan_local_files, "_relative_output_directory", create_competing_directory
