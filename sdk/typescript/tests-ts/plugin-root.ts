@@ -40,8 +40,13 @@ export const INTEGRATION_TARGET = hasMonorepoSdk
   ? "project/codex-security-sdk/src"
   : "sdk/typescript/src";
 
-export const copyCompletedScanFixture = (destination: string) =>
-  cp(new URL("examples/legacy-completed-scan/", bundledPlugin), destination, {
+export type CompletedScanExample = "completed-scan" | "legacy-completed-scan";
+
+export const copyCompletedScanFixture = (
+  destination: string,
+  example: CompletedScanExample = "legacy-completed-scan",
+) =>
+  cp(new URL(`examples/${example}/`, bundledPlugin), destination, {
     recursive: true,
   });
 
