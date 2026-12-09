@@ -330,6 +330,17 @@ def list_repositories(
     args: argparse.Namespace | None = None,
 ) -> dict[str, Any]:
     """Return tracked targets with scan summaries, finding counts, and current checkout availability."""
+    # Keep scan summaries and all per-repository counts on the same snapshot.
+    if connection.in_transaction:
+        return _repository_page(connection, args)
+    with connection:
+        connection.execute("BEGIN")
+        return _repository_page(connection, args)
+
+
+def _repository_page(
+    connection: sqlite3.Connection, args: argparse.Namespace | None
+) -> dict[str, Any]:
     by_target: dict[str, dict[str, Any]] = {}
     latest_rows: dict[str, sqlite3.Row] = {}
     for row in connection.execute(
