@@ -54,7 +54,7 @@ codex-security info -c codex-security.yaml --json
 codex-security scan . -c codex-security.yaml --dry-run --json
 ```
 
-The init command prints a preview command using the file it created. On Windows the displayed command uses PowerShell syntax. A local installation adds a `$schema` property so you can uncomment YAML settings directly. For older YAML editors, the starter also includes a schema comment when the path needs no percent encoding. With a global installation, replace the empty mapping (`{}`) with your settings. The CLI always validates the file with its bundled schema.
+The init command prints a preview command using the file it created. On Windows the displayed command uses PowerShell syntax. With a local installation, uncomment any YAML settings you want to change. With a global installation, first delete the `{}` line. The CLI always validates the file with its bundled schema.
 
 Check that the preview shows your intended repository and scope. To start the
 scan with those settings, keep the same file selection:
@@ -508,16 +508,18 @@ execution or required-output failures. Signal cancellation retains `130` for
 `SIGINT` and `143` for `SIGTERM`.
 
 The generated [project schema](../sdk/typescript/schemas/project-config.schema.json)
-is self-contained Draft-07 and ships in the npm package. A project-root YAML file
-can use:
+is self-contained Draft-07 and ships in the npm package. With a local installation,
+`init` adds a `$schema` property. YAML starters also include a comment for older
+editors when the schema path needs no percent encoding. At the project root,
+the YAML starter begins with these hints and a trust reminder.
 
 ```yaml
 # yaml-language-server: $schema=./node_modules/@openai/codex-security/schemas/project-config.schema.json
-{}
+# This file is trusted like CLI options. Keep it outside untrusted inputs.
+$schema: ./node_modules/@openai/codex-security/schemas/project-config.schema.json
 ```
 
-JSON files can use a root `$schema` string with the same relative path. The CLI
-uses its bundled schema and never fetches the hint. Validation does not coerce
+The CLI uses its bundled schema and never fetches the hint. Validation does not coerce
 values, insert defaults, or discard unknown wrapper keys. Completion inside
 `codex` covers common model/provider fields; other native JSON settings retain
 existing checks. CLI `scan --schema --json` and result artifact schemas remain

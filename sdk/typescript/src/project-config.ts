@@ -221,11 +221,11 @@ export function projectConfigStarter(
       ? [`# yaml-language-server: $schema=${schema}`]
       : []),
     "# This file is trusted like CLI options. Keep it outside untrusted inputs.",
-    schema ? `$schema: ${schema}` : "{}",
-    "",
     schema
-      ? "# Uncomment the settings you want to override."
-      : "# Replace {} with the settings you want to override.",
+      ? `$schema: ${schema}`
+      : "{} # Remove this line before uncommenting settings.",
+    "",
+    "# Uncomment the settings you want to override. Defaults remain unpinned.",
     `# auth: ${DEFAULT_SCAN_AUTH}`,
     "# scan:",
     `#   mode: ${DEFAULT_SCAN_MODE}`,
