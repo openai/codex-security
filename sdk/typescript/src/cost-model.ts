@@ -221,28 +221,22 @@ export function formatTokenUsage(value: unknown): string | null {
   if (usage === null) return null;
   const writes = usage.cache_write_input_tokens;
   const partialWrites = usage.cache_write_input_tokens_reported === false;
+  const format = (count: number) => count.toLocaleString("en-US");
   const uncached = partialWrites
-    ? null
-    : usage.input_tokens - usage.cached_input_tokens - writes;
+    ? "unavailable"
+    : format(usage.input_tokens - usage.cached_input_tokens - writes);
   const writeCount = partialWrites
     ? writes > 0
-      ? `at least ${writes.toLocaleString("en-US")}`
-      : null
-    : writes;
-  return (
-    [
-      [uncached, "uncached input"],
-      [usage.cached_input_tokens, "cache reads"],
-      [writeCount, "cache writes"],
-      [usage.output_tokens, "output"],
-      [usage.total_tokens, "total"],
-    ] as const
-  )
-    .map(
-      ([count, label]) =>
-        `${typeof count === "number" ? count.toLocaleString("en-US") : (count ?? "unavailable")} ${label}`,
-    )
-    .join(", ");
+      ? `at least ${format(writes)}`
+      : "unavailable"
+    : format(writes);
+  return [
+    `${uncached} uncached input`,
+    `${format(usage.cached_input_tokens)} cache reads`,
+    `${writeCount} cache writes`,
+    `${format(usage.output_tokens)} output`,
+    `${format(usage.total_tokens)} total`,
+  ].join(", ");
 }
 
 export function formatScanCostTokens(cost: Readonly<ScanCost>): string {
