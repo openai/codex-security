@@ -9835,6 +9835,24 @@ async function selectSavedFindings(
     )) {
       findings.push(finding);
     }
+    // Recovery can replace a failed scan between pages. An empty selection
+    // skips the artifact digest check below, so verify the seal before filtering.
+    if (scan.progress?.status === "failed") {
+      const latest = await dependencies.runWorkbench([
+        "get-scan",
+        "--scan-id",
+        scan.scanId,
+      ]);
+      const current = latest["scan"] as typeof scan | undefined;
+      if (
+        current?.scanId !== scan.scanId ||
+        current.sealManifestDigest !== scan.sealManifestDigest
+      ) {
+        throw new CodexSecurityError(
+          "Saved scan results changed while reading findings. Retry the command after recovery finishes.",
+        );
+      }
+    }
   }
 
   const selected = findings.filter((finding) => {

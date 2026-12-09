@@ -1841,6 +1841,71 @@ describe("scan and patch workflow", () => {
     },
   );
 
+  test.each(["patch", "verify-fix"])(
+    "%s asks for a retry when recovery moves a requested finding across pages",
+    async (command) => {
+      let recovered = false;
+      const outcome = await runWorkflow(
+        [command, "occ_2", "--scan", "scan-1", "--json"],
+        {
+          onWorkbench: (args): JsonObject => {
+            if (args[0] === "get-scan")
+              return {
+                scan: {
+                  scanId: "scan-1",
+                  targetPath: CURRENT_REPOSITORY,
+                  progress: { status: "failed" },
+                  findingsTruncated: true,
+                  sealManifestDigest: recovered ? "after" : "before",
+                },
+              };
+            expect(args[0]).toBe("list-findings");
+            if (!args.includes("--offset"))
+              return {
+                findingsPage: {
+                  findings: [{ occurrenceId: "occ_1" }],
+                  nextOffset: 1,
+                },
+              };
+            // Recovery removed the first row. The requested row is now at offset zero.
+            recovered = true;
+            return { findingsPage: { findings: [], nextOffset: null } };
+          },
+        },
+      );
+      expect(outcome.exitCode).toBe(2);
+      expect(outcome.stderr).toContain("Saved scan results changed");
+    },
+  );
+
+  test("patches a paged failed scan when its report stays unchanged", async () => {
+    const result = resultWithFindings(["high"]);
+    const repository = await temporaryDirectory();
+    const outcome = await runWorkflow(savedPatch, {
+      result,
+      onWorkbench: (args): JsonObject => {
+        if (args[0] === "list-findings")
+          return {
+            findingsPage: {
+              findings: result.findings.findings as unknown as JsonObject[],
+              nextOffset: null,
+            },
+          };
+        return {
+          scan: {
+            scanId: "scan-1",
+            targetPath: repository,
+            progress: { status: "failed" },
+            findingsTruncated: true,
+            sealManifestDigest: "unchanged",
+          },
+        };
+      },
+    });
+    expect(outcome.exitCode, outcome.stderr).toBe(0);
+    expect(JSON.parse(outcome.stdout).patches).toHaveLength(1);
+  });
+
   test("patching an occurrence ID finds its owning scan and uses that checkout", async () => {
     const root = await temporaryDirectory();
     const repository = join(root, "repository");
