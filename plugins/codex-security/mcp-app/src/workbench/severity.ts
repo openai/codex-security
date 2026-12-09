@@ -148,6 +148,27 @@ export function severityCheckpoint(
         (value): value is string => typeof value === "string",
       ),
     ]);
+    // Another request can replace the scan settings while votes are in flight.
+    // Compare the same bindings used for cache hits before updating either cache.
+    if (
+      database
+        .prepare(
+          `SELECT 1 FROM scan_severity_classifications
+           WHERE scan_id = ? AND classification_runs IS NOT NULL
+             AND (classification_runs IS NOT ? OR rubric_sha256 IS NOT ?
+                  OR knowledge_base_sha256 IS NOT ?)`,
+        )
+        .get(
+          payload.scanId,
+          assessment.classificationRuns ?? null,
+          assessment.rubricSha256,
+          assessment.knowledgeBaseSha256,
+        )
+    ) {
+      throw new Error(
+        "Severity classification settings changed during review.",
+      );
+    }
     // External scan directories may not have been indexed on this machine.
     if (
       !database
