@@ -46,7 +46,7 @@ rates in a local `prices.json`. This example uses synthetic values.
 ```
 
 ```sh
-node --experimental-strip-types evals/standard-time-budget/compare-costs.mts path/to/runs.json prices.json
+node --experimental-strip-types evals/standard-time-budget/compare-costs.mts path/to/runs.json prices.json path/to/experiment.json
 ```
 
 Use the same rates for every experiment you compare. The input rate covers
@@ -60,7 +60,12 @@ once. Omit unavailable amounts or use `null`. Keep billing files private.
 Both columns include failures. Each reports a known subtotal, a count of
 incomplete attempts and a null total when any value is missing. Partial usage
 contributes only to the fixed-price subtotal.
-Check attempt counts before comparing interrupted runs.
+Use the saved experiment from the same run. Each arm reports `missingResults`
+for planned pairs without a record. These gaps keep both totals unknown even
+when the two arms have equal attempt counts. They do not count as failed
+attempts. Charges still require a matching record in `runs.json`.
+Omitting `experiment.json` limits totals to recorded attempts and leaves
+planned coverage unchecked.
 Older reports can omit worker usage without indicating the gap. Verify
 coverage before using those totals.
 
