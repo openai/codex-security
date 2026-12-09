@@ -2969,6 +2969,7 @@ export async function main(
           options.signal,
         );
       if (matchingCached && !selection.force) return comparison;
+      const { saveIfMissing, expectedReverseHash } = comparison;
       const input = matchingInputs as JsonObject & ScanComparisonInput;
       const matching = await dependencies.matchFindings(input, options);
       options.signal?.throwIfAborted();
@@ -2977,6 +2978,11 @@ export async function main(
           beforeScanId: beforeId,
           afterScanId: afterId,
           matchesJsonStdin: true,
+          saveIfMissing: saveIfMissing === true && !selection.force,
+          expectedReverseHash:
+            !selection.force && typeof expectedReverseHash === "string"
+              ? expectedReverseHash
+              : undefined,
         }),
         JSON.stringify(matching),
         options.signal,

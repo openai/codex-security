@@ -245,6 +245,7 @@
 - keep partial cost labels visible on narrow terminals ([#3284](https://github.com/openai/codex-security/pull/3284))
 - check UTF-16 files for binary data without decoding each chunk ([#3351](https://github.com/openai/codex-security/pull/3351))
 - finish scans when custom coverage omits deferred items ([#3342](https://github.com/openai/codex-security/pull/3342))
+- keep the first saved match when scan comparisons overlap ([#3321](https://github.com/openai/codex-security/pull/3321))
 
 </details>
 

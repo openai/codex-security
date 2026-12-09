@@ -60,10 +60,14 @@ synthetic values.
 node --experimental-strip-types evals/standard-time-budget/compare-costs.mts path/to/runs.json prices.json path/to/experiment.json
 ```
 
-Use the same rates for every experiment you compare. The input rate covers
-all input except cache reads, including cache writes. Reasoning tokens are
-already part of output. This is a resource comparison at fixed rates,
-independent of service tiers and context pricing.
+Use the same rates for every experiment you compare. By default the input
+rate covers all input except cache reads. To price cache writes separately,
+set `cacheWrite` in `usdPerMillion`, for example to 3. Writes count as input.
+If any input remains unclassified and the rates differ, the comparison
+prices those tokens at the lower rate for the known subtotal and leaves
+the total unknown. Reasoning tokens are already part of output. This is a
+resource comparison at fixed rates, independent of service tiers and
+context pricing.
 
 For actual charges, optionally supply one reconciled USD amount per attempt
 using the attempt directory name from that experiment. Include worker costs
@@ -71,7 +75,13 @@ once. Omit unavailable amounts or use `null`. Keep billing files private.
 Both columns include failures. Each reports a known subtotal, a count of
 incomplete attempts and a null total when any value is missing. Partial usage
 contributes only to the fixed-price subtotal.
-Check attempt counts before comparing interrupted runs.
+Each `chargedUsd` entry must match a record in `runs.json`.
+If a scan incurred a charge before it could save its result, verify the
+amount against that experiment and include it separately in `prices.json`,
+for example `"chargesWithoutResultUsd": { "pair-2-baseline": 0.25 }`.
+These amounts count only toward the actual charge subtotal. They require
+a planned attempt with no saved result.
+
 Older reports can omit worker usage without indicating the gap. Verify
 coverage before using those totals.
 
@@ -247,8 +257,13 @@ or pass `schedule.final` for the held-out phase. Supply the saved phase before
 filtering out failures. The scorer checks that every pair ID has both scheduled
 arms and one result for the same repository and revision, in any order. Record
 a failed arm with its attempt costs, null completion and any verified deliveries.
-Callers still verify the case list, settings and retries. For unscheduled data,
-check completeness manually before calling `summarizeDelivery`.
+Keep the frozen case lists private and separate from the execution schedule.
+Pass the case lists saved before the trial as the fourth argument to
+`summarizePlannedDelivery`. Include one entry per pair with its `repository`,
+`revision`, `pairId` and `known` array of issue IDs and severities, even when
+that array is empty. The scorer rejects changes to those cases in any result.
+Without this argument, verify the lists manually. Always check settings and
+retries. For unscheduled data, check completeness before calling `summarizeDelivery`.
 
 For example, run this from the repository root with Node 22. A failed candidate
 still gets credit for one verified result. Its second attempt has unknown cost.
