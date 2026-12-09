@@ -88,7 +88,20 @@ incomplete attempts separately.
 
 ## Results
 
-Open `evals/standard-time-budget/reports/run-*/summary.json` for the paired comparison. Each delta is treatment minus baseline for completed pairs. The summary lists excluded pairs separately. The run directory also contains:
+Open `evals/standard-time-budget/reports/run-*/summary.json` for the paired comparison. Each delta is treatment minus baseline for completed pairs. The summary lists excluded pairs separately.
+
+Use each arm’s `delivery` to compare all attempts. Each attempt adds the
+fixture’s positive cases to `expectedCount`, including attempts that fail.
+Only graded cases count toward `foundCount`. A failed attempt has no graded
+report and earns zero credit. An arm with no attempts has null recall.
+`tokensPerFound` divides all attempts’ input and output tokens by credited
+cases. It stays null if usage is missing or no cases were found.
+
+The existing arm quality fields, including `meanRecall`, describe completed
+runs only. These scores measure local grading. The harness does not observe
+when a reviewer can first see a finding.
+
+The run directory also contains:
 
 - `experiment.json`: settings, evaluator/shared-helper, source, full-plugin,
   and built-SDK file hashes, plus SDK/Codex package versions and the selected

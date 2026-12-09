@@ -38,7 +38,7 @@ function sumKnown(values: (number | null)[]) {
     : null;
 }
 
-function summarizeArm(records: RunRecord[]) {
+function summarizeArm(records: RunRecord[], positivesPerRun: number) {
   const completed = records.filter(
     (record): record is CompletedRunRecord => record.status === "completed",
   );
@@ -46,14 +46,24 @@ function summarizeArm(records: RunRecord[]) {
     completed.length
       ? completed.reduce((total, record) => total + getValue(record.report), 0)
       : null;
+  const foundCount = qualityCount((report) => report.foundCount);
+  const expected = records.length * positivesPerRun;
+  const tokens = sumKnown(records.map(totalTokens));
   return {
+    delivery: {
+      foundCount: foundCount ?? 0,
+      expectedCount: expected,
+      recall: expected ? (foundCount ?? 0) / expected : null,
+      tokensPerFound:
+        foundCount && tokens !== null ? tokens / foundCount : null,
+    },
     attempted: records.length,
     completed: completed.length,
     failed: records.length - completed.length,
     successRate: records.length ? completed.length / records.length : null,
     meanElapsedMs: mean(records.map((record) => record.elapsedMs)),
     meanRecall: mean(completed.map((record) => record.report.recall)),
-    foundCount: qualityCount((report) => report.foundCount),
+    foundCount,
     expectedCount: qualityCount((report) => report.expectedCount),
     safeControlFindings: qualityCount((report) => report.safeControlFindings),
     unmatchedFindings: qualityCount(
@@ -67,7 +77,7 @@ function summarizeArm(records: RunRecord[]) {
           sumKnown(records.map((record) => usageValue(record, field))),
         ]),
       ) as Record<UsageField, number | null>),
-      total_tokens: sumKnown(records.map(totalTokens)),
+      total_tokens: tokens,
       missingUsageRuns: records.filter((record) =>
         usageFields.some((field) => usageValue(record, field) === null),
       ).length,
@@ -75,7 +85,7 @@ function summarizeArm(records: RunRecord[]) {
   };
 }
 
-export function summarizeRuns(records: RunRecord[]) {
+export function summarizeRuns(records: RunRecord[], positivesPerRun: number) {
   const pairs = new Map<number, Partial<Record<Variant, RunRecord>>>();
   for (const record of records) {
     const variant = record.variant;
@@ -110,7 +120,10 @@ export function summarizeRuns(records: RunRecord[]) {
     arms: Object.fromEntries(
       variants.map((variant) => [
         variant,
-        summarizeArm(records.filter((record) => record.variant === variant)),
+        summarizeArm(
+          records.filter((record) => record.variant === variant),
+          positivesPerRun,
+        ),
       ]),
     ),
     paired: {
