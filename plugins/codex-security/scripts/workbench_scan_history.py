@@ -496,6 +496,15 @@ def activity_timestamp_key(value: str) -> tuple[bool, int | Fraction | None, str
     return instant is not None, instant, value
 
 
+def scan_activity_key(row: sqlite3.Row | None) -> tuple[bool, int | Fraction | None, str]:
+    if row is None:
+        return activity_timestamp_key("")
+    return max(
+        activity_timestamp_key(row["updated_at"]),
+        activity_timestamp_key(row["progress_updated_at"]),
+    )
+
+
 def scan_summary(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "completedAt": row["completed_at"],
@@ -530,7 +539,7 @@ def scan_summary(row: sqlite3.Row) -> dict[str, Any]:
         "targetPath": row["target_path"],
         "targetRevision": row["target_revision"],
         "targetSummary": row["target_summary"],
-        "updatedAt": max(row["updated_at"], row["progress_updated_at"], key=activity_timestamp_key),
+        "updatedAt": scan_activity_key(row)[2],
         **(
             {"warnings": json.loads(row["completion_warnings_json"])}
             if row["completion_warnings_json"] != "[]"

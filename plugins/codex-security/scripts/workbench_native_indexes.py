@@ -419,9 +419,7 @@ def list_repositories(
                 key=lambda row: (
                     os.path.basename(row["targetPath"]).casefold()
                     if sort.startswith("name_")
-                    else scan_history.activity_timestamp_key(
-                        (row["latestScan"] or {}).get("updatedAt", "")
-                    )[:2]
+                    else scan_history.scan_activity_key(latest_rows.get(row["targetId"]))[:2]
                 ),
                 reverse=sort.endswith("_desc"),
             )
