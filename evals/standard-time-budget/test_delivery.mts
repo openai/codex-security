@@ -35,10 +35,63 @@ function pair(pairId = "1"): DeliveryPair {
   };
 }
 
+test("zero critical losses can still leave substantial uncertainty", () => {
+  const pairs = Array.from({ length: 12 }, (_, i) => ({
+    ...pair(),
+    repository: `sample-${i}`,
+  }));
+  const { criticalRetention } = summarizeDelivery(pairs, 10);
+  assert.equal(criticalRetention.baselineDetections, 12);
+  assert.equal(criticalRetention.losses, 0);
+  assert.equal(criticalRetention.repositories, 12);
+  const upper = criticalRetention.zeroLossUpper95IfIndependent;
+  assert.ok(upper !== null);
+  assert.equal(upper.toFixed(4), "0.2209");
+  assert.ok(Math.abs((1 - upper) ** 12 - 0.05) < 1e-12);
+});
+
+test("repetitions across revisions do not strengthen the bound", () => {
+  const repeat = pair("2");
+  repeat.revision = "b";
+  assert.deepEqual(summarizeDelivery([pair(), repeat], 10).criticalRetention, {
+    baselineDetections: 2,
+    losses: 0,
+    repositories: 1,
+    zeroLossUpper95IfIndependent: null,
+  });
+  repeat.repository += " ";
+  assert.throws(
+    () => summarizeDelivery([pair(), repeat], 10),
+    /trimmed identifier/,
+  );
+});
+
+test("a new critical detection cannot offset a late critical result", () => {
+  const input = pair();
+  input.known.push({ issueId: "new", severity: "critical" });
+  input.candidate.reviews = [review("a", 11), review("new")];
+  const result = summarizeDelivery([input], 10);
+  assert.equal(
+    result.candidate.critical.recall,
+    result.baseline.critical.recall,
+  );
+  assert.deepEqual(result.criticalRetention, {
+    baselineDetections: 1,
+    losses: 1,
+    repositories: 1,
+    zeroLossUpper95IfIndependent: null,
+  });
+  assert.equal(
+    summarizeDelivery([input], 9).criticalRetention
+      .zeroLossUpper95IfIndependent,
+    null,
+  );
+});
+
 test("a failed second scan reverses the completed-pair advantage and adds retry costs", () => {
   const second = pair("2");
   second.candidate = { completedMs: null, costsUsd: [1, 0.6], reviews: [] };
-  const { baseline, candidate, losses } = summarizeDelivery(
+  const { baseline, candidate, losses, criticalMisses } = summarizeDelivery(
     [pair(), second],
     12,
   );
@@ -51,6 +104,16 @@ test("a failed second scan reverses the completed-pair advantage and adds retry 
   assert.equal(candidate.meanCompletionMs, 9);
   assert.equal(candidate.high.recall, 0.5);
   assert.equal(candidate.critical.recall, 0.5);
+  assert.deepEqual(criticalMisses, [
+    {
+      repository: "sample",
+      revision: "a",
+      pairId: "2",
+      issueId: "a",
+      baselineMissed: false,
+      candidateMissed: true,
+    },
+  ]);
   assert.deepEqual(
     losses.filter((x) => x.severity === "critical"),
     [
@@ -63,6 +126,34 @@ test("a failed second scan reverses the completed-pair advantage and adds retry 
       },
     ],
   );
+});
+
+test("identify shared critical misses even when the candidate loses nothing", () => {
+  const input = pair();
+  input.known.push({ issueId: "shared", severity: "critical" });
+  input.baseline.reviews = [];
+  input.candidate.completedMs = null;
+  input.candidate.reviews = [review("a", 10), review("shared", 11)];
+  const result = summarizeDelivery([input], 10);
+  assert.deepEqual(result.losses, []);
+  assert.deepEqual(result.criticalMisses, [
+    {
+      repository: "sample",
+      revision: "a",
+      pairId: "1",
+      issueId: "a",
+      baselineMissed: true,
+      candidateMissed: false,
+    },
+    {
+      repository: "sample",
+      revision: "a",
+      pairId: "1",
+      issueId: "shared",
+      baselineMissed: true,
+      candidateMissed: true,
+    },
+  ]);
 });
 
 test("verified partial deliveries count once by the deadline, including new confirmations in precision", () => {
@@ -112,6 +203,33 @@ test("waiting through the deadline includes scans that never deliver", () => {
   assert.equal(baseline.meanWaitForCompletionMs, 11);
   assert.equal(byRepository.other.candidate.meanWaitForFirstConfirmedMs, 20);
   assert.equal(byRepository.other.candidate.meanWaitForCompletionMs, 20);
+});
+
+test("frequent fast repeats can hide a slower revision", () => {
+  const failed = pair("4");
+  failed.revision = "b";
+  failed.candidate = { completedMs: null, costsUsd: [1], reviews: [] };
+  const runs = [pair("1"), pair("2"), pair("3"), failed];
+  const { candidate, equalRevisionWait } = summarizeDelivery(runs, 14);
+  assert.equal(candidate.meanWaitForFirstConfirmedMs, 9.5);
+  assert.equal(candidate.meanWaitForCompletionMs, 10.25);
+  assert.deepEqual(equalRevisionWait, {
+    revisions: 2,
+    baseline: { meanWaitForFirstConfirmedMs: 10, meanWaitForCompletionMs: 11 },
+    candidate: {
+      meanWaitForFirstConfirmedMs: 11,
+      meanWaitForCompletionMs: 11.5,
+    },
+  });
+
+  // Identical revision labels in different repositories are separate samples.
+  failed.repository = "other";
+  failed.revision = "a";
+  failed.candidate.reviews = [review("a", 0)];
+  const partial = summarizeDelivery(runs, 14).equalRevisionWait;
+  assert.equal(partial.revisions, 2);
+  assert.equal(partial.candidate.meanWaitForFirstConfirmedMs, 4);
+  assert.equal(partial.candidate.meanWaitForCompletionMs, 11.5);
 });
 
 test("partial delivery and late completion use independent clocks", () => {
@@ -259,6 +377,67 @@ test("each severity includes only revisions with known cases at that severity", 
     critical: { revisions: 1, baseline: 1, candidate: 0.5 },
     high: { revisions: 0, baseline: null, candidate: null },
   });
+});
+
+test("repeated scans can reverse the cost comparison across revisions", () => {
+  const pairs = ["1", "2", "3", "4"].map(pair);
+  for (const input of pairs) input.candidate.costsUsd = [0.5];
+  pairs[3].revision = "b";
+  pairs[3].candidate = { completedMs: null, costsUsd: [1, 1], reviews: [] };
+  const result = summarizeDelivery(pairs, 12);
+  assert.equal(result.baseline.knownCostUsd, 4);
+  assert.equal(result.candidate.knownCostUsd, 3.5);
+  const costs = result.equalRevisionCost;
+  assert.equal(costs.baselineMeanUsd, 1);
+  assert.equal(costs.candidateMeanUsd, 1.25);
+  assert.equal(costs.changeFraction, 0.25);
+  assert.deepEqual(costs.omissions, [
+    { repository: "sample", revision: "a", pairs: 3, changeWithoutRevision: 1 },
+    {
+      repository: "sample",
+      revision: "b",
+      pairs: 1,
+      changeWithoutRevision: -0.5,
+    },
+  ]);
+});
+
+test("separate repositories with the same revision and keep missing retry costs unknown", () => {
+  const other = pair();
+  other.repository = "other";
+  other.candidate.costsUsd = [1, null];
+  const result = summarizeDelivery([pair(), other], 12);
+  assert.equal(result.candidate.knownCostUsd, 2);
+  assert.equal(result.equalRevisionCost.baselineMeanUsd, 1);
+  assert.equal(result.equalRevisionCost.candidateMeanUsd, null);
+  assert.equal(result.equalRevisionCost.changeFraction, null);
+  assert.equal(result.equalRevisionCost.omissions.length, 2);
+  assert.equal(
+    result.equalRevisionCost.omissions[0].changeWithoutRevision,
+    null,
+  );
+  assert.equal(result.equalRevisionCost.omissions[1].changeWithoutRevision, 0);
+});
+
+test("a single free control has no relative change or sensitivity estimate", () => {
+  const input = pair();
+  input.baseline.costsUsd = [0];
+  const costs = summarizeDelivery([input], 12).equalRevisionCost;
+  assert.equal(costs.baselineMeanUsd, 0);
+  assert.equal(costs.changeFraction, null);
+  assert.equal(costs.omissions[0].changeWithoutRevision, null);
+});
+
+test("a padded revision cannot split a repeated workload", () => {
+  const pairs = [pair(), pair("2"), pair("3")];
+  pairs[2].revision = "b";
+  pairs[2].candidate.costsUsd = [4];
+  assert.equal(
+    summarizeDelivery(pairs, 10).equalRevisionCost.changeFraction,
+    1.5,
+  );
+  pairs[1].revision = "a ";
+  assert.throws(() => summarizeDelivery(pairs, 10), /trimmed identifier/);
 });
 
 test("reject duplicate pairs and cases, conflicting verdicts and invalid measurements", () => {

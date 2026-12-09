@@ -961,7 +961,9 @@ for configuration, permissions and limits.
 
 A completed scan means the requested workflow finished. It does not mean every
 file or possible vulnerability was examined. A scan can finish with intentional
-exclusions, deferred review work, or unanswered questions.
+exclusions, deferred review work, or unanswered questions. When the scan reports
+a deferred review count, the completion summary shows it separately from
+findings. A missing count means the number of deferred items is unknown.
 
 To investigate a particular run, use its scan ID explicitly:
 
@@ -1183,8 +1185,9 @@ calls and may produce more components. Planning leaves source unchanged.
 Each component saves artifacts under `component-N/`. Combined `findings.json`
 groups high-confidence root-cause matches, keeping original IDs and the highest
 severity. Uncertain matches stay separate. `summary.json` records component execution and
-matching status; `report.md` links to component reports. Export or publish each
-individual scan folder.
+matching status. For each completed component, `summary.json` and `report.md`
+show the deferred review count (`deferredCount`) when available. A missing count
+means the number is unknown. Export or publish each individual scan folder.
 
 Failures do not stop other components. Failed scans or
 failed matching return `2`; severity-policy violations return `1`. Retry with
@@ -1847,6 +1850,18 @@ codex-security bulk-scan repositories.csv \
   --output-dir /path/outside/repositories/results --recover
 ```
 
+With `--max-total-cost`, the command shows the pending repository count and the
+budget per attempt, including retries. Each invocation divides its own budget.
+For example, recovering two failed rows with `--max-total-cost 12 --max-attempts 2`
+allocates up to $3 per attempt. Per-repository limits and overruns can reduce it.
+
+If the budget runs out before a row starts in this invocation, the summary
+counts it as `deferred`. A previous failure still qualifies for `--recover`.
+The command exits with code 2 and writes no receipt for the denied
+attempt. A failed attempt still counts as `failed` if its retry cannot start.
+Recovery reports never-started rows as `unstarted` within `skipped`. Run again
+without `--recover` to include them.
+
 Recovery requires a matching campaign manifest. It skips completed results
 (including saved results with legacy coverage notes) and repositories never started. For each latest
 failed or interrupted attempt:
@@ -1857,6 +1872,11 @@ failed or interrupted attempt:
   the effective limit after applying both the saved limit and the new budget share.
 - An unavailable, failed, or canceled scan starts a new attempt at the pinned
   revision, preserving old artifacts and checkouts.
+
+When a scan reports deferred review work, its `results.jsonl` receipt includes
+`deferredCount`, the number of review items left unfinished. A completed scan
+can have a positive count. Zero means no items were deferred. A missing count
+means the number is unknown.
 
 Each nonempty committed line in `results.jsonl` must be valid JSON with a string
 task ID from the manifest and a positive safe integer attempt number. For an invalid line,
@@ -2833,6 +2853,10 @@ codex-security export --scan SCAN_ID --export-format json --output findings.json
 Replace `SCAN_ID` with the ID printed by `scan`. If you omit both the results
 directory and `--scan`, `export` uses the current repository's latest completed
 scan.
+
+When a scan records deferred review items, JSON, CSV, and ServiceNow AVIT
+exports print the count to stderr. The exported data stays unchanged.
+SARIF includes deferred review warnings in the report.
 
 JSON preserves the saved findings. CSV marks them open, omits local triage state,
 and retains distinct occurrence IDs. It escapes spreadsheet-formula prefixes and

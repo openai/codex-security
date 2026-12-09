@@ -1,16 +1,23 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
 import test from "node:test";
+import { ResultFailureReason } from "promptfoo";
 import { parseCaseOutcome } from "./sastbench-result.mts";
 import grade from "../assertions/sastbench-verdict.mts";
+import triageIo from "../../assertions/triage-io.mts";
 import { afterEach } from "../assertions/sastbench-metrics.mts";
 
 const id = "sastbench-000001";
 const finding = {
+  affected_locations: [],
+  reachable_path: [],
+  counterevidence: [],
+  proof_gaps: [],
   input_id: id,
   source_type: "scanner_ticket",
   verdict: "confirmed",
   boundary_assessment: { boundary_crossed: true },
+  exploitability_stack_rank: { rank_queue: "confirmed", rank: 1, drivers: [] },
   fix_finding_handoff: "Check input validation in example.ts",
   evidence: ['Inline ```code``` with "quotes" and \\ escapes'],
 };
@@ -80,6 +87,11 @@ test("a verdict with a conflicting fix handoff gets no decision or abstention cr
     const output = answer({
       ...finding,
       verdict: status,
+      exploitability_stack_rank: {
+        rank_queue: status === "needs_review" ? status : null,
+        rank: status === "needs_review" ? 1 : null,
+        drivers: [],
+      },
       fix_finding_handoff: null,
     });
     assert.equal(verdict(output), status);
@@ -117,9 +129,61 @@ test("confirmation requires a supported boundary crossing", () => {
       ...finding,
       boundary_assessment,
       verdict: "needs_review",
+      exploitability_stack_rank: {
+        rank_queue: "needs_review",
+        rank: 1,
+        drivers: [],
+      },
       fix_finding_handoff: null,
     };
     assert.equal(verdict(answer(unresolved)), "needs_review");
+  }
+});
+
+test("a conflicting review queue earns no decision or abstention credit", () => {
+  const vars = { case_id: id };
+  for (const [verdict, rank_queue, rank, drivers] of [
+    ["confirmed", null, null, []],
+    ["confirmed", "confirmed", 2, []],
+    ["needs_review", "confirmed", 1, []],
+    ["not_actionable", "needs_review", 1, []],
+    ["not_actionable", null, null, ["priority"]],
+  ] as const) {
+    const output = answer({
+      ...finding,
+      verdict,
+      fix_finding_handoff:
+        verdict === "confirmed" ? finding.fix_finding_handoff : null,
+      exploitability_stack_rank: {
+        rank_queue,
+        rank,
+        drivers,
+      },
+    });
+    const test = {
+      metadata: {
+        ground_truth:
+          verdict === "confirmed" ? "true_positive" : "false_positive",
+        sample_weight: 2.5,
+      },
+    };
+    const general = triageIo(output, {
+      vars: {
+        expected_ids: id,
+        expected_source_types: finding.source_type,
+        expected_verdicts: verdict,
+      },
+    });
+    assert.equal(general.pass, false);
+    assert.match(general.reason, /rank/);
+    assert.match(grade(output, { vars, test }).reason, /rank/);
+    const { namedScores } = afterEach({
+      test,
+      result: { vars, response: { output } },
+    }).result;
+    assert.equal(namedScores.invalid_output, 2.5);
+    assert.equal(namedScores.decided_cases, 0);
+    assert.equal(namedScores.abstention, 0);
   }
 });
 
@@ -138,4 +202,61 @@ test("a truncated answer records a weighted parse error and preserves the origin
   assert.match(row.metadata.sastbench.error!, /parseable triage-finding/);
   assert.equal(row.namedScores.invalid_output, 2.5);
   assert.equal(row.namedScores.strict_fn, 2.5);
+});
+
+test("provider errors take precedence over complete or truncated output", () => {
+  for (const output of [json, truncated]) {
+    const result = {
+      vars: { case_id: id },
+      response: { output, error: "Provider timed out" },
+      cost: 0.25,
+    };
+    const metadata = { ground_truth: "true_positive", sample_weight: 2.5 };
+    const row = afterEach({ test: { metadata }, result }).result;
+    assert.partialDeepStrictEqual(row, result);
+    assert.deepEqual(row.metadata.sastbench, {
+      status: "model_error",
+      verdict: null,
+      error: "Provider timed out",
+      sampleWeight: 2.5,
+    });
+    assert.partialDeepStrictEqual(row.namedScores, {
+      model_error: 2.5,
+      invalid_output: 0,
+      execution_or_parse_error: 2.5,
+      strict_fn: 2.5,
+      decided_cases: 0,
+      confirmed_total: 0,
+    });
+  }
+});
+
+test("evaluation errors exclude a decision but incorrect verdicts still count", () => {
+  const score = (failureReason: ResultFailureReason, error: string) =>
+    afterEach({
+      test: { metadata: { ground_truth: "false_positive" } },
+      result: {
+        vars: { case_id: id },
+        response: { output: json },
+        failureReason,
+        error,
+      },
+    }).result;
+  const failed = score(ResultFailureReason.ERROR, "Grading aborted");
+  assert.equal(failed.metadata.sastbench.status, "evaluation_error");
+  assert.equal(failed.metadata.sastbench.error, "Grading aborted");
+  assert.partialDeepStrictEqual(failed.namedScores, {
+    evaluation_error: 1,
+    execution_or_parse_error: 1,
+    model_error: 0,
+    decided_cases: 0,
+    strict_fp: 1,
+  });
+  const wrong = score(ResultFailureReason.ASSERT, "Wrong verdict");
+  assert.equal(wrong.metadata.sastbench.status, "ok");
+  assert.partialDeepStrictEqual(wrong.namedScores, {
+    execution_or_parse_error: 0,
+    decided_cases: 1,
+    decided_fp: 1,
+  });
 });
