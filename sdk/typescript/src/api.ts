@@ -4279,17 +4279,17 @@ export class CodexSecurity {
       if (artifactRestorationFailure !== null) throw artifactRestorationFailure;
       const terminalTurnStatus = terminalScanTurnStatus();
       const verifiedCost = snapshot?.measurement.cost;
-      // The final reading can change usage coverage without changing the price.
-      if (
-        failure instanceof ScanCostLimitExceededError &&
-        (!verifiedCost ||
-          verifiedCost.estimatedUsd >= failure.cost.estimatedUsd)
-      ) {
+      if (failure instanceof ScanCostLimitExceededError) {
+        // A missing or smaller reading cannot confirm the amount that stopped the scan.
+        const finalCost =
+          verifiedCost && verifiedCost.estimatedUsd >= failure.cost.estimatedUsd
+            ? verifiedCost
+            : null;
         failure = new ScanCostLimitExceededError(
           failure.maxCostUsd,
-          verifiedCost ?? failure.cost,
+          finalCost ?? failure.cost,
           scanDir,
-          snapshot?.measurement.coverage === "complete",
+          finalCost !== null && snapshot?.measurement.coverage === "complete",
         );
       }
       if (

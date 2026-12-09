@@ -7194,9 +7194,14 @@ if __name__ == "__main__":
       };
     }
 
-    test.each(["partial", "unavailable", "complete"])(
-      "reports final %s coverage when the budget estimate stays the same",
-      async (coverage) => {
+    test.each([
+      { coverage: "partial", input: 2000 },
+      { coverage: "partial", input: 1000 },
+      { coverage: "unavailable", input: 2000 },
+      { coverage: "complete", input: 2000 },
+    ])(
+      "reports $coverage coverage at budget stop with $input final input tokens",
+      async ({ coverage, input }) => {
         using f = await budgetFixture();
         const { createCodex } = captureCodexTurn(async function* (signal) {
           yield thread;
@@ -7204,7 +7209,7 @@ if __name__ == "__main__":
             ...measuredScanUsage(2000, 0, 0),
             coverage: coverage === "complete" ? "partial" : "complete",
           });
-          await f.spend({ ...measuredScanUsage(2000, 0, 0), coverage });
+          await f.spend({ ...measuredScanUsage(input, 0, 0), coverage });
           signal.throwIfAborted();
         });
         await using client = TestClient.withDependencies({
