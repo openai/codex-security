@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { summarizeDelivery, type DeliveryPair } from "./delivery.mts";
+import {
+  summarizeDelivery,
+  summarizePlannedDelivery,
+  type DeliveryPair,
+} from "./delivery.mts";
 
 function review(issueId: string, visibleMs = 10, confirmed = true) {
   return { issueId, confirmed, visibleMs, reviewMinutes: 2 };
@@ -145,6 +149,37 @@ test("verified partial deliveries count once by the deadline, including new conf
   assert.throws(() => summarizeDelivery([input], 10), /trimmed identifier/);
 });
 
+test("waiting through the deadline includes scans that never deliver", () => {
+  const failed = pair("2");
+  failed.repository = "other";
+  failed.candidate = { completedMs: null, costsUsd: [1], reviews: [] };
+  const { baseline, candidate, byRepository } = summarizeDelivery(
+    [pair(), failed],
+    20,
+  );
+  assert.equal(candidate.meanFirstConfirmedMs, 8);
+  assert.equal(baseline.meanFirstConfirmedMs, 10);
+  assert.equal(candidate.meanWaitForFirstConfirmedMs, 14);
+  assert.equal(baseline.meanWaitForFirstConfirmedMs, 10);
+  assert.equal(candidate.meanWaitForCompletionMs, 14.5);
+  assert.equal(baseline.meanWaitForCompletionMs, 11);
+  assert.equal(byRepository.other.candidate.meanWaitForFirstConfirmedMs, 20);
+  assert.equal(byRepository.other.candidate.meanWaitForCompletionMs, 20);
+});
+
+test("partial delivery and late completion use independent clocks", () => {
+  const input = pair();
+  input.candidate.completedMs = null;
+  input.candidate.reviews = [review("a", 0)];
+  const { baseline, candidate } = summarizeDelivery([input], 10);
+  assert.equal(candidate.meanWaitForFirstConfirmedMs, 0);
+  assert.equal(candidate.meanWaitForCompletionMs, 10);
+  assert.equal(baseline.meanWaitForFirstConfirmedMs, 10);
+  assert.equal(baseline.withConfirmation, 1);
+  assert.equal(baseline.meanWaitForCompletionMs, 10);
+  assert.equal(baseline.meanCompletionMs, 11);
+});
+
 test("separate repositories retain empty controls and unknown ratios", () => {
   const control = pair();
   control.repository = "control";
@@ -158,6 +193,48 @@ test("separate repositories retain empty controls and unknown ratios", () => {
   assert.equal(empty.costPerConfirmedUsd, null);
   assert.equal(result.candidate.overall.recall, 1);
   assert.equal(result.candidate.costPerConfirmedUsd, 2 / 5);
+});
+
+test("pooled recall can hide a loss on a less frequently scanned revision", () => {
+  const inputs = ["1", "2", "3", "4"].map(pair);
+  for (const input of inputs) {
+    input.known = input.known.slice(0, 2);
+    input.baseline.reviews = [review("a")];
+    input.candidate.reviews = [review("a"), review("b")];
+  }
+  const rare = inputs[3];
+  rare.revision = "b";
+  rare.baseline.reviews.push(review("b"));
+  rare.candidate = { completedMs: null, costsUsd: [null], reviews: [] };
+
+  const result = summarizeDelivery(inputs, 10);
+  assert.equal(result.baseline.overall.recall, 5 / 8);
+  assert.equal(result.candidate.overall.recall, 6 / 8);
+  assert.deepEqual(result.equalRevisionRecall, {
+    overall: { revisions: 2, baseline: 0.75, candidate: 0.5 },
+    critical: { revisions: 2, baseline: 1, candidate: 0.5 },
+    high: { revisions: 2, baseline: 0.5, candidate: 0.5 },
+  });
+});
+
+test("each severity includes only revisions with known cases at that severity", () => {
+  const first = pair();
+  first.known = first.known.slice(0, 1);
+  const second = pair("2");
+  second.known = first.known;
+  second.candidate.reviews = [review("a", 11)];
+  const other = pair();
+  other.repository = "other";
+  other.known = other.known.slice(2);
+  const control = pair();
+  control.known = [];
+  control.revision = "control";
+  const result = summarizeDelivery([first, second, other, control], 10);
+  assert.deepEqual(result.equalRevisionRecall, {
+    overall: { revisions: 2, baseline: (1 + 2 / 3) / 2, candidate: 0.75 },
+    critical: { revisions: 1, baseline: 1, candidate: 0.5 },
+    high: { revisions: 0, baseline: null, candidate: null },
+  });
 });
 
 test("reject duplicate pairs and cases, conflicting verdicts and invalid measurements", () => {
@@ -183,4 +260,91 @@ test("reject duplicate pairs and cases, conflicting verdicts and invalid measure
   input.candidate.costsUsd = [NaN];
   assert.throws(() => summarizeDelivery([input], 10), /measurement/);
   assert.throws(() => summarizeDelivery([pair()], -1), /measurement/);
+});
+
+function plan(...ids: string[]) {
+  return ids.flatMap((pairId) =>
+    ["candidate", "baseline"].map((arm) => ({
+      pairId,
+      repository: "sample",
+      revision: "a",
+      arm,
+    })),
+  );
+}
+
+test("planned scoring requires failed pairs even when they delivered nothing", () => {
+  const phase = plan("1", "2");
+  const failed = pair("2");
+  failed.candidate = { completedMs: null, costsUsd: [null], reviews: [] };
+  assert.throws(
+    () => summarizePlannedDelivery(phase, [pair()], 12),
+    /Missing result for planned pair: 2/,
+  );
+  const { candidate } = summarizePlannedDelivery(phase, [failed, pair()], 12);
+  assert.equal(candidate.critical.recall, 0.5);
+  assert.equal(candidate.missingCosts, 1);
+});
+
+test("planned scoring rejects substitutions and incomplete schedules", () => {
+  const phase = plan("1");
+  for (const change of [{ repository: "other" }, { revision: "b" }]) {
+    assert.throws(
+      () => summarizePlannedDelivery(phase, [{ ...pair(), ...change }], 12),
+      /Wrong repository or revision/,
+    );
+  }
+  assert.throws(
+    () => summarizePlannedDelivery(phase, [pair(), pair("extra")], 12),
+    /Incomplete plan/,
+  );
+  assert.throws(
+    () => summarizePlannedDelivery(phase.slice(1), [pair()], 12),
+    /Incomplete plan/,
+  );
+  assert.throws(
+    () => summarizePlannedDelivery([phase[0], phase[0]], [pair()], 12),
+    /Unexpected arm/,
+  );
+  assert.throws(
+    () => summarizePlannedDelivery(phase, [pair(), pair()], 12),
+    /Duplicate result pair ID/,
+  );
+});
+
+test("a failed pair cannot silently drop a critical case from the frozen list", () => {
+  const phase = plan("1", "2");
+  const frozen = [pair(), pair("2")];
+  const failed = pair("2");
+  failed.candidate = { completedMs: null, costsUsd: [null], reviews: [] };
+  failed.known.shift();
+  const results = [failed, pair()];
+  assert.equal(
+    summarizePlannedDelivery(phase, results, 12).candidate.critical.recall,
+    1,
+  );
+  const score = () => summarizePlannedDelivery(phase, results, 12, frozen);
+  assert.throws(score, /Changed case list/);
+  failed.known.push({ issueId: "a", severity: "low" });
+  assert.throws(score, /Changed case list/);
+  failed.known = pair().known.reverse();
+  assert.equal(score().candidate.critical.recall, 0.5);
+  assert.equal(
+    score().losses.filter((x) => x.severity === "critical").length,
+    1,
+  );
+});
+
+test("frozen lists distinguish an empty scope from a missing list", () => {
+  const input = { ...pair(), known: [] };
+  const score = (lists: DeliveryPair[]) =>
+    summarizePlannedDelivery(plan("1"), [input], 12, lists);
+  assert.equal(score([input]).candidate.overall.recall, null);
+  assert.throws(() => score([]), /Missing or mismatched/);
+  assert.throws(
+    () => score([{ ...input, revision: "other" }]),
+    /Missing or mismatched/,
+  );
+  assert.throws(() => score([input, input]), /Duplicate case list/);
+  assert.throws(() => score([input, pair("2")]), /Unexpected case list/);
 });
