@@ -266,3 +266,18 @@ test('review-based reports preserve manifest status and findings without a cover
     assert.equal(result.sarifUploadReady, status === 'completed');
   }
 });
+
+test('unusable token counts do not replace an independent estimate', async t => {
+  const {value, analyze} = await fixture(t);
+  for (const usage of [
+    {output_tokens: 2},
+    {input_tokens: 4, output_tokens: -1},
+    {input_tokens: 4, output_tokens: 2, cached_input_tokens: 5},
+    {input_tokens: 4, output_tokens: 2, cached_input_tokens: '1'},
+  ]) {
+    Object.assign(value, {turn: {usage}, cost: {estimatedUsd: 0.125}});
+    const result = await analyze();
+    assert.equal(result.usage, undefined);
+    assert.equal(result.estimatedCost, 0.125);
+  }
+});

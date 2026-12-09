@@ -766,3 +766,15 @@ test('changed checkout during a committed diff scan fails', async (t) => {
   assert.equal(result.outputs['sarif-upload-ready'], 'false');
   assert.match(result.summary, /source checkout changed/);
 });
+
+test('missing output tokens leave findings and estimated cost available', async (t) => {
+  const app = await harness(t);
+  app.configure({scanResult: value => {
+    value.turn = {usage: {input_tokens: 1200}};
+  }});
+  const result = await app.run();
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.outputs['sarif-upload-ready'], 'true');
+  assert.ok(result.summary.includes('**Tokens:** unavailable · **Estimated cost:** $0.1250'));
+  assert.equal(result.outputs['high-count'], '1');
+});

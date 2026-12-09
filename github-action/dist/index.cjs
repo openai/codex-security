@@ -55102,7 +55102,13 @@ async function analyzeResults(options) {
   result.counts = { critical: 0, high: 0, medium: 0, low: 0, informational: 0 };
   for (const finding of result.findings) result.counts[finding.severity] += 1;
   const usage = value.turn?.usage;
-  result.usage = usage == null ? void 0 : { ...usage, cached_input_tokens: usage.cached_input_tokens ?? 0 };
+  if (usage != null) {
+    const { input_tokens, output_tokens } = usage;
+    const cached_input_tokens = usage.cached_input_tokens ?? 0;
+    if ([input_tokens, cached_input_tokens, output_tokens].every((count) => Number.isSafeInteger(count) && count >= 0) && cached_input_tokens <= input_tokens) {
+      result.usage = { input_tokens, cached_input_tokens, output_tokens };
+    }
+  }
   result.estimatedCost = value.cost?.estimatedUsd;
   result.estimatedCostRange = value.cost?.estimatedUsdRange;
   result.paths = {
