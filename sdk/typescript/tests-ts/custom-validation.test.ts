@@ -993,36 +993,36 @@ describe("custom validation", () => {
     expect(await f.report()).toContain("No findings");
   });
 
-  test.each([false, true])(
-    "accounts for interrupted validation (saved usage: %p)",
-    async (saved) => {
-      await using f = await validationScan();
-      const measurements: Readonly<ScanUsageMeasurement>[] = [];
-      async function* interrupted(): AsyncGenerator<ThreadEvent> {
-        yield { type: "thread.started", thread_id: "validation-thread" };
-        yield { type: "turn.started" };
-        if (saved)
-          await writeSession(
-            f.codexHome,
-            "validation-thread",
-            basicUsage(25, 8),
-          );
-        throw new Error("Validation interrupted");
-      }
-      f.stages.validate = async () => interrupted();
-      await expect(
-        f.run({ onMeasurement: (value) => measurements.push(value) }),
-      ).rejects.toThrow("Validation interrupted");
-      expect(f.finishCommands()).toEqual(["fail-scan"]);
-      expect(measurements.at(-1)).toMatchObject({
-        coverage: saved ? "complete" : "partial",
-        missingThreadCount: saved ? 0 : 1,
-        usage: saved
-          ? { input_tokens: 35, output_tokens: 11 }
-          : { input_tokens: 10, output_tokens: 3 },
-      });
-    },
-  );
+  test.each([
+    { saved: false, completed: false },
+    { saved: true, completed: false },
+    { saved: false, completed: true },
+    { saved: true, completed: true },
+  ])("accounts for interrupted validation %p", async ({ saved, completed }) => {
+    const measured = saved || completed;
+    await using f = await validationScan();
+    const measurements: Readonly<ScanUsageMeasurement>[] = [];
+    async function* interrupted(): AsyncGenerator<ThreadEvent> {
+      yield { type: "thread.started", thread_id: "validation-thread" };
+      yield { type: "turn.started" };
+      if (saved)
+        await writeSession(f.codexHome, "validation-thread", basicUsage(25, 8));
+      if (completed) yield completedTurn(basicUsage(25, 8));
+      throw new Error("Validation interrupted");
+    }
+    f.stages.validate = async () => interrupted();
+    await expect(
+      f.run({ onMeasurement: (value) => measurements.push(value) }),
+    ).rejects.toThrow("Validation interrupted");
+    expect(f.finishCommands()).toEqual(["fail-scan"]);
+    expect(measurements.at(-1)).toMatchObject({
+      coverage: measured ? "complete" : "partial",
+      missingThreadCount: measured ? 0 : 1,
+      usage: measured
+        ? { input_tokens: 35, output_tokens: 11 }
+        : { input_tokens: 10, output_tokens: 3 },
+    });
+  });
 
   test("preserves findings when validation cannot finish", async () => {
     await using f = await validationScan();
