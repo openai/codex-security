@@ -244,13 +244,17 @@ def _cost_quality(cost: Mapping[str, Any], usage: Mapping[str, Any] | None) -> t
     return cost["inputTokens"] + cost["outputTokens"], matches
 
 
-def _token_quality(usage: Mapping[str, Any]) -> tuple[int, bool]:
-    return usage.get("totalTokens", -1), usage.get("cacheWriteInputTokensReported") is not False
+def _token_quality(usage: Mapping[str, Any]) -> tuple[int, bool, int]:
+    reported = usage.get("cacheWriteInputTokensReported") is not False
+    # Partial counts are lower bounds. At the same cumulative total, keep the
+    # strongest bound but let newer fully reported counts correct older ones.
+    known_writes = 0 if reported else usage["cacheWriteInputTokens"]
+    return usage.get("totalTokens", -1), reported, known_writes
 
 
 def _usage_quality(
     usage: Mapping[str, Any], *, observed_at: datetime | None = None
-) -> tuple[int, bool, datetime]:
+) -> tuple[int, bool, int, datetime]:
     return (
         *_token_quality(usage),
         observed_at

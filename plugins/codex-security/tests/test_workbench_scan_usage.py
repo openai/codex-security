@@ -2604,3 +2604,25 @@ def test_empty_later_worker_turn_does_not_mask_an_earlier_receipt(scan):
     assert usage["warnings"] == ["token_record_missing"]
     assert usage["totalTokens"] == 40
     assert usage["byRole"]["workers"]["totalTokens"] == 25
+
+
+@pytest.mark.parametrize("native_worker", [True, False])
+def test_replayed_worker_subtotal_preserves_known_cache_writes(deep, native_worker):
+    deep.write_parent_rollout([_token_event(deep.started_at, 0)])
+    for attempt, writes in enumerate((12, 0), start=1):
+        deep.receipt(
+            "worker",
+            {**_tokens(150, writes=writes), "cache_write_input_tokens_reported": False},
+            attempt=attempt,
+            delay=attempt,
+        )
+    if native_worker:
+        event = _token_event(deep.started_at, 150, writes=None)
+        deep.write_rollout("worker", [event], parent="scan-parent")
+
+    usage = deep.fail()["scan"]["usage"]
+    assert usage["totalTokens"] == 150
+    assert usage["cacheWriteInputTokens"] == 12
+    assert usage["cacheWriteInputTokensReported"] is False
+    assert usage["byRole"]["workers"]["cacheWriteInputTokens"] == 12
+    assert usage["coverage"] == ("complete" if native_worker else "partial")
