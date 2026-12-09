@@ -1115,16 +1115,23 @@ def test_completion_summary_limits_absences_to_diff_inventory(
         locations=[{"path": prior_path, "startLine": 1, "role": "sink"}],
     )
     draft.set_findings()
+    path = draft.directory / "artifacts" / "02_discovery" / "in_scope_files.txt"
+    path.parent.mkdir(parents=True, exist_ok=True)
     if inventory is not None:
-        path = draft.directory / "artifacts" / "02_discovery" / "in_scope_files.txt"
-        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(inventory + "\n")
     draft.run()
+    if inventory is None:
+        path.write_text(prior_path + "\n")
     after = {"scanId": draft.scan_id}
     summary = finding_summary(draft.state, after)
     assert summary["previousScanId"] == before["scanId"]
     assert summary["notObserved"] == expected
     assert compare_scan_pair(draft.state, before, after)["summary"]["not_observed"] == expected
+    if inventory and not expected:
+        path.write_text(prior_path + "\n")
+        assert finding_summary(draft.state, after)["notObserved"] == 0
+        with pytest.raises(SystemExit, match="sealed artifact changed"):
+            compare_scan_pair(draft.state, before, after)
 
 
 def test_completion_summary_pins_comparison_and_open_inventory_to_selected_pair(tmp_path):

@@ -17,6 +17,7 @@ from typing import Any, Callable, Literal, TypeVar
 # Some plugin hosts launch Python with safe-path isolation enabled.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from finalize_scan_contract import (
+    DIFF_INVENTORY_PATH,
     ContractError,
     _prepare_scan_finalization,
     _read_scan_local_json_bytes,
@@ -245,6 +246,22 @@ def cli_scan_resume(
     return result
 
 
+def _pinned_manifest(scan: sqlite3.Row, scan_dir: Path) -> dict[str, Any]:
+    manifest, manifest_bytes = _read_scan_local_json_bytes(
+        scan_dir, ARTIFACTS["manifest"], ARTIFACTS["manifest"]
+    )
+    if f"sha256:{hashlib.sha256(manifest_bytes).hexdigest()}" != scan["seal_manifest_digest"]:
+        raise ContractError("The sealed scan manifest changed after completion.")
+    sealed_scan = manifest["scan"]
+    if sealed_scan["id"] != scan["id"] or not manifest_is_sealed(sealed_scan):
+        raise ContractError("The sealed coverage does not belong to this scan.")
+    return manifest
+
+
+def _artifact_digest(scan: dict[str, Any], path: str) -> str | None:
+    return next((row["sha256"] for row in scan["artifacts"] if row["path"] == path), None)
+
+
 def coverage_summary_for_history(
     wb: Any,
     scan: sqlite3.Row,
@@ -265,17 +282,8 @@ def coverage_summary_for_history(
         else:
             # Completion already validated the full scan. History only needs the
             # pinned manifest and any legacy coverage artifact, not findings or receipts.
-            manifest, manifest_bytes = _read_scan_local_json_bytes(
-                scan_dir, ARTIFACTS["manifest"], ARTIFACTS["manifest"]
-            )
-            if (
-                f"sha256:{hashlib.sha256(manifest_bytes).hexdigest()}"
-                != scan["seal_manifest_digest"]
-            ):
-                raise ContractError("The sealed scan manifest changed after completion.")
+            manifest = _pinned_manifest(scan, scan_dir)
             sealed_scan = manifest["scan"]
-            if sealed_scan["id"] != scan["id"] or not manifest_is_sealed(sealed_scan):
-                raise ContractError("The sealed coverage does not belong to this scan.")
             if "coverageRef" not in sealed_scan:
                 coverage = review_state(sealed_scan)
             else:
@@ -284,14 +292,7 @@ def coverage_summary_for_history(
                 coverage, coverage_bytes = _read_scan_local_json_bytes(
                     scan_dir, coverage_ref, coverage_ref
                 )
-                expected = next(
-                    (
-                        artifact["sha256"]
-                        for artifact in sealed_scan["artifacts"]
-                        if artifact["path"] == coverage_ref
-                    ),
-                    None,
-                )
+                expected = _artifact_digest(sealed_scan, coverage_ref)
                 if (
                     hashlib.sha256(coverage_bytes).hexdigest() != expected
                     or coverage.get("scanId") != scan["id"]
@@ -924,14 +925,25 @@ def diff_inventory(scan: sqlite3.Row) -> set[PurePosixPath] | None:
     """Diff scans can include the repository root while reviewing only changed files."""
     if scan["mode"] != "diff":
         return None
+    scan_dir = Path(scan["scan_dir"])
     try:
+        sealed_scan = _pinned_manifest(scan, scan_dir)["scan"]
+        expected = _artifact_digest(sealed_scan, DIFF_INVENTORY_PATH)
+        if expected is None:
+            return set()
+        # Verify the bytes we consume, even if the file changed since seal validation.
+        digest = hashlib.sha256()
+        paths = set()
         descriptor = open_scan_local_file_descriptor(
-            Path(scan["scan_dir"]), "artifacts/02_discovery/in_scope_files.txt", "Diff inventory"
+            scan_dir, DIFF_INVENTORY_PATH, "Diff inventory"
         )
-        with os.fdopen(descriptor, encoding="utf-8", newline="\n") as inventory:
-            return {
-                PurePosixPath(line.removesuffix("\r\n").removesuffix("\n")) for line in inventory
-            }
+        with os.fdopen(descriptor, "rb") as inventory:
+            for line in inventory:
+                digest.update(line)
+                paths.add(
+                    PurePosixPath(line.decode("utf-8").removesuffix("\r\n").removesuffix("\n"))
+                )
+        return paths if digest.hexdigest() == expected else set()
     except (ContractError, OSError, UnicodeError):
         # Without the saved inventory we cannot infer absence from a diff.
         return set()
