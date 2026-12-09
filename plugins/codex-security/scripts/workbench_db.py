@@ -2819,7 +2819,8 @@ def scan_result(
     scan = scan_history.scan_with_progress(connection, scan["id"])
     handoff.require_tokenless_scan_owner(connection, scan, model_thread_id)
     artifact_rows = connection.execute(
-        "SELECT kind, path FROM scan_artifacts WHERE scan_id = ?", (scan["id"],)
+        "SELECT kind, path FROM scan_artifacts WHERE scan_id = ? AND typeof(path) = 'text'",
+        (scan["id"],),
     )
     artifacts = {}
     for row in artifact_rows:
@@ -3065,14 +3066,11 @@ def patch_artifact_preview(
 
 def available_artifact_path(scan_dir: Path, candidate: Path) -> Path | None:
     try:
-        resolved_scan_dir = require_canonical_scan_directory(scan_dir)
-        resolved = candidate.resolve(strict=True)
-        resolved.relative_to(resolved_scan_dir)
-    except (FileNotFoundError, RuntimeError, SystemExit, ValueError):
+        scan_dir = require_canonical_scan_directory(scan_dir)
+        relative = candidate.relative_to(scan_dir).as_posix()
+    except (SystemExit, ValueError):
         return None
-    if os.path.normcase(resolved) != os.path.normcase(candidate) or not candidate.is_file():
-        return None
-    return resolved
+    return candidate if finding_results.scan_local_regular_file(scan_dir, relative) else None
 
 
 def artifact_path(scan_dir: Path, file_name: str, *, required: bool) -> Path | None:
