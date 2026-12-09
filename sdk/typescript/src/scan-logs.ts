@@ -168,12 +168,11 @@ export async function readScanLogs(options: ScanLogOptions) {
   );
   // Comparisons have no spawn edge. The saved scan window also works for a
   // shared Desktop owner, whose unrelated child threads must stay excluded.
+  const recordedStart = sessionStartedAt(options.startedAt);
   const startedAt =
-    options.startedAt === undefined
-      ? root && traversed.has(root.threadId)
-        ? root.startedAt
-        : null
-      : sessionStartedAt(options.startedAt);
+    options.startedAt === undefined && root && traversed.has(root.threadId)
+      ? root.startedAt
+      : recordedStart;
   if (options.scanDirectory && startedAt !== null) {
     const directories = [options.scanDirectory];
     const name = basename(options.scanDirectory);
@@ -248,24 +247,40 @@ export async function readScanLogs(options: ScanLogOptions) {
     sessions.push(session);
   }
   const events: Record<string, unknown>[] = [];
-  // Recorded completion can precede the scan turn's final response. Keep that
-  // turn's remaining events, then stop before a post-completion turn starts.
+  const logStart =
+    options.completedAt === null ||
+    sessionStartedAt(options.logCompletedAt) !== null
+      ? recordedStart
+      : null;
+  // A scan can begin and finish inside a turn. Keep both boundary turns.
   for (const session of sessions) {
+    let firstTurn: number | undefined;
     let replaying = false;
     for await (const event of sessionEvents(session.path)) {
-      const payload = event["payload"];
-      if (event["type"] === "session_meta" && isRecord(payload)) {
+      const payload = asRecord(event["payload"]);
+      if (event["type"] === "session_meta" && payload)
         replaying = payload["id"] !== session.threadId;
-      }
-      const taskStarted =
-        event["type"] === "event_msg" &&
-        isRecord(payload) &&
-        payload["type"] === "task_started";
-      if (replaying) {
-        if (!taskStarted || !sessionOwnsTurn(session, payload)) continue;
+      const message = event["type"] === "event_msg" ? payload : undefined;
+      const taskStarted = message?.["type"] === "task_started";
+      if (taskStarted) {
+        if (replaying && !sessionOwnsTurn(session, message)) continue;
+        if (startsAfterCompletion(event["timestamp"])) break;
         replaying = false;
+        firstTurn ??= events.length;
       }
-      if (taskStarted && startsAfterCompletion(event["timestamp"])) break;
+      if (replaying) continue;
+      // A later start also ends an interrupted turn. Retain the session preamble.
+      if (
+        logStart !== null &&
+        firstTurn !== undefined &&
+        (taskStarted ||
+          message?.["type"] === "task_complete" ||
+          message?.["type"] === "turn_aborted") &&
+        (sessionStartedAt(event["timestamp"]) ?? Infinity) < logStart
+      ) {
+        events.length = firstTurn;
+        if (!taskStarted) continue;
+      }
       events.push({ threadId: session.threadId, event });
     }
   }

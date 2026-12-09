@@ -28,7 +28,7 @@ export interface WorkflowBinding {
 }
 export interface WorkflowState extends WorkflowBinding {
   id: string;
-  recordedCost?: ScanCost;
+  recordedCost?: ScanCost | null;
   stages: Record<
     WorkflowStage,
     {

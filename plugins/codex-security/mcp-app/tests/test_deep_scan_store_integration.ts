@@ -9,11 +9,14 @@ import {
   type DiscoveryAttempt,
 } from "./deep_scan_coverage_fixture.ts";
 import { apiSurface, finding, reviewSurface } from "./scan-draft-fixture.ts";
-import { temporaryDirectory } from "./support/temporary-directories.ts";
+import {
+  createWorkbenchFixture,
+  createWorkerFixture,
+  writePrivateFile,
+} from "./workbench-command-fixture.ts";
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { DatabaseSync } from "node:sqlite";
-import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -312,45 +315,6 @@ async function testCoordinatorCommitResponseRecovery(
       "lost finish replies must not overwrite the published manifest",
     );
   }
-}
-
-async function createWorkbenchFixture(t: TestContext) {
-  const fixtureRoot = await temporaryDirectory("deep-store-");
-  let database: DatabaseSync | undefined;
-  t.after(async () => {
-    database?.close();
-    await rm(fixtureRoot, { recursive: true, force: true, maxRetries: 10 });
-  });
-  const targetPath = path.join(fixtureRoot, "target");
-  await mkdir(targetPath, { recursive: true });
-  await writeFile(path.join(targetPath, "fixture.py"), "print('fixture')\n");
-  const scanRoot = path.join(fixtureRoot, "scans");
-  return {
-    targetPath,
-    scanRoot,
-    openDatabase() {
-      return (database ??= new DatabaseSync(
-        path.join(fixtureRoot, "state", "workbench.sqlite3"),
-      ));
-    },
-    runWorkbench: createWorkbenchRunner(fixtureRoot, false),
-    async writeConfig(text: string) {
-      const directory = path.join(fixtureRoot, "codex-home", "codex-security");
-      await mkdir(directory, { recursive: true });
-      await writeFile(path.join(directory, "config.toml"), text);
-    },
-    async beginAndClaim(
-      store: InstanceType<typeof WorkbenchDeepScanStore>,
-      options: { threadId: string; scope?: string },
-    ) {
-      const run = await store.begin({ targetPath, ...options, scanRoot });
-      const claim = await store.claimCoordinator({
-        scanId: run.scanId,
-        threadId: options.threadId,
-      });
-      return { run, claim };
-    },
-  };
 }
 
 async function testFailedRetryRetainsBothThreadsAndProviderError(
@@ -996,32 +960,6 @@ async function createDiscovery(
   return started;
 }
 
-async function createWorkerFixture(
-  run: import("../src/deep-scan/types.js").DeepScanRunState,
-  label: string,
-  kind: "discovery" | "dedup",
-) {
-  const root = path.join(run.scanDir, "artifacts", "deep_discovery", label);
-  const artifactDir = path.join(root, "output");
-  const promptPath = path.join(root, "prompt.md");
-  await mkdir(artifactDir, { recursive: true });
-  await writeFile(promptPath, "fixture prompt\n");
-  return {
-    id: randomUUID(),
-    scanId: run.scanId,
-    kind,
-    artifactDir,
-    promptPath,
-    resultPath: path.join(artifactDir, "result.json"),
-    attempt: 1,
-  };
-}
-
-async function writePrivateFile(filePath: string, content: string) {
-  await mkdir(path.dirname(filePath), { recursive: true });
-  await writeFile(filePath, content, { mode: 0o600 });
-}
-
 async function testReceiptRepairSurvivesStoppedRecovery(
   t: TestContext,
   invalid: "invalid paths" | "case collision",
@@ -1224,6 +1162,7 @@ async function testReplacementFailureDuringCancellation(t: TestContext) {
       threadId,
     });
     assert.equal(adopted.acquired, true);
+    assert.ok(claim.run.coordinatorGeneration !== undefined);
     assert.equal(
       adopted.run.coordinatorGeneration,
       claim.run.coordinatorGeneration + 1,
