@@ -932,6 +932,7 @@ def _read_rollout_usage(
     total = result.tokens
     warnings = result.warnings
     previous = _empty_token_usage()
+    native_baseline = previous.copy()
     previous_cache_writes_reported = True
     prefix_unclassified = 0
     prefix_missing_cache: set[str] = set()
@@ -1050,6 +1051,18 @@ def _read_rollout_usage(
                     _add_token_usage(completed_legacy_usage, legacy_usage)
                     if ambiguous_legacy_cache:
                         warnings.add("token_breakdown_unavailable")
+                # A turn can end before its final cumulative snapshot arrives.
+                # Carry its unique receipts forward from the turn's starting
+                # counters, including any inherited worker prefix.
+                if (
+                    response_usage is not None
+                    and native_baseline["totalTokens"] > previous["totalTokens"]
+                ):
+                    previous = native_baseline
+                    previous_cache_writes_reported = previous.get(
+                        "cacheWriteInputTokensReported", True
+                    )
+                native_baseline = previous.copy()
                 ambiguous_legacy_cache = False
                 legacy_usage = _empty_token_usage()
                 response_usage = None
@@ -1135,6 +1148,7 @@ def _read_rollout_usage(
                 if response_id in response_ids:
                     continue
                 response_ids.add(response_id)
+                _add_token_usage(native_baseline, usage)
                 _add_token_usage(observed_response_usage, usage)
                 turn_usage = _usage_counts(payload.get("turn_token_usage"))
                 if isinstance(receipt_turn_id, str):
@@ -1185,6 +1199,8 @@ def _read_rollout_usage(
                 continue
             reset = snapshot["totalTokens"] < previous["totalTokens"]
             if reset:
+                # Drop the old prefix, keeping receipts already seen in this turn.
+                native_baseline = (response_usage or _empty_token_usage()).copy()
                 prefix_unclassified = 0
             missing_cache = _missing_cache_fields(payload)
             cache_writes_reported = "cacheWriteInputTokens" not in missing_cache
