@@ -29,6 +29,7 @@ import type {
 import type { ScanTokenUsage } from "./cost-model.js";
 import { readThreatModelPath } from "./artifact-export.js";
 import {
+  ConfigurationError,
   errorMessage,
   OutputDirectoryNotEmptyError,
   ScanCostLimitExceededError,
@@ -42,7 +43,11 @@ import {
   type DeepScanProgress,
 } from "./scan-progress.js";
 import type { ScanSettings } from "./scan-settings.js";
-import { BatchCostPool, batchScanBudget } from "./batch-cost.js";
+import {
+  BATCH_COST_EXHAUSTED,
+  BatchCostPool,
+  batchScanBudget,
+} from "./batch-cost.js";
 import type { ScanProgress, ScanWorkerStatus } from "./worker-progress.js";
 import {
   matchScanFindingsInternal,
@@ -288,9 +293,10 @@ export async function runComponentScans(
                   onWorkerStatus: (value) => emit({ type: "workers", value }),
                   onWarning: (value) => emit({ type: "warning", value }),
                 };
-          let reservation: ReturnType<BatchCostPool["reserve"]> | undefined;
+          const reservation = pool?.tryReserve(maxCostUsd);
           try {
-            reservation = pool?.reserve(maxCostUsd);
+            if (pool && !reservation)
+              throw new ConfigurationError(BATCH_COST_EXHAUSTED);
             if (reservation !== undefined)
               receipt.maxCostUsd = reservation.maxCostUsd;
             receipt.status = "started";

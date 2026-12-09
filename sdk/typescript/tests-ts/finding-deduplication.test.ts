@@ -340,6 +340,34 @@ test("screening and pair review veto conflicting links in independent groups, br
   });
 });
 
+test("sparse support bounds neighbor checks when most pairs conflict", () => {
+  const ids = Array.from({ length: 32 }, (_, i) => String(i));
+  const same: [string, string][] = [];
+  const distinct: [string, string][] = [];
+  for (const [i, left] of ids.entries()) {
+    for (let j = i + 1; j < ids.length; j++) {
+      (j === i + 1 ? same : distinct).push([left, ids[j]!]);
+    }
+  }
+  const metrics = { candidateEvaluations: 0, conflictNeighborChecks: 0 };
+  const groups = contradictionFreeSubgroups(
+    ids,
+    same,
+    distinct,
+    undefined,
+    metrics,
+  );
+  // Adjacent links form a chain. Each endpoint has at most two supporters.
+  expect(groups).toEqual(
+    Array.from({ length: ids.length / 2 }, (_, i) =>
+      ids.slice(i * 2, i * 2 + 2),
+    ),
+  );
+  expect(metrics.conflictNeighborChecks).toBeLessThanOrEqual(
+    4 * metrics.candidateEvaluations,
+  );
+});
+
 test("scales contradiction grouping with conflict neighbors instead of all clusters", () => {
   const count = 200;
   const ids = Array.from(
