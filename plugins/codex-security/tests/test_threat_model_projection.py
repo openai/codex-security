@@ -216,6 +216,7 @@ class ThreatModelProjectionTest(ScanFixtureTestCase):
             self.write_sealed_scan()
             document = path.read_bytes()
             self.assertIn(revisions, document)
+            self.assertEqual(FINALIZER.describe_threat_model(self.scan_dir)["path"], str(path))
             legacy = document.replace(revisions, f"- Revision: {old_revision}\n".encode())
             path.write_bytes(legacy)
             description = FINALIZER.describe_threat_model(self.scan_dir)
@@ -225,6 +226,7 @@ class ThreatModelProjectionTest(ScanFixtureTestCase):
             self.assertEqual(FINALIZER.build_threat_model_export(self.scan_dir), document)
             for stale in (
                 document.replace(b"Diff base: base", b"Diff base: other"),
+                document.replace(revisions, b"- Revision: wrong\n"),
                 legacy.replace(b"Service boundaries.", b"Stale model."),
             ):
                 path.write_bytes(stale)
@@ -269,7 +271,7 @@ class ThreatModelProjectionTest(ScanFixtureTestCase):
             (self.scan_dir / "findings.json").read_bytes(),
         )
 
-    def test_scan_manifest_does_not_fall_back_to_an_unrelated_policy_model(self) -> None:
+    def test_scan_manifest_takes_precedence_over_policy_and_legacy_models(self) -> None:
         self.write_scan()
         self.write_json(
             "policy-draft.json",
@@ -279,12 +281,21 @@ class ThreatModelProjectionTest(ScanFixtureTestCase):
             },
         )
         FINALIZER.finalize_scan(self.scan_dir)
-        self.assertFalse((self.scan_dir / "threatmodel.md").exists())
+        legacy = self.scan_dir / "threatmodel.md"
+        self.assertFalse(legacy.exists())
         self.assert_saved_model_error(self.scan_dir, "No saved threat model")
-        (self.scan_dir / "scan-manifest.json").unlink()
-        self.assertIn(
-            b"A separate policy model.", FINALIZER.build_threat_model_export(self.scan_dir)
-        )
+        manifest = self.scan_dir / "scan-manifest.json"
+        manifest.unlink()
+        policy = FINALIZER.build_threat_model_export(self.scan_dir)
+        self.assertIn(b"A separate policy model.", policy)
+
+        manifest.symlink_to("missing-manifest.json")
+        legacy.write_text("# Earlier model\n")
+        self.assert_saved_model_error(self.scan_dir, r"scan-manifest\.json")
+        self.assertTrue(manifest.is_symlink())
+        self.assertEqual(legacy.read_text(), "# Earlier model\n")
+        manifest.unlink()
+        self.assertEqual(FINALIZER.build_threat_model_export(self.scan_dir), policy)
 
     def test_threat_model_write_failure_preserves_canonical_content(self) -> None:
         self.manifest["scan"]["threatModel"] = {"summary": "Queue ownership and boundaries."}
@@ -299,26 +310,6 @@ class ThreatModelProjectionTest(ScanFixtureTestCase):
             self.assertEqual(destination.read_text(), "unchanged")
         self.assertIn("artifacts", self.read_json("scan-manifest.json")["scan"])
         self.assertIn(b"Queue ownership", FINALIZER.build_threat_model_export(self.scan_dir))
-
-    def test_dangling_scan_manifest_does_not_select_an_unrelated_policy_model(self) -> None:
-        manifest = self.scan_dir / "scan-manifest.json"
-        manifest.symlink_to("missing-manifest.json")
-        self.write_json(
-            "policy-draft.json",
-            {
-                "documentType": "codex-security.policy-draft",
-                "threatModel": {"summary": "A separate policy model."},
-            },
-        )
-        legacy = self.scan_dir / "threatmodel.md"
-        legacy.write_text("# Earlier model\n")
-        self.assert_saved_model_error(self.scan_dir, r"scan-manifest\.json")
-        self.assertTrue(manifest.is_symlink())
-        self.assertEqual(legacy.read_text(), "# Earlier model\n")
-        manifest.unlink()
-        self.assertIn(
-            b"A separate policy model.", FINALIZER.build_threat_model_export(self.scan_dir)
-        )
 
     @unittest.skipIf(os.name == "nt", "POSIX permission modes")
     def test_model_files_remain_private_and_editable_under_restrictive_umask(self) -> None:

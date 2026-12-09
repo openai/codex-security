@@ -298,18 +298,21 @@ def _read_saved_threat_model(
     return None
 
 
-def describe_threat_model(scan_dir: Path, schema_dir: Path | None = None) -> dict[str, Any]:
+def _require_saved_threat_model(
+    scan_dir: Path, schema_dir: Path | None
+) -> tuple[dict[str, Any], bytes]:
     saved = _read_saved_threat_model(scan_dir, schema_dir=schema_dir)
     if saved is None:
         raise ContractError("No saved threat model is available for this result.")
-    return saved[0]
+    return saved
+
+
+def describe_threat_model(scan_dir: Path, schema_dir: Path | None = None) -> dict[str, Any]:
+    return _require_saved_threat_model(scan_dir, schema_dir)[0]
 
 
 def build_threat_model_export(scan_dir: Path, schema_dir: Path | None = None) -> bytes:
-    saved = _read_saved_threat_model(scan_dir, schema_dir=schema_dir)
-    if saved is None:
-        raise ContractError("No saved threat model is available for this result.")
-    return saved[1]
+    return _require_saved_threat_model(scan_dir, schema_dir)[1]
 
 
 def write_threat_model_projection_if_possible(
@@ -3423,10 +3426,7 @@ def main() -> int:
                     parser.error("threat-model exports require --export-format md")
                 if args.source_root is not None:
                     parser.error("source-root is only supported for SARIF exports")
-                saved = _read_saved_threat_model(args.scan_dir, schema_dir=args.schema_dir)
-                if saved is None:
-                    raise ContractError("No saved threat model is available for this result.")
-                description, contents = saved
+                description, contents = _require_saved_threat_model(args.scan_dir, args.schema_dir)
             else:
                 contents = build_findings_export(
                     args.scan_dir,
