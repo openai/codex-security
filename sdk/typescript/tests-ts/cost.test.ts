@@ -3298,6 +3298,38 @@ describe("live scan cost tracking", () => {
     ]);
   });
 
+  test("counts readable worker receipts even when other receipts cannot be parsed", async () => {
+    const home = await codexHome();
+    const { workerReceipts, save } = await receiptStore(home);
+    const measurements: Readonly<ScanUsageMeasurement>[] = [];
+    const tracker = costTracker(home, {
+      workerReceipts,
+      onMeasurement: (measurement) => measurements.push(measurement),
+    });
+    tracker.start("scan-thread");
+    await tracker.stop(basicUsage(100, 1));
+
+    await writeFile(join(workerReceipts.directory, "a.json"), "{");
+    await save("b", "worker", basicUsage(500, 5));
+    await writeFile(join(workerReceipts.directory, "c.json"), "{");
+    await expect(tracker.refresh()).rejects.toMatchObject({
+      errors: [expect.any(SyntaxError), expect.any(SyntaxError)],
+    });
+    expect(measurements.at(-1)).toMatchObject({
+      coverage: "partial",
+      usage: { total_tokens: 606 },
+    });
+
+    await save("a", "worker", basicUsage(200, 2));
+    await save("c", "other", basicUsage(100, 1));
+    await writeSession(home, "worker", basicUsage(500, 5));
+    await writeSession(home, "other", basicUsage(100, 1));
+    expect((await tracker.refresh()).measurement).toMatchObject({
+      coverage: "complete",
+      usage: { total_tokens: 707 },
+    });
+  });
+
   test("retains the known worker subtotal through read failures, deleted receipts and recovery", async () => {
     const home = await codexHome();
     const { workerReceipts, save } = await receiptStore(home);
@@ -3351,6 +3383,12 @@ describe("live scan cost tracking", () => {
       }
     }
     await writeFile(latest, "{invalid");
+    const denied = Object.assign(new Error("EACCES"), { code: "EACCES" });
+    using _reading = spyOn(filesystem, "readdir").mockRejectedValueOnce(denied);
+    await expect(tracker.refresh()).rejects.toMatchObject({
+      errors: [denied, expect.any(SyntaxError)],
+    });
+    expectUnknownScope();
     await expect(tracker.refresh()).rejects.toBeInstanceOf(SyntaxError);
     expectUnknownScope();
     await filesystem.rm(latest);
@@ -3359,7 +3397,7 @@ describe("live scan cost tracking", () => {
     expect((await tracker.refresh()).measurement).toMatchObject(known);
     await filesystem.rename(directory + "-gone", directory);
 
-    await save("latest", "worker", basicUsage(1_200, 12));
+    await save("latest", "worker", basicUsage(1_000, 10));
     await save("unknown", "other-worker", basicUsage(0, 0));
     await writeSession(home, "worker", basicUsage(1_200, 12));
     await writeSession(home, "other-worker", basicUsage(0, 0));
