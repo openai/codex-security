@@ -538,11 +538,13 @@ async function matchComponents(
   if (capped && components.size > 1)
     return { ...matching, findings, skipped: true };
   const [first, ...remaining] = components.values();
+  const ids = new Map<string, string>();
   const componentFindings = (group: CombinedFinding[]): Finding[] =>
-    group.map(({ finding, sources }) => ({
-      ...finding,
-      findingId: `${sources[0]!.componentId}:${finding.findingId}`,
-    }));
+    group.map(({ finding, sources }) => {
+      const findingId = `${sources[0]!.componentId}:${finding.findingId}`;
+      ids.set(finding.occurrenceId, findingId);
+      return { ...finding, findingId };
+    });
   const previous = first === undefined ? [] : componentFindings(first);
   let error: string | undefined;
   try {
@@ -550,10 +552,17 @@ async function matchComponents(
     if (remaining.length) notify(() => options.onDeduplicationStarted?.());
     for (const component of remaining) {
       const current = componentFindings(component);
+      // Present each confirmed group as one catalogue entry while keeping
+      // every occurrence available for evidence requests.
+      const knownFindingGroups = findings
+        .filter(({ sources }) => sources.length > 1)
+        .map(({ sources }) =>
+          sources.map(({ occurrenceId }) => ids.get(occurrenceId)!),
+        );
       const comparison = await (
         options.matchFindings ?? matchScanFindingsInternal
       )(
-        { before: [...previous], after: current },
+        { before: [...previous], after: current, knownFindingGroups },
         {
           componentRepository: options.repository,
           allowHistoricalUncertainty: true,
