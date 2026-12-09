@@ -1,0 +1,321 @@
+import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+
+function requireThat(condition, message) {
+  if (!condition) throw new Error(message);
+}
+
+function docker(...args) {
+  try {
+    return execFileSync("docker", args, {
+      encoding: "utf8",
+      timeout: 180_000,
+      killSignal: "SIGKILL",
+      maxBuffer: 2 ** 20,
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+  } catch {
+    // Docker errors can contain application output or injected environment values.
+    throw new Error(`Docker ${args[0]} failed or timed out`);
+  }
+}
+
+function inspect(id) {
+  requireThat(
+    typeof id === "string" && /^sha256:[0-9a-f]{64}$/.test(id),
+    "Expected a local image ID",
+  );
+  const [image] = JSON.parse(docker("image", "inspect", id));
+  requireThat(
+    image.Id === id &&
+      image.Os === "linux" &&
+      Number.isSafeInteger(image.Size) &&
+      image.Size > 0,
+    "Expected a measurable Linux image",
+  );
+  return image;
+}
+
+function inspectContainer(id, format) {
+  return docker("container", "inspect", "-f", format, id);
+}
+
+// Explicit create/start separates resource ownership from workload success.
+function container(options, command, action) {
+  const id = docker("create", "--pull=never", ...options, ...command);
+  try {
+    return action(id);
+  } finally {
+    docker("rm", "-fv", id);
+  }
+}
+
+function once(options, command) {
+  return container(options, command, (id) => {
+    const output = docker("start", "-a", id);
+    requireThat(
+      inspectContainer(id, "{{.State.Status}} {{.State.ExitCode}}") ===
+        "exited 0",
+      "Probe or shell did not exit successfully",
+    );
+    return output;
+  });
+}
+
+export function differences(expected, actual, checks) {
+  requireThat(
+    actual && typeof actual === "object" && !Array.isArray(actual),
+    "Expected a JSON object",
+  );
+  requireThat(
+    Object.keys(actual).every((key) => checks.includes(key)),
+    "Unexpected check",
+  );
+  return checks.filter(
+    (key) =>
+      !Object.hasOwn(actual, key) ||
+      !(
+        actual[key] === true ||
+        (typeof actual[key] === "string" && actual[key].trim())
+      ) ||
+      (expected && actual[key] !== expected[key]),
+  );
+}
+
+function uidOf(image) {
+  const match = /^([1-9]\d*)(?::[1-9]\d*)?$/.exec(image.Config.User);
+  requireThat(match, "Set an explicit non-root numeric USER");
+  return match[1];
+}
+
+function observe(probe, app) {
+  // The application can be shellless. Read its namespace from a separate trusted
+  // observer, without mounting /proc from the host or injecting tools into it.
+  const status = once(
+    [
+      "--network=none",
+      "--pid",
+      `container:${app}`,
+      "--user=65534:65534",
+      "--entrypoint=/bin/sh",
+    ],
+    [
+      probe,
+      "-c",
+      'while read -r key rest; do case "$key" in Uid:|CapEff:|CapBnd:|NoNewPrivs:|Seccomp:) echo "$key $rest";; esac; done < /proc/1/status',
+    ],
+  );
+  const fields = Object.fromEntries(
+    status.split("\n").map((line) => line.split(/:\s+/)),
+  );
+  requireThat(
+    /^\d+\s+\d+\s+\d+\s+\d+$/.test(fields.Uid),
+    "Unable to observe PID 1",
+  );
+  requireThat(
+    [fields.CapEff, fields.CapBnd].every((x) => /^[0-9a-f]{16}$/i.test(x)),
+    "Unable to observe capability masks",
+  );
+  return {
+    uids: fields.Uid.split(/\s+/),
+    capEff: fields.CapEff,
+    capBnd: fields.CapBnd,
+    noNewPrivs: fields.NoNewPrivs ?? null,
+    seccomp: fields.Seccomp ?? null,
+  };
+}
+
+export function checkShutdown(status) {
+  requireThat(
+    status === "exited 0 false" || status === "exited 143 false",
+    "Service failed to stop cleanly: " + status,
+  );
+}
+
+export function checkShell(status, uid) {
+  requireThat(
+    status === [uid, uid, uid, uid].join(" "),
+    "Dev shell UID mismatch",
+  );
+}
+
+function runDeployment(plan, run, expected, uid) {
+  const { id, phase } = run;
+  docker("start", id);
+  const { ReadonlyRootfs, Privileged, CapAdd, CapDrop } = JSON.parse(
+    inspectContainer(id, "{{json .HostConfig}}"),
+  );
+  run.runtime = { ReadonlyRootfs, Privileged, CapAdd, CapDrop };
+  run.before = observe(plan.probe, id);
+  const raw = once(["--network", `container:${id}`], [plan.probe, phase]);
+  let actual;
+  try {
+    actual = JSON.parse(raw);
+  } catch {
+    throw new Error("Probe did not return JSON");
+  }
+  run.failed = differences(expected, actual, plan.checks);
+  run.after = observe(plan.probe, id);
+  if (uid) {
+    requireThat(
+      [...run.before.uids, ...run.after.uids].every((value) => value === uid),
+      "Runtime UID mismatch",
+    );
+  }
+  requireThat(!run.failed.length, "Functional regression or failed check");
+  requireThat(
+    inspectContainer(id, "{{.State.Running}}") === "true",
+    "Service exited",
+  );
+  docker("stop", "-t", "20", id);
+  checkShutdown(
+    inspectContainer(
+      id,
+      "{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}",
+    ),
+  );
+  return actual;
+}
+
+function exercise(plan, result, reference, uid) {
+  const volumes = [];
+  const options = ["--network=none", ...plan.env.flatMap((e) => ["--env", e])];
+  const observations = {};
+  try {
+    for (const path of plan.state) {
+      const volume = docker(
+        "volume",
+        "create",
+        `codex-security-${randomUUID()}`,
+      );
+      volumes.push(volume);
+      options.push("--mount", `type=volume,source=${volume},target=${path}`);
+    }
+    for (const phase of ["fresh", "replacement"]) {
+      observations[phase] = container(
+        options,
+        [result.id, ...plan.args],
+        (id) => {
+          const run = { phase, id };
+          result.deployments.push(run);
+          return runDeployment(plan, run, reference?.[phase], uid);
+        },
+      );
+    }
+    return observations;
+  } finally {
+    if (volumes.length) docker("volume", "rm", ...volumes);
+  }
+}
+
+function checkVolumes(image, state) {
+  requireThat(
+    Object.keys(image.Config.Volumes ?? {}).every((v) => state.includes(v)),
+    "Include every declared VOLUME in state",
+  );
+}
+
+function describe({ Id, Size, Config }) {
+  return { id: Id, bytes: Size, user: Config.User || "root", deployments: [] };
+}
+
+function validatePlan({ checks, candidates, args, env, state }) {
+  const strings = (list) =>
+    Array.isArray(list) && list.every((x) => typeof x === "string");
+  requireThat(
+    strings(checks) &&
+      checks.length &&
+      new Set(checks).size === checks.length &&
+      checks.every((x) => /^[\w-]{1,80}$/.test(x)),
+    "Invalid check names",
+  );
+  requireThat(
+    Array.isArray(candidates) &&
+      candidates.length >= 1 &&
+      candidates.length <= 5,
+    "Provide one to five candidates",
+  );
+  requireThat(
+    strings(args) && strings(env) && env.every((x) => /^[a-zA-Z_]\w*=/.test(x)),
+    "Invalid runtime arguments or environment",
+  );
+  requireThat(
+    strings(state) &&
+      state.length <= 32 &&
+      new Set(state).size === state.length &&
+      state.every(
+        (path) =>
+          /^(\/[\w.-]+)+$/.test(path) &&
+          !path.split("/").some((part) => part === "." || part === ".."),
+      ),
+    "Invalid volume path",
+  );
+}
+
+export function compare(input) {
+  const plan = { args: [], env: [], state: [], ...input };
+  requireThat(
+    Object.keys(plan).every((key) =>
+      [
+        "args",
+        "env",
+        "state",
+        "checks",
+        "source",
+        "probe",
+        "candidates",
+      ].includes(key),
+    ),
+    "Unrecognized comparison option",
+  );
+  validatePlan(plan);
+  const source = inspect(plan.source);
+  checkVolumes(source, plan.state);
+  inspect(plan.probe);
+  const report = {
+    source: describe(source),
+    probe: plan.probe,
+    checks: plan.checks,
+    state: plan.state,
+    candidates: [],
+    selected: null,
+    vulnerabilities: "not scanned",
+  };
+  let reference;
+  try {
+    reference = exercise(plan, report.source);
+  } catch (error) {
+    report.source.error = error.message;
+    return report;
+  }
+  for (const pair of plan.candidates) {
+    const result = {};
+    report.candidates.push(result);
+    try {
+      const app = inspect(pair.app);
+      Object.assign(result, describe(app));
+      checkVolumes(app, plan.state);
+      const uid = uidOf(app);
+      const dev = inspect(pair.dev);
+      requireThat(app.Config.User === dev.Config.User, "Dev user differs");
+      result.dev = dev.Id;
+      const shell = once(
+        ["--network=none", "--entrypoint=/bin/sh"],
+        [
+          dev.Id,
+          "-c",
+          'while read -r key r e s f; do if [ "$key" = Uid: ]; then echo "$r $e $s $f"; exit; fi; done < /proc/self/status',
+        ],
+      );
+      checkShell(shell, uid);
+      result.devShell = true;
+      exercise(plan, result, reference, uid);
+      result.savedBytes = source.Size - app.Size;
+      if (!report.selected || result.bytes < report.selected.bytes)
+        report.selected = result;
+    } catch (error) {
+      result.error = error.message;
+    }
+  }
+  return report;
+}
