@@ -1777,9 +1777,10 @@ failed or interrupted attempt:
 
 When a scan reports deferred review work, its `results.jsonl` receipt includes
 `deferredCount`, the number of review items left unfinished. A completed scan
-can have a positive count. Zero means no items were deferred. A missing count
-means the number is unknown. Progress on stderr shows positive counts,
-including when the command reuses a completed scan.
+can have a positive count. Zero means no items were deferred. Progress on
+stderr shows positive counts. When reusing a completed scan whose receipt
+lacks a count, the CLI checks the validated report for one and leaves the
+receipt unchanged. If neither records a count, the number is unknown.
 
 Each nonempty committed line in `results.jsonl` must be valid JSON with a string
 task ID from the manifest and a positive safe integer attempt number. For an invalid line,

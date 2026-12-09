@@ -413,19 +413,19 @@ async function runCampaign(
       receipt.outputDir === selectedArtifactOutput;
     const artifactsPresent =
       selectedOutputMatches && (await hasArtifacts(artifactOutput));
-    if (
-      completedReceipt &&
-      selectedOutputMatches &&
-      (!(await hasCompletedContract(
+    let deferredCount: unknown = receipt.deferredCount;
+    if (completedReceipt && selectedOutputMatches) {
+      const review = await completedReview(
         artifactOutput,
         await resumePluginRoot(),
         options.signal,
-      )) ||
-        !artifactsPresent)
-    ) {
-      rejectedCompleted.add(artifactOutput);
-      pending.push(task);
-      continue;
+      );
+      if (!review || !artifactsPresent) {
+        rejectedCompleted.add(artifactOutput);
+        pending.push(task);
+        continue;
+      }
+      if (deferredCount === undefined) deferredCount = review["deferredCount"];
     }
     if (artifactsPresent) {
       if (receipt.status === "completed") {
@@ -463,9 +463,8 @@ async function runCampaign(
         }
       }
       if (completedReceipt) {
-        const { deferredCount } = receipt;
         if (
-          deferredCount !== undefined &&
+          typeof deferredCount === "number" &&
           Number.isSafeInteger(deferredCount) &&
           deferredCount > 0
         ) {
@@ -1312,19 +1311,21 @@ async function hasArtifacts(path: string): Promise<boolean> {
   }
 }
 
-async function hasCompletedContract(
+async function completedReview(
   path: string,
   pluginRoot: string,
   signal?: AbortSignal,
-): Promise<boolean> {
+) {
   try {
     signal?.throwIfAborted();
     const contract = await loadContract(path, { pluginRoot, signal });
-    return contract.manifest.scan.status === "completed";
+    return contract.manifest.scan.status === "completed"
+      ? contract.review
+      : undefined;
   } catch (error) {
     signal?.throwIfAborted();
     if (error instanceof ContractSchemaError) throw error;
-    return false;
+    return undefined;
   }
 }
 
