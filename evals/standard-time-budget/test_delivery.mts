@@ -102,6 +102,55 @@ test("separate repositories retain empty controls and unknown ratios", () => {
   assert.equal(result.candidate.costPerConfirmedUsd, 2 / 5);
 });
 
+test("repeated scans can reverse the cost comparison across revisions", () => {
+  const pairs = ["1", "2", "3", "4"].map(pair);
+  for (const input of pairs) input.candidate.costsUsd = [0.5];
+  pairs[3].revision = "b";
+  pairs[3].candidate = { completedMs: null, costsUsd: [1, 1], reviews: [] };
+  const result = summarizeDelivery(pairs, 12);
+  assert.equal(result.baseline.knownCostUsd, 4);
+  assert.equal(result.candidate.knownCostUsd, 3.5);
+  const costs = result.equalRevisionCost;
+  assert.equal(costs.baselineMeanUsd, 1);
+  assert.equal(costs.candidateMeanUsd, 1.25);
+  assert.equal(costs.changeFraction, 0.25);
+  assert.deepEqual(costs.omissions, [
+    { repository: "sample", revision: "a", pairs: 3, changeWithoutRevision: 1 },
+    {
+      repository: "sample",
+      revision: "b",
+      pairs: 1,
+      changeWithoutRevision: -0.5,
+    },
+  ]);
+});
+
+test("separate repositories with the same revision and keep missing retry costs unknown", () => {
+  const other = pair();
+  other.repository = "other";
+  other.candidate.costsUsd = [1, null];
+  const result = summarizeDelivery([pair(), other], 12);
+  assert.equal(result.candidate.knownCostUsd, 2);
+  assert.equal(result.equalRevisionCost.baselineMeanUsd, 1);
+  assert.equal(result.equalRevisionCost.candidateMeanUsd, null);
+  assert.equal(result.equalRevisionCost.changeFraction, null);
+  assert.equal(result.equalRevisionCost.omissions.length, 2);
+  assert.equal(
+    result.equalRevisionCost.omissions[0].changeWithoutRevision,
+    null,
+  );
+  assert.equal(result.equalRevisionCost.omissions[1].changeWithoutRevision, 0);
+});
+
+test("a single free control has no relative change or sensitivity estimate", () => {
+  const input = pair();
+  input.baseline.costsUsd = [0];
+  const costs = summarizeDelivery([input], 12).equalRevisionCost;
+  assert.equal(costs.baselineMeanUsd, 0);
+  assert.equal(costs.changeFraction, null);
+  assert.equal(costs.omissions[0].changeWithoutRevision, null);
+});
+
 test("reject duplicate pairs and cases, conflicting verdicts and invalid measurements", () => {
   assert.throws(
     () => summarizeDelivery([pair(), pair()], 10),
