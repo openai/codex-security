@@ -139,6 +139,8 @@
 - bump actions/setup-node from 7.1.0 to 7.2.0 in /.github/actions/check-action-candidate ([#3375](https://github.com/openai/codex-security/pull/3375))
 - bump actions/setup-node from 7.1.0 to 7.2.0 in /.github/actions/setup-release-npm ([#3376](https://github.com/openai/codex-security/pull/3376))
 - bump actions/setup-node from 7.1.0 to 7.2.0 in /.github/actions/setup-tools ([#3377](https://github.com/openai/codex-security/pull/3377))
+- retain ArmorCode links when the scanner URL is blank ([#3177](https://github.com/openai/codex-security/pull/3177))
+- bump the codex group across 3 directories with 2 updates ([#3378](https://github.com/openai/codex-security/pull/3378))
 
 </details>
 
