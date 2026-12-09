@@ -137,24 +137,26 @@ export function createStandardRunner({
         },
       },
     );
-    const sessions = new Map<string, ObservedSession>();
+    const current = new Map<string, ObservedSession>();
+    const sessions: ObservedSession[] = [];
     let failure: unknown;
     try {
       const result = await client.run(prepared.repo, {
-        onSessionEvent({ threadId, parentThreadId, event }) {
+        onSessionEvent({ threadId, worker, event }) {
           const type = event["type"];
           if (type !== "session_meta" && type !== "turn_context") return;
           const payload = event["payload"];
           if (!payload || typeof payload !== "object") return;
           const fields = payload as Record<string, unknown>;
-          let session = sessions.get(threadId);
-          if (!session) {
+          let session = current.get(threadId);
+          if (!session || type === "session_meta") {
             session = {
-              delegated: parentThreadId !== null,
+              delegated: worker !== undefined,
               cliVersion: null,
               turns: [],
             };
-            sessions.set(threadId, session);
+            current.set(threadId, session);
+            sessions.push(session);
           }
           if (type === "session_meta") {
             session.cliVersion = observedString(fields["cli_version"]);
@@ -196,7 +198,7 @@ export function createStandardRunner({
       failure = error;
       throw error;
     } finally {
-      options.observation.sessions = [...sessions.values()];
+      options.observation.sessions = sessions;
       const failures: unknown[] = failure === undefined ? [] : [failure];
       try {
         await client.close();
