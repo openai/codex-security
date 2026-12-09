@@ -1,5 +1,5 @@
 import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, expect, test, mock } from "bun:test";
 import {
@@ -113,6 +113,21 @@ async function fixture(input: ProjectConfigInput | string) {
   };
 }
 
+async function projectInfo(
+  path: string,
+  options: Parameters<typeof dependencies>[0] = {},
+) {
+  const { runCli, stdout, stderr } = createCliTest(main);
+  const deps = dependencies({
+    currentDirectory: dirname(path),
+    onConfig: throwing("No runtime for info"),
+    ...options,
+  });
+  const args = ["info", "-c", path, "--json"];
+  expect(await runCli(args, deps), stderr.text()).toBe(0);
+  return stdout.text();
+}
+
 async function bulkInventory(
   input: Fixture,
   rows: readonly [id: string, mode: string, scope?: string][],
@@ -209,7 +224,8 @@ test.each(["starter.yaml", "starter.json", "local.yml"])(
         `# yaml-language-server: $schema=${config.$schema}\n`,
       );
       await writeFile(path, starter.replace("# auth:", "auth:"));
-      expect((await readProjectConfig(path)).input.auth).toBe("auto");
+      const info = await projectInfo(path);
+      expect(JSON.parse(info).configuration.sources.auth).toBe("project");
     } else expect(starter).not.toContain("yaml-language-server");
     expect(await readFile(reference, "utf8")).toBe(contents);
     expect(reference.href).toBe(pathToFileURL(schema).href);
@@ -234,19 +250,11 @@ test("info resolves a config and its sources without a target, prompt reads, or 
     join(home, "codex-security", "config.toml"),
     "[deep_scan]\nsubagents = 1\n",
   );
-  const stdout = captureCli(main, "stdout");
-  expect(
-    await stdout.run(
-      ["info", "-c", input.config, "--json"],
-      dependencies({
-        currentDirectory: input.configDirectory,
-        environment: { CODEX_HOME: home },
-        onConfig: throwing("No runtime for info"),
-      }),
-    ),
-  ).toBe(0);
-  expect(stdout.text()).not.toContain("synthetic-private-value");
-  expect(JSON.parse(stdout.text())).toMatchObject({
+  const info = await projectInfo(input.config, {
+    environment: { CODEX_HOME: home },
+  });
+  expect(info).not.toContain("synthetic-private-value");
+  expect(JSON.parse(info)).toMatchObject({
     model: "gpt-5.6-terra",
     nextStep: "codex-security scan . -c scan.json --dry-run",
     configuration: {
@@ -308,15 +316,11 @@ test.each([
       codex_home: input.root,
       OPENROUTER_API_KEY: "synthetic",
     };
-    const cli = createCliTest(main);
-    expect(
-      await cli.runCli(
-        ["info", "-c", input.config, "--json"],
-        input.dependencies({ environment }),
-      ),
-      cli.stderr.text(),
-    ).toBe(0);
-    expect(JSON.parse(cli.stdout.text()).model).toBe(model);
+    const info = await projectInfo(input.config, {
+      currentDirectory: input.repository,
+      environment,
+    });
+    expect(JSON.parse(info).model).toBe(model);
     expect(await dryRun(input, ["--verbose"], environment)).toMatchObject({
       model,
       modelProvider: "openrouter",
@@ -329,19 +333,8 @@ test("info ignores an external provider in an unselected profile", async () => {
   const input = await fixture({
     codex: { profiles: { unused: { model_provider: "openrouter" } } },
   });
-  const stdout = captureCli(main, "stdout");
-  expect(
-    await stdout.run(
-      ["info", "-c", input.config, "--json"],
-      dependencies({
-        currentDirectory: input.configDirectory,
-        onConfig: throwing("No runtime for info"),
-      }),
-    ),
-  ).toBe(0);
-  expect(JSON.parse(stdout.text())).toMatchObject({
-    model: "gpt-5.6-sol",
-  });
+  const info = await projectInfo(input.config);
+  expect(JSON.parse(info).model).toBe("gpt-5.6-sol");
 });
 
 test("info ignores unselected malformed files and labels default sources", async () => {
