@@ -31,6 +31,54 @@ function pair(pairId = "1"): DeliveryPair {
   };
 }
 
+test("zero critical losses can still leave substantial uncertainty", () => {
+  const pairs = Array.from({ length: 12 }, (_, i) => ({
+    ...pair(),
+    repository: `sample-${i}`,
+  }));
+  const { criticalRetention } = summarizeDelivery(pairs, 10);
+  assert.equal(criticalRetention.baselineDetections, 12);
+  assert.equal(criticalRetention.losses, 0);
+  assert.equal(criticalRetention.repositories, 12);
+  const upper = criticalRetention.zeroLossUpper95IfIndependent;
+  assert.ok(upper !== null);
+  assert.equal(upper.toFixed(4), "0.2209");
+  assert.ok(Math.abs((1 - upper) ** 12 - 0.05) < 1e-12);
+});
+
+test("repetitions across revisions do not strengthen the bound", () => {
+  const repeat = pair("2");
+  repeat.revision = "b";
+  assert.deepEqual(summarizeDelivery([pair(), repeat], 10).criticalRetention, {
+    baselineDetections: 2,
+    losses: 0,
+    repositories: 1,
+    zeroLossUpper95IfIndependent: null,
+  });
+});
+
+test("a new critical detection cannot offset a late critical result", () => {
+  const input = pair();
+  input.known.push({ issueId: "new", severity: "critical" });
+  input.candidate.reviews = [review("a", 11), review("new")];
+  const result = summarizeDelivery([input], 10);
+  assert.equal(
+    result.candidate.critical.recall,
+    result.baseline.critical.recall,
+  );
+  assert.deepEqual(result.criticalRetention, {
+    baselineDetections: 1,
+    losses: 1,
+    repositories: 1,
+    zeroLossUpper95IfIndependent: null,
+  });
+  assert.equal(
+    summarizeDelivery([input], 9).criticalRetention
+      .zeroLossUpper95IfIndependent,
+    null,
+  );
+});
+
 test("a failed second scan reverses the completed-pair advantage and adds retry costs", () => {
   const second = pair("2");
   second.candidate = { completedMs: null, costsUsd: [1, 0.6], reviews: [] };
@@ -85,54 +133,6 @@ test("verified partial deliveries count once by the deadline, including new conf
   assert.equal(candidate.knownCostUsd, 0.5);
   assert.equal(candidate.missingCosts, 1);
   assert.equal(candidate.costPerConfirmedUsd, null);
-});
-
-test("zero critical losses can still leave substantial uncertainty", () => {
-  const pairs = Array.from({ length: 12 }, (_, i) => ({
-    ...pair(),
-    repository: `sample-${i}`,
-  }));
-  const { criticalRetention } = summarizeDelivery(pairs, 10);
-  assert.equal(criticalRetention.baselineDetections, 12);
-  assert.equal(criticalRetention.losses, 0);
-  assert.equal(criticalRetention.repositories, 12);
-  const upper = criticalRetention.zeroLossUpper95IfIndependent;
-  assert.ok(upper !== null);
-  assert.equal(upper.toFixed(4), "0.2209");
-  assert.ok(Math.abs((1 - upper) ** 12 - 0.05) < 1e-12);
-});
-
-test("repetitions across revisions do not strengthen the bound", () => {
-  const repeat = pair("2");
-  repeat.revision = "b";
-  assert.deepEqual(summarizeDelivery([pair(), repeat], 10).criticalRetention, {
-    baselineDetections: 2,
-    losses: 0,
-    repositories: 1,
-    zeroLossUpper95IfIndependent: null,
-  });
-});
-
-test("a new critical detection cannot offset a late critical result", () => {
-  const input = pair();
-  input.known.push({ issueId: "new", severity: "critical" });
-  input.candidate.reviews = [review("a", 11), review("new")];
-  const result = summarizeDelivery([input], 10);
-  assert.equal(
-    result.candidate.critical.recall,
-    result.baseline.critical.recall,
-  );
-  assert.deepEqual(result.criticalRetention, {
-    baselineDetections: 1,
-    losses: 1,
-    repositories: 1,
-    zeroLossUpper95IfIndependent: null,
-  });
-  assert.equal(
-    summarizeDelivery([input], 9).criticalRetention
-      .zeroLossUpper95IfIndependent,
-    null,
-  );
 });
 
 test("separate repositories retain empty controls and unknown ratios", () => {

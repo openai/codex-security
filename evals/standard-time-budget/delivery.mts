@@ -70,24 +70,6 @@ function evaluate(
   };
 }
 
-function scorePair(pair: DeliveryPair, deadlineMs: number) {
-  const verdicts = new Map<string, boolean>();
-  for (const { issueId, severity } of pair.known) {
-    if (verdicts.has(identifier(issueId)))
-      throw new Error("Duplicate known issue");
-    if (
-      !["critical", "high", "medium", "low", "informational"].includes(severity)
-    )
-      throw new Error("Unknown severity");
-    verdicts.set(issueId, true);
-  }
-  const baseline = evaluate(pair.baseline, deadlineMs, verdicts);
-  const candidate = evaluate(pair.candidate, deadlineMs, verdicts);
-  return { pair, baseline, candidate };
-}
-
-type Score = ReturnType<typeof scorePair>;
-
 function criticalRetention(scores: Score[]) {
   let baselineDetections = 0;
   let losses = 0;
@@ -114,6 +96,24 @@ function criticalRetention(scores: Score[]) {
         : null,
   };
 }
+
+function scorePair(pair: DeliveryPair, deadlineMs: number) {
+  const verdicts = new Map<string, boolean>();
+  for (const { issueId, severity } of pair.known) {
+    if (verdicts.has(identifier(issueId)))
+      throw new Error("Duplicate known issue");
+    if (
+      !["critical", "high", "medium", "low", "informational"].includes(severity)
+    )
+      throw new Error("Unknown severity");
+    verdicts.set(issueId, true);
+  }
+  const baseline = evaluate(pair.baseline, deadlineMs, verdicts);
+  const candidate = evaluate(pair.candidate, deadlineMs, verdicts);
+  return { pair, baseline, candidate };
+}
+
+type Score = ReturnType<typeof scorePair>;
 
 function summarizeArm(scores: Score[], key: "baseline" | "candidate") {
   let delivered = 0;
