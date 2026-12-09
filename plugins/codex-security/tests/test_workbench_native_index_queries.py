@@ -7,7 +7,7 @@ import ntpath
 import sqlite3
 import sys
 from argparse import Namespace
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -17,6 +17,16 @@ from test_workbench_scan_history_queries import NOW, add_occurrence, add_scan, l
 from workbench_test_support import stable_target_id
 
 SCAN_IDS = [f"00000000-0000-4000-8000-{index:012d}" for index in range(3)]
+
+
+@contextmanager
+def wal_history(source, tmp_path):
+    path = tmp_path / "history.sqlite"
+    with closing(sqlite3.connect(path)) as reader, closing(sqlite3.connect(path)) as writer:
+        source.backup(reader)
+        reader.row_factory = sqlite3.Row
+        reader.execute("PRAGMA journal_mode = WAL")
+        yield reader, writer
 
 
 def query_args(**values):
@@ -296,6 +306,32 @@ def test_scan_list_returns_lightweight_running_first_summaries(workbench_api, in
     assert "findings" not in scans[0]
 
 
+@pytest.mark.cross_platform
+def test_worktree_preference_respects_scan_sort_before_paging(workbench_api, indexed_collections):
+    db, targets = indexed_collections
+    db.execute("UPDATE scans SET target_id = ?", (stable_target_id(targets[2]),))
+    db.executemany(
+        "UPDATE scans SET status = ?, started_at = ? WHERE id = ?",
+        [
+            ("running", "2026-08-10T12:00:00.000000001+02:00", SCAN_IDS[0]),
+            ("failed", "2026-08-10T10:00:00.000000002Z", SCAN_IDS[1]),
+        ],
+    )
+
+    def page(offset, sort):
+        args = query_args(
+            repository=str(targets[2]), prefer_worktree=True, sort=sort, limit=1, offset=offset
+        )
+        return workbench_api["scan_history"].list_scans(db, args)["scans"][0]["scanId"]
+
+    assert page(0, "started_desc") == SCAN_IDS[2]  # Prefer the current worktree.
+    assert page(1, "started_desc") == SCAN_IDS[1]
+    assert page(1, "started_asc") == SCAN_IDS[0]
+    assert page(1, "name_asc") == SCAN_IDS[0]
+    assert page(1, "name_desc") == SCAN_IDS[1]
+    assert page(1, None) == SCAN_IDS[0]  # Unsorted history still puts running scans first.
+
+
 @pytest.mark.parametrize(
     "simulate_windows",
     [
@@ -455,6 +491,45 @@ def test_unscanned_repositories_follow_scanned_rows_and_paginate(
         probe.reset_mock()
 
 
+def test_scan_page_and_total_share_a_snapshot_during_rename(
+    workbench_api, indexed_collections, tmp_path
+):
+    source, _ = indexed_collections
+    history = workbench_api["scan_history"]
+    args = query_args(query="new scan title", limit=1)
+    with wal_history(source, tmp_path) as (reader, writer):
+
+        def rename_before_page(sql):
+            if "ORDER BY" in sql:
+                with writer:
+                    writer.execute(
+                        "UPDATE scans SET name = 'new scan title' WHERE id = ?", (SCAN_IDS[0],)
+                    )
+
+        reader.set_trace_callback(rename_before_page)
+        page = history.list_scans(reader, args)
+        reader.set_trace_callback(None)
+        assert page["total"] == 0
+        assert page["scans"] == []
+        assert not reader.in_transaction
+        refreshed = history.list_scans(reader, args)
+        assert refreshed["total"] == 1
+        assert [scan["scanId"] for scan in refreshed["scans"]] == [SCAN_IDS[0]]
+
+
+def test_scan_page_preserves_the_callers_transaction(workbench_api, indexed_collections):
+    connection, _ = indexed_collections
+    connection.execute("UPDATE scans SET name = 'local edit'")
+    page = workbench_api["scan_history"].list_scans(connection, query_args(limit=1))
+    assert page["total"] == 3
+    assert connection.in_transaction
+    connection.rollback()
+    assert (
+        connection.execute("SELECT COUNT(*) FROM scans WHERE name = 'local edit'").fetchone()[0]
+        == 0
+    )
+
+
 @pytest.mark.parametrize(("timestamps", "order"), ORDER_CASES)
 def test_scan_pages_compare_updates_and_preserve_ties(
     workbench_api, indexed_collections, timestamps, order
@@ -568,11 +643,7 @@ def test_repository_index_keeps_one_scan_cohort(
     query = workbench_api["native_indexes"].list_repositories
     with source:
         source.execute("DELETE FROM scans WHERE id = ?", (SCAN_IDS[1],))
-    database = tmp_path / "history.sqlite"
-    with closing(sqlite3.connect(database)) as reader, closing(sqlite3.connect(database)) as writer:
-        source.backup(reader)
-        reader.row_factory = sqlite3.Row
-        reader.execute("PRAGMA journal_mode=WAL")
+    with wal_history(source, tmp_path) as (reader, writer):
         before = query(reader)
         if in_transaction:
             reader.execute("BEGIN")
@@ -615,6 +686,24 @@ def test_repository_index_keeps_one_scan_cohort(
         ) == ("renamed", 2, new_scan)
         first = next(row for row in after if row["latestScan"]["scanId"] == SCAN_IDS[1])
         assert (first["scanCount"], first["openFindingsCount"]) == (1, 1)
+
+
+def test_repository_summary_skips_projection_of_older_scans(
+    workbench_api, indexed_collections, monkeypatch
+):
+    connection, targets = indexed_collections
+    connection.execute("UPDATE scans SET target_id = ?", (stable_target_id(targets[0]),))
+    indexes = workbench_api["native_indexes"]
+    summarize = Mock(wraps=indexes.scan_history.scan_summary)
+    monkeypatch.setattr(indexes.scan_history, "scan_summary", summarize)
+
+    (repository,) = indexes.list_repositories(connection, query_args(status="scanned"))[
+        "repositories"
+    ]
+
+    assert repository["scanCount"] == 3
+    assert repository["latestScan"]["scanId"] == SCAN_IDS[2]
+    summarize.assert_called_once()
 
 
 def test_repository_latest_keeps_sqlite_millisecond_ties(workbench_api, indexed_collections):
@@ -673,11 +762,7 @@ def test_finding_page_and_total_share_triage_snapshot(
     workbench_api, indexed_collections, tmp_path, monkeypatch
 ):
     source, _ = indexed_collections
-    path = tmp_path / "history.sqlite3"
-    with closing(sqlite3.connect(path)) as reader, closing(sqlite3.connect(path)) as writer:
-        source.backup(reader)
-        reader.row_factory = sqlite3.Row
-        reader.execute("PRAGMA journal_mode = WAL")
+    with wal_history(source, tmp_path) as (reader, writer):
         with writer:
             writer.execute(
                 "INSERT INTO finding_triage (occurrence_id,status,close_reason,updated_at) "
@@ -704,6 +789,25 @@ def test_finding_page_and_total_share_triage_snapshot(
         assert page["total"] == 0
         assert not reader.in_transaction
         assert query(reader, args)["findingsPage"]["total"] == 1
+
+
+@pytest.mark.parametrize("sort", ["name_asc", "name_desc"])
+@pytest.mark.parametrize(
+    "newest",
+    ["2026-01-01T11:30:00-01:00", "2026-01-01T12:00:00.000000001Z", "2026-01-02T03:30:00+15:00"],
+)
+def test_same_name_scan_pages_order_by_start_instant_then_id(
+    workbench_api, indexed_collections, sort, newest
+):
+    db, targets = indexed_collections
+    scans = workbench_api["scan_history"].list_scans
+    starts = ["2026-01-01T12:00:00Z", "2026-01-01T13:00:00+01:00", newest]
+    db.executemany(
+        "UPDATE scans SET target_path = ?, started_at = ? WHERE id = ?",
+        [(str(targets[0]), start, scan_id) for start, scan_id in zip(starts, SCAN_IDS)],
+    )
+    pages = [scans(db, query_args(sort=sort, limit=1, offset=i)) for i in range(3)]
+    assert [page["scans"][0]["scanId"] for page in pages] == [SCAN_IDS[2], SCAN_IDS[0], SCAN_IDS[1]]
 
 
 def test_occurrence_severity_sort_precedes_paging(workbench_api, indexed_collections):

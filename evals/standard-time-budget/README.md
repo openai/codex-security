@@ -239,3 +239,48 @@ previously accepted findings, source evidence, and validation details in the
 sealed scan. Each accepted finding must appear in the generated report. A
 control leaves one candidate in deferred work and verifies that discovery
 text earns no recall.
+
+## Score reviewer-visible results
+
+Use [summarizeDelivery](delivery.mts) offline after blinded adjudication. Keep
+the automatic scores intact. Freeze the case list, deadline and acceptance
+criteria before looking at results. Match revision, scope, runtime, cache and
+load within each pair and retain every planned pair, including empty scans.
+The evaluator expects the caller to verify the pairings and completeness.
+
+For example, run this from the repository root with Node 22. A failed candidate
+still gets credit for one verified result. Its second attempt has unknown cost.
+
+```sh
+node --experimental-strip-types --input-type=module <<'JS'
+import { summarizeDelivery } from "./evals/standard-time-budget/delivery.mts";
+const review = { issueId: "a", confirmed: true, visibleMs: 900, reviewMinutes: 2 };
+console.log(summarizeDelivery([{
+  repository: "sample", revision: "v1", pairId: "1",
+  known: [{ issueId: "a", severity: "high" }],
+  baseline: { completedMs: 950, costsUsd: [1], reviews: [review] },
+  candidate: { completedMs: null, costsUsd: [0.5, null], reviews: [review] },
+}], 1000));
+JS
+```
+
+- Measure visibility to an authorized reviewer and completion from each arm's
+  scheduled start. Use null completion for failures or unfinished work. Include
+  a cost per attempt, including retries. Use null for unknown amounts. To
+  compare at fixed prices, score again with repriced costs for the same attempts.
+- Give duplicate reports the same adjudicated issue ID across both arms. Use
+  a known ID only for a verified match to that case. Use separate IDs for new
+  confirmations and false positives. Record minutes spent on each report.
+  Include every report a reviewer spent time on, even after the deadline.
+  Set the blind review window to cover the last such report. Pass the
+  original visibility times to the scorer so only on-time issues earn credit.
+  No reports means an empty reviews array.
+- Recall counts known in-scope cases visible by the inclusive deadline. Precision
+  counts distinct confirmed issues among distinct delivered issues. Each pair
+  contributes once per issue, even across retries. All costs and review minutes
+  count, including late work. Missing costs leave a subtotal and prevent a
+  cost-per-confirmation estimate.
+- Inspect losses individually, especially critical cases. Compare the pooled
+  counts with each repository. Timing means cover only arms reaching the
+  corresponding milestone, with counts shown alongside. Repeated trials on one
+  repository do not establish independent evidence of equal recall.
