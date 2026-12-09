@@ -281,7 +281,9 @@ def parse_args(description: str, *, inspection_only: bool = False) -> argparse.N
     get_cli_scan_resume.add_argument("--allow-unavailable", action="store_true")
 
     compare_scans = add_command("compare-scans", "--before-scan-id", "--after-scan-id")
-    compare_scans.add_argument("--include-matching-inputs", action="store_true")
+    compare_scans.add_argument(
+        "--include-matching-inputs", nargs="?", const="always", choices=("always", "if-missing")
+    )
     compare_scans.add_argument("--require-matches", action="store_true")
 
     save_scan_comparison = subparsers.add_parser(
@@ -290,6 +292,7 @@ def parse_args(description: str, *, inspection_only: bool = False) -> argparse.N
     )
     save_scan_comparison.add_argument("--before-scan-id", required=True)
     save_scan_comparison.add_argument("--after-scan-id", required=True)
+    save_scan_comparison.add_argument("--save-if-missing", action="store_true")
     matches = save_scan_comparison.add_mutually_exclusive_group(required=True)
     matches.add_argument("--matches-json")
     matches.add_argument("--matches-json-stdin", action="store_true")
