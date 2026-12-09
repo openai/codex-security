@@ -1674,12 +1674,14 @@ def test_writeup_and_poc_projection_keeps_safe_artifacts_and_omits_escaped_sourc
 
     report = scan_dir / report_path
     poc = report.parent / "poc"
-    fixtures = poc / "fixtures"
-    fixtures.mkdir(parents=True)
+    samples = poc / "fixtures" / "samples"
+    samples.mkdir(parents=True)
+    (poc / "scripts").mkdir()
     report.write_text("# Unsafe archive extraction\n")
     (poc / "README.md").write_text("Run the reproduction in a disposable directory.\n")
-    (poc / "reproduce.py").write_text("print('reproduced')\n")
-    (fixtures / "payload.txt").write_text("../outside\n")
+    (poc / "scripts" / "reproduce.py").write_text("print('reproduced')\n")
+    for index in range(40):
+        (samples / f"{index:02}.txt").write_text("../outside\n")
     (scan_dir.parent / "outside.txt").write_text("untrusted")
     (poc / "outside-link.txt").symlink_to(source)
 
@@ -1689,9 +1691,9 @@ def test_writeup_and_poc_projection_keeps_safe_artifacts_and_omits_escaped_sourc
     expected = [
         report_path,
         f"findings/{slug}/poc/README.md",
-        f"findings/{slug}/poc/reproduce.py",
-        f"findings/{slug}/poc/fixtures/payload.txt",
-    ]
+        f"findings/{slug}/poc/scripts/reproduce.py",
+        *(f"findings/{slug}/poc/fixtures/samples/{index:02}.txt" for index in range(40)),
+    ][:40]
     assert finding["artifactPaths"] == expected
     if os.name != "nt" and sys.platform != "darwin":
         # A supplemental file with a non-UTF-8 name cannot be served through JSON.

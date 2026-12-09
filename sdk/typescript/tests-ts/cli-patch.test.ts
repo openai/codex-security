@@ -3613,6 +3613,71 @@ describe("scan and patch workflow", () => {
     },
   );
 
+  test.each(["patch", "verify-fix"])(
+    "%s asks for a retry when recovery moves a requested finding across pages",
+    async (command) => {
+      let recovered = false;
+      const outcome = await runWorkflow(
+        [command, "occ_2", "--scan", "scan-1", "--json"],
+        {
+          onWorkbench: (args): JsonObject => {
+            if (args[0] === "get-scan")
+              return {
+                scan: {
+                  scanId: "scan-1",
+                  targetPath: CURRENT_REPOSITORY,
+                  progress: { status: "failed" },
+                  findingsTruncated: true,
+                  sealManifestDigest: recovered ? "after" : "before",
+                },
+              };
+            expect(args[0]).toBe("list-findings");
+            if (!args.includes("--offset"))
+              return {
+                findingsPage: {
+                  findings: [{ occurrenceId: "occ_1" }],
+                  nextOffset: 1,
+                },
+              };
+            // Recovery removed the first row. The requested row is now at offset zero.
+            recovered = true;
+            return { findingsPage: { findings: [], nextOffset: null } };
+          },
+        },
+      );
+      expect(outcome.exitCode).toBe(2);
+      expect(outcome.stderr).toContain("Saved scan results changed");
+    },
+  );
+
+  test("patches a paged failed scan when its report stays unchanged", async () => {
+    const result = resultWithFindings(["high"]);
+    const repository = await temporaryDirectory();
+    const outcome = await runWorkflow(savedPatch, {
+      result,
+      onWorkbench: (args): JsonObject => {
+        if (args[0] === "list-findings")
+          return {
+            findingsPage: {
+              findings: result.findings.findings as unknown as JsonObject[],
+              nextOffset: null,
+            },
+          };
+        return {
+          scan: {
+            scanId: "scan-1",
+            targetPath: repository,
+            progress: { status: "failed" },
+            findingsTruncated: true,
+            sealManifestDigest: "unchanged",
+          },
+        };
+      },
+    });
+    expect(outcome.exitCode, outcome.stderr).toBe(0);
+    expect(JSON.parse(outcome.stdout).patches).toHaveLength(1);
+  });
+
   test("patching an occurrence ID finds its owning scan and uses that checkout", async () => {
     const root = await fixtures.create("saved-patch-");
     const repository = join(root, "repository");
@@ -3654,8 +3719,8 @@ describe("scan and patch workflow", () => {
     });
   });
 
-  test("patches high findings from every page of the latest completed scan in this checkout", async () => {
-    const result = resultWithFindings(["high", "medium", "critical"]);
+  test("patches each high finding once when a reviewer reopens an earlier row", async () => {
+    const result = resultWithFindings(["critical", "high", "high", "medium"]);
     const findings = result.findings.findings as unknown as JsonObject[];
     const directory = await fixtures.create("saved-patch-");
     const validation = "Build the app and run the regression tests.\n";
@@ -3716,6 +3781,8 @@ describe("scan and patch workflow", () => {
                 directory,
                 "--status",
                 "complete",
+                "--limit",
+                "1",
               ]);
               return { scans: [{ scanId: "scan-complete" }] };
             case "get-scan":
@@ -3728,20 +3795,28 @@ describe("scan and patch workflow", () => {
                   findingsTruncated: true,
                 },
               };
-            case "list-findings":
+            case "list-findings": {
               expect(args[args.indexOf("--scan-id") + 1]).toBe("scan-complete");
-              expect(args[args.indexOf("--status") + 1]).toBe("open");
-              if (!args.includes("--offset"))
-                return {
-                  findingsPage: {
-                    findings: findings.slice(0, 2),
-                    nextOffset: 2,
-                  },
-                };
-              expect(args[args.indexOf("--offset") + 1]).toBe("2");
+              const offset = args.includes("--offset")
+                ? Number(args[args.indexOf("--offset") + 1])
+                : 0;
+              // A reviewer reopens the second finding between page reads.
+              const rows = findings.map((finding, index) => ({
+                ...finding,
+                triage: {
+                  status: index === 1 && offset === 0 ? "closed" : "open",
+                },
+              }));
+              const visible = args.includes("--status")
+                ? rows.filter((row) => row.triage.status === "open")
+                : rows;
               return {
-                findingsPage: { findings: findings.slice(2), nextOffset: null },
+                findingsPage: {
+                  findings: visible.slice(offset, offset + 2),
+                  nextOffset: offset + 2 < visible.length ? offset + 2 : null,
+                },
               };
+            }
             default:
               throw new Error(args.join(" "));
           }
