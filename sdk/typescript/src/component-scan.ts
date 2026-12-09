@@ -305,8 +305,6 @@ export async function runComponentScans(
               onMeasurement: (measurement) => {
                 reservation?.record(measurement.cost);
                 receipt.measurement = measurement;
-                if (measurement.cost !== null) receipt.cost = measurement.cost;
-                else delete receipt.cost;
                 notify(() => options.scanOptions?.onMeasurement?.(measurement));
                 emit({ type: "measurement", value: measurement });
               },
@@ -317,7 +315,6 @@ export async function runComponentScans(
             results.set(receipt.id, result);
             receipt.scanId = result.manifest.scan.id;
             receipt.findingCount = result.findings.findings.length;
-            if (result.cost !== null) receipt.cost = result.cost;
             receipt.status = "completed";
             receipt.outcome = "completed";
             if (result.threatModelPath !== null)
@@ -337,6 +334,10 @@ export async function runComponentScans(
               if (path !== null) receipt.threatModelPath = path;
             }
           }
+          const { measurement } = receipt;
+          const cost = results.get(receipt.id)?.cost ?? measurement?.cost;
+          if (cost && (!measurement || measurement.coverage === "complete"))
+            receipt.cost = cost;
           notify(() => options.onProgress?.(copyReceipt(receipt)));
         }
       } finally {
