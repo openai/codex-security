@@ -1287,6 +1287,8 @@ def _read_rollout_usage(
     turn_balances: dict[str | None, dict[str, int]] = {}
     before_restart: dict[str | None, dict[str | None, dict[str, int]]] = {}
     receipts_at_boundary = _empty_token_usage()
+    first_counters: dict[str | None, int] = {}
+    receipt_counters: dict[str | None, int] = {}
     receipt_total = boundary_total = 0
     boundary_turn = None
     warnings = result.warnings
@@ -1331,7 +1333,13 @@ def _read_rollout_usage(
     def legacy_parts(*, final: bool):
         # Settle receipts against later counters in turn order, regardless of arrival order.
         unmatched = _empty_token_usage()
+        prior_receipt = 0
         for turn, balance in turn_balances.items():
+            # A delayed receipt may establish a restart after the counter arrived.
+            if turn in first_counters and first_counters[turn] < prior_receipt:
+                unmatched = _empty_token_usage()
+                regressed_turns.add(turn)
+            prior_receipt = receipt_counters.get(turn, 0) if turn not in first_counters else 0
             if turn in exact_turns:
                 if turn in before_restart:
                     unmatched = _empty_token_usage()
@@ -1664,6 +1672,10 @@ def _read_rollout_usage(
                 _add_token_usage(
                     turn_balances.setdefault(receipt_turn_id, _empty_token_usage()), usage
                 )
+                if cumulative is not None:
+                    receipt_counters[receipt_turn_id] = max(
+                        receipt_counters.get(receipt_turn_id, 0), cumulative["totalTokens"]
+                    )
                 if receipt_turn_id != current_turn_id:
                     _add_token_usage(receipts_at_boundary, usage)
                     if cumulative is not None and receipt_turn_id == boundary_turn:
@@ -1816,6 +1828,7 @@ def _read_rollout_usage(
                 if legacy
                 else None
             )
+            first_counters.setdefault(current_turn_id, snapshot["totalTokens"])
             balance = turn_balances.setdefault(current_turn_id, _empty_token_usage())
             if delta["totalTokens"] <= 0 and not refines_classification:
                 continue

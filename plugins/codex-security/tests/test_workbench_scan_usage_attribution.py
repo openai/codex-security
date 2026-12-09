@@ -1163,8 +1163,8 @@ def test_late_receipt_reconciles_only_later_counters_before_a_restart(
 
 
 @pytest.mark.parametrize("counter", [50, 150])
-@pytest.mark.parametrize("late", [False, True])
-def test_counter_after_receipt_only_reconnect(tmp_path, workbench_api, counter, late):
+@pytest.mark.parametrize("index", [1, 3, 4])
+def test_counter_after_receipt_only_reconnect(tmp_path, workbench_api, counter, index):
     reader = sys.modules["workbench_scan_usage"]
     start = datetime.fromisoformat("2026-01-01T00:00:00+00:00")
     events = [
@@ -1175,7 +1175,9 @@ def test_counter_after_receipt_only_reconnect(tmp_path, workbench_api, counter, 
     ]
     receipt = _counted_receipt(start, "a", 100, 100)
     receipt["payload"]["turn_id"] = "first"
-    events.insert(-1 if late else 1, receipt)
+    events.insert(index, receipt)
+    if index == 4:
+        events.append(_token_event(start, counter + 10, 0))
     models = {}
     measurement = reader._read_rollout_usage(
         reader.RolloutSession("parent", None, _rollout(tmp_path, "parent", events)),
@@ -1183,8 +1185,9 @@ def test_counter_after_receipt_only_reconnect(tmp_path, workbench_api, counter, 
         completed_at=None,
         model_usage=models,
     )
-    assert measurement.tokens == _counts(150, 0, 0)
-    assert models == {"gpt-5.6-sol": _counts(100, 0, 0), "legacy": _counts(50, 0, 0)}
+    second = 60 if index == 4 else 50
+    assert measurement.tokens == _counts(100 + second, 0, 0)
+    assert models == {"gpt-5.6-sol": _counts(100, 0, 0), "legacy": _counts(second, 0, 0)}
     assert measurement.warnings == ({"token_counter_regressed"} if counter == 50 else set())
 
 
