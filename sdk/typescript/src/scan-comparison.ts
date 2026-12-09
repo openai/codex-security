@@ -104,6 +104,7 @@ interface SavedComparisonContext {
 }
 
 export interface ScanMatchingBatch {
+  supportsBatchSave?: boolean;
   afterScanId: string;
   afterFindings?: readonly Finding[];
   beforeScans: ({
@@ -153,7 +154,12 @@ export function resolveMatchingBatch(
     ...(ids.length ? { crossModeOccurrenceIds: ids } : {}),
     ...(knownFindingGroups === undefined ? {} : { knownFindingGroups }),
   };
-  return { beforeScans, afterScanId, input };
+  return {
+    beforeScans,
+    afterScanId,
+    input,
+    supportsBatchSave: batch.supportsBatchSave,
+  };
 }
 
 export interface ScanComparisonProgress {
@@ -1044,12 +1050,16 @@ export function comparisonsForScans(
 }
 
 export async function saveMatchingBatch(
-  { beforeScans, afterScanId }: ReturnType<typeof resolveMatchingBatch>,
+  {
+    beforeScans,
+    afterScanId,
+    supportsBatchSave,
+  }: ReturnType<typeof resolveMatchingBatch>,
   comparison: ScanComparisonResult,
   options: Pick<CompletedScanMatchingOptions, "workbench" | "signal">,
 ) {
   const projections = comparisonsForScans(comparison, beforeScans);
-  for (const [index, { scanId }] of beforeScans.entries()) {
+  async function save(scanId: string, payload: unknown) {
     options.signal?.throwIfAborted();
     await options.workbench(
       workbenchArgs("save-scan-comparison", {
@@ -1057,8 +1067,18 @@ export async function saveMatchingBatch(
         afterScanId,
         matchesJsonStdin: true,
       }),
-      JSON.stringify(projections[index]!),
+      JSON.stringify(payload),
     );
+  }
+  if (supportsBatchSave && beforeScans.length > 1) {
+    await save(beforeScans[0]!.scanId, {
+      comparisons: Object.fromEntries(
+        beforeScans.map(({ scanId }, index) => [scanId, projections[index]!]),
+      ),
+    });
+  } else {
+    for (const [index, { scanId }] of beforeScans.entries())
+      await save(scanId, projections[index]!);
   }
   return projections;
 }
