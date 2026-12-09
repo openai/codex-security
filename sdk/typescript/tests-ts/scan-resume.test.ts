@@ -30,7 +30,7 @@ import { readJson, readJsonLines, writeJson } from "./support/json.js";
 import { hash, randomUUID } from "node:crypto";
 import { stripVTControlCharacters } from "node:util";
 import { delimiter, dirname, join } from "node:path";
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { parse as parseToml } from "smol-toml";
 import { strToU8, zipSync } from "fflate";
 import { main } from "../src/cli.js";
@@ -77,7 +77,11 @@ type ResumeOptions = {
     | "knowledgeBasePaths"
     | "cyberAccessProgram"
     | "severityRubric"
-  > & { config?: JsonObject; providerProfile?: JsonObject };
+  > & {
+    config?: JsonObject;
+    providerProfile?: JsonObject;
+    requestedCyberAccessProgram?: ScanOptions["cyberAccessProgram"];
+  };
   resolvedDeep?: boolean;
   legacyKnowledge?: boolean;
   beforeCheckpoint?: boolean;
@@ -335,9 +339,7 @@ function resumeDependencies(
   f: Awaited<ReturnType<typeof workspace>>,
   createCodex: CreateCodex,
   runtimeOverrides: Partial<ReturnType<typeof preparedRuntime>> = {},
-  createOperationTelemetry?: ConstructorParameters<
-    typeof TestClient
-  >[1]["createOperationTelemetry"],
+  overrides: ConstructorParameters<typeof TestClient>[1] = {},
 ) {
   return {
     ...dependencies({ environment: f.environment, currentDirectory: f.root }),
@@ -367,7 +369,7 @@ function resumeDependencies(
         resolvePluginPython: async () => f.python,
         runWorkbench,
         createCodex,
-        createOperationTelemetry,
+        ...overrides,
       }),
   };
 }
@@ -876,7 +878,7 @@ test("a new default Standard scan remains resumable after a network failure", as
       }),
     }),
     {},
-    (options) => new OperationTelemetry(options),
+    { createOperationTelemetry: (options) => new OperationTelemetry(options) },
   );
   await using client = deps.createSecurity({});
   await expect(
@@ -935,6 +937,50 @@ test.each(["access", "local"])(
   },
 );
 
+test.each([
+  [{ requestedCyberAccessProgram: "daybreak_blue" }, "daybreak_blue"],
+  [{ cyberAccessProgram: "daybreak_red" }, "daybreak_red"],
+  [{}, undefined],
+] as const)(
+  "restores the saved Cyber access program %p",
+  async (settings, expected) => {
+    const f = await interruptedScan({ settings });
+    const discover = mock(async () => "standard" as const);
+    const turn = mock<TestThread["runStreamed"]>(async () => ({
+      events: failedEvents("403 forbidden: access denied"),
+    }));
+    const deps = resumeDependencies(
+      f,
+      () => resumingCodex(f.threadId, turn),
+      {},
+      { resolveScanCyberAccessProgram: discover },
+    );
+    await using client = deps.createSecurity({});
+    const resume = {
+      mode: "deep",
+      resumeScanId: f.scanId,
+      outputDir: f.scanDir,
+    } as const;
+    await expect(
+      client.run(f.repository, { ...resume, cyberAccessProgram: "standard" }),
+    ).rejects.toThrow("Cyber access program cannot change");
+    expect(turn).not.toHaveBeenCalled();
+    await expect(client.run(f.repository, resume)).rejects.toThrow(
+      "403 forbidden",
+    );
+    expect(turn).toHaveBeenCalledTimes(1);
+    expect(turn.mock.calls[0]![1]?.cyberAccessProgram).toBe(expected);
+    expect(discover).not.toHaveBeenCalled();
+    expect(
+      parseToml(await readFile(join(f.root, "resumed-runtime.toml"), "utf8"))[
+        "codex_security"
+      ],
+    ).toEqual(
+      expected === undefined ? undefined : { cyber_access_program: expected },
+    );
+  },
+);
+
 test("canceling Standard resume keeps the scan canceled", async () => {
   const f = await interruptedScan({ mode: "standard" });
   const abort = new AbortController();
@@ -983,7 +1029,7 @@ test.each([
       currentDirectory: f.root,
       onTurn: (_repo, options) => seen.push(options),
     });
-    await f.resume(
+    const { error } = await f.resume(
       { ...deps, runWorkbench: f.command },
       "--max-attempts",
       "2",
@@ -992,6 +1038,12 @@ test.each([
     );
     // The synthetic result is unregistered. The fresh attempt receives
     // its own reservation after recovery verifies the saved result.
+    expect(
+      error.split("\n").filter((line) => line.includes("repo started")),
+    ).toEqual([
+      expect.stringContaining(`$${expected}.00 per repository attempt`),
+      expect.stringContaining("$2.00 per repository attempt"),
+    ]);
     expect(seen).toMatchObject([
       {
         resumeScanId: f.scanId,
@@ -1054,7 +1106,7 @@ test("Bedrock resume retains provider context for the account advisory", async (
   expect(error).toContain(disconnected);
 });
 test.each(["completed", "failed"] as const)(
-  "bulk recovery retains original correlation and unpriced usage after %s without a ledger",
+  "bulk recovery retains warnings, original correlation and unpriced usage after %s without a ledger",
   async (outcome) => {
     const f = await interruptedScan({
       bulk: true,
@@ -1075,30 +1127,50 @@ test.each(["completed", "failed"] as const)(
     await original.bindScan(f.scanId);
 
     let resumed = 0;
-    const { code, error, output } = await f.resume(
-      resumeDependencies(
-        f,
-        () =>
-          resumingCodex(f.threadId, async () => {
-            resumed++;
-            await appendRecord(
-              f.sessionPath,
-              legacyUsageRecord(basicUsage(10000, 2000)),
-            );
-            if (outcome === "failed")
-              throw new Error("Synthetic resumed failure");
-            await finishDiscovery(f);
-            return completed(f);
-          }),
-        {},
-        (options) => new OperationTelemetry(options),
-      ),
+    const deps = resumeDependencies(
+      f,
+      () =>
+        resumingCodex(f.threadId, async () => {
+          resumed++;
+          await appendRecord(
+            f.sessionPath,
+            legacyUsageRecord(basicUsage(10000, 2000)),
+          );
+          if (outcome === "failed")
+            throw new Error("Synthetic resumed failure");
+          await finishDiscovery(f);
+          return completed(f);
+        }),
+      {},
+      {
+        createOperationTelemetry: (options) => new OperationTelemetry(options),
+      },
     );
+    const warning = "Could not update repository findings.";
+    const { code, error, output } = await f.resume({
+      ...deps,
+      createSecurity(config) {
+        const client = deps.createSecurity(config);
+        const run = client.run.bind(client);
+        client.run = (repository, options) => {
+          options?.onWarning?.(warning);
+          return run(repository, options);
+        };
+        return client;
+      },
+    });
     expect(code, error).toBe(outcome === "completed" ? 0 : 2);
     expect(resumed).toBe(1);
     const result = JSON.parse(output);
     const receipts = await readJsonLines(result.resultsPath);
     expect(receipts).toHaveLength(1);
+    expect(error).toContain(warning);
+    expect(receipts[0]!["warnings"]).toContain(warning);
+    if (outcome === "completed")
+      expect(result.warnings).toMatchObject([
+        { repository: "repo", warnings: expect.arrayContaining([warning]) },
+      ]);
+    else expect(result.warnings).toBeUndefined();
     const { events } = await readOperationTelemetry(
       f.environment.CODEX_SECURITY_STATE_DIR,
     );
@@ -1221,6 +1293,7 @@ test("bulk resume restores a lost completion receipt for the original attempt an
   await writeFile(resultsPath, JSON.stringify(receipts[0]) + "\n");
   const restored = await f.resume(noLaunch(f));
   expect(restored.code, restored.error).toBe(0);
+  expect(restored.error).not.toContain("repo started");
   expect(JSON.parse(restored.output)).toMatchObject({
     completed: 1,
     failed: 0,

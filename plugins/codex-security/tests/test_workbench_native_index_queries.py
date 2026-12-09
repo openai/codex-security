@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import ntpath
 import sqlite3
 import sys
@@ -211,7 +212,7 @@ def test_global_finding_pages_follow_completion_order(
 
 
 def test_scan_findings_support_search_severity_and_triage_filters(
-    workbench_api, indexed_collections
+    workbench_api, indexed_collections, monkeypatch
 ):
     db, _ = indexed_collections
     add_occurrence(db, SCAN_IDS[0], "occurrence-low", severity="low")
@@ -219,13 +220,16 @@ def test_scan_findings_support_search_severity_and_triage_filters(
     add_occurrence(db, SCAN_IDS[0], "occurrence-open")
     db.execute("UPDATE finding_occurrences SET title='Straße ÉCLAIR' WHERE id LIKE 'occurrence-%'")
     db.commit()
-    for row in ("occurrence-0", "occurrence-low", "unrelated"):
-        workbench_api["set_finding_triage"](
+    times = [NOW, "2026-01-01T00:00:00.1Z", "2025-12-31T19:00:01-05:00"]
+    monkeypatch.setitem(workbench_api, "now", iter(times).__next__)
+    for row, latest in zip(("occurrence-0", "occurrence-low", "unrelated"), times):
+        result = workbench_api["set_finding_triage"](
             db,
             Namespace(
                 occurrence_id=row, status="closed", close_reason="false_positive", note="Guarded"
             ),
         )
+        assert result["scan"]["updatedAt"] == latest
     args = query_args(
         scan_id=SCAN_IDS[0], query="STRASSE éclair", severity="high", status="closed", limit=50
     )
@@ -290,6 +294,32 @@ def test_scan_list_returns_lightweight_running_first_summaries(workbench_api, in
     assert scans[1]["progress"]["status"] == "canceled"
     assert "artifacts" not in scans[0]
     assert "findings" not in scans[0]
+
+
+@pytest.mark.cross_platform
+def test_worktree_preference_respects_scan_sort_before_paging(workbench_api, indexed_collections):
+    db, targets = indexed_collections
+    db.execute("UPDATE scans SET target_id = ?", (stable_target_id(targets[2]),))
+    db.executemany(
+        "UPDATE scans SET status = ?, started_at = ? WHERE id = ?",
+        [
+            ("running", "2026-08-10T12:00:00.000000001+02:00", SCAN_IDS[0]),
+            ("failed", "2026-08-10T10:00:00.000000002Z", SCAN_IDS[1]),
+        ],
+    )
+
+    def page(offset, sort):
+        args = query_args(
+            repository=str(targets[2]), prefer_worktree=True, sort=sort, limit=1, offset=offset
+        )
+        return workbench_api["scan_history"].list_scans(db, args)["scans"][0]["scanId"]
+
+    assert page(0, "started_desc") == SCAN_IDS[2]  # Prefer the current worktree.
+    assert page(1, "started_desc") == SCAN_IDS[1]
+    assert page(1, "started_asc") == SCAN_IDS[0]
+    assert page(1, "name_asc") == SCAN_IDS[0]
+    assert page(1, "name_desc") == SCAN_IDS[1]
+    assert page(1, None) == SCAN_IDS[0]  # Unsorted history still puts running scans first.
 
 
 @pytest.mark.parametrize(
@@ -648,3 +678,107 @@ def test_repository_summary_excludes_scans_without_progress(workbench_api, index
     assert unscanned["targetId"] == target_id
     assert unscanned["scanCount"] == unscanned["openFindingsCount"] == 0
     assert unscanned["latestScan"] is None
+
+
+def test_sorted_index_pages_and_exact_scan_lookup(workbench_api, indexed_collections):
+    db, targets = indexed_collections
+    scans = workbench_api["scan_history"].list_scans
+    repos = workbench_api["native_indexes"].list_repositories
+    for read, collection in [(scans, "scans"), (repos, "repositories")]:
+        page = read(db, query_args(sort="name_desc", limit=1, offset=1))
+        assert page["total"] == 3 and page["nextOffset"] == 2
+        assert page[collection][0]["targetPath"] == str(targets[1])
+    for query in (SCAN_IDS[2], SCAN_IDS[2][-8:]):
+        result = scans(db, query_args(query=query, limit=1))
+        assert result["total"] == 1 and result["scans"][0]["scanId"] == SCAN_IDS[2]
+    result = scans(db, query_args(scan_id=SCAN_IDS[2], target_id=stable_target_id(targets[0])))
+    assert result["total"] == 0 and result["scans"] == []
+
+
+def test_finding_page_and_total_share_triage_snapshot(
+    workbench_api, indexed_collections, tmp_path, monkeypatch
+):
+    source, _ = indexed_collections
+    path = tmp_path / "history.sqlite3"
+    with closing(sqlite3.connect(path)) as reader, closing(sqlite3.connect(path)) as writer:
+        source.backup(reader)
+        reader.row_factory = sqlite3.Row
+        reader.execute("PRAGMA journal_mode = WAL")
+        with writer:
+            writer.execute(
+                "INSERT INTO finding_triage (occurrence_id,status,close_reason,updated_at) "
+                "VALUES ('occurrence-0','closed','false_positive',?)",
+                (NOW,),
+            )
+
+        history = workbench_api["scan_history"]
+        read_rows = history.finding_occurrence_rows
+
+        def reopen_after_read(*args, **kwargs):
+            rows = read_rows(*args, **kwargs)
+            with writer:
+                writer.execute("DELETE FROM finding_triage WHERE occurrence_id = 'occurrence-0'")
+            return rows
+
+        args = query_args(scan_id=SCAN_IDS[0], status="open")
+        query = workbench_api["list_findings"]
+        with monkeypatch.context() as patch:
+            patch.setattr(history, "finding_occurrence_rows", reopen_after_read)
+            page = query(reader, args)["findingsPage"]
+        assert page["findings"] == []
+        assert page["nextOffset"] is None
+        assert page["total"] == 0
+        assert not reader.in_transaction
+        assert query(reader, args)["findingsPage"]["total"] == 1
+
+
+def test_occurrence_severity_sort_precedes_paging(workbench_api, indexed_collections):
+    db, _ = indexed_collections
+    add_occurrence(db, SCAN_IDS[0], "low", severity="low")
+    query = workbench_api["scan_history"].finding_occurrence_rows
+    first = query(db, SCAN_IDS[0], offset=0, limit=1, sort="severity_asc")
+    assert first[0]["severity"] == "low"
+    assert query(db, SCAN_IDS[0], offset=0, limit=1)[0]["severity"] == "high"
+
+
+@pytest.mark.cross_platform
+def test_occurrence_hash_is_scoped_to_one_scan(workbench_api, indexed_collections):
+    db, _ = indexed_collections
+    scan = SCAN_IDS[0]
+    for i in range(19):
+        add_occurrence(db, scan, f"extra-{i}")
+    add_occurrence(db, scan, "historical-21", severity="low")
+    key = hashlib.sha256(b"historical-21").hexdigest()
+
+    def lookup(scan_id, occurrence_hash):
+        args = query_args(scan_id=scan_id, occurrence_hash=occurrence_hash, limit=1)
+        return workbench_api["list_findings"](db, args)["findingsPage"]
+
+    page = lookup(scan, key)
+    assert page["total"] == 1 and page["nextOffset"] is None
+    assert page["findings"][0]["occurrenceId"] == "historical-21"
+    assert lookup(SCAN_IDS[1], key)["total"] == 0
+    assert lookup(scan, "0" * 64)["findings"] == []
+
+
+@pytest.mark.parametrize(
+    ("timestamps", "tied"), [(ORDER_CASES[0][0], False), (ORDER_CASES[1][0], True)]
+)
+def test_repository_pages_sort_by_activity_instant(
+    workbench_api, indexed_collections, timestamps, tied
+):
+    connection, targets = indexed_collections
+    for scan_id, timestamp in zip(SCAN_IDS, timestamps, strict=True):
+        connection.execute("UPDATE scans SET updated_at = ? WHERE id = ?", (timestamp, scan_id))
+        connection.execute(
+            "UPDATE scan_progress SET updated_at = ? WHERE scan_id = ?", (timestamp, scan_id)
+        )
+    ids = [stable_target_id(target) for target in targets]
+    read = workbench_api["native_indexes"].list_repositories
+    for direction, ordered in (("desc", ids[::-1]), ("asc", ids)):
+        expected = sorted(ids) if tied else ordered
+        pages = [
+            read(connection, query_args(sort=f"updated_{direction}", limit=1, offset=i))
+            for i in range(3)
+        ]
+        assert [page["repositories"][0]["targetId"] for page in pages] == expected
