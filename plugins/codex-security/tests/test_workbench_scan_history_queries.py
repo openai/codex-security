@@ -131,13 +131,13 @@ def test_legacy_matching_inputs_only_include_prior_links_from_the_selected_check
         link(db, before, after)
     history = workbench_api["scan_history"]
     checked = []
-    same_repository = history._same_repository
+    same_repository = history._same_registered_repository
 
     def record(connection, before, after, **kwargs):
         checked.append(before["id"])
         return same_repository(connection, before, after, **kwargs)
 
-    monkeypatch.setattr(history, "_same_repository", record)
+    monkeypatch.setattr(history, "_same_registered_repository", record)
     result = history.compare_scans(
         db,
         Namespace(before_scan_id="selected-two", after_scan_id="selected-three"),

@@ -654,6 +654,7 @@ def _list_repositories(
             if scan_history.scan_has_current_owner(connection, row, identities)
         ]
 
+    @cache
     def populate_scan_summary(target_id: str) -> None:
         repository = by_target[target_id]
         latest = None
@@ -715,9 +716,11 @@ def _list_repositories(
             names = Counter(
                 os.path.basename(row["targetPath"])
                 for row in by_target.values()
-                if row["scanCount"]
+                if owned_scans(row["targetId"])
             )
             for row in repositories:
+                if sort.startswith("updated_"):
+                    populate_scan_summary(row["targetId"])
                 row["duplicateName"] = names[os.path.basename(row["targetPath"])] > 1
             # Ignore timestamp spelling so equal instants keep the target ID tie-breaker.
             repositories.sort(key=lambda row: row["targetId"])
