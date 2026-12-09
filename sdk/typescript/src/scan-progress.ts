@@ -114,8 +114,7 @@ export class ScanProgressTracker {
       if (!signal.aborted)
         this.#reportDeep?.(deepScanProgressFromWorkbench(result));
     } catch (error) {
-      if (signal.aborted) return;
-      throw error;
+      if (!signal.aborted) throw error;
     }
   }
 
