@@ -19,6 +19,7 @@ import {
 import { prepareStandardEval } from "./fixtures.mts";
 import {
   runComparison,
+  saveJson,
   snapshotEvaluator,
   snapshotFiles,
   validateExperiment,
@@ -39,8 +40,6 @@ const pluginRoot = await bundledPluginRoot();
 const reports = fileURLToPath(new URL("./reports/", import.meta.url));
 await mkdir(reports, { recursive: true });
 const reportDirectory = await mkdtemp(join(reports, "run-"));
-const saveJson = (path: string, value: unknown) =>
-  writeFile(path, JSON.stringify(value, null, 2) + "\n");
 console.log(`Eval artifacts: ${reportDirectory}`);
 await withEvalState(
   createIsolatedHome,
