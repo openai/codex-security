@@ -1348,13 +1348,15 @@ test("opening a workspace preserves scope and only its host thread can reopen th
     { ...session, scope: "." },
     /sessionId only reopens/,
   );
+  // The server runs from the plugin root, so "./" must resolve against targetPath.
   const deep = await read(openWorkspace, {
     targetPath,
-    scope: ".",
+    scope: "./",
     mode: "deep",
   });
   assert.equal(deep.workspace.mode, "deep");
   assert.equal(deep.workspace.scope, ".");
+  assert.equal(deep.workspace.setupValidation.valid, true);
   await reject(
     openWorkspace,
     { targetPath, scope: "src", mode: "deep" },

@@ -181,6 +181,10 @@ try {
               ...scannerFinding,
               input_id: id,
               verdict,
+              boundary_assessment: {
+                ...scannerFinding.boundary_assessment,
+                boundary_crossed: verdict === "confirmed",
+              },
               fix_finding_handoff:
                 verdict === "confirmed"
                   ? scannerFinding.fix_finding_handoff
