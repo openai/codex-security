@@ -29,6 +29,7 @@ from finalize_scan_contract import (
 )
 from snapshot_sqlite import readonly_sqlite_uri
 from validate_scan_contract import validate_contract
+from windows_scan_local_files import _extended_path
 from workbench_constants import PRIMARY_FINDING_LOCATION_SQL
 
 
@@ -213,6 +214,10 @@ def finding_issues(db: Any, payload: Any) -> dict[str, Any]:
         "receipts": [],
     }
     path = db.database_path()
+    vfs = ""
+    if os.name == "nt":
+        path = Path(_extended_path(path))
+        vfs = "&vfs=win32-longpath"
     if payload["action"] == "inspect" or require_history:
         try:
             path.stat()
@@ -228,7 +233,7 @@ def finding_issues(db: Any, payload: Any) -> dict[str, Any]:
             pass  # Let SQLite report the open failure used by the host's state fallback.
     if payload["action"] == "inspect":
         try:
-            connection = sqlite3.connect(readonly_sqlite_uri(path), uri=True, timeout=5)
+            connection = sqlite3.connect(readonly_sqlite_uri(path) + vfs, uri=True, timeout=5)
         except sqlite3.OperationalError as exc:
             if str(exc) == "unable to open database file":
                 exc._codex_security_state_unavailable = True

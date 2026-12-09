@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import sqlite3
 import stat
 import sys
@@ -16,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import workbench_scan_history as scan_history
 from finalize_scan_contract import ContractError, _loads_json, open_scan_local_file_descriptor
 from finding_preview import bounded_finding_details
+from report_projection import WRITEUP_REPORT_PATH_RE
 from workbench_constants import (
     FINDING_ABSOLUTE_PATH_BYTES,
     FINDING_LEVEL_BYTES,
@@ -31,8 +31,6 @@ from workbench_source_excerpt import finding_source_excerpt
 from workbench_source_scopes import ordinary_path, requested_scan_paths, safe_source_path
 from workbench_target import require_scan_target_identity
 from workbench_validation import bounded_output_text
-
-FINDING_WRITEUP_REPORT_PATH = re.compile(r"^findings/([a-z0-9][a-z0-9._-]*)/\1\.md$")
 
 
 def legacy_finding_matches(row: sqlite3.Row, finding: Any) -> bool:
@@ -205,10 +203,7 @@ def finding_artifact_paths(scan_dir: Path, details: dict[str, Any]) -> list[str]
     if not isinstance(writeup, dict):
         return []
     report_path = writeup.get("reportPath")
-    if (
-        not isinstance(report_path, str)
-        or FINDING_WRITEUP_REPORT_PATH.fullmatch(report_path) is None
-    ):
+    if not isinstance(report_path, str) or WRITEUP_REPORT_PATH_RE.fullmatch(report_path) is None:
         return []
     report_relative = PurePosixPath(report_path)
     artifacts = []
@@ -272,26 +267,6 @@ def read_finding_details(value: str) -> dict[str, Any]:
     except (TypeError, ValueError):
         return {}
     return details if isinstance(details, dict) else {}
-
-
-def finding_management_updated_at(connection: sqlite3.Connection, scan_id: str) -> str | None:
-    return connection.execute(
-        """
-        SELECT MAX(updated_at)
-        FROM (
-            SELECT triage.updated_at
-            FROM finding_triage AS triage
-            JOIN finding_occurrences AS occurrences ON occurrences.id = triage.occurrence_id
-            WHERE occurrences.scan_id = ?
-            UNION ALL
-            SELECT remediation.updated_at
-            FROM finding_remediation_attempts AS remediation
-            JOIN finding_occurrences AS occurrences ON occurrences.id = remediation.occurrence_id
-            WHERE occurrences.scan_id = ?
-        )
-        """,
-        (scan_id, scan_id),
-    ).fetchone()[0]
 
 
 def scan_finding_triage(
