@@ -332,6 +332,11 @@ def coverage_summary_for_history(
             summary["deferredReview"] = [
                 {"reason": row["reason"], "paths": row.get("paths", [])} for row in deferred
             ]
+        elif scan["seal_manifest_digest"] is not None and "coverageRef" not in saved_scan:
+            # A scan sealed before workbench completion may have only a summary.
+            count = saved_scan.get("review", {}).get("deferredCount")
+            if type(count) is int and 0 <= count <= 9_007_199_254_740_991:
+                summary["deferredCount"] = count
     return summary
 
 

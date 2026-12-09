@@ -2529,8 +2529,9 @@ For a completed local scan, `scans show` labels the source file inventory as
 `SOURCE FILES` and the closed worklist items as `SOURCE REVIEW TASKS` when those
 counts were saved. The file count is labeled `(estimated)` unless scan completion
 recorded it from the scoped inventory. `DEFERRED REVIEW` lists paths and reasons
-from verified finalized review evidence. If that evidence is unavailable, the
-command still shows the scan status and saved findings.
+from verified finalized review evidence. If only the sealed count is available,
+it shows how many items were deferred. If neither is available, the command
+still shows the scan status and saved findings.
 
 Completion summaries include that ID and the saved results directory. Failure
 summaries include the same navigation when the current run was registered, plus
