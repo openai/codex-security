@@ -327,6 +327,15 @@ for (const {
     let rejoinedResult: unknown;
     let selectedBytes: Buffer<ArrayBuffer>;
     let originalResumeSignal: AbortSignal | undefined;
+    function expectBudgetStop(error: unknown) {
+      const interrupted = originalResumeSignal?.reason;
+      expect(interrupted).toBeInstanceOf(ScanCostLimitExceededError);
+      expect(interrupted.cost.estimatedUsd).toBeGreaterThan(0.004);
+      expect(error).toBeInstanceOf(ScanCostLimitExceededError);
+      // Final accounting can confirm the provisional cost that stopped the scan.
+      const { coverage: _, ...cost } = interrupted.cost;
+      expect(error).toMatchObject({ maxCostUsd: 0.004, cost });
+    }
     let acceptedReport = "";
     let completedArtifacts: Buffer<ArrayBuffer>[] = [];
     const modelInputs: string[] = [];
@@ -992,12 +1001,7 @@ for (const {
           compressionRuntime === "without-decoder-budgeted"
         ) {
           const error = await resumed.catch((error: unknown) => error);
-          expect(error).toBeInstanceOf(ScanCostLimitExceededError);
-          expect(error).toBe(originalResumeSignal?.reason);
-          expect((error as ScanCostLimitExceededError).maxCostUsd).toBe(0.004);
-          expect(
-            (error as ScanCostLimitExceededError).cost.estimatedUsd,
-          ).toBeGreaterThan(0.004);
+          expectBudgetStop(error);
           expect(modelInputs).toHaveLength(1);
         } else if (
           compressionRuntime === "without-decoder-unrelated" ||
@@ -1203,12 +1207,7 @@ for (const {
           })
           .catch((error: unknown) => error);
         if (initialResumeUsage) {
-          expect(error).toBeInstanceOf(ScanCostLimitExceededError);
-          expect(error).toBe(originalResumeSignal?.reason);
-          expect((error as ScanCostLimitExceededError).maxCostUsd).toBe(0.004);
-          expect(
-            (error as ScanCostLimitExceededError).cost.estimatedUsd,
-          ).toBeGreaterThan(0.004);
+          expectBudgetStop(error);
         } else {
           expect(error).toBeInstanceOf(ScanInterruptedError);
           expect((error as ScanInterruptedError).cause).toBe(
@@ -1243,7 +1242,10 @@ for (const {
         const { scan: published } = JSON.parse(
           await readFile(join(scanDir, "scan-manifest.json"), "utf8"),
         );
-        expect(published.review).toEqual({ excludedPaths: [] });
+        expect(published.review).toEqual({
+          excludedPaths: [],
+          deferredCount: 4,
+        });
         expect(
           published.preservedSources[originalFinalizationInput.resultPath],
         ).toMatch(/^[a-f0-9]{64}$/);
