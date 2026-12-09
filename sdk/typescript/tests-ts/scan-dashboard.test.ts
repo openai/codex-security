@@ -6,6 +6,7 @@ import { stripVTControlCharacters } from "node:util";
 import { afterEach, expect, test, mock, jest } from "bun:test";
 import type { ComponentReceipt } from "../src/component-scan.js";
 import type { ScanActivity } from "../src/scan-activity.js";
+import { measurementFromUsage } from "../src/scan-measurement.js";
 import { ScanDashboard } from "../src/scan-dashboard.js";
 import { capture, fakeResult } from "./cli-fixtures.js";
 
@@ -158,12 +159,19 @@ test("partial and unavailable usage supersede complete totals", () => {
   t.dashboard.setMeasurement({ ...sample, coverage: "complete" });
   expect(t.frame()).toMatch(/105\s+total/);
   expect(t.frame()).not.toContain("partial");
-  t.dashboard.setMeasurement({
+  const partial = {
     ...sample,
     coverage: "partial",
     missingThreadCount: 1,
-  });
-  expect(t.frame()).toContain("(partial)");
+  } as const;
+  t.stream.columns = 40;
+  t.stream.rows = 8;
+  t.dashboard.setMeasurement(partial);
+  expect(t.frame()).toMatch(/TOKENS\s+\(partial\) 100/);
+  expect(t.frame()).toContain("Full readings in details");
+  t.stream.rows = 12;
+  t.dashboard.setMeasurement(partial);
+  expect(t.frame()).toMatch(/COST\s+\(partial\) \$/);
   t.dashboard.setMeasurement({
     ...sample,
     coverage: "unavailable",
@@ -672,6 +680,40 @@ function components(names: string[]): ComponentReceipt[] {
   }));
 }
 
+test("component costs distinguish unpriced usage from pending and priced scans", () => {
+  using t = terminal({ presentation: "components", showCost: true }, 110, 20);
+  const receipts = components(["API", "Web"]);
+  t.dashboard.setComponents(receipts);
+  expect(t.frame()).toContain("waiting for usage");
+
+  const measurement = measurementFromUsage(
+    { input_tokens: 100, output_tokens: 1 },
+    "unpriced-model",
+  );
+  for (const receipt of receipts)
+    t.dashboard.updateComponent({ ...receipt, status: "started", measurement });
+  expect(t.frame()).toMatch(/COST\s+unavailable/);
+  expect(t.frame()).not.toContain("waiting for usage");
+
+  for (const [index, receipt] of receipts.entries()) {
+    t.dashboard.recordComponentEvent({
+      componentId: receipt.id,
+      type: "cost",
+      value: fakeCost(),
+    });
+    expect(t.frame()).toMatch(/COST\s+(?:at least )?\$/);
+    expect(t.frame().includes("(partial)")).toBe(index === 0);
+  }
+});
+
+test("a failed component without a measurement stops waiting for usage", () => {
+  using t = terminal({ presentation: "components", showCost: true });
+  const receipts = components(["API"]);
+  t.dashboard.setComponents(receipts);
+  t.dashboard.updateComponent({ ...receipts[0]!, status: "failed" });
+  expect(t.frame()).toMatch(/COST\s+unavailable/);
+});
+
 test("concurrent components combine costs but isolate activity, session details and account usage", () => {
   using t = terminal({ presentation: "components", showCost: true }, 110, 20);
   const { dashboard, frame, send } = t;
@@ -697,8 +739,8 @@ test("concurrent components combine costs but isolate activity, session details 
       componentId: receipt.id,
       type: "progress",
       value: {
-        phase: index === 0 ? "validation" : "discovery",
-        filesCompleted: index + 1,
+        phase: index === 0 ? "discovery" : "validation",
+        filesCompleted: index,
         filesTotal: 10,
       },
     });
@@ -744,8 +786,8 @@ test("concurrent components combine costs but isolate activity, session details 
   }
   expect(frame()).toContain("2 running · 1 queued");
   expect(frame()).toContain("validating findings");
-  expect(frame()).toContain("1/10");
-  expect(frame()).toContain("2/10");
+  expect(frame()).toContain("—/10 files");
+  expect(frame()).toContain("1/10 files");
   expect(frame()).toContain("$3.00–$6.00 (standard, context unknown");
   expect(frame()).toContain("component scans only");
   expect(frame()).toContain("before deduplication");
@@ -760,6 +802,7 @@ test("concurrent components combine costs but isolate activity, session details 
   });
   send("\r");
   expect(frame()).toContain("API only activity");
+  expect(frame()).toContain("10 in scope");
   expect(frame()).toContain("12:34:56");
   expect(frame()).toMatch(/ChatGPT allowance not reported/i);
   expect(frame()).not.toContain("Web only activity");
@@ -921,6 +964,29 @@ test("cost columns align across wide names, file counts, review counts and missi
     }
     expect(column(rows.at(-1)!, "—")).toBe(costColumn);
   }
+});
+
+test("component cost rows identify partial amounts on narrow terminals", () => {
+  using t = terminal({ presentation: "components", showCost: true }, 80);
+  const receipts = components(["Backend", "Frontend"]);
+  t.dashboard.setComponents(receipts);
+  for (const [index, receipt] of receipts.entries()) {
+    t.dashboard.updateComponent({
+      ...receipt,
+      status: "completed",
+      measurement: {
+        ...measurementFromUsage(
+          { input_tokens: 100, output_tokens: 1 },
+          "gpt-5.6-sol",
+        ),
+        coverage: index === 0 ? "partial" : "complete",
+        missingThreadCount: index === 0 ? 1 : 0,
+      },
+    });
+  }
+  const rows = t.frame().split("\n");
+  expect(rows.find((row) => row.includes("Backend"))).toMatch(/partial.*\$/u);
+  expect(rows.find((row) => row.includes("Frontend"))).not.toContain("partial");
 });
 
 test("publication displays findings progress and ignores scan-only input", () => {
