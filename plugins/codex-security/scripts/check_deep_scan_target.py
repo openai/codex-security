@@ -8,6 +8,7 @@ import os
 import sqlite3
 import stat
 import sys
+from collections.abc import Sequence
 from contextlib import ExitStack, closing
 from pathlib import Path
 
@@ -17,8 +18,18 @@ from workbench_schema import migration_target_paths, recorded_git_checkout_roots
 from workbench_target import SOURCE_METADATA_DIRECTORIES, git_directory_paths, scoped_git_discovery
 
 
-def check_selected_targets(root: Path, selections: list[str], file_paths: list[str]) -> None:
+def check_selected_targets(
+    root: Path, selections: list[str], file_paths: list[str], exclusions: Sequence[str] = ()
+) -> None:
     files = set(file_paths)
+
+    def excluded(path: Path) -> bool:
+        if not exclusions:
+            return False
+        name = path.relative_to(root).as_posix()
+        return any(
+            scope == "." or name == scope or name.startswith(scope + "/") for scope in exclusions
+        )
 
     def check_path(selection: str) -> tuple[Path, bool]:
         relative = Path(selection)
@@ -51,6 +62,7 @@ def check_selected_targets(root: Path, selections: list[str], file_paths: list[s
     # Every selection must be valid, even when another file or directory is usable.
     for selection in selections:
         check_path(selection)
+    selections = [s for s in selections if not excluded(root / s)]
     if not files.isdisjoint(selections):
         return
 
@@ -68,6 +80,8 @@ def check_selected_targets(root: Path, selections: list[str], file_paths: list[s
         paths = git_directory_paths(target, onerror=record_error)
         if paths is not None:
             for path in paths:
+                if excluded(path):
+                    continue
                 try:
                     info = path.lstat()
                 except (FileNotFoundError, NotADirectoryError):
@@ -92,7 +106,7 @@ def check_selected_targets(root: Path, selections: list[str], file_paths: list[s
                     return True
                 with os.scandir(target) as entries:
                     for entry in entries:
-                        if entry.name in SOURCE_METADATA_DIRECTORIES:
+                        if entry.name in SOURCE_METADATA_DIRECTORIES or excluded(Path(entry.path)):
                             continue
                         if not entry.is_dir(follow_symlinks=False):
                             return True
@@ -135,6 +149,8 @@ if __name__ == "__main__":
                         recorded_git_roots=lambda: recorded_git_checkout_roots(connection),
                     )
                 )
-            check_selected_targets(root, request["includePaths"], request["filePaths"])
+            check_selected_targets(
+                root, request["includePaths"], request["filePaths"], request.get("excludePaths", ())
+            )
     except (OSError, ValueError, sqlite3.Error) as exc:
         sys.exit(str(exc))

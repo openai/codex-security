@@ -126,6 +126,7 @@ export async function checkFreshTarget(
         targetPath: run.targetPath,
         includePaths: run.includePaths ?? [run.scope],
         filePaths: run.filePaths ?? [],
+        excludePaths: run.excludePaths,
         workbenchDatabasePath,
       }),
       "Deep Scan target check",

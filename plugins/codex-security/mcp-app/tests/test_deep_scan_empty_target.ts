@@ -57,6 +57,10 @@ test("a directory tree emptied after registration dispatches no workers", async 
   assert.match(outcome.error ?? "", /target is empty.*no security audit/iu);
   await writeFile(source, "");
   await inspect(fixture.run);
+  await assert.rejects(
+    inspect({ ...fixture.run, excludePaths: ["first/nested"] }),
+    /target is empty/iu,
+  );
 });
 
 test("only registered paths determine whether the target is empty", async () => {
@@ -93,9 +97,18 @@ test("only registered paths determine whether the target is empty", async () => 
   await writeFile(join(run.targetPath, ignored), "");
   await assert.rejects(inspect(run), /no security audit/iu);
 
-  await inspect({ ...run, includePaths: [ignored], filePaths: [ignored] });
+  const explicit = { ...run, includePaths: [ignored], filePaths: [ignored] };
+  await inspect(explicit);
+  await assert.rejects(
+    inspect({ ...explicit, excludePaths: ["right"] }),
+    /target is empty/iu,
+  );
   git("add", "-f", "--", ignored);
-  await inspect(run);
+  await assert.rejects(
+    inspect({ ...run, excludePaths: [ignored] }),
+    /target is empty/iu,
+  );
+  await inspect({ ...run, excludePaths: ["right/generated"] });
 
   await rm(left, { recursive: true });
   await writeFile(left, "");
