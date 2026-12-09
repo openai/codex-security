@@ -18,7 +18,10 @@ import {
   importedAdvisory,
   importedAlert,
 } from "./support/github-import-fixtures.js";
-import { continuumIssueExport } from "./support/continuum-import-fixtures.js";
+import {
+  continuumDetail,
+  continuumIssueExport,
+} from "./support/continuum-import-fixtures.js";
 import { sonarCapture } from "./support/sonar-import-fixtures.js";
 import {
   snykOptions,
@@ -79,6 +82,10 @@ test.each([
     expect(stdout).toMatch(/^ +--dry-run\b/mu);
     expect(stdout).toMatch(/^ +--yes\b/mu);
     expect(stdout).not.toMatch(/^ +--(?:to|import-id|remember-source)\b/mu);
+    if (provider === "continuum")
+      expect(stdout).toMatch(
+        /--finding-id .*--source-repository-url https:\/\//u,
+      );
   },
 );
 
@@ -139,6 +146,27 @@ test("GitHub advisory and Continuum live selections use the local file readers",
     }),
   ).toMatchObject({ source: { provider: "continuum" }, read: 1 });
   expect(await f.imports()).toHaveLength(0);
+});
+
+test("single Continuum collection requires the repository URL before contacting AWS", async () => {
+  await using f = await setup();
+  const args = [
+    "continuum",
+    "example",
+    "--finding-id",
+    "one",
+    "--source-root",
+    f.repository,
+    "--dry-run",
+  ];
+  const collectContinuumFinding = mock(async () => continuumDetail());
+  const input = { collectContinuumFinding };
+  const failure = await f.collect(args, input, 2);
+  expect(collectContinuumFinding).not.toHaveBeenCalled();
+  expect(failure.message).toContain("--source-repository-url");
+  expect(
+    await f.collect([...args, "--source-repository-url", remote], input),
+  ).toMatchObject({ source: { provider: "continuum" }, read: 1 });
 });
 
 test("Snyk and Semgrep fetch their own authenticated reports before local preview", async () => {

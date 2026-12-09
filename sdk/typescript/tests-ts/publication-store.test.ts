@@ -29,7 +29,6 @@ import {
   copyPublicationScan,
   seedPublicationScan,
 } from "./support/publication-history.js";
-import { execNodePython } from "./support/python-probe.js";
 import { reseal } from "./support/sealed-scan.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 
@@ -85,31 +84,6 @@ async function fixture(settings?: Parameters<typeof publicationHistory>[2]) {
   };
 }
 
-async function legacyFixture(version: number) {
-  const history = await fixture({ createDatabase: false });
-  await mkdir(history.stateDirectory, { mode: 0o700 });
-  execNodePython(
-    history.python,
-    [
-      "-c",
-      `import sqlite3, sys
-sys.path.insert(0, sys.argv[1])
-from workbench_schema import MIGRATIONS, apply_migrations
-db = sqlite3.connect(sys.argv[2])
-db.row_factory = sqlite3.Row
-versions = [m for m in MIGRATIONS if m[0] <= int(sys.argv[3])]
-apply_migrations(db, versions, lambda: '2026-08-01T00:00:00Z', lambda _: None)
-db.close()`,
-      join(PLUGIN_ROOT, "scripts"),
-      history.databasePath,
-      String(version),
-    ],
-    history.environment,
-  );
-  await seedPublicationScan(history.databasePath, history.scanDirectory);
-  return history;
-}
-
 test("inspection reads uncheckpointed receipts from native paths without temporary files", async () => {
   const f = await fixture({ stateDirectoryName: "state #% data" });
   await f.record([f.issue(0, "EXAMPLE-401")]);
@@ -162,7 +136,7 @@ test("resealing a finding cannot replace the manifest recorded at scan completio
 });
 
 async function emptyDatabase() {
-  const f = await fixture({ createDatabase: false, count: 1 });
+  const f = await fixture({ databaseVersion: "missing", count: 1 });
   await mkdir(f.stateDirectory, { mode: 0o700 });
   await writeFile(f.databasePath, "");
   return f;
@@ -227,7 +201,7 @@ test("the workbench must acknowledge the selected occurrence, destination and ac
 });
 
 test("missing or nonregular history cannot be initialized by publication", async () => {
-  const f = await fixture({ createDatabase: false });
+  const f = await fixture({ databaseVersion: "missing" });
   const reason = new Error("Already canceled");
   await expect(
     inspectPublicationStore(
@@ -263,7 +237,7 @@ test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
 );
 
 test("inspecting v7 history without manifest digests or receipt tables is read-only", async () => {
-  const f = await legacyFixture(7);
+  const f = await fixture({ databaseVersion: 7 });
   const before = await readFile(f.databasePath);
   const mode = (await stat(f.databasePath)).mode;
   const entries = await readdir(f.stateDirectory);
@@ -274,7 +248,7 @@ test("inspecting v7 history without manifest digests or receipt tables is read-o
 });
 
 test("legacy Linear receipts survive preparation and the upgrade to shared tracking", async () => {
-  const f = await legacyFixture(47);
+  const f = await fixture({ databaseVersion: 47 });
   const issue = f.issue(0);
   f.sql(
     `INSERT INTO finding_publications
@@ -310,7 +284,7 @@ test("legacy Linear receipts survive preparation and the upgrade to shared track
 });
 
 test("preparing v30 history adds the stopped-result columns to the populated database", async () => {
-  const f = await legacyFixture(30);
+  const f = await fixture({ databaseVersion: 30 });
   await f.prepare();
   expect(f.sql("SELECT id, retained_source_digests_json FROM scans")).toEqual([
     { id: scanId, retained_source_digests_json: null },

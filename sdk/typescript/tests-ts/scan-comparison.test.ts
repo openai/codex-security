@@ -14,7 +14,7 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
-import { basename, dirname, join, relative, win32 } from "node:path";
+import { basename, delimiter, dirname, join, relative, win32 } from "node:path";
 import { parse, stringify } from "smol-toml";
 import { afterEach, describe, expect, spyOn, test, mock } from "bun:test";
 import { resolveCodexCommand, runCodexCommand } from "../src/runtime.js";
@@ -84,6 +84,8 @@ function comparisonOptions(
   };
 }
 
+const sourcePlan = { components: [{ name: "Source", paths: ["source.ts"] }] };
+
 function overrides(args: string[]) {
   return args.flatMap((arg, i) =>
     arg === "--config" || arg === "-c" ? [args[i + 1]!] : [],
@@ -97,12 +99,12 @@ function captureModel(home: string, ...responses: unknown[]) {
     const { readFileSync, writeFileSync } = require("node:fs");
     const { join } = require("node:path");
     const [record, text, ...args] = process.argv.slice(1);
-    const { CODEX_HOME, OPENAI_API_KEY, CODEX_API_KEY, GATEWAY_KEY, CODEX_SECURITY_SCAN_ID } = process.env;
+    const { CODEX_HOME, OPENAI_API_KEY, CODEX_API_KEY, GATEWAY_KEY, AWS_PROFILE, CODEX_SECURITY_SCAN_ID } = process.env;
     const profile = args.includes("--profile")
       ? join(CODEX_HOME, args[args.indexOf("--profile")+1] + ".config.toml")
       : undefined;
     writeFileSync(record, JSON.stringify({
-      args, env: { CODEX_HOME, OPENAI_API_KEY, CODEX_API_KEY, GATEWAY_KEY, CODEX_SECURITY_SCAN_ID },
+      args, env: { CODEX_HOME, OPENAI_API_KEY, CODEX_API_KEY, GATEWAY_KEY, AWS_PROFILE, CODEX_SECURITY_SCAN_ID },
       profile, contents: profile && readFileSync(profile, "utf8"),
     }));
     const send = event => console.log(JSON.stringify(event));
@@ -136,6 +138,7 @@ function captureModel(home: string, ...responses: unknown[]) {
     const [command, args, options] = input;
     if (
       args?.includes("app-server") ||
+      args?.includes("login") ||
       args?.includes("mcp") ||
       args?.[0] === "exec"
     ) {
@@ -615,9 +618,7 @@ describe("semantic scan comparison", () => {
           : source === "home"
             ? { daybreak: true }
             : settings;
-      const model = captureModel(home, {
-        components: [{ name: "Source", paths: ["source.ts"] }],
-      });
+      const model = captureModel(home, sourcePlan);
       await planComponents(repo, {
         ...comparisonOptions(home, config, { OPENAI_API_KEY: "key" }),
         cyberAccessProgram: program,
@@ -974,6 +975,48 @@ describe("semantic scan comparison", () => {
         comparisonOptions(home, overrides, { OPENAI_API_KEY: "key" }),
       );
       expect((await model.turn()).config["windows"]).toEqual({ sandbox });
+    },
+  );
+
+  test.each(["amazon-bedrock", "amazon-bedrock-runtime"])(
+    "planning with %s uses AWS credentials without OpenAI credentials or a Cyber program",
+    async (provider) => {
+      const home = await temporaryDirectory();
+      const repo = await temporaryDirectory();
+      await writeFile(join(repo, "source.ts"), "export {};\n");
+      const options = comparisonOptions(
+        home,
+        { model_provider: provider, model: "openai.gpt-daybreak-blue-6-sol" },
+        { AWS_PROFILE: "synthetic" },
+      );
+      await mkdir(join(home, "state", "codex-home"), {
+        recursive: true,
+        mode: 0o700,
+      });
+      const model = captureModel(home, sourcePlan, sourcePlan);
+      const competing = {
+        OPENAI_API_KEY: "competing",
+        CODEX_API_KEY: "competing",
+      };
+      for (const keys of [{}, competing]) {
+        await planComponents(repo, {
+          ...options,
+          environment: { ...options.environment, ...keys },
+        });
+        const turn = await model.turn(model.records.length - 1);
+        expect(turn.env).toEqual({
+          AWS_PROFILE: "synthetic",
+          CODEX_HOME: home,
+        });
+        expect(turn.args).not.toContain("--cyber-access-program");
+      }
+      for (const { args } of model.launches) {
+        expect(args).not.toContain("login");
+        expect(args).not.toContain("app-server");
+      }
+      await expect(
+        planComponents(repo, { ...options, cyberAccessProgram: "standard" }),
+      ).rejects.toThrow("provisioned model ID");
     },
   );
 
@@ -1957,4 +2000,55 @@ describe("semantic scan comparison", () => {
       ),
     ).rejects.toThrow(error);
   });
+});
+
+test("the planning catalog uses the selected model identity and excludes the checkout from PATH", async () => {
+  const home = await temporaryDirectory();
+  const repository = await temporaryDirectory();
+  const catalog = join(
+    import.meta.dir,
+    "fixtures/native-skill-model-catalog.json",
+  );
+  const bin = join(repository, "node_modules", ".bin");
+  await mkdir(bin, { recursive: true });
+  await writeFile(join(repository, "source.ts"), "export {};\n");
+  const options = comparisonOptions(
+    home,
+    {
+      model: "gpt-test",
+      model_provider: "openai",
+      model_catalog_json: catalog,
+      chatgpt_base_url: "http://127.0.0.1:1",
+      openai_base_url: "http://127.0.0.1:1/v1",
+    },
+    {
+      PATH: [bin, process.env["PATH"]].join(delimiter),
+      OPENAI_API_KEY: "primary",
+      CODEX_API_KEY: "secondary",
+    },
+  );
+  const child = captureModel(home, sourcePlan);
+  await planComponents(repository, options);
+  const turn = await child.turn();
+  expect(turn.env["CODEX_API_KEY"]).toBe("primary");
+  expect(turn.args[turn.args.indexOf("--cyber-access-program") + 1]).toBe(
+    "daybreak_blue",
+  );
+  const probes = child.launches.filter(({ args }) =>
+    args.includes("app-server"),
+  );
+  const workspace = probes.find(
+    ({ env }) => env?.["CODEX_HOME"] === turn.env["CODEX_HOME"],
+  );
+  const metadata = overrides(workspace!.args).find((value) =>
+    value.startsWith("responses_api_metadata="),
+  );
+  expect(parse(metadata!)["responses_api_metadata"]).toEqual(
+    turn.config["responses_api_metadata"],
+  );
+  for (const { env } of probes) {
+    expect(env?.["PATH"]?.split(delimiter)).not.toContain(bin);
+    expect(env).not.toHaveProperty("OPENAI_API_KEY");
+    expect(env).not.toHaveProperty("CODEX_API_KEY");
+  }
 });
