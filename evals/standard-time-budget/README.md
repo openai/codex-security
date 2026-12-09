@@ -154,6 +154,51 @@ arms. Keep every attempt in cost and recall totals. An empty diagnostic only
 covers observed sessions. It cannot rule out missing workers, verify provider
 behavior or establish that the workload and cache conditions matched.
 
+### Check workload differences across retries
+
+For an effort trial, call `checkTrialAttempts(plan, attempts)` from the same
+module with one scheduled arm. Include the runtime fields above and the
+following fields on the plan. Attach independently observed values to each
+attempt under `workload`, including failed attempts.
+
+```js
+import { checkTrialAttempts } from "./runtime-check.mts";
+const scheduled = {
+  runtimeVersion: "1",
+  model: "example",
+  reasoningEffort: "high",
+  pairId: "p1",
+  arm: "candidate",
+  repository: "alpha",
+  revision: "a1",
+  scope: "src",
+  cache: "cold",
+  concurrency: 2,
+  arrivalsPerHour: 4,
+};
+const workload = {
+  pairId: "p1",
+  arm: "candidate",
+  repository: "alpha",
+  revision: "a1",
+  scope: "src",
+  cache: "warm",
+  concurrency: 2,
+  arrivalsPerHour: 6,
+};
+const turns = [{ model: "example", reasoningEffort: "high" }];
+const sessions = [{ delegated: false, cliVersion: "1", turns }];
+console.log(
+  JSON.stringify(checkTrialAttempts(scheduled, [{ sessions, workload }])),
+);
+```
+
+The workload diagnostic flags the warm cache and higher arrival rate even
+when the runtime matches. Use the same scope and cache identifiers and rate
+window for both arms. Comparisons are exact. Leave unavailable observations
+absent so they appear as missing. The runner does not collect scheduler data.
+Keep both diagnostics private until adjudication.
+
 ## Interpretation and checks
 
 Use the `fixtures.mts` hash in `experiment.json` to identify the corpus revision.

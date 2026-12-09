@@ -52,3 +52,65 @@ export function checkRuntime(plan: Plan, attempts: Attempt[]) {
     return { missing, differences };
   });
 }
+
+interface Workload {
+  pairId: string;
+  arm: string;
+  repository: string;
+  revision: string;
+  scope: string;
+  cache: string;
+  concurrency: number;
+  arrivalsPerHour: number;
+}
+
+type Observation = { [K in keyof Workload]?: Workload[K] | null };
+
+/** Check one arm against independent scheduler observations in attempt order. */
+export function checkTrialAttempts(
+  plan: Plan & Workload,
+  attempts: (Attempt & { workload?: Observation })[],
+) {
+  const labels = [
+    "pairId",
+    "arm",
+    "repository",
+    "revision",
+    "scope",
+    "cache",
+  ] as const;
+  for (const field of labels) {
+    if (typeof plan[field] !== "string" || !plan[field].trim()) {
+      throw new Error(`Missing planned ${field}.`);
+    }
+  }
+  if (!Number.isSafeInteger(plan.concurrency) || plan.concurrency < 1) {
+    throw new Error("Invalid planned concurrency.");
+  }
+  if (!Number.isFinite(plan.arrivalsPerHour) || plan.arrivalsPerHour <= 0) {
+    throw new Error("Invalid planned arrival rate.");
+  }
+  const fields = [...labels, "concurrency", "arrivalsPerHour"] as const;
+  return checkRuntime(plan, attempts).map((runtime, index) => {
+    const { workload } = attempts[index];
+    const missing: string[] = [];
+    const differences: {
+      field: string;
+      expected: string | number;
+      observed: string | number;
+    }[] = [];
+    for (const field of fields) {
+      const expected = plan[field];
+      const observed = workload?.[field];
+      if (
+        observed == null ||
+        (typeof observed === "string" && !observed.trim())
+      ) {
+        missing.push(field);
+      } else if (observed !== expected) {
+        differences.push({ field, expected, observed });
+      }
+    }
+    return { runtime, workload: { missing, differences } };
+  });
+}
