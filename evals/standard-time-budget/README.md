@@ -194,10 +194,10 @@ A different CWE, another equivalent source location, or missing roles in both
 the location and its evidence can leave a valid finding unmatched. Adjudicate
 these reports before counting discovery misses. Duplicates do not increase recall.
 Safe-control overlaps, unmatched findings, and citation errors are separate
-signals; overlaps and unmatched findings require adjudication, not automatic
-false-positive labels. Free-text location roles can flag benign context
-citations. Preserve raw scores and record adjudication separately: source
-matching is a heuristic, not independent exploit validation.
+signals. Review all three before labeling false positives. A finding can support
+one case and lack evidence for another. Free-text location roles can flag
+benign context citations. Preserve raw scores and record adjudication separately.
+Source matching is a heuristic, not independent exploit validation.
 
 Each attempt records the latest cumulative `usage`, including delegated workers,
 even when completion or grading fails. Complete measurements expose token counts
