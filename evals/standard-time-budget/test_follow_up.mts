@@ -20,6 +20,7 @@ const trial = {
 test("charge the shared audit once per arm and replay after input reordering", () => {
   const plan = planFollowUps(trial);
   assert.deepEqual(plan, {
+    dispatchOrder: "selection",
     targeted: ["unit-7", "unit-0", "unit-2"],
     random: ["unit-7", "unit-3", "unit-1"],
     audits: ["unit-7"],
@@ -122,6 +123,7 @@ test("isolate selection from priority when comparing delivery by a deadline", ()
     const plan = planFollowUps(randomized);
     assert.deepEqual(plan, {
       ...original,
+      dispatchOrder: "randomized",
       targeted: full.targeted.filter((id) => original.targeted.includes(id)),
       random: full.random.filter((id) => original.random.includes(id)),
     });

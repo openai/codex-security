@@ -102,6 +102,7 @@ export function planFollowUps({
 
   const allocated = slots * costPerReview;
   return {
+    dispatchOrder,
     targeted: select("targeted"),
     random: select("random"),
     audits: [...auditIds],

@@ -127,7 +127,8 @@ past miss), breaking ties randomly. The control samples without replacement
 from that same pool. The two arms can overlap. Use `first` to vary arm order
 and give each assignment an independent session with identical settings.
 
-Choose the dispatch order before grading. By default, each arm starts with
+Choose the dispatch order before grading. The saved plan records the resolved
+`dispatchOrder`. By default, each arm starts with
 audits and then follows its selection order. That tests prioritization too.
 Even if both arms select every unit, the targeted arm can finish flagged
 reviews sooner. To compare selection alone, pass `dispatchOrder: "randomized"`
