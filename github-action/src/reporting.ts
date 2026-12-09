@@ -24,6 +24,7 @@ export function resultTitle(result: ScanResults, inputs: Inputs): string {
 }
 export function resultSummary(result: ScanResults, inputs: Inputs, target: Target, artifactUrl?: string): string {
   const esc = (value: string, limit = 4000) => html(plain(value, limit));
+  const code = (value: string) => `<code>${esc(value)}</code>`;
   const counts = result.counts ? Object.entries(result.counts).map(([level, count]) => `${level}: ${count}`).join(' · ') : 'unavailable';
   const usage = result.usage;
   const tokens = usage ? `${usage.input_tokens.toLocaleString('en-US')} input (${usage.cached_input_tokens.toLocaleString('en-US')} cached) · ${usage.output_tokens.toLocaleString('en-US')} output` : 'unavailable';
@@ -35,9 +36,9 @@ export function resultSummary(result: ScanResults, inputs: Inputs, target: Targe
     `**Scan:** ${result.scanStatus} · **Findings policy:** ${result.policyStatus} · **Report:** ${result.reportStatus}`,
     ...(artifactUrl ? [`**Reports:** <a href="${html(artifactUrl)}">${esc(inputs.artifactName)}</a> · Retention: up to ${inputs.retentionDays} days.`] : []),
     `**Findings:** ${counts}`,
-    `**Scope:** ${inputs.scope}${inputs.paths.length ? ` <code>${esc(inputs.paths.join(', '))}</code>` : ''} · **Mode:** ${inputs.mode}`,
-    `**Commit:** <code>${target.scannedSha}</code>`,
-    `**Configured provider:** <code>${esc(inputs.provider)}</code> · **Model:** <code>${esc(inputs.model)}</code> · **Reasoning effort:** ${inputs.effort}`,
+    `**Scope:** ${inputs.scope}${inputs.paths.length ? ` ${code(inputs.paths.join(', '))}` : ''} · **Mode:** ${inputs.mode}`,
+    `**Commit:** ${code(target.scannedSha)}`,
+    `**Configured provider:** ${code(inputs.provider)} · **Model:** ${code(inputs.model)} · **Reasoning effort:** ${code(inputs.effort)}`,
     `**Tokens:** ${tokens} · **Estimated cost:** ${cost}`,
     `**Failure threshold:** ${inputs.failOnSeverity === 'none' ? 'none (findings are report-only)' : inputs.failOnSeverity + ' and above (findings fail the Action)'}. Scanner and required reporting errors also fail the Action.`,
     ...(inputs.maxCost !== undefined ? [`**Stop threshold:** $${inputs.maxCost} (estimated; in-flight requests can exceed it)`] : []),

@@ -50,9 +50,9 @@ SDK `run`, `patch`, `validate`, and `generatePolicy` capture one `attempt_starte
 receipt at invocation and one `attempt_finished` when the operation settles.
 Initialization may delay delivery of the start receipt, but its timestamp remains
 the invocation time. Inference preparation waits for initialization. CLI scans
-use this SDK path; standalone CLI patch, validation, verification, and patch-risk assessment
-also record native invocation starts and outcomes. Mock scans and preflight-only
-calls are excluded.
+use this SDK path. Standalone CLI patch, validation, verification, and patch-risk
+assessment also record native invocation starts and outcomes. Mock scans and
+preflight-only calls are excluded.
 
 Policy generation notifies observers immediately but waits to persist its start
 until path validation establishes all protected Git stores. A policy attempt
@@ -85,7 +85,13 @@ reviewed surface and deferred counts.
 Resuming a saved scan keeps its operation ID but creates a new attempt ID.
 `usageScopeId` identifies cumulative accounting across those attempts. Do not sum
 resumed cumulative receipts. The supplied summary takes the maximum observed cost
-per usage scope; separate retry scans have separate scopes.
+per usage scope. Separate retry scans have separate scopes.
+
+Use `totalEstimatedCostUsd` for the estimated total. It is `null` if there is no
+new work or any non-reused attempt lacks complete usage or a price. A failed or
+canceled attempt with a complete estimate still counts. `observedCostUsd` is the
+subtotal of available estimates and can be zero even when the total is unknown.
+Neither field reports actual billed charges.
 
 Pass the Codex Security state directory as the first argument to this script.
 Use `CODEX_SECURITY_STATE_DIR` if you set it, or the default
@@ -141,14 +147,16 @@ await security.run(repository, {
 
 The observation contains `usage`, `cost`, `coverage`, `observedAt`, measured
 `threadCount`, and `missingThreadCount`. Coverage is `complete`, `partial`, or
-`unavailable`; an incompletely measured thread can contribute to both counts.
-Complete coverage accounts for every discovered thread, but cannot detect
-descendants missing from native metadata and worker receipts.
+`unavailable`. An incompletely measured thread can contribute to both thread
+counts. Complete coverage accounts for every discovered thread. Descendants
+absent from native metadata and worker receipts remain undetected.
 
-A newly discovered worker can change complete usage to partial. The dashboard
-updates the qualifier and clears unavailable values. `onUsage` and `onCost`
-continue to report complete observations only; budget enforcement still uses
-known spending subtotals.
+A newly discovered worker can change complete usage to partial. The
+dashboard updates the qualifier and clears unavailable values. If coverage
+remains partial, the CLI scan summary labels the observed token count and
+any displayed cost estimate as partial. The full totals remain unknown.
+The `onUsage` and `onCost` observers still report only complete totals.
+Budget enforcement still uses known spending subtotals.
 
 Coverage applies to the tracked scan threads, including optional owner evidence
 recorded during the scan. Automatic owner reports validate that evidence without
@@ -173,6 +181,9 @@ without a model price. Repeated terminal updates reconcile late observations
 without changing the saved outcome or summing overlapping receipts. Component
 and bulk receipts also keep failed/canceled usage. Legacy receipt status values
 are preserved; their additive `outcome` distinguishes cancellation.
+When component usage is partial, read the observed subtotal from
+`measurement.cost` in `summary.json`. The component omits its top-level `cost`
+when it cannot report a complete estimate.
 Bulk recovery of an already sealed scan copies the saved `usage` object with its
 original source, observation time, coverage, and scope into the receipt without
 creating a new inference attempt or live measurement.

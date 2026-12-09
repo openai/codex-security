@@ -36,11 +36,12 @@ A conflicting repository in the report causes the import to fail.
 
 The import preserves the complete source record as evidence. It maps severity,
 description, mitigation, finding URLs, CVE identifiers, file path and line
-number, and the last-updated timestamp when present. The evidence URL uses
-the source scanner's `url` and falls back to ArmorCode's `findingUrl` when
-`url` is absent or null. Findings whose `scanType` array includes `SAST`
-(case-insensitive) also expose their source status, scanner origin and verdict, rule IDs, CWE IDs, and
-mitigation as typed SAST details. A record's `sourceRepositoryUrl`,
+number, and the last-updated timestamp when present. The evidence URL uses the
+source scanner's `url` or, when absent or null, ArmorCode's `findingUrl`.
+If `url` is blank, the import uses a valid `findingUrl` or keeps the finding
+without a link. If the `scanType` array includes `SAST` in any case, typed
+SAST details include the source status, scanner origin and verdict, rule IDs,
+CWE IDs, and mitigation. A record's `sourceRepositoryUrl`,
 `repositoryUrl`, or repository URL is projected when present. Unknown severities
 are retained as `unknown`. The local assessment starts as `not_assessed`.
 Repeated IDs in a single input are excluded as ambiguous. Repeat imports with
