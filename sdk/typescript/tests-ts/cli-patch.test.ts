@@ -3652,9 +3652,14 @@ describe("scan and patch workflow", () => {
 
   test("patches a paged failed scan when its report stays unchanged", async () => {
     const result = resultWithFindings(["high"]);
-    const repository = await temporaryDirectory();
-    const outcome = await runWorkflow(savedPatch, {
+    const repository = await fixtures.create("paged-patch-");
+    const outcome = await runWorkflow(["patch", "--scan", "scan-1", "--json"], {
       result,
+      onCodex: (_args, output) => {
+        const patched = completePatch(output);
+        writeSource(repository, patched.locations[0]!.path, "fixed\n");
+        return 0;
+      },
       onWorkbench: (args): JsonObject => {
         if (args[0] === "list-findings")
           return {
