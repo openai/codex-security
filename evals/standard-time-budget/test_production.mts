@@ -6,6 +6,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import test from "node:test";
 import { temporaryDirectory } from "../../plugins/codex-security/mcp-app/tests/support/temporary-directories.ts";
+import { summarizeRuns } from "./summary.mts";
 import { runComparison } from "./experiment.mts";
 import {
   createStandardRunner,
@@ -106,4 +107,65 @@ test("the developer eval preflights API-key authentication and the production bu
       preflightStandardEval({ OPENAI_API_KEY: "synthetic-environment" }, 1e12),
     /deadline within the supported date range/,
   );
+});
+
+test("the latest coverage replaces earlier totals even when a scan fails", async (context) => {
+  const root = await temporaryDirectory("time-budget-usage-");
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const prepared = await prepareStandardEval(root, "/synthetic/plugin");
+  const usage = (input: number) => ({
+    input_tokens: input,
+    cached_input_tokens: 0,
+    cache_write_input_tokens: 0,
+    output_tokens: 0,
+    reasoning_output_tokens: 0,
+    total_tokens: input,
+  });
+  const records = await runComparison({
+    prepared,
+    config: { model: "eval-model", pairs: 1, budgetMinutes: 5 },
+    run: createStandardRunner({
+      stateRoot: join(root, "states"),
+      outputRoot: join(root, "results"),
+      createClient: () => ({
+        run: async (_, options) => {
+          const first = {
+            observedAt: new Date(0).toISOString(),
+            coverage: "complete" as const,
+            threadCount: 1,
+            missingThreadCount: 0,
+            usage: usage(400),
+            cost: null,
+          };
+          options?.onMeasurement?.(first);
+          options?.onUsage?.(first.usage);
+          options?.onMeasurement?.({
+            ...first,
+            coverage: "partial",
+            missingThreadCount: 1,
+            usage: usage(1200),
+          });
+          if (options?.maxTimeMinutes) {
+            options.onMeasurement?.({
+              ...first,
+              threadCount: 2,
+              usage: usage(1400),
+            });
+          }
+          throw new Error("Synthetic completion failure");
+        },
+        close: async () => {},
+      }),
+    }),
+  });
+  assert.deepEqual(records[0].usage, {
+    coverage: "partial",
+    knownUsage: usage(1200),
+    missingThreadCount: 1,
+  });
+  assert.deepEqual(records[1].usage, usage(1400));
+  const { arms } = summarizeRuns(records);
+  assert.equal(arms.baseline.usage.total_tokens, null);
+  assert.equal(arms.baseline.usage.missingUsageRuns, 1);
+  assert.equal(arms["time-aware"].usage.total_tokens, 1400);
 });
