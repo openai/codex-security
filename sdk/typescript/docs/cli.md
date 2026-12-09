@@ -1549,7 +1549,9 @@ any `cost` estimate. `byRole` separates parent tokens from combined worker token
 `tokensUpdatedAt` records the newest token receipt. Partial coverage means some
 work could not be measured, including in-flight turns or missing earlier attempts.
 The parent can continue after report completion, so final CLI tokens can exceed
-the saved measurement window.
+the saved measurement window. When a workflow reuses a completed scan, its
+JSON result reports `cost: null` if the saved usage is partial or the estimate
+covers only an earlier reading. Scan history retains the observed subtotal.
 
 During a scan, progress shows when Codex reported the displayed token and cost
 totals, in UTC. If the report has no timestamp, progress says so.
