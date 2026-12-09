@@ -31,6 +31,25 @@ test("SastBench accepts plain JSON or complete line-delimited blocks after malfo
     assert.throws(() => verdict(output), /parseable triage-finding/);
 });
 
+test("the boundary assessment accepts explicit unknowns for unresolved cases", () => {
+  const output = answer({
+    ...finding,
+    verdict: "needs_review",
+    boundary_assessment: {
+      ...finding.boundary_assessment,
+      product_surface: "unknown",
+      policy_basis: "unknown",
+      boundary_crossed: null,
+    },
+    exploitability_stack_rank: {
+      ...finding.exploitability_stack_rank,
+      rank_queue: "needs_review",
+    },
+    fix_finding_handoff: null,
+  });
+  assert.equal(verdict(output), "needs_review");
+});
+
 test("a benchmark row requires exactly one matching scanner finding and a supported verdict", () => {
   assert.throws(() => verdict(answer()), /exactly one finding/);
   assert.throws(() => verdict(answer(finding, finding)), /exactly one finding/);
@@ -57,6 +76,17 @@ test("the assertion and counters require the selected verdict to match the schem
     answer({ ...finding, evidence: undefined }),
     answer({ ...finding, evidence: [42] }),
     answer({ ...finding, boundary_assessment: {} }),
+    answer({
+      ...finding,
+      boundary_assessment: { ...finding.boundary_assessment, policy_basis: " " },
+    }),
+    answer({
+      ...finding,
+      boundary_assessment: {
+        ...finding.boundary_assessment,
+        product_surface: "\t\n",
+      },
+    }),
     answer({ ...finding, proof_gaps: undefined }),
     "```json\n" + answer({ ...finding, evidence: null }) + "\n```\n" + fenced,
   ]) {

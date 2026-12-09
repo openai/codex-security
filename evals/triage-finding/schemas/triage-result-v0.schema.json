@@ -195,7 +195,7 @@
             "properties": {
               "product_surface": {
                 "type": "string",
-                "minLength": 1
+                "pattern": "\\S"
               },
               "source_trust": {
                 "enum": [
@@ -214,7 +214,7 @@
               },
               "policy_basis": {
                 "type": "string",
-                "minLength": 1
+                "pattern": "\\S"
               }
             }
           },
