@@ -282,7 +282,14 @@ JS
   contributes once per issue, even across retries. All costs and review minutes
   count, including late work. Missing costs leave a subtotal and prevent a
   cost-per-confirmation estimate.
-- Inspect losses individually, especially critical cases. Compare the pooled
-  counts with each repository. Timing means cover only arms reaching the
-  corresponding milestone, with counts shown alongside. Repeated trials on one
-  repository do not establish independent evidence of equal recall.
+- Compare `meanWaitForFirstConfirmedMs` and `meanWaitForCompletionMs` across
+  all pairs. Each clock stops at its milestone or the deadline, whichever
+  comes first. A failed scan can deliver a verified result early and still
+  contribute the full deadline to the completion wait. A scan with no
+  confirmed findings contributes the full deadline to the first wait,
+  including on clean controls. Compare like workloads and inspect counts.
+- `meanFirstConfirmedMs` covers only scans with a confirmation by the
+  deadline. `meanCompletionMs` covers completed scans, including late ones.
+  Inspect losses individually, especially critical cases. Compare the pooled
+  counts with each repository. Repeated trials on one repository do not
+  establish independent evidence of equal recall.
