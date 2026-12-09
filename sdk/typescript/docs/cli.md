@@ -1153,8 +1153,9 @@ calls and may produce more components. Planning leaves source unchanged.
 Each component saves artifacts under `component-N/`. Combined `findings.json`
 groups high-confidence root-cause matches, keeping original IDs and the highest
 severity. Uncertain matches stay separate. `summary.json` records component execution and
-matching status; `report.md` links to component reports. Export or publish each
-individual scan folder.
+matching status. For each completed component, `summary.json` and `report.md`
+show the deferred review count (`deferredCount`) when available. A missing count
+means the number is unknown. Export or publish each individual scan folder.
 
 Failures do not stop other components. Failed scans or
 failed matching return `2`; severity-policy violations return `1`. Retry with

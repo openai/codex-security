@@ -90,6 +90,7 @@ export interface ComponentReceipt {
   operationId?: string;
   threatModelPath?: string;
   findingCount?: number;
+  deferredCount?: number;
   cost?: Readonly<ScanCost>;
   measurement?: Readonly<ScanUsageMeasurement>;
   outcome?: "completed" | "failed" | "canceled";
@@ -314,6 +315,13 @@ export async function runComponentScans(
             reservation?.record(result.cost);
             if (result.manifest.scan.status !== "completed")
               throw new Error(`Component scan ${result.manifest.scan.status}.`);
+            const deferred = result.review["deferredCount"];
+            if (
+              typeof deferred === "number" &&
+              Number.isSafeInteger(deferred) &&
+              deferred >= 0
+            )
+              receipt.deferredCount = deferred;
             results.set(receipt.id, result);
             receipt.scanId = result.manifest.scan.id;
             receipt.findingCount = result.findings.findings.length;
@@ -582,10 +590,14 @@ function renderReport(
     "## Components",
     "",
     ...receipts.map((receipt) => {
+      const deferred =
+        receipt.deferredCount === undefined
+          ? ""
+          : ` ${formatItemCount(receipt.deferredCount, "deferred review item")}.`;
       const modelLink = receipt.threatModelPath
         ? ` · [Threat model](./${receipt.id}/${relative(receipt.outputDir, receipt.threatModelPath).split(sep).join("/")})`
         : "";
-      return `- ${JSON.stringify(receipt.name)}: ${receipt.status}. [Scan files](./${receipt.id}/)${modelLink}${receipt.error ? ` — ${receipt.error}` : ""}`;
+      return `- ${JSON.stringify(receipt.name)}: ${receipt.status}.${deferred} [Scan files](./${receipt.id}/)${modelLink}${receipt.error ? ` — ${receipt.error}` : ""}`;
     }),
     "",
     "## Findings",

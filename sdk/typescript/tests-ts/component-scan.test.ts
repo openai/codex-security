@@ -525,6 +525,27 @@ test("bounds standard scans, continues after failure, and preserves partial resu
   );
 });
 
+test("preserves zero, nonzero and unknown deferred review counts per component", async () => {
+  const paths = await fixture();
+  const summary = await scan(paths, {
+    createSecurity: client(async (repository, options) => {
+      const result = await completed(repository, options, []);
+      const path = scope(repository, options);
+      if (path !== "shared")
+        result.review["deferredCount"] = path === "apps/api" ? 0 : 1;
+      return result;
+    }),
+  });
+  const saved = await json(summary.summaryPath!);
+  expect(saved.components[0].deferredCount).toBe(0);
+  expect(saved.components[1].deferredCount).toBe(1);
+  expect(saved.components[2]).not.toHaveProperty("deferredCount");
+  const report = await readFile(summary.reportPath!, "utf8");
+  expect(report).toMatch(/"API".*0 deferred review items/);
+  expect(report).toMatch(/"Web".*1 deferred review item\b/);
+  expect(report).not.toMatch(/"Shared".*0 deferred/);
+});
+
 test("records the same scan ID before and after the registered client aborts", async () => {
   const paths = await fixture();
   const controller = new AbortController();
