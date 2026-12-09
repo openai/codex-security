@@ -121,6 +121,12 @@ same invoice query, so a citation to that query alone needs manual review.
 A different CWE, another equivalent source location, or missing roles in both
 the location and its evidence can leave a valid finding unmatched. Adjudicate
 these reports before counting discovery misses. Duplicates do not increase recall.
+
+If one finding matches several positive cases, the report lists its index and
+case IDs in `multiCaseFindings`. Each matched case still counts toward raw
+recall, but the grader withholds an automatic pass. Have a reviewer decide whether
+the finding combines distinct issues or identifies a single shared cause.
+
 Safe-control overlaps, unmatched findings, and citation errors are separate
 signals; overlaps and unmatched findings require adjudication, not automatic
 false-positive labels. Free-text location roles can flag benign context
