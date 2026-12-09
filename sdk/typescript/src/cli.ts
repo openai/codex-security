@@ -2936,7 +2936,7 @@ export async function main(
           workbenchArgs("compare-scans", {
             beforeScanId: beforeId,
             afterScanId: afterId,
-            includeMatchingInputs: true,
+            includeMatchingInputs: selection.force ? true : "if-missing",
           }),
           undefined,
           options.signal,

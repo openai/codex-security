@@ -12,7 +12,7 @@ from fractions import Fraction
 from functools import cache
 from itertools import chain
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, TypeVar
+from typing import Any, Callable, Literal, TypeVar
 
 # Some plugin hosts launch Python with safe-path isolation enabled.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -739,7 +739,10 @@ def list_unmatched_scan_pairs(
             if scan["id"] not in matching_findings:
                 backfill_finding_details(connection, scan)
                 matching_findings[scan["id"]] = [
-                    _matching_input(row) for row in _scan_findings(connection, scan["id"]).values()
+                    _matching_input(row)
+                    for row in _scan_findings(
+                        connection, scan["id"], include_evidence=True
+                    ).values()
                 ]
         known_groups = []
         if known_links:
@@ -832,7 +835,7 @@ def compare_scans(
     require_scan: Callable[[sqlite3.Connection, str], sqlite3.Row],
     read_coverage: Callable[[sqlite3.Row], dict[str, Any]],
     backfill_finding_details: Callable[[sqlite3.Connection, sqlite3.Row], None] | None = None,
-    include_matching_inputs: bool = False,
+    include_matching_inputs: Literal["always", "if-missing"] | None = None,
     require_matches: bool = False,
 ) -> dict[str, Any]:
     """Compare completed scans of the same repository, returning finding groups and any inputs needed for matching."""
@@ -861,12 +864,15 @@ def compare_scans(
         raise SystemExit(
             "No saved matches for these scans. Run 'codex-security scans compare BEFORE AFTER' first."
         )
-    if include_matching_inputs and backfill_finding_details is not None:
+    load_inputs = include_matching_inputs == "always" or (
+        include_matching_inputs == "if-missing" and cached is None
+    )
+    if load_inputs and backfill_finding_details is not None:
         backfill_finding_details(connection, before)
         backfill_finding_details(connection, after)
     after_coverage = read_coverage(after)
-    before_findings = _scan_findings(connection, before["id"])
-    after_findings = _scan_findings(connection, after["id"])
+    before_findings = _scan_findings(connection, before["id"], include_evidence=load_inputs)
+    after_findings = _scan_findings(connection, after["id"], include_evidence=load_inputs)
     matches = json.loads(cached["result_json"]) if cached is not None else None
     saved_matches = matches["matches"] if matches is not None else []
     occurrences = before_findings | after_findings
@@ -977,6 +983,8 @@ def compare_scans(
                 for pair in related
             ]
     if include_matching_inputs:
+        result["matchingCached"] = cached is not None
+    if load_inputs:
         identities = RepositoryIdentityCache(connection)
         after_key = (timestamp_key(after["started_at"]), after["id"])
         known_scan_ids = {
@@ -998,7 +1006,6 @@ def compare_scans(
             before["id"]: [_matching_input(row) for row in before_findings.values()],
             after["id"]: [_matching_input(row) for row in after_findings.values()],
         }
-        result["matchingCached"] = cached is not None
         result["matchingInputs"] = {
             "before": inputs[before["id"]],
             "after": inputs[after["id"]],
@@ -1521,11 +1528,19 @@ def finding_occurrence_conditions(
     return " AND ".join(conditions), values
 
 
-def _scan_findings(connection: sqlite3.Connection, scan_id: str) -> dict[str, sqlite3.Row]:
+def _scan_findings(
+    connection: sqlite3.Connection, scan_id: str, *, include_evidence: bool = False
+) -> dict[str, sqlite3.Row]:
     """Index one scan's finding rows by the occurrence IDs used in comparisons."""
+    evidence = (
+        "occurrences.details_json, occurrences.summary, occurrences.remediation,"
+        if include_evidence
+        else ""
+    )
     rows = connection.execute(
         f"""
-        SELECT occurrences.*,
+        SELECT occurrences.id, occurrences.finding_id, occurrences.title, occurrences.severity,
+            {evidence}
             COALESCE(triage.status, 'open') AS triage_status, triage.close_reason,
             (SELECT relative_path {PRIMARY_FINDING_LOCATION_SQL}) AS relative_path
         FROM finding_occurrences AS occurrences
