@@ -29,7 +29,8 @@ function measurement(value: number) {
 }
 
 function identifier(value: string) {
-  if (!value.trim()) throw new Error("Expected a nonempty identifier");
+  if (!value || value !== value.trim())
+    throw new Error("Expected a nonempty, trimmed identifier");
   return value;
 }
 
@@ -67,33 +68,6 @@ function evaluate(
     firstMs,
     reviewMinutes,
     confirmed: [...delivered].filter((id) => verdicts.get(id)).length,
-  };
-}
-
-function criticalRetention(scores: Score[]) {
-  let baselineDetections = 0;
-  let losses = 0;
-  const repositories = new Set<string>();
-  for (const { pair, baseline, candidate } of scores) {
-    for (const { issueId, severity } of pair.known) {
-      if (severity !== "critical" || !baseline.delivered.has(issueId)) continue;
-      baselineDetections++;
-      repositories.add(pair.repository);
-      if (!candidate.delivered.has(issueId)) losses++;
-    }
-  }
-  // Solve (1 - p)^n = 0.05 for the one-sided upper limit on loss.
-  // Withhold it for clustered observations, including repeat scans.
-  return {
-    baselineDetections,
-    losses,
-    repositories: repositories.size,
-    zeroLossUpper95IfIndependent:
-      losses === 0 &&
-      baselineDetections > 0 &&
-      repositories.size === baselineDetections
-        ? -Math.expm1(Math.log(0.05) / baselineDetections)
-        : null,
   };
 }
 
@@ -195,9 +169,8 @@ export function summarizeDelivery(pairs: DeliveryPair[], deadlineMs: number) {
     baseline: summarizeArm(group, "baseline"),
     candidate: summarizeArm(group, "candidate"),
   });
-  return {
+  const summary = {
     deadlineMs,
-    criticalRetention: criticalRetention(scores),
     ...summarize(scores),
     byRepository: Object.fromEntries(
       Array.from(
@@ -220,5 +193,27 @@ export function summarizeDelivery(pairs: DeliveryPair[], deadlineMs: number) {
           severity: issue.severity,
         })),
     ),
+  };
+  const baselineDetections = summary.baseline.critical.found;
+  const repositories = Object.values(summary.byRepository).filter(
+    ({ baseline }) => baseline.critical.found > 0,
+  ).length;
+  const criticalLosses = summary.losses.filter(
+    ({ severity }) => severity === "critical",
+  ).length;
+  return {
+    ...summary,
+    criticalRetention: {
+      baselineDetections,
+      losses: criticalLosses,
+      repositories,
+      // Solve (1 - p)^n = 0.05 only for independent, non-repeated detections.
+      zeroLossUpper95IfIndependent:
+        criticalLosses === 0 &&
+        baselineDetections > 0 &&
+        repositories === baselineDetections
+          ? -Math.expm1(Math.log(0.05) / baselineDetections)
+          : null,
+    },
   };
 }
