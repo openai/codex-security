@@ -17,7 +17,7 @@ import {
 } from "../src/version.js";
 import { capture, dependencies, FakeSignals } from "./cli-fixtures.js";
 import { main } from "../src/cli.js";
-import { rejecting } from "./support/errors.js";
+import { rejecting, throwing } from "./support/errors.js";
 import { responding } from "./support/responses.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
@@ -330,24 +330,15 @@ test("disabled notices, noninteractive output and metadata skip registry calls",
 
 test("a failed registry lookup or banner write preserves command results and cancellation", async () => {
   const cli = createCliTest(main, { stderr: true });
-  expect(
-    await cli.runCli(
-      info,
-      dependencies({ onUpdateCheck: rejecting("offline") }),
-    ),
-  ).toBe(0);
+  const offline = dependencies({ onUpdateCheck: rejecting("offline") });
+  expect(await cli.runCli(info, offline)).toBe(0);
   expect(JSON.parse(cli.stdout.text())).toHaveProperty("cliVersion");
   expect(cli.stderr.text()).toBe("");
   const stderr = capture(true);
   const write = stderr.stream.write;
-  let banners = 0;
-  stderr.stream.write = (chunk) => {
-    if (chunk.toString().includes("update available")) {
-      banners++;
-      throw new Error("banner failed");
-    }
-    return write(chunk);
-  };
+  const failBanner = mock(throwing("banner failed"));
+  stderr.stream.write = (chunk) =>
+    chunk.toString().includes("update available") ? failBanner() : write(chunk);
   const signals = new FakeSignals();
   const deps = dependencies({
     signals,
@@ -369,19 +360,10 @@ test("a failed registry lookup or banner write preserves command results and can
     message: "Scan canceled by Ctrl-C.",
   });
   expect(signals.listeners.get("SIGINT")?.size ?? 0).toBe(0);
-  expect(banners).toBe(1);
-  expect(
-    await main(
-      info,
-      {
-        write() {
-          throw new Error("stdout failed");
-        },
-      },
-      stderr.stream,
-      deps,
-    ),
-  ).toBe(2);
+  expect(failBanner).toHaveBeenCalledTimes(1);
+  const failed = { write: throwing("stdout failed") };
+  expect(await main(info, failed, stderr.stream, deps)).toBe(2);
+  expect(failBanner).toHaveBeenCalledTimes(2);
   expect(stderr.text()).toContain("stdout failed");
   expect(stderr.text()).not.toContain("banner failed");
 });
