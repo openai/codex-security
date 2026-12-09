@@ -22,10 +22,17 @@ function decodeSource(data: Buffer): string {
   return units.toString("utf16le").replace(/[\ud800-\udfff]/gu, "");
 }
 
+// A UTF-16 NUL is two aligned zero bytes in either byte order.
+// As in decodeSource, ignore an incomplete final code unit.
+function hasUtf16Null(data: Buffer, start = 0): boolean {
+  for (let i = start; i + 1 < data.length; i += 2) {
+    if (data[i] === 0 && data[i + 1] === 0) return true;
+  }
+  return false;
+}
+
 export function isBinarySample(data: Buffer): boolean {
-  return bomEncoding(data) === "utf-8"
-    ? data.includes(0)
-    : decodeSource(data).includes("\0");
+  return bomEncoding(data) === "utf-8" ? data.includes(0) : hasUtf16Null(data);
 }
 
 export function truncateUtf8(text: string, budget: number): string {
@@ -100,37 +107,28 @@ export function previewForBytes(
 export function createSourceSampler() {
   let sample = Buffer.alloc(0),
     binary = false,
-    bom = Buffer.alloc(0),
-    unitTail = Buffer.alloc(0);
+    tail: number | undefined;
   return {
     consume(data: Buffer): boolean {
+      if (!data.length) return !binary;
       if (sample.length < PREVIEW_READ_BYTES)
         sample = Buffer.concat([
           sample,
           data.subarray(0, PREVIEW_READ_BYTES - sample.length),
         ]);
-      const classified = unitTail.length
-        ? Buffer.concat([unitTail, data])
-        : data;
-      if (!bom.length && sample.length >= 2 && bomEncoding(sample) !== "utf-8")
-        bom = sample.subarray(0, 2);
-      // Hold one byte until encoding can be identified, and preserve UTF-16 unit alignment.
-      const classifyLength =
-        classified.length -
-        (bom.length || sample.length < 2 ? classified.length % 2 : 0);
-      if (classifyLength)
-        binary ||= bom.length
-          ? isBinarySample(
-              Buffer.concat([bom, classified.subarray(0, classifyLength)]),
-            )
-          : classified.subarray(0, classifyLength).includes(0);
-      if (classifyLength < classified.length)
-        unitTail = Buffer.from(classified.subarray(classifyLength));
-      else if (unitTail.length) unitTail = Buffer.alloc(0);
+      // Keep the first byte until a split BOM can be identified.
+      if (sample.length === 1) tail = sample[0];
+      else if (bomEncoding(sample) === "utf-8")
+        binary ||= tail === 0 || data.includes(0);
+      else {
+        const start = tail === undefined ? 0 : 1;
+        binary ||= (tail === 0 && data[0] === 0) || hasUtf16Null(data, start);
+        tail = (data.length - start) % 2 ? data[data.length - 1] : undefined;
+      }
       return !binary;
     },
     finish(): [Buffer, boolean] {
-      if (!bom.length && unitTail.length) binary ||= unitTail.includes(0);
+      binary ||= sample.length === 1 && tail === 0;
       return [binary ? Buffer.alloc(0) : sample, binary];
     },
   };

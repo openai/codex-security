@@ -39,6 +39,52 @@ minutes are accepted. Production deadline validation runs before either arm
 starts. Ctrl+C saves the interrupted attempt, stops future arms, and waits for
 child processes before cleaning temporary state.
 
+## Compare resource use at fixed prices
+
+To separate changes in token use from changes in billing, reprice a saved
+`runs.json` with one reference rate card for both arms. Save the reference
+rates in a local `prices.json`. Pass the saved `experiment.json` as the
+last argument to check both arms against the planned number of pairs.
+A missing result leaves totals unknown. Without the plan, the output
+labels totals as covering recorded attempts only. This example uses
+synthetic values.
+
+```json
+{
+  "usdPerMillion": { "input": 2, "cachedInput": 1, "output": 4 },
+  "chargedUsd": { "pair-1-baseline": 0, "pair-1-time-aware": 0.12 }
+}
+```
+
+```sh
+node --experimental-strip-types evals/standard-time-budget/compare-costs.mts path/to/runs.json prices.json path/to/experiment.json
+```
+
+Use the same rates for every experiment you compare. By default the input
+rate covers all input except cache reads. To price cache writes separately,
+set `cacheWrite` in `usdPerMillion`, for example to 3. Writes count as input.
+If the cache read count is missing, the subtotal still includes measured
+output and known writes. Each unclassified input token contributes the
+lowest applicable rate. The total stays unknown when reads are missing
+or unknown writes could change the price. Reasoning tokens are already
+part of output. The fixed rates ignore service tiers and context pricing.
+
+For actual charges, optionally supply one reconciled USD amount per attempt
+using the attempt directory name from that experiment. Include worker costs
+once. Omit unavailable amounts or use `null`. Keep billing files private.
+Both columns include failures. Each reports a known subtotal, a count of
+incomplete attempts and a null total when any value is missing. Partial usage
+contributes only to the fixed-price subtotal.
+Each `chargedUsd` entry must match a record in `runs.json`.
+If a scan incurred a charge before it could save its result, verify the
+amount against that experiment and include it separately in `prices.json`,
+for example `"chargesWithoutResultUsd": { "pair-2-baseline": 0.25 }`.
+These amounts count only toward the actual charge subtotal. They require
+a planned attempt with no saved result.
+
+Older reports can omit worker usage without indicating the gap. Verify
+coverage before using those totals.
+
 ## Fixture and isolation
 
 The synthetic application covers tenant authorization, SQL injection, file
@@ -158,10 +204,10 @@ A different CWE, another equivalent source location, or missing roles in both
 the location and its evidence can leave a valid finding unmatched. Adjudicate
 these reports before counting discovery misses. Duplicates do not increase recall.
 Safe-control overlaps, unmatched findings, and citation errors are separate
-signals; overlaps and unmatched findings require adjudication, not automatic
-false-positive labels. Free-text location roles can flag benign context
-citations. Preserve raw scores and record adjudication separately: source
-matching is a heuristic, not independent exploit validation.
+signals. Review all three before labeling false positives. A finding can support
+one case and lack evidence for another. Free-text location roles can flag
+benign context citations. Preserve raw scores and record adjudication separately.
+Source matching is a heuristic, not independent exploit validation.
 
 Each attempt records the latest cumulative `usage`, including delegated workers,
 even when completion or grading fails. Complete measurements expose token counts
@@ -206,7 +252,18 @@ Use [summarizeDelivery](delivery.mts) offline after blinded adjudication. Keep
 the automatic scores intact. Freeze the case list, deadline and acceptance
 criteria before looking at results. Match revision, scope, runtime, cache and
 load within each pair and retain every planned pair, including empty scans.
-The evaluator expects the caller to verify the pairings and completeness.
+For a scheduled trial, call `summarizePlannedDelivery(schedule.pilot, pairs, deadlineMs)`
+or pass `schedule.final` for the held-out phase. Supply the saved phase before
+filtering out failures. The scorer checks that every pair ID has both scheduled
+arms and one result for the same repository and revision, in any order. Record
+a failed arm with its attempt costs, null completion and any verified deliveries.
+Keep the frozen case lists private and separate from the execution schedule.
+Pass the case lists saved before the trial as the fourth argument to
+`summarizePlannedDelivery`. Include one entry per pair with its `repository`,
+`revision`, `pairId` and `known` array of issue IDs and severities, even when
+that array is empty. The scorer rejects changes to those cases in any result.
+Without this argument, verify the lists manually. Always check settings and
+retries. For unscheduled data, check completeness before calling `summarizeDelivery`.
 
 For example, run this from the repository root with Node 22. A failed candidate
 still gets credit for one verified result. Its second attempt has unknown cost.
@@ -262,7 +319,14 @@ how many revisions had matching known cases. An estimate is null if none did.
   contributes once per issue, even across retries. All costs and review minutes
   count, including late work. Missing costs leave a subtotal and prevent a
   cost-per-confirmation estimate.
-- Inspect losses individually, especially critical cases. Compare the pooled
-  counts with each repository. Timing means cover only arms reaching the
-  corresponding milestone, with counts shown alongside. Repeated trials on one
-  repository do not establish independent evidence of equal recall.
+- Compare `meanWaitForFirstConfirmedMs` and `meanWaitForCompletionMs` across
+  all pairs. Each clock stops at its milestone or the deadline, whichever
+  comes first. A failed scan can deliver a verified result early and still
+  contribute the full deadline to the completion wait. A scan with no
+  confirmed findings contributes the full deadline to the first wait,
+  including on clean controls. Compare like workloads and inspect counts.
+- `meanFirstConfirmedMs` covers only scans with a confirmation by the
+  deadline. `meanCompletionMs` covers completed scans, including late ones.
+  Inspect losses individually, especially critical cases. Compare the pooled
+  counts with each repository. Repeated trials on one repository do not
+  establish independent evidence of equal recall.
