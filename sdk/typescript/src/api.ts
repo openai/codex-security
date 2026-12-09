@@ -226,6 +226,7 @@ import {
 } from "./finding-workflow.js";
 import { reviewSqliteHome } from "./deduplication/codex-review.js";
 import {
+  deferredReviewCount,
   ScanResult,
   type RepositoryFinding,
   type TurnResultMetadata,
@@ -4847,14 +4848,14 @@ export class CodexSecurity {
       await active.journalStarted;
       const deferred =
         result instanceof ScanResult
-          ? result.review["deferredCount"]
+          ? deferredReviewCount(result.review)
           : undefined;
       await active.journal?.finish(
         "completed",
         result instanceof ScanResult
           ? {
               findingCount: result.findings.findings.length,
-              ...(safeInteger(deferred) ? { deferredCount: deferred } : {}),
+              ...(deferred !== undefined ? { deferredCount: deferred } : {}),
               artifactComplete: result.manifest.scan.status === "completed",
             }
           : telemetry?.command === "validate"
