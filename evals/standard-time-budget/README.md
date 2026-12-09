@@ -222,6 +222,11 @@ one case and lack evidence for another. Free-text location roles can flag
 benign context citations. Preserve raw scores and record adjudication separately.
 Source matching is a heuristic, not independent exploit validation.
 
+If a finding matches several positive cases, the report lists its index and
+the matching case IDs in `multiCaseFindings`. Each supported case counts toward
+raw recall. The grader withholds an automatic pass until a reviewer can tell
+whether the finding combines distinct issues or identifies one shared cause.
+
 Each attempt records the latest cumulative `usage`, including delegated workers,
 even when completion or grading fails. Complete measurements expose token counts
 directly. If coverage becomes `partial` or `unavailable`, `usage.coverage` and
