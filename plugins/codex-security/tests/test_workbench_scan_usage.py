@@ -606,6 +606,64 @@ def test_native_worker_usage_excludes_inherited_totals_and_survives_resume(
     assert usage.warnings == set()
 
 
+@pytest.mark.parametrize("snapshot", [(150, 15, 30), (50, 5, 10)])
+def test_native_receipt_baselines_a_later_snapshot_or_reset(measure, snapshot):
+    first = _response_event(
+        START, "scan-parent", "r1", 100, 10, turn_id="first", cached_input_tokens=20
+    )
+    inputs, outputs, reads = snapshot
+    usage = measure(
+        _task(START, "task_started", "first"),
+        first,
+        first,
+        _task(START, "task_complete", "first"),
+        _task(START, "task_started", "second"),
+        _token_event(START, inputs, outputs, cached_input_tokens=reads),
+        _task(START, "task_complete", "second"),
+    )
+    assert usage.tokens == _counts(150, 30, 15)
+    assert not usage.warnings
+
+
+@pytest.mark.parametrize("snapshot_first", [False, True])
+def test_snapshot_reset_during_native_turn_starts_a_new_baseline(measure, snapshot_first):
+    receipt = _response_event(START, "scan-parent", "r1", 20, 2, turn_id="first")
+    reset = _token_event(START, 20, 2)
+    usage = measure(
+        _token_event(START - timedelta(seconds=1), 100, 10),
+        _task(START, "task_started", "first"),
+        *([reset, receipt] if snapshot_first else [receipt, reset]),
+        _task(START, "task_complete", "first"),
+        _task(START, "task_started", "second"),
+        _token_event(START, 150, 15),
+        _task(START, "task_complete", "second"),
+    )
+    assert usage.tokens == _counts(150, 0, 15)
+    assert not usage.warnings
+
+
+def test_worker_baseline_includes_inherited_counts_and_only_new_receipts(scan_usage, tmp_path):
+    worker = _rollout(
+        tmp_path,
+        "scan-worker",
+        [
+            _response_event(START, "scan-worker", "one", 20, 2),
+            _token_event(START, 1020, 102),
+            _response_event(START, "scan-worker", "two", 30, 3, turn_usage=(50, 5)),
+            _task(START, "task_complete", "turn-scan-worker"),
+            _task(START, "task_started", "legacy"),
+            _token_event(START, 1060, 106),
+        ],
+        parent_thread_id="scan-parent",
+        copied_events=[_token_event(START, 1000, 100)],
+    )
+    usage = _measure_rollout(
+        scan_usage, worker, START, START, thread_id="scan-worker", parent_id="scan-parent"
+    )
+    assert usage.tokens == _counts(60, 0, 6)
+    assert not usage.warnings
+
+
 @pytest.mark.parametrize(("cumulative", "gap"), [(150, False), (151, True)])
 def test_native_usage_only_marks_receipt_gaps_inside_scan_window(measure, cumulative, gap):
     usage = measure(
