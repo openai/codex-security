@@ -217,6 +217,7 @@ import {
   classifyScanDirectorySeverityInternal,
 } from "./classify-scan-severity.js";
 import {
+  latestCompletedScanId,
   resolveCompletedScan,
   resolveWorkflowScan,
   type SavedScan,
@@ -9736,7 +9737,7 @@ async function saveForRemediation(
 
 async function selectSavedFindings(
   identifiers: readonly string[],
-  requestedScanId: string | undefined,
+  scanId: string | undefined,
   severity: FailureSeverity | undefined,
   dependencies: CliDependencies,
   purpose?: "validation",
@@ -9747,21 +9748,11 @@ async function selectSavedFindings(
     );
   }
 
-  let scanId = requestedScanId;
-  if (scanId === "latest") {
-    const repository = resolve(dependencies.currentDirectory());
-    const history = await dependencies.runWorkbench(
-      workbenchArgs("list-scans", { repository, status: "complete" }),
+  if (scanId === "latest")
+    scanId = await latestCompletedScanId(
+      dependencies,
+      "No saved scan was found for this repository.",
     );
-    const latest = (history["scans"] as { scanId?: string }[] | undefined)?.[0]
-      ?.scanId;
-    if (typeof latest !== "string") {
-      throw new CodexSecurityError(
-        "No saved scan was found for this repository.",
-      );
-    }
-    scanId = latest;
-  }
 
   if (scanId === undefined) {
     const remaining = new Set(identifiers);
