@@ -15,7 +15,10 @@ import {
   setCodexSecurityCredentialLogout,
   writeCredentialHomeConfig,
 } from "../src/runtime.js";
-import { copyCompletedScanFixture } from "./plugin-root.js";
+import {
+  copyCompletedScanFixture,
+  type CompletedScanExample,
+} from "./plugin-root.js";
 import {
   login,
   csvHeader,
@@ -61,29 +64,22 @@ async function credentialFixture(homeName = "home") {
   };
 }
 
-async function fixture(homeName?: string) {
+async function fixture(homeName?: string, example?: CompletedScanExample) {
   const credentials = await credentialFixture(homeName);
   const scan = join(credentials.root, "scan");
-  await copyCompletedScanFixture(scan);
+  await copyCompletedScanFixture(scan, example);
   if (process.platform !== "win32") await chmod(scan, 0o700);
   return { ...credentials, scan };
 }
 
 async function inlineFixture(overrides: Record<string, unknown>) {
-  const { scan, environment } = await fixture();
+  const { scan, environment } = await fixture(undefined, "completed-scan");
   const path = join(scan, "scan-manifest.json");
   const manifest = JSON.parse(await readFile(path, "utf8"));
-  delete manifest.scan.coverageRef;
-  delete manifest.scan.sealedAt;
-  manifest.scan.artifacts = manifest.scan.artifacts.filter(
-    (entry: { path: string }) => entry.path !== "coverage.json",
-  );
   Object.assign(manifest.scan, {
-    mode: "repository",
     review: { excludedPaths: ["generated/**"] },
     ...overrides,
   });
-  await rm(join(scan, "coverage.json"));
   await writeFile(path, JSON.stringify(manifest));
   return { scan, environment, metadata: manifest.scan };
 }
@@ -207,6 +203,42 @@ describe("Cloud publication", () => {
       },
     });
   });
+
+  test.each(["lost response", "HTTP error", "invalid receipt"])(
+    "identifies the CSV upload after failure (%s) and replays it only on request",
+    async (failure) => {
+      const path = await csvFixture();
+      const { environment } = await credentialFixture();
+      const bodies: string[] = [];
+      const cause = new Error("connection reset");
+      const fetch = async (_url: string, options: RequestInit) => {
+        bodies.push(String(options.body));
+        if (bodies.length > 1) return receiptResponse();
+        if (failure === "lost response") throw cause;
+        if (failure === "HTTP error")
+          return new Response(null, { status: 503 });
+        return Response.json({});
+      };
+
+      const upload = publishFindingsCsvToCloud(path, { environment, fetch });
+      await expect(upload).rejects.toThrow(VERSION);
+      if (failure === "lost response") {
+        await expect(upload).rejects.toThrow("not confirmed");
+        await expect(upload).rejects.toMatchObject({ cause });
+      }
+      expect(bodies).toHaveLength(1);
+      const original = bodies[0]!;
+      const scanId = JSON.parse(original).scan.id;
+      await expect(upload).rejects.toThrow(scanId);
+
+      const retry = await publishFindingsCsvToCloud(path, {
+        environment,
+        fetch,
+      });
+      expect(retry.scanId).toBe(scanId);
+      expect(bodies).toEqual([original, original]);
+    },
+  );
 
   test("decodes escaped Deep CSV cells and preserves source triage", async () => {
     const header = csvHeader.replace("title,", "candidate_id,title,");
