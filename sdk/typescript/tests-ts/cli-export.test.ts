@@ -90,17 +90,22 @@ describe("CLI", () => {
     const deps = dependencies();
     deps.createSecurity = mustNotInitializeCodex;
     deps.exportFindings = runArtifactExport;
-    const scan = await copyCompletedScan(root);
-    const cli = createCliTest(main);
-    expect(
-      await cli.runCli(
-        ["export", scan, "--output", "-", "--export-format", "csv"],
-        deps,
-      ),
-    ).toBe(0);
-    expect(cli.stdout.text()).toStartWith("occurrence_id,finding_id,");
-    expect(cli.stdout.text()).toContain("src/extract.py");
-    expect(cli.stderr.text()).toBe("");
+    const scan = join(PLUGIN_ROOT, "examples", "completed-scan");
+    for (const [format, expected] of [
+      ["csv", /^occurrence_id,finding_id,/],
+      ["html", /^<!DOCTYPE html>.*omits details of deferred review/s],
+    ] as const) {
+      const cli = createCliTest(main);
+      expect(
+        await cli.runCli(
+          ["export", scan, "--output", "-", "--export-format", format],
+          deps,
+        ),
+      ).toBe(0);
+      expect(cli.stdout.text()).toMatch(expected);
+      expect(cli.stdout.text()).toContain("src/extract.py");
+      expect(cli.stderr.text()).toBe("");
+    }
     const failure = dependencies();
     failure.exportFindings = async () => {
       throw new Error("EACCES: synthetic export denied");
@@ -432,6 +437,10 @@ describe("CLI", () => {
       [
         ["saved", "--artifact", "threat-model", "--output", "-", "--json"],
         "Markdown stdout cannot",
+      ],
+      [
+        ["saved", "--export-format", "html", "--output", "-", "--json"],
+        "HTML stdout cannot",
       ],
     ] as const) {
       const stderr = captureCli(main, "stderr");

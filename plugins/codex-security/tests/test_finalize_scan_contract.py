@@ -145,8 +145,8 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
                     FINALIZER.open_scan_local_file_descriptor(source_root, name, "artifact")
 
     def run_finalizer(
-        self, *args: str, cwd: Path | None = None
-    ) -> subprocess.CompletedProcess[str]:
+        self, *args: str, cwd: Path | None = None, text: bool = True
+    ) -> subprocess.CompletedProcess:
         return subprocess.run(
             [
                 sys.executable,
@@ -156,7 +156,7 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
                 *args,
             ],
             capture_output=True,
-            text=True,
+            text=text,
             check=False,
             cwd=cwd,
         )
@@ -656,10 +656,9 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         self.assertFalse(sarif_path.parent.exists())
         self.assertEqual(canonical, self.scan_file_bytes(*canonical))
 
-    def test_export_entrypoint_writes_json_csv_and_sarif_without_mutating_a_sealed_scan(
-        self,
-    ) -> None:
+    def test_findings_exports_preserve_the_seal(self) -> None:
         self.finding["title"] = "=Unsafe archive extraction"
+        self.finding["summary"] = "<script>alert(1)</script>"
         self.finding["locations"] = [
             {"path": "src/support.py", "startLine": 4, "role": "supporting_evidence"},
             {"path": "src/extract.py", "startLine": 41, "endLine": 44, "role": "root_control"},
@@ -668,24 +667,20 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         self.write_sealed_scan()
         canonical = self.scan_file_bytes(*CANONICAL_FILES, "report.md")
 
-        for export_format in ("json", "csv", "sarif"):
+        for export_format in ("json", "csv", "html", "sarif"):
             with self.subTest(export_format=export_format):
-                result = subprocess.run(
-                    [
-                        sys.executable,
-                        str(Path(FINALIZER.__file__)),
-                        "--scan-dir",
-                        str(self.scan_dir),
-                        "--export-format",
-                        export_format,
-                    ],
-                    capture_output=True,
-                    check=False,
-                )
-
+                result = self.run_finalizer("--export-format", export_format, text=False)
                 self.assertEqual(result.returncode, 0, result.stderr.decode())
                 if export_format == "json":
                     self.assertEqual(result.stdout, canonical["findings.json"])
+                elif export_format == "html":
+                    html = result.stdout.decode()
+                    self.assertIn("<title>example/repo · deadbeef", html)
+                    self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", html)
+                    self.assertNotIn("<script>", html)
+                    self.assertLess(
+                        html.index("src/extract.py:41-44"), html.index("src/support.py:4")
+                    )
                 elif export_format == "csv":
                     reader = csv.DictReader(io.StringIO(result.stdout.decode(), newline=""))
                     self.assertEqual(
@@ -720,10 +715,7 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
                     self.assertIn(self.finding["remediation"], rule["help"]["markdown"])
                     self.assertEqual(rule["properties"]["security-severity"], "8.1")
                     self.assertIn("external/cwe/cwe-022", rule["properties"]["tags"])
-                self.assertEqual(
-                    canonical,
-                    self.scan_file_bytes(*canonical),
-                )
+                self.assertEqual(canonical, self.scan_file_bytes(*canonical))
 
     @pytest.mark.cross_platform
     def test_informational_report_note_preserves_sealed_findings_and_exports(self) -> None:
@@ -746,6 +738,9 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
             )
         )
         self.assertEqual([row["severity"] for row in rows], ["informational"])
+        self.assertIn(
+            self.finding["title"].encode(), FINALIZER.build_findings_export(self.scan_dir, "html")
+        )
 
         report_path.write_text("stale report", encoding="utf-8")
         FINALIZER.finalize_scan(self.scan_dir)
@@ -813,7 +808,7 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
 
     def test_exports_reject_unsealed_and_tampered_scans(self) -> None:
         self.write_scan()
-        for export_format in ("json", "csv"):
+        for export_format in ("json", "csv", "html"):
             with self.subTest(export_format=export_format, state="unsealed"):
                 with self.assertRaisesRegex(
                     FINALIZER.ContractError,
@@ -830,7 +825,7 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         FINALIZER.finalize_scan(self.scan_dir)
         sarif_path.unlink()
         self.write_json("findings.json", {"changed": True})
-        for export_format in ("json", "csv"):
+        for export_format in ("json", "csv", "html"):
             with self.subTest(export_format=export_format, state="tampered"):
                 with self.assertRaisesRegex(FINALIZER.ContractError, "sealed artifact changed"):
                     FINALIZER.build_findings_export(self.scan_dir, export_format)
@@ -883,6 +878,24 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         self.assertEqual(raised.exception.code, 2)
         self.assertIn(str(diagnostic), stderr.getvalue())
         self.assertNotIn("Traceback", stderr.getvalue())
+
+    def test_empty_html_export_conveys_interrupted_review(self) -> None:
+        self.findings["findings"] = []
+        self.coverage["deferred"] = [
+            {"id": name, "reason": "Pending.", "paths": [name + ".py"]} for name in ("a&b", "c")
+        ]
+        self.manifest["scan"]["warnings"] = ["Source unavailable."]
+        self.write_scan()
+        FINALIZER.finalize_scan(
+            self.scan_dir,
+            completion_binding={**self.completion_binding(), "status": "interrupted"},
+        )
+
+        html = FINALIZER.build_findings_export(self.scan_dir, "html")
+        self.assertIn(b"a&amp;b.py: Pending.", html)
+        self.assertIn(b"c.py: Pending.", html)
+        self.assertIn(b"Source unavailable.", html)
+        self.assertIn(b"No vulnerability conclusion can be drawn.", html)
 
     def test_malformed_remote_is_a_contract_error(self) -> None:
         self.manifest["scan"]["target"]["remote"] = "https://[invalid"
