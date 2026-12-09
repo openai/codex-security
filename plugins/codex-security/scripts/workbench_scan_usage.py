@@ -172,16 +172,7 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
         priced_tokens = cost["inputTokens"] + cost["outputTokens"]
         # A late cache breakdown can change the price without adding tokens.
         if usage["totalTokens"] > priced_tokens or (
-            usage["totalTokens"] == priced_tokens
-            and any(
-                usage[field] != cost[field]
-                for field in (
-                    "inputTokens",
-                    "outputTokens",
-                    "cachedInputTokens",
-                    "cacheWriteInputTokens",
-                )
-            )
+            usage["totalTokens"] == priced_tokens and not _cost_matches_usage(cost, usage)
         ):
             warnings.add(cost_warning)
         if warnings != set(usage.get("warnings", [])):
@@ -202,6 +193,13 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
             "accountRateLimits": list(rate_limits.values()),
         }
     return merged
+
+
+def _cost_matches_usage(cost: Mapping[str, Any], usage: Mapping[str, Any]) -> bool:
+    fields = ["inputTokens", "outputTokens", "cachedInputTokens"]
+    if usage.get("cacheWriteInputTokensReported") is not False:
+        fields.append("cacheWriteInputTokens")
+    return all(usage.get(field) == cost[field] for field in fields)
 
 
 def _merge_usage_coverage(previous: dict[str, Any], observed: dict[str, Any]) -> dict[str, Any]:

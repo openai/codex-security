@@ -1728,6 +1728,17 @@ def test_corrected_cache_counts_invalidate_a_saved_price(scan, cached, writes) -
     assert "cost_estimate_covers_earlier_usage" not in updated["usage"].get("warnings", [])
 
 
+@pytest.mark.parametrize("writes", [None, 0])
+def test_only_reported_cache_writes_can_invalidate_a_price(scan, writes) -> None:
+    cost = scan_cost("fixture-model", input_tokens=40, cache_write=10, output_tokens=5, usd=0.012)
+    scan.fail("--cost-json", json.dumps(cost))
+    scan.write_parent_rollout([_token_event(scan.started_at, 40, 5, writes=writes)])
+
+    usage = scan.fail()["scan"]["usage"]
+    stale = "cost_estimate_covers_earlier_usage" in usage.get("warnings", [])
+    assert stale is (writes is not None)
+
+
 def test_failed_scan_reconciles_runtime_subtotals_without_double_counting(scan) -> None:
     runtime = {
         "coverage": "partial",
