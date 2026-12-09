@@ -156,7 +156,7 @@ for that scan. The SDK also returns them when resuming older saved workflows.
 Dedupe saves the group associations separately from the original findings and
 scan artifacts before returning success.
 
-If a model refuses a review, the result uses `completed_with_refusals` and adds
+Model and policy refusals yield `completed_with_refusals` and a list of
 `refusals`. Each entry contains `decision: "NO_DECISION"`, `stage`, `model`,
 `findingIds`, and `reason`. Screening entries list the anchor first, then its
 candidates. Refused pairs stay separate, including through indirect groups;
