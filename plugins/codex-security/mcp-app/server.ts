@@ -2074,7 +2074,10 @@ function wholeTargetScope(
   targetPath: string | undefined,
 ): boolean {
   if (scope === undefined || scope === ".") return true;
-  return Boolean(targetPath && resolve(scope) === resolve(targetPath));
+  // A relative scope is inside the target, as in the workbench.
+  return Boolean(
+    targetPath && resolve(targetPath, scope) === resolve(targetPath),
+  );
 }
 
 function openWorkspaceResult(workspace: WorkspaceState) {
