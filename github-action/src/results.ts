@@ -166,8 +166,7 @@ export async function analyzeResults(options: ResultOptions): Promise<ScanResult
   for (const finding of result.findings) result.counts[finding.severity] += 1;
   const usage = value.turn?.usage;
   if (usage != null) {
-    const {input_tokens, output_tokens} = usage;
-    const cached_input_tokens = usage.cached_input_tokens ?? 0;
+    const {input_tokens, cached_input_tokens, output_tokens} = usage;
     if ([input_tokens, cached_input_tokens, output_tokens].every(count => Number.isSafeInteger(count) && count >= 0) &&
         cached_input_tokens <= input_tokens) {
       result.usage = {input_tokens, cached_input_tokens, output_tokens};

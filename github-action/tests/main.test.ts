@@ -217,7 +217,7 @@ test('scheduled complete report-only scan succeeds', async (t) => {
   process.env.INPUT_FOO = 'unrelated workflow value';
   app.setInput('effort', 'medium');
   app.configure({scanResult: value => {
-    value.turn = {usage: {input_tokens: 1200, output_tokens: 50}};
+    value.turn = {usage: {input_tokens: 1200, cached_input_tokens: 0, output_tokens: 50}};
   }});
   const result = await app.run();
   assertProvider(result.args, 'openai', 'api-key');

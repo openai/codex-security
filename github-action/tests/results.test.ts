@@ -44,6 +44,8 @@ test('unusable token counts do not replace an independent estimate', async t => 
   for (const usage of [
     {output_tokens: 2},
     {input_tokens: 4, output_tokens: -1},
+    {input_tokens: 4, output_tokens: 2},
+    {input_tokens: 4, output_tokens: 2, cached_input_tokens: null},
     {input_tokens: 4, output_tokens: 2, cached_input_tokens: 5},
     {input_tokens: 4, output_tokens: 2, cached_input_tokens: '1'},
   ]) {
