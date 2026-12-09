@@ -749,6 +749,7 @@ def list_unmatched_scan_pairs(
         batches.append(
             {
                 "afterScanId": after["id"],
+                "supportsBatchSave": True,
                 **({} if compact else {"afterFindings": matching_findings[after["id"]]}),
                 "beforeScans": [
                     {
@@ -1016,19 +1017,6 @@ def save_scan_comparison(
     require_scan: Callable[[sqlite3.Connection, str], sqlite3.Row],
     read_coverage: Callable[[sqlite3.Row], dict[str, Any]],
 ) -> dict[str, Any]:
-    before = require_scan(connection, args.before_scan_id)
-    after = require_scan(connection, args.after_scan_id)
-    if before["id"] == after["id"]:
-        raise SystemExit("Select two different scans to compare.")
-    if before["status"] != "complete" or after["status"] != "complete":
-        raise SystemExit("Only completed scans can be compared.")
-    if not _same_repository(connection, before, after):
-        raise SystemExit("Semantic scan comparisons require the same repository target.")
-    read_coverage(after)
-    allowed = {
-        "before": set(_scan_findings(connection, before["id"])),
-        "after": set(_scan_findings(connection, after["id"])),
-    }
     matches_json = (
         sys.stdin.read() if getattr(args, "matches_json_stdin", False) else args.matches_json
     )
@@ -1036,6 +1024,44 @@ def save_scan_comparison(
         payload = json.loads(matches_json)
     except (TypeError, ValueError) as exc:
         raise SystemExit("Scan comparison matches must be a valid JSON object.") from exc
+    batch = isinstance(payload, dict) and set(payload) == {"comparisons"}
+    if batch:
+        comparisons = payload["comparisons"]
+        if not isinstance(comparisons, dict) or args.before_scan_id not in comparisons:
+            raise SystemExit("Expected comparisons including the selected scan.")
+    else:
+        comparisons = {args.before_scan_id: payload}
+
+    after = require_scan(connection, args.after_scan_id)
+    if after["status"] != "complete":
+        raise SystemExit("Only completed scans can be compared.")
+    read_coverage(after)
+    after_ids = set(_scan_findings(connection, after["id"]))
+    timestamp = now()
+    with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        for scan_id, comparison in comparisons.items():
+            before = require_scan(connection, scan_id)
+            if batch and scan_id != before["id"]:
+                raise SystemExit("Use full scan IDs for batched comparisons.")
+            if before["id"] == after["id"]:
+                raise SystemExit("Select two different scans to compare.")
+            if before["status"] != "complete":
+                raise SystemExit("Only completed scans can be compared.")
+            if not _same_repository(connection, before, after):
+                raise SystemExit("Semantic scan comparisons require the same repository target.")
+            allowed = {
+                "before": set(_scan_findings(connection, before["id"])),
+                "after": after_ids,
+            }
+            _validate_comparison(comparison, allowed)
+            _replace_comparison(connection, before, after, comparison, timestamp)
+    if batch:
+        return {"saved": len(comparisons)}
+    return compare_scans(connection, args, require_scan=require_scan, read_coverage=read_coverage)
+
+
+def _validate_comparison(payload: Any, allowed: dict[str, set[str]]) -> None:
     if (
         not isinstance(payload, dict)
         or not {"matches", "uncertain"}.issubset(payload)
@@ -1099,43 +1125,48 @@ def save_scan_comparison(
         ):
             raise SystemExit("Related scan comparison findings must identify distinct findings.")
         related_pairs.add(pair)
-    timestamp = now()
-    with connection:
-        connection.execute("BEGIN IMMEDIATE")
-        connection.execute(
-            "DELETE FROM scan_comparisons "
-            "WHERE (before_scan_id = ? AND after_scan_id = ?) "
-            "OR (before_scan_id = ? AND after_scan_id = ?)",
-            (before["id"], after["id"], after["id"], before["id"]),
-        )
-        connection.execute(
-            """
-            INSERT INTO scan_comparisons (
-                before_scan_id, after_scan_id, result_json, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?)
-            """,
-            (
-                before["id"],
-                after["id"],
-                json.dumps(payload, allow_nan=False, sort_keys=True),
-                timestamp,
-                timestamp,
-            ),
-        )
-        connection.executemany(
-            """
-            INSERT INTO scan_comparison_matches (
-                before_scan_id, after_scan_id, before_occurrence_id, after_occurrence_id, reason
-            ) VALUES (?, ?, ?, ?, ?)
-            """,
-            (
-                (before["id"], after["id"], previous, current, match["reason"])
-                for match in payload["matches"]
-                for previous in match["beforeOccurrenceIds"]
-                for current in match["afterOccurrenceIds"]
-            ),
-        )
-    return compare_scans(connection, args, require_scan=require_scan, read_coverage=read_coverage)
+
+
+def _replace_comparison(
+    connection: sqlite3.Connection,
+    before: sqlite3.Row,
+    after: sqlite3.Row,
+    payload: dict[str, Any],
+    timestamp: str,
+) -> None:
+    connection.execute(
+        "DELETE FROM scan_comparisons "
+        "WHERE (before_scan_id = ? AND after_scan_id = ?) "
+        "OR (before_scan_id = ? AND after_scan_id = ?)",
+        (before["id"], after["id"], after["id"], before["id"]),
+    )
+    connection.execute(
+        """
+        INSERT INTO scan_comparisons (
+            before_scan_id, after_scan_id, result_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?)
+        """,
+        (
+            before["id"],
+            after["id"],
+            json.dumps(payload, allow_nan=False, sort_keys=True),
+            timestamp,
+            timestamp,
+        ),
+    )
+    connection.executemany(
+        """
+        INSERT INTO scan_comparison_matches (
+            before_scan_id, after_scan_id, before_occurrence_id, after_occurrence_id, reason
+        ) VALUES (?, ?, ?, ?, ?)
+        """,
+        (
+            (before["id"], after["id"], previous, current, match["reason"])
+            for match in payload["matches"]
+            for previous in match["beforeOccurrenceIds"]
+            for current in match["afterOccurrenceIds"]
+        ),
+    )
 
 
 def _valid_finding_pair(value: Any) -> bool:
