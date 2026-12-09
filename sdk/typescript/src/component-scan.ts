@@ -590,13 +590,13 @@ function renderReport(
     "## Components",
     "",
     ...receipts.map((receipt) => {
+      const modelLink = receipt.threatModelPath
+        ? ` · [Threat model](./${receipt.id}/${relative(receipt.outputDir, receipt.threatModelPath).split(sep).join("/")})`
+        : "";
       const deferred =
         receipt.deferredCount === undefined
           ? ""
           : ` ${formatItemCount(receipt.deferredCount, "deferred review item")}.`;
-      const modelLink = receipt.threatModelPath
-        ? ` · [Threat model](./${receipt.id}/${relative(receipt.outputDir, receipt.threatModelPath).split(sep).join("/")})`
-        : "";
       return `- ${JSON.stringify(receipt.name)}: ${receipt.status}.${deferred} [Scan files](./${receipt.id}/)${modelLink}${receipt.error ? ` — ${receipt.error}` : ""}`;
     }),
     "",
