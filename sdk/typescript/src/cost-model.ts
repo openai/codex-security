@@ -1,7 +1,8 @@
 import { vertexModelPricing } from "./vertex-pricing.js";
 import { bedrockModelPricing } from "./bedrock-pricing.js";
 import { isRecord } from "./record.js";
-import { isSafeNonNegativeInteger } from "./value.js";
+import { normalizeTokenUsage, type ScanTokenUsage } from "./token-usage.js";
+export type { ScanTokenUsage } from "./token-usage.js";
 
 export type ScanPricingContext =
   | { provider: "amazon-bedrock"; region: string | null }
@@ -42,16 +43,6 @@ type ModelPricing = readonly [
   cacheWriteInput: number,
   output: number,
 ];
-
-export interface ScanTokenUsage {
-  input_tokens: number;
-  cached_input_tokens: number;
-  cache_write_input_tokens: number;
-  cache_write_input_tokens_reported?: boolean;
-  output_tokens: number;
-  reasoning_output_tokens: number;
-  total_tokens: number;
-}
 
 // Direct Standard rates in nanodollars per token. Omit the long-context
 // rate when there is no verified upper estimate for a model.
@@ -132,48 +123,10 @@ function usdPerMillionTokens(pricing: ModelPricing, unitsPerUsd: number) {
 }
 
 export function tokenUsage(value: unknown): ScanTokenUsage | null {
-  if (!isRecord(value)) return null;
-  const input = value["input_tokens"];
-  const cached = value["cached_input_tokens"] ?? 0;
-  const canonicalCacheWrite = value["cache_write_input_tokens"];
-  const legacyCacheWrite = value["cache_write_tokens"];
-  const cacheWrite =
-    canonicalCacheWrite === 0 &&
-    isSafeNonNegativeInteger(input) &&
-    isSafeNonNegativeInteger(cached) &&
-    isSafeNonNegativeInteger(legacyCacheWrite) &&
-    legacyCacheWrite > 0 &&
-    cached + legacyCacheWrite <= input
-      ? legacyCacheWrite
-      : (canonicalCacheWrite ?? legacyCacheWrite ?? 0);
-  const output = value["output_tokens"];
-  const reasoning = value["reasoning_output_tokens"] ?? 0;
-  if (
-    !isSafeNonNegativeInteger(input) ||
-    !isSafeNonNegativeInteger(cached) ||
-    !isSafeNonNegativeInteger(cacheWrite) ||
-    !isSafeNonNegativeInteger(output) ||
-    !isSafeNonNegativeInteger(reasoning) ||
-    cached + cacheWrite > input ||
-    reasoning > output
-  ) {
-    return null;
-  }
-  return {
-    input_tokens: input,
-    cached_input_tokens: cached,
-    cache_write_input_tokens: cacheWrite,
-    ...(value["cache_write_input_tokens_reported"] === false ||
-    (canonicalCacheWrite == null && legacyCacheWrite == null)
-      ? { cache_write_input_tokens_reported: false }
-      : {}),
-    output_tokens: output,
-    reasoning_output_tokens: reasoning,
-    total_tokens: input + output,
-  };
+  return isRecord(value) ? normalizeTokenUsage(value) : null;
 }
 
-function providerModelPricing(
+export function providerModelPricing(
   model: string,
   context?: ScanPricingContext | string | null,
 ) {
@@ -263,7 +216,10 @@ export function estimateScanCost(
   };
 }
 
-export function formatTokenUsage(value: unknown): string | null {
+export function formatTokenUsage(
+  value: unknown,
+  totalLabel: "total" | "subtotal" = "total",
+): string | null {
   const usage = tokenUsage(value);
   if (usage === null) return null;
   const writes =
@@ -280,7 +236,7 @@ export function formatTokenUsage(value: unknown): string | null {
       [usage.cached_input_tokens, "cache reads"],
       [writes, "cache writes"],
       [usage.output_tokens, "output"],
-      [usage.total_tokens, "total"],
+      [usage.total_tokens, totalLabel],
     ] as const
   )
     .map(
@@ -305,8 +261,17 @@ export function formatScanCost(cost: Readonly<ScanCost>): string {
 }
 
 export function formatScanCosts(costs: readonly Readonly<ScanCost>[]): string {
+  const cacheWrites = costs.some(
+    (cost) => cost.cacheWriteInputTokensReported === false,
+  )
+    ? ", cache writes unknown"
+    : "";
   if (costs.some((cost) => cost.estimatedUsdRange === undefined)) {
-    return `${formatUsd(costs.reduce((sum, cost) => sum + cost.estimatedUsd, 0))} (legacy estimate, context unknown)`;
+    const baseline = costs.reduce((sum, cost) => sum + cost.estimatedUsd, 0);
+    const label = costs.some((cost) => cost.estimatedUsdRange !== undefined)
+      ? "includes legacy estimate, upper estimate unavailable"
+      : "legacy estimate, context unknown";
+    return `${formatUsd(baseline)} (${label}${cacheWrites})`;
   }
   const minimum = costs.reduce(
     (sum, cost) => sum + cost.estimatedUsdRange!.min,
@@ -315,11 +280,6 @@ export function formatScanCosts(costs: readonly Readonly<ScanCost>[]): string {
   const maximum = costs.some((cost) => cost.estimatedUsdRange!.max === null)
     ? null
     : costs.reduce((sum, cost) => sum + cost.estimatedUsdRange!.max!, 0);
-  const cacheWrites = costs.some(
-    (cost) => cost.cacheWriteInputTokensReported === false,
-  )
-    ? ", cache writes unknown"
-    : "";
   if (maximum === null) {
     return `at least ${formatUsd(minimum)} (standard, upper estimate unavailable${cacheWrites})`;
   }

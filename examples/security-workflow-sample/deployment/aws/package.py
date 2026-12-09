@@ -7,11 +7,8 @@ from zipfile import ZIP_DEFLATED, ZipFile
 ROOT = Path(__file__).resolve().parents[2]
 ARTIFACTS = {
     "order": {
-        "app/__init__.py": ROOT / "app/__init__.py",
-        "app/data.py": ROOT / "app/data.py",
-        "app/reports.py": ROOT / "app/reports.py",
-        "app/server.py": ROOT / "app/server.py",
-        "app/lambda_handler.py": ROOT / "app/lambda_handler.py",
+        f"app/{name}.py": ROOT / "app" / f"{name}.py"
+        for name in ("__init__", "data", "reports", "server", "lambda_handler")
     },
     "billing": {
         "service.py": ROOT / "deployment/services/billing/service.py",
