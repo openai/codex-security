@@ -874,8 +874,8 @@ codex-security scan . --validate -c codex-security.yaml
 ```
 
 To send findings from a completed scan, supply its scan ID and the selected
-occurrence IDs. Use `--scan latest` for the latest completed scan in the
-current directory. Omitting the IDs submits all open findings in that scan.
+occurrence IDs. `--scan latest` selects the repository's latest completed scan
+across linked worktrees. Omitting the IDs submits all open findings in that scan.
 
 Continuum receives titles, summaries, identifiers, severities, CWEs and code
 locations. Setting `scan.validation.continuum.include_local_validation` to
@@ -3051,9 +3051,12 @@ candidates.
 
 ### Patch existing findings
 
-`--scan latest` uses the current repository's latest completed scan. Patching
-supports JSON for saved findings, literal text, and files. Each finding gets a
-saved Codex desktop task. `--model` and `--effort` control the model.
+`patch --scan latest` and `verify-fix --scan latest` use the repository's latest
+completed scan across linked worktrees. `scans show latest` prefers the current
+worktree. To patch the scan you inspected, pass its ID with `--scan SCAN_ID`.
+
+Patching supports JSON for saved findings, literal text, and files. Each finding
+gets a saved Codex desktop task. `--model` and `--effort` control the model.
 Saved-scan patching and fix verification use the complete sealed finding evidence
 and exclude findings that are currently closed in triage.
 
