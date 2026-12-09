@@ -57,6 +57,17 @@ test("reject duplicate hours, repeated scans and invalid attempt costs", () => {
     () => compareHourlySpend([busy, { ...busy, hourId: "second" }]),
     /distinct/,
   );
+  assert.throws(
+    () => compareHourlySpend([busy, { ...idle, hourId: "first " }]),
+    /whitespace/,
+  );
+  assert.throws(
+    () =>
+      compareHourlySpend([
+        { ...idle, baseline: [{ scanId: " a", costsUsd: [1] }] },
+      ]),
+    /whitespace/,
+  );
   for (const costsUsd of [[], [-1], [NaN], [Infinity]]) {
     assert.throws(
       () =>

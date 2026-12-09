@@ -32,6 +32,12 @@ minutes are accepted. Production deadline validation runs before either arm
 starts. Ctrl+C saves the interrupted attempt, stops future arms, and waits for
 child processes before cleaning temporary state.
 
+To compare spend per hour and per scan, call
+[`compareHourlySpend`](hourly-spend.mts) with matched hours from the scheduler’s
+start log. Include idle hours and assign each scan and its retry charges to the
+hour of its first start. Reconcile charges with billing records and use `null`
+for missing amounts.
+
 ## Fixture and isolation
 
 The synthetic application covers tenant authorization, SQL injection, file
