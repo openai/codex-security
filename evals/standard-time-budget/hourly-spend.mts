@@ -1,6 +1,6 @@
 interface Scan {
   scanId: string;
-  costsUsd: (number | null)[];
+  costsUsd: (number | null | { partialUsd: number })[];
 }
 
 interface Hour {
@@ -27,10 +27,17 @@ function summarize(scans: Scan[], hours: number) {
     if (!costsUsd.length) throw new Error("Missing attempt costs");
     for (const cost of costsUsd) {
       attempts++;
-      if (cost === null) missingCosts++;
-      else if (!Number.isFinite(cost) || cost < 0) {
-        throw new Error("Expected a nonnegative cost or null");
-      } else knownUsd += cost;
+      if (cost === null) {
+        missingCosts++;
+        continue;
+      }
+      const partial = typeof cost === "object";
+      const amount = partial ? cost.partialUsd : cost;
+      if (!Number.isFinite(amount) || amount < 0) {
+        throw new Error("Expected a finite nonnegative cost or null");
+      }
+      if (partial) missingCosts++;
+      knownUsd += amount;
     }
   }
   return {
@@ -47,8 +54,10 @@ function summarize(scans: Scan[], hours: number) {
 /**
  * Supply every matched hour, including [] for an observed idle arm.
  * Charge each scan and all its retries to the hour of its first start.
- * Use null for each missing charge, including failures. If either schedule
- * has gaps in start records, recover those records before comparing costs.
+ * For each attempt, including failures, supply the full cost, null if unknown,
+ * or { partialUsd: 3 } if only $3 is known. Partial amounts count toward
+ * knownUsd and leave both cost rates unknown for that schedule.
+ * Recover any gaps in start records before comparing costs.
  * Different start counts can explain a change in spend even when individual
  * scans cost less. Matching counts alone cannot establish equivalent work.
  *

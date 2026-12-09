@@ -82,3 +82,39 @@ test("padding cannot count a matched hour or a scan twice", () => {
     /distinct/,
   );
 });
+
+test("a partly priced retry contributes its subtotal without adding an attempt", () => {
+  const { baseline, candidate } = compareHourlySpend([
+    {
+      ...busy,
+      baseline: [{ scanId: "a", costsUsd: [2, { partialUsd: 3 }] }],
+      candidate: [{ scanId: "b", costsUsd: [{ partialUsd: 0 }, null] }],
+    },
+    idle,
+  ]);
+  assert.deepEqual(baseline, {
+    starts: 1,
+    attempts: 2,
+    startsPerHour: 0.5,
+    knownUsd: 5,
+    missingCosts: 1,
+    usdPerStart: null,
+    usdPerHour: null,
+  });
+  assert.equal(candidate.attempts, 2);
+  assert.equal(candidate.missingCosts, 2);
+  assert.equal(candidate.knownUsd, 0);
+  assert.equal(candidate.usdPerHour, null);
+});
+
+test("partial charges must be finite and nonnegative", () => {
+  for (const partialUsd of [-1, NaN, Infinity]) {
+    assert.throws(
+      () =>
+        compareHourlySpend([
+          { ...idle, baseline: [{ scanId: "a", costsUsd: [{ partialUsd }] }] },
+        ]),
+      /cost/,
+    );
+  }
+});
