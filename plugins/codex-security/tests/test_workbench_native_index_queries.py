@@ -719,3 +719,46 @@ def test_repository_pages_sort_by_activity_instant(
             for i in range(3)
         ]
         assert [page["repositories"][0]["targetId"] for page in pages] == expected
+
+
+def test_scan_page_and_total_share_a_snapshot_during_rename(
+    workbench_api, indexed_collections, tmp_path
+):
+    source, _ = indexed_collections
+    path = tmp_path / "history.sqlite"
+    history = workbench_api["scan_history"]
+    args = query_args(query="new scan title", limit=1)
+    with closing(sqlite3.connect(path)) as reader, closing(sqlite3.connect(path)) as writer:
+        source.backup(reader)
+        reader.row_factory = sqlite3.Row
+        reader.execute("PRAGMA journal_mode = WAL")
+
+        def rename_before_page(sql):
+            if "ORDER BY" in sql:
+                with writer:
+                    writer.execute(
+                        "UPDATE scans SET name = 'new scan title' WHERE id = ?", (SCAN_IDS[0],)
+                    )
+
+        reader.set_trace_callback(rename_before_page)
+        page = history.list_scans(reader, args)
+        reader.set_trace_callback(None)
+        assert page["total"] == 0
+        assert page["scans"] == []
+        assert not reader.in_transaction
+        refreshed = history.list_scans(reader, args)
+        assert refreshed["total"] == 1
+        assert [scan["scanId"] for scan in refreshed["scans"]] == [SCAN_IDS[0]]
+
+
+def test_scan_page_preserves_the_callers_transaction(workbench_api, indexed_collections):
+    connection, _ = indexed_collections
+    connection.execute("UPDATE scans SET name = 'local edit'")
+    page = workbench_api["scan_history"].list_scans(connection, query_args(limit=1))
+    assert page["total"] == 3
+    assert connection.in_transaction
+    connection.rollback()
+    assert (
+        connection.execute("SELECT COUNT(*) FROM scans WHERE name = 'local edit'").fetchone()[0]
+        == 0
+    )
