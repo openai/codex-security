@@ -84,7 +84,7 @@ export function patchCredentialKind(
     /^(?:OCI_CLI_(?:CONFIG|KEY)_FILE|CX_CONFIG_FILE_PATH|DIGITALOCEAN_CONFIG|SENTRY_PROPERTIES)$/iu.test(
       name,
     ) ||
-    /^(?:BOTO_CONFIG|CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE|GOOGLE_APPLICATION_CREDENTIALS|GOOGLE_GHA_CREDS_PATH|AZURE_CLIENT_CERTIFICATE_PATH|DATABRICKS_(?:CONFIG_FILE|OIDC_TOKEN_FILEPATH)|TERRAFORM_CONFIG|TF_CLI_CONFIG_FILE|RCLONE_CONFIG)$/iu.test(
+    /^(?:BOTO_CONFIG|CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE|GOOGLE_APPLICATION_CREDENTIALS|GOOGLE_GHA_CREDS_PATH|(?:AZURE|ARM)_CLIENT_CERTIFICATE_PATH|DATABRICKS_CONFIG_FILE|TERRAFORM_CONFIG|TF_CLI_CONFIG_FILE|RCLONE_CONFIG)$/iu.test(
       name,
     ) ||
     /^(?:(?:PIP|UV)_CONFIG_FILE|(?:PIP|SSL|BUNDLE_SSL)_CLIENT_CERT|P?NPM_CONFIG_(?:USER|GLOBAL)CONFIG)$/iu.test(
@@ -102,7 +102,7 @@ export function patchCredentialKind(
     )
   )
     return "file";
-  const withoutFile = name.replace(/_FILE$/iu, "");
+  const withoutFile = name.replace(/_FILE(?:_?PATH)?$/iu, "");
   const base = withoutFile.replace(/_V\d+$/iu, "");
   // Require an authentication qualifier for plural tokens (e.g. AUTH_TOKENS)
   // so filters can still use settings such as MODEL_MAX_TOKENS.
@@ -118,7 +118,9 @@ export function patchCredentialKind(
       base,
     ) ||
     /(?:^|_)(?:ERLANG|RELEASE)_COOKIE$/iu.test(base) ||
-    /^AZURE_STORAGE_(?:KEY|CONNECTION_STRING)$/iu.test(base)
+    /^(?:AZURE_STORAGE_(?:KEY|CONNECTION_STRING)|ARM_CLIENT_CERTIFICATE)$/iu.test(
+      base,
+    )
   )
     return name === withoutFile ? "value" : "file";
   if (

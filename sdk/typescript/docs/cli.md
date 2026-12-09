@@ -3306,6 +3306,9 @@ Terraform protection covers `TF_CLI_CONFIG_FILE`, `TERRAFORM_CONFIG`, the
 standard CLI configuration and login files, and existing `*.tfrc` and
 `*.tfrc.json` fragments in the user's Terraform configuration directory.
 Git delegates also run with Terraform's `TF_TOKEN_*` variables removed.
+They drop AzureRM's `ARM_CLIENT_CERTIFICATE`. The rules protect files
+selected by `ARM_CLIENT_CERTIFICATE_PATH`, `ARM_CLIENT_SECRET_FILE_PATH`
+and `ARM_OIDC_TOKEN_FILE_PATH`.
 The model and Git delegates cannot read projected secrets under `/run/secrets`
 or `/var/run/secrets`, including Kubernetes service-account tokens after
 rotation. On Windows these paths use drive `C:`, and the rules include
