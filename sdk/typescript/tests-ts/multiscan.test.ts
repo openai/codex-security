@@ -597,6 +597,7 @@ second,${source.path},${source.revision}
       manifest.scan.mode = "repository";
       manifest.scan.review = { excludedPaths: [], deferredCount: 3 };
       await writeFile(path, JSON.stringify(manifest));
+      delete result.review["deferredCount"];
       return result;
     });
     const config = options(paths, client(run));
