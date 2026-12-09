@@ -7,6 +7,8 @@ const documentation =
   /^(?:README\.md|CONTRIBUTING\.md|CODE_OF_CONDUCT\.md|docs\/.*\.md|github-action\/README\.md|docker\/README\.md)$/;
 const ordinarySource =
   /^(?:sdk\/typescript\/src|plugins\/codex-security\/mcp-app\/(?:src|tests))\/.*\.ts$/;
+const nodeTest =
+  /^plugins\/codex-security\/mcp-app\/tests\/test_[^/]+_python_native\.ts$/;
 const pythonTest = /^plugins\/codex-security\/tests\/test_[^/]*\.py$/;
 const sdkTest = /^sdk\/typescript\/tests-ts\/.*\.m?ts$/;
 const actionFiles =
@@ -27,12 +29,13 @@ const packagedDocs = new Set(
 );
 const isDocumentation = (path) =>
   documentation.test(path) || packagedDocs.has(path);
+const isPluginTest = (path) => pythonTest.test(path) || nodeTest.test(path);
 const isSource = (path) => ordinarySource.test(path) || sdkTest.test(path);
 
 function scopeFor(paths, { event, baseChanged, modifiedOnly }) {
   if (event !== "pull_request" || baseChanged || !paths.length) return "full";
-  if (modifiedOnly && paths.every((path) => pythonTest.test(path)))
-    return "python-tests";
+  if (modifiedOnly && paths.every(isPluginTest)) return "python-tests";
+  if (paths.some((path) => nodeTest.test(path))) return "full";
   if (paths.every((path) => isDocumentation(path) || path === "RELEASING.md")) {
     // The Action profile already builds the package and installs it on Node 24.
     // Select the separate Action job from its own inputs below.
