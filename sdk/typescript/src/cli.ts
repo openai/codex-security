@@ -6458,6 +6458,7 @@ export async function main(
         const controller = new AbortController();
         let dashboard: ScanDashboard | null = null;
         const componentNames = new Map<string, string>();
+        const measuredComponents = new Set<string>();
         const stopDashboard = (): void => {
           try {
             dashboard?.stop();
@@ -6584,6 +6585,14 @@ export async function main(
             onScanEvent:
               dashboard === null
                 ? (event) => {
+                    // Measurements precede legacy totals, which omit incomplete readings.
+                    if (event.type === "measurement")
+                      measuredComponents.add(event.componentId);
+                    else if (
+                      (event.type === "usage" || event.type === "cost") &&
+                      measuredComponents.has(event.componentId)
+                    )
+                      return;
                     const componentName = diagnosticValue(
                       componentNames.get(event.componentId) ??
                         event.componentId,
@@ -14068,6 +14077,18 @@ function componentScanEventLine(
       ? "consolidating results"
       : "discovery";
     return `codex-security: ${componentName} ${phase} | ${formatDeepScanReviews(event.value)}\n`;
+  }
+  if (event.type === "measurement") {
+    const { usage, cost, coverage } = event.value;
+    const partial = coverage === "partial" ? " (partial)" : "";
+    const tokens = formatTokenUsage(usage);
+    const prefix = `codex-security: ${componentName} | `;
+    return (
+      `${prefix}Tokens: ${tokens === null ? "unavailable" : tokens + partial}\n` +
+      (showCost
+        ? `${prefix}Cost: ${cost === null ? "unavailable" : formatScanCost(cost) + partial}\n`
+        : "")
+    );
   }
   if (event.type === "usage") {
     const tokens = formatTokenUsage(event.value);

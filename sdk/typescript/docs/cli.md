@@ -1570,6 +1570,11 @@ directory name, so `scan .` shows the current directory's name. CI, redirected o
 summaries, and diagnostics go to stderr. Press `d` in the dashboard for details, then `a` for
 all sources, `m` for the main scan, or `1`–`9` for a worker.
 
+In plain progress output, `scan-components` marks token and cost subtotals
+as `(partial)` when some usage is missing. If there is no reading or estimate,
+the corresponding line says `unavailable`. Cost lines still require
+`--show-cost` or a cost limit.
+
 Token totals include input plus output; cache reads and writes are subsets of
 input. Missing cache-write usage makes the uncached/cache-write breakdown
 unavailable. The CLI cannot recover missing information already recorded as zero
