@@ -77,11 +77,10 @@ keep their native spelling; names and values are not converted.
 YAML anchors are supported; the parser retains its guard against excessive nested
 alias expansion.
 
-For Daybreak on Codex 0.163.0 or later, set `codex.daybreak` to `true`; the toggle
-defaults off. This native setting is retained in scan recipes and passed to
-Deep Scan discovery workers, including resumes. An explicit
-`scan.cyber_access_program` takes precedence for each turn. See
-[Daybreak opt-in](../sdk/typescript/docs/cli.md#daybreak-opt-in).
+With bundled Codex, OpenAI scans request Daybreak Blue when the model advertises
+it for the scan credentials. Set `scan.cyber_access_program` to request a
+specific program. It takes precedence over the native `codex.daybreak` toggle. See
+[Cyber access programs](../sdk/typescript/docs/cli.md#select-a-cyber-access-program).
 
 ### Try the checked-in examples
 
@@ -162,14 +161,16 @@ limits, and aggregation and reporting can continue afterward.
 
 ### Worker speed
 
-When the Codex host supplies the launching turn’s speed, Deep Scan uses it for
-Standard scan workers, resumed workers, and finding comparisons. Selecting
-Default overrides a faster tier in the worker’s Codex config. On hosts that omit the
-turn’s speed, each worker uses the Codex configuration it loads. To keep a scan
-at Default on those hosts, leave `service_tier = "default"` in the worker’s
-config for the duration of the scan, including any resumes. Other scans that
-load the same config also use that setting. The usual config file is
-`$CODEX_HOME/config.toml`, or `~/.codex/config.toml` when `$CODEX_HOME` is unset.
+At scan creation, Deep Scan saves the launching turn’s speed if the host
+supplies it. Discovery workers and finding comparisons use the saved speed
+across resumes. A saved Default overrides a faster tier in the worker’s Codex
+config.
+
+When the host omits the speed, workers use their effective Codex config.
+For Default across resumes, keep `service_tier = "default"` in that config
+for the duration of the scan. Other scans using the config inherit that setting.
+The usual config file is `$CODEX_HOME/config.toml`, or `~/.codex/config.toml`
+when `$CODEX_HOME` is unset.
 
 ## Settings
 
@@ -178,7 +179,7 @@ load the same config also use that setting. The usual config file is
 | `auth`                         | Credential source: `auto`, `chatgpt`, or `api-key`; never a credential value         | `auto`                             |
 | `scan.mode`                    | `standard` or `deep`                                                                 | `standard`                         |
 | `scan.max_time_minutes`        | Advisory Standard investigation allowance; enforced Deep discovery limit, in minutes | Unset in Standard; 5760 in Deep    |
-| `scan.cyber_access_program`    | Experimental OpenAI program: `standard`, `daybreak_blue`, or `daybreak_red`          | Unset; preserve Codex defaults     |
+| `scan.cyber_access_program`    | Experimental OpenAI program: `standard`, `daybreak_blue`, or `daybreak_red`          | Blue when bundled Codex offers it  |
 | `scan.scope`                   | Exactly one of `paths: [src]`, `diff: {base: HEAD}`, or `working_tree: {}`           | Whole repository                   |
 | `scan.exclude_paths`           | Literal repository-relative files or directories to exclude                          | Empty list                         |
 | `scan.knowledge_base`          | Context files or directories                                                         | Empty list                         |
