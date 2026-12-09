@@ -295,6 +295,37 @@ function uncertain(
   };
 }
 
+test("keeps partial component costs out of receipt totals", async () => {
+  const paths = await fixture();
+  const cost = fakeResult([], "complete", measurement.usage).cost!;
+  const partial = { ...measurement, cost };
+  const complete = {
+    ...partial,
+    coverage: "complete" as const,
+    missingThreadCount: 0,
+  };
+  const summary = await scan(paths, {
+    createSecurity: client(async (repository, options) => {
+      options.onMeasurement?.(complete);
+      const path = scope(repository, options);
+      if (path !== "shared") options.onMeasurement?.(partial);
+      if (path === "apps/web") throw new Error("Synthetic component failure");
+      return new ScanResult({
+        ...(await completed(repository, options, [])),
+        recordedCost: cost,
+      });
+    }),
+  });
+  const saved = await json(summary.summaryPath!);
+  expect(saved.components).toMatchObject([
+    { status: "completed", measurement: partial },
+    { status: "failed", measurement: partial },
+    { status: "completed", measurement: complete, cost },
+  ]);
+  expect(saved.components[0].cost).toBeUndefined();
+  expect(saved.components[1].cost).toBeUndefined();
+});
+
 test("retains component models and failed usage without a scan event observer", async () => {
   const paths = await fixture();
   git(paths.repository, "init", "-q");
@@ -902,7 +933,7 @@ test("merges confirmed root causes with complete evidence and the highest severi
   ]);
   expect(summary.deduplication).toEqual({
     status: "completed",
-    confirmedGroups: 3,
+    confirmedGroups: 2,
     uncertainPairs: 0,
   });
   const saved = await json(summary.findingsPath!);
@@ -915,6 +946,7 @@ test("merges confirmed root causes with complete evidence and the highest severi
     severity: { level: "critical" },
   });
   expect(saved.deduplication.matches).toHaveLength(3);
+  expect(saved.deduplication.confirmedGroups).toBe(2);
   expect(saved.deduplication.uncertain).toEqual([]);
   expect(
     (await json(join(paths.outputDir, "component-1", "findings.json")))
@@ -963,6 +995,33 @@ test("keeps related and uncertain findings separate even when fingerprints agree
     uncertain: [maybe],
     related: [related],
   });
+});
+
+test("filters only related pairs joined by a later component", async () => {
+  const paths = await fixture();
+  const batches = [
+    [finding("a")],
+    [finding("b"), finding("c")],
+    [finding("d")],
+  ];
+  const separate = uncertain("a", "c");
+  const summary = await scan(paths, {
+    createSecurity: client(async (repository, options) =>
+      completed(repository, options, batches.shift()),
+    ),
+    matchFindings: matcher(({ after }) =>
+      after.length === 2
+        ? {
+            matches: [],
+            uncertain: [],
+            related: [uncertain("a", "b"), separate],
+          }
+        : { matches: [match(["a", "b"], ["d"])], uncertain: [] },
+    ),
+  });
+  const saved = await json(summary.findingsPath!);
+  expect(groups(saved)).toEqual([["a", "b", "d"], ["c"]]);
+  expect(saved.deduplication.related).toEqual([separate]);
 });
 
 test.each([0, 1])(
