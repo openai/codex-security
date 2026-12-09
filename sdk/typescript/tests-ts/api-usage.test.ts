@@ -105,7 +105,7 @@ test.each([false, true])(
         name: ScanCostLimitExceededError.name,
         message: expect.stringContaining("partial, total unknown"),
         maxCostUsd: raiseLimit ? 0.01 : 0.005,
-        cost: { inputTokens: 3_000, estimatedUsd: 0.015 },
+        cost: { inputTokens: 3_000, estimatedUsd: 0.015, coverage: "partial" },
       });
       expect(costs).not.toHaveBeenCalled();
       expect(usages).not.toHaveBeenCalled();
