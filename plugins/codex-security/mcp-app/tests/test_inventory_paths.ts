@@ -210,6 +210,31 @@ test("source sampling keeps split UTF-16 units when input buffers are reused", a
   ]);
 });
 
+test("UTF-16 binary checks ignore zeros across code unit boundaries", async () => {
+  const { createSourceSampler, isBinarySample } = await importSource(
+    "src/helpers/source-preview.ts",
+    { define },
+  );
+  // Both byte orders have adjacent zero bytes between characters.
+  const text = Buffer.from("\ufeffaĀa", "utf16le");
+  for (const bytes of [text, Buffer.from(text).swap16()]) {
+    for (const zeros of [0, 1, 2]) {
+      const input = Buffer.concat([bytes, Buffer.alloc(zeros)]);
+      const binary = zeros === 2;
+      assert.equal(isBinarySample(input), binary);
+      for (let split = 1; split < input.length; split++) {
+        const sampler = createSourceSampler();
+        sampler.consume(input.subarray(0, split));
+        sampler.consume(input.subarray(split));
+        assert.deepEqual(sampler.finish(), [
+          binary ? Buffer.alloc(0) : input,
+          binary,
+        ]);
+      }
+    }
+  }
+});
+
 const utf16 = Buffer.from("\ufeff" + "Ā source\n".repeat(8000), "utf16le");
 const shortRead = (call: number) => [1, 3, 5, 4096][call % 4];
 
@@ -259,28 +284,3 @@ test(
     }
   },
 );
-
-test("UTF-16 binary checks ignore zeros across code unit boundaries", async () => {
-  const { createSourceSampler, isBinarySample } = await importSource(
-    "src/helpers/source-preview.ts",
-    { define },
-  );
-  // Both byte orders have adjacent zero bytes between characters.
-  const text = Buffer.from("\ufeffaĀa", "utf16le");
-  for (const bytes of [text, Buffer.from(text).swap16()]) {
-    for (const zeros of [0, 1, 2]) {
-      const input = Buffer.concat([bytes, Buffer.alloc(zeros)]);
-      const binary = zeros === 2;
-      assert.equal(isBinarySample(input), binary);
-      for (let split = 1; split < input.length; split++) {
-        const sampler = createSourceSampler();
-        sampler.consume(input.subarray(0, split));
-        sampler.consume(input.subarray(split));
-        assert.deepEqual(sampler.finish(), [
-          binary ? Buffer.alloc(0) : input,
-          binary,
-        ]);
-      }
-    }
-  }
-});
