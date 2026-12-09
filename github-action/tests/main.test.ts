@@ -389,6 +389,9 @@ test('scope exclusions and deferred notes do not fail completed scans or make fi
   assert.match(result.logs, /Findings:.*high: 1/);
   assert.doesNotMatch(result.logs, /Provisional|Scan coverage is partial|::error::/);
   assert.doesNotMatch(result.summary, /provisional|not evaluated|not-evaluated/i);
+  assert.ok(result.summary.includes('**Deferred review items:** 1'));
+  assert.match(result.logs, /Deferred review items: 1\./);
+  assert.doesNotMatch(result.summary, /Dependency/);
   const coverage = JSON.parse(await readFile(result.outputs['coverage-path'], 'utf8'));
   assert.equal(coverage.deferred[0].reason, 'Dependency <example> unavailable; validation deferred.');
 });
@@ -751,6 +754,23 @@ test('valid empty findings publish zero counts', async (t) => {
   for (const level of ['critical', 'high', 'medium', 'low', 'informational']) assert.equal(result.outputs[`${level}-count`], '0');
   assert.doesNotMatch(result.summary, /Scope limitations/);
 });
+
+for (const deferredCount of [0, 2, undefined]) {
+  test(`the summary distinguishes ${deferredCount ?? 'unknown'} deferred items from zero findings`, async t => {
+    const app = await harness(t);
+    app.configure({scanResult: value => {
+      value.findings.findings = [];
+      delete value.coverage;
+      delete value.manifest.scan.coverageRef;
+      value.review = value.manifest.scan.review = {excludedPaths: [], deferredCount};
+    }});
+    const result = await app.run();
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.outputs['policy-status'], 'passed');
+    assert.equal(result.outputs['sarif-upload-ready'], 'true');
+    assert.ok(result.summary.includes(`**Deferred review items:** ${deferredCount ?? 'unavailable'}`));
+  });
+}
 
 test('the job summary shows scope limitations from a completed scan with zero findings', async t => {
   const app = await harness(t);

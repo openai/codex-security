@@ -266,3 +266,16 @@ test('review-based reports preserve manifest status and findings without a cover
     assert.equal(result.sarifUploadReady, status === 'completed');
   }
 });
+
+test('invalid deferred counts stay unavailable without changing the severity policy', async t => {
+  const {value, analyze} = await fixture(t);
+  delete value.coverage;
+  delete value.manifest.scan.coverageRef;
+  for (const deferredCount of [-1, 0.5, Number.MAX_SAFE_INTEGER + 1, '2', '<b>0</b>']) {
+    Object.assign(value, {review: {excludedPaths: [], deferredCount}});
+    const result = await analyze({exitCode: 1});
+    assert.equal(result.deferredCount, undefined);
+    assert.equal(result.policyStatus, 'failed');
+    assert.equal(result.scanStatus, 'completed');
+  }
+});
