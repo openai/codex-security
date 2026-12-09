@@ -1,33 +1,59 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import { test, before, after } from "node:test";
 import { pathToFileURL } from "node:url";
-import {
-  checkoutBase,
-  confirmEdit,
-  realSource,
-  verifyEdit,
-} from "./verify-pr-source.mjs";
+import { checkoutBase, confirmEdit, verifyEdit } from "./verify-pr-source.mjs";
 
-const pr = {
-  number: 42,
-  base: { ref: "main", sha: "base", repo: { id: 1 } },
-  head: { ref: "feature", sha: "head", repo: { id: 2 } },
-};
-const sha = "merge",
+let root, checkout, pr, target, sha;
+before(() => {
+  root = mkdtempSync(join(tmpdir(), "ci-source-"));
+  checkout = join(root, "shallow");
+  const git = (...args) =>
+    execFileSync("git", args, {
+      cwd: root,
+      encoding: "utf8",
+      input: "",
+    }).trim();
+  git("init", "--quiet", "-b", "main");
+  git("config", "user.name", "CI Fixture");
+  git("config", "user.email", "ci@example.test");
+  const tree = git("mktree");
+  const base = git("commit-tree", tree, "-m", "base");
+  const head = git("commit-tree", tree, "-m", "head");
+  sha = git("commit-tree", tree, "-m", "merge", "-p", base, "-p", head);
+  git("update-ref", "refs/heads/main", sha);
+  git("clone", "--quiet", "--depth=1", pathToFileURL(root).href, checkout);
+  assert.equal(
+    git("-C", checkout, "rev-parse", "--is-shallow-repository"),
+    "true",
+  );
+  pr = {
+    number: 42,
+    base: { ref: "main", sha: base, repo: { id: 1 } },
+    head: { ref: "feature", sha: head, repo: { id: 2 } },
+  };
   target = { ...pr, merge_commit_sha: sha };
+});
+after(() => {
+  if (root) rmSync(root, { recursive: true, force: true });
+});
+
 const passed = { status: "completed", conclusion: "success" };
-function run(id, changes = {}) {
+const selected = { name: "Select required checks", ...passed };
+const ci = { name: "ci", ...passed, run_id: 2, run_attempt: 1, steps: [] };
+const classify = { ...ci, name: "classify changes", steps: [selected] };
+const page = (jobs) => ({ jobs, total_count: jobs.length });
+function source({ id = 2, ...changes } = {}) {
   return {
     id,
-    html_url: `https://github.com/example/repo/actions/runs/${id}`,
-    run_number: id,
+    run_number: 5,
     run_attempt: 1,
+    html_url: `https://example.test/runs/${id}`,
     event: "pull_request",
-    head_sha: "head",
+    head_sha: pr.head.sha,
     pull_requests: [pr],
     referenced_workflows: [{ ref: "refs/pull/42/merge", sha }],
     display_title: "Source CI · PR #42 → main",
@@ -35,301 +61,308 @@ function run(id, changes = {}) {
     ...changes,
   };
 }
-const edit = (id, changes) =>
-  run(id, { display_title: "PR edit CI · PR #42 → main", ...changes });
-function evidence(id, selected = "success") {
-  const names = ["ci", "classify changes"];
-  const selection = {
-    name: "Select required checks",
-    status: "completed",
-    conclusion: selected,
-  };
-  const jobs = names.map((name) => ({
-    name,
-    run_id: id,
-    run_attempt: 1,
-    ...passed,
-    steps: name === "classify changes" ? [selection] : [],
-  }));
-  return { total_count: jobs.length, jobs };
+function edit(id, conclusion = "success") {
+  return source({
+    id,
+    run_number: id + 10,
+    display_title: "PR edit CI · PR #42 → main",
+    conclusion,
+  });
 }
-function fixture(
-  history,
-  {
-    jobs = evidence,
-    targets = [target],
-    wait = false,
-    runAttempt = 1,
-    base = pr.base.sha,
-    comparisons = [],
-  } = {},
-) {
-  let current = [],
-    live = target;
-  const api = async (path) => {
-    if (path.startsWith("pulls/")) {
-      live = targets.shift() ?? live;
-      if (live instanceof Error) throw live;
-      return live;
-    }
-    if (path.startsWith("compare/")) {
-      assert.equal(path, "compare/refs%2Fheads%2Fmain...base?per_page=1");
-      const result = comparisons.shift();
-      if (result instanceof Error) throw result;
-      return result;
-    }
-    const runId = path.match(/runs\/(\d+)\/jobs/);
-    if (runId) return jobs(Number(runId[1]));
-    current = history.shift() ?? current;
-    if (current instanceof Error) throw current;
-    if (!Array.isArray(current)) return current;
-    const runs = [edit(99, { run_attempt: runAttempt }), ...current];
-    return { total_count: runs.length, workflow_runs: runs };
+function routes(history, options = {}) {
+  const { id = 2, jobs, targets = [target], comparisons = [] } = options;
+  const selectedJobs = [ci, classify].map((job) => ({ ...job, run_id: id }));
+  const current = { ...edit(99), run_attempt: options.reportedAttempt ?? 1 };
+  const runs = `actions/workflows/node-ci.yml/runs?event=pull_request&head_sha=${pr.head.sha}&per_page=100`;
+  const compare = `compare/refs%2Fheads%2Fmain...${pr.base.sha}?per_page=1`;
+  return {
+    "pulls/42": targets,
+    [`actions/runs/${id}/jobs?filter=latest&per_page=100`]: [
+      jobs ?? page(selectedJobs),
+    ],
+    [compare]: comparisons,
+    [runs]: history.map((rows) =>
+      Array.isArray(rows)
+        ? { workflow_runs: [current, ...rows], total_count: rows.length + 1 }
+        : rows,
+    ),
   };
-  const input = { pr, sha, base, runId: 99, runAttempt, api };
+}
+function fixture(history, options = {}) {
+  const pages = routes(history, options);
+  function api(path) {
+    const replies = pages[path];
+    if (!replies?.length) throw new Error("Unexpected path: " + path);
+    const result = replies.length > 1 ? replies.shift() : replies[0];
+    if (result instanceof Error) throw result;
+    return result;
+  }
+  const { base = pr.base.sha, attempt = 1, wait = false } = options;
+  const input = { pr, sha, base, runId: 99, runAttempt: attempt, api };
   return {
     check: () => verifyEdit(input, () => wait),
-    finish: (id, classifierAttempt = runAttempt) =>
-      confirmEdit(input, id, classifierAttempt),
+    finish: (id, classified = attempt) => confirmEdit(input, id, classified),
   };
 }
 
-test("the usual source and repeated metadata edits verify a single actual source job list", async () => {
-  const source = run(2),
-    edits = [edit(8), edit(5), source];
-  const inspected = [];
-  const result = await fixture([edits], {
-    jobs: (id) => {
-      inspected.push(id);
-      return evidence(id);
-    },
-  }).check();
-  assert.equal(result, 2);
-  assert.deepEqual(inspected, [2]);
-});
-
-test("full qualification covers missing, ambiguous, ineligible and retargeted histories", async () => {
-  for (const invalid of [
+test("a unique source, its edits and the current attempt must come from a complete history of this merge", async () => {
+  const initial = source();
+  const run = (rows) => fixture([rows]).check();
+  for (const patch of [
     { event: "workflow_dispatch" },
-    { head_sha: "another" },
+    { head_sha: sha },
     { pull_requests: [] },
-    { display_title: "Source CI · PR #42 → another-target" },
+    { display_title: "Source CI · PR #42 → other" },
     { pull_requests: [{ ...pr, base: { ...pr.base, sha: "old" } }] },
     { pull_requests: [{ ...pr, head: { ...pr.head, repo: { id: 9 } } }] },
     { referenced_workflows: [] },
     { referenced_workflows: [{ ref: "refs/pull/3/merge", sha }] },
     {
       referenced_workflows: [
-        { ref: "refs/pull/42/merge", sha },
+        ...initial.referenced_workflows,
         { ref: "refs/pull/42/merge", sha: "old" },
       ],
     },
     { run_attempt: 2 },
     { conclusion: "cancelled" },
   ])
-    assert.equal(await fixture([[run(2, invalid)]]).check(), "full");
-  for (const history of [
+    assert.equal(await run([source(patch)]), "full", JSON.stringify(patch));
+  for (const rows of [
     [],
-    [run(5), run(2)],
-    [run(2), edit(5, { conclusion: "failure" }), edit(8)],
-    [run(2), edit(5, { conclusion: "cancelled" }), edit(8)],
-    { total_count: 1, workflow_runs: [run(2)] }, // Snapshot predates this edit.
-    { total_count: 3, workflow_runs: [edit(99), run(2)] }, // Truncated page.
+    [edit(8)],
+    [source({ id: 3, run_number: 6 }), initial],
+    [initial, edit(5, "failure"), edit(8)],
+    [initial, edit(5, "cancelled"), edit(8)],
+    { total_count: 1, workflow_runs: [initial] },
+    { total_count: 3, workflow_runs: [initial, edit(99)] },
+    {
+      total_count: 2,
+      workflow_runs: [initial, { ...edit(99), run_attempt: 2 }],
+    },
+  ])
+    assert.equal(await run(rows), "full", JSON.stringify(rows));
+});
+
+test("both gate and classifier jobs must succeed in the first source attempt with genuine selection", async () => {
+  for (const jobs of [
+    { ...page([ci, classify]), total_count: 3 },
+    page([ci]),
+    page([classify]),
+    page([classify, classify]),
+    page([ci, ci, classify]),
+    page([{ ...ci, run_id: 1 }, classify]),
+    page([ci, { ...classify, run_attempt: 2 }]),
+    page([{ ...ci, conclusion: "failure" }, classify]),
+    page([
+      ci,
+      { ...classify, steps: [{ ...selected, conclusion: "skipped" }] },
+    ]),
+  ])
+    assert.equal(
+      await fixture([[source()]], { jobs }).check(),
+      "full",
+      JSON.stringify(jobs),
+    );
+});
+
+test("waiting and post-job rechecks preserve failures even across cancelled edits", async () => {
+  const pending = source({ status: "in_progress", conclusion: null });
+  const green = source();
+  const red = source({ conclusion: "failure" });
+  const stop = edit(5, "cancelled");
+  assert.equal(await fixture([[pending]]).check(), "full");
+  for (const [history, expected] of [
+    [[[pending], [pending], [green]], 2],
+    [[[pending], [red]], "failed"],
+    [[[green], [red]], "failed"],
+    [
+      [
+        [pending, stop],
+        [red, stop],
+      ],
+      "failed",
+    ],
+    [[[green, stop]], "full"],
+    [[[source({ conclusion: "cancelled" }), stop]], "full"],
+    [[[red, stop, edit(7)]], "full"],
+    [[[green], [{ ...edit(3), run_attempt: 2 }, green]], "full"],
+    [
+      [[green], [source({ id: 3, run_number: 6, run_attempt: 2 }), green]],
+      "full",
+    ],
+    [[[green], [source({ id: 3 })]], "full"],
+  ])
+    assert.equal(await fixture(history, { wait: true }).check(), expected);
+});
+
+test("an edit retry or changed source loses its previous qualification", async () => {
+  const stale = fixture([[source()]], { attempt: 2 });
+  assert.equal(await stale.check(), "full");
+  const retry = fixture([[source()]], { attempt: 2, reportedAttempt: 2 });
+  assert.equal(await retry.check(), "full");
+  for (const expected of [2, undefined])
+    await assert.rejects(retry.finish(expected, 1), /Re-run all jobs/);
+  await retry.finish();
+  for (const gate of [
+    retry,
+    fixture([[source({ run_attempt: 2 })]]),
+    fixture([[source(), source({ id: 3, conclusion: "failure" })]]),
   ]) {
-    assert.equal(await fixture([history]).check(), "full");
+    await assert.rejects(gate.finish(2), /source qualification changed/);
   }
 });
 
-test("only fresh canonical source jobs and genuine selection can qualify a source", () => {
-  const source = run(2),
-    page = evidence(2);
-  assert.ok(realSource(page, source));
-  for (const change of [
-    { total_count: 99 },
-    { jobs: [page.jobs[1], page.jobs[1]] },
-    { total_count: 1, jobs: page.jobs.slice(0, 1) },
-    { total_count: 3, jobs: [...page.jobs, page.jobs[0]] },
-    { jobs: [page.jobs[0], { ...page.jobs[1], run_id: 1 }] },
-    { jobs: page.jobs.map((j) => ({ ...j, run_attempt: 2 })) },
-    {
-      jobs: page.jobs.map((j) =>
-        j.name === "ci" ? { ...j, conclusion: "failure" } : j,
-      ),
-    },
-    evidence(2, "skipped"),
-  ])
-    assert.ok(!realSource({ ...page, ...change }, source));
-});
-
-test("pending sources settle, genuine red remains red, and newer attempts cannot be masked", async (t) => {
-  const green = run(3),
-    red = run(3, { conclusion: "failure" }),
-    pending = run(3, { status: "in_progress" });
-  assert.equal(await fixture([[pending], [green]], { wait: true }).check(), 3);
-  assert.equal(
-    await fixture([[pending], [red]], { wait: true }).check(),
-    "failed",
-  );
-  assert.equal(await fixture([[pending]]).check(), "full");
-  assert.equal(await fixture([[green], [red]]).check(), "failed");
-  assert.equal(
-    await fixture([[green, run(1, { run_attempt: 2 })]]).check(),
-    "full",
-  );
-  const log = t.mock.method(console, "log", () => {});
-  assert.equal(
-    await fixture([[edit(8, { conclusion: "failure" }), red]]).check(),
-    "failed",
-  );
-  assert.deepEqual(log.mock.calls[0]?.arguments, [
-    `Failed source CI: ${red.html_url}/attempts/1`,
-  ]);
-  for (const changed of [
-    [run(3, { run_attempt: 2 })],
-    [run(5, { conclusion: "failure" }), green],
-  ]) {
+test("fallback on missing history still checks the live target after lookup and at the final gate", async () => {
+  const failure = new Error("history unavailable");
+  const moved = { ...target, merge_commit_sha: "moved" };
+  for (const history of [[], [source({ status: "in_progress" })], [source()]]) {
     await assert.rejects(
-      fixture([changed]).finish(3),
-      /source qualification changed/,
+      fixture([history], { targets: [target, moved] }).check(),
+      /target changed/,
     );
   }
-});
-
-test("a cancelled metadata edit preserves a source failure without qualifying a success", async () => {
-  const cancelled = edit(5, { conclusion: "cancelled" });
-  const failed = run(2, { conclusion: "failure" });
-  const pending = run(2, { status: "in_progress", conclusion: null });
-  assert.equal(
-    await fixture(
-      [
-        [pending, cancelled],
-        [failed, cancelled],
-      ],
-      {
-        wait: true,
-      },
-    ).check(),
-    "failed",
-  );
-  for (const history of [
-    [run(2), cancelled],
-    [run(2, { conclusion: "cancelled" }), cancelled],
-    [failed, cancelled, edit(8)],
+  assert.equal(await fixture([failure]).check(), "full");
+  for (const [live, reason] of [
+    [{ ...target, merge_commit_sha: "moved" }, /target changed/],
+    [{ ...target, base: { ...pr.base, ref: "other" } }, /target changed/],
+    [new Error("target unavailable"), /target unavailable/],
   ]) {
-    assert.equal(await fixture([history]).check(), "full");
+    await assert.rejects(
+      fixture([failure], { targets: [target, live] }).check(),
+      reason,
+    );
+    await assert.rejects(fixture([], { targets: [live] }).finish(), reason);
   }
 });
 
-test("retrying a failed edit cannot replace its full checks with older green results", async () => {
-  const retry = fixture([[run(2)]], { runAttempt: 2 });
-  assert.equal(await retry.check(), "full");
-  await assert.rejects(retry.finish(2, 1), /Re-run all jobs/);
-  await assert.rejects(retry.finish(undefined, 1), /Re-run all jobs/);
-  await assert.rejects(retry.finish(2), /source qualification changed/);
-  await retry.finish();
-});
-
-test("even full fallback needs a current target when the CI gate finishes", async () => {
-  const stale = { ...target, base: { ...pr.base, ref: "other" } },
-    unavailable = new Error("target unavailable");
-  await assert.rejects(
-    fixture([[]], { targets: [target, stale] }).check(),
-    /target changed/,
-  );
-  await assert.rejects(
-    fixture([new Error("history unavailable")], {
-      targets: [target, unavailable],
-    }).check(),
-    /target unavailable/,
-  );
-  assert.equal(
-    await fixture([new Error("history unavailable")]).check(),
-    "full",
-  );
-  await assert.rejects(
-    fixture([], { targets: [stale] }).finish(),
-    /target changed/,
-  );
-  await assert.rejects(
-    fixture([], { targets: [unavailable] }).finish(),
-    /target unavailable/,
-  );
-});
-
-test("an edit can use a newer test-merge base only while its named branch still proves that advance", async () => {
+test("a newer test-merge base requires confirmation from the named branch before and after selection", async () => {
   const base = "new-base";
   const current = { base_commit: { sha: base }, status: "behind" };
-  const changed = { base_commit: { sha: "moved" }, status: "behind" };
-  const check = (comparisons, history = [[run(2)]]) =>
-    fixture(history, { base, comparisons });
   const updated = { ...target, base: { ...pr.base, sha: base } };
-  const source = run(2, { pull_requests: [updated] });
-  const caughtUp = fixture([[run(2)], [source]], {
-    base,
-    comparisons: [current, current, current],
-    targets: [target, updated],
-  });
-  assert.equal(await caughtUp.check(), 2);
-  await caughtUp.finish(2);
+  const sourceRun = source({ pull_requests: [updated] });
+  const check = (comparisons, targets = [target, updated]) =>
+    fixture([[source()], [sourceRun]], { base, comparisons, targets });
+  assert.equal(
+    await fixture([[]], { base, comparisons: [current] }).check(),
+    "full",
+  );
+  const valid = check([current]);
+  assert.equal(await valid.check(), 2);
+  await valid.finish(2);
   await assert.rejects(
-    fixture([[source]], {
-      base,
-      targets: [{ ...updated, base: { ...pr.base, sha: "unrelated" } }],
-    }).finish(2),
+    check(
+      [current],
+      [{ ...updated, base: { ...pr.base, sha: "unrelated" } }],
+    ).finish(2),
     /target changed/,
   );
-  assert.equal(await check([current, current], [[]]).check(), "full");
-  for (const status of ["ahead", "diverged", "identical"]) {
-    await assert.rejects(
-      check([{ ...current, status }]).check(),
-      /Stale test merge/,
-    );
+  for (const invalid of [
+    { ...current, base_commit: { sha: "moved" } },
+    ...["ahead", "diverged", "identical"].map((status) => ({
+      ...current,
+      status,
+    })),
+    new Error("comparison unavailable"),
+  ]) {
+    const error =
+      invalid instanceof Error ? /comparison unavailable/ : /Stale test merge/;
+    await assert.rejects(check([invalid, current]).check(), error);
+    await assert.rejects(check([current, invalid]).check(), error);
+    await assert.rejects(check([invalid]).finish(2), error);
+    await assert.rejects(check([invalid]).finish(), error);
   }
-  await assert.rejects(check([current, changed]).check(), /Stale test merge/);
-  await assert.rejects(check([changed]).finish(2), /Stale test merge/);
-  const unavailable = new Error("comparison unavailable");
-  await assert.rejects(check([unavailable]).finish(), /comparison unavailable/);
 });
 
-test("the final gate reads both actual merge parents from a depth-one checkout", (t) => {
-  const root = mkdtempSync(join(tmpdir(), "ci-source-parents-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const repo = join(root, "source"),
-    checkout = join(root, "checkout");
-  function git(cwd, ...args) {
-    return execFileSync(
-      "git",
-      [
-        "-c",
-        "user.name=CI Fixture",
-        "-c",
-        "user.email=fixture@example.com",
-        ...args,
-      ],
-      { cwd, encoding: "utf8", input: "" },
-    ).trim();
+test("the classifier and gate qualify a depth-one merge, publish only verified IDs and link failed source checks", () => {
+  const gh = join(root, "gh.cjs");
+  const event = join(root, "event");
+  const out = join(root, "output");
+  const script = join(import.meta.dirname, "verify-pr-source.mjs");
+  writeFileSync(
+    gh,
+    `
+    const childProcess = require("node:child_process");
+    const exec = childProcess.execFileSync;
+    const pages = JSON.parse(process.env.PAGES);
+    const repository = "repos/test/app/";
+    childProcess.execFileSync = (cmd, args, ...options) => {
+      if (cmd !== "gh") return exec(cmd, args, ...options);
+      const [action, endpoint] = args;
+      if (action !== "api" || !endpoint.startsWith(repository))
+        throw new Error("Unexpected gh request: " + args.join(" "));
+      const replies = pages[endpoint.slice(repository.length)];
+      const json = JSON.stringify(endpoint.includes("/jobs?") ? replies.shift() : replies[0]);
+      if (!endpoint.includes("/runs?")) return json;
+      // Send a history page larger than the default 1 MiB through a real child process.
+      return exec(process.execPath, ["-e", "process.stdin.pipe(process.stdout)"], {
+        ...options[0], input: json.padStart(1024 * 1024 + 1),
+      });
+    };
+    require("node:module").syncBuiltinESMExports();
+ `,
+  );
+  const other = source({ id: 8, pull_requests: [{ ...pr, number: 12 }] });
+  const good = [edit(5), edit(1), other, source({ id: 7 })];
+  function run({ history = good, pull = pr, merge = sha, confirm } = {}) {
+    writeFileSync(event, JSON.stringify({ pull_request: pull }));
+    writeFileSync(out, "");
+    const args = confirm === undefined ? [] : ["confirm-target"];
+    const result = spawnSync(
+      process.execPath,
+      ["--require", gh, script, ...args],
+      {
+        cwd: checkout,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          GITHUB_REPOSITORY: "test/app",
+          GITHUB_SHA: merge,
+          GITHUB_EVENT_PATH: event,
+          GITHUB_RUN_ID: "99",
+          GITHUB_RUN_ATTEMPT: "1",
+          GITHUB_OUTPUT: out,
+          CLASSIFIER_ATTEMPT: "1",
+          VERIFIED_SOURCE_RUN: confirm,
+          PAGES: JSON.stringify(routes([history], { id: 7 })),
+        },
+      },
+    );
+    assert.ifError(result.error);
+    return { ...result, output: readFileSync(out, "utf8") };
   }
-  git(root, "init", "--quiet", "-b", "main", repo);
-  const tree = git(repo, "mktree"),
-    base = git(repo, "commit-tree", tree, "-m", "base"),
-    head = git(repo, "commit-tree", tree, "-m", "head");
-  const parents = ["-p", base, "-p", head];
-  const merge = git(repo, "commit-tree", tree, ...parents, "-m", "merge");
-  git(repo, "update-ref", "refs/heads/main", merge);
-  git(
-    root,
-    "clone",
-    "--quiet",
-    "--depth=1",
-    pathToFileURL(repo).href,
-    checkout,
+  assert.equal(
+    checkoutBase({ ...pr, base: { sha: "lagging" } }, sha, checkout),
+    pr.base.sha,
   );
-  assert.equal(git(checkout, "rev-parse", "--is-shallow-repository"), "true");
-  const pull = { base: { sha: base }, head: { sha: head } };
-  assert.equal(checkoutBase(pull, merge, checkout), base);
-  assert.throws(
-    () => checkoutBase({ ...pull, head: { sha: base } }, merge, checkout),
-    /Stale test merge/,
+  const success = run();
+  assert.equal(success.status, 0, success.stderr);
+  assert.equal(success.output, "edit-attempt=1\nsource-run=7\n");
+  const confirmed = run({ confirm: 7 });
+  assert.equal(confirmed.status, 0, confirmed.stderr);
+  assert.equal(confirmed.output, "");
+  const changed = run({ confirm: 3 });
+  assert.equal(changed.status, 1);
+  assert.match(changed.stderr, /source qualification changed/);
+  const fallback = run({ history: [] });
+  assert.equal(fallback.status, 0, fallback.stderr);
+  assert.equal(fallback.output, "edit-attempt=1\n");
+  const failed = run({
+    history: [edit(8, "failure"), source({ conclusion: "failure" })],
+  });
+  assert.equal(failed.status, 1);
+  assert.equal(failed.output, "edit-attempt=1\n");
+  assert.ok(
+    failed.stdout
+      .split("\n")
+      .includes(`Failed source CI: ${source().html_url}/attempts/1`),
   );
-  assert.throws(() => checkoutBase(pull, base, checkout), /Stale test merge/);
+  for (const bad of [
+    { merge: pr.base.sha },
+    { pull: { ...pr, head: pr.base } },
+  ]) {
+    const stale = run(bad);
+    assert.equal(stale.status, 1);
+    assert.match(stale.stderr, /Stale test merge/);
+    assert.equal(stale.output, "");
+  }
 });

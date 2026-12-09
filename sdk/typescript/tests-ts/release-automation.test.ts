@@ -139,8 +139,21 @@ function createHistory() {
   );
   const invalid = commit();
   git(checkout, "tag", "npm-v0.1.1");
+  // Build a real tree entry without writing its blob to the object database.
+  const entry = `100644,${otherCommit},.github/release-notes.md`;
+  git(checkout, "update-index", "--cacheinfo", entry);
+  const tree = git(checkout, "write-tree", "--missing-ok");
+  const unreadable = git(
+    checkout,
+    "commit-tree",
+    tree,
+    "-p",
+    reviewed,
+    "-m",
+    "partial",
+  );
   releaseWorkspace(checkout);
-  return { checkout, legacy, current, reviewed, invalid };
+  return { checkout, legacy, current, reviewed, invalid, unreadable };
 }
 let commits: ReturnType<typeof createHistory>;
 type Publication = {
@@ -148,7 +161,7 @@ type Publication = {
   writes: { action: string; latest: string; path?: string; notes?: string }[];
 };
 async function runPublisher(options: {
-  source?: "legacy" | "current" | "reviewed" | "invalid";
+  source?: Exclude<keyof typeof commits, "checkout">;
   existingStatus?: number | "malformed" | "network";
   latestStatus?: number;
   latestTag?: string;
@@ -429,10 +442,26 @@ ${script}`,
 }
 
 type LabelHistory = readonly (readonly [label: string, actor: string | null])[];
+const labelHead = {
+  repo: { id: 42 },
+  ref: "fix/$(whoami)",
+  sha: releaseCommit,
+};
+const labelPr = {
+  number: 17,
+  head: labelHead,
+  state: "open",
+  base: { ref: "main" },
+  created_at: "2026-01-01T00:00:00Z",
+  closed_at: null as string | null,
+  merged_at: null as string | null,
+};
 async function runReleaseLabels(
   title: string,
   history: LabelHistory = [],
   race = false,
+  pulls = [labelPr],
+  associated: number[] = [],
 ) {
   const events = history.map(([name, login]) => ({
     event: "labeled",
@@ -457,11 +486,12 @@ gh() {
   if [[ "$1" == --method ]]; then method="$2"; shift 2; fi
   local endpoint="$1"
   case "$method $endpoint" in
-    "GET $issue") jq -r "$3" <<< "$ISSUE" ;;
-    "GET $issue/labels") jq -r "$3" <<< "$LABELS" ;;
+    "GET repos/test/codex-security/pulls")
+      [[ " $* " == *" head=$HEAD_FILTER "* ]] || return 65
+      echo "$PULLS" ;;
     "GET $issue/timeline?per_page=100")
       [[ "$2" == --paginate ]] || return 65
-      jq -r "$4" <<< "$EVENTS" ;;
+      jq -c '.[] | [.]' <<< "$EVENTS" ;;
     "GET $repo_labels/"*) [[ "$LABEL_EXISTS" == true ]] ;;
     "POST $repo_labels") LABEL_EXISTS=true; return 1 ;; # Concurrent creation.
     "DELETE $issue/labels/"*) echo "-\${endpoint##*/}" >> mutations ;;
@@ -472,13 +502,26 @@ gh() {
   esac
 }`;
   const cwd = directories.create("release labels ");
+  writeFileSync(
+    join(cwd, "event.json"),
+    JSON.stringify({
+      workflow_run: {
+        head_repository: { id: labelHead.repo.id, owner: { login: "fork" } },
+        head_branch: labelHead.ref,
+        head_sha: labelHead.sha,
+        created_at: "2026-01-01T00:00:01Z",
+        pull_requests: associated.map((number) => ({ number })),
+        display_title: "feat: obsolete title",
+      },
+    }),
+  );
   const result = await runShell(
     `${mock}\n${script}`,
     {
       GITHUB_REPOSITORY: "test/codex-security",
-      PR_NUMBER: "17",
-      ISSUE: JSON.stringify({ title }),
-      LABELS: JSON.stringify(labels),
+      GITHUB_EVENT_PATH: "event.json",
+      HEAD_FILTER: `fork:${labelHead.ref}`,
+      PULLS: JSON.stringify(pulls.map((pr) => ({ ...pr, title, labels }))),
       EVENTS: JSON.stringify(events),
       LABEL_EXISTS: String(!race),
     },
@@ -642,12 +685,14 @@ describe("published GitHub and npm release history", () => {
         registryVersions: ["0.1.9", "0.1.11", "0.1.14", "0.1.15-beta.1"],
         githubReleaseTags: [
           "npm-v0.1.10",
+          "npm-v0.1.8",
           "npm-v0.1.14",
           "npm-v0.1.15-beta.1",
           "container-v99.0.0",
         ],
         // 11 was published on a different branch. 12 was tagged but never published.
         reachableTags: [
+          "npm-v0.1.8",
           "npm-v0.1.9",
           "npm-v0.1.10",
           "npm-v0.1.12",
@@ -1760,6 +1805,15 @@ node() {
     expect(result.stderr).toContain(error);
   });
 
+  test("stops publication when the tagged release notes blob is missing", async () => {
+    const result = await runPublisher({
+      source: "unreadable",
+      existingStatus: 404,
+    });
+    expect(result.status).toBeGreaterThan(0);
+    expect(result.writes).toEqual([]);
+  });
+
   test("propagates the note-generation exit status before parsing a broken response", async () => {
     const result = await runPublisher({
       existingStatus: 404,
@@ -2065,12 +2119,61 @@ PATH="$RUNNER_TEMP:$PATH" verify`,
     expect(result.status, result.stderr).toBe(1);
   });
 
-  test("serializes label reconciliation per pull request", () => {
-    expect(releaseLabelsWorkflow).toMatchObject({
+  test("queues reconciliation per head after the PR title check", () => {
+    expect(releaseLabelsWorkflow.on).toEqual({
+      workflow_run: { workflows: ["Validate PR Title"], types: ["completed"] },
+    });
+    const { categorize } = releaseLabelsWorkflow.jobs;
+    expect(categorize?.permissions).toEqual({ "pull-requests": "write" });
+    expect(categorize).toMatchObject({
       concurrency: {
-        group: "node-release-labels-${{ github.event.pull_request.number }}",
+        group:
+          "node-release-labels-${{ github.event.workflow_run.head_repository.id }}-${{ github.event.workflow_run.head_branch }}",
+        queue: "max",
       },
     });
+  });
+
+  test("binds label updates to the validated PR when several PRs share a head", async () => {
+    const afterRun = "2026-01-01T00:00:02Z";
+    const closed = { ...labelPr, state: "closed", closed_at: afterRun };
+    const merged = { ...closed, merged_at: afterRun };
+    const others = [
+      { ...labelPr, head: { ...labelHead, repo: { id: 43 } } },
+      { ...labelPr, head: { ...labelHead, ref: "other" } },
+      { ...labelPr, head: { ...labelHead, sha: tagObject } },
+      { ...closed, closed_at: labelPr.created_at },
+      {
+        ...merged,
+        closed_at: labelPr.created_at,
+        merged_at: labelPr.created_at,
+      },
+      { ...labelPr, created_at: afterRun },
+    ];
+    const reconcile = async (
+      pulls: (typeof labelPr)[],
+      associated?: number[],
+    ) => {
+      const result = await runReleaseLabels(
+        "fix: current title",
+        [],
+        false,
+        pulls,
+        associated,
+      );
+      expect(result.status, result.stderr).toBe(0);
+      return result.mutations;
+    };
+    expect(await reconcile(others)).toEqual([]);
+    expect(await reconcile([...others, labelPr])).toEqual(["+bug"]);
+    expect(await reconcile([...others, merged])).toEqual(["+bug"]);
+    expect(await reconcile([closed])).toEqual([]);
+    const release = { ...labelPr, number: 18, base: { ref: "release" } };
+    const sharedHead = [release, labelPr];
+    expect(await reconcile(sharedHead, [release.number])).toEqual([]);
+    expect(await reconcile(sharedHead, [labelPr.number])).toEqual(["+bug"]);
+    expect(await reconcile(sharedHead)).toEqual([]);
+    expect(await reconcile([{ ...closed, number: 18 }, labelPr])).toEqual([]);
   });
 
   const titleCheck = workflowStepShell(
@@ -2162,8 +2265,8 @@ PATH="$RUNNER_TEMP:$PATH" verify`,
     [
       "feat: manual category",
       [
-        ["bug", "reviewer"],
         ["enhancement", bot],
+        ["bug", "reviewer"],
       ],
       ["-enhancement"],
     ],

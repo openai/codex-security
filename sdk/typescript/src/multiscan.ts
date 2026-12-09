@@ -180,9 +180,10 @@ export interface MultiscanOptions extends ScanPromptSettings {
   recoverScan?(
     scanDir: string,
     prompts: ScanPromptSettings &
-      Pick<ScanOptions, "onMeasurement" | "onTelemetry"> & {
+      Pick<ScanOptions, "onMeasurement" | "onTelemetry" | "onWarning"> & {
         scanId: string;
         maxTotalCostShareUsd?: number;
+        onResume(maxCostUsd: number | undefined): void;
         knowledgeBaseSnapshot?: KnowledgeBaseSnapshot;
         /** @internal Preserve correlation when the resumed SDK has no saved binding. */
         telemetryContext?: { operationId: string; parentAttemptId?: string };
@@ -701,6 +702,15 @@ async function runCampaign(
             operationId = event.operationId;
           },
         };
+        const onWarning = (warning: string) => {
+          runWarnings.push(warning);
+          notifyProgress(options, {
+            repository: task.id,
+            attempt,
+            status: "started",
+            warning,
+          });
+        };
         let threatModelPath: string | null | undefined;
         let exhaustedBudget = false;
         let requiresRecovery = false;
@@ -710,6 +720,13 @@ async function runCampaign(
           reservation = pool?.reserve(budget.maxCostUsd);
           const maxCostUsd = reservation?.maxCostUsd ?? budget.maxCostUsd;
           await ensureOutputDirectory(artifactRoot);
+          const notifyStarted = (limit: number | undefined) =>
+            notifyProgress(options, {
+              repository: task.id,
+              attempt,
+              status: "started",
+              maxCostUsd: limit,
+            });
           let result:
             | (Pick<ScanResult, "manifest" | "cost" | "findings"> &
                 Partial<Pick<ScanResult, "threatModelPath">> & {
@@ -731,12 +748,6 @@ async function runCampaign(
               );
               if (retained !== undefined) protectedRoot = retainedCheckout;
               attemptedResume = true;
-              notifyProgress(options, {
-                repository: task.id,
-                attempt,
-                status: "started",
-                maxCostUsd,
-              });
               if (knowledge?.failure !== undefined) {
                 knowledgeBaseFailure = true;
                 throw knowledge.failure.error;
@@ -784,11 +795,13 @@ async function runCampaign(
                   result = await recoverScan(scanDir, {
                     ...options,
                     scanId: authority.id,
+                    onResume: notifyStarted,
                     ...(options.maxTotalCostUsd === undefined
                       ? {}
                       : { maxTotalCostShareUsd: maxCostUsd }),
                     knowledgeBaseSnapshot: knowledge?.snapshot,
                     ...observers,
+                    onWarning,
                     ...(operationId === undefined
                       ? {}
                       : { telemetryContext: { operationId } }),
@@ -826,12 +839,7 @@ async function runCampaign(
               attempt = nextAttempt();
               scanDir = join(artifactRoot, `attempt-${attempt}`);
             }
-            notifyProgress(options, {
-              repository: task.id,
-              attempt,
-              status: "started",
-              maxCostUsd,
-            });
+            notifyStarted(maxCostUsd);
             if (options.recoverScan === undefined)
               await validateOutputDir(scanDir);
             if (knowledge?.failure !== undefined) {
@@ -916,22 +924,19 @@ async function runCampaign(
               ...budget,
               maxCostUsd,
               ...observers,
-              onWarning: (warning) => {
-                runWarnings.push(warning);
-                notifyProgress(options, {
-                  repository: task.id,
-                  attempt,
-                  status: "started",
-                  warning,
-                });
-              },
+              onWarning,
               ...(options.signal === undefined
                 ? {}
                 : { signal: options.signal }),
             });
           }
           threatModelPath = result.threatModelPath;
-          cost = result.cost;
+          const warnings = result.usage?.["warnings"];
+          const partialPrice =
+            result.usage?.["coverage"] === "partial" ||
+            (Array.isArray(warnings) &&
+              warnings.includes("cost_estimate_covers_earlier_usage"));
+          cost = result.alreadyCompleted && partialPrice ? null : result.cost;
           if (!result.alreadyCompleted) reservation?.record(cost);
           savedUsage = result.usage;
           if (task.scope !== undefined)
@@ -1513,8 +1518,15 @@ function recordReceipt(
     (!Number.isSafeInteger(saved.attempt) || saved.attempt < 1)
   )
     throw new Error("Expected a positive integer receipt attempt");
-  if (saved.status === "completed_with_incomplete_coverage")
+  saved.warnings = Array.isArray(saved.warnings)
+    ? saved.warnings.filter((warning: unknown) => typeof warning === "string")
+    : undefined;
+  if (saved.status === "completed_with_incomplete_coverage") {
     saved.status = "completed";
+    // Older receipts stored the coverage warning separately from run warnings.
+    if (saved.warning && !saved.warnings?.includes(saved.warning))
+      (saved.warnings ??= []).push(saved.warning);
+  }
   if (saved.status !== "completed" && saved.status !== "failed")
     throw new Error("Expected a completed or failed receipt status");
   // The campaign may have been opened through a different parent alias.
@@ -1574,9 +1586,6 @@ function recordReceipt(
     !["complete", "partial", "unknown"].includes(saved.coverage)
   )
     throw new Error("Expected complete, partial or unknown receipt coverage");
-  saved.warnings = Array.isArray(saved.warnings)
-    ? saved.warnings.filter((warning: unknown) => typeof warning === "string")
-    : undefined;
   if (legacyPreflightFailure) return;
   receipts.set(id, {
     maxAttempt: Math.max(previous?.maxAttempt ?? 0, saved.attempt),

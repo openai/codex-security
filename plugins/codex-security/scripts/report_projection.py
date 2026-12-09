@@ -41,6 +41,17 @@ class ReportProjectionError(ValueError):
     """Raised when a canonical scan cannot be projected into a valid report."""
 
 
+def _has_identity_text(value: Any) -> bool:
+    # Match JavaScript String.trim when selecting optional identity metadata.
+    return isinstance(value, str) and bool(
+        value.strip(
+            "\u0009\u000a\u000b\u000c\u000d\u0020\u00a0\u1680"
+            "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+            "\u2028\u2029\u202f\u205f\u3000\ufeff"
+        )
+    )
+
+
 def markdown_threat_model_content(model: dict[str, Any]) -> str | None:
     """Return nonblank authored content for a Markdown model, otherwise None."""
     content = model.get("content")
@@ -102,34 +113,6 @@ def is_sealed_report(
     except OSError as exc:
         raise ReportProjectionError("report.md: unable to inspect sealed artifact aliases") from exc
     return False
-
-
-def csv_cell(value: Any) -> Any:
-    if isinstance(value, str) and (
-        value.startswith(("'", "\t", "\r", "\n"))
-        or value.lstrip().startswith(("=", "+", "-", "@", "＝", "＋", "－", "＠"))
-    ):
-        return f"'{value}"
-    return value
-
-
-def finding_csv_columns(deep_scan: bool) -> tuple[str, ...]:
-    return (
-        "occurrence_id",
-        "finding_id",
-        *(("candidate_id",) if deep_scan else ()),
-        "title",
-        "summary",
-        "severity",
-        "confidence",
-        "status",
-        "close_reason",
-        "note",
-        "remediation",
-        "path",
-        "start_line",
-        "end_line",
-    )
 
 
 def _escape_markdown(value: str) -> str:
@@ -194,6 +177,12 @@ def _cell(value: Any) -> str:
     return _text(value, "none").replace("|", "\\|").replace("\n", "<br>")
 
 
+def explicit_candidate_id_values(finding: dict[str, Any]) -> Iterator[Any]:
+    for field in ("provenance", "extensions"):
+        if isinstance(metadata := finding.get(field), dict):
+            yield metadata.get("candidateId")
+
+
 def _deep_report_id(finding: dict[str, Any]) -> str:
     extensions = finding.get("extensions")
     if isinstance(extensions, dict):
@@ -216,13 +205,22 @@ def _deep_report_id(finding: dict[str, Any]) -> str:
     )
 
 
-def _deep_candidate_id(finding: dict[str, Any]) -> str:
-    extensions = finding.get("extensions")
-    if isinstance(extensions, dict):
-        candidate_id = extensions.get("candidateId")
-        if isinstance(candidate_id, str) and candidate_id.strip():
-            return candidate_id
-    return _deep_report_id(finding)
+def _deep_candidate_key(finding: dict[str, Any]) -> str | tuple[str | None, str]:
+    candidate = next(filter(_has_identity_text, explicit_candidate_id_values(finding)), None)
+    if candidate is None:
+        return _deep_report_id(finding)
+    provenance = finding.get("provenance")
+    if not isinstance(provenance, dict):
+        return None, candidate
+    # The reducer keeps the first worker:index source as its representative.
+    sources = provenance.get("sourceFindingIds") or provenance.get("sourceFindings")
+    if isinstance(sources, list) and sources:
+        first = sources[0]
+        source = first.get("id") if isinstance(first, dict) else first
+        if isinstance(source, str) and (match := re.fullmatch(r"(.+):[0-9]+", source)):
+            return match[1], candidate
+    owner = provenance.get("workerId")
+    return owner if _has_identity_text(owner) else None, candidate
 
 
 def _has_deep_child_metadata(finding: dict[str, Any]) -> bool:
@@ -836,6 +834,37 @@ def _linked_finding_section(number: int, finding: dict[str, Any], report_path: s
     return lines
 
 
+def _path_list(paths: list[str]) -> str:
+    return ", ".join(map(_path_text, paths)) or "none"
+
+
+def _deferred_note(item: dict[str, Any]) -> str:
+    reason = _text(item.get("reason"), "Deferred review requires follow-up.")
+    unit = _text(item.get("id"), "unknown")
+    prompt = f"Review deferred unit {unit} and close its stated proof gap."
+    if paths := item.get("paths"):
+        prompt += f" Paths: {_path_list(paths)}."
+    if surfaces := item.get("surfaceIds"):
+        prompt += f" Surfaces: {', '.join(_strings(surfaces))}."
+    return f"{reason}\n  - Follow-up prompt: {prompt}"
+
+
+def _has_distinct_model(reviews: object, canonical: dict[str, Any]) -> bool:
+    return isinstance(reviews, list) and any(
+        isinstance(review, dict)
+        and isinstance(model := review.get("threatModel"), dict)
+        and model != canonical
+        for review in reviews
+    )
+
+
+def deferred_review_note(scan: dict[str, Any]) -> str | None:
+    """Legacy reports already list individual deferred items from coverage.json."""
+    if "coverageRef" not in scan and (count := scan.get("review", {}).get("deferredCount")):
+        return f"Deferred review items: {count}"
+    return None
+
+
 def build_report_markdown(
     manifest: dict[str, Any], findings_document: dict[str, Any], coverage: dict[str, Any]
 ) -> str:
@@ -877,20 +906,16 @@ def build_report_markdown(
             + ", ".join(duplicate_writeup_paths)
         )
     deep_presentation = uses_deep_presentation(coverage, findings)
-    deep_finding_groups: dict[str, list[tuple[int, dict[str, Any], str | None]]] = {}
+    deep_finding_groups: dict[
+        str | tuple[str | None, str], list[tuple[int, dict[str, Any], str | None]]
+    ] = {}
     if deep_presentation:
         for entry in numbered_findings:
             _, finding, _ = entry
-            deep_finding_groups.setdefault(_deep_candidate_id(finding), []).append(entry)
+            deep_finding_groups.setdefault(_deep_candidate_key(finding), []).append(entry)
     hardening_portfolio_path = _hardening_portfolio_path(scan)
-    include_paths = [
-        _path_text(path) for path in coverage.get("includePaths", scope.get("includePaths", []))
-    ]
-    exclude_paths = [
-        _path_text(path) for path in coverage.get("excludePaths", scope.get("excludePaths", []))
-    ]
-    limitations = _strings(scope.get("limitations"))
-    explicit_exclusions = coverage.get("explicitExclusions", [])
+    include_paths = coverage.get("includePaths", scope.get("includePaths", []))
+    exclude_paths = coverage.get("excludePaths", scope.get("excludePaths", []))
     lines = [
         f"# Security Review: {_text(target['displayName'], 'Unknown target')}",
         "",
@@ -903,21 +928,24 @@ def build_report_markdown(
         "",
         f"- Scan mode: {coverage['mode']}",
         *_target_scope_lines(target),
-        f"- Included paths: {', '.join(include_paths) or 'none'}",
-        f"- Excluded paths: {', '.join(exclude_paths) or 'none'}",
+        f"- Included paths: {_path_list(include_paths)}",
+        f"- Excluded paths: {_path_list(exclude_paths)}",
     ]
+    if note := deferred_review_note(scan):
+        lines.append(f"- {note}")
     artifacts_reviewed = _strings(scope.get("artifactsReviewed"))
     if artifacts_reviewed:
         lines.extend(["- Artifacts reviewed: " + ", ".join(artifacts_reviewed)])
     context = _text(scope.get("context"), "")
     if context:
         lines.extend([f"- Scan context: {context}"])
-    for exclusion in explicit_exclusions:
+    limitations = _strings(scope.get("limitations"))
+    for exclusion in coverage.get("explicitExclusions", []):
         if isinstance(exclusion, dict):
-            limitations.append(
-                f"Excluded {_text(exclusion.get('pattern'), 'unspecified')}: "
-                f"{_text(exclusion.get('reason'), 'reason not recorded')}"
-            )
+            pattern = exclusion.get("pattern")
+            label = _path_text(pattern) if isinstance(pattern, str) and pattern else "unspecified"
+            reason = _text(exclusion.get("reason"), "reason not recorded")
+            limitations.append(f"Excluded {label}: {reason}")
     lines.extend(_bullet_section("Limitations and exclusions:", limitations))
     summary_count_lines = (
         [
@@ -965,19 +993,15 @@ def build_report_markdown(
             if values:
                 lines.extend(["", f"### {heading}", "", *(f"- {value}" for value in values)])
     reviews = scan.get("reviewState", {}).get("reviews")
-    if isinstance(reviews, list) and any(
-        isinstance(review, dict) and isinstance(review.get("threatModel"), dict)
-        for review in reviews
+    source = None
+    if _has_distinct_model(reviews, threat_model):
+        source = "`scan.reviewState.reviews` in the [scan manifest](scan-manifest.json)"
+    elif scan.get("coverageRef") == "coverage.json" and _has_distinct_model(
+        coverage.get("reviews"), threat_model
     ):
-        lines.extend(
-            [
-                "",
-                (
-                    "Other reviews recorded different threat models. See the `threatModel` fields "
-                    "in `scan.reviewState.reviews` in the [scan manifest](scan-manifest.json)."
-                ),
-            ]
-        )
+        source = "`reviews` in the [coverage record](coverage.json)"
+    if source:
+        lines.extend(["", f"Additional worker threat models are recorded under {source}."])
     lines.extend(["", "## Findings", ""])
     informational_count = sum(
         finding["severity"]["level"] == "informational" for finding in findings_document["findings"]
@@ -989,7 +1013,10 @@ def build_report_markdown(
             f"This report omits details for {informational_count} informational {noun}. "
             "See `findings.json` or export the findings as SARIF or CSV."
         )
+    stopped = scan.get("status") in ("failed", "canceled", "interrupted")
     if findings:
+        if stopped:
+            lines.extend(["The scan stopped early. These findings reflect a partial review.", ""])
         if informational_note:
             lines.extend([informational_note, ""])
         if deep_presentation:
@@ -1033,11 +1060,6 @@ def build_report_markdown(
             else:
                 lines.extend(["", *_finding_section(number, finding)])
     else:
-        stopped = manifest.get("scan", {}).get("status") in {
-            "failed",
-            "canceled",
-            "interrupted",
-        }
         heading = "### No reportable findings" if informational_note else "### No findings"
         message = informational_note or (
             "No findings were retained before the scan stopped."
@@ -1088,36 +1110,14 @@ def build_report_markdown(
                 )
                 + " |"
             )
-    open_questions = coverage.get("openQuestions", [])
-    deferred_questions = []
-    deferred = coverage.get("deferred", [])
+    deferred = coverage.get("deferred")
     if isinstance(deferred, list):
-        deferred_questions = [
-            {
-                "question": item.get("reason", "Deferred review requires follow-up."),
-                "followUpPrompt": " ".join(
-                    (
-                        f"Review deferred unit {item.get('id', 'unknown')} and close its stated proof gap.",
-                        f"Paths: {', '.join(item.get('paths', []))}." if item.get("paths") else "",
-                        (
-                            f"Surfaces: {', '.join(item.get('surfaceIds', []))}."
-                            if item.get("surfaceIds")
-                            else ""
-                        ),
-                    )
-                ).strip(),
-            }
-            for item in deferred
-            if isinstance(item, dict)
-        ]
-    for heading, questions in (
-        ("Deferred Requested Work", deferred_questions),
-        ("Open Questions And Follow Up", open_questions),
-    ):
-        if not isinstance(questions, list) or not questions:
-            continue
-        lines.extend(["", f"## {heading}", ""])
-        for question in questions:
+        notes = [_deferred_note(item) for item in deferred if isinstance(item, dict)]
+        lines.extend(_bullet_section("## Deferred Requested Work", notes))
+    open_questions = coverage.get("openQuestions", [])
+    if isinstance(open_questions, list) and open_questions:
+        lines.extend(["", "## Open Questions And Follow Up", ""])
+        for question in open_questions:
             if not isinstance(question, dict):
                 continue
             lines.append(f"- {_text(question.get('question'), 'Unspecified open question.')}")

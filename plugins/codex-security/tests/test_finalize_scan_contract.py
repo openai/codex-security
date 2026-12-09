@@ -99,6 +99,14 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         self.assertNotIn("\x9b", result.stderr)
         self.assertIn(r"missing\x1b[31m\x9b2J", result.stderr)
 
+    def test_cli_rejects_non_string_status_in_sealed_manifest(self) -> None:
+        manifest = self.seal_and_read_json("scan-manifest.json")
+        manifest["scan"]["status"] = {"outcome": "completed"}
+        self.write_json("scan-manifest.json", manifest)
+        result = self.run_finalizer()
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("manifest.scan.status", result.stderr)
+
     def test_cli_resolves_noncanonical_scan_directory_arguments(self) -> None:
         self.write_scan()
         for spelling in (
@@ -226,13 +234,15 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         with template.open("w", encoding="utf-8-sig", newline="") as file:
             writer = csv.DictWriter(file, fieldnames=headers)
             writer.writeheader()
-            writer.writerow(defaults)
+            writer.writerows([{}, defaults, {"Application": "  "}])
         first = self.findings["findings"][0]
+        first["locations"] = [{"path": "src/report.py", "startLine": 7, "endLine": 13}]
         first["taxonomy"]["cwe"] = ["=bad", "CWE-" + "9" * 252, "cwe-22"]
         self.findings["findings"].append(
             {
                 **first,
                 "identity": {**first["identity"], "instance": "second"},
+                "locations": [{"path": "src/queue.py", "startLine": 8}],
                 "taxonomy": {**first["taxonomy"], "cwe": []},
                 "severity": {**first["severity"], "level": "informational"},
                 "summary": "x" * 1200,
@@ -253,6 +263,14 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         )
         self.assertEqual(b["RISK RATING"], "None")
         self.assertEqual(b["STEPS TO REPRODUCE"], "'=Read the cell\nInspect the result.")
+        self.assertEqual(
+            a["TECHNICAL DETAILS"].splitlines()[0],
+            f"{findings['findings'][0]['findingId']} | src/report.py:7-13",
+        )
+        self.assertEqual(
+            b["TECHNICAL DETAILS"].splitlines()[0],
+            f"{findings['findings'][1]['findingId']} | src/queue.py:8",
+        )
         self.assertEqual(len(b["TECHNICAL DETAILS"]), 1000)
         for row in (a, b):
             self.assertEqual((row["Application"], row["Release"]), ("Billing", "v1, beta"))
@@ -1614,7 +1632,7 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         self.assertEqual(self.scan_file_bytes(*CANONICAL_FILES, "exports/results.sarif"), before)
 
     def test_failed_finalization_does_not_rewrite_semantic_artifacts(self) -> None:
-        self.manifest["scan"]["target"]["snapshotDigest"] = "invalid"
+        self.manifest["scan"]["target"]["snapshotDigest"] += "\n"
         self.write_scan()
         before = self.scan_file_bytes(*CANONICAL_FILES, "report.md")
         self.assert_finalization_fails("schema pattern")
@@ -2234,8 +2252,11 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
                 self.write_scan()
                 self.assert_finalization_fails(r"coverage.*deferred")
 
+    @pytest.mark.cross_platform
     def test_preserves_safe_deferred_paths(self) -> None:
         paths = [
+            "src/queue  options.py",
+            "src/queue,extra.py",
             ".",
             "././",
             "./src/./parser.ts",
@@ -2252,6 +2273,8 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         self.coverage["deferred"] = [{"id": "review", "reason": "Incomplete.", "paths": paths}]
         _, _, coverage = self.write_sealed_scan()
         self.assertEqual(coverage["deferred"][0]["paths"], paths)
+        report = (self.scan_dir / "report.md").read_text(encoding="utf-8")
+        self.assertIn('Paths: `"src/queue  options.py"`, `"src/queue,extra.py"`, .', report)
 
     def test_rejects_coverage_scope_mismatch(self) -> None:
         self.coverage["includePaths"] = ["other/"]
