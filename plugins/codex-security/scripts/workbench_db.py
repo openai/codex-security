@@ -2718,7 +2718,22 @@ def scan_result(
     to a different scan raises SystemExit.
     """
     backfill_legacy_finding_details(connection, scan)
-    scan = scan_history.scan_with_progress(connection, scan["id"])
+    # Recovery can replace findings and warnings together. Read them from one
+    # snapshot after legacy backfill, preserving any transaction the caller owns.
+    if connection.in_transaction:
+        return _scan_result(connection, scan["id"], occurrence_id, model_thread_id)
+    with connection:
+        connection.execute("BEGIN")
+        return _scan_result(connection, scan["id"], occurrence_id, model_thread_id)
+
+
+def _scan_result(
+    connection: sqlite3.Connection,
+    scan_id: str,
+    occurrence_id: str | None,
+    model_thread_id: str | None,
+) -> dict[str, Any]:
+    scan = scan_history.scan_with_progress(connection, scan_id)
     handoff.require_tokenless_scan_owner(connection, scan, model_thread_id)
     artifact_rows = connection.execute(
         "SELECT kind, path FROM scan_artifacts WHERE scan_id = ?", (scan["id"],)

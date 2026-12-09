@@ -719,3 +719,45 @@ def test_repository_pages_sort_by_activity_instant(
             for i in range(3)
         ]
         assert [page["repositories"][0]["targetId"] for page in pages] == expected
+
+
+def test_saved_scan_detail_keeps_findings_and_counts_together(
+    workbench_api, indexed_collections, tmp_path, monkeypatch
+):
+    source, _ = indexed_collections
+    path = tmp_path / "history.sqlite3"
+    scan_id = SCAN_IDS[0]
+    with closing(sqlite3.connect(path)) as reader, closing(sqlite3.connect(path)) as writer:
+        source.backup(reader)
+        reader.row_factory = sqlite3.Row
+        reader.execute("PRAGMA journal_mode = WAL")
+        with writer:
+            writer.execute("UPDATE scans SET status = 'failed' WHERE id = ?", (scan_id,))
+
+        history = workbench_api["scan_history"]
+        read_rows = history.finding_occurrence_rows
+
+        def recover_after_read(*args, **kwargs):
+            rows = read_rows(*args, **kwargs)
+            with writer:
+                add_occurrence(writer, scan_id, "recovered", severity="critical")
+                writer.execute(
+                    "UPDATE scans SET completion_warnings_json = ? WHERE id = ?",
+                    ('["Recovered partial results"]', scan_id),
+                )
+            return rows
+
+        scan_result = workbench_api["scan_result"]
+        scan = workbench_api["require_scan"](reader, scan_id)
+        with monkeypatch.context() as patch:
+            patch.setattr(history, "finding_occurrence_rows", recover_after_read)
+            before = scan_result(reader, scan)
+        assert before["findingCount"] == len(before["findings"]) == 1
+        assert not before["findingsTruncated"]
+        assert before["severityCounts"] == {"high": 1}
+        assert before["warnings"] == []
+        assert not reader.in_transaction
+        after = scan_result(reader, scan)
+        assert after["findingCount"] == len(after["findings"]) == 2
+        assert after["severityCounts"] == {"high": 1, "critical": 1}
+        assert after["warnings"] == ["Recovered partial results"]
