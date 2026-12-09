@@ -2745,6 +2745,9 @@ to update campaign receipts. Individual resume does not update `results.jsonl`.
 
 Use `scans compare BEFORE AFTER` to compare a pair. A cache miss can use the model
 and save its matching decisions. Pass `--force` to recompute saved matches.
+If another process changes the saved comparison while matching runs, the save stops with an error unless you use `--force`.
+Use the same scan order as the successful command to read its saved matches.
+Reversing that order recomputes the comparison and can replace the saved matches.
 The older `scans match BEFORE AFTER` spelling is also supported.
 Use `scans match --all` to match completed scans in this repository generation, including linked worktrees.
 The SDK accepts matching plans with inline findings and asks compatible workbenches to send each scan’s findings once.
