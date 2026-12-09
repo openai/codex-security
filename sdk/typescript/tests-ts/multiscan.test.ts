@@ -19,7 +19,7 @@ import { DiffTarget } from "../src/targets.js";
 import { captureCodexTurn } from "./support/codex.js";
 import { TestClient, mockWorkbench } from "./support/api-client.js";
 import { preparedRuntime } from "./support/api-events.js";
-import { dependencies, fakeSecurity } from "./cli-fixtures.js";
+import { dependencies } from "./cli-fixtures.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { rejecting } from "./support/errors.js";
 import {
@@ -591,6 +591,7 @@ second,${source.path},${source.revision}
       result.review["deferredCount"] = scan.mode === "deep" ? 2 : 0;
       return result;
     });
+    const deps = dependencies({ currentDirectory: paths.root });
     for (const skipped of [0, 2]) {
       const { runCli, stdout, stderr } = createCliTest(main);
       expect(
@@ -603,8 +604,11 @@ second,${source.path},${source.revision}
             "--json",
           ],
           {
-            ...dependencies({ currentDirectory: paths.root }),
-            createSecurity: () => fakeSecurity(run),
+            ...deps,
+            createSecurity: (config) => ({
+              ...deps.createSecurity(config),
+              run,
+            }),
           },
         ),
       ).toBe(0);
