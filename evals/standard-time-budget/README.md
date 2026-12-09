@@ -35,15 +35,22 @@ child processes before cleaning temporary state.
 ## Fixture and isolation
 
 The synthetic application covers tenant authorization, SQL injection, file
-traversal, reflected HTML, and server-side request forgery (SSRF). Each case
-has a safe control. The SSRF pair checks whether a tenant can choose the
+traversal, reflected HTML, open redirects, and server-side request forgery
+(SSRF). Each case has a safe control.
+
+The SSRF pair checks whether a tenant can choose the
 destination of a server-side status request. The billing route accepts only
 the two approved URLs. Both routes return the status of the first response,
 including redirects. The statement-download routes both confine file paths,
 but only one derives the tenant directory from the session. The grant routes
 both verify a signed tenant grant. One consumes the first submitted element
-and the other uses the verified element. The model receives source and
-deployment context. The evaluator holds the gold labels and locations.
+and the other uses the verified element.
+
+The account continuation route checks for a leading slash, so
+`/account/continue?next=//outside.example.test`
+redirects a signed-in browser to another host. The billing continuation route
+accepts only `/billing/search` and `/billing/preview`. The model receives source
+and deployment context. The evaluator holds the gold labels and locations.
 
 Each arm runs in an opaque temporary directory outside the artifact tree; pair
 and variant labels appear only in evaluator reports and archives. After the
