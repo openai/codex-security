@@ -189,7 +189,7 @@ def test_finding_artifacts_include_all_safe_files_and_directories(tmp_path):
         (tmp_path / path).write_text("Synthetic PoC data.")
         expected.append(path.as_posix())
     actual = namespace["finding_artifact_paths"](
-        tmp_path, {"writeup": {"reportPath": relative.as_posix()}}
+        tmp_path, {"writeup": {"reportPath": relative.as_posix()}}, full_details=True
     )
     assert set(actual) == set(expected)
 
