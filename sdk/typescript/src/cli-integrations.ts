@@ -282,25 +282,48 @@ export function completeCli(
   const index = Number(process.env["_COMPLETE_INDEX"] ?? words.length - 1);
   if (!Number.isSafeInteger(index) || index < 0 || index > words.length)
     return "";
+  const before = words.slice(0, index);
+  let current = words[index] ?? "";
+  // Replace the entire word unless Bash split off the equals sign.
+  let prefix = current.match(/^--[\w-]+=/u)?.[0];
+  if (prefix) {
+    before.push(prefix.slice(0, -1));
+    current = current.slice(prefix.length);
+  } else if (shell === "bash") {
+    if (current === "=" && before.at(-1)?.startsWith("--")) {
+      current = "";
+      prefix = "";
+    } else if (before.at(-1) === "=" && before.at(-2)?.startsWith("--")) {
+      before.pop();
+      prefix = "";
+    }
+  }
   integrationGroups(cli, cliOptions).register();
   const commands = Cli.toCommands.get(cli)!;
-  // Ask the completion engine which options the current leaf accepts.
-  // Only report-producing operations offer HTML as an output format.
-  const reportFormat =
-    words[index - 1] === "--format" &&
-    words.slice(0, index).includes("exploitability") &&
+  const complete = (value: string, reportFormat = false) =>
     Completions.complete(
       commands,
       undefined,
-      [...words.slice(0, index), "--report-file"],
-      index,
-    ).some((candidate) => candidate.value === "--report-file");
-  const candidates = Completions.complete(commands, undefined, words, index, {
-    schema: z.object({
-      format: z.enum(cliOutputFormats(reportFormat)),
-    }),
-  });
-  return Completions.format(shell, candidates);
+      [...before, value],
+      before.length,
+      {
+        schema: z.object({ format: z.enum(cliOutputFormats(reportFormat)) }),
+      },
+    );
+  // Only report-producing operations offer HTML as an output format.
+  const reportFormat =
+    before.at(-1) === "--format" &&
+    before.includes("exploitability") &&
+    complete("--report-file").some(({ value }) => value === "--report-file");
+  const candidates = complete(current, reportFormat);
+  if (prefix === undefined) return Completions.format(shell, candidates);
+  return Completions.format(
+    shell,
+    candidates
+      // Incur includes a description key on fallback subcommands, even when empty.
+      .filter((candidate) => !("description" in candidate))
+      .map(({ value }) => ({ value: prefix + value })),
+  );
 }
 
 /** Incur dispatches its built-in writers before schema and version. Serve

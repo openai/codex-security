@@ -1,4 +1,7 @@
-import { extractTriageResult } from "../../assertions/output.mts";
+import {
+  extractTriageResult,
+  fixHandoffError,
+} from "../../assertions/output.mts";
 
 export { extractTriageResult };
 
@@ -25,5 +28,7 @@ export function parseCaseOutcome(output: unknown, expectedInputId: string) {
       `SastBench output has unsupported verdict: ${finding.verdict}`,
     );
   }
+  const error = fixHandoffError(finding);
+  if (error) throw new Error(`Invalid triage result: ${error}`);
   return { verdict: finding.verdict, result };
 }
