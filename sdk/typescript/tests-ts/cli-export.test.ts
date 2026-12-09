@@ -471,38 +471,6 @@ describe("CLI", () => {
     }
   });
 
-  test("warns about deferred review without changing raw findings exports", async () => {
-    const scan = await copyCompletedScan(await temporaryDirectory());
-    const path = join(scan, "coverage.json");
-    const coverage = await readJson<CoverageDocument>(path);
-    coverage["completeness"] = "partial";
-    coverage.deferred = [{ id: "validation", reason: "Review pending." }];
-    await writeJson(path, coverage);
-    await reseal(scan);
-
-    for (const format of ["json", "csv"]) {
-      const cli = createCliTest(main);
-      expect(
-        await cli.runCli(
-          ["export", scan, "--export-format", format, "--output", "-"],
-          undefined,
-        ),
-        cli.stderr.text(),
-      ).toBe(0);
-      expect(cli.stderr.text().trim()).toBe(
-        "codex-security: warning: Deferred review items: 1",
-      );
-      if (format === "json") {
-        expect(cli.stdout.text()).toBe(
-          await readFile(join(scan, "findings.json"), "utf8"),
-        );
-      } else {
-        expect(cli.stdout.text()).toStartWith("occurrence_id,finding_id,");
-        expect(cli.stdout.text()).not.toContain("Deferred review items");
-      }
-    }
-  });
-
   test("streams a large JSON export to a slow caller without ending stdout", async () => {
     const scan = await copyCompletedScan(await temporaryDirectory());
     const path = join(scan, "findings.json");

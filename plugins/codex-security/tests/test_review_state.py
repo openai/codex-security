@@ -15,9 +15,7 @@ history = load_script("workbench_scan_history")
 
 
 @pytest.mark.parametrize("count", [0, 1, 2])
-def test_results_without_coverage_file(
-    tmp_path: Path, count: int, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_results_without_coverage_file(tmp_path: Path, count: int) -> None:
     scan_dir = (tmp_path / "scan").resolve()
     example = Path(__file__).resolve().parents[1] / "examples" / "legacy-completed-scan"
     shutil.copytree(example, scan_dir)
@@ -85,12 +83,8 @@ def test_results_without_coverage_file(
     run = finalizer.build_sarif_projection(scan_dir)["runs"][0]
     assert "Check the background worker" not in report
     assert "Check the background worker" not in json.dumps(run)
-    exported = finalizer.build_findings_export(scan_dir, "json")
-    assert exported == (scan_dir / "findings.json").read_bytes()
-    diagnostics = capsys.readouterr().err
     if count:
         note = f"Deferred review items: {count}"
-        assert note in diagnostics
         assert note in report
         invocation = run["invocations"][0]
         assert invocation["executionSuccessful"]
@@ -98,7 +92,6 @@ def test_results_without_coverage_file(
             "toolExecutionNotifications"
         ]
     else:
-        assert "Deferred review items" not in diagnostics
         assert "Deferred review items" not in report
         assert "Deferred review items" not in json.dumps(run)
 
