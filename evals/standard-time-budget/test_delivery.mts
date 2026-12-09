@@ -107,6 +107,19 @@ test("reject duplicate pairs and cases, conflicting verdicts and invalid measure
     () => summarizeDelivery([pair(), pair()], 10),
     /Duplicate delivery pair/,
   );
+
+  const padded = pair();
+  padded.candidate.reviews.push(review("a "));
+  assert.throws(() => summarizeDelivery([padded], 10), /trimmed identifier/);
+
+  const known = pair();
+  known.known[0].issueId = " a";
+  assert.throws(() => summarizeDelivery([known], 10), /trimmed identifier/);
+  assert.throws(
+    () => summarizeDelivery([pair(), pair("1 ")], 10),
+    /trimmed identifier/,
+  );
+
   const input = pair();
   input.known.push(input.known[0]);
   assert.throws(() => summarizeDelivery([input], 10), /Duplicate known issue/);

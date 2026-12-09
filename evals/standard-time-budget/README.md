@@ -172,6 +172,9 @@ The evaluator expects the caller to verify the pairings and completeness.
 For example, run this from the repository root with Node 22. A failed candidate
 still gets credit for one verified result. Its second attempt has unknown cost.
 
+Use repository, revision, pair and issue IDs without leading or trailing
+whitespace. The evaluator rejects padded IDs to prevent double counting.
+
 ```sh
 node --experimental-strip-types --input-type=module <<'JS'
 import { summarizeDelivery } from "./evals/standard-time-budget/delivery.mts";

@@ -29,7 +29,8 @@ function measurement(value: number) {
 }
 
 function identifier(value: string) {
-  if (!value.trim()) throw new Error("Expected a nonempty identifier");
+  if (!value || value !== value.trim())
+    throw new Error("Expected a nonempty, trimmed identifier");
   return value;
 }
 
