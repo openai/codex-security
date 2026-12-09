@@ -75,6 +75,7 @@ export interface CodexSdkWorkerModelSettings {
   artifactContext?: CodexSdkWorkerArtifactContext;
   parentSandbox?: DeepWorkerParentSandbox;
   parentTurn?: DeepScanParentTurn;
+  inheritParentProgram?: boolean;
 }
 
 /** The coordinator supplies scan identity; worker tools never choose paths. */
@@ -452,9 +453,9 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         env: childEnv,
         signal: request.signal,
       };
+      const inherit = this.modelSettings.inheritParentProgram !== false;
       const parent =
-        this.modelSettings.parentTurn &&
-        (this.watchRefusal || !this.modelSettings.runtimeSettings)
+        this.modelSettings.parentTurn && (this.watchRefusal || inherit)
           ? await (this.parentTurn ??= readDeepScanParentTurn({
               ...preflightOptions,
               parentTurn: this.modelSettings.parentTurn,
@@ -464,9 +465,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
               throw error;
             }))
           : undefined;
-      const parentProgram = this.modelSettings.runtimeSettings
-        ? undefined
-        : parent?.cyberAccessProgram;
+      const parentProgram = inherit ? parent?.cyberAccessProgram : undefined;
       this.readParentRefusal = parent?.readRefusal;
       const workerFeatures = modelConfig.features;
       if (
