@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { cp, mkdir, readFile, rm } from "node:fs/promises";
 import { join, relative } from "node:path";
 import * as sdk from "../../sdk/typescript/dist/api.js";
+import { isRecord } from "../../sdk/typescript/dist/record.js";
 import { deepScanOptions } from "../../sdk/typescript/dist/deep-config.js";
 import {
   codexExecutableReadPaths,
@@ -47,13 +48,29 @@ export function preflightStandardEval(
   deepScanOptions({ mode: "standard", maxTimeMinutes: budgetMinutes });
 }
 
+export type RuntimeEvent =
+  | { worker: number | null; cliVersion: string | null }
+  | {
+      worker: number | null;
+      model: string | null;
+      reasoningEffort: string | null;
+    };
+
+function setting(value: unknown) {
+  return typeof value === "string" && value.trim() ? value : null;
+}
+
 export interface StandardRunOptions {
   model: string;
   pair: number;
   variant: Variant;
   maxTimeMinutes?: number;
   signal?: AbortSignal;
-  observation: { prompt?: string; usage?: unknown };
+  observation: {
+    prompt?: string;
+    usage?: unknown;
+    runtimeEvents: RuntimeEvent[];
+  };
 }
 
 export type StandardRunner = (
@@ -126,6 +143,22 @@ export function createStandardRunner({
     let failure: unknown;
     try {
       const result = await client.run(prepared.repo, {
+        onSessionEvent: ({ worker, event }) => {
+          const { type, payload } = event;
+          if (!isRecord(payload)) return;
+          if (type === "session_meta") {
+            options.observation.runtimeEvents.push({
+              worker: worker ?? null,
+              cliVersion: setting(payload.cli_version),
+            });
+          } else if (type === "turn_context") {
+            options.observation.runtimeEvents.push({
+              worker: worker ?? null,
+              model: setting(payload.model),
+              reasoningEffort: setting(payload.effort),
+            });
+          }
+        },
         mode: "standard",
         maxTimeMinutes: options.maxTimeMinutes,
         signal: options.signal,

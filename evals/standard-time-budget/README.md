@@ -101,6 +101,14 @@ Open `evals/standard-time-budget/reports/run-*/summary.json` for the paired comp
   semantic output, grading, usage, elapsed time, and exact failure text.
 - `runs.json` and `summary.json`: all attempts and the paired comparison.
 
+Check each attempt’s `runtimeEvents` in `report.json` or `runs.json` against the
+requested settings, including failed attempts. Session metadata supplies the
+CLI version. Turn contexts supply the model and reasoning effort. Read events
+in order within each worker (`null` identifies the main session). Settings can
+change between turns. Missing fields appear as `null`. An empty list means no
+settings events were observed. Keep those attempts in the analysis and flag
+unverified settings before drawing conclusions about effort.
+
 Elapsed time is monotonic and includes SDK setup, investigation, finalization,
 scan archival, cleanup, and grading, but not subsequent evaluator JSON writing.
 A canonical scan that misses a bug still completed successfully. The runner
