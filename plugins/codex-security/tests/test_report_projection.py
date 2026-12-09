@@ -395,6 +395,29 @@ def test_projection_groups_deep_reports_by_candidate_id(mode):
         assert f"[detailed technical write-up](findings/{suffix}/{suffix}.md)" in detail
 
 
+def test_projection_groups_deep_candidates_within_the_originating_worker():
+    manifest, findings, coverage = canonical_documents()
+    coverage["mode"] = "deep_repository"
+    original = findings["findings"][0]
+    candidate = {"candidateId": "local"}
+    findings["findings"] = [
+        {**original, "occurrenceId": name, "provenance": provenance, "extensions": extensions}
+        for name, provenance, extensions in [
+            ("a1", {**candidate, "sourceFindingIds": ["a:0", "b:0"]}, {"candidateId": "old"}),
+            ("a2", {"sourceFindings": [{"id": "a:1", "finding": original}]}, candidate),
+            ("b1", {**candidate, "workerId": "b"}, {}),
+            ("b2", {**candidate, "sourceFindingIds": ["b:2"]}, {}),
+            ("unattributed", candidate, {}),
+            ("local", {}, {}),
+        ]
+    ]
+    markdown = PROJECTION.build_report_markdown(manifest, findings, coverage)
+    assert "| Reportable DSS findings | 4 |" in markdown
+    assert "| Report instances | 6 |" in markdown
+    assert "| [a1](#finding-1)<br>[a2](#finding-2) |" in markdown
+    assert "| [b1](#finding-3)<br>[b2](#finding-4) |" in markdown
+
+
 def test_projection_uses_legacy_annotations_to_distinguish_reports_with_the_same_id():
     manifest, findings, coverage = canonical_documents()
     coverage["mode"] = "scoped_path"
@@ -431,6 +454,7 @@ def test_projection_keeps_standard_findings_table_unchanged() -> None:
     coverage["inventoryStrategy"] = "scoped_path"
     finding = findings["findings"][0]
     finding["title"] = "Parser boundary [SCAN-001-parser]"
+    finding["provenance"] = {"candidateId": "parent", "sourceFindingIds": ["reviewer:0"]}
     finding["extensions"] = {"ledgerRowId": "SCAN-001-parser"}
 
     markdown = PROJECTION.build_report_markdown(manifest, findings, coverage)
@@ -508,20 +532,36 @@ def test_escapes_supplied_links_and_raw_html_without_breaking_internal_anchor():
 def test_projection_normalizes_target_and_quotes_scope_control_characters() -> None:
     manifest, findings, coverage = canonical_documents()
     manifest["scan"]["target"]["displayName"] = "repo\n## Injected target heading"
-    manifest["scan"]["scope"]["includePaths"] = ["src\n## Injected path heading"]
-    coverage["includePaths"] = ["src\n## Injected path heading"]
+    path = "src\n## Injected path heading"
+    coverage["includePaths"] = [path]
+    coverage["explicitExclusions"] = [{"pattern": path, "reason": "Generated\nfiles"}]
 
     markdown = PROJECTION.build_report_markdown(manifest, findings, coverage)
 
     assert "\n## Injected target heading" not in markdown
     assert "\n## Injected path heading" not in markdown
     assert "# Security Review: repo ## Injected target heading" in markdown
-    assert '- Included paths: `"src\\n## Injected path heading"`' in markdown
+    label = '`"src\\n## Injected path heading"`'
+    assert f"- Included paths: {label}" in markdown
+    assert f"- Excluded {label}: Generated files" in markdown
 
 
-def test_ambiguous_literal_paths_match_scope_locations_and_code_evidence():
+@pytest.mark.parametrize("inline", [False, True])
+def test_ambiguous_literal_paths_match_scope_locations_and_code_evidence(inline):
     paths = {" ": "`", "a  b": "`", "a,b.ts": "`", " a`b ": "``", "a``b,c": "```"}
     locations = [{"path": path, "startLine": line} for line, path in enumerate(paths, 1)]
+    scope = {
+        "includePaths": list(paths),
+        "excludePaths": [
+            "docs/Résumé, final.md",
+            "docs/a\u202eb, c.md",
+            "a  b",
+            "a b",
+            "  ",
+            " service ",
+        ],
+    }
+    review = {"explicitExclusions": [{"pattern": path, "reason": "Generated"} for path in paths]}
     markdown = report(
         {
             "locations": locations,
@@ -531,17 +571,8 @@ def test_ambiguous_literal_paths_match_scope_locations_and_code_evidence():
                 ]
             },
         },
-        coverage={
-            "includePaths": list(paths),
-            "excludePaths": [
-                "docs/Résumé, final.md",
-                "docs/a\u202eb, c.md",
-                "a  b",
-                "a b",
-                "  ",
-                " service ",
-            ],
-        },
+        scan={"scope": scope, "review": {}, "reviewState": review} if inline else None,
+        coverage=None if inline else {**scope, **review},
     )
     quoted = [f'{marker}"{path}"{marker}' for path, marker in paths.items()]
     assert f"- Included paths: {', '.join(quoted)}" in markdown
@@ -549,6 +580,8 @@ def test_ambiguous_literal_paths_match_scope_locations_and_code_evidence():
         '- Excluded paths: `"docs/Résumé, final.md"`, `"docs/a\\u202eb, c.md"`, `"a  b"`, a b, `"  "`, `" service "`'
         in markdown
     )
+    for label in quoted:
+        assert f"- Excluded {label}: Generated" in markdown
     affected = ", ".join(f"{path}:{line}" for line, path in enumerate(quoted, 1))
     assert f"| Affected lines | {affected} |" in markdown
     cause = section(markdown, "Root Cause")
