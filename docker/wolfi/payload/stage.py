@@ -49,7 +49,7 @@ CODEX_RIPGREP_SOURCES = {
 # Reuse this repository's Docker scripts at their released hashes. The root
 # LICENSE is byte-identical to the LICENSE in the pinned native Codex release.
 EXTRAS = {
-    DOCKER / "entrypoint.sh": ("usr/local/bin/codex-security-entrypoint", "5bcce4a6b0f6a57d938f3e9def0aea93660d41356fdf0ddad1d343a067fc6610"),
+    DOCKER / "entrypoint.sh": ("usr/local/bin/codex-security-entrypoint", "4b0e50c9ef9932351cb6618b52df446643c80fe797e1e8bbecd1c01a9038ec83"),
     DOCKER / "git-credential.sh": ("usr/local/bin/codex-security-git-credential", "0b792c2304abcd60366aed3040287ecee4d8e336c121516d8112f577fc2af360"),
     REPO / "LICENSE": ("usr/share/licenses/codex-security/CODEX-LICENSE", "d17f227e4df5da1600391338865ce0f3055211760a36688f816941d58232d8dc"),
     HERE / "CODEX-NOTICE": ("usr/share/licenses/codex-security/CODEX-NOTICE", "9d71575ecfd9a843fc1677b0efb08053c6ba9fd686a0de1a6f5382fd3c220915"),
