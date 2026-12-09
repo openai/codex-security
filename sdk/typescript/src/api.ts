@@ -2172,6 +2172,9 @@ export class CodexSecurity {
             thread,
             events,
             onEvent: (event) => {
+              // The stream can fail after reporting the stage's usage.
+              if (event.type === "turn.completed")
+                usage = event["usage"] ?? null;
               if (
                 event.type === "thread.started" &&
                 typeof event["thread_id"] === "string"
@@ -2181,7 +2184,6 @@ export class CodexSecurity {
             },
             onReconnect: warn,
           });
-          usage = turn.usage;
           signal.throwIfAborted();
           if (turn.status !== "completed")
             throw new CodexSecurityError(
