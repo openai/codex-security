@@ -48,14 +48,23 @@ def _usable_cost_range(value: Any) -> bool:
     )
 
 
-def _recorded_cost(value: str | None) -> dict[str, Any] | None:
+def _recorded_cost_fields(value: str | None) -> dict[str, Any]:
     """Recover the SDK cost fields that are usable from this historical receipt."""
     try:
-        cost = stored_scan_cost_fields(value).get("cost")
+        stored = stored_scan_cost_fields(value)
     except (TypeError, ValueError, RecursionError):
-        return None
+        return {}
+    usage = stored.get("usage")
+    if isinstance(usage, dict):
+        warnings = usage.get("warnings")
+        if usage.get("coverage") == "partial" or (
+            isinstance(warnings, list) and "cost_estimate_covers_earlier_usage" in warnings
+        ):
+            # A saved turn cannot fill in missing workers or price later usage.
+            return {"recordedCost": None}
+    cost = stored.get("cost")
     if not _valid_legacy_scan_cost(cost):
-        return None
+        return {}
 
     fields = (
         "model",
@@ -91,7 +100,7 @@ def _recorded_cost(value: str | None) -> dict[str, Any] | None:
                 details[field] = {key: rates[key] for key in rate_keys}
         if "usdPerMillionTokens" in details:
             result["pricing"] = details
-    return result
+    return {"recordedCost": result}
 
 
 def read_workflow(connection: sqlite3.Connection, workflow_id: str) -> dict[str, Any] | None:
@@ -106,8 +115,7 @@ def read_workflow(connection: sqlite3.Connection, workflow_id: str) -> dict[str,
     if row is None:
         return None
     state = {"id": row["id"], "stages": {}}
-    if (cost := _recorded_cost(row["cost_json"])) is not None:
-        state["recordedCost"] = cost
+    state.update(_recorded_cost_fields(row["cost_json"]))
     for field, column in WORKFLOW_BINDINGS.items():
         if row[column] is not None:
             state[field] = row[column]
