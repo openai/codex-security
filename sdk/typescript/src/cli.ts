@@ -190,6 +190,7 @@ import {
   readCodexHomeConfig,
   withoutOpenAiApiKeys,
 } from "./auth.js";
+import { definedEnvironment } from "./codex-sdk-environment.js";
 import { loadContract, sha256Text, sameCheckedFileDevice } from "./contract.js";
 import type { DeepScanDiagnostic } from "./deep-scan.js";
 import {
@@ -3021,7 +3022,7 @@ export async function runCodexSkillCommand(
       args,
       output,
       command,
-      processEnvironment,
+      definedEnvironment(processEnvironment),
       input,
     );
     const canceled =
@@ -7707,7 +7708,7 @@ export async function main(
         { suffix: "--records" },
       ],
       examples: [{ options: { scan: "latest" } }],
-      hint: "Service-backed deduplication can save duplicate groups to the selected findings service. Use --records alone for host-provided reviews over JSON-RPC.",
+      hint: "Set CODEX_SECURITY_EMBEDDINGS_MODEL and CODEX_SECURITY_EMBEDDINGS_DIMENSIONS together. Only text-embedding-3-small and text-embedding-3-large default to OpenAI. Other models require CODEX_SECURITY_EMBEDDINGS_URL. Use CODEX_SECURITY_EMBEDDINGS_API_KEY for a separate token. A URL-only override can forward OPENAI_API_KEY or CODEX_API_KEY. Even with local embeddings, Codex may review findings remotely. Service-backed deduplication can save duplicate groups to the selected findings service. Use --records alone for host-provided reviews over JSON-RPC.",
       destructive: true,
       options: z.object({
         concurrency: positiveInteger
