@@ -29,7 +29,8 @@ function measurement(value: number) {
 }
 
 function identifier(value: string) {
-  if (!value.trim()) throw new Error("Expected a nonempty identifier");
+  if (!value || value !== value.trim())
+    throw new Error("Expected a nonempty, trimmed identifier");
   return value;
 }
 
@@ -169,33 +170,14 @@ function change({ baseline, candidate }: Costs) {
     : null;
 }
 
-function equalRevisionCost(pairs: DeliveryPair[]) {
-  const groups = Map.groupBy(pairs, ({ repository, revision }) =>
-    JSON.stringify([repository, revision]),
-  );
-  const revisions = Array.from(groups.values(), (group) => {
-    const { repository, revision } = group[0];
-    function meanCost(arm: keyof Costs) {
-      let total = 0;
-      for (const pair of group) {
-        for (const cost of pair[arm].costsUsd) {
-          if (cost === null) return null;
-          total += cost;
-        }
-      }
-      return total / group.length;
-    }
-    return {
-      repository,
-      revision,
-      pairs: group.length,
-      costs: {
-        baseline: meanCost("baseline"),
-        candidate: meanCost("candidate"),
-      },
-    };
-  });
-
+function equalRevisionCost(
+  revisions: {
+    repository: string;
+    revision: string;
+    pairs: number;
+    costs: Costs;
+  }[],
+) {
   // Sum both sides of each omission so one unknown price only affects
   // comparisons that include it. This also avoids subtracting large outliers.
   const zero = { baseline: 0, candidate: 0 };
@@ -237,10 +219,32 @@ export function summarizeDelivery(pairs: DeliveryPair[], deadlineMs: number) {
     baseline: summarizeArm(group, "baseline"),
     candidate: summarizeArm(group, "candidate"),
   });
+  const groups = Array.from(
+    Map.groupBy(scores, ({ pair }) =>
+      JSON.stringify([pair.repository, pair.revision]),
+    ).values(),
+    (group) => {
+      const { repository, revision } = group[0].pair;
+      return { repository, revision, ...summarize(group) };
+    },
+  );
+  const revisions = groups.map(
+    ({ repository, revision, pairs, baseline, candidate }) => ({
+      repository,
+      revision,
+      pairs,
+      costs: {
+        baseline: baseline.missingCosts ? null : baseline.knownCostUsd / pairs,
+        candidate: candidate.missingCosts
+          ? null
+          : candidate.knownCostUsd / pairs,
+      },
+    }),
+  );
   return {
     deadlineMs,
     ...summarize(scores),
-    equalRevisionCost: equalRevisionCost(pairs),
+    equalRevisionCost: equalRevisionCost(revisions),
     byRepository: Object.fromEntries(
       Array.from(
         Map.groupBy(scores, (score) => score.pair.repository),
