@@ -3,10 +3,10 @@ import { git } from "./git-fixture.js";
 import {
   appendFile,
   mkdir,
-  open,
   readdir,
   readFile,
   rename,
+  link,
   writeFile,
 } from "node:fs/promises";
 import { existsSync } from "node:fs";
@@ -435,7 +435,7 @@ test("deferred journals persist the original start once after path validation", 
   expect(saved.events[1]!.collection.persisted).toBe(2);
 });
 
-test("resuming a scan leaves an open binding reader on the previous attempt", async () => {
+test("resuming a scan replaces the binding without rewriting the previous file", async () => {
   const directory = await temporaryDirectory();
   const options = { directory, ...journalOptions };
   const initial = new OperationTelemetry(options);
@@ -448,29 +448,27 @@ test("resuming a scan leaves an open binding reader on the previous attempt", as
     name.endsWith(".binding.json"),
   )!;
   const path = join(journal, name);
-  const reader = await open(path, "r");
-  try {
-    const resume = new OperationTelemetry({
-      ...options,
-      resumeScanId: "synthetic-scan",
-    });
-    await resume.start();
-    await resume.bindScan("synthetic-scan");
-    const scope = {
-      operationId: initial.operationId,
-      usageScopeId: initial.attemptId,
-    };
-    expect(JSON.parse(await reader.readFile("utf8"))).toMatchObject({
-      ...scope,
-      attemptId: initial.attemptId,
-    });
-    expect(JSON.parse(await readFile(path, "utf8"))).toMatchObject({
-      ...scope,
-      attemptId: resume.attemptId,
-    });
-  } finally {
-    await reader.close();
-  }
+  // Keep the original file observable without locking it against replacement on Windows.
+  const original = join(directory, "previous-binding.json");
+  await link(path, original);
+  const resume = new OperationTelemetry({
+    ...options,
+    resumeScanId: "synthetic-scan",
+  });
+  await resume.start();
+  await resume.bindScan("synthetic-scan");
+  const scope = {
+    operationId: initial.operationId,
+    usageScopeId: initial.attemptId,
+  };
+  expect(JSON.parse(await readFile(original, "utf8"))).toMatchObject({
+    ...scope,
+    attemptId: initial.attemptId,
+  });
+  expect(JSON.parse(await readFile(path, "utf8"))).toMatchObject({
+    ...scope,
+    attemptId: resume.attemptId,
+  });
 });
 
 test("counts cumulative resume costs, retries, cached results and interrupted calls", async () => {
