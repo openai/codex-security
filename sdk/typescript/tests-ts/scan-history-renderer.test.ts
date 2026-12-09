@@ -347,6 +347,20 @@ describe("scan history renderer", () => {
       expect(output).toContain(text);
   });
 
+  test("distinguishes deferred counts from unavailable review state", () => {
+    const coverage = {
+      mode: "repository",
+      includePaths: ["."],
+      excludePaths: [],
+    };
+    const render = (deferredCount: number) =>
+      show({ coverage: { ...coverage, deferredCount } });
+    expect(render(2)).toContain("2 items deferred");
+    expect(render(1)).toContain("1 item deferred");
+    expect(render(0)).toContain("None recorded");
+    expect(show({ coverage })).toContain("unavailable or unverifiable");
+  });
+
   test("distinguishes completion warnings from failures", () => {
     const text = show({ warnings: ["HEAD changed"] });
     expect(text).toContain("COMPLETE");
