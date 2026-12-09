@@ -1751,6 +1751,27 @@ def test_failed_scan_reconciles_runtime_subtotals_without_double_counting(scan) 
     assert scan.fail("--cost-json", json.dumps(corrected))["scan"]["cost"] == corrected
 
 
+def test_replayed_estimate_keeps_the_price_for_the_corrected_cache_breakdown(scan) -> None:
+    def receipt(second: int, cached: int, usd: float) -> str:
+        usage = {
+            "coverage": "complete",
+            "source": "codex_runtime",
+            "threadCount": 1,
+            "observedAt": (START + timedelta(seconds=second)).isoformat(),
+            **_counts(40, cached, 5),
+        }
+        cost = scan_cost("fixture-model", input_tokens=40, cached=cached, output_tokens=5, usd=usd)
+        return json.dumps({"usage": usage, "cost": cost})
+
+    original = receipt(1, 0, 0.01)
+    scan.fail("--cost-json", original)
+    scan.fail("--cost-json", receipt(2, 12, 0.009))
+    replay = scan.fail("--cost-json", original)["scan"]
+    assert replay["usage"]["cachedInputTokens"] == 12
+    assert replay["cost"]["cachedInputTokens"] == 12
+    assert replay["cost"]["estimatedUsd"] == 0.009
+
+
 def test_scan_accounting_failure_does_not_replace_stopped_outcome(
     scan, workbench_api, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:

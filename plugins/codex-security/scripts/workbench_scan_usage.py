@@ -119,13 +119,10 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     merged: dict[str, Any] = {}
     latest_coverage: dict[str, Any] | None = None
     rate_limits: dict[str, dict[str, Any]] = {}
+    estimates = []
     for observation in observations:
-        estimate = observation.get("cost")
-        # A retry may replay an older subtotal. Allow repricing the same token count.
-        if isinstance(estimate, dict) and (
-            "cost" not in merged or _priced_tokens(estimate) >= _priced_tokens(merged["cost"])
-        ):
-            merged["cost"] = estimate
+        if isinstance(observation.get("cost"), dict):
+            estimates.append(observation["cost"])
         usage = observation.get("usage")
         if not isinstance(usage, dict):
             continue
@@ -139,8 +136,12 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
         latest_coverage = (
             usage if latest_coverage is None else _merge_usage_coverage(latest_coverage, usage)
         )
-    cost = merged.get("cost")
     usage = merged.get("usage")
+    # Prefer the fullest estimate, then the one matching the retained token breakdown.
+    # Read newest first so an equally applicable price correction wins the tie.
+    cost = max(reversed(estimates), key=lambda item: _cost_quality(item, usage), default=None)
+    if cost is not None:
+        merged["cost"] = cost
     if usage is not None and latest_coverage is not None and latest_coverage is not usage:
         usage = {**usage}
         for field in (
@@ -173,7 +174,7 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     ):
         warnings = set(usage.get("warnings", []))
         warnings.discard(cost_warning)
-        if usage["totalTokens"] > _priced_tokens(cost):
+        if usage["totalTokens"] > cost["inputTokens"] + cost["outputTokens"]:
             warnings.add(cost_warning)
         if warnings != set(usage.get("warnings", [])):
             updated = {**usage}
@@ -237,8 +238,10 @@ def _merge_usage_coverage(previous: dict[str, Any], observed: dict[str, Any]) ->
     return merged
 
 
-def _priced_tokens(cost: Mapping[str, Any]) -> int:
-    return cost["inputTokens"] + cost["outputTokens"]
+def _cost_quality(cost: Mapping[str, Any], usage: Mapping[str, Any] | None) -> tuple[int, bool]:
+    fields = ("inputTokens", "outputTokens", "cachedInputTokens", "cacheWriteInputTokens")
+    matches = usage is not None and all(usage.get(field) == cost[field] for field in fields)
+    return cost["inputTokens"] + cost["outputTokens"], matches
 
 
 def _token_quality(usage: Mapping[str, Any]) -> tuple[int, bool]:
