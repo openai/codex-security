@@ -570,12 +570,24 @@ def list_scans(
         julianday(upper(scans.started_at)) DESC
     """
     if sort:
-        direction = "ASC" if sort.endswith("_asc") else "DESC"
         if sort.startswith("name_"):
+            direction = "ASC" if sort.endswith("_asc") else "DESC"
             connection.create_function("basename", 1, os.path.basename, deterministic=True)
             order = f"casefold(basename(scans.target_path)) {direction}, scans.started_at DESC"
         else:
-            order = f"julianday(upper(scans.started_at)) {direction} NULLS LAST"
+            # SQLite's julianday rounds to milliseconds and rejects some RFC 3339 offsets.
+            instant = cache(_timestamp_ns)
+
+            def compare_starts(left: str, right: str) -> int:
+                a, b = instant(left), instant(right)
+                if a is None or b is None:
+                    return (a is None) - (b is None)
+                if sort == "started_desc":
+                    a, b = b, a
+                return (a > b) - (a < b)
+
+            connection.create_collation("scan_start", compare_starts)
+            order = "scans.started_at COLLATE scan_start NULLS LAST"
     if limit is not None:
         total = connection.execute(
             f"SELECT COUNT(*) FROM ({SCAN_SUMMARY_QUERY} {where})", values
