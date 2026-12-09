@@ -961,7 +961,9 @@ for configuration, permissions and limits.
 
 A completed scan means the requested workflow finished. It does not mean every
 file or possible vulnerability was examined. A scan can finish with intentional
-exclusions, deferred review work, or unanswered questions.
+exclusions, deferred review work, or unanswered questions. When the scan reports
+a deferred review count, the completion summary shows it separately from
+findings. A missing count means the number of deferred items is unknown.
 
 To investigate a particular run, use its scan ID explicitly:
 
@@ -1183,8 +1185,9 @@ calls and may produce more components. Planning leaves source unchanged.
 Each component saves artifacts under `component-N/`. Combined `findings.json`
 groups high-confidence root-cause matches, keeping original IDs and the highest
 severity. Uncertain matches stay separate. `summary.json` records component execution and
-matching status; `report.md` links to component reports. Export or publish each
-individual scan folder.
+matching status. For each completed component, `summary.json` and `report.md`
+show the deferred review count (`deferredCount`) when available. A missing count
+means the number is unknown. Export or publish each individual scan folder.
 
 Failures do not stop other components. Failed scans or
 failed matching return `2`; severity-policy violations return `1`. Retry with
@@ -1875,6 +1878,11 @@ failed or interrupted attempt:
   the effective limit after applying both the saved limit and the new budget share.
 - An unavailable, failed, or canceled scan starts a new attempt at the pinned
   revision, preserving old artifacts and checkouts.
+
+When a scan reports deferred review work, its `results.jsonl` receipt includes
+`deferredCount`, the number of review items left unfinished. A completed scan
+can have a positive count. Zero means no items were deferred. A missing count
+means the number is unknown.
 
 Each nonempty committed line in `results.jsonl` must be valid JSON with a string
 task ID from the manifest and a positive safe integer attempt number. For an invalid line,
@@ -2763,6 +2771,9 @@ to update campaign receipts. Individual resume does not update `results.jsonl`.
 
 Use `scans compare BEFORE AFTER` to compare a pair. A cache miss can use the model
 and save its matching decisions. Pass `--force` to recompute saved matches.
+If another process changes the saved comparison while matching runs, the save stops with an error unless you use `--force`.
+Use the same scan order as the successful command to read its saved matches.
+Reversing that order recomputes the comparison and can replace the saved matches.
 The older `scans match BEFORE AFTER` spelling is also supported.
 Use `scans match --all` to match completed scans in this repository generation, including linked worktrees.
 The SDK accepts matching plans with inline findings and asks compatible workbenches to send each scan’s findings once.
@@ -2848,6 +2859,10 @@ codex-security export --scan SCAN_ID --export-format json --output findings.json
 Replace `SCAN_ID` with the ID printed by `scan`. If you omit both the results
 directory and `--scan`, `export` uses the current repository's latest completed
 scan.
+
+When a scan records deferred review items, JSON, CSV, and ServiceNow AVIT
+exports print the count to stderr. The exported data stays unchanged.
+SARIF includes deferred review warnings in the report.
 
 JSON preserves the saved findings. CSV marks them open, omits local triage state,
 and retains distinct occurrence IDs. It escapes spreadsheet-formula prefixes and
@@ -3468,3 +3483,11 @@ capabilities, no-new-privileges, and seccomp policy. Hosts that permit nested us
 namespaces do not need it. The legacy Landlock fallback is unsupported.
 See the [Docker guide](https://github.com/openai/codex-security/blob/main/docker/README.md)
 for deployment and source-build instructions.
+
+## Experimental container migration
+
+Run `codex-security optimize-container --experimental --skill` to print a workflow for Codex to prepare a Dockerfile, tests and comparison plan. The CLI validates built images. It does not edit your application, deploy to production or scan for vulnerabilities.
+
+To try the synthetic orders example on a disposable Linux Docker daemon, run `codex-security optimize-container --experimental --demo`. Docker may download the pinned base image. To compare trusted images, run `codex-security optimize-container --experimental --plan plan.json`. Both commands use your active Docker context and return a JSON report on stdout. Review the context, images, probes and plan before running. The opt-in is per invocation and provides no access control.
+
+Docker must be installed outside the current checkout and plan directory. Both actions use the CLI’s trusted executable resolver and filter repository-controlled PATH entries before starting Docker.
