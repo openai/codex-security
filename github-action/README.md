@@ -463,6 +463,11 @@ reports, which can contain source code and vulnerability details. Set
 When the scan records scope limitations, the job summary displays them. For
 example, a time-limited Deep scan can finish before any source review completes.
 
+The summary lists up to 10 diagnostics and 30 findings before scope limitations.
+It counts the entries omitted at these limits or to fit GitHub’s 1 MiB step
+summary. Check the available reports for findings and the action logs for
+diagnostics.
+
 The job summary includes the configured provider, reported input/cached/output
 token usage, and estimated USD cost, including a range when supplied by the CLI.
 Missing measurements or pricing appear as `unavailable`; measured zeros remain

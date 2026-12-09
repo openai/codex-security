@@ -6,7 +6,7 @@ import { SUPPORTED_CLI_VERSION, setupRuntime, cleanupRuntime, runtimeEnvironment
 import { runProcess, safeLogLines } from './process.ts';
 import { analyzeResults, type ScanResults, type Severity } from './results.ts';
 import { collectReports, uploadReports } from './artifacts.ts';
-import { resultSummary, emitAnnotations, plain, resultTitle } from './reporting.ts';
+import { STEP_SUMMARY_BYTES, failureSummary, resultSummary, emitAnnotations, plain, resultTitle } from './reporting.ts';
 
 const SEVERITY_RANK: Record<Severity, number> = { critical: 0, high: 1, medium: 2, low: 3, informational: 4 };
 
@@ -55,11 +55,15 @@ export async function runAction(actionRoot: string, overrides: Partial<Dependenc
   const deps = {setupRuntime, runProcess, cleanupRuntime, ...overrides};
   let inputs: Inputs | undefined;
   let target: Target | undefined;
+  let result: ScanResults | undefined;
   let runtime: Runtime | undefined;
   let tempRoot = '';
   let success = false;
-  let finalSummary = '';
+  let finalSummary: string | ((budget: number) => string) = '';
   let finalTitle = 'Scan could not complete.';
+  const log = (message: string): void => {
+    for (const line of safeLogLines(message)) core.info(line);
+  };
   for (const name of OUTPUT_NAMES) core.setOutput(name, '');
   core.setOutput('scan-status', 'failed');
   core.setOutput('policy-status', 'not-evaluated');
@@ -99,9 +103,6 @@ export async function runAction(actionRoot: string, overrides: Partial<Dependenc
       core.saveState('runtime-root', runtime.root);
       core.saveState('runtime-temp-root', tempRoot);
       const args = scanArguments(inputs, target, runtime.resultsDirectory);
-      const log = (message: string): void => {
-        for (const line of safeLogLines(message)) core.info(line);
-      };
       log(`Target commit: ${target.scannedSha}.${target.diffBase ? ` Diff: ${target.diffBase}..${target.diffHead}.` : ''}`);
       if (inputs.paths.length) log(`Paths: ${inputs.paths.join(', ')}.`);
       log(`Model: ${inputs.model || '(not specified)'}; estimated cost stop threshold: ${inputs.maxCost === undefined ? 'unset' : `$${inputs.maxCost}`}; findings failure threshold: ${inputs.failOnSeverity}.`);
@@ -138,7 +139,7 @@ export async function runAction(actionRoot: string, overrides: Partial<Dependenc
           try { await resolveTarget(inputs, event); }
           catch { checkoutError = 'The source checkout changed during scanning. Results cannot establish a completed scan of the requested revision.'; }
         }
-        const result = await analyzeResults({stdout: execution.stdout, resultsDirectory: runtime.resultsDirectory, scannedSha: target.scannedSha,
+        result = await analyzeResults({stdout: execution.stdout, resultsDirectory: runtime.resultsDirectory, scannedSha: target.scannedSha,
           exitCode: execution.exitCode, executionFailed: interrupted || !!checkoutError, publishable: target.publishable});
         if (result.paths.jsonPath && !result.paths.sarifPath)
           core.warning('SARIF report is unavailable; scan results and other reports are still available.');
@@ -167,35 +168,40 @@ export async function runAction(actionRoot: string, overrides: Partial<Dependenc
         core.info(`Findings: ${result.counts ? Object.entries(result.counts).map(([level, count]) => `${level}: ${count}`).join(', ') : 'unavailable'}.`);
         core.info(`Estimated cost: ${result.estimatedCost === undefined ? 'unavailable' : `$${result.estimatedCost.toFixed(4)}`}.`);
         for (const error of result.errors) log(`Report diagnostic: ${error}`);
-        const displayResult = {
-          ...result,
-          findings: [...result.findings].sort((a, b) => SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity]),
-        };
-        finalSummary = resultSummary(displayResult, inputs, target, artifactUrl);
-        if (inputs.annotations) emitAnnotations(displayResult);
+        result.findings.sort((a, b) => SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity]);
+        finalSummary = resultSummary.bind(null, result, inputs, target, artifactUrl);
+        if (inputs.annotations) emitAnnotations(result);
         success = result.reportStatus !== 'failed' && result.scanStatus === 'completed' && result.policyStatus === 'passed';
         finalTitle = resultTitle(result, inputs);
       }
     }
   } catch (error) {
     const message = plain(error instanceof Error ? error.message : 'Unexpected action failure.');
-    finalSummary = `<pre>${message.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/@/g, '&#64;')}</pre>`;
+    // Actions truncates ::error:: messages at 4096 UTF-16 units, even with summaries disabled.
+    if (message.length > 4096) log(message);
+    finalSummary = budget => failureSummary(message, budget);
     core.setOutput('sarif-upload-ready', 'false');
     core.error(message);
   } finally {
+    let cleanupNote = '';
     if (runtime) {
       try { await deps.cleanupRuntime(runtime.root, tempRoot); }
       catch {
         success = false;
         finalTitle += ' Runtime cleanup failed.';
-        finalSummary += '\n\nTemporary runtime cleanup failed; inspect this dedicated runner before reuse.';
+        if (result) result.reportStatus = 'failed';
+        cleanupNote = '\n\nTemporary runtime cleanup failed; inspect this dedicated runner before reuse.';
         core.setOutput('report-status', 'failed');
         core.setOutput('sarif-upload-ready', 'false');
       }
     }
     if (inputs?.summary ?? (core.getInput('summary') !== 'false')) {
-      try { await core.summary.addRaw(`## Codex Security\n\n**${finalTitle}**\n\n${finalSummary}`).write(); }
-      catch { core.warning('Could not write the job summary.'); }
+      try {
+        const header = `## Codex Security\n\n**${finalTitle}**\n\n`;
+        const budget = STEP_SUMMARY_BYTES - Buffer.byteLength(header + cleanupNote);
+        const body = typeof finalSummary === 'string' ? finalSummary : finalSummary(budget);
+        await core.summary.addRaw(header + body + cleanupNote).write();
+      } catch { core.warning('Could not write the job summary.'); }
     }
     if (success) core.info(finalTitle);
     else core.setFailed(`${finalTitle} See the job summary and logs for details.`);

@@ -4,7 +4,7 @@ import { plain, resultSummary } from '../src/reporting.ts';
 import { parseInputs } from '../src/inputs.ts';
 import type { ScanResults } from '../src/results.ts';
 
-function summarize(fields: Partial<ScanResults>, inputs: Record<string, string> = {}) {
+function summarize(fields: Partial<ScanResults>, inputs: Record<string, string> = {}, maxBytes?: number) {
   const result: ScanResults = {
     scanStatus:'completed', policyStatus:'passed', reportStatus:'ready', sarifUploadReady:true,
     findings:[], errors:[], paths:{resultsDirectory:'', manifestPath:'', jsonPath:'', coveragePath:'', sarifPath:''},
@@ -12,7 +12,7 @@ function summarize(fields: Partial<ScanResults>, inputs: Record<string, string> 
   };
   return resultSummary(result, parseInputs(name => inputs[name] ?? '', '/checkout'), {
     repository:'/checkout', scannedSha:'a'.repeat(40), analysisRef:'refs/heads/main', publishable:true, emptyDiff:false,
-  });
+  }, undefined, maxBytes);
 }
 
 test('normalization removes controls while preserving the full diagnostic', () => {
@@ -31,19 +31,36 @@ test('truncation drops only the first half of a split surrogate pair', () => {
   assert.equal(plain(unpaired + 'x', 200), unpaired);
 });
 
-test('summary keeps complete UTF-8 characters at its byte limit', () => {
-  const limitations = Array<string>(14).fill('x'.repeat(4000));
-  const render = (last: string) => summarize({scopeLimitations: [...limitations, last]});
-  const prefix = render('boundary').split('boundary')[0]!;
-  const fill = 'x'.repeat(58_000 - Buffer.byteLength(prefix) - 3);
-  assert.equal(render(fill + '�tail'), prefix + fill + '�');
-  assert.equal(render(fill + '😀tail'), prefix + fill);
+test('an exact fit keeps the whole finding, and a smaller budget counts it as omitted', () => {
+  const finding = {severity:'low', title:'Finding', summary:'� & 😀'.repeat(100)} as const;
+  const findings = [finding];
+  const full = summarize({findings});
+  const bytes = Buffer.byteLength(full);
+  assert.ok(full.includes('� &amp; 😀'.repeat(100) + '</pre>'));
+  assert.equal(summarize({findings}, {}, bytes), full);
+  const smaller = {...finding, title:'Smaller', summary:'Details'};
+  for (const limit of [bytes, bytes - 1]) {
+    const mixed = summarize({findings:[finding, smaller]}, {}, limit);
+    assert.ok(Buffer.byteLength(mixed) <= limit);
+    assert.match(mixed, /<h3>LOW: Smaller<\/h3>.*Omitted from this summary:.*findings: 1/s);
+  }
 });
 
-test('the summary counts findings past its display limit', () => {
-  const finding = {severity:'low', title:'Finding', summary:'Summary'} as const;
-  assert.match(summarize({findings:Array(31).fill(finding)}), /1 additional finding is/);
-  assert.match(summarize({findings:Array(32).fill(finding)}), /2 additional findings are/);
+test('oversized scope limitations leave room for diagnostics, findings and report guidance', () => {
+  const scopeLimitations = Array<string>(60).fill('&'.repeat(4000));
+  const summary = summarize({
+    scanStatus:'failed', scopeLimitations, errors:Array(11).fill('Synthetic failure'),
+    findings:[{severity:'high', title:'Finding', summary:'Details'}],
+  });
+  const notes = summary.split('\n').filter(line => line.startsWith('- '));
+  assert.ok(Buffer.byteLength(summary) <= 1024 * 1024);
+  assert.ok(notes.length > 0 && notes.length < 60);
+  assert.ok(notes.every(line => line === '- ' + '&amp;'.repeat(4000)));
+  assert.ok(summary.includes(`scope limitations: ${60 - notes.length}`));
+  assert.ok(summary.includes('diagnostics: 1'));
+  assert.ok(summary.includes('<pre>Synthetic failure</pre>'));
+  assert.ok(summary.includes('<h3>HIGH: Finding</h3>'));
+  assert.match(summary, /action logs.*sarif-upload-ready/);
 });
 
 test('HTML and multiline Markdown stay literal in each report field', () => {

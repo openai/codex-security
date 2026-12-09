@@ -196,7 +196,7 @@ test('a Critical finding after 50 Low findings leads the PR summary and annotati
   app.configure({ exitCode: 1, scanResult: value => {
     const [finding] = value.findings.findings;
     const lowFindings = Array.from({ length: 50 }, (_, i) => ({
-      ...finding, title: `Low finding ${i + 1}`, severity: { level: 'low' },
+      ...finding, title: `Low finding ${i + 1}`, summary: '&😀'.repeat(400), severity: { level: 'low' },
     }));
     value.findings.findings = [...lowFindings, { ...finding, title: 'Blocking finding', severity: { level: 'critical' } }];
   }});
@@ -206,6 +206,8 @@ test('a Critical finding after 50 Low findings leads the PR summary and annotati
   const headings = [...result.summary.matchAll(/<h3>([^<]+)<\/h3>/g)].map(match => match[1]);
   const annotations = result.logs.split(/\r?\n/).filter(line => line.startsWith('::warning '));
   assert.equal(headings.length, 30);
+  assert.equal(result.summary.split('</pre>').length - 1, 30);
+  assert.match(result.summary, /Omitted from this summary:.*findings: 21/);
   assert.equal(annotations.length, 50);
   assert.deepEqual(headings.slice(0, 2), ['CRITICAL: Blocking finding', 'LOW: Low finding 1']);
   assert.match(annotations[0], /title=CRITICAL%3A Blocking finding/);
@@ -312,6 +314,21 @@ test('missing RUNNER_TEMP fails with setup guidance', async (t) => {
   assert.match(result.summary, /RUNNER_TEMP is required\./);
 });
 
+test('oversized setup failures keep a summary and the full diagnostic in logs', async (t) => {
+  const app = await harness(t);
+  const message = 'Setup failed: ' + '&'.repeat(220_000) + 'details';
+  app.configure({prepare: () => { throw new Error(message); }});
+  for (const enabled of ['false', 'true']) {
+    app.setInput('summary', enabled);
+    const result = await app.run();
+    assert.equal(result.exitCode, 1);
+    assert.ok(result.logs.split(/\r?\n/).includes(`[codex-security] ${message}`));
+    if (enabled === 'true') assert.match(result.summary, /<pre>Setup failed: .*<\/pre>.*full diagnostic/s);
+    else assert.equal(result.summary, '');
+    assert.ok(Buffer.byteLength(result.summary) <= 1024 * 1024);
+  }
+});
+
 test('cleanup failure fails the job and appears in the summary and final error', async (t) => {
   const app = await harness(t); app.configure({cleanupFails: true});
   const result = await app.run();
@@ -320,6 +337,7 @@ test('cleanup failure fails the job and appears in the summary and final error',
   assert.equal(result.outputs['report-status'], 'failed');
   assert.equal(result.outputs['sarif-upload-ready'], 'false');
   assert.match(result.logs, /::error::Scan completed\..*Runtime cleanup failed\./);
+  assert.ok(result.summary.includes('**Report:** failed'));
   assert.match(result.summary, /Runtime cleanup failed\.\*\*/);
 });
 
