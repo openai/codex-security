@@ -260,6 +260,14 @@ test.each(["saved", "requested"])(
       reusedResult: true,
       collection: { persisted: 0, writeFailures: 1 },
     });
+    expect(summarizeOperationTelemetry(observed)).toMatchObject({
+      operations: 0,
+      successfulOperations: 0,
+      attempts: 1,
+      reusedAttempts: 1,
+      outcomes: { completed: 1 },
+      durationMs: [observed[1]!.durationMs],
+    });
     expect(warnings).toHaveLength(1);
   },
 );
@@ -276,8 +284,14 @@ test("reports corrupt records, including an interrupted final write, while retai
     { schemaVersion: 2 },
     { operationId: undefined },
     { usageScopeId: undefined },
+    { attemptId: "" },
+    { type: "attempt_started" },
     { outcome: "unknown" },
     { outcome: undefined },
+    { reusedResult: "false" },
+    { resumed: "false" },
+    { durationMs: "five" },
+    { durationMs: -1 },
     { measurement: { coverage: "unknown" } },
   ];
   const lines = invalid.map((patch) =>
@@ -314,6 +328,44 @@ test.each([{}, { estimatedUsd: -1 }])(
       pricedAttempts: 0,
       observedCostUsd: 0,
       totalEstimatedCostUsd: null,
+    });
+  },
+);
+
+test.each(["operationId", "usageScopeId"] as const)(
+  "an incomplete resume binding preserves its %s",
+  async (field) => {
+    const directory = await temporaryDirectory();
+    const options = { directory, ...journalOptions };
+    const first = new OperationTelemetry({
+      ...options,
+      context: { operationId: "" },
+    });
+    await first.start();
+    await first.bindScan("scan");
+    await first.finish("failed");
+    const store = join(directory, "telemetry");
+    const binding = (await readdir(store)).find((name) =>
+      name.endsWith(".binding.json"),
+    )!;
+    const value = field === "operationId" ? first.operationId : first.attemptId;
+    await writeFile(join(store, binding), JSON.stringify({ [field]: value }));
+    const resumed = new OperationTelemetry({
+      ...options,
+      resumeScanId: "scan",
+    });
+    await resumed.start();
+    await resumed.bindScan("scan");
+    await resumed.finish("completed");
+    const { events, parseFailures } = await readOperationTelemetry(directory);
+    expect(parseFailures).toBe(0);
+    expect(summarizeOperationTelemetry(events)).toMatchObject({
+      operations: 1,
+      successfulOperations: 1,
+    });
+    expect(events.find((event) => event.resumed)).toMatchObject({
+      [field]: value,
+      collection: { writeFailures: 1 },
     });
   },
 );
@@ -633,6 +685,35 @@ test("counts cumulative resume costs, retries, cached results and interrupted ca
         { ...terminal, measurement: { ...measurement(3), usage } },
       ]),
     ).toMatchObject({ observedTokens: 0, totalTokens: null });
+  }
+  const unlinked = { ...unpriced, resumed: true, measurement: measurement(5) };
+  const later = { ...unlinked, attemptId: "later", eventId: "later" };
+  const linkedIds = [
+    terminal,
+    unlinked,
+    { ...later, operationId: "replacement" },
+    ...["replacement", "third"].map((id) => ({
+      ...unlinked,
+      attemptId: id,
+      eventId: id,
+      operationId: id,
+      usageScopeId: "other",
+    })),
+  ];
+  for (const events of [linkedIds, [...linkedIds].reverse()]) {
+    expect(summarizeOperationTelemetry(events)).toMatchObject({
+      operations: 1,
+      successfulOperations: 1,
+    });
+  }
+  for (const resumes of [[later, unlinked], [later]]) {
+    expect(summarizeOperationTelemetry([terminal, ...resumes])).toMatchObject({
+      pricedAttempts: resumes.length + 1,
+      observedTokens: 3,
+      totalTokens: null,
+      observedCostUsd: 3,
+      totalEstimatedCostUsd: null,
+    });
   }
   for (const receipts of [events, [...events].reverse()]) {
     expect(summarizeOperationTelemetry(receipts.concat(events))).toMatchObject({

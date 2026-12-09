@@ -15,6 +15,7 @@ import { afterEach, describe, expect, spyOn, test, mock } from "bun:test";
 import { main } from "../src/cli.js";
 import { ScanCostLimitExceededError } from "../src/errors.js";
 import { runMultiscan } from "../src/multiscan.js";
+import { OperationTelemetry } from "../src/operation-telemetry.js";
 import { DiffTarget } from "../src/targets.js";
 import { captureCodexTurn } from "./support/codex.js";
 import { TestClient, mockWorkbench } from "./support/api-client.js";
@@ -495,11 +496,21 @@ second,${source.path},${source.revision}
     });
   });
 
-  test.each([false, true])(
-    "retains usage for failed or canceled bulk attempts: canceled=%p",
-    async (cancel) => {
+  test.each([
+    ["failure", "failed"],
+    ["cancel", "canceled"],
+    ["deadline", "failed"],
+    ["late cancel", "completed"],
+    ["failure then cancel", "failed"],
+  ])(
+    "retains bulk usage on %s with a %s outcome in the saved receipt",
+    async (stop, outcome) => {
       const { paths } = await repositoryFixture("synthetic-usage");
       const controller = new AbortController();
+      const reason =
+        stop === "deadline"
+          ? new DOMException("Timed out", "TimeoutError")
+          : new Error("Synthetic cancellation");
       const measurement = {
         coverage: "partial" as const,
         cost: null,
@@ -520,18 +531,33 @@ second,${source.path},${source.revision}
           paths,
           client(async (_repository, scanOptions = {}) => {
             scanOptions.onMeasurement?.(measurement);
-            if (cancel) controller.abort(new Error("Synthetic cancellation"));
+            if (stop === "late cancel") {
+              const result = await completedScan(scanOptions.outputDir!);
+              controller.abort(reason);
+              return result;
+            }
+            if (stop === "failure then cancel") {
+              const journal = new OperationTelemetry({
+                command: "scan",
+                surface: "cli",
+                directory: paths.root,
+                onEvent: scanOptions.onTelemetry,
+              });
+              await journal.start();
+              await journal.finish("failed");
+            }
+            if (stop !== "failure") controller.abort(reason);
             throw new Error("Synthetic execution failure");
           }),
           { maxAttempts: 1, signal: controller.signal },
         ),
       );
-      if (cancel) await expect(run).rejects.toThrow("Synthetic cancellation");
+      if (stop !== "failure") await expect(run).rejects.toBe(reason);
       else expect(await run).toMatchObject({ completed: 0, failed: 1 });
       expect(await results(join(paths.output, "results.jsonl"))).toMatchObject([
         {
-          status: "failed",
-          outcome: cancel ? "canceled" : "failed",
+          status: outcome === "completed" ? "completed" : "failed",
+          outcome,
           measurement,
         },
       ]);

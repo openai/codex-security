@@ -585,6 +585,7 @@ test("records the same scan ID before and after the registered client aborts", a
   });
   const [receipt] = (await json(summary.summaryPath!)).components;
   expect(receipt.status).toBe("failed");
+  expect(receipt.outcome).toBe("canceled");
   expect(typeof receipt.scanId).toBe("string");
   expect(events.filter((event) => event.type === "lifecycle")).toMatchObject(
     ["running", "canceled"].map((status) => ({
@@ -592,6 +593,27 @@ test("records the same scan ID before and after the registered client aborts", a
       value: { status, scanId: receipt.scanId },
     })),
   );
+});
+
+test("a deadline fails both running and pending components", async () => {
+  const paths = await fixture();
+  const controller = new AbortController();
+  const reason = new DOMException("Timed out", "TimeoutError");
+  await expect(
+    scan(paths, {
+      components: pair,
+      signal: controller.signal,
+      createSecurity: client(async () => {
+        controller.abort(reason);
+        throw reason;
+      }),
+    }),
+  ).rejects.toBe(reason);
+  const summary = await json(join(paths.outputDir, "summary.json"));
+  expect(summary.components).toMatchObject([
+    { outcome: "failed" },
+    { outcome: "failed" },
+  ]);
 });
 
 test("forwards scan events with their component identity without letting observers stop scans", async () => {

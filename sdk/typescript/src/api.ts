@@ -863,6 +863,7 @@ export class CodexSecurity {
     done: Promise<void>;
     journal?: OperationTelemetry | null;
     journalStarted?: Promise<void>;
+    failureStatus?: ReturnType<typeof hostedScanFailureStatus>;
   } | null = null;
   #runtime: PreparedRuntime | null = null;
   #closed: Promise<void> | null = null;
@@ -2555,6 +2556,7 @@ export class CodexSecurity {
           surface: this.#surface,
           command: "scan",
           pluginVersion: runtime.plugin.version,
+          providerResolved: !hosted,
           mode,
         }).metadata;
       if (deepScanConfiguration !== undefined) {
@@ -3838,8 +3840,6 @@ export class CodexSecurity {
           ) {
             if (refused && mode === "standard") runPostScan = null;
             nativeTurnFailure = message;
-            if (this.#operationTelemetry !== null)
-              this.#operationTelemetry.nativeTurnFailed = true;
           }
         },
         onThreadStarted: async (threadId) => {
@@ -4263,6 +4263,7 @@ export class CodexSecurity {
       return result;
     } catch (error) {
       // Capture who stopped the scan before cleanup can fire another signal.
+      const aborted = signal.aborted;
       const callerCancellation =
         callerSignal.aborted && Object.is(signal.reason, callerSignal.reason)
           ? callerSignal
@@ -4271,9 +4272,12 @@ export class CodexSecurity {
         ? nativeTurnFailure
         : undefined;
       let failure =
-        signal.aborted && callerCancellation === undefined
-          ? signal.reason
-          : error;
+        aborted && callerCancellation === undefined ? signal.reason : error;
+      const failureStatus =
+        priorTurnFailure === undefined
+          ? hostedScanFailureStatus(failure, callerCancellation)
+          : "failed";
+      this.#activeOperation!.failureStatus = failureStatus;
       // Hosted terminal failures can carry the only receipt for consumed tokens.
       const measuredExecution =
         error instanceof ScanExecutionError && error.receiptMatchesRequest
@@ -4470,11 +4474,7 @@ export class CodexSecurity {
             workbench,
             activeScan,
             options,
-            this.#dependencies.hostedScan
-              ? hostedScanFailureStatus(failure, callerCancellation) ===
-                  "canceled"
-              : priorTurnFailure === undefined &&
-                  explicitlyCanceled(callerCancellation),
+            failureStatus === "canceled",
             priorTurnFailure ?? failure,
             measured ??
               (failure instanceof ScanCostLimitExceededError
@@ -4504,11 +4504,11 @@ export class CodexSecurity {
       }
       if (this.#closed) this.#requireOpen();
       if (
-        signal.aborted &&
         !(failure instanceof ScanInterruptedError) &&
         !(failure instanceof ScanExecutionError)
       ) {
-        throwIfAborted(signal, scanDir);
+        // Final usage can still trigger a budget stop during cleanup.
+        throwIfAborted(aborted ? signal : costAbortController.signal, scanDir);
       }
       throw failure;
     } finally {
@@ -4861,9 +4861,8 @@ export class CodexSecurity {
       );
       return result;
     } catch (error) {
-      const status = active.journal?.nativeTurnFailed
-        ? "failed"
-        : hostedScanFailureStatus(error, callerSignal);
+      const status =
+        active.failureStatus ?? hostedScanFailureStatus(error, callerSignal);
       const canceled = status === "canceled";
       if (pending === undefined) release();
       await active.journalStarted;
@@ -4916,20 +4915,19 @@ export class CodexSecurity {
     environment: ProcessEnvironment;
     codexOptions: CodexOptions & { nativeProfile?: string };
   }> {
+    const hosted = this.#dependencies.hostedScan;
     const requestContext = codexSecurityRequestContext(
       config ?? session.sessionConfig,
       {
         surface: this.#surface,
         command,
         pluginVersion: session.runtime.plugin.version,
+        providerResolved: hosted === undefined,
         mode,
         ...this.#operationTelemetry?.context,
       },
     );
-    this.#operationTelemetry?.describe({
-      pluginVersion: session.runtime.plugin.version,
-      providerFamily: requestContext.metadata["codex_security_provider"],
-    });
+    this.#operationTelemetry?.describe(requestContext.metadata);
     const pluginPaths = {
       ...runtimePaths,
       [SDK_NODE_SEARCH_PATH]:
@@ -4937,7 +4935,6 @@ export class CodexSecurity {
           ? undefined
           : await sdkNodeSearchPath(session.toolRoots),
     };
-    const hosted = this.#dependencies.hostedScan;
     if (hosted !== undefined) {
       const workbench = this.#dependencies.runWorkbench ?? runWorkbench;
       const environment = bindRuntimeEnvironment(

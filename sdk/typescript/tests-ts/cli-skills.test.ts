@@ -21,6 +21,7 @@ import {
   skillCommandFailure,
 } from "../src/cli.js";
 import type { LinearClientFactory } from "../src/linear.js";
+import { readOperationTelemetry } from "../src/operation-telemetry.js";
 import { pluginMetadata } from "../src/runtime.js";
 import { VERSION } from "../src/version.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
@@ -119,13 +120,14 @@ describe("CLI skill commands", () => {
         required: ["disposition"],
         properties: { disposition: { type: "string" } },
       });
+      const state = await skillState.temporaryDirectory();
       const onCodex = mock<OnCodex>(async (_args, output) =>
         runNativeSkillCommand(
           ["-e", reply(response)],
           output,
           { command: process.execPath },
           {
-            CODEX_SECURITY_STATE_DIR: await skillState.temporaryDirectory(),
+            CODEX_SECURITY_STATE_DIR: state,
             CODEX_HOME: join(directory, "credentials"),
             OPENAI_API_KEY: "synthetic-validation-key",
           },
@@ -149,6 +151,12 @@ describe("CLI skill commands", () => {
         ),
       ).toBe(status);
       const [args, , , input] = onCodex.mock.lastCall!;
+      const { events } = await readOperationTelemetry(state);
+      expect(events.at(-1)).toMatchObject({
+        outcome: status === 0 ? "completed" : "failed",
+        pluginVersion: (await pluginMetadata(PLUGIN_ROOT)).version,
+        providerFamily: "openai",
+      });
       expect(args[args.indexOf("--output-schema") + 1]).toBe(schemaPath);
       expect(args[args.indexOf("--sandbox") + 1]).toBe("read-only");
       expect(input).toMatch(/return only JSON/i);

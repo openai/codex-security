@@ -57,12 +57,15 @@ const copyPublishedIssues: PublishScanDependencies["recordPublishedIssues"] =
     return [...issues];
   };
 
-test.each(["failed", "canceled"] as const)(
+test.each(["failed", "canceled", "timeout"] as const)(
   "observes publication %s before preparation and preserves the original error",
   async (outcome) => {
     const controller = new AbortController();
-    const reason = new Error("Synthetic preparation failure");
-    if (outcome === "canceled") controller.abort(reason);
+    const reason =
+      outcome === "timeout"
+        ? new DOMException("Publication timed out", "TimeoutError")
+        : new Error("Synthetic preparation failure");
+    if (outcome !== "failed") controller.abort(reason);
     const observations: PublicationTelemetry[] = [];
     let preparations = 0;
     await expect(
@@ -84,11 +87,11 @@ test.each(["failed", "canceled"] as const)(
         }),
       ),
     ).rejects.toBe(reason);
-    expect(preparations).toBe(outcome === "canceled" ? 0 : 1);
+    expect(preparations).toBe(outcome === "failed" ? 1 : 0);
     expect(observations).toEqual([
       expect.objectContaining({
         destination: "linear",
-        outcome,
+        outcome: outcome === "timeout" ? "failed" : outcome,
         attempted: false,
         counts: {
           selected: null,
@@ -186,6 +189,25 @@ test("returns completed publication when cancellation arrives during receipt per
   );
   expect(receipts).toHaveLength(1);
   expect(result.counts).toEqual({ findings: 1, created: 1, failed: 0 });
+});
+
+const lateAbort =
+  "a late abort during handoff cleanup keeps the completed receipt";
+test(lateAbort, async () => {
+  if (runTestInSubprocess(import.meta.path, lateAbort)) return;
+  const controller = new AbortController();
+  const remove = filesystem.rm;
+  using _rm = spyOn(filesystem, "rm").mockImplementation(async (...args) => {
+    await remove(...args);
+    controller.abort();
+  });
+  const onTelemetry = mock();
+  const options = { ...OPTIONS, signal: controller.signal, onTelemetry };
+  const result = await publish(preparedPublication(), options, {});
+  expect(controller.signal.aborted).toBe(true);
+  expect(result.counts.created).toBe(1);
+  expect(result.telemetry?.outcome).toBe("completed");
+  expect(onTelemetry).toHaveBeenCalledWith(result.telemetry);
 });
 
 test("preserves unreadable handoff diagnostics when every connector outcome failed", async () => {
@@ -1091,6 +1113,7 @@ describe("direct Linear API publication", () => {
     const receipt = writeReceipt.mock.lastCall?.[0];
     expect(receipt?.skipped).toEqual([recorded]);
     expect(receipt).toMatchObject({
+      telemetry: { outcome: "canceled" },
       counts: {
         findings: 23,
         created: 20,
@@ -1898,6 +1921,7 @@ describe("connected Linear publication", () => {
     "removes source-bearing handoffs when Codex spawn fails with %s",
     async (code) => {
       const publication = preparedPublication();
+      const options = { ...OPTIONS, onTelemetry: mock() };
       const persisted = mock(copyPublishedIssues);
       const executable = join(await temporaryDirectory(), "unavailable-codex");
       if (code === "EACCES")
@@ -1908,7 +1932,7 @@ describe("connected Linear publication", () => {
         recordPublishedIssues: persisted,
       });
       await expect(
-        publishScanInternal(publication.scanDirectory, OPTIONS, injected),
+        publishScanInternal(publication.scanDirectory, options, injected),
       ).rejects.toMatchObject({
         cause: { code },
         message: expect.stringContaining(executable),
@@ -1916,6 +1940,10 @@ describe("connected Linear publication", () => {
       const handoffRoot = publicationHandoffRoot(injected);
       expect(await readdir(handoffRoot)).toEqual([]);
       expect(persisted).not.toHaveBeenCalled();
+      expect(options.onTelemetry.mock.lastCall?.[0]).toMatchObject({
+        outcome: "failed",
+        counts: { created: 0, acknowledged: 0, failed: 1 },
+      });
     },
   );
 
@@ -2041,6 +2069,7 @@ describe("connected Linear publication", () => {
 
   test("retains handoffs when an injected publisher rejects after a possible mutation", async () => {
     const publication = preparedPublication();
+    const options = { ...OPTIONS, onTelemetry: mock() };
     let handoffFile: string | undefined;
     const injected = dependencies(publication, {
       runCodex: async (_command, _args, input) => {
@@ -2066,8 +2095,10 @@ describe("connected Linear publication", () => {
     });
 
     await expect(
-      publishScanInternal(publication.scanDirectory, OPTIONS, injected),
+      publishScanInternal(publication.scanDirectory, options, injected),
     ).rejects.toThrow("The publisher failed after a possible mutation.");
+    const event = options.onTelemetry.mock.lastCall?.[0];
+    expect(event.outcome).toBe("indeterminate");
 
     expect(await readFile(handoffFile!, "utf8")).toContain("SEC-RECOVERABLE");
     expect(
@@ -2128,7 +2159,7 @@ describe("connected Linear publication", () => {
       const reason =
         signal === "SIGINT"
           ? "SIGINT"
-          : new Error("Publication was interrupted.");
+          : new DOMException("Publication deadline expired", "TimeoutError");
       let taskkill: [string, readonly string[]] | undefined;
       let posixKill: unknown;
       const injected = dependencies(publication, {
@@ -2199,6 +2230,9 @@ describe("connected Linear publication", () => {
           created: Array<{ issueIdentifier: string }>;
           counts: { findings: number; created: number; failed: number };
         };
+        expect(persisted).toMatchObject({
+          telemetry: { outcome: "canceled" },
+        });
         expect(persisted.created.map((issue) => issue.issueIdentifier)).toEqual(
           ["SEC-1"],
         );

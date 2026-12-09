@@ -7513,15 +7513,41 @@ if __name__ == "__main__":
     };
     const postScanPrompt = "Summarize the failure.";
 
+    test("a final usage refresh can stop a retry after a turn failure", async () => {
+      using f = await budgetFixture();
+      let input = 0;
+      const { createCodex } = captureCodexTurn(async function* () {
+        yield thread;
+        input = 2000;
+        throw new Error("Turn failed");
+      });
+      await using client = TestClient.withDependencies({
+        ...f.dependencies,
+        createCodex,
+        runWorkbench: recordingWorkbench(f.commands, () =>
+          measuredScanUsage(input, 0, 0),
+        ),
+      });
+      await expect(
+        client.run(f.repository, { maxCostUsd }),
+      ).rejects.toBeInstanceOf(ScanCostLimitExceededError);
+    });
+
     test("records the overrun with the measured cost and skips the requested follow-up", async () => {
       using f = await overrun();
       const onCost = mock();
-      await using client = TestClient.withDependencies(f.dependencies);
+      const onTelemetry = mock();
+      await using client = TestClient.withDependencies({
+        ...f.dependencies,
+        createOperationTelemetry: (options) =>
+          new OperationTelemetry({ ...options, directory: f.root }),
+      });
       const scan = client.run(f.repository, {
         maxCostUsd,
         maxTimeMinutes: 5,
         postScanPrompt,
         onCost,
+        onTelemetry,
       });
       await expect(scan).rejects.toMatchObject({
         name: ScanCostLimitExceededError.name,
@@ -7531,6 +7557,10 @@ if __name__ == "__main__":
       });
       expect(f.events).toHaveBeenCalledTimes(1);
       expect(onCost.mock.lastCall?.[0]).toMatchObject(cost);
+      expect(onTelemetry.mock.lastCall?.[0]).toMatchObject({
+        outcome: "failed",
+        failureCategory: "budget",
+      });
       expect(costReceipt(f.commands, "fail-scan")).toMatchObject({
         cost,
         usage,

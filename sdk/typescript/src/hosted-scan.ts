@@ -21,7 +21,7 @@ import { isAbsolute, relative, resolve, sep } from "node:path";
 import { z } from "zod";
 import { CodexSecurity, type CodexSecuritySurface } from "./api.js";
 import { severityRubricSnapshotSchema } from "./classify-severity-records.js";
-import { errorMessage } from "./errors.js";
+import { errorMessage, ScanInterruptedError } from "./errors.js";
 import {
   abortable,
   DiffTarget,
@@ -301,13 +301,15 @@ export async function runHostedScanInternal(
       options.signal?.aborted &&
       (Object.is(error, options.signal.reason) ||
         (error instanceof DOMException && error.name === "AbortError"))
-    )
+    ) {
+      const status = hostedScanFailureStatus(undefined, options.signal);
       return {
         ...base(),
-        status: "canceled" as const,
-        error: `Canceled before checkout verification finished: ${errorMessage(error)}`,
+        status,
+        error: `${status === "canceled" ? "Canceled" : "Failed"} before checkout verification finished: ${errorMessage(error)}`,
         artifacts: [],
       };
+    }
     throw error;
   }
   const onEvent = (event: ScanExecutionEvent): void => {
@@ -364,6 +366,10 @@ export async function runHostedScanInternal(
       onLifecycle(scan) {
         if (scan.status === "canceled" || scan.status === "failed")
           stoppedStatus = scan.status;
+      },
+      onTelemetry({ outcome }) {
+        if (outcome === "canceled" || outcome === "failed")
+          stoppedStatus ??= outcome;
       },
       onProgress(progress) {
         onEvent({ type: "progress", progress });
@@ -436,8 +442,11 @@ export async function runHostedScanInternal(
       artifacts,
     };
   } catch (error) {
+    // A late abort cannot turn a preparation or integrity error into cancellation.
+    let signal = options.signal;
     if (error instanceof ScanExecutionError) execution = error.result;
-    const status = hostedScanFailureStatus(error, options.signal, execution);
+    else if (!(error instanceof ScanInterruptedError)) signal = undefined;
+    const status = hostedScanFailureStatus(error, signal, execution);
     return {
       ...base(),
       // A late abort during cleanup cannot change an already committed failure.

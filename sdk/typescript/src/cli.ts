@@ -1483,6 +1483,7 @@ interface SkillCommandOutput {
   readonly onExecEvent?: (event: Readonly<Record<string, unknown>>) => void;
   readonly command: "validate" | "patch" | "verify-fix" | "exploitability";
   readonly telemetryCommand?: OperationTelemetryEvent["command"];
+  readonly requestMetadata?: Readonly<Record<string, string>>;
   readonly stdout: Writable;
   readonly stderr: Writable;
   readonly appServer?: {
@@ -1879,6 +1880,7 @@ export async function runCodexSkillCommand(
         },
       });
       await journal.start();
+      if (output.requestMetadata) journal.describe(output.requestMetadata);
       args = [
         ...args,
         ...Object.entries({
@@ -11118,14 +11120,15 @@ async function executeDependencyAgent(
       ? request.directory.replace(/[A-Z]/g, (letter) => letter.toLowerCase())
       : request.directory;
   const command = "exploitability";
+  const { metadata } = codexSecurityRequestContext(overrides, {
+    surface: "cli",
+    command,
+    providerResolved: provider !== undefined || !linkedEvidence,
+  });
   const settings: JsonObject = {
     ...overrides,
     developer_instructions: investigationSkill("Search the checkout"),
-    responses_api_metadata: codexSecurityRequestContext(overrides, {
-      surface: "cli",
-      command,
-      providerResolved: false,
-    }).metadata,
+    responses_api_metadata: metadata,
     model: model.model,
     model_reasoning_effort: request.coordinator
       ? "high"
@@ -11205,6 +11208,7 @@ async function executeDependencyAgent(
       auth: "auto",
       modelProvider: provider,
       codexOverrides: overrides,
+      requestMetadata: metadata,
       investigationServers: servers,
       ...(linkedEvidence && {
         appServer: {
@@ -11503,6 +11507,7 @@ async function runSkill(
       {
         command: verify ? "verify-fix" : patch || assess ? "patch" : "validate",
         ...(assess ? { telemetryCommand: "assess-patch-risk" as const } : {}),
+        requestMetadata: requestContext.metadata,
         signal: options.signal,
         auth: options.auth ?? "auto",
         directory,
