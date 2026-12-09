@@ -296,6 +296,32 @@ def test_scan_list_returns_lightweight_running_first_summaries(workbench_api, in
     assert "findings" not in scans[0]
 
 
+@pytest.mark.cross_platform
+def test_worktree_preference_respects_scan_sort_before_paging(workbench_api, indexed_collections):
+    db, targets = indexed_collections
+    db.execute("UPDATE scans SET target_id = ?", (stable_target_id(targets[2]),))
+    db.executemany(
+        "UPDATE scans SET status = ?, started_at = ? WHERE id = ?",
+        [
+            ("running", "2026-08-10T12:00:00.000000001+02:00", SCAN_IDS[0]),
+            ("failed", "2026-08-10T10:00:00.000000002Z", SCAN_IDS[1]),
+        ],
+    )
+
+    def page(offset, sort):
+        args = query_args(
+            repository=str(targets[2]), prefer_worktree=True, sort=sort, limit=1, offset=offset
+        )
+        return workbench_api["scan_history"].list_scans(db, args)["scans"][0]["scanId"]
+
+    assert page(0, "started_desc") == SCAN_IDS[2]  # Prefer the current worktree.
+    assert page(1, "started_desc") == SCAN_IDS[1]
+    assert page(1, "started_asc") == SCAN_IDS[0]
+    assert page(1, "name_asc") == SCAN_IDS[0]
+    assert page(1, "name_desc") == SCAN_IDS[1]
+    assert page(1, None) == SCAN_IDS[0]  # Unsorted history still puts running scans first.
+
+
 @pytest.mark.parametrize(
     "simulate_windows",
     [
