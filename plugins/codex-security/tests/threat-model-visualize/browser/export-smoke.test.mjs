@@ -170,6 +170,7 @@ test('inspector keyboard navigation preserves the selected route and detection b
   }
   await click('[data-control="audit"]');
   assert.equal(await evaluate('document.querySelector("[data-control=audit]").getAttribute("aria-pressed")'), 'true');
+  assert.equal(await evaluate('document.querySelector("[data-node=gateway]").getAttribute("role")'), 'button');
   await click('#in');
   assert.match(await evaluate('document.querySelector("#viewport").getAttribute("transform")'), /1\.2/);
   const downloaded = chrome.event('Browser.downloadProgress', value => value.state === 'completed');
@@ -187,6 +188,8 @@ test('inspector keyboard navigation preserves the selected route and detection b
     const doc = new DOMParser().parseFromString(${JSON.stringify(svg)}, 'image/svg+xml');
     return {error: doc.querySelector('parsererror')?.textContent, root: doc.documentElement.localName,
       viewport: !!doc.querySelector('#viewport'), transform: doc.querySelector('#viewport')?.getAttribute('transform'),
+      interactive: doc.querySelectorAll('[role="button"], [tabindex]').length,
+      gatewayName: doc.querySelector('[data-node="gateway"]')?.getAttribute('aria-label'),
       active: doc.querySelector('[data-edge="alternate-flow"]')?.getAttribute('data-path-state'),
       other: doc.querySelector('[data-edge="primary-flow"]')?.getAttribute('data-path-state'),
       text: [...doc.querySelectorAll('text')].map(node => node.textContent).join(' ')};
@@ -195,6 +198,8 @@ test('inspector keyboard navigation preserves the selected route and detection b
   assert.equal(exported.root, 'svg');
   assert.equal(exported.viewport, true);
   assert.equal(exported.transform, null, 'Downloaded map must remove the live zoom transform');
+  assert.equal(exported.interactive, 0, 'A standalone SVG cannot activate explorer controls');
+  assert.match(exported.gatewayName, /^Gateway/);
   assert.equal(exported.active, 'active');
   assert.equal(exported.other, 'context');
   assert.match(exported.text, /Documented flow: Alternate service flow/);
