@@ -1,4 +1,4 @@
-import { notify } from "./value.js";
+import { isSafeNonNegativeInteger, notify } from "./value.js";
 import { execFile as execFileCallback } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
@@ -125,8 +125,9 @@ export interface MultiscanOptions extends ScanPromptSettings {
   recoverScan?(
     scanDir: string,
     prompts: ScanPromptSettings &
-      Pick<ScanOptions, "onMeasurement" | "onTelemetry"> & {
+      Pick<ScanOptions, "onMeasurement" | "onTelemetry" | "onWarning"> & {
         maxTotalCostShareUsd?: number;
+        onResume(maxCostUsd: number | undefined): void;
         knowledgeBaseSnapshot?: KnowledgeBaseSnapshot;
         /** @internal Preserve correlation when the resumed SDK has no saved binding. */
         telemetryContext?: { operationId: string; parentAttemptId?: string };
@@ -463,11 +464,7 @@ async function runCampaign(
         }
       }
       if (completedReceipt) {
-        if (
-          typeof deferredCount === "number" &&
-          Number.isSafeInteger(deferredCount) &&
-          deferredCount > 0
-        ) {
+        if (isSafeNonNegativeInteger(deferredCount) && deferredCount > 0) {
           notifyProgress(options, {
             repository: task.id,
             status: "completed",
@@ -567,6 +564,15 @@ async function runCampaign(
             operationId = event.operationId;
           },
         };
+        const onWarning = (warning: string) => {
+          runWarnings.push(warning);
+          notifyProgress(options, {
+            repository: task.id,
+            attempt,
+            status: "started",
+            warning,
+          });
+        };
         let threatModelPath: string | null | undefined;
         let exhaustedBudget = false;
         let requiresRecovery = false;
@@ -576,6 +582,13 @@ async function runCampaign(
           reservation = pool?.reserve(budget.maxCostUsd);
           const maxCostUsd = reservation?.maxCostUsd ?? budget.maxCostUsd;
           await ensureOutputDirectory(artifactRoot);
+          const notifyStarted = (limit: number | undefined) =>
+            notifyProgress(options, {
+              repository: task.id,
+              attempt,
+              status: "started",
+              maxCostUsd: limit,
+            });
           let result: BulkAttemptResult | undefined;
           if (
             options.recoverScan !== undefined &&
@@ -600,23 +613,19 @@ async function runCampaign(
               );
               if (retained !== undefined) protectedRoot = retainedCheckout;
               attemptedResume = true;
-              notifyProgress(options, {
-                repository: task.id,
-                attempt,
-                status: "started",
-                maxCostUsd,
-              });
               if (knowledge?.failure !== undefined) {
                 knowledgeBaseFailure = true;
                 throw knowledge.failure.error;
               }
               result = await options.recoverScan(scanDir, {
                 ...options,
+                onResume: notifyStarted,
                 ...(options.maxTotalCostUsd === undefined
                   ? {}
                   : { maxTotalCostShareUsd: maxCostUsd }),
                 knowledgeBaseSnapshot: knowledge?.snapshot,
                 ...observers,
+                onWarning,
                 ...(operationId === undefined
                   ? {}
                   : { telemetryContext: { operationId } }),
@@ -627,12 +636,7 @@ async function runCampaign(
           if (result === undefined) {
             if (options.recoverScan !== undefined) attempt = nextAttempt();
             scanDir = join(artifactRoot, `attempt-${attempt}`);
-            notifyProgress(options, {
-              repository: task.id,
-              attempt,
-              status: "started",
-              maxCostUsd,
-            });
+            notifyStarted(maxCostUsd);
             if (options.recoverScan === undefined)
               await validateOutputDir(scanDir);
             if (knowledge?.failure !== undefined) {
@@ -715,33 +719,25 @@ async function runCampaign(
               ...budget,
               maxCostUsd,
               ...observers,
-              onWarning: (warning) => {
-                runWarnings.push(warning);
-                notifyProgress(options, {
-                  repository: task.id,
-                  attempt,
-                  status: "started",
-                  warning,
-                });
-              },
+              onWarning,
               ...(options.signal === undefined
                 ? {}
                 : { signal: options.signal }),
             });
           }
           threatModelPath = result.threatModelPath;
-          cost = result.cost;
+          const warnings = result.usage?.["warnings"];
+          const partialPrice =
+            result.usage?.["coverage"] === "partial" ||
+            (Array.isArray(warnings) &&
+              warnings.includes("cost_estimate_covers_earlier_usage"));
+          cost = result.alreadyCompleted && partialPrice ? null : result.cost;
           if (!result.alreadyCompleted) reservation?.record(cost);
           savedUsage = result.usage;
-          const count = (result.review ?? result.manifest.scan.review)?.[
-            "deferredCount"
-          ];
-          if (
-            typeof count === "number" &&
-            Number.isSafeInteger(count) &&
-            count >= 0
-          )
-            deferredCount = count;
+          const count =
+            result.review?.deferredCount ??
+            result.manifest.scan.review?.deferredCount;
+          if (isSafeNonNegativeInteger(count)) deferredCount = count;
           const failureSeverity = scanSettings?.failureSeverity;
           if (failureSeverity !== undefined) {
             attemptPolicyFailed = result.findings.findings.some((finding) =>
@@ -1272,8 +1268,15 @@ async function readReceipts(
         { cause },
       );
     }
-    if (saved.status === "completed_with_incomplete_coverage")
+    if (saved.status === "completed_with_incomplete_coverage") {
       saved.status = "completed";
+      // Older receipts stored the coverage warning separately from run warnings.
+      if (typeof saved.warning === "string" && saved.warning) {
+        const warnings = Array.isArray(saved.warnings) ? saved.warnings : [];
+        if (!warnings.includes(saved.warning)) warnings.push(saved.warning);
+        saved.warnings = warnings;
+      }
+    }
     const receipt = saved as MultiscanReceipt;
     const id = receipt.id.toLowerCase();
     const previous = receipts.get(id);
