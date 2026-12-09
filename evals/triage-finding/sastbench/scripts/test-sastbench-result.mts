@@ -38,22 +38,28 @@ test("SastBench accepts plain JSON or complete line-delimited blocks after malfo
 });
 
 test("opposite verdict blocks earn no decision in either order", () => {
-  const closed = fenced.replace(
-    json,
-    answer({
-      ...finding,
-      verdict: "not_actionable",
-      fix_finding_handoff: null,
-      exploitability_stack_rank: {
-        rank_queue: null,
-        rank: null,
-        drivers: [],
-        rationale: "Dismissed findings have no priority.",
-      },
-    }),
-  );
+  const dismissal = answer({
+    ...finding,
+    verdict: "not_actionable",
+    fix_finding_handoff: null,
+    exploitability_stack_rank: {
+      rank_queue: null,
+      rank: null,
+      drivers: [],
+      rationale: "Dismissed findings have no priority.",
+    },
+  });
+  const closed = fenced.replace(json, dismissal);
   assert.equal(verdict(closed), "not_actionable");
-  for (const output of [fenced + "\n" + closed, closed + "\n" + fenced]) {
+  for (const output of [
+    fenced + "\n" + closed,
+    closed + "\n" + fenced,
+    dismissal + "\n" + fenced,
+    fenced + "\n" + dismissal,
+    json + "\n" + closed,
+    closed + "\n" + json,
+    fenced + "\n" + JSON.stringify(JSON.parse(dismissal), null, 2),
+  ]) {
     assert.throws(() => verdict(output), /multiple result blocks/);
     const row = afterEach({
       result: { vars: { case_id: id }, response: { output } },

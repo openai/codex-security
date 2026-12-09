@@ -83,6 +83,14 @@ function parseTriageJson(candidate: string) {
   }
 }
 
+function hasStandaloneResult(text: string) {
+  if (parseTriageJson(text)) return true;
+  // A heading may separate a single-line JSON answer from the next fence.
+  return text
+    .split("\n")
+    .some((line) => line.trimStart().startsWith("{") && parseTriageJson(line));
+}
+
 export function extractTriageResult(
   output: unknown,
   failureMessage = "Could not find a parseable triage-finding/v0 JSON result",
@@ -93,8 +101,16 @@ export function extractTriageResult(
   if (plain) return plain;
   let selected: TriageResult | undefined;
   let fenceStart = -1;
+  let outsideStart = 0;
+  let extraResult = false;
   for (const match of text.matchAll(/^[\t ]*```([^\r\n]*)\r?$/gm)) {
     if (fenceStart < 0) {
+      if (
+        requireSingle &&
+        hasStandaloneResult(text.slice(outsideStart, match.index))
+      ) {
+        extraResult = true;
+      }
       fenceStart = match.index + match[0].length;
     } else if (/^[\t ]*$/.test(match[1])) {
       const parsed = parseTriageJson(text.slice(fenceStart, match.index));
@@ -106,8 +122,17 @@ export function extractTriageResult(
         selected = parsed;
       }
       fenceStart = -1;
+      outsideStart = match.index + match[0].length;
     }
   }
-  if (selected) return selected;
+  if (selected) {
+    if (
+      extraResult ||
+      (fenceStart < 0 && hasStandaloneResult(text.slice(outsideStart)))
+    ) {
+      throw new Error("Invalid triage result: multiple result blocks");
+    }
+    return selected;
+  }
   throw new Error(failureMessage);
 }
