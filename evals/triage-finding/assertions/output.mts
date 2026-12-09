@@ -1,4 +1,32 @@
-import type { TriageResult } from "../types.ts";
+import type { TriageFinding, TriageResult } from "../types.ts";
+
+export function fixHandoffError(finding: TriageFinding) {
+  const handoff = finding.fix_finding_handoff;
+  if (finding.verdict === "confirmed") {
+    if (typeof handoff !== "string" || !handoff.trim()) {
+      return "confirmed finding must include a non-empty fix_finding_handoff";
+    }
+  } else if (handoff !== null) {
+    return "non-confirmed finding must use null for fix_finding_handoff";
+  }
+}
+
+export function rankError(finding: TriageFinding) {
+  const priority = finding.exploitability_stack_rank;
+  if (finding.verdict === "not_actionable") {
+    if (
+      priority?.rank !== null ||
+      priority.rank_queue !== null ||
+      priority.drivers?.length
+    ) {
+      return "not_actionable finding must use null rank and rank_queue and no drivers";
+    }
+  } else if (priority?.rank_queue !== finding.verdict) {
+    return `rank_queue must match verdict ${finding.verdict}`;
+  } else if (!Number.isInteger(priority?.rank) || priority.rank! < 1) {
+    return "actionable or unresolved finding must use a positive integer rank";
+  }
+}
 
 export function gradeFailures(failures: string[], successReason: string) {
   const pass = failures.length === 0;
@@ -55,16 +83,19 @@ export function hasTriageJson(text: string) {
   return false;
 }
 
-function* objectSpans(text: string) {
-  let depth = 0;
-  let start = 0;
-  for (const match of text.matchAll(
-    /"(?:\\.|[^"\\])*"|(?<!\w)'(?:\\.|[^'\\])*'|[{}]/g,
-  )) {
+function* objectSpans(text: string, standalone = false) {
+  const starts: number[] = [];
+  // Unmatched braces or quotes in prose must not hide a later verdict.
+  const tokens = standalone
+    ? /"(?:\\.|[^"\\\r\n])*"|(?<!\w)'(?:\\.|[^'\\\r\n])*'|[{}]/g
+    : /"(?:\\.|[^"\\])*"|(?<!\w)'(?:\\.|[^'\\])*'|[{}]/g;
+  for (const match of text.matchAll(tokens)) {
     if (match[0] === "{") {
-      if (depth++ === 0) start = match.index;
-    } else if (match[0] === "}" && depth > 0 && --depth === 0) {
-      yield { start, end: match.index + 1 };
+      starts.push(match.index);
+    } else if (match[0] === "}") {
+      const start = starts.pop();
+      if (start !== undefined && (standalone || !starts.length))
+        yield { start, end: match.index + 1 };
     }
   }
 }
@@ -90,7 +121,7 @@ function parseTriageJson(candidate: string) {
 }
 
 function hasStandaloneResult(text: string) {
-  for (const { start, end } of objectSpans(text)) {
+  for (const { start, end } of objectSpans(text, true)) {
     const lineStart = text.lastIndexOf("\n", start - 1) + 1;
     const lineEnd = text.indexOf("\n", end);
     if (
