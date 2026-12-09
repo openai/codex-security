@@ -948,28 +948,31 @@ describe("live scan cost tracking", () => {
   });
 
   test.each([
-    ["matching totals", basicUsage(200, 20), 24],
+    ["matching totals", basicUsage(200, 20), 24, false],
     ["missing writes on the second response", basicUsage(200, 20), 12, true],
     [
       "different reasoning counts",
       { ...basicUsage(200, 20), reasoning_output_tokens: 5 },
       undefined,
+      false,
     ],
     [
       "explicit zero",
       { ...basicUsage(200, 20), cache_write_input_tokens: 0 },
       0,
+      false,
     ],
-    ["earlier turns", basicUsage(300, 30), undefined],
-    ["different inputs", basicUsage(210, 10), undefined],
+    ["earlier turns", basicUsage(300, 30), undefined, false],
+    ["different inputs", basicUsage(210, 10), undefined, false],
     [
       "different cache reads",
       { ...basicUsage(200, 20), cached_input_tokens: 10 },
       undefined,
+      false,
     ],
   ] as const)(
     "reconciles cache writes from native responses with %s",
-    async (_name, total, writes, partial = false) => {
+    async (_name, total, writes, partial) => {
       const home = await codexHome();
       const usage = { ...basicUsage(100, 10), cache_write_input_tokens: 12 };
       const first = nativeUsageRecord(scanThreadId, "first", usage);
