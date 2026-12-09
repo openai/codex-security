@@ -41,6 +41,7 @@ from posix_scan_local_files import (
     descriptor_relative_writes_available as _descriptor_relative_writes_available,
 )
 from posix_scan_local_files import managed_fd, stage_write
+from report_projection import _has_identity_text
 from review_state import checkpoint_review_state, review_state, review_summary
 
 SCHEMA_VERSION = "1.0"
@@ -2829,23 +2830,11 @@ def csv_cell(value: Any) -> Any:
     return value
 
 
-def _has_identity_text(value: Any) -> bool:
-    # Match JavaScript String.trim when selecting optional identity metadata.
-    return isinstance(value, str) and bool(
-        value.strip(
-            "\u0009\u000a\u000b\u000c\u000d\u0020\u00a0\u1680"
-            "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
-            "\u2028\u2029\u202f\u205f\u3000\ufeff"
-        )
-    )
-
-
 def _candidate_id_values(finding: dict[str, Any]) -> Iterator[Any]:
-    if isinstance(provenance := finding.get("provenance"), dict):
-        yield provenance.get("candidateId")
+    yield from report_projection.explicit_candidate_id_values(finding)
     if isinstance(extensions := finding.get("extensions"), dict):
-        for key in ("candidateId", "reportId", "ledgerRowId"):
-            yield extensions.get(key)
+        yield extensions.get("reportId")
+        yield extensions.get("ledgerRowId")
 
 
 def finding_candidate_id(finding: dict[str, Any]) -> str | None:
