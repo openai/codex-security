@@ -2,8 +2,10 @@ import { afterEach, expect, test } from "bun:test";
 import { git } from "./git-fixture.js";
 import {
   appendFile,
+  cp,
   mkdir,
   readdir,
+  readFile,
   rename,
   writeFile,
 } from "node:fs/promises";
@@ -15,6 +17,7 @@ import {
   summarizeOperationTelemetry,
   type OperationTelemetryEvent,
 } from "../src/operation-telemetry.js";
+import { PLUGIN_ROOT } from "./plugin-root.js";
 import { TestClient } from "./support/api-client.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 import { workflowFixture } from "./support/workflow-fixture.js";
@@ -165,6 +168,48 @@ test("rejected workflow state paths leave sealed artifacts unchanged", async () 
     collection: { persisted: 0, writeFailures: 0 },
   });
 });
+
+test.each([2, 0, undefined])(
+  "reports the saved deferred count (%p) in scan receipts",
+  async (deferredCount) => {
+    await using fixture = await workflowFixture();
+    const scanDir = join(fixture.root, "inline");
+    await cp(join(PLUGIN_ROOT, "examples", "completed-scan"), scanDir, {
+      recursive: true,
+    });
+    const path = join(scanDir, "scan-manifest.json");
+    const manifest = JSON.parse(await readFile(path, "utf8"));
+    manifest.scan.review.deferredCount = deferredCount;
+    await writeFile(path, JSON.stringify(manifest));
+    await using client = trackedClient(fixture.environment, {
+      runWorkbench: async () => ({
+        workflow: {
+          id: "synthetic-workflow",
+          scanId: manifest.scan.id,
+          scanDir,
+          stages: { scan: { status: "completed" } },
+        },
+      }),
+    });
+
+    const observed: OperationTelemetryEvent[] = [];
+    await client.run(fixture.repository, {
+      mode: "standard",
+      workflowId: "synthetic-workflow",
+      onTelemetry: (event) => observed.push(event),
+    });
+    const { events } = await readOperationTelemetry(
+      fixture.environment.CODEX_SECURITY_STATE_DIR,
+    );
+    expect(observed.at(-1)).toEqual(events.at(-1));
+    const finished = events.find((event) => event.type === "attempt_finished");
+    expect(finished).toMatchObject({
+      outcome: "completed",
+      reusedResult: true,
+    });
+    expect(finished?.deferredCount).toBe(deferredCount);
+  },
+);
 
 test.each(["saved", "requested"])(
   "%s workflow artifacts cannot become the journal directory",
