@@ -455,6 +455,7 @@ import {
 import {
   inspectTrustedExecutable,
   resolveTrustedExecutable,
+  withoutModelCredentials,
 } from "./trusted-executable.js";
 import {
   BUNDLED_PLUGIN_VERSION,
@@ -1668,9 +1669,13 @@ export const runRepositoryCommand: CliDependencies["runRepositoryCommand"] =
         `${command} is not available on a trusted PATH.`,
       );
     }
+    const environment = { ...executable.environment, ...options?.environment };
     const result = execFile(executable.executable, [...args], {
       cwd: repository,
-      env: { ...executable.environment, ...options?.environment },
+      env:
+        command === "git" && args[0] !== "push"
+          ? withoutModelCredentials(environment)
+          : environment,
       windowsHide: true,
       maxBuffer: Infinity,
     });

@@ -143,6 +143,10 @@ starting the scan. To use `--auth chatgpt`, select a provider configured for
 account authentication. A custom provider that requires its own key cannot
 honor that combination.
 
+Git clean filters invoked during committed-diff preflight and patch staging
+run without known model credentials such as `OPENAI_API_KEY` and
+`MINIMAX_API_KEY`. Custom variable names can still reach the filters.
+
 Stored OpenAI credentials live in
 `$CODEX_SECURITY_STATE_DIR/codex-home`, or
 `$CODEX_HOME/state/plugins/codex-security/codex-home`. Keep this private home

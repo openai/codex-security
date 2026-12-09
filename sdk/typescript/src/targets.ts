@@ -25,6 +25,7 @@ import { promisify } from "node:util";
 import { InvalidTargetError, abortReason, errorMessage } from "./errors.js";
 import {
   resolveTrustedExecutable,
+  withoutModelCredentials,
   type TrustedExecutable,
 } from "./trusted-executable.js";
 import { windowsUnsafePathComponent } from "./windows-path.js";
@@ -1013,7 +1014,7 @@ export async function gitOutput(
     {
       encoding: remoteUrl ? "buffer" : encoding,
       signal,
-      env: { ...command.environment, ...environment },
+      env: withoutModelCredentials({ ...command.environment, ...environment }),
       maxBuffer: Infinity,
     },
   );
