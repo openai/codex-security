@@ -1880,6 +1880,56 @@ describe("live scan cost tracking", () => {
     },
   );
 
+  test.each([
+    [10, null, 10],
+    [null, 20, 0],
+    [null, 110, 10],
+  ] as const)(
+    "counts only attributable cache writes across a fork (%p to %p, %p known)",
+    async (before, after, expected) => {
+      const home = await codexHome();
+      const inherited = {
+        ...basicUsage(100, 10),
+        ...(before !== null && { cache_write_input_tokens: before }),
+      };
+      await writeSession(home, scanThreadId, inherited);
+      await writeRollout(home, "worker", [
+        {
+          type: "session_meta",
+          payload: {
+            id: "worker",
+            timestamp: "2026-07-26T12:02:00.250Z",
+            ...parentMetadata(scanThreadId, "source"),
+          },
+        },
+        { type: "session_meta", payload: { id: scanThreadId, source: "exec" } },
+        legacyUsageRecord(inherited),
+        {
+          type: "event_msg",
+          payload: { type: "task_started", started_at: 1_785_067_320 },
+        },
+        legacyUsageRecord({
+          ...basicUsage(140, 18),
+          ...(after !== null && { cache_write_input_tokens: after }),
+        }),
+      ]);
+      const tracker = new ScanCostTracker({
+        codexHome: home,
+        model: "gpt-5.6-terra",
+      });
+      tracker.start(scanThreadId);
+      const snapshot = await tracker.stop();
+      expect(snapshot.usage).toMatchObject({
+        input_tokens: 140,
+        output_tokens: 18,
+        total_tokens: 158,
+        cache_write_input_tokens: expected,
+        cache_write_input_tokens_reported: false,
+      });
+      expect(snapshot.cost?.cacheWriteInputTokensReported).toBe(false);
+    },
+  );
+
   test("reports the worker's commands and adds only its own spend after a fork", async () => {
     const home = await codexHome();
     const command =
@@ -3273,6 +3323,38 @@ describe("live scan cost tracking", () => {
     ]);
   });
 
+  test("counts readable worker receipts even when other receipts cannot be parsed", async () => {
+    const home = await codexHome();
+    const { workerReceipts, save } = await receiptStore(home);
+    const measurements: Readonly<ScanUsageMeasurement>[] = [];
+    const tracker = costTracker(home, {
+      workerReceipts,
+      onMeasurement: (measurement) => measurements.push(measurement),
+    });
+    tracker.start("scan-thread");
+    await tracker.stop(basicUsage(100, 1));
+
+    await writeFile(join(workerReceipts.directory, "a.json"), "{");
+    await save("b", "worker", basicUsage(500, 5));
+    await writeFile(join(workerReceipts.directory, "c.json"), "{");
+    await expect(tracker.refresh()).rejects.toMatchObject({
+      errors: [expect.any(SyntaxError), expect.any(SyntaxError)],
+    });
+    expect(measurements.at(-1)).toMatchObject({
+      coverage: "partial",
+      usage: { total_tokens: 606 },
+    });
+
+    await save("a", "worker", basicUsage(200, 2));
+    await save("c", "other", basicUsage(100, 1));
+    await writeSession(home, "worker", basicUsage(500, 5));
+    await writeSession(home, "other", basicUsage(100, 1));
+    expect((await tracker.refresh()).measurement).toMatchObject({
+      coverage: "complete",
+      usage: { total_tokens: 707 },
+    });
+  });
+
   test("retains the known worker subtotal through read failures, deleted receipts and recovery", async () => {
     const home = await codexHome();
     const { workerReceipts, save } = await receiptStore(home);
@@ -3326,6 +3408,12 @@ describe("live scan cost tracking", () => {
       }
     }
     await writeFile(latest, "{invalid");
+    const denied = Object.assign(new Error("EACCES"), { code: "EACCES" });
+    using _reading = spyOn(filesystem, "readdir").mockRejectedValueOnce(denied);
+    await expect(tracker.refresh()).rejects.toMatchObject({
+      errors: [denied, expect.any(SyntaxError)],
+    });
+    expectUnknownScope();
     await expect(tracker.refresh()).rejects.toBeInstanceOf(SyntaxError);
     expectUnknownScope();
     await filesystem.rm(latest);
@@ -3334,7 +3422,7 @@ describe("live scan cost tracking", () => {
     expect((await tracker.refresh()).measurement).toMatchObject(known);
     await filesystem.rename(directory + "-gone", directory);
 
-    await save("latest", "worker", basicUsage(1_200, 12));
+    await save("latest", "worker", basicUsage(1_000, 10));
     await save("unknown", "other-worker", basicUsage(0, 0));
     await writeSession(home, "worker", basicUsage(1_200, 12));
     await writeSession(home, "other-worker", basicUsage(0, 0));
