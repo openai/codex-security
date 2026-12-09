@@ -1,18 +1,25 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { hash } from "node:crypto";
-import { readFile, type FileHandle } from "node:fs/promises";
-import { posix } from "node:path";
+import {
+  open,
+  readFile,
+  realpath,
+  stat,
+  type FileHandle,
+} from "node:fs/promises";
+import { isAbsolute, posix } from "node:path";
 import { promisify } from "node:util";
 import { gunzip } from "node:zlib";
 import validSemver from "semver/functions/valid.js";
+import { sameCheckedFileDevice } from "./contract.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import type { ExternalFinding, ExternalFindings } from "./external-findings.js";
 import { REPORTABLE_SEVERITIES, SCAN_SEVERITIES } from "./scan-settings.js";
 import { asRecord, isRecord } from "./record.js";
 
 export function record(value: unknown, label: string): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value))
-    throw new Error(`${label} must be an object.`);
-  return value as Record<string, unknown>;
+  if (!isRecord(value)) throw new Error(`${label} must be an object.`);
+  return value;
 }
 
 export function array(value: unknown, label: string): unknown[] {
@@ -281,10 +288,55 @@ export function stableId(prefix: string, fields: unknown[]): string {
 const strictUtf8 = new TextDecoder("utf-8", { fatal: true });
 const gunzipAsync = promisify(gunzip);
 
-async function readScannerInput(path: string | FileHandle) {
+async function loadScannerInput(path: string | FileHandle) {
   const bytes = await readFile(path);
   const gzip = bytes[0] === 0x1f && bytes[1] === 0x8b;
   return { gzip, bytes: gzip ? await gunzipAsync(bytes) : bytes };
+}
+
+type ScannerSnapshot = { read: typeof loadScannerInput };
+const activeReport = new AsyncLocalStorage<ScannerSnapshot>();
+
+// A pipe or unlinked descriptor can supply bytes without a persistent name.
+async function namedReportPath(path: string, file: FileHandle) {
+  const resolved = await realpath(path).catch(() => null);
+  if (!resolved || !isAbsolute(resolved)) return null;
+  const metadata = await stat(resolved, { bigint: true }).catch(() => null);
+  if (!metadata) return null;
+  const opened = await file.stat({ bigint: true });
+  const checked = { path: resolved, metadata };
+  const matches = await sameCheckedFileDevice(file, checked, opened).catch(
+    () => false,
+  );
+  return matches ? resolved : null;
+}
+
+/** @internal Detect, infer the source and prepare evidence from the same export. */
+export async function withScannerInput<T>(
+  path: string,
+  prepare: (sourcePath: string | null) => Promise<T>,
+): Promise<T> {
+  const selected = await open(path, "r");
+  let input: ReturnType<typeof loadScannerInput> | undefined;
+  const snapshot: ScannerSnapshot = {
+    read: (file) =>
+      file === path
+        ? (input ??= loadScannerInput(selected))
+        : loadScannerInput(file),
+  };
+  try {
+    const sourcePath = await namedReportPath(path, selected);
+    return await activeReport.run(snapshot, prepare, sourcePath);
+  } finally {
+    // A detached task may retain the async context after preparation returns.
+    snapshot.read = loadScannerInput;
+    await selected.close();
+  }
+}
+
+function readScannerInput(path: string | FileHandle) {
+  const read = activeReport.getStore()?.read ?? loadScannerInput;
+  return read(path);
 }
 
 export async function readScannerBytes(
@@ -309,11 +361,28 @@ export async function readScannerText(path: string): Promise<string> {
 export function parseJsonOrJsonl(contents: string): unknown {
   try {
     return JSON.parse(contents);
-  } catch {
-    return contents
-      .split(/\r?\n/u)
-      .filter((line) => line.trim())
-      .map((line) => JSON.parse(line));
+  } catch (documentError) {
+    const records: unknown[] = [];
+    // Stop at a CSV header without splitting the entire Wiz export.
+    let start = 0;
+    for (let lineNumber = 1; start < contents.length; lineNumber++) {
+      const newline = contents.indexOf("\n", start);
+      const end = newline === -1 ? contents.length : newline;
+      const line = contents.slice(
+        start,
+        contents[end - 1] === "\r" ? end - 1 : end,
+      );
+      start = end + 1;
+      if (!line.trim()) continue;
+      try {
+        records.push(JSON.parse(line));
+      } catch (cause) {
+        if (records.length === 0) throw documentError;
+        const message = `JSONL line ${lineNumber}: ${errorMessage(cause)}`;
+        throw new CodexSecurityError(message, { cause });
+      }
+    }
+    return records;
   }
 }
 

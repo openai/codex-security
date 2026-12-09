@@ -40,6 +40,8 @@ import { retainedTrivyReport } from "./trivy-import.js";
 
 interface Selection extends ExternalFindingsReaderOptions {
   file: string;
+  /** Canonical path of the snapshot, or null for an unnamed stream. */
+  sourcePath?: string | null;
   checkout: string;
   sourceKey?: string;
   rememberSource?: boolean;
@@ -226,6 +228,10 @@ export async function resolveScannerDefaults(
     throw new CodexSecurityError(
       "Use --remember-source with an explicit --source-key.",
     );
+  if (rememberSource && selection.sourcePath === null)
+    throw new CodexSecurityError(
+      "Select a named report file to use --remember-source.",
+    );
 
   // SARIF can supply a source binding even with an explicit key.
   const explicit = sourceKey !== undefined && !rememberSource;
@@ -247,7 +253,10 @@ export async function resolveScannerDefaults(
     codexSecurityStateDirectory(environment),
     "scanner-sources",
   );
-  if (rememberSource || (await lstat(state).catch(nullIfMissingFile))) {
+  if (
+    selection.sourcePath !== null &&
+    (rememberSource || (await lstat(state).catch(nullIfMissingFile)))
+  ) {
     const { directory, protectedRoot, remotes, root } = await checkoutScope(
       selection.checkout,
       environment,
@@ -274,7 +283,7 @@ export async function resolveScannerDefaults(
         remotes,
         branch,
         provider,
-        await realpath(selection.file),
+        selection.sourcePath ?? (await realpath(selection.file)),
         sourceRepositoryUrl,
         trivyScanRoot,
         inferred,
