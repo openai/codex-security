@@ -902,7 +902,7 @@ test("merges confirmed root causes with complete evidence and the highest severi
   ]);
   expect(summary.deduplication).toEqual({
     status: "completed",
-    confirmedGroups: 3,
+    confirmedGroups: 2,
     uncertainPairs: 0,
   });
   const saved = await json(summary.findingsPath!);
@@ -915,6 +915,7 @@ test("merges confirmed root causes with complete evidence and the highest severi
     severity: { level: "critical" },
   });
   expect(saved.deduplication.matches).toHaveLength(3);
+  expect(saved.deduplication.confirmedGroups).toBe(2);
   expect(saved.deduplication.uncertain).toEqual([]);
   expect(
     (await json(join(paths.outputDir, "component-1", "findings.json")))

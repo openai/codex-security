@@ -126,6 +126,7 @@ interface CombinedFinding {
 
 export interface ComponentDeduplicationSummary {
   status: "completed" | "failed" | "skipped";
+  /** Distinct finding groups with more than one source occurrence. */
   confirmedGroups: number;
   uncertainPairs: number;
   error?: string;
@@ -364,7 +365,8 @@ export async function runComponentScans(
     });
   const deduplication: ComponentDeduplicationSummary = {
     status: skipped ? "skipped" : error === undefined ? "completed" : "failed",
-    confirmedGroups: matches.length,
+    confirmedGroups: findings.filter(({ sources }) => sources.length > 1)
+      .length,
     uncertainPairs: uncertain.length,
     ...(error === undefined ? {} : { error }),
   };
