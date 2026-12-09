@@ -126,7 +126,7 @@ export function tokenUsage(value: unknown): ScanTokenUsage | null {
   return isRecord(value) ? normalizeTokenUsage(value) : null;
 }
 
-function providerModelPricing(
+export function providerModelPricing(
   model: string,
   context?: ScanPricingContext | string | null,
 ) {
