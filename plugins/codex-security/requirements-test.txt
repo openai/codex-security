@@ -3,7 +3,6 @@
 # with the uv version in .github/scripts/requirements-lock-compiler.txt.
 # python .github/scripts/check_python_test_dependencies.py update
 backports.zstd==1.8.1; python_version < "3.14"
-packaging==26.4
 pytest==9.2.0
 pytest-xdist==3.8.0
 ruff==0.17.6
