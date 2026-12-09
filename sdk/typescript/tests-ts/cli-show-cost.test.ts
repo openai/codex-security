@@ -299,3 +299,52 @@ test.each([
     );
   },
 );
+
+test.each([
+  { priced: true, showCost: true },
+  { priced: false, showCost: true },
+  { priced: true, showCost: false },
+])(
+  "keeps partial usage in the final report (priced: $priced, showCost: $showCost)",
+  async ({ priced, showCost }) => {
+    const output = await runProgress(
+      async (options) => {
+        await options.onMeasurement?.(
+          measurement(observedUsage, priced, "complete"),
+        );
+        await options.onMeasurement?.(
+          measurement(increasedUsage, priced, "partial"),
+        );
+      },
+      fakeResult(),
+      showCost ? ["--show-cost"] : [],
+    );
+    const summary = output.split("REPORT")[1]!;
+    expect(summary).toContain("1,380 subtotal");
+    expect(summary).not.toContain("1,280 total");
+    expect(summary).toContain("total unknown");
+    expect(summary.includes("COST")).toBe(showCost);
+    if (showCost) {
+      expect(summary).toMatch(
+        priced ? /COST.*\$.*partial/ : /COST.*unavailable/,
+      );
+    } else expect(summary).not.toContain("$");
+  },
+);
+
+test("clears a stale subtotal when the last measurement is unavailable", async () => {
+  const output = await runProgress(async (options) => {
+    const partial = measurement(observedUsage, true, "partial");
+    await options.onMeasurement?.(partial);
+    await options.onMeasurement?.({
+      ...partial,
+      coverage: "unavailable",
+      usage: null,
+      cost: null,
+    });
+  }, fakeResult());
+  const summary = output.split("REPORT")[1]!;
+  expect(summary).not.toContain("1,280");
+  expect(summary).not.toContain("$");
+  expect(summary).toMatch(/COST.*unavailable/);
+});
