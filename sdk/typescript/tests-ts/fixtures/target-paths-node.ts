@@ -39,7 +39,6 @@ const directory = (path: string) =>
   mkdir(path, { mode: 0o700, recursive: true });
 const localClient = () =>
   TestClient.withDependencies({
-    environment: { CODEX_SECURITY_STATE_DIR: join(root, "state") },
     prepareRuntime: async () => {
       throw new Error("Runtime must not initialize");
     },

@@ -1,14 +1,18 @@
 import { execFileSync } from "node:child_process";
 import { appendFileSync, readFileSync } from "node:fs";
-import { pathToFileURL } from "node:url";
+import { isMain } from "../../sdk/typescript/scripts/is-main.mjs";
 import { checkoutBase } from "./verify-pr-source.mjs";
 
 const documentation =
   /^(?:README\.md|CONTRIBUTING\.md|CODE_OF_CONDUCT\.md|docs\/.*\.md|github-action\/README\.md|docker\/README\.md)$/;
 const ordinarySource =
-  /^(?:sdk\/typescript\/(?:src|tests-ts)|plugins\/codex-security\/mcp-app\/(?:src|tests))\/.*\.ts$/;
+  /^(?:sdk\/typescript\/src|plugins\/codex-security\/mcp-app\/(?:src|tests))\/.*\.ts$/;
+const nodeTest =
+  /^plugins\/codex-security\/mcp-app\/tests\/test_[^/]+_python_native\.ts$/;
 const pythonTest = /^plugins\/codex-security\/tests\/test_[^/]*\.py$/;
-const sdkTest = /^sdk\/typescript\/tests-ts\/[^/]+\.test\.ts$/;
+const pythonContract =
+  /^plugins\/codex-security\/mcp-app\/tests\/test_[^/]+_python\.ts$/;
+const sdkTest = /^sdk\/typescript\/tests-ts\/.*\.m?ts$/;
 const actionFiles =
   /^(?:action\.yml|github-action\/(?:README\.md|(?:runtime\/)?package(?:-lock)?\.json|dist\/(?:index|post)\.cjs|(?:src|scripts|tests)\/[^/]+\.(?:mjs|ts)))$/;
 const evalFiles =
@@ -27,11 +31,13 @@ const packagedDocs = new Set(
 );
 const isDocumentation = (path) =>
   documentation.test(path) || packagedDocs.has(path);
+const isPluginTest = (path) => pythonTest.test(path) || nodeTest.test(path);
+const isSource = (path) => ordinarySource.test(path) || sdkTest.test(path);
 
 function scopeFor(paths, { event, baseChanged, modifiedOnly }) {
   if (event !== "pull_request" || baseChanged || !paths.length) return "full";
-  if (modifiedOnly && paths.every((path) => pythonTest.test(path)))
-    return "python-tests";
+  if (modifiedOnly && paths.every(isPluginTest)) return "python-tests";
+  if (paths.some((path) => nodeTest.test(path))) return "full";
   if (paths.every((path) => isDocumentation(path) || path === "RELEASING.md")) {
     // The Action profile already builds the package and installs it on Node 24.
     // Select the separate Action job from its own inputs below.
@@ -39,7 +45,7 @@ function scopeFor(paths, { event, baseChanged, modifiedOnly }) {
   }
   if (paths.every((path) => actionFiles.test(path))) return "action";
   if (paths.every((path) => evalFiles.test(path))) return "evals";
-  if (paths.every((path) => ordinarySource.test(path) || isDocumentation(path)))
+  if (paths.every((path) => isSource(path) || isDocumentation(path)))
     return "source";
   return "full";
 }
@@ -90,9 +96,11 @@ export function selectChecks(paths, options) {
     compatibility.push({ os: "windows-latest", node: "22.13.0" });
     if (full) compatibility.push({ os: "windows-latest", node: "24" });
   }
+  const allPythonVersions =
+    allUbuntuVersions || paths.some((path) => pythonContract.test(path));
   const pythonMatrix = [
     ...["3.10", "3.12", "3.14"]
-      .filter((version) => allUbuntuVersions || version === "3.12")
+      .filter((version) => allPythonVersions || version === "3.12")
       .map((version) => ({
         os: "ubuntu-latest",
         python: version,
@@ -139,10 +147,7 @@ export function selectChecks(paths, options) {
   };
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url === pathToFileURL(process.argv[1]).href
-) {
+if (isMain(import.meta.url)) {
   const event = process.env.EVENT_NAME;
   const baseChanged = process.env.BASE_CHANGED === "true";
   if (event === "pull_request" && baseChanged) {
