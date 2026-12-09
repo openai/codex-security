@@ -212,6 +212,8 @@
 - validate issue request selectors and receipt fields ([#2704](https://github.com/openai/codex-security/pull/2704))
 - preserve nested Git path bytes when verifying applied patches ([#226](https://github.com/openai/codex-security/pull/226))
 - keep scan details when an artifact is inaccessible ([#2940](https://github.com/openai/codex-security/pull/2940))
+- translate namespaced tools for direct xAI HTTP scans ([#2707](https://github.com/openai/codex-security/pull/2707))
+- stop Deep retries and Standard follow-ups after policy refusals ([#2657](https://github.com/openai/codex-security/pull/2657))
 
 </details>
 
