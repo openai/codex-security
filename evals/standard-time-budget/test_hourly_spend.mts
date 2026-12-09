@@ -1,0 +1,69 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { compareHourlySpend } from "./hourly-spend.mts";
+
+const idle = { hourId: "second", baseline: [], candidate: [] };
+const busy = {
+  hourId: "first",
+  baseline: [{ scanId: "a", costsUsd: [2, 3] }],
+  candidate: [
+    { scanId: "b", costsUsd: [4] },
+    { scanId: "c", costsUsd: [4] },
+  ],
+};
+
+test("cheaper starts can cost more per hour even including retries and idle hours", () => {
+  const result = compareHourlySpend([busy, idle]);
+  assert.equal(result.differentStartCounts, 1);
+  assert.deepEqual(result.baseline, {
+    starts: 1,
+    attempts: 2,
+    startsPerHour: 0.5,
+    knownUsd: 5,
+    missingCosts: 0,
+    usdPerStart: 5,
+    usdPerHour: 2.5,
+  });
+  assert.equal(result.candidate.usdPerStart, 4);
+  assert.equal(result.candidate.usdPerHour, 4);
+});
+
+test("equal overall frequency can hide different hourly start counts", () => {
+  const result = compareHourlySpend([
+    { ...busy, candidate: [] },
+    { ...idle, candidate: [{ scanId: "b", costsUsd: [0] }] },
+  ]);
+  assert.equal(result.differentStartCounts, 2);
+  assert.equal(result.candidate.startsPerHour, result.baseline.startsPerHour);
+  assert.equal(result.candidate.usdPerStart, 0);
+});
+
+test("keep partial spend separate from idle hours and measured zero", () => {
+  const { baseline, candidate } = compareHourlySpend([
+    { ...idle, baseline: [{ scanId: "a", costsUsd: [1, null] }] },
+  ]);
+  assert.equal(baseline.missingCosts, 1);
+  assert.equal(baseline.knownUsd, 1);
+  assert.equal(baseline.usdPerStart, null);
+  assert.equal(baseline.usdPerHour, null);
+  assert.equal(candidate.usdPerStart, null);
+  assert.equal(candidate.usdPerHour, 0);
+});
+
+test("reject duplicate hours, repeated scans and invalid attempt costs", () => {
+  assert.throws(() => compareHourlySpend([]), /matched hours/);
+  assert.throws(() => compareHourlySpend([idle, idle]), /distinct/);
+  assert.throws(
+    () => compareHourlySpend([busy, { ...busy, hourId: "second" }]),
+    /distinct/,
+  );
+  for (const costsUsd of [[], [-1], [NaN], [Infinity]]) {
+    assert.throws(
+      () =>
+        compareHourlySpend([
+          { ...idle, baseline: [{ scanId: "a", costsUsd }] },
+        ]),
+      /cost/,
+    );
+  }
+});
