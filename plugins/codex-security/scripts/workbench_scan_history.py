@@ -716,7 +716,7 @@ def list_unmatched_scan_pairs(
     matching_findings: dict[str, list[dict[str, Any]]] = {}
     compact = os.environ.get("CODEX_SECURITY_MATCHING_PLAN_FORMAT") == "compact"
     sites: dict[str, _FindingSites] = {}
-    known_links: list[sqlite3.Row] | None = None
+    history = None
     for index, after in enumerate(available):
         if focus_scan_id is not None and after["id"] != focus_scan_id:
             continue
@@ -733,19 +733,15 @@ def list_unmatched_scan_pairs(
         skipped += len(candidates) - len(previous)
         if not previous:
             continue
-        if known_links is None:
-            known_links = [] if args.force else _saved_finding_links(connection, set(scan_ids))
+        if history is None and not args.force:
+            history = _MatchingHistory(connection, scan_ids)
         for scan in (*previous, after):
             if scan["id"] not in matching_findings:
                 backfill_finding_details(connection, scan)
                 matching_findings[scan["id"]] = [
                     _matching_input(row) for row in _scan_findings(connection, scan["id"]).values()
                 ]
-        known_groups = []
-        if known_links:
-            # Unavailable scans can still contribute a saved finding identity.
-            through_after = set(scan_ids[: scan_ids.index(after["id"]) + 1])
-            known_groups = _known_finding_groups(known_links, through_after)
+        known_groups = history.through(after["id"]) if history else []
         batches.append(
             {
                 "afterScanId": after["id"],
@@ -796,8 +792,10 @@ _FindingKey = TypeVar("_FindingKey")
 
 def _finding_aliases(
     links: Iterable[tuple[_FindingKey, _FindingKey]],
+    parents: dict[_FindingKey, _FindingKey] | None = None,
 ) -> dict[_FindingKey, _FindingKey]:
-    parents: dict[_FindingKey, _FindingKey] = {}
+    if parents is None:
+        parents = {}
 
     def root(value: _FindingKey) -> _FindingKey:
         parents.setdefault(value, value)
@@ -813,16 +811,42 @@ def _finding_aliases(
     return parents
 
 
-def _known_finding_groups(links: list[sqlite3.Row], scan_ids: set[str]) -> list[list[str]]:
+def _known_finding_groups(
+    links: list[sqlite3.Row], aliases: dict[str, str] | None = None
+) -> list[list[str]]:
     aliases = _finding_aliases(
-        (link["before_finding_id"], link["after_finding_id"])
-        for link in links
-        if link["before_scan_id"] in scan_ids and link["after_scan_id"] in scan_ids
+        ((link["before_finding_id"], link["after_finding_id"]) for link in links),
+        aliases,
     )
     groups: dict[str, list[str]] = {}
     for finding_id, identity in aliases.items():
         groups.setdefault(identity, []).append(finding_id)
     return sorted(sorted(group) for group in groups.values() if len(group) > 1)
+
+
+class _MatchingHistory:
+    """Accumulate saved matches in batch order, including scans without artifacts."""
+
+    def __init__(self, connection: sqlite3.Connection, scan_ids: list[str]):
+        self.pending = iter(scan_ids)
+        self.aliases: dict[str, str] = {}
+        self.groups: list[list[str]] = []
+        self.links: dict[str, list[sqlite3.Row]] = {}
+        order = {scan_id: i for i, scan_id in enumerate(scan_ids)}
+        for link in _saved_finding_links(connection, set(scan_ids)):
+            # Comparisons can be saved in either direction. Wait for both endpoints.
+            later = max(link["before_scan_id"], link["after_scan_id"], key=order.__getitem__)
+            self.links.setdefault(later, []).append(link)
+
+    def through(self, after_id: str) -> list[list[str]]:
+        new_links = []
+        for scan_id in self.pending:
+            new_links.extend(self.links.pop(scan_id, []))
+            if scan_id == after_id:
+                break
+        if new_links:
+            self.groups = _known_finding_groups(new_links, self.aliases)
+        return self.groups
 
 
 def compare_scans(
@@ -992,7 +1016,6 @@ def compare_scans(
                 for link in _saved_finding_links(connection, known_scan_ids)
                 if (link["before_scan_id"], link["after_scan_id"]) not in excluded_pairs
             ],
-            known_scan_ids,
         )
         inputs = {
             before["id"]: [_matching_input(row) for row in before_findings.values()],
