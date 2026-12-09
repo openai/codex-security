@@ -180,6 +180,9 @@ try {
               input_id: id,
               source_type: "scanner_ticket",
               verdict,
+              boundary_assessment: {
+                boundary_crossed: verdict === "confirmed",
+              },
               exploitability_stack_rank: {
                 drivers: [],
                 rank_queue: verdict === "not_actionable" ? null : verdict,

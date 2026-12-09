@@ -15,6 +15,7 @@ const finding = {
   input_id: id,
   source_type: "scanner_ticket",
   verdict: "confirmed",
+  boundary_assessment: { boundary_crossed: true },
   exploitability_stack_rank: { rank_queue: "confirmed", rank: 1, drivers: [] },
   fix_finding_handoff: "Check input validation in example.ts",
   evidence: ['Inline ```code``` with "quotes" and \\ escapes'],
@@ -62,11 +63,25 @@ test("a benchmark row requires exactly one matching scanner finding and a suppor
   );
 });
 
-test("a verdict with a conflicting fix handoff gets no decision or abstention credit", () => {
+function assertInvalid(output: string, reason: RegExp) {
   const vars = { case_id: id };
   const test = {
     metadata: { ground_truth: "true_positive", sample_weight: 2.5 },
   };
+  assert.match(grade(output, { vars, test }).reason, reason);
+  const { namedScores, metadata } = afterEach({
+    test,
+    result: { vars, response: { output } },
+  }).result;
+  assert.equal(metadata.sastbench.status, "invalid_output");
+  assert.equal(namedScores.strict_fn, 2.5);
+  assert.equal(namedScores.decided_cases, 0);
+  assert.equal(namedScores.abstention, 0);
+  assert.equal(namedScores.invalid_output, 2.5);
+  assert.equal(namedScores.confirmed_total, 0);
+}
+
+test("a verdict with a conflicting fix handoff gets no decision or abstention credit", () => {
   for (const status of ["not_actionable", "needs_review"]) {
     const output = answer({
       ...finding,
@@ -94,15 +109,33 @@ test("a verdict with a conflicting fix handoff gets no decision or abstention cr
     ["needs_review", "Fix the example"],
   ]) {
     const output = answer({ ...finding, verdict, fix_finding_handoff });
-    assert.match(grade(output, { vars, test }).reason, /fix_finding_handoff/);
-    const { namedScores, metadata } = afterEach({
-      test,
-      result: { vars, response: { output } },
-    }).result;
-    assert.equal(metadata.sastbench.status, "invalid_output");
-    assert.equal(namedScores.strict_fn, 2.5);
-    assert.equal(namedScores.decided_cases, 0);
-    assert.equal(namedScores.abstention, 0);
+    assertInvalid(output, /fix_finding_handoff/);
+  }
+});
+
+test("confirmation requires a supported boundary crossing", () => {
+  assertInvalid(
+    answer({ ...finding, boundary_assessment: undefined }),
+    /boundary_crossed/,
+  );
+  for (const boundary_crossed of [false, null]) {
+    const boundary_assessment = { boundary_crossed };
+    assertInvalid(
+      answer({ ...finding, boundary_assessment }),
+      /boundary_crossed/,
+    );
+    const unresolved = {
+      ...finding,
+      boundary_assessment,
+      verdict: "needs_review",
+      exploitability_stack_rank: {
+        rank_queue: "needs_review",
+        rank: 1,
+        drivers: [],
+      },
+      fix_finding_handoff: null,
+    };
+    assert.equal(verdict(answer(unresolved)), "needs_review");
   }
 });
 

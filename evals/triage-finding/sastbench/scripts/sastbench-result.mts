@@ -31,6 +31,14 @@ export function parseCaseOutcome(output: unknown, expectedInputId: string) {
   }
   const error = fixHandoffError(finding) ?? rankError(finding);
   if (error) throw new Error(`Invalid triage result: ${error}`);
+  if (
+    finding.verdict === "confirmed" &&
+    finding.boundary_assessment?.boundary_crossed !== true
+  ) {
+    throw new Error(
+      "Invalid triage result: confirmed requires boundary_crossed to be true",
+    );
+  }
 
   // SastBench grades one finding, so any populated queue starts and ends at 1.
   if (

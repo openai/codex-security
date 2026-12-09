@@ -103,6 +103,8 @@ SastBench's `false_positive` label is the benchmark's negative class: it means t
 | `true_positive`        | True positive  | False negative   | Strict false negative; excluded from decided-only metrics | Strict false negative; excluded from decided-only metrics |
 | `false_positive`       | False positive | True negative    | Strict false positive; excluded from decided-only metrics | Strict false positive; excluded from decided-only metrics |
 
+A `confirmed` verdict requires `boundary_assessment.boundary_crossed` to be `true`. SastBench counts a confirmation with a negative or unresolved boundary assessment as invalid output.
+
 Strict metrics count every benchmark row. They count `needs_review` and execution or parse errors as incorrect. Decided-only metrics include only valid `confirmed` and `not_actionable` verdicts.
 
 ### Aggregate metric definitions
