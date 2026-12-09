@@ -1,35 +1,19 @@
-export const transportErrorVariants = Object.freeze([
-  "httpConnectionFailed",
-  "responseStreamConnectionFailed",
-  "responseStreamDisconnected",
-  "responseTooManyFailedAttempts",
-] as const);
-
 /** Recognize policy blocks and explicit refusal responses, not ordinary review failures. */
 export function isReviewRefusal(
   message: string,
   codexErrorInfo?: unknown,
 ): boolean {
-  if (
-    codexErrorInfo === "cyberPolicy" ||
-    codexErrorInfo === "misalignmentPolicyViolation"
-  )
-    return true;
-  if (
-    codexErrorInfo === "policyCapacityUnavailable" ||
-    codexErrorInfo === "flexUnavailable"
-  )
-    return false;
-  // Structured transport failures take precedence over fallback refusal wording.
-  if (
-    codexErrorInfo !== null &&
-    typeof codexErrorInfo === "object" &&
-    transportErrorVariants.some((variant) =>
-      Object.hasOwn(codexErrorInfo, variant),
-    )
-  )
-    return false;
-  const text = message.trim();
+  // A specific app-server code takes precedence over the provider's wording.
+  if (codexErrorInfo != null && codexErrorInfo !== "other")
+    return (
+      codexErrorInfo === "cyberPolicy" ||
+      codexErrorInfo === "bioPolicy" ||
+      codexErrorInfo === "misalignmentPolicyViolation"
+    );
+
+  const text = message
+    .trim()
+    .replace(/^Error running remote compact task: \s*/u, "");
   const policyRefusal =
     /\b(?:cybersecurity|cyber|content|safety)[ _-]*policy\s*:\s*(?:(?:this|the|your)\s+)?(?:request|review)\s+(?:(?:is|was|has been)\s+)?(?:refused|blocked)\b([\s\S]*)$/iu.exec(
       text,
@@ -42,6 +26,8 @@ export function isReviewRefusal(
     );
   }
   return [
+    /^This content was flagged for possible biological risk\.$/u,
+    /^The input was rejected by the content policy\.$/u,
     /\bflagged for possible cybersecurity risk\b/iu,
     /\bflagged for potentially high-risk cyber activity\b/iu,
     /\bcyber[_\s-]?policy\b/iu,

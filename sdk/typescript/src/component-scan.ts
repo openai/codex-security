@@ -29,16 +29,21 @@ import type {
 import type { ScanTokenUsage } from "./cost-model.js";
 import { readThreatModelPath } from "./artifact-export.js";
 import {
+  ConfigurationError,
   errorMessage,
   OutputDirectoryNotEmptyError,
   ScanCostLimitExceededError,
 } from "./errors.js";
 import type { Finding } from "./models.js";
-import type { ScanResult } from "./result.js";
+import { deferredReviewCount, type ScanResult } from "./result.js";
 import type { ScanActivity } from "./scan-activity.js";
 import { formatItemCount, type DeepScanProgress } from "./scan-progress.js";
 import type { ScanSettings } from "./scan-settings.js";
-import { BatchCostPool, batchScanBudget } from "./batch-cost.js";
+import {
+  BATCH_COST_EXHAUSTED,
+  BatchCostPool,
+  batchScanBudget,
+} from "./batch-cost.js";
 import type { ScanProgress, ScanWorkerStatus } from "./worker-progress.js";
 import {
   matchScanFindingsInternal,
@@ -90,6 +95,7 @@ export interface ComponentReceipt {
   operationId?: string;
   threatModelPath?: string;
   findingCount?: number;
+  deferredCount?: number;
   cost?: Readonly<ScanCost>;
   measurement?: Readonly<ScanUsageMeasurement>;
   outcome?: "completed" | "failed" | "canceled";
@@ -271,9 +277,10 @@ export async function runComponentScans(
                   onWorkerStatus: (value) => emit({ type: "workers", value }),
                   onWarning: (value) => emit({ type: "warning", value }),
                 };
-          let reservation: ReturnType<BatchCostPool["reserve"]> | undefined;
+          const reservation = pool?.tryReserve(maxCostUsd);
           try {
-            reservation = pool?.reserve(maxCostUsd);
+            if (pool && !reservation)
+              throw new ConfigurationError(BATCH_COST_EXHAUSTED);
             if (reservation !== undefined)
               receipt.maxCostUsd = reservation.maxCostUsd;
             receipt.status = "started";
@@ -304,6 +311,8 @@ export async function runComponentScans(
             reservation?.record(result.cost);
             if (result.manifest.scan.status !== "completed")
               throw new Error(`Component scan ${result.manifest.scan.status}.`);
+            const deferred = deferredReviewCount(result.review);
+            if (deferred !== undefined) receipt.deferredCount = deferred;
             results.set(receipt.id, result);
             receipt.scanId = result.manifest.scan.id;
             receipt.findingCount = result.findings.findings.length;
@@ -532,11 +541,13 @@ async function matchComponents(
   if (capped && components.size > 1)
     return { ...matching, findings, skipped: true };
   const [first, ...remaining] = components.values();
+  const ids = new Map<string, string>();
   const componentFindings = (group: CombinedFinding[]): Finding[] =>
-    group.map(({ finding, sources }) => ({
-      ...finding,
-      findingId: `${sources[0]!.componentId}:${finding.findingId}`,
-    }));
+    group.map(({ finding, sources }) => {
+      const findingId = `${sources[0]!.componentId}:${finding.findingId}`;
+      ids.set(finding.occurrenceId, findingId);
+      return { ...finding, findingId };
+    });
   const previous = first === undefined ? [] : componentFindings(first);
   let error: string | undefined;
   try {
@@ -544,10 +555,17 @@ async function matchComponents(
     if (remaining.length) notify(() => options.onDeduplicationStarted?.());
     for (const component of remaining) {
       const current = componentFindings(component);
+      // Present each confirmed group as one catalogue entry while keeping
+      // every occurrence available for evidence requests.
+      const knownFindingGroups = findings
+        .filter(({ sources }) => sources.length > 1)
+        .map(({ sources }) =>
+          sources.map(({ occurrenceId }) => ids.get(occurrenceId)!),
+        );
       const comparison = await (
         options.matchFindings ?? matchScanFindingsInternal
       )(
-        { before: [...previous], after: current },
+        { before: [...previous], after: current, knownFindingGroups },
         {
           componentRepository: options.repository,
           allowHistoricalUncertainty: true,
@@ -665,7 +683,11 @@ function renderReport(
       const modelLink = receipt.threatModelPath
         ? ` · [Threat model](./${receipt.id}/${relative(receipt.outputDir, receipt.threatModelPath).split(sep).join("/")})`
         : "";
-      return `- ${JSON.stringify(receipt.name)}: ${receipt.status}. [Scan files](./${receipt.id}/)${modelLink}${receipt.error ? ` — ${receipt.error}` : ""}`;
+      const deferred =
+        receipt.deferredCount === undefined
+          ? ""
+          : ` ${formatItemCount(receipt.deferredCount, "deferred review item")}.`;
+      return `- ${JSON.stringify(receipt.name)}: ${receipt.status}.${deferred} [Scan files](./${receipt.id}/)${modelLink}${receipt.error ? ` — ${receipt.error}` : ""}`;
     }),
     "",
     "## Findings",

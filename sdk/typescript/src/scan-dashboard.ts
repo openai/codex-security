@@ -955,16 +955,14 @@ export class ScanDashboard {
     this.#refresh();
   }
 
-  #componentRows(): number {
-    return Math.max(
-      1,
-      (this.#stream.rows ?? 24) - 10 - this.#componentCostLines().length,
-    );
+  #componentRows(costLines = this.#componentCostLines()): number {
+    return Math.max(1, (this.#stream.rows ?? 24) - 10 - costLines.length);
   }
 
   #componentFrame(): string {
     const width = this.#width();
-    const rows = this.#componentRows();
+    const costLines = this.#componentCostLines();
+    const rows = this.#componentRows(costLines);
     const first = Math.max(
       0,
       Math.min(
@@ -984,18 +982,16 @@ export class ScanDashboard {
           receipt.status === "started"
             ? dashboard.#stage
             : COMPONENT_STATUS[receipt.status];
-        return { receipt, dashboard, status, progress };
+        return { receipt, status, progress };
       });
     const progressWidth = Math.max(
       "Progress".length,
       ...visible.map(({ progress }) => progress.length),
     );
-    const costWidth = Math.max(
-      8,
-      ...this.#components.map(
-        ({ dashboard }) => dashboard.#componentCostLabel().length,
-      ),
-    );
+    const costs = this.#showCost
+      ? this.#components.map(({ dashboard }) => dashboard.#componentCostLabel())
+      : [];
+    const costWidth = Math.max(8, ...costs.map((label) => label.length));
     const nameAndStatusWidth =
       width - 17 - progressWidth - (this.#showCost ? costWidth + 1 : 0);
     // When space is tight, share the original 35 status and progress columns
@@ -1017,18 +1013,17 @@ export class ScanDashboard {
       cost: string,
     ): string =>
       `  ${marker} ${fitCell(terminalText(name), nameWidth)} ${fitCell(terminalText(status), statusWidth)} ${progress.padStart(progressWidth)} ${findings.padStart(8)}${this.#showCost ? ` ${cost}` : ""}`;
-    const table = visible.map(
-      ({ receipt, dashboard, status, progress }, index) =>
-        row(
-          first + index === this.#selectedComponent ? "›" : " ",
-          receipt.name,
-          status,
-          progress,
-          receipt.findingCount === undefined
-            ? "—"
-            : formatCount(receipt.findingCount),
-          dashboard.#componentCostLabel(),
-        ),
+    const table = visible.map(({ receipt, status, progress }, index) =>
+      row(
+        first + index === this.#selectedComponent ? "›" : " ",
+        receipt.name,
+        status,
+        progress,
+        receipt.findingCount === undefined
+          ? "—"
+          : formatCount(receipt.findingCount),
+        costs[first + index] ?? "",
+      ),
     );
     if (table.length === 0) table.push(`  ${this.#stage}…`);
     while (table.length < rows) table.push("");
@@ -1055,7 +1050,7 @@ export class ScanDashboard {
       divider,
       `  SCOPE    ${selected?.paths.join(", ") ?? "waiting for component plan"}`,
       `  STATUS   ${selected?.error ?? findings}`,
-      ...this.#componentCostLines(),
+      ...costLines,
       `  STAGE    ${this.#stage}`,
       `  TIME     ${formatElapsed(Math.max(0, Math.floor((this.#options.clock.now() - this.#startedAt) / 1_000)))} · ↑↓ select · Enter activity · Ctrl+C cancel`,
     ]);
@@ -1070,9 +1065,10 @@ export class ScanDashboard {
   }
 
   #componentCostLabel(): string {
-    return this.#cost === null
-      ? "—"
-      : `${formatScanCost(this.#cost)}${this.#usageCoverage === "partial" ? " (partial)" : ""}`;
+    if (this.#cost === null) return "—";
+    const cost = formatScanCost(this.#cost);
+    // Narrow terminals can clip everything after the price range.
+    return this.#usageCoverage === "partial" ? `(partial) ${cost}` : cost;
   }
 
   #componentCostLines(): string[] {
@@ -1175,23 +1171,30 @@ export class ScanDashboard {
 
   #costLines(prefix: string): string[] {
     if (!this.#showCost) return [];
-    if (
-      this.#cost === null &&
-      this.#options.maxCostUsd === undefined &&
-      estimateScanCost(
-        this.#options.model?.model,
-        { input_tokens: 0, output_tokens: 0 },
-        this.#options.pricingContext,
-      ) === null
-    ) {
-      return [];
+    const limit = this.#options.maxCostUsd;
+    let cost: string;
+    if (this.#cost === null) {
+      if (limit === undefined) {
+        if (
+          estimateScanCost(
+            this.#options.model?.model,
+            { input_tokens: 0, output_tokens: 0 },
+            this.#options.pricingContext,
+          ) === null
+        )
+          return [];
+        return wrapActivity(
+          "  COST     ",
+          this.#usageCoverage === null ? "waiting for usage" : "unavailable",
+          this.#width(),
+        );
+      }
+      cost = `— / ${formatUsd(limit)}`;
+    } else {
+      cost = formatScanCost(this.#cost);
+      if (limit !== undefined)
+        cost += `; short-context budget baseline: ${formatUsd(this.#cost.estimatedUsd)} / ${formatUsd(limit)} · ${budgetBar(this.#cost.estimatedUsd, limit)}`;
     }
-    const cost =
-      this.#cost === null
-        ? this.#options.maxCostUsd === undefined
-          ? "waiting for usage"
-          : `— / ${formatUsd(this.#options.maxCostUsd)}`
-        : `${formatScanCost(this.#cost)}${this.#options.maxCostUsd === undefined ? "" : `; short-context budget baseline: ${formatUsd(this.#cost.estimatedUsd)} / ${formatUsd(this.#options.maxCostUsd)} · ${budgetBar(this.#cost.estimatedUsd, this.#options.maxCostUsd)}`}`;
     return wrapActivity(
       "  COST     ",
       `${prefix}${cost}${this.#usageCoverage === "unavailable" ? " (usage unavailable)" : ""}`,
