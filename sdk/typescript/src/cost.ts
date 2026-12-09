@@ -3374,7 +3374,9 @@ function readSessionEvent(
         usage !== null &&
         (session.firstReplayCounter ||
           session.inheritedUsage === null ||
-          usage.total_tokens >= session.inheritedUsage.total_tokens)
+          usage.total_tokens > session.inheritedUsage.total_tokens ||
+          (usage.total_tokens === session.inheritedUsage.total_tokens &&
+            !losesCacheWriteDetail(session.inheritedUsage, usage)))
       ) {
         session.inheritedUsage = usage;
         session.firstReplayCounter = false;
@@ -3602,6 +3604,23 @@ function readSessionEvent(
     payload["rate_limits"],
   );
   if (measured) session.usage = ownUsage;
+}
+
+// A legacy counter can replay the same usage without the cache-write field.
+function losesCacheWriteDetail(
+  previous: ScanTokenUsage,
+  next: ScanTokenUsage,
+): boolean {
+  return (
+    next.cache_write_input_tokens_reported === false &&
+    (previous.cache_write_input_tokens > next.cache_write_input_tokens ||
+      (previous.cache_write_input_tokens === next.cache_write_input_tokens &&
+        previous.cache_write_input_tokens_reported !== false)) &&
+    previous.input_tokens === next.input_tokens &&
+    previous.cached_input_tokens === next.cached_input_tokens &&
+    previous.output_tokens === next.output_tokens &&
+    previous.reasoning_output_tokens === next.reasoning_output_tokens
+  );
 }
 
 function observeUsageEvent(

@@ -256,6 +256,7 @@
 - avoid counting parent tokens twice when a fork replays stale usage ([#3328](https://github.com/openai/codex-security/pull/3328))
 - bump github/codeql-action/upload-sarif from 4.38.0 to 4.39.5 in /github-action/examples ([#3389](https://github.com/openai/codex-security/pull/3389))
 - bump github/codeql-action/upload-sarif from 4.38.0 to 4.39.5 in /examples/github-actions ([#3387](https://github.com/openai/codex-security/pull/3387))
+- keep measured parent cache writes when a fork replays usage ([#3348](https://github.com/openai/codex-security/pull/3348))
 
 </details>
 
