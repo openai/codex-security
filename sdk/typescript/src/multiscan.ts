@@ -118,7 +118,7 @@ export interface MultiscanOptions extends ScanPromptSettings {
   recoverScan?(
     scanDir: string,
     prompts: ScanPromptSettings &
-      Pick<ScanOptions, "onMeasurement" | "onTelemetry"> & {
+      Pick<ScanOptions, "onMeasurement" | "onTelemetry" | "onWarning"> & {
         maxTotalCostShareUsd?: number;
         knowledgeBaseSnapshot?: KnowledgeBaseSnapshot;
         /** @internal Preserve correlation when the resumed SDK has no saved binding. */
@@ -552,6 +552,15 @@ async function runCampaign(
             operationId = event.operationId;
           },
         };
+        const onWarning = (warning: string) => {
+          runWarnings.push(warning);
+          notifyProgress(options, {
+            repository: task.id,
+            attempt,
+            status: "started",
+            warning,
+          });
+        };
         let threatModelPath: string | null | undefined;
         let exhaustedBudget = false;
         let requiresRecovery = false;
@@ -608,6 +617,7 @@ async function runCampaign(
                   : { maxTotalCostShareUsd: maxCostUsd }),
                 knowledgeBaseSnapshot: knowledge?.snapshot,
                 ...observers,
+                onWarning,
                 ...(operationId === undefined
                   ? {}
                   : { telemetryContext: { operationId } }),
@@ -706,15 +716,7 @@ async function runCampaign(
               ...budget,
               maxCostUsd,
               ...observers,
-              onWarning: (warning) => {
-                runWarnings.push(warning);
-                notifyProgress(options, {
-                  repository: task.id,
-                  attempt,
-                  status: "started",
-                  warning,
-                });
-              },
+              onWarning,
               ...(options.signal === undefined
                 ? {}
                 : { signal: options.signal }),

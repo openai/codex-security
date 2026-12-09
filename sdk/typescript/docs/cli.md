@@ -1805,6 +1805,10 @@ workers and one recovery/new attempt per repository. A resume connection failure
 stops only that repository for this invocation. Failed recovery checkouts remain;
 fresh completed checkouts are removed after recording their result.
 
+Warnings from resumed scans appear in progress output and in each attempt's
+`results.jsonl` entry. The final summary includes warnings from completed
+attempts only.
+
 Same-scan resume needs the original checkout, session logs, and state directory.
 Recovery cannot reconstruct deleted checkpoints or fix execution failures.
 New attempts incur new costs. Remaining execution failures return `2`;
