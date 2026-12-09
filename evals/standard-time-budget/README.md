@@ -160,3 +160,49 @@ previously accepted findings, source evidence, and validation details in the
 sealed scan. Each accepted finding must appear in the generated report. A
 control leaves one candidate in deferred work and verifies that discovery
 text earns no recall.
+
+## Plan a follow-up comparison offline
+
+Use [planFollowUps](follow-up.mts) to compare targeted and random reviews
+under the same spending cap. This optional step only assigns work. It makes
+no model calls and leaves the time-budget experiment unchanged.
+
+Freeze one pool per matched revision before grading. Assign each review unit
+an opaque ID and record all four first-pass labels. Include units from scans
+rated low risk even if they produced no findings. Pick a unique seed per pair
+in advance and retain it with the inputs so the plan can be replayed.
+
+Run this synthetic example from the repository root with Node 22.18 or later.
+
+```sh
+node --experimental-strip-types --input-type=module <<'JS'
+import { planFollowUps } from "./evals/standard-time-budget/follow-up.mts";
+
+console.log(planFollowUps({
+  seed: "pair-1",
+  budget: 17,
+  costPerReview: 5,
+  audits: 1,
+  candidates: Array.from({ length: 8 }, (_, i) => ({
+    id: `unit-${i}`,
+    lowRisk: i >= 5,
+    deferred: i <= 1,
+    boundaryChanged: i === 0 || i === 2,
+    similarToMiss: i === 0 || i === 3,
+  })),
+}));
+JS
+```
+
+Each arm allocates 15 of 17 units, including the same randomly chosen
+low-risk audit. The targeted arm ranks the remaining candidates by the number
+of signals present (deferred work, changed trust boundary or similarity to a
+past miss), breaking ties randomly. The control samples without replacement
+from that same pool. The two arms can overlap. Use `first` to vary arm order
+and give each assignment an independent session with identical settings.
+
+Use one fixed price per pool in integer units. If prices differ, split the
+budget into fixed-price groups before sampling. Keep the plan private from
+graders. Record actual charges including retries and failed attempts, and
+compare distinct confirmed results visible by the same deadline. Equal caps
+alone cannot establish equal spend or higher recall.
