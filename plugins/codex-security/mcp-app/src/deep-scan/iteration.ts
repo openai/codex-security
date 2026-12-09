@@ -12,10 +12,11 @@ import { checkSameFix, sharesSource } from "./same-fix.js";
 
 type Finding = ScanDraftInput["findings"][number];
 export type ComparisonReport = ReturnType<typeof report>;
-export type CompareReports = (
+export type CompareReports = <T>(
   prompt: string,
-  schema: Record<string, unknown>,
-) => Promise<string>;
+  schema: { properties: object },
+  read: (response: string) => T,
+) => Promise<T>;
 
 const duplicateResponseSchema = {
   type: "object",
@@ -141,12 +142,10 @@ async function compareRecords(
   compare: CompareReports,
 ) {
   const rows = records.map((record, id) => ({ id, ...record }));
-  return repairKeys(
-    await compare(
-      instructions + "\n" + JSON.stringify(rows),
-      duplicateResponseSchema,
-    ),
-    records,
+  return compare(
+    instructions + "\n" + JSON.stringify(rows),
+    duplicateResponseSchema,
+    (response) => repairKeys(response, records),
   );
 }
 
