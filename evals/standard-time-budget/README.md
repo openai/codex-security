@@ -101,6 +101,12 @@ Open `evals/standard-time-budget/reports/run-*/summary.json` for the paired comp
   semantic output, grading, usage, elapsed time, and exact failure text.
 - `runs.json` and `summary.json`: all attempts and the paired comparison.
 
+Each arm’s `usage.known_tokens` adds measured input and output across all
+attempts, including failed runs and partial worker measurements. Cached input
+counts once. A zero means measured zero. A null means no readings.
+If any input or output is missing, `usage.total_tokens` stays null.
+Paired comparisons use complete token totals only.
+
 Elapsed time is monotonic and includes SDK setup, investigation, finalization,
 scan archival, cleanup, and grading, but not subsequent evaluator JSON writing.
 A canonical scan that misses a bug still completed successfully. The runner
