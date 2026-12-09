@@ -81,6 +81,45 @@ test("missing charges and missing counters are independent of zero", () => {
   assert.equal(result["time-aware"].fixedPrice.totalUsd, null);
 });
 
+test("a missing cache read count keeps measured input and output in the subtotal", () => {
+  const usage = { input_tokens: 10, output_tokens: 5 };
+  const result = compareCosts([{ ...attempt, status: "failed", usage }], {
+    usdPerMillion,
+    chargedUsd: { "pair-1-baseline": 0.25 },
+  });
+  assert.deepEqual(result.baseline.fixedPrice, {
+    knownUsd: 30 / 1_000_000,
+    missing: 1,
+    totalUsd: null,
+  });
+  assert.equal(result.baseline.actual.totalUsd, 0.25);
+});
+
+test("known writes cannot be priced as reads when the read count is missing", () => {
+  function price(usage: unknown, cacheWrite: number) {
+    return compareCosts([{ ...attempt, usage }], {
+      usdPerMillion: { ...usdPerMillion, cacheWrite },
+    }).baseline.fixedPrice;
+  }
+  const usage = {
+    ...attempt.usage,
+    cached_input_tokens: null,
+  };
+  assert.deepEqual(price(usage, 3), {
+    knownUsd: 1.6,
+    missing: 1,
+    totalUsd: null,
+  });
+  assert.equal(price(usage, 0).knownUsd, 1.3);
+  const partial = { ...usage, cache_write_input_tokens_reported: false };
+  assert.equal(price(partial, 0).knownUsd, 0.4);
+  assert.equal(price({ ...usage, cached_input_tokens: -1 }, 3).knownUsd, null);
+  assert.equal(
+    price({ ...usage, cache_write_input_tokens: 1_000_001 }, 3).knownUsd,
+    null,
+  );
+});
+
 test("avoid double counting attempts and dropping unmatched charges", () => {
   assert.throws(
     () => compareCosts([attempt, attempt], { usdPerMillion }),

@@ -160,6 +160,56 @@ function summarizeArm(
   };
 }
 
+type Costs = { baseline: number | null; candidate: number | null };
+
+function addCosts(a: Costs, b: Costs): Costs {
+  function add(x: number | null, y: number | null) {
+    return x === null || y === null ? null : x + y;
+  }
+  return {
+    baseline: add(a.baseline, b.baseline),
+    candidate: add(a.candidate, b.candidate),
+  };
+}
+
+function change({ baseline, candidate }: Costs) {
+  return baseline && candidate !== null
+    ? (candidate - baseline) / baseline
+    : null;
+}
+
+function equalRevisionCost(
+  revisions: {
+    repository: string;
+    revision: string;
+    pairs: number;
+    costs: Costs;
+  }[],
+) {
+  // Sum both sides of each omission so one unknown price only affects
+  // comparisons that include it. This also avoids subtracting large outliers.
+  const zero = { baseline: 0, candidate: 0 };
+  const suffix: Costs[] = [];
+  let total: Costs = zero;
+  for (let i = revisions.length - 1; i >= 0; i--) {
+    suffix[i] = total;
+    total = addCosts(revisions[i].costs, total);
+  }
+  let prefix: Costs = zero;
+  return {
+    baselineMeanUsd:
+      total.baseline === null ? null : total.baseline / revisions.length,
+    candidateMeanUsd:
+      total.candidate === null ? null : total.candidate / revisions.length,
+    changeFraction: change(total),
+    omissions: revisions.map(({ costs, ...revision }, i) => {
+      const changeWithoutRevision = change(addCosts(prefix, suffix[i]));
+      prefix = addCosts(prefix, costs);
+      return { ...revision, changeWithoutRevision };
+    }),
+  };
+}
+
 /** Score paired, adjudicated results independently of the automatic grader. */
 export function summarizeDelivery(pairs: DeliveryPair[], deadlineMs: number) {
   measurement(deadlineMs);
@@ -172,35 +222,134 @@ export function summarizeDelivery(pairs: DeliveryPair[], deadlineMs: number) {
     seen.add(key);
     return scorePair(pair, deadlineMs);
   });
+  const criticalMisses = [];
+  const losses = [];
+  for (const { pair, baseline, candidate } of scores) {
+    const { repository, revision, pairId } = pair;
+    for (const { issueId, severity } of pair.known) {
+      const baselineMissed = !baseline.delivered.has(issueId);
+      const candidateMissed = !candidate.delivered.has(issueId);
+      if (!baselineMissed && !candidateMissed) continue;
+      const id = { repository, revision, pairId, issueId };
+      if (severity === "critical")
+        criticalMisses.push({ ...id, baselineMissed, candidateMissed });
+      if (!baselineMissed && candidateMissed) losses.push({ ...id, severity });
+    }
+  }
   const summarize = (group: Score[]) => ({
     pairs: group.length,
     baseline: summarizeArm(group, "baseline", deadlineMs),
     candidate: summarizeArm(group, "candidate", deadlineMs),
   });
-  return {
+  const groups = Array.from(
+    Map.groupBy(scores, ({ pair }) =>
+      JSON.stringify([pair.repository, pair.revision]),
+    ).values(),
+    (group) => {
+      const { repository, revision } = group[0].pair;
+      return { repository, revision, ...summarize(group) };
+    },
+  );
+  const revisions = groups.map(
+    ({ repository, revision, pairs, baseline, candidate }) => ({
+      repository,
+      revision,
+      pairs,
+      costs: {
+        baseline: baseline.missingCosts ? null : baseline.knownCostUsd / pairs,
+        candidate: candidate.missingCosts
+          ? null
+          : candidate.knownCostUsd / pairs,
+      },
+    }),
+  );
+  function averageRevisions(
+    rate: (
+      arm: ReturnType<typeof summarizeArm>,
+      pairs: number,
+    ) => number | null,
+  ) {
+    let revisions = 0;
+    let baseline = 0;
+    let candidate = 0;
+    for (const group of groups) {
+      const left = rate(group.baseline, group.pairs);
+      const right = rate(group.candidate, group.pairs);
+      if (left === null || right === null) continue;
+      revisions++;
+      baseline += left;
+      candidate += right;
+    }
+    return {
+      revisions,
+      baseline: ratio(baseline, revisions),
+      candidate: ratio(candidate, revisions),
+    };
+  }
+  function meanWait(key: "baseline" | "candidate") {
+    let first = 0;
+    let completion = 0;
+    for (const group of groups) {
+      first += group[key].meanWaitForFirstConfirmedMs;
+      completion += group[key].meanWaitForCompletionMs;
+    }
+    return {
+      meanWaitForFirstConfirmedMs: first / groups.length,
+      meanWaitForCompletionMs: completion / groups.length,
+    };
+  }
+  const precision = averageRevisions((arm) => arm.precision);
+  const summary = {
     deadlineMs,
     ...summarize(scores),
+    equalRevisionCost: equalRevisionCost(revisions),
+    equalRevisionRecall: {
+      overall: averageRevisions((arm) => arm.overall.recall),
+      critical: averageRevisions((arm) => arm.critical.recall),
+      high: averageRevisions((arm) => arm.high.recall),
+    },
+    equalRevisionPrecision: {
+      ...precision,
+      excluded: groups.length - precision.revisions,
+    },
+    equalRevisionWait: {
+      revisions: groups.length,
+      baseline: meanWait("baseline"),
+      candidate: meanWait("candidate"),
+    },
+    equalRevisionReviewMinutes: averageRevisions(
+      (arm, pairs) => arm.reviewMinutes / pairs,
+    ),
     byRepository: Object.fromEntries(
       Array.from(
         Map.groupBy(scores, (score) => score.pair.repository),
         ([repo, group]) => [repo, summarize(group)] as const,
       ),
     ),
-    losses: scores.flatMap(({ pair, baseline, candidate }) =>
-      pair.known
-        .filter(
-          ({ issueId }) =>
-            baseline.delivered.has(issueId) &&
-            !candidate.delivered.has(issueId),
-        )
-        .map((issue) => ({
-          repository: pair.repository,
-          revision: pair.revision,
-          pairId: pair.pairId,
-          issueId: issue.issueId,
-          severity: issue.severity,
-        })),
-    ),
+    criticalMisses,
+    losses,
+  };
+  const baselineDetections = summary.baseline.critical.found;
+  const repositories = Object.values(summary.byRepository).filter(
+    ({ baseline }) => baseline.critical.found > 0,
+  ).length;
+  const criticalLosses = summary.losses.filter(
+    ({ severity }) => severity === "critical",
+  ).length;
+  return {
+    ...summary,
+    criticalRetention: {
+      baselineDetections,
+      losses: criticalLosses,
+      repositories,
+      // Solve (1 - p)^n = 0.05 only for independent, non-repeated detections.
+      zeroLossUpper95IfIndependent:
+        criticalLosses === 0 &&
+        baselineDetections > 0 &&
+        repositories === baselineDetections
+          ? -Math.expm1(Math.log(0.05) / baselineDetections)
+          : null,
+    },
   };
 }
 

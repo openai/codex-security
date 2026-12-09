@@ -2930,9 +2930,11 @@ def build_findings_export(
         return _json_bytes(build_sarif_projection(scan_dir, source_root, schema_dir))
     if source_root is not None:
         raise ContractError("source-root is only supported for SARIF exports")
-    _, findings, coverage, findings_bytes = _read_sealed_scan(
+    manifest, findings, coverage, findings_bytes = _read_sealed_scan(
         scan_dir, schema_dir, f"{export_format.upper()} export"
     )
+    if note := report_projection.deferred_review_note(manifest["scan"], coverage):
+        print(f"codex-security: warning: {note}", file=sys.stderr)
     if export_format == "json":
         return findings_bytes
     if export_format == "servicenow-avit":

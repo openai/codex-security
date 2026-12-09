@@ -63,11 +63,11 @@ node --experimental-strip-types evals/standard-time-budget/compare-costs.mts pat
 Use the same rates for every experiment you compare. By default the input
 rate covers all input except cache reads. To price cache writes separately,
 set `cacheWrite` in `usdPerMillion`, for example to 3. Writes count as input.
-If any input remains unclassified and the rates differ, the comparison
-prices those tokens at the lower rate for the known subtotal and leaves
-the total unknown. Reasoning tokens are already part of output. This is a
-resource comparison at fixed rates, independent of service tiers and
-context pricing.
+If the cache read count is missing, the subtotal still includes measured
+output and known writes. Each unclassified input token contributes the
+lowest applicable rate. The total stays unknown when reads are missing
+or unknown writes could change the price. Reasoning tokens are already
+part of output. The fixed rates ignore service tiers and context pricing.
 
 For actual charges, optionally supply one reconciled USD amount per attempt
 using the attempt directory name from that experiment. Include worker costs
@@ -157,7 +157,20 @@ incomplete attempts separately.
 
 ## Results
 
-Open `evals/standard-time-budget/reports/run-*/summary.json` for the paired comparison. Each delta is treatment minus baseline for completed pairs. The summary lists excluded pairs separately. The run directory also contains:
+Open `evals/standard-time-budget/reports/run-*/summary.json` for the paired comparison. Each delta is treatment minus baseline for completed pairs. The summary lists excluded pairs separately.
+
+Use each arm’s `delivery` to compare all attempts. Each attempt adds the
+fixture’s positive cases to `expectedCount`, including attempts that fail.
+Only graded cases count toward `foundCount`. A failed attempt has no graded
+report and earns zero credit. An arm with no attempts has null recall.
+`tokensPerFound` divides all attempts’ input and output tokens by credited
+cases. It stays null if usage is missing or no cases were found.
+
+The existing arm quality fields, including `meanRecall`, describe completed
+runs only. These scores measure local grading. The harness does not observe
+when a reviewer can first see a finding.
+
+The run directory also contains:
 
 - `experiment.json`: settings, evaluator/shared-helper, source, full-plugin,
   and built-SDK file hashes, plus SDK/Codex package versions and the selected
@@ -218,6 +231,11 @@ one case and lack evidence for another. Free-text location roles can flag
 benign context citations. Preserve raw scores and record adjudication separately.
 Source matching is a heuristic, not independent exploit validation.
 
+If a finding matches several positive cases, the report lists its index and
+the matching case IDs in `multiCaseFindings`. Each supported case counts toward
+raw recall. The grader withholds an automatic pass until a reviewer can tell
+whether the finding combines distinct issues or identifies one shared cause.
+
 Each attempt records the latest cumulative `usage`, including delegated workers,
 even when completion or grading fails. Complete measurements expose token counts
 directly. If coverage becomes `partial` or `unavailable`, `usage.coverage` and
@@ -230,7 +248,7 @@ a subset of input tokens, and no dollar cost is inferred.
 Use the `fixtures.mts` hash in `experiment.json` to identify the corpus revision.
 If two runs have different revisions, compare their results on the shared case IDs.
 
-Review findings
+[Review findings](blind-review.md)
 without variant labels and compare grounded recall, adjudicated false
 positives, completion, tokens, and elapsed time together. More findings or a
 longer run alone is not an improvement, and these arms do not have matched
@@ -290,10 +308,58 @@ console.log(summarizeDelivery([{
 JS
 ```
 
+### Compare precision across revisions
+
+Check `equalRevisionPrecision` alongside pooled precision and recall. Within
+each repository revision, divide confirmed findings by findings delivered
+by the deadline across all repeats. Each issue counts once per arm per pair.
+Average precision for each arm over the same set of revisions with equal weight.
+If either arm delivered nothing on a revision, precision is undefined there.
+`excluded` counts these revisions. Both means are null if none qualify.
+Check the exclusion count before interpreting this conditional comparison.
+All scans still contribute to recall and cost comparisons.
+
+### Compare reviewer time across revisions
+
+Compare total `reviewMinutes` with `equalRevisionReviewMinutes` when repeat
+counts differ. The latter averages minutes per scan within each repository
+revision, then weights each revision equally. Duplicate and late reports
+still take review time. Scans with no reports contribute zero minutes, so
+check recall alongside any apparent savings.
+
+### Compare recall across revisions
+
+Check `equalRevisionRecall` alongside pooled recall. It averages the fraction
+of known cases delivered by the deadline within each repository and revision,
+giving each revision equal weight. This can reveal a loss hidden by repeated
+scans of an easier revision. Failed scans still count and receive credit for
+verified partial results. The overall, critical and high estimates each show
+how many revisions had matching known cases. An estimate is null if none did.
+
+### Check how repeated scans affect costs
+
+Compare total spend with `equalRevisionCost` in the same result. Each pair
+includes all attempts, even when the scan failed. Average within each
+repository and revision first, then give those averages equal weight.
+`changeFraction` is the difference between the two means divided by the
+baseline mean. For example, −0.2 means the candidate cost 20% less.
+
+Each entry in `omissions` shows the number of pairs removed and the change
+after leaving out that revision. Check for a reversal in sign. An unknown
+attempt cost makes that arm's mean unknown in comparisons that include it.
+Relative change is null for missing costs, a zero baseline or no remaining
+revisions. These comparisons do not measure recall or predict hourly spend.
+
+### Interpret delivery and recall
+
 - Measure visibility to an authorized reviewer and completion from each arm's
   scheduled start. Use null completion for failures or unfinished work. Include
   a cost per attempt, including retries. Use null for unknown amounts. To
   compare at fixed prices, score again with repriced costs for the same attempts.
+- `criticalMisses` lists known critical cases that either arm missed by the
+  deadline. Each entry identifies the pair, the issue and which arms missed it.
+  Check `candidateMissed` even when `losses` is empty. The latter counts only
+  cases the baseline delivered and the candidate missed.
 - Give duplicate reports the same adjudicated issue ID across both arms. Use
   a known ID only for a verified match to that case. Use separate IDs for new
   confirmations and false positives. Record minutes spent on each report.
@@ -301,6 +367,14 @@ JS
   Set the blind review window to cover the last such report. Pass the
   original visibility times to the scorer so only on-time issues earn credit.
   No reports means an empty reviews array.
+- `criticalRetention` counts known critical issues the baseline delivered by
+  the deadline and how many the candidate missed in the same pairs. With
+  zero losses in 12 independent detections, the one-sided 95% upper bound on
+  loss probability is still 22.1%. `zeroLossUpper95IfIndependent` is a fraction.
+  It stays null for any loss, no baseline detections, or multiple detections
+  from one repository. Interpret it only for a fixed sample of independent
+  cases with a common loss probability. Different repositories can still
+  share code or failure modes.
 - Recall counts known in-scope cases visible by the inclusive deadline. Precision
   counts distinct confirmed issues among distinct delivered issues. Each pair
   contributes once per issue, even across retries. All costs and review minutes
@@ -312,6 +386,10 @@ JS
   contribute the full deadline to the completion wait. A scan with no
   confirmed findings contributes the full deadline to the first wait,
   including on clean controls. Compare like workloads and inspect counts.
+- If repeat counts differ, compare `equalRevisionWait` with the pooled waits.
+  It averages the same two deadline-capped waits within each repository and
+  revision, then weights each revision equally. A frequently repeated fast
+  revision can otherwise make a slower candidate look faster.
 - `meanFirstConfirmedMs` covers only scans with a confirmation by the
   deadline. `meanCompletionMs` covers completed scans, including late ones.
   Inspect losses individually, especially critical cases. Compare the pooled
