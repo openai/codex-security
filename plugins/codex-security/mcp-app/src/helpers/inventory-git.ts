@@ -53,7 +53,7 @@ import {
   walk,
   windows,
 } from "./inventory-paths";
-import { createSourceSampler } from "./source-preview";
+import { createSourceSampler, previewForBytes } from "./source-preview";
 
 interface ToolResult {
   status: number | null;
@@ -1145,12 +1145,18 @@ export async function changedPaths(
   return [...selected].map(([path, status]) => ({ path, status }));
 }
 
-/** Consume each complete blob while retaining at most the preview prefix. */
-export async function blobSamples(
+interface BlobPreview {
+  binary: boolean;
+  preview: string;
+}
+
+/** Classify the complete blob, retaining only the requested text between blobs. */
+export async function blobPreviews(
   repo: string,
-  names: string[],
-): Promise<([Buffer, boolean] | undefined)[]> {
-  if (!names.length) return [];
+  requests: { name: string; previewBytes: number }[],
+): Promise<(BlobPreview | undefined)[]> {
+  if (!requests.length) return [];
+  const names = requests.map(({ name }) => name);
   const nulInput = names.some((name) => /[\r\n]/u.test(name));
   const separator = nulInput ? "\0" : "\n";
   const child = gitProcess(repo, [
@@ -1166,13 +1172,13 @@ export async function blobSamples(
   child.stderr.resume();
   child.stdin.on("error", () => {});
   child.stdin.end(encodeGitPath(names.join(separator) + separator));
-  const result: ([Buffer, boolean] | undefined)[] = [];
+  const result: (BlobPreview | undefined)[] = [];
   let pending = Buffer.alloc(0),
     remaining: number | undefined,
     sampler = createSourceSampler();
   try {
     for await (const chunk of child.stdout) {
-      pending = Buffer.concat([pending, chunk as Buffer]);
+      pending = pending.length ? Buffer.concat([pending, chunk]) : chunk;
       while (pending.length) {
         if (remaining === undefined) {
           const end = pending.indexOf(0x0a);
@@ -1197,7 +1203,15 @@ export async function blobSamples(
         if (!pending.length) break;
         if (pending[0] !== 0x0a) throw new Error("Invalid Git blob framing");
         pending = pending.subarray(1);
-        result.push(sampler.finish());
+        const [sample, binary] = sampler.finish();
+        const previewBytes = requests[result.length]?.previewBytes ?? 0;
+        result.push({
+          binary,
+          preview:
+            binary || previewBytes <= 0
+              ? ""
+              : previewForBytes(sample, previewBytes)[0],
+        });
         remaining = undefined;
       }
     }
