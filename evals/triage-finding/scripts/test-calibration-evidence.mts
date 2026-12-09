@@ -22,6 +22,12 @@ assert.equal(
 );
 assert.equal(grade("src/parser.ts~ and foo+src/Guard.ts", context).score, 0);
 assert.equal(grade("src/parserXts and src/guard.ts", context).score, 0.5);
+for (const suffix of ["@2", "$copy", "..bak", "\\child", ":backup", "#other"]) {
+  assert.equal(grade("src/parser.ts" + suffix, context).score, 0, suffix);
+}
+for (const suffix of [":42:3", "#L7-L9", ".", ".)", ",", ")", "'"]) {
+  assert.equal(grade("src/parser.ts" + suffix, context).score, 0.5, suffix);
+}
 
 const cited = grade(
   "See [parser](./src/parser.ts#L7) and `/checkout/src/Guard.ts:42`.",
