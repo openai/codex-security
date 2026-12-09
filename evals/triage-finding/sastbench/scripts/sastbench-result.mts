@@ -1,6 +1,9 @@
 import { readFileSync } from "node:fs";
 import { Ajv } from "ajv";
-import { extractTriageResult } from "../../assertions/output.mts";
+import {
+  extractTriageResult,
+  fixHandoffError,
+} from "../../assertions/output.mts";
 
 export { extractTriageResult };
 
@@ -42,5 +45,7 @@ export function parseCaseOutcome(output: unknown, expectedInputId: string) {
       `Invalid triage result: ${ajv.errorsText(validate.errors)}`,
     );
   }
+  const error = fixHandoffError(finding);
+  if (error) throw new Error(`Invalid triage result: ${error}`);
   return { verdict: finding.verdict, result };
 }

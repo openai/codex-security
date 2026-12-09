@@ -33,7 +33,7 @@ export const scannerFinding = {
   counterevidence: [],
   proof_gaps: [],
   recommended_next_step: "Check the example",
-  fix_finding_handoff: null,
+  fix_finding_handoff: "Check input validation in example.ts",
 };
 
 export const answer = (...findings: unknown[]) =>

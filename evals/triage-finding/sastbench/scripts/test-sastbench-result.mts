@@ -73,6 +73,30 @@ test("the assertion and counters require the selected verdict to match the schem
   }
 });
 
+test("a verdict with a conflicting fix handoff gets no decision or abstention credit", () => {
+  const vars = { case_id: id };
+  const test = {
+    metadata: { ground_truth: "true_positive", sample_weight: 2.5 },
+  };
+  for (const [verdict, fix_finding_handoff] of [
+    ["confirmed", null],
+    ["confirmed", "  "],
+    ["not_actionable", "Fix the example"],
+    ["needs_review", "Fix the example"],
+  ]) {
+    const output = answer({ ...finding, verdict, fix_finding_handoff });
+    assert.match(grade(output, { vars, test }).reason, /fix_finding_handoff/);
+    const { namedScores, metadata } = afterEach({
+      test,
+      result: { vars, response: { output } },
+    }).result;
+    assert.equal(metadata.sastbench.status, "invalid_output");
+    assert.equal(namedScores.strict_fn, 2.5);
+    assert.equal(namedScores.decided_cases, 0);
+    assert.equal(namedScores.abstention, 0);
+  }
+});
+
 test("a truncated answer records a weighted parse error and preserves the original result", () => {
   const result = {
     vars: { case_id: id },

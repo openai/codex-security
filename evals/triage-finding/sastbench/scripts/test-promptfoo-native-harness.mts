@@ -176,10 +176,15 @@ try {
           async callApi(id: string) {
             if (id === "unavailable") return { error: "worker offline" };
             if (id === "malformed") return { output: "invalid output" };
+            const verdict = id.split("-")[1];
             const json = answer({
               ...scannerFinding,
               input_id: id,
-              verdict: id.split("-")[1],
+              verdict,
+              fix_finding_handoff:
+                verdict === "confirmed"
+                  ? scannerFinding.fix_finding_handoff
+                  : null,
             });
             return { output: "```json\n" + json + "\n```" };
           },

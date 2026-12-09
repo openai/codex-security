@@ -1,4 +1,18 @@
-import type { TriageResult } from "../types.ts";
+import type { TriageFinding, TriageResult } from "../types.ts";
+
+export function fixHandoffError(finding: TriageFinding) {
+  const handoff = finding.fix_finding_handoff;
+  if (finding.verdict === "confirmed") {
+    if (typeof handoff !== "string" || !handoff.trim()) {
+      return "confirmed finding must include a non-empty fix_finding_handoff";
+    }
+  } else if (
+    handoff !== null &&
+    !(typeof handoff === "string" && !handoff.trim())
+  ) {
+    return "non-confirmed finding must not include a fix_finding_handoff";
+  }
+}
 
 export function gradeFailures(failures: string[], successReason: string) {
   const pass = failures.length === 0;
