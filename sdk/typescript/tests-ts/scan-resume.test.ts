@@ -997,6 +997,40 @@ test("canceling Standard resume keeps the scan canceled", async () => {
   );
 });
 
+test.each(["completed", "failed"])(
+  "bulk recovery records warnings from a %s resumed scan",
+  async (status) => {
+    const f = await interruptedScan({ bulk: true });
+    const warning = "Could not update repository findings.";
+    const deps = dependencies({
+      environment: f.environment,
+      currentDirectory: f.root,
+      onTurn: (_repo, options) => {
+        options.onWarning?.(warning);
+        if (status === "failed") throw new Error("Resume failed");
+      },
+    });
+    const { code, error, output } = await f.resume({
+      ...deps,
+      runWorkbench: f.command,
+    });
+    expect(code, error).toBe(status === "completed" ? 0 : 2);
+    expect(error).toContain(warning);
+    const summary = JSON.parse(output);
+    const receipts = await readJsonLines(summary.resultsPath);
+    expect(receipts.at(-1)).toMatchObject({
+      attempt: 1,
+      status,
+      warnings: [warning],
+    });
+    expect(summary.warnings).toEqual(
+      status === "completed"
+        ? [{ repository: "repo", warnings: [warning] }]
+        : undefined,
+    );
+  },
+);
+
 test.each([
   [3, 2],
   [1, 1],
@@ -1013,13 +1047,19 @@ test.each([
       currentDirectory: f.root,
       onTurn: (_repo, options) => seen.push(options),
     });
-    await f.resume(
+    const { error } = await f.resume(
       { ...deps, runWorkbench: f.command },
       "--max-attempts",
       "2",
       "--max-total-cost",
       "4",
     );
+    expect(
+      error.split("\n").filter((line) => line.includes("repo started")),
+    ).toEqual([
+      expect.stringContaining(`$${expected}.00 per repository attempt`),
+    ]);
+    expect(error.match(/Model-based finding matching/g)).toHaveLength(1);
     expect(seen).toMatchObject([
       {
         resumeScanId: f.scanId,
@@ -1244,8 +1284,10 @@ test("bulk resume restores a lost completion receipt for the original attempt an
   expect(receipts).toHaveLength(2);
   expect(receipts[1]).toMatchObject(receipt);
   await writeFile(resultsPath, JSON.stringify(receipts[0]) + "\n");
-  const restored = await f.resume(noLaunch(f));
+  const restored = await f.resume(noLaunch(f), "--max-total-cost", "6");
   expect(restored.code, restored.error).toBe(0);
+  expect(restored.error).not.toContain("repo started");
+  expect(restored.error).not.toContain("Model-based finding matching");
   expect(JSON.parse(restored.output)).toMatchObject({
     completed: 1,
     failed: 0,
@@ -1253,8 +1295,9 @@ test("bulk resume restores a lost completion receipt for the original attempt an
   const saved = await readJsonLines(resultsPath);
   expect(saved[1]).toMatchObject(receipt);
   expect(saved[1]).not.toHaveProperty("operationId");
-  const next = await f.resume(noLaunch(f));
+  const next = await f.resume(noLaunch(f), "--max-total-cost", "6");
   expect(next.code, next.error).toBe(0);
+  expect(next.error).not.toContain("Model-based finding matching");
   expect(JSON.parse(next.output)).toMatchObject({
     skipped: 1,
     completed: 1,
