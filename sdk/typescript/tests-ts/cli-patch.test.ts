@@ -3894,7 +3894,15 @@ describe("scan and patch workflow", () => {
     });
     expect(outcome.exitCode).toBe(0);
     expect(calls).toEqual([
-      ["list-scans", "--repository", SAVED_REPOSITORY, "--status", "complete"],
+      [
+        "list-scans",
+        "--repository",
+        SAVED_REPOSITORY,
+        "--status",
+        "complete",
+        "--limit",
+        "1",
+      ],
       ["get-scan", "--scan-id", "scan-complete"],
     ]);
   });
@@ -3941,16 +3949,8 @@ describe("scan and patch workflow", () => {
     ]);
     expect(calls).toEqual([
       ["get-scan", "--scan-id", "scan-1"],
-      ["list-findings", "--scan-id", "scan-1", "--status", "open"],
-      [
-        "list-findings",
-        "--scan-id",
-        "scan-1",
-        "--status",
-        "open",
-        "--offset",
-        "1",
-      ],
+      ["list-findings", "--scan-id", "scan-1"],
+      ["list-findings", "--scan-id", "scan-1", "--offset", "1"],
     ]);
   });
 
