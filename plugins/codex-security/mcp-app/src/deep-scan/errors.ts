@@ -1,22 +1,9 @@
+import { isPolicyRefusal } from "../../../scripts/codex_session.mjs";
 import { asRecord } from "../record.js";
 import type { DeepScanRunState } from "./types.js";
 
 const STALE_COORDINATOR_GENERATION_MESSAGE =
   "Deep Scan coordinator lease belongs to a newer generation.";
-
-// The SDK currently exposes only the message for turn errors. Match known
-// terminal messages exactly so repository output embedded in another error
-// cannot be mistaken for a permanent failure.
-const CYBERSECURITY_POLICY_REFUSAL_MESSAGES = new Set([
-  "Request blocked by cyberPolicy.",
-  "Request blocked by a safety policy violation.",
-  "This content was flagged for possible cybersecurity risk.",
-  "This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request. To get authorized for security work, join the Trusted Access for Cyber program: https://chatgpt.com/cyber",
-  "This content was flagged for potentially high-risk cyber activity.",
-  "This request has been flagged for possible cybersecurity risk.",
-  "This request has been flagged for potentially high-risk cyber activity.",
-  "This request was blocked due to a misalignment policy violation.",
-]);
 
 /** A confirmed terminal worker failure that stops the scan without retries. */
 export class DeepScanNonRetryableError extends Error {
@@ -68,7 +55,7 @@ export function codexWorkerTurnError(message: string): Error {
   const reason = message.replace(/^Error running remote compact task: /, "");
   if (
     isAccessDenied(reason) ||
-    CYBERSECURITY_POLICY_REFUSAL_MESSAGES.has(message) ||
+    isPolicyRefusal(message) ||
     USAGE_LIMIT_MESSAGES.has(reason) ||
     reason.startsWith("You’ve hit your usage limit.") ||
     reason.startsWith("You’ve hit your usage limit for ")
@@ -76,6 +63,20 @@ export function codexWorkerTurnError(message: string): Error {
     return new DeepScanNonRetryableError(message);
   }
   return new Error(message);
+}
+
+/** Interpret the error attached to a completed native parent turn. */
+export function parentPolicyRefusal(error: unknown): string | undefined {
+  const { codex_error_info: code, message } = asRecord(error) ?? {};
+  if (typeof message !== "string") return;
+  if (
+    code === "cyber_policy" ||
+    code === "bio_policy" ||
+    code === "misalignment_policy_violation"
+  )
+    return message;
+  if (code != null && code !== "invalid_prompt" && code !== "other") return;
+  if (isPolicyRefusal(message)) return message;
 }
 
 /** A store read confirmed that this coordinator no longer owns the scan. */

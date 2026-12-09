@@ -920,6 +920,18 @@ describe("canonical scan contract", () => {
     await expect(load(scanDir)).rejects.toThrow("derived fingerprint identity");
   });
 
+  test("validates the scan mode and review exclusions in the manifest", async () => {
+    const { scanDir, scan, manifest, manifestPath } = await editableContract();
+    scan.mode = "unknown";
+    await writeJson(manifestPath, manifest);
+    await expect(load(scanDir)).rejects.toThrow("/scan/mode");
+
+    scan.mode = "repository";
+    scan.review = { excludedPaths: [42] };
+    await writeJson(manifestPath, manifest);
+    await expect(load(scanDir)).rejects.toThrow("/scan/review/excludedPaths/0");
+  });
+
   test("identifies null and absent schema members", async () => {
     const { scanDir, finding, saveAndSeal } = await editableContract();
     finding.severity.level = null;
