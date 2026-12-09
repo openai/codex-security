@@ -38,7 +38,7 @@ function pair(pairId = "1"): DeliveryPair {
 test("a failed second scan reverses the completed-pair advantage and adds retry costs", () => {
   const second = pair("2");
   second.candidate = { completedMs: null, costsUsd: [1, 0.6], reviews: [] };
-  const { baseline, candidate, losses } = summarizeDelivery(
+  const { baseline, candidate, losses, criticalMisses } = summarizeDelivery(
     [pair(), second],
     12,
   );
@@ -51,6 +51,16 @@ test("a failed second scan reverses the completed-pair advantage and adds retry 
   assert.equal(candidate.meanCompletionMs, 9);
   assert.equal(candidate.high.recall, 0.5);
   assert.equal(candidate.critical.recall, 0.5);
+  assert.deepEqual(criticalMisses, [
+    {
+      repository: "sample",
+      revision: "a",
+      pairId: "2",
+      issueId: "a",
+      baselineMissed: false,
+      candidateMissed: true,
+    },
+  ]);
   assert.deepEqual(
     losses.filter((x) => x.severity === "critical"),
     [
@@ -63,6 +73,34 @@ test("a failed second scan reverses the completed-pair advantage and adds retry 
       },
     ],
   );
+});
+
+test("identify shared critical misses even when the candidate loses nothing", () => {
+  const input = pair();
+  input.known.push({ issueId: "shared", severity: "critical" });
+  input.baseline.reviews = [];
+  input.candidate.completedMs = null;
+  input.candidate.reviews = [review("a", 10), review("shared", 11)];
+  const result = summarizeDelivery([input], 10);
+  assert.deepEqual(result.losses, []);
+  assert.deepEqual(result.criticalMisses, [
+    {
+      repository: "sample",
+      revision: "a",
+      pairId: "1",
+      issueId: "a",
+      baselineMissed: true,
+      candidateMissed: false,
+    },
+    {
+      repository: "sample",
+      revision: "a",
+      pairId: "1",
+      issueId: "shared",
+      baselineMissed: true,
+      candidateMissed: true,
+    },
+  ]);
 });
 
 test("verified partial deliveries count once by the deadline, including new confirmations in precision", () => {
