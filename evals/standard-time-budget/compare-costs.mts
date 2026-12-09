@@ -21,34 +21,38 @@ function dollars(value: number) {
   return value;
 }
 
-function token(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-}
-
-function fixedPrice(usage: unknown, rates: Prices["usdPerMillion"]) {
+function observedPrice(usage: unknown, rates: Prices["usdPerMillion"]) {
   const missing = { usd: null, incomplete: true };
   if (!usage || typeof usage !== "object") return missing;
-  const {
-    input_tokens: input,
-    cached_input_tokens: reads,
-    output_tokens: output,
-  } = usage as Record<string, unknown>;
-  const missingReads = reads == null;
-  const cached = reads ?? 0;
-  if (!token(input) || !token(cached) || !token(output) || cached > input) {
-    return missing;
-  }
+  const sample = usage as Record<string, unknown>;
+  const partial =
+    sample.coverage === "partial" || sample.coverage === "unavailable";
+  const raw = partial ? sample.knownUsage : sample;
+  if (!raw || typeof raw !== "object") return missing;
+  const counters = raw as Record<string, unknown>;
+  const { input_tokens, cached_input_tokens, output_tokens } = counters;
+  const missingReads = cached_input_tokens == null;
   const writeRate = rates.cacheWrite ?? rates.input;
   const needWrites = missingReads || writeRate !== rates.input;
-  const counts = needWrites
-    ? normalizeTokenUsage(usage as Record<string, unknown>)
-    : null;
-  if (needWrites && !counts) return missing;
-  const writes = counts?.cache_write_input_tokens ?? 0;
+  // Ignore unrelated counters when the write count cannot affect the price.
+  const counts = normalizeTokenUsage(
+    needWrites
+      ? counters
+      : { input_tokens, cached_input_tokens, output_tokens },
+  );
+  if (!counts) return missing;
+  const {
+    input_tokens: input,
+    cached_input_tokens: cached,
+    cache_write_input_tokens: writes,
+    output_tokens: output,
+  } = counts;
   const remaining = input - cached - writes;
   // Price unclassified tokens at the cheapest rate still possible.
   const missingWrites =
-    counts?.cache_write_input_tokens_reported === false && remaining > 0;
+    needWrites &&
+    counts.cache_write_input_tokens_reported === false &&
+    remaining > 0;
   let inputRate = rates.input;
   if (missingWrites) inputRate = Math.min(inputRate, writeRate);
   if (missingReads) inputRate = Math.min(inputRate, rates.cachedInput);
@@ -60,23 +64,8 @@ function fixedPrice(usage: unknown, rates: Prices["usdPerMillion"]) {
         output * rates.output) /
         1_000_000,
     ),
-    incomplete: missingReads || missingWrites,
+    incomplete: partial || missingReads || missingWrites,
   };
-}
-
-function observedPrice(usage: unknown, rates: Prices["usdPerMillion"]) {
-  if (
-    usage &&
-    typeof usage === "object" &&
-    "coverage" in usage &&
-    (usage.coverage === "partial" || usage.coverage === "unavailable")
-  ) {
-    return {
-      ...fixedPrice("knownUsage" in usage ? usage.knownUsage : null, rates),
-      incomplete: true,
-    };
-  }
-  return fixedPrice(usage, rates);
 }
 
 function summarize(
@@ -156,6 +145,7 @@ export function compareCosts(
     };
   }
   return {
+    scope: experiment ? "planned attempts" : "recorded attempts only",
     usdPerMillion: rates,
     baseline: arm("baseline"),
     "time-aware": arm("time-aware"),
