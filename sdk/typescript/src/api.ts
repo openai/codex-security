@@ -3816,6 +3816,7 @@ export class CodexSecurity {
         workbenchValidated: true,
         model,
         pricingContext,
+        onTurnUsage: (usage) => tracker.recordUsage(usage),
         onTurnStatus: (status, message) => {
           scanTurnStatus = status;
           // A later caller abort during iterator cleanup cannot undo a reported failure.
@@ -6164,6 +6165,7 @@ interface ScanEventRunOptions extends Pick<ScanOptions, "onReconnect"> {
   model?: string;
   pricingContext?: ScanPricingContext;
   onFinalize?: (usage: unknown) => Promise<unknown>;
+  onTurnUsage?: (usage: unknown) => void;
   onTurnStatus?: (status: "completed" | "failed", message?: string) => void;
   onThreadStarted?: (threadId: string) => Promise<void> | void;
   onScanStarted?: () => void;
@@ -6188,8 +6190,11 @@ export async function runScanEvents(
       thread: options.thread,
       events: options.events,
       onEvent: async (event) => {
-        if (event.type === "turn.completed")
+        if (event.type === "turn.completed") {
           options.onTurnStatus?.("completed");
+          // A later stream error can prevent onFinalize from receiving this usage.
+          if (event["usage"] != null) options.onTurnUsage?.(event["usage"]);
+        }
         if (event.type === "turn.failed")
           options.onTurnStatus?.("failed", turnFailureMessage(event["error"]));
         if (

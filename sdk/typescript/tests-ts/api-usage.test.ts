@@ -11,6 +11,7 @@ import {
 import {
   codexFactory,
   completedCodex,
+  completedTurn,
   scanRuntimeDependencies,
 } from "./support/api-events.js";
 import {
@@ -31,6 +32,41 @@ import {
 
 const { temporaryDirectory, cleanup } = createApiTestFixtures();
 afterEach(cleanup);
+
+test.each([false, true])(
+  "keeps scan usage when the stream fails after completion (saved session: %p)",
+  async (saved) => {
+    const root = await temporaryDirectory();
+    const repository = join(root, "repository");
+    const codexHome = join(root, "home");
+    const scanDir = join(root, "scan");
+    await mkdir(codexHome);
+    await mkdir(repository);
+    await mkdir(scanDir, { mode: 0o700 });
+    const usage = basicUsage(100, 5);
+    if (saved) await writeSession(codexHome, "scan-thread", usage);
+    const observed: Readonly<ScanUsageMeasurement>[] = [];
+    await using client = TestClient.withDependencies({
+      ...scanRuntimeDependencies(codexHome, scanDir),
+      createCodex: codexFactory(async () => ({
+        events: (async function* (): AsyncGenerator<ThreadEvent> {
+          yield { type: "thread.started", thread_id: "scan-thread" };
+          yield completedTurn(usage);
+          throw new Error("Synthetic late stream failure");
+        })(),
+      })),
+    });
+    await expect(
+      client.run(repository, {
+        onMeasurement: (value) => observed.push(value),
+      }),
+    ).rejects.toThrow("Synthetic late stream failure");
+    expect(observed.at(-1)).toMatchObject({
+      coverage: "complete",
+      usage: { input_tokens: 100, output_tokens: 5 },
+    });
+  },
+);
 
 test.each([false, true])(
   "enforces measured spending with a missing worker after raising the limit: %p",
