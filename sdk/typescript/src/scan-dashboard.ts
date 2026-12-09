@@ -34,6 +34,7 @@ import {
   type ScanTokenUsage,
 } from "./cost-model.js";
 import {
+  formatComponentFailures,
   formatComponentSummary,
   formatDeepScanReviews,
   formatItemCount,
@@ -498,7 +499,9 @@ export class ScanDashboard {
         dashboard.#startedAt = this.#options.clock.now();
         dashboard.setStage("Preparing scan");
       } else if (receipt.status !== "pending") {
-        const status = COMPONENT_STATUS[receipt.status];
+        const status = receipt.notStarted
+          ? "Not started"
+          : COMPONENT_STATUS[receipt.status];
         dashboard.#componentReviews = null;
         dashboard.#finishedAt = this.#options.clock.now();
         dashboard.setStage(status);
@@ -986,7 +989,9 @@ export class ScanDashboard {
         const status =
           receipt.status === "started"
             ? dashboard.#stage
-            : COMPONENT_STATUS[receipt.status];
+            : receipt.notStarted
+              ? "Not started"
+              : COMPONENT_STATUS[receipt.status];
         return { receipt, dashboard, status, progress };
       });
     const progressWidth = Math.max(
@@ -1038,6 +1043,9 @@ export class ScanDashboard {
     const count = (status: ComponentReceipt["status"]) =>
       this.#components.filter(({ receipt }) => receipt.status === status)
         .length;
+    const notStarted = this.#components.filter(
+      ({ receipt }) => receipt.notStarted,
+    ).length;
     const selected = this.#components[this.#selectedComponent]?.receipt;
     const findings =
       this.#componentSummary ??
@@ -1051,7 +1059,7 @@ export class ScanDashboard {
     return this.#formatFrame([
       `  CODEX SECURITY  ·  COMPONENTS  ·  ${basename(this.#options.repository)}`,
       divider,
-      `  ${count("completed")} complete · ${count("started")} running · ${count("pending")} queued · ${count("failed")} failed`,
+      `  ${count("completed")} complete · ${count("started")} running · ${count("pending")} queued · ${formatComponentFailures(count("failed"), notStarted)}`,
       "",
       row(" ", "Component", "Status", "Progress", "Findings", "Cost"),
       ...table,

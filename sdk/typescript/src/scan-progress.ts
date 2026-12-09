@@ -24,6 +24,15 @@ export function formatItemCount(count: number, singular: string): string {
   return count === 1 ? `1 ${singular}` : `${count} ${singular}s`;
 }
 
+export function formatComponentFailures(
+  failed: number,
+  notStarted = 0,
+): string {
+  return notStarted
+    ? `${failed - notStarted} failed, ${notStarted} not started`
+    : `${failed} failed`;
+}
+
 export function formatComponentSummary({
   sourceFindingCount = 0,
   findingCount = 0,

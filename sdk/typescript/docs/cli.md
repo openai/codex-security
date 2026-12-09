@@ -1162,6 +1162,12 @@ failed matching return `2`; severity-policy violations return `1`. Retry with
 The retry report covers only those components. Each registered component keeps its
 scan ID in the summary, including when the scan fails.
 
+If the budget runs out or you cancel while components are queued, the report
+shows which components never started. The retry plan includes them. In JSON,
+`failed` still counts all unfinished components. The optional `notStarted`
+count is the subset never dispatched, marked `notStarted: true` in
+`summary.json`. A retry splits its total budget across the new plan.
+
 `--max-cost` applies per component, excluding planning and matching.
 Use `--max-total-cost USD` with explicit components to split one estimated
 budget among them. The smaller of each component's share and its per-scan

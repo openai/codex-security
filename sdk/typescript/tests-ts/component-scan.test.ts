@@ -25,6 +25,7 @@ import { afterEach, expect, spyOn, test, mock } from "bun:test";
 import { parse as parseToml } from "smol-toml";
 import type { ScanOptions } from "../src/api.js";
 import { writeThreatModel } from "../src/artifact-export.js";
+import { ScanCostLimitExceededError } from "../src/errors.js";
 import { main } from "../src/cli.js";
 import {
   componentPlanningBatches,
@@ -445,6 +446,49 @@ test("rejects unmetered planning and post-scan prompts under a total limit", asy
   ).rejects.toThrow("post-scan prompt");
 });
 
+test("distinguishes components never dispatched after a budget overrun", async () => {
+  const paths = await fixture();
+  const limits: number[] = [];
+  const { code, stderr, stdout } = await cli(
+    paths,
+    [
+      ...components.flatMap(({ paths }) => ["--component", paths[0]!]),
+      "--workers",
+      "1",
+      "--max-total-cost",
+      "3",
+    ],
+    {
+      createSecurity: client(async (_, options) => {
+        limits.push(options.maxCostUsd!);
+        throw new ScanCostLimitExceededError(
+          options.maxCostUsd!,
+          {
+            ...fakeResult([], "complete", { input_tokens: 100 }).cost!,
+            estimatedUsd: 3,
+          },
+          options.outputDir!,
+        );
+      }),
+    },
+  );
+  expect(limits).toEqual([1]);
+  expect(code).toBe(2);
+  const summary = JSON.parse(stdout);
+  expect(summary).toMatchObject({ failed: 3, notStarted: 2 });
+  expect(stderr).toContain("1 failed, 2 not started");
+  const saved = await json(summary.summaryPath);
+  expect(saved.components[0].notStarted).toBeUndefined();
+  expect(saved.components.slice(1)).toMatchObject([
+    { status: "failed", notStarted: true },
+    { status: "failed", notStarted: true },
+  ]);
+  expect((await json(summary.retryPlanPath)).components).toHaveLength(3);
+  const report = await readFile(summary.reportPath, "utf8");
+  expect(report).toContain("1 failed, 2 not started");
+  expect(report).not.toContain("./component-2/");
+});
+
 test("bounds standard scans, continues after failure, and preserves partial results", async () => {
   const paths = await fixture();
   let active = 0,
@@ -840,7 +884,7 @@ test("CLI restores the dashboard and reports saved partial results on cancellati
   expect(await json(join(paths.outputDir, "retry-components.json"))).toEqual({
     components: [{ name: "apps/web", paths: ["apps/web"] }],
   });
-  expect(stderr).toContain("1 complete, 1 failed");
+  expect(stderr).toContain("1 complete, 0 failed, 1 not started");
   expect(stderr).toContain("Retry with --components-file");
   expect(stderr).toMatch(/\u001b\[\?1049l[\s\S]*Component scans:/u);
   expect(groups(await json(join(paths.outputDir, "findings.json")))).toEqual([
