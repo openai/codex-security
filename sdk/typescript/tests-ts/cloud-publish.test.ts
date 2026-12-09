@@ -186,6 +186,42 @@ describe("Cloud publication", () => {
     });
   });
 
+  test.each(["lost response", "HTTP error", "invalid receipt"])(
+    "identifies the CSV upload after failure (%s) and replays it only on request",
+    async (failure) => {
+      const path = await csvFixture();
+      const { environment } = await credentialFixture();
+      const bodies: string[] = [];
+      const cause = new Error("connection reset");
+      const fetch = async (_url: string, options: RequestInit) => {
+        bodies.push(String(options.body));
+        if (bodies.length > 1) return receiptResponse();
+        if (failure === "lost response") throw cause;
+        if (failure === "HTTP error")
+          return new Response(null, { status: 503 });
+        return Response.json({});
+      };
+
+      const upload = publishFindingsCsvToCloud(path, { environment, fetch });
+      await expect(upload).rejects.toThrow(VERSION);
+      if (failure === "lost response") {
+        await expect(upload).rejects.toThrow("not confirmed");
+        await expect(upload).rejects.toMatchObject({ cause });
+      }
+      expect(bodies).toHaveLength(1);
+      const original = bodies[0]!;
+      const scanId = JSON.parse(original).scan.id;
+      await expect(upload).rejects.toThrow(scanId);
+
+      const retry = await publishFindingsCsvToCloud(path, {
+        environment,
+        fetch,
+      });
+      expect(retry.scanId).toBe(scanId);
+      expect(bodies).toEqual([original, original]);
+    },
+  );
+
   test("decodes escaped Deep CSV cells and preserves source triage", async () => {
     const header = csvHeader.replace("title,", "candidate_id,title,");
     const row = [

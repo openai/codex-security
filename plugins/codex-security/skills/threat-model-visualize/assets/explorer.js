@@ -71,10 +71,11 @@ function readHash() {
   state.context = Array.isArray(M.overviewEdges) && q.get('context') === '1';
   render();
 }
-function focusTarget() {
-  const el = document.activeElement;
+function focusTarget(el) {
   if (!el) return null;
-  for (const key of ['data-scenario','data-step','data-node','data-control','data-control-inspect','data-panel'])
+  if (el.hasAttribute('data-panel')) return '#tab-' + state.tab;
+  if (el.getAttribute('role') === 'tabpanel') return '#panel-' + state.tab;
+  for (const key of ['data-scenario','data-step','data-node','data-control','data-control-inspect'])
     if (el.hasAttribute(key)) return '[' + key + '="' + CSS.escape(el.getAttribute(key)) + '"]';
   return el.id ? '#' + CSS.escape(el.id) : null;
 }
@@ -131,23 +132,34 @@ function branchEvidence(routing, scenario) {
     return `<section data-route-branch="${index}" data-path-state="${active ? 'active' : reached ? 'partial' : 'unreached'}"><h3>${esc(path)}</h3><p>${reach} ${esc(timing)}</p>${refs(branch.evidence)}</section>`;
   }).join('')}</details>`;
 }
-function renderTrace(view, resolvedRoute) {
-  const {scenario:s, route, roles, applicable, blocker, stop, continuing, hasContinuingBlock} = view;
-  if (!s) return `<h2 class="trace-title">${esc(M.overviewTitle)}</h2><p>${esc(M.overview)}</p><h3 style="margin-top:18px">Evidence boundary</h3><p>${esc(M.evidenceBoundary)}</p><p>Select a scenario to keep its map, steps and controls in this workspace.</p>`;
+function renderPathTrace({scenario:s, route, roles, blocker, stop, continuing, hasContinuingBlock}, resolvedRoute) {
   const routing = route ? `<div class="route-picker">${s.routes.length > 1 ? `<label for="route-select">Documented flow · choose an alternative</label><select id="route-select">${s.routes.map(r => `<option value="${esc(r.id)}" ${r.id === route.id ? 'selected' : ''}>${esc(r.label)}</option>`).join('')}</select>` : `<p class="group-label">${esc(route.label)}</p>`}<p class="route-key">Filled components carry this route. Normal outlines indicate transit; orange outlines mark the scenario focus, subject to its stated confidence.</p>${refs(route.evidence)}${branchEvidence(resolvedRoute, s)}</div>` : '';
-  const context = `<details><summary>Conditions, impact & source evidence</summary><h3>Required conditions</h3><p>${esc(s.prerequisites)}</p><h3>Potential impact</h3><p>${esc(s.impact)}</p><h3>Severity & confidence</h3><p>${esc(s.calibration)}</p>${s.pathNote ? `<p><strong>Path scope:</strong> ${esc(s.pathNote)}</p>` : ''}${refs(s.evidence)}</details>`;
-  const tabs = `<div class="panel-tabs" role="tablist" aria-label="Inspector view"><button role="tab" data-panel="path" aria-selected="${state.tab === 'path'}">Path trace</button><button role="tab" data-panel="controls" aria-selected="${state.tab === 'controls'}">Controls · ${applicable.length}</button></div>`;
   const steps = `<div class="steps" aria-label="Ordered path">${s.steps.map((t, i) => {
     const stopped = i === stop, unreached = stop >= 0 && i > stop;
     return `<button data-step="${i}" class="${state.step === i ? 'current ' : ''}${stopped ? 'stop ' + esc(blocker.kind) : ''}${unreached ? 'unreached' : ''}" aria-pressed="${state.step === i}" ${unreached ? 'disabled' : ''}><span>${stopped ? blocker.kind === 'proposed' ? 'Proposed control · would stop at ' : 'CONTROL · STOP AT ' : unreached ? 'NOT REACHED · ' : ''}${String(i + 1).padStart(2, '0')}</span>${esc(stopped ? blocker.effect.label : t.title)}</button>`;
   }).join('')}</div>`;
   const stepText = state.step >= 0 ? `<div class="step-description">${state.step === stop ? esc(blocker.effect.reason) : esc(s.steps[state.step].description)}</div>` : '';
+  return `${sourceContext(s, roles)}${routing}<p>${hasContinuingBlock ? '<strong>Assessment context:</strong> ' : ''}${esc(s.summary)}</p>${blocker ? effectCard(blocker, true) : ''}${blocker && continuing.length ? '<p>A separate barrier may stop the flow before another effect occurs.</p>' : ''}${continuing.map(c => effectCard(c, true)).join('')}${steps}${stepText}${!s.steps.length ? `<p>${esc(s.pathNote || 'Affected components only; an ordered path is not established.')}</p>` : ''}`;
+}
+function renderTrace(view, resolvedRoute) {
+  const {scenario:s, applicable} = view;
+  if (!s) return `<h2 class="trace-title">${esc(M.overviewTitle)}</h2><p>${esc(M.overview)}</p><h3 style="margin-top:18px">Evidence boundary</h3><p>${esc(M.evidenceBoundary)}</p><p>Select a scenario to keep its map, steps and controls in this workspace.</p>`;
+  const context = `<details><summary>Conditions, impact & source evidence</summary><h3>Required conditions</h3><p>${esc(s.prerequisites)}</p><h3>Potential impact</h3><p>${esc(s.impact)}</p><h3>Severity & confidence</h3><p>${esc(s.calibration)}</p>${s.pathNote ? `<p><strong>Path scope:</strong> ${esc(s.pathNote)}</p>` : ''}${refs(s.evidence)}</details>`;
+  let tabs = '', panels = '';
+  for (const [id, label, renderPanel] of [
+    ['path', 'Path trace', renderPathTrace],
+    ['controls', `Controls · ${applicable.length}`, renderControls],
+  ]) {
+    const selected = state.tab === id;
+    tabs += `<button role="tab" id="tab-${id}" data-panel="${id}" aria-controls="panel-${id}" aria-selected="${selected}" tabindex="${selected ? 0 : -1}">${label}</button>`;
+    panels += `<div role="tabpanel" id="panel-${id}" aria-labelledby="tab-${id}" tabindex="0"${selected ? '' : ' hidden'}>${selected ? renderPanel(view, resolvedRoute) : ''}</div>`;
+  }
   const rating = (s.priority ? ' · ' + esc(s.priority) + ' review priority' : '') +
     (s.severity ? ' · ' + esc(s.severity) + ' severity' : '');
-  return `<span class="badge">${esc(s.status)}${rating}</span><h2 class="trace-title">${esc(s.title)}</h2>${tabs}${state.tab === 'controls' ? renderControls(view) : `${sourceContext(s, roles)}${routing}<p>${hasContinuingBlock ? '<strong>Assessment context:</strong> ' : ''}${esc(s.summary)}</p>${blocker ? effectCard(blocker, true) : ''}${blocker && continuing.length ? '<p>A separate barrier may stop the flow before another effect occurs.</p>' : ''}${continuing.map(c => effectCard(c, true)).join('')}${steps}${stepText}${!s.steps.length ? `<p>${esc(s.pathNote || 'Affected components only; an ordered path is not established.')}</p>` : ''}`}${context}`;
+  return `<span class="badge">${esc(s.status)}${rating}</span><h2 class="trace-title">${esc(s.title)}</h2><div class="panel-tabs" role="tablist" aria-label="Inspector view">${tabs}</div>${panels}${context}`;
 }
-function render() {
-  const focus = focusTarget(), panel = document.querySelector('.detail-panel'), scroll = panel.scrollTop;
+function render(active = document.activeElement) {
+  const focus = focusTarget(active), panel = document.querySelector('.detail-panel'), scroll = panel.scrollTop;
   const view = currentView();
   const {scenario:s, route, roles, inspected, proposal, blocker, stop} = view;
   state.route = route?.id || null;
@@ -188,7 +200,6 @@ function markerSvg(c, isBarrier, placement) {
   return `<g data-control-inspect="${esc(c.id)}" data-barrier="${isBarrier}" data-arrival="${isBarrier && e.arrival === true}" tabindex="0" role="button" aria-label="Inspect ${esc(c.title)}: ${esc(ControlEffects.caption(c))}" style="cursor:pointer"><title>${esc(ControlEffects.caption(c))}. ${esc(e.reason)} ${esc(e.conditions)}</title><path d="M${esc(px)} ${esc(py)} L${esc(center[0])} ${esc(center[1])}" stroke="${color}" stroke-width="1.2" stroke-dasharray="4 4" fill="none"/>${isBarrier && !e.arrival ? `<path d="M${esc(px - nx * 14)} ${esc(py - ny * 14)} L${esc(px + nx * 14)} ${esc(py + ny * 14)}" stroke="${color}" stroke-width="5"/><circle cx="${esc(px)}" cy="${esc(py)}" r="9" fill="${color}" stroke="white" stroke-width="2"/><path d="M${esc(px - 4)} ${esc(py)} h8" stroke="white" stroke-width="2"/>` : `<circle cx="${esc(px)}" cy="${esc(py)}" r="7" fill="white" stroke="${color}" stroke-width="2"/>`}<rect data-caption="${esc(placement.id)}" data-caption-kind="control" data-layout-unresolved="${placement.conflicts>0}" x="${esc(x)}" y="${esc(y)}" width="${esc(w)}" height="${esc(h)}" rx="7" fill="${c.kind === 'proposed' ? '#f7efff' : '#eaf6ef'}" stroke="${color}" stroke-width="1.5" ${c.kind === 'proposed' ? 'stroke-dasharray="5 3"' : ''}/><text x="${esc(x + 12)}" y="${esc(y + 18)}" fill="${color}" font-size="10" font-weight="700">${esc(ControlEffects.basis(c))}</text>${label.map((t, i) => `<text x="${esc(x + 12)}" y="${esc(y + 40 + i * placement.lineHeight)}" fill="${color}" font-size="16" font-weight="600">${esc(t)}</text>`).join('')}</g>`;
 }
 function renderMap({scenario:s, roles, applicable, inspected, blocker, stop}, routing) {
-  const focus = focusTarget();
   const selected = inspected || (!blocker ? applicable.find(c => c.kind === 'existing' && c.effect?.marker) : null);
   const path = s?.steps || [], edgesOnPath = new Map(path.map((t, i) => [t.edge, i]));
   const arrived = blocker?.effect.arrival === true;
@@ -279,7 +290,7 @@ function renderMap({scenario:s, roles, applicable, inspected, blocker, stop}, ro
   $('source-legend').innerHTML = legendRoles.map(kind => `<span class="source-key"><i style="background:${SourceRoles.palette[kind].fill};border-color:${SourceRoles.palette[kind].ink}"></i>${esc(SourceRoles.palette[kind].label)}</span>`).join('');
   document.querySelector('.legend .risk').textContent = s && !routing && !path.length ? 'Scenario relationships' : 'Selected route';
   document.querySelector('.legend .transit').textContent = s && !routing && !path.length ? 'Related component · normal outline' : 'On route · normal outline';
-  transform(); restoreFocus(focus);
+  transform();
 }
 function transform() { $('viewport').setAttribute('transform', `translate(${state.x} ${state.y}) scale(${state.zoom})`); }
 function showEvidence(id) {
@@ -294,7 +305,7 @@ document.addEventListener('click', event => {
     state.scenario = t.dataset.scenario || null; state.route = null; state.source = null; state.step = -1; state.control = null; state.proposal = null; state.node = null; state.tab = 'path';
     document.querySelector('.detail-panel').scrollTop = 0; render();
   } else if (t.hasAttribute('data-step')) { state.step = Number(t.dataset.step); render(); }
-  else if (t.hasAttribute('data-panel')) { state.tab = t.dataset.panel; render(); }
+  else if (t.hasAttribute('data-panel')) { state.tab = t.dataset.panel; render(t); }
   else if (t.hasAttribute('data-control-inspect')) { state.control = t.dataset.controlInspect; state.tab = 'controls'; document.querySelector('.detail-panel').scrollTop = 0; render(); }
   else if (t.hasAttribute('data-control')) {
     const c = currentView().applicable.find(c => c.id === t.dataset.control);
@@ -305,13 +316,29 @@ document.addEventListener('click', event => {
     } else state.control = state.control === c.id ? null : c.id;
     render();
   } else if (t.hasAttribute('data-node')) {
-    state.node = t.dataset.node; render(); $('inspector').scrollIntoView({block:'nearest'});
+    state.node = t.dataset.node; render();
+    if (event.detail === 0) $('close-inspector').focus();
+    else $('inspector').scrollIntoView({block:'nearest'});
   } else if (t.hasAttribute('data-evidence')) showEvidence(t.dataset.evidence);
   else if (t.id === 'previous') { state.step--; render(); }
   else if (t.id === 'next') { state.step++; render(); }
   else if (t.id === 'full') { state.step = -1; state.tab = 'path'; render(); }
   else if (t.id === 'edge-context') { state.context = !state.context; render(); }
-  else if (t.id === 'close-inspector') { state.node = null; render(); }
+  else if (t.id === 'close-inspector') {
+    const node = state.node;
+    state.node = null;
+    render(null);
+    $('map').querySelector(`[data-node="${CSS.escape(node)}"]`)?.focus();
+  }
+});
+$('trace').addEventListener('keydown', event => {
+  const {key, target, altKey, ctrlKey, metaKey, shiftKey} = event;
+  if (!target.dataset.panel || altKey || ctrlKey || metaKey || shiftKey) return;
+  const other = target.dataset.panel === 'path' ? 'controls' : 'path';
+  const next = {Home:'path', End:'controls', ArrowLeft:other, ArrowRight:other}[key];
+  if (!next) return;
+  event.preventDefault();
+  if (next !== state.tab) { state.tab = next; render(); }
 });
 document.addEventListener('change', event => {
   if (event.target.id === 'route-select') {
@@ -342,6 +369,12 @@ function exportMapSvg() {
   const c = inspected || blocker || continuing[0];
   const kinds = [...new Set([...roles.nodes.values()].map(role => role.kind))];
   clone.querySelector('#viewport').removeAttribute('transform');
+  for (const graphic of clone.querySelectorAll('[data-node],[data-control-inspect]')) {
+    graphic.removeAttribute('tabindex');
+    graphic.removeAttribute('style');
+    graphic.setAttribute('role', 'img');
+    graphic.setAttribute('aria-label', graphic.getAttribute('aria-label').replace(/^Inspect /, ''));
+  }
   const qualifiedCaption = control => `${ControlEffects.basis(control)} · ${ControlEffects.caption(control)}`;
   const foot = [s ? `${s.id}: ${s.title} · ${s.status}` : M.title,
     Array.isArray(M.overviewEdges) && !state.context ? 'Primary architecture connections remain visible; additional connections are available in the HTML.' : '',

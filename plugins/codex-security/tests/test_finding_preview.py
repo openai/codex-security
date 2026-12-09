@@ -172,6 +172,8 @@ def test_reserves_diagnostics_and_writeup_amid_oversized_core_fields():
     assert result["validation"]["method"] == "Traversal"
     assert result["validation"]["counterEvidence"] == ["Mitigation"]
     assert result["writeup"] == {"reportPath": "findings/x/x.md"}
+    near_limit = bounded({"writeup": finding["writeup"], "remediationTests": ["x" * 15_950]})
+    assert near_limit["writeup"] == result["writeup"]
     assert len(result["codeEvidence"]) == 4
     for item in result["codeEvidence"]:
         assert item["role"] == "user_input"
@@ -179,18 +181,16 @@ def test_reserves_diagnostics_and_writeup_amid_oversized_core_fields():
         assert encoded_size(item["code"]) <= 1_500
 
 
-def test_filters_malformed_and_duplicate_evidence_before_truncating_catalog():
+def test_keeps_all_short_cited_snippets_across_legacy_catalogs():
     valid = [{"id": str(i), "code": f"call_{i}()"} for i in range(5)]
     duplicate = {"id": "0", "code": "shadowed()"}
+    oversized = {"id": "large", "code": "call()", "explanation": "x" * 16_000}
     guidance = {"remediationTests": ["Reject traversal"], "preventiveControls": ["Contain paths"]}
-    result = bounded(
-        {
-            **guidance,
-            "codeEvidence": [valid[0], duplicate, valid[1]],
-            "code_evidence": [duplicate, None, {}, {"id": "blank", "code": ""}, *valid[2:]],
-        }
-    )
-    assert result == {**guidance, "codeEvidence": valid[:4]}
+    extra = {"id": "context", "code": "x" * 2_000}
+    guidance["rootCause"] = {"evidenceRefs": [item["id"] for item in valid]}
+    legacy = [duplicate, None, {"id": "blank", "code": ""}, *valid[2:4], extra, valid[4], oversized]
+    result = bounded({**guidance, "codeEvidence": valid[:2], "code_evidence": legacy})
+    assert result == {**guidance, "codeEvidence": valid}
 
 
 def test_large_code_preview_avoids_oversized_encoding_probes(monkeypatch):
