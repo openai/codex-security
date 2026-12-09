@@ -43,7 +43,10 @@ export function compressedSessionThreadId(path: string): string | null {
 }
 
 /** Plain and cold compressed rollouts have the same newline-delimited format. */
-export async function* sessionLines(path: string): AsyncGenerator<string> {
+export async function* sessionLines(
+  path: string,
+  damage?: HeaderDamage,
+): AsyncGenerator<string> {
   const decompressor = path.endsWith(".zst")
     ? await createZstdDecompress()
     : null;
@@ -53,6 +56,10 @@ export async function* sessionLines(path: string): AsyncGenerator<string> {
   const lines = createInterface({ input: stream, crlfDelay: Infinity });
   try {
     yield* lines;
+  } catch (error) {
+    const decodeError = decompressor?.decodeError;
+    if (!damage || !decodeError || error !== decodeError) throw error;
+    damage.error ??= decodeError;
   } finally {
     lines.close();
     stream.destroy();
@@ -94,7 +101,7 @@ function sessionEvent(line: string): Record<string, unknown> | undefined {
   }
 }
 
-export type HeaderDamage = { error?: unknown };
+export type HeaderDamage = { error?: Error };
 
 export async function firstSessionEvent(path: string, damage?: HeaderDamage) {
   const line = await firstNativeSessionLine(path);
@@ -111,17 +118,12 @@ export async function* sessionEvents(
   damage?: HeaderDamage,
 ): AsyncGenerator<Record<string, unknown>> {
   try {
-    for await (const line of sessionLines(path)) {
+    for await (const line of sessionLines(path, damage)) {
       const event = sessionEvent(line);
       if (event !== undefined) yield event;
     }
   } catch (error) {
-    const code = asRecord(error)?.["code"];
-    if (code === "ENOENT") return;
-    // Only header lookup can defer an fzstd decoder error (numeric code).
-    if (!damage || !path.endsWith(".zst") || typeof code !== "number")
-      throw error;
-    damage.error ??= error;
+    if (asRecord(error)?.["code"] !== "ENOENT") throw error;
   }
 }
 
