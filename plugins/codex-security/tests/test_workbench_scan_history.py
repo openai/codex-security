@@ -915,7 +915,9 @@ def test_reading_empty_history_leaves_state_uninitialized(tmp_path: Path) -> Non
             "nextOffset": None,
             "limit": 2,
             "offset": 1,
-            **({"projectionAvailable": True} if command == "list-global-findings" else {}),
+            **(
+                {"projectionAvailable": True} if command == "list-global-findings" else {"total": 0}
+            ),
         }
     for target in (str(tmp_path), str(tmp_path / "missing" / "..")):
         args = ("list-global-findings", "--repository", target)

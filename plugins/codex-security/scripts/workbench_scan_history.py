@@ -529,6 +529,9 @@ def list_scans(
         else:
             clauses.append("(scans.scan_dir = ? OR substr(scans.scan_dir, 1, ?) = ?)")
         values.extend((scan_root, len(prefix), prefix))
+    if getattr(args, "scan_id", None):
+        clauses.append("scans.id = ?")
+        values.append(args.scan_id)
     if args is not None and args.target_id:
         clauses.append("scans.target_id = ?")
         values.append(args.target_id)
@@ -545,28 +548,41 @@ def list_scans(
         query = args.query.strip().casefold()
         if query:
             clauses.append(
-                "(instr(casefold(scans.target_path), ?) > 0 "
+                "(instr(casefold(scans.id), ?) > 0 "
+                "OR instr(casefold(scans.target_path), ?) > 0 "
                 "OR instr(casefold(COALESCE(scans.name, '')), ?) > 0 "
                 "OR instr(casefold(COALESCE(scans.target_summary, '')), ?) > 0 "
                 "OR instr(casefold(scans.scope), ?) > 0 "
                 "OR instr(casefold(scans.mode), ?) > 0)"
             )
-            values.extend((query, query, query, query, query))
+            values.extend([query] * 6)
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     paginated = args is not None and (args.limit is not None or args.offset != 0)
     limit = (args.limit or FINDINGS_PAGE_MAX) if paginated else None
     pagination = "LIMIT ? OFFSET ?" if paginated else ""
+    sort = getattr(args, "sort", None)
+    order = """
+        CASE WHEN scans.status = 'running' AND scans.canceled_at IS NULL THEN 0 ELSE 1 END,
+        MAX(julianday(upper(scans.updated_at)), julianday(upper(progress.updated_at))) DESC,
+        julianday(upper(scans.started_at)) DESC
+    """
+    if sort:
+        direction = "ASC" if sort.endswith("_asc") else "DESC"
+        if sort.startswith("name_"):
+            connection.create_function("basename", 1, os.path.basename, deterministic=True)
+            order = f"casefold(basename(scans.target_path)) {direction}, scans.started_at DESC"
+        else:
+            order = f"julianday(upper(scans.started_at)) {direction} NULLS LAST"
     if limit is not None:
+        total = connection.execute(
+            f"SELECT COUNT(*) FROM ({SCAN_SUMMARY_QUERY} {where})", values
+        ).fetchone()[0]
         values.extend((limit + 1, args.offset))
     rows = connection.execute(
         f"""
         {SCAN_SUMMARY_QUERY}
         {where}
-        ORDER BY {worktree_order}
-            CASE WHEN scans.status = 'running' AND scans.canceled_at IS NULL THEN 0 ELSE 1 END,
-            MAX(julianday(upper(scans.updated_at)), julianday(upper(progress.updated_at))) DESC,
-            julianday(upper(scans.started_at)) DESC,
-            scans.id
+        ORDER BY {worktree_order} {order}, scans.id
         {pagination}
         """,
         values,
@@ -580,6 +596,7 @@ def list_scans(
         result.update(
             {
                 "limit": limit,
+                "total": total,
                 "nextOffset": args.offset + limit if len(rows) > limit else None,
                 "offset": args.offset,
             }
@@ -1444,16 +1461,26 @@ def finding_occurrence_rows(
     connection: sqlite3.Connection,
     scan_id: str,
     *,
+    occurrence_hash: str | None = None,
     offset: int,
     limit: int,
+    sort: str | None = None,
     query: str | None = None,
     severity: str | None = None,
     status: str | None = None,
 ) -> list[sqlite3.Row]:
     connection.create_function("casefold", 1, str.casefold, deterministic=True)
+    if occurrence_hash is not None:
+        connection.create_function(
+            "occurrence_hash",
+            1,
+            lambda value: hashlib.sha256(value.encode()).hexdigest(),
+            deterministic=True,
+        )
     conditions, values = finding_occurrence_conditions(
-        scan_id, query=query, severity=severity, status=status
+        scan_id, query=query, severity=severity, status=status, occurrence_hash=occurrence_hash
     )
+    direction = "DESC" if sort == "severity_asc" else "ASC"
     severity_order = " ".join(
         f"WHEN '{level}' THEN {rank}" for level, rank in SEVERITY_ORDER.items()
     )
@@ -1473,7 +1500,7 @@ def finding_occurrence_rows(
         LEFT JOIN finding_triage AS triage ON triage.occurrence_id = occurrences.id
         WHERE {conditions}
         ORDER BY
-            CASE occurrences.severity {severity_order} ELSE 5 END,
+            CASE occurrences.severity {severity_order} ELSE 5 END {direction},
             occurrences.created_at,
             occurrences.id
         LIMIT ? OFFSET ?
@@ -1485,12 +1512,16 @@ def finding_occurrence_rows(
 def finding_occurrence_conditions(
     scan_id: str,
     *,
+    occurrence_hash: str | None = None,
     query: str | None,
     severity: str | None,
     status: str | None,
 ) -> tuple[str, list[str]]:
     conditions = ["occurrences.scan_id = ?"]
     values = [scan_id]
+    if occurrence_hash is not None:
+        conditions.append("occurrence_hash(occurrences.id) = ?")
+        values.append(occurrence_hash)
     if severity is not None:
         conditions.append("occurrences.severity = ?")
         values.append(severity)
