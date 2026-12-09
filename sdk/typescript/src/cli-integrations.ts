@@ -7,9 +7,16 @@ import { registerMcp } from "./cli-mcp.js";
 
 const cliName = "codex-security";
 const formats = ["toon", "json", "yaml", "md", "jsonl"] as const;
-export const cliOutputFormats = (
-  dependencyReport: boolean,
-): readonly string[] => (dependencyReport ? [...formats, "html"] : formats);
+export function cliOutputFormats(command: string, dependencyReport: boolean) {
+  const all = dependencyReport ? [...formats, "html"] : formats;
+  const scan = ["scan", "scan import", "scans rerun", "scans resume"].includes(
+    command,
+  );
+  return {
+    all,
+    result: scan ? formats.filter((format) => format !== "md") : all,
+  };
+}
 export const completionShell = z.enum(["bash", "fish", "nushell", "zsh"]);
 const depth = z
   .number()
@@ -272,9 +279,9 @@ export function completeCli(
   cli: Cli.Cli,
   cliOptions: Cli.create.Options,
   shell: z.infer<typeof completionShell>,
-  argv: readonly string[],
+  words: string[],
+  outputFormats: readonly string[],
 ) {
-  const words = argv[0] === "--" ? argv.slice(1) : [...argv];
   if (words.length === 0)
     return [cliName, ...(cliOptions.aliases ?? [])]
       .map((name) => Completions.register(shell, name))
@@ -300,22 +307,17 @@ export function completeCli(
   }
   integrationGroups(cli, cliOptions).register();
   const commands = Cli.toCommands.get(cli)!;
-  const complete = (value: string, reportFormat = false) =>
+  const complete = (value: string) =>
     Completions.complete(
       commands,
       undefined,
       [...before, value],
       before.length,
       {
-        schema: z.object({ format: z.enum(cliOutputFormats(reportFormat)) }),
+        schema: z.object({ format: z.enum(outputFormats) }),
       },
     );
-  // Only report-producing operations offer HTML as an output format.
-  const reportFormat =
-    before.at(-1) === "--format" &&
-    before.includes("exploitability") &&
-    complete("--report-file").some(({ value }) => value === "--report-file");
-  const candidates = complete(current, reportFormat);
+  const candidates = complete(current);
   if (prefix === undefined) return Completions.format(shell, candidates);
   return Completions.format(
     shell,

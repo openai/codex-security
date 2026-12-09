@@ -270,7 +270,11 @@ describe("CLI diagnostics", () => {
     expect(stderr).toBe("codex-security: Synthetic command failure.\n");
   });
 
-  test.each<string[]>([["scan"], ["scans", "rerun", "scan-original"]])(
+  test.each<string[]>([
+    ["scan"],
+    ["scans", "rerun", "scan-original"],
+    ["scans", "resume", "scan-original"],
+  ])(
     "rejects late Markdown selection for %j without a success result",
     async (...command) => {
       const fail = throwing("Must not load or execute a scan.");
@@ -364,18 +368,6 @@ test.each([
     ).toMatchObject({ code, message });
   },
 );
-
-test("saved resume rejects Markdown before loading state", async () => {
-  const { stderr, runCli } = createCliTest(main);
-  const code = await runCli(
-    ["scans", "resume", "saved", "--format", "md"],
-    dependencies({
-      onWorkbench: throwing("Must not load state"),
-    }),
-  );
-  expect(code).toBe(2);
-  expect(stderr.text()).toContain("Markdown output is not supported");
-});
 
 test.each([
   { args: ["classify-severity", "--scan", "--rubric", "rules.md"] },

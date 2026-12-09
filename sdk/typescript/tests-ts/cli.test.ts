@@ -2538,6 +2538,11 @@ CodexSecurity.prototype.run = async (repository, options) => {
         "findings false-positive occurrence-1 --reason",
         "Missing value for flag: --reason",
       ],
+      ["scan . --format=csv", "Expected one of: toon, json, yaml, jsonl"],
+      [
+        "scan --schema --format=csv",
+        "Expected one of: toon, json, yaml, md, jsonl",
+      ],
       ["scan . --format=md", "Markdown output is not supported"],
       ["--format md scan .", "Markdown output is not supported"],
       [

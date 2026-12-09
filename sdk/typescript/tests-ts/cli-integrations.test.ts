@@ -128,12 +128,21 @@ describe("integration command dispatch", () => {
     },
   );
 
+  const scanFormats = /^toon\vjson\vyaml\vjsonl\s*$/u;
   test.each([
     ["zsh", "cs skill ls --format=json --de --json", 4, "--depth:"],
     ["zsh", "cs info --co --mcp --help --update --schema", 2, "--config:"],
     ["bash", "codex-security scan --mode d --mcp --format=invalid", 3, "deep"],
     ["bash", "cs scan --mode", 3, "standard\vdeep"],
     ["bash", "cs exploitability check --format ht", undefined, "html"],
+    ["bash", "cs info --config scan --format m", undefined, "md"],
+    ["bash", "cs scan --schema --format m", undefined, "md"],
+    ["zsh", "cs scan import --format m --llms", 4, "md"],
+    ["bash", "cs scans rerun --llms-full --format m", undefined, "md"],
+    ["bash", "cs scan . --format", 4, scanFormats],
+    ["bash", "codex-security --format  scan import", 2, scanFormats],
+    ["bash", "cs scans rerun --format", 4, scanFormats],
+    ["bash", "cs scans --full-output resume --format", 5, scanFormats],
     ["zsh", "cs info --format=ya --help", 2, "--format=yaml"],
     ["bash", "cs info --format=ya", undefined, "--format=yaml"],
     ["bash", "cs scan --mode =", 3, "standard\vdeep"],
@@ -156,8 +165,9 @@ describe("integration command dispatch", () => {
       });
       const result = await run("--", ...words.split(" "));
       expect(result.status).toBe(0);
-      if (shell === "bash") expect(result.stdout).toBe(candidate);
-      else expect(result.stdout).toContain(candidate);
+      if (shell === "bash" && typeof candidate === "string")
+        expect(result.stdout).toBe(candidate);
+      else expect(result.stdout).toMatch(candidate);
       expect(result.stderr).toBe("");
       expect(await readdir(home)).toEqual([]);
       expect(await readdir(project)).toEqual([]);

@@ -2692,11 +2692,12 @@ export async function main(
   dependencies: CliDependencies = DEFAULT_DEPENDENCIES,
   onInterruptedSignIn?: () => void,
 ): Promise<number> {
-  // Build the command tree with no executable arguments for shell callbacks.
-  // Completion words, including literal action flags, belong to the shell.
   const completion = completionShell.safeParse(process.env["COMPLETE"]);
-  const shellArgv = argv;
-  if (completion.success) argv = [];
+  const shellWords = completion.success
+    ? argv.slice(argv[0] === "--" ? 1 : 0)
+    : [];
+  // Shell words start with the executable. Select the command from its arguments.
+  if (completion.success) argv = shellWords.slice(1);
   const separator = argv.indexOf("--");
   const literalArgs = separator < 0 ? [] : argv.slice(separator + 1);
   if (separator >= 0) argv = argv.slice(0, separator);
@@ -2819,13 +2820,6 @@ export async function main(
       `codex-security: ${diagnosticLines(error)}\n${hint}`,
     );
     throw error;
-  }
-  function unsupportedScanFormat(): never {
-    failCommand(
-      new CodexSecurityError(
-        "Markdown output is not supported for scan results.",
-      ),
-    );
   }
   const history = async (
     args: readonly string[] | (() => Promise<JsonObject>),
@@ -3374,13 +3368,6 @@ export async function main(
       }),
       output: scanOutputSchema("SCAN_FAILED", "SCAN_RESUME_UNAVAILABLE"),
       async run({ args, error: incurError, format, options }) {
-        if (format === "md") {
-          errorOutput.write(
-            "codex-security: Markdown output is not supported for scan results.\n",
-          );
-          exitCode = 2;
-          return;
-        }
         let scanArguments: ScanArguments;
         try {
           const saved = await dependencies.runWorkbench(
@@ -3455,9 +3442,6 @@ export async function main(
         "SCAN_IMPORT_FAILED",
       ),
       async run({ args, error: incurError, format, options }) {
-        if (format === "md") {
-          unsupportedScanFormat();
-        }
         let scanArguments: ScanArguments;
         try {
           let scanId = args.scanId;
@@ -5748,9 +5732,6 @@ export async function main(
       async run({ args, error: incurError, format, options }) {
         if (options.host)
           throw new CodexSecurityError("Use scan --host [--diff REF].");
-        if (format === "md") {
-          unsupportedScanFormat();
-        }
         let outcome: ScanOutcome;
         try {
           const directory = dependencies.currentDirectory();
@@ -8379,19 +8360,10 @@ export async function main(
     );
   }
 
-  if (completion.success) {
-    await writeCliOutput(
-      output,
-      completeCli(cli, cliOptions, completion.data, shellArgv),
-    );
-    return 0;
-  }
-
   const commands = Cli.toCommands.get(cli)!;
-  const valueOptions = prepareCliCommands(
-    commands,
-    argv.includes("--schema") || argv.includes("--llms-full"),
-  );
+  const describeInputs =
+    argv.includes("--schema") || argv.includes("--llms-full");
+  const valueOptions = prepareCliCommands(commands, describeInputs);
   const isPositional = (value: string, index: number) =>
     (value === "-" || !value.startsWith("-")) &&
     (index === 0 || !valueOptions.has(argv[index - 1]!));
@@ -8431,19 +8403,6 @@ export async function main(
   );
   argv = importArgs.args;
   if (
-    command === "scan" &&
-    !scanImport &&
-    (literalArgs.length ||
-      argv.some(
-        (value, index) => index > commandIndex && isPositional(value, index),
-      ))
-  ) {
-    // A repository such as "imports" or "./import" is a positional even when
-    // shared options precede it. Bypass Incur's subcommand typo suggestions.
-    if (entry && "_group" in entry && entry.root)
-      commands.set(command, entry.root);
-  }
-  if (
     (command === "scans" || command === "findings") &&
     !argv.includes("--help") &&
     !argv.includes("-h") &&
@@ -8475,6 +8434,33 @@ export async function main(
   const subcommand = selectedIndex === commandIndex ? undefined : following;
   const optionFields =
     selected && "options" in selected ? selected.options?.shape : undefined;
+  const formats = cliOutputFormats(
+    commandPath,
+    command === "exploitability" && !!optionFields?.["reportFile"],
+  );
+  // Schemas and manifests can render Markdown even for scan commands.
+  const choices =
+    describeInputs || argv.includes("--llms") ? formats.all : formats.result;
+  if (completion.success) {
+    await writeCliOutput(
+      output,
+      completeCli(cli, cliOptions, completion.data, shellWords, choices),
+    );
+    return 0;
+  }
+  if (
+    command === "scan" &&
+    !scanImport &&
+    (literalArgs.length ||
+      argv.some(
+        (value, index) => index > commandIndex && isPositional(value, index),
+      ))
+  ) {
+    // A repository such as "imports" or "./import" is a positional even when
+    // shared options precede it. Bypass Incur's subcommand typo suggestions.
+    if (entry && "_group" in entry && entry.root)
+      commands.set(command, entry.root);
+  }
   const protocolFlag =
     ["scan", "patch", "verify-fix"].includes(command ?? "") && !scanImport
       ? "--host"
@@ -8574,13 +8560,14 @@ export async function main(
     ) {
       return `${command} does not support noninteractive JSON output; run it without --json, --format json, or --format jsonl.`;
     }
-    if (command === "scan" && !inspection) {
-      if (frameworkFlags.filters.length) {
+    if (!inspection && !choices.includes("md")) {
+      if (command === "scan" && frameworkFlags.filters.length)
         return "--filter-output is not supported for scan results.";
-      }
-      if (frameworkFlags.formats.includes("md")) {
-        return "Markdown output is not supported for scan results.";
-      }
+      const markdown =
+        command === "scan"
+          ? frameworkFlags.formats.includes("md")
+          : frameworkFlags.formats.at(-1) === "md";
+      if (markdown) return "Markdown output is not supported for scan results.";
     }
     if (
       frameworkFlags.rawOutput &&
@@ -8672,14 +8659,7 @@ export async function main(
     return frameworkFlags.tokenError;
   }
   const scanCommand = command === "scan" && !scanImport;
-  // The report-file option marks the exploitability operations that publish a
-  // completed report (check and run finalize).
-  const dependencyReport =
-    command === "exploitability" && !!optionFields?.["reportFile"];
-  const frameworkFlags = parseFrameworkArguments(argv, {
-    scan: command === "scan",
-    dependencyReport,
-  });
+  const frameworkFlags = parseFrameworkArguments(argv, command, choices);
   const frameworkArgv = frameworkFlags.args;
   const { jsonFormat, fullOutput } = frameworkFlags;
   const policyFullOutput =
@@ -8995,11 +8975,7 @@ export async function main(
         )}\n`;
       }
     }
-    const help = formatCliHelp(
-      frameworkOutput,
-      output.columns,
-      dependencyReport,
-    );
+    const help = formatCliHelp(frameworkOutput, formats.result, output.columns);
     let response = renderedOutput ?? help ?? frameworkOutput;
     // Incur writes menus and completion scripts directly as plain text.
     if (
@@ -9385,9 +9361,11 @@ function normalizeImportArguments(
 
 function parseFrameworkArguments(
   argv: readonly string[],
-  { scan, dependencyReport }: { scan: boolean; dependencyReport: boolean },
+  command: string | undefined,
+  choices: readonly string[],
 ) {
-  if (scan) {
+  const dependencyReport = choices.includes("html");
+  if (command === "scan") {
     for (const flag of OUTPUT_SWITCHES) {
       const negative = `--no-${flag.slice(2)}`;
       const disabled = argv.lastIndexOf(negative);
@@ -9472,14 +9450,16 @@ function parseFrameworkArguments(
   if (htmlReport && filters.length)
     argumentError ??=
       "--filter-output requires a structured result. Use --json with --filter-output.";
-  // Preserve a valid request for JSON diagnostics if a later operand fails.
-  const choices = cliOutputFormats(dependencyReport);
-  if (dependencyReport) {
-    const invalid = formats.find((name) => !choices.includes(name));
+  // Command validation gives Markdown its own diagnostic.
+  const recognized = (name: string) => name === "md" || choices.includes(name);
+  const scanResults = !choices.includes("md");
+  if (dependencyReport || (scanResults && !process.env["COMPLETE"])) {
+    const invalid = formats.find((name) => !recognized(name));
     if (invalid)
       argumentError ??= `Invalid format: ${diagnosticValue(invalid)}. Expected one of: ${choices.join(", ")}`;
   }
-  const format = formats.findLast((value) => choices.includes(value));
+  // Preserve a valid request for JSON diagnostics if a later operand fails.
+  const format = formats.findLast(recognized);
   const jsonFormat = isJsonFormat(format) ? format : undefined;
   const transformFlag = filters.length
     ? "--filter-output"
