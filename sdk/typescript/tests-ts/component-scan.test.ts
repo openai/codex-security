@@ -886,7 +886,7 @@ test("merges confirmed root causes with complete evidence and the highest severi
             uncertain: [uncertain("u1", "u2")],
           }
         : {
-            matches: [match(["a1", "b1"], ["c1"]), match(["u1", "u2"], ["c2"])],
+            matches: [match(["b2"], ["c1"]), match(["u1", "u2"], ["c2"])],
             uncertain: [],
           };
     }),
@@ -915,11 +915,41 @@ test("merges confirmed root causes with complete evidence and the highest severi
     severity: { level: "critical" },
   });
   expect(saved.deduplication.matches).toHaveLength(3);
+  expect(saved.deduplication.matches[1].beforeOccurrenceIds).toEqual([
+    "a1",
+    "a2",
+    "b1",
+    "b2",
+  ]);
   expect(saved.deduplication.uncertain).toEqual([]);
   expect(
     (await json(join(paths.outputDir, "component-1", "findings.json")))
       .findings,
   ).toEqual(batches[0]);
+});
+
+test("rejects separate matches against two members of one confirmed group", async () => {
+  const paths = await fixture();
+  const batches = [
+    [finding("a")],
+    [finding("b")],
+    [finding("c"), finding("d")],
+  ];
+  const summary = await scan(paths, {
+    createSecurity: client(async (repository, options) =>
+      completed(repository, options, batches.shift()),
+    ),
+    matchFindings: matcher(({ after }) => ({
+      matches:
+        after.length === 1
+          ? [match(["a"], ["b"])]
+          : [match(["a"], ["c"]), match(["b"], ["d"])],
+      uncertain: [],
+    })),
+  });
+  const saved = await json(summary.findingsPath!);
+  expect(groups(saved)).toEqual([["a", "b"], ["c"], ["d"]]);
+  expect(summary.deduplication?.status).toBe("failed");
 });
 
 test("keeps related and uncertain findings separate even when fingerprints agree", async () => {

@@ -470,10 +470,23 @@ async function deduplicateFindings(
     if (remaining.length) notify(() => options.onDeduplicationStarted?.());
     for (const component of remaining) {
       const current = componentFindings(component);
+      // Present each confirmed group as one catalogue entry while keeping
+      // every occurrence available for evidence requests.
+      const ids = new Map(
+        previous.map(({ occurrenceId, findingId }) => [
+          occurrenceId,
+          findingId,
+        ]),
+      );
+      const knownFindingGroups = findings
+        .filter(({ sources }) => sources.length > 1)
+        .map(({ sources }) =>
+          sources.map(({ occurrenceId }) => ids.get(occurrenceId)!),
+        );
       const comparison = await (
         options.matchFindings ?? matchScanFindingsInternal
       )(
-        { before: [...previous], after: current },
+        { before: [...previous], after: current, knownFindingGroups },
         {
           componentRepository: options.repository,
           allowHistoricalUncertainty: true,
