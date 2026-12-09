@@ -29,26 +29,22 @@ if (
 )
   throw new Error("Build the hosted bundle on Linux x64 with glibc.");
 const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
+const shaFile = async (path) => sha(await readFile(path));
 const run = (command, args, cwd = packageRoot) =>
   execFileSync(command, args, { cwd, stdio: "inherit" });
 const staging = await mkdtemp(join(tmpdir(), "codex-security-host-bundle-"));
 try {
   run("pnpm", ["pack", "--pack-destination", staging]);
-  const archive = (await readdir(staging)).find((name) =>
+  const archiveName = (await readdir(staging)).find((name) =>
     name.endsWith(".tgz"),
   );
-  if (!archive) throw new Error("Package build did not create an archive.");
+  if (!archiveName) throw new Error("Package build did not create an archive.");
+  const archive = join(staging, archiveName);
   const bundle = join(staging, "bundle");
   const cli = join(bundle, "cli");
   await mkdir(join(bundle, "bin"), { recursive: true });
   await mkdir(cli);
-  run("tar", [
-    "-xzf",
-    join(staging, archive),
-    "--strip-components=1",
-    "-C",
-    cli,
-  ]);
+  run("tar", ["-xzf", archive, "--strip-components=1", "-C", cli]);
   for (const name of ["pnpm-lock.yaml", "pnpm-workspace.yaml"])
     await cp(join(packageRoot, name), join(cli, name));
   run(
@@ -68,12 +64,10 @@ try {
   const pluginRoot = join(cli, "_bundled_plugin");
   const pluginHash = createHash("sha256");
   for (const path of await bundledPluginFiles(pluginRoot))
-    pluginHash.update(
-      `${path}\0${sha(await readFile(join(pluginRoot, path)))}\n`,
-    );
+    pluginHash.update(`${path}\0${await shaFile(join(pluginRoot, path))}\n`);
   const pluginSha256 = pluginHash.digest("hex");
-  const packageSha256 = sha(await readFile(join(staging, archive)));
-  const nodeSha256 = sha(await readFile(process.execPath));
+  const packageSha256 = await shaFile(archive);
+  const nodeSha256 = await shaFile(process.execPath);
   const pkg = JSON.parse(await readFile(join(cli, "package.json"), "utf8"));
   const plugin = JSON.parse(
     await readFile(join(pluginRoot, ".codex-plugin", "plugin.json"), "utf8"),
@@ -105,7 +99,7 @@ try {
     "cli",
     "runtime.json",
   ]);
-  const digest = sha(await readFile(output));
+  const digest = await shaFile(output);
   await writeFile(`${output}.sha256`, `${digest}  ${basename(output)}\n`);
   await writeFile(`${output}.json`, metadata);
   console.log(JSON.stringify({ bundle: output, sha256: digest, ...identity }));
