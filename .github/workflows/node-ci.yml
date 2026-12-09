@@ -241,7 +241,7 @@ jobs:
           python-version: "3.12"
       - name: Set up Node.js
         id: node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}
           cache: npm
@@ -272,8 +272,17 @@ jobs:
         run: node scripts/check-package.mjs ../../dist/*.tgz
 
       - name: Check Action against the release candidate
-        if: matrix.os == 'ubuntu-latest' && matrix.node == '24'
+        if: &check-action-candidate matrix.os == 'ubuntu-latest' && matrix.node == '24'
         uses: ./.github/actions/check-action-candidate
+
+      - name: Set up pnpm for the headless Action candidate
+        if: *check-action-candidate
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: package.json
+      - name: Check Action against the headless SDK candidate
+        if: *check-action-candidate
+        run: node github-action/scripts/check-headless-runtime.mjs ./dist/*.tgz
 
   mcp:
     if: fromJSON(needs.classify-changes.outputs.required).mcp
@@ -585,7 +594,7 @@ jobs:
         run: bun test --timeout 360000 ./tests-ts/windows-machine-policy.test.ts
       - name: Set up Node 26 for the Windows UNC helper test
         if: matrix.shard == 3
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "26"
           package-manager-cache: false

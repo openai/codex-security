@@ -655,9 +655,10 @@ codex-security scan . --owner-suggestions
 codex-security scan . --output-dir /path/outside/repository/results --dry-run
 ```
 
-Standard mode runs discovery and validation for the selected scope. Deep mode
-uses repeated discovery workers, then combines and validates their findings.
-Deep scans support repository and path targets.
+Standard mode runs discovery and validation for the selected scope. Once it
+has a usable threat model, it can save a first draft before validating any
+findings. Deep mode uses repeated discovery workers, then combines and
+validates their findings. Deep scans support repository and path targets.
 
 `--path` selects files or directories. Repeat `--exclude-path` to exclude literal
 repository-relative files or directories, including all descendants of a directory.
@@ -874,8 +875,8 @@ codex-security scan . --validate -c codex-security.yaml
 ```
 
 To send findings from a completed scan, supply its scan ID and the selected
-occurrence IDs. Use `--scan latest` for the latest completed scan in the
-current directory. Omitting the IDs submits all open findings in that scan.
+occurrence IDs. `--scan latest` selects the repository's latest completed scan
+across linked worktrees. Omitting the IDs submits all open findings in that scan.
 
 Continuum receives titles, summaries, identifiers, severities, CWEs and code
 locations. Setting `scan.validation.continuum.include_local_validation` to
@@ -1208,6 +1209,9 @@ codex-security scan . --max-time 15
 codex-security scan . --diff origin/main --max-time 15
 codex-security scan . --mode deep --max-time 90
 ```
+
+For scans with a time budget, including Deep scans with the default limit,
+`scan --dry-run` shows `maxTimeMinutes` and explains its scope in `timeLimitNote`.
 
 `--max-time` accepts positive fractional **minutes**. Standard scans have no
 time allowance by default. When selected, it is advisory: spend the available
@@ -3051,9 +3055,12 @@ candidates.
 
 ### Patch existing findings
 
-`--scan latest` uses the current repository's latest completed scan. Patching
-supports JSON for saved findings, literal text, and files. Each finding gets a
-saved Codex desktop task. `--model` and `--effort` control the model.
+`patch --scan latest` and `verify-fix --scan latest` use the repository's latest
+completed scan across linked worktrees. `scans show latest` prefers the current
+worktree. To patch the scan you inspected, pass its ID with `--scan SCAN_ID`.
+
+Patching supports JSON for saved findings, literal text, and files. Each finding
+gets a saved Codex desktop task. `--model` and `--effort` control the model.
 Saved-scan patching and fix verification use the complete sealed finding evidence
 and exclude findings that are currently closed in triage.
 
