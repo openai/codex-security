@@ -36,7 +36,7 @@ const USAGE_LIMIT_MESSAGES = new Set([
 ]);
 
 function isAccessDenied(reason: string): boolean {
-  // Codex exec wraps HTTP 403 bodies. Read the whole JSON object before the metadata.
+  // Codex exec emits bare HTTP 400 bodies and wraps 403 bodies with metadata.
   const forbidden =
     /^unexpected status 403 Forbidden: (\s*\{.*\}\s*|.*?)(?:, (?:url|cf-ray|request id|auth error(?: code)?): \S|$)/s.exec(
       reason,
@@ -45,14 +45,15 @@ function isAccessDenied(reason: string): boolean {
   let code: unknown;
   try {
     const { detail, error } = JSON.parse(body);
-    code =
-      forbidden && typeof detail?.code === "string" ? detail.code : error?.code;
+    const [primary, fallback] = forbidden ? [detail, error] : [error, detail];
+    code = typeof primary?.code === "string" ? primary.code : fallback?.code;
   } catch {
     // Codex can render a plain message or truncate the JSON body.
   }
   if (forbidden && typeof code !== "string")
     code = /, auth error code: (\w+)$/u.exec(reason)?.[1];
   return (
+    code === "inference_hook_denied" ||
     code === "access_program_not_enabled" ||
     code === "invalid_access_program" ||
     code === "unsupported_access_program" ||
