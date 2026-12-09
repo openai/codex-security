@@ -4379,8 +4379,15 @@ export async function main(
             return prompt.confirm(`${action}?`, false, controller.signal);
           };
           const showScannerReport = (preview: ExternalFindings) => {
-            if (options.provider !== "opengrep") return;
-            writeDiagnostic("Reader: OpenGrep (stored provider: semgrep)\n");
+            if (options.provider === "opengrep")
+              writeDiagnostic("Reader: OpenGrep (stored provider: semgrep)\n");
+            else if (options.provider === "modelscan") {
+              const skipped = preview.report?.["total_skipped"];
+              if (typeof skipped === "number" && skipped > 0)
+                writeDiagnostic(
+                  `ModelScan skipped ${formatItemCount(skipped, "file")}.\n`,
+                );
+            } else return;
             const diagnostics = preview.report?.["errors"];
             if (Array.isArray(diagnostics) && diagnostics.length) {
               writeDiagnostic(

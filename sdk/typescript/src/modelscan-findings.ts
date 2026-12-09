@@ -1,16 +1,16 @@
 import { lstat, realpath, stat } from "node:fs/promises";
-import { join, posix } from "node:path";
+import { join, posix, win32 } from "node:path";
 import { CodexSecurityError } from "./errors.js";
 import type { ExternalSourceRepository } from "./external-findings.js";
 import { validateExternalEvidence } from "./external-import-contract.js";
-import { canonicalJson } from "./record.js";
+import { asRecord, canonicalJson } from "./record.js";
 import {
   array,
   normalizeRecords,
+  optionalArray,
   readScannerJson,
   record,
   relativePath,
-  repositoryFilePath,
   requiredText,
   scannerSeverity,
   stableId,
@@ -50,10 +50,13 @@ async function modelLocator(
   repository: string,
   summary: Record<string, unknown>,
 ) {
-  const absolute = requiredText(summary["absolute_path"], "absolute_path");
+  const posixSource = requiredText(
+    summary["absolute_path"],
+    "absolute_path",
+  ).startsWith("/");
   function sourcePath(value: unknown) {
     const path = text(value) ?? "";
-    return absolute.startsWith("/") ? path : path.replaceAll("\\", "/");
+    return posixSource ? path : path.replaceAll("\\", "/");
   }
   const checkout = await realpath(repository);
   const input = sourcePath(summary["input_path"]);
@@ -74,11 +77,13 @@ async function modelLocator(
     const name = sourcePath(source);
     let file = files.get(name);
     if (file) return file;
-    if (/^[a-z]:/iu.test(name) || !repositoryFilePath(name.split(":", 1)[0]))
-      return;
+    if (win32.isAbsolute(name) || (!posixSource && win32.parse(name).root))
+      throw new CodexSecurityError("ModelScan sources must be relative paths.");
     for (const { index } of name.matchAll(/:|$/gu)) {
       const part = name.slice(0, index);
-      if (!relativePath(part)) break;
+      // Validate before normalization, in checkout coordinates. A POSIX
+      // basename such as x:layer.pkl can be relative to a scanned directory.
+      if (!relativePath(`${root}/${part}`)) break;
       const candidate = posix.join(root, part);
       if (entry.isFile() && candidate !== path) continue;
       try {
@@ -127,6 +132,16 @@ export async function readModelScanFindings(
   const issues = array(document["issues"], "ModelScan issues").map((issue) =>
     record(issue, "ModelScan issue"),
   );
+  const scanned = asRecord(summary["scanned"])?.["total_scanned"];
+  const errors = optionalArray(document["errors"], "ModelScan errors");
+  // ModelScan exits 3 when it scanned nothing, even if errors is empty.
+  if (scanned === 0) {
+    if (issues.length)
+      throw new CodexSecurityError(
+        "ModelScan reported issues but scanned no files.",
+      );
+    errors.push({ description: "ModelScan scanned no files." });
+  }
   const rows = [];
   // Identical findings occur for repeated Keras Lambda layers.
   for (const group of Map.groupBy(issues, canonicalJson).values()) {
@@ -149,7 +164,7 @@ export async function readModelScanFindings(
       ),
     ({ issue, path, member }) =>
       stableId("modelscan", [
-        requiredText(path, "ModelScan relative file path"),
+        path,
         member,
         requiredText(issue["scanner"], "ModelScan scanner"),
         requiredText(issue["module"], "ModelScan module"),
@@ -160,7 +175,9 @@ export async function readModelScanFindings(
       report: {
         ...scope,
         issue_count: issues.length,
-        errors: document["errors"],
+        total_scanned: scanned,
+        total_skipped: asRecord(summary["skipped"])?.["total_skipped"],
+        errors,
       },
     },
   );

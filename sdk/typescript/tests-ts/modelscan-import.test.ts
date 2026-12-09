@@ -80,6 +80,44 @@ test("a model under a directory link must resolve inside the selected checkout",
   );
 });
 
+test("a directory scope cannot turn absolute paths or traversal into local matches", async () => {
+  await using fixture = await checkout();
+  await mkdir(join(fixture.repository, "models"));
+  await writeFile(join(fixture.repository, "models", "C"), "");
+  for (const source of ["C:/model.pkl", "/C", "../models/C"]) {
+    await fixture.writeJson({
+      summary: { ...example.summary, input_path: "models" },
+      issues: [{ ...issue, source }],
+    });
+    await expect(fixture.prepare()).rejects.toThrow(
+      /relative paths|selected ModelScan checkout/,
+    );
+  }
+});
+
+test.skipIf(process.platform === "win32")(
+  "keeps POSIX file identities across checkout, directory and file scopes",
+  async () => {
+    await using fixture = await checkout();
+    await mkdir(join(fixture.repository, "models"));
+    for (const name of ["~x.pkl", "x:layer.pkl"]) {
+      const path = "models/" + name;
+      await writeFile(join(fixture.repository, path), "");
+      const ids = new Set<string>();
+      for (const input_path of [".", "models", path]) {
+        await fixture.writeJson({
+          summary: { ...example.summary, input_path },
+          issues: [{ ...issue, source: input_path === "." ? path : name }],
+        });
+        const [finding] = (await fixture.prepare()).preview.findings;
+        expect(finding?.evidence.locations?.[0]?.path).toBe(path);
+        ids.add(finding!.source_finding_id);
+      }
+      expect(ids.size).toBe(1);
+    }
+  },
+);
+
 test.skipIf(process.platform === "win32")(
   "distinguishes literal POSIX filenames from archive members",
   async () => {
