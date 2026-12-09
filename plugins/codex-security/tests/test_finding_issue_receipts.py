@@ -44,19 +44,18 @@ def receipt_for(validated: dict, **fields) -> dict:
     }
 
 
+def issue_request(scan_dir, action, **fields):
+    return {"action": action, "scanDirectory": str(scan_dir), "destination": LINEAR, **fields}
+
+
 @pytest.fixture
 def issues(workbench_api, monkeypatch, tmp_path):
     monkeypatch.setenv("CODEX_SECURITY_STATE_DIR", str(tmp_path / "state"))
 
-    def invoke(scan_dir, action, *, destination=LINEAR, **fields):
+    def invoke(scan_dir, action, **fields):
         return workbench_api["publication"].finding_issues(
             workbench_api["_WORKBENCH_PUBLICATION_CONTEXT"],
-            {
-                "action": action,
-                "scanDirectory": str(scan_dir),
-                "destination": destination,
-                **fields,
-            },
+            issue_request(scan_dir, action, **fields),
         )
 
     return invoke
@@ -113,19 +112,10 @@ def test_inaccessible_state_preserves_sqlite_open_error(tmp_path, source, action
     try:
         with pytest.raises(PermissionError):
             (state / "workbench.sqlite3").stat()
-        result = run_workbench(
-            state,
-            "finding-issues",
-            input_text=json.dumps(
-                {
-                    "action": action,
-                    "scanDirectory": str(scan_dir),
-                    "destination": LINEAR,
-                    **({"receipts": [receipt_for(validated)]} if action == "record" else {}),
-                }
-            ),
-            check=False,
-        )
+        request = issue_request(scan_dir, action)
+        if action == "record":
+            request["receipts"] = [receipt_for(validated)]
+        result = run_workbench(state, "finding-issues", input_text=json.dumps(request), check=False)
         assert result["returncode"] != 0
         assert "sqlite3.OperationalError: unable to open database file" in result["stderr"]
     finally:
@@ -136,17 +126,11 @@ def test_inaccessible_state_preserves_sqlite_open_error(tmp_path, source, action
 def test_inspects_recorded_receipt_in_state_path_with_non_utf8_bytes(tmp_path, source) -> None:
     state = tmp_path / os.fsdecode(b"state-\xff?#%")
     scan_dir, validated = source
-    receipt = receipt_for(validated)
-    request = {"scanDirectory": str(scan_dir), "destination": LINEAR}
-    run_workbench(
-        state,
-        "finding-issues",
-        input_text=json.dumps({**request, "action": "record", "receipts": [receipt]}),
-    )
-    result = run_workbench(
-        state, "finding-issues", input_text=json.dumps({**request, "action": "inspect"})
-    )
-    assert result["receipts"][0]["issueIdentifier"] == receipt["issueIdentifier"]
+    record = issue_request(scan_dir, "record", receipts=[receipt_for(validated)])
+    inspect = issue_request(scan_dir, "inspect")
+    recorded = run_workbench(state, "finding-issues", input_text=json.dumps(record))
+    assert run_workbench(state, "finding-issues", input_text=json.dumps(inspect)) == recorded
+    assert recorded["receipts"][0]["issueIdentifier"] == "SEC-101"
 
 
 @pytest.mark.parametrize(
@@ -273,6 +257,12 @@ def test_issue_tracks_occurrences_of_one_finding_per_destination(tmp_path, issue
     [
         ({"action": {"action": "record"}}, {}, "require inspect, prepare, or record action"),
         ({"destination": {**LINEAR, "type": ["linear"]}}, {}, "finding issue destination"),
+        ({"destination": {**LINEAR, "extra": "x"}}, {}, "exact provider destination fields"),
+        (
+            {"destination": {"type": "jira", "projectId": "x"}},
+            {},
+            "exact provider destination fields",
+        ),
         ({"expectedScanId": "other"}, {}, "selected scan identifier"),
         ({"findingIds": ["other"]}, {}, "finding IDs must belong to the sealed scan"),
         ({}, {"occurrenceId": "other"}, "receipt does not belong"),
@@ -310,7 +300,7 @@ def test_inspects_receipt_in_long_windows_state_directory(tmp_path, source, issu
     path = Path(load_script("windows_scan_local_files")._extended_path(directory / seed.name))
     path.parent.mkdir(parents=True)
     shutil.copyfile(seed, path)
-    request = {"action": "inspect", "scanDirectory": str(scan_dir), "destination": LINEAR}
+    request = issue_request(scan_dir, "inspect")
     for state in (directory, path.parent):
         assert run_workbench(state, "finding-issues", input_text=json.dumps(request)) == recorded
     assert path.read_bytes() == seed.read_bytes()

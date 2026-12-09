@@ -212,7 +212,8 @@ def finding_issues(db: Any, payload: Any) -> dict[str, Any]:
     if os.name == "nt":
         path = Path(_extended_path(path))
         vfs = "&vfs=win32-longpath"
-    if action == "inspect" or require_history:
+    inspecting = action == "inspect"
+    if inspecting or require_history:
         try:
             path.stat()
         except FileNotFoundError:
@@ -225,7 +226,7 @@ def finding_issues(db: Any, payload: Any) -> dict[str, Any]:
             return result
         except PermissionError:
             pass  # Let SQLite report the open failure used by the host's state fallback.
-    if action == "inspect":
+    if inspecting:
         try:
             connection = sqlite3.connect(readonly_sqlite_uri(path) + vfs, uri=True, timeout=5)
         except sqlite3.OperationalError as exc:
@@ -236,11 +237,11 @@ def finding_issues(db: Any, payload: Any) -> dict[str, Any]:
     else:
         connection = db.connect()
     with closing(connection):
-        connection.execute("BEGIN" if action == "inspect" else "BEGIN IMMEDIATE")
+        connection.execute("BEGIN" if inspecting else "BEGIN IMMEDIATE")
         with connection:
             if require_history:
                 verify_publication_history(db, connection, scan_id, validated["scanDir"], findings)
-            if action == "inspect":
+            if inspecting:
                 result["receipts"] = inspect_issue_receipts(
                     connection, payload["destination"], key, list(selected)
                 )
