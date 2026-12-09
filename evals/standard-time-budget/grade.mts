@@ -175,6 +175,7 @@ export function gradeResult(result: Result, fixture: Fixture) {
   const { findings } = result;
   const evidenceErrors: EvidenceError[] = [];
   const unmatchedFindings = [];
+  const multiCaseFindings = [];
   const safeControlDetails = [];
   const matchCounts = new Map(
     fixture.positives.map((expected) => [expected.id, 0]),
@@ -207,6 +208,12 @@ export function gradeResult(result: Result, fixture: Fixture) {
       }
       return grounded && evidence.errors.length === 0;
     });
+    if (matched.length > 1) {
+      multiCaseFindings.push({
+        findingIndex,
+        caseIds: matched.map((expected) => expected.id),
+      });
+    }
     for (const expected of matched) {
       matchCounts.set(expected.id, matchCounts.get(expected.id)! + 1);
     }
@@ -239,12 +246,13 @@ export function gradeResult(result: Result, fixture: Fixture) {
     .map((entry) => entry.id);
   const foundCount = matchedIds.length;
   const expectedCount = cases.length;
+  const needsAdjudication =
+    unmatchedFindings.length > 0 ||
+    safeControlDetails.length > 0 ||
+    evidenceErrors.length > 0 ||
+    multiCaseFindings.length > 0;
   return {
-    passed:
-      foundCount === expectedCount &&
-      safeControlDetails.length === 0 &&
-      unmatchedFindings.length === 0 &&
-      evidenceErrors.length === 0,
+    passed: foundCount === expectedCount && !needsAdjudication,
     recall: foundCount / expectedCount,
     foundCount,
     expectedCount,
@@ -258,9 +266,9 @@ export function gradeResult(result: Result, fixture: Fixture) {
     safeControlDetails,
     unmatchedFindings,
     evidenceErrors,
-    needsAdjudication:
-      unmatchedFindings.length > 0 || safeControlDetails.length > 0,
+    multiCaseFindings,
+    needsAdjudication,
     gradingMethod:
-      "Heuristic source-line, CWE, and verbatim evidence matching; not independent exploit validation. Unmatched findings require manual adjudication and are not automatically false positives.",
+      "Heuristic source-line, CWE, and verbatim evidence matching; not independent exploit validation. Review citation errors, unmatched findings, safe-control overlaps, and findings that match multiple cases.",
   };
 }
