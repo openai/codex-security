@@ -993,12 +993,7 @@ def begin_deep_scan(connection: sqlite3.Connection, args: argparse.Namespace) ->
     if thread_id is None:
         raise SystemExit("thread-id is required.")
     if args.scan_id:
-        if (
-            args.user_context is not None
-            or args.user_context_stdin
-            or args.scope != "."
-            or args.confirmed_concurrent_scan_id
-        ):
+        if args.user_context is not None or args.user_context_stdin or args.scope != ".":
             raise SystemExit("scan-id cannot be combined with target setup fields.")
         return begin_deep_scan_for_scan(connection, args.scan_id, thread_id, args)
     if args.claim_token is not None:
@@ -1113,6 +1108,9 @@ def claim_deep_scan_coordinator_locked(
             require_scan_checkout_owner(connection, scan)
             if run["coordinator_generation"] != resume or not resumable_interruption(run, scan):
                 return deep_scan_result(connection, scan_id, start_disposition="joined")
+            pending = concurrent_launch_confirmation(connection, args.confirmed_concurrent_scan_id)
+            if pending:
+                return pending
             connection.execute(
                 "UPDATE deep_scan_runs SET status = 'running', error_message = NULL, "
                 "cancel_requested = 0 WHERE scan_id = ?",
@@ -1998,7 +1996,7 @@ def concurrent_launch_confirmation(
 def other_running_deep_scans(
     connection: sqlite3.Connection, current_scan_id: str | None = None
 ) -> list[dict[str, str]]:
-    """List competing Deep Scans, excluding idle preflights, ordered by most recent update."""
+    """List competing Deep Scans, excluding quota pauses and idle preflights, newest first."""
     now = datetime.now(timezone.utc)
     cutoff = now - timedelta(hours=MAX_TIME_HOURS)
 
@@ -2028,6 +2026,9 @@ def other_running_deep_scans(
         SELECT id, target_path, phase, started_at, updated_at, scan_dir
         FROM scans
         WHERE mode = 'deep' AND status = 'running' AND id IS NOT ?
+            AND NOT EXISTS (
+                SELECT 1 FROM deep_scan_runs WHERE scan_id = scans.id AND status = 'interrupted'
+            )
         ORDER BY updated_at DESC, started_at DESC, id
         """,
         (current_scan_id,),

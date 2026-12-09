@@ -1061,11 +1061,10 @@ export function createCodexSecurityServer(): McpServer {
         hasScanId &&
         (scope !== undefined ||
           normalizedUserContext !== undefined ||
-          confirmedConcurrentScanIds !== undefined ||
           projectConfigPath !== undefined)
       ) {
         return toolErrorResult(
-          "When scanId is present, omit targetPath, scope, userContext, confirmedConcurrentScanIds, and projectConfigPath; the persisted scan is authoritative.",
+          "When scanId is present, omit targetPath, scope, userContext, and projectConfigPath; the persisted scan is authoritative.",
         );
       }
       if (hasTarget && !wholeTargetScope(scope, targetPath)) {

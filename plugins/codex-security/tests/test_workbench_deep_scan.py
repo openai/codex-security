@@ -266,8 +266,10 @@ class DeepScan:
             "fail-deep-scan", "--deep-status", "usage_limit", "--message", message, *args
         )["deepScan"]
 
-    def resume(self, check=True):
-        return self.command("begin-deep-scan", "--thread-id", "thread-deep-scan", check=check)
+    def resume(self, *extra: str, check=True):
+        return self.command(
+            "begin-deep-scan", "--thread-id", "thread-deep-scan", *extra, check=check
+        )
 
     def claim(self, *args, thread="thread-deep-scan", check=True):
         return self.command(
@@ -1907,6 +1909,21 @@ def test_repeated_usage_limit_refunds_only_unfinished_attempts(tmp_path):
         generation += 1
         assert resumed["coordinatorGeneration"] == generation
         assert resumed["dispatchedCount"] == resumed["completionSequence"] == 1
+
+
+@pytest.mark.cross_platform
+def test_quota_resume_requires_consent_only_for_running_scans(tmp_path):
+    first = start_target_scan(tmp_path)
+    paused = first.pause_for_quota("usage limit")
+    second = target_request(tmp_path)(thread_id="second")["deepScan"]["scanId"]
+
+    pending = first.resume()
+    assert pending["confirmationRequired"]
+    assert [scan["scanId"] for scan in pending["otherRunningDeepScans"]] == [second]
+    assert first.read() == paused
+    resumed = first.resume("--confirmed-concurrent-scan-id", second)
+    assert resumed["deepScan"]["status"] == "running"
+    assert resumed["coordinatorDisposition"] == "adopted"
 
 
 @pytest.mark.cross_platform
