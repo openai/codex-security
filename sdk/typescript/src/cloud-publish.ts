@@ -54,6 +54,7 @@ export interface CloudPublicationResult {
 }
 
 interface CloudPublicationDependencies {
+  attemptedPayloads?: Set<string>;
   environment?: NodeJS.ProcessEnv;
   fetch?: (url: string, options: RequestInit) => Promise<Response>;
   signal?: AbortSignal;
@@ -178,6 +179,23 @@ async function publishCloudPayload(
     environment,
     dependencies.signal,
   );
+  const body = JSON.stringify({
+    schemaVersion: "1.0",
+    // The v1 publication endpoint includes this legacy member in its payload identity.
+    scan: { ...scan, sealedAt: scan.completedAt },
+    findings,
+  });
+  // Different directories can contain copies of the same sealed report.
+  // A lost response is still an attempt, so record it before sending.
+  if (dependencies.attemptedPayloads) {
+    const digest = sha256(body);
+    if (dependencies.attemptedPayloads.has(digest)) {
+      throw new CodexSecurityError(
+        `Skipped a duplicate upload for scan ${scan.id}. Check the earlier attempt in this batch before retrying.`,
+      );
+    }
+    dependencies.attemptedPayloads.add(digest);
+  }
   const timeout = AbortSignal.timeout(30_000);
   const signal = dependencies.signal
     ? AbortSignal.any([dependencies.signal, timeout])
@@ -192,12 +210,7 @@ async function publishCloudPayload(
         "Content-Type": "application/json",
         Accept: "application/json",
       },
-      body: JSON.stringify({
-        schemaVersion: "1.0",
-        // The v1 publication endpoint includes this legacy member in its payload identity.
-        scan: { ...scan, sealedAt: scan.completedAt },
-        findings,
-      }),
+      body,
       redirect: "error",
       signal,
     });

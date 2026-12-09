@@ -4108,6 +4108,7 @@ export async function main(
                   ({ scanId, scanDir }) => scanId ?? scanDir,
                 ),
               };
+              const attemptedPayloads = new Set<string>();
               // Keep each scan's provenance and acceptance receipt separate. Never
               // retry a failed POST: a lost response may still have been accepted.
               for (const { scanDir: directory, scanId } of selectedScans) {
@@ -4121,6 +4122,7 @@ export async function main(
                   const result = await (
                     dependencies.publishScanToCloud ?? publishScanToCloud
                   )(directory, {
+                    attemptedPayloads,
                     environment: dependencies.environment,
                     dryRun: options.dryRun,
                     signal: controller.signal,
