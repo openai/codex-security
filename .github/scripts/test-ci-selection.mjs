@@ -93,7 +93,7 @@ test("the Docker context excludes the test modules skipped by container CI", () 
   assert.doesNotMatch(rules, /^\s*!/m);
 });
 
-test("only edits to existing direct pytest modules skip independent jobs, even in large diffs", (t) => {
+test("only edits to existing direct Python contract tests skip independent jobs, even in large diffs", (t) => {
   const cwd = fs.mkdtempSync(resolve(tmpdir(), "ci-pytest-"));
   t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
   const output = join(cwd, "output");
@@ -117,15 +117,16 @@ test("only edits to existing direct pytest modules skip independent jobs, even i
   function commit(message, names) {
     const blob = git(["hash-object", "-w", "--stdin"], message);
     const entries = names.map(
-      (name) => `100644 ${blob}\tplugins/codex-security/tests/${name}\n`,
+      (name) => `100644 ${blob}\tplugins/codex-security/${name}\n`,
     );
     git(["update-index", "--index-info"], entries.join(""));
     git(["commit", "-qm", message]);
   }
   // Over 1 MiB of modified paths sort before test_added.py in the diff.
-  const prefix = "test_2fa_" + "case_".repeat(40);
+  const prefix = "tests/test_2fa_" + "case_".repeat(40);
   const modules = Array.from({ length: 5_000 }, (_, i) => prefix + i + ".py");
-  commit("initial files", [...modules, "conftest.py"]);
+  const native = "mcp-app/tests/test_upgrade_python_native.ts";
+  commit("initial files", [...modules, native, "tests/conftest.py"]);
   const reduced = {
     ...fullQualification,
     "compatibility-matrix": matrix(...baselineNode, ubuntuNode("26"), macNode),
@@ -133,8 +134,18 @@ test("only edits to existing direct pytest modules skip independent jobs, even i
   };
   for (const [change, names, expected] of [
     ["modify tests", modules, reduced],
-    ["also add a test", [...modules, "test_added.py"], fullQualification],
-    ["modify shared fixture", [modules[0], "conftest.py"], fullQualification],
+    ["also add a test", [...modules, "tests/test_added.py"], fullQualification],
+    ["modify native test", [native], reduced],
+    [
+      "add native test",
+      ["mcp-app/tests/test_added_python_native.ts"],
+      fullQualification,
+    ],
+    [
+      "modify shared fixture",
+      [modules[0], "tests/conftest.py"],
+      fullQualification,
+    ],
   ]) {
     commit(change, names);
     fs.writeFileSync(output, "");
@@ -229,12 +240,30 @@ test("ordinary source and helper changes retain the reduced version matrices", (
   ])
     assert.deepEqual(select([path]), regularSource, path);
   assert.deepEqual(
+    select(["plugins/codex-security/mcp-app/tests/test_workbench_python.ts"]),
+    { ...regularSource, "python-matrix": fullQualification["python-matrix"] },
+  );
+  assert.deepEqual(
     select([
       "README.md",
       "sdk/typescript/docs/cli.md",
       "sdk/typescript/src/cost.ts",
     ]),
     regularSource,
+  );
+});
+
+test("Python contracts select all Python versions even alongside SDK test helpers", () => {
+  const contract =
+    "plugins/codex-security/mcp-app/tests/test_deep_scan_request_identity_python.ts";
+  const expected = {
+    ...regularSource,
+    "python-matrix": fullQualification["python-matrix"],
+  };
+  assert.deepEqual(select([contract]), expected);
+  assert.deepEqual(
+    select(["sdk/typescript/tests-ts/support/cli-logs-large.mts", contract]),
+    expected,
   );
 });
 
@@ -254,9 +283,22 @@ test("SDK test-only PRs skip independent suites and retain any changed eval inpu
     select([...paths, "sdk/typescript/tests-ts/codex-dependency-pins.test.ts"]),
     sdk,
   );
+  const native =
+    "plugins/codex-security/mcp-app/tests/test_upgrade_python_native.ts";
+  assert.deepEqual(
+    select([...paths, native], { modifiedOnly: true }),
+    fullQualification,
+  );
   for (const other of ["README.md", "sdk/typescript/src/api.ts"]) {
     assert.deepEqual(select([...paths, other]), regularSource, other);
   }
+  assert.deepEqual(
+    select([
+      ...paths,
+      "plugins/codex-security/mcp-app/tests/test_workbench_embedding_python.ts",
+    ]),
+    { ...regularSource, "python-matrix": fullQualification["python-matrix"] },
+  );
   for (const options of [
     { event: "push" },
     { event: "schedule" },

@@ -98256,6 +98256,7 @@ var OUTPUT_NAMES = [
   "policy-status",
   "report-status",
   "exit-code",
+  "cli-version",
   "scanned-sha",
   "analysis-ref",
   "sarif-upload-ready",
@@ -98355,6 +98356,7 @@ async function runAction(actionRoot, overrides = {}) {
       info(`CLI preparation completed in ${elapsed(preparationStarted)}.`);
       saveState("runtime-root", runtime.root);
       saveState("runtime-temp-root", tempRoot);
+      setOutput("cli-version", SUPPORTED_CLI_VERSION);
       const args = scanArguments(inputs, target, runtime.resultsDirectory);
       log2(`Target commit: ${target.scannedSha}.${target.diffBase ? ` Diff: ${target.diffBase}..${target.diffHead}.` : ""}`);
       if (inputs.paths.length) log2(`Paths: ${inputs.paths.join(", ")}.`);

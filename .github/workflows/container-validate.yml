@@ -272,11 +272,9 @@ jobs:
             exec /bin/sh
           ' < docker/verify-container-entrypoint.sh
 
-          # shellcheck disable=SC2016
           "${compose[@]}" run --rm --entrypoint /bin/sh codex-security -ec '
             cd "$(dirname "$(readlink -f /usr/local/bin/codex-security)")"
-            codex=$(node -p "require.resolve(process.argv[1])" @openai/codex/bin/codex.js)
-            exec node "$codex" sandbox /usr/bin/true
+            exec npm exec --offline -- codex sandbox /usr/bin/true
           '
 
       - name: Retain the tested release candidate

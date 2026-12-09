@@ -58,6 +58,5 @@ for call in (libc.process_vm_readv, libc.process_vm_writev):
     check.assertEqual((result, ctypes.get_errno()), (-1, errno.EPERM), call.__name__)
 PYTHON
 cd "$(dirname "$(readlink -f /usr/local/bin/codex-security)")"
-codex=$(node -p "require.resolve(process.argv[1])" @openai/codex/bin/codex.js)
-exec node "$codex" sandbox /usr/bin/true
+exec npm exec --offline -- codex sandbox /usr/bin/true
 SH
