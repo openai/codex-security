@@ -90,17 +90,19 @@ export function previewForBytes(
 }
 
 /** Share bounded preview and binary classification across file and Git reads. */
-export function createSourceSampler() {
+export function createSourceSampler({ preview = true } = {}) {
+  // Binary checks only need the first two bytes to recognize a UTF-16 BOM.
+  const sampleLimit = preview ? PREVIEW_READ_BYTES : 2;
   let sample = Buffer.alloc(0),
     binary = false,
     bom = Buffer.alloc(0),
     unitTail = Buffer.alloc(0);
   return {
     consume(data: Buffer): boolean {
-      if (sample.length < PREVIEW_READ_BYTES)
+      if (sample.length < sampleLimit)
         sample = Buffer.concat([
           sample,
-          data.subarray(0, PREVIEW_READ_BYTES - sample.length),
+          data.subarray(0, sampleLimit - sample.length),
         ]);
       const classified = Buffer.concat([unitTail, data]);
       if (!bom.length && sample.length >= 2 && bomEncoding(sample) !== "utf-8")

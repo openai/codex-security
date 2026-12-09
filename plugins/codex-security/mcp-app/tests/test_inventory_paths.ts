@@ -174,12 +174,10 @@ for (const platform of ["linux", "win32"]) {
   });
 }
 
-const { sampleFile, PREVIEW_READ_BYTES } = await importSource(
-  "src/helpers/source-preview.ts",
-  {
+const { createSourceSampler, sampleFile, PREVIEW_READ_BYTES } =
+  await importSource("src/helpers/source-preview.ts", {
     define,
-  },
-);
+  });
 
 test("distinct inode numbers above the double precision limit remain distinct", async (t) => {
   const original = fs.statSync;
@@ -246,6 +244,19 @@ test(
     }
   },
 );
+
+test("binary-only sampling retains just the BOM prefix and checks late NULs", () => {
+  for (const binary of [false, true]) {
+    const sampler = createSourceSampler({ preview: false });
+    sampler.consume(utf16.subarray(0, 1));
+    sampler.consume(utf16.subarray(1));
+    sampler.consume(Buffer.from([0]));
+    sampler.consume(Buffer.from([binary ? 0 : 1]));
+    const [sample, detected] = sampler.finish();
+    assert.equal(detected, binary);
+    assert.equal(sample.length, binary ? 0 : 2);
+  }
+});
 
 test("Git returns only requested preview text and checks the whole blob for binary data", async (t) => {
   const cwd = directory(t);
