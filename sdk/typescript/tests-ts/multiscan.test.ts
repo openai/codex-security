@@ -262,6 +262,32 @@ second,${source.path},${source.revision}
     },
   );
 
+  test("does not report skipped matching when recovery reuses every scan", async () => {
+    const { paths } = await repositoryFixture("sample");
+    await runMultiscan(options(paths, client(completeRun)));
+    const { runCli, stdout, stderr } = createCliTest(main);
+    expect(
+      await runCli(
+        [
+          "bulk-scan",
+          "repositories.csv",
+          "--output-dir",
+          "results",
+          "--recover",
+          "--max-total-cost",
+          "6",
+          "--json",
+        ],
+        dependencies({ currentDirectory: paths.root }),
+      ),
+    ).toBe(0);
+    expect(JSON.parse(stdout.text())).toMatchObject({
+      completed: 1,
+      skipped: 1,
+    });
+    expect(stderr.text()).not.toContain("Model-based finding matching");
+  });
+
   test("prepares shared prompt files once while missing sources remain row failures", async () => {
     const paths = await fixture();
     const source = await repository(paths.root, "prompt-source");
@@ -690,32 +716,6 @@ second,${source.path},${source.revision}
     expect(await results(summary.resultsPath)).toMatchObject([
       { id: "over-budget", status: "failed", attempt: 1, cost },
     ]);
-  });
-
-  test("does not report skipped matching when recovery reuses every scan", async () => {
-    const { paths } = await repositoryFixture("sample");
-    await runMultiscan(options(paths, client(completeRun)));
-    const { runCli, stdout, stderr } = createCliTest(main);
-    expect(
-      await runCli(
-        [
-          "bulk-scan",
-          "repositories.csv",
-          "--output-dir",
-          "results",
-          "--recover",
-          "--max-total-cost",
-          "6",
-          "--json",
-        ],
-        dependencies({ currentDirectory: paths.root }),
-      ),
-    ).toBe(0);
-    expect(JSON.parse(stdout.text())).toMatchObject({
-      completed: 1,
-      skipped: 1,
-    });
-    expect(stderr.text()).not.toContain("Model-based finding matching");
   });
 
   test("forwards a bulk CLI cost limit and rejects zero", async () => {
