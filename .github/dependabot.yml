@@ -34,6 +34,7 @@ updates:
         patterns:
           - "*"
         exclude-patterns:
+          - incur
           - promptfoo
         update-types:
           - minor
@@ -69,9 +70,11 @@ updates:
       exclude:
         - "openai/*"
     groups:
-      install-action:
+      shared-actions:
         group-by: dependency-name
         patterns:
+          - actions/setup-node
+          - pnpm/action-setup
           - taiki-e/install-action
     commit-message:
       prefix: ci

@@ -139,7 +139,18 @@ for local reproduction.
 Maintainers update package dependencies and committed lockfiles with the
 affected source. The public release workflow installs those locked graphs,
 tests the package, and publishes a verified artifact with npm provenance.
-GitHub Actions dependencies are maintained separately in this repository.
+
+When reviewing upgrades, check changes to manifests, lockfiles, container
+images and workflow pins alongside PRs labeled `dependencies`. Compare the
+resulting trees to catch duplicate proposals. Check transitive changes against
+the current base. Revert unrelated lockfile changes, then run a frozen install
+and the affected tests. For npm packages, use the
+[archive comparison guide](.github/scripts/npm-capability-review.md) to inspect
+new install scripts, commands and native binaries.
+
+Dependabot groups updates to shared setup actions by action name across
+workflows and composite actions. Review Incur separately from routine npm
+updates because even a minor release can change CLI argument parsing.
 
 Workflow and composite-action changes run `workflow-quality` through
 `node-ci`. actionlint validates workflow syntax, and ShellCheck
