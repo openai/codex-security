@@ -26,6 +26,7 @@ from finalize_scan_contract import (
     write_export_output,
     write_sarif_projection,
 )
+from review_state import deferred_review_count
 from snapshot_sqlite import readonly_sqlite_uri
 from validate_scan_contract import validate_contract
 from windows_scan_local_files import _extended_path
@@ -368,12 +369,7 @@ def export_findings(
     del findings_document
     if path is None:
         raise SystemExit(f"Could not export Codex Security findings as {args.format.upper()}.")
-    saved = manifest["scan"]
-    deferred_count = (
-        len(coverage["deferred"])
-        if "coverageRef" in saved
-        else saved["review"].get("deferredCount")
-    )
+    deferred_count = deferred_review_count(manifest["scan"], coverage)
     export = {"format": args.format, "path": str(path)}
     if deferred_count:
         export["deferredCount"] = deferred_count
