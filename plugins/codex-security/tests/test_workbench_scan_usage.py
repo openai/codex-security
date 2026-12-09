@@ -628,6 +628,36 @@ def test_missing_first_native_response_is_a_gap(measure):
     assert usage.warnings == {"token_record_incomplete", "turn_in_progress"}
 
 
+def test_replayed_response_does_not_hide_next_turn_legacy_usage(measure):
+    first = _response_event(START, "scan-parent", "response", 100, 10, turn_id="first")
+    result = measure(
+        _task(START, "task_started", "first"),
+        first,
+        _token_event(START, 100, 10),
+        _task(START, "task_complete", "first"),
+        _task(START, "task_started", "second"),
+        first,
+        _token_event(START, 150, 15),
+        _task(START, "task_complete", "second"),
+    )
+    assert result.tokens == _counts(150, 0, 15)
+    assert result.warnings == set()
+
+
+def test_replayed_response_still_suppresses_legacy_duplicate_on_same_turn_resume(measure):
+    first = _response_event(START, "scan-parent", "response", 100, 10, turn_id="first")
+    result = measure(
+        _task(START, "task_started", "first"),
+        first,
+        _task(START, "task_started", "first"),
+        first,
+        _token_event(START, 100, 10),
+        _task(START, "task_complete", "first"),
+    )
+    assert result.tokens == _counts(100, 0, 10)
+    assert result.warnings == set()
+
+
 def test_native_usage_continues_cumulative_baseline_when_recovering_same_turn(
     scan_usage,
     tmp_path: Path,

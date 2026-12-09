@@ -1122,7 +1122,11 @@ def _read_rollout_usage(
                 receipt_turn_id = payload.get("turn_id")
                 if past_scan_end(timestamp, receipt_turn_id):
                     continue
-                if response_usage is None:
+                # A replay can suppress duplicate legacy counts on a resumed turn,
+                # but it says nothing about usage on a different turn.
+                if response_usage is None and (
+                    response_id not in response_ids or receipt_turn_id == current_turn_id
+                ):
                     response_usage = _empty_token_usage()
                 if current_turn_id is None:
                     current_turn_id = receipt_turn_id
