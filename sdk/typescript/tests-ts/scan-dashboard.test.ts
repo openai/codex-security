@@ -158,12 +158,19 @@ test("partial and unavailable usage supersede complete totals", () => {
   t.dashboard.setMeasurement({ ...sample, coverage: "complete" });
   expect(t.frame()).toMatch(/105\s+total/);
   expect(t.frame()).not.toContain("partial");
-  t.dashboard.setMeasurement({
+  const partial = {
     ...sample,
     coverage: "partial",
     missingThreadCount: 1,
-  });
-  expect(t.frame()).toContain("(partial)");
+  } as const;
+  t.stream.columns = 40;
+  t.stream.rows = 8;
+  t.dashboard.setMeasurement(partial);
+  expect(t.frame()).toMatch(/TOKENS\s+\(partial\) 100/);
+  expect(t.frame()).toContain("Full readings in details");
+  t.stream.rows = 12;
+  t.dashboard.setMeasurement(partial);
+  expect(t.frame()).toMatch(/COST\s+\(partial\) \$/);
   t.dashboard.setMeasurement({
     ...sample,
     coverage: "unavailable",

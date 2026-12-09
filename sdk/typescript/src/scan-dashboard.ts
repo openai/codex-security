@@ -1129,16 +1129,18 @@ export class ScanDashboard {
       return { footer: [], details: [] };
     }
     const width = this.#width();
+    // Short terminals can move the end of a reading into the details view.
+    const prefix = this.#usageCoverage === "partial" ? "(partial) " : "";
     const tokens =
       this.#usageCoverage === "unavailable"
         ? "usage unavailable"
-        : `${this.#tokens ?? "waiting for usage"}${this.#usageCoverage === "partial" ? " (partial)" : ""}`;
+        : prefix + (this.#tokens ?? "waiting for usage");
     const limits =
       this.#accountLimits ??
       (this.#chatGptAuth ? ACCOUNT_LIMITS_UNAVAILABLE : null);
     const lines = [
       ...wrapActivity("  TOKENS   ", tokens, width),
-      ...this.#costLines(),
+      ...this.#costLines(prefix),
       ...(this.#tokens === null
         ? []
         : wrapActivity(
@@ -1166,7 +1168,7 @@ export class ScanDashboard {
     return { footer, details: [] };
   }
 
-  #costLines(): string[] {
+  #costLines(prefix: string): string[] {
     if (!this.#showCost) return [];
     if (
       this.#cost === null &&
@@ -1187,7 +1189,7 @@ export class ScanDashboard {
         : `${formatScanCost(this.#cost)}${this.#options.maxCostUsd === undefined ? "" : `; short-context budget baseline: ${formatUsd(this.#cost.estimatedUsd)} / ${formatUsd(this.#options.maxCostUsd)} · ${budgetBar(this.#cost.estimatedUsd, this.#options.maxCostUsd)}`}`;
     return wrapActivity(
       "  COST     ",
-      `${cost}${this.#usageCoverage === "partial" ? " (partial)" : this.#usageCoverage === "unavailable" ? " (usage unavailable)" : ""}`,
+      `${prefix}${cost}${this.#usageCoverage === "unavailable" ? " (usage unavailable)" : ""}`,
       this.#width(),
     );
   }
