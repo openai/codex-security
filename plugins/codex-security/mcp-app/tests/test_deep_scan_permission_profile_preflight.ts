@@ -18,11 +18,13 @@ import { temporaryDirectory } from "./support/temporary-directories.ts";
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
 import {
+  appendFile,
   chmod,
   copyFile,
   mkdir,
   readFile,
   realpath,
+  rename,
   rm,
   stat,
   writeFile,
@@ -37,7 +39,7 @@ const {
   deepScanPermissionProfileFallbackError,
   preflightDeepScanWorkerPermissionProfile,
   readDeepScanRuntimeConfig,
-  readDeepScanParentCyberAccessProgram,
+  readDeepScanParentTurn,
   prepareCliDeepScanSession,
 } = await importSource("src/deep-scan/permission-profile-preflight.ts");
 
@@ -813,14 +815,50 @@ test(async function testParentTurnCyberAccessProgram() {
       ...(program === undefined ? {} : { cyber_access_program: program }),
     },
   });
-  const read = (fixture: PreflightFixture) =>
-    readDeepScanParentCyberAccessProgram({
+  const load = (fixture: PreflightFixture, watchRefusal = false) =>
+    readDeepScanParentTurn({
       codexPath: fixture.codexPath,
       cwd: fixture.cwd,
       configOverrides: rawOverrides,
       parentTurn,
+      watchRefusal,
       signal: new AbortController().signal,
     });
+  const read = async (fixture: PreflightFixture) => {
+    const parent = await load(fixture);
+    assert.equal(parent?.readRefusal, undefined);
+    return parent?.cyberAccessProgram;
+  };
+  const refusal = {
+    type: "event_msg",
+    payload: {
+      type: "task_complete",
+      turn_id: parentTurn.turnId,
+      error: { codex_error_info: "cyber_policy", message: "Refused" },
+    },
+  };
+  await withFakeCodex(
+    {
+      parentRollout: [
+        refusal,
+        context(parentTurn.turnId, "future_program"),
+        { type: "session_meta", payload: { id: "other" } },
+        refusal,
+        { type: "session_meta", payload: { id: parentTurn.threadId } },
+      ],
+    },
+    async (fixture) => {
+      const parent = await load(fixture, true);
+      assert.equal(parent?.cyberAccessProgram, "future_program");
+      const check = parent!.readRefusal!;
+      assert.equal(await check(), undefined);
+      const file = fixture.callsPath + ".parent.jsonl";
+      await rename(file, file + ".old");
+      await copyFile(file + ".old", file);
+      await appendFile(file, JSON.stringify(refusal) + "\n");
+      assert.equal(await check(), undefined);
+    },
+  );
   for (const program of ["future_program", null]) {
     await withFakeCodex(
       {

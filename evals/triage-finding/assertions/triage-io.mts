@@ -1,5 +1,6 @@
 import type { AssertionContext } from "../types.ts";
 import {
+  fixHandoffError,
   gradeFailures,
   extractTriageResult,
   parseExpected,
@@ -93,21 +94,8 @@ export default (output: unknown, context: AssertionContext) => {
       }
     }
 
-    const handoff = finding.fix_finding_handoff;
-    if (finding.verdict === "confirmed") {
-      if (typeof handoff !== "string" || handoff.trim().length === 0) {
-        failures.push(
-          `${label}: confirmed finding must include a non-empty fix_finding_handoff`,
-        );
-      }
-    } else if (
-      handoff !== null &&
-      !(typeof handoff === "string" && handoff.trim().length === 0)
-    ) {
-      failures.push(
-        `${label}: non-confirmed finding must not include a fix_finding_handoff`,
-      );
-    }
+    const error = fixHandoffError(finding);
+    if (error) failures.push(`${label}: ${error}`);
   });
 
   for (const [rankQueue, ranks] of ranksByQueue) {
