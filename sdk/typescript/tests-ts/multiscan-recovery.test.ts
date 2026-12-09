@@ -2032,12 +2032,15 @@ describe("multiscan", () => {
       const expected =
         error === undefined ? ["Repository changed", warning] : [];
       expect(messages).toEqual(expected);
-      expect(summary.warnings?.[0]?.warnings ?? []).toEqual(expected);
+      if (expected.length)
+        expect(summary.warnings).toEqual([
+          { repository: "legacy", warnings: expected },
+        ]);
+      else expect(summary).not.toHaveProperty("warnings");
       expect(summary).toMatchObject({ completed: 1, skipped: skip ? 1 : 0 });
       expect(run).toHaveBeenCalledTimes(skip ? 0 : 1);
       const rows = await results(ledger);
       expect(rows.slice(0, 2)).toEqual([prior, receipt]);
-      expect(summary).not.toHaveProperty("warnings");
       if (skip) expect(rows).toHaveLength(2);
       else expect(rows[2]).toMatchObject({ status: "completed", attempt: 2 });
     },
