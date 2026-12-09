@@ -170,6 +170,9 @@ without a model price. Repeated terminal updates reconcile late observations
 without changing the saved outcome or summing overlapping receipts. Component
 and bulk receipts also keep failed/canceled usage. Legacy receipt status values
 are preserved; their additive `outcome` distinguishes cancellation.
+When component usage is partial, read the observed subtotal from
+`measurement.cost` in `summary.json`. The component omits its top-level `cost`
+when it cannot report a complete estimate.
 Bulk recovery of an already sealed scan copies the saved `usage` object with its
 original source, observation time, coverage, and scope into the receipt without
 creating a new inference attempt or live measurement.

@@ -305,7 +305,11 @@ export async function runComponentScans(
               onMeasurement: (measurement) => {
                 reservation?.record(measurement.cost);
                 receipt.measurement = measurement;
-                if (measurement.cost !== null) receipt.cost = measurement.cost;
+                if (
+                  measurement.coverage === "complete" &&
+                  measurement.cost !== null
+                )
+                  receipt.cost = measurement.cost;
                 else delete receipt.cost;
                 notify(() => options.scanOptions?.onMeasurement?.(measurement));
                 emit({ type: "measurement", value: measurement });

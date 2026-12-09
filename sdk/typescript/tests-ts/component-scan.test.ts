@@ -295,6 +295,39 @@ function uncertain(
   };
 }
 
+test("keeps partial component costs out of receipt totals", async () => {
+  const paths = await fixture();
+  const cost = fakeResult([], "complete", measurement.usage).cost!;
+  const partial = { ...measurement, cost };
+  const complete = {
+    ...partial,
+    coverage: "complete" as const,
+    missingThreadCount: 0,
+  };
+  const summary = await scan(paths, {
+    createSecurity: client(async (repository, options) => {
+      options.onMeasurement?.(complete);
+      if (scope(repository, options) === "shared")
+        return new ScanResult({
+          ...(await completed(repository, options, [])),
+          recordedCost: cost,
+        });
+      options.onMeasurement?.(partial);
+      if (scope(repository, options) === "apps/web")
+        throw new Error("Synthetic component failure");
+      return completed(repository, options, []);
+    }),
+  });
+  const saved = await json(summary.summaryPath!);
+  expect(saved.components).toMatchObject([
+    { status: "completed", measurement: partial },
+    { status: "failed", measurement: partial },
+    { status: "completed", measurement: complete, cost },
+  ]);
+  expect(saved.components[0].cost).toBeUndefined();
+  expect(saved.components[1].cost).toBeUndefined();
+});
+
 test("retains component models and failed usage without a scan event observer", async () => {
   const paths = await fixture();
   git(paths.repository, "init", "-q");
