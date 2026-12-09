@@ -148,8 +148,23 @@ test("matches sealed scan history end to end without merging related findings", 
   await expect(workbench([...inline, "--matches-json-stdin"])).rejects.toThrow(
     "not allowed with argument",
   );
-  await workbench(inline);
-  // Another writer saved this pair while the original matching call was running.
+  // A separate writer saves a match while both the single and batch plans are pending.
+  const { stderr, runCli } = createCliTest(main);
+  expect(
+    await runCli(
+      ["scans", "compare", first.scanId, second.scanId, "--json"],
+      dependencies({
+        currentDirectory: repository,
+        environment,
+        onWorkbench: workbench,
+        async onMatch() {
+          await workbench(inline);
+          return { matches: [], uncertain: [] };
+        },
+      }),
+    ),
+  ).toBe(2);
+  expect(stderr.text()).toContain("already saved");
   await expect(
     saveMatchingBatch(pending, { matches: [], uncertain: [] }, { workbench }),
   ).rejects.toThrow("already saved");

@@ -850,11 +850,13 @@ def compare_scans(
         "SELECT result_json FROM scan_comparisons WHERE before_scan_id = ? AND after_scan_id = ?",
         (before["id"], after["id"]),
     ).fetchone()
-    if cached is None and require_matches:
+    reversed_comparison = None
+    if cached is None and (require_matches or include_matching_inputs):
         reversed_comparison = connection.execute(
             "SELECT 1 FROM scan_comparisons WHERE before_scan_id = ? AND after_scan_id = ?",
             (after["id"], before["id"]),
         ).fetchone()
+    if cached is None and require_matches:
         if reversed_comparison is not None:
             raise SystemExit(
                 "These scans are in the wrong order. Run "
@@ -967,6 +969,9 @@ def compare_scans(
         "repository": before["target_path"],
         "summary": summary,
     }
+    # An explicit comparison can replace a known reverse match.
+    if include_matching_inputs and cached is None and reversed_comparison is None:
+        result["saveIfMissing"] = True
     if matches is not None and matches.get("related"):
         related = _separate_finding_pairs(matches["related"], occurrences, aliases)
         if related:

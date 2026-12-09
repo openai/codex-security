@@ -2928,7 +2928,7 @@ export async function main(
     selection: MatchingCliOptions,
   ): Promise<JsonObject> =>
     runMatching(async (options) => {
-      const { matchingCached, matchingInputs, ...comparison } =
+      const { matchingCached, matchingInputs, saveIfMissing, ...comparison } =
         await dependencies.runWorkbench(
           workbenchArgs("compare-scans", {
             beforeScanId: beforeId,
@@ -2947,6 +2947,7 @@ export async function main(
           beforeScanId: beforeId,
           afterScanId: afterId,
           matchesJsonStdin: true,
+          saveIfMissing: saveIfMissing === true && !selection.force,
         }),
         JSON.stringify(matching),
         options.signal,
