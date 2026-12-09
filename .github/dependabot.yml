@@ -61,6 +61,8 @@ updates:
     directories:
       - /
       - "/.github/actions/*"
+      - /examples/github-actions
+      - /github-action/examples
     schedule:
       interval: cron
       cronjob: "0 9 * * *"

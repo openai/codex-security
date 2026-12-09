@@ -2,43 +2,41 @@ import { Transform, type TransformCallback } from "node:stream";
 import { Decompress } from "fzstd";
 
 /** Streaming decoder for concatenated Zstandard rollouts on supported Node versions. */
-export function createZstdDecompress(): Transform {
-  let decoder: Decompress;
+export function createZstdDecompress() {
   let backpressured = false;
   let pending: TransformCallback | undefined;
-  const stream = new Transform({
-    transform(
-      chunk: Buffer,
-      _encoding: BufferEncoding,
-      callback: TransformCallback,
-    ) {
-      try {
-        backpressured = false;
-        decoder.push(chunk);
-        // Transform's automatic backpressure stops delaying writes after end().
-        // Keep queued compressed chunks pending until the reader asks for more.
-        if (backpressured && !this.destroyed) pending = callback;
-        else callback();
-      } catch (error) {
-        callback(error as Error);
-      }
+  function decode(
+    chunk: Uint8Array,
+    callback: TransformCallback,
+    final = false,
+  ) {
+    backpressured = false;
+    try {
+      decoder.push(chunk, final);
+    } catch (error) {
+      stream.decodeError = error as Error;
+      return callback(stream.decodeError);
+    }
+    // Transform's automatic backpressure stops delaying writes after end().
+    // Keep queued compressed chunks pending until the reader asks for more.
+    if (backpressured && !final && !stream.destroyed) pending = callback;
+    else callback();
+  }
+  const stream: Transform & { decodeError?: Error } = new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      decode(chunk, callback);
     },
-    read(size: number) {
+    read(size) {
       const callback = pending;
       pending = undefined;
       callback?.();
       Transform.prototype._read.call(this, size);
     },
-    flush(callback: TransformCallback) {
-      try {
-        decoder.push(new Uint8Array(), true);
-        callback();
-      } catch (error) {
-        callback(error as Error);
-      }
+    flush(callback) {
+      decode(new Uint8Array(), callback, true);
     },
   });
-  decoder = new Decompress((chunk) => {
+  const decoder = new Decompress((chunk) => {
     if (!stream.push(chunk)) backpressured = true;
   });
   return stream;
