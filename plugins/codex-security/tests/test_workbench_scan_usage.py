@@ -1772,6 +1772,18 @@ def test_replayed_estimate_keeps_the_price_for_the_corrected_cache_breakdown(sca
     assert replay["cost"]["estimatedUsd"] == 0.009
 
 
+def test_price_refresh_sees_cache_updates_in_the_same_retry(scan) -> None:
+    path = scan.write_parent_rollout([_token_event(scan.started_at, 40, 5, cached_input_tokens=0)])
+    original = scan_cost("fixture-model", input_tokens=40, output_tokens=5, usd=0.01)
+    scan.fail("--cost-json", json.dumps(original))
+
+    _append(path, _token_event(scan.started_at, 40, 5, cached_input_tokens=10))
+    corrected = {**original, "cachedInputTokens": 10, "estimatedUsd": 0.008}
+    refreshed = scan.fail("--cost-json", json.dumps(corrected))["scan"]
+    assert refreshed["usage"]["cachedInputTokens"] == 10
+    assert refreshed["cost"] == corrected
+
+
 def test_scan_accounting_failure_does_not_replace_stopped_outcome(
     scan, workbench_api, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:
