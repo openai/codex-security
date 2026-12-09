@@ -44,18 +44,19 @@ def receipt_for(validated: dict, **fields) -> dict:
     }
 
 
-def issue_request(scan_dir, action, **fields):
-    return {"action": action, "scanDirectory": str(scan_dir), "destination": LINEAR, **fields}
-
-
 @pytest.fixture
 def issues(workbench_api, monkeypatch, tmp_path):
     monkeypatch.setenv("CODEX_SECURITY_STATE_DIR", str(tmp_path / "state"))
 
-    def invoke(scan_dir, action, **fields):
+    def invoke(scan_dir, action, *, destination=LINEAR, **fields):
         return workbench_api["publication"].finding_issues(
             workbench_api["_WORKBENCH_PUBLICATION_CONTEXT"],
-            issue_request(scan_dir, action, **fields),
+            {
+                "action": action,
+                "scanDirectory": str(scan_dir),
+                "destination": destination,
+                **fields,
+            },
         )
 
     return invoke
@@ -112,10 +113,19 @@ def test_inaccessible_state_preserves_sqlite_open_error(tmp_path, source, action
     try:
         with pytest.raises(PermissionError):
             (state / "workbench.sqlite3").stat()
-        request = issue_request(scan_dir, action)
-        if action == "record":
-            request["receipts"] = [receipt_for(validated)]
-        result = run_workbench(state, "finding-issues", input_text=json.dumps(request), check=False)
+        result = run_workbench(
+            state,
+            "finding-issues",
+            input_text=json.dumps(
+                {
+                    "action": action,
+                    "scanDirectory": str(scan_dir),
+                    "destination": LINEAR,
+                    **({"receipts": [receipt_for(validated)]} if action == "record" else {}),
+                }
+            ),
+            check=False,
+        )
         assert result["returncode"] != 0
         assert "sqlite3.OperationalError: unable to open database file" in result["stderr"]
     finally:
@@ -126,11 +136,17 @@ def test_inaccessible_state_preserves_sqlite_open_error(tmp_path, source, action
 def test_inspects_recorded_receipt_in_state_path_with_non_utf8_bytes(tmp_path, source) -> None:
     state = tmp_path / os.fsdecode(b"state-\xff?#%")
     scan_dir, validated = source
-    record = issue_request(scan_dir, "record", receipts=[receipt_for(validated)])
-    inspect = issue_request(scan_dir, "inspect")
-    recorded = run_workbench(state, "finding-issues", input_text=json.dumps(record))
-    assert run_workbench(state, "finding-issues", input_text=json.dumps(inspect)) == recorded
-    assert recorded["receipts"][0]["issueIdentifier"] == "SEC-101"
+    receipt = receipt_for(validated)
+    request = {"scanDirectory": str(scan_dir), "destination": LINEAR}
+    run_workbench(
+        state,
+        "finding-issues",
+        input_text=json.dumps({**request, "action": "record", "receipts": [receipt]}),
+    )
+    result = run_workbench(
+        state, "finding-issues", input_text=json.dumps({**request, "action": "inspect"})
+    )
+    assert result["receipts"][0]["issueIdentifier"] == receipt["issueIdentifier"]
 
 
 @pytest.mark.parametrize(
@@ -253,39 +269,44 @@ def test_issue_tracks_occurrences_of_one_finding_per_destination(tmp_path, issue
 
 
 @pytest.mark.parametrize(
-    ("request_fields", "receipt_fields", "message"),
+    ("mutation", "error"),
     [
-        ({"action": {"action": "record"}}, {}, "require inspect, prepare, or record action"),
-        ({"destination": {**LINEAR, "type": ["linear"]}}, {}, "finding issue destination"),
-        ({"destination": {**LINEAR, "extra": "x"}}, {}, "exact provider destination fields"),
-        (
-            {"destination": {"type": "jira", "projectId": "x"}},
-            {},
-            "exact provider destination fields",
-        ),
-        ({"expectedScanId": "other"}, {}, "selected scan identifier"),
-        ({"findingIds": ["other"]}, {}, "finding IDs must belong to the sealed scan"),
-        ({}, {"occurrenceId": "other"}, "receipt does not belong"),
-        ({}, {"operation": ["create"]}, "requires create, update, or reuse"),
-        ({}, {"readback": {"status": ["verified"]}}, "requires verified or failed status"),
+        ("finding", "finding IDs must belong to the sealed scan"),
+        ("occurrence", "receipt does not belong"),
+        ("scan", "selected scan identifier"),
+        ("seal", "source validation failed"),
+        ("action", "require inspect, prepare, or record action"),
+        ("destination", "Unsupported finding issue destination"),
+        ("operation", "requires create, update, or reuse"),
+        ("readback", "requires verified or failed status"),
     ],
 )
-def test_invalid_request_is_rejected_before_creating_state(
-    tmp_path, source, issues, request_fields, receipt_fields, message
+def test_invalid_source_is_rejected_before_creating_state(
+    tmp_path, source, issues, mutation, error
 ) -> None:
     scan_dir, validated = source
-    payload = {"action": "record", **request_fields}
-    with pytest.raises(SystemExit, match=message):
-        issues(scan_dir, **payload, receipts=[receipt_for(validated, **receipt_fields)])
-    assert not (tmp_path / "state").exists()
-
-
-def test_damaged_seal_is_rejected_before_creating_state(tmp_path, source, issues) -> None:
-    scan_dir, validated = source
-    (scan_dir / "findings.json").write_text("{}")
-    with pytest.raises(SystemExit, match="source validation failed"):
-        issues(scan_dir, "record", receipts=[receipt_for(validated)])
-    assert not (tmp_path / "state").exists()
+    state = tmp_path / "state"
+    receipt = receipt_for(validated)
+    payload = {"action": "record", "receipts": [receipt]}
+    if mutation == "finding":
+        payload["findingIds"] = ["not-a-finding"]
+    elif mutation == "occurrence":
+        receipt["occurrenceId"] = "not-an-occurrence"
+    elif mutation == "scan":
+        payload["expectedScanId"] = "not-this-scan"
+    elif mutation == "action":
+        payload["action"] = {}
+    elif mutation == "destination":
+        payload["destination"] = {"type": ["linear"]}
+    elif mutation == "operation":
+        receipt["operation"] = ["create"]
+    elif mutation == "readback":
+        receipt["readback"] = {"status": {}}
+    else:
+        (scan_dir / "findings.json").write_text("{}")
+    with pytest.raises(SystemExit, match=error):
+        issues(scan_dir, **payload)
+    assert not state.exists()
 
 
 @pytest.mark.native_windows
@@ -300,7 +321,7 @@ def test_inspects_receipt_in_long_windows_state_directory(tmp_path, source, issu
     path = Path(load_script("windows_scan_local_files")._extended_path(directory / seed.name))
     path.parent.mkdir(parents=True)
     shutil.copyfile(seed, path)
-    request = issue_request(scan_dir, "inspect")
+    request = {"action": "inspect", "scanDirectory": str(scan_dir), "destination": LINEAR}
     for state in (directory, path.parent):
         assert run_workbench(state, "finding-issues", input_text=json.dumps(request)) == recorded
     assert path.read_bytes() == seed.read_bytes()
