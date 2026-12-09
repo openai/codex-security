@@ -17,6 +17,7 @@ const truncated =
 test("SastBench accepts plain JSON or complete line-delimited blocks after malformed blocks", () => {
   for (const output of [
     json,
+    answer({ ...finding, evidence: [] }),
     fenced.replaceAll("\n", "\r\n"),
     "```typescript\n{}\n```\n" + fenced.replace("```json", "```"),
     truncated + "\n```\n" + fenced,
@@ -56,6 +57,10 @@ test("the assertion and counters require the selected verdict to match the schem
   for (const output of [
     answer({ ...finding, evidence: undefined }),
     answer({ ...finding, evidence: [42] }),
+    answer({ ...finding, evidence: ["Example", " \t\n"] }),
+    answer({ ...finding, counterevidence: [""] }),
+    answer({ ...finding, proof_gaps: [" "] }),
+    answer({ ...finding, reachable_path: ["\t"] }),
     answer({ ...finding, boundary_assessment: {} }),
     answer({ ...finding, proof_gaps: undefined }),
     "```json\n" + answer({ ...finding, evidence: null }) + "\n```\n" + fenced,
