@@ -705,12 +705,13 @@ def list_unmatched_scan_pairs(
             continue
         available.append(scan)
 
-    saved_pairs = {
-        frozenset((row["before_scan_id"], row["after_scan_id"]))
-        for row in connection.execute("SELECT before_scan_id, after_scan_id FROM scan_comparisons")
-    }
     if focus_scan_id is not None and focus_scan_id not in scan_ids:
         raise SystemExit("The scan to match is not a completed scan in this repository.")
+    saved_pairs = set()
+    if not args.force and len(available) > 1:
+        saved_pairs = _saved_scan_pairs(
+            connection, {scan["id"] for scan in available}, focus_scan_id
+        )
     batches = []
     skipped = 0
     matching_findings: dict[str, list[dict[str, Any]]] = {}
@@ -728,7 +729,7 @@ def list_unmatched_scan_pairs(
         previous = [
             before
             for before in candidates
-            if args.force or frozenset((before["id"], after["id"])) not in saved_pairs
+            if frozenset((before["id"], after["id"])) not in saved_pairs
         ]
         skipped += len(candidates) - len(previous)
         if not previous:
@@ -768,6 +769,30 @@ def list_unmatched_scan_pairs(
         "scanCount": len(selected),
         "skippedPairs": skipped,
         "unavailableScans": len(selected) - len(available),
+    }
+
+
+def _saved_scan_pairs(
+    connection: sqlite3.Connection, scan_ids: set[str], focus_scan_id: str | None
+) -> set[frozenset[str]]:
+    # Explicit comparisons can have been saved in either direction.
+    if focus_scan_id is not None:
+        rows = connection.execute(
+            "SELECT before_scan_id, after_scan_id FROM scan_comparisons "
+            "WHERE before_scan_id = ? OR after_scan_id = ?",
+            (focus_scan_id, focus_scan_id),
+        )
+    else:
+        rows = _rows_for_ids(
+            connection,
+            "SELECT before_scan_id, after_scan_id FROM scan_comparisons "
+            "WHERE before_scan_id IN (SELECT value FROM json_each(?))",
+            scan_ids,
+        )
+    return {
+        frozenset((before, after))
+        for before, after in rows
+        if before in scan_ids and after in scan_ids
     }
 
 
