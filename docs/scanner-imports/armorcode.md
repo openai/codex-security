@@ -34,18 +34,16 @@ ArmorCode and add `--source-repository-url URL` to the command. The import
 checks declared repository URLs against the checkout's configured remotes.
 A conflicting repository in the report causes the import to fail.
 
-The import keeps the complete source record and maps severity, description,
-mitigation, CVE identifiers, file path, line number, and last update time.
-The scanner's `url` takes priority. If it is missing or null, the import
-validates ArmorCode's `findingUrl` as the primary link. If `url` is empty or
-contains only whitespace, the import uses a valid `findingUrl` or keeps the
-finding without a link.
-
-Findings whose `scanType` contains `SAST` also expose their source status,
-scanner origin and verdict, rule IDs, CWE IDs, and mitigation as typed SAST
-details. A record's `sourceRepositoryUrl`, `repositoryUrl`, or repository URL
-is projected when present. Unknown severities are retained as `unknown`.
-The local assessment starts as `not_assessed`.
+The import preserves the complete source record as evidence. It maps severity,
+description, mitigation, finding URLs, CVE identifiers, file path and line
+number, and the last-updated timestamp when present. The evidence URL uses the
+source scanner's `url` when present. For an empty or whitespace-only `url`,
+the import uses a valid ArmorCode `findingUrl` or keeps the finding without a link.
+Findings whose `scanType` contains `SAST` also expose
+their source status, scanner origin and verdict, rule IDs, CWE IDs, and
+mitigation as typed SAST details. A record's `sourceRepositoryUrl`,
+`repositoryUrl`, or repository URL is projected when present. Unknown severities
+are retained as `unknown`. The local assessment starts as `not_assessed`.
 Repeated IDs in a single input are excluded as ambiguous. Repeat imports with
 the same provider, source key and finding ID update the existing observation.
 
