@@ -11,6 +11,8 @@ from collections.abc import Iterator
 from itertools import chain
 from typing import Any
 
+from review_state import deferred_review_count
+
 SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "informational": 4}
 CONFIDENCE_ORDER = {"high": 0, "medium": 1, "low": 2}
 REPORTABLE_SEVERITIES = {"critical", "high", "medium", "low"}
@@ -36,6 +38,17 @@ WWW_LINK_RE = r"(?<![^\s*_~(])(?i:www)\.[^\s<>]+"
 
 class ReportProjectionError(ValueError):
     """Raised when a canonical scan cannot be projected into a valid report."""
+
+
+def _has_identity_text(value: Any) -> bool:
+    # Match JavaScript String.trim when selecting optional identity metadata.
+    return isinstance(value, str) and bool(
+        value.strip(
+            "\u0009\u000a\u000b\u000c\u000d\u0020\u00a0\u1680"
+            "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+            "\u2028\u2029\u202f\u205f\u3000\ufeff"
+        )
+    )
 
 
 def markdown_threat_model_content(model: dict[str, Any]) -> str | None:
@@ -108,6 +121,12 @@ def _cell(value: Any) -> str:
     return _text(value, "none").replace("|", "\\|").replace("\n", "<br>")
 
 
+def explicit_candidate_id_values(finding: dict[str, Any]) -> Iterator[Any]:
+    for field in ("provenance", "extensions"):
+        if isinstance(metadata := finding.get(field), dict):
+            yield metadata.get("candidateId")
+
+
 def _deep_report_id(finding: dict[str, Any]) -> str:
     extensions = finding.get("extensions")
     if isinstance(extensions, dict):
@@ -130,13 +149,22 @@ def _deep_report_id(finding: dict[str, Any]) -> str:
     )
 
 
-def _deep_candidate_id(finding: dict[str, Any]) -> str:
-    extensions = finding.get("extensions")
-    if isinstance(extensions, dict):
-        candidate_id = extensions.get("candidateId")
-        if isinstance(candidate_id, str) and candidate_id.strip():
-            return candidate_id
-    return _deep_report_id(finding)
+def _deep_candidate_key(finding: dict[str, Any]) -> str | tuple[str | None, str]:
+    candidate = next(filter(_has_identity_text, explicit_candidate_id_values(finding)), None)
+    if candidate is None:
+        return _deep_report_id(finding)
+    provenance = finding.get("provenance")
+    if not isinstance(provenance, dict):
+        return None, candidate
+    # The reducer keeps the first worker:index source as its representative.
+    sources = provenance.get("sourceFindingIds") or provenance.get("sourceFindings")
+    if isinstance(sources, list) and sources:
+        first = sources[0]
+        source = first.get("id") if isinstance(first, dict) else first
+        if isinstance(source, str) and (match := re.fullmatch(r"(.+):[0-9]+", source)):
+            return match[1], candidate
+    owner = provenance.get("workerId")
+    return owner if _has_identity_text(owner) else None, candidate
 
 
 def _has_deep_child_metadata(finding: dict[str, Any]) -> bool:
@@ -774,6 +802,14 @@ def _has_distinct_model(reviews: object, canonical: dict[str, Any]) -> bool:
     )
 
 
+def deferred_review_note(
+    scan: dict[str, Any], coverage: dict[str, Any] | None = None
+) -> str | None:
+    """Pass coverage only for exports that do not list individual legacy items."""
+    count = deferred_review_count(scan, coverage or {})
+    return f"Deferred review items: {count}" if count else None
+
+
 def build_report_markdown(
     manifest: dict[str, Any], findings_document: dict[str, Any], coverage: dict[str, Any]
 ) -> str:
@@ -815,16 +851,16 @@ def build_report_markdown(
             + ", ".join(duplicate_writeup_paths)
         )
     deep_presentation = uses_deep_presentation(coverage, findings)
-    deep_finding_groups: dict[str, list[tuple[int, dict[str, Any], str | None]]] = {}
+    deep_finding_groups: dict[
+        str | tuple[str | None, str], list[tuple[int, dict[str, Any], str | None]]
+    ] = {}
     if deep_presentation:
         for entry in numbered_findings:
             _, finding, _ = entry
-            deep_finding_groups.setdefault(_deep_candidate_id(finding), []).append(entry)
+            deep_finding_groups.setdefault(_deep_candidate_key(finding), []).append(entry)
     hardening_portfolio_path = _hardening_portfolio_path(scan)
     include_paths = coverage.get("includePaths", scope.get("includePaths", []))
     exclude_paths = coverage.get("excludePaths", scope.get("excludePaths", []))
-    limitations = _strings(scope.get("limitations"))
-    explicit_exclusions = coverage.get("explicitExclusions", [])
     lines = [
         f"# Security Review: {_text(target['displayName'], 'Unknown target')}",
         "",
@@ -840,18 +876,21 @@ def build_report_markdown(
         f"- Included paths: {_path_list(include_paths)}",
         f"- Excluded paths: {_path_list(exclude_paths)}",
     ]
+    if note := deferred_review_note(scan):
+        lines.append(f"- {note}")
     artifacts_reviewed = _strings(scope.get("artifactsReviewed"))
     if artifacts_reviewed:
         lines.extend(["- Artifacts reviewed: " + ", ".join(artifacts_reviewed)])
     context = _text(scope.get("context"), "")
     if context:
         lines.extend([f"- Scan context: {context}"])
-    for exclusion in explicit_exclusions:
+    limitations = _strings(scope.get("limitations"))
+    for exclusion in coverage.get("explicitExclusions", []):
         if isinstance(exclusion, dict):
-            limitations.append(
-                f"Excluded {_text(exclusion.get('pattern'), 'unspecified')}: "
-                f"{_text(exclusion.get('reason'), 'reason not recorded')}"
-            )
+            pattern = exclusion.get("pattern")
+            label = _path_text(pattern) if isinstance(pattern, str) and pattern else "unspecified"
+            reason = _text(exclusion.get("reason"), "reason not recorded")
+            limitations.append(f"Excluded {label}: {reason}")
     lines.extend(_bullet_section("Limitations and exclusions:", limitations))
     summary_count_lines = (
         [

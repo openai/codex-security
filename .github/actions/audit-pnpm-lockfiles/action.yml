@@ -2,13 +2,13 @@ name: Audit pnpm lockfiles
 description: Check selected dependency trees locally against the vulnerability database.
 inputs:
   targets:
-    description: Space-separated inventories to audit (mcp, evals, tokenizer).
+    description: Space-separated inventories to audit (mcp, evals, mutation, tokenizer).
     required: true
 runs:
   using: composite
   steps:
     - name: Install Trivy
-      uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+      uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
       with:
         tool: trivy@0.76.1
     - name: Check for high and critical vulnerabilities
@@ -23,6 +23,7 @@ runs:
           case "$target" in
             mcp) pnpm --dir plugins/codex-security/mcp-app sbom --prod --lockfile-only --sbom-format cyclonedx > "$sbom" ;;
             evals) pnpm --dir evals/triage-finding sbom --lockfile-only --sbom-format cyclonedx > "$sbom" ;;
+            mutation) pnpm --dir sdk/mutation sbom --lockfile-only --sbom-format cyclonedx > "$sbom" ;;
             tokenizer)
               pnpm --dir sdk/typescript exec node scripts/build-embedding-tokenizer.mjs
               sbom="sdk/typescript/dist/server/embedding-tokenizer.cdx.json"

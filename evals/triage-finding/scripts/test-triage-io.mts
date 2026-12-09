@@ -60,6 +60,10 @@ test("the benchmark label constrains the configured verdict even when the answer
     grade("negative", "confirmed, not_actionable"),
     /must be not_actionable/,
   );
+  rejects(
+    grade("positive", "confirmed", result({ input_id: "input" })),
+    /expected verdict confirmed/,
+  );
   const fixed = finding("input", "not_actionable", null);
   assert.equal(grade("negative", "not_actionable", result(fixed)).pass, true);
   assert.throws(
