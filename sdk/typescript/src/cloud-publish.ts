@@ -218,7 +218,9 @@ async function publishCloudPayload(
           ? "The signed-in account is not authorized to publish to Cloud."
           : response.status === 404
             ? "Cloud publication is not available for this account or deployment."
-            : "The request was not retried.";
+            : response.status >= 500
+              ? "The request was not retried. Check whether it was accepted before submitting again."
+              : "The request was not retried.";
     throw new CodexSecurityError(
       `Cloud publication failed (HTTP ${response.status}). ${detail}`,
     );
