@@ -506,20 +506,26 @@ async function deduplicateFindings(
       ? "Cross-component matching was canceled."
       : errorMessage(failure);
   }
-  const remainSeparate = ({
-    beforeOccurrenceId,
-    afterOccurrenceId,
-  }: ScanComparisonResult["uncertain"][number]): boolean =>
-    !findings.some(
-      ({ sources }) =>
-        sources.some(
-          ({ occurrenceId }) => occurrenceId === beforeOccurrenceId,
-        ) &&
-        sources.some(({ occurrenceId }) => occurrenceId === afterOccurrenceId),
-    );
-  matching.uncertain = matching.uncertain.filter(remainSeparate);
-  if (matching.related !== undefined) {
-    matching.related = matching.related.filter(remainSeparate);
+  if (matching.uncertain.length || matching.related?.length) {
+    // Later matches can connect earlier pairs transitively. Only merged
+    // groups can contain both sides of a comparison.
+    const merged = new Map<string, CombinedFinding>();
+    for (const group of findings) {
+      if (group.sources.length < 2) continue;
+      for (const { occurrenceId } of group.sources)
+        merged.set(occurrenceId, group);
+    }
+    const remainSeparate = ({
+      beforeOccurrenceId,
+      afterOccurrenceId,
+    }: ScanComparisonResult["uncertain"][number]): boolean => {
+      const group = merged.get(beforeOccurrenceId);
+      return group === undefined || group !== merged.get(afterOccurrenceId);
+    };
+    matching.uncertain = matching.uncertain.filter(remainSeparate);
+    if (matching.related !== undefined) {
+      matching.related = matching.related.filter(remainSeparate);
+    }
   }
   return { findings, ...matching, ...(error === undefined ? {} : { error }) };
 }
