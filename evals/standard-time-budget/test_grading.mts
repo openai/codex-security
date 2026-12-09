@@ -309,6 +309,19 @@ test("one finding covering two cases needs review even with full recall", () => 
     { findingIndex: 0, caseIds: ["unguarded", "second"] },
   ]);
 
+  const partial = gradeResult(
+    { findings: [{ ...grounded, locations: [primary, other] }] },
+    fixture,
+  );
+  assert.deepEqual(partial.matchedIds, ["unguarded"]);
+  assert.deepEqual(partial.multiCaseFindings, []);
+  assert.deepEqual(
+    partial.evidenceErrors.map((error) => error.caseId),
+    ["second"],
+  );
+  assert.equal(partial.needsAdjudication, true);
+  assert.equal(partial.passed, false);
+
   const separate = gradeResult(
     {
       findings: [

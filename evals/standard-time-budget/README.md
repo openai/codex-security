@@ -128,10 +128,10 @@ recall, but the grader withholds an automatic pass. Have a reviewer decide wheth
 the finding combines distinct issues or identifies a single shared cause.
 
 Safe-control overlaps, unmatched findings, and citation errors are separate
-signals; overlaps and unmatched findings require adjudication, not automatic
-false-positive labels. Free-text location roles can flag benign context
-citations. Preserve raw scores and record adjudication separately: source
-matching is a heuristic, not independent exploit validation.
+signals. Review all three before labeling false positives. A finding can support
+one case and lack evidence for another. Free-text location roles can flag
+benign context citations. Preserve raw scores and record adjudication separately.
+Source matching is a heuristic, not independent exploit validation.
 
 Each attempt's top-level `usage` includes delegated
 workers, even when completion or grading fails. Missing usage stays unknown,
