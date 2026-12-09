@@ -120,8 +120,12 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     latest_coverage: dict[str, Any] | None = None
     rate_limits: dict[str, dict[str, Any]] = {}
     for observation in observations:
-        if isinstance(observation.get("cost"), dict):
-            merged["cost"] = observation["cost"]
+        estimate = observation.get("cost")
+        # A retry may replay an older subtotal. Allow repricing the same token count.
+        if isinstance(estimate, dict) and (
+            "cost" not in merged or _priced_tokens(estimate) >= _priced_tokens(merged["cost"])
+        ):
+            merged["cost"] = estimate
         usage = observation.get("usage")
         if not isinstance(usage, dict):
             continue
@@ -169,7 +173,7 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     ):
         warnings = set(usage.get("warnings", []))
         warnings.discard(cost_warning)
-        if usage["totalTokens"] > cost["inputTokens"] + cost["outputTokens"]:
+        if usage["totalTokens"] > _priced_tokens(cost):
             warnings.add(cost_warning)
         if warnings != set(usage.get("warnings", [])):
             updated = {**usage}
@@ -231,6 +235,10 @@ def _merge_usage_coverage(previous: dict[str, Any], observed: dict[str, Any]) ->
         # collector has resolved. Retain that uncertainty across future merges.
         merged.pop("coverageScope", None)
     return merged
+
+
+def _priced_tokens(cost: Mapping[str, Any]) -> int:
+    return cost["inputTokens"] + cost["outputTokens"]
 
 
 def _token_quality(usage: Mapping[str, Any]) -> tuple[int, bool]:

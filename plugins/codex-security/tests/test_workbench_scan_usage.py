@@ -1739,6 +1739,17 @@ def test_failed_scan_reconciles_runtime_subtotals_without_double_counting(scan) 
     assert reconciled["usage"]["coverage"] == "complete"
     assert "cost_estimate_covers_earlier_usage" not in reconciled["usage"].get("warnings", [])
 
+    # A delayed copy of the original receipt can arrive after the price refresh.
+    replay = scan.fail("--cost-json", json.dumps({"usage": runtime, "cost": cost}))["scan"]
+    assert replay["cost"] == refreshed_cost
+    assert replay["usage"]["totalTokens"] == 58
+    assert replay["usage"]["coverage"] == "complete"
+    assert "cost_estimate_covers_earlier_usage" not in replay["usage"].get("warnings", [])
+    assert replay["failureMessage"] == failed["failureMessage"]
+
+    corrected = {**refreshed_cost, "estimatedUsd": 0.009}
+    assert scan.fail("--cost-json", json.dumps(corrected))["scan"]["cost"] == corrected
+
 
 def test_scan_accounting_failure_does_not_replace_stopped_outcome(
     scan, workbench_api, monkeypatch: pytest.MonkeyPatch, capsys
