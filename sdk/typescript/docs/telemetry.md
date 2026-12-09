@@ -85,6 +85,12 @@ Resuming a saved scan keeps its operation ID but creates a new attempt ID.
 resumed cumulative receipts. The supplied summary takes the maximum observed cost
 per usage scope. Separate retry scans have separate scopes.
 
+`observedTokens` sums the largest valid input plus output token count in
+each usage scope, including partial measurements. Cached input and reasoning
+tokens are already included. `totalTokens` is `null` if there is no new work
+or any new attempt lacks complete token counts. Missing prices do not hide
+known usage. Both fields are `null` if the sum exceeds the safe integer range.
+
 Use `totalEstimatedCostUsd` for the estimated total. It is `null` if there is no
 new work or any non-reused attempt lacks complete usage or a price. A failed or
 canceled attempt with a complete estimate still counts. `observedCostUsd` is the

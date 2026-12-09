@@ -14,6 +14,10 @@ import {
   requireSecureOutputAncestry,
 } from "./runtime.js";
 import { gitProtectionRoots } from "./targets.js";
+import {
+  isSafeNonNegativeInteger,
+  normalizeTokenUsage,
+} from "./token-usage.js";
 import { VERSION } from "./version.js";
 
 export type OperationOutcome =
@@ -386,6 +390,8 @@ export function summarizeOperationTelemetry(
   let observedCostUsd = 0;
   let pricedAttempts = 0;
   let reusedAttempts = 0;
+  let measuredAttempts = 0;
+  const tokensByScope = new Map<string, number>();
   const costsByScope = new Map<string, number>();
   for (const event of attempts.values()) {
     operations.set(
@@ -400,6 +406,21 @@ export function summarizeOperationTelemetry(
       continue;
     }
     usageCoverage[event.measurement?.coverage ?? "unavailable"]++;
+    const usage = event.measurement?.usage;
+    if (
+      usage &&
+      isSafeNonNegativeInteger(usage.total_tokens) &&
+      normalizeTokenUsage({ ...usage })?.total_tokens === usage.total_tokens
+    ) {
+      tokensByScope.set(
+        event.usageScopeId,
+        Math.max(
+          tokensByScope.get(event.usageScopeId) ?? 0,
+          usage.total_tokens,
+        ),
+      );
+      measuredAttempts++;
+    }
     const estimate = event.measurement?.cost?.estimatedUsd;
     if (estimate !== undefined && Number.isFinite(estimate)) {
       costsByScope.set(
@@ -409,6 +430,8 @@ export function summarizeOperationTelemetry(
       pricedAttempts++;
     }
   }
+  let observedTokens = 0;
+  for (const tokens of tokensByScope.values()) observedTokens += tokens;
   for (const cost of costsByScope.values()) observedCostUsd += cost;
   return {
     operations: operations.size,
@@ -417,6 +440,16 @@ export function summarizeOperationTelemetry(
     outcomes,
     usageCoverage,
     durationMs,
+    observedTokens: Number.isSafeInteger(observedTokens)
+      ? observedTokens
+      : null,
+    totalTokens:
+      measuredAttempts > 0 &&
+      measuredAttempts === attempts.size - reusedAttempts &&
+      usageCoverage.complete === measuredAttempts &&
+      Number.isSafeInteger(observedTokens)
+        ? observedTokens
+        : null,
     observedCostUsd,
     totalEstimatedCostUsd:
       pricedAttempts > 0 &&

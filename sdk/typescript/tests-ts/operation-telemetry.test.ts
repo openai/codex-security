@@ -538,16 +538,19 @@ test("counts cumulative resume costs, retries, cached results and interrupted ca
     pricedAttempts: 0,
     observedCostUsd: 0,
     totalEstimatedCostUsd: null,
+    observedTokens: 0,
+    totalTokens: null,
   });
   expect(summarizeOperationTelemetry([...priced, cachedPrice])).toMatchObject({
     pricedAttempts: 1,
     totalEstimatedCostUsd: 3,
+    observedTokens: 3,
+    totalTokens: 3,
   });
   const terminal = priced.find((event) => event.type === "attempt_finished")!;
   expect(
-    summarizeOperationTelemetry([{ ...terminal, measurement: measurement(0) }])
-      .totalEstimatedCostUsd,
-  ).toBe(0);
+    summarizeOperationTelemetry([{ ...terminal, measurement: measurement(0) }]),
+  ).toMatchObject({ totalEstimatedCostUsd: 0, totalTokens: 0 });
   expect(
     summarizeOperationTelemetry([
       { ...terminal, measurement: { ...measurement(3), coverage: "partial" } },
@@ -563,7 +566,31 @@ test("counts cumulative resume costs, retries, cached results and interrupted ca
   expect(summarizeOperationTelemetry([terminal, unpriced])).toMatchObject({
     observedCostUsd: 3,
     totalEstimatedCostUsd: null,
+    observedTokens: 8,
+    totalTokens: 8,
   });
+  const partial = {
+    ...unpriced,
+    outcome: "failed" as const,
+    measurement: { ...unpriced.measurement, coverage: "partial" as const },
+  };
+  expect(summarizeOperationTelemetry([terminal, partial])).toMatchObject({
+    observedTokens: 8,
+    totalTokens: null,
+  });
+  expect(
+    summarizeOperationTelemetry([
+      terminal,
+      { ...unpriced, measurement: measurement(Number.MAX_SAFE_INTEGER) },
+    ]),
+  ).toMatchObject({ observedTokens: null, totalTokens: null });
+  for (const usage of [null, { ...measurement(3).usage, total_tokens: 4 }]) {
+    expect(
+      summarizeOperationTelemetry([
+        { ...terminal, measurement: { ...measurement(3), usage } },
+      ]),
+    ).toMatchObject({ observedTokens: 0, totalTokens: null });
+  }
   for (const receipts of [events, [...events].reverse()]) {
     expect(summarizeOperationTelemetry(receipts.concat(events))).toMatchObject({
       attempts: 5,
@@ -575,6 +602,8 @@ test("counts cumulative resume costs, retries, cached results and interrupted ca
       usageCoverage: { complete: 2, partial: 1, unavailable: 1 },
       pricedAttempts: 3,
       observedCostUsd: 18,
+      observedTokens: 18,
+      totalTokens: null,
       totalEstimatedCostUsd: null,
     });
   }
