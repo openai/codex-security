@@ -1,6 +1,11 @@
 import { expect, test } from "bun:test";
 import { PassThrough, Writable } from "node:stream";
-import { dependencyCoordinatorPermissionsMatch } from "../src/exploitability/analyzers/repository/coordinator.js";
+import type { ScanTokenUsage } from "../src/cost-model.js";
+import {
+  createDependencyCoordinatorSession,
+  type DependencyCoordinatorRecovery,
+  dependencyCoordinatorPermissionsMatch,
+} from "../src/exploitability/analyzers/repository/coordinator.js";
 import { readSkillCommandOutput } from "../src/cli.js";
 import type { JsonObject } from "../src/config.js";
 import {
@@ -235,4 +240,44 @@ test("native permission table merging cannot silently widen linked evidence sess
   const filesystem = { ...profile.filesystem, "/tmp": "write" };
   expect(matches({ ...profile, filesystem })).toBe(false);
   expect(dependencyCoordinatorPermissionsMatch(config, [])).toBe(false);
+});
+
+test("coordinator recovery ignores lower cache writes at unchanged totals", () => {
+  const deltas: ScanTokenUsage[] = [];
+  const recovery: DependencyCoordinatorRecovery = {
+    sent: true,
+    terminalError: false,
+    parents: new Map(),
+    pendingWrites: new Set(),
+    usage: new Map(),
+  };
+  const session = createDependencyCoordinatorSession(
+    { async item() {}, usage: (value) => deltas.push(value) },
+    () => {},
+    recovery,
+  );
+  session.register("root");
+  function update(
+    inputTokens: number,
+    outputTokens: number,
+    cacheWriteInputTokens?: number,
+  ) {
+    session.receive({
+      method: "thread/tokenUsage/updated",
+      params: {
+        threadId: "root",
+        tokenUsage: {
+          total: { inputTokens, outputTokens, cacheWriteInputTokens },
+        },
+      },
+    });
+  }
+
+  update(15, 4, 8);
+  update(15, 4);
+  update(15, 4, 5);
+  update(16, 5, 8);
+  session.close();
+
+  expect(deltas.map((delta) => delta.total_tokens)).toEqual([19, 2]);
 });

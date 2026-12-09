@@ -356,6 +356,9 @@ test("a required check can block a pending verdict without saving a checkpoint",
 });
 
 const flagged = "Request flagged for possible cybersecurity risk.";
+const bioMessage = "This content was flagged for possible biological risk.";
+const contentMessage = "The input was rejected by the content policy.";
+const compactMessage = `Error running remote compact task:   ${contentMessage}  `;
 const refusal = "I’m sorry, but I can’t assist with your request.";
 const blocked = "Request blocked.";
 const policyText = "Request rejection due to cyber_policy.";
@@ -372,6 +375,10 @@ test.each([
   ["request wording", failedRequest(policyText), policyText],
   ["turn code", failedTurn(blocked, "cyberPolicy"), blocked],
   ["turn wording", failedTurn(flagged, "other"), flagged],
+  ["biological policy code", failedTurn(blocked, "bioPolicy"), blocked],
+  ["legacy biological policy", failedTurn(bioMessage, "other"), bioMessage],
+  ["content policy", failedTurn(contentMessage, "other"), contentMessage],
+  ["remote compaction", failedTurn(compactMessage, "other"), compactMessage],
   ["assistant response", { turns: [[response(refusal), completed]] }, refusal],
   [
     "required check",
@@ -446,7 +453,10 @@ test.each([
     "usageLimitExceeded",
     failedTurn("Rate limit exceeded", "usageLimitExceeded"),
   ],
-  ["rateLimitExceeded", failedTurn("Rate limit reached", "rateLimitExceeded")],
+  [
+    "rateLimitExceeded",
+    failedTurn("Too many requests for cyber_policy.", "rateLimitExceeded"),
+  ],
   [
     "policyCapacityUnavailable",
     failedTurn(flagged, "policyCapacityUnavailable"),
@@ -455,10 +465,7 @@ test.each([
     "serverOverloaded",
     failedTurn("Selected model is at capacity.", "serverOverloaded"),
   ],
-  [
-    "internalServerError",
-    failedTurn("Internal server error", "internalServerError"),
-  ],
+  ["internalServerError", failedTurn(contentMessage, "internalServerError")],
   ["HTTP 408", failedTurn(flagged, httpStatus(408))],
   ["HTTP 429", failedRequest(flagged, httpStatus(429))],
   ["HTTP 500", failedTurn(flagged, httpStatus(500))],
@@ -979,6 +986,7 @@ test.each([
   "Request blocked by a safety policy violation.",
   "Safety policy violation",
   "Content policy refusal",
+  "Error running remote compact task: Content policy violation",
   "The review has been blocked under the safety policy.",
   "This request was refused under the safety policy",
   "Request flagged for potentially high-risk cyber activity.",
@@ -1021,6 +1029,7 @@ test.each([
   "Safety policy: request refused as the upstream service is unavailable.",
   "Failed to contact safety policy: request refused by upstream with 503",
   "Connection refused while fetching content-policy.ts",
+  "Command failed: " + contentMessage,
   "Artifact upload failed due to content policy violation",
   "Artifact upload failed due to safety policy violation",
   "Content policy refusal report upload failed",

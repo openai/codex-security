@@ -89,7 +89,11 @@ function scorePair(pair: DeliveryPair, deadlineMs: number) {
 
 type Score = ReturnType<typeof scorePair>;
 
-function summarizeArm(scores: Score[], key: "baseline" | "candidate") {
+function summarizeArm(
+  scores: Score[],
+  key: "baseline" | "candidate",
+  deadlineMs: number,
+) {
   let delivered = 0;
   let confirmed = 0;
   let reviewMinutes = 0;
@@ -97,6 +101,8 @@ function summarizeArm(scores: Score[], key: "baseline" | "candidate") {
   let withConfirmation = 0;
   let completionMs = 0;
   let completed = 0;
+  let firstWaitMs = 0;
+  let completionWaitMs = 0;
   let knownCostUsd = 0;
   let attempts = 0;
   let missingCosts = 0;
@@ -110,6 +116,8 @@ function summarizeArm(scores: Score[], key: "baseline" | "candidate") {
       withConfirmation++;
     }
     const arm = score.pair[key];
+    firstWaitMs += result.firstMs ?? deadlineMs;
+    completionWaitMs += Math.min(arm.completedMs ?? deadlineMs, deadlineMs);
     if (arm.completedMs !== null) {
       completionMs += measurement(arm.completedMs);
       completed++;
@@ -144,11 +152,63 @@ function summarizeArm(scores: Score[], key: "baseline" | "candidate") {
     meanFirstConfirmedMs: ratio(firstMs, withConfirmation),
     completed,
     meanCompletionMs: ratio(completionMs, completed),
+    meanWaitForFirstConfirmedMs: firstWaitMs / scores.length,
+    meanWaitForCompletionMs: completionWaitMs / scores.length,
     reviewMinutes,
     attempts,
     knownCostUsd,
     missingCosts,
     costPerConfirmedUsd: missingCosts ? null : ratio(knownCostUsd, confirmed),
+  };
+}
+
+type Costs = { baseline: number | null; candidate: number | null };
+
+function addCosts(a: Costs, b: Costs): Costs {
+  function add(x: number | null, y: number | null) {
+    return x === null || y === null ? null : x + y;
+  }
+  return {
+    baseline: add(a.baseline, b.baseline),
+    candidate: add(a.candidate, b.candidate),
+  };
+}
+
+function change({ baseline, candidate }: Costs) {
+  return baseline && candidate !== null
+    ? (candidate - baseline) / baseline
+    : null;
+}
+
+function equalRevisionCost(
+  revisions: {
+    repository: string;
+    revision: string;
+    pairs: number;
+    costs: Costs;
+  }[],
+) {
+  // Sum both sides of each omission so one unknown price only affects
+  // comparisons that include it. This also avoids subtracting large outliers.
+  const zero = { baseline: 0, candidate: 0 };
+  const suffix: Costs[] = [];
+  let total: Costs = zero;
+  for (let i = revisions.length - 1; i >= 0; i--) {
+    suffix[i] = total;
+    total = addCosts(revisions[i].costs, total);
+  }
+  let prefix: Costs = zero;
+  return {
+    baselineMeanUsd:
+      total.baseline === null ? null : total.baseline / revisions.length,
+    candidateMeanUsd:
+      total.candidate === null ? null : total.candidate / revisions.length,
+    changeFraction: change(total),
+    omissions: revisions.map(({ costs, ...revision }, i) => {
+      const changeWithoutRevision = change(addCosts(prefix, suffix[i]));
+      prefix = addCosts(prefix, costs);
+      return { ...revision, changeWithoutRevision };
+    }),
   };
 }
 
@@ -164,34 +224,201 @@ export function summarizeDelivery(pairs: DeliveryPair[], deadlineMs: number) {
     seen.add(key);
     return scorePair(pair, deadlineMs);
   });
+  const criticalMisses = [];
+  const losses = [];
+  for (const { pair, baseline, candidate } of scores) {
+    const { repository, revision, pairId } = pair;
+    for (const { issueId, severity } of pair.known) {
+      const baselineMissed = !baseline.delivered.has(issueId);
+      const candidateMissed = !candidate.delivered.has(issueId);
+      if (!baselineMissed && !candidateMissed) continue;
+      const id = { repository, revision, pairId, issueId };
+      if (severity === "critical")
+        criticalMisses.push({ ...id, baselineMissed, candidateMissed });
+      if (!baselineMissed && candidateMissed) losses.push({ ...id, severity });
+    }
+  }
   const summarize = (group: Score[]) => ({
     pairs: group.length,
-    baseline: summarizeArm(group, "baseline"),
-    candidate: summarizeArm(group, "candidate"),
+    baseline: summarizeArm(group, "baseline", deadlineMs),
+    candidate: summarizeArm(group, "candidate", deadlineMs),
   });
-  return {
+  const groups = Array.from(
+    Map.groupBy(scores, ({ pair }) =>
+      JSON.stringify([pair.repository, pair.revision]),
+    ).values(),
+    (group) => {
+      const { repository, revision } = group[0].pair;
+      return { repository, revision, ...summarize(group) };
+    },
+  );
+  const revisions = groups.map(
+    ({ repository, revision, pairs, baseline, candidate }) => ({
+      repository,
+      revision,
+      pairs,
+      costs: {
+        baseline: baseline.missingCosts ? null : baseline.knownCostUsd / pairs,
+        candidate: candidate.missingCosts
+          ? null
+          : candidate.knownCostUsd / pairs,
+      },
+    }),
+  );
+  function averageRevisions(
+    rate: (
+      arm: ReturnType<typeof summarizeArm>,
+      pairs: number,
+    ) => number | null,
+  ) {
+    let revisions = 0;
+    let baseline = 0;
+    let candidate = 0;
+    for (const group of groups) {
+      const left = rate(group.baseline, group.pairs);
+      const right = rate(group.candidate, group.pairs);
+      if (left === null || right === null) continue;
+      revisions++;
+      baseline += left;
+      candidate += right;
+    }
+    return {
+      revisions,
+      baseline: ratio(baseline, revisions),
+      candidate: ratio(candidate, revisions),
+    };
+  }
+  function meanWait(key: "baseline" | "candidate") {
+    let first = 0;
+    let completion = 0;
+    for (const group of groups) {
+      first += group[key].meanWaitForFirstConfirmedMs;
+      completion += group[key].meanWaitForCompletionMs;
+    }
+    return {
+      meanWaitForFirstConfirmedMs: first / groups.length,
+      meanWaitForCompletionMs: completion / groups.length,
+    };
+  }
+  const precision = averageRevisions((arm) => arm.precision);
+  const summary = {
     deadlineMs,
     ...summarize(scores),
+    equalRevisionCost: equalRevisionCost(revisions),
+    equalRevisionRecall: {
+      overall: averageRevisions((arm) => arm.overall.recall),
+      critical: averageRevisions((arm) => arm.critical.recall),
+      high: averageRevisions((arm) => arm.high.recall),
+    },
+    equalRevisionPrecision: {
+      ...precision,
+      excluded: groups.length - precision.revisions,
+    },
+    equalRevisionWait: {
+      revisions: groups.length,
+      baseline: meanWait("baseline"),
+      candidate: meanWait("candidate"),
+    },
+    equalRevisionReviewMinutes: averageRevisions(
+      (arm, pairs) => arm.reviewMinutes / pairs,
+    ),
     byRepository: Object.fromEntries(
       Array.from(
         Map.groupBy(scores, (score) => score.pair.repository),
         ([repo, group]) => [repo, summarize(group)] as const,
       ),
     ),
-    losses: scores.flatMap(({ pair, baseline, candidate }) =>
-      pair.known
-        .filter(
-          ({ issueId }) =>
-            baseline.delivered.has(issueId) &&
-            !candidate.delivered.has(issueId),
-        )
-        .map((issue) => ({
-          repository: pair.repository,
-          revision: pair.revision,
-          pairId: pair.pairId,
-          issueId: issue.issueId,
-          severity: issue.severity,
-        })),
-    ),
+    criticalMisses,
+    losses,
   };
+  const baselineDetections = summary.baseline.critical.found;
+  const repositories = Object.values(summary.byRepository).filter(
+    ({ baseline }) => baseline.critical.found > 0,
+  ).length;
+  const criticalLosses = summary.losses.filter(
+    ({ severity }) => severity === "critical",
+  ).length;
+  return {
+    ...summary,
+    criticalRetention: {
+      baselineDetections,
+      losses: criticalLosses,
+      repositories,
+      // Solve (1 - p)^n = 0.05 only for independent, non-repeated detections.
+      zeroLossUpper95IfIndependent:
+        criticalLosses === 0 &&
+        baselineDetections > 0 &&
+        repositories === baselineDetections
+          ? -Math.expm1(Math.log(0.05) / baselineDetections)
+          : null,
+    },
+  };
+}
+
+type PlannedArm = Pick<DeliveryPair, "pairId" | "repository" | "revision"> & {
+  arm: string;
+};
+
+/** Check one frozen trial phase against its adjudicated results before scoring. */
+export function summarizePlannedDelivery(
+  phase: readonly PlannedArm[],
+  pairs: DeliveryPair[],
+  deadlineMs: number,
+  frozenCases?: readonly CaseList[],
+) {
+  if (frozenCases !== undefined) verifyCaseLists(pairs, frozenCases);
+  const remaining = new Map<
+    string,
+    { repository: string; revision: string; arms: Set<string> }
+  >();
+  for (const { pairId, repository, revision } of pairs) {
+    if (remaining.has(pairId)) throw new Error("Duplicate result pair ID");
+    remaining.set(pairId, {
+      repository,
+      revision,
+      arms: new Set(["baseline", "candidate"]),
+    });
+  }
+  for (const { pairId, repository, revision, arm } of phase) {
+    const pair = remaining.get(pairId);
+    if (!pair) throw new Error(`Missing result for planned pair: ${pairId}`);
+    if (pair.repository !== repository || pair.revision !== revision) {
+      throw new Error(`Wrong repository or revision for pair: ${pairId}`);
+    }
+    if (!pair.arms.delete(arm)) {
+      throw new Error(`Unexpected arm for pair: ${pairId}`);
+    }
+  }
+  for (const [pairId, { arms }] of remaining) {
+    if (arms.size) throw new Error(`Incomplete plan for pair: ${pairId}`);
+  }
+  return summarizeDelivery(pairs, deadlineMs);
+}
+
+type CaseList = Pick<
+  DeliveryPair,
+  "repository" | "revision" | "pairId" | "known"
+>;
+
+function verifyCaseLists(pairs: DeliveryPair[], frozen: readonly CaseList[]) {
+  const plans = new Map(frozen.map((entry) => [entry.pairId, entry]));
+  if (plans.size !== frozen.length) throw new Error("Duplicate case list");
+  for (const { pairId, repository, revision, known } of pairs) {
+    const plan = plans.get(pairId);
+    if (!plan || plan.repository !== repository || plan.revision !== revision) {
+      throw new Error(`Missing or mismatched case list for pair: ${pairId}`);
+    }
+    const expected = new Map(
+      plan.known.map(({ issueId, severity }) => [issueId, severity]),
+    );
+    if (
+      expected.size !== plan.known.length ||
+      expected.size !== known.length ||
+      known.some(({ issueId, severity }) => expected.get(issueId) !== severity)
+    ) {
+      throw new Error(`Changed case list for pair: ${pairId}`);
+    }
+    plans.delete(pairId);
+  }
+  if (plans.size) throw new Error("Unexpected case list");
 }
