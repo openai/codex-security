@@ -114,6 +114,9 @@ export function patchCredentialKind(
     /(?:PASS_?(?:WORDS?|PHRASES?)|PASSWD|SECRETS?|CREDENTIALS?)$/iu.test(
       base,
     ) ||
+    /(?:^|_)(?:SSH_?PASS|ANSIBLE_(?:BECOME|SUDO|SU|RUNAS)_PASS)$/iu.test(
+      base,
+    ) ||
     /(?:^|_)(?:AUTH(?:ORIZATION|_SOCK)?|DOCKER_AUTH_CONFIG)$/iu.test(base) ||
     /(?:^|_)(?:(?:API|ACCESS|SECRET|PRIVATE|SSH|TLS|SOPS_AGE)_?KEYS?|KEY_CONTENT)$/iu.test(
       base,
