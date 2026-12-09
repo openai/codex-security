@@ -1301,6 +1301,7 @@ interface ScanArguments extends ResolvedScanSettings {
   showCost?: boolean;
   headless?: boolean;
   dryRun: boolean;
+  defaultPreview?: boolean;
   parentScanId?: string;
   expectedPluginVersion?: string;
 }
@@ -5800,6 +5801,7 @@ export async function main(
             showCost: options.showCost,
             headless: options.headless,
             dryRun: options.dryRun,
+            defaultPreview: useDefaultOutput(format),
             mock: options.mock,
           });
         } catch (error) {
@@ -13249,6 +13251,11 @@ async function executeScan(
       data: {
         dryRun: true,
         ...effectivePreflight,
+        ...(arguments_.defaultPreview &&
+          effectivePreflight.mode === "standard" && {
+            checkpointNote:
+              "Standard scans can save the first incomplete draft with a usable threat model and zero validated findings.",
+          }),
         ...(effectivePreflight.maxCostUsd === undefined
           ? {}
           : {

@@ -3801,22 +3801,34 @@ command="synthetic-auth"`,
     expect(stderr.text()).toContain("FINDINGS  0\n");
   });
 
-  test("validates a dry run without starting a scan", async () => {
+  const previews: [ScanPreflight["mode"], string[], boolean][] = [
+    ["standard", [], true],
+    ["standard", ["--mode=standard"], true],
+    ["standard", ["--format=toon"], false],
+    ["deep", ["--mode=deep"], false],
+  ];
+  test.each(previews)("dry run (%s %j)", async (mode, flags, expectNote) => {
     const { stdout, stderr, runCli } = createCliTest(main);
 
     const onRun = mock();
     expect(
       await runCli(
-        ["scan", "repo", "--dry-run"],
+        ["scan", "repo", "--dry-run", ...flags],
         dependencies({
           onRun,
+          preflight: { ...fakePreflight("repo"), mode },
         }),
       ),
     ).toBe(0);
     expect(onRun).not.toHaveBeenCalled();
+    if (expectNote)
+      expect(stdout.text()).toMatch(
+        /checkpointNote: .*first incomplete draft.*usable threat model.*zero validated findings/u,
+      );
+    else expect(stdout.text()).not.toContain("checkpointNote");
     expect(stdout.text()).toContain("dryRun: true");
     expect(stdout.text()).toContain("repository: repo");
-    expect(stdout.text()).toContain("mode: standard");
+    expect(stdout.text()).toContain(`mode: ${mode}`);
     expect(stderr.text()).toContain("Validating scan inputs");
     expect(stderr.text()).toContain("Preflight complete");
     expect(stderr.text()).not.toContain("Running scan");
@@ -3833,6 +3845,7 @@ command="synthetic-auth"`,
     ).toBe(0);
     const plan = JSON.parse(stdout.text());
     expect(plan.maxCostUsd).toBe(5);
+    expect(plan.checkpointNote).toBeUndefined();
     expect(plan.costLimitNote).toContain("short-context API prices");
     expect(plan.costLimitNote).toContain("In-flight requests");
     expect(plan.costLimitNote).toContain("ChatGPT allowance");
