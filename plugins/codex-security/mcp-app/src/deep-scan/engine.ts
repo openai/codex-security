@@ -48,6 +48,7 @@ export function startDeepScanEngine(options: {
       prepareExecutor: async (owned) =>
         new CodexSdkWorkerExecutor({
           parentTurn: options.parentTurn,
+          inheritParentProgram: run.startDisposition === "created",
           ...restoredDeepScanWorkerSettings(
             await loadDeepScanExecutionSettings(owned, async () => {
               const context = await runWorkbench([

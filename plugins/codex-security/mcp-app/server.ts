@@ -1240,9 +1240,7 @@ export function createCodexSecurityServer(): McpServer {
           runWorkbench,
           ...modelSettings,
           parentSandbox,
-          // Only the creating call can supply the original native turn.
-          parentTurn:
-            begun.startDisposition === "created" ? parentTurn : undefined,
+          parentTurn,
           pythonCommand: await resolvePythonCommand(),
           pluginRoot: PLUGIN_ROOT,
           log: logDeepScanEvent,

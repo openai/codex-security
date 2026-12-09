@@ -45,7 +45,7 @@ import {
   DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID,
   deepScanPermissionProfileFallbackError,
   preflightDeepScanWorkerPermissionProfile,
-  readDeepScanParentCyberAccessProgram,
+  readDeepScanParentTurn,
   type DeepScanParentTurn,
 } from "./permission-profile-preflight.js";
 import type { DeepWorkerParentSandbox } from "./parent-sandbox.js";
@@ -73,6 +73,7 @@ export interface CodexSdkWorkerModelSettings {
   parentSandbox?: DeepWorkerParentSandbox;
   runtimeSettings?: CodexSdkWorkerRuntimeSettings;
   parentTurn?: DeepScanParentTurn;
+  inheritParentProgram?: boolean;
   parentCyberAccessProgram?: CyberAccessProgram;
 }
 
@@ -126,12 +127,18 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
     signal: AbortSignal;
     promise: Promise<BoundCodexExecutable>;
   };
-  private parentCyberAccessProgram?: Promise<CyberAccessProgram | undefined>;
+  private parentTurn?: ReturnType<typeof readDeepScanParentTurn>;
+  private watchRefusal = false;
+  readParentRefusal?: () => Promise<string | undefined>;
   private pluginVersion?: Promise<string | undefined>;
 
   constructor(
     private readonly modelSettings: CodexSdkWorkerModelSettings = {},
   ) {}
+
+  watchParentTurn(threadId: string): void {
+    this.watchRefusal = this.modelSettings.parentTurn?.threadId === threadId;
+  }
 
   async run(request: CodexWorkerRequest): Promise<CodexWorkerResult> {
     const { threadId, turnId, usage, diagnostics } =
@@ -492,18 +499,23 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         signal: request.signal,
       };
       const savedProgram = this.modelSettings.parentCyberAccessProgram;
-      const parentProgram =
-        savedProgram ??
-        (this.modelSettings.parentTurn
-          ? await (this.parentCyberAccessProgram ??=
-              readDeepScanParentCyberAccessProgram({
-                ...preflightOptions,
-                parentTurn: this.modelSettings.parentTurn,
-              }).catch((error: unknown) => {
-                this.parentCyberAccessProgram = undefined;
-                throw error;
-              }))
-          : undefined);
+      // A resumed turn can stop workers but cannot change their recorded program.
+      const inherit =
+        savedProgram === undefined &&
+        this.modelSettings.inheritParentProgram !== false;
+      const parent =
+        this.modelSettings.parentTurn && (this.watchRefusal || inherit)
+          ? await (this.parentTurn ??= readDeepScanParentTurn({
+              ...preflightOptions,
+              parentTurn: this.modelSettings.parentTurn,
+              watchRefusal: this.watchRefusal,
+            }).catch((error: unknown) => {
+              this.parentTurn = undefined;
+              throw error;
+            }))
+          : undefined;
+      const parentProgram = inherit ? parent?.cyberAccessProgram : savedProgram;
+      this.readParentRefusal = parent?.readRefusal;
       const workerFeatures =
         savedProgram !== undefined
           ? this.modelSettings.runtimeSettings?.features
@@ -608,6 +620,8 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
       }
 
       try {
+        const refusal = await this.readParentRefusal?.();
+        if (refusal) throw new DeepScanNonRetryableError(refusal);
         // Detect updates during preflight before starting a fresh or resumed worker.
         await verifyBoundCodexExecutable(executable, controller.signal);
         const { events } = await thread.runStreamed(input, {

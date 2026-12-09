@@ -244,11 +244,13 @@ export async function startOrJoinDeepScanCoordinator(input: {
       joined: true,
     };
   }
+  // A waiter that later takes over an expired lease did not initiate the scan.
   return {
     coordinator: await startClaimedCoordinator(
       input.registry,
       input.options,
       claim.run,
+      threadId,
     ),
     joined: false,
   };
@@ -258,12 +260,14 @@ async function startClaimedCoordinator(
   registry: Pick<DeepScanCoordinatorRegistry, "start">,
   options: Omit<DeepScanCoordinatorStartOptions, "run" | "observeReplacement">,
   run: DeepScanRunState,
+  initiatingThread?: string,
 ): Promise<DeepScanCoordinator> {
   requireSupportedDeepScan(run);
   const executor =
     options.prepareExecutor && !run.finalizationInput
       ? await options.prepareExecutor(run)
       : options.executor;
+  if (initiatingThread) executor.watchParentTurn?.(initiatingThread);
   return registry.start({ ...options, executor, run });
 }
 
