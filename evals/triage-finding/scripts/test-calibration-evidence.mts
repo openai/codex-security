@@ -25,7 +25,21 @@ assert.equal(grade("src/parserXts and src/guard.ts", context).score, 0.5);
 for (const suffix of ["@2", "$copy", "..bak", "\\child", ":backup", "#other"]) {
   assert.equal(grade("src/parser.ts" + suffix, context).score, 0, suffix);
 }
-for (const suffix of [":42:3", "#L7-L9", ".", ".)", ",", ")", "'"]) {
+for (const prefix of ["@", "prefix$"]) {
+  assert.equal(grade(prefix + "src/parser.ts", context).score, 0, prefix);
+}
+assert.equal(grade("**src/parser.ts**", context).score, 0.5);
+for (const suffix of [
+  ":41-47",
+  ": checks ownership",
+  ":42:3",
+  "#L7-L9",
+  ".",
+  ".)",
+  ",",
+  ")",
+  "'",
+]) {
   assert.equal(grade("src/parser.ts" + suffix, context).score, 0.5, suffix);
 }
 

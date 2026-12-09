@@ -6,9 +6,9 @@ function citesPath(text: string, path: string) {
   // Allow checkout prefixes, line references and sentence punctuation.
   // A longer filename or directory with the same stem is a different path.
   const delimiter = String.raw`[\s\x60'")\]}>,;!?]`;
-  const line = String.raw`(?::\d+(?::\d+)?|#L\d+(?:-L?\d+)?)`;
+  const line = String.raw`(?::\d+(?:[:-]\d+)?|#L\d+(?:-L?\d+)?)`;
   return new RegExp(
-    String.raw`(?<![\p{L}\p{N}_.+~-])${literal}${line}?(?=\.?($|${delimiter}))`,
+    String.raw`(?:^|[\s\x60'"(\[{</\\*:])${literal}${line}?\*{0,2}[.:]?(?:$|${delimiter})`,
     "iu",
   ).test(text);
 }
