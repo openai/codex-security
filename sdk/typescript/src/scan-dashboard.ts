@@ -1073,9 +1073,10 @@ export class ScanDashboard {
   }
 
   #componentCostLabel(): string {
-    return this.#cost === null
-      ? "—"
-      : `${formatScanCost(this.#cost)}${this.#usageCoverage === "partial" ? " (partial)" : ""}`;
+    if (this.#cost === null) return "—";
+    const cost = formatScanCost(this.#cost);
+    // Narrow terminals can clip everything after the price range.
+    return this.#usageCoverage === "partial" ? `(partial) ${cost}` : cost;
   }
 
   #componentCostLines(): string[] {

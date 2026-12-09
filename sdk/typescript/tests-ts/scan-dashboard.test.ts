@@ -6,6 +6,7 @@ import { stripVTControlCharacters } from "node:util";
 import { afterEach, expect, test, mock, jest } from "bun:test";
 import type { ComponentReceipt } from "../src/component-scan.js";
 import type { ScanActivity } from "../src/scan-activity.js";
+import { measurementFromUsage } from "../src/scan-measurement.js";
 import { ScanDashboard } from "../src/scan-dashboard.js";
 import { capture, fakeResult } from "./cli-fixtures.js";
 
@@ -921,6 +922,29 @@ test("cost columns align across wide names, file counts, review counts and missi
     }
     expect(column(rows.at(-1)!, "—")).toBe(costColumn);
   }
+});
+
+test("component cost rows identify partial amounts on narrow terminals", () => {
+  using t = terminal({ presentation: "components", showCost: true });
+  const receipts = components(["Backend", "Frontend"]);
+  t.dashboard.setComponents(receipts);
+  for (const [index, receipt] of receipts.entries()) {
+    t.dashboard.updateComponent({
+      ...receipt,
+      status: "completed",
+      measurement: {
+        ...measurementFromUsage(
+          { input_tokens: 100, output_tokens: 1 },
+          "gpt-5.6-sol",
+        ),
+        coverage: index === 0 ? "partial" : "complete",
+        missingThreadCount: index === 0 ? 1 : 0,
+      },
+    });
+  }
+  const rows = t.frame().split("\n");
+  expect(rows.find((row) => row.includes("Backend"))).toMatch(/partial.*\$/u);
+  expect(rows.find((row) => row.includes("Frontend"))).not.toContain("partial");
 });
 
 test("publication displays findings progress and ignores scan-only input", () => {
