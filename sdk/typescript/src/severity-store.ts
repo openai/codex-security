@@ -35,6 +35,7 @@ export class SeverityStore {
     findingIds: string[],
     reprocess: boolean,
   ): SeverityClassificationCheckpoint {
+    const previousInputs = new Map<string, string>();
     return {
       load: async (result) => {
         const response = await this.run("severity-classification", {
@@ -50,18 +51,24 @@ export class SeverityStore {
           },
           knowledgeBaseSha256: result.knowledgeBaseSha256,
         });
+        // Even forced reviews must check for concurrent changes before saving.
+        const stored = response["assessments"] as JsonObject[];
+        for (const row of stored) {
+          previousInputs.set(
+            row["findingId"] as string,
+            row["inputSha256"] as string,
+          );
+        }
         return reprocess
           ? []
-          : matchingClassification(
-              response["assessments"] as JsonObject[],
-              result,
-            ).assessments;
+          : matchingClassification(stored, result).assessments;
       },
       save: async (finding, assessment, result) => {
         await this.run("severity-classification", {
           action: "save",
           scanId,
           finding,
+          previousInputSha256: previousInputs.get(finding.findingId) ?? null,
           assessment: {
             ...assessment,
             classificationRuns: result.classificationRuns,

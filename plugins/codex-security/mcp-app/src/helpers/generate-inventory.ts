@@ -39,7 +39,7 @@ import {
   windows,
 } from "./inventory-paths";
 import {
-  blobSamples,
+  blobPreviews,
   changedPaths,
   directoryPaths,
   encodeGitPath,
@@ -404,9 +404,15 @@ export async function generateInventory(
       ({ status }) => mode === "revisions" || status === "D",
     );
     const samples = new Map(refs.map((change, index) => [change.path, index]));
-    const blobs = await blobSamples(
+    const blobs = await blobPreviews(
       repo,
-      refs.map(({ path, status }) => `${status === "D" ? base : head}:${path}`),
+      refs.map(({ path, status }) => ({
+        name: `${status === "D" ? base : head}:${path}`,
+        previewBytes:
+          inventory || status === "D"
+            ? 0
+            : (options.previewBytes ?? PREVIEW_BYTES),
+      })),
     );
     for (const { path, status } of selectedChanges) {
       let preview = "";
@@ -416,9 +422,8 @@ export async function generateInventory(
           throw new Error(
             `Unable to read committed diff blob: ${status === "D" ? base : head}:${path}`,
           );
-        if (sample[1]) continue;
-        if (!inventory && status !== "D")
-          preview = previewForBytes(sample[0], options.previewBytes)[0];
+        if (sample.binary) continue;
+        preview = sample.preview;
       } else {
         const absolute = append(repo, path);
         if (!regular(absolute)) continue;

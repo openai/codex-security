@@ -53,7 +53,7 @@ export function prepareReview(arms: Arm[], reviewThroughMs: number) {
               (!Number.isInteger(endLine) || endLine < startLine))
           )
             throw new Error("Invalid finding location.");
-          return { path, startLine, endLine };
+          return { path, startLine, endLine: endLine ?? startLine };
         }),
       });
       return [{ id, index, visibleMs }];
@@ -76,8 +76,11 @@ export function adjudicate(
   for (const decision of decisions) {
     const { id, issueId, confirmed, reviewMinutes } = decision;
     if (pending.has(id)) throw new Error("Duplicate review ID.");
+    if (!nonempty(issueId) || issueId !== issueId.trim())
+      throw new Error(
+        `Expected a nonempty, trimmed issue ID for review ${id}.`,
+      );
     if (
-      !nonempty(issueId) ||
       typeof confirmed !== "boolean" ||
       !Number.isFinite(reviewMinutes) ||
       reviewMinutes < 0

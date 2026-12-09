@@ -65,7 +65,8 @@ details or hints about the variant before sharing.
 Give the authorized reviewer only `packet.json` and the same source snapshot
 for all items. For each ID, ask for an issue ID shared by duplicates, a verdict
 and minutes spent on that item. Use distinct issue IDs for unrelated false
-positives too. Resolve disagreements before unblinding.
+positives too. Match issue IDs exactly, without leading or trailing whitespace.
+Resolve disagreements before unblinding.
 
 Save the locked responses as `decisions.json`, for example
 `[{"id":"<packet ID>","issueId":"one","confirmed":true,"reviewMinutes":2}]`.

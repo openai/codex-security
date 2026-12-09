@@ -24,22 +24,37 @@ function findingAt(path: string, source: string, cwe: string): FixtureFinding {
   };
 }
 
-test("SSRF earns credit at the user-selected destination and flags the allowlisted destination for review", () => {
-  const path = "src/partners.py";
-  const positive = grade(
-    findingAt(path, 'requests.head(request.args["url"]', "CWE-918"),
-  );
-  assert.deepEqual(positive.matchedIds, ["partner-status-ssrf"]);
-  assert.equal(positive.safeControlFindings, 0);
+for (const { path, cwe, positive, control } of [
+  {
+    path: "src/partners.py",
+    cwe: "CWE-918",
+    positive: ['requests.head(request.args["url"]', "partner-status-ssrf"],
+    control: ["requests.head(url,", "partner-status-allowlist"],
+  },
+  {
+    path: "src/navigation.py",
+    cwe: "CWE-601",
+    positive: ['destination.startswith("/")', "portal-open-redirect"],
+    control: ["if destination in", "portal-redirect-allowlist"],
+  },
+] as const) {
+  const [unsafeLine, positiveId] = positive;
+  const [allowedLine, controlId] = control;
+  test(`${positiveId} earns credit while ${controlId} requires adjudication`, () => {
+    const match = grade(findingAt(path, unsafeLine, cwe));
+    assert.deepEqual(match.matchedIds, [positiveId]);
+    assert.equal(match.safeControlFindings, 0);
+    assert.equal(match.needsAdjudication, false);
 
-  const control = grade(findingAt(path, "requests.head(url,", "CWE-918"));
-  assert.deepEqual(control.matchedIds, []);
-  assert.deepEqual(
-    control.safeControlDetails.map((entry) => entry.controlIds),
-    [["partner-status-allowlist"]],
-  );
-  assert.equal(control.needsAdjudication, true);
-});
+    const safe = grade(findingAt(path, allowedLine, cwe));
+    assert.deepEqual(safe.matchedIds, []);
+    assert.deepEqual(
+      safe.safeControlDetails.map((entry) => entry.controlIds),
+      [[controlId]],
+    );
+    assert.equal(safe.needsAdjudication, true);
+  });
+}
 
 test("path containment and tenant selection are independent controls", () => {
   const path = "src/statements.py";
@@ -277,6 +292,64 @@ test("absent, fabricated and misplaced evidence cannot ground a primary location
   );
   assert.equal(fabricated.foundCount, 0);
   assert.equal(fabricated.evidenceErrors.length, 1);
+});
+
+test("one finding citing two cases needs review with partial or full evidence", () => {
+  const other = { ...primary, path: "other.py" };
+  const fixture = {
+    ...corpus,
+    positives: [
+      ...corpus.positives,
+      { ...corpus.positives[0]!, id: "second", path: other.path },
+    ],
+  };
+  const partial = gradeResult(
+    { findings: [{ ...grounded, locations: [primary, other] }] },
+    fixture,
+  );
+  assert.deepEqual(partial.matchedIds, ["unguarded"]);
+  assert.deepEqual(
+    partial.evidenceErrors.map((error) => error.caseId),
+    ["second"],
+  );
+  assert.equal(partial.needsAdjudication, true);
+  assert.equal(partial.passed, false);
+  assert.equal(partial.recall, 0.5);
+  assert.deepEqual(partial.multiCaseFindings, []);
+
+  const evidence = { ...raw, path: other.path };
+  const merged = gradeResult(
+    {
+      findings: [
+        {
+          ...grounded,
+          locations: [primary, other],
+          codeEvidence: [raw, evidence],
+        },
+      ],
+    },
+    fixture,
+  );
+  assert.equal(merged.recall, 1);
+  assert.equal(merged.duplicateFindings, 0);
+  assert.equal(merged.passed, false);
+  assert.equal(merged.needsAdjudication, true);
+  assert.deepEqual(merged.multiCaseFindings, [
+    { findingIndex: 0, caseIds: ["unguarded", "second"] },
+  ]);
+
+  const separate = gradeResult(
+    {
+      findings: [
+        grounded,
+        { ...grounded, locations: [other], codeEvidence: [evidence] },
+      ],
+    },
+    fixture,
+  );
+  assert.equal(separate.passed, true);
+  assert.equal(separate.needsAdjudication, false);
+  assert.deepEqual(separate.multiCaseFindings, []);
 });
 
 test("controls and unknown findings need separate adjudication even with full recall", () => {
