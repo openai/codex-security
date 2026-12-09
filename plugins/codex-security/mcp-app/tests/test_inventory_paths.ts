@@ -8,9 +8,12 @@ import { join } from "node:path";
 import { bundledMcpDefine, importSource } from "./import-module.ts";
 
 const define = bundledMcpDefine("helpers");
-const { runTool } = await importSource("src/helpers/inventory-git.ts", {
-  define,
-});
+const { blobPreviews, runTool } = await importSource(
+  "src/helpers/inventory-git.ts",
+  {
+    define,
+  },
+);
 
 const posix = { skip: process.platform === "win32" };
 const input = Buffer.from([0, 128, 255, 10]);
@@ -224,6 +227,40 @@ test("source sampling keeps split UTF-16 units when input buffers are reused", a
   ]);
 });
 
+test("UTF-16 binary checks ignore zeros across code unit boundaries", async () => {
+  const { createSourceSampler, isBinarySample } = await importSource(
+    "src/helpers/source-preview.ts",
+    { define },
+  );
+  // An odd first read keeps a split unit across subsequent even reads.
+  const sampler = createSourceSampler();
+  const prefix = Buffer.alloc(PREVIEW_READ_BYTES + 1, 1);
+  prefix.set([0xff, 0xfe]);
+  assert.ok(sampler.consume(prefix));
+  for (const chunk of [[0, 1], [1, 0], []])
+    assert.ok(sampler.consume(Buffer.from(chunk)));
+  assert.equal(sampler.consume(Buffer.from([0])), false);
+
+  // Both byte orders have adjacent zero bytes between characters.
+  const text = Buffer.from("\ufeffaĀa", "utf16le");
+  for (const bytes of [text, Buffer.from(text).swap16()]) {
+    for (const zeros of [0, 1, 2]) {
+      const input = Buffer.concat([bytes, Buffer.alloc(zeros)]);
+      const binary = zeros === 2;
+      assert.equal(isBinarySample(input), binary);
+      for (let split = 1; split < input.length; split++) {
+        const sampler = createSourceSampler();
+        sampler.consume(input.subarray(0, split));
+        sampler.consume(input.subarray(split));
+        assert.deepEqual(sampler.finish(), [
+          binary ? Buffer.alloc(0) : input,
+          binary,
+        ]);
+      }
+    }
+  }
+});
+
 const utf16 = Buffer.from("\ufeff" + "Ā source\n".repeat(8000), "utf16le");
 const shortRead = (call: number) => [1, 3, 5, 4096][call % 4];
 
@@ -273,3 +310,32 @@ test(
     }
   },
 );
+
+test("Git returns only requested preview text and checks the whole blob for binary data", async (t) => {
+  const cwd = directory(t);
+  childProcess.execFileSync("git", ["init", "-q"], { cwd });
+  const blob = (contents: string) =>
+    childProcess
+      .execFileSync("git", ["hash-object", "-w", "--stdin"], {
+        cwd,
+        input: contents,
+        encoding: "utf8",
+      })
+      .trim();
+  const text = blob("résumé\n");
+  const binary = blob("x".repeat(70_000) + "\0");
+  assert.deepEqual(
+    await blobPreviews(cwd, [
+      { name: text, previewBytes: 0 },
+      { name: "missing", previewBytes: 10 },
+      { name: binary, previewBytes: 4 },
+      { name: text, previewBytes: 3 },
+    ]),
+    [
+      { binary: false, preview: "" },
+      undefined,
+      { binary: true, preview: "" },
+      { binary: false, preview: "ré" },
+    ],
+  );
+});

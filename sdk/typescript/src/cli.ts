@@ -346,7 +346,7 @@ import {
   type PublishScanProgress,
   type PublishScanResult,
 } from "./publish.js";
-import type { ScanResult } from "./result.js";
+import { deferredReviewCount, type ScanResult } from "./result.js";
 import { importScan, type ImportScanOptions } from "./import-scan.js";
 import {
   bundledPluginRoot,
@@ -2969,6 +2969,7 @@ export async function main(
           options.signal,
         );
       if (matchingCached && !selection.force) return comparison;
+      const { saveIfMissing, expectedReverseHash } = comparison;
       const input = matchingInputs as JsonObject & ScanComparisonInput;
       const matching = await dependencies.matchFindings(input, options);
       options.signal?.throwIfAborted();
@@ -2977,6 +2978,11 @@ export async function main(
           beforeScanId: beforeId,
           afterScanId: afterId,
           matchesJsonStdin: true,
+          saveIfMissing: saveIfMissing === true && !selection.force,
+          expectedReverseHash:
+            !selection.force && typeof expectedReverseHash === "string"
+              ? expectedReverseHash
+              : undefined,
         }),
         JSON.stringify(matching),
         options.signal,
@@ -3914,17 +3920,13 @@ export async function main(
               ),
             ),
           );
-          const selectedScans: { scanDir: string; scanId?: string }[] =
+          let selectedScans: { scanDir: string; scanId?: string }[] =
             directories.map((scanDir) => ({ scanDir }));
           for (const requestedId of new Set(options.scan)) {
             controller.signal.throwIfAborted();
-            const scan = await resolveCompletedScan(
-              requestedId,
-              scanDependencies,
+            selectedScans.push(
+              await resolveCompletedScan(requestedId, scanDependencies),
             );
-            if (!selectedScans.some(({ scanId }) => scanId === scan.scanId)) {
-              selectedScans.push(scan);
-            }
           }
           if (options.workflowId !== undefined && selectedScans.length === 0) {
             selectedScans.push(
@@ -4111,24 +4113,22 @@ export async function main(
           }
 
           if (options.to === "cloud") {
-            const seenDirectories = new Set<string>();
-            for (let index = 0; index < selectedScans.length;) {
-              const selected = selectedScans[index]!;
+            const unique = new Map<string, (typeof selectedScans)[number]>();
+            for (const selected of selectedScans) {
               const canonical = await realpath(selected.scanDir).catch(
                 () => selected.scanDir,
               );
+              // A stale history entry can point at another scan's directory.
+              // Validate each distinct saved ID against the sealed artifacts.
               const identity =
-                process.platform === "win32"
+                selected.scanId ??
+                (process.platform === "win32"
                   ? canonical.toLowerCase()
-                  : canonical;
-              if (seenDirectories.has(identity)) {
-                selectedScans.splice(index, 1);
-                continue;
-              }
-              seenDirectories.add(identity);
-              selected.scanDir = canonical;
-              index++;
+                  : canonical);
+              if (!unique.has(identity))
+                unique.set(identity, { ...selected, scanDir: canonical });
             }
+            selectedScans = [...unique.values()];
             scanDir = selectedScans[0]!.scanDir;
             controller.signal.throwIfAborted();
             if (selectedScans.length > 1) {
@@ -6458,6 +6458,7 @@ export async function main(
         const controller = new AbortController();
         let dashboard: ScanDashboard | null = null;
         const componentNames = new Map<string, string>();
+        const measuredComponents = new Set<string>();
         const stopDashboard = (): void => {
           try {
             dashboard?.stop();
@@ -6584,6 +6585,14 @@ export async function main(
             onScanEvent:
               dashboard === null
                 ? (event) => {
+                    // Measurements precede legacy totals, which omit incomplete readings.
+                    if (event.type === "measurement")
+                      measuredComponents.add(event.componentId);
+                    else if (
+                      (event.type === "usage" || event.type === "cost") &&
+                      measuredComponents.has(event.componentId)
+                    )
+                      return;
                     const componentName = diagnosticValue(
                       componentNames.get(event.componentId) ??
                         event.componentId,
@@ -6888,6 +6897,7 @@ export async function main(
                       return {
                         alreadyCompleted: true,
                         manifest: contract.manifest,
+                        review: contract.review,
                         findings: contract.findings,
                         cost:
                           (scan["cost"] as unknown as ScanCost | undefined) ??
@@ -14009,6 +14019,7 @@ function printScanSummary(
         : severities.has("medium")
           ? 33
           : 36;
+  const deferred = deferredReviewCount(result.review);
   const threatModelPath = result.threatModelPath;
   errorOutput.write(
     `\n  ${paint("REPORT", "1;36")}    ${paint(errorMessage(result.reportPath), 4)}\n` +
@@ -14017,6 +14028,9 @@ function printScanSummary(
         : `  ${paint("THREAT MODEL", "1;36")}  ${paint(errorMessage(threatModelPath), 4)}\n`) +
       `\n  ${paint("FINDINGS", 1)}  ${paint(`${findingCount}${findingSummary === "" ? "" : ` (${findingSummary})`}`, findingColor)}\n` +
       `  ${paint("SCOPE", 1)}     ${formatCoverageScope({ mode: result.mode, ...result.manifest.scan.scope, explicitExclusions: result.review.excludedPaths.map((pattern) => ({ pattern, reason: "Excluded from review" })) })}\n` +
+      (deferred !== undefined
+        ? `  ${paint("DEFERRED", 1)}  ${formatItemCount(deferred, "review item")}\n`
+        : "") +
       (deepScanStop === undefined
         ? ""
         : `  ${paint("STOPPED", 1)}   ${deepScanStop.reason}\n`) +
@@ -14089,6 +14103,18 @@ function componentScanEventLine(
       ? "consolidating results"
       : "discovery";
     return `codex-security: ${componentName} ${phase} | ${formatDeepScanReviews(event.value)}\n`;
+  }
+  if (event.type === "measurement") {
+    const { usage, cost, coverage } = event.value;
+    const partial = coverage === "partial" ? " (partial)" : "";
+    const tokens = formatTokenUsage(usage);
+    const prefix = `codex-security: ${componentName} | `;
+    return (
+      `${prefix}Tokens: ${tokens === null ? "unavailable" : tokens + partial}\n` +
+      (showCost
+        ? `${prefix}Cost: ${cost === null ? "unavailable" : formatScanCost(cost) + partial}\n`
+        : "")
+    );
   }
   if (event.type === "usage") {
     const tokens = formatTokenUsage(event.value);

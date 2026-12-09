@@ -6,14 +6,14 @@ import { SUPPORTED_CLI_VERSION, setupRuntime, cleanupRuntime, runtimeEnvironment
 import { runProcess, safeLogLines } from './process.ts';
 import { analyzeResults, type ScanResults, type Severity } from './results.ts';
 import { collectReports, uploadReports } from './artifacts.ts';
-import { resultSummary, emitAnnotations, plain, resultTitle } from './reporting.ts';
+import { formatEstimatedCost, resultSummary, emitAnnotations, plain, resultTitle } from './reporting.ts';
 
 const SEVERITY_RANK: Record<Severity, number> = { critical: 0, high: 1, medium: 2, low: 3, informational: 4 };
 
 export const OUTPUT_NAMES = [
   'sarif-path', 'json-path', 'manifest-path', 'coverage-path', 'results-directory', 'scan-status', 'skip-reason',
   'policy-status', 'report-status', 'exit-code', 'cli-version', 'scanned-sha', 'analysis-ref', 'sarif-upload-ready',
-  'critical-count', 'high-count', 'medium-count', 'low-count', 'informational-count', 'estimated-cost',
+  'critical-count', 'high-count', 'medium-count', 'low-count', 'informational-count', 'deferred-count', 'estimated-cost',
 ] as const;
 interface Dependencies {
   setupRuntime: typeof setupRuntime;
@@ -36,6 +36,7 @@ function outputs(result: ScanResults, target: Target, exitCode: number): void {
     'results-directory': result.paths.resultsDirectory, 'scan-status': result.scanStatus, 'policy-status': result.policyStatus,
     'report-status': result.reportStatus, 'exit-code': exitCode, 'scanned-sha': target.scannedSha,
     'analysis-ref': target.analysisRef, 'sarif-upload-ready': result.sarifUploadReady,
+    'deferred-count': result.deferredCount ?? '',
     'estimated-cost': result.estimatedCost ?? '',
   };
   for (const [level, count] of Object.entries(result.counts ?? {})) values[`${level}-count`] = count;
@@ -163,8 +164,9 @@ export async function runAction(actionRoot: string, overrides: Partial<Dependenc
         }
         outputs(result, target, execution.exitCode);
         core.info(`Scan: ${result.scanStatus}; findings policy: ${result.policyStatus}; report: ${result.reportStatus}; SARIF upload ready: ${result.sarifUploadReady}.`);
+        core.info(`Deferred review items: ${result.deferredCount ?? 'unavailable'}.`);
         core.info(`Findings: ${result.counts ? Object.entries(result.counts).map(([level, count]) => `${level}: ${count}`).join(', ') : 'unavailable'}.`);
-        core.info(`Estimated cost: ${result.estimatedCost === undefined ? 'unavailable' : `$${result.estimatedCost.toFixed(4)}`}.`);
+        core.info(`Estimated cost: ${formatEstimatedCost(result)}.`);
         for (const error of result.errors) log(`Report diagnostic: ${error}`);
         const displayResult = {
           ...result,

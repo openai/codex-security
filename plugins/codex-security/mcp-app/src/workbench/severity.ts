@@ -42,6 +42,7 @@ export type SeverityCheckpoint =
       action: "save";
       scanId: string;
       finding: Finding;
+      previousInputSha256?: string | null;
       assessment: Assessment;
     };
 
@@ -167,6 +168,27 @@ export function severityCheckpoint(
     ) {
       throw new Error(
         "Severity classification settings changed during review.",
+      );
+    }
+    // A concurrent review may have saved different evidence under the
+    // same settings. Leave both caches intact so a retry can resume.
+    if (
+      payload.previousInputSha256 !== undefined &&
+      database
+        .prepare(
+          `SELECT 1 FROM scan_severity_assessments
+           WHERE scan_id = ? AND finding_id = ?
+             AND input_sha256 IS NOT ? AND input_sha256 IS NOT ?`,
+        )
+        .get(
+          payload.scanId,
+          assessment.findingId,
+          payload.previousInputSha256,
+          assessment.inputSha256,
+        )
+    ) {
+      throw new Error(
+        "Severity evidence changed during review. Retry classification.",
       );
     }
     // External scan directories may not have been indexed on this machine.
