@@ -88,7 +88,11 @@ function scorePair(pair: DeliveryPair, deadlineMs: number) {
 
 type Score = ReturnType<typeof scorePair>;
 
-function summarizeArm(scores: Score[], key: "baseline" | "candidate") {
+function summarizeArm(
+  scores: Score[],
+  key: "baseline" | "candidate",
+  deadlineMs: number,
+) {
   let delivered = 0;
   let confirmed = 0;
   let reviewMinutes = 0;
@@ -96,6 +100,8 @@ function summarizeArm(scores: Score[], key: "baseline" | "candidate") {
   let withConfirmation = 0;
   let completionMs = 0;
   let completed = 0;
+  let firstWaitMs = 0;
+  let completionWaitMs = 0;
   let knownCostUsd = 0;
   let attempts = 0;
   let missingCosts = 0;
@@ -109,6 +115,8 @@ function summarizeArm(scores: Score[], key: "baseline" | "candidate") {
       withConfirmation++;
     }
     const arm = score.pair[key];
+    firstWaitMs += result.firstMs ?? deadlineMs;
+    completionWaitMs += Math.min(arm.completedMs ?? deadlineMs, deadlineMs);
     if (arm.completedMs !== null) {
       completionMs += measurement(arm.completedMs);
       completed++;
@@ -143,6 +151,8 @@ function summarizeArm(scores: Score[], key: "baseline" | "candidate") {
     meanFirstConfirmedMs: ratio(firstMs, withConfirmation),
     completed,
     meanCompletionMs: ratio(completionMs, completed),
+    meanWaitForFirstConfirmedMs: firstWaitMs / scores.length,
+    meanWaitForCompletionMs: completionWaitMs / scores.length,
     reviewMinutes,
     attempts,
     knownCostUsd,
@@ -165,8 +175,8 @@ export function summarizeDelivery(pairs: DeliveryPair[], deadlineMs: number) {
   });
   const summarize = (group: Score[]) => ({
     pairs: group.length,
-    baseline: summarizeArm(group, "baseline"),
-    candidate: summarizeArm(group, "candidate"),
+    baseline: summarizeArm(group, "baseline", deadlineMs),
+    candidate: summarizeArm(group, "candidate", deadlineMs),
   });
   return {
     deadlineMs,
