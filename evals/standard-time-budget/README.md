@@ -281,6 +281,17 @@ console.log(summarizeDelivery([{
 JS
 ```
 
+### Compare precision across revisions
+
+Check `equalRevisionPrecision` alongside pooled precision and recall. Within
+each repository revision, divide confirmed findings by findings delivered
+by the deadline across all repeats. Each issue counts once per arm per pair.
+Average precision for each arm over the same set of revisions with equal weight.
+If either arm delivered nothing on a revision, precision is undefined there.
+`excluded` counts these revisions. Both means are null if none qualify.
+Check the exclusion count before interpreting this conditional comparison.
+All scans still contribute to recall and cost comparisons.
+
 ### Compare recall across revisions
 
 Check `equalRevisionRecall` alongside pooled recall. It averages the fraction
