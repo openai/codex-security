@@ -1070,15 +1070,10 @@ def compare_scans(
                 SELECT * FROM scans
                 WHERE status = 'complete' AND (
                     EXISTS (SELECT 1 FROM scan_comparison_matches WHERE before_scan_id = scans.id)
-                    OR (
-                        EXISTS (SELECT 1 FROM scan_comparisons WHERE after_scan_id = scans.id)
-                        AND EXISTS (
-                            SELECT 1
-                            FROM finding_occurrences AS occurrence
-                            JOIN scan_comparison_matches AS matches
-                                ON matches.after_occurrence_id = occurrence.id
-                            WHERE occurrence.scan_id = scans.id
-                        )
+                    OR EXISTS (
+                        SELECT 1 FROM scan_comparisons AS saved
+                        JOIN scan_comparison_matches USING (before_scan_id, after_scan_id)
+                        WHERE saved.after_scan_id = scans.id
                     )
                 )
                 """
