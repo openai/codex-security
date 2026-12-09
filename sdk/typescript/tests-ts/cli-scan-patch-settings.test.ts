@@ -321,3 +321,34 @@ test("a profile-only external provider retains its defaults with partial overrid
     },
   });
 });
+
+test.each([false, true])(
+  "routes the xAI patch child through its adapter (standalone %s)",
+  async (standalone) => {
+    const xai = {
+      name: "xAI",
+      base_url: "https://API.X.AI:443/v1/",
+      env_key: "SYNTHETIC_PROVIDER_KEY",
+      wire_api: "responses",
+    };
+    const child = await patchSettings(
+      {
+        model_provider: "xai",
+        "model_providers.xai": xai,
+      },
+      { standalone },
+    );
+    expect(child).toMatchObject({
+      modelProvider: "xai",
+      providerKey: "SYNTHETIC_PROVIDER_VALUE",
+      config: {
+        model_providers: {
+          xai: {
+            ...xai,
+            base_url: expect.stringMatching(/^http:\/\/127\.0\.0\.1:\d+\//),
+          },
+        },
+      },
+    });
+  },
+);

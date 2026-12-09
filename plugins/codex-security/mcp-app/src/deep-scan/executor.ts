@@ -96,6 +96,7 @@ interface CodexSdkWorkerRuntimeSettings {
   preflightProviderOverrides?: string[];
   nativeProfile?: string;
   profileMcpServerNames?: string[];
+  completeToolCatalog?: boolean;
   cyberAccessProgram?: CyberAccessProgram;
 }
 
@@ -376,6 +377,8 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         [`permissions.${DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID}`]:
           workerProfile,
       });
+      if (runtimeSettings.completeToolCatalog)
+        configOverrides.push("features.incremental_tools=false");
       const openAiApiKey = environmentVariable(
         childEnv,
         "OPENAI_API_KEY",
@@ -1036,6 +1039,9 @@ export async function workerRuntimeSettings(
         "utf8",
       ),
     );
+    settings.completeToolCatalog =
+      isRecord(nativeProfileConfig.features) &&
+      nativeProfileConfig.features.incremental_tools === false;
     if (isRecord(nativeProfileConfig.mcp_servers)) {
       settings.profileMcpServerNames = Object.keys(
         nativeProfileConfig.mcp_servers,

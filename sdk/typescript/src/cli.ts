@@ -19,10 +19,12 @@ import type { DependencyAgentRequest } from "./exploitability/cli.js";
 import { investigationSkill } from "./exploitability/instructions.js";
 import {
   nativePermissionPreflight,
+  preflightConfigOverrides,
   providerPreflightCommand,
   restoreProviderProfile,
   withCodexPreflightLock,
 } from "./provider-profile.js";
+import { startXaiAdapter } from "./responses-compat-proxy.js";
 import { isNonEmptyString, notify, parseJson } from "./value.js";
 import { compareTimestamps } from "./timestamps.js";
 
@@ -3210,6 +3212,7 @@ async function runCodexSkillProcess(
 ): Promise<number> {
   let releaseCredentialHome: (() => Promise<void>) | undefined;
   let stackHome: string | undefined;
+  let adapter: Awaited<ReturnType<typeof startXaiAdapter>>;
   try {
     let apiKey: string | undefined;
     let authentication: ScanAuthentication | null = null;
@@ -3412,6 +3415,20 @@ async function runCodexSkillProcess(
       }
       if (output.appServer === undefined && !output.stackTarget)
         await releaseCredentialHome?.();
+      adapter = await startXaiAdapter(resolved.config, selected, provider);
+      if (adapter) {
+        const routed = mergeCodexOverrides(resolved.overrides, adapter.config);
+        const overrides = await preflightConfigOverrides({
+          features: adapter.config.features,
+        });
+        args = [
+          ...args,
+          ...overrides
+            .concat(modelProviderConfigOverride(routed))
+            .flatMap((value) => ["--config", value]),
+        ];
+        selected = { ...selected, ...adapter.environment };
+      }
       processEnvironment = selected;
     }
     const configuredHome =
@@ -3732,8 +3749,12 @@ async function runCodexSkillProcess(
       }
     }
   } finally {
-    await releaseCredentialHome?.();
-    if (stackHome) await rm(stackHome, { recursive: true, force: true });
+    try {
+      await adapter?.close();
+    } finally {
+      await releaseCredentialHome?.();
+      if (stackHome) await rm(stackHome, { recursive: true, force: true });
+    }
   }
 }
 
