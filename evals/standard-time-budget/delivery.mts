@@ -89,7 +89,11 @@ function scorePair(pair: DeliveryPair, deadlineMs: number) {
 
 type Score = ReturnType<typeof scorePair>;
 
-function summarizeArm(scores: Score[], key: "baseline" | "candidate") {
+function summarizeArm(
+  scores: Score[],
+  key: "baseline" | "candidate",
+  deadlineMs: number,
+) {
   let delivered = 0;
   let confirmed = 0;
   let reviewMinutes = 0;
@@ -97,6 +101,8 @@ function summarizeArm(scores: Score[], key: "baseline" | "candidate") {
   let withConfirmation = 0;
   let completionMs = 0;
   let completed = 0;
+  let firstWaitMs = 0;
+  let completionWaitMs = 0;
   let knownCostUsd = 0;
   let attempts = 0;
   let missingCosts = 0;
@@ -110,6 +116,8 @@ function summarizeArm(scores: Score[], key: "baseline" | "candidate") {
       withConfirmation++;
     }
     const arm = score.pair[key];
+    firstWaitMs += result.firstMs ?? deadlineMs;
+    completionWaitMs += Math.min(arm.completedMs ?? deadlineMs, deadlineMs);
     if (arm.completedMs !== null) {
       completionMs += measurement(arm.completedMs);
       completed++;
@@ -144,6 +152,8 @@ function summarizeArm(scores: Score[], key: "baseline" | "candidate") {
     meanFirstConfirmedMs: ratio(firstMs, withConfirmation),
     completed,
     meanCompletionMs: ratio(completionMs, completed),
+    meanWaitForFirstConfirmedMs: firstWaitMs / scores.length,
+    meanWaitForCompletionMs: completionWaitMs / scores.length,
     reviewMinutes,
     attempts,
     knownCostUsd,
@@ -166,8 +176,8 @@ export function summarizeDelivery(pairs: DeliveryPair[], deadlineMs: number) {
   });
   const summarize = (group: Score[]) => ({
     pairs: group.length,
-    baseline: summarizeArm(group, "baseline"),
-    candidate: summarizeArm(group, "candidate"),
+    baseline: summarizeArm(group, "baseline", deadlineMs),
+    candidate: summarizeArm(group, "candidate", deadlineMs),
   });
   return {
     deadlineMs,
@@ -194,4 +204,42 @@ export function summarizeDelivery(pairs: DeliveryPair[], deadlineMs: number) {
         })),
     ),
   };
+}
+
+type PlannedArm = Pick<DeliveryPair, "pairId" | "repository" | "revision"> & {
+  arm: string;
+};
+
+/** Check one frozen trial phase against its adjudicated results before scoring. */
+export function summarizePlannedDelivery(
+  phase: readonly PlannedArm[],
+  pairs: DeliveryPair[],
+  deadlineMs: number,
+) {
+  const remaining = new Map<
+    string,
+    { repository: string; revision: string; arms: Set<string> }
+  >();
+  for (const { pairId, repository, revision } of pairs) {
+    if (remaining.has(pairId)) throw new Error("Duplicate result pair ID");
+    remaining.set(pairId, {
+      repository,
+      revision,
+      arms: new Set(["baseline", "candidate"]),
+    });
+  }
+  for (const { pairId, repository, revision, arm } of phase) {
+    const pair = remaining.get(pairId);
+    if (!pair) throw new Error(`Missing result for planned pair: ${pairId}`);
+    if (pair.repository !== repository || pair.revision !== revision) {
+      throw new Error(`Wrong repository or revision for pair: ${pairId}`);
+    }
+    if (!pair.arms.delete(arm)) {
+      throw new Error(`Unexpected arm for pair: ${pairId}`);
+    }
+  }
+  for (const [pairId, { arms }] of remaining) {
+    if (arms.size) throw new Error(`Incomplete plan for pair: ${pairId}`);
+  }
+  return summarizeDelivery(pairs, deadlineMs);
 }

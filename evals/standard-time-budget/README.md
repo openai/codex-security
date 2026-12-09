@@ -242,7 +242,13 @@ Use [summarizeDelivery](delivery.mts) offline after blinded adjudication. Keep
 the automatic scores intact. Freeze the case list, deadline and acceptance
 criteria before looking at results. Match revision, scope, runtime, cache and
 load within each pair and retain every planned pair, including empty scans.
-The evaluator expects the caller to verify the pairings and completeness.
+For a scheduled trial, call `summarizePlannedDelivery(schedule.pilot, pairs, deadlineMs)`
+or pass `schedule.final` for the held-out phase. Supply the saved phase before
+filtering out failures. The scorer checks that every pair ID has both scheduled
+arms and one result for the same repository and revision, in any order. Record
+a failed arm with its attempt costs, null completion and any verified deliveries.
+Callers still verify the case list, settings and retries. For unscheduled data,
+check completeness manually before calling `summarizeDelivery`.
 
 For example, run this from the repository root with Node 22. A failed candidate
 still gets credit for one verified result. Its second attempt has unknown cost.
@@ -276,7 +282,14 @@ JS
   contributes once per issue, even across retries. All costs and review minutes
   count, including late work. Missing costs leave a subtotal and prevent a
   cost-per-confirmation estimate.
-- Inspect losses individually, especially critical cases. Compare the pooled
-  counts with each repository. Timing means cover only arms reaching the
-  corresponding milestone, with counts shown alongside. Repeated trials on one
-  repository do not establish independent evidence of equal recall.
+- Compare `meanWaitForFirstConfirmedMs` and `meanWaitForCompletionMs` across
+  all pairs. Each clock stops at its milestone or the deadline, whichever
+  comes first. A failed scan can deliver a verified result early and still
+  contribute the full deadline to the completion wait. A scan with no
+  confirmed findings contributes the full deadline to the first wait,
+  including on clean controls. Compare like workloads and inspect counts.
+- `meanFirstConfirmedMs` covers only scans with a confirmation by the
+  deadline. `meanCompletionMs` covers completed scans, including late ones.
+  Inspect losses individually, especially critical cases. Compare the pooled
+  counts with each repository. Repeated trials on one repository do not
+  establish independent evidence of equal recall.
