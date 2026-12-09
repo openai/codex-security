@@ -301,6 +301,7 @@ def test_rpm_fix_intersection_across_scanner_namespaces(other_fixed, outcome):
         fix={"state": "fixed", "versions": ["0:1.2-3.el9", "9.9-1.el9"]},
     )
     other = deepcopy(match)
+    other["artifact"].update(version="0:1", purl="pkg:rpm/vendor/example@0:1")
     other["vulnerability"].update(
         namespace="nvd:cpe", fix={"state": "fixed", "versions": [other_fixed, "8.8-1.el9"]}
     )

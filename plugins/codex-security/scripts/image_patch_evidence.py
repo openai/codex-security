@@ -58,8 +58,8 @@ def related_advisories(matches, selected):
             alias = related["id"]
             neighbors.setdefault(primary, set()).add(alias)
             neighbors.setdefault(alias, set()).add(primary)
-    ids = set(selected)
-    pending = list(ids)
+    ids = {selected}
+    pending = [selected]
     while pending:
         for alias in neighbors.get(pending.pop(), ()):
             if alias not in ids:
@@ -168,7 +168,7 @@ def compare(before_sbom, before_scan, after_sbom, after_scan, advisory, package,
         for match in scan.get(bucket, [])
         if selected_package(match["artifact"])
     )
-    advisories = related_advisories(records, {advisory})
+    advisories = related_advisories(records, advisory)
     before, active, before_packages = image_snapshot(
         before_sbom, before_scan, identity_key, selected_package, advisories
     )
@@ -177,12 +177,13 @@ def compare(before_sbom, before_scan, after_sbom, after_scan, advisory, package,
     )
     if before["platform"] != after["platform"]:
         raise ValueError("Image platforms differ")
-    if any(m["artifact"]["version"] not in before["installed_versions"] for m in active):
-        raise ValueError("Selected match must be present in the baseline report and inventory")
 
     def version_key(version):
         return version.removeprefix("0:") if package_type == "rpm" else version
 
+    baseline = set(map(version_key, before["installed_versions"]))
+    if any(version_key(m["artifact"]["version"]) not in baseline for m in active):
+        raise ValueError("Selected match must be present in the baseline report and inventory")
     fix_sets = [reported_fixes(match) for match in active]
     fixes = set.intersection(*(set(map(version_key, versions)) for versions in fix_sets))
     installed = set(map(version_key, after["installed_versions"]))
@@ -191,7 +192,7 @@ def compare(before_sbom, before_scan, after_sbom, after_scan, advisory, package,
     elif (
         installed
         and installed <= fixes
-        and set(map(version_key, before["installed_versions"])) != installed
+        and baseline != installed
         and before["manifest_digest"] != after["manifest_digest"]
         and not after["selected_ignored_matches"]
         and same_package_scope(before_packages + after_packages + [m["artifact"] for m in active])
