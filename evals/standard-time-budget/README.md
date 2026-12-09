@@ -229,6 +229,11 @@ how many revisions had matching known cases. An estimate is null if none did.
   a known ID only for a verified match to that case. Use separate IDs for new
   confirmations and false positives. Record minutes spent on each report.
   No reports means an empty reviews array.
+- Compare total `reviewMinutes` with `equalRevisionReviewMinutes` when repeat
+  counts differ. The latter averages minutes per scan within each repository
+  revision, then weights each revision equally. Duplicate and late reports
+  still take review time. Scans with no reports contribute zero minutes, so
+  check recall alongside any apparent savings.
 - Recall counts known in-scope cases visible by the inclusive deadline. Precision
   counts distinct confirmed issues among distinct delivered issues. Each pair
   contributes once per issue, even across retries. All costs and review minutes

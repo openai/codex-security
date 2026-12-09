@@ -299,6 +299,13 @@ export function summarizeDelivery(pairs: DeliveryPair[], deadlineMs: number) {
     equalRevisionCost: equalRevisionCost(revisions),
     equalRevisionRecall: equalRevisionRecall(revisions),
     equalRevisionPrecision: equalRevisionPrecision(revisions),
+    equalRevisionReviewMinutes: averageRevisions(revisions, (group, key) => {
+      const minutes = group.reduce(
+        (sum, score) => sum + score[key].reviewMinutes,
+        0,
+      );
+      return minutes / group.length;
+    }),
     byRepository: Object.fromEntries(
       Array.from(
         Map.groupBy(scores, (score) => score.pair.repository),
