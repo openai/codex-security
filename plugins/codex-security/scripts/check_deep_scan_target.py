@@ -106,7 +106,9 @@ def check_selected_targets(
                     return True
                 with os.scandir(target) as entries:
                     for entry in entries:
-                        if entry.name in SOURCE_METADATA_DIRECTORIES or excluded(Path(entry.path)):
+                        if entry.name in SOURCE_METADATA_DIRECTORIES or (
+                            exclusions and excluded(target / entry.name)
+                        ):
                             continue
                         if not entry.is_dir(follow_symlinks=False):
                             return True
