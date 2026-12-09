@@ -118,6 +118,7 @@ def render_threat_model(model: dict[str, Any], provenance: dict[str, Any] | None
         ("source", "Source"),
         ("scanId", "Scan"),
         ("target", "Target"),
+        ("baseRevision", "Diff base"),
         ("revision", "Revision"),
         ("snapshotDigest", "Snapshot"),
         ("status", "Result status"),
