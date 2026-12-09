@@ -208,6 +208,10 @@
 - audit the mutation test lockfile ([#3382](https://github.com/openai/codex-security/pull/3382))
 - audit the fresh npm consumer before loading the SDK ([#3380](https://github.com/openai/codex-security/pull/3380))
 - use the same provenance action for Debian and Wolfi ([#3381](https://github.com/openai/codex-security/pull/3381))
+- validate the legacy publish URL override ([#2673](https://github.com/openai/codex-security/pull/2673))
+- validate issue request selectors and receipt fields ([#2704](https://github.com/openai/codex-security/pull/2704))
+- preserve nested Git path bytes when verifying applied patches ([#226](https://github.com/openai/codex-security/pull/226))
+- keep scan details when an artifact is inaccessible ([#2940](https://github.com/openai/codex-security/pull/2940))
 
 </details>
 

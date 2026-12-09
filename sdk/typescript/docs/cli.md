@@ -2065,11 +2065,15 @@ HTTP on `localhost`, `127.0.0.0/8`, or `::1`. An empty or invalid setting
 stops preparation before authentication or network requests. Leaving it unset
 selects production. For testing, use an isolated `CODEX_SECURITY_STATE_DIR`.
 
+For `publish scan --to cloud`, the legacy `CODEX_SECURITY_CLOUD_PUBLISH_URL`
+overrides the API root with a complete endpoint under the same HTTPS and loopback
+rules. Only the override accepts a routing query. Both settings reject embedded
+credentials and fragments before authentication.
+
 For a separately hosted Cloud UI, set `CODEX_SECURITY_CLOUD_WEB_URL` to the
 full app URL. The preview and result can then supply a repository-specific
 `cloudUrl`. With a custom API and no web URL, the CLI prints navigation
-instructions. API requests always use the API root. The older
-`CODEX_SECURITY_CLOUD_PUBLISH_URL` setting applies only to native scan publishing.
+instructions.
 
 ### Resume interrupted imports
 
