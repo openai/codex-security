@@ -66,9 +66,14 @@ export async function testDurableWorkerRuntimeSnapshots() {
       }),
     );
     await writeFile(
+      path.join(home, "current.config.toml"),
+      "[features]\nincremental_tools = false\n",
+    );
+    await writeFile(
       currentSnapshotPath,
       stringifyToml({
         worker_runtime: {
+          native_profile: "current",
           web_search: "live",
           model_context_window: 9000,
           developer_instructions: "Continuation instructions.",
@@ -233,6 +238,7 @@ export async function testDurableWorkerRuntimeSnapshots() {
             owner.expectedProfile,
           );
           assertConfigOverrides(child.argv, {
+            ...(restored ? { "features.incremental_tools": false } : {}),
             web_search: owner.workerConfig.web_search,
             model_context_window: owner.workerConfig.model_context_window,
             developer_instructions: owner.workerConfig.developer_instructions,

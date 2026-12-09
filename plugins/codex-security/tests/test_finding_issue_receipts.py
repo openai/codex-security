@@ -192,7 +192,8 @@ def test_records_id_only_acceptance_and_preserves_url_across_readback(tmp_path, 
     scan_id = validated["manifest"]["scan"]["id"]
     accepted = receipt_for(validated)
     url = "https://issues.example.test/browse/SEC-101"
-    failed = {"status": "failed", "error": "Read denied; diagnostic sk-synthetic-value"}
+    # A provider diagnostic truncated mid-emoji in JavaScript can end in a lone surrogate.
+    failed = {"status": "failed", "error": "Read denied; diagnostic sk-synthetic-value\ud83d"}
 
     def record(**fields):
         result = issues(directory, "record", destination=JIRA, receipts=[{**accepted, **fields}])
@@ -269,32 +270,33 @@ def test_issue_tracks_occurrences_of_one_finding_per_destination(tmp_path, issue
 
 
 @pytest.mark.parametrize(
-    ("mutation", "error"),
+    ("options", "fields", "error"),
     [
-        ("finding", "finding IDs must belong to the sealed scan"),
-        ("occurrence", "receipt does not belong"),
-        ("scan", "selected scan identifier"),
-        ("seal", "source validation failed"),
+        ({"action": {}}, {}, "require inspect, prepare, or record action"),
+        ({"destination": {"type": ["linear"]}}, {}, "Unsupported finding issue destination"),
+        ({"expectedScanId": "other"}, {}, "selected scan identifier"),
+        ({"findingIds": ["other"]}, {}, "finding IDs must belong to the sealed scan"),
+        ({}, {"occurrenceId": "other"}, "receipt does not belong"),
+        ({}, {"operation": ["create"]}, "requires create, update, or reuse"),
+        ({}, {"readback": {"status": {}}}, "requires verified or failed status"),
     ],
 )
-def test_invalid_source_is_rejected_before_creating_state(
-    tmp_path, source, issues, mutation, error
+def test_invalid_request_is_rejected_before_creating_state(
+    tmp_path, source, issues, options, fields, error
 ) -> None:
     scan_dir, validated = source
-    state = tmp_path / "state"
-    receipt = receipt_for(validated)
-    payload = {"receipts": [receipt]}
-    if mutation == "finding":
-        payload["findingIds"] = ["not-a-finding"]
-    elif mutation == "occurrence":
-        receipt["occurrenceId"] = "not-an-occurrence"
-    elif mutation == "scan":
-        payload["expectedScanId"] = "not-this-scan"
-    else:
-        (scan_dir / "findings.json").write_text("{}")
+    payload = {"action": "record", "receipts": [receipt_for(validated, **fields)], **options}
     with pytest.raises(SystemExit, match=error):
-        issues(scan_dir, "record", **payload)
-    assert not state.exists()
+        issues(scan_dir, **payload)
+    assert not (tmp_path / "state").exists()
+
+
+def test_invalid_seal_is_rejected_before_creating_state(tmp_path, source, issues) -> None:
+    scan_dir, validated = source
+    (scan_dir / "findings.json").write_text("{}")
+    with pytest.raises(SystemExit, match="source validation failed"):
+        issues(scan_dir, "record", receipts=[receipt_for(validated)])
+    assert not (tmp_path / "state").exists()
 
 
 @pytest.mark.native_windows
