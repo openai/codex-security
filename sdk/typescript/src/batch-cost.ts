@@ -37,7 +37,9 @@ export class BatchCostPool {
 
   constructor(totalUsd: number, slots: number) {
     this.#remaining = totalUsd;
-    this.#roundoff = Number.EPSILON * totalUsd;
+    // Allow for rounding in the total, each share, the overrun difference
+    // and the compensated subtraction. Scale with the budget, not dollars.
+    this.#roundoff = 4 * Number.EPSILON * totalUsd;
     this.share = totalUsd / slots;
     if (!Number.isFinite(this.share) || this.share <= 0)
       throw new ConfigurationError(

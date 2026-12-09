@@ -35,3 +35,10 @@ test("a real partial share survives repeated measurements and small budgets", ()
   expect(pool.reserve().maxCostUsd).toBeCloseTo(5e-14, 26);
   expect(() => pool.reserve()).toThrow("cost limit is exhausted");
 });
+
+test("two measured overruns can exhaust a fractional budget", () => {
+  const pool = new BatchCostPool(0.4, 43);
+  pool.reserve().record(cost(0.29));
+  pool.reserve().record(cost(0.11));
+  expect(pool.tryReserve()).toBeUndefined();
+});
