@@ -215,6 +215,12 @@
 - translate namespaced tools for direct xAI HTTP scans ([#2707](https://github.com/openai/codex-security/pull/2707))
 - stop Deep retries and Standard follow-ups after policy refusals ([#2657](https://github.com/openai/codex-security/pull/2657))
 - stop workers when the initiating Codex turn is refused ([#2710](https://github.com/openai/codex-security/pull/2710))
+- select a custom embedding model from the CLI ([#3166](https://github.com/openai/codex-security/pull/3166))
+- preserve the GitHub API budget for checks and releases ([#3164](https://github.com/openai/codex-security/pull/3164))
+- add GPT-6.2 Sol pricing ([#3021](https://github.com/openai/codex-security/pull/3021))
+- identify damaged archive headers at the decoder ([#3150](https://github.com/openai/codex-security/pull/3150))
+- preserve literal paths in dependency investigations ([#3155](https://github.com/openai/codex-security/pull/3155))
+- assemble release SBOMs in TypeScript ([#3038](https://github.com/openai/codex-security/pull/3038))
 
 </details>
 
