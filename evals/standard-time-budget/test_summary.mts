@@ -159,7 +159,12 @@ test("an empty arm and an entirely failed arm have distinct success rates and no
     },
   ]);
   assert.partialDeepStrictEqual(arms.baseline, {
-    delivery: { expectedCount: 0, recall: null, tokensPerFound: null },
+    delivery: {
+      reportQuality: null,
+      expectedCount: 0,
+      recall: null,
+      tokensPerFound: null,
+    },
     attempted: 0,
     successRate: null,
     meanElapsedMs: null,
@@ -167,6 +172,7 @@ test("an empty arm and an entirely failed arm have distinct success rates and no
   });
   assert.partialDeepStrictEqual(arms["time-aware"], {
     delivery: {
+      reportQuality: null,
       foundCount: 0,
       expectedCount: 2,
       recall: 0,
@@ -243,7 +249,11 @@ test("delivery counts failed attempts even when completed pairs favor treatment"
 });
 
 test("cleanup failures retain archived grades only in delivery totals", () => {
-  const one = completed(1, "baseline", { foundCount: 1, recall: 0.5 });
+  const one = completed(1, "baseline", {
+    foundCount: 1,
+    recall: 0.5,
+    safeControlFindings: 1,
+  });
   const { arms } = summarizeRuns([
     one,
     {
@@ -251,7 +261,17 @@ test("cleanup failures retain archived grades only in delivery totals", () => {
       status: "failed",
       error: "cleanup failed",
       expectedCount: 2,
-      report: { ...one.report, foundCount: 2, recall: 1 },
+      report: {
+        ...one.report,
+        foundCount: 2,
+        recall: 1,
+        safeControlFindings: 2,
+        duplicateFindings: 3,
+        unmatchedFindings: [
+          { findingIndex: 0, title: "new", reason: "unknown" },
+        ],
+        evidenceErrors: [{ reason: "missing evidence" }],
+      },
       usage: one.usage,
     },
   ]);
@@ -260,47 +280,19 @@ test("cleanup failures retain archived grades only in delivery totals", () => {
     failed: 1,
     meanRecall: 0.5,
     foundCount: 1,
+    safeControlFindings: 1,
     delivery: {
+      reportQuality: {
+        reports: 2,
+        safeControlFindings: 3,
+        duplicateFindings: 3,
+        unmatchedFindings: 1,
+        evidenceErrors: 1,
+      },
       foundCount: 3,
       expectedCount: 4,
       recall: 0.75,
       tokensPerFound: 80,
     },
   });
-});
-
-test("delivery includes quality signals from every archived report", () => {
-  const failed = {
-    ...attempt(2, "baseline"),
-    status: "failed" as const,
-    expectedCount: 2,
-    error: "cleanup failed",
-  };
-  const { arms } = summarizeRuns([
-    completed(1, "baseline", { safeControlFindings: 1 }),
-    {
-      ...failed,
-      report: {
-        ...emptyReport,
-        expectedCount: 2,
-        safeControlFindings: 2,
-        duplicateFindings: 3,
-        unmatchedFindings: [
-          { findingIndex: 0, title: "new", reason: "unknown" },
-        ],
-        evidenceErrors: [{ reason: "missing evidence" }],
-      },
-    },
-    { ...failed, pair: 3 },
-    { ...failed, variant: "time-aware" },
-  ]);
-  assert.equal(arms.baseline.safeControlFindings, 1);
-  assert.deepEqual(arms.baseline.delivery.reportQuality, {
-    reports: 2,
-    safeControlFindings: 3,
-    duplicateFindings: 3,
-    unmatchedFindings: 1,
-    evidenceErrors: 1,
-  });
-  assert.equal(arms["time-aware"].delivery.reportQuality, null);
 });

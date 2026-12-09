@@ -1,9 +1,4 @@
-import type {
-  CompletedRunRecord,
-  RunRecord,
-  RunReport,
-  Variant,
-} from "./experiment.mts";
+import type { CompletedRunRecord, RunRecord, Variant } from "./experiment.mts";
 
 const variants = ["baseline", "time-aware"] as const;
 const usageFields = [
@@ -61,10 +56,7 @@ function summarizeArm(records: RunRecord[]) {
   const completed = records.filter(
     (record): record is CompletedRunRecord => record.status === "completed",
   );
-  const qualityCount = (getValue: (report: RunReport) => number) =>
-    completed.length
-      ? completed.reduce((total, record) => total + getValue(record.report), 0)
-      : null;
+  const quality = reportQuality(completed);
   const delivered = records.reduce(
     (total, record) => total + (record.report?.foundCount ?? 0),
     0,
@@ -92,13 +84,13 @@ function summarizeArm(records: RunRecord[]) {
     successRate: records.length ? completed.length / records.length : null,
     meanElapsedMs: mean(records.map((record) => record.elapsedMs)),
     meanRecall: mean(completed.map((record) => record.report.recall)),
-    foundCount: qualityCount((report) => report.foundCount),
-    expectedCount: qualityCount((report) => report.expectedCount),
-    safeControlFindings: qualityCount((report) => report.safeControlFindings),
-    unmatchedFindings: qualityCount(
-      (report) => report.unmatchedFindings.length,
+    foundCount: sumKnown(completed.map(({ report }) => report.foundCount)),
+    expectedCount: sumKnown(
+      completed.map(({ report }) => report.expectedCount),
     ),
-    evidenceErrors: qualityCount((report) => report.evidenceErrors.length),
+    safeControlFindings: quality?.safeControlFindings ?? null,
+    unmatchedFindings: quality?.unmatchedFindings ?? null,
+    evidenceErrors: quality?.evidenceErrors ?? null,
     usage: {
       ...(Object.fromEntries(
         usageFields.map((field) => [
