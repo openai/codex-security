@@ -200,25 +200,36 @@ export class OpenAiFindingEmbedder implements FindingEmbedder {
       inputTokens >= 0
     )
       onUsage(inputTokens);
-    if (
-      payload?.model !== this.model ||
-      !Array.isArray(payload.data) ||
-      payload.data.length !== chunks.length
-    ) {
+    if (payload?.model !== this.model) {
+      if (this.encode) throw invalidEmbeddingResponse();
+      const returned =
+        typeof payload?.model === "string"
+          ? `model ${JSON.stringify(payload.model)}`
+          : "no model name";
+      throw invalidEmbeddingResponse(
+        `${returned}. Expected ${JSON.stringify(this.model)}`,
+      );
+    }
+    if (!Array.isArray(payload.data) || payload.data.length !== chunks.length) {
       throw invalidEmbeddingResponse();
     }
     const seen = new Set<number>();
     for (const item of payload.data) {
       const index: unknown = item?.index;
       const embedding: unknown = item?.embedding;
+      if (!Array.isArray(embedding)) throw invalidEmbeddingResponse();
+      if (embedding.length !== this.dimensions) {
+        if (this.encode) throw invalidEmbeddingResponse();
+        throw invalidEmbeddingResponse(
+          `a vector of length ${embedding.length}. Expected ${this.dimensions}`,
+        );
+      }
       if (
         typeof index !== "number" ||
         !Number.isInteger(index) ||
         index < 0 ||
         index >= chunks.length ||
         seen.has(index) ||
-        !Array.isArray(embedding) ||
-        embedding.length !== this.dimensions ||
         !embedding.every(
           (value: unknown) =>
             typeof value === "number" && Number.isFinite(value),
@@ -238,9 +249,9 @@ export class OpenAiFindingEmbedder implements FindingEmbedder {
   }
 }
 
-function invalidEmbeddingResponse(): FindingsError {
+function invalidEmbeddingResponse(detail = "invalid vectors"): FindingsError {
   return new FindingsError(
     "embedding_failed",
-    "Embedding provider returned invalid vectors.",
+    `Embedding provider returned ${detail}.`,
   );
 }

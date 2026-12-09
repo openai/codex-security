@@ -295,6 +295,25 @@ test.each([
   expect(observations).toEqual([batch("failed", tokens)]);
 });
 
+test.each([
+  ['model "local:latest". Expected "local"', "local:latest", [1, 0]],
+  ['no model name. Expected "local"', undefined, [1, 0]],
+  ["a vector of length 3. Expected 2", "local", [1, 0, 0]],
+] as const)(
+  "reports that the custom provider returned %s",
+  async (detail, model, embedding) => {
+    const { embed } = provider({
+      custom: { model: "local", dimensions: 2 },
+      request: async () =>
+        Response.json({ model, data: [{ index: 0, embedding }] }),
+    });
+    await expect(embed()).rejects.toMatchObject({
+      code: "embedding_failed",
+      message: `Embedding provider returned ${detail}.`,
+    });
+  },
+);
+
 test("a transport error preserves its diagnostic", async () => {
   const failed = provider({ request: rejecting("ECONNREFUSED") });
   await expect(failed.embed()).rejects.toMatchObject({
