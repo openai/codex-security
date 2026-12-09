@@ -887,9 +887,9 @@ describe("live scan cost tracking", () => {
         output_tokens: next.output_tokens,
         cache_write_input_tokens: writes,
       });
-      expect(snapshot.usage?.cache_write_input_tokens_reported !== false).toBe(
-        reported,
-      );
+      expect(
+        snapshot.measurement.usage?.cache_write_input_tokens_reported !== false,
+      ).toBe(reported);
     },
   );
 
