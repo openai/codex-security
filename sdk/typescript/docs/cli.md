@@ -961,7 +961,9 @@ for configuration, permissions and limits.
 
 A completed scan means the requested workflow finished. It does not mean every
 file or possible vulnerability was examined. A scan can finish with intentional
-exclusions, deferred review work, or unanswered questions.
+exclusions, deferred review work, or unanswered questions. When the scan reports
+a deferred review count, the completion summary shows it separately from
+findings. A missing count means the number of deferred items is unknown.
 
 To investigate a particular run, use its scan ID explicitly:
 

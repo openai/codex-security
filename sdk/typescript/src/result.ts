@@ -1,3 +1,4 @@
+import { isSafeNonNegativeInteger } from "./value.js";
 import type { ScanPricingContext } from "./cost-model.js";
 import { statSync } from "node:fs";
 import { join } from "node:path";
@@ -61,6 +62,13 @@ export interface ScanResultOptions {
   repositoryFindings?: readonly RepositoryFinding[];
   ownerSuggestionsPath?: string;
   ownerSuggestionsError?: string;
+}
+
+export function deferredReviewCount(
+  review: ScanResult["review"],
+): number | undefined {
+  const count = review["deferredCount"];
+  return isSafeNonNegativeInteger(count) ? count : undefined;
 }
 
 export class ScanResult {
