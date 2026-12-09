@@ -3944,11 +3944,9 @@ export class CodexSecurity {
               throw error;
             }
             reportTrackingError(error);
-            return {
-              usage,
-              cost: estimateScanCost(model, usage, pricingContext),
-              measurement: latestMeasurement,
-            };
+            // The parent receipt cannot establish a total across workers.
+            // The tracker retains the observed subtotal in its measurement.
+            return { usage: null, cost: null, measurement: latestMeasurement };
           });
           throwIfAborted(signal, scanDir);
           if (maxCostUsd !== undefined && snapshot.cost === null) {
