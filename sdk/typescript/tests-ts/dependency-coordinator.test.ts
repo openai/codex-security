@@ -1,6 +1,13 @@
 import { expect, test } from "bun:test";
 import { PassThrough, Writable } from "node:stream";
-import { dependencyCoordinatorPermissionsMatch } from "../src/exploitability/analyzers/repository/coordinator.js";
+import { addTokenUsage } from "../src/cost.js";
+import { dependencyTokenUsageSchema } from "../src/exploitability/reachability.js";
+import type { ScanTokenUsage } from "../src/cost-model.js";
+import {
+  createDependencyCoordinatorSession,
+  type DependencyCoordinatorRecovery,
+  dependencyCoordinatorPermissionsMatch,
+} from "../src/exploitability/analyzers/repository/coordinator.js";
 import { readSkillCommandOutput } from "../src/cli.js";
 import type { JsonObject } from "../src/config.js";
 import {
@@ -235,4 +242,62 @@ test("native permission table merging cannot silently widen linked evidence sess
   const filesystem = { ...profile.filesystem, "/tmp": "write" };
   expect(matches({ ...profile, filesystem })).toBe(false);
   expect(dependencyCoordinatorPermissionsMatch(config, [])).toBe(false);
+});
+
+test("coordinator recovery keeps token deltas when cumulative cache writes disappear and return", () => {
+  const deltas: ScanTokenUsage[] = [];
+  const recovery: DependencyCoordinatorRecovery = {
+    sent: true,
+    terminalError: false,
+    parents: new Map(),
+    pendingWrites: new Set(),
+    usage: new Map(),
+  };
+  function connect() {
+    const session = createDependencyCoordinatorSession(
+      { async item() {}, usage: (value) => deltas.push(value) },
+      () => {},
+      recovery,
+    );
+    session.register("root");
+    return session;
+  }
+  let session = connect();
+  function update(
+    inputTokens: number,
+    outputTokens: number,
+    cacheWriteInputTokens?: number,
+  ) {
+    session.receive({
+      method: "thread/tokenUsage/updated",
+      params: {
+        threadId: "root",
+        tokenUsage: {
+          total: { inputTokens, outputTokens, cacheWriteInputTokens },
+        },
+      },
+    });
+  }
+
+  update(10, 2, 5);
+  update(12, 3);
+  session.close();
+  session = connect();
+  update(12, 3);
+  // At most seven of the eight writes could precede this update.
+  update(15, 4, 8);
+  update(16, 5, 8);
+  session.close();
+
+  expect(deltas.map((delta) => delta.total_tokens)).toEqual([12, 3, 4, 2]);
+  expect(deltas.map((delta) => delta.cache_write_input_tokens)).toEqual([
+    5, 0, 1, 0,
+  ]);
+  const total = deltas.reduce<ScanTokenUsage | null>(addTokenUsage, null);
+  expect(dependencyTokenUsageSchema.parse(total)).toMatchObject({
+    input_tokens: 16,
+    output_tokens: 5,
+    cache_write_input_tokens: 6,
+    cache_write_input_tokens_reported: false,
+  });
 });
