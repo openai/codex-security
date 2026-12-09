@@ -440,14 +440,25 @@ def activity_timestamp_key(value: str) -> tuple[bool, int | Fraction | None, str
     return instant is not None, instant, value
 
 
+def scan_summary_metadata(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        **stored_scan_cost_fields(row["cost_json"]),
+        "lifecycle": json.loads(row["lifecycle_json"]),
+        **(
+            {"warnings": json.loads(row["completion_warnings_json"])}
+            if row["completion_warnings_json"] != "[]"
+            else {}
+        ),
+    }
+
+
 def scan_summary(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "completedAt": row["completed_at"],
         "logCompletedAt": row["log_completed_at"],
         "continuationThreadId": row["continuation_thread_id"],
-        **stored_scan_cost_fields(row["cost_json"]),
+        **scan_summary_metadata(row),
         "findingCount": row["finding_count"],
-        "lifecycle": json.loads(row["lifecycle_json"]),
         "handoffStatus": row["handoff_status"],
         "mode": row["mode"],
         "model": row["model"],
@@ -475,11 +486,6 @@ def scan_summary(row: sqlite3.Row) -> dict[str, Any]:
         "targetRevision": row["target_revision"],
         "targetSummary": row["target_summary"],
         "updatedAt": max(row["updated_at"], row["progress_updated_at"], key=activity_timestamp_key),
-        **(
-            {"warnings": json.loads(row["completion_warnings_json"])}
-            if row["completion_warnings_json"] != "[]"
-            else {}
-        ),
     }
 
 

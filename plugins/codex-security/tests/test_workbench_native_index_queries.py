@@ -617,6 +617,24 @@ def test_repository_index_keeps_one_scan_cohort(
         assert (first["scanCount"], first["openFindingsCount"]) == (1, 1)
 
 
+def test_repository_summary_skips_projection_of_older_scans(
+    workbench_api, indexed_collections, monkeypatch
+):
+    connection, targets = indexed_collections
+    connection.execute("UPDATE scans SET target_id = ?", (stable_target_id(targets[0]),))
+    indexes = workbench_api["native_indexes"]
+    summarize = Mock(wraps=indexes.scan_history.scan_summary)
+    monkeypatch.setattr(indexes.scan_history, "scan_summary", summarize)
+
+    (repository,) = indexes.list_repositories(connection, query_args(status="scanned"))[
+        "repositories"
+    ]
+
+    assert repository["scanCount"] == 3
+    assert repository["latestScan"]["scanId"] == SCAN_IDS[2]
+    summarize.assert_called_once()
+
+
 def test_repository_latest_keeps_sqlite_millisecond_ties(workbench_api, indexed_collections):
     connection, targets = indexed_collections
     target_id = stable_target_id(targets[0])
