@@ -621,10 +621,14 @@ def _list_repositories(
     identities = RepositoryIdentityCache(connection)
     by_target: dict[str, dict[str, Any]] = {}
     scans_by_target: dict[str, list[sqlite3.Row]] = {}
+    optional = ("completion_sequence", "repository_generation", "target_device", "target_inode")
+    history_columns = "".join(
+        f", scans.{name}" for name in optional if name in identities.scan_columns
+    )
     for row in connection.execute(
         f"""
         SELECT targets.id AS repository_id, targets.display_name, targets.current_path,
-               {scan_history.SCAN_SUMMARY_COLUMNS}, scans.rowid AS scan_sequence
+               {scan_history.SCAN_SUMMARY_COLUMNS}, scans.rowid AS scan_sequence{history_columns}
         FROM security_targets AS targets
         LEFT JOIN scans ON scans.target_id = targets.id
             AND scans.id IN (SELECT scan_id FROM scan_progress)
@@ -659,7 +663,6 @@ def _list_repositories(
         repository = by_target[target_id]
         latest = None
         for row in owned_scans(target_id):
-            summary = scan_history.scan_summary(row)
             repository["scanCount"] += 1
             if latest is None or (
                 latest["status"] == row["status"] == "complete"
@@ -667,7 +670,10 @@ def _list_repositories(
                 > scan_history._scan_completion_order(latest)
             ):
                 latest = row
-                repository["latestScan"] = summary
+                repository["latestScan"] = scan_history.scan_summary(row)
+            else:
+                # Surface malformed metadata without projecting a discarded summary.
+                scan_history.scan_summary_metadata(row)
 
     legacy_generations = _legacy_generations(connection, identities)
 
