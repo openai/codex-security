@@ -22,10 +22,39 @@ const USAGE_LIMIT_MESSAGES = new Set([
   "You hit your spend cap set by the owner of your workspace. Ask an owner to increase your spend cap to continue.",
 ]);
 
+function isAccessDenied(reason: string): boolean {
+  // Codex exec emits bare HTTP 400 bodies and wraps 403 bodies with metadata.
+  const forbidden =
+    /^unexpected status 403 Forbidden: (\s*\{.*\}\s*|.*?)(?:, (?:url|cf-ray|request id|auth error(?: code)?): \S|$)/s.exec(
+      reason,
+    );
+  const body = forbidden?.[1] ?? reason;
+  let code: unknown;
+  try {
+    const { detail, error } = JSON.parse(body);
+    const [primary, fallback] = forbidden ? [detail, error] : [error, detail];
+    code = typeof primary?.code === "string" ? primary.code : fallback?.code;
+  } catch {
+    // Codex can render a plain message or truncate the JSON body.
+  }
+  if (forbidden && typeof code !== "string")
+    code = /, auth error code: (\w+)$/u.exec(reason)?.[1];
+  return (
+    code === "inference_hook_denied" ||
+    code === "access_program_not_enabled" ||
+    code === "invalid_access_program" ||
+    code === "unsupported_access_program" ||
+    body === "Your workspace inference hook blocked this request." ||
+    body === "The requested access program is not enabled." ||
+    body === "The requested access program cannot be used with this model."
+  );
+}
+
 // Classify only terminal turn failures; diagnostics can contain arbitrary output.
 export function codexWorkerTurnError(message: string): Error {
   const reason = message.replace(/^Error running remote compact task: /, "");
   if (
+    isAccessDenied(reason) ||
     isPolicyRefusal(message) ||
     USAGE_LIMIT_MESSAGES.has(reason) ||
     reason.startsWith("You’ve hit your usage limit.") ||

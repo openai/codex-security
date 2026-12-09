@@ -557,8 +557,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
               request.signal.removeEventListener("abort", forwardAbort);
             } else if (event.type === "turn.failed") {
               const error = codexWorkerTurnError(event.error.message);
-              if (error instanceof DeepScanNonRetryableError)
-                discovery?.onNonRetryableError?.(error);
+              discovery?.onTurnFailed?.(error);
               throw error;
             } else if (event.type === "error") {
               // Codex exec emits retry-in-progress notifications as error events.

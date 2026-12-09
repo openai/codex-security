@@ -748,9 +748,11 @@ def test_expired_generation_preserves_receipts_and_recovers_abandoned_workers(
     assert finished["status"] == "succeeded"
 
 
-@pytest.mark.parametrize("legacy", (False, True))
+@pytest.mark.parametrize(
+    "legacy, error", [(True, None), (False, None), (False, "Denied.\nTry later.")]
+)
 def test_expired_generation_refunds_shutdown_canceled_discovery(
-    tmp_path: Path, legacy: bool
+    tmp_path: Path, legacy: bool, error: str | None
 ) -> None:
     deep = start_target_scan(tmp_path)
     coordinator_generation = None if legacy else 2
@@ -763,19 +765,28 @@ def test_expired_generation_refunds_shutdown_canceled_discovery(
     discovery = deep.dispatch_discovery_worker(
         "canceled-by-shutdown", succeed=False, coordinator_generation=coordinator_generation
     )
-    deep.upsert_worker(
-        discovery,
-        status="canceled",
-        error=None if legacy else "coordinator_shutdown: mcp_transport_closed",
-        coordinator_generation=coordinator_generation,
-    )
+    shutdown = "coordinator_shutdown: mcp_transport_closed"
+    if error:
+        shutdown += "\n" + error
+    # A lost acknowledgement can replay the same shutdown mutation.
+    for _ in range(2):
+        deep.upsert_worker(
+            discovery,
+            status="canceled",
+            error=None if legacy else shutdown,
+            coordinator_generation=coordinator_generation,
+        )
     deep.expire()
 
     recovered = deep.claim()["deepScan"]
     assert recovered["dispatchedCount"] == 1
     assert next(worker for worker in recovered["workers"] if worker["id"] == discovery.id)[
         "error"
-    ].startswith("coordinator_shutdown_recovered:")
+    ] == (
+        f"Retry interrupted. {error}"
+        if error
+        else "coordinator_shutdown_recovered: replacement attempt required"
+    )
     deep.expire()
     assert deep.claim()["deepScan"]["dispatchedCount"] == 1
 

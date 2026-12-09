@@ -2563,7 +2563,7 @@ async function testWorkerTerminalEvents() {
   const namespace =
     "private source\nbwrap: Creating new namespace failed: nesting depth or /proc/sys/user/max_user_namespaces exceeded (ENOSPC)";
   const retry = "Reconnecting... 2/5 (stream disconnected before completion)";
-  const onNonRetryableError = mock.fn();
+  const onTurnFailed = mock.fn();
   const item = (id: string, fields: Record<string, unknown>) => ({
     type: "item.completed",
     item: { id, ...fields },
@@ -2603,8 +2603,8 @@ async function testWorkerTerminalEvents() {
       prompt,
       "STREAM_EVENTS NULL_USAGE\n" + JSON.stringify(events),
     );
-    const result = await runWorker(prompt, output, { onNonRetryableError });
-    assert.equal(onNonRetryableError.mock.callCount(), 0);
+    const result = await runWorker(prompt, output, { onTurnFailed });
+    assert.equal(onTurnFailed.mock.callCount(), 0);
     assert.equal(result.threadId, "fixture-thread-id");
     assert.deepEqual(result.diagnostics, [
       { code: "worker_error", message: retry },
@@ -2629,16 +2629,14 @@ async function testWorkerTerminalEvents() {
         "STREAM_EVENTS\n" +
           JSON.stringify([{ type: "turn.failed", error: { message } }]),
       );
-      onNonRetryableError.mock.resetCalls();
+      onTurnFailed.mock.resetCalls();
       await assert.rejects(
-        runWorker(prompt, output, { onNonRetryableError, resumeThreadId }),
+        runWorker(prompt, output, { onTurnFailed, resumeThreadId }),
         { name: permanent ? "DeepScanNonRetryableError" : "Error", message },
       );
       assert.deepEqual(
-        onNonRetryableError.mock.calls.map(
-          ({ arguments: [error] }) => error.message,
-        ),
-        permanent ? [message] : [],
+        onTurnFailed.mock.calls.map(({ arguments: [error] }) => error.message),
+        [message],
       );
     }
   });
