@@ -121,8 +121,16 @@ import {
   type ScanUsageObservation,
   type ScanWorkerEvent,
 } from "./cost.js";
-import type { ScanPricingContext, ScanTokenUsage } from "./cost-model.js";
-import { measuredScanCost, combineMeasurements } from "./scan-measurement.js";
+import {
+  providerModelPricing,
+  type ScanPricingContext,
+  type ScanTokenUsage,
+} from "./cost-model.js";
+import {
+  addScanCosts,
+  measuredScanCost,
+  combineMeasurements,
+} from "./scan-measurement.js";
 import { ScanProgressTracker, type DeepScanProgress } from "./scan-progress.js";
 import { findScanSession } from "./scan-logs.js";
 import {
@@ -218,6 +226,7 @@ import {
 } from "./finding-workflow.js";
 import { reviewSqliteHome } from "./deduplication/codex-review.js";
 import {
+  deferredReviewCount,
   ScanResult,
   type RepositoryFinding,
   type TurnResultMetadata,
@@ -2139,11 +2148,9 @@ export class CodexSecurity {
           onMeasurement: (measurement) => {
             stageMeasurements.set(measurementId, measurement);
             if (this.#operationTelemetry !== null)
-              this.#operationTelemetry.measurement = combineMeasurements(
-                [...stageMeasurements.values()],
-                model.model,
-                pricingContext,
-              );
+              this.#operationTelemetry.measurement = combineMeasurements([
+                ...stageMeasurements.values(),
+              ]);
           },
           onCost:
             options.onCost === undefined && options.maxCostUsd === undefined
@@ -2168,6 +2175,9 @@ export class CodexSecurity {
             thread,
             events,
             onEvent: (event) => {
+              // The stream can fail after reporting the stage's usage.
+              if (event.type === "turn.completed")
+                usage = event["usage"] ?? null;
               if (
                 event.type === "thread.started" &&
                 typeof event["thread_id"] === "string"
@@ -2177,7 +2187,6 @@ export class CodexSecurity {
             },
             onReconnect: warn,
           });
-          usage = turn.usage;
           signal.throwIfAborted();
           if (turn.status !== "completed")
             throw new CodexSecurityError(
@@ -2538,6 +2547,7 @@ export class CodexSecurity {
           scanDir,
           workerProviderEnvironment,
           session.nativeProviderEnvironment,
+          runtime.providerProfile,
         );
       const sqliteHome = workerRuntimeConfig["sqlite_home"];
       const sqliteEnvironment: Record<string, string> =
@@ -3786,6 +3796,7 @@ export class CodexSecurity {
         prompt += `\n\n${renderScanTimeBudgetPolicy(timePolicy, timing)}`;
       }
       tracker.beginParentTurn(resumeThreadId !== undefined);
+      if (!directDeepScan && thread.id !== null) tracker.start(thread.id);
       const events = directDeepScan
         ? (this.#dependencies.runDeepScan ?? runDeepScan)({
             onDiagnostic: this.#onDeepScanDiagnostic,
@@ -3820,15 +3831,17 @@ export class CodexSecurity {
         workbenchValidated: true,
         model,
         pricingContext,
-        onTurnStatus: (status, message) => {
+        onTurnUsage: (usage) => tracker.recordUsage(usage),
+        onTurnStatus: (status, message, refused) => {
           scanTurnStatus = status;
           // A later caller abort during iterator cleanup cannot undo a reported failure.
           if (
             status === "failed" &&
             !directDeepScan &&
-            !this.#dependencies.hostedScan &&
+            !hosted &&
             !signal.aborted
           ) {
+            if (refused && mode === "standard") runPostScan = null;
             nativeTurnFailure = message;
             if (this.#operationTelemetry !== null)
               this.#operationTelemetry.nativeTurnFailed = true;
@@ -3959,11 +3972,9 @@ export class CodexSecurity {
               throw error;
             }
             reportTrackingError(error);
-            return {
-              usage,
-              cost: estimateScanCost(model, usage, pricingContext),
-              measurement: latestMeasurement,
-            };
+            // The parent receipt cannot establish a total across workers.
+            // The tracker retains the observed subtotal in its measurement.
+            return { usage: null, cost: null, measurement: latestMeasurement };
           });
           throwIfAborted(signal, scanDir);
           if (maxCostUsd !== undefined && snapshot.cost === null) {
@@ -4835,11 +4846,16 @@ export class CodexSecurity {
       pending = operation();
       const result = await pending;
       await active.journalStarted;
+      const deferred =
+        result instanceof ScanResult
+          ? deferredReviewCount(result.review)
+          : undefined;
       await active.journal?.finish(
         "completed",
         result instanceof ScanResult
           ? {
               findingCount: result.findings.findings.length,
+              ...(deferred !== undefined ? { deferredCount: deferred } : {}),
               artifactComplete: result.manifest.scan.status === "completed",
             }
           : telemetry?.command === "validate"
@@ -5159,8 +5175,12 @@ export class CodexSecurity {
       ...(runtime.providerProfile === undefined
         ? {}
         : { nativeProfile: runtime.providerProfile.name }),
-      configOverrides: [...configOverrides, requestContext.configOverride],
-      env: sdkEnvironment,
+      configOverrides: [
+        ...configOverrides,
+        requestContext.configOverride,
+        ...(runtime.providerProfile?.configOverrides ?? []),
+      ],
+      env: { ...sdkEnvironment, ...runtime.providerProfile?.environment },
       config: sdkCodexConfig as NonNullable<CodexOptions["config"]>,
     };
     const codex = await this.#dependencies.createCodex(codexOptions);
@@ -5347,6 +5367,7 @@ export class CodexSecurity {
         runtime.providerProfile = await createProviderProfile(
           runtimeHome,
           effectiveConfig,
+          { environment: runtime.environment },
         );
       } else {
         delete runtime.providerProfile;
@@ -6181,7 +6202,12 @@ interface ScanEventRunOptions extends Pick<ScanOptions, "onReconnect"> {
   model?: string;
   pricingContext?: ScanPricingContext;
   onFinalize?: (usage: unknown) => Promise<unknown>;
-  onTurnStatus?: (status: "completed" | "failed", message?: string) => void;
+  onTurnUsage?: (usage: unknown) => void;
+  onTurnStatus?: (
+    status: "completed" | "failed",
+    message?: string,
+    refused?: boolean,
+  ) => void;
   onThreadStarted?: (threadId: string) => Promise<void> | void;
   onScanStarted?: () => void;
   onTrustedAccessStatus?: (status: ScanTrustedAccessStatus) => void;
@@ -6204,11 +6230,11 @@ export async function runScanEvents(
     const turn = await readCodexTurn({
       thread: options.thread,
       events: options.events,
+      onTurnStatus: options.onTurnStatus,
       onEvent: async (event) => {
-        if (event.type === "turn.completed")
-          options.onTurnStatus?.("completed");
-        if (event.type === "turn.failed")
-          options.onTurnStatus?.("failed", turnFailureMessage(event["error"]));
+        // A stream error can prevent onFinalize from receiving the completed turn.
+        if (event.type === "turn.completed" && event["usage"] != null)
+          options.onTurnUsage?.(event["usage"]);
         if (
           !tacStatusReported &&
           !isBedrockProvider(options.modelProvider) &&
@@ -6394,6 +6420,7 @@ function codexTurnError(error: unknown): CodexSecurityError {
 async function readCodexTurn(options: {
   thread: Pick<CodexThreadLike, "id">;
   events: AsyncGenerator<ScanEvent>;
+  onTurnStatus?: ScanEventRunOptions["onTurnStatus"];
   onEvent?: (event: ScanEvent) => Promise<void> | void;
   onReconnect?: (message: string, attempts: [number, number]) => void;
 }): Promise<{
@@ -6403,7 +6430,7 @@ async function readCodexTurn(options: {
   usage: unknown;
   lastStreamError: string | null;
 }> {
-  const { readCodexSessionTurn } = await import(
+  const { readCodexSessionTurn, isPolicyRefusal } = await import(
     pathToFileURL(
       join(await bundledPluginRoot(), "scripts", "codex_session.mjs"),
     ).href
@@ -6421,23 +6448,26 @@ async function readCodexTurn(options: {
     ...options,
     events: transportEvents(),
     onEvent: async (event: ScanEvent) => {
+      let message: string | undefined;
+      if (event.type === "turn.completed") options.onTurnStatus?.("completed");
+      else if (event.type === "turn.failed")
+        message = turnFailureMessage(event["error"]);
+      else if (event.type === "error" && typeof event["message"] === "string")
+        message = event["message"];
+
+      const refused = message !== undefined && isPolicyRefusal(message);
+      const terminalFailure = event.type === "turn.failed" || refused;
+      if (terminalFailure) options.onTurnStatus?.("failed", message, refused);
       await options.onEvent?.(event);
-      if (event.type === "turn.failed") {
-        throw codexTurnError(turnFailureMessage(event["error"]));
+      if (message === undefined) return;
+      if (terminalFailure) throw codexTurnError(message);
+      const classification = classifyConnectionFailure(message);
+      if (classification === "unauthorized" || classification === "forbidden") {
+        throw new CodexSecurityError(message);
       }
-      if (event.type === "error" && typeof event["message"] === "string") {
-        const message = event["message"];
-        const classification = classifyConnectionFailure(message);
-        if (
-          classification === "unauthorized" ||
-          classification === "forbidden"
-        ) {
-          throw new CodexSecurityError(message);
-        }
-        const reconnect = reconnectAttempt(message);
-        if (reconnect !== null) options.onReconnect?.(message, reconnect);
-        else if (!waitingForNetwork(message)) throw codexTurnError(message);
-      }
+      const reconnect = reconnectAttempt(message);
+      if (reconnect !== null) options.onReconnect?.(message, reconnect);
+      else if (!waitingForNetwork(message)) throw codexTurnError(message);
     },
   });
 }
@@ -6837,62 +6867,25 @@ function validateScanCostLimit(
   model: string,
   pricingContext?: ScanPricingContext,
 ): void {
-  if (maxCostUsd === undefined) return;
-  if (
-    estimateScanCost(
-      model,
-      { input_tokens: 0, output_tokens: 0 },
-      pricingContext,
-    ) === null
-  ) {
-    const region =
-      pricingContext?.provider === "amazon-bedrock"
-        ? pricingContext.region
-        : undefined;
-    const location =
-      pricingContext?.provider === "gcp"
-        ? " on Google Cloud"
-        : region
-          ? ` in ${region}`
-          : "";
-    const detail =
-      region === null
-        ? " Set the Bedrock billing region to check its regional price."
+  if (maxCostUsd === undefined || providerModelPricing(model, pricingContext))
+    return;
+  const region =
+    pricingContext?.provider === "amazon-bedrock"
+      ? pricingContext.region
+      : undefined;
+  const location =
+    pricingContext?.provider === "gcp"
+      ? " on Google Cloud"
+      : region
+        ? ` in ${region}`
         : "";
-    throw new CodexSecurityError(
-      `A scan cost limit is not available for the configured model: ${model}${location}.${detail}`,
-    );
-  }
-}
-
-function addScanCosts(
-  previous: Readonly<ScanCost> | null,
-  current: Readonly<ScanCost>,
-): ScanCost {
-  if (previous === null) return { ...current };
-  const { estimatedUsdRange: currentRange, ...currentCost } = current;
-  const previousRange = previous.estimatedUsdRange!;
-  return {
-    ...currentCost,
-    inputTokens: previous.inputTokens + current.inputTokens,
-    cachedInputTokens: previous.cachedInputTokens + current.cachedInputTokens,
-    cacheWriteInputTokens:
-      previous.cacheWriteInputTokens + current.cacheWriteInputTokens,
-    outputTokens: previous.outputTokens + current.outputTokens,
-    estimatedUsd: previous.estimatedUsd + current.estimatedUsd,
-    ...(previous.cacheWriteInputTokensReported === false ||
-    current.cacheWriteInputTokensReported === false
-      ? { cacheWriteInputTokensReported: false }
-      : {}),
-    estimatedUsdRange: {
-      context: "unknown" as const,
-      min: previousRange.min + currentRange!.min,
-      max:
-        previousRange.max === null || currentRange!.max === null
-          ? null
-          : previousRange.max + currentRange!.max,
-    },
-  };
+  const detail =
+    region === null
+      ? " Set the Bedrock billing region to check its regional price."
+      : " Choose a model with known token prices to enforce the limit.";
+  throw new CodexSecurityError(
+    `A scan cost limit is not available for the configured model: ${model}${location}.${detail}`,
+  );
 }
 
 async function requireScanArtifacts(
@@ -7837,15 +7830,18 @@ function selectedWorkerRuntimeConfig(
   workingDirectory: string,
   environment: ProcessEnvironment,
   nativeProviderEnvironment?: Record<string, string>,
+  profile?: ProviderProfile,
 ): JsonObject {
   const provider =
     typeof selectedProvider === "string" ? selectedProvider : undefined;
   const { resolved, structured } = splitCodexConfig(config);
   const providers = resolved["model_providers"];
   resolveNestedConfigPaths(structured, workingDirectory);
-  const providerEnvironment =
-    nativeProviderEnvironment ??
-    declaredProviderEnvironment(providers, environment);
+  const providerEnvironment = {
+    ...(nativeProviderEnvironment ??
+      declaredProviderEnvironment(providers, environment)),
+    ...profile?.environment,
+  };
   // Workers use separate directories; preserve the parent scan's native paths.
   for (const key of [...MODEL_FILE_SETTINGS, "sqlite_home"]) {
     const file = structured[key];

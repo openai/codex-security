@@ -40,7 +40,11 @@ test("arm subtotals count measured tokens without filling gaps in paired results
   const { arms, paired } = summarizeRuns([
     completed(1, "baseline"),
     {
-      ...completed(2, "baseline"),
+      ...completed(2, "baseline", {
+        expectedCount: 5,
+        foundCount: 1,
+        recall: 0.2,
+      }),
       usage: {
         coverage: "partial",
         knownUsage: {
@@ -60,6 +64,8 @@ test("arm subtotals count measured tokens without filling gaps in paired results
       },
     },
   ]);
+  assert.equal(arms.baseline.delivery.recall, 1 / 7);
+  assert.equal(arms.baseline.delivery.tokensPerFound, null);
   assert.equal(arms.baseline.usage.known_tokens, 1320);
   assert.equal(arms.baseline.usage.total_tokens, null);
   assert.equal(arms.baseline.usage.missingUsageRuns, 1);
@@ -190,6 +196,7 @@ test("a failed run contributes known tokens and latency, and an unmetered succes
     {
       ...attempt(3, "baseline"),
       status: "failed",
+      expectedCount: 2,
       error: "scan failed",
       elapsedMs: 700,
       usage: { input_tokens: 10, output_tokens: 5 },
@@ -213,6 +220,7 @@ test("a failed run contributes known tokens and latency, and an unmetered succes
       missingUsageRuns: 1,
     },
   });
+  assert.equal(arms["time-aware"].delivery.tokensPerFound, null);
   assert.deepEqual(arms["time-aware"].usage, {
     input_tokens: null,
     cached_input_tokens: null,
@@ -244,15 +252,27 @@ test("full recall still identifies reports that need adjudication by arm", () =>
 
 test("an empty arm and an entirely failed arm have distinct success rates and no measured quality", () => {
   const { arms, paired } = summarizeRuns([
-    { ...attempt(1, "time-aware"), status: "failed", error: "scan failed" },
+    {
+      ...attempt(1, "time-aware"),
+      status: "failed",
+      expectedCount: 2,
+      error: "scan failed",
+    },
   ]);
   assert.partialDeepStrictEqual(arms.baseline, {
+    delivery: { expectedCount: 0, recall: null, tokensPerFound: null },
     attempted: 0,
     successRate: null,
     meanElapsedMs: null,
     usage: { total_tokens: null },
   });
   assert.partialDeepStrictEqual(arms["time-aware"], {
+    delivery: {
+      foundCount: 0,
+      expectedCount: 2,
+      recall: 0,
+      tokensPerFound: null,
+    },
     successRate: 0,
     meanRecall: null,
     safeControlFindings: null,
@@ -271,4 +291,46 @@ test("duplicate arms cannot silently bias results", () => {
     () => summarizeRuns([completed(1, "baseline"), completed(1, "baseline")]),
     /Duplicate run for pair 1\/baseline/,
   );
+});
+
+test("delivery counts failed attempts even when completed pairs favor treatment", () => {
+  const baseline = { expectedCount: 5, foundCount: 4, recall: 0.8 };
+  const usage = {
+    input_tokens: 80,
+    cached_input_tokens: 40,
+    output_tokens: 20,
+  };
+  const { arms, paired } = summarizeRuns([
+    { ...completed(1, "baseline", baseline), usage },
+    { ...completed(2, "baseline", baseline), usage },
+    {
+      ...completed(1, "time-aware", {
+        expectedCount: 5,
+        foundCount: 5,
+        recall: 1,
+      }),
+      usage,
+    },
+    {
+      ...attempt(2, "time-aware"),
+      status: "failed",
+      expectedCount: 5,
+      error: "scan failed",
+      usage: { ...usage, input_tokens: 140 },
+    },
+  ]);
+  assert.equal(paired.completedPairs, 1);
+  assert.equal(paired.meanDelta.recall, 1 - 0.8);
+  assert.deepEqual(arms.baseline.delivery, {
+    foundCount: 8,
+    expectedCount: 10,
+    recall: 0.8,
+    tokensPerFound: 25,
+  });
+  assert.deepEqual(arms["time-aware"].delivery, {
+    foundCount: 5,
+    expectedCount: 10,
+    recall: 0.5,
+    tokensPerFound: 52,
+  });
 });
