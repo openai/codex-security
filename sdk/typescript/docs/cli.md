@@ -3290,7 +3290,8 @@ and files selected by `GH_CONFIG_DIR`, `DOCKER_CONFIG`, `KUBECONFIG`,
 `NPM_CONFIG_USERCONFIG`, and `NPM_CONFIG_GLOBALCONFIG`. For pip, they cover
 `PIP_CONFIG_FILE`, `PIP_CLIENT_CERT`, and pip configuration in standard user and
 system locations, `VIRTUAL_ENV`, or `CONDA_PREFIX`. Git delegates also strip
-`MYSQL_PWD`, `PGPASSWORD`, `SQLCMDPASSWORD`, `OSQLPASSWORD`, `DATABASE_URL`, authentication values such as
+`SSHPASS`, `ANSIBLE_BECOME_PASS`, `MYSQL_PWD`, `PGPASSWORD`, `SQLCMDPASSWORD`,
+`OSQLPASSWORD`, `DATABASE_URL`, authentication values such as
 `REDISCLI_AUTH` and `VALKEYCLI_AUTH`, and environment values containing
 URLs with embedded passwords. They treat a username alone as a credential for
 HTTP(S), FTP(S), Redis, and NATS transports (including TLS and WebSockets).
