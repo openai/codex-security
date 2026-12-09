@@ -48,6 +48,29 @@ test("a benchmark row requires exactly one matching scanner finding and a suppor
   );
 });
 
+test("cited locations require nonblank fields even when another location is complete", () => {
+  const location = {
+    label: "entrypoint",
+    path: "src/example.ts",
+    lines: "12-18",
+    detail: "Reads the input",
+  };
+  const outputFor = (...affected_locations: (typeof location)[]) =>
+    answer({ ...finding, affected_locations });
+  assert.equal(verdict(outputFor()), "confirmed");
+  assert.equal(verdict(outputFor(location)), "confirmed");
+  for (const field of Object.keys(location)) {
+    const output = outputFor(location, { ...location, [field]: " \t\n " });
+    const { metadata, namedScores } = afterEach({
+      test: { metadata: { ground_truth: "true_positive" } },
+      result: { vars: { case_id: id }, response: { output } },
+    }).result;
+    assert.equal(metadata.sastbench.status, "invalid_output", field);
+    assert.equal(namedScores.decided_cases, 0);
+    assert.equal(namedScores.strict_fn, 1);
+  }
+});
+
 test("the assertion and counters require the selected verdict to match the schema", () => {
   const vars = { case_id: id };
   const test = {

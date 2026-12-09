@@ -160,19 +160,19 @@
               "properties": {
                 "label": {
                   "type": "string",
-                  "minLength": 1
+                  "pattern": "\\S"
                 },
                 "path": {
                   "type": "string",
-                  "minLength": 1
+                  "pattern": "\\S"
                 },
                 "lines": {
                   "type": "string",
-                  "minLength": 1
+                  "pattern": "\\S"
                 },
                 "detail": {
                   "type": "string",
-                  "minLength": 1
+                  "pattern": "\\S"
                 }
               }
             }
