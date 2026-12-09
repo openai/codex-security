@@ -296,6 +296,7 @@ def parse_args(description: str, *, inspection_only: bool = False) -> argparse.N
 
     list_global_findings = subparsers.add_parser("list-global-findings")
     list_global_findings.add_argument("--query")
+    list_global_findings.add_argument("--identifier", action="append")
     list_global_findings.add_argument("--severity", choices=FINDING_SEVERITIES)
     list_global_findings.add_argument("--status", choices=FINDING_STATUSES)
     finding_repository = list_global_findings.add_mutually_exclusive_group()
