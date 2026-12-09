@@ -311,10 +311,16 @@ export function parseJsonOrJsonl(contents: string): unknown {
   } catch (documentError) {
     const records: unknown[] = [];
     // Stop at a CSV header without splitting the entire Wiz export.
-    let lineNumber = 0;
-    for (const [, line] of contents.matchAll(/(.*?)(?:\r?\n|$)/gsu)) {
-      lineNumber++;
-      if (!line?.trim()) continue;
+    let start = 0;
+    for (let lineNumber = 1; start < contents.length; lineNumber++) {
+      const newline = contents.indexOf("\n", start);
+      const end = newline === -1 ? contents.length : newline;
+      const line = contents.slice(
+        start,
+        contents[end - 1] === "\r" ? end - 1 : end,
+      );
+      start = end + 1;
+      if (!line.trim()) continue;
       try {
         records.push(JSON.parse(line));
       } catch (cause) {
