@@ -737,3 +737,26 @@ def test_repository_pages_sort_by_activity_instant(
             for i in range(3)
         ]
         assert [page["repositories"][0]["targetId"] for page in pages] == expected
+
+
+def test_repository_history_stops_reading_rows_at_invalid_summary(
+    workbench_api, indexed_collections
+):
+    connection, _ = indexed_collections
+    connection.execute("UPDATE scans SET cost_json = '{'")
+    factory = connection.row_factory
+    rows = []
+
+    def track_rows(cursor, values):
+        row = factory(cursor, values)
+        if "repository_id" in row.keys():
+            rows.append(row["id"])
+        return row
+
+    connection.row_factory = track_rows
+    try:
+        with pytest.raises(ValueError, match="Expecting property name"):
+            workbench_api["native_indexes"].list_repositories(connection)
+    finally:
+        connection.row_factory = factory
+    assert len(rows) == 1
