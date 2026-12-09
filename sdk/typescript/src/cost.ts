@@ -3395,10 +3395,20 @@ function readSessionEvent(
     // Native thread totals include compaction and any earlier turns. They are
     // scoped to thread_id, unlike inherited legacy token_count snapshots.
     const total = tokenUsage(payload["thread_token_usage"]);
+    const responses = session.responseUsage;
+    // Only use response-level cache writes when they cover the same usage.
+    // A resumed thread's cumulative receipt can include earlier responses.
     const recorded =
-      total !== null && total.total_tokens >= session.responseUsage.total_tokens
-        ? total
-        : session.responseUsage;
+      total === null ||
+      total.total_tokens < responses.total_tokens ||
+      (total.cache_write_input_tokens_reported === false &&
+        responses.cache_write_input_tokens_reported !== false &&
+        total.input_tokens === responses.input_tokens &&
+        total.output_tokens === responses.output_tokens &&
+        total.cached_input_tokens === responses.cached_input_tokens &&
+        total.reasoning_output_tokens === responses.reasoning_output_tokens)
+        ? responses
+        : total;
     if (
       session.usage === null ||
       recorded.total_tokens >= session.usage.total_tokens
