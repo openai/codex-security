@@ -20,6 +20,7 @@ assert.equal(
   grade("old-src/parser.ts and src/Guard.ts/test", context).score,
   0,
 );
+assert.equal(grade("src/parser.ts~ and foo+src/Guard.ts", context).score, 0);
 assert.equal(grade("src/parserXts and src/guard.ts", context).score, 0.5);
 
 const cited = grade(

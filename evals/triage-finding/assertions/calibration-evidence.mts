@@ -5,8 +5,9 @@ function citesPath(text: string, path: string) {
   const literal = path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   // Allow checkout prefixes, line references and sentence punctuation.
   // A longer filename or directory with the same stem is a different path.
+  const name = String.raw`[\p{L}\p{N}_+~-]`;
   return new RegExp(
-    `(?<![\\p{L}\\p{N}_.-])${literal}(?![\\p{L}\\p{N}_/+-]|\\.[\\p{L}\\p{N}_-])`,
+    String.raw`(?<!${name}|\.)${literal}(?!${name}|/|\.${name})`,
     "iu",
   ).test(text);
 }
