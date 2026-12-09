@@ -531,8 +531,8 @@ test("preserves zero, nonzero and unknown deferred review counts per component",
     createSecurity: client(async (repository, options) => {
       const result = await completed(repository, options, []);
       const path = scope(repository, options);
-      if (path !== "shared")
-        result.review["deferredCount"] = path === "apps/api" ? 0 : 1;
+      if (path === "shared") delete result.review["deferredCount"];
+      else result.review["deferredCount"] = path === "apps/api" ? 0 : 1;
       return result;
     }),
   });
