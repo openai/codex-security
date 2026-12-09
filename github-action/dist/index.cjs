@@ -98180,6 +98180,7 @@ function resultTitle(result, inputs) {
 }
 function resultSummary(result, inputs, target, artifactUrl) {
   const esc = (value, limit = 4e3) => html(plain(value, limit));
+  const code = (value) => `<code>${esc(value)}</code>`;
   const counts = result.counts ? Object.entries(result.counts).map(([level, count]) => `${level}: ${count}`).join(" \xB7 ") : "unavailable";
   const usage = result.usage;
   const tokens = usage ? `${usage.input_tokens.toLocaleString("en-US")} input (${usage.cached_input_tokens.toLocaleString("en-US")} cached) \xB7 ${usage.output_tokens.toLocaleString("en-US")} output` : "unavailable";
@@ -98190,9 +98191,9 @@ function resultSummary(result, inputs, target, artifactUrl) {
     ...artifactUrl ? [`**Reports:** <a href="${html(artifactUrl)}">${esc(inputs.artifactName)}</a> \xB7 Retention: up to ${inputs.retentionDays} days.`] : [],
     `**Findings:** ${counts}`,
     `**Deferred review items:** ${result.deferredCount ?? "unavailable"}`,
-    `**Scope:** ${inputs.scope}${inputs.paths.length ? ` <code>${esc(inputs.paths.join(", "))}</code>` : ""} \xB7 **Mode:** ${inputs.mode}`,
-    `**Commit:** <code>${target.scannedSha}</code>`,
-    `**Configured provider:** <code>${esc(inputs.provider)}</code> \xB7 **Model:** <code>${esc(inputs.model)}</code> \xB7 **Reasoning effort:** ${inputs.effort}`,
+    `**Scope:** ${inputs.scope}${inputs.paths.length ? ` ${code(inputs.paths.join(", "))}` : ""} \xB7 **Mode:** ${inputs.mode}`,
+    `**Commit:** ${code(target.scannedSha)}`,
+    `**Configured provider:** ${code(inputs.provider)} \xB7 **Model:** ${code(inputs.model)} \xB7 **Reasoning effort:** ${code(inputs.effort)}`,
     `**Tokens:** ${tokens} \xB7 **Estimated cost:** ${cost}`,
     `**Failure threshold:** ${inputs.failOnSeverity === "none" ? "report-only findings" : inputs.failOnSeverity + " and above"}. Findings at or above the configured threshold fail the action. Scanner and required reporting errors also fail the action.`,
     ...inputs.maxCost !== void 0 ? [`**Stop threshold:** $${inputs.maxCost} (estimated; in-flight requests can exceed it)`] : [],
@@ -98246,6 +98247,7 @@ var OUTPUT_NAMES = [
   "policy-status",
   "report-status",
   "exit-code",
+  "cli-version",
   "scanned-sha",
   "analysis-ref",
   "sarif-upload-ready",
@@ -98335,7 +98337,8 @@ async function runAction(actionRoot, overrides = {}) {
       }
       if (!process.env.RUNNER_TEMP) throw new Error("RUNNER_TEMP is required.");
       tempRoot = await (0, import_promises10.realpath)(process.env.RUNNER_TEMP);
-      info(`Preparing Codex Security ${SUPPORTED_CLI_VERSION}. Scope: ${inputs.scope}; mode: ${inputs.mode}; effort: ${inputs.effort}.`);
+      const log2 = (message) => safeLogLines(message).forEach(info);
+      log2(`Preparing Codex Security ${SUPPORTED_CLI_VERSION}. Scope: ${inputs.scope}; mode: ${inputs.mode}; effort: ${inputs.effort}.`);
       const preparationStarted = performance.now();
       let timer = heartbeat("CLI preparation", preparationStarted);
       try {
@@ -98346,10 +98349,8 @@ async function runAction(actionRoot, overrides = {}) {
       info(`CLI preparation completed in ${elapsed(preparationStarted)}.`);
       saveState("runtime-root", runtime.root);
       saveState("runtime-temp-root", tempRoot);
+      setOutput("cli-version", SUPPORTED_CLI_VERSION);
       const args = scanArguments(inputs, target, runtime.resultsDirectory);
-      const log2 = (message) => {
-        for (const line of safeLogLines(message)) info(line);
-      };
       log2(`Target commit: ${target.scannedSha}.${target.diffBase ? ` Diff: ${target.diffBase}..${target.diffHead}.` : ""}`);
       if (inputs.paths.length) log2(`Paths: ${inputs.paths.join(", ")}.`);
       log2(`Model: ${inputs.model || "(not specified)"}; estimated cost stop threshold: ${inputs.maxCost === void 0 ? "unset" : `$${inputs.maxCost}`}; findings failure threshold: ${inputs.failOnSeverity}.`);
@@ -98422,8 +98423,8 @@ async function runAction(actionRoot, overrides = {}) {
         }
         outputs(result, target, execution.exitCode);
         info(`Scan: ${result.scanStatus}; findings policy: ${result.policyStatus}; report: ${result.reportStatus}; SARIF upload ready: ${result.sarifUploadReady}.`);
-        info(`Findings: ${result.counts ? Object.entries(result.counts).map(([level, count]) => `${level}: ${count}`).join(", ") : "unavailable"}.`);
         info(`Deferred review items: ${result.deferredCount ?? "unavailable"}.`);
+        info(`Findings: ${result.counts ? Object.entries(result.counts).map(([level, count]) => `${level}: ${count}`).join(", ") : "unavailable"}.`);
         info(`Estimated cost: ${result.estimatedCost === void 0 ? "unavailable" : `$${result.estimatedCost.toFixed(4)}`}.`);
         for (const error2 of result.errors) log2(`Report diagnostic: ${error2}`);
         const displayResult = {

@@ -9,7 +9,7 @@ import { DefaultArtifactClient } from '@actions/artifact';
 import { BlobClient } from '@azure/storage-blob';
 import { runAction } from '../src/main.ts';
 import { parse } from 'yaml';
-import type { Runtime } from '../src/runtime.ts';
+import { SUPPORTED_CLI_VERSION, type Runtime } from '../src/runtime.ts';
 import type { ProcessResult } from '../src/process.ts';
 import { initGitFixture, outputValues, testDirectory, preserveEnvironment, copyCompletedScan } from './fixtures.ts';
 
@@ -213,19 +213,13 @@ test('a Critical finding after 50 Low findings leads the PR summary and annotati
   assert.match(annotations[1], /title=LOW%3A Low finding 1/);
 });
 
-for (const count of [0, 4, undefined]) {
-  test(`outputs the inline deferred count when summaries are disabled: ${count ?? 'unknown'}`, async t => {
-    const app = await harness(t);
-    app.setInput('summary', 'false');
-    app.configure({scanResult: value => {
-      delete value.coverage;
-      value.review = {deferredCount: count};
-    }});
-    const result = await app.run();
-    assert.equal(result.exitCode, 0);
-    assert.equal(result.outputs['deferred-count'], count === undefined ? '' : String(count));
-  });
-}
+test('a failed runtime setup leaves the installed CLI version empty', async (t) => {
+  const app = await harness(t);
+  app.configure({prepare: () => { throw new Error('Synthetic setup failure'); }});
+  const result = await app.run();
+  assert.match(result.logs, /Synthetic setup failure/);
+  assert.equal(result.outputs['cli-version'], '');
+});
 
 test('scheduled complete report-only scan succeeds', async (t) => {
   const app = await harness(t);
@@ -238,6 +232,7 @@ test('scheduled complete report-only scan succeeds', async (t) => {
   assertProvider(result.args, 'openai', 'api-key');
   assert.ok(result.args.includes('--effort=medium'));
   assert.equal(result.exitCode, 0); assert.equal(result.outputs['scan-status'], 'completed');
+  assert.equal(result.outputs['cli-version'], SUPPORTED_CLI_VERSION);
   assert.equal(result.outputs['policy-status'], 'passed'); assert.equal(result.outputs['sarif-upload-ready'], 'true');
   assert.equal(result.outputs['report-status'], 'ready'); assert.equal(result.cleanups, 1);
   assert.equal(result.outputs['analysis-ref'], 'refs/heads/main');
@@ -362,10 +357,15 @@ for (const [threshold, exitCode, policy] of [['none', 0, 'passed'], ['high', 1, 
 test('configuration diagnostics preserve values and cannot inject runner commands', async (t) => {
   const app = await harness(t);
   app.setInput('model', 'synthetic-offline-test-key\u2028::error::injected');
+  const effort = 'custom_effort\n::notice::example';
+  app.setInput('effort', effort);
   const result = await app.run();
   const logs = result.logs;
   assert.match(logs, /synthetic-offline-test-key/);
   assert.doesNotMatch(logs, /^::error::injected/m);
+  assert.match(logs, /^\[codex-security\] ::notice::example/m);
+  assert.match(result.summary, /<code>custom&#95;effort&#10;::notice::example<\/code>/);
+  assert.ok(result.args.includes('--effort=' + effort));
   assert.doesNotMatch(logs, /\[REDACTED\]/);
 });
 
@@ -532,6 +532,7 @@ test('verified empty PR diff satisfies enforcement without credentials or a scan
   assert.equal(result.processes, 0);
   assert.equal(result.outputs['scan-status'], 'skipped');
   assert.equal(result.outputs['skip-reason'], 'empty-diff');
+  assert.equal(result.outputs['cli-version'], '');
   assert.equal(result.outputs['policy-status'], 'not-evaluated');
   assert.equal(result.outputs['high-count'], '');
   assert.equal(result.outputs['sarif-upload-ready'], 'false');
@@ -580,6 +581,7 @@ test('disabled summary leaves requested artifact upload and scan outcome intact'
   const upload = t.mock.method(DefaultArtifactClient.prototype, 'uploadArtifact', async () => ({id: 2468, size: 1}));
   const result = await app.run();
   assert.equal(result.exitCode, 0); assert.equal(upload.mock.callCount(), 1); assert.equal(result.summary, '');
+  assert.equal(result.outputs['deferred-count'], '0');
   assert.equal(result.outputs['report-status'], 'ready');
 });
 
@@ -768,6 +770,7 @@ for (const deferredCount of [0, 2, undefined]) {
     assert.equal(result.exitCode, 0);
     assert.equal(result.outputs['policy-status'], 'passed');
     assert.equal(result.outputs['sarif-upload-ready'], 'true');
+    assert.equal(result.outputs['deferred-count'], String(deferredCount ?? ''));
     assert.ok(result.summary.includes(`**Deferred review items:** ${deferredCount ?? 'unavailable'}`));
   });
 }
