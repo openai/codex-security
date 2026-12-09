@@ -2413,6 +2413,7 @@ test("sealed SDK resumes the registered path scope after the checkout is removed
     settings: {
       target: { kind: "paths", paths: ["source.py"] },
       excludePaths: ["generated"],
+      requestedCyberAccessProgram: "daybreak_blue",
     },
   });
   await sealWithOriginalPlugin(f);
@@ -2455,6 +2456,7 @@ test("sealed SDK resumes the registered path scope after the checkout is removed
     ...options,
     target: ["./source.py"],
   });
+  expect(result.requestedCyberAccessProgram).toBe("daybreak_blue");
   expect(result.manifest.scan.id).toBe(f.scanId);
   expect(result.manifest.scan).not.toHaveProperty("sealedAt");
   expect(result.manifest.scan.scope.excludePaths).toEqual(["generated"]);

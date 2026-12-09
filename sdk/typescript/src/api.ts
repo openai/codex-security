@@ -2485,6 +2485,10 @@ export class CodexSecurity {
         "The workbench returned mismatched scan resume context.",
       );
     }
+    const requestedCyberAccessProgram = savedCyberAccessProgram(
+      recipe,
+      options.cyberAccessProgram,
+    );
     const target = recipe["target"];
     const excludePaths = (recipe["excludePaths"] ?? []) as string[];
     if (
@@ -2667,6 +2671,7 @@ export class CodexSecurity {
         : null;
     return new ScanResult({
       ...result,
+      requestedCyberAccessProgram,
       turnResult: {
         ...result.turnResult,
         ...(storedUsage === null ? {} : { usage: storedUsage }),
@@ -3425,16 +3430,11 @@ export class CodexSecurity {
           : undefined;
       const discover = this.#dependencies.resolveScanCyberAccessProgram;
       if (resumeRegistration || inputs.retryRecipe) {
-        const savedProgram = savedCyberAccessProgram(
+        cyberAccessProgram = savedCyberAccessProgram(
           resumeRegistration?.["recipe"] ?? inputs.retryRecipe,
+          cyberAccessProgram,
         );
-        if (cyberAccessProgram && cyberAccessProgram !== savedProgram) {
-          throw new ConfigurationError(
-            "The Cyber access program cannot change when continuing a saved scan.",
-          );
-        }
-        validateScanCyberAccessProgram(modelProvider, savedProgram);
-        cyberAccessProgram = savedProgram;
+        validateScanCyberAccessProgram(modelProvider, cyberAccessProgram);
       } else if (
         cyberAccessProgram === undefined &&
         discover &&
@@ -7288,11 +7288,20 @@ async function targetInstruction(
   return `Scan target: staged and unstaged working-tree changes against ${target.base}.`;
 }
 
-function savedCyberAccessProgram(recipe: unknown) {
-  if (isRecord(recipe))
-    return ScanSettingsSchema.shape.cyberAccessProgram.parse(
-      recipe["cyberAccessProgram"] ?? recipe["requestedCyberAccessProgram"],
+function savedCyberAccessProgram(
+  recipe: unknown,
+  requested?: ScanOptions["cyberAccessProgram"],
+) {
+  const saved = isRecord(recipe)
+    ? ScanSettingsSchema.shape.cyberAccessProgram.parse(
+        recipe["cyberAccessProgram"] ?? recipe["requestedCyberAccessProgram"],
+      )
+    : undefined;
+  if (requested && requested !== saved)
+    throw new ConfigurationError(
+      "The Cyber access program cannot change when continuing a saved scan.",
     );
+  return saved;
 }
 
 function scanRecipe({
