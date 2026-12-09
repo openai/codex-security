@@ -36,14 +36,30 @@ const usage = {
   reasoning_output_tokens: 0,
 };
 
-async function recordSessions(home: string) {
+async function recordSessions(home: string, scanDir: string) {
+  const timestamp = "2026-01-01T00:00:00Z";
   const sessions = join(home, "sessions", "2026", "01", "01");
   await mkdir(sessions, { recursive: true });
   await writeFile(
     join(sessions, `rollout-${threadId}.jsonl`),
     [
-      `{"type":"session_meta","payload":{"id":"${threadId}"}}`,
+      `{"type":"session_meta","payload":{"id":"${threadId}","cli_version":"1.2.3","timestamp":"${timestamp}"}}`,
+      '{"type":"turn_context","payload":{"model":"parent","effort":"high","cwd":"private"}}',
+      '{"type":"turn_context","payload":{"model":"parent","effort":"xhigh"}}',
+      `{"type":"session_meta","payload":{"id":"${threadId}","cli_version":"1.2.4"}}`,
+      '{"type":"turn_context","payload":{"model":"resumed","effort":"high"}}',
       '{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"output_tokens":20}}}}',
+      "",
+    ].join("\n"),
+  );
+  await writeFile(
+    join(sessions, "rollout-artifact.jsonl"),
+    [
+      JSON.stringify({
+        type: "session_meta",
+        payload: { id: "artifact", timestamp, cwd: join(scanDir, "artifacts") },
+      }),
+      '{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":12,"output_tokens":1}}}}',
       "",
     ].join("\n"),
   );
@@ -51,6 +67,7 @@ async function recordSessions(home: string) {
     join(sessions, "rollout-worker.jsonl"),
     [
       `{"type":"session_meta","payload":{"id":"worker","parent_thread_id":"${threadId}"}}`,
+      '{"type":"turn_context","payload":{"model":"delegate"}}',
       '{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":50,"output_tokens":7}}}}',
       "",
     ].join("\n"),
@@ -141,7 +158,7 @@ async function* scanEvents(
   incomplete: boolean,
 ): AsyncGenerator<ThreadEvent> {
   const { accepted, deferred, candidates } = input;
-  await recordSessions(env.CODEX_HOME);
+  await recordSessions(env.CODEX_HOME, env.CODEX_SECURITY_SCAN_DIR);
   yield { type: "thread.started", thread_id: threadId };
   yield { type: "turn.started" };
   // Discovery mentions every candidate, including any deferred case.
@@ -287,9 +304,47 @@ async function runPair(t: TestContext, attempts: Record<Variant, Attempt>) {
       assert.equal(record.promptSha256, hash("sha256", prompt));
       assert.partialDeepStrictEqual(
         record.usage,
-        { input_tokens: 150, output_tokens: 27 },
+        { input_tokens: 162, output_tokens: 28 },
         record.error ?? "missing aggregate usage",
       );
+      assert.deepEqual(
+        record.sessions?.find((session) => !session.delegated),
+        {
+          delegated: false,
+          cliVersion: "1.2.3",
+          turns: [
+            { model: "parent", reasoningEffort: "high" },
+            { model: "parent", reasoningEffort: "xhigh" },
+          ],
+        },
+      );
+      assert.deepEqual(
+        record.sessions?.find(
+          (session) => session.delegated && session.turns.length > 0,
+        ),
+        {
+          delegated: true,
+          cliVersion: null,
+          turns: [{ model: "delegate", reasoningEffort: null }],
+        },
+      );
+      assert.deepEqual(
+        record.sessions?.find((session) => !session.turns.length),
+        {
+          delegated: true,
+          cliVersion: null,
+          turns: [],
+        },
+      );
+      assert.deepEqual(
+        record.sessions?.find((session) => session.cliVersion === "1.2.4"),
+        {
+          delegated: false,
+          cliVersion: "1.2.4",
+          turns: [{ model: "resumed", reasoningEffort: "high" }],
+        },
+      );
+      assert.equal(record.sessions?.length, 4);
       const scanDir = join(outputRoot, `pair-1-${record.variant}`, "scan");
       const { deferLast = false, incomplete = false } =
         attempts[record.variant];

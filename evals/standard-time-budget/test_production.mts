@@ -79,6 +79,7 @@ test("state cleanup failure saves the attempt and stops before the paired arm", 
   );
   assert.equal(states.length, 1);
   assert.equal(saved.length, 1);
+  assert.deepEqual(saved[0]!.sessions, []);
   assert.equal(saved[0]!.status, "failed");
   assert.match(saved[0]!.error!, /Synthetic scan failure/);
   assert.match(saved[0]!.error!, /Synthetic client close failure/);
