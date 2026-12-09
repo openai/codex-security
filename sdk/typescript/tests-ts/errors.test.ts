@@ -45,6 +45,7 @@ describe("error messages", () => {
       cost,
       scanDir: "/scan",
     });
+    expect(limit.message).not.toContain("partial");
     expect(limit.message).toContain("$1.00");
     expect(limit.message).toContain("short-context budget baseline $2.00");
     expect(limit.message).toContain("legacy estimate, context unknown");

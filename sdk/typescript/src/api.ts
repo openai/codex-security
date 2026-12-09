@@ -3241,7 +3241,12 @@ export class CodexSecurity {
                   cost.estimatedUsd > maxCostUsd
                 ) {
                   costAbortController.abort(
-                    new ScanCostLimitExceededError(maxCostUsd, cost, scanDir),
+                    new ScanCostLimitExceededError(
+                      maxCostUsd,
+                      cost,
+                      scanDir,
+                      complete,
+                    ),
                   );
                   return;
                 }
@@ -4274,15 +4279,17 @@ export class CodexSecurity {
       if (artifactRestorationFailure !== null) throw artifactRestorationFailure;
       const terminalTurnStatus = terminalScanTurnStatus();
       const verifiedCost = snapshot?.measurement.cost;
+      // The final reading can change usage coverage without changing the price.
       if (
         failure instanceof ScanCostLimitExceededError &&
         verifiedCost &&
-        verifiedCost.estimatedUsd > failure.cost.estimatedUsd
+        verifiedCost.estimatedUsd >= failure.cost.estimatedUsd
       ) {
         failure = new ScanCostLimitExceededError(
           failure.maxCostUsd,
           verifiedCost,
           scanDir,
+          snapshot.measurement.coverage === "complete",
         );
       }
       if (
