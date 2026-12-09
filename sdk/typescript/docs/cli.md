@@ -655,9 +655,10 @@ codex-security scan . --owner-suggestions
 codex-security scan . --output-dir /path/outside/repository/results --dry-run
 ```
 
-Standard mode runs discovery and validation for the selected scope. Deep mode
-uses repeated discovery workers, then combines and validates their findings.
-Deep scans support repository and path targets.
+Standard mode runs discovery and validation for the selected scope. Once it
+has a usable threat model, it can save a first draft before validating any
+findings. Deep mode uses repeated discovery workers, then combines and
+validates their findings. Deep scans support repository and path targets.
 
 `--path` selects files or directories. Repeat `--exclude-path` to exclude literal
 repository-relative files or directories, including all descendants of a directory.
@@ -1208,6 +1209,9 @@ codex-security scan . --max-time 15
 codex-security scan . --diff origin/main --max-time 15
 codex-security scan . --mode deep --max-time 90
 ```
+
+For scans with a time budget, including Deep scans with the default limit,
+`scan --dry-run` shows `maxTimeMinutes` and explains its scope in `timeLimitNote`.
 
 `--max-time` accepts positive fractional **minutes**. Standard scans have no
 time allowance by default. When selected, it is advisory: spend the available

@@ -1301,6 +1301,7 @@ interface ScanArguments extends ResolvedScanSettings {
   showCost?: boolean;
   headless?: boolean;
   dryRun: boolean;
+  defaultPreview?: boolean;
   parentScanId?: string;
   expectedPluginVersion?: string;
 }
@@ -1400,6 +1401,7 @@ const scanPreflightOutput = z.looseObject({
   maxTimeMinutes: ScanSettingsSchema.shape.maxTimeMinutes,
   maxCostUsd: ScanSettingsSchema.shape.maxCostUsd,
   costLimitNote: z.string().optional(),
+  timeLimitNote: z.string().optional(),
   knowledgeBasePaths: ScanSettingsSchema.shape.knowledgeBasePaths,
   excludePaths: ScanSettingsSchema.shape.excludePaths,
   scanPromptFile: ScanSettingsSchema.shape.scanPromptFile,
@@ -5800,6 +5802,7 @@ export async function main(
             showCost: options.showCost,
             headless: options.headless,
             dryRun: options.dryRun,
+            defaultPreview: useDefaultOutput(format),
             mock: options.mock,
           });
         } catch (error) {
@@ -13249,12 +13252,23 @@ async function executeScan(
       data: {
         dryRun: true,
         ...effectivePreflight,
+        ...(arguments_.defaultPreview &&
+          effectivePreflight.mode === "standard" && {
+            checkpointNote:
+              "Standard scans can save the first incomplete draft with a usable threat model and zero validated findings.",
+          }),
         ...(effectivePreflight.maxCostUsd === undefined
           ? {}
           : {
               costLimitNote:
                 "The limit uses reported token usage at short-context API prices. In-flight requests can push the estimate above the limit. Actual charges and ChatGPT allowance depend on your account.",
             }),
+        ...(effectivePreflight.maxTimeMinutes !== undefined && {
+          timeLimitNote:
+            effectivePreflight.mode === "deep"
+              ? "Deep Scan stops discovery at the deadline. Merging completed results and writing the report can continue afterward."
+              : "The Standard scan budget is advisory. Scans may finish early and should stop opening investigations at the deadline. Reporting can continue afterward.",
+        }),
         ...(arguments_.projectConfig === undefined
           ? {}
           : {

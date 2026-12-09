@@ -141,6 +141,15 @@
 - bump actions/setup-node from 7.1.0 to 7.2.0 in /.github/actions/setup-tools ([#3377](https://github.com/openai/codex-security/pull/3377))
 - retain ArmorCode links when the scanner URL is blank ([#3177](https://github.com/openai/codex-security/pull/3177))
 - bump the codex group across 3 directories with 2 updates ([#3378](https://github.com/openai/codex-security/pull/3378))
+- group Deep Scan findings by canonical candidate ID ([#3083](https://github.com/openai/codex-security/pull/3083))
+- preserve canonical candidate IDs in results ([#3094](https://github.com/openai/codex-security/pull/3094))
+- retain source line ranges in ServiceNow AVIT details ([#3187](https://github.com/openai/codex-security/pull/3187))
+- remove interactive semantics from downloaded SVGs ([#3186](https://github.com/openai/codex-security/pull/3186))
+- avoid backtracking when grading long responses ([#3160](https://github.com/openai/codex-security/pull/3160))
+- render reasoning effort literally in logs and summaries ([#3154](https://github.com/openai/codex-security/pull/3154))
+- summarize Invoice Desk reports in TypeScript ([#3044](https://github.com/openai/codex-security/pull/3044))
+- show the first Standard scan checkpoint in dry runs ([#3022](https://github.com/openai/codex-security/pull/3022))
+- explain the time budget in scan dry runs ([#3036](https://github.com/openai/codex-security/pull/3036))
 
 </details>
 
