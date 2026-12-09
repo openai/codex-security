@@ -281,6 +281,17 @@ console.log(summarizeDelivery([{
 JS
 ```
 
+### Compare recall across revisions
+
+Check `equalRevisionRecall` alongside pooled recall. It averages the fraction
+of known cases delivered by the deadline within each repository and revision,
+giving each revision equal weight. This can reveal a loss hidden by repeated
+scans of an easier revision. Failed scans still count and receive credit for
+verified partial results. The overall, critical and high estimates each show
+how many revisions had matching known cases. An estimate is null if none did.
+
+### Interpret delivery and recall
+
 - Measure visibility to an authorized reviewer and completion from each arm's
   scheduled start. Use null completion for failures or unfinished work. Include
   a cost per attempt, including retries. Use null for unknown amounts. To
