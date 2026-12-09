@@ -48,6 +48,13 @@ export function previewForBytes(
     last = lines.length;
   while (first < last && !lines[first]!.trim()) first++;
   while (last > first && !lines[last - 1]!.trim()) last--;
+  if (last - first === 1) {
+    const line = lines[first]!;
+    if (Buffer.byteLength(line) > budget)
+      return [truncateUtf8(line, budget), false];
+    // Joining a single substring can keep the whole decoded sample alive.
+    return [lines.length === 1 ? line : Buffer.from(line).toString(), false];
+  }
   lines = lines.slice(first, last);
   const complete = lines.join("\n");
   if (Buffer.byteLength(complete) <= budget) return [complete, false];
@@ -102,7 +109,9 @@ export function createSourceSampler() {
           sample,
           data.subarray(0, PREVIEW_READ_BYTES - sample.length),
         ]);
-      const classified = Buffer.concat([unitTail, data]);
+      const classified = unitTail.length
+        ? Buffer.concat([unitTail, data])
+        : data;
       if (!bom.length && sample.length >= 2 && bomEncoding(sample) !== "utf-8")
         bom = sample.subarray(0, 2);
       // Hold one byte until encoding can be identified, and preserve UTF-16 unit alignment.
@@ -115,7 +124,9 @@ export function createSourceSampler() {
               Buffer.concat([bom, classified.subarray(0, classifyLength)]),
             )
           : classified.subarray(0, classifyLength).includes(0);
-      unitTail = classified.subarray(classifyLength);
+      if (classifyLength < classified.length)
+        unitTail = Buffer.from(classified.subarray(classifyLength));
+      else if (unitTail.length) unitTail = Buffer.alloc(0);
       return !binary;
     },
     finish(): [Buffer, boolean] {

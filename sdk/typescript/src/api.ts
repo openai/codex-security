@@ -2180,7 +2180,6 @@ export class CodexSecurity {
             },
             onReconnect: warn,
           });
-          usage = turn.usage;
           signal.throwIfAborted();
           if (turn.status !== "completed")
             throw new CodexSecurityError(
@@ -2192,9 +2191,8 @@ export class CodexSecurity {
             warn(
               `Could not track policy-generation cost: ${errorMessage(error)}`,
             );
-            const cost = estimateScanCost(model.model, usage, pricingContext);
-            if (cost !== null) reportCost(cost);
-            return { usage, cost };
+            // Telemetry retains the subtotal, but worker usage may be missing.
+            return { cost: null };
           });
           stopped = true;
           if (snapshot.cost === null) {
@@ -3244,7 +3242,12 @@ export class CodexSecurity {
                   cost.estimatedUsd > maxCostUsd
                 ) {
                   costAbortController.abort(
-                    new ScanCostLimitExceededError(maxCostUsd, cost, scanDir),
+                    new ScanCostLimitExceededError(
+                      maxCostUsd,
+                      cost,
+                      scanDir,
+                      complete,
+                    ),
                   );
                   return;
                 }
@@ -3897,6 +3900,9 @@ export class CodexSecurity {
                   skipGitRepoCheck: true,
                   approvalPolicy,
                 });
+                validationThreadId = validationThread.id ?? undefined;
+                if (validationThreadId !== undefined)
+                  tracker.recordUsage(null, validationThreadId);
                 const turn = await readCodexTurn({
                   thread: validationThread,
                   events: (
@@ -3909,8 +3915,16 @@ export class CodexSecurity {
                     if (
                       event.type === "thread.started" &&
                       typeof event["thread_id"] === "string"
-                    )
+                    ) {
                       validationThreadId = event["thread_id"];
+                      // Keep validation in scope even if its stream ends before turn.completed.
+                      tracker.recordUsage(null, validationThreadId);
+                    } else if (
+                      event.type === "turn.completed" &&
+                      validationThreadId !== undefined
+                    ) {
+                      tracker.recordUsage(event["usage"], validationThreadId);
+                    }
                   },
                   onReconnect: (message, attempts) =>
                     notifyObserver(options, "onReconnect")(
@@ -4277,15 +4291,17 @@ export class CodexSecurity {
       if (artifactRestorationFailure !== null) throw artifactRestorationFailure;
       const terminalTurnStatus = terminalScanTurnStatus();
       const verifiedCost = snapshot?.measurement.cost;
-      if (
-        failure instanceof ScanCostLimitExceededError &&
-        verifiedCost &&
-        verifiedCost.estimatedUsd > failure.cost.estimatedUsd
-      ) {
+      if (failure instanceof ScanCostLimitExceededError) {
+        // A missing or smaller reading cannot confirm the amount that stopped the scan.
+        const finalCost =
+          verifiedCost && verifiedCost.estimatedUsd >= failure.cost.estimatedUsd
+            ? verifiedCost
+            : null;
         failure = new ScanCostLimitExceededError(
           failure.maxCostUsd,
-          verifiedCost,
+          finalCost ?? failure.cost,
           scanDir,
+          finalCost !== null && snapshot?.measurement.coverage === "complete",
         );
       }
       if (
