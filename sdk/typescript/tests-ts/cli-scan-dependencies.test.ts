@@ -1,3 +1,4 @@
+import { syntheticDependencyResult } from "./support/sca-fixtures.js";
 import { mkdir, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -54,59 +55,7 @@ function trackIntervals(deps: ReturnType<typeof dependencies>) {
 function dependencyResult(
   status: ScaResult["status"] = "completed",
 ): ScaResult {
-  return {
-    schemaVersion: "sca/v0",
-    status,
-    startedAt: "2026-09-01T00:00:00Z",
-    completedAt: "2026-09-01T00:01:00Z",
-    repository: {
-      path: "/synthetic/repository",
-      revision: "synthetic-revision",
-      dirty: false,
-    },
-    scanner: {
-      name: "osv-scanner",
-      version: "2.6.0",
-      argv: ["scan", "source"],
-      startedAt: "2026-09-01T00:00:00Z",
-      completedAt: "2026-09-01T00:00:30Z",
-      exitCode: 0,
-      rawOutputPath: "/synthetic/output/osv.json",
-      stderrPath: "/synthetic/output/osv.stderr",
-      advisoryMode: "online",
-      advisorySnapshotId: null,
-    },
-    coverage: {
-      status: status === "completed" ? "complete" : status,
-      inputs: [
-        {
-          path: "package-lock.json",
-          sha256: "synthetic-digest",
-          format: "npm",
-          status: "scanned",
-          reason: null,
-        },
-      ],
-      configFiles: [],
-      limitations: [],
-      unresolvedPackages: 0,
-    },
-    components: [
-      {
-        id: "component-1",
-        name: "synthetic-package",
-        version: "1.0.0",
-        ecosystem: "npm",
-        sourcePath: "package-lock.json",
-        dependencyGroups: [],
-      },
-    ],
-    matches: [],
-    assessments: [],
-    diagnostics: [],
-    model: { model: null, skillDigest: null, threadId: null, costUsd: null },
-    outputDir: "/synthetic/output",
-  };
+  return syntheticDependencyResult(status);
 }
 
 function addMatch(result: ScaResult): void {

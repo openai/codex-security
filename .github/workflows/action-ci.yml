@@ -11,7 +11,7 @@ on:
       passed:
         description: Validation, dependency audits and eligible hosted smoke tests passed.
         value: >-
-          ${{ jobs.validate.outputs.result == 'success' &&
+          ${{ jobs.validate.outputs.result == 'success' && jobs.windows.outputs.result == 'success' &&
               jobs.dependencies.outputs.result == 'success' &&
               (jobs.smoke.outputs.result || 'skipped') == (github.event_name == 'pull_request' &&
                 github.event.pull_request.head.repo.full_name != github.repository && 'skipped' || 'success') }}
@@ -21,7 +21,9 @@ on:
     tags: ["**"]
     paths:
       - action.yml
+      - .gitattributes
       - github-action/**
+      - sdk/typescript/scripts/package-smoke-npm.mjs
       - sdk/typescript/src/git-remote.ts
       - plugins/codex-security/examples/completed-scan/**
       - .github/workflows/action-ci.yml
@@ -55,7 +57,7 @@ jobs:
         with:
           persist-credentials: false
       - &actions-setup-node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
           package-manager-cache: false
@@ -77,6 +79,8 @@ jobs:
         run: npm ci --prefix runtime --ignore-scripts --no-audit --no-fund
       - name: Published CLI result and SARIF compatibility (no model calls)
         run: npm run test:cli
+      - name: Scanner and child process probes under a test sandbox (synthetic only)
+        run: node scripts/scanner-canary.mjs
       - name: Save generated release metadata
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -84,6 +88,21 @@ jobs:
           path: github-action/build/*.json
           retention-days: 7
           if-no-files-found: error
+
+  windows:
+    name: Windows Action build and release checks
+    if: *run-action-ci
+    runs-on: windows-latest
+    timeout-minutes: 15
+    outputs: *action-result
+    steps:
+      - *actions-checkout
+      - *actions-setup-node
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm run check-dist
+      - name: Verify bundle paths and hashes in the manifest
+        run: node --input-type=module -e "import { validateReleaseBundles } from './scripts/release.mjs'; await validateReleaseBundles('.')"
+      - run: node --test tests/release.test.mjs tests/dependency-patches.test.mjs
 
   smoke:
     name: Hosted Action smoke tests

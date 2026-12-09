@@ -26,6 +26,22 @@ The terminal package includes the plugin used by its own scans. You can follow
 [the CLI quick start](../README.md#quick-start) without setting up an interactive
 Codex plugin session.
 
+### Check the marketplace plugin version
+
+Manage updates in **Plugins** in the desktop app or `/plugins` in Codex CLI.
+After updating, start a new chat to load the updated skills and tools. See the
+[version and update guide](https://learn.chatgpt.com/docs/security/plugin#check-versions-and-updates).
+
+In `codex plugin list --json --available`, find `codex-security` under
+`installed` and read its `version` and `marketplaceName`. The `available`
+array lists plugins you have yet to install. Each installed entry shows a single
+version, even when its marketplace has a newer release.
+
+If reinstalling returns the same version, report the marketplace name, the
+returned plugin version, and the affected desktop app version or the output of
+`codex --version`. The source manifest identifies the version in its checkout.
+An npm upgrade updates the copy bundled with the standalone CLI.
+
 ## Choose a task
 
 | Task                                                    | In Codex                                                                                                                                                                                                                                   | From the terminal                                                                                                     |
@@ -155,6 +171,7 @@ for command discovery and output formats.
 | `cs` is missing or opens another program                 | Check that npm’s executable directory is on `PATH`, or use `codex-security` or `npx @openai/codex-security`. See [CLI setup](../README.md#quick-start). |
 | Codex shows CLI guidance but no security workflow skills | Install and enable the full plugin in your host, then start a new chat.                                                                                 |
 | A skill is visible but its scan tools are unavailable    | Check the plugin server’s setup error and resolve it before starting a scan.                                                                            |
+| A macOS helper reports `different Team IDs`              | Update the affected CLI or plugin. For a pinned version, select a compatible [helper Node runtime](../sdk/typescript/docs/cli.md#helper-node-runtime).  |
 | Authentication fails on a headless machine               | Use [device or SSH login](../sdk/typescript/docs/cli.md#authentication), or configured API credentials for CI.                                          |
 
 ## Recover an interrupted task
@@ -172,7 +189,7 @@ cs scans logs SCAN_ID
 ```
 
 Without an ID, `scans show` selects the latest completed scan, while `scans logs`
-selects the latest scan of any status. An interrupted Standard or Deep Scan still marked
+selects the most recently started scan of any status. An interrupted Standard or Deep Scan still marked
 `running` can use `cs scans resume SCAN_ID` with its original checkout, output,
 session, and state directory. Completed, failed, and canceled scans need a new
 attempt with `cs scans rerun SCAN_ID`. A rerun uses the current checkout and may
