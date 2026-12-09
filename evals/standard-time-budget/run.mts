@@ -88,16 +88,19 @@ await withEvalState(
           reportDirectory,
           `pair-${record.pair}-${record.variant}`,
         );
-        if (semanticResult !== undefined) {
-          await saveJson(join(directory, "result.json"), semanticResult);
+        try {
+          if (semanticResult !== undefined) {
+            await saveJson(join(directory, "result.json"), semanticResult);
+          }
+          await saveJson(join(directory, "report.json"), record);
+        } finally {
+          // Include the attempt even if its individual export failed.
+          await saveJson(join(reportDirectory, "runs.json"), completedRecords);
+          await saveJson(
+            join(reportDirectory, "summary.json"),
+            summarizeRuns(completedRecords),
+          );
         }
-        await saveJson(join(directory, "report.json"), record);
-        await saveJson(join(reportDirectory, "runs.json"), completedRecords);
-        await saveJson(
-          join(reportDirectory, "summary.json"),
-          summarizeRuns(completedRecords),
-        );
-        // A failed prompt export must not erase the attempt from usage and recall.
         if (prompt !== undefined)
           await writeFile(join(directory, "prompt.txt"), prompt);
         console.log(
