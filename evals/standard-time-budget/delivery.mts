@@ -215,7 +215,9 @@ export function summarizePlannedDelivery(
   phase: readonly PlannedArm[],
   pairs: DeliveryPair[],
   deadlineMs: number,
+  frozenCases?: readonly CaseList[],
 ) {
+  if (frozenCases !== undefined) verifyCaseLists(pairs, frozenCases);
   const remaining = new Map<
     string,
     { repository: string; revision: string; arms: Set<string> }
@@ -242,4 +244,32 @@ export function summarizePlannedDelivery(
     if (arms.size) throw new Error(`Incomplete plan for pair: ${pairId}`);
   }
   return summarizeDelivery(pairs, deadlineMs);
+}
+
+type CaseList = Pick<
+  DeliveryPair,
+  "repository" | "revision" | "pairId" | "known"
+>;
+
+function verifyCaseLists(pairs: DeliveryPair[], frozen: readonly CaseList[]) {
+  const plans = new Map(frozen.map((entry) => [entry.pairId, entry]));
+  if (plans.size !== frozen.length) throw new Error("Duplicate case list");
+  for (const { pairId, repository, revision, known } of pairs) {
+    const plan = plans.get(pairId);
+    if (!plan || plan.repository !== repository || plan.revision !== revision) {
+      throw new Error(`Missing or mismatched case list for pair: ${pairId}`);
+    }
+    const expected = new Map(
+      plan.known.map(({ issueId, severity }) => [issueId, severity]),
+    );
+    if (
+      expected.size !== plan.known.length ||
+      expected.size !== known.length ||
+      known.some(({ issueId, severity }) => expected.get(issueId) !== severity)
+    ) {
+      throw new Error(`Changed case list for pair: ${pairId}`);
+    }
+    plans.delete(pairId);
+  }
+  if (plans.size) throw new Error("Unexpected case list");
 }

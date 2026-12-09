@@ -251,8 +251,13 @@ or pass `schedule.final` for the held-out phase. Supply the saved phase before
 filtering out failures. The scorer checks that every pair ID has both scheduled
 arms and one result for the same repository and revision, in any order. Record
 a failed arm with its attempt costs, null completion and any verified deliveries.
-Callers still verify the case list, settings and retries. For unscheduled data,
-check completeness manually before calling `summarizeDelivery`.
+Keep the frozen case lists private and separate from the execution schedule.
+Pass the case lists saved before the trial as the fourth argument to
+`summarizePlannedDelivery`. Include one entry per pair with its `repository`,
+`revision`, `pairId` and `known` array of issue IDs and severities, even when
+that array is empty. The scorer rejects changes to those cases in any result.
+Without this argument, verify the lists manually. Always check settings and
+retries. For unscheduled data, check completeness before calling `summarizeDelivery`.
 
 For example, run this from the repository root with Node 22. A failed candidate
 still gets credit for one verified result. Its second attempt has unknown cost.
