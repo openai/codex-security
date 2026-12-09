@@ -6,7 +6,6 @@ import sqlite3
 import sys
 from collections import Counter
 from collections.abc import Iterator
-from fractions import Fraction
 from functools import cache
 from itertools import islice
 from pathlib import Path
@@ -332,7 +331,7 @@ def list_repositories(
 ) -> dict[str, Any]:
     """Return tracked targets with scan summaries, finding counts, and current checkout availability."""
     by_target: dict[str, dict[str, Any]] = {}
-    latest_complete: dict[str, tuple[int, int | Fraction, str]] = {}
+    latest_rows: dict[str, sqlite3.Row] = {}
     for row in connection.execute(
         f"""
         SELECT targets.id AS repository_id, targets.display_name, targets.current_path,
@@ -344,7 +343,7 @@ def list_repositories(
         LEFT JOIN scan_lifecycles AS lifecycle ON lifecycle.scan_id = scans.id
         ORDER BY julianday(upper(scans.started_at)) DESC, scans.id DESC, targets.id
         """
-    ):
+    ).fetchall():
         target_id = row["repository_id"]
         if target_id not in by_target:
             by_target[target_id] = {
@@ -359,14 +358,13 @@ def list_repositories(
             continue
         repository = by_target[target_id]
         repository["scanCount"] += 1
-        # A newer active or failed scan takes precedence over older completions.
-        latest = repository["scanCount"] == 1
-        if row["status"] == "complete" and (latest or target_id in latest_complete):
-            order = scan_history._scan_completion_order(row)
-            if latest or order > latest_complete[target_id]:
-                latest_complete[target_id] = order
-                latest = True
-        if latest:
+        previous = latest_rows.get(target_id)
+        if previous is None or (
+            previous["status"] == row["status"] == "complete"
+            and scan_history._scan_completion_order(row)
+            > scan_history._scan_completion_order(previous)
+        ):
+            latest_rows[target_id] = row
             repository["latestScan"] = scan_history.scan_summary(row)
         else:
             # Surface invalid stored data even when a newer scan supplies the summary.
