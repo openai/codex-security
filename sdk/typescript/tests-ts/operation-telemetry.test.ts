@@ -4,7 +4,6 @@ import {
   appendFile,
   mkdir,
   readdir,
-  readFile,
   rename,
   link,
   writeFile,
@@ -255,6 +254,31 @@ test("reports corrupt records, including an interrupted final write, while retai
   });
 });
 
+test.each([{}, { estimatedUsd: -1 }])(
+  "a saved cost with no valid estimate leaves the attempt unpriced: %p",
+  async (cost) => {
+    const directory = await temporaryDirectory();
+    const journal = new OperationTelemetry({ directory, ...journalOptions });
+    await journal.start();
+    await journal.finish("failed");
+    const { events } = await readOperationTelemetry(directory);
+    await writeFile(
+      join(directory, "telemetry", `${journal.attemptId}.jsonl`),
+      JSON.stringify({
+        ...events[1],
+        measurement: { coverage: "complete", cost },
+      }),
+    );
+    const saved = await readOperationTelemetry(directory);
+    expect(summarizeOperationTelemetry(saved.events)).toMatchObject({
+      attempts: 1,
+      pricedAttempts: 0,
+      observedCostUsd: 0,
+      totalEstimatedCostUsd: null,
+    });
+  },
+);
+
 test("deferred resume failures emit matching in-memory start and terminal events", async () => {
   const directory = join(await temporaryDirectory(), "not-created");
   const observed: OperationTelemetryEvent[] = [];
@@ -435,42 +459,6 @@ test("deferred journals persist the original start once after path validation", 
   expect(saved.events[1]!.collection.persisted).toBe(2);
 });
 
-test("resuming a scan replaces the binding without rewriting the previous file", async () => {
-  const directory = await temporaryDirectory();
-  const options = { directory, ...journalOptions };
-  const initial = new OperationTelemetry(options);
-  await initial.start();
-  await initial.bindScan("synthetic-scan");
-  await initial.finish("failed");
-
-  const journal = join(directory, "telemetry");
-  const name = (await readdir(journal)).find((name) =>
-    name.endsWith(".binding.json"),
-  )!;
-  const path = join(journal, name);
-  // Keep the original file observable without locking it against replacement on Windows.
-  const original = join(directory, "previous-binding.json");
-  await link(path, original);
-  const resume = new OperationTelemetry({
-    ...options,
-    resumeScanId: "synthetic-scan",
-  });
-  await resume.start();
-  await resume.bindScan("synthetic-scan");
-  const scope = {
-    operationId: initial.operationId,
-    usageScopeId: initial.attemptId,
-  };
-  expect(JSON.parse(await readFile(original, "utf8"))).toMatchObject({
-    ...scope,
-    attemptId: initial.attemptId,
-  });
-  expect(JSON.parse(await readFile(path, "utf8"))).toMatchObject({
-    ...scope,
-    attemptId: resume.attemptId,
-  });
-});
-
 test("counts cumulative resume costs, retries, cached results and interrupted calls", async () => {
   const directory = await temporaryDirectory();
   const options = { directory, ...journalOptions };
@@ -512,6 +500,14 @@ test("counts cumulative resume costs, retries, cached results and interrupted ca
   await resumed.start();
   expect(observed).toEqual([]);
   await resumed.activatePersistence([]);
+  const dir = join(directory, "telemetry");
+  const name = (await readdir(dir)).find((n) => n.endsWith(".binding.json"))!;
+  const binding = join(dir, name);
+  const prior = join(directory, "old-binding");
+  await link(binding, prior);
+  await resumed.bindScan("synthetic-scan");
+  expect((await Bun.file(prior).json()).attemptId).toBe(first.attemptId);
+  expect((await Bun.file(binding).json()).attemptId).toBe(resumed.attemptId);
   resumed.measurement = measurement(15);
   await resumed.finish("completed");
   const retry = new OperationTelemetry({
@@ -547,6 +543,39 @@ test("counts cumulative resume costs, retries, cached results and interrupted ca
     findingCount: 2,
   });
   expect(reused?.measurement).toBeUndefined();
+  const priced = events.filter((event) => event.attemptId === retry.attemptId);
+  const cachedPrice = { ...reused!, measurement: measurement(20) };
+  expect(summarizeOperationTelemetry([]).totalEstimatedCostUsd).toBeNull();
+  expect(summarizeOperationTelemetry([cachedPrice])).toMatchObject({
+    pricedAttempts: 0,
+    observedCostUsd: 0,
+    totalEstimatedCostUsd: null,
+  });
+  expect(summarizeOperationTelemetry([...priced, cachedPrice])).toMatchObject({
+    pricedAttempts: 1,
+    totalEstimatedCostUsd: 3,
+  });
+  const terminal = priced.find((event) => event.type === "attempt_finished")!;
+  expect(
+    summarizeOperationTelemetry([{ ...terminal, measurement: measurement(0) }])
+      .totalEstimatedCostUsd,
+  ).toBe(0);
+  expect(
+    summarizeOperationTelemetry([
+      { ...terminal, measurement: { ...measurement(3), coverage: "partial" } },
+    ]).totalEstimatedCostUsd,
+  ).toBeNull();
+  const unpriced = {
+    ...terminal,
+    eventId: "unpriced",
+    attemptId: "unpriced",
+    usageScopeId: "unpriced",
+    measurement: { ...measurement(5), cost: null },
+  };
+  expect(summarizeOperationTelemetry([terminal, unpriced])).toMatchObject({
+    observedCostUsd: 3,
+    totalEstimatedCostUsd: null,
+  });
   for (const receipts of [events, [...events].reverse()]) {
     expect(summarizeOperationTelemetry(receipts.concat(events))).toMatchObject({
       attempts: 5,
@@ -558,6 +587,7 @@ test("counts cumulative resume costs, retries, cached results and interrupted ca
       usageCoverage: { complete: 2, partial: 1, unavailable: 1 },
       pricedAttempts: 3,
       observedCostUsd: 18,
+      totalEstimatedCostUsd: null,
     });
   }
 });
