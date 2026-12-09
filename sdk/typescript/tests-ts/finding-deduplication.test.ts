@@ -396,6 +396,36 @@ function promptPayload(prompt: string, firstKey: string) {
   return JSON.parse(line);
 }
 
+test("grouping uses original severity with both short and merged pair answers", async () => {
+  const [a, b, c] = [entry(3), entry(2), entry(1)] as const;
+  const findings = [b, a, c];
+  a.severity.level = "critical";
+  b.severity.level = "low";
+  async function replay(rich: boolean) {
+    const runner = {
+      async run<T>(review: CodexReview<T>) {
+        if (review.stage === "screening")
+          return review.validate(screening(findings));
+        // B comes first by ID and model choice, but A is more severe.
+        if (review.findingIds!.includes(c.findingId))
+          return review.validate(distinct);
+        return review.validate(rich ? merge(b) : recommend);
+      },
+    };
+    const reviewer = rich
+      ? new CodexDeduplicationReviewer(runner)
+      : new CodexGroupingReviewer(runner);
+    return await new FindingDeduplicator(candidates(findings), reviewer).run(
+      ids(findings),
+    );
+  }
+
+  const records = await replay(true);
+  expect(records.duplicateGroups).toEqual([ids([a, b])]);
+  expect(records.uniqueFindingIds).toEqual(ids([a, c]));
+  expect(await replay(false)).toEqual(records);
+});
+
 test("saved-scan grouping uses the configured model and accepts recommendations only", async () => {
   const findings = [entry(1), entry(2)];
   const reviewer = new CodexGroupingReviewer(
