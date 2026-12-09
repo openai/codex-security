@@ -1297,7 +1297,9 @@ def test_semantic_scan_comparison_caches_matches_and_exposes_related_findings(
         assert db.execute(
             "SELECT COUNT(*) FROM finding_occurrences WHERE details_json='{}'"
         ).fetchone() == (2,)
-    baseline = compare_scan_pair(state_dir, before, after, "--include-matching-inputs")
+    baseline = compare_scan_pair(
+        state_dir, before, after, "--include-matching-inputs", "if-missing"
+    )
     assert baseline["matchingCached"] is False
     assert baseline["summary"]["new"] == 1
     assert baseline["summary"]["not_observed"] == 1
@@ -1338,9 +1340,18 @@ def test_semantic_scan_comparison_caches_matches_and_exposes_related_findings(
     assert sealed_findings.read_bytes() == original_findings
     assert sealed_manifest.read_bytes() == original_manifest
 
+    with sqlite3.connect(state_dir / "workbench.sqlite3") as db:
+        db.execute("UPDATE finding_occurrences SET details_json='{}'")
+    reused = compare_scan_pair(state_dir, before, after, "--include-matching-inputs", "if-missing")
+    assert reused == {**saved, "matchingCached": True}
+    with sqlite3.connect(state_dir / "workbench.sqlite3") as db:
+        assert db.execute(
+            "SELECT COUNT(*) FROM finding_occurrences WHERE details_json='{}'"
+        ).fetchone() == (2,)
+
     cached = compare_scan_pair(state_dir, before, after, "--include-matching-inputs")
     assert cached["matchingCached"] is True
-    assert cached["matchingInputs"]["before"][0]["occurrenceId"] == previous["occurrenceId"]
+    assert cached["matchingInputs"]["before"][0] == previous
 
     before_finding = first_finding(state_dir, before)
     after_finding = first_finding(state_dir, after)
