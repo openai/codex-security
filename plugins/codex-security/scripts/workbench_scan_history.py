@@ -566,7 +566,10 @@ def list_scans(
         direction = "ASC" if sort.endswith("_asc") else "DESC"
         if sort.startswith("name_"):
             connection.create_function("basename", 1, os.path.basename, deterministic=True)
-            order = f"casefold(basename(scans.target_path)) {direction}, scans.started_at DESC"
+            order = (
+                f"casefold(basename(scans.target_path)) {direction}, "
+                "julianday(upper(scans.started_at)) DESC"
+            )
         else:
             order = f"julianday(upper(scans.started_at)) {direction} NULLS LAST"
     if limit is not None:
