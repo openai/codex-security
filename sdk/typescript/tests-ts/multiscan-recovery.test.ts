@@ -830,7 +830,7 @@ describe("multiscan", () => {
           const recovered = fakeResult([severity]);
           return {
             manifest: recovered.manifest,
-            review: recovered.review,
+            review: { ...recovered.review, deferredCount: 3 },
             mode: recovered.mode,
             cost: recovered.cost,
             findings: recovered.findings,
@@ -842,8 +842,11 @@ describe("multiscan", () => {
         failed: 0,
         policyFailed: severity === "high",
       });
-      expect((await results(result.resultsPath)).at(-1)).toMatchObject({
+      const receipts = await results(result.resultsPath);
+      expect(receipts[0]).not.toHaveProperty("deferredCount");
+      expect(receipts.at(-1)).toMatchObject({
         attempt: 1,
+        deferredCount: 3,
         policyFailed: severity === "high",
       });
       expect(await runMultiscan(configured)).toMatchObject({

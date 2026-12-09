@@ -85,6 +85,7 @@ interface MultiscanReceipt extends MultiscanTask {
   cost?: ScanCost;
   measurement?: Readonly<ScanUsageMeasurement>;
   usage?: JsonObject;
+  deferredCount?: number;
   outcome?: "completed" | "failed" | "canceled";
   error?: string;
   warnings?: string[];
@@ -107,6 +108,12 @@ type MultiscanKnowledge = Partial<
   >
 >;
 
+type BulkAttemptResult = Pick<ScanResult, "manifest" | "cost" | "findings"> &
+  Partial<Pick<ScanResult, "review" | "threatModelPath">> & {
+    usage?: JsonObject;
+    alreadyCompleted?: boolean;
+  };
+
 export interface MultiscanOptions extends ScanPromptSettings {
   inputPath: string;
   outputDir: string;
@@ -124,13 +131,7 @@ export interface MultiscanOptions extends ScanPromptSettings {
         /** @internal Preserve correlation when the resumed SDK has no saved binding. */
         telemetryContext?: { operationId: string; parentAttemptId?: string };
       },
-  ): Promise<
-    | (Pick<ScanResult, "manifest" | "cost" | "findings"> & {
-        usage?: JsonObject;
-        alreadyCompleted?: boolean;
-      })
-    | undefined
-  >;
+  ): Promise<BulkAttemptResult | undefined>;
   maxCostUsd?: number;
   maxTotalCostUsd?: number;
   // Prompts are shared across modes and prepared from the top-level options.
@@ -542,6 +543,7 @@ async function runCampaign(
         let measurement: Readonly<ScanUsageMeasurement> | null = null;
         let reservation: ReturnType<BatchCostPool["reserve"]> | undefined;
         let savedUsage: JsonObject | undefined;
+        let deferredCount: number | undefined;
         const observers: Pick<ScanOptions, "onMeasurement" | "onTelemetry"> = {
           onMeasurement: (value) => {
             reservation?.record(value.cost);
@@ -561,13 +563,7 @@ async function runCampaign(
           reservation = pool?.reserve(budget.maxCostUsd);
           const maxCostUsd = reservation?.maxCostUsd ?? budget.maxCostUsd;
           await ensureOutputDirectory(artifactRoot);
-          let result:
-            | (Pick<ScanResult, "manifest" | "cost" | "findings"> &
-                Partial<Pick<ScanResult, "threatModelPath">> & {
-                  usage?: JsonObject;
-                  alreadyCompleted?: boolean;
-                })
-            | undefined;
+          let result: BulkAttemptResult | undefined;
           if (
             options.recoverScan !== undefined &&
             retry === 0 &&
@@ -724,6 +720,15 @@ async function runCampaign(
           cost = result.cost;
           if (!result.alreadyCompleted) reservation?.record(cost);
           savedUsage = result.usage;
+          const count = (result.review ?? result.manifest.scan.review)?.[
+            "deferredCount"
+          ];
+          if (
+            typeof count === "number" &&
+            Number.isSafeInteger(count) &&
+            count >= 0
+          )
+            deferredCount = count;
           const failureSeverity = scanSettings?.failureSeverity;
           if (failureSeverity !== undefined) {
             attemptPolicyFailed = result.findings.findings.some((finding) =>
@@ -778,6 +783,7 @@ async function runCampaign(
           ...(cost === null ? {} : { cost }),
           ...(measurement === null ? {} : { measurement }),
           ...(savedUsage === undefined ? {} : { usage: savedUsage }),
+          deferredCount,
           outcome: options.signal?.aborted ? "canceled" : status,
           ...(reportedError === undefined ? {} : { error: reportedError }),
           ...(recoveryCheckout !== undefined
