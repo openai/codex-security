@@ -87,6 +87,12 @@ Resuming a saved scan keeps its operation ID but creates a new attempt ID.
 resumed cumulative receipts. The supplied summary takes the maximum observed cost
 per usage scope. Separate retry scans have separate scopes.
 
+`observedTokens` sums the largest valid input plus output token count in
+each usage scope, including partial measurements. Cached input and reasoning
+tokens are already included. `totalTokens` is `null` if there is no new work
+or any new attempt lacks complete token counts. Missing prices do not hide
+known usage. Both fields are `null` if the sum exceeds the safe integer range.
+
 Use `totalEstimatedCostUsd` for the estimated total. It is `null` if there is no
 new work or any non-reused attempt lacks complete usage or a price. A failed or
 canceled attempt with a complete estimate still counts. `observedCostUsd` is the
@@ -161,6 +167,11 @@ Coverage applies to the tracked scan threads, including optional owner evidence
 recorded during the scan. Automatic owner reports validate that evidence without
 additional model calls. Standalone owner suggestions, finding comparisons, and
 severity-review helpers do not contribute usage to these scan/component subtotals.
+
+If the final session read fails during a scan without a cost limit, the scan
+can still complete. `ScanResult.cost` and `turnResult.usage` are null because
+the parent thread alone cannot establish the total. Check `onMeasurement`
+for any observed subtotal.
 
 When available, `coverageScope` identifies every discovered thread and worker
 attempt, including missing measurements. Saved reconciliation clears a known gap

@@ -55105,7 +55105,12 @@ async function analyzeResults(options) {
   result.counts = { critical: 0, high: 0, medium: 0, low: 0, informational: 0 };
   for (const finding of result.findings) result.counts[finding.severity] += 1;
   const usage = value.turn?.usage;
-  result.usage = usage == null ? void 0 : { ...usage, cached_input_tokens: usage.cached_input_tokens ?? 0 };
+  if (usage != null) {
+    const { input_tokens, cached_input_tokens, output_tokens } = usage;
+    if ([input_tokens, cached_input_tokens, output_tokens].every((count) => Number.isSafeInteger(count) && count >= 0) && cached_input_tokens <= input_tokens) {
+      result.usage = { input_tokens, cached_input_tokens, output_tokens };
+    }
+  }
   result.estimatedCost = value.cost?.estimatedUsd;
   result.estimatedCostRange = value.cost?.estimatedUsdRange;
   result.paths = {
@@ -98178,14 +98183,22 @@ function resultTitle(result, inputs) {
   if (inputs.failOnSeverity === "none") return "Scan completed. Findings are reported without failing the job.";
   return "Scan completed. No findings meet the failure threshold.";
 }
+function formatEstimatedCost(result) {
+  const range2 = result.estimatedCostRange;
+  if (range2 && range2.max !== range2.min) {
+    const lower = `$${range2.min.toFixed(4)}`;
+    if (range2.max === null) return `${lower} (upper estimate unavailable)`;
+    const upper = `$${range2.max.toFixed(4)}`;
+    return lower === upper ? lower : `${lower}\u2013${upper}`;
+  }
+  return result.estimatedCost === void 0 ? "unavailable" : `$${result.estimatedCost.toFixed(4)}`;
+}
 function resultSummary(result, inputs, target, artifactUrl) {
   const esc = (value, limit = 4e3) => html(plain(value, limit));
   const code = (value) => `<code>${esc(value)}</code>`;
   const counts = result.counts ? Object.entries(result.counts).map(([level, count]) => `${level}: ${count}`).join(" \xB7 ") : "unavailable";
   const usage = result.usage;
   const tokens = usage ? `${usage.input_tokens.toLocaleString("en-US")} input (${usage.cached_input_tokens.toLocaleString("en-US")} cached) \xB7 ${usage.output_tokens.toLocaleString("en-US")} output` : "unavailable";
-  const range2 = result.estimatedCostRange;
-  const cost = range2 && range2.max !== range2.min ? range2.max === null ? `$${range2.min.toFixed(4)} (upper estimate unavailable)` : `$${range2.min.toFixed(4)}\u2013$${range2.max.toFixed(4)}` : result.estimatedCost === void 0 ? "unavailable" : `$${result.estimatedCost.toFixed(4)}`;
   const parts = [
     `**Scan:** ${result.scanStatus} \xB7 **Findings policy:** ${result.policyStatus} \xB7 **Report:** ${result.reportStatus}`,
     ...artifactUrl ? [`**Reports:** <a href="${html(artifactUrl)}">${esc(inputs.artifactName)}</a> \xB7 Retention: up to ${inputs.retentionDays} days.`] : [],
@@ -98194,7 +98207,7 @@ function resultSummary(result, inputs, target, artifactUrl) {
     `**Scope:** ${inputs.scope}${inputs.paths.length ? ` ${code(inputs.paths.join(", "))}` : ""} \xB7 **Mode:** ${inputs.mode}`,
     `**Commit:** ${code(target.scannedSha)}`,
     `**Configured provider:** ${code(inputs.provider)} \xB7 **Model:** ${code(inputs.model)} \xB7 **Reasoning effort:** ${code(inputs.effort)}`,
-    `**Tokens:** ${tokens} \xB7 **Estimated cost:** ${cost}`,
+    `**Tokens:** ${tokens} \xB7 **Estimated cost:** ${formatEstimatedCost(result)}`,
     `**Failure threshold:** ${inputs.failOnSeverity === "none" ? "report-only findings" : inputs.failOnSeverity + " and above"}. Findings at or above the configured threshold fail the action. Scanner and required reporting errors also fail the action.`,
     ...inputs.maxCost !== void 0 ? [`**Stop threshold:** $${inputs.maxCost} (estimated; in-flight requests can exceed it)`] : [],
     "Applicable root and nested SECURITY.md policy is discovered by the scanner."
@@ -98423,7 +98436,7 @@ async function runAction(actionRoot, overrides = {}) {
         info(`Scan: ${result.scanStatus}; findings policy: ${result.policyStatus}; report: ${result.reportStatus}; SARIF upload ready: ${result.sarifUploadReady}.`);
         info(`Deferred review items: ${result.deferredCount ?? "unavailable"}.`);
         info(`Findings: ${result.counts ? Object.entries(result.counts).map(([level, count]) => `${level}: ${count}`).join(", ") : "unavailable"}.`);
-        info(`Estimated cost: ${result.estimatedCost === void 0 ? "unavailable" : `$${result.estimatedCost.toFixed(4)}`}.`);
+        info(`Estimated cost: ${formatEstimatedCost(result)}.`);
         for (const error2 of result.errors) log2(`Report diagnostic: ${error2}`);
         const displayResult = {
           ...result,

@@ -468,7 +468,9 @@ When the scan records scope limitations, the job summary displays them. For
 example, a time-limited Deep scan can finish before any source review completes.
 
 The job summary includes the configured provider, reported input/cached/output
-token usage, and estimated USD cost, including a range when supplied by the CLI.
+token usage, and estimated USD cost. Both the summary and the log show the
+CLI's cost range or indicate when the upper estimate is unavailable.
+The numeric `estimated-cost` output keeps the CLI's baseline estimate.
 Missing measurements or pricing appear as `unavailable`; measured zeros remain
 zero. Cost estimates are not billing totals.
 
