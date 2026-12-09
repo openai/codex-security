@@ -166,6 +166,7 @@ test('enterprise Bedrock PR forwards the captured session and threshold and reta
   assert.equal(result.outputs['scan-status'], 'completed'); assert.equal(result.outputs['policy-status'], 'failed');
   assert.equal(result.outputs['sarif-upload-ready'], 'true'); assert.equal(result.outputs['analysis-ref'], 'refs/pull/4/head');
   assert.equal(result.outputs['scanned-sha'], app.sha); assert.equal(result.outputs['high-count'], '1');
+  assert.equal(result.outputs['deferred-count'], '1');
   const sarif = JSON.parse(await readFile(result.outputs['sarif-path'], 'utf8'));
   assert.equal(sarif.runs[0].versionControlProvenance[0].repositoryUri, `${enterprise}/example/repo`);
   assertFlag(result.args, '--diff', app.base);
@@ -211,6 +212,20 @@ test('a Critical finding after 50 Low findings leads the PR summary and annotati
   assert.match(annotations[0], /title=CRITICAL%3A Blocking finding/);
   assert.match(annotations[1], /title=LOW%3A Low finding 1/);
 });
+
+for (const count of [0, 4, undefined]) {
+  test(`outputs the inline deferred count when summaries are disabled: ${count ?? 'unknown'}`, async t => {
+    const app = await harness(t);
+    app.setInput('summary', 'false');
+    app.configure({scanResult: value => {
+      delete value.coverage;
+      value.review = {deferredCount: count};
+    }});
+    const result = await app.run();
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.outputs['deferred-count'], count === undefined ? '' : String(count));
+  });
+}
 
 test('scheduled complete report-only scan succeeds', async (t) => {
   const app = await harness(t);

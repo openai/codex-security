@@ -92,6 +92,8 @@ outputs:
     description: Available low findings, or empty before results are available.
   informational-count:
     description: Available informational findings, or empty before results are available.
+  deferred-count:
+    description: Number of review items deferred by the scan, or empty if unavailable.
   estimated-cost:
     description: Estimated USD cost reported by the CLI. Empty means unavailable, not zero.
 runs:
