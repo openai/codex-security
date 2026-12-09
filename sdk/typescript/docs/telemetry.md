@@ -162,6 +162,11 @@ recorded during the scan. Automatic owner reports validate that evidence without
 additional model calls. Standalone owner suggestions, finding comparisons, and
 severity-review helpers do not contribute usage to these scan/component subtotals.
 
+If the final session read fails during a scan without a cost limit, the scan
+can still complete. `ScanResult.cost` and `turnResult.usage` are null because
+the parent thread alone cannot establish the total. Check `onMeasurement`
+for any observed subtotal.
+
 When available, `coverageScope` identifies every discovered thread and worker
 attempt, including missing measurements. Saved reconciliation clears a known gap
 only when newer complete evidence covers that entire scope. A newer observation
