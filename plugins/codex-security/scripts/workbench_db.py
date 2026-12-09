@@ -16,7 +16,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import Callable
-from contextlib import ExitStack, closing, contextmanager, suppress
+from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path, PurePosixPath
@@ -43,7 +43,6 @@ import workbench_saved_results as saved_results
 import workbench_scan_history as scan_history
 import workbench_scan_usage as scan_usage
 from finalize_scan_contract import (
-    EXPORT_PATHS,
     PRODUCER_NAME,
     ContractError,
     RecoverableContractError,
@@ -2733,19 +2732,20 @@ def scan_result(
     scan = scan_history.scan_with_progress(connection, scan["id"])
     handoff.require_tokenless_scan_owner(connection, scan, model_thread_id)
     artifact_rows = connection.execute(
-        "SELECT kind, path FROM scan_artifacts WHERE scan_id = ? AND typeof(path) = 'text'",
-        (scan["id"],),
+        "SELECT kind, path FROM scan_artifacts WHERE scan_id = ?", (scan["id"],)
     )
     artifacts = {}
-    with suppress(SystemExit):
-        scan_dir = require_canonical_scan_directory(Path(scan["scan_dir"]))
-        paths = {kind: Path(path) for kind, path in artifact_rows if kind in ARTIFACTS}
-        paths["sarifReport"] = scan_dir / EXPORT_PATHS["sarif"]
-        for kind, path in paths.items():
-            if path.is_relative_to(scan_dir) and scan_local_regular_file(
-                scan_dir, path.relative_to(scan_dir).as_posix()
-            ):
-                artifacts[kind] = str(path)
+    for row in artifact_rows:
+        if row["kind"] not in ARTIFACTS:
+            continue
+        path = available_artifact_path(Path(scan["scan_dir"]), Path(row["path"]))
+        if path is not None:
+            artifacts[row["kind"]] = str(path)
+    sarif_path = available_artifact_path(
+        Path(scan["scan_dir"]), Path(scan["scan_dir"]) / "exports" / "results.sarif"
+    )
+    if sarif_path is not None:
+        artifacts["sarifReport"] = str(sarif_path)
     model_fields = saved_results.threat_model_fields(_WORKBENCH_DB_CONTEXT, scan)
     if path := model_fields.get("threatModelPath"):
         artifacts["threatModel"] = path
@@ -3056,7 +3056,7 @@ def scan_local_regular_file(scan_dir: Path, relative_path: str) -> bool:
             return False
         os.close(open_scan_local_file_descriptor(scan_dir, relative_path, "scan artifact"))
         return True
-    except (ContractError, OSError, ValueError):
+    except (OSError, ValueError):
         return False
 
 
@@ -3126,12 +3126,21 @@ def patch_artifact_preview(
     )
 
 
+def available_artifact_path(scan_dir: Path, candidate: Path) -> Path | None:
+    try:
+        scan_dir = require_canonical_scan_directory(scan_dir)
+        relative = candidate.relative_to(scan_dir).as_posix()
+    except (SystemExit, ValueError):
+        return None
+    return candidate if scan_local_regular_file(scan_dir, relative) else None
+
+
 def artifact_path(scan_dir: Path, file_name: str, *, required: bool) -> Path | None:
     scan_dir = require_canonical_scan_directory(scan_dir)
     candidate = scan_dir / file_name
     try:
         resolved = candidate.resolve(strict=True)
-        resolved.relative_to(scan_dir)
+        resolved.relative_to(scan_dir.resolve())
     except (FileNotFoundError, RuntimeError, ValueError) as exc:
         if not required and isinstance(exc, FileNotFoundError):
             return None

@@ -528,7 +528,7 @@ def test_inaccessible_artifacts_are_optional_in_get_scan(tmp_path, kind):
         shutil.rmtree(path.parent)
         path.parent.touch()
         csv = scan_command(state, "export-findings", scan_id, "--format", "csv", check=False)
-        assert csv["returncode"]
+        assert csv["returncode"] and "expected a regular directory" in csv["stderr"]
     elif os.name == "nt":
         subprocess.run(["icacls.exe", str(path), "/deny", "*S-1-1-0:(RD)"], check=True)
     elif os.geteuid() == 0:
