@@ -3,6 +3,7 @@ import {
   costTracker,
   basicUsage,
   legacyUsageRecord,
+  writeSessionEvents,
   appendRecord,
 } from "./support/usage-rollout.js";
 import { afterEach, describe, expect, test } from "bun:test";
@@ -572,5 +573,42 @@ test.each([false, true])(
     } finally {
       await tracker.stop();
     }
+  },
+);
+
+test.each([
+  [0, 0],
+  [40, 0],
+  [0, 20],
+])(
+  "a late receipt replaces overlapping later counters (prior %d, restarted %d)",
+  async (prior, restarted) => {
+    const home = await temporaryDirectory();
+    const tracker = costTracker(home);
+    const context = (turn_id: string, model: string) => ({
+      type: "turn_context",
+      payload: { turn_id, model },
+    });
+    const receipt = (response_id: string, input: number) => ({
+      type: "token_usage_record",
+      payload: { turn_id: "a", response_id, usage: basicUsage(input, 0) },
+    });
+    const counter = (input: number) => legacyUsageRecord(basicUsage(input, 0));
+    await writeSessionEvents(home, "worker", [
+      context("a", "gpt-5.6-sol"),
+      ...(prior ? [counter(prior)] : []),
+      context("b", "gpt-6-astra"),
+      counter(150),
+      ...(restarted ? [context("c", "gpt-6-astra"), counter(restarted)] : []),
+      receipt("a1", 60),
+      receipt("a2", 40),
+    ]);
+    tracker.start("worker");
+    const result = await tracker.stop();
+    expect(result.usage).toMatchObject({ input_tokens: 150 + restarted });
+    expect(result.cost?.modelCosts).toMatchObject([
+      { model: "gpt-5.6-sol", inputTokens: 100 },
+      { model: "gpt-6-astra", inputTokens: 50 + restarted },
+    ]);
   },
 );
