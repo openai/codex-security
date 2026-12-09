@@ -3894,6 +3894,9 @@ export class CodexSecurity {
                   skipGitRepoCheck: true,
                   approvalPolicy,
                 });
+                validationThreadId = validationThread.id ?? undefined;
+                if (validationThreadId !== undefined)
+                  tracker.recordUsage(null, validationThreadId);
                 const turn = await readCodexTurn({
                   thread: validationThread,
                   events: (
@@ -3906,8 +3909,16 @@ export class CodexSecurity {
                     if (
                       event.type === "thread.started" &&
                       typeof event["thread_id"] === "string"
-                    )
+                    ) {
                       validationThreadId = event["thread_id"];
+                      // Keep validation in scope even if its stream ends before turn.completed.
+                      tracker.recordUsage(null, validationThreadId);
+                    } else if (
+                      event.type === "turn.completed" &&
+                      validationThreadId !== undefined
+                    ) {
+                      tracker.recordUsage(event["usage"], validationThreadId);
+                    }
                   },
                   onReconnect: (message, attempts) =>
                     notifyObserver(options, "onReconnect")(
