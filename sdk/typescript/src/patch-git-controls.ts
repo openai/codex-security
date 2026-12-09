@@ -3380,7 +3380,12 @@ export async function capturePatchGitControls(
       if (canonical === root && objectDirectory !== undefined) {
         if (capture)
           await rememberControl(
-            relativeFile(root, objectDirectory),
+            relativeFile(
+              root,
+              isAbsolute(objectDirectory)
+                ? objectDirectory
+                : await controlPath(checkout, "--git-path", "objects"),
+            ),
             true,
             false,
           );

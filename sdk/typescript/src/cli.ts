@@ -3993,13 +3993,44 @@ export async function main(
           options.environment["GIT_CONFIG_PARAMETERS"] =
             parameters + " 'core.fsmonitor'='false'";
         gitRepository ??= repository;
-        gitEnvironment ??= Object.fromEntries(
-          ["GIT_DIR", "GIT_WORK_TREE"].flatMap((name) => {
-            const value = parentDependencies.environment[name];
-            if (!value || isAbsolute(value)) return [];
-            return [[name, resolveGitControlPath(repository, value)]];
-          }),
-        );
+        if (!gitEnvironment) {
+          const selected: NodeJS.ProcessEnv = {};
+          let setup: string | undefined;
+          for (const name of [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+          ]) {
+            const value = environmentEntry(
+              parentDependencies.environment,
+              name,
+            );
+            if (!value || isAbsolute(value)) continue;
+            // Git resolves storage after setup, from the worktree root for
+            // an inside caller or the original directory for an outside caller.
+            if (name !== "GIT_DIR" && name !== "GIT_WORK_TREE")
+              setup ??= await patchGitOutput(
+                repository,
+                [
+                  "rev-parse",
+                  "--path-format=absolute",
+                  "--git-path",
+                  "objects",
+                ],
+                parentDependencies,
+                {
+                  verifyHostExecutable,
+                  signal: options.signal,
+                  protectedRoots: options.protectedRoots,
+                  environment: { ...selected, GIT_OBJECT_DIRECTORY: "." },
+                },
+              );
+            selected[name] = resolveGitControlPath(setup ?? repository, value);
+          }
+          gitEnvironment = selected;
+        }
         if (
           repository !== gitRepository &&
           parentDependencies.environment["GIT_DIR"] === undefined &&
