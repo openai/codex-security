@@ -1,13 +1,12 @@
-import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { compare } from "../scripts/compare.mjs";
+import { compare, docker } from "../scripts/compare.mjs";
 
 export function demo() {
   const tags = [];
   function build(target) {
     const tag = `codex-security-demo:${randomUUID()}`;
-    execFileSync("docker", [
+    docker(
       "build",
       "--network=none",
       "-q",
@@ -16,11 +15,9 @@ export function demo() {
       "-t",
       tag,
       fileURLToPath(new URL(".", import.meta.url)),
-    ]);
+    );
     tags.push(tag);
-    return execFileSync("docker", ["image", "inspect", "-f", "{{.Id}}", tag], {
-      encoding: "utf8",
-    }).trim();
+    return docker("image", "inspect", "-f", "{{.Id}}", tag);
   }
   try {
     const source = build("original");
@@ -39,7 +36,7 @@ export function demo() {
       ),
     });
   } finally {
-    if (tags.length) execFileSync("docker", ["image", "rm", ...tags]);
+    if (tags.length) docker("image", "rm", ...tags);
   }
 }
 

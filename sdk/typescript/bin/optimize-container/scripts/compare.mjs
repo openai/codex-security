@@ -1,3 +1,6 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { realpathSync } from "node:fs";
+import { delimiter, dirname, isAbsolute, resolve } from "node:path";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 
@@ -5,9 +8,46 @@ function requireThat(condition, message) {
   if (!condition) throw new Error(message);
 }
 
-function docker(...args) {
+const dockerClient = new AsyncLocalStorage();
+
+export async function withDocker(planPath, action) {
+  const { gitProtectionRoots } = await import("../../../dist/targets.js");
+  const { resolveTrustedExecutable } =
+    await import("../../../dist/trusted-executable.js");
+  const cwd = process.cwd();
+  const roots = [cwd, ...(await gitProtectionRoots(cwd))];
+  if (planPath) {
+    roots.push(
+      dirname(resolve(planPath)),
+      dirname(realpathSync(planPath)),
+      ...(await gitProtectionRoots(planPath)),
+    );
+  }
+  // npm adds local package binaries even outside Git worktrees.
+  const path = (process.env.PATH ?? "")
+    .split(delimiter)
+    .filter(
+      (entry) =>
+        isAbsolute(entry) &&
+        !entry
+          .split(/[\\/]/)
+          .some((part) => part.toLowerCase() === "node_modules"),
+    );
+  const client = await resolveTrustedExecutable(
+    "docker",
+    { ...process.env, PATH: path.join(delimiter) },
+    roots,
+  );
+  requireThat(client, "Docker is unavailable on a trusted PATH");
+  client.executable = realpathSync(client.executable);
+  return dockerClient.run(client, action);
+}
+
+export function docker(...args) {
+  const { executable, environment } = dockerClient.getStore();
   try {
-    return execFileSync("docker", args, {
+    return execFileSync(executable, args, {
+      env: environment,
       encoding: "utf8",
       timeout: 180_000,
       killSignal: "SIGKILL",
