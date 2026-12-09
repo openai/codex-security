@@ -40,7 +40,7 @@ test("only on-time findings reach the reviewer, without arm or timing metadata",
 
 test("unblinding preserves duplicate review time and empty arms regardless of decision order", () => {
   const { key } = prepareReview(arms, 10);
-  const issue = { issueId: "case-1", confirmed: true };
+  const issue = { issueId: "case one", confirmed: true };
   const decisions = key[0].items.map(({ id }, index) => ({
     id,
     ...issue,
@@ -69,6 +69,12 @@ test("reject ambiguous inputs and incomplete or inconsistent verdicts", () => {
     confirmed: false,
     reviewMinutes: 2,
   }));
+  for (const issueId of ["case-1 ", "\tcase-1", "case-1\n", "case-1\u00a0"]) {
+    assert.throws(
+      () => adjudicate(key, [first, { ...second, issueId }]),
+      new RegExp(`issue ID .*${second.id}`),
+    );
+  }
   assert.throws(() => adjudicate(key, [first]), /Missing/);
   assert.throws(() => adjudicate(key, [first, first]), /Duplicate/);
   assert.throws(
@@ -110,22 +116,4 @@ test("reject zero-based and reversed source ranges before review", () => {
       /Invalid finding location/,
     );
   }
-});
-
-test("reject padded issue IDs before matching duplicate decisions", () => {
-  const { key } = prepareReview(arms, 10);
-  const decisions = key[0].items.map(({ id }) => ({
-    id,
-    issueId: "case one",
-    confirmed: true,
-    reviewMinutes: 1,
-  }));
-  const [first, second] = decisions;
-  for (const issueId of ["case one ", "\tcase one", "case one\n"]) {
-    assert.throws(
-      () => adjudicate(key, [first, { ...second, issueId }]),
-      /issue ID/,
-    );
-  }
-  assert.equal(adjudicate(key, decisions)[0].reviews[0].issueId, "case one");
 });
