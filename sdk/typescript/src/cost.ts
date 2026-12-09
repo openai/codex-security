@@ -376,7 +376,12 @@ interface SessionUsage {
   modelUsage: Map<string | null, ScanTokenUsage>;
   counterModelUsage: Map<string | null, ScanTokenUsage>;
   turnUsage: Map<string | null, TurnUsage>;
-  usageAtCounterBoundary: ScanTokenUsage | null | undefined;
+  receiptTotal?: number;
+  counterBoundary?: {
+    usage: ScanTokenUsage | null;
+    receipt: number;
+    turn: string | null;
+  };
   priorCounterEpochs: ScanTokenUsage | null;
   currentTurnId: string | null;
   previousUsage: ScanTokenUsage | null;
@@ -509,7 +514,6 @@ function createSessionUsage(observeUsage: boolean): SessionUsage {
     modelUsage: new Map(),
     counterModelUsage: new Map(),
     turnUsage: new Map(),
-    usageAtCounterBoundary: undefined,
     priorCounterEpochs: null,
     currentTurnId: null,
     previousUsage: null,
@@ -3899,13 +3903,24 @@ function modelForTurn(
   return recorded === undefined ? session.model : recorded;
 }
 
+// A receipt may be the only record of the old thread counter. Keep its
+// high-water mark separate from measured usage and subsequent receipts.
+function markCounterBoundary(session: SessionUsage) {
+  session.counterBoundary = {
+    turn: session.currentTurnId,
+    usage: session.usage,
+    receipt: session.receiptTotal ?? session.counterBoundary?.receipt ?? 0,
+  };
+  delete session.receiptTotal;
+}
+
 function updateSessionTurn(
   session: SessionUsage,
   turnId: unknown,
   model?: unknown,
 ): void {
   if (typeof turnId === "string" && turnId !== session.currentTurnId) {
-    session.usageAtCounterBoundary = session.usage;
+    markCounterBoundary(session);
     session.currentTurnId = turnId;
   }
   session.model = modelForTurn(session, session.currentTurnId, model);
@@ -3980,7 +3995,7 @@ function readSessionEvent(
     if (session.threadId !== null) {
       session.replaying = payload["id"] !== session.threadId;
       if (!session.replaying) {
-        session.usageAtCounterBoundary = session.usage;
+        markCounterBoundary(session);
         session.events?.push(sessionObservation(session, event));
       }
       return;
@@ -4019,8 +4034,7 @@ function readSessionEvent(
     }
     return;
   }
-  if (event["type"] === "compacted")
-    session.usageAtCounterBoundary = session.usage;
+  if (event["type"] === "compacted") markCounterBoundary(session);
   if (event["type"] === "turn_context")
     updateSessionTurn(session, payload["turn_id"], payload["model"]);
   else if (payload["type"] === "task_started")
@@ -4120,6 +4134,21 @@ function readSessionEvent(
     )
       return;
     session.responseIds.add(responseId);
+    if (
+      cumulative &&
+      (turnId === session.currentTurnId || session.currentTurnId === null)
+    )
+      session.receiptTotal = Math.max(
+        session.receiptTotal ?? 0,
+        cumulative.total_tokens,
+      );
+    else if (cumulative && session.counterBoundary?.turn === turnId) {
+      const boundary = session.counterBoundary;
+      boundary.receipt = Math.max(boundary.receipt, cumulative.total_tokens);
+      const prior = usageForTurn(session, turnId);
+      if (!prior.counters.size && !prior.beforeReset)
+        boundary.usage = addTokenUsage(boundary.usage, usage);
+    }
     session.responseTurns.add(turnId);
     session.regressedTurns.delete(turnId);
     if (!responseUsageObserved && turnId === null) session.turnUsage.clear();
@@ -4333,14 +4362,17 @@ function readSessionEvent(
       ? addTokenUsage(session.priorCounterEpochs, session.previousUsage)
       : session.priorCounterEpochs;
   const turnId = session.currentTurnId;
-  if (usage.total_tokens < previousTotal) {
+  if (
+    usage.total_tokens <
+    Math.max(previousTotal, session.counterBoundary?.receipt ?? 0)
+  ) {
     if (attributable && !session.responseTurns.has(turnId))
       session.regressedTurns.add(turnId);
     // A smaller snapshot in the same identified turn may be stale. Across
     // reconnects and in legacy logs without turn IDs, keep the new epoch.
     if (
       attributable &&
-      session.usageAtCounterBoundary === undefined &&
+      !session.counterBoundary &&
       (turnId !== null || responseUsageObserved)
     )
       return;
@@ -4348,7 +4380,7 @@ function readSessionEvent(
     session.previousUsage = null;
     // Receipts before the boundary belong to the closed epoch. Receipts
     // recorded since the boundary may already be included in the reset counter.
-    const boundary = session.usageAtCounterBoundary;
+    const boundary = session.counterBoundary?.usage;
     if (boundary && boundary.total_tokens > (priorLegacy?.total_tokens ?? 0)) {
       priorLegacy = boundary;
       if (attribution) session.counterUsage = boundary;
@@ -4365,7 +4397,7 @@ function readSessionEvent(
       ? usage
       : subtractTokenUsage(usage, session.inheritedUsage);
   if (ownUsage !== null) {
-    session.usageAtCounterBoundary = undefined;
+    delete session.counterBoundary;
     const timestamp = sessionStartedAt(event["timestamp"]);
     if (
       attribution &&

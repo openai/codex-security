@@ -1287,6 +1287,8 @@ def _read_rollout_usage(
     turn_balances: dict[str | None, dict[str, int]] = {}
     before_restart: dict[str | None, dict[str | None, dict[str, int]]] = {}
     receipts_at_boundary = _empty_token_usage()
+    receipt_total = boundary_total = 0
+    boundary_turn = None
     warnings = result.warnings
     previous = _empty_token_usage()
     previous_counter_turn: str | None = None
@@ -1318,6 +1320,13 @@ def _read_rollout_usage(
     response_baseline_tokens = 0
     response_counter_baseline: tuple[int, datetime] | None = None
     response_counter_records: dict[str, _ResponseCounterRecord] = {}
+
+    def mark_counter_boundary():
+        nonlocal receipts_at_boundary, receipt_total, boundary_total, boundary_turn
+        boundary_turn = current_turn_id
+        receipts_at_boundary = total.copy()
+        boundary_total = receipt_total or boundary_total
+        receipt_total = 0
 
     def legacy_parts(*, final: bool):
         # Settle receipts against later counters in turn order, regardless of arrival order.
@@ -1476,7 +1485,7 @@ def _read_rollout_usage(
             if event.get("type") == "turn_context":
                 turn_id = payload.get("turn_id")
                 if turn_id != current_turn_id:
-                    receipts_at_boundary = total.copy()
+                    mark_counter_boundary()
                 current_turn_id = turn_id if isinstance(turn_id, str) else None
                 turn_models[current_turn_id] = current_model
                 turn_balances.setdefault(current_turn_id, _empty_token_usage())
@@ -1522,7 +1531,7 @@ def _read_rollout_usage(
                     break
                 turn_id = payload.get("turn_id")
                 if turn_id != current_turn_id:
-                    receipts_at_boundary = total.copy()
+                    mark_counter_boundary()
                 current_turn_id = turn_id if isinstance(turn_id, str) else None
                 turn_models[current_turn_id] = current_model
                 turn_balances.setdefault(current_turn_id, _empty_token_usage())
@@ -1566,7 +1575,7 @@ def _read_rollout_usage(
                 break
             if event.get("type") == "compacted":
                 after_compaction = True
-                receipts_at_boundary = total.copy()
+                mark_counter_boundary()
                 timestamp = _timestamp(event.get("timestamp"))
                 if (
                     timestamp is not None
@@ -1583,7 +1592,7 @@ def _read_rollout_usage(
                 and (payload.get("id") or payload.get("session_id")) == session.thread_id
             ):
                 previous_counter_turn = None
-                receipts_at_boundary = total.copy()
+                mark_counter_boundary()
             if event.get("type") == "token_usage_record":
                 response_id = payload.get("response_id")
                 usage = _token_snapshot({"info": {"total_token_usage": payload.get("usage")}})
@@ -1657,6 +1666,10 @@ def _read_rollout_usage(
                 )
                 if receipt_turn_id != current_turn_id:
                     _add_token_usage(receipts_at_boundary, usage)
+                    if cumulative is not None and receipt_turn_id == boundary_turn:
+                        boundary_total = max(boundary_total, cumulative["totalTokens"])
+                elif cumulative is not None:
+                    receipt_total = max(receipt_total, cumulative["totalTokens"])
                 exact_turns.add(receipt_turn_id)
                 if completed_turn_id is not None and receipt_turn_id == completed_turn_id:
                     completed_turn_measured = True
@@ -1707,7 +1720,8 @@ def _read_rollout_usage(
             if timestamp is None or snapshot is None:
                 warnings.add("token_record_invalid")
                 continue
-            reset = snapshot["totalTokens"] < previous["totalTokens"]
+            # A receipt can establish the previous counter without a legacy snapshot.
+            reset = snapshot["totalTokens"] < max(previous["totalTokens"], boundary_total)
             if reset and (after_compaction or previous_counter_turn != current_turn_id):
                 # The restarted counter can overlap only receipts since the boundary.
                 if current_turn_id not in before_restart:
@@ -1768,6 +1782,8 @@ def _read_rollout_usage(
             ):
                 delta["cacheWriteInputTokensReported"] = False
             previous = baseline
+            boundary_total = 0
+            boundary_turn = None
             previous_counter_turn = current_turn_id
             if past_scan_end(timestamp, current_turn_id):
                 continue

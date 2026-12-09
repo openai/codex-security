@@ -1162,6 +1162,32 @@ def test_late_receipt_reconciles_only_later_counters_before_a_restart(
     }
 
 
+@pytest.mark.parametrize("counter", [50, 150])
+@pytest.mark.parametrize("late", [False, True])
+def test_counter_after_receipt_only_reconnect(tmp_path, workbench_api, counter, late):
+    reader = sys.modules["workbench_scan_usage"]
+    start = datetime.fromisoformat("2026-01-01T00:00:00+00:00")
+    events = [
+        _event(start, "turn_context", {"turn_id": "first"}),
+        _event(start, "session_meta", {"id": "parent"}),
+        _event(start, "turn_context", {"turn_id": "second", "model": "legacy"}),
+        _token_event(start, counter, 0),
+    ]
+    receipt = _counted_receipt(start, "a", 100, 100)
+    receipt["payload"]["turn_id"] = "first"
+    events.insert(-1 if late else 1, receipt)
+    models = {}
+    measurement = reader._read_rollout_usage(
+        reader.RolloutSession("parent", None, _rollout(tmp_path, "parent", events)),
+        started_at=start,
+        completed_at=None,
+        model_usage=models,
+    )
+    assert measurement.tokens == _counts(150, 0, 0)
+    assert models == {"gpt-5.6-sol": _counts(100, 0, 0), "legacy": _counts(50, 0, 0)}
+    assert measurement.warnings == ({"token_counter_regressed"} if counter == 50 else set())
+
+
 def test_exact_receipts_replace_overlapping_legacy_counter(tmp_path: Path, workbench_api) -> None:
     reader = sys.modules["workbench_scan_usage"]
     start = datetime.fromisoformat("2026-01-01T00:00:00+00:00")
