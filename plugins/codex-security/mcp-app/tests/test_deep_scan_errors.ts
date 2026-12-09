@@ -45,11 +45,15 @@ test(function testNativeTurnFailureClassification() {
   for (const message of [
     "Request blocked by cyberPolicy.",
     "Request blocked by a safety policy violation.",
+    "This content was flagged for possible biological risk.",
     "This content was flagged for possible cybersecurity risk.",
     "This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request. To get authorized for security work, join the Trusted Access for Cyber program: https://chatgpt.com/cyber",
     "This content was flagged for potentially high-risk cyber activity.",
+    "This request has been flagged for possible biological risk.",
     "This request has been flagged for possible cybersecurity risk.",
     "This request has been flagged for potentially high-risk cyber activity.",
+    "The input was rejected by the content policy.",
+    "Content policy violation",
     "This request was blocked due to a misalignment policy violation.",
     "Quota exceeded. Check your plan and billing details.",
     "To use Codex with your ChatGPT plan, upgrade to Plus: https://chatgpt.com/explore/plus.",
@@ -60,6 +64,7 @@ test(function testNativeTurnFailureClassification() {
     "You’ve hit your usage limit. Try again later.",
     "You’ve hit your usage limit for the selected model. Switch to another model to continue.",
     "Error running remote compact task: You’ve hit your usage limit. Try again later.",
+    "Error running remote compact task: Request blocked by cyberPolicy.",
   ]) {
     const error = codexWorkerTurnError(message);
     assert.ok(error instanceof DeepScanNonRetryableError, message);
@@ -67,7 +72,7 @@ test(function testNativeTurnFailureClassification() {
   }
   for (const message of [
     "Command failed: Request blocked by cyberPolicy.",
-    "Error running remote compact task: Request blocked by cyberPolicy.",
+    "Error running remote compact task: Command failed: Request blocked by cyberPolicy.",
     "Request blocked by cyberPolicy. See the fixture.",
     " Request blocked by cyberPolicy.",
     "429 Too Many Requests",

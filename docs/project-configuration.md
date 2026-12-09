@@ -159,11 +159,10 @@ scan ID uses that snapshot even if the selected file or global defaults change.
 The time limit bounds discovery; scans may stop sooner after novelty or review
 limits, and aggregation and reporting can continue afterward.
 
-When the initiating Codex turn has a readable local session, Deep Scan checks
-for a terminal policy refusal during discovery and before finalization. On a
-confirmed refusal it stops workers and saves the diagnostic and accepted work.
-The owning thread can inspect the failure by scan ID. Detaching an MCP caller
-lets the scan continue.
+Once worker setup finds a readable local session, Deep Scan monitors the turn
+that started or explicitly resumed the scan. A confirmed policy refusal stops
+workers and preserves the diagnostic and accepted work. Joining or detaching
+an MCP caller leaves the scan running.
 
 ### Worker speed
 

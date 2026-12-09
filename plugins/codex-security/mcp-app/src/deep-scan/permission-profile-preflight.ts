@@ -4,6 +4,7 @@ import { asRecord as record } from "../record.js";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createInterface, type Interface } from "node:readline";
 import { createReadStream } from "node:fs";
+import { open } from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
 import { version as MCP_APP_VERSION } from "../../package.json";
 import { DeepScanNonRetryableError, parentPolicyRefusal } from "./errors.js";
@@ -173,7 +174,7 @@ export async function readDeepScanParentTurn(
       return undefined;
     return readParentRollout(
       thread.path,
-      options.parentTurn.turnId,
+      options.parentTurn,
       options.watchRefusal,
     );
   });
@@ -181,47 +182,61 @@ export async function readDeepScanParentTurn(
 
 async function readParentRollout(
   path: string,
-  turnId: string,
+  { threadId, turnId }: DeepScanParentTurn,
   watchRefusal = false,
 ) {
   let position = 0;
+  let identity: string | undefined;
+  let replaying = false;
   let context: JsonRecord | undefined;
   let outcome: Promise<string | undefined> | undefined;
 
   async function refresh(initial = false) {
-    const input = createReadStream(path, { start: position, encoding: "utf8" });
-    const lines = createInterface({ input, crlfDelay: Infinity });
-    let incomplete = false;
     try {
-      for await (const line of lines) {
-        if (!line.trim()) continue;
-        let entry;
-        try {
-          entry = record(JSON.parse(line));
-          incomplete = false;
-        } catch (error) {
-          if (initial && !context) throw error;
-          incomplete = true;
-          continue;
+      await using file = await open(path, "r");
+      const { dev, ino, size } = await file.stat();
+      const id = `${dev}:${ino}`;
+      identity ??= id;
+      // Never apply an offset or a turn context to a replacement log.
+      if (identity !== id || size < position) return;
+      let incomplete = false;
+      if (size > position)
+        for await (const line of file.readLines({
+          start: position,
+          end: size - 1,
+          autoClose: false,
+        })) {
+          if (!line.trim()) continue;
+          let entry;
+          try {
+            entry = record(JSON.parse(line));
+            incomplete = false;
+          } catch (error) {
+            if (initial && !context) throw error;
+            incomplete = true;
+            continue;
+          }
+          const payload = record(entry?.payload);
+          if (entry?.type === "session_meta")
+            replaying = payload?.id !== threadId;
+          if (payload?.turn_id !== turnId) continue;
+          if (entry?.type === "event_msg" && payload.type === "task_started")
+            replaying = false;
+          if (replaying) continue;
+          if (entry?.type === "turn_context") {
+            context ??= payload;
+            if (!watchRefusal) return;
+          }
+          if (!context || !watchRefusal || entry?.type !== "event_msg")
+            continue;
+          if (payload.type === "task_complete")
+            return parentPolicyRefusal(payload.error);
+          if (payload.type === "turn_aborted") return;
         }
-        const payload = record(entry?.payload);
-        if (payload?.turn_id !== turnId) continue;
-        if (entry?.type === "turn_context") {
-          context ??= payload;
-          if (!watchRefusal) return;
-        }
-        if (!watchRefusal || entry?.type !== "event_msg") continue;
-        if (payload.type === "task_complete")
-          return parentPolicyRefusal(payload.error);
-        if (payload.type === "turn_aborted") return;
-      }
       // Retry a partial tail, but keep inspecting records after a damaged line.
-      if (!incomplete) position += input.bytesRead;
+      if (!incomplete) position = size;
     } catch (error) {
       if (initial && !context) throw error;
-    } finally {
-      lines.close();
-      input.destroy();
     }
     // Share reads across workers. Only terminal records keep a cached outcome.
     outcome = undefined;

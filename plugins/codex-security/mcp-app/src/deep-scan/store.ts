@@ -205,7 +205,10 @@ export class WorkbenchDeepScanStore {
     const startDisposition = result.startDisposition;
     const run = {
       ...parseDeepScan(result),
-      initiated: startDisposition === "created",
+      // Only an explicit resume can adopt a coordinator during begin.
+      initiated:
+        startDisposition === "created" ||
+        result.coordinatorDisposition === "adopted",
     };
     if (startDisposition !== "created" && startDisposition !== "joined") {
       throw new Error(
@@ -216,7 +219,7 @@ export class WorkbenchDeepScanStore {
       const validationNotice = await bindValidationProviderConfiguration(
         run.scanId,
         result.validationProviderConfiguration as ValidationProviderConfiguration,
-        run.initiated,
+        startDisposition === "created",
         input.projectConfigPath === undefined
           ? undefined
           : {

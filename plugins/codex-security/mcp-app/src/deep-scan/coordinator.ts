@@ -591,7 +591,8 @@ export class DeepScanCoordinator {
   private async checkParentRefusal(): Promise<void> {
     if (this.abortController.signal.aborted || this.terminal) return;
     const refusal = await this.options.executor.readParentRefusal?.();
-    if (!refusal || this.terminal) return;
+    if (!refusal || this.terminal || this.abortController.signal.aborted)
+      return;
     this.abortController.abort(new DeepScanNonRetryableError(refusal));
     this.publicationAbortController.abort(refusal);
   }
