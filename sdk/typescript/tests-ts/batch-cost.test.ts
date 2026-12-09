@@ -17,7 +17,7 @@ test("a rounding remainder after an overrun cannot fund another attempt", () => 
   const first = pool.reserve();
   first.record(cost(0.99));
   expect(pool.reserve().maxCostUsd).toBeCloseTo(0.01, 12);
-  expect(pool.tryReserve()).toBeUndefined();
+  expect(() => pool.reserve()).toThrow("cost limit is exhausted");
 });
 
 test("repeated reservations exhaust the pool even with fractional shares", () => {
@@ -40,5 +40,5 @@ test("two measured overruns can exhaust a fractional budget", () => {
   const pool = new BatchCostPool(0.4, 43);
   pool.reserve().record(cost(0.29));
   pool.reserve().record(cost(0.11));
-  expect(pool.tryReserve()).toBeUndefined();
+  expect(() => pool.reserve()).toThrow("cost limit is exhausted");
 });
