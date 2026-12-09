@@ -3217,6 +3217,12 @@ depth with `skills list`, for example `skills list --depth 0 --json`. Each
 entry includes its canonical `SKILL.md` locations in the current project and
 user profile.
 
+Incur 0.11 tracks generated skills separately for each project. If you installed
+project skills with an earlier version, sync once at the original depth before
+changing it. For example, run `codex-security skills add --scope project --depth 1`
+before switching from the default to `--depth 0`. This lets the installer remove
+the old per-command skills when it creates the combined skill.
+
 `mcp add` registers detected compatible clients. If it finds none in the
 selected scope, choose a client with `--agent NAME` (repeatable), or register
 every compatible client with `--all`. For example, `mcp add --scope project
