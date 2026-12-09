@@ -6,7 +6,11 @@ import {
 } from "./executable-path.js";
 import { retryWindowsRename } from "./retry-windows-rename.js";
 export { executablePathForSpawn } from "./executable-path.js";
-import { bundledPluginRoot, hasPluginManifest } from "./bundled-plugin.js";
+import {
+  bundledPluginRoot,
+  findBundledPluginRoot,
+  hasPluginManifest,
+} from "./bundled-plugin.js";
 export {
   bundledPluginCandidates,
   bundledPluginRoot,
@@ -1114,9 +1118,9 @@ export async function runWorkbench(
   const requestPages =
     args[0] === "list-global-findings" && input === "finding-pages";
   if (requestPages) input = undefined;
+  const bundle = requestPages ? await findBundledPluginRoot() : undefined;
   const streamPages =
-    requestPages &&
-    (await sameFile(options.pluginRoot, await bundledPluginRoot()));
+    bundle !== undefined && (await sameFile(options.pluginRoot, bundle));
   const findings: JsonObject[] = [];
   let lastPage: JsonObject | undefined;
   function readPage(line: string) {

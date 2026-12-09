@@ -5,7 +5,7 @@ import os
 import sqlite3
 import sys
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from contextlib import closing
 from functools import cache
 from itertools import islice
@@ -36,7 +36,7 @@ def list_global_findings(
 
 def iter_global_findings_pages(
     connection: sqlite3.Connection, args: argparse.Namespace
-) -> Iterator[dict[str, Any]]:
+) -> Generator[dict[str, Any], None, None]:
     """Keep filtering and pagination on the same history, even during triage."""
     owns_snapshot = not connection.in_transaction
     if owns_snapshot:

@@ -1,6 +1,8 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { mkdir } from "node:fs/promises";
+import { build } from "esbuild";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { listRepositoryFindings } from "../src/api.js";
 import { useTestPython } from "./support/python.js";
@@ -56,4 +58,45 @@ test("a severity edit between workbench calls cannot displace a finding from the
     "canonical",
     ...ids,
   ]);
+});
+
+test("external workbenches can page without a bundled plugin", async () => {
+  await using dir = await scopedTemporaryDirectory("external-pages-");
+  const runtime = join(dir.path, "runtime.cjs");
+  await build({
+    entryPoints: [fileURLToPath(new URL("../src/runtime.ts", import.meta.url))],
+    outfile: runtime,
+    bundle: true,
+    platform: "node",
+    format: "cjs",
+    define: { "import.meta.url": JSON.stringify(pathToFileURL(runtime).href) },
+  });
+  const { runWorkbench } = (await import(
+    pathToFileURL(runtime).href
+  )) as typeof import("../src/runtime.js");
+  const scripts = join(dir.path, "scripts");
+  await mkdir(scripts);
+  await writeFile(
+    join(scripts, "workbench_db.py"),
+    `import json, sys
+assert sys.stdin.read() == ""
+assert sys.argv[1:5] == ["list-global-findings", "--target-id", "target", "--status"]
+offset = int(sys.argv[-1]) if "--offset" in sys.argv else 0
+print(json.dumps({"findings": [{"id": offset}], "nextOffset": 1 if not offset else None}))
+`,
+  );
+  const rows = await listRepositoryFindings(
+    (args, input) =>
+      runWorkbench(
+        {
+          python: python()!,
+          pluginRoot: dir.path,
+          environment: { PATH: process.env["PATH"] },
+        },
+        args,
+        input,
+      ),
+    "target",
+  );
+  expect(rows).toEqual([{ id: 0 }, { id: 1 }]);
 });
