@@ -21,7 +21,7 @@ pnpm --dir sdk/typescript run build:plugin
 node --experimental-strip-types evals/standard-time-budget/run.mts
 ```
 
-Rebuild the bundle after a plugin change. For a harness-only check, run the [deterministic tests](#interpretation-and-checks) after the builds and omit the model command. To choose the model, pair count, or allowance, pass a configuration file:
+Rebuild the bundle after a plugin change. For a harness-only check, run the [deterministic tests](#interpretation-and-checks) after the builds and omit the model command. To choose the model, reasoning effort, pair count, or allowance, pass a configuration file:
 
 ```sh
 node --experimental-strip-types evals/standard-time-budget/run.mts /path/to/experiment.json
@@ -31,6 +31,13 @@ The fields are `model`, `pairs`, and `budgetMinutes`; positive fractional
 minutes are accepted. Production deadline validation runs before either arm
 starts. Ctrl+C saves the interrupted attempt, stops future arms, and waits for
 child processes before cleaning temporary state.
+
+Optionally add `"reasoningEffort": "high"` to the configuration. Both arms
+use the same effort, defaulting to `xhigh`. The experiment and each attempt
+record the setting requested from Codex. They cannot confirm which setting
+the provider applied. To compare effort, vary only this field between runs
+and compare the same arm across runs. Randomize run order and include failed
+attempts when comparing usage and coverage.
 
 ## Fixture and isolation
 

@@ -154,6 +154,7 @@ test("explicit cancellation saves the interrupted attempt and stops the comparis
 test("requires an explicit model and valid experiment sizes without imposing a cap", () => {
   for (const change of [
     { model: "" },
+    { reasoningEffort: " " },
     { pairs: 0 },
     { pairs: 1.5 },
     { budgetMinutes: 0 },
@@ -163,6 +164,6 @@ test("requires an explicit model and valid experiment sizes without imposing a c
   }
   assert.deepEqual(
     validateExperiment({ ...config, pairs: 100, budgetMinutes: 0.25 }),
-    { ...config, pairs: 100, budgetMinutes: 0.25 },
+    { ...config, pairs: 100, budgetMinutes: 0.25, reasoningEffort: "xhigh" },
   );
 });

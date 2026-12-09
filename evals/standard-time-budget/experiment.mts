@@ -7,6 +7,7 @@ import type { StandardRunner, StandardRunOptions } from "./production.mts";
 
 export interface ExperimentConfig {
   model: string;
+  reasoningEffort?: string;
   pairs: number;
   budgetMinutes: number;
 }
@@ -22,6 +23,7 @@ interface RunMetadata {
   pair: number;
   variant: Variant;
   startedAt: string;
+  reasoningEffort?: string;
   advisoryBudgetMinutes: number | null;
   promptSha256: string | null;
   elapsedMs: number;
@@ -51,6 +53,10 @@ export function validateExperiment(config: ExperimentConfig) {
   if (typeof config?.model !== "string" || !config.model.trim()) {
     throw new Error("The experiment requires an explicit model.");
   }
+  const { reasoningEffort = "xhigh" } = config;
+  if (typeof reasoningEffort !== "string" || !reasoningEffort.trim()) {
+    throw new Error("Experiment reasoningEffort must be a nonempty string.");
+  }
   if (!Number.isSafeInteger(config.pairs) || config.pairs < 1) {
     throw new Error("Experiment pairs must be a positive integer.");
   }
@@ -59,6 +65,7 @@ export function validateExperiment(config: ExperimentConfig) {
   }
   return {
     model: config.model,
+    reasoningEffort,
     pairs: config.pairs,
     budgetMinutes: config.budgetMinutes,
   };
@@ -111,9 +118,10 @@ export async function runComparison({
   onStart = async () => {},
   onResult = async () => {},
 }: ComparisonOptions) {
-  config = validateExperiment(config);
+  const { model, reasoningEffort, pairs, budgetMinutes } =
+    validateExperiment(config);
   const records: RunRecord[] = [];
-  for (let pair = 1; pair <= config.pairs; pair += 1) {
+  for (let pair = 1; pair <= pairs; pair += 1) {
     const variants: Variant[] =
       pair % 2 === 1 ? ["baseline", "time-aware"] : ["time-aware", "baseline"];
     for (const variant of variants) {
@@ -128,12 +136,13 @@ export async function runComparison({
       let cleanupFailure: StateCleanupError | undefined;
       try {
         const result = await run(prepared, {
-          model: config.model,
+          model,
+          reasoningEffort,
           pair,
           variant,
           signal,
           ...(variant === "time-aware"
-            ? { maxTimeMinutes: config.budgetMinutes }
+            ? { maxTimeMinutes: budgetMinutes }
             : {}),
           observation,
         });
@@ -151,8 +160,8 @@ export async function runComparison({
         pair,
         variant,
         startedAt,
-        advisoryBudgetMinutes:
-          variant === "time-aware" ? config.budgetMinutes : null,
+        reasoningEffort,
+        advisoryBudgetMinutes: variant === "time-aware" ? budgetMinutes : null,
         promptSha256:
           observation.prompt === undefined
             ? null
