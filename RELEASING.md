@@ -75,10 +75,12 @@ in place.
 
 The production dependency audit is a blocking step in CI package builds and npm
 release validation. `pnpm --dir sdk/typescript run audit:prod` checks the locked
-production graph at the existing high-severity threshold. High or critical
-advisories and audit service failures stop publication. Resolve dependency
-advisories with dependency and lockfile updates; retry service failures once
-the audit service is available.
+production graph. During release validation, npm can resolve different transitive
+versions when it installs the tarball in a fresh consumer project. The smoke test
+audits that project's generated lockfile before loading the SDK or CLI. High or
+critical advisories and audit service failures stop publication. Resolve
+advisories with dependency and lockfile updates. Retry service failures once the
+audit service is available.
 
 ## Version policy before 1.0
 
@@ -508,8 +510,12 @@ package or GitHub Release visible while later checks or Action publication
 remain incomplete; use the final workflow status to identify the remaining work.
 
 To repair categories on an existing release, correct the merged pull request's
-title or release label first, then rerun `node-github-release` for the tag. For
-a release that predates `.github/release-notes.md`, start the existing release
+title as needed and update its release labels directly. Automatic categorization
+uses title checks started while the PR was open. For a title changed from
+`test:` to `fix:` after merge, remove `skip-release-notes` and apply `bug` to
+include the PR under Fixes. Then rerun `node-github-release` for the tag.
+
+For a release that predates `.github/release-notes.md`, start the existing release
 body with this marker block. Keep a blank line between the end marker and the
 generated notes:
 

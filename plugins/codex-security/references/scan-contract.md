@@ -17,6 +17,8 @@ See [final report paths](scan-artifacts.md#final-report-paths) for the complete 
 
 For a [legacy manifest](../examples/legacy-completed-scan/scan-manifest.json) with `scan.coverageRef`, read the [referenced coverage document](../examples/legacy-completed-scan/coverage.json) alongside the findings. Check for this field before opening a separate coverage file. Keep detailed evidence in scan-local artifacts and reference it from the canonical summaries.
 
+In the Deep Scan Markdown summary, **Reportable DSS findings** counts candidate groups, using the originating worker to distinguish reused candidate IDs when available. **Report instances** counts the individual reports linked from those groups.
+
 Deep-scan SARIF results and CSV rows preserve their existing instance-level presentation and add only the canonical candidate id needed to group child reports. Standard-scan CSV presentation remains unchanged.
 
 This bundle records immutable scan observations. It is not a workflow-state database. Consumers must store mutable annotations, lifecycle decisions, external links, retention policy, and synchronization state separately.
