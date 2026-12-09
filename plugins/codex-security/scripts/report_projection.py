@@ -823,8 +823,6 @@ def build_report_markdown(
     hardening_portfolio_path = _hardening_portfolio_path(scan)
     include_paths = coverage.get("includePaths", scope.get("includePaths", []))
     exclude_paths = coverage.get("excludePaths", scope.get("excludePaths", []))
-    limitations = _strings(scope.get("limitations"))
-    explicit_exclusions = coverage.get("explicitExclusions", [])
     lines = [
         f"# Security Review: {_text(target['displayName'], 'Unknown target')}",
         "",
@@ -846,7 +844,8 @@ def build_report_markdown(
     context = _text(scope.get("context"), "")
     if context:
         lines.extend([f"- Scan context: {context}"])
-    for exclusion in explicit_exclusions:
+    limitations = _strings(scope.get("limitations"))
+    for exclusion in coverage.get("explicitExclusions", []):
         if isinstance(exclusion, dict):
             pattern = exclusion.get("pattern")
             label = _path_text(pattern) if isinstance(pattern, str) and pattern else "unspecified"

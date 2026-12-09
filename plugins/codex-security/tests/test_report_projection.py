@@ -457,15 +457,18 @@ def test_escapes_supplied_links_and_raw_html_without_breaking_internal_anchor():
 def test_projection_normalizes_target_and_quotes_scope_control_characters() -> None:
     manifest, findings, coverage = canonical_documents()
     manifest["scan"]["target"]["displayName"] = "repo\n## Injected target heading"
-    manifest["scan"]["scope"]["includePaths"] = ["src\n## Injected path heading"]
-    coverage["includePaths"] = ["src\n## Injected path heading"]
+    path = "src\n## Injected path heading"
+    coverage["includePaths"] = [path]
+    coverage["explicitExclusions"] = [{"pattern": path, "reason": "Generated\nfiles"}]
 
     markdown = PROJECTION.build_report_markdown(manifest, findings, coverage)
 
     assert "\n## Injected target heading" not in markdown
     assert "\n## Injected path heading" not in markdown
     assert "# Security Review: repo ## Injected target heading" in markdown
-    assert '- Included paths: `"src\\n## Injected path heading"`' in markdown
+    label = '`"src\\n## Injected path heading"`'
+    assert f"- Included paths: {label}" in markdown
+    assert f"- Excluded {label}: Generated files" in markdown
 
 
 @pytest.mark.parametrize(
@@ -481,11 +484,11 @@ def test_projection_preserves_ambiguous_literal_paths(path: str, marker: str, in
         manifest["scan"].update(scope=scope, review={}, reviewState=review)
     else:
         coverage.update(scope, **review)
-    findings["findings"][0]["locations"] = [{"path": path, "startLine": 1}]
-    findings["findings"][0]["codeEvidence"] = [
-        {"id": "source", "label": "Source", "path": path, "startLine": 1, "code": "source()"}
-    ]
-    findings["findings"][0]["rootCause"] = {"evidenceRefs": ["source"]}
+    finding = findings["findings"][0]
+    location = {"path": path, "startLine": 1}
+    finding["locations"] = [location]
+    finding["codeEvidence"] = [{"id": "source", "label": "Source", "code": "source()", **location}]
+    finding["rootCause"] = {"evidenceRefs": ["source"]}
 
     markdown = PROJECTION.build_report_markdown(manifest, findings, coverage)
 
