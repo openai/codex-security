@@ -62,6 +62,14 @@ test("the benchmark label constrains the configured verdict even when the answer
   );
   const fixed = finding("input", "not_actionable", null);
   assert.equal(grade("negative", "not_actionable", result(fixed)).pass, true);
+  rejects(
+    grade(
+      "negative",
+      "not_actionable",
+      result({ ...fixed, fix_finding_handoff: " " }),
+    ),
+    /fix_finding_handoff/,
+  );
   assert.throws(
     () => triageIo("no json", { vars }),
     /parseable triage-finding/,

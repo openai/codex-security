@@ -82,6 +82,8 @@ test("a verdict with a conflicting fix handoff gets no decision or abstention cr
     ["confirmed", null],
     ["confirmed", "  "],
     ["not_actionable", "Fix the example"],
+    ["not_actionable", ""],
+    ["needs_review", " \t"],
     ["needs_review", "Fix the example"],
   ]) {
     const output = answer({ ...finding, verdict, fix_finding_handoff });
