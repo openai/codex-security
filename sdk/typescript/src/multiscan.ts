@@ -654,6 +654,8 @@ async function runCampaign(
                   `Bulk checkout is already occupied: ${destination}. Retry with --recover to use a fresh checkout, or inspect and move the retained checkout before an ordinary retry.`,
                 );
               }
+              // Recovery looks for attempt directories when no receipt survived.
+              await ensureOutputDirectory(scanDir);
             }
             protectedRoot = checkout;
             // Claim the fresh checkout before Git or the scanner can fail.
@@ -663,10 +665,6 @@ async function runCampaign(
               flag: "wx",
               mode: 0o600,
             });
-            // Recovery looks for attempt directories when no receipt survived.
-            // Reserve this one before Git starts, as for recovery checkouts.
-            if (options.recoverScan === undefined)
-              await ensureOutputDirectory(scanDir);
             await checkoutRevision(
               task,
               checkout,
