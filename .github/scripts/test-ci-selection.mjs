@@ -248,6 +248,20 @@ test("ordinary source and helper changes retain the reduced version matrices", (
   );
 });
 
+test("Python contracts select all Python versions even alongside SDK test helpers", () => {
+  const contract =
+    "plugins/codex-security/mcp-app/tests/test_deep_scan_request_identity_python.ts";
+  const expected = {
+    ...regularSource,
+    "python-matrix": fullQualification["python-matrix"],
+  };
+  assert.deepEqual(select([contract]), expected);
+  assert.deepEqual(
+    select(["sdk/typescript/tests-ts/support/cli-logs-large.mts", contract]),
+    expected,
+  );
+});
+
 test("SDK test-only PRs skip independent suites and retain any changed eval input", () => {
   const paths = [
     "sdk/typescript/tests-ts/skeleton.test.ts",
