@@ -15,7 +15,10 @@ import {
   setCodexSecurityCredentialLogout,
   writeCredentialHomeConfig,
 } from "../src/runtime.js";
-import { copyCompletedScanFixture } from "./plugin-root.js";
+import {
+  copyCompletedScanFixture,
+  type CompletedScanExample,
+} from "./plugin-root.js";
 import {
   login,
   csvHeader,
@@ -61,12 +64,24 @@ async function credentialFixture(homeName = "home") {
   };
 }
 
-async function fixture(homeName?: string) {
+async function fixture(homeName?: string, example?: CompletedScanExample) {
   const credentials = await credentialFixture(homeName);
   const scan = join(credentials.root, "scan");
-  await copyCompletedScanFixture(scan);
+  await copyCompletedScanFixture(scan, example);
   if (process.platform !== "win32") await chmod(scan, 0o700);
   return { ...credentials, scan };
+}
+
+async function inlineFixture(overrides: Record<string, unknown>) {
+  const { scan, environment } = await fixture(undefined, "completed-scan");
+  const path = join(scan, "scan-manifest.json");
+  const manifest = JSON.parse(await readFile(path, "utf8"));
+  Object.assign(manifest.scan, {
+    review: { excludedPaths: ["generated/**"] },
+    ...overrides,
+  });
+  await writeFile(path, JSON.stringify(manifest));
+  return { scan, environment, metadata: manifest.scan };
 }
 
 function receiptResponse() {
@@ -166,6 +181,7 @@ describe("Cloud publication", () => {
     });
     const payload = JSON.parse(String(fetch.mock.lastCall?.[1].body));
     expect(payload.findings).toEqual(findings);
+    expect(payload.scan).not.toHaveProperty("coverageRef");
     expect(payload).toMatchObject({
       schemaVersion: "1.0",
       scan: {
@@ -175,6 +191,8 @@ describe("Cloud publication", () => {
         startedAt: "1970-01-01T00:00:00.000Z",
         completedAt: "1970-01-01T00:00:00.000Z",
         sealedAt: "1970-01-01T00:00:00.000Z",
+        mode: "repository",
+        review: { excludedPaths: [] },
         target: { kind: "directory_snapshot", displayName: "findings.csv" },
         artifacts: expect.arrayContaining([
           expect.objectContaining({
@@ -340,6 +358,61 @@ describe("Cloud publication", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  test.each(["repository", "deep_repository", "scoped_path"])(
+    "publishes inline %s review metadata without a coverage file",
+    async (mode) => {
+      const { scan, environment, metadata } = await inlineFixture({
+        mode,
+        scope: {
+          includePaths: [mode === "scoped_path" ? "src" : "."],
+          excludePaths: ["generated/**"],
+        },
+      });
+      const fetch = mock((_url: string, _options: RequestInit) =>
+        receiptResponse(),
+      );
+      await publishScanToCloud(scan, { environment, fetch });
+      expect(fetch).toHaveBeenCalledTimes(1);
+      const payload = JSON.parse(String(fetch.mock.lastCall?.[1].body));
+      expect(payload.scan).toEqual({
+        ...metadata,
+        sealedAt: metadata.completedAt,
+      });
+    },
+  );
+
+  test.each([
+    ["missing review", { review: undefined }, "schema validation failed"],
+    [
+      "missing referenced coverage",
+      { coverageRef: "coverage.json" },
+      "coverage.json",
+    ],
+    [
+      "incorrect hash",
+      {
+        artifacts: [
+          {
+            path: "findings.json",
+            sha256: "0".repeat(64),
+            mediaType: "application/json",
+          },
+        ],
+      },
+      "sealed artifact changed",
+    ],
+  ] as const)(
+    "rejects an inline report before upload (%s)",
+    async (_, fields, error) => {
+      const { scan, environment } = await inlineFixture(fields);
+      const fetch = mock(receiptResponse);
+      await expect(
+        publishScanToCloud(scan, { environment, fetch }),
+      ).rejects.toThrow(error);
+      expect(fetch).not.toHaveBeenCalled();
+    },
+  );
+
   test("posts validated findings and scan provenance with only ChatGPT access credentials", async () => {
     const { scan, environment } = await fixture(
       process.platform === "win32" ? "home" : " home ",
@@ -397,45 +470,42 @@ describe("Cloud publication", () => {
     const { scan, environment } = await fixture();
     const cloudBase = "https://cloud.example.test/pilot/backend-api/aardvark";
     const urls: string[] = [];
-    const fetch = async (url: string | URL | Request) => {
-      urls.push(String(url));
-      return Response.json(receipt);
+    const fetch = (url: string) => {
+      urls.push(url);
+      return receiptResponse();
     };
     const publishUrl = "https://other-cloud.example.test/publish";
-    for (const settings of [
-      { CODEX_SECURITY_CLOUD_BASE_URL: `${cloudBase}/` },
-      { CODEX_SECURITY_CLOUD_PUBLISH_URL: publishUrl },
-      {
-        CODEX_SECURITY_CLOUD_BASE_URL: cloudBase,
-        CODEX_SECURITY_CLOUD_PUBLISH_URL: publishUrl,
-      },
-    ]) {
+    const loopback = "http://127.1.2.3:8080/%23a%3Fb?route=a%2Fb";
+    for (const endpoint of ["", publishUrl, loopback]) {
       await publishScanToCloud(scan, {
-        environment: { ...environment, ...settings },
+        environment: {
+          ...environment,
+          CODEX_SECURITY_CLOUD_BASE_URL: `${cloudBase}/`,
+          CODEX_SECURITY_CLOUD_PUBLISH_URL: ` ${endpoint} `,
+        },
         fetch,
       });
     }
-    expect(urls).toEqual([`${cloudBase}/cli/findings`, publishUrl, publishUrl]);
+    expect(urls).toEqual([`${cloudBase}/cli/findings`, publishUrl, loopback]);
   });
 
-  test("rejects a remote HTTP Cloud base before reading credentials or sending a scan", async () => {
+  test("rejects unsafe publication URLs before reading credentials", async () => {
     const { scan, home, environment } = await fixture();
     await rm(join(home, "auth.json"));
-    let requests = 0;
-    await expect(
-      publishScanToCloud(scan, {
-        environment: {
-          ...environment,
-          CODEX_SECURITY_CLOUD_BASE_URL:
-            "http://cloud.example.test/backend-api/aardvark",
-        },
-        fetch: async () => {
-          requests++;
-          return Response.json(receipt);
-        },
-      }),
-    ).rejects.toThrow("requires HTTPS");
-    expect(requests).toBe(0);
+    const fetch = mock(receiptResponse);
+    const override = "CODEX_SECURITY_CLOUD_PUBLISH_URL";
+    for (const [key, url] of [
+      ["CODEX_SECURITY_CLOUD_BASE_URL", "http://cloud.example.test"],
+      [override, "http://127.0.0.1.example.test"],
+      [override, "https://user:pass@example.test"],
+      [override, "https://example.test/#"],
+    ] as const) {
+      const env = { ...environment, [key]: url };
+      await expect(
+        publishScanToCloud(scan, { environment: env, fetch }),
+      ).rejects.toThrow(key);
+    }
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   test("reuses the dedicated Codex Security login and honors an explicit logout", async () => {
