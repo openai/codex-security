@@ -4,6 +4,7 @@ import argparse
 import os
 import sqlite3
 import sys
+from collections import Counter
 from collections.abc import Iterator
 from functools import cache
 from itertools import islice
@@ -404,17 +405,42 @@ def list_repositories(
             )
             and (args.status != "open_findings" or open_findings_count(repository["targetId"]) > 0)
         ]
+        sort = getattr(args, "sort", None)
+        if sort:
+            # Detect identical checkout labels across page boundaries and searches.
+            names = Counter(
+                os.path.basename(row["targetPath"])
+                for row in by_target.values()
+                if row["scanCount"]
+            )
+            for row in repositories:
+                row["duplicateName"] = names[os.path.basename(row["targetPath"])] > 1
+            # Ignore timestamp spelling so equal instants keep the target ID tie-breaker.
+            repositories.sort(key=lambda row: row["targetId"])
+            repositories.sort(
+                key=lambda row: (
+                    os.path.basename(row["targetPath"]).casefold()
+                    if sort.startswith("name_")
+                    else scan_history.activity_timestamp_key(
+                        (row["latestScan"] or {}).get("updatedAt", "")
+                    )[:2]
+                ),
+                reverse=sort.endswith("_desc"),
+            )
         if args.limit is not None or args.offset:
             limit = args.limit or FINDINGS_PAGE_MAX
             end = args.offset + limit
             pagination = {
                 "limit": limit,
+                "total": len(repositories),
                 "nextOffset": end if end < len(repositories) else None,
                 "offset": args.offset,
             }
             repositories = repositories[args.offset : end]
     for repository in repositories:
         repository["openFindingsCount"] = open_findings_count(repository["targetId"])
+        if getattr(args, "sort", None):
+            repository["countsAvailable"] = identities.scope(repository["targetId"]).available
         path = os.path.expanduser(repository["targetPath"])
         try:
             repository["checkoutAvailable"] = Path(path).is_absolute() and os.path.isdir(
