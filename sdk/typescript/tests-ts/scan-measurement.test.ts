@@ -67,3 +67,24 @@ test("distinguishes a missing stage from unpriced measured usage", () => {
   const unpriced = measurementFromUsage(usage, "synthetic-unpriced-model");
   expect(combineMeasurements([priced, unpriced]).cost).toBeNull();
 });
+
+test("a legacy stage keeps the baseline but leaves the upper estimate unknown", () => {
+  const priced = measurementFromUsage(
+    { ...usage, cache_write_input_tokens: 0 },
+    "gpt-5.6-sol",
+  );
+  const stage = measurementFromUsage(usage, "gpt-5.6-sol");
+  const legacy = { ...stage, cost: { ...stage.cost! } };
+  delete legacy.cost.estimatedUsdRange;
+  const baseline = priced.cost!.estimatedUsd + legacy.cost.estimatedUsd;
+  for (const stages of [
+    [legacy, priced],
+    [priced, legacy],
+  ]) {
+    expect(combineMeasurements(stages).cost).toMatchObject({
+      estimatedUsd: baseline,
+      estimatedUsdRange: { min: baseline, max: null, context: "unknown" },
+      cacheWriteInputTokensReported: false,
+    });
+  }
+});

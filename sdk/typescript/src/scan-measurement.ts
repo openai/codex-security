@@ -1,6 +1,7 @@
 import { addTokenUsage, type ScanUsageMeasurement } from "./cost.js";
 import {
   estimateScanCost,
+  sumScanCostRanges,
   tokenUsage,
   type ScanPricingContext,
   type ScanCost,
@@ -29,28 +30,18 @@ export function addScanCosts(
   current: Readonly<ScanCost>,
 ): ScanCost {
   if (previous === null) return { ...current };
-  const { estimatedUsdRange: currentRange, ...currentCost } = current;
-  const previousRange = previous.estimatedUsdRange!;
   return {
-    ...currentCost,
+    ...current,
     inputTokens: previous.inputTokens + current.inputTokens,
     cachedInputTokens: previous.cachedInputTokens + current.cachedInputTokens,
     cacheWriteInputTokens:
       previous.cacheWriteInputTokens + current.cacheWriteInputTokens,
     outputTokens: previous.outputTokens + current.outputTokens,
     estimatedUsd: previous.estimatedUsd + current.estimatedUsd,
-    ...(previous.cacheWriteInputTokensReported === false ||
-    current.cacheWriteInputTokensReported === false
+    ...(previous.cacheWriteInputTokensReported === false
       ? { cacheWriteInputTokensReported: false }
       : {}),
-    estimatedUsdRange: {
-      context: "unknown" as const,
-      min: previousRange.min + currentRange!.min,
-      max:
-        previousRange.max === null || currentRange!.max === null
-          ? null
-          : previousRange.max + currentRange!.max,
-    },
+    estimatedUsdRange: sumScanCostRanges([previous, current]),
   };
 }
 
