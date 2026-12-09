@@ -196,6 +196,15 @@ describe("scan history renderer", () => {
     expect(text).not.toContain("id-");
   });
 
+  const listedScans = (paths: string[]) =>
+    paths.map((targetPath, i) => ({
+      ...scan,
+      scanId: String(i + 1).repeat(36),
+      targetPath,
+      findingCount: 7,
+      startedAt: "2026-07-24T12:00:00Z",
+    }));
+
   test("switches multiple repositories to an aligned table at 97 columns", () => {
     const combining = "e\u0301".repeat(17);
     const joined = "界".repeat(8) + "👩‍💻";
@@ -206,13 +215,7 @@ describe("scan history renderer", () => {
       "中",
       long + joined,
     ];
-    const scans = names.map((name, i) => ({
-      ...scan,
-      scanId: String(i + 1).repeat(36),
-      targetPath: "/demo/" + name,
-      findingCount: 7,
-      startedAt: "2026-07-24T12:00:00Z",
-    }));
+    const scans = listedScans(names.map((name) => join(sep, "demo", name)));
     const list = (columns: number) =>
       renderScanHistory({ scans }, "list", {
         ...plain,
@@ -246,32 +249,37 @@ describe("scan history renderer", () => {
 
   test.each([
     [60, "repository"],
+    [96, "repository"],
+    [100, "repository"],
     [100, "scanRoot"],
   ] as const)(
-    "distinguishes same-named checkouts at %i columns in %s history",
+    "distinguishes linked checkouts at %i columns in %s history",
     (columns, filter) => {
       const root = join(sep, "demo");
-      const paths = [
-        join(root, "first", "service"),
-        join(root, "second", "service"),
-        join(root, "other", "utility"),
-      ];
-      const scans = paths.map((targetPath, i) => ({
-        ...scan,
-        scanId: String(i + 1).repeat(36),
-        targetPath,
-        findingCount: i,
-        startedAt: "2026-07-24",
-      }));
-      const output = renderScanHistory({ scans }, "list", {
-        ...plain,
-        columns,
-        [filter]: filter === "repository" ? paths[0] : join(root, "results"),
-      });
+      const current = join(root, "first", "service");
+      const linked = join(root, "second", "service");
+      const other = join(root, "other", "utility");
+      const list = (...paths: string[]) =>
+        renderScanHistory({ scans: listedScans(paths) }, "list", {
+          ...plain,
+          columns,
+          [filter]: filter === "repository" ? current : join(root, "results"),
+        });
 
-      expect(output).toContain(join("demo", "first", "service"));
-      expect(output).toContain(join("demo", "second", "service"));
-      expect(output).not.toContain(join("demo", "other", "utility"));
+      const output = list(current, linked, other);
+      expect(output.includes("REPOSITORY")).toBe(columns >= 97);
+      expect(output).toContain(current);
+      expect(output).toContain(linked);
+      expect(output).toContain("utility");
+      expect(output).not.toContain(other);
+      if (filter === "repository") {
+        expect(list(linked, other)).toContain(linked);
+        const single = list(linked, linked);
+        expect(single.split(linked)).toHaveLength(2);
+        expect(single.includes("FINDINGS STATUS")).toBe(columns >= 80);
+        expect(list(other)).toContain(other);
+        expect(list(current)).not.toContain(current);
+      }
     },
   );
 
@@ -360,6 +368,20 @@ describe("scan history renderer", () => {
       "/demo/results/report.md",
     ])
       expect(output).toContain(text);
+  });
+
+  test("distinguishes deferred counts from unavailable review state", () => {
+    const coverage = {
+      mode: "repository",
+      includePaths: ["."],
+      excludePaths: [],
+    };
+    const render = (deferredCount: number) =>
+      show({ coverage: { ...coverage, deferredCount } });
+    expect(render(2)).toContain("2 items deferred");
+    expect(render(1)).toContain("1 item deferred");
+    expect(render(0)).toContain("None recorded");
+    expect(show({ coverage })).toContain("unavailable or unverifiable");
   });
 
   test("distinguishes completion warnings from failures", () => {

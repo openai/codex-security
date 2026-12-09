@@ -95,7 +95,7 @@ def link(db, previous, current, reason="Confirmed link."):
 
 
 def test_legacy_matching_inputs_only_include_prior_links_from_the_selected_checkout(
-    workbench_api, workbench_db, tmp_path
+    workbench_api, workbench_db, tmp_path, monkeypatch
 ):
     db = workbench_db
     selected = tmp_path / "selected"
@@ -105,6 +105,7 @@ def test_legacy_matching_inputs_only_include_prior_links_from_the_selected_check
     for scan, repository in [
         ("foreign-a", other),
         ("foreign-b", other),
+        ("uncompared", other),
         ("selected-one", selected),
         ("selected-two", selected),
         ("selected-three", selected),
@@ -128,13 +129,24 @@ def test_legacy_matching_inputs_only_include_prior_links_from_the_selected_check
         ("selected-three", "selected-four"),
     ]:
         link(db, before, after)
-    result = workbench_api["scan_history"].compare_scans(
+    history = workbench_api["scan_history"]
+    checked = []
+    same_repository = history._same_repository
+
+    def record(connection, before, after, **kwargs):
+        checked.append(before["id"])
+        return same_repository(connection, before, after, **kwargs)
+
+    monkeypatch.setattr(history, "_same_repository", record)
+    result = history.compare_scans(
         db,
         Namespace(before_scan_id="selected-two", after_scan_id="selected-three"),
         require_scan=workbench_api["require_scan"],
         read_coverage=lambda _: {},
-        include_matching_inputs=True,
+        include_matching_inputs="always",
     )
+    assert "uncompared" not in checked
+    assert {"foreign-a", "foreign-b"} <= set(checked)
     inputs = result["matchingInputs"]
     assert inputs["knownFindingGroups"] == [["selected-one", "selected-two"]]
     assert [row["occurrenceId"] for row in inputs["before"]] == ["selected-two"]
@@ -190,6 +202,25 @@ def test_comparison_migration_preserves_indexed_relations_in_both_directions(
         plan = [row["detail"] for query in sql for row in db.execute("EXPLAIN QUERY PLAN " + query)]
         for key in ("before_scan_id", "after_scan_id", "finding_id"):
             assert any(f"{key}=?" in step and "AUTOMATIC" not in step for step in plan), plan
+
+
+def test_legacy_comparison_skips_git_when_a_checkout_is_missing(
+    workbench_api, workbench_db, tmp_path, monkeypatch
+):
+    history = workbench_api["scan_history"]
+    missing = tmp_path / "missing"
+    for scan, path in (("first", missing), ("second", missing), ("third", tmp_path)):
+        add_scan(workbench_db, scan, path)
+    first, second, third = workbench_db.execute("SELECT * FROM scans ORDER BY id")
+
+    def unexpected(*args):
+        pytest.fail("A missing checkout cannot supply a Git identity.")
+
+    monkeypatch.setattr(history, "same_repository_worktree", unexpected)
+    monkeypatch.setattr(history, "repository_relative_path", unexpected)
+    assert history._same_repository(workbench_db, first, second)
+    assert not history._same_repository(workbench_db, first, third)
+    assert not history._same_repository(workbench_db, third, first)
 
 
 def test_invalid_comparison_preserves_saved_groups_and_related_pairs(
@@ -461,6 +492,59 @@ def test_automatic_matching_uses_completion_order(workbench_api, workbench_db, t
     assert planned("scan-2") == ([("scan-0", "scan-2"), ("scan-1", "scan-2")], 0)
 
 
+def test_matching_applies_saved_links_once_when_both_scans_are_visible(
+    workbench_api, workbench_db, tmp_path, monkeypatch
+):
+    history = workbench_api["scan_history"]
+    db = workbench_db
+    for scan in "abcdef":
+        add_scan(db, scan, tmp_path, target_id="target")
+        add_occurrence(db, scan, scan)
+    link(db, "b", "a")
+    link(db, "d", "b")
+    link(db, "d", "f")
+
+    applied = []
+    original = history._finding_aliases
+
+    def record(links, *args):
+        pairs = list(links)
+        applied.extend(pairs)
+        return original(pairs, *args)
+
+    monkeypatch.setattr(history, "_finding_aliases", record)
+    plan = history.list_unmatched_scan_pairs(
+        db,
+        Namespace(repository=str(tmp_path), force=False),
+        backfill_finding_details=lambda *_: None,
+        read_coverage=lambda _: {},
+    )
+    assert [(batch["afterScanId"], batch["knownFindingGroups"]) for batch in plan["batches"]] == [
+        ("c", [["a", "b"]]),
+        ("d", [["a", "b", "d"]]),
+        ("e", [["a", "b", "d"]]),
+        ("f", [["a", "b", "d", "f"]]),
+    ]
+    assert applied == [("b", "a"), ("d", "b"), ("d", "f")]
+
+    requested = []
+    saved_links = history._saved_finding_links
+
+    def record_scope(connection, ids):
+        requested.append(ids)
+        return saved_links(connection, ids)
+
+    monkeypatch.setattr(history, "_saved_finding_links", record_scope)
+    focused = history.list_unmatched_scan_pairs(
+        db,
+        Namespace(repository=str(tmp_path), force=False, after_scan_id="d"),
+        backfill_finding_details=lambda *_: None,
+        read_coverage=lambda _: {},
+    )
+    assert focused["batches"] == [plan["batches"][1]]
+    assert requested == [set("abcd")]
+
+
 def test_matching_reads_each_scan_once_and_skips_cached_links(
     workbench_api, workbench_db, tmp_path, monkeypatch
 ):
@@ -663,3 +747,23 @@ def test_confirmed_history_follows_recurring_ids_and_reverts_after_unlink(
     assert [m["scanId"] for m in matches] == ["c"]
     assert (first, bounds) == (times["c"], ["c", "e"])
     assert history("b") == ([], times["b"], ["b"])
+
+
+def test_matching_plan_reads_only_selected_pairs_in_either_direction(
+    workbench_api, workbench_db, tmp_path
+):
+    db = workbench_db
+    selected = {"first", "middle", "last"}
+    for scan in selected:
+        add_scan(db, scan, tmp_path, target_id="target")
+    for scan in ("other", "another"):
+        add_scan(db, scan, tmp_path / "other", target_id="other-target")
+    cache_comparison(db, "other", "another")
+    cache_comparison(db, "first", "middle")
+    cache_comparison(db, "last", "middle")
+    cache_comparison(db, "last", "first")
+
+    saved = workbench_api["scan_history"]._saved_scan_pairs
+    focused = {frozenset(("first", "middle")), frozenset(("last", "middle"))}
+    assert saved(db, selected, "middle") == focused
+    assert saved(db, selected, None) == focused | {frozenset(("first", "last"))}

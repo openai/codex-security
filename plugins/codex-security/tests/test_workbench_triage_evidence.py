@@ -8,6 +8,7 @@ import uuid
 from pathlib import Path
 
 import pytest
+from test_workbench_completion_binding import _diff_draft
 from test_workbench_scan_history import (
     compare_scan_pair,
     confirmed_match,
@@ -348,3 +349,23 @@ def test_resolution_requires_committed_affected_scopes(
     )
     comparison = compare_scan_pair(state, before, after)
     assert comparison["findings"][0]["status"] == expected
+
+
+def test_range_cannot_verify_a_location_it_did_not_cover(tmp_path):
+    draft, diff = _diff_draft(tmp_path, "range")
+    before = create_cli_scan(
+        draft.state,
+        tmp_path / "results",
+        tmp_path / "target",
+        target_revision=diff["headRevision"],
+        locations=[{"path": "src/extract.py", "startLine": 1, "role": "sink"}],
+    )
+    draft.set_findings()
+    inventory = draft.directory / "artifacts" / "02_discovery" / "in_scope_files.txt"
+    inventory.parent.mkdir(parents=True, exist_ok=True)
+    inventory.write_text("README.md\n")
+    draft.run()
+    after = {"scanId": draft.scan_id}
+    occurrence = compare_scan_pair(draft.state, before, after)["findings"][0]["beforeOccurrenceId"]
+    record_fix(draft.state, occurrence, diff["headRevision"], "Verified locally.")
+    assert compare_scan_pair(draft.state, before, after)["findings"][0]["status"] == "unknown"

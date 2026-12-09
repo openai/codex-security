@@ -532,6 +532,11 @@ const targetCollectionFiltersSchema = {
   targetId: requiredText.max(256).optional(),
 };
 const findingsPageSchema = {
+  occurrenceHash: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .optional(),
+  sort: z.enum(["severity_asc", "severity_desc"]).optional(),
   ...collectionPageSchema,
   ...findingCollectionFiltersSchema,
   scanId: z.string().uuid(),
@@ -543,12 +548,19 @@ const globalFindingsPageSchema = {
   targetId: requiredText.max(256).optional(),
 };
 const scanListSchema = {
+  scanId: z.string().uuid().optional(),
+  sort: z
+    .enum(["started_desc", "started_asc", "name_desc", "name_asc"])
+    .optional(),
   ...collectionPageSchema,
   ...targetCollectionFiltersSchema,
   mode: z.enum(["diff", "standard", "deep"]).optional(),
   status: z.enum(["running", "complete", "failed", "canceled"]).optional(),
 };
 const repositoryListSchema = {
+  sort: z
+    .enum(["updated_desc", "updated_asc", "name_desc", "name_asc"])
+    .optional(),
   ...collectionPageSchema,
   ...targetCollectionFiltersSchema,
   status: z.enum(["scanned", "not_scanned", "open_findings"]).optional(),
@@ -1454,7 +1466,7 @@ export function createCodexSecurityServer(): McpServer {
     {
       title: "List Codex Security Scans",
       description:
-        "App-only. Read persisted plugin-owned scan summaries for native Security navigation.",
+        "App-only. Search saved scans by full or partial ID or select an exact scanId. Sort by start time or folder name before paging. Bounded pages include the matching total.",
       inputSchema: scanListSchema,
       annotations: readingAnnotations,
       _meta: appMeta,
@@ -1483,7 +1495,7 @@ export function createCodexSecurityServer(): McpServer {
     {
       title: "List Codex Security Repositories",
       description:
-        "App-only. Read plugin-owned repository summaries and their latest scan state.",
+        "App-only. Read saved repository summaries. Sort by folder name or latest update before paging. Sorted results flag duplicate folder names and unavailable finding counts.",
       inputSchema: repositoryListSchema,
       annotations: readingAnnotations,
       _meta: appMeta,
@@ -1927,7 +1939,7 @@ export function createCodexSecurityServer(): McpServer {
     {
       title: "List Codex Security Findings",
       description:
-        "App-only. Load one bounded page of indexed findings for a completed local scan, migrating validated legacy finding details when needed.",
+        "App-only. Load one bounded page of indexed findings for a completed local scan, migrating validated legacy finding details when needed. Sort by severity or select one occurrence by the SHA-256 hex digest of its occurrence ID.",
       inputSchema: findingsPageSchema,
       annotations: writingAnnotations,
       _meta: appMeta,

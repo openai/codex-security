@@ -20,7 +20,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { withDatabase } from "./support/workbench-database.ts";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -198,16 +198,6 @@ async function fixture(t: TestContext) {
       return target;
     },
   };
-}
-
-function withDatabase<T>(stateDir: string, read: (db: DatabaseSync) => T) {
-  const db = new DatabaseSync(path.join(stateDir, "workbench.sqlite3"));
-  try {
-    db.exec("PRAGMA busy_timeout=5000");
-    return read(db);
-  } finally {
-    db.close();
-  }
 }
 
 const remediationCriteria = Array.from(

@@ -18,9 +18,9 @@ workbench = load_script("workbench_db")
 saved_results = load_script("workbench_saved_results")
 
 
-@pytest.mark.parametrize("unfinished", [False, True])
+@pytest.mark.parametrize("count", [0, 1, 2])
 @pytest.mark.parametrize("prior_review", ["none", "head", "preserved"])
-def test_results_without_coverage_file(tmp_path: Path, unfinished: bool, prior_review: str) -> None:
+def test_results_without_coverage_file(tmp_path: Path, count: int, prior_review: str) -> None:
     scan_dir = (tmp_path / "scan").resolve()
     example = Path(__file__).resolve().parents[1] / "examples" / "legacy-completed-scan"
     shutil.copytree(example, scan_dir)
@@ -41,9 +41,11 @@ def test_results_without_coverage_file(tmp_path: Path, unfinished: bool, prior_r
             "notes": "The caller checks ownership before access.",
         }
     ]
-    if unfinished:
-        state["completeness"] = "partial"
-        state["deferred"] = [{"id": "task-1", "reason": "Check the background worker"}]
+    state["completeness"] = "partial"
+    state["deferred"] = [
+        {"id": f"task-{i}", "reason": "Check the background worker"} for i in range(count)
+    ]
+    scan["review"] = {"excludedPaths": [], "deferredCount": 99}
     preserved = {}
     if prior_review != "none":
         previous = {
@@ -77,7 +79,7 @@ def test_results_without_coverage_file(tmp_path: Path, unfinished: bool, prior_r
 
     finalizer.finalize_scan(scan_dir)
     result = validator.validate_contract(scan_dir)
-    expected = {"excludedPaths": ["vendor"]}
+    expected = {"excludedPaths": ["vendor"], "deferredCount": count}
     assert result["review"] == expected
     assert result["manifest"]["scan"]["review"] == expected
     assert "reviewState" not in result["manifest"]["scan"]
@@ -120,6 +122,22 @@ def test_results_without_coverage_file(tmp_path: Path, unfinished: bool, prior_r
     before = (scan_dir / "scan-manifest.json").read_bytes()
     finalizer.finalize_scan(scan_dir)
     assert (scan_dir / "scan-manifest.json").read_bytes() == before
+    assert (scan_dir / "report.md").read_text() == report
+    run = finalizer.build_sarif_projection(scan_dir)["runs"][0]
+    assert "Check the background worker" not in report
+    assert "Check the background worker" not in json.dumps(run)
+    if count:
+        note = f"Deferred review items: {count}"
+        assert note in report
+        invocation = run["invocations"][0]
+        assert invocation["executionSuccessful"]
+        assert {"level": "warning", "message": {"text": note}} in invocation[
+            "toolExecutionNotifications"
+        ]
+    else:
+        assert "Deferred review items" not in report
+        assert "Deferred review items" not in json.dumps(run)
+
     row = {
         "id": scan["id"],
         "scan_dir": str(scan_dir),
@@ -151,3 +169,18 @@ def test_results_without_coverage_file(tmp_path: Path, unfinished: bool, prior_r
     checkpoint_path.write_bytes(checkpoint_bytes + b" ")
     with pytest.raises(SystemExit, match="sealed artifact changed"):
         workbench.coverage_for_comparison(row)
+
+
+def test_older_inline_reports_do_not_imply_zero_deferred_items(tmp_path: Path) -> None:
+    example = Path(__file__).resolve().parents[1] / "examples" / "completed-scan"
+    scan_dir = shutil.copytree(example, tmp_path / "scan")
+    assert "deferredCount" not in validator.validate_contract(scan_dir)["review"]
+    finalizer.finalize_scan(scan_dir)
+    assert "deferredCount" not in validator.validate_contract(scan_dir)["review"]
+    manifest_path = scan_dir / "scan-manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    for count in (-1, 1.5, True):
+        manifest["scan"]["review"]["deferredCount"] = count
+        manifest_path.write_text(json.dumps(manifest))
+        with pytest.raises(validator.FINALIZER.ContractError, match="deferredCount"):
+            validator.validate_contract(scan_dir)
