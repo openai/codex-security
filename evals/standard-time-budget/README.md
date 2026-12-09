@@ -127,6 +127,15 @@ past miss), breaking ties randomly. The control samples without replacement
 from that same pool. The two arms can overlap. Use `first` to vary arm order
 and give each assignment an independent session with identical settings.
 
+Choose the dispatch order before grading. By default, each arm starts with
+audits and then follows its selection order. That tests prioritization too.
+Even if both arms select every unit, the targeted arm can finish flagged
+reviews sooner. To compare selection alone, pass `dispatchOrder: "randomized"`
+to `planFollowUps` and run each arm in the returned order. Both arms use
+the same seeded random ranking, independent of selection, including for
+audits. Match concurrency and deadlines. Different workloads can still
+change when a shared review finishes.
+
 Use one fixed price per pool in integer units. If prices differ, split the
 budget into fixed-price groups before sampling. Keep the plan private from
 graders. Record actual charges including retries and failed attempts, and

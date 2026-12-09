@@ -14,6 +14,7 @@ type Trial = {
   costPerReview: number;
   audits: number;
   candidates: readonly Candidate[];
+  dispatchOrder?: "selection" | "randomized";
 };
 
 // One matched revision and one fixed-price review unit per plan.
@@ -23,7 +24,11 @@ export function planFollowUps({
   costPerReview,
   audits,
   candidates,
+  dispatchOrder = "selection",
 }: Trial) {
+  if (dispatchOrder !== "selection" && dispatchOrder !== "randomized") {
+    throw new Error("Choose selection or randomized dispatch order");
+  }
   if (!seed.trim()) throw new Error("Provide a trial seed");
   if (!Number.isSafeInteger(budget) || budget < 0) {
     throw new Error("Use a nonnegative integer budget");
@@ -85,7 +90,14 @@ export function planFollowUps({
         return a[arm].localeCompare(b[arm]);
       })
       .slice(0, slots - audits);
-    return [...auditIds, ...selected.map((item) => item.id)];
+    const ids = [...auditIds, ...selected.map((item) => item.id)];
+    if (dispatchOrder === "selection") return ids;
+
+    // Use the same independent rank for shared units, including audits.
+    return ids
+      .map((id) => ({ id, rank: draw("dispatch", id) }))
+      .sort((a, b) => a.rank.localeCompare(b.rank))
+      .map((item) => item.id);
   }
 
   const allocated = slots * costPerReview;
