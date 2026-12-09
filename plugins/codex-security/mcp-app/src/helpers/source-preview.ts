@@ -48,6 +48,13 @@ export function previewForBytes(
     last = lines.length;
   while (first < last && !lines[first]!.trim()) first++;
   while (last > first && !lines[last - 1]!.trim()) last--;
+  if (last - first === 1) {
+    const line = lines[first]!;
+    if (Buffer.byteLength(line) > budget)
+      return [truncateUtf8(line, budget), false];
+    // Joining a single substring can keep the whole decoded sample alive.
+    return [lines.length === 1 ? line : Buffer.from(line).toString(), false];
+  }
   lines = lines.slice(first, last);
   const complete = lines.join("\n");
   if (Buffer.byteLength(complete) <= budget) return [complete, false];

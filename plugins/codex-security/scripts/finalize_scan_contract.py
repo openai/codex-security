@@ -2794,6 +2794,8 @@ def build_sarif_projection(
     sarif = build_sarif(manifest, findings, source_root, coverage_mode=coverage["mode"])
     execution_successful = manifest["scan"]["status"] == "completed"
     messages = [item["reason"] for item in coverage["deferred"]]
+    if note := report_projection.deferred_review_note(manifest["scan"]):
+        messages.append(note)
     for warning in manifest["scan"].get("warnings", []):
         if warning not in messages:
             messages.append(warning)
@@ -3181,7 +3183,10 @@ def _prepare_scan_finalization(
     ]
     inline_review = {}
     if "coverageRef" not in scan:
-        inline_review = {"mode": coverage["mode"], "review": review_summary(coverage)}
+        review = review_summary(coverage)
+        if not was_sealed:
+            review["deferredCount"] = len(coverage.get("deferred", []))
+        inline_review = {"mode": coverage["mode"], "review": review}
         provisional_manifest["scan"].update(inline_review)
     validate_against_schema(provisional_manifest, schema_dir / "scan-manifest.schema.json")
     del provisional_manifest

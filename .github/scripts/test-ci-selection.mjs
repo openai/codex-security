@@ -93,7 +93,7 @@ test("the Docker context excludes the test modules skipped by container CI", () 
   assert.doesNotMatch(rules, /^\s*!/m);
 });
 
-test("only edits to existing direct pytest modules skip independent jobs", (t) => {
+test("only edits to existing direct Python contract tests skip independent jobs", (t) => {
   const cwd = fs.mkdtempSync(resolve(tmpdir(), "ci-pytest-"));
   t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
   const files = join(cwd, "plugins/codex-security/tests");
@@ -122,7 +122,9 @@ test("only edits to existing direct pytest modules skip independent jobs", (t) =
     git("add", "--force", "plugins");
     git("commit", "-qm", "fixture");
   }
-  commit("test_2fa.py", "conftest.py");
+  const native = "../mcp-app/tests/test_upgrade_python_native.ts";
+  fs.mkdirSync(join(files, "../mcp-app/tests"), { recursive: true });
+  commit("test_2fa.py", native, "conftest.py");
   const reduced = {
     ...fullQualification,
     "compatibility-matrix": matrix(...baselineNode, ubuntuNode("26"), macNode),
@@ -130,6 +132,8 @@ test("only edits to existing direct pytest modules skip independent jobs", (t) =
   };
   for (const [names, expected] of [
     [["test_2fa.py"], reduced],
+    [[native], reduced],
+    [["../mcp-app/tests/test_added_python_native.ts"], fullQualification],
     [["test_2fa.py", "test_added.py"], fullQualification],
     [["test_2fa.py", "conftest.py"], fullQualification],
   ]) {
@@ -255,6 +259,12 @@ test("SDK test-only PRs skip independent suites and retain any changed eval inpu
   assert.deepEqual(
     select([...paths, "sdk/typescript/tests-ts/codex-dependency-pins.test.ts"]),
     sdk,
+  );
+  const native =
+    "plugins/codex-security/mcp-app/tests/test_upgrade_python_native.ts";
+  assert.deepEqual(
+    select([...paths, native], { modifiedOnly: true }),
+    fullQualification,
   );
   for (const other of ["README.md", "sdk/typescript/src/api.ts"]) {
     assert.deepEqual(select([...paths, other]), regularSource, other);

@@ -1878,8 +1878,8 @@ describe("scan and patch workflow", () => {
     });
   });
 
-  test("patches high findings from every page of the latest completed scan in this checkout", async () => {
-    const result = resultWithFindings(["high", "medium", "critical"]);
+  test("patches each high finding once when a reviewer reopens an earlier row", async () => {
+    const result = resultWithFindings(["critical", "high", "high", "medium"]);
     const findings = result.findings.findings as unknown as JsonObject[];
     const directory = await temporaryDirectory();
     const validation = "Build the app and run the regression tests.\n";
@@ -1951,20 +1951,28 @@ describe("scan and patch workflow", () => {
                   findingsTruncated: true,
                 },
               };
-            case "list-findings":
+            case "list-findings": {
               expect(args[args.indexOf("--scan-id") + 1]).toBe("scan-complete");
-              expect(args[args.indexOf("--status") + 1]).toBe("open");
-              if (!args.includes("--offset"))
-                return {
-                  findingsPage: {
-                    findings: findings.slice(0, 2),
-                    nextOffset: 2,
-                  },
-                };
-              expect(args[args.indexOf("--offset") + 1]).toBe("2");
+              const offset = args.includes("--offset")
+                ? Number(args[args.indexOf("--offset") + 1])
+                : 0;
+              // A reviewer reopens the second finding between page reads.
+              const rows = findings.map((finding, index) => ({
+                ...finding,
+                triage: {
+                  status: index === 1 && offset === 0 ? "closed" : "open",
+                },
+              }));
+              const visible = args.includes("--status")
+                ? rows.filter((row) => row.triage.status === "open")
+                : rows;
               return {
-                findingsPage: { findings: findings.slice(2), nextOffset: null },
+                findingsPage: {
+                  findings: visible.slice(offset, offset + 2),
+                  nextOffset: offset + 2 < visible.length ? offset + 2 : null,
+                },
               };
+            }
             default:
               throw new Error(args.join(" "));
           }

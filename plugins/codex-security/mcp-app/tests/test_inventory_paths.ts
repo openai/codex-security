@@ -171,12 +171,26 @@ for (const platform of ["linux", "win32"]) {
   });
 }
 
-const { sampleFile, PREVIEW_READ_BYTES } = await importSource(
+const { previewForBytes, sampleFile, PREVIEW_READ_BYTES } = await importSource(
   "src/helpers/source-preview.ts",
   {
     define,
   },
 );
+
+test("single-line previews keep indentation and respect UTF-8 byte limits after trimming blank lines", () => {
+  const line = "  single source line 😀";
+  const padding = " ".repeat(PREVIEW_READ_BYTES - 64);
+  for (const text of [line, padding + "\r\n" + line, line + "\n" + padding]) {
+    const data = Buffer.from(text);
+    const size = Buffer.byteLength(line);
+    assert.deepEqual(previewForBytes(data, size), [line, false]);
+    assert.deepEqual(previewForBytes(data, size - 1), [
+      line.slice(0, -2),
+      false,
+    ]);
+  }
+});
 
 test("distinct inode numbers above the double precision limit remain distinct", async (t) => {
   const original = fs.statSync;

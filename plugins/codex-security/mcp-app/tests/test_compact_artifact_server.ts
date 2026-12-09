@@ -37,7 +37,7 @@ type CompletedResult = {
       fingerprints: { primary: string };
     })[];
   };
-  review: { excludedPaths: string[] };
+  review: { excludedPaths: string[]; deferredCount?: number };
 };
 type ScanResult = {
   scan: {
@@ -829,7 +829,7 @@ test("standard checkpoints assign and retain task identities through phase chang
   assert.equal(manifest.mode, "repository");
   assert.deepEqual(manifest.scope.includePaths, ["."]);
   assert.deepEqual(manifest.scope.excludePaths, []);
-  assert.deepEqual(results.review, { excludedPaths: [] });
+  assert.deepEqual(results.review, { excludedPaths: [], deferredCount: 3 });
   const findings = results.findings.findings;
   assert.equal(findings.length, 1);
   const [saved] = findings;

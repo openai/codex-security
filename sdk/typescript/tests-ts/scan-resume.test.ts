@@ -997,6 +997,40 @@ test("canceling Standard resume keeps the scan canceled", async () => {
   );
 });
 
+test.each(["completed", "failed"])(
+  "bulk recovery records warnings from a %s resumed scan",
+  async (status) => {
+    const f = await interruptedScan({ bulk: true });
+    const warning = "Could not update repository findings.";
+    const deps = dependencies({
+      environment: f.environment,
+      currentDirectory: f.root,
+      onTurn: (_repo, options) => {
+        options.onWarning?.(warning);
+        if (status === "failed") throw new Error("Resume failed");
+      },
+    });
+    const { code, error, output } = await f.resume({
+      ...deps,
+      runWorkbench: f.command,
+    });
+    expect(code, error).toBe(status === "completed" ? 0 : 2);
+    expect(error).toContain(warning);
+    const summary = JSON.parse(output);
+    const receipts = await readJsonLines(summary.resultsPath);
+    expect(receipts.at(-1)).toMatchObject({
+      attempt: 1,
+      status,
+      warnings: [warning],
+    });
+    expect(summary.warnings).toEqual(
+      status === "completed"
+        ? [{ repository: "repo", warnings: [warning] }]
+        : undefined,
+    );
+  },
+);
+
 test.each([
   [3, 2],
   [1, 1],
