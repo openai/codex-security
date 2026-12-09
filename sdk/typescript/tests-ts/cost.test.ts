@@ -1045,50 +1045,76 @@ describe("live scan cost tracking", () => {
     );
   });
 
-  test("only an owned worker interruption persists after a successful turn", async () => {
-    const home = await codexHome();
-    const usage = basicUsage(100, 10);
-    await writeSession(home, scanThreadId, usage);
-    const worker = await writeSessionEvents(
-      home,
-      childUuid7Thread,
-      [
-        {
-          type: "event_msg",
-          payload: { type: "turn_aborted", turn_id: lowerUuid7Turn },
-        },
-        {
-          type: "event_msg",
-          payload: { type: "task_started", turn_id: higherUuid7Turn },
-        },
-        legacyUsageRecord(usage),
-      ],
-      { parent: scanThreadId },
-    );
-    const tracker = costTracker(home);
-    tracker.start(scanThreadId);
-    expect((await tracker.refresh()).usage).toMatchObject({
-      total_tokens: 220,
-    });
-    await appendRecord(worker, {
-      type: "event_msg",
-      payload: { type: "turn_aborted" },
-    });
-    expect((await tracker.refresh()).measurement).toMatchObject({
-      coverage: "partial",
-      usage: { total_tokens: 220 },
-    });
-    await appendRecords(worker, [
-      { type: "event_msg", payload: { type: "task_started" } },
-      legacyUsageRecord(basicUsage(200, 20)),
-      { type: "event_msg", payload: { type: "task_complete" } },
-    ]);
-    expect((await tracker.stop()).measurement).toMatchObject({
-      coverage: "partial",
-      warnings: ["turn_interrupted"],
-      usage: { total_tokens: 330 },
-    });
-  });
+  test.each([childUuid7Thread, "legacy-worker"])(
+    "only an owned worker interruption persists after a successful turn (%s)",
+    async (workerId) => {
+      const home = await codexHome();
+      const usage = basicUsage(100, 10);
+      await writeSession(home, scanThreadId, usage);
+      const worker = await writeSessionEvents(
+        home,
+        workerId,
+        [
+          {
+            type: "event_msg",
+            timestamp: "2026-07-26T12:02:00.100Z",
+            payload: {
+              type: "task_started",
+              turn_id: lowerUuid7Turn,
+              started_at: 1_785_067_320,
+            },
+          },
+          {
+            type: "event_msg",
+            payload: { type: "turn_aborted", turn_id: lowerUuid7Turn },
+          },
+          {
+            type: "event_msg",
+            timestamp: "2026-07-26T12:02:00.250Z",
+            payload: { type: "task_started", turn_id: lowerUuid7Turn },
+          },
+          {
+            type: "event_msg",
+            payload: { type: "turn_aborted", turn_id: lowerUuid7Turn },
+          },
+          {
+            type: "event_msg",
+            timestamp: "2026-07-26T12:02:00.300Z",
+            payload: {
+              type: "task_started",
+              turn_id: higherUuid7Turn,
+              started_at: 1_785_067_320,
+            },
+          },
+          legacyUsageRecord(usage),
+        ],
+        { parent: scanThreadId, timestamp: "2026-07-26T12:02:00.200Z" },
+      );
+      const tracker = costTracker(home);
+      tracker.start(scanThreadId);
+      expect((await tracker.refresh()).usage).toMatchObject({
+        total_tokens: 220,
+      });
+      await appendRecord(worker, {
+        type: "event_msg",
+        payload: { type: "turn_aborted" },
+      });
+      expect((await tracker.refresh()).measurement).toMatchObject({
+        coverage: "partial",
+        usage: { total_tokens: 220 },
+      });
+      await appendRecords(worker, [
+        { type: "event_msg", payload: { type: "task_started" } },
+        legacyUsageRecord(basicUsage(200, 20)),
+        { type: "event_msg", payload: { type: "task_complete" } },
+      ]);
+      expect((await tracker.stop()).measurement).toMatchObject({
+        coverage: "partial",
+        warnings: ["turn_interrupted"],
+        usage: { total_tokens: 330 },
+      });
+    },
+  );
 
   test.each([
     [undefined, undefined, "unavailable"],

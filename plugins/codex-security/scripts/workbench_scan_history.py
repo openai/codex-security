@@ -403,7 +403,13 @@ def _same_repository(
 
 
 SCAN_SUMMARY_COLUMNS = """
-    scans.*,
+    scans.id, scans.name, scans.parent_scan_id, scans.continuation_thread_id,
+    scans.target_id, scans.target_path, scans.target_revision, scans.target_summary,
+    scans.mode, scans.scope, scans.scan_dir, scans.model, scans.reasoning_effort,
+    scans.status, scans.phase, scans.handoff_status, scans.canceled_at,
+    scans.started_at, scans.updated_at, scans.completed_at, scans.log_completed_at,
+    scans.cost_json, scans.completion_warnings_json,
+    scans.recipe_json IS NOT NULL AS recipe_available,
     lifecycle.snapshot AS lifecycle_json,
     progress.reportable_findings_count,
     progress.scope_file_count,
@@ -447,14 +453,25 @@ def activity_timestamp_key(value: str) -> tuple[bool, int | Fraction | None, str
     return instant is not None, instant, value
 
 
+def scan_summary_metadata(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        **stored_scan_cost_fields(row["cost_json"]),
+        "lifecycle": json.loads(row["lifecycle_json"]),
+        **(
+            {"warnings": json.loads(row["completion_warnings_json"])}
+            if row["completion_warnings_json"] != "[]"
+            else {}
+        ),
+    }
+
+
 def scan_summary(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "completedAt": row["completed_at"],
         "logCompletedAt": row["log_completed_at"],
         "continuationThreadId": row["continuation_thread_id"],
-        **stored_scan_cost_fields(row["cost_json"]),
+        **scan_summary_metadata(row),
         "findingCount": row["finding_count"],
-        "lifecycle": json.loads(row["lifecycle_json"]),
         "handoffStatus": row["handoff_status"],
         "mode": row["mode"],
         "model": row["model"],
@@ -471,7 +488,7 @@ def scan_summary(row: sqlite3.Row) -> dict[str, Any]:
             "status": "canceled" if row["canceled_at"] else row["status"],
             "updatedAt": row["progress_updated_at"],
         },
-        "recipeAvailable": row["recipe_json"] is not None,
+        "recipeAvailable": bool(row["recipe_available"]),
         "reasoningEffort": row["reasoning_effort"],
         "scanDir": row["scan_dir"],
         "scanId": row["id"],
@@ -482,11 +499,6 @@ def scan_summary(row: sqlite3.Row) -> dict[str, Any]:
         "targetRevision": row["target_revision"],
         "targetSummary": row["target_summary"],
         "updatedAt": max(row["updated_at"], row["progress_updated_at"], key=activity_timestamp_key),
-        **(
-            {"warnings": json.loads(row["completion_warnings_json"])}
-            if row["completion_warnings_json"] != "[]"
-            else {}
-        ),
     }
 
 
@@ -591,20 +603,28 @@ def list_scans(
             )
         else:
             order = "scans.started_at COLLATE scan_start NULLS LAST"
-    if limit is not None:
-        total = connection.execute(
-            f"SELECT COUNT(*) FROM ({SCAN_SUMMARY_QUERY} {where})", values
-        ).fetchone()[0]
-        values.extend((limit + 1, args.offset))
-    rows = connection.execute(
-        f"""
-        {SCAN_SUMMARY_QUERY}
-        {where}
-        ORDER BY {worktree_order} {order}, scans.id
-        {pagination}
-        """,
-        values,
-    ).fetchall()
+    # Keep the count and page on one SQLite snapshot even if a scan is renamed.
+    start_snapshot = limit is not None and not connection.in_transaction
+    if start_snapshot:
+        connection.execute("BEGIN")
+    try:
+        if limit is not None:
+            total = connection.execute(
+                f"SELECT COUNT(*) FROM ({SCAN_SUMMARY_QUERY} {where})", values
+            ).fetchone()[0]
+            values.extend((limit + 1, args.offset))
+        rows = connection.execute(
+            f"""
+            {SCAN_SUMMARY_QUERY}
+            {where}
+            ORDER BY {worktree_order} {order}, scans.id
+            {pagination}
+            """,
+            values,
+        ).fetchall()
+    finally:
+        if start_snapshot:
+            connection.rollback()
     scans = [scan_summary(row) for row in rows[:limit]]
     if worktree_order:
         for scan in scans:

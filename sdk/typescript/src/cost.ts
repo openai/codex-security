@@ -3368,7 +3368,7 @@ function readSessionEvent(
   if (
     event["type"] === "event_msg" &&
     payload["type"] === "task_started" &&
-    sessionOwnsTurn(session, payload)
+    sessionOwnsTurn(session, payload, event["timestamp"])
   ) {
     session.ownedTurnStarted = true;
     session.replaying = false;

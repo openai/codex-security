@@ -2144,8 +2144,11 @@ export class CodexSecurity {
                 ),
               );
             }
-            if (completeCost && complete)
-              notifyObserver(options, "onCost")(accumulatedCost);
+            if (completeCost && complete && options.onCost !== undefined)
+              notifyObserver(
+                options,
+                "onCost",
+              )(structuredClone(accumulatedCost));
           },
           onError: (error) => {
             if (options.maxCostUsd !== undefined) budgetController.abort(error);

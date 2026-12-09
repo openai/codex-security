@@ -1004,7 +1004,10 @@ describe("CodexSecurity policy API", () => {
     const result = await f.generate({
       maxCostUsd: 0.0024,
       onStage: (stage) => observed.push(stage),
-      onCost: (cost) => costs.push(cost.estimatedUsd),
+      onCost: (cost) => {
+        costs.push(cost.estimatedUsd);
+        cost.estimatedUsdRange!.max = 0;
+      },
       answerQuestions: async () => "Authenticated clients only.",
     });
     expect(observed).toEqual(["architecture", "threat_model", "policy"]);

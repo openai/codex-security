@@ -543,6 +543,8 @@ test.each([
       showCost: true,
     });
     expect(/^\s*COST\b/m.test(t.frame())).toBe(priced);
+    t.dashboard.setMeasurement(measurementFromUsage(null, model));
+    expect(/COST\s+waiting for usage/.test(t.frame())).toBe(priced);
   },
 );
 
@@ -968,6 +970,29 @@ test("cost columns align across wide names, file counts, review counts and missi
     }
     expect(column(rows.at(-1)!, "—")).toBe(costColumn);
   }
+});
+
+test("component cost rows identify partial amounts on narrow terminals", () => {
+  using t = terminal({ presentation: "components", showCost: true }, 80);
+  const receipts = components(["Backend", "Frontend"]);
+  t.dashboard.setComponents(receipts);
+  for (const [index, receipt] of receipts.entries()) {
+    t.dashboard.updateComponent({
+      ...receipt,
+      status: "completed",
+      measurement: {
+        ...measurementFromUsage(
+          { input_tokens: 100, output_tokens: 1 },
+          "gpt-5.6-sol",
+        ),
+        coverage: index === 0 ? "partial" : "complete",
+        missingThreadCount: index === 0 ? 1 : 0,
+      },
+    });
+  }
+  const rows = t.frame().split("\n");
+  expect(rows.find((row) => row.includes("Backend"))).toMatch(/partial.*\$/u);
+  expect(rows.find((row) => row.includes("Frontend"))).not.toContain("partial");
 });
 
 test("publication displays findings progress and ignores scan-only input", () => {
