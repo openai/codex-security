@@ -1,7 +1,11 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, test } from "bun:test";
-import { main, runCodexSkillCommand } from "../src/cli.js";
+import {
+  main,
+  runCodexSkillCommand,
+  runRepositoryCommand,
+} from "../src/cli.js";
 import {
   inlineToml,
   type JsonObject,
@@ -79,6 +83,9 @@ async function patchSettings(
       currentDirectory: repository,
       environment,
       result,
+      ...(options.standalone
+        ? {}
+        : { onRepositoryCommand: runRepositoryCommand }),
       preflight: {
         ...fakePreflight(repository),
         model: "gpt-test",
