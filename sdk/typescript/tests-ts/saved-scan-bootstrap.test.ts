@@ -47,6 +47,7 @@ import { rejecting } from "./support/errors.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import {
   copyRegisteredDraft,
+  createLegacyWorkbench,
   registerFixtureScans,
   completeFixtureScans,
 } from "./support/workbench-fixtures.js";
@@ -817,7 +818,8 @@ for (const history of ["scan", "workspace"] as const) {
           target,
         ]);
       }
-      const state = await copyLegacyWorkbench(f, 60);
+      const state = join(f.root, "legacy-60");
+      await createLegacyWorkbench(state, 60, f.databasePath);
       await rename(join(former, ".git"), join(f.root, "previous-metadata"));
       const executable = join(former, "python3");
 
@@ -1040,47 +1042,12 @@ posix(
     expect(existsSync(marker)).toBe(false);
   },
 );
-async function copyLegacyWorkbench(
-  f: Awaited<ReturnType<typeof workspace>>,
-  version: number,
-) {
-  const state = join(f.root, `legacy-${version}`);
-  await mkdir(state);
-  const script = `
-import sqlite3, sys
-sys.path.insert(0, sys.argv[1])
-from workbench_schema import MIGRATIONS
-connection = sqlite3.connect(sys.argv[2])
-connection.execute("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)")
-for version, name, sql in MIGRATIONS:
-    if version > int(sys.argv[4]): break
-    connection.executescript(sql)
-    connection.execute("INSERT INTO schema_migrations VALUES (?, ?, ?)", (version, name, "2026-01-01T00:00:00Z"))
-connection.execute("ATTACH DATABASE ? AS source", (sys.argv[3],))
-for table in ["security_targets", "workspaces", "scans", "scan_progress"]:
-    columns = ",".join(row[1] for row in connection.execute(f"PRAGMA main.table_info({table})"))
-    if not columns: continue
-    connection.execute(f"INSERT INTO main.{table} ({columns}) SELECT {columns} FROM source.{table}")
-connection.commit()
-connection.close()
-`;
-  execFileSync(f.python, [
-    "-I",
-    "-B",
-    "-c",
-    script,
-    join(PLUGIN_ROOT, "scripts"),
-    join(state, "workbench.sqlite3"),
-    join(f.environment.CODEX_SECURITY_STATE_DIR, "workbench.sqlite3"),
-    String(version),
-  ]);
-  return state;
-}
 
 test("latest reads and upgrades pre-registry history with and without progress", async () => {
   const f = await pair();
   for (const version of [1, 15]) {
-    const state = await copyLegacyWorkbench(f, version);
+    const state = join(f.root, `legacy-${version}`);
+    await createLegacyWorkbench(state, version, f.databasePath);
     expect(
       await f.select("latest", f.repository, {
         PYTHON: f.python,
