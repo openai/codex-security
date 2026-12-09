@@ -89,32 +89,6 @@ function scorePair(pair: DeliveryPair, deadlineMs: number) {
 
 type Score = ReturnType<typeof scorePair>;
 
-function meanWait(
-  groups: Score[][],
-  key: "baseline" | "candidate",
-  deadlineMs: number,
-) {
-  let first = 0;
-  let completion = 0;
-  for (const group of groups) {
-    let firstWait = 0;
-    let completionWait = 0;
-    for (const score of group) {
-      firstWait += score[key].firstMs ?? deadlineMs;
-      completionWait += Math.min(
-        score.pair[key].completedMs ?? deadlineMs,
-        deadlineMs,
-      );
-    }
-    first += firstWait / group.length;
-    completion += completionWait / group.length;
-  }
-  return {
-    meanWaitForFirstConfirmedMs: first / groups.length,
-    meanWaitForCompletionMs: completion / groups.length,
-  };
-}
-
 function summarizeArm(
   scores: Score[],
   key: "baseline" | "candidate",
@@ -127,6 +101,8 @@ function summarizeArm(
   let withConfirmation = 0;
   let completionMs = 0;
   let completed = 0;
+  let firstWaitMs = 0;
+  let completionWaitMs = 0;
   let knownCostUsd = 0;
   let attempts = 0;
   let missingCosts = 0;
@@ -140,6 +116,8 @@ function summarizeArm(
       withConfirmation++;
     }
     const arm = score.pair[key];
+    firstWaitMs += result.firstMs ?? deadlineMs;
+    completionWaitMs += Math.min(arm.completedMs ?? deadlineMs, deadlineMs);
     if (arm.completedMs !== null) {
       completionMs += measurement(arm.completedMs);
       completed++;
@@ -174,7 +152,8 @@ function summarizeArm(
     meanFirstConfirmedMs: ratio(firstMs, withConfirmation),
     completed,
     meanCompletionMs: ratio(completionMs, completed),
-    ...meanWait([scores], key, deadlineMs),
+    meanWaitForFirstConfirmedMs: firstWaitMs / scores.length,
+    meanWaitForCompletionMs: completionWaitMs / scores.length,
     reviewMinutes,
     attempts,
     knownCostUsd,
@@ -204,17 +183,20 @@ export function summarizeDelivery(pairs: DeliveryPair[], deadlineMs: number) {
     Map.groupBy(scores, ({ pair }) =>
       JSON.stringify([pair.repository, pair.revision]),
     ).values(),
+    summarize,
   );
-  const summaries = groups.map(summarize);
   function averageRevisions(
-    rate: (arm: ReturnType<typeof summarizeArm>) => number | null,
+    rate: (
+      arm: ReturnType<typeof summarizeArm>,
+      pairs: number,
+    ) => number | null,
   ) {
     let revisions = 0;
     let baseline = 0;
     let candidate = 0;
-    for (const group of summaries) {
-      const left = rate(group.baseline);
-      const right = rate(group.candidate);
+    for (const group of groups) {
+      const left = rate(group.baseline, group.pairs);
+      const right = rate(group.candidate, group.pairs);
       if (left === null || right === null) continue;
       revisions++;
       baseline += left;
@@ -226,12 +208,20 @@ export function summarizeDelivery(pairs: DeliveryPair[], deadlineMs: number) {
       candidate: ratio(candidate, revisions),
     };
   }
+  function meanWait(key: "baseline" | "candidate") {
+    let first = 0;
+    let completion = 0;
+    for (const group of groups) {
+      first += group[key].meanWaitForFirstConfirmedMs;
+      completion += group[key].meanWaitForCompletionMs;
+    }
+    return {
+      meanWaitForFirstConfirmedMs: first / groups.length,
+      meanWaitForCompletionMs: completion / groups.length,
+    };
+  }
+  const precision = averageRevisions((arm) => arm.precision);
   return {
-    equalRevisionWait: {
-      revisions: groups.length,
-      baseline: meanWait(groups, "baseline", deadlineMs),
-      candidate: meanWait(groups, "candidate", deadlineMs),
-    },
     deadlineMs,
     ...summarize(scores),
     equalRevisionRecall: {
@@ -239,6 +229,18 @@ export function summarizeDelivery(pairs: DeliveryPair[], deadlineMs: number) {
       critical: averageRevisions((arm) => arm.critical.recall),
       high: averageRevisions((arm) => arm.high.recall),
     },
+    equalRevisionPrecision: {
+      ...precision,
+      excluded: groups.length - precision.revisions,
+    },
+    equalRevisionWait: {
+      revisions: groups.length,
+      baseline: meanWait("baseline"),
+      candidate: meanWait("candidate"),
+    },
+    equalRevisionReviewMinutes: averageRevisions(
+      (arm, pairs) => arm.reviewMinutes / pairs,
+    ),
     byRepository: Object.fromEntries(
       Array.from(
         Map.groupBy(scores, (score) => score.pair.repository),

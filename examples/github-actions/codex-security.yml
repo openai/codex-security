@@ -125,7 +125,7 @@ jobs:
 
       - name: Upload SARIF to GitHub Code Scanning
         if: ${{ !cancelled() && steps.sarif.outcome == 'success' }}
-        uses: github/codeql-action/upload-sarif@b96794f015dfd88f77b49b1c93e0fa7110f94c63 # v4.38.0
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: ${{ runner.temp }}/codex-security.sarif
           category: codex-security/${{ github.event_name == 'pull_request' && 'diff' || 'full' }}
