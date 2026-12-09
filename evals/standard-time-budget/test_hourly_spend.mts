@@ -57,7 +57,17 @@ test("reject duplicate hours, repeated scans and invalid attempt costs", () => {
     () => compareHourlySpend([busy, { ...busy, hourId: "second" }]),
     /distinct/,
   );
-  for (const costsUsd of [[], [-1], [NaN], [Infinity]]) {
+  for (const costsUsd of [
+    [],
+    [-1],
+    [NaN],
+    [Infinity],
+    [{ partialUsd: -1 }],
+    [{ partialUsd: NaN }],
+    [{ partialUsd: Infinity }],
+    [1e308, 1e308],
+    [1e308, { partialUsd: 1e308 }],
+  ]) {
     assert.throws(
       () =>
         compareHourlySpend([
@@ -105,16 +115,4 @@ test("a partly priced retry contributes its subtotal without adding an attempt",
   assert.equal(candidate.missingCosts, 2);
   assert.equal(candidate.knownUsd, 0);
   assert.equal(candidate.usdPerHour, null);
-});
-
-test("partial charges must be finite and nonnegative", () => {
-  for (const partialUsd of [-1, NaN, Infinity]) {
-    assert.throws(
-      () =>
-        compareHourlySpend([
-          { ...idle, baseline: [{ scanId: "a", costsUsd: [{ partialUsd }] }] },
-        ]),
-      /cost/,
-    );
-  }
 });

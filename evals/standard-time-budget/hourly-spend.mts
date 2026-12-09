@@ -33,7 +33,11 @@ function summarize(scans: Scan[], hours: number) {
       }
       const partial = typeof cost === "object";
       const amount = partial ? cost.partialUsd : cost;
-      if (!Number.isFinite(amount) || amount < 0) {
+      if (
+        !Number.isFinite(amount) ||
+        amount < 0 ||
+        !Number.isFinite(knownUsd + amount)
+      ) {
         throw new Error("Expected a finite nonnegative cost or null");
       }
       if (partial) missingCosts++;
