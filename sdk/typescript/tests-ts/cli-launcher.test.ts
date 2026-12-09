@@ -40,10 +40,10 @@ describe("CLI launcher", () => {
       "codex-security-cli-failure-",
     );
     const root = temp.path;
-    const preload = join(root, "unavailable-cwd.mjs");
+    const preload = join(root, "unavailable-argv.mjs");
     await writeFile(
       preload,
-      'Object.defineProperty(process, "cwd", { value() { throw new Error(process.env.TEST_DIAGNOSTIC); } });\n',
+      'Object.defineProperty(process.argv, "slice", { value() { throw new Error(process.env.TEST_DIAGNOSTIC); } });\n',
     );
     const { status, stdout, stderr } = await runCommand(
       process.execPath,
@@ -51,7 +51,7 @@ describe("CLI launcher", () => {
       {
         env: {
           ...process.env,
-          TEST_DIAGNOSTIC: `working directory is unavailable: ${SYNTHETIC_CREDENTIALS}`,
+          TEST_DIAGNOSTIC: `command arguments are unavailable: ${SYNTHETIC_CREDENTIALS}`,
         },
         timeout: 30_000,
       },
@@ -60,7 +60,7 @@ describe("CLI launcher", () => {
     expect(status, stderr).toBe(2);
     expect(stdout).toBe("");
     expect(stderr).toBe(
-      `working directory is unavailable: ${SYNTHETIC_CREDENTIALS}\n`,
+      `codex-security: command arguments are unavailable: ${SYNTHETIC_CREDENTIALS}\n`,
     );
   });
 
