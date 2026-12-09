@@ -347,10 +347,15 @@ for (const [threshold, exitCode, policy] of [['none', 0, 'passed'], ['high', 1, 
 test('configuration diagnostics preserve values and cannot inject runner commands', async (t) => {
   const app = await harness(t);
   app.setInput('model', 'synthetic-offline-test-key\u2028::error::injected');
+  const effort = 'custom_effort\n::notice::example';
+  app.setInput('effort', effort);
   const result = await app.run();
   const logs = result.logs;
   assert.match(logs, /synthetic-offline-test-key/);
   assert.doesNotMatch(logs, /^::error::injected/m);
+  assert.match(logs, /^\[codex-security\] ::notice::example/m);
+  assert.match(result.summary, /<code>custom&#95;effort&#10;::notice::example<\/code>/);
+  assert.ok(result.args.includes('--effort=' + effort));
   assert.doesNotMatch(logs, /\[REDACTED\]/);
 });
 
