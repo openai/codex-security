@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { summarizeRuns } from "./summary.mts";
+import { summarizeExperiment, summarizeRuns } from "./summary.mts";
 import { createFixture } from "./fixtures.mts";
 import { gradeResult } from "./grade.mts";
 import type { CompletedRunRecord, RunReport, Variant } from "./experiment.mts";
@@ -35,6 +35,42 @@ function completed(
     },
   };
 }
+
+test("show missing results even when every recorded pair finished", () => {
+  const first = [completed(1, "baseline"), completed(1, "time-aware")];
+  const initial = summarizeExperiment([], 2);
+  assert.deepEqual(initial.progress, {
+    plannedPairs: 2,
+    missingResults: { baseline: 2, "time-aware": 2 },
+  });
+  const partial = summarizeExperiment(first, 2);
+  assert.equal(partial.paired.excludedPairs, 0);
+  assert.deepEqual(partial.progress.missingResults, {
+    baseline: 1,
+    "time-aware": 1,
+  });
+  const failed = {
+    ...attempt(2, "time-aware"),
+    status: "failed" as const,
+    expectedCount: 2,
+    error: "interrupted",
+  };
+  const interrupted = summarizeExperiment([...first, failed], 2);
+  assert.equal(interrupted.arms["time-aware"].failed, 1);
+  assert.deepEqual(interrupted.progress.missingResults, {
+    baseline: 1,
+    "time-aware": 0,
+  });
+  const final = summarizeExperiment(
+    [...first, failed, completed(2, "baseline")],
+    2,
+  );
+  assert.deepEqual(final.progress.missingResults, {
+    baseline: 0,
+    "time-aware": 0,
+  });
+  assert.equal(final.paired.excludedPairs, 1);
+});
 
 test("treatment deltas include only completed pairs, while arm totals include orphans", () => {
   const matched = { recall: 1, foundCount: 2 };
