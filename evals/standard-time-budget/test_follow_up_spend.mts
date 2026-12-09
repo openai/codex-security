@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { planFollowUps, compareFollowUpSpend } from "./follow-up.mts";
+import {
+  planFollowUps,
+  compareFollowUpSpend,
+  compareFollowUpCharges,
+} from "./follow-up.mts";
 
 const plan = planFollowUps({
   seed: "pair-1",
@@ -103,6 +107,56 @@ test("a padded replay cannot make unequal charges look equal", () => {
   const replay = { ...charges[1], attemptId: charges[1].attemptId + " " };
   assert.throws(
     () => compareFollowUpSpend(plan, [...charges, replay]),
+    /unique ID/,
+  );
+});
+
+test("a priced retry cannot hide a missing bill for the first attempt", () => {
+  const failed = {
+    arm: "targeted" as const,
+    id: "review",
+    attemptId: "failed",
+  };
+  const executions = [
+    failed,
+    ...attempts.map(({ arm, id, attemptId }) => ({ arm, id, attemptId })),
+  ];
+  const bills = attempts
+    .map(({ attemptId, cost }) => ({ attemptId, cost }))
+    .reverse();
+  assert.equal(compareFollowUpSpend(plan, attempts).equalSpend, true);
+  const partial = compareFollowUpCharges(plan, executions, bills);
+  assert.equal(partial.equalSpend, null);
+  assert.equal(partial.targeted.attempts, 3);
+  assert.equal(partial.targeted.missingCosts, 1);
+  assert.equal(partial.targeted.knownCost, 10);
+  assert.equal(partial.random.totalCost, 10);
+
+  for (const cost of [0, 2]) {
+    const result = compareFollowUpCharges(plan, executions, [
+      ...bills,
+      { attemptId: "failed", cost },
+    ]);
+    assert.deepEqual(
+      result,
+      compareFollowUpSpend(plan, [{ ...failed, cost }, ...attempts]),
+    );
+  }
+});
+
+test("reject duplicate bills, unmatched bills and duplicate executions", () => {
+  const bill = { attemptId: attempts[0].attemptId, cost: 5 };
+  assert.throws(
+    () => compareFollowUpCharges(plan, attempts, [bill, bill]),
+    /Duplicate/,
+  );
+  assert.throws(
+    () =>
+      compareFollowUpCharges(plan, attempts, [{ ...bill, attemptId: "other" }]),
+    /matching execution/,
+  );
+  assert.throws(
+    () => compareFollowUpCharges(plan, [...attempts, attempts[0]], [bill]),
     /unique ID/,
   );
 });

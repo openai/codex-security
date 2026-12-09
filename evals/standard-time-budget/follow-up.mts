@@ -175,3 +175,24 @@ export function compareFollowUpSpend(
         : targeted.totalCost === random.totalCost,
   };
 }
+
+/** Start with every execution so a missing bill cannot hide a failed attempt. */
+export function compareFollowUpCharges(
+  plan: ReturnType<typeof planFollowUps>,
+  executions: readonly Omit<Attempt, "cost">[],
+  charges: readonly Pick<Attempt, "attemptId" | "cost">[],
+) {
+  const costs = new Map<string, number | null>();
+  for (const { attemptId, cost } of charges) {
+    if (costs.has(attemptId)) throw new Error("Duplicate follow-up charge");
+    costs.set(attemptId, cost);
+  }
+
+  const attempts = executions.map(({ arm, id, attemptId }) => {
+    const cost = costs.get(attemptId) ?? null;
+    costs.delete(attemptId);
+    return { arm, id, attemptId, cost };
+  });
+  if (costs.size) throw new Error("Charge without a matching execution");
+  return compareFollowUpSpend(plan, attempts);
+}

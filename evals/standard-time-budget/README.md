@@ -149,8 +149,13 @@ each incremental charge in the same integer units as the budget. Use `0`
 for a measured zero and `null` for a missing charge. A missing assignment
 or unknown price leaves `equalSpend` unknown while preserving each known
 subtotal. Check both arms for budget overruns even when totals match.
-Reconcile rows with the execution log first. The plan cannot identify an
-omitted retry if another attempt for the same unit was recorded.
+A paid retry can hide a missing bill if you start from charges alone.
+When execution and billing records are separate, use
+`compareFollowUpCharges(plan, executions, charges)`. Include every attempt
+in `executions` with its `arm`, `id` and `attemptId`. Supply at most one
+`{ attemptId, cost }` per attempt in `charges`. The helper matches exact
+attempt IDs, rejects duplicate or unmatched bills and treats an absent bill
+as unknown. It cannot detect a retry absent from both logs.
 
 ## Results
 
