@@ -863,6 +863,34 @@ describe("live scan cost tracking", () => {
     }
   });
 
+  test.each([
+    [basicUsage(100, 10), 12, true],
+    [basicUsage(101, 10), 0, false],
+    [basicUsage(99, 11), 0, false],
+    [{ ...basicUsage(100, 10), cache_write_input_tokens: 0 }, 0, true],
+  ] as const)(
+    "keeps earlier cache writes only for a matching legacy replay (%p)",
+    async (next, writes, reported) => {
+      const home = await codexHome();
+      const path = await writeSession(home, scanThreadId, {
+        ...basicUsage(100, 10),
+        cache_write_input_tokens: 12,
+      });
+      await appendRecords(path, [legacyUsageRecord(next)]);
+      const tracker = costTracker(home);
+      tracker.start(scanThreadId);
+      const snapshot = await tracker.stop();
+      expect(snapshot.usage).toMatchObject({
+        input_tokens: next.input_tokens,
+        output_tokens: next.output_tokens,
+        cache_write_input_tokens: writes,
+      });
+      expect(snapshot.usage?.cache_write_input_tokens_reported !== false).toBe(
+        reported,
+      );
+    },
+  );
+
   test("keeps receipt cache-write detail when an equal legacy counter omits it", async () => {
     const home = await codexHome();
     const usage = {
