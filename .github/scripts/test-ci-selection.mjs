@@ -93,7 +93,7 @@ test("the Docker context excludes the test modules skipped by container CI", () 
   assert.doesNotMatch(rules, /^\s*!/m);
 });
 
-test("only edits to existing direct pytest modules skip independent jobs", (t) => {
+test("only edits to existing direct Python contract tests skip independent jobs", (t) => {
   const cwd = fs.mkdtempSync(resolve(tmpdir(), "ci-pytest-"));
   t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
   const files = join(cwd, "plugins/codex-security/tests");
@@ -122,7 +122,9 @@ test("only edits to existing direct pytest modules skip independent jobs", (t) =
     git("add", "--force", "plugins");
     git("commit", "-qm", "fixture");
   }
-  commit("test_2fa.py", "conftest.py");
+  const native = "../mcp-app/tests/test_upgrade_python_native.ts";
+  fs.mkdirSync(join(files, "../mcp-app/tests"), { recursive: true });
+  commit("test_2fa.py", native, "conftest.py");
   const reduced = {
     ...fullQualification,
     "compatibility-matrix": matrix(...baselineNode, ubuntuNode("26"), macNode),
@@ -130,6 +132,8 @@ test("only edits to existing direct pytest modules skip independent jobs", (t) =
   };
   for (const [names, expected] of [
     [["test_2fa.py"], reduced],
+    [[native], reduced],
+    [["../mcp-app/tests/test_added_python_native.ts"], fullQualification],
     [["test_2fa.py", "test_added.py"], fullQualification],
     [["test_2fa.py", "conftest.py"], fullQualification],
   ]) {
@@ -244,6 +248,20 @@ test("ordinary source and helper changes retain the reduced version matrices", (
   );
 });
 
+test("Python contracts select all Python versions even alongside SDK test helpers", () => {
+  const contract =
+    "plugins/codex-security/mcp-app/tests/test_deep_scan_request_identity_python.ts";
+  const expected = {
+    ...regularSource,
+    "python-matrix": fullQualification["python-matrix"],
+  };
+  assert.deepEqual(select([contract]), expected);
+  assert.deepEqual(
+    select(["sdk/typescript/tests-ts/support/cli-logs-large.mts", contract]),
+    expected,
+  );
+});
+
 test("SDK test-only PRs skip independent suites and retain any changed eval input", () => {
   const paths = [
     "sdk/typescript/tests-ts/skeleton.test.ts",
@@ -260,13 +278,19 @@ test("SDK test-only PRs skip independent suites and retain any changed eval inpu
     select([...paths, "sdk/typescript/tests-ts/codex-dependency-pins.test.ts"]),
     sdk,
   );
+  const native =
+    "plugins/codex-security/mcp-app/tests/test_upgrade_python_native.ts";
+  assert.deepEqual(
+    select([...paths, native], { modifiedOnly: true }),
+    fullQualification,
+  );
   for (const other of ["README.md", "sdk/typescript/src/api.ts"]) {
     assert.deepEqual(select([...paths, other]), regularSource, other);
   }
   assert.deepEqual(
     select([
       ...paths,
-      "plugins/codex-security/mcp-app/tests/test_threat_model_render_python.ts",
+      "plugins/codex-security/mcp-app/tests/test_workbench_embedding_python.ts",
     ]),
     { ...regularSource, "python-matrix": fullQualification["python-matrix"] },
   );

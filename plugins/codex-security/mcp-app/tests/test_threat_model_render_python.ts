@@ -94,6 +94,7 @@ equivalent(
     source: "- source",
     scanId: "1. scan",
     target: "> workspace\nSample [workspace]\nwith details",
+    baseRevision: "branch_[base]",
     revision: "``revision``",
     snapshotDigest: "| digest",
     status: "```status",
