@@ -48,7 +48,7 @@ import {
   DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID,
   deepScanPermissionProfileFallbackError,
   preflightDeepScanWorkerPermissionProfile,
-  readDeepScanParentCyberAccessProgram,
+  readDeepScanParentTurn,
   type DeepScanParentTurn,
 } from "./permission-profile-preflight.js";
 import type { DeepWorkerParentSandbox } from "./parent-sandbox.js";
@@ -96,6 +96,7 @@ interface CodexSdkWorkerRuntimeSettings {
   preflightProviderOverrides?: string[];
   nativeProfile?: string;
   profileMcpServerNames?: string[];
+  completeToolCatalog?: boolean;
   cyberAccessProgram?: CyberAccessProgram;
 }
 
@@ -110,12 +111,18 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
     signal: AbortSignal;
     promise: Promise<BoundCodexExecutable>;
   };
-  private parentCyberAccessProgram?: Promise<CyberAccessProgram | undefined>;
+  private parentTurn?: ReturnType<typeof readDeepScanParentTurn>;
+  private watchRefusal = false;
+  readParentRefusal?: () => Promise<string | undefined>;
   private pluginVersion?: Promise<string | undefined>;
 
   constructor(
     private readonly modelSettings: CodexSdkWorkerModelSettings = {},
   ) {}
+
+  watchParentTurn(threadId: string): void {
+    this.watchRefusal = this.modelSettings.parentTurn?.threadId === threadId;
+  }
 
   async run(request: CodexWorkerRequest): Promise<CodexWorkerResult> {
     const { threadId, turnId, usage, diagnostics } =
@@ -387,6 +394,8 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         [`permissions.${DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID}`]:
           workerProfile,
       });
+      if (runtimeSettings.completeToolCatalog)
+        configOverrides.push("features.incremental_tools=false");
       const openAiApiKey = environmentVariable(
         childEnv,
         "OPENAI_API_KEY",
@@ -411,16 +420,18 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         env: childEnv,
         signal: request.signal,
       };
-      const parentProgram = this.modelSettings.parentTurn
-        ? await (this.parentCyberAccessProgram ??=
-            readDeepScanParentCyberAccessProgram({
-              ...preflightOptions,
-              parentTurn: this.modelSettings.parentTurn,
-            }).catch((error: unknown) => {
-              this.parentCyberAccessProgram = undefined;
-              throw error;
-            }))
+      const parent = this.modelSettings.parentTurn
+        ? await (this.parentTurn ??= readDeepScanParentTurn({
+            ...preflightOptions,
+            parentTurn: this.modelSettings.parentTurn,
+            watchRefusal: this.watchRefusal,
+          }).catch((error: unknown) => {
+            this.parentTurn = undefined;
+            throw error;
+          }))
         : undefined;
+      const parentProgram = parent?.cyberAccessProgram;
+      this.readParentRefusal = parent?.readRefusal;
       const workerFeatures = runtimeSettings.config.features;
       if (
         parentProgram !== undefined &&
@@ -508,6 +519,8 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
       }
 
       try {
+        const refusal = await this.readParentRefusal?.();
+        if (refusal) throw new DeepScanNonRetryableError(refusal);
         // Detect updates during preflight before starting a fresh or resumed worker.
         await verifyBoundCodexExecutable(executable, controller.signal);
         const { events } = await thread.runStreamed(input, {
@@ -1047,6 +1060,9 @@ export async function workerRuntimeSettings(
         "utf8",
       ),
     );
+    settings.completeToolCatalog =
+      isRecord(nativeProfileConfig.features) &&
+      nativeProfileConfig.features.incremental_tools === false;
     if (isRecord(nativeProfileConfig.mcp_servers)) {
       settings.profileMcpServerNames = Object.keys(
         nativeProfileConfig.mcp_servers,

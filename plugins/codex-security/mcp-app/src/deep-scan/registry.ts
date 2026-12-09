@@ -227,6 +227,8 @@ export async function startOrJoinDeepScanCoordinator(
       joined: true,
     };
   }
+  // A waiter that later takes over an expired lease did not initiate the scan.
+  input.options.executor.watchParentTurn?.(threadId);
   return {
     coordinator: input.registry.start({ ...input.options, run: claim.run }),
     joined: false,
