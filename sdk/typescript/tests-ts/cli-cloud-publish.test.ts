@@ -1,6 +1,7 @@
 import { setImmediate } from "node:timers/promises";
 import { writePublicationFindings } from "./support/sealed-scan.js";
 import {
+  cp,
   mkdir,
   readFile,
   realpath,
@@ -235,6 +236,37 @@ describe("publish scan to Cloud", () => {
     },
   );
 
+  test("identifies the saved scan for a manual retry after latest changes", async () => {
+    const { scans, deps, run } = await signedIn();
+    const original = scans[0]!;
+    const requests: string[] = [];
+    deps.cloudFetch = async (_, request) => {
+      requests.push(String(request.body));
+      if (requests.length === 1) return new Response(null, { status: 502 });
+      return accepted("accepted-finding");
+    };
+
+    const failed = await run("--scan", "latest");
+    expect(failed.code).toBe(2);
+    expect(failed.stdout).toBe("");
+    expect(failed.stderr).toContain(original.scanId);
+    expect(failed.stderr).toMatch(/502.*check.*accepted/i);
+    expect(requests).toHaveLength(1);
+
+    scans.reverse();
+    const retry = createCliTest(main);
+    expect(
+      await retry.runCli(cloud("--scan", original.scanId, "--json"), deps),
+    ).toBe(0);
+    expect(requests).toHaveLength(2);
+    expect(requests[1]).toBe(requests[0]);
+    expect(JSON.parse(retry.stdout.text())).toEqual({
+      scanId: original.scanId,
+      findingCount: 1,
+      findingIds: ["accepted-finding"],
+    });
+  });
+
   test("resolves IDs, prefixes, and latest before publishing and deduplicates aliases", async () => {
     const { scans, deps, workbenchCalls } = await savedScansFixture();
     const [first, second, third] = scans;
@@ -255,6 +287,8 @@ describe("publish scan to Cloud", () => {
       resolve(deps.currentDirectory()),
       "--status",
       "complete",
+      "--limit",
+      "1",
     ]);
     const receipts = scans
       .slice(0, 2)
@@ -556,6 +590,51 @@ describe("publish scan to Cloud", () => {
         expect(stderr.text()).toBe(
           `codex-security: ${dirs[1]}: Cloud failed: ${SYNTHETIC_CREDENTIALS} [2J continued\n`,
         );
+    },
+  );
+
+  test.each(["accepted", "lost receipt", "reordered manifest"])(
+    "does not resend a copied report in the same batch (%s)",
+    async (outcome) => {
+      const { scans, deps, run, root } = await signedIn();
+      const [first, other] = scans;
+      const copy = join(root, "copy");
+      await cp(first!.scanDir, copy, { recursive: true });
+      if (outcome === "reordered manifest") {
+        const path = join(copy, "scan-manifest.json");
+        const manifest = JSON.parse(await readFile(path, "utf8"));
+        manifest.scan = Object.fromEntries(
+          Object.entries(manifest.scan).reverse(),
+        );
+        await writeFile(path, JSON.stringify(manifest));
+      }
+      const attempts: string[] = [];
+      deps.cloudFetch = async (_, request) => {
+        attempts.push(JSON.parse(String(request.body)).scan.id);
+        if (attempts.length === 1 && outcome === "lost receipt")
+          throw new Error("connection lost");
+        return accepted("accepted-finding");
+      };
+      const { code, stdout } = await run(
+        ...[first!.scanDir, copy, other!.scanDir].flatMap((dir) => [
+          "--scan-dir",
+          dir,
+        ]),
+      );
+      expect(attempts).toEqual([first!.scanId, other!.scanId]);
+      expect(code).toBe(2);
+      const { results, failed, notAttempted } = JSON.parse(stdout);
+      expect(results).toMatchObject(
+        outcome === "lost receipt"
+          ? [{ scanDir: other!.scanDir }]
+          : [{ scanDir: first!.scanDir }, { scanDir: other!.scanDir }],
+      );
+      expect(failed).toHaveLength(outcome === "lost receipt" ? 2 : 1);
+      expect(failed.at(-1)).toMatchObject({
+        scanDir: copy,
+        error: expect.stringContaining(first!.scanId),
+      });
+      expect(notAttempted).toEqual([]);
     },
   );
 
