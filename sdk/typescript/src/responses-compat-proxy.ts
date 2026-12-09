@@ -13,6 +13,9 @@ import { asRecord, isRecord } from "./record.js";
 
 type Item = Record<string, unknown>;
 
+const systemProxyError =
+  "The direct xAI adapter cannot honor features.respect_system_proxy. Use a gateway that supports your system proxy settings.";
+
 /** Split each chunk once, even when a tool payload spans thousands of reads. */
 async function* compatFrames(body: AsyncIterable<Uint8Array>) {
   const decoder = new TextDecoder();
@@ -138,6 +141,12 @@ export async function startResponsesCompatProxy(
         response.writeHead(404).end();
         return;
       }
+      // Native Codex can also enable the feature through its own config layers.
+      const features = String(request.headers["x-codex-beta-features"] ?? "");
+      if (
+        features.split(",").some((key) => key.trim() === "respect_system_proxy")
+      )
+        throw new ConfigurationError(systemProxyError);
       const parsed = await json(request);
       if (!isRecord(parsed))
         throw new Error("Expected a JSON Responses request.");
@@ -237,13 +246,18 @@ export async function startXaiAdapter(
     return;
   // Codex expands literal keys as CLI overrides, above the private profile.
   // Reject conflicting routes before sending the selected provider's credentials.
-  for (const key of Object.keys(settings)) {
+  for (const [key, value] of Object.entries(settings)) {
     if (key === "model_providers") continue;
     const [table, id] = key
       .split("=", 1)[0]!
       .split(".")
       .map((part) => part.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, ""))
       .filter(Boolean);
+    if (table === "features") {
+      const features = id ? { [id]: value } : asRecord(value);
+      if (features?.["respect_system_proxy"] === true)
+        throw new ConfigurationError(systemProxyError);
+    }
     if (table === "model_providers" && (!id || id === selected))
       throw new ConfigurationError(
         "Use a nested model_providers table for the xAI endpoint and credentials.",

@@ -3,6 +3,7 @@ import { Readable } from "node:stream";
 import { join } from "node:path";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { expect, test } from "bun:test";
+import { resolveCodexProfile } from "../src/config.js";
 import { translateXaiRequest } from "../src/provider-tools.js";
 import {
   startResponsesCompatProxy,
@@ -18,7 +19,11 @@ test("only the selected direct xAI HTTP provider requires an adapter", async () 
   };
   for (const model_provider of ["socket", "gateway"])
     expect(
-      await startXaiAdapter({ model_provider, model_providers }),
+      await startXaiAdapter({
+        model_provider,
+        model_providers,
+        features: { respect_system_proxy: true },
+      }),
     ).toBeUndefined();
   await expect(
     startXaiAdapter({
@@ -27,6 +32,53 @@ test("only the selected direct xAI HTTP provider requires an adapter", async () 
       "\u0085model_providers.xai.base_url": "https://example.test",
     }),
   ).rejects.toThrow("nested model_providers");
+});
+
+test("direct xAI refuses system proxy routing before starting a private route", async () => {
+  const config = {
+    model_provider: "xai",
+    model_providers: { xai: { base_url: "https://api.x.ai/v1" } },
+  };
+  await expect(
+    startXaiAdapter(
+      resolveCodexProfile({
+        ...config,
+        features: { respect_system_proxy: false },
+        profile: "corporate",
+        profiles: { corporate: { features: { respect_system_proxy: true } } },
+      }),
+    ),
+  ).rejects.toThrow("features.respect_system_proxy");
+  await expect(
+    startXaiAdapter({ ...config, "features . respect_system_proxy": true }),
+  ).rejects.toThrow("features.respect_system_proxy");
+  const adapter = await startXaiAdapter(
+    { ...config, features: { respect_system_proxy: false } },
+    {},
+  );
+  await adapter?.close();
+  expect(adapter).toBeDefined();
+});
+
+test("system proxy opt-in from native config never reaches the upstream", async () => {
+  let requests = 0;
+  await using upstream = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch() {
+      requests++;
+      return new Response(null, { status: 401 });
+    },
+  });
+  await using proxy = await startResponsesCompatProxy(upstream.url.href, {});
+  const result = await fetch(proxy.baseUrl + "/responses", {
+    method: "POST",
+    headers: { "x-codex-beta-features": "other, respect_system_proxy, more" },
+    body: "{}",
+  });
+  expect(result.status).toBe(400);
+  expect(await result.text()).toContain("features.respect_system_proxy");
+  expect(requests).toBe(0);
 });
 
 const plain = { type: "function", name: "lookup" };

@@ -366,6 +366,11 @@ request includes the current tool catalog, including when a worker resumes.
 xAI's search tool fetches live content. The adapter omits it
 when Codex requests cached-only access. [xAI Responses API](https://docs.x.ai/developers/rest-api-reference/inference/responses)
 
+The adapter uses `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY` from the scan
+environment. It cannot read OS proxy settings, so it stops before forwarding
+requests when `features.respect_system_proxy` is enabled. If you rely on system
+proxy settings, use a gateway that supports them.
+
 Set `CODEX_API_KEY` to your xAI key in the scan's environment. Run the command
 in a repository you can share with xAI. We verified a delegated Standard scan
 against a synthetic HTTPS endpoint. [Direct xAI provider issue](https://github.com/openai/codex-security/issues/2412)
