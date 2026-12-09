@@ -1411,12 +1411,46 @@ describe("CodexSecurity policy API", () => {
     await using f = await setup();
     await writeFile(join(f.root, "codex-home", "sessions"), "not a directory");
     const warnings: string[] = [];
+    const costs = mock();
+    const observed: OperationTelemetryEvent[] = [];
     const result = await f.generate({
       onWarning: (warning) => warnings.push(warning),
+      onCost: costs,
+      onTelemetry: (event) => observed.push(event),
     });
     expect(result.content).toBe(POLICY);
-    expect(result.cost?.inputTokens).toBe(300);
+    expect(result.cost).toBeNull();
+    expect(costs).not.toHaveBeenCalled();
+    expect(observed.at(-1)).toMatchObject({
+      outcome: "completed",
+      measurement: {
+        coverage: "partial",
+        usage: { input_tokens: 300, output_tokens: 30 },
+      },
+    });
     expect(warnings.some((warning) => warning.includes("track"))).toBe(true);
+  });
+
+  test("keeps both stages' usage when the second stream fails after completion", async () => {
+    await using f = await setup({
+      stream: async function* (stage) {
+        yield* policyEvents(stage);
+        if (stage === "threat_model") throw new Error("stream cleanup failed");
+      },
+    });
+    const observed: OperationTelemetryEvent[] = [];
+    await expect(
+      f.generate({ onTelemetry: (event) => observed.push(event) }),
+    ).rejects.toThrow("stream cleanup failed");
+    expect(observed.at(-1)).toMatchObject({
+      outcome: "failed",
+      measurement: {
+        coverage: "complete",
+        threadCount: 2,
+        usage: { input_tokens: 200, output_tokens: 20 },
+        cost: { estimatedUsd: 0.0016 },
+      },
+    });
   });
 
   test("allows unavailable usage unless an explicit cost limit needs verification", async () => {

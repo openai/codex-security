@@ -120,6 +120,7 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     latest_coverage: dict[str, Any] | None = None
     rate_limits: dict[str, dict[str, Any]] = {}
     estimates = []
+    readings = []
     for observation in observations:
         if isinstance(observation.get("cost"), dict):
             estimates.append(observation["cost"])
@@ -128,15 +129,15 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
             continue
         for snapshot in usage.get("accountRateLimits", []):
             _retain_rate_limit(rate_limits, snapshot)
-        previous = merged.get("usage")
-        if previous is None or _usage_quality(usage) >= _usage_quality(previous):
-            merged["usage"] = usage
+        readings.append(usage)
         if usage.get("coverage") not in ("complete", "partial"):
             continue
         latest_coverage = (
             usage if latest_coverage is None else _merge_usage_coverage(latest_coverage, usage)
         )
-    usage = merged.get("usage")
+    usage = _best_usage(readings) if readings else None
+    if usage is not None:
+        merged["usage"] = usage
     # Prefer the fullest estimate, then the one matching the retained token breakdown.
     # Read newest first so an equally applicable price correction wins the tie.
     cost = max(reversed(estimates), key=lambda item: _cost_quality(item, usage), default=None)
@@ -196,6 +197,15 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     return merged
 
 
+def _cost_matches_usage(cost: Mapping[str, Any], usage: Mapping[str, Any]) -> bool:
+    fields = ["inputTokens", "outputTokens", "cachedInputTokens"]
+    if usage.get("cacheWriteInputTokensReported") is not False:
+        fields.append("cacheWriteInputTokens")
+    elif cost["cacheWriteInputTokens"] < usage["cacheWriteInputTokens"]:
+        return False
+    return all(usage.get(field) == cost[field] for field in fields)
+
+
 def _merge_usage_coverage(previous: dict[str, Any], observed: dict[str, Any]) -> dict[str, Any]:
     if previous == observed:
         return observed
@@ -239,28 +249,49 @@ def _merge_usage_coverage(previous: dict[str, Any], observed: dict[str, Any]) ->
 
 
 def _cost_quality(cost: Mapping[str, Any], usage: Mapping[str, Any] | None) -> tuple[int, bool]:
-    fields = ("inputTokens", "outputTokens", "cachedInputTokens", "cacheWriteInputTokens")
-    matches = usage is not None and all(usage.get(field) == cost[field] for field in fields)
+    matches = usage is not None and _cost_matches_usage(cost, usage)
     return cost["inputTokens"] + cost["outputTokens"], matches
 
 
-def _token_quality(usage: Mapping[str, Any]) -> tuple[int, bool, int]:
-    reported = usage.get("cacheWriteInputTokensReported") is not False
-    # Partial counts are lower bounds. At the same cumulative total, keep the
-    # strongest bound but let newer fully reported counts correct older ones.
-    known_writes = 0 if reported else usage["cacheWriteInputTokens"]
-    return usage.get("totalTokens", -1), reported, known_writes
+def _token_quality(usage: Mapping[str, Any]) -> tuple[int, bool]:
+    return usage.get("totalTokens", -1), usage.get("cacheWriteInputTokensReported") is not False
 
 
-def _usage_quality(
-    usage: Mapping[str, Any], *, observed_at: datetime | None = None
-) -> tuple[int, bool, int, datetime]:
-    return (
-        *_token_quality(usage),
-        observed_at
-        or _timestamp(usage.get("observedAt"))
-        or datetime.min.replace(tzinfo=timezone.utc),
-    )
+def _best_usage(readings: list[dict[str, Any]]) -> dict[str, Any]:
+    quality = max(map(_token_quality, readings))
+    tied = [item for item in reversed(readings) if _token_quality(item) == quality]
+    # A fresh read of an old rollout can undo a newer token correction.
+    # Compare event times only when all contenders have them. Runtime reports
+    # can carry just the observation time, which also breaks event-time ties.
+    updates = [_timestamp(item.get("tokensUpdatedAt")) for item in tied]
+    if None not in updates:
+        latest = max(updates)
+        tied = [item for item, update in zip(tied, updates, strict=True) if update == latest]
+    # Let recency choose the breakdown before comparing partial write counts.
+    best = max(tied, key=_observed_at)
+    for reading in tied:
+        if _prefer_usage(reading, best, on_tie=False):
+            best = reading
+    return best
+
+
+def _observed_at(usage: Mapping[str, Any]) -> datetime:
+    return _timestamp(usage.get("observedAt")) or datetime.min.replace(tzinfo=timezone.utc)
+
+
+def _prefer_usage(
+    candidate: Mapping[str, Any], previous: Mapping[str, Any], *, on_tie: bool
+) -> bool:
+    current = _token_quality(candidate)
+    prior = _token_quality(previous)
+    if current != prior:
+        return current > prior
+    # Partial write counts are comparable only for the same token breakdown.
+    fields = ("inputTokens", "cachedInputTokens", "outputTokens", "reasoningOutputTokens")
+    if not current[1] and all(candidate.get(key) == previous.get(key) for key in fields):
+        if candidate["cacheWriteInputTokens"] != previous["cacheWriteInputTokens"]:
+            return candidate["cacheWriteInputTokens"] > previous["cacheWriteInputTokens"]
+    return on_tie
 
 
 def collect_scan_usage_safely(
@@ -405,7 +436,7 @@ def collect_scan_usage(
     for receipt_thread_id, receipt in receipts.items():
         native = measured_threads.get(receipt_thread_id)
         extends_native = native is None or receipt.tokens["totalTokens"] > native["totalTokens"]
-        if native is None or _token_quality(receipt.tokens) > _token_quality(native):
+        if native is None or _prefer_usage(receipt.tokens, native, on_tie=False):
             measured_threads[receipt_thread_id] = receipt.tokens
             accepted_thread_ids.add(receipt_thread_id)
             runtime_receipts_used = True
@@ -533,8 +564,10 @@ def _worker_usage_receipts(
                 missing.add(thread_id)
                 continue
             previous = receipts.get(thread_id)
-            if previous is None or _usage_quality(tokens, observed_at=observed) > _usage_quality(
-                previous.tokens, observed_at=previous.tokens_updated_at
+            if previous is None or _prefer_usage(
+                tokens,
+                previous.tokens,
+                on_tie=previous.tokens_updated_at is None or observed > previous.tokens_updated_at,
             ):
                 receipts[thread_id] = RolloutUsage(tokens, set(), observed, {})
         except (OSError, UnicodeError, ValueError) as exc:
