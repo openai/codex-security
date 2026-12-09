@@ -69,6 +69,7 @@ test("verified partial deliveries count once by the deadline, including new conf
     reviews: [
       review("a"),
       review("a", 7),
+      review("a", 11),
       review("b", 11),
       review("new", 9),
       review("noise", 2, false),
@@ -79,12 +80,16 @@ test("verified partial deliveries count once by the deadline, including new conf
   assert.equal(candidate.critical.recall, 1);
   assert.equal(candidate.high.recall, 0);
   assert.equal(candidate.precision, 2 / 3);
-  assert.equal(candidate.reviewMinutes, 10);
+  assert.equal(candidate.reviewMinutes, 12);
+  assert.equal(candidate.confirmed, 2);
   assert.equal(candidate.meanFirstConfirmedMs, 7);
   assert.equal(candidate.meanCompletionMs, null);
   assert.equal(candidate.knownCostUsd, 0.5);
   assert.equal(candidate.missingCosts, 1);
   assert.equal(candidate.costPerConfirmedUsd, null);
+
+  input.candidate.reviews.push(review("a ", 9));
+  assert.throws(() => summarizeDelivery([input], 10), /trimmed identifier/);
 });
 
 test("waiting through the deadline includes scans that never deliver", () => {
@@ -138,6 +143,14 @@ test("reject duplicate pairs and cases, conflicting verdicts and invalid measure
     () => summarizeDelivery([pair(), pair()], 10),
     /Duplicate delivery pair/,
   );
+  const known = pair();
+  known.known[0].issueId = " a";
+  assert.throws(() => summarizeDelivery([known], 10), /trimmed identifier/);
+  assert.throws(
+    () => summarizeDelivery([pair(), pair("1 ")], 10),
+    /trimmed identifier/,
+  );
+
   const input = pair();
   input.known.push(input.known[0]);
   assert.throws(() => summarizeDelivery([input], 10), /Duplicate known issue/);
