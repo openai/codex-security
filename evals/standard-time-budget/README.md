@@ -160,3 +160,48 @@ previously accepted findings, source evidence, and validation details in the
 sealed scan. Each accepted finding must appear in the generated report. A
 control leaves one candidate in deferred work and verifies that discovery
 text earns no recall.
+
+## Plan a separate reasoning effort trial
+
+The time comparison varies the allowance. To isolate effort, keep the allowance
+and model fixed across both runs of each pair. This optional planner draws the
+order independently for each pair and reserves entire repositories for a final
+test. It only produces a schedule. It does not launch scans or change defaults.
+
+After building the SDK, run this synthetic example from the repository root.
+
+```sh
+node --experimental-strip-types --input-type=module <<'JS'
+import { DEFAULT_CODEX_CONFIG, scanModelConfiguration } from "./sdk/typescript/dist/config.js";
+import { planEffortTrial } from "./evals/standard-time-budget/effort-plan.mts";
+
+const conditions = {
+  scope: "src", runtimeVersion: "fixture-v1", cache: "cold",
+  concurrency: 1, arrivalsPerHour: 2,
+};
+const schedule = planEffortTrial({
+  baseline: scanModelConfiguration(DEFAULT_CODEX_CONFIG),
+  candidateEffort: "high",
+  workloads: [
+    { ...conditions, pairId: "p1", repository: "alpha", revision: "a1" },
+    { ...conditions, pairId: "p2", repository: "beta", revision: "b1" },
+  ],
+  heldOutRepositories: ["beta"],
+});
+console.log(JSON.stringify(schedule, null, 2));
+JS
+```
+
+Use one stable ID per repository across all revisions and a unique pair ID per
+repeat. Pin the source, scope and runtime. Save the randomized schedule privately
+before the pilot. Reuse it for retries. Freeze the review deadline, recall and
+precision tolerances, and decision rule before opening final results.
+
+For each scheduled row, use its `model` and `reasoningEffort` as the SDK model
+and `model_reasoning_effort` overrides. Restore the same cache state for both
+arms. Verify effective settings, concurrency and arrival rate for every attempt.
+Retain failures, retries and deviations. A planned setting cannot establish what
+ran. Keep arm labels hidden during review. Compare delivery, total spend and
+elapsed time by repository, with high and critical cases reported separately.
+Stop on a new critical miss or an incorrect merge. This example supplies no
+evidence about recall.
