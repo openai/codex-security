@@ -774,6 +774,13 @@ def _has_distinct_model(reviews: object, canonical: dict[str, Any]) -> bool:
     )
 
 
+def deferred_review_note(scan: dict[str, Any]) -> str | None:
+    """Legacy reports already list individual deferred items from coverage.json."""
+    if "coverageRef" not in scan and (count := scan.get("review", {}).get("deferredCount")):
+        return f"Deferred review items: {count}"
+    return None
+
+
 def build_report_markdown(
     manifest: dict[str, Any], findings_document: dict[str, Any], coverage: dict[str, Any]
 ) -> str:
@@ -840,6 +847,8 @@ def build_report_markdown(
         f"- Included paths: {_path_list(include_paths)}",
         f"- Excluded paths: {_path_list(exclude_paths)}",
     ]
+    if note := deferred_review_note(scan):
+        lines.append(f"- {note}")
     artifacts_reviewed = _strings(scope.get("artifactsReviewed"))
     if artifacts_reviewed:
         lines.extend(["- Artifacts reviewed: " + ", ".join(artifacts_reviewed)])
