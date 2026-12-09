@@ -96,38 +96,40 @@
             "properties": {
               "vulnerable_component": {
                 "type": "string",
-                "minLength": 1
+                "pattern": "\\S"
               },
               "claimed_source": {
                 "type": "string",
-                "minLength": 1
+                "pattern": "\\S"
               },
               "claimed_sink": {
                 "type": "string",
-                "minLength": 1
+                "pattern": "\\S"
               },
               "claimed_control": {
                 "type": "string",
-                "minLength": 1
+                "pattern": "\\S"
               },
               "affected_version_or_path": {
                 "type": "string",
-                "minLength": 1
+                "pattern": "\\S"
               },
               "preconditions": {
                 "type": "array",
                 "items": {
-                  "type": "string"
+                  "type": "string",
+                  "pattern": "\\S"
                 }
               },
               "impact": {
                 "type": "string",
-                "minLength": 1
+                "pattern": "\\S"
               },
               "references": {
                 "type": "array",
                 "items": {
-                  "type": "string"
+                  "type": "string",
+                  "pattern": "\\S"
                 }
               }
             }

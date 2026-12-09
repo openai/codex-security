@@ -89,3 +89,24 @@ test("a truncated answer records a weighted parse error and preserves the origin
   assert.equal(row.namedScores.invalid_output, 2.5);
   assert.equal(row.namedScores.strict_fn, 2.5);
 });
+
+test("normalized claims distinguish unknown values from blank text", () => {
+  const claim = (fields: Record<string, unknown>) =>
+    answer({
+      ...finding,
+      normalized_input: { ...finding.normalized_input, ...fields },
+    });
+  assert.equal(verdict(claim({ claimed_source: "unknown" })), "confirmed");
+  for (const fields of [
+    { vulnerable_component: " " },
+    { claimed_source: "\t" },
+    { claimed_sink: "\n" },
+    { claimed_control: " " },
+    { affected_version_or_path: "\u00a0" },
+    { impact: " " },
+    { preconditions: ["Signed in", " "] },
+    { references: ["example.ts", ""] },
+  ]) {
+    assert.throws(() => verdict(claim(fields)), /normalized_input/);
+  }
+});
