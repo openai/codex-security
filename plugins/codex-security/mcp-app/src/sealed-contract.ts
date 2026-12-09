@@ -167,6 +167,8 @@ export async function loadSealedContract(
     const mode = coverage?.mode ?? manifest.scan.mode!;
     const review = coverage
       ? {
+          // Tracking also validates synthetic coverage for inline reports.
+          ...(hasCoverage ? { deferredCount: coverage.deferred.length } : {}),
           excludedPaths: (coverage.explicitExclusions ?? []).map(
             (entry) => entry.pattern,
           ),
