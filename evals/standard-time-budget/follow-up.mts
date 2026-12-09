@@ -98,3 +98,78 @@ export function planFollowUps({
     unspent: budget - allocated,
   };
 }
+
+type Attempt = {
+  arm: "targeted" | "random";
+  id: string;
+  attemptId: string;
+  cost: number | null;
+};
+
+/** Compare one frozen plan with the independent charges for all its attempts. */
+export function compareFollowUpSpend(
+  plan: ReturnType<typeof planFollowUps>,
+  attempts: readonly Attempt[],
+) {
+  const seen = new Set<string>();
+  for (const { arm, attemptId } of attempts) {
+    if (arm !== "targeted" && arm !== "random") {
+      throw new Error("Unknown follow-up arm");
+    }
+    if (!attemptId.trim() || seen.has(attemptId)) {
+      throw new Error("Supply a unique ID for every attempt across both arms");
+    }
+    seen.add(attemptId);
+  }
+
+  function summarize(arm: Attempt["arm"]) {
+    const planned = new Set(plan[arm]);
+    const attempted = new Set<string>();
+    let count = 0;
+    let knownCost = 0;
+    let missingCosts = 0;
+    for (const attempt of attempts) {
+      if (attempt.arm !== arm) continue;
+      const { id, cost } = attempt;
+      if (!planned.has(id)) throw new Error("Unplanned follow-up unit");
+      attempted.add(id);
+      count++;
+      if (cost === null) {
+        missingCosts++;
+      } else {
+        if (
+          !Number.isSafeInteger(cost) ||
+          cost < 0 ||
+          !Number.isSafeInteger(knownCost + cost)
+        ) {
+          throw new Error(
+            "Expected nonnegative costs and totals in safe integer units",
+          );
+        }
+        knownCost += cost;
+      }
+    }
+    const missingUnits = plan[arm].filter((id) => !attempted.has(id));
+    const totalCost = missingUnits.length || missingCosts ? null : knownCost;
+    const exceeded = knownCost > plan.allocated + plan.unspent;
+    return {
+      attempts: count,
+      knownCost,
+      missingCosts,
+      missingUnits,
+      totalCost,
+      overBudget: totalCost === null && !exceeded ? null : exceeded,
+    };
+  }
+
+  const targeted = summarize("targeted");
+  const random = summarize("random");
+  return {
+    targeted,
+    random,
+    equalSpend:
+      targeted.totalCost === null || random.totalCost === null
+        ? null
+        : targeted.totalCost === random.totalCost,
+  };
+}

@@ -103,7 +103,7 @@ Run this synthetic example from the repository root with Node 22.18 or later.
 node --experimental-strip-types --input-type=module <<'JS'
 import { planFollowUps } from "./evals/standard-time-budget/follow-up.mts";
 
-console.log(planFollowUps({
+const plan = planFollowUps({
   seed: "pair-1",
   budget: 17,
   costPerReview: 5,
@@ -115,7 +115,8 @@ console.log(planFollowUps({
     boundaryChanged: i === 0 || i === 2,
     similarToMiss: i === 0 || i === 3,
   })),
-}));
+});
+console.log(plan);
 JS
 ```
 
@@ -131,6 +132,23 @@ budget into fixed-price groups before sampling. Keep the plan private from
 graders. Record actual charges including retries and failed attempts, and
 compare distinct confirmed results visible by the same deadline. Equal caps
 alone cannot establish equal spend or higher recall.
+
+To check actual spend, call `compareFollowUpSpend(plan, attempts)` from
+[follow-up.mts](follow-up.mts) with the original plan and one row per
+attempt, including failures and retries. For example, an audit that costs
+five units in the targeted arm has the following row.
+
+```json
+{ "arm": "targeted", "id": "unit-7", "attemptId": "t1", "cost": 5 }
+```
+
+Use unique attempt IDs across both arms, even for shared audit units. Record
+each incremental charge in the same integer units as the budget. Use `0`
+for a measured zero and `null` for a missing charge. A missing assignment
+or unknown price leaves `equalSpend` unknown while preserving each known
+subtotal. Check both arms for budget overruns even when totals match.
+Reconcile rows with the execution log first. The plan cannot identify an
+omitted retry if another attempt for the same unit was recorded.
 
 ## Results
 
