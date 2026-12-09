@@ -102,7 +102,9 @@ export function createSourceSampler() {
           sample,
           data.subarray(0, PREVIEW_READ_BYTES - sample.length),
         ]);
-      const classified = Buffer.concat([unitTail, data]);
+      const classified = unitTail.length
+        ? Buffer.concat([unitTail, data])
+        : data;
       if (!bom.length && sample.length >= 2 && bomEncoding(sample) !== "utf-8")
         bom = sample.subarray(0, 2);
       // Hold one byte until encoding can be identified, and preserve UTF-16 unit alignment.
@@ -115,7 +117,9 @@ export function createSourceSampler() {
               Buffer.concat([bom, classified.subarray(0, classifyLength)]),
             )
           : classified.subarray(0, classifyLength).includes(0);
-      unitTail = classified.subarray(classifyLength);
+      if (classifyLength < classified.length)
+        unitTail = Buffer.from(classified.subarray(classifyLength));
+      else if (unitTail.length) unitTail = Buffer.alloc(0);
       return !binary;
     },
     finish(): [Buffer, boolean] {

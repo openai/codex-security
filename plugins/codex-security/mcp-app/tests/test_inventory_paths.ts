@@ -194,6 +194,22 @@ test("distinct inode numbers above the double precision limit remain distinct", 
   assert.equal(sameFile("left", "left"), true);
 });
 
+test("source sampling keeps split UTF-16 units when input buffers are reused", async () => {
+  const { createSourceSampler } = await importSource(
+    "src/helpers/source-preview.ts",
+    { define },
+  );
+  const sampler = createSourceSampler();
+  const chunk = Buffer.from([0xff, 0xfe, 0x61]);
+  sampler.consume(chunk);
+  chunk.fill(0);
+  sampler.consume(chunk.subarray(0, 1));
+  assert.deepEqual(sampler.finish(), [
+    Buffer.from([0xff, 0xfe, 0x61, 0]),
+    false,
+  ]);
+});
+
 const utf16 = Buffer.from("\ufeff" + "Ā source\n".repeat(8000), "utf16le");
 const shortRead = (call: number) => [1, 3, 5, 4096][call % 4];
 
