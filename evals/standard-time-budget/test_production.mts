@@ -93,21 +93,6 @@ test("state cleanup failure saves the attempt and stops before the paired arm", 
   );
 });
 
-test("the developer eval preflights API-key authentication and the production budget before staging", async () => {
-  assert.throws(
-    () => preflightStandardEval({}, 5),
-    /requires OPENAI_API_KEY or CODEX_API_KEY/,
-  );
-  for (const name of ["OPENAI_API_KEY", "CODEX_API_KEY"]) {
-    preflightStandardEval({ [name]: "synthetic-environment" }, 0.25);
-  }
-  assert.throws(
-    () =>
-      preflightStandardEval({ OPENAI_API_KEY: "synthetic-environment" }, 1e12),
-    /deadline within the supported date range/,
-  );
-});
-
 test("both arms use and record the requested effort even on failure", async (context) => {
   const root = await temporaryDirectory("time-budget-effort-");
   context.after(() => rm(root, { recursive: true, force: true }));
@@ -144,4 +129,19 @@ test("both arms use and record the requested effort even on failure", async (con
     );
     assert.ok(records.every((record) => record.status === "failed"));
   }
+});
+
+test("the developer eval preflights API-key authentication and the production budget before staging", async () => {
+  assert.throws(
+    () => preflightStandardEval({}, 5),
+    /requires OPENAI_API_KEY or CODEX_API_KEY/,
+  );
+  for (const name of ["OPENAI_API_KEY", "CODEX_API_KEY"]) {
+    preflightStandardEval({ [name]: "synthetic-environment" }, 0.25);
+  }
+  assert.throws(
+    () =>
+      preflightStandardEval({ OPENAI_API_KEY: "synthetic-environment" }, 1e12),
+    /deadline within the supported date range/,
+  );
 });
