@@ -457,51 +457,60 @@ def test_escapes_supplied_links_and_raw_html_without_breaking_internal_anchor():
 def test_projection_normalizes_target_and_quotes_scope_control_characters() -> None:
     manifest, findings, coverage = canonical_documents()
     manifest["scan"]["target"]["displayName"] = "repo\n## Injected target heading"
-    manifest["scan"]["scope"]["includePaths"] = ["src\n## Injected path heading"]
-    coverage["includePaths"] = ["src\n## Injected path heading"]
+    path = "src\n## Injected path heading"
+    coverage["includePaths"] = [path]
+    coverage["explicitExclusions"] = [{"pattern": path, "reason": "Generated\nfiles"}]
 
     markdown = PROJECTION.build_report_markdown(manifest, findings, coverage)
 
     assert "\n## Injected target heading" not in markdown
     assert "\n## Injected path heading" not in markdown
     assert "# Security Review: repo ## Injected target heading" in markdown
-    assert '- Included paths: `"src\\n## Injected path heading"`' in markdown
+    label = '`"src\\n## Injected path heading"`'
+    assert f"- Included paths: {label}" in markdown
+    assert f"- Excluded {label}: Generated files" in markdown
 
 
 @pytest.mark.parametrize(
     ("path", "marker"),
-    [
-        (" ", "`"),
-        ("a  b", "`"),
-        (" a`b ", "``"),
-        ("a``b,c", "```"),
-    ],
+    [(" ", "`"), ("a  b", "`"), (" a`b ", "``"), ("a``b,c", "```")],
 )
-def test_projection_preserves_ambiguous_literal_paths(path: str, marker: str) -> None:
+@pytest.mark.parametrize("inline", [False, True])
+def test_projection_preserves_ambiguous_literal_paths(path: str, marker: str, inline: bool) -> None:
     manifest, findings, coverage = canonical_documents()
-    coverage["includePaths"] = [path]
-    coverage["excludePaths"] = [path]
-    findings["findings"][0]["locations"] = [{"path": path, "startLine": 1}]
-    findings["findings"][0]["codeEvidence"] = [
-        {"id": "source", "label": "Source", "path": path, "startLine": 1, "code": "source()"}
-    ]
-    findings["findings"][0]["rootCause"] = {"evidenceRefs": ["source"]}
+    scope = {"includePaths": [path], "excludePaths": [path]}
+    review = {"explicitExclusions": [{"pattern": path, "reason": "Generated"}]}
+    if inline:
+        manifest["scan"].update(scope=scope, review={}, reviewState=review)
+    else:
+        coverage.update(scope, **review)
+    finding = findings["findings"][0]
+    location = {"path": path, "startLine": 1}
+    finding["locations"] = [location]
+    finding["codeEvidence"] = [{"id": "source", "label": "Source", "code": "source()", **location}]
+    finding["rootCause"] = {"evidenceRefs": ["source"]}
 
     markdown = PROJECTION.build_report_markdown(manifest, findings, coverage)
 
-    assert f'- Included paths: {marker}"{path}"{marker}' in markdown
-    assert f'- Excluded paths: {marker}"{path}"{marker}' in markdown
-    assert f'| Affected lines | {marker}"{path}"{marker}:1 |' in markdown
+    label = f'{marker}"{path}"{marker}'
+    assert f"- Included paths: {label}" in markdown
+    assert f"- Excluded paths: {label}" in markdown
+    assert f"- Excluded {label}: Generated" in markdown
+    assert f"| Affected lines | {label}:1 |" in markdown
     assert f'{marker}"{path}":1{marker}' in markdown
 
 
 def test_projection_distinguishes_repeated_spaces_from_ordinary_path_spacing() -> None:
     manifest, findings, coverage = canonical_documents()
-    coverage["includePaths"] = ["a  b", "a b", " ", "  "]
+    scan = manifest["scan"]
+    scan["scope"]["includePaths"] = ["a  b", "a b", " ", "  "]
+    scan["review"] = {"excludedPaths": ["src/generated  reports/*.json", "src/fixtures/"]}
 
     markdown = PROJECTION.build_report_markdown(manifest, findings, coverage)
 
     assert '- Included paths: `"a  b"`, a b, `" "`, `"  "`' in markdown
+    assert '- Excluded `"src/generated  reports/*.json"`: Excluded from review' in markdown
+    assert "- Excluded src/fixtures/: Excluded from review" in markdown
 
 
 def test_projection_keeps_printable_non_ascii_in_quoted_paths() -> None:
