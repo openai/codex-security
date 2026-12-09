@@ -310,13 +310,16 @@ export function parseJsonOrJsonl(contents: string): unknown {
     return JSON.parse(contents);
   } catch (documentError) {
     const records: unknown[] = [];
-    for (const [index, line] of contents.split("\n").entries()) {
-      if (!line.trim()) continue;
+    // Stop at a CSV header without splitting the entire Wiz export.
+    let lineNumber = 0;
+    for (const [, line] of contents.matchAll(/(.*?)(?:\r?\n|$)/gsu)) {
+      lineNumber++;
+      if (!line?.trim()) continue;
       try {
         records.push(JSON.parse(line));
       } catch (cause) {
         if (records.length === 0) throw documentError;
-        const message = `JSONL line ${index + 1}: ${errorMessage(cause)}`;
+        const message = `JSONL line ${lineNumber}: ${errorMessage(cause)}`;
         throw new CodexSecurityError(message, { cause });
       }
     }
