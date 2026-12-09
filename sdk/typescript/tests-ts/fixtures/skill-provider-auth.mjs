@@ -82,7 +82,10 @@ if (process.env.SYNTHETIC_SKILL_COMMAND === "validate") {
     } else if (request.method === "account/login/start") {
       send({ id: request.id, result: { type: "apiKey" } });
     } else if (request.method === "config/read") {
-      send({ id: request.id, result: { layers: [] } });
+      const result = process.env.SYNTHETIC_CONFIG_RESPONSE
+        ? JSON.parse(process.env.SYNTHETIC_CONFIG_RESPONSE)
+        : { config: {}, layers: [] };
+      send({ id: request.id, result });
     } else if (request.method === "experimentalFeature/list") {
       send({
         id: request.id,

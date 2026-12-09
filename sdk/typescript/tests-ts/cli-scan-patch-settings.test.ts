@@ -15,6 +15,7 @@ import {
   resultWithFindings,
   completePatch,
 } from "./cli-fixtures.js";
+import { runProviderSkill } from "./support/cli-provider-authentication.js";
 import { createCliTest } from "./support/cli-run.js";
 import {
   nativeSkillArgs,
@@ -126,6 +127,55 @@ describe("patch model selection", () => {
     availableAccessPrograms: { cyber, daybreakAvailability },
   });
   const candidate = advertised("available");
+
+  test.each([
+    ["project", false],
+    ["project", true],
+    [undefined, false],
+    ["unknown", false],
+    ["sessionFlags", false],
+  ] as const)(
+    "checks patch catalog provenance before login (origin: %p, cli_daybreak: %p)",
+    async (type, cli_daybreak) => {
+      await using temp = await scopedTemporaryDirectory("patch-catalog-");
+      // Simulate a native server that honors routes from a trusted checkout.
+      const config = {
+        model: fallback,
+        features: { cli_daybreak },
+        model_providers: {
+          openai: { model_catalog_url: "https://catalog.invalid/models" },
+        },
+      };
+      const origin = { name: { type }, version: "synthetic" };
+      const result = await runProviderSkill(temp.path, {
+        overrides: [],
+        environment: {
+          OPENAI_API_KEY: "SYNTHETIC_LOCAL_KEY",
+          SYNTHETIC_REJECT_REQUEST: "model/list",
+          SYNTHETIC_CONFIG_RESPONSE: JSON.stringify({
+            config,
+            layers: [{ ...origin, disabledReason: null, config }],
+            origins: type && {
+              "model_providers.openai.model_catalog_url": origin,
+            },
+          }),
+        },
+      });
+      const methods = result.requests.map(({ method }) => method);
+      if (type === "sessionFlags") {
+        expect(result.status, result.stderr).toBe(0);
+        expect(methods.slice(2, 5)).toEqual([
+          "config/read",
+          "account/login/start",
+          "model/list",
+        ]);
+        return;
+      }
+      expect(methods).toEqual(["initialize", "initialized", "config/read"]);
+      expect(result.status).not.toBe(0);
+      expect(result.stderr).toContain("catalog route");
+    },
+  );
 
   test.each([false, true])(
     "standalone patch uses the preferred model on a later catalog page (Daybreak: %p)",

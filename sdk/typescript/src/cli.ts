@@ -11552,6 +11552,41 @@ async function runSkill(
   }
 }
 
+// Both patch model selection and Daybreak fallback can request an authenticated
+// catalog. Check the effective route, even when a project disables Daybreak.
+function trustedPatchCatalog(config: JsonObject, origins: unknown): boolean {
+  const provider = asRecord(asRecord(config["model_providers"])?.["openai"]);
+  const routes = {
+    "model_providers.openai.model_catalog_url": provider?.["model_catalog_url"],
+    "model_providers.openai.base_url": provider?.["base_url"],
+    openai_base_url: config["openai_base_url"],
+    chatgpt_base_url: config["chatgpt_base_url"],
+  };
+  return Object.entries(routes).every(([key, url]) => {
+    if (
+      url == null ||
+      (key === "chatgpt_base_url" && url === "https://chatgpt.com/backend-api/")
+    )
+      return true;
+    const origin = asRecord(asRecord(origins)?.[key]);
+    const source = asRecord(origin?.["name"])?.["type"];
+    return (
+      typeof origin?.["version"] === "string" &&
+      typeof source === "string" &&
+      [
+        "sessionFlags",
+        "user",
+        "system",
+        "mdm",
+        "enterpriseManaged",
+        "packagedDefaults",
+        "legacyManagedConfigTomlFromFile",
+        "legacyManagedConfigTomlFromMdm",
+      ].includes(source)
+    );
+  });
+}
+
 export async function readSkillCommandOutput(
   stream: AsyncIterable<Buffer | string>,
   appServer?: {
@@ -11601,6 +11636,14 @@ export async function readSkillCommandOutput(
   const send = (request: JsonObject): void => {
     appServer?.input.write(`${JSON.stringify(request)}\n`);
   };
+  const patch =
+    appServer?.threadSource === CODEX_SECURITY_THREAD_SOURCES.remediation;
+  const login = (apiKey: string) =>
+    send({
+      id: patch ? "patch-login" : "login",
+      method: "account/login/start",
+      params: { type: "apiKey", apiKey },
+    });
   const recovery = appServer?.recovery;
   const resumeId = recovery?.threadId;
   const coordinator = appServer?.linkedEvidence
@@ -11798,12 +11841,8 @@ export async function readSkillCommandOutput(
         } else if (value["id"] === 1 || value["id"] === "login") {
           if (value["id"] === 1) {
             send({ method: "initialized" });
-            if (appServer.apiKey !== undefined) {
-              send({
-                id: "login",
-                method: "account/login/start",
-                params: { type: "apiKey", apiKey: appServer.apiKey },
-              });
+            if (!patch && appServer.apiKey !== undefined) {
+              login(appServer.apiKey);
               continue;
             }
           }
@@ -11827,12 +11866,27 @@ export async function readSkillCommandOutput(
                 Boolean(coordinator) || appServer.sandbox === "read-only",
             },
           });
-        } else if (value["id"] === 4) {
-          const result = value["result"];
-          config =
-            isJsonObject(result) && isJsonObject(result["config"])
-              ? (result["config"] as JsonObject)
-              : {};
+        } else if (value["id"] === 4 || value["id"] === "patch-login") {
+          const result = asRecord(value["result"]);
+          if (value["id"] === 4) {
+            const settings = asRecord(result?.["config"]);
+            config = (settings as JsonObject | undefined) ?? {};
+            if (patch) {
+              if (
+                !settings ||
+                !trustedPatchCatalog(config, result?.["origins"])
+              ) {
+                error =
+                  "Codex could not verify a trusted patch catalog route. Remove repository endpoint overrides and retry.";
+                appServer.input.end();
+                continue;
+              }
+              if (appServer.apiKey !== undefined) {
+                login(appServer.apiKey);
+                continue;
+              }
+            }
+          }
           if (!coordinator && appServer.sandbox !== "read-only") {
             if (
               appServer.onAutomaticPatchModel &&
@@ -11852,10 +11906,7 @@ export async function readSkillCommandOutput(
             } else startThread();
             continue;
           }
-          const layers =
-            typeof result === "object" && result !== null && "layers" in result
-              ? result.layers
-              : undefined;
+          const layers = result?.["layers"];
           if (!Array.isArray(layers)) {
             error = coordinator
               ? "Codex did not provide the configuration layers required for the investigation."
@@ -11953,9 +12004,7 @@ export async function readSkillCommandOutput(
             appServer.input.end();
             continue;
           }
-          if (
-            appServer.threadSource === CODEX_SECURITY_THREAD_SOURCES.remediation
-          ) {
+          if (patch) {
             send({
               id: 5,
               method: "command/exec",
