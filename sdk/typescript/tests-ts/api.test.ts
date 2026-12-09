@@ -574,7 +574,7 @@ describe("CodexSecurity orchestration", () => {
   test("rejects invalid settings during preflight", async () => {
     const { repository } = await repositoryDirectories();
     const invalid: [JsonObject, ScanOptions, string | RegExp][] = [
-      [{ model: "unpriced" }, { maxCostUsd: 1 }, "cost limit is not available"],
+      [{ model: "unpriced" }, { maxCostUsd: 1 }, /unpriced.*token prices/],
       [{ model: "" }, {}, /model/i],
       [{ model_reasoning_effort: false }, {}, /reasoning effort/i],
       [
@@ -945,14 +945,15 @@ describe("CodexSecurity orchestration", () => {
   });
 
   test.each([
-    ["missing", {}],
+    ["missing", {}, /openai\.gpt-5\.6-cyber\. Set the Bedrock billing region/],
     [
       "unsupported",
       { AWS_REGION: "us-gov-west-1", AWS_DEFAULT_REGION: "us-gov-east-1" },
+      /openai\.gpt-5\.6-cyber in us-gov-west-1.*token prices/,
     ],
   ] as const)(
     "rejects Bedrock budgets when the billing region is %s",
-    async (_reason, environment) => {
+    async (_reason, environment, message) => {
       const { repository } = await repositoryDirectories();
       const fixture = localClient(
         {
@@ -966,7 +967,7 @@ describe("CodexSecurity orchestration", () => {
       await using client = fixture.client;
       await expect(
         client.preflight(repository, { maxCostUsd: 1 }),
-      ).rejects.toThrow("cost limit is not available for the configured model");
+      ).rejects.toThrow(message);
       await expect(client.preflight(repository)).resolves.toMatchObject({
         model: "openai.gpt-5.6-cyber",
       });
@@ -7193,6 +7194,41 @@ if __name__ == "__main__":
         [Symbol.dispose]: () => starting.mockRestore(),
       };
     }
+
+    test.each([
+      { coverage: "partial", input: 2000 },
+      { coverage: "partial", input: 1000 },
+      { coverage: "unavailable", input: 2000 },
+      { coverage: "complete", input: 2000 },
+    ])(
+      "reports $coverage coverage at budget stop with $input final input tokens",
+      async ({ coverage, input }) => {
+        using f = await budgetFixture();
+        const { createCodex } = captureCodexTurn(async function* (signal) {
+          yield thread;
+          await f.spend({
+            ...measuredScanUsage(2000, 0, 0),
+            coverage: coverage === "complete" ? "partial" : "complete",
+          });
+          await f.spend({ ...measuredScanUsage(input, 0, 0), coverage });
+          signal.throwIfAborted();
+        });
+        await using client = TestClient.withDependencies({
+          ...f.dependencies,
+          createCodex,
+        });
+        await expect(
+          client.run(f.repository, { maxCostUsd }),
+        ).rejects.toMatchObject({
+          name: ScanCostLimitExceededError.name,
+          cost: { estimatedUsd: 0.01 },
+          message:
+            coverage === "complete"
+              ? expect.not.stringContaining("partial")
+              : expect.stringContaining("partial, total unknown"),
+        });
+      },
+    );
 
     test("shares one cleanup failure across closes reentered from the budget abort listener", async () => {
       using f = await budgetFixture();

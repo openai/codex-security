@@ -159,12 +159,19 @@ test("partial and unavailable usage supersede complete totals", () => {
   t.dashboard.setMeasurement({ ...sample, coverage: "complete" });
   expect(t.frame()).toMatch(/105\s+total/);
   expect(t.frame()).not.toContain("partial");
-  t.dashboard.setMeasurement({
+  const partial = {
     ...sample,
     coverage: "partial",
     missingThreadCount: 1,
-  });
-  expect(t.frame()).toContain("(partial)");
+  } as const;
+  t.stream.columns = 40;
+  t.stream.rows = 8;
+  t.dashboard.setMeasurement(partial);
+  expect(t.frame()).toMatch(/TOKENS\s+\(partial\) 100/);
+  expect(t.frame()).toContain("Full readings in details");
+  t.stream.rows = 12;
+  t.dashboard.setMeasurement(partial);
+  expect(t.frame()).toMatch(/COST\s+\(partial\) \$/);
   t.dashboard.setMeasurement({
     ...sample,
     coverage: "unavailable",
@@ -732,8 +739,8 @@ test("concurrent components combine costs but isolate activity, session details 
       componentId: receipt.id,
       type: "progress",
       value: {
-        phase: index === 0 ? "validation" : "discovery",
-        filesCompleted: index + 1,
+        phase: index === 0 ? "discovery" : "validation",
+        filesCompleted: index,
         filesTotal: 10,
       },
     });
@@ -779,8 +786,8 @@ test("concurrent components combine costs but isolate activity, session details 
   }
   expect(frame()).toContain("2 running · 1 queued");
   expect(frame()).toContain("validating findings");
-  expect(frame()).toContain("1/10");
-  expect(frame()).toContain("2/10");
+  expect(frame()).toContain("—/10 files");
+  expect(frame()).toContain("1/10 files");
   expect(frame()).toContain("$3.00–$6.00 (standard, context unknown");
   expect(frame()).toContain("component scans only");
   expect(frame()).toContain("before deduplication");
@@ -795,6 +802,7 @@ test("concurrent components combine costs but isolate activity, session details 
   });
   send("\r");
   expect(frame()).toContain("API only activity");
+  expect(frame()).toContain("10 in scope");
   expect(frame()).toContain("12:34:56");
   expect(frame()).toMatch(/ChatGPT allowance not reported/i);
   expect(frame()).not.toContain("Web only activity");
