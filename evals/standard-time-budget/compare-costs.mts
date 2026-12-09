@@ -1,0 +1,129 @@
+import { readFile } from "node:fs/promises";
+import { pathToFileURL } from "node:url";
+import type { RunRecord, Variant } from "./experiment.mts";
+
+type Attempt = Pick<RunRecord, "pair" | "variant" | "status" | "usage">;
+interface Prices {
+  usdPerMillion: { input: number; cachedInput: number; output: number };
+  chargedUsd?: Record<string, number | null>;
+}
+
+function dollars(value: number) {
+  if (!Number.isFinite(value) || value < 0) {
+    throw new Error("Expected a finite nonnegative USD amount");
+  }
+  return value;
+}
+
+function token(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function fixedPrice(usage: unknown, rates: Prices["usdPerMillion"]) {
+  if (!usage || typeof usage !== "object") return null;
+  const {
+    input_tokens: input,
+    cached_input_tokens: cached,
+    output_tokens: output,
+  } = usage as Record<string, unknown>;
+  if (!token(input) || !token(cached) || !token(output) || cached > input) {
+    return null;
+  }
+  // The reference rate treats cache writes like any other non-read input.
+  return dollars(
+    ((input - cached) * rates.input +
+      cached * rates.cachedInput +
+      output * rates.output) /
+      1_000_000,
+  );
+}
+
+function observedPrice(usage: unknown, rates: Prices["usdPerMillion"]) {
+  if (
+    usage &&
+    typeof usage === "object" &&
+    "coverage" in usage &&
+    (usage.coverage === "partial" || usage.coverage === "unavailable")
+  ) {
+    return {
+      usd: fixedPrice("knownUsage" in usage ? usage.knownUsage : null, rates),
+      incomplete: true,
+    };
+  }
+  const usd = fixedPrice(usage, rates);
+  return { usd, incomplete: usd === null };
+}
+
+function summarize(amounts: { usd: number | null; incomplete: boolean }[]) {
+  const values = amounts.map(({ usd }) => usd);
+  const known = values.filter((value) => value !== null);
+  const knownUsd = known.length
+    ? dollars(known.reduce((sum, value) => sum + value, 0))
+    : null;
+  const missing = amounts.filter(({ incomplete }) => incomplete).length;
+  return { knownUsd, missing, totalUsd: missing ? null : knownUsd };
+}
+
+export function compareCosts(
+  attempts: Attempt[],
+  { usdPerMillion, chargedUsd = {} }: Prices,
+) {
+  const rates = {
+    input: dollars(usdPerMillion.input),
+    cachedInput: dollars(usdPerMillion.cachedInput),
+    output: dollars(usdPerMillion.output),
+  };
+  const keys = new Set<string>();
+  for (const { pair, variant, status } of attempts) {
+    if (
+      !Number.isSafeInteger(pair) ||
+      pair < 1 ||
+      (variant !== "baseline" && variant !== "time-aware") ||
+      (status !== "completed" && status !== "failed")
+    ) {
+      throw new Error("Invalid attempt in runs.json");
+    }
+    const key = `pair-${pair}-${variant}`;
+    if (keys.has(key)) throw new Error(`Duplicate attempt: ${key}`);
+    keys.add(key);
+  }
+  for (const key of Object.keys(chargedUsd)) {
+    if (!keys.has(key)) throw new Error(`Unmatched charge: ${key}`);
+  }
+  function arm(variant: Variant) {
+    const runs = attempts.filter((record) => record.variant === variant);
+    return {
+      attempted: runs.length,
+      failed: runs.filter((record) => record.status === "failed").length,
+      fixedPrice: summarize(runs.map((run) => observedPrice(run.usage, rates))),
+      actual: summarize(
+        runs.map(({ pair }) => {
+          const value = chargedUsd[`pair-${pair}-${variant}`];
+          return {
+            usd: value == null ? null : dollars(value),
+            incomplete: value == null,
+          };
+        }),
+      ),
+    };
+  }
+  return {
+    usdPerMillion: rates,
+    baseline: arm("baseline"),
+    "time-aware": arm("time-aware"),
+  };
+}
+
+if (
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(process.argv[1]).href
+) {
+  if (process.argv.length !== 4)
+    throw new Error("Usage: compare-costs.mts runs.json prices.json");
+  const read = async (path: string) => JSON.parse(await readFile(path, "utf8"));
+  const result = compareCosts(
+    await read(process.argv[2]),
+    await read(process.argv[3]),
+  );
+  console.log(JSON.stringify(result, null, 2));
+}

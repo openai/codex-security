@@ -1,0 +1,102 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { compareCosts } from "./compare-costs.mts";
+
+const usdPerMillion = { input: 2, cachedInput: 1, output: 4 };
+const attempt = {
+  pair: 1,
+  variant: "baseline",
+  status: "completed",
+  usage: {
+    input_tokens: 1_000_000,
+    cached_input_tokens: 400_000,
+    cache_write_input_tokens: 100_000,
+    output_tokens: 100_000,
+    reasoning_output_tokens: 50_000,
+  },
+} as const;
+
+test("one reference price includes failed attempts and counts subsets once", () => {
+  const result = compareCosts(
+    [
+      attempt,
+      { ...attempt, pair: 2, status: "failed" },
+      { ...attempt, variant: "time-aware" },
+    ],
+    {
+      usdPerMillion,
+      chargedUsd: {
+        "pair-1-baseline": 0,
+        "pair-2-baseline": 3,
+        "pair-1-time-aware": 5,
+      },
+    },
+  );
+  assert.equal(result.baseline.attempted, 2);
+  assert.equal(result.baseline.failed, 1);
+  assert.equal(result.baseline.fixedPrice.totalUsd, 4);
+  assert.equal(result.baseline.actual.totalUsd, 3);
+  assert.equal(result["time-aware"].fixedPrice.totalUsd, 2);
+  assert.equal(result["time-aware"].actual.totalUsd, 5);
+});
+
+test("missing charges and missing counters are independent of zero", () => {
+  const result = compareCosts(
+    [
+      attempt,
+      { ...attempt, pair: 2, status: "failed", usage: null },
+      { ...attempt, pair: 3, usage: { input_tokens: 0, output_tokens: 0 } },
+    ],
+    { usdPerMillion, chargedUsd: { "pair-2-baseline": 0 } },
+  );
+  assert.deepEqual(result.baseline.fixedPrice, {
+    knownUsd: 2,
+    missing: 2,
+    totalUsd: null,
+  });
+  assert.deepEqual(result.baseline.actual, {
+    knownUsd: 0,
+    missing: 2,
+    totalUsd: null,
+  });
+  assert.equal(result["time-aware"].actual.totalUsd, null);
+  assert.equal(result["time-aware"].fixedPrice.totalUsd, null);
+});
+
+test("avoid double counting attempts and dropping unmatched charges", () => {
+  assert.throws(
+    () => compareCosts([attempt, attempt], { usdPerMillion }),
+    /Duplicate attempt/,
+  );
+  assert.throws(
+    () => compareCosts([attempt], { usdPerMillion, chargedUsd: { other: 3 } }),
+    /Unmatched charge/,
+  );
+  assert.throws(
+    () =>
+      compareCosts([attempt], {
+        usdPerMillion: { ...usdPerMillion, input: -1 },
+      }),
+    /nonnegative/,
+  );
+});
+
+test("partial worker usage contributes only to the known subtotal", () => {
+  const result = compareCosts(
+    [
+      { ...attempt, usage: { coverage: "partial", knownUsage: attempt.usage } },
+      {
+        ...attempt,
+        pair: 2,
+        usage: { coverage: "unavailable", knownUsage: null },
+      },
+    ],
+    { usdPerMillion },
+  );
+  assert.deepEqual(result.baseline.fixedPrice, {
+    knownUsd: 2,
+    missing: 2,
+    totalUsd: null,
+  });
+  assert.equal(result.baseline.actual.knownUsd, null);
+});

@@ -160,3 +160,35 @@ previously accepted findings, source evidence, and validation details in the
 sealed scan. Each accepted finding must appear in the generated report. A
 control leaves one candidate in deferred work and verifies that discovery
 text earns no recall.
+
+## Compare resource use at fixed prices
+
+To separate changes in token use from changes in billing, reprice a saved
+`runs.json` with one reference rate card for both arms. Create a local
+`prices.json` using synthetic rates and charges like these.
+
+```json
+{
+  "usdPerMillion": { "input": 2, "cachedInput": 1, "output": 4 },
+  "chargedUsd": { "pair-1-baseline": 0, "pair-1-time-aware": 0.12 }
+}
+```
+
+```sh
+node --experimental-strip-types evals/standard-time-budget/compare-costs.mts path/to/runs.json prices.json
+```
+
+Use the same rates for every experiment you compare. The input rate covers
+all input except cache reads, including cache writes. Reasoning tokens are
+already part of output. This is a resource comparison at fixed rates,
+independent of service tiers and context pricing.
+
+For actual charges, optionally supply one reconciled USD amount per attempt
+using the attempt directory name from that experiment. Include worker costs
+once. Omit unavailable amounts or use `null`. Keep billing files private.
+Both columns include failures. Each reports a known subtotal, a count of
+incomplete attempts and a null total when any value is missing. Partial usage
+contributes only to the fixed-price subtotal.
+Check attempt counts before comparing interrupted runs.
+Older reports can omit worker
+usage without indicating the gap. Verify coverage before using those totals.
