@@ -139,10 +139,14 @@ try {
           id: () => "synthetic",
           async callApi(id: string) {
             if (id === "malformed") return { output: "invalid output" };
+            const verdict =
+              id === "unavailable" ? "confirmed" : id.split("-")[1];
             const finding = {
               input_id: id,
               source_type: "scanner_ticket",
-              verdict: id === "unavailable" ? "confirmed" : id.split("-")[1],
+              verdict,
+              fix_finding_handoff:
+                verdict === "confirmed" ? "Check input validation" : null,
             };
             const json = JSON.stringify({
               schema_version: "triage-finding/v0",
