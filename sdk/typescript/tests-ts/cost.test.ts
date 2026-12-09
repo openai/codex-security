@@ -987,6 +987,33 @@ describe("live scan cost tracking", () => {
     },
   );
 
+  test("retains measured cache writes when another response omits them", async () => {
+    const home = await codexHome();
+    await writeRollout(home, scanThreadId, [
+      { type: "session_meta", payload: { id: scanThreadId } },
+      nativeUsageRecord(scanThreadId, "first", {
+        ...basicUsage(100, 10),
+        cache_write_input_tokens: 12,
+      }),
+      nativeUsageRecord(
+        scanThreadId,
+        "second",
+        basicUsage(100, 10),
+        basicUsage(200, 20),
+      ),
+    ]);
+    const tracker = new ScanCostTracker({
+      codexHome: home,
+      model: "gpt-6-astra",
+    });
+    tracker.start(scanThreadId);
+    const snapshot = await tracker.stop();
+    expect(snapshot.cost).toMatchObject({
+      cacheWriteInputTokens: 12,
+      cacheWriteInputTokensReported: false,
+    });
+  });
+
   test("reports a resumed compaction before the next token count and bills its replay once", async () => {
     // Codex 0.172.0, exec then resume with auto-compaction at 100 tokens.
     // Rows 16, 22 and 34 capture the previous turn, compaction and final response.

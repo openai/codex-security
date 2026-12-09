@@ -3402,7 +3402,7 @@ function readSessionEvent(
       total === null ||
       total.total_tokens < responses.total_tokens ||
       (total.cache_write_input_tokens_reported === false &&
-        responses.cache_write_input_tokens_reported !== false &&
+        responses.cache_write_input_tokens >= total.cache_write_input_tokens &&
         total.input_tokens === responses.input_tokens &&
         total.output_tokens === responses.output_tokens &&
         total.cached_input_tokens === responses.cached_input_tokens &&
