@@ -77,8 +77,8 @@ codex-security validate --scan SCAN_ID -c codex-security.yaml OCCURRENCE_ID --fo
 ```
 
 Pass multiple IDs separated by spaces. **Omitting IDs selects all open
-findings.** `--scan latest` selects the latest completed scan for this
-directory. Use an explicit scan ID for retries. New submissions require
+findings.** `--scan latest` selects the repository's latest completed scan across
+linked worktrees. Use an explicit scan ID for retries. New submissions require
 the registered scan and the original source snapshot. A receipt allows
 polling an accepted finding after the checkout changes.
 

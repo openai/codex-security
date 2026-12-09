@@ -270,6 +270,7 @@ describe("CLI workbench", () => {
           "--after-scan-id",
           "latest",
           "--include-matching-inputs",
+          "if-missing",
         ],
       ]);
     },
@@ -665,6 +666,7 @@ describe("CLI workbench", () => {
       model: "gpt-original",
       model_reasoning_effort: "high",
       features: { goals: true },
+      "features.cli_daybreak": false,
       agents: { max_threads: 6 },
     };
     const deepScan = {
@@ -686,9 +688,11 @@ describe("CLI workbench", () => {
         knowledgeBasePaths: [knowledgeBasePath],
         deepScan,
         config: savedConfig,
+        requestedCyberAccessProgram: "standard",
       },
     });
     expect(result.config).toEqual(savedConfig);
+    expect(result.options.cyberAccessProgram).toBeUndefined();
     expect(result.repository).toBe(repository);
     expect(result.options).toMatchObject({
       target: ["src", "packages/core"],
