@@ -100,12 +100,11 @@ Open `evals/standard-time-budget/reports/run-*/summary.json` for the paired comp
 - Per-arm `scan/`, `result.json`, and `report.json`: canonical scan artifacts,
   semantic output, grading, usage, elapsed time, and exact failure text.
 - `runs.json` and `summary.json`: all attempts and the paired comparison.
-
-Check `progress.plannedPairs` and `progress.missingResults` in `summary.json`
-before comparing arms. The runner writes an initial summary before the first
-scan and updates it after each result. A missing result may still be running,
-may have been interrupted, or may never have started. A recorded failure
-counts as a result. The scores cover only recorded attempts.
+  Check `progress.plannedPairs` and `progress.missingResults` in `summary.json`
+  before comparing arms. The runner writes an initial summary before the first
+  scan and updates it after each result. An attempt without a result may still be running,
+  may have been interrupted, or may never have started. A recorded failure
+  counts as a result. The scores cover only recorded attempts.
 
 Elapsed time is monotonic and includes SDK setup, investigation, finalization,
 scan archival, cleanup, and grading, but not subsequent evaluator JSON writing.
