@@ -981,7 +981,15 @@ def compare_scans(
         after_key = (timestamp_key(after["started_at"]), after["id"])
         known_scan_ids = {
             scan["id"]
-            for scan in connection.execute("SELECT * FROM scans WHERE status = 'complete'")
+            for scan in connection.execute(
+                """
+                SELECT * FROM scans
+                WHERE status = 'complete' AND (
+                    EXISTS (SELECT 1 FROM scan_comparisons WHERE before_scan_id = scans.id)
+                    OR EXISTS (SELECT 1 FROM scan_comparisons WHERE after_scan_id = scans.id)
+                )
+                """
+            )
             if (timestamp_key(scan["started_at"]), scan["id"]) <= after_key
             and _same_repository(connection, scan, after, identities=identities)
         }

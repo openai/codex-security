@@ -95,7 +95,7 @@ def link(db, previous, current, reason="Confirmed link."):
 
 
 def test_legacy_matching_inputs_only_include_prior_links_from_the_selected_checkout(
-    workbench_api, workbench_db, tmp_path
+    workbench_api, workbench_db, tmp_path, monkeypatch
 ):
     db = workbench_db
     selected = tmp_path / "selected"
@@ -105,6 +105,7 @@ def test_legacy_matching_inputs_only_include_prior_links_from_the_selected_check
     for scan, repository in [
         ("foreign-a", other),
         ("foreign-b", other),
+        ("uncompared", other),
         ("selected-one", selected),
         ("selected-two", selected),
         ("selected-three", selected),
@@ -128,13 +129,24 @@ def test_legacy_matching_inputs_only_include_prior_links_from_the_selected_check
         ("selected-three", "selected-four"),
     ]:
         link(db, before, after)
-    result = workbench_api["scan_history"].compare_scans(
+    history = workbench_api["scan_history"]
+    checked = []
+    same_repository = history._same_repository
+
+    def record(connection, before, after, **kwargs):
+        checked.append(before["id"])
+        return same_repository(connection, before, after, **kwargs)
+
+    monkeypatch.setattr(history, "_same_repository", record)
+    result = history.compare_scans(
         db,
         Namespace(before_scan_id="selected-two", after_scan_id="selected-three"),
         require_scan=workbench_api["require_scan"],
         read_coverage=lambda _: {},
         include_matching_inputs=True,
     )
+    assert "uncompared" not in checked
+    assert {"foreign-a", "foreign-b"} <= set(checked)
     inputs = result["matchingInputs"]
     assert inputs["knownFindingGroups"] == [["selected-one", "selected-two"]]
     assert [row["occurrenceId"] for row in inputs["before"]] == ["selected-two"]
