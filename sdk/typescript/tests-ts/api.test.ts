@@ -574,7 +574,7 @@ describe("CodexSecurity orchestration", () => {
   test("rejects invalid settings during preflight", async () => {
     const { repository } = await repositoryDirectories();
     const invalid: [JsonObject, ScanOptions, string | RegExp][] = [
-      [{ model: "unpriced" }, { maxCostUsd: 1 }, "cost limit is not available"],
+      [{ model: "unpriced" }, { maxCostUsd: 1 }, /unpriced.*token prices/],
       [{ model: "" }, {}, /model/i],
       [{ model_reasoning_effort: false }, {}, /reasoning effort/i],
       [
@@ -828,6 +828,38 @@ describe("CodexSecurity orchestration", () => {
     }
   });
 
+  test.each([
+    ["amazon-bedrock", "openai.gpt-6-cyber"],
+    ["amazon-bedrock-runtime", "us.openai.gpt-6-cyber"],
+  ] as const)(
+    "%s uses AWS credentials and rejects a Cyber program that cannot override the model ID",
+    async (provider, model) => {
+      const { repository } = await repositoryDirectories();
+      const fixture = localClient(
+        {
+          codexOverrides: {
+            profile: "selected",
+            model_provider: "openai",
+            profiles: { selected: { model_provider: provider, model } },
+          },
+        },
+        { AWS_PROFILE: "synthetic", OPENAI_API_KEY: "competing" },
+      );
+      await using client = fixture.client;
+      await expect(client.preflight(repository)).resolves.toMatchObject({
+        model,
+        modelProvider: provider,
+        authentication: { method: "aws_credentials", source: "AWS_PROFILE" },
+      });
+      const options = { cyberAccessProgram: "standard" } as const;
+      for (const operation of ["preflight", "run"] as const)
+        await expect(client[operation](repository, options)).rejects.toThrow(
+          "provisioned model ID",
+        );
+      expect(fixture.prepareRuntime).not.toHaveBeenCalled();
+    },
+  );
+
   test("uses the selected Bedrock profile for authentication and cost limits", async () => {
     const { root, repository, codexHome, scanDir } = await scanDirectories();
     const createCodex = mock(completedCodex(root));
@@ -913,14 +945,15 @@ describe("CodexSecurity orchestration", () => {
   });
 
   test.each([
-    ["missing", {}],
+    ["missing", {}, /openai\.gpt-5\.6-cyber\. Set the Bedrock billing region/],
     [
       "unsupported",
       { AWS_REGION: "us-gov-west-1", AWS_DEFAULT_REGION: "us-gov-east-1" },
+      /openai\.gpt-5\.6-cyber in us-gov-west-1.*token prices/,
     ],
   ] as const)(
     "rejects Bedrock budgets when the billing region is %s",
-    async (_reason, environment) => {
+    async (_reason, environment, message) => {
       const { repository } = await repositoryDirectories();
       const fixture = localClient(
         {
@@ -934,7 +967,7 @@ describe("CodexSecurity orchestration", () => {
       await using client = fixture.client;
       await expect(
         client.preflight(repository, { maxCostUsd: 1 }),
-      ).rejects.toThrow("cost limit is not available for the configured model");
+      ).rejects.toThrow(message);
       await expect(client.preflight(repository)).resolves.toMatchObject({
         model: "openai.gpt-5.6-cyber",
       });
@@ -1432,11 +1465,18 @@ describe("CodexSecurity orchestration", () => {
     expect(fixture.prepareRuntime).not.toHaveBeenCalled();
   });
 
-  test.each(["revision", "registration", "cancellation", "mock"] as const)(
+  test.each([
+    "revision",
+    "catalog",
+    "registration",
+    "cancellation",
+    "mock",
+  ] as const)(
     "keeps existing output when %s prevents scan registration",
     async (failurePoint) => {
       const { root, repository, codexHome, scanDir } = await scanDirectories();
       await writeFile(join(scanDir, "previous.txt"), "previous scan\n");
+      let catalogDirectory: string | undefined;
       const cancellation = new AbortController();
       await using client = new TestClient(
         { pluginPath: PLUGIN_ROOT },
@@ -1448,6 +1488,13 @@ describe("CodexSecurity orchestration", () => {
               throw new Error("fixture revision rejected");
             if (failurePoint === "cancellation") cancellation.abort();
             return null;
+          },
+          resolveScanCyberAccessProgram: async ({ cwd }) => {
+            catalogDirectory = cwd;
+            expect(dirname(cwd)).toBe(dirname(scanDir));
+            expect(await readdir(cwd)).toEqual([]);
+            if (failurePoint === "catalog") throw new Error("Red-only model");
+            return "daybreak_blue";
           },
           runWorkbench: async () => {
             throw new Error("fixture registration rejected");
@@ -1462,7 +1509,10 @@ describe("CodexSecurity orchestration", () => {
           signal: cancellation.signal,
           mock: failurePoint === "mock",
         }),
-      ).rejects.toThrow();
+      ).rejects.toThrow(
+        failurePoint === "catalog" ? "Red-only model" : undefined,
+      );
+      if (catalogDirectory) expect(existsSync(catalogDirectory)).toBe(false);
       expect(await readFile(join(scanDir, "previous.txt"), "utf8")).toBe(
         "previous scan\n",
       );
@@ -1491,8 +1541,14 @@ describe("CodexSecurity orchestration", () => {
           prepareRuntime: async () => preparedRuntime(codexHome),
           resolvePluginPython: async () => "/managed/python",
           repositoryRevision: async () => null,
+          resolveScanCyberAccessProgram: async () => "daybreak_blue",
           runWorkbench: async (_options, args, input): Promise<JsonObject> => {
-            if (args[0] === "register-cli-scan") registration = args;
+            if (args[0] === "register-cli-scan") {
+              registration = args;
+              const recipe = JSON.parse(input!).recipe;
+              expect(recipe.cyberAccessProgram).toBeUndefined();
+              expect(recipe.requestedCyberAccessProgram).toBe("daybreak_blue");
+            }
             const result = await runWorkbench(
               {
                 ..._options,
@@ -1508,7 +1564,12 @@ describe("CodexSecurity orchestration", () => {
             }
             return result;
           },
-          createCodex: codexFactory(scanDidNotStart),
+          createCodex: codexFactory(
+            async (_prompt: string, turn: { cyberAccessProgram?: string }) => {
+              expect(turn.cyberAccessProgram).toBe("daybreak_blue");
+              return scanDidNotStart();
+            },
+          ),
         },
       );
 
@@ -2957,16 +3018,24 @@ if __name__ == "__main__":
     expect(commands).not.toContain("complete-scan");
   });
 
-  test.each([true, false])(
-    "records a native failure only when its terminal event preceded cancellation (failure first: %p)",
-    async (failureFirst) => {
+  const refusal = "This content was flagged for possible biological risk.";
+  test.each([
+    ["turn.failed", true],
+    ["turn.failed", false],
+    ["error", true],
+    ["error", false],
+  ] as const)(
+    "records a native failure only when %s preceded cancellation (failure first: %p)",
+    async (type, failureFirst) => {
       const { root, repository, codexHome, scanDir } = await scanDirectories();
       const controller = new AbortController();
-      const message = "Synthetic native turn failure";
+      const message =
+        type === "error" ? refusal : "Synthetic native turn failure";
       async function* events(): AsyncGenerator<ThreadEvent> {
         if (!failureFirst) controller.abort();
         try {
-          yield { type: "turn.failed", error: { message } };
+          if (type === "error") yield { type, message };
+          else yield { type, error: { message } };
         } finally {
           // The reader closes a failed stream after observing its terminal event.
           if (failureFirst) controller.abort();
@@ -7015,29 +7084,40 @@ if __name__ == "__main__":
     expect(runStreamed).not.toHaveBeenCalled();
   });
 
-  test("keeps the scan failure when its requested follow-up fails too", async () => {
-    const { repository, codexHome, scanDir } = await scanDirectories();
-    const warnings: string[] = [];
-    const followUp = "Summarize the failure.";
-    await using client = TestClient.withDependencies({
-      ...scanRuntimeDependencies(codexHome, scanDir),
-      createCodex: codexFactory(
-        async (prompt: string) => ({
-          events: failedEvents(
-            prompt === followUp ? "Summary failed" : "Scan failed",
-          ),
+  test.each([
+    ["turn.failed", "Scan failed", 2],
+    ["error", "This request has been flagged for possible biological risk.", 1],
+    ["turn.failed", refusal, 1],
+    ["error", `Error running remote compact task: ${refusal}`, 1],
+    ["error", `Command failed: ${refusal}`, 2],
+  ] as const)(
+    "keeps the primary %s (%s) when a follow-up is requested",
+    async (type, message, turns) => {
+      const { repository, codexHome, scanDir } = await scanDirectories();
+      const followUp = "Summarize the failure.";
+      const warnings: string[] = [];
+      async function* events(prompt: string): AsyncGenerator<ThreadEvent> {
+        if (prompt === followUp) yield* failedEvents("Summary failed");
+        else if (type === "error") yield { type, message };
+        else yield* failedEvents(message);
+      }
+      const run = mock(async (prompt: string) => ({ events: events(prompt) }));
+      await using client = TestClient.withDependencies({
+        ...scanRuntimeDependencies(codexHome, scanDir),
+        createCodex: codexFactory(run, "thread-1"),
+      });
+      await expect(
+        client.run(repository, {
+          postScanPrompt: followUp,
+          onWarning: (warning) => warnings.push(warning),
         }),
-        "thread-1",
-      ),
-    });
-    await expect(
-      client.run(repository, {
-        postScanPrompt: followUp,
-        onWarning: (warning) => warnings.push(warning),
-      }),
-    ).rejects.toThrow("Scan failed");
-    expect(warnings).toEqual([expect.stringContaining("Summary failed")]);
-  });
+      ).rejects.toThrow(message);
+      expect(run).toHaveBeenCalledTimes(turns);
+      expect(warnings).toEqual(
+        turns === 2 ? [expect.stringContaining("Summary failed")] : [],
+      );
+    },
+  );
 
   test("runs a follow-up for legacy partial coverage and observes workers only for the scan", async () => {
     const { root, repository, codexHome, scanDir } = await scanDirectories();
@@ -7133,6 +7213,41 @@ if __name__ == "__main__":
         [Symbol.dispose]: () => starting.mockRestore(),
       };
     }
+
+    test.each([
+      { coverage: "partial", input: 2000 },
+      { coverage: "partial", input: 1000 },
+      { coverage: "unavailable", input: 2000 },
+      { coverage: "complete", input: 2000 },
+    ])(
+      "reports $coverage coverage at budget stop with $input final input tokens",
+      async ({ coverage, input }) => {
+        using f = await budgetFixture();
+        const { createCodex } = captureCodexTurn(async function* (signal) {
+          yield thread;
+          await f.spend({
+            ...measuredScanUsage(2000, 0, 0),
+            coverage: coverage === "complete" ? "partial" : "complete",
+          });
+          await f.spend({ ...measuredScanUsage(input, 0, 0), coverage });
+          signal.throwIfAborted();
+        });
+        await using client = TestClient.withDependencies({
+          ...f.dependencies,
+          createCodex,
+        });
+        await expect(
+          client.run(f.repository, { maxCostUsd }),
+        ).rejects.toMatchObject({
+          name: ScanCostLimitExceededError.name,
+          cost: { estimatedUsd: 0.01 },
+          message:
+            coverage === "complete"
+              ? expect.not.stringContaining("partial")
+              : expect.stringContaining("partial, total unknown"),
+        });
+      },
+    );
 
     test("shares one cleanup failure across closes reentered from the budget abort listener", async () => {
       using f = await budgetFixture();

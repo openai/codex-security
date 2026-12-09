@@ -1551,41 +1551,44 @@ async function runFixtureWorker(prompt: string, subagents = 0) {
 
 async function testWorkerTerminalEvents() {
   const quota = "Quota exceeded. Check your plan and billing details.";
+  const content = "The input was rejected by the content policy.";
   const refusal = "Request blocked by cyberPolicy.";
   const onNonRetryableError = mock.fn();
   const result = await runEvents(
     [
       streamError(quota),
+      streamError(content),
       completedItem({ id: "refusal", type: "agent_message", text: refusal }),
     ],
     { onNonRetryableError },
   );
   assert.deepEqual(result.diagnostics, [
     { code: "worker_error", message: quota },
+    { code: "worker_error", message: content },
   ]);
   assert.equal(result.usage, null);
   assert.equal(onNonRetryableError.mock.callCount(), 0);
 
-  for (const { message, name, resumeThreadId } of [
-    { message: "429 Too Many Requests: " + refusal, name: "Error" },
-    { message: refusal, name: "DeepScanNonRetryableError" },
-    {
-      message: "Error running remote compact task: " + quota,
-      name: "DeepScanNonRetryableError",
-      resumeThreadId: "previous",
-    },
-  ]) {
+  for (const [message, permanent, resumeThreadId] of [
+    ["429 Too Many Requests: " + refusal, false, "previous"],
+    [refusal, true, undefined],
+    ["Error running remote compact task: " + content, true, "previous"],
+    ["Error running remote compact task: " + quota, true, "previous"],
+  ] as const) {
     onNonRetryableError.mock.resetCalls();
     const run = runEvents([{ type: "turn.failed", error: { message } }], {
       onNonRetryableError,
       resumeThreadId,
     });
-    await assert.rejects(run, { name, message });
+    await assert.rejects(run, {
+      name: permanent ? "DeepScanNonRetryableError" : "Error",
+      message,
+    });
     assert.deepEqual(
       onNonRetryableError.mock.calls.map(
         ({ arguments: [error] }) => error.message,
       ),
-      name === "Error" ? [] : [message],
+      permanent ? [message] : [],
     );
   }
 }

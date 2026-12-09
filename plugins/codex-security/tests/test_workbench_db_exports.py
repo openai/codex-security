@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import sqlite3
+import subprocess
 import sys
 import uuid
 from contextlib import closing
@@ -516,6 +517,36 @@ def test_export_validation_checks_binding_without_writing_or_pinning_legacy_arti
 
 
 @pytest.mark.cross_platform
+@pytest.mark.parametrize("problem", ["blocked_exports", "non_text_path", "unreadable_report"])
+def test_inaccessible_artifacts_are_optional_in_get_scan(tmp_path, problem):
+    state, target, scan_id, directory = empty_target_scan(tmp_path)
+    write_completed_contract(directory, scan_id, target)
+    scan_command(state, "complete-scan", scan_id)
+    expected = get_scan(state, scan_id)["scan"]
+    kind = "sarifReport" if problem == "blocked_exports" else "markdownReport"
+    path = Path(expected["artifacts"].pop(kind))
+    if problem == "non_text_path":
+        with closing(sqlite3.connect(state / "workbench.sqlite3")) as db, db:
+            db.execute(
+                "UPDATE scan_artifacts SET path = ? WHERE scan_id = ? AND kind = ?",
+                (b"report.md", scan_id, kind),
+            )
+    elif problem == "blocked_exports":
+        shutil.rmtree(path.parent)
+        path.parent.touch()
+        csv = scan_command(state, "export-findings", scan_id, "--format", "csv", check=False)
+        assert csv["returncode"] and "expected a regular directory" in csv["stderr"]
+    elif os.name == "nt":
+        subprocess.run(["icacls.exe", str(path), "/deny", "*S-1-1-0:(RD)"], check=True)
+    elif os.geteuid() == 0:
+        pytest.skip("root can read files without permission bits")
+    else:
+        path.chmod(0)
+    expected["reportAvailable"] = "markdownReport" in expected["artifacts"]
+    assert get_scan(state, scan_id)["scan"] == expected
+
+
+@pytest.mark.cross_platform
 def test_completed_findings_export_inside_scan_directory(tmp_path: Path) -> None:
     state_dir, target = empty_target_paths(tmp_path)
     source = target / "src/extract.py"
@@ -785,6 +816,7 @@ def test_embedded_and_paged_findings_bound_large_stored_fields(tmp_path: Path) -
             ).fetchone()[0]
         )
         details["evidenceExcerpt"] = "x" * 8_001
+        details["provenance"] = {"é" * 85: "first", "é" * 86: "second", "source": "scan"}
         details["attackPath"] = {"nested": {"value": "\n😀" * 300}}
         connection.execute(
             """
@@ -813,6 +845,7 @@ def test_embedded_and_paged_findings_bound_large_stored_fields(tmp_path: Path) -
     assert len(embedded) == 1
     finding = embedded[0]
     assert finding["attackPath"]["nested"]["value"]
+    assert finding["provenance"] == {"é" * 85: "first", "source": "scan"}
     assert len(json.dumps(finding["attackPath"], separators=(",", ":")).encode()) <= 4_000
     assert len(finding["evidenceExcerpt"].encode()) <= 8_000
     assert len(finding["title"].encode()) <= 512
