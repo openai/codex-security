@@ -3349,6 +3349,8 @@ test.each([
       : initial.config,
     {
       environment: f.environment,
+      // This synthetic client checks the authentication path on every platform.
+      canRunDependencyTriage: () => true,
       sourceSnapshot: async () => {
         if (++snapshots === 2) {
           if (scenario === "source changed before finalization")
