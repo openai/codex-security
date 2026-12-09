@@ -114,15 +114,15 @@ def worker_contract_relative_path(path: Path, scan_dir: Path) -> Path:
     return relative
 
 
-def require_worker_path(path: Path, scan_dir: Path) -> None:
-    """Corroborate the physical scan root when a resolved worker path uses another spelling."""
+def require_worker_path(path: Path, scan_dir: Path) -> Path:
+    """Return the relative path after verifying any alternate spelling of the scan root."""
     relative = scan_relative_path(path, scan_dir)
     parent = path.parents[len(relative.parts) - 1] if relative.parts else path
     if str(parent) == str(scan_dir):
-        return
+        return relative
     try:
         if parent.samefile(scan_dir):
-            return
+            return relative
     except OSError as exc:
         raise ValueError("Cannot verify the worker artifact's scan directory.") from exc
     raise ValueError("Worker artifact does not belong to the scan directory.")

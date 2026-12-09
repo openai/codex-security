@@ -788,7 +788,9 @@ def test_mixed_worker_paths_preserve_file_identity_through_archive(
             assert moved == storage.archived_deep_path(archived, saved)
             ordinary.local().rename(archived.local())
             try:
-                assert available(archived, Directory(moved)) == Directory(moved)
+                assert storage.require_worker_path(Directory(moved), archived) == Directory(
+                    supplied.name
+                )
                 assert Directory(moved).local().read_text() == (
                     "verbatim" if supplied == literal else "ordinary"
                 )
