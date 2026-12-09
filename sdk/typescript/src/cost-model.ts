@@ -265,6 +265,17 @@ export function formatScanCost(cost: Readonly<ScanCost>): string {
   return formatScanCosts([cost]);
 }
 
+export function sumScanCostRanges(costs: readonly Readonly<ScanCost>[]) {
+  let min = 0;
+  let max: number | null = 0;
+  for (const cost of costs) {
+    const range = cost.estimatedUsdRange;
+    min += range?.min ?? cost.estimatedUsd;
+    max = max === null || range?.max == null ? null : max + range.max;
+  }
+  return { context: "unknown" as const, min, max };
+}
+
 export function formatScanCosts(costs: readonly Readonly<ScanCost>[]): string {
   const cacheWrites = costs.some(
     (cost) => cost.cacheWriteInputTokensReported === false,
@@ -278,13 +289,7 @@ export function formatScanCosts(costs: readonly Readonly<ScanCost>[]): string {
       : "legacy estimate, context unknown";
     return `${formatUsd(baseline)} (${label}${cacheWrites})`;
   }
-  const minimum = costs.reduce(
-    (sum, cost) => sum + cost.estimatedUsdRange!.min,
-    0,
-  );
-  const maximum = costs.some((cost) => cost.estimatedUsdRange!.max === null)
-    ? null
-    : costs.reduce((sum, cost) => sum + cost.estimatedUsdRange!.max!, 0);
+  const { min: minimum, max: maximum } = sumScanCostRanges(costs);
   if (maximum === null) {
     return `at least ${formatUsd(minimum)} (standard, upper estimate unavailable${cacheWrites})`;
   }

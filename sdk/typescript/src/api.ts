@@ -126,7 +126,11 @@ import {
   type ScanPricingContext,
   type ScanTokenUsage,
 } from "./cost-model.js";
-import { measuredScanCost, combineMeasurements } from "./scan-measurement.js";
+import {
+  addScanCosts,
+  measuredScanCost,
+  combineMeasurements,
+} from "./scan-measurement.js";
 import { ScanProgressTracker, type DeepScanProgress } from "./scan-progress.js";
 import { findScanSession } from "./scan-logs.js";
 import {
@@ -2143,11 +2147,9 @@ export class CodexSecurity {
           onMeasurement: (measurement) => {
             stageMeasurements.set(measurementId, measurement);
             if (this.#operationTelemetry !== null)
-              this.#operationTelemetry.measurement = combineMeasurements(
-                [...stageMeasurements.values()],
-                model.model,
-                pricingContext,
-              );
+              this.#operationTelemetry.measurement = combineMeasurements([
+                ...stageMeasurements.values(),
+              ]);
           },
           onCost:
             options.onCost === undefined && options.maxCostUsd === undefined
@@ -6883,36 +6885,6 @@ function validateScanCostLimit(
   throw new CodexSecurityError(
     `A scan cost limit is not available for the configured model: ${model}${location}.${detail}`,
   );
-}
-
-function addScanCosts(
-  previous: Readonly<ScanCost> | null,
-  current: Readonly<ScanCost>,
-): ScanCost {
-  if (previous === null) return { ...current };
-  const { estimatedUsdRange: currentRange, ...currentCost } = current;
-  const previousRange = previous.estimatedUsdRange!;
-  return {
-    ...currentCost,
-    inputTokens: previous.inputTokens + current.inputTokens,
-    cachedInputTokens: previous.cachedInputTokens + current.cachedInputTokens,
-    cacheWriteInputTokens:
-      previous.cacheWriteInputTokens + current.cacheWriteInputTokens,
-    outputTokens: previous.outputTokens + current.outputTokens,
-    estimatedUsd: previous.estimatedUsd + current.estimatedUsd,
-    ...(previous.cacheWriteInputTokensReported === false ||
-    current.cacheWriteInputTokensReported === false
-      ? { cacheWriteInputTokensReported: false }
-      : {}),
-    estimatedUsdRange: {
-      context: "unknown" as const,
-      min: previousRange.min + currentRange!.min,
-      max:
-        previousRange.max === null || currentRange!.max === null
-          ? null
-          : previousRange.max + currentRange!.max,
-    },
-  };
 }
 
 async function requireScanArtifacts(
