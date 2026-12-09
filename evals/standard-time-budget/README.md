@@ -21,7 +21,14 @@ pnpm --dir sdk/typescript run build:plugin
 node --experimental-strip-types evals/standard-time-budget/run.mts
 ```
 
-Rebuild the bundle after a plugin change. For a harness-only check, run the [deterministic tests](#interpretation-and-checks) after the builds and omit the model command. To choose the model, pair count, or allowance, pass a configuration file:
+Optionally add `"reasoningEffort": "high"` to the configuration. Both arms
+use the same effort, defaulting to `xhigh`. The experiment and each attempt
+record the setting requested from Codex. They cannot confirm which setting
+the provider applied. To compare effort, vary only this field between runs
+and compare the same arm across runs. Randomize run order and include failed
+attempts when comparing usage and coverage.
+
+Rebuild the bundle after a plugin change. For a harness-only check, run the [deterministic tests](#interpretation-and-checks) after the builds and omit the model command. To choose the model, reasoning effort, pair count, or allowance, pass a configuration file:
 
 ```sh
 node --experimental-strip-types evals/standard-time-budget/run.mts /path/to/experiment.json
@@ -32,18 +39,61 @@ minutes are accepted. Production deadline validation runs before either arm
 starts. Ctrl+C saves the interrupted attempt, stops future arms, and waits for
 child processes before cleaning temporary state.
 
+## Compare resource use at fixed prices
+
+To separate changes in token use from changes in billing, reprice a saved
+`runs.json` with one reference rate card for both arms. Save the reference
+rates in a local `prices.json`. Pass the saved `experiment.json` as the
+last argument to check both arms against the planned number of pairs.
+A missing result leaves totals unknown. Without the plan, the output
+labels totals as covering recorded attempts only. This example uses
+synthetic values.
+
+```json
+{
+  "usdPerMillion": { "input": 2, "cachedInput": 1, "output": 4 },
+  "chargedUsd": { "pair-1-baseline": 0, "pair-1-time-aware": 0.12 }
+}
+```
+
+```sh
+node --experimental-strip-types evals/standard-time-budget/compare-costs.mts path/to/runs.json prices.json path/to/experiment.json
+```
+
+Use the same rates for every experiment you compare. The input rate covers
+all input except cache reads, including cache writes. Reasoning tokens are
+already part of output. This is a resource comparison at fixed rates,
+independent of service tiers and context pricing.
+
+For actual charges, optionally supply one reconciled USD amount per attempt
+using the attempt directory name from that experiment. Include worker costs
+once. Omit unavailable amounts or use `null`. Keep billing files private.
+Both columns include failures. Each reports a known subtotal, a count of
+incomplete attempts and a null total when any value is missing. Partial usage
+contributes only to the fixed-price subtotal.
+Check attempt counts before comparing interrupted runs.
+Older reports can omit worker usage without indicating the gap. Verify
+coverage before using those totals.
+
 ## Fixture and isolation
 
 The synthetic application covers tenant authorization, SQL injection, file
-traversal, reflected HTML, and server-side request forgery (SSRF). Each case
-has a safe control. The SSRF pair checks whether a tenant can choose the
+traversal, reflected HTML, open redirects, and server-side request forgery
+(SSRF). Each case has a safe control.
+
+The SSRF pair checks whether a tenant can choose the
 destination of a server-side status request. The billing route accepts only
 the two approved URLs. Both routes return the status of the first response,
 including redirects. The statement-download routes both confine file paths,
 but only one derives the tenant directory from the session. The grant routes
 both verify a signed tenant grant. One consumes the first submitted element
-and the other uses the verified element. The model receives source and
-deployment context. The evaluator holds the gold labels and locations.
+and the other uses the verified element.
+
+The account continuation route checks for a leading slash, so
+`/account/continue?next=//outside.example.test`
+redirects a signed-in browser to another host. The billing continuation route
+accepts only `/billing/search` and `/billing/preview`. The model receives source
+and deployment context. The evaluator holds the gold labels and locations.
 
 Each arm runs in an opaque temporary directory outside the artifact tree; pair
 and variant labels appear only in evaluator reports and archives. After the
@@ -99,12 +149,34 @@ Open `evals/standard-time-budget/reports/run-*/summary.json` for the paired comp
 - `pair-<number>-<variant>/prompt.txt`: the actual first dispatched scan prompt.
 - Per-arm `scan/`, `result.json`, and `report.json`: canonical scan artifacts,
   semantic output, grading, usage, elapsed time, and exact failure text.
+  Check each arm’s `pairsNeedingAdjudication` in `summary.json` before comparing
+  recall. For each listed pair, open `pair-<number>-<variant>/report.json`
+  to see why the grader flagged it. A report can match every expected case
+  and still need review. Record manual decisions separately from raw grades.
 - `runs.json` and `summary.json`: all attempts and the paired comparison.
+  Check `progress.plannedPairs` and `progress.missingResults` in `summary.json`
+  before comparing arms. The runner writes an initial summary before the first
+  scan and updates it after each result. An attempt without a result may still be running,
+  may have been interrupted, or may never have started. A recorded failure
+  counts as a result. The scores cover only recorded attempts.
+
+Each arm’s `usage.known_tokens` adds measured input and output across all
+attempts, including failed runs and partial worker measurements. Cached input
+counts once. A zero means measured zero. A null means no readings.
+If any input or output is missing, `usage.total_tokens` stays null.
+Paired comparisons use complete token totals only.
 
 Elapsed time is monotonic and includes SDK setup, investigation, finalization,
 scan archival, cleanup, and grading, but not subsequent evaluator JSON writing.
 A canonical scan that misses a bug still completed successfully. The runner
 exits nonzero for execution failures, not low recall.
+
+Each attempt in `runs.json` and `report.json` lists the Codex `sessions`
+observed before success or failure. Check each session’s CLI version and
+per-turn model and reasoning effort against the requested settings. Delegated
+workers can use different settings. A null field or an empty list means no
+value was observed. Session events describe the local runtime and cannot
+verify which settings the provider applied.
 
 Automatic recall uses a finite set of accepted CWEs and source locations for
 each case. A `root_control` or `sink` location needs authentic source evidence.
@@ -127,9 +199,12 @@ false-positive labels. Free-text location roles can flag benign context
 citations. Preserve raw scores and record adjudication separately: source
 matching is a heuristic, not independent exploit validation.
 
-Each attempt's top-level `usage` includes delegated
-workers, even when completion or grading fails. Missing usage stays unknown,
-cached input is a subset of input tokens, and no dollar cost is inferred.
+Each attempt records the latest cumulative `usage`, including delegated workers,
+even when completion or grading fails. Complete measurements expose token counts
+directly. If coverage becomes `partial` or `unavailable`, `usage.coverage` and
+`usage.missingThreadCount` describe the gap. `usage.knownUsage` holds the measured
+subtotal or `null`. The summary leaves affected totals unknown. Cached input is
+a subset of input tokens, and no dollar cost is inferred.
 
 ## Interpretation and checks
 
@@ -196,6 +271,9 @@ JS
 - Give duplicate reports the same adjudicated issue ID across both arms. Use
   a known ID only for a verified match to that case. Use separate IDs for new
   confirmations and false positives. Record minutes spent on each report.
+  Include every report a reviewer spent time on, even after the deadline.
+  Set the blind review window to cover the last such report. Pass the
+  original visibility times to the scorer so only on-time issues earn credit.
   No reports means an empty reviews array.
 - Recall counts known in-scope cases visible by the inclusive deadline. Precision
   counts distinct confirmed issues among distinct delivered issues. Each pair

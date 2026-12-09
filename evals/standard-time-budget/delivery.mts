@@ -29,7 +29,8 @@ function measurement(value: number) {
 }
 
 function identifier(value: string) {
-  if (!value.trim()) throw new Error("Expected a nonempty identifier");
+  if (!value || value !== value.trim())
+    throw new Error("Expected a nonempty, trimmed identifier");
   return value;
 }
 
@@ -163,6 +164,20 @@ export function summarizeDelivery(pairs: DeliveryPair[], deadlineMs: number) {
     seen.add(key);
     return scorePair(pair, deadlineMs);
   });
+  const criticalMisses = [];
+  const losses = [];
+  for (const { pair, baseline, candidate } of scores) {
+    const { repository, revision, pairId } = pair;
+    for (const { issueId, severity } of pair.known) {
+      const baselineMissed = !baseline.delivered.has(issueId);
+      const candidateMissed = !candidate.delivered.has(issueId);
+      if (!baselineMissed && !candidateMissed) continue;
+      const id = { repository, revision, pairId, issueId };
+      if (severity === "critical")
+        criticalMisses.push({ ...id, baselineMissed, candidateMissed });
+      if (!baselineMissed && candidateMissed) losses.push({ ...id, severity });
+    }
+  }
   const summarize = (group: Score[]) => ({
     pairs: group.length,
     baseline: summarizeArm(group, "baseline"),
@@ -177,38 +192,7 @@ export function summarizeDelivery(pairs: DeliveryPair[], deadlineMs: number) {
         ([repo, group]) => [repo, summarize(group)] as const,
       ),
     ),
-    criticalMisses: scores.flatMap(({ pair, baseline, candidate }) =>
-      pair.known.flatMap(({ issueId, severity }) => {
-        if (severity !== "critical") return [];
-        const baselineMissed = !baseline.delivered.has(issueId);
-        const candidateMissed = !candidate.delivered.has(issueId);
-        if (!baselineMissed && !candidateMissed) return [];
-        return [
-          {
-            repository: pair.repository,
-            revision: pair.revision,
-            pairId: pair.pairId,
-            issueId,
-            baselineMissed,
-            candidateMissed,
-          },
-        ];
-      }),
-    ),
-    losses: scores.flatMap(({ pair, baseline, candidate }) =>
-      pair.known
-        .filter(
-          ({ issueId }) =>
-            baseline.delivered.has(issueId) &&
-            !candidate.delivered.has(issueId),
-        )
-        .map((issue) => ({
-          repository: pair.repository,
-          revision: pair.revision,
-          pairId: pair.pairId,
-          issueId: issue.issueId,
-          severity: issue.severity,
-        })),
-    ),
+    criticalMisses,
+    losses,
   };
 }
