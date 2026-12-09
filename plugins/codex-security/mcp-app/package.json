@@ -14,7 +14,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
-    "@openai/codex-sdk": "0.174.0",
+    "@openai/codex-sdk": "0.175.0",
     "ajv": "8.20.0",
     "fzstd": "0.1.1",
     "saxes": "6.0.0",
@@ -24,7 +24,7 @@
     "yauzl": "3.4.0"
   },
   "devDependencies": {
-    "@types/node": "^26.6.6",
+    "@types/node": "^26.6.11",
     "@types/yauzl": "3.4.0",
     "esbuild": "^0.28.2",
     "prettier": "3.10.1",

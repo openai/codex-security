@@ -303,7 +303,7 @@ test.each(["csv", "json"] as const)(
       scope: { runtimeStatus: "imported" },
       extensions: { import: { format, sourceRef, findingCount: 2 } },
     });
-    expect(review).toEqual({ excludedPaths: [] });
+    expect(review).toEqual({ excludedPaths: [], deferredCount: 0 });
     const artifacts = manifest.scan.artifacts.map((a) => a.path);
     expect(artifacts).not.toContain("coverage.json");
     expect(artifacts.filter((p) => p === sourceRef)).toHaveLength(1);
@@ -409,7 +409,7 @@ test("an empty import claims no analyzed surface and requires its unchanged seal
     extensions: { import: { sourceRef, findingCount: 0 } },
   });
   expect(findings.findings).toEqual([]);
-  expect(review).toEqual({ excludedPaths: [] });
+  expect(review).toEqual({ excludedPaths: [], deferredCount: 0 });
   expect(storedScans(context)).toMatchObject([
     { status: "complete", occurrence_count: 0 },
   ]);
