@@ -75,7 +75,13 @@ once. Omit unavailable amounts or use `null`. Keep billing files private.
 Both columns include failures. Each reports a known subtotal, a count of
 incomplete attempts and a null total when any value is missing. Partial usage
 contributes only to the fixed-price subtotal.
-Check attempt counts before comparing interrupted runs.
+Each `chargedUsd` entry must match a record in `runs.json`.
+If a scan incurred a charge before it could save its result, verify the
+amount against that experiment and include it separately in `prices.json`,
+for example `"chargesWithoutResultUsd": { "pair-2-baseline": 0.25 }`.
+These amounts count only toward the actual charge subtotal. They require
+a planned attempt with no saved result.
+
 Older reports can omit worker usage without indicating the gap. Verify
 coverage before using those totals.
 

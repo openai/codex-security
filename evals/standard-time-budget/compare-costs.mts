@@ -14,6 +14,7 @@ interface Prices {
     cacheWrite?: number;
     output: number;
   };
+  chargesWithoutResultUsd?: Record<string, number>;
   chargedUsd?: Record<string, number | null>;
 }
 
@@ -78,9 +79,10 @@ function observedPrice(usage: unknown, rates: Prices["usdPerMillion"]) {
 function summarize(
   amounts: { usd: number | null; incomplete: boolean }[],
   missingResults: number,
+  extraCharges: number[] = [],
 ) {
   const values = amounts.map(({ usd }) => usd);
-  const known = values.filter((value) => value !== null);
+  const known = values.filter((value) => value !== null).concat(extraCharges);
   const knownUsd = known.length
     ? dollars(known.reduce((sum, value) => sum + value, 0))
     : null;
@@ -91,7 +93,7 @@ function summarize(
 
 export function compareCosts(
   attempts: Attempt[],
-  { usdPerMillion, chargedUsd = {} }: Prices,
+  { usdPerMillion, chargedUsd = {}, chargesWithoutResultUsd = {} }: Prices,
   experiment?: { pairs: number },
 ) {
   if (
@@ -126,6 +128,21 @@ export function compareCosts(
   for (const key of Object.keys(chargedUsd)) {
     if (!keys.has(key)) throw new Error(`Unmatched charge: ${key}`);
   }
+  // A charge can outlive an interrupted run. Keep it in the subtotal,
+  // but leave the missing result in the count of incomplete attempts.
+  const extra: Record<Variant, number[]> = { baseline: [], "time-aware": [] };
+  for (const [key, value] of Object.entries(chargesWithoutResultUsd)) {
+    const match = /^pair-([1-9]\d*)-(baseline|time-aware)$/.exec(key);
+    if (
+      !experiment ||
+      !match ||
+      Number(match[1]) > experiment.pairs ||
+      keys.has(key)
+    ) {
+      throw new Error(`Unmatched charge: ${key}`);
+    }
+    extra[match[2] as Variant].push(dollars(value));
+  }
   function arm(variant: Variant) {
     const runs = attempts.filter((record) => record.variant === variant);
     // Each pair has at most one record per arm, including failed attempts.
@@ -148,6 +165,7 @@ export function compareCosts(
           };
         }),
         missingResults ?? 0,
+        extra[variant],
       ),
     };
   }
