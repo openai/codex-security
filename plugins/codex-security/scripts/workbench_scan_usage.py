@@ -175,7 +175,11 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     ):
         warnings = set(usage.get("warnings", []))
         warnings.discard(cost_warning)
-        if usage["totalTokens"] > cost["inputTokens"] + cost["outputTokens"]:
+        priced_tokens = cost["inputTokens"] + cost["outputTokens"]
+        # A late cache breakdown can change the price without adding tokens.
+        if usage["totalTokens"] > priced_tokens or (
+            usage["totalTokens"] == priced_tokens and not _cost_matches_usage(cost, usage)
+        ):
             warnings.add(cost_warning)
         if warnings != set(usage.get("warnings", [])):
             updated = {**usage}
