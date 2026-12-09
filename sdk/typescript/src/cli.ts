@@ -159,6 +159,7 @@ import {
   type ExternalPublicationProgress,
   type ExternalPublicationResult,
 } from "./external-findings-publish.js";
+import { withScannerInput } from "./scanner-import.js";
 import { detectScannerProvider } from "./scanner-detection.js";
 import {
   resolveScannerDefaults,
@@ -4685,10 +4686,13 @@ export async function main(
                 );
               }
             };
-            const cloudDependencies = {
+            const readerDependencies = {
               environment: dependencies.environment,
-              fetch: dependencies.cloudFetch,
               signal: controller.signal,
+            };
+            const cloudDependencies = {
+              ...readerDependencies,
+              fetch: dependencies.cloudFetch,
               onProgress,
             };
             let prepared: PreparedExternalPublication;
@@ -4729,66 +4733,63 @@ export async function main(
                     : "Provide a report file or use --import-id.",
                 );
               const report = resolveInputPath(args.file, directory);
-              options.provider ??= await detectScannerProvider(
-                report,
-                controller.signal,
-              );
-              const repository = await resolveRepository();
-              options.repository = repository;
-
-              const defaults = await resolveScannerDefaults(
-                {
-                  file: report,
-                  checkout: local ? repository : directory,
-                  provider: options.provider,
-                  sourceKey: options.sourceKey,
-                  sourceRepositoryUrl: options.sourceRepositoryUrl,
-                  trivyScanRoot: options.trivyScanRoot,
-                  rememberSource: options.rememberSource,
-                },
-                {
-                  environment: dependencies.environment,
-                  signal: controller.signal,
-                },
-              );
-              options.sourceKey = defaults.sourceKey;
-              options.sourceRepositoryUrl = defaults.sourceRepositoryUrl;
-              options.trivyScanRoot = defaults.trivyScanRoot;
-              remember = defaults.remember;
-              if (!options.sourceKey)
-                throw new CodexSecurityError(
-                  "Pass --source-key for this report.",
+              reviewKey = report;
+              const prepare = async (sourcePath: string | null) => {
+                if (sourcePath) reviewKey = sourcePath;
+                options.provider ??= await detectScannerProvider(
+                  report,
+                  controller.signal,
                 );
+                const repository = await resolveRepository();
+                options.repository = repository;
 
-              let inspectorProjectMap: Map<string, string> | undefined;
-              if (inspectorProjectArn !== undefined) {
-                if (options.provider !== "inspector")
-                  throw new CodexSecurityError(
-                    "--inspector-project-arn requires --provider inspector.",
+                const { remember: rememberKey, ...source } =
+                  await resolveScannerDefaults(
+                    {
+                      ...options,
+                      file: report,
+                      sourcePath,
+                      checkout: local ? repository : directory,
+                      provider: options.provider,
+                    },
+                    readerDependencies,
                   );
-                const url = validateInspectorProjectMapping(
-                  inspectorProjectArn,
-                  options.sourceRepositoryUrl,
-                );
-                inspectorProjectMap = new Map([[inspectorProjectArn, url]]);
-              }
-              const publicationOptions = {
-                sourceRepositoryUrl: options.sourceRepositoryUrl,
-                trivyScanRoot: options.trivyScanRoot,
-                provider: options.provider,
-                sourceKey: options.sourceKey,
-                repository,
-                inspectorProjectMap,
-              };
-              if (local) {
-                const prepared = await (
-                  dependencies.prepareLocalExternalImport ??
-                  prepareLocalExternalImport
-                )(report, publicationOptions, {
-                  environment: dependencies.environment,
-                  signal: controller.signal,
+                options.sourceKey = source.sourceKey;
+                remember = rememberKey;
+
+                let inspectorProjectMap: Map<string, string> | undefined;
+                if (inspectorProjectArn !== undefined) {
+                  if (options.provider !== "inspector")
+                    throw new CodexSecurityError(
+                      "--inspector-project-arn requires --provider inspector.",
+                    );
+                  const url = validateInspectorProjectMapping(
+                    inspectorProjectArn,
+                    source.sourceRepositoryUrl,
+                  );
+                  inspectorProjectMap = new Map([[inspectorProjectArn, url]]);
+                }
+                const publicationOptions = {
+                  ...source,
+                  provider: options.provider,
+                  repository,
+                  inspectorProjectMap,
+                };
+                if (local) {
+                  return (
+                    dependencies.prepareLocalExternalImport ??
+                    prepareLocalExternalImport
+                  )(report, publicationOptions, readerDependencies);
+                }
+                return prepareExternalPublication(report, publicationOptions, {
+                  ...cloudDependencies,
+                  sourceCheckout:
+                    options.provider === "crowdstrike" ? directory : undefined,
                 });
-                const { preview } = prepared;
+              };
+              const preparedFile = await withScannerInput(report, prepare);
+              if ("import" in preparedFile) {
+                const { preview } = preparedFile;
                 const showPreview = () => {
                   showScannerReport(preview);
                   writeDiagnostic(
@@ -4816,28 +4817,19 @@ export async function main(
                   if (humanSummary) renderedOutput = "No findings stored.\n";
                   return { imported: false, preview };
                 }
-                const result = await prepared.import();
+                const result = await preparedFile.import();
                 if (result.importId && !result.excluded.length)
                   await saveSource();
                 if (result.excluded.length > 0) exitCode = 1;
                 const summary =
                   disposition === "empty"
                     ? "The report contains no findings. Nothing was stored.\n"
-                    : `Local import complete.\nLocation: Local only\nRepository: ${diagnosticValue(preview.repository)}\nSource: ${preview.source.provider} / ${diagnosticValue(preview.source.source_key)}\n${result.importId ? `Import ID: ${diagnosticValue(result.importId)}\n` : ""}Created: ${result.counts.created}  Updated: ${result.counts.updated}  Unchanged: ${result.counts.unchanged}  Excluded: ${result.excluded.length}\nImported evidence remains not assessed by Codex.\n${importedFindingsCommand(preview.repository)}\n${result.importId ? `From this checkout, preview an upload: cs findings upload --import-id ${quoteCliPath(result.importId)} --dry-run\n` : ""}`;
+                    : `Saved locally in ${diagnosticValue(preview.repository)}\nSource: ${preview.source.provider} / ${diagnosticValue(preview.source.source_key)}\n${result.importId ? `Import ID: ${diagnosticValue(result.importId)}\n` : ""}Created: ${result.counts.created}  Updated: ${result.counts.updated}  Unchanged: ${result.counts.unchanged}  Excluded: ${result.excluded.length}\nThese findings are not assessed by Codex.\n${importedFindingsCommand(preview.repository)}\n${result.importId ? `From this checkout, preview an upload: cs findings upload --import-id ${quoteCliPath(result.importId)} --dry-run\n` : ""}`;
                 if (humanSummary) renderedOutput = summary;
                 else if (!structured) writeDiagnostic(summary);
                 return { ...result };
               }
-              prepared = await prepareExternalPublication(
-                report,
-                publicationOptions,
-                {
-                  ...cloudDependencies,
-                  sourceCheckout:
-                    options.provider === "crowdstrike" ? directory : undefined,
-                },
-              );
-              reviewKey = report;
+              prepared = preparedFile;
               evidenceLabel = `Evidence file: ${diagnosticValue(report)}`;
             }
             const { preview } = prepared;
