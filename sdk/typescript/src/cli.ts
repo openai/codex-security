@@ -9704,10 +9704,17 @@ async function* workbenchFindings(
 ): AsyncGenerator<Finding & { scanId?: string }> {
   let offset: number | undefined;
   do {
-    const response = await dependencies.runWorkbench([
-      ...arguments_,
-      ...(offset === undefined ? [] : ["--offset", String(offset)]),
-    ]);
+    // Global ordering depends on live triage, so resolve IDs in one snapshot.
+    // External plugins can still return a next offset.
+    const response = await dependencies.runWorkbench(
+      [
+        ...arguments_,
+        ...(offset === undefined ? [] : ["--offset", String(offset)]),
+      ],
+      arguments_[0] === "list-global-findings" && offset === undefined
+        ? "finding-pages"
+        : undefined,
+    );
     const page = (response["findingsPage"] ?? response) as {
       findings?: (Finding & { scanId?: string })[];
       nextOffset?: unknown;

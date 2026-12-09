@@ -391,3 +391,52 @@ test("patch rechecks files against the workbench's identity and digest before st
   await rm(findingsPath);
   await reject("findings.json");
 });
+
+test("patch finds a saved ID when another finding closes between pages", async () => {
+  const fixture = await savedEvidence();
+  const { workbench } = fixture;
+  await workbench([
+    "set-finding-triage",
+    "--occurrence-id",
+    fixture.canonical.findings[1]!.occurrenceId,
+    "--status",
+    "open",
+  ]);
+  const page = await workbench(["list-global-findings", "--status", "open"]);
+  const [first, second] = page["findings"] as { occurrenceId: string }[];
+  const cli = createCliTest(main);
+  const received: string[] = [];
+  const current = dependencies({
+    environment: { CODEX_SECURITY_STATE_DIR: join(fixture.root, "state") },
+    onWorkbench: async (args, input) => {
+      if (args[0] !== "list-global-findings") return workbench(args, input);
+      const result = await workbench([...args, "--limit", "1"], input);
+      if (!args.includes("--offset")) {
+        await workbench([
+          "set-finding-triage",
+          "--occurrence-id",
+          first!.occurrenceId,
+          "--status",
+          "closed",
+          "--close-reason",
+          "false_positive",
+          "--note",
+          "Reviewed the first finding.",
+        ]);
+      }
+      return result;
+    },
+    onRepositoryCommand: runRepositoryCommand,
+    onCodex: async (_args, output) => {
+      await writeFile(join(fixture.repository, "src", "extract.py"), "fixed");
+      received.push(completePatch(output).occurrenceId);
+      return 0;
+    },
+  });
+  delete current.readSavedFindings;
+  expect(
+    await cli.runCli(["patch", second!.occurrenceId, "--json"], current),
+    cli.stderr.text(),
+  ).toBe(0);
+  expect(received).toEqual([second!.occurrenceId]);
+});
