@@ -910,17 +910,17 @@ test("merges confirmed root causes with complete evidence and the highest severi
     ["a1", "a2", "b1", "b2", "c1"],
     ["u1", "u2", "c2"],
   ]);
-  expect(saved.findings[0].finding).toMatchObject({
-    occurrenceId: "b2",
-    severity: { level: "critical" },
-  });
-  expect(saved.deduplication.matches).toHaveLength(3);
   expect(saved.deduplication.matches[1].beforeOccurrenceIds).toEqual([
     "a1",
     "a2",
     "b1",
     "b2",
   ]);
+  expect(saved.findings[0].finding).toMatchObject({
+    occurrenceId: "b2",
+    severity: { level: "critical" },
+  });
+  expect(saved.deduplication.matches).toHaveLength(3);
   expect(saved.deduplication.uncertain).toEqual([]);
   expect(
     (await json(join(paths.outputDir, "component-1", "findings.json")))
