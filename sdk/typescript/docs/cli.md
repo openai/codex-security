@@ -1569,6 +1569,9 @@ For managed OpenAI models on Vertex AI, see [Google Cloud Vertex AI cost estimat
 The short/long-context range estimates usage at published rates. Other service
 tiers, account discounts, and ChatGPT subscription allowance are outside that
 estimate. Models without known prices have no estimate.
+The component dashboard marks the subtotal as partial if any component lacks
+a price or complete usage. If no component has an estimate, it shows
+`unavailable` once a measurement arrives or a component finishes.
 
 JSON, history, and bulk receipts include `cost.estimatedUsdRange` (`min`, `max`,
 and `context: "unknown"`). A null maximum means no upper estimate is available.

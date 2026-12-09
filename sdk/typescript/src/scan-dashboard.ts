@@ -1091,14 +1091,22 @@ export class ScanDashboard {
     const costs = this.#components.flatMap(({ dashboard }) =>
       dashboard.#cost === null ? [] : [dashboard.#cost],
     );
-    const partial = this.#components.some(
-      ({ dashboard }) => dashboard.#usageCoverage !== "complete",
-    );
-    const lines = [
-      (costs.length ? formatScanCosts(costs) : "waiting for usage") +
-        (partial ? " (partial)" : ""),
-      "component scans only",
-    ];
+    let summary: string;
+    if (costs.length) {
+      const partial = this.#components.some(
+        ({ dashboard }) =>
+          dashboard.#cost === null || dashboard.#usageCoverage !== "complete",
+      );
+      summary = formatScanCosts(costs) + (partial ? " (partial)" : "");
+    } else {
+      const waiting = this.#components.every(
+        ({ dashboard, receipt }) =>
+          dashboard.#usageCoverage === null &&
+          (receipt.status === "pending" || receipt.status === "started"),
+      );
+      summary = waiting ? "waiting for usage" : "unavailable";
+    }
+    const lines = [summary, "component scans only"];
     if (this.#options.maxTotalCostUsd !== undefined)
       lines.push(`${formatUsd(this.#options.maxTotalCostUsd)} total limit`);
     const perComponent = this.#components[0]?.receipt.maxCostUsd;
