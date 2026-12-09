@@ -775,7 +775,6 @@ async function runCampaign(
           ...(operationId === undefined ? {} : { operationId }),
           outputDir: scanDir,
           ...(threatModelPath === null ? {} : { threatModelPath }),
-          ...(cost === null ? {} : { cost }),
           ...(measurement === null ? {} : { measurement }),
           ...(savedUsage === undefined ? {} : { usage: savedUsage }),
           outcome: options.signal?.aborted ? "canceled" : status,
@@ -792,11 +791,10 @@ async function runCampaign(
         };
         // Partial estimates count against the budget but only describe measured work.
         if (
-          receipt.status === "failed" &&
-          receipt.measurement &&
-          receipt.measurement.coverage !== "complete"
+          cost &&
+          (receipt.measurement?.coverage ?? "complete") === "complete"
         )
-          delete receipt.cost;
+          receipt.cost = cost;
         const receiptLine = `${JSON.stringify(receipt)}\n`;
         receiptTail = receiptTail.then(() =>
           appendReceipt(ledger, receiptLine),

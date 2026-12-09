@@ -15,6 +15,7 @@ import { afterEach, describe, expect, spyOn, test, mock } from "bun:test";
 import { main } from "../src/cli.js";
 import { ScanCostLimitExceededError } from "../src/errors.js";
 import { runMultiscan } from "../src/multiscan.js";
+import { measurementFromUsage } from "../src/scan-measurement.js";
 import { DiffTarget } from "../src/targets.js";
 import { captureCodexTurn } from "./support/codex.js";
 import { TestClient, mockWorkbench } from "./support/api-client.js";
@@ -495,94 +496,61 @@ second,${source.path},${source.revision}
     });
   });
 
-  test.each([false, true])(
-    "retains usage for failed or canceled bulk attempts: canceled=%p",
-    async (cancel) => {
-      const { paths } = await repositoryFixture("synthetic-usage");
+  test.each([
+    ["unpriced failure", "failed", "synthetic-unpriced-model"],
+    ["cancellation", "canceled", "synthetic-unpriced-model"],
+    ["partial failure", "failed", "gpt-5.6-sol"],
+    ["budget stop", "failed", "gpt-5.6-sol"],
+    ["complete failure", "failed", "gpt-5.6-sol"],
+    ["partial success", "completed", "gpt-5.6-sol"],
+  ] as const)(
+    "keeps measured usage separate from bulk attempt totals: %s",
+    async (scenario, outcome, model) => {
+      const { paths } = await repositoryFixture("bulk-usage");
       const controller = new AbortController();
-      const measurement = {
-        coverage: "partial" as const,
-        cost: null,
-        observedAt: "2026-10-01T00:00:00.000Z",
-        threadCount: 1,
-        missingThreadCount: 1,
-        usage: {
-          input_tokens: 100,
-          cached_input_tokens: 0,
-          cache_write_input_tokens: 0,
-          output_tokens: 5,
-          reasoning_output_tokens: 0,
-          total_tokens: 105,
-        },
-      };
+      const measurement = measurementFromUsage(
+        { input_tokens: 100, output_tokens: 5, cache_write_input_tokens: 0 },
+        model,
+      );
+      const complete = scenario === "complete failure";
+      if (!complete) {
+        measurement.coverage = "partial";
+        measurement.missingThreadCount = 1;
+      }
       const run = runMultiscan(
         options(
           paths,
-          client(async (_repository, scanOptions = {}) => {
-            scanOptions.onMeasurement?.(measurement);
-            if (cancel) controller.abort(new Error("Synthetic cancellation"));
+          client(async (_repository, scan = {}) => {
+            scan.onMeasurement?.(measurement);
+            if (outcome === "completed")
+              return Object.assign(await completedScan(scan.outputDir!), {
+                cost: measurement.cost,
+              });
+            if (outcome === "canceled")
+              controller.abort(new Error("Synthetic cancellation"));
+            if (scenario === "budget stop")
+              throw new ScanCostLimitExceededError(
+                0.00001,
+                measurement.cost!,
+                scan.outputDir!,
+              );
             throw new Error("Synthetic execution failure");
           }),
           { maxAttempts: 1, signal: controller.signal },
         ),
       );
-      if (cancel) await expect(run).rejects.toThrow("Synthetic cancellation");
-      else expect(await run).toMatchObject({ completed: 0, failed: 1 });
-      expect(await results(join(paths.output, "results.jsonl"))).toMatchObject([
-        {
-          status: "failed",
-          outcome: cancel ? "canceled" : "failed",
-          measurement,
-        },
-      ]);
-    },
-  );
-
-  test.each(["failed", "over budget", "complete usage"])(
-    "keeps incomplete costs out of bulk attempt totals: %s",
-    async (scenario) => {
-      const { paths } = await repositoryFixture("bulk-cost");
-      const cost = {
-        model: "gpt-5.6-sol",
-        inputTokens: 100,
-        cachedInputTokens: 0,
-        cacheWriteInputTokens: 0,
-        outputTokens: 5,
-        estimatedUsd: 2,
-      };
-      const complete = scenario === "complete usage";
-      const summary = await runMultiscan(
-        options(
-          paths,
-          client(async (_repository, scan = {}) => {
-            scan.onMeasurement?.({
-              coverage: complete ? "complete" : "partial",
-              cost,
-              usage: {
-                input_tokens: 100,
-                cached_input_tokens: 0,
-                cache_write_input_tokens: 0,
-                output_tokens: 5,
-                reasoning_output_tokens: 0,
-                total_tokens: 105,
-              },
-              observedAt: "2026-10-01T00:00:00.000Z",
-              threadCount: 1,
-              missingThreadCount: complete ? 0 : 1,
-            });
-            if (scenario === "over budget")
-              throw new ScanCostLimitExceededError(1, cost, scan.outputDir!);
-            throw new Error("Synthetic failure");
-          }),
-          { maxAttempts: 1 },
-        ),
-      );
-      const [receipt] = await results(summary.resultsPath);
+      if (outcome === "canceled")
+        await expect(run).rejects.toThrow("Synthetic cancellation");
+      else await run;
+      const [receipt] = await results(join(paths.output, "results.jsonl"));
       expect(receipt).toMatchObject({
-        status: "failed",
-        measurement: { cost, coverage: complete ? "complete" : "partial" },
+        status: outcome === "completed" ? "completed" : "failed",
+        outcome,
       });
-      expect(receipt?.["cost"]).toEqual(complete ? cost : undefined);
+      expect(receipt?.["measurement"]).toEqual(measurement);
+      expect(receipt?.["cost"]).toEqual(
+        complete ? measurement.cost : undefined,
+      );
     },
   );
 
