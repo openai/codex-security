@@ -83,6 +83,7 @@ export interface ScanManifest {
       | "deep_repository";
     review?: {
       excludedPaths: string[];
+      deferredCount?: number;
       [k: string]: unknown;
     };
     reviewState?: {

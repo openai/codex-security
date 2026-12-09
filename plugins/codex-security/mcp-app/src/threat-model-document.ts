@@ -51,6 +51,9 @@ async function writeCurrentThreatModelDocument(
     const snapshotDigest =
       target?.snapshotDigest ??
       asRecord(context.targetContract?.target)?.requiredSnapshotDigest;
+    const { scope, excludePaths } = context;
+    const includePaths =
+      context.includePaths ?? (scope === undefined ? undefined : [scope]);
     const markdown = renderThreatModel({
       threatModel,
       provenance: {
@@ -62,9 +65,7 @@ async function writeCurrentThreatModelDocument(
           typeof snapshotDigest === "string" ? snapshotDigest : undefined,
         status: context.status ?? "running",
         provisional: context.status !== "complete",
-        ...(context.scope === undefined
-          ? {}
-          : { scanScope: { includePaths: [context.scope] } }),
+        scanScope: includePaths && { includePaths, excludePaths },
       },
     });
     await replaceArtifactText(destination, markdown);

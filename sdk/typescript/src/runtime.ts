@@ -20,6 +20,7 @@ import { resolveBundledCodexExecutable } from "./codex-sdk-environment.js";
 import {
   abortable,
   gitProtectionRoots,
+  nullIfMissingPath,
   pathAncestors,
   resolveTargetPath,
 } from "./targets.js";
@@ -711,16 +712,18 @@ async function hasSeparateAmbientLink(
   }
 }
 
-/** Native Codex defaults to file storage when the managed home has no setting. */
-async function credentialStore(home: string): Promise<unknown> {
+async function credentialHomeConfig(home: string): Promise<JsonObject> {
   const contents = await readFile(join(home, "config.toml"), "utf8").catch(
     nullIfMissingFileError,
   );
-  return contents === null
-    ? "file"
-    : (parse(contents, { integersAsBigInt: "asNeeded" })[
-        "cli_auth_credentials_store"
-      ] ?? "file");
+  return parse(contents ?? "", { integersAsBigInt: "asNeeded" }) as JsonObject;
+}
+
+/** Native Codex defaults to file storage when the managed home has no setting. */
+async function credentialStore(home: string): Promise<unknown> {
+  return (
+    (await credentialHomeConfig(home))["cli_auth_credentials_store"] ?? "file"
+  );
 }
 
 async function hasCredentialFile(home: string): Promise<boolean> {
@@ -932,25 +935,27 @@ export function requirePrivateCredentialFile(
   }
 }
 
-export async function preserveCodexSecurityPluginRegistration(
+export async function preserveCredentialHomeSettings(
   codexHome: string,
   config: JsonObject,
 ): Promise<JsonObject> {
-  let existing: unknown;
+  let existing: JsonObject;
   try {
-    existing = parse(await readFile(join(codexHome, "config.toml"), "utf8"));
+    existing = await credentialHomeConfig(codexHome);
   } catch (error) {
-    if (nodeErrorCode(error) === "ENOENT") return config;
     throw new PluginBootstrapError(
-      "Unable to read the existing Codex Security plugin registration.",
+      "Unable to read the existing Codex Security credential home configuration.",
       { cause: error },
     );
   }
 
-  const marketplaces = isRecord(existing)
-    ? existing["marketplaces"]
-    : undefined;
-  const plugins = isRecord(existing) ? existing["plugins"] : undefined;
+  // Workspace policy follows the login in this home. A scan's endpoint
+  // overrides belong to that scan and must stay out of the shared file.
+  const workspaceUrl = existing["chatgpt_base_url"];
+  if (workspaceUrl !== undefined)
+    config = { ...config, chatgpt_base_url: workspaceUrl };
+
+  const { marketplaces, plugins } = existing;
   const marketplace = isRecord(marketplaces)
     ? marketplaces[MARKETPLACE_NAME]
     : undefined;
@@ -1282,6 +1287,9 @@ export async function resolveScanOutputPath(
 ): Promise<string> {
   try {
     const requested = resolveInputPath(outputDirectory);
+    // Inspect links before collapsing a missing parent followed by "..".
+    if (requested.split(sep).includes(".."))
+      await nearestOutputParent(requested);
     const path = await resolveParentTraversal(requested, {
       allowMissing: true,
     });
@@ -1308,7 +1316,7 @@ export async function validateOutputDir(
       outputDirectory,
       validateTraversalLink,
     );
-    const metadata = await lstat(path).catch(nullIfMissingFileError);
+    const metadata = await lstat(path).catch(nullIfMissingPath);
     if (metadata !== null) {
       if (!metadata.isDirectory()) {
         throw new OutputDirectoryError(
@@ -1324,28 +1332,33 @@ export async function validateOutputDir(
       return canonical;
     }
 
-    for (const parent of pathAncestors(dirname(path))) {
-      try {
-        if ((await stat(parent)).isDirectory()) {
-          const canonical = resolve(
-            await realpath(parent),
-            relative(parent, path),
-          );
-          requireModelSafeOutputDir(canonical);
-          await requireSecureOutputAncestry(canonical);
-          return canonical;
-        }
-        break;
-      } catch (error) {
-        if (nodeErrorCode(error) !== "ENOENT") throw error;
-      }
-    }
-    throw new OutputDirectoryError(
-      `Unable to create scan output directory: ${path}`,
-    );
+    const parent = await nearestOutputParent(path);
+    const canonical = resolve(await realpath(parent), relative(parent, path));
+    requireModelSafeOutputDir(canonical);
+    await requireSecureOutputAncestry(canonical);
+    return canonical;
   } catch (error) {
     throw outputInspectionError(outputDirectory, error);
   }
+}
+
+async function nearestOutputParent(path: string) {
+  for (const parent of pathAncestors(dirname(path))) {
+    const entry = await lstat(parent).catch(nullIfMissingPath);
+    if (entry === null) continue;
+    const ancestor = entry.isSymbolicLink()
+      ? await stat(parent).catch(nullIfMissingPath)
+      : entry;
+    if (!ancestor?.isDirectory()) {
+      throw new OutputDirectoryError(
+        `Scan output parent is not a directory: ${parent}`,
+      );
+    }
+    return parent;
+  }
+  throw new OutputDirectoryError(
+    `Unable to create scan output directory: ${path}`,
+  );
 }
 
 function outputInspectionError(
@@ -1820,9 +1833,37 @@ export async function createIsolatedHome(
   }
 }
 
-export async function importAmbientAuth(
+async function importWorkspaceRoute(source: string, destination: string) {
+  const [ambient, managed] = await Promise.all([
+    credentialHomeConfig(source),
+    credentialHomeConfig(destination),
+  ]);
+  const url = ambient["chatgpt_base_url"];
+  if (managed["chatgpt_base_url"] === url) return;
+  if (url === undefined) delete managed["chatgpt_base_url"];
+  else managed["chatgpt_base_url"] = url;
+  await writeCodexConfig(join(destination, "config.toml"), managed);
+}
+
+export function importAmbientAuth(
   ambientHome: string,
   isolatedHome: string,
+): Promise<boolean> {
+  return copyAmbientAuth(ambientHome, isolatedHome);
+}
+
+/** @internal Call under the credential-home lock to publish the route and login together. */
+export function importManagedAmbientAuth(
+  ambientHome: string,
+  managedHome: string,
+): Promise<boolean> {
+  return copyAmbientAuth(ambientHome, managedHome, importWorkspaceRoute);
+}
+
+async function copyAmbientAuth(
+  ambientHome: string,
+  isolatedHome: string,
+  beforePublish?: typeof importWorkspaceRoute,
 ): Promise<boolean> {
   const source = join(expandHome(ambientHome), "auth.json");
   let metadata;
@@ -1850,6 +1891,7 @@ export async function importAmbientAuth(
   try {
     await copyFile(source, temporary, constants.COPYFILE_EXCL);
     await chmod(temporary, 0o600);
+    await beforePublish?.(dirname(source), isolatedHome);
     try {
       try {
         await link(temporary, destination);

@@ -39,27 +39,28 @@ export async function resolveWorkflowScan(
   return { scanId: workflow["scanId"], scanDir: workflow["scanDir"] };
 }
 
+export async function latestCompletedScanId(
+  dependencies: SavedScanDependencies,
+  missingMessage = "No completed saved scan was found for this repository.",
+): Promise<string> {
+  const { scans } = await dependencies.runWorkbench(
+    workbenchArgs("list-scans", {
+      repository: resolve(dependencies.currentDirectory()),
+      status: "complete",
+      limit: 1,
+    }),
+  );
+  const latest = Array.isArray(scans) ? scans[0] : undefined;
+  if (!isJsonObject(latest) || typeof latest["scanId"] !== "string")
+    throw new CodexSecurityError(missingMessage);
+  return latest["scanId"];
+}
+
 export async function resolveCompletedScan(
-  requestedId: string,
+  scanId: string,
   dependencies: SavedScanDependencies,
 ): Promise<SavedScan> {
-  let scanId = requestedId;
-  if (scanId === "latest") {
-    const history = await dependencies.runWorkbench(
-      workbenchArgs("list-scans", {
-        repository: resolve(dependencies.currentDirectory()),
-        status: "complete",
-      }),
-    );
-    const scans = history["scans"];
-    const latest = Array.isArray(scans) ? scans[0] : undefined;
-    if (!isJsonObject(latest) || typeof latest["scanId"] !== "string") {
-      throw new CodexSecurityError(
-        "No completed saved scan was found for this repository.",
-      );
-    }
-    scanId = latest["scanId"];
-  }
+  if (scanId === "latest") scanId = await latestCompletedScanId(dependencies);
   const context = await dependencies.runWorkbench(
     workbenchArgs("get-scan", { scanId, metadataOnly: true }),
   );

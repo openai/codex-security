@@ -46,3 +46,16 @@ def test_invalid_manifest_instruction_digests(digests) -> None:
     manifest["scan"]["producer"]["instructionDigests"] = digests
     with pytest.raises(FINALIZER.ContractError, match="producer.instructionDigests"):
         FINALIZER.validate_against_schema(manifest, root / "schemas" / "scan-manifest.schema.json")
+
+
+def test_schema_pattern_preserves_literals_and_partial_matches() -> None:
+    FINALIZER._validate_schema_node("prefix.$\n", {"pattern": r"\.[$]\n$"}, "value")
+
+
+@pytest.mark.parametrize(
+    ("pattern", "value"),
+    [(r"digest$|other", "digest\n"), (r"^artifacts/.+$", "artifacts/a\u2028b")],
+)
+def test_schema_pattern_line_terminators(pattern: str, value: str) -> None:
+    with pytest.raises(FINALIZER.ContractError, match="schema pattern"):
+        FINALIZER._validate_schema_node(value, {"pattern": pattern}, "value")

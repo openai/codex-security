@@ -21,6 +21,7 @@ from collections import deque
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from functools import cache
 from itertools import chain
 from pathlib import Path, PurePosixPath
 from typing import Any, NamedTuple, TextIO
@@ -40,6 +41,7 @@ from posix_scan_local_files import (
     descriptor_relative_writes_available as _descriptor_relative_writes_available,
 )
 from posix_scan_local_files import managed_fd, stage_write
+from report_projection import _has_identity_text
 from review_state import checkpoint_review_state, review_state, review_summary
 
 SCHEMA_VERSION = "1.0"
@@ -78,7 +80,7 @@ SARIF_SECURITY_SCORES = {
 }
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]*$")
 RFC3339_RE = re.compile(
-    r"^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.(?P<fraction>\d+))?(?:[Zz]|[+-]\d{2}:\d{2})$",
+    r"\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.(?P<fraction>\d+))?(?:[Zz]|[+-]\d{2}:[0-5]\d)",
     re.ASCII,
 )
 REMOTE_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
@@ -185,7 +187,7 @@ def threat_model_provenance(manifest: dict[str, Any]) -> dict[str, Any]:
     status = scan.get("status")
     if status == "completed" and not manifest_is_sealed(scan):
         status = "draft"
-    return {
+    provenance = {
         "source": "scan",
         "scanId": scan.get("id"),
         "target": target.get("displayName"),
@@ -195,6 +197,10 @@ def threat_model_provenance(manifest: dict[str, Any]) -> dict[str, Any]:
         "status": status,
         "provisional": status != "completed",
     }
+    if target.get("kind") == "git_diff" and target.get("baseRevision"):
+        provenance["baseRevision"] = target["baseRevision"]
+        provenance["revision"] = target.get("headRevision") or target.get("revision")
+    return provenance
 
 
 def _render_threat_model(model: dict[str, Any], provenance: dict[str, Any]) -> bytes:
@@ -204,35 +210,32 @@ def _render_threat_model(model: dict[str, Any], provenance: dict[str, Any]) -> b
         raise ContractError(f"threat model projection failed: {exc}") from exc
 
 
+def _sealed_artifact_paths(scan: dict[str, Any]) -> set[str]:
+    return {
+        _require_portable_relative_path(artifact["path"], "sealed artifact path")
+        for artifact in scan["artifacts"]
+    }
+
+
 def _read_saved_threat_model(
     scan_dir: Path, *, validate_seal: bool = True, schema_dir: Path | None = None
 ) -> tuple[dict[str, Any], bytes] | None:
     """Read canonical content first; old documents are a read-only compatibility path."""
     scan_dir = _require_scan_directory(scan_dir)
-    saved_provenance: dict[str, Any] | None = None
+    provenance: dict[str, Any] | None = None
     sealed_artifact_paths: set[str] | None = None
-    scan_manifest_path = scan_dir / "scan-manifest.json"
-    filename = (
-        "scan-manifest.json"
-        if scan_manifest_path.exists() or scan_manifest_path.is_symlink()
-        else "policy-draft.json"
-    )
-    manifest_path = scan_dir / filename
-    if manifest_path.exists() or manifest_path.is_symlink():
+    manifest_path = scan_dir / "scan-manifest.json"
+    is_scan = manifest_path.exists() or manifest_path.is_symlink()
+    if not is_scan:
+        manifest_path = scan_dir / "policy-draft.json"
+    if is_scan or manifest_path.exists() or manifest_path.is_symlink():
+        filename = manifest_path.name
         manifest = _read_scan_local_json(scan_dir, filename, filename)
-        scan = (
-            _require_dict(manifest, "scan", "manifest")
-            if filename == "scan-manifest.json"
-            else manifest
-        )
-        if validate_seal and filename == "scan-manifest.json" and manifest_is_sealed(scan):
+        scan = _require_dict(manifest, "scan", "manifest") if is_scan else manifest
+        if validate_seal and is_scan and manifest_is_sealed(scan):
             if "threatModel" not in scan:
                 _validate_manifest(manifest)
-                recorded_paths = {
-                    _require_portable_relative_path(artifact["path"], "sealed artifact path")
-                    for artifact in scan["artifacts"]
-                }
-                if recorded_paths.isdisjoint(_LEGACY_THREAT_MODEL_PATHS):
+                if _sealed_artifact_paths(scan).isdisjoint(_LEGACY_THREAT_MODEL_PATHS):
                     validate_against_schema(
                         manifest,
                         (schema_dir or Path(__file__).resolve().parent.parent / "schemas")
@@ -241,36 +244,32 @@ def _read_saved_threat_model(
                     return None
             manifest, _, _, _ = _read_sealed_scan(scan_dir, schema_dir, "threat model export")
             scan = manifest["scan"]
-            sealed_artifact_paths = {
-                _require_portable_relative_path(artifact["path"], "sealed artifact path")
-                for artifact in scan["artifacts"]
-            }
+            sealed_artifact_paths = _sealed_artifact_paths(scan)
         provenance = threat_model_provenance(manifest)
-        saved_provenance = provenance
         if "threatModel" in scan:
-            model = _require_dict(
-                scan,
-                "threatModel",
-                "manifest.scan" if filename == "scan-manifest.json" else "policy draft",
-            )
+            context = "manifest.scan" if is_scan else "policy draft"
+            model = _require_dict(scan, "threatModel", context)
             contents = _render_threat_model(model, provenance)
-            path = scan_dir / "threatmodel.md"
             current_path = None
             try:
                 descriptor = open_scan_local_file_descriptor(
                     scan_dir, "threatmodel.md", "Saved threat model"
                 )
                 with os.fdopen(descriptor, "rb") as handle:
-                    if handle.read() == contents:
-                        current_path = str(path)
+                    saved = handle.read()
+                matches = saved == contents
+                if not matches and "baseRevision" in provenance:
+                    # Older diff documents omitted the base and preferred revision over headRevision.
+                    legacy = provenance.copy()
+                    del legacy["baseRevision"]
+                    legacy["revision"] = scan["target"].get("revision") or provenance["revision"]
+                    matches = saved == _render_threat_model(model, legacy)
+                if matches:
+                    current_path = str(scan_dir / "threatmodel.md")
             except (ContractError, OSError):
                 # An unavailable projection does not invalidate the canonical model.
                 pass
-            return {
-                "threatModel": model,
-                "provenance": provenance,
-                "path": current_path,
-            }, contents
+            return {"threatModel": model, "provenance": provenance, "path": current_path}, contents
     for filename in _LEGACY_THREAT_MODEL_PATHS:
         if sealed_artifact_paths is not None and filename not in sealed_artifact_paths:
             continue
@@ -293,25 +292,28 @@ def _read_saved_threat_model(
         if body.strip():
             return {
                 "threatModel": {"format": "markdown", "content": body},
-                "provenance": saved_provenance
+                "provenance": provenance
                 or {"source": filename, "status": "unknown", "provisional": True},
                 "path": str(path),
             }, contents
     return None
 
 
-def describe_threat_model(scan_dir: Path, schema_dir: Path | None = None) -> dict[str, Any]:
+def _require_saved_threat_model(
+    scan_dir: Path, schema_dir: Path | None
+) -> tuple[dict[str, Any], bytes]:
     saved = _read_saved_threat_model(scan_dir, schema_dir=schema_dir)
     if saved is None:
         raise ContractError("No saved threat model is available for this result.")
-    return saved[0]
+    return saved
+
+
+def describe_threat_model(scan_dir: Path, schema_dir: Path | None = None) -> dict[str, Any]:
+    return _require_saved_threat_model(scan_dir, schema_dir)[0]
 
 
 def build_threat_model_export(scan_dir: Path, schema_dir: Path | None = None) -> bytes:
-    saved = _read_saved_threat_model(scan_dir, schema_dir=schema_dir)
-    if saved is None:
-        raise ContractError("No saved threat model is available for this result.")
-    return saved[1]
+    return _require_saved_threat_model(scan_dir, schema_dir)[1]
 
 
 def write_threat_model_projection_if_possible(
@@ -1043,11 +1045,9 @@ def _validate_date_time(value: str, context: str) -> None:
     if not RFC3339_RE.fullmatch(value):
         raise ContractError(f"{context}: expected an RFC 3339 timestamp")
     try:
-        parsed = parse_timestamp(value)
+        parse_timestamp(value)
     except ValueError as exc:
         raise ContractError(f"{context}: expected an RFC 3339 timestamp") from exc
-    if parsed.tzinfo is None:
-        raise ContractError(f"{context}: expected an RFC 3339 timestamp")
 
 
 def _validate_target(target: dict[str, Any]) -> None:
@@ -1978,6 +1978,12 @@ def _require_unique_artifact_path(artifact: Any, context: str, collision_keys: s
     return path
 
 
+def _require_terminal_status(scan: dict[str, Any], expected: str) -> None:
+    status = scan.get("status")
+    if status not in ("completed", "failed", "canceled", "interrupted"):
+        raise _required_field_error(status, "manifest.scan.status", expected)
+
+
 def _validate_manifest(manifest: dict[str, Any]) -> None:
     if manifest.get("documentType") != "codex-security.scan-manifest":
         raise ContractError("manifest.documentType: expected codex-security.scan-manifest")
@@ -1986,8 +1992,7 @@ def _validate_manifest(manifest: dict[str, Any]) -> None:
     scan = _require_dict(manifest, "scan", "manifest")
     for key in ("id", "startedAt", "completedAt"):
         _require_str(scan, key, "manifest.scan")
-    if scan.get("status") not in {"completed", "failed", "canceled", "interrupted"}:
-        raise ContractError("manifest.scan.status: expected a terminal scan outcome")
+    _require_terminal_status(scan, "a terminal scan outcome")
     if scan["status"] == "completed" and scan.get("complete") is False:
         raise ContractError("manifest.scan: cannot validate an incomplete scan as completed")
     producer = _require_dict(scan, "producer", "manifest.scan")
@@ -2107,6 +2112,14 @@ def _resolve_schema_reference(
     return target
 
 
+@cache
+def _schema_pattern(pattern: str) -> re.Pattern[str]:
+    # Match ECMAScript line terminators and end anchors outside escapes and character classes.
+    tokens = r"\\.|\[(?:\\.|[^\]\\])*\]|[.$]"
+    replacements = {".": r"[^\r\n\u2028\u2029]", "$": r"\Z"}
+    return re.compile(re.sub(tokens, lambda match: replacements.get(match[0], match[0]), pattern))
+
+
 def _matches_sealed_path_exclusion(value: str, one_of: Any) -> bool:
     # The empty alternative always matches, so a path must not match the second one.
     if not isinstance(one_of, list) or len(one_of) != 2 or one_of[0] != {}:
@@ -2118,7 +2131,7 @@ def _matches_sealed_path_exclusion(value: str, one_of: Any) -> bool:
         and excluded["$comment"] == "invalidSealedDeferredPath"
         and excluded["type"] == "string"
         and isinstance(excluded["pattern"], str)
-        and re.search(excluded["pattern"], value) is not None
+        and _schema_pattern(excluded["pattern"]).search(value) is not None
     )
 
 
@@ -2169,7 +2182,7 @@ def _validate_schema_node(
             raise ContractError(f"{context}: string is too short")
         if "maxLength" in schema and len(value) > schema["maxLength"]:
             raise ContractError(f"{context}: string is too long")
-        if "pattern" in schema and not re.search(schema["pattern"], value):
+        if "pattern" in schema and not _schema_pattern(schema["pattern"]).search(value):
             raise ContractError(f"{context}: string does not match schema pattern")
         if _matches_sealed_path_exclusion(value, schema.get("oneOf")):
             raise ContractError(f"{context}: string matches excluded schema pattern")
@@ -2223,11 +2236,11 @@ def _validate_schema_node(
             try:
                 _validate_schema_node(value, condition, context, root_schema)
             except ContractError:
-                pass
+                branch = schema.get("else")
             else:
-                then_schema = schema.get("then")
-                if isinstance(then_schema, dict):
-                    _validate_schema_node(value, then_schema, context, root_schema)
+                branch = schema.get("then")
+            if isinstance(branch, dict):
+                _validate_schema_node(value, branch, context, root_schema)
         for key in schema.get("required", []):
             if key not in value:
                 raise ContractError(
@@ -2458,21 +2471,18 @@ def _merged_code_evidence(finding: dict[str, Any]) -> list[dict[str, Any]]:
     return list(catalog.values())
 
 
+def _root_cause_sections(finding: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    for key in ("rootCause", "root_cause"):
+        if isinstance(section := finding.get(key), dict):
+            yield section
+
+
 def _finding_evidence_strength(finding: dict[str, Any]) -> int:
     evidence = _merged_code_evidence(finding)
-    seen_ids = {
-        item["id"] for item in evidence if isinstance(item.get("id"), str) and item["id"].strip()
-    }
-    seen_codes = {
-        item["code"]
-        for item in evidence
-        if isinstance(item.get("code"), str) and item["code"].strip()
-    }
+    seen_ids = {item["id"] for item in evidence}
+    seen_codes = {item["code"] for item in report_projection.code_evidence_rows(evidence)}
     strength = len(evidence)
-    for section_name in ("rootCause", "root_cause"):
-        section = finding.get(section_name)
-        if not isinstance(section, dict):
-            continue
+    for section in _root_cause_sections(finding):
         for item in report_projection.embedded_code_evidence(section):
             code = item["code"]
             if code in seen_codes:
@@ -2497,32 +2507,28 @@ def _sarif_locations(finding: dict[str, Any]) -> list[dict[str, Any]]:
         primary,
         *(location for location in finding["locations"] if location is not primary),
     ]
-    for evidence in _merged_code_evidence(finding):
-        path = evidence.get("path")
-        start_line = evidence.get("startLine")
-        if (
-            not isinstance(path, str)
-            or not isinstance(start_line, int)
-            or isinstance(start_line, bool)
-            or start_line < 1
-        ):
+    evidence_rows = _merged_code_evidence(finding)
+    for section in _root_cause_sections(finding):
+        evidence_rows.extend(report_projection.embedded_code_evidence(section))
+    for evidence in evidence_rows:
+        nested = evidence.get("location")
+        loc = nested if isinstance(nested, dict) and "path" not in evidence else evidence
+        start, end = loc.get("startLine"), loc.get("endLine")
+        if type(start) is not int or start < 1:
             continue
         try:
-            path = _require_safe_relative_path(path, "SARIF evidence location")
+            path = _require_safe_relative_path(loc.get("path"), "SARIF evidence location")
         except ContractError:
             continue
+        identity = evidence.get("id")
         locations.append(
             {
                 "path": path,
-                "startLine": start_line,
-                "endLine": (
-                    evidence["endLine"]
-                    if isinstance(evidence.get("endLine"), int)
-                    and not isinstance(evidence["endLine"], bool)
-                    and evidence["endLine"] >= start_line
-                    else start_line
-                ),
-                "role": f"evidence:{evidence['id']}",
+                "startLine": start,
+                "endLine": end if type(end) is int and end >= start else start,
+                "role": f"evidence:{identity}"
+                if isinstance(identity, str) and identity
+                else "evidence",
             }
         )
     unique: dict[tuple[str, int, int], dict[str, Any]] = {}
@@ -2592,9 +2598,8 @@ def _sarif_result(
         "occurrenceId": finding["occurrenceId"],
         "severity": finding["severity"]["level"],
     }
-    extensions = finding.get("extensions")
-    candidate_id = extensions.get("candidateId") if isinstance(extensions, dict) else None
-    if isinstance(candidate_id, str) and candidate_id:
+    explicit = report_projection.explicit_candidate_id_values(finding)
+    if candidate_id := next(filter(_has_identity_text, explicit), None):
         properties["candidateId"] = candidate_id
     partial_fingerprints = {
         "codexSecurity/v1": finding["fingerprints"]["primary"],
@@ -2615,7 +2620,11 @@ def _sarif_result(
 
 
 def build_sarif(
-    manifest: dict[str, Any], findings: dict[str, Any], source_root: Path | None = None
+    manifest: dict[str, Any],
+    findings: dict[str, Any],
+    source_root: Path | None = None,
+    *,
+    coverage_mode: str | None = None,
 ) -> dict[str, Any]:
     scan = manifest["scan"]
     target = scan["target"]
@@ -2636,21 +2645,27 @@ def build_sarif(
                 ],
             }
         },
-        "automationDetails": {"id": scan["id"]},
         "results": [
             _sarif_result(finding, rule_index[finding["ruleId"]], line_hash_cache)
             for finding in ordered_findings
         ],
         "properties": {
             "codexSecuritySchemaVersion": manifest["schemaVersion"],
+            # upload-sarif sets the workflow category only when automationDetails is absent.
+            "codexSecurityScanId": scan["id"],
             "codexSecurityTargetKind": target["kind"],
         },
     }
-    if target["kind"] == "git_revision" and target.get("remote") and target.get("revision"):
+    revision = None
+    if target["kind"] == "git_revision":
+        revision = target.get("revision")
+    elif target["kind"] == "git_diff" and coverage_mode in ("commit", "branch_diff"):
+        revision = target.get("headRevision")
+    if target.get("remote") and isinstance(revision, str) and revision:
         run["versionControlProvenance"] = [
             {
                 "repositoryUri": target["remote"],
-                "revisionId": target["revision"],
+                "revisionId": revision,
             }
         ]
     return {
@@ -2697,10 +2712,7 @@ def _supplementary_artifact_refs(scan: dict[str, Any], coverage: dict[str, Any])
 
 
 def _validate_sealed_coverage_receipts(scan: dict[str, Any], coverage: dict[str, Any]) -> None:
-    artifact_paths = {
-        _require_portable_relative_path(artifact["path"], "sealed artifact path")
-        for artifact in scan["artifacts"]
-    }
+    artifact_paths = _sealed_artifact_paths(scan)
     for ref, context in _supplementary_artifact_refs(scan, coverage).items():
         if ref not in artifact_paths:
             raise ContractError(f"{context} is missing from sealed artifacts: {ref}")
@@ -2797,9 +2809,11 @@ def build_sarif_projection(
         if not source_root_is_directory:
             raise ContractError("source root: expected an existing directory")
     manifest, findings, coverage, _ = _read_sealed_scan(scan_dir, schema_dir, "SARIF projection")
-    sarif = build_sarif(manifest, findings, source_root)
+    sarif = build_sarif(manifest, findings, source_root, coverage_mode=coverage["mode"])
     execution_successful = manifest["scan"]["status"] == "completed"
     messages = [item["reason"] for item in coverage["deferred"]]
+    if note := report_projection.deferred_review_note(manifest["scan"]):
+        messages.append(note)
     for warning in manifest["scan"].get("warnings", []):
         if warning not in messages:
             messages.append(warning)
@@ -2835,23 +2849,11 @@ def csv_cell(value: Any) -> Any:
     return value
 
 
-def _has_identity_text(value: Any) -> bool:
-    # Match JavaScript String.trim when selecting optional identity metadata.
-    return isinstance(value, str) and bool(
-        value.strip(
-            "\u0009\u000a\u000b\u000c\u000d\u0020\u00a0\u1680"
-            "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
-            "\u2028\u2029\u202f\u205f\u3000\ufeff"
-        )
-    )
-
-
 def _candidate_id_values(finding: dict[str, Any]) -> Iterator[Any]:
-    if isinstance(provenance := finding.get("provenance"), dict):
-        yield provenance.get("candidateId")
+    yield from report_projection.explicit_candidate_id_values(finding)
     if isinstance(extensions := finding.get("extensions"), dict):
-        for key in ("candidateId", "reportId", "ledgerRowId"):
-            yield extensions.get(key)
+        yield extensions.get("reportId")
+        yield extensions.get("ledgerRowId")
 
 
 def finding_candidate_id(finding: dict[str, Any]) -> str | None:
@@ -3150,8 +3152,7 @@ def _prepare_scan_finalization(
 
     if manifest.get("schemaVersion") != SCHEMA_VERSION:
         raise ContractError(f"manifest.schemaVersion: expected {SCHEMA_VERSION}")
-    if scan.get("status") not in {"completed", "failed", "canceled", "interrupted"}:
-        raise ContractError("manifest.scan.status: expected a terminal scan outcome before sealing")
+    _require_terminal_status(scan, "a terminal scan outcome before sealing")
     if (
         expected_coverage_mode is not None
         and completion_binding is not None
@@ -3200,7 +3201,10 @@ def _prepare_scan_finalization(
     ]
     inline_review = {}
     if "coverageRef" not in scan:
-        inline_review = {"mode": coverage["mode"], "review": review_summary(coverage)}
+        review = review_summary(coverage)
+        if not was_sealed:
+            review["deferredCount"] = len(coverage.get("deferred", []))
+        inline_review = {"mode": coverage["mode"], "review": review}
         provisional_manifest["scan"].update(inline_review)
     validate_against_schema(provisional_manifest, schema_dir / "scan-manifest.schema.json")
     del provisional_manifest
@@ -3436,10 +3440,7 @@ def main() -> int:
                     parser.error("threat-model exports require --export-format md")
                 if args.source_root is not None:
                     parser.error("source-root is only supported for SARIF exports")
-                saved = _read_saved_threat_model(args.scan_dir, schema_dir=args.schema_dir)
-                if saved is None:
-                    raise ContractError("No saved threat model is available for this result.")
-                description, contents = saved
+                description, contents = _require_saved_threat_model(args.scan_dir, args.schema_dir)
             else:
                 contents = build_findings_export(
                     args.scan_dir,

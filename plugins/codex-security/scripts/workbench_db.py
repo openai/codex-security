@@ -130,7 +130,6 @@ from workbench_target import (
     git_command,
     git_output,
     git_revision,
-    git_submodule_entries,
     git_target_metadata,
     git_worktree_context,
     rejected_checkout_roots,
@@ -2380,7 +2379,6 @@ def require_reviewed_patch_applied(
         repository, pathspec = git_worktree_context(target)
         if git_dir is None:
             raise SystemExit("Could not inspect the selected Git working tree.")
-        excluded += tuple(path for path, _ in git_submodule_entries(target))
     with (
         tempfile.TemporaryDirectory(prefix="codex-security-remediation-") as temporary,
         ExitStack() as pins,
@@ -2400,7 +2398,9 @@ def require_reviewed_patch_applied(
             checkout = checkout_root
             junctions = copy_directory_excluding(target, checkout, excluded)
         else:
-            _, junctions = copy_git_worktree_files(target, checkout_root, excluded)
+            _, junctions = copy_git_worktree_files(
+                target, checkout_root, excluded, deinitialize_gitlinks=True
+            )
         short, replay_root = remediation_state.reverse_reviewed_patch(
             target,
             checkout_root,
@@ -2770,6 +2770,17 @@ def list_findings(connection: sqlite3.Connection, args: argparse.Namespace) -> d
     scan = require_scan(connection, args.scan_id)
     scan_history.require_finding_checkout_owner(connection, scan)
     backfill_legacy_finding_details(connection, scan)
+    # Keep the rows, total and related findings on one snapshot after any legacy writes.
+    if connection.in_transaction:
+        return _finding_page(connection, scan, args)
+    with connection:
+        connection.execute("BEGIN")
+        return _finding_page(connection, scan, args)
+
+
+def _finding_page(
+    connection: sqlite3.Connection, scan: sqlite3.Row, args: argparse.Namespace
+) -> dict[str, Any]:
     indexed = indexed_scan_findings(connection, scan)
     connection.create_function(
         "codex_security_aggregate_status",
@@ -2778,13 +2789,16 @@ def list_findings(connection: sqlite3.Connection, args: argparse.Namespace) -> d
         deterministic=True,
     )
     limit = args.limit
+    occurrence_hash = getattr(args, "occurrence_hash", None)
     rows = scan_history.finding_occurrence_rows(
         connection,
         scan["id"],
         offset=args.offset,
         limit=limit,
+        occurrence_hash=occurrence_hash,
         query=args.query,
         severity=args.severity,
+        sort=getattr(args, "sort", None),
         status=args.status,
         aggregate_status=True,
     )
@@ -2794,6 +2808,7 @@ def list_findings(connection: sqlite3.Connection, args: argparse.Namespace) -> d
         severity=args.severity,
         status=args.status,
         aggregate_status=True,
+        occurrence_hash=occurrence_hash,
     )
     total = connection.execute(
         f"""
@@ -2954,7 +2969,8 @@ def scan_result(
             scan["updated_at"],
             scan["progress_updated_at"],
             review_updated_at,
-            finding_results.finding_management_updated_at(connection, scan["id"]) or "",
+            scan_history.finding_management_updated_at(connection, scan["id"]) or "",
+            key=scan_history.activity_timestamp_key,
         ),
         "userContext": scan["user_context"],
         "warnings": json.loads(scan["completion_warnings_json"]),

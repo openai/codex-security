@@ -446,9 +446,10 @@ def test_assessment_citations_use_exact_byte_lines_and_digest(model):
     citation["endLine"] = 3
     with pytest.raises(ValueError, match="quotation outside stated range"):
         builder.validate(model, data)
-    citation.update(startLine=10, endLine=12)
-    with pytest.raises(ValueError, match="invalid assessment line range"):
-        builder.validate(model, data)
+    for start, end in ((10, 12), (True, 4), (1, True)):
+        citation.update(startLine=start, endLine=end)
+        with pytest.raises(ValueError, match="invalid assessment line range"):
+            builder.validate(model, data)
 
 
 def inputs(tmp_path, model, assessment=None):

@@ -137,7 +137,9 @@ def patch_artifact_preview(
     if f"sha256:{digest.hexdigest()}" != expected_digest:
         return None, None
     preview_truncated = len(preview) > PATCH_PREVIEW_BYTES
-    preview_text = preview[:PATCH_PREVIEW_BYTES].decode("utf-8", errors="replace")
+    # Decode once, leaving a split final character unconsumed at the byte limit.
+    del preview[PATCH_PREVIEW_BYTES:]
+    preview_text, _ = codecs.utf_8_decode(preview, "replace", not preview_truncated)
     if preview_truncated:
         preview_text = f"{preview_text}\n... patch preview truncated ..."
     return preview_text, {

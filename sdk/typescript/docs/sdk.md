@@ -143,6 +143,7 @@ permissions; newly created directories are private to you by default.
 | `findings.findings`               | Findings from this scan.                                         |
 | `reportPath`                      | Path to the Markdown report.                                     |
 | `review.excludedPaths`            | Additional paths the scan excluded.                              |
+| `review.deferredCount`            | Deferred review items at publication, if recorded.               |
 | `repositoryFindings`              | This scan's findings plus earlier open findings, when available. |
 | `sarifPath`                       | SARIF export path, or `null`.                                    |
 | `threatModel` / `threatModelPath` | Saved threat model and document path; either can be `null`.      |
@@ -316,6 +317,13 @@ Constructor options are `codexOverrides`, `pythonPath`, and `pluginPath`.
 The bundled runtime and plugin are used by default. `pythonPath` overrides the
 `PYTHON` environment variable. To choose a model, set `codexOverrides.model`.
 For a custom `pluginPath`, check [custom plugin compatibility](#custom-plugins).
+
+With bundled Codex, OpenAI scans automatically request Daybreak Blue when the
+selected model advertises it for the scan's credentials. Set `cyberAccessProgram`
+on the scan to choose a program explicitly. When discovery cannot verify the
+model's programs, the scan reports the Standard fallback through `onWarning`.
+Resuming with a different program raises a configuration error. Custom
+launchers keep their native defaults. See [Cyber access programs](cli.md#select-a-cyber-access-program).
 
 The SDK refreshes its `sdk-marketplace` directory before installing. Custom
 sources inside it are rejected to avoid deleting the source, except for the
