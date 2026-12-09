@@ -1259,7 +1259,7 @@ describe("live scan cost tracking", () => {
       estimatedUsd: 0.004085,
     });
     expect(formatTokenUsage(snapshot.usage)).toContain(
-      "unavailable cache writes",
+      "at least 50 cache writes",
     );
   });
 
