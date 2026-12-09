@@ -10,10 +10,11 @@ interface Hour {
 }
 
 function recordId(seen: Set<string>, id: string) {
-  if (typeof id !== "string" || !id.trim() || seen.has(id)) {
+  const key = typeof id === "string" ? id.trim() : "";
+  if (!key || seen.has(key)) {
     throw new Error("Expected a distinct nonempty ID");
   }
-  seen.add(id);
+  seen.add(key);
 }
 
 function summarize(scans: Scan[], hours: number) {

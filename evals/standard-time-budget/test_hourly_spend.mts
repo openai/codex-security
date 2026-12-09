@@ -67,3 +67,18 @@ test("reject duplicate hours, repeated scans and invalid attempt costs", () => {
     );
   }
 });
+
+test("padding cannot count a matched hour or a scan twice", () => {
+  assert.throws(
+    () => compareHourlySpend([busy, { ...idle, hourId: "first " }]),
+    /distinct/,
+  );
+  assert.throws(
+    () =>
+      compareHourlySpend([
+        busy,
+        { ...idle, baseline: [{ scanId: " a", costsUsd: [2, 3] }] },
+      ]),
+    /distinct/,
+  );
+});
