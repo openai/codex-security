@@ -47,6 +47,7 @@ from review_state import checkpoint_review_state, review_state, review_summary
 SCHEMA_VERSION = "1.0"
 PRODUCER_NAME = "codex-security-plugin"
 FINGERPRINT_ALGORITHM = "codex-security/v1"
+DIFF_INVENTORY_PATH = "artifacts/02_discovery/in_scope_files.txt"
 SARIF_SCHEMA = "https://docs.oasis-open.org/sarif/sarif/v2.1.0/os/schemas/sarif-schema-2.1.0.json"
 SEVERITIES = {"critical", "high", "medium", "low", "informational"}
 CONFIDENCES = {"high", "medium", "low"}
@@ -3264,6 +3265,9 @@ def _prepare_scan_finalization(
             scan.pop("reviewState", None)
         report_markdown_bytes = _generate_report_projection(manifest, findings, coverage)
         _validate_scan_local_output_path(scan_dir, scan_dir / "report.md", "report.md")
+        supplementary = _supplementary_artifact_refs(scan, coverage)
+        if scan["target"]["kind"] == "git_diff" and (scan_dir / DIFF_INVENTORY_PATH).is_file():
+            supplementary.setdefault(DIFF_INVENTORY_PATH, "diff inventory")
         scan["artifacts"] = [
             _artifact_record(scan_dir, "findings.json", "application/json", findings_bytes),
             *(
@@ -3271,10 +3275,7 @@ def _prepare_scan_finalization(
                 if "coverageRef" in scan
                 else []
             ),
-            *[
-                _artifact_record(scan_dir, ref, "application/octet-stream")
-                for ref in _supplementary_artifact_refs(scan, coverage)
-            ],
+            *[_artifact_record(scan_dir, ref, "application/octet-stream") for ref in supplementary],
         ]
         if "coverageRef" not in scan and completion_binding is None:
             checkpoint_path, checkpoint_bytes = _final_review_checkpoint(scan, findings, coverage)

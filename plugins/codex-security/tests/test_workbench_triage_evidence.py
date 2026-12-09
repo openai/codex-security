@@ -358,6 +358,7 @@ def test_resolution_requires_committed_affected_scopes(
         ("./README.md", "README.md", "resolved"),
         ("README.md", "./README.md", "resolved"),
         ("README.md", "src/../README.md", "unknown"),
+        ("README.md", None, "unknown"),
     ],
 )
 def test_range_verifies_only_covered_locations(tmp_path, prior_path, reviewed_path, expected):
@@ -372,9 +373,17 @@ def test_range_verifies_only_covered_locations(tmp_path, prior_path, reviewed_pa
     draft.set_findings()
     inventory = draft.directory / "artifacts" / "02_discovery" / "in_scope_files.txt"
     inventory.parent.mkdir(parents=True, exist_ok=True)
-    inventory.write_text(reviewed_path + "\n")
+    if reviewed_path is not None:
+        inventory.write_text(reviewed_path + "\n")
     draft.run()
+    if reviewed_path is None:
+        # A legacy seal cannot vouch for an inventory supplied after completion.
+        inventory.write_text(prior_path + "\n")
     after = {"scanId": draft.scan_id}
     occurrence = compare_scan_pair(draft.state, before, after)["findings"][0]["beforeOccurrenceId"]
     record_fix(draft.state, occurrence, diff["headRevision"], "Verified locally.")
     assert compare_scan_pair(draft.state, before, after)["findings"][0]["status"] == expected
+    if reviewed_path and expected == "unknown":
+        inventory.write_text(prior_path + "\n")
+        with pytest.raises(SystemExit, match="sealed artifact changed"):
+            compare_scan_pair(draft.state, before, after)
