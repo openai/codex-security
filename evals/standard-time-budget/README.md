@@ -192,6 +192,9 @@ JS
 - Give duplicate reports the same adjudicated issue ID across both arms. Use
   a known ID only for a verified match to that case. Use separate IDs for new
   confirmations and false positives. Record minutes spent on each report.
+  Include every report a reviewer spent time on, even after the deadline.
+  Set the blind review window to cover the last such report. Pass the
+  original visibility times to the scorer so only on-time issues earn credit.
   No reports means an empty reviews array.
 - Recall counts known in-scope cases visible by the inclusive deadline. Precision
   counts distinct confirmed issues among distinct delivered issues. Each pair
