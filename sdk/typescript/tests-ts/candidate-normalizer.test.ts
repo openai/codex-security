@@ -53,23 +53,16 @@ function fixture() {
 }
 function run(
   f: Fixture,
-  groups: Row[][],
+  groups: (Row[] | string)[],
   extra: string[] = [],
   env = process.env,
 ) {
   const inputs = groups.map((rows, index) => {
+    if (typeof rows === "string") return rows;
     const input = join(f.root, `candidates-${index}.jsonl`);
     write(input, rows.map((row) => JSON.stringify(row)).join("\n") + "\n");
     return input;
   });
-  return invoke(f, inputs, extra, env);
-}
-function invoke(
-  f: Fixture,
-  inputs: string[],
-  extra: string[] = [],
-  env = process.env,
-) {
   return spawnSync(node, [helper, ...normalizerArgs(f, inputs), ...extra], {
     encoding: "utf8",
     env,
@@ -234,7 +227,7 @@ require("node:module").syncBuiltinESMExports();
     const alias =
       process.platform === "win32" ? input : join(f.root, "input-alias.jsonl");
     if (alias !== input) symlinkSync(input, alias);
-    const recombined = invoke(f, [input, alias]);
+    const recombined = run(f, [input, alias]);
     expectStatus(recombined, 0);
     expect(recombined.stdout).toContain(
       "Combined 2 candidate rows into 2 rows",
@@ -327,18 +320,17 @@ require("node:module").syncBuiltinESMExports();
       Buffer.from([0xff]),
       Buffer.from('"}'),
     ]);
-    for (const invalid of [
-      invalidLongJson,
-      "\ufeff" + JSON.stringify(candidate()),
-      "[]",
-    ]) {
+    const row = JSON.stringify(candidate());
+    for (const [invalid, ...messages] of [
+      [invalidLongJson],
+      ["\ufeff" + row],
+      ["[]"],
+      [row + "\r\n\nnot-json\n", "raw.jsonl row 3:"],
+    ] as const) {
       write(input, invalid);
-      expectRejected(invoke(f, [input]));
+      expectRejected(run(f, [input]), ...messages);
       expect(readFileSync(f.output, "utf8")).toBe("previous output\n");
     }
-    write(input, JSON.stringify(candidate()) + "\r\n\nnot-json\n");
-    expectRejected(invoke(f, [input]), "raw.jsonl row 3:");
-    expect(readFileSync(f.output, "utf8")).toBe("previous output\n");
     expect(readdirSync(f.root).some((name) => name.endsWith(".tmp"))).toBe(
       false,
     );
@@ -347,16 +339,11 @@ require("node:module").syncBuiltinESMExports();
   test("reports rejected candidate input rows without replacing existing output", () => {
     const f = fixture();
     const invalidStart = "start_line: expected a positive integer";
+    const traversal = "repository-relative path without traversal";
     const cases: [Row, string][] = [
       [candidate([location("app/missing.py")]), "missing.py"],
-      [
-        candidate([location("../outside.py")]),
-        "repository-relative path without traversal",
-      ],
-      [
-        candidate([location(f.repo)]),
-        "repository-relative path without traversal",
-      ],
+      [candidate([location("../outside.py")]), traversal],
+      [candidate([location(f.repo)]), traversal],
       [candidate([location("app")]), "path: expected a regular file"],
       [candidate([location("app/routes.py", 0)]), invalidStart],
       [candidate([location("app/routes.py", 1.5)]), invalidStart],
@@ -426,7 +413,7 @@ require("node:module").syncBuiltinESMExports();
     expectStatus(run(f, [[]]), 0);
     expect(readFileSync(f.output, "utf8")).toBe("");
     const source = join(f.root, "candidates-0.jsonl");
-    const writeTo = (output: string) => invoke({ ...f, output }, [source]);
+    const writeTo = (output: string) => run({ ...f, output }, [source]);
     expectRejected(writeTo(source), "--out: must not also be an input");
     const scopeBefore = readFileSync(f.scope);
     expectRejected(
