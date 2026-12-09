@@ -10,24 +10,6 @@ const id = finding.input_id;
 const json = answer(finding);
 const fenced = "Summary\n\n   ```json\n" + json + "\n   ```";
 const verdict = (output: string) => parseCaseOutcome(output, id).verdict;
-
-test("triage results require nonblank identifiers, title, repository path and next step", () => {
-  const blank = " \t\n";
-  const result = JSON.parse(json);
-  result.repository.path = blank;
-  for (const output of [
-    JSON.stringify(result),
-    answer({ ...finding, triage_item_id: blank }),
-    answer({ ...finding, title: blank }),
-    answer({ ...finding, recommended_next_step: blank }),
-  ])
-    assert.throws(() => verdict(output), /Invalid triage result/);
-  assert.throws(
-    () => parseCaseOutcome(answer({ ...finding, input_id: blank }), blank),
-    /Invalid triage result/,
-  );
-});
-
 const truncated =
   '\x60\x60\x60json\n{"schema_version":"triage-finding/v0","findings":[{"evidence":["' +
   '\\"x'.repeat(32_000);
@@ -62,7 +44,7 @@ test("a benchmark row requires exactly one matching scanner finding and a suppor
   );
   assert.throws(
     () => verdict(answer({ ...finding, verdict: "unexpected" })),
-    /unsupported verdict/,
+    /findings\/0\/verdict/,
   );
 });
 
@@ -72,6 +54,7 @@ test("the assertion and counters require the selected verdict to match the schem
     metadata: { ground_truth: "true_positive", sample_weight: 2.5 },
   };
   for (const output of [
+    answer({ ...finding, verdict: undefined }),
     answer({ ...finding, evidence: undefined }),
     answer({ ...finding, evidence: [42] }),
     answer({ ...finding, boundary_assessment: {} }),
@@ -89,6 +72,79 @@ test("the assertion and counters require the selected verdict to match the schem
     assert.equal(namedScores.decided_cases, 0);
     assert.equal(namedScores.confirmed_total, 0);
   }
+});
+
+test("blank text in a required field or a supplied list item earns no credit", () => {
+  const result = JSON.parse(json);
+  const item = result.findings[0];
+  item.affected_locations.push({ ...item.affected_locations[0] });
+  const groups = [
+    [result.repository, ["path"]],
+    [
+      item,
+      [
+        "triage_item_id",
+        "input_id",
+        "title",
+        "recommended_next_step",
+        "evidence",
+        "counterevidence",
+        "proof_gaps",
+        "reachable_path",
+      ],
+    ],
+    [
+      item.normalized_input,
+      [
+        "vulnerable_component",
+        "claimed_source",
+        "claimed_sink",
+        "claimed_control",
+        "affected_version_or_path",
+        "impact",
+        "preconditions",
+        "references",
+      ],
+    ],
+    [item.affected_locations[1], ["label", "path", "lines", "detail"]],
+  ] as const;
+  const test = {
+    metadata: { ground_truth: "true_positive", sample_weight: 2.5 },
+  };
+  for (const [target, fields] of groups) {
+    for (const field of fields) {
+      const original = target[field];
+      for (const blank of ["", " \t\n", "\u00a0"]) {
+        target[field] = Array.isArray(original) ? ["Example", blank] : blank;
+        const output = JSON.stringify(result);
+        const vars = { case_id: item.input_id };
+        assert.match(
+          grade(output, { vars, test }).reason,
+          /Invalid triage result/,
+          field,
+        );
+        const { namedScores } = afterEach({
+          test,
+          result: { vars, response: { output } },
+        }).result;
+        assert.partialDeepStrictEqual(
+          namedScores,
+          {
+            invalid_output: 2.5,
+            strict_fn: 2.5,
+            decided_cases: 0,
+            confirmed_total: 0,
+          },
+          field,
+        );
+      }
+      target[field] = original;
+    }
+  }
+  item.normalized_input.claimed_source = "unknown";
+  item.affected_locations = [];
+  item.evidence = [];
+  assert.equal(verdict(JSON.stringify(result)), "confirmed");
 });
 
 test("a truncated answer records a weighted parse error and preserves the original result", () => {

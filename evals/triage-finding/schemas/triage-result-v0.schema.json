@@ -20,8 +20,7 @@
       "additionalProperties": false,
       "properties": {
         "path": {
-          "type": "string",
-          "pattern": "\\S"
+          "$ref": "#/definitions/nonblank"
         },
         "revision": {
           "type": [
@@ -57,12 +56,10 @@
         "additionalProperties": false,
         "properties": {
           "triage_item_id": {
-            "type": "string",
-            "pattern": "\\S"
+            "$ref": "#/definitions/nonblank"
           },
           "input_id": {
-            "type": "string",
-            "pattern": "\\S"
+            "$ref": "#/definitions/nonblank"
           },
           "source_type": {
             "enum": [
@@ -77,8 +74,7 @@
             ]
           },
           "title": {
-            "type": "string",
-            "pattern": "\\S"
+            "$ref": "#/definitions/nonblank"
           },
           "normalized_input": {
             "type": "object",
@@ -95,40 +91,28 @@
             "additionalProperties": false,
             "properties": {
               "vulnerable_component": {
-                "type": "string",
-                "minLength": 1
+                "$ref": "#/definitions/nonblank"
               },
               "claimed_source": {
-                "type": "string",
-                "minLength": 1
+                "$ref": "#/definitions/nonblank"
               },
               "claimed_sink": {
-                "type": "string",
-                "minLength": 1
+                "$ref": "#/definitions/nonblank"
               },
               "claimed_control": {
-                "type": "string",
-                "minLength": 1
+                "$ref": "#/definitions/nonblank"
               },
               "affected_version_or_path": {
-                "type": "string",
-                "minLength": 1
+                "$ref": "#/definitions/nonblank"
               },
               "preconditions": {
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
+                "$ref": "#/definitions/textList"
               },
               "impact": {
-                "type": "string",
-                "minLength": 1
+                "$ref": "#/definitions/nonblank"
               },
               "references": {
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
+                "$ref": "#/definitions/textList"
               }
             }
           },
@@ -159,29 +143,22 @@
               "additionalProperties": false,
               "properties": {
                 "label": {
-                  "type": "string",
-                  "minLength": 1
+                  "$ref": "#/definitions/nonblank"
                 },
                 "path": {
-                  "type": "string",
-                  "minLength": 1
+                  "$ref": "#/definitions/nonblank"
                 },
                 "lines": {
-                  "type": "string",
-                  "minLength": 1
+                  "$ref": "#/definitions/nonblank"
                 },
                 "detail": {
-                  "type": "string",
-                  "minLength": 1
+                  "$ref": "#/definitions/nonblank"
                 }
               }
             }
           },
           "reachable_path": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
+            "$ref": "#/definitions/textList"
           },
           "boundary_assessment": {
             "type": "object",
@@ -255,26 +232,16 @@
             }
           },
           "evidence": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
+            "$ref": "#/definitions/textList"
           },
           "counterevidence": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
+            "$ref": "#/definitions/textList"
           },
           "proof_gaps": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
+            "$ref": "#/definitions/textList"
           },
           "recommended_next_step": {
-            "type": "string",
-            "pattern": "\\S"
+            "$ref": "#/definitions/nonblank"
           },
           "fix_finding_handoff": {
             "type": [
@@ -283,6 +250,18 @@
             ]
           }
         }
+      }
+    }
+  },
+  "definitions": {
+    "nonblank": {
+      "type": "string",
+      "pattern": "\\S"
+    },
+    "textList": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/nonblank"
       }
     }
   }

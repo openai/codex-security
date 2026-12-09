@@ -126,6 +126,7 @@ interface CombinedFinding {
 
 export interface ComponentDeduplicationSummary {
   status: "completed" | "failed" | "skipped";
+  /** Distinct finding groups with more than one source occurrence. */
   confirmedGroups: number;
   uncertainPairs: number;
   error?: string;
@@ -305,8 +306,6 @@ export async function runComponentScans(
               onMeasurement: (measurement) => {
                 reservation?.record(measurement.cost);
                 receipt.measurement = measurement;
-                if (measurement.cost !== null) receipt.cost = measurement.cost;
-                else delete receipt.cost;
                 notify(() => options.scanOptions?.onMeasurement?.(measurement));
                 emit({ type: "measurement", value: measurement });
               },
@@ -317,7 +316,6 @@ export async function runComponentScans(
             results.set(receipt.id, result);
             receipt.scanId = result.manifest.scan.id;
             receipt.findingCount = result.findings.findings.length;
-            if (result.cost !== null) receipt.cost = result.cost;
             receipt.status = "completed";
             receipt.outcome = "completed";
             if (result.threatModelPath !== null)
@@ -337,6 +335,10 @@ export async function runComponentScans(
               if (path !== null) receipt.threatModelPath = path;
             }
           }
+          const { measurement } = receipt;
+          const cost = results.get(receipt.id)?.cost ?? measurement?.cost;
+          if (cost && (!measurement || measurement.coverage === "complete"))
+            receipt.cost = cost;
           notify(() => options.onProgress?.(copyReceipt(receipt)));
         }
       } finally {
@@ -364,7 +366,8 @@ export async function runComponentScans(
     });
   const deduplication: ComponentDeduplicationSummary = {
     status: skipped ? "skipped" : error === undefined ? "completed" : "failed",
-    confirmedGroups: matches.length,
+    confirmedGroups: findings.filter(({ sources }) => sources.length > 1)
+      .length,
     uncertainPairs: uncertain.length,
     ...(error === undefined ? {} : { error }),
   };
@@ -506,20 +509,26 @@ async function deduplicateFindings(
       ? "Cross-component matching was canceled."
       : errorMessage(failure);
   }
-  const remainSeparate = ({
-    beforeOccurrenceId,
-    afterOccurrenceId,
-  }: ScanComparisonResult["uncertain"][number]): boolean =>
-    !findings.some(
-      ({ sources }) =>
-        sources.some(
-          ({ occurrenceId }) => occurrenceId === beforeOccurrenceId,
-        ) &&
-        sources.some(({ occurrenceId }) => occurrenceId === afterOccurrenceId),
-    );
-  matching.uncertain = matching.uncertain.filter(remainSeparate);
-  if (matching.related !== undefined) {
-    matching.related = matching.related.filter(remainSeparate);
+  if (matching.uncertain.length || matching.related?.length) {
+    // Later matches can connect earlier pairs transitively. Only merged
+    // groups can contain both sides of a comparison.
+    const merged = new Map<string, CombinedFinding>();
+    for (const group of findings) {
+      if (group.sources.length < 2) continue;
+      for (const { occurrenceId } of group.sources)
+        merged.set(occurrenceId, group);
+    }
+    const remainSeparate = ({
+      beforeOccurrenceId,
+      afterOccurrenceId,
+    }: ScanComparisonResult["uncertain"][number]): boolean => {
+      const group = merged.get(beforeOccurrenceId);
+      return group === undefined || group !== merged.get(afterOccurrenceId);
+    };
+    matching.uncertain = matching.uncertain.filter(remainSeparate);
+    if (matching.related !== undefined) {
+      matching.related = matching.related.filter(remainSeparate);
+    }
   }
   return { findings, ...matching, ...(error === undefined ? {} : { error }) };
 }
