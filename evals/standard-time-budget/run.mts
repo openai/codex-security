@@ -88,8 +88,6 @@ await withEvalState(
           reportDirectory,
           `pair-${record.pair}-${record.variant}`,
         );
-        if (prompt !== undefined)
-          await writeFile(join(directory, "prompt.txt"), prompt);
         if (semanticResult !== undefined) {
           await saveJson(join(directory, "result.json"), semanticResult);
         }
@@ -99,6 +97,9 @@ await withEvalState(
           summaryPath,
           summarizeExperiment(completedRecords, config.pairs),
         );
+        // A failed prompt export must not erase the attempt from usage and recall.
+        if (prompt !== undefined)
+          await writeFile(join(directory, "prompt.txt"), prompt);
         console.log(
           `${record.variant}: ${record.status}, ${(record.elapsedMs / 1000).toFixed(1)}s`,
         );
