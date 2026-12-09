@@ -88,23 +88,6 @@ function scorePair(pair: DeliveryPair, deadlineMs: number) {
 
 type Score = ReturnType<typeof scorePair>;
 
-function recall(
-  scores: Score[],
-  key: "baseline" | "candidate",
-  severity?: "critical" | "high",
-) {
-  let expected = 0;
-  let found = 0;
-  for (const score of scores) {
-    for (const issue of score.pair.known) {
-      if (severity && issue.severity !== severity) continue;
-      expected++;
-      if (score[key].delivered.has(issue.issueId)) found++;
-    }
-  }
-  return { found, expected, recall: ratio(found, expected) };
-}
-
 function summarizeArm(scores: Score[], key: "baseline" | "candidate") {
   let delivered = 0;
   let confirmed = 0;
@@ -172,6 +155,23 @@ function change({ baseline, candidate }: Costs) {
   return baseline && candidate !== null
     ? (candidate - baseline) / baseline
     : null;
+}
+
+function recall(
+  scores: Score[],
+  key: "baseline" | "candidate",
+  severity?: "critical" | "high",
+) {
+  let expected = 0;
+  let found = 0;
+  for (const score of scores) {
+    for (const issue of score.pair.known) {
+      if (severity && issue.severity !== severity) continue;
+      expected++;
+      if (score[key].delivered.has(issue.issueId)) found++;
+    }
+  }
+  return { found, expected, recall: ratio(found, expected) };
 }
 
 function equalRevisionRecall(groups: Score[][]) {
