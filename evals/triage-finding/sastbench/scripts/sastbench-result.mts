@@ -14,8 +14,6 @@ const validate = ajv.compile(
   ),
 );
 
-const VALID_VERDICTS = new Set(["confirmed", "not_actionable", "needs_review"]);
-
 export function parseCaseOutcome(output: unknown, expectedInputId: string) {
   const result = extractTriageResult(output);
   if (!Array.isArray(result.findings) || result.findings.length !== 1) {
@@ -30,11 +28,6 @@ export function parseCaseOutcome(output: unknown, expectedInputId: string) {
   if (finding.source_type !== "scanner_ticket") {
     throw new Error(
       `SastBench source_type mismatch: expected scanner_ticket, got ${finding.source_type}`,
-    );
-  }
-  if (!VALID_VERDICTS.has(finding.verdict)) {
-    throw new Error(
-      `SastBench output has unsupported verdict: ${finding.verdict}`,
     );
   }
   if (!validate(result)) {
