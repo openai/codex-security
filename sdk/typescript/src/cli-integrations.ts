@@ -379,6 +379,7 @@ export async function serveIntegration(
         `Unexpected positional argument for ${group}${verb ? " " + verb : ""}.`,
       );
     if (verb && !Cli.toCommands.get(section)!.has(verb)) {
+      if (manifest) throw new Error(`Unknown command: ${group} ${verb}.`);
       await cli.serve([group, verb, "--help"], output);
       return true;
     }

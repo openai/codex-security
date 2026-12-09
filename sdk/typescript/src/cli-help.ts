@@ -228,7 +228,7 @@ function globalRows(
     command,
   );
   const visible = rows.filter(({ label }) => {
-    if (label === "--update") return false;
+    if (label === "--update" || label === "--json") return false;
     if (scan && label.startsWith("--filter-output")) return false;
     return !(
       plainOutput &&

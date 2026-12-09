@@ -7130,16 +7130,17 @@ export async function main(
         { suffix: "--scan ID -c FILE [FINDING_ID...]" },
         { suffix: "--records" },
       ],
-      examples: [{ args: { "findings...": "findings.json" } }],
+      examples: [{ args: { findings: ["findings.json"] } }],
       hint: "With --scan, submit all open findings or pass IDs to narrow the selection. Review full findings locally with codex-security export --scan ID --export-format json --output -. With include_local_validation enabled, Continuum receives the complete validation method and summary, including any secrets. Use --records alone for host-provided reviews over JSON-RPC.",
       output: jsonDocument.optional(),
       description:
         "Assess candidate security findings using source evidence, or submit sealed findings to a validation provider.",
       destructive: false,
       args: z.object({
-        "findings...": z
+        findings: z
           .string()
           .min(1, "A finding must not be empty.")
+          .array()
           .optional()
           .describe(
             "Finding text, a local file path or file URL. Use text:VALUE to pass path-shaped prose. With --scan, pass saved finding identifiers.",
@@ -7345,9 +7346,10 @@ export async function main(
         "Verify existing security fixes without changing the repository.",
       destructive: false,
       args: z.object({
-        "findings...": z
+        findings: z
           .string()
           .min(1, "A finding must not be empty.")
+          .array()
           .optional()
           .describe(
             "Finding text, a local file path or URL, or a saved finding identifier. Use text:VALUE to pass path-shaped prose.",
@@ -7369,7 +7371,7 @@ export async function main(
           description: "Verify fixes for the latest completed scan.",
         },
         {
-          args: { "findings...": "finding.md" },
+          args: { findings: ["finding.md"] },
           description: "Verify a fix described in a file.",
         },
       ],
@@ -7592,9 +7594,10 @@ export async function main(
       description: "Patch one or more security issues.",
       destructive: true,
       args: z.object({
-        "issues...": z
+        issues: z
           .string()
           .min(1, "An issue must not be empty.")
+          .array()
           .optional()
           .describe(
             "Issue text, a local file path or URL, or a saved finding identifier. Use text:VALUE to pass path-shaped prose.",
@@ -7628,7 +7631,7 @@ export async function main(
             "Patch high and critical findings from the latest completed scan.",
         },
         {
-          args: { "issues...": "finding.md" },
+          args: { issues: ["finding.md"] },
           description: "Patch a finding described in a file.",
         },
       ],
