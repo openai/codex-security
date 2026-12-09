@@ -20,7 +20,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { withDatabase } from "./support/workbench-database.ts";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -197,16 +197,6 @@ async function fixture(t: TestContext) {
       return target;
     },
   };
-}
-
-function withDatabase<T>(stateDir: string, read: (db: DatabaseSync) => T) {
-  const db = new DatabaseSync(path.join(stateDir, "workbench.sqlite3"));
-  try {
-    db.exec("PRAGMA busy_timeout=5000");
-    return read(db);
-  } finally {
-    db.close();
-  }
 }
 
 const remediationCriteria = Array.from(
@@ -1358,13 +1348,15 @@ test("opening a workspace preserves scope and only its host thread can reopen th
     { ...session, scope: "." },
     /sessionId only reopens/,
   );
+  // The server runs from the plugin root, so "./" must resolve against targetPath.
   const deep = await read(openWorkspace, {
     targetPath,
-    scope: ".",
+    scope: "./",
     mode: "deep",
   });
   assert.equal(deep.workspace.mode, "deep");
   assert.equal(deep.workspace.scope, ".");
+  assert.equal(deep.workspace.setupValidation.valid, true);
   await reject(
     openWorkspace,
     { targetPath, scope: "src", mode: "deep" },

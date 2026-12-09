@@ -79,18 +79,19 @@ test("publishes saved phase and count changes without model progress markers", a
   expect(read).toHaveBeenCalledTimes(5);
 });
 
-test("recovers on the next refresh after a progress read fails", async () => {
-  const updates: SavedScanProgress[] = [];
-  let reads = 0;
-  const tracker = new ScanProgressTracker({
-    read: async () => {
-      if (reads++ === 0) throw new Error("workbench unavailable");
-      return savedProgress("validation", 13, 13);
-    },
-    onProgress: (update) => updates.push(update),
-  });
-  await expect(tracker.refresh()).rejects.toThrow("workbench unavailable");
-  await tracker.refresh();
-  expect(updates).toHaveLength(1);
-  expect(updates[0]?.phase).toBe("validation");
-});
+test.each(["throw", "reject"])(
+  "recovers on the next refresh after a progress read fails (%s)",
+  async (failure) => {
+    const error = new Error("workbench unavailable");
+    const read = mock(async () => savedProgress("validation", 13, 13));
+    read.mockImplementationOnce(() => {
+      if (failure === "throw") throw error;
+      return Promise.reject(error);
+    });
+    const onProgress = mock();
+    const tracker = new ScanProgressTracker({ read, onProgress });
+    await expect(tracker.refresh()).rejects.toBe(error);
+    await tracker.refresh();
+    expect(onProgress.mock.calls).toMatchObject([[{ phase: "validation" }]]);
+  },
+);
