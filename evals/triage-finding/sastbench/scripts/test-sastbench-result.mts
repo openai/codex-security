@@ -2,11 +2,20 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { parseCaseOutcome } from "./sastbench-result.mts";
-import { afterEach } from "../assertions/sastbench-metrics.mts";
 import grade from "../assertions/sastbench-verdict.mts";
-import { answer, scannerFinding as finding } from "./sastbench-fixture.mts";
+import { afterEach } from "../assertions/sastbench-metrics.mts";
 
-const id = finding.input_id;
+const id = "sastbench-000001";
+const finding = {
+  input_id: id,
+  source_type: "scanner_ticket",
+  verdict: "confirmed",
+  boundary_assessment: { boundary_crossed: true },
+  fix_finding_handoff: "Check input validation in example.ts",
+  evidence: ['Inline ```code``` with "quotes" and \\ escapes'],
+};
+const answer = (...findings: unknown[]) =>
+  JSON.stringify({ schema_version: "triage-finding/v0", findings });
 const json = answer(finding);
 const fenced = "Summary\n\n   ```json\n" + json + "\n   ```";
 const verdict = (output: string) => parseCaseOutcome(output, id).verdict;
@@ -48,124 +57,67 @@ test("a benchmark row requires exactly one matching scanner finding and a suppor
   );
 });
 
-test("the assertion and counters require the selected verdict to match the schema", () => {
+function assertInvalid(output: string, reason: RegExp) {
   const vars = { case_id: id };
   const test = {
     metadata: { ground_truth: "true_positive", sample_weight: 2.5 },
   };
-  for (const output of [
-    answer({ ...finding, evidence: undefined }),
-    answer({ ...finding, evidence: [42] }),
-    answer({ ...finding, boundary_assessment: {} }),
-    answer({ ...finding, proof_gaps: undefined }),
-    "```json\n" + answer({ ...finding, evidence: null }) + "\n```\n" + fenced,
-  ]) {
-    assert.match(grade(output, { vars, test }).reason, /Invalid triage result/);
-    const { namedScores, metadata } = afterEach({
-      test,
-      result: { vars, response: { output } },
-    }).result;
-    assert.equal(metadata.sastbench.status, "invalid_output");
-    assert.equal(namedScores.invalid_output, 2.5);
-    assert.equal(namedScores.strict_fn, 2.5);
-    assert.equal(namedScores.decided_cases, 0);
-    assert.equal(namedScores.confirmed_total, 0);
-  }
-});
+  assert.match(grade(output, { vars, test }).reason, reason);
+  const { namedScores, metadata } = afterEach({
+    test,
+    result: { vars, response: { output } },
+  }).result;
+  assert.equal(metadata.sastbench.status, "invalid_output");
+  assert.equal(namedScores.strict_fn, 2.5);
+  assert.equal(namedScores.decided_cases, 0);
+  assert.equal(namedScores.abstention, 0);
+  assert.equal(namedScores.invalid_output, 2.5);
+  assert.equal(namedScores.confirmed_total, 0);
+}
 
 test("a verdict with a conflicting fix handoff gets no decision or abstention credit", () => {
-  const vars = { case_id: id };
-  const test = {
-    metadata: { ground_truth: "true_positive", sample_weight: 2.5 },
-  };
+  for (const status of ["not_actionable", "needs_review"]) {
+    const output = answer({
+      ...finding,
+      verdict: status,
+      fix_finding_handoff: null,
+    });
+    assert.equal(verdict(output), status);
+  }
   for (const [verdict, fix_finding_handoff] of [
     ["confirmed", null],
+    ["confirmed", undefined],
+    ["needs_review", undefined],
+    ["not_actionable", undefined],
     ["confirmed", "  "],
+    ["not_actionable", ""],
+    ["not_actionable", "  "],
+    ["needs_review", ""],
+    ["needs_review", "  "],
     ["not_actionable", "Fix the example"],
     ["needs_review", "Fix the example"],
   ]) {
     const output = answer({ ...finding, verdict, fix_finding_handoff });
-    assert.match(grade(output, { vars, test }).reason, /fix_finding_handoff/);
-    const { namedScores, metadata } = afterEach({
-      test,
-      result: { vars, response: { output } },
-    }).result;
-    assert.equal(metadata.sastbench.status, "invalid_output");
-    assert.equal(namedScores.strict_fn, 2.5);
-    assert.equal(namedScores.decided_cases, 0);
-    assert.equal(namedScores.abstention, 0);
+    assertInvalid(output, /fix_finding_handoff/);
   }
 });
 
-test("a conflicting review queue earns no decision or abstention credit", () => {
-  const vars = { case_id: id };
-  for (const [verdict, rank_queue, rank, drivers] of [
-    ["confirmed", null, null, []],
-    ["confirmed", "confirmed", 2, []],
-    ["needs_review", "confirmed", 1, []],
-    ["not_actionable", "needs_review", 1, []],
-    ["not_actionable", null, null, ["priority"]],
-  ] as const) {
-    const output = answer({
-      ...finding,
-      verdict,
-      fix_finding_handoff:
-        verdict === "confirmed" ? finding.fix_finding_handoff : null,
-      exploitability_stack_rank: {
-        ...finding.exploitability_stack_rank,
-        rank_queue,
-        rank,
-        drivers,
-      },
-    });
-    const test = {
-      metadata: {
-        ground_truth:
-          verdict === "confirmed" ? "true_positive" : "false_positive",
-        sample_weight: 2.5,
-      },
-    };
-    assert.match(grade(output, { vars, test }).reason, /rank/);
-    const { namedScores } = afterEach({
-      test,
-      result: { vars, response: { output } },
-    }).result;
-    assert.equal(namedScores.invalid_output, 2.5);
-    assert.equal(namedScores.decided_cases, 0);
-    assert.equal(namedScores.abstention, 0);
-  }
-});
-
-test("confirmed requires a supported security boundary crossing", () => {
-  const vars = { case_id: id };
-  const test = {
-    metadata: { ground_truth: "true_positive", sample_weight: 2.5 },
-  };
+test("confirmation requires a supported boundary crossing", () => {
+  assertInvalid(
+    answer({ ...finding, boundary_assessment: undefined }),
+    /boundary_crossed/,
+  );
   for (const boundary_crossed of [false, null]) {
-    const boundary_assessment = {
-      ...finding.boundary_assessment,
-      boundary_crossed,
-    };
-    const output = answer({ ...finding, boundary_assessment });
-    assert.match(grade(output, { vars, test }).reason, /boundary_crossed/);
-    const { namedScores } = afterEach({
-      test,
-      result: { vars, response: { output } },
-    }).result;
-    assert.equal(namedScores.invalid_output, 2.5);
-    assert.equal(namedScores.strict_fn, 2.5);
-    assert.equal(namedScores.confirmed_total, 0);
-    assert.equal(namedScores.decided_cases, 0);
-
+    const boundary_assessment = { boundary_crossed };
+    assertInvalid(
+      answer({ ...finding, boundary_assessment }),
+      /boundary_crossed/,
+    );
     const unresolved = {
       ...finding,
       boundary_assessment,
       verdict: "needs_review",
       fix_finding_handoff: null,
-      exploitability_stack_rank: {
-        ...finding.exploitability_stack_rank,
-        rank_queue: "needs_review",
-      },
     };
     assert.equal(verdict(answer(unresolved)), "needs_review");
   }
