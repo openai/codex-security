@@ -186,9 +186,12 @@ def _indexed_findings(
     completed_at_column = (
         "scans.completed_at" if "completed_at" in identities.scan_columns else "NULL"
     )
-    completed_scans = sorted(
-        connection.execute(
-            f"""
+    completed_scans = (
+        []
+        if status_only
+        else sorted(
+            connection.execute(
+                f"""
             SELECT scans.target_id, scans.id, scans.started_at,
                 {generation_sql("scans")} AS repository_generation,
                 {completed_at_column} AS completed_at,
@@ -197,9 +200,10 @@ def _indexed_findings(
             JOIN security_targets AS targets ON targets.id = scans.target_id
             WHERE scans.status = 'complete' AND {target_filter}
             """,
-            target_values,
-        ),
-        key=scan_history._scan_completion_order,
+                target_values,
+            ),
+            key=scan_history._scan_completion_order,
+        )
     )
     latest_scan_by_repository = {repository_group(row): row for row in completed_scans}
     selected_latest_scan_id = completed_scans[-1]["id"] if completed_scans else None
