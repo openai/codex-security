@@ -235,6 +235,10 @@ test("ordinary source and helper changes retain the reduced version matrices", (
   ])
     assert.deepEqual(select([path]), regularSource, path);
   assert.deepEqual(
+    select(["plugins/codex-security/mcp-app/tests/test_workbench_python.ts"]),
+    { ...regularSource, "python-matrix": fullQualification["python-matrix"] },
+  );
+  assert.deepEqual(
     select([
       "README.md",
       "sdk/typescript/docs/cli.md",
@@ -269,6 +273,13 @@ test("SDK test-only PRs skip independent suites and retain any changed eval inpu
   for (const other of ["README.md", "sdk/typescript/src/api.ts"]) {
     assert.deepEqual(select([...paths, other]), regularSource, other);
   }
+  assert.deepEqual(
+    select([
+      ...paths,
+      "plugins/codex-security/mcp-app/tests/test_workbench_embedding_python.ts",
+    ]),
+    { ...regularSource, "python-matrix": fullQualification["python-matrix"] },
+  );
   for (const options of [
     { event: "push" },
     { event: "schedule" },
