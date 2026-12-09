@@ -1178,6 +1178,11 @@ Automatic planning and post-scan prompts must run separately.
 Planning and matching reject ambient command providers that conflict with explicit ChatGPT
 or API-key auth. SDK-selected command providers retain their authentication.
 
+In `summary.json` and `findings.json`, `deduplication.confirmedGroups` counts distinct groups
+with multiple source occurrences. If three components report the same issue,
+two matching decisions can produce one confirmed group. For individual
+decisions, see `deduplication.matches` in `findings.json`.
+
 From TypeScript, use `runComponentScans({ repository, outputDir, components })`.
 Use `auto: true`, `planOnly: true`, and `scanOptions.auth` for the corresponding
 planning and authentication choices. Custom `createSecurity` clients receive
