@@ -60,10 +60,14 @@ synthetic values.
 node --experimental-strip-types evals/standard-time-budget/compare-costs.mts path/to/runs.json prices.json path/to/experiment.json
 ```
 
-Use the same rates for every experiment you compare. The input rate covers
-all input except cache reads, including cache writes. Reasoning tokens are
-already part of output. This is a resource comparison at fixed rates,
-independent of service tiers and context pricing.
+Use the same rates for every experiment you compare. By default the input
+rate covers all input except cache reads. To price cache writes separately,
+set `cacheWrite` in `usdPerMillion`, for example to 3. Writes count as input.
+If any input remains unclassified and the rates differ, the comparison
+prices those tokens at the lower rate for the known subtotal and leaves
+the total unknown. Reasoning tokens are already part of output. This is a
+resource comparison at fixed rates, independent of service tiers and
+context pricing.
 
 For actual charges, optionally supply one reconciled USD amount per attempt
 using the attempt directory name from that experiment. Include worker costs
