@@ -264,7 +264,7 @@ import {
   type JsonObject,
   type JsonValue,
 } from "./config.js";
-import { formatUsd, type ScanCost } from "./cost.js";
+import { formatUsd, type ScanCost, type ScanUsageMeasurement } from "./cost.js";
 import { batchScanBudget } from "./batch-cost.js";
 import {
   formatScanCost,
@@ -12230,7 +12230,7 @@ async function executeScan(
   let costUpdateCount = 0;
   let usageUpdateCount = 0;
   let runningUsage: Readonly<ScanTokenUsage> | null = null;
-  let runningCoverage: "complete" | "partial" | "unavailable" | null = null;
+  let latestMeasurement: Readonly<ScanUsageMeasurement> | null = null;
   let usageFreshness: string | null = null;
   let accountLimits: string | null = null;
   let maxCostUsd = arguments_.maxCostUsd;
@@ -12490,6 +12490,7 @@ async function executeScan(
         runningCost !== null
           ? formatScanCostTokens(runningCost)
           : formatTokenUsage(runningUsage);
+      const runningCoverage = latestMeasurement?.coverage;
       const coverageNote = runningCoverage === "partial" ? " (partial)" : "";
       if (tokens !== null) details.push(`Tokens: ${tokens}${coverageNote}`);
       else if (runningCoverage === "unavailable")
@@ -12568,8 +12569,8 @@ async function executeScan(
           usage_coverage: event.measurement?.coverage,
         }),
       onMeasurement: async (measurement) => {
-        const previous = runningCoverage;
-        runningCoverage = measurement.coverage;
+        const previous = latestMeasurement?.coverage ?? null;
+        latestMeasurement = measurement;
         runningUsage = measurement.usage;
         runningCost = measurement.cost;
         diagnostic("usage.observed", {
@@ -13344,6 +13345,7 @@ async function executeScan(
       dependencies.environment["NO_COLOR"] === undefined &&
       dependencies.environment["TERM"] !== "dumb",
     showCost,
+    latestMeasurement,
     deepScanStop,
   );
   const finishResult = (exitCode: number, error?: string): ScanOutcome => {
@@ -13891,6 +13893,7 @@ function printScanSummary(
   errorOutput: Writable,
   color: boolean,
   showCost: boolean,
+  measurement: Readonly<ScanUsageMeasurement> | null,
   deepScanStop?: DeepScanStop,
 ): void {
   const paint = (value: string, code: number | string): string =>
@@ -13949,15 +13952,30 @@ function printScanSummary(
       `  ${paint("ELAPSED", 1)}   ${duration}\n`,
   );
 
-  const tokenSummary = formatTokenUsage(result.turnResult.usage);
+  // ScanResult only carries complete totals. Keep the last observed subtotal
+  // visible without putting it in the machine-readable totals.
+  const partial =
+    result.turnResult.usage == null &&
+    result.cost === null &&
+    measurement?.coverage === "partial"
+      ? measurement
+      : null;
+  const qualifier = partial ? " (partial, total unknown)" : "";
+  const tokenSummary = formatTokenUsage(
+    partial?.usage ?? result.turnResult.usage,
+    partial ? "subtotal" : "total",
+  );
   if (tokenSummary !== null) {
-    errorOutput.write(`  ${paint("TOKENS", 1)}    ${tokenSummary}\n`);
+    errorOutput.write(
+      `  ${paint("TOKENS", 1)}    ${tokenSummary}${qualifier}\n`,
+    );
   }
   if (showCost) {
+    const cost = partial?.cost ?? result.cost;
     const costSummary =
-      result.cost === null
+      cost === null
         ? "unavailable (model pricing or usage missing)"
-        : formatScanCost(result.cost);
+        : formatScanCost(cost) + qualifier;
     errorOutput.write(`  ${paint("COST", 1)}      ${costSummary}\n`);
   }
   errorOutput.write(

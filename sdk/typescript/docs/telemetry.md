@@ -149,9 +149,11 @@ The observation contains `usage`, `cost`, `coverage`, `observedAt`, measured
 counts. Complete coverage means all discovered threads are accounted for;
 descendants absent from native metadata and worker receipts cannot be detected.
 A newly discovered worker can change complete usage to partial. The
-dashboard updates the qualifier and clears unavailable values. Existing
-`onUsage` and `onCost` observers retain their complete-only behavior; budget
-enforcement still uses known spending subtotals.
+dashboard updates the qualifier and clears unavailable values. If coverage
+remains partial, the CLI scan summary labels the observed token count and
+any displayed cost estimate as partial. The full totals remain unknown.
+The `onUsage` and `onCost` observers still report only complete totals.
+Budget enforcement still uses known spending subtotals.
 
 Coverage applies to the tracked scan threads, including optional owner evidence
 recorded during the scan. Automatic owner reports validate that evidence without
