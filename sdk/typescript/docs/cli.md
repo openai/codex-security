@@ -2150,7 +2150,9 @@ codex-security publish scan --scan SCAN_ID_A --scan SCAN_ID_B \
 The interactive picker starts with nothing selected; press Space to select and
 Enter to submit. Find IDs with `scans list --json`. Select by full ID, unique
 prefix of at least eight characters, or `latest` for the current repository.
-Local sealed artifacts are required. Dry runs need no login or network access.
+Local sealed artifacts are required. If two saved IDs point to the same
+directory, the CLI checks each ID against the sealed scan and reports any
+mismatch in the batch failures. Dry runs need no login or network access.
 
 Uploads require ChatGPT credentials saved to a file. Set
 `cli_auth_credentials_store = "file"` in Codex `config.toml`, then run

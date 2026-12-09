@@ -4080,21 +4080,24 @@ export async function main(
           }
 
           if (options.to === "cloud") {
-            const seenDirectories = new Set<string>();
+            const seenSelections = new Set<string>();
             for (let index = 0; index < selectedScans.length;) {
               const selected = selectedScans[index]!;
               const canonical = await realpath(selected.scanDir).catch(
                 () => selected.scanDir,
               );
+              // A stale history entry can point at another scan's directory.
+              // Validate each distinct saved ID against the sealed artifacts.
               const identity =
-                process.platform === "win32"
+                selected.scanId ??
+                (process.platform === "win32"
                   ? canonical.toLowerCase()
-                  : canonical;
-              if (seenDirectories.has(identity)) {
+                  : canonical);
+              if (seenSelections.has(identity)) {
                 selectedScans.splice(index, 1);
                 continue;
               }
-              seenDirectories.add(identity);
+              seenSelections.add(identity);
               selected.scanDir = canonical;
               index++;
             }

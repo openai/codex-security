@@ -312,6 +312,37 @@ describe("publish scan to Cloud", () => {
     },
   );
 
+  test.each(["stale", "current"])(
+    "checks both saved IDs when scans share a directory (%s first)",
+    async (first) => {
+      const { scans, deps, run } = await signedIn();
+      const current = scans[0]!;
+      const stale = scans[1]!;
+      stale.scanDir = current.scanDir;
+      const uploaded: string[] = [];
+      deps.cloudFetch = async (_, request) => {
+        uploaded.push(JSON.parse(String(request.body)).scan.id);
+        return accepted("id-1");
+      };
+      const order = first === "stale" ? [stale, current] : [current, stale];
+      const { code, stdout } = await run(
+        ...order.flatMap(({ scanId }) => ["--scan", scanId]),
+      );
+      expect(code).toBe(2);
+      expect(uploaded).toEqual([current.scanId]);
+      expect(JSON.parse(stdout)).toMatchObject({
+        results: [{ scanId: current.scanId }],
+        failed: [
+          {
+            scanId: stale.scanId,
+            error: expect.stringContaining("do not match selected scan"),
+          },
+        ],
+        notAttempted: [],
+      });
+    },
+  );
+
   test("uploads checked scans in order from a single checkbox prompt", async () => {
     const { scans, deps, workbenchCalls, run } = await signedIn();
     const ids = scans.map((s) => s.scanId);
