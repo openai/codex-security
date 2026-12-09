@@ -38,9 +38,11 @@ test.each([
   { saved: true, preassigned: false },
   { saved: false, preassigned: true },
   { saved: true, preassigned: true },
+  { saved: true, preassigned: false, nullUsage: true },
+  { saved: true, preassigned: true, nullUsage: true },
 ])(
   "keeps scan usage when the stream fails after completion %p",
-  async ({ saved, preassigned }) => {
+  async ({ saved, preassigned, nullUsage }) => {
     const root = await temporaryDirectory();
     const repository = join(root, "repository");
     const codexHome = join(root, "home");
@@ -58,7 +60,9 @@ test.each([
           events: (async function* (): AsyncGenerator<ThreadEvent> {
             if (!preassigned)
               yield { type: "thread.started", thread_id: "scan-thread" };
-            yield completedTurn(usage);
+            const completed = completedTurn(usage);
+            if (nullUsage) Reflect.set(completed, "usage", null);
+            yield completed;
             throw new Error("Synthetic late stream failure");
           })(),
         }),
@@ -148,6 +152,7 @@ test.each([false, true])(
         }),
       ).rejects.toMatchObject({
         name: ScanCostLimitExceededError.name,
+        message: expect.stringContaining("partial, total unknown"),
         maxCostUsd: raiseLimit ? 0.01 : 0.005,
         cost: { inputTokens: 3_000, estimatedUsd: 0.015 },
       });
