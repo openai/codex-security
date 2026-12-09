@@ -258,6 +258,29 @@ describe("multiscan", () => {
     expect(run).toHaveBeenCalledTimes(1);
   });
 
+  test("recovers a dispatched checkout interrupted before its first scan output", async () => {
+    const { paths } = await repositoryFixture("interrupted-checkout", "demo");
+    const checkout = join(paths.output, "checkouts", "demo");
+    const run = mock(completeRun).mockRejectedValueOnce(new Error("Stopped"));
+    const configured = options(paths, client(run), { maxAttempts: 1 });
+    // Recreate a supervisor exit before cleanup and the first ledger append.
+    {
+      using _remove = failRemoval(checkout);
+      const { resultsPath } = await runMultiscan(configured);
+      await rm(resultsPath);
+    }
+
+    const recovered = await runMultiscan({
+      ...configured,
+      recoverScan: async () => undefined,
+    });
+    expect(recovered).toMatchObject({ completed: 1, skipped: 0, failed: 0 });
+    expect(await results(recovered.resultsPath)).toMatchObject([
+      { id: "demo", attempt: 2, status: "completed" },
+    ]);
+    await access(join(checkout, ".git"));
+  });
+
   test("preserves a crashed supervisor’s checkout on the first campaign attempt", async () => {
     const { paths } = await repositoryFixture("occupied-first", "demo");
     const checkout = join(paths.output, "checkouts", "demo");

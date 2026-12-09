@@ -663,6 +663,10 @@ async function runCampaign(
               flag: "wx",
               mode: 0o600,
             });
+            // Recovery looks for attempt directories when no receipt survived.
+            // Reserve this one before Git starts, as for recovery checkouts.
+            if (options.recoverScan === undefined)
+              await ensureOutputDirectory(scanDir);
             await checkoutRevision(
               task,
               checkout,
