@@ -33,9 +33,14 @@ import {
 const { temporaryDirectory, cleanup } = createApiTestFixtures();
 afterEach(cleanup);
 
-test.each([false, true])(
-  "keeps scan usage when the stream fails after completion (saved session: %p)",
-  async (saved) => {
+test.each([
+  { saved: false, preassigned: false },
+  { saved: true, preassigned: false },
+  { saved: false, preassigned: true },
+  { saved: true, preassigned: true },
+])(
+  "keeps scan usage when the stream fails after completion %p",
+  async ({ saved, preassigned }) => {
     const root = await temporaryDirectory();
     const repository = join(root, "repository");
     const codexHome = join(root, "home");
@@ -48,13 +53,17 @@ test.each([false, true])(
     const observed: Readonly<ScanUsageMeasurement>[] = [];
     await using client = TestClient.withDependencies({
       ...scanRuntimeDependencies(codexHome, scanDir),
-      createCodex: codexFactory(async () => ({
-        events: (async function* (): AsyncGenerator<ThreadEvent> {
-          yield { type: "thread.started", thread_id: "scan-thread" };
-          yield completedTurn(usage);
-          throw new Error("Synthetic late stream failure");
-        })(),
-      })),
+      createCodex: codexFactory(
+        async () => ({
+          events: (async function* (): AsyncGenerator<ThreadEvent> {
+            if (!preassigned)
+              yield { type: "thread.started", thread_id: "scan-thread" };
+            yield completedTurn(usage);
+            throw new Error("Synthetic late stream failure");
+          })(),
+        }),
+        preassigned ? "scan-thread" : null,
+      ),
     });
     await expect(
       client.run(repository, {

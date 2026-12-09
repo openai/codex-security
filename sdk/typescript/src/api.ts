@@ -3816,7 +3816,10 @@ export class CodexSecurity {
         workbenchValidated: true,
         model,
         pricingContext,
-        onTurnUsage: (usage) => tracker.recordUsage(usage),
+        onTurnUsage: (usage) => {
+          if (thread.id != null) tracker.start(thread.id);
+          tracker.recordUsage(usage);
+        },
         onTurnStatus: (status, message) => {
           scanTurnStatus = status;
           // A later caller abort during iterator cleanup cannot undo a reported failure.
