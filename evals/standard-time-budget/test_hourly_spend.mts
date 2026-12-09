@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { summarizeDelivery } from "./delivery.mts";
 import { compareHourlySpend } from "./hourly-spend.mts";
 
 const idle = { hourId: "second", baseline: [], candidate: [] };
@@ -102,6 +103,43 @@ test("padding cannot count a matched hour or a scan twice", () => {
       ]),
     /distinct/,
   );
+});
+
+test("both scorers count a partial charge once and withhold full rates", () => {
+  const costsUsd = [{ partialUsd: 4 }];
+  const { baseline } = compareHourlySpend([
+    { ...idle, baseline: [{ scanId: "a", costsUsd }] },
+  ]);
+  const arm = {
+    costsUsd,
+    completedMs: 10,
+    reviews: [
+      { issueId: "a", confirmed: true, visibleMs: 5, reviewMinutes: 1 },
+    ],
+  };
+  const { baseline: delivery } = summarizeDelivery(
+    [
+      {
+        pairId: "1",
+        repository: "sample",
+        revision: "a",
+        known: [{ issueId: "a", severity: "high" }],
+        baseline: arm,
+        candidate: arm,
+      },
+    ],
+    10,
+  );
+  assert.equal(baseline.attempts, 1);
+  assert.equal(baseline.knownUsd, 4);
+  assert.equal(baseline.missingCosts, 1);
+  assert.equal(baseline.usdPerStart, null);
+  assert.equal(baseline.usdPerHour, null);
+  assert.equal(delivery.confirmed, 1);
+  assert.equal(delivery.attempts, 1);
+  assert.equal(delivery.knownCostUsd, 4);
+  assert.equal(delivery.missingCosts, 1);
+  assert.equal(delivery.costPerConfirmedUsd, null);
 });
 
 test("a partly priced retry contributes its subtotal without adding an attempt", () => {

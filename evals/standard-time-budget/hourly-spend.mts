@@ -1,6 +1,8 @@
+export type AttemptCost = number | null | { partialUsd: number };
+
 interface Scan {
   scanId: string;
-  costsUsd: (number | null | { partialUsd: number })[];
+  costsUsd: AttemptCost[];
 }
 
 interface Hour {
@@ -18,13 +20,11 @@ function recordId(seen: Set<string>, id: string) {
   seen.add(id);
 }
 
-function summarize(scans: Scan[], hours: number) {
-  const ids = new Set<string>();
+export function summarizeCosts(scans: { costsUsd: AttemptCost[] }[]) {
   let knownUsd = 0;
   let missingCosts = 0;
   let attempts = 0;
-  for (const { scanId, costsUsd } of scans) {
-    recordId(ids, scanId);
+  for (const { costsUsd } of scans) {
     if (!costsUsd.length) throw new Error("Missing attempt costs");
     for (const cost of costsUsd) {
       attempts++;
@@ -39,12 +39,21 @@ function summarize(scans: Scan[], hours: number) {
         amount < 0 ||
         !Number.isFinite(knownUsd + amount)
       ) {
-        throw new Error("Expected a finite nonnegative cost or null");
+        throw new Error(
+          "Expected a finite nonnegative cost measurement or null",
+        );
       }
       if (partial) missingCosts++;
       knownUsd += amount;
     }
   }
+  return { attempts, knownUsd, missingCosts };
+}
+
+function summarize(scans: Scan[], hours: number) {
+  const ids = new Set<string>();
+  for (const { scanId } of scans) recordId(ids, scanId);
+  const { attempts, knownUsd, missingCosts } = summarizeCosts(scans);
   return {
     starts: scans.length,
     attempts,

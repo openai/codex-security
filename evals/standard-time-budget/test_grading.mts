@@ -294,6 +294,28 @@ test("absent, fabricated and misplaced evidence cannot ground a primary location
   assert.equal(fabricated.evidenceErrors.length, 1);
 });
 
+test("one finding with partial evidence for two cases needs review", () => {
+  const other = { ...primary, path: "other.py" };
+  const fixture = {
+    ...corpus,
+    positives: [
+      ...corpus.positives,
+      { ...corpus.positives[0]!, id: "second", path: other.path },
+    ],
+  };
+  const partial = gradeResult(
+    { findings: [{ ...grounded, locations: [primary, other] }] },
+    fixture,
+  );
+  assert.deepEqual(partial.matchedIds, ["unguarded"]);
+  assert.deepEqual(
+    partial.evidenceErrors.map((error) => error.caseId),
+    ["second"],
+  );
+  assert.equal(partial.needsAdjudication, true);
+  assert.equal(partial.passed, false);
+});
+
 test("controls and unknown findings need separate adjudication even with full recall", () => {
   const control = { ...grounded, locations: [safe], codeEvidence: [safe] };
   const unrelated = { ...grounded, taxonomy: { cwe: ["CWE-79"] } };
