@@ -196,6 +196,13 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     return merged
 
 
+def _cost_matches_usage(cost: Mapping[str, Any], usage: Mapping[str, Any]) -> bool:
+    fields = ["inputTokens", "outputTokens", "cachedInputTokens"]
+    if usage.get("cacheWriteInputTokensReported") is not False:
+        fields.append("cacheWriteInputTokens")
+    return all(usage.get(field) == cost[field] for field in fields)
+
+
 def _merge_usage_coverage(previous: dict[str, Any], observed: dict[str, Any]) -> dict[str, Any]:
     if previous == observed:
         return observed
@@ -239,8 +246,7 @@ def _merge_usage_coverage(previous: dict[str, Any], observed: dict[str, Any]) ->
 
 
 def _cost_quality(cost: Mapping[str, Any], usage: Mapping[str, Any] | None) -> tuple[int, bool]:
-    fields = ("inputTokens", "outputTokens", "cachedInputTokens", "cacheWriteInputTokens")
-    matches = usage is not None and all(usage.get(field) == cost[field] for field in fields)
+    matches = usage is not None and _cost_matches_usage(cost, usage)
     return cost["inputTokens"] + cost["outputTokens"], matches
 
 
