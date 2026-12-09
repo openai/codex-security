@@ -216,7 +216,10 @@ export function estimateScanCost(
   };
 }
 
-export function formatTokenUsage(value: unknown): string | null {
+export function formatTokenUsage(
+  value: unknown,
+  totalLabel: "total" | "subtotal" = "total",
+): string | null {
   const usage = tokenUsage(value);
   if (usage === null) return null;
   const writes =
@@ -233,7 +236,7 @@ export function formatTokenUsage(value: unknown): string | null {
       [usage.cached_input_tokens, "cache reads"],
       [writes, "cache writes"],
       [usage.output_tokens, "output"],
-      [usage.total_tokens, "total"],
+      [usage.total_tokens, totalLabel],
     ] as const
   )
     .map(

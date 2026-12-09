@@ -21,7 +21,14 @@ pnpm --dir sdk/typescript run build:plugin
 node --experimental-strip-types evals/standard-time-budget/run.mts
 ```
 
-Rebuild the bundle after a plugin change. For a harness-only check, run the [deterministic tests](#interpretation-and-checks) after the builds and omit the model command. To choose the model, pair count, or allowance, pass a configuration file:
+Optionally add `"reasoningEffort": "high"` to the configuration. Both arms
+use the same effort, defaulting to `xhigh`. The experiment and each attempt
+record the setting requested from Codex. They cannot confirm which setting
+the provider applied. To compare effort, vary only this field between runs
+and compare the same arm across runs. Randomize run order and include failed
+attempts when comparing usage and coverage.
+
+Rebuild the bundle after a plugin change. For a harness-only check, run the [deterministic tests](#interpretation-and-checks) after the builds and omit the model command. To choose the model, reasoning effort, pair count, or allowance, pass a configuration file:
 
 ```sh
 node --experimental-strip-types evals/standard-time-budget/run.mts /path/to/experiment.json
@@ -106,12 +113,34 @@ Open `evals/standard-time-budget/reports/run-*/summary.json` for the paired comp
 - `pair-<number>-<variant>/prompt.txt`: the actual first dispatched scan prompt.
 - Per-arm `scan/`, `result.json`, and `report.json`: canonical scan artifacts,
   semantic output, grading, usage, elapsed time, and exact failure text.
+  Check each arm’s `pairsNeedingAdjudication` in `summary.json` before comparing
+  recall. For each listed pair, open `pair-<number>-<variant>/report.json`
+  to see why the grader flagged it. A report can match every expected case
+  and still need review. Record manual decisions separately from raw grades.
 - `runs.json` and `summary.json`: all attempts and the paired comparison.
+  Check `progress.plannedPairs` and `progress.missingResults` in `summary.json`
+  before comparing arms. The runner writes an initial summary before the first
+  scan and updates it after each result. An attempt without a result may still be running,
+  may have been interrupted, or may never have started. A recorded failure
+  counts as a result. The scores cover only recorded attempts.
+
+Each arm’s `usage.known_tokens` adds measured input and output across all
+attempts, including failed runs and partial worker measurements. Cached input
+counts once. A zero means measured zero. A null means no readings.
+If any input or output is missing, `usage.total_tokens` stays null.
+Paired comparisons use complete token totals only.
 
 Elapsed time is monotonic and includes SDK setup, investigation, finalization,
 scan archival, cleanup, and grading, but not subsequent evaluator JSON writing.
 A canonical scan that misses a bug still completed successfully. The runner
 exits nonzero for execution failures, not low recall.
+
+Each attempt in `runs.json` and `report.json` lists the Codex `sessions`
+observed before success or failure. Check each session’s CLI version and
+per-turn model and reasoning effort against the requested settings. Delegated
+workers can use different settings. A null field or an empty list means no
+value was observed. Session events describe the local runtime and cannot
+verify which settings the provider applied.
 
 Automatic recall uses a finite set of accepted CWEs and source locations for
 each case. A `root_control` or `sink` location needs authentic source evidence.
@@ -134,9 +163,12 @@ false-positive labels. Free-text location roles can flag benign context
 citations. Preserve raw scores and record adjudication separately: source
 matching is a heuristic, not independent exploit validation.
 
-Each attempt's top-level `usage` includes delegated
-workers, even when completion or grading fails. Missing usage stays unknown,
-cached input is a subset of input tokens, and no dollar cost is inferred.
+Each attempt records the latest cumulative `usage`, including delegated workers,
+even when completion or grading fails. Complete measurements expose token counts
+directly. If coverage becomes `partial` or `unavailable`, `usage.coverage` and
+`usage.missingThreadCount` describe the gap. `usage.knownUsage` holds the measured
+subtotal or `null`. The summary leaves affected totals unknown. Cached input is
+a subset of input tokens, and no dollar cost is inferred.
 
 ## Interpretation and checks
 

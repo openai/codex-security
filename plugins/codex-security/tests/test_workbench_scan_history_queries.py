@@ -133,7 +133,7 @@ def test_legacy_matching_inputs_only_include_prior_links_from_the_selected_check
         Namespace(before_scan_id="selected-two", after_scan_id="selected-three"),
         require_scan=workbench_api["require_scan"],
         read_coverage=lambda _: {},
-        include_matching_inputs=True,
+        include_matching_inputs="always",
     )
     inputs = result["matchingInputs"]
     assert inputs["knownFindingGroups"] == [["selected-one", "selected-two"]]

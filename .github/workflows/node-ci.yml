@@ -393,6 +393,7 @@ jobs:
         shell: pwsh
         run: ./sdk/typescript/scripts/prepare-windows-test-root.ps1
       - name: Test Python source contracts
+        id: pytest
         shell: bash
         env:
           PYTEST_MARKERS: ${{ matrix.markers }}
@@ -405,6 +406,16 @@ jobs:
       - name: Require native platform coverage
         if: runner.os != 'Linux'
         run: python .github/scripts/require_native_python_report.py
+      - name: Test native Python contracts from TypeScript
+        if: ${{ !cancelled() && steps.pytest.outcome != 'skipped' }}
+        shell: bash
+        run: |
+          mkdir -p reports
+          PYTHON=python node --experimental-strip-types --test \
+            --test-reporter=spec --test-reporter-destination=stdout \
+            --test-reporter=junit --test-reporter-destination=reports/python-node.xml \
+            "plugins/codex-security/mcp-app/tests/test_*_python_native.ts"
+          python .github/scripts/require_native_python_report.py reports/python-node.xml
       - name: Upload Python test reports
         if: always()
         continue-on-error: true
