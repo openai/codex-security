@@ -103,6 +103,35 @@ const observedUsage: ScanTokenUsage = {
   total_tokens: 1280,
 };
 
+test.each([
+  { writes: 0, reported: false },
+  { writes: 25, reported: false },
+  { writes: 0, reported: true },
+])(
+  "verbose cost updates show cache writes ($writes, reported: $reported)",
+  async ({ writes, reported }) => {
+    const scan = fakeResult([], "complete", {
+      ...observedUsage,
+      cache_write_input_tokens: writes,
+      cache_write_input_tokens_reported: reported,
+    });
+    const stderr = captureCli(main, "stderr");
+    expect(
+      await stderr.run(
+        ["scan", "--verbose"],
+        dependencies({ result: scan, costUpdates: [scan.cost!] }),
+      ),
+    ).toBe(0);
+    const update = stderr
+      .text()
+      .split("\n")
+      .find((line) => line.includes("debug: cost.updated "));
+    expect(update).toContain(`cache_write_input_tokens=${writes} `);
+    expect(update).toContain(`cache_write_input_tokens_reported=${reported}`);
+    expect(update).not.toContain("estimated_usd=");
+  },
+);
+
 test("headless scan reports account limits independently of token receipts", async () => {
   const { stdout, stderr, runCli } = createCliTest(main);
   const deps = dependencies();

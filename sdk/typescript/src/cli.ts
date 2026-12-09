@@ -12657,6 +12657,8 @@ async function executeScan(
           input_tokens: cost.inputTokens,
           cached_input_tokens: cost.cachedInputTokens,
           cache_write_input_tokens: cost.cacheWriteInputTokens,
+          cache_write_input_tokens_reported:
+            cost.cacheWriteInputTokensReported !== false,
           output_tokens: cost.outputTokens,
           max_cost_usd: maxCostUsd,
         });
