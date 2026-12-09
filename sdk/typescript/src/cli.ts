@@ -6795,10 +6795,6 @@ export async function main(
                     ).options,
                   ]),
                 );
-          if (options.maxTotalCost !== undefined)
-            errorOutput.write(
-              `codex-security: ${formatUsd(options.maxTotalCost)} total limit for this invocation. Model-based finding matching and owner suggestions are skipped.\n`,
-            );
           const result = await runMultiscan({
             inputPath,
             outputDir,
@@ -6925,8 +6921,10 @@ export async function main(
               : {}),
             signal: controller.signal,
             onBudget: ({ repositories, attempts, shareUsd }) => {
+              if (options.maxTotalCost === undefined) return;
               errorOutput.write(
-                `codex-security: Pending repositories: ${repositories}. Budget per attempt: ${formatUsd(shareUsd)} across ${attempts} slots before per-scan limits and overruns.\n`,
+                `codex-security: ${formatUsd(options.maxTotalCost)} total limit for this invocation. Pending repositories: ${repositories}. Budget per attempt: ${formatUsd(shareUsd)} across ${attempts} slots before per-scan limits and overruns.\n` +
+                  "Model-based finding matching and owner suggestions are skipped for new and resumed scans. To match two completed scans of the same repository target, run codex-security scans compare BEFORE AFTER. This can incur additional cost.\n",
               );
             },
             onProgress: ({

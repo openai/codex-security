@@ -1700,8 +1700,14 @@ this invocation, including recovery. For example, a $12 limit with three pending
 repositories and `--max-attempts 2` reserves up to $2 per attempt. An earlier
 overrun reduces the remaining budget for queued attempts. In-flight work can
 exceed a limit. The total limit skips model-based matching and owner suggestions,
-including during recovery. Run post-scan prompts separately. A resumed scan also respects its saved
-limit and includes prior recorded usage in its cost estimate.
+including during recovery. The CLI shows this notice only when there are
+pending repositories. Reusing completed results leaves saved matches intact.
+To match two completed scans of the same repository target later, pass their
+scan IDs to `codex-security scans compare BEFORE AFTER`. An uncached comparison
+can incur model charges outside the bulk budget.
+
+Run post-scan prompts separately. A resumed scan also respects its saved limit
+and includes prior recorded usage in its cost estimate.
 
 Bulk scans use clean shallow checkouts and support repository/path scopes.
 Bulk checkout, scan, and recovery processes select host tools outside every local
