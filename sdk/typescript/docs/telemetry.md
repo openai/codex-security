@@ -112,6 +112,12 @@ operation. Local bindings contain opaque IDs and are removed with the journal.
 The summary takes the maximum observed cost per `usageScopeId` to avoid adding
 cumulative receipts from the same resumed scan.
 
+Use `totalEstimatedCostUsd` for the estimated total. It is `null` if there is no
+new work or any non-reused attempt lacks complete usage or a price. A failed or
+canceled attempt with a complete estimate still counts. `observedCostUsd` is the
+subtotal of available estimates and can be zero even when the total is unknown.
+Neither field reports actual billed charges.
+
 Pass the Codex Security state directory as the first argument to this script.
 Use `CODEX_SECURITY_STATE_DIR` if you set it, or the default
 `$CODEX_HOME/state/plugins/codex-security`. The reader looks for `telemetry/`
@@ -133,11 +139,11 @@ console.log({ ...summary, parseFailures });
 
 The reader reports corrupt or truncated records separately from usable receipts.
 This includes starts with terminal fields and terminal records with invalid
-durations or cost estimates. A valid start without a usable terminal remains
-unresolved. The summary skips the same invalid records before deduplicating
-event IDs, counts attempts and logical operations separately, and reports
-usage coverage and priced-attempt counts
-beside observed cost. Duration samples can be pooled into histograms or
+durations. An invalid estimate leaves the attempt unpriced. A valid start
+without a usable terminal remains unresolved. The summary skips invalid
+records before deduplicating event IDs and counts attempts and operations
+separately. It reports usage coverage and priced-attempt counts alongside
+observed cost. Duration samples can be pooled into histograms or
 percentiles; do not average percentiles from separate groups.
 
 `onTelemetry` is an optional SDK observer for these same receipts. An observer
@@ -173,9 +179,11 @@ The observation contains `usage`, `cost`, `coverage`, `observedAt`, measured
 counts. Complete coverage means all discovered threads are accounted for;
 descendants absent from native metadata and worker receipts cannot be detected.
 A newly discovered worker can change complete usage to partial. The
-dashboard updates the qualifier and clears unavailable values. Existing
-`onUsage` and `onCost` observers retain their complete-only behavior; budget
-enforcement still uses known spending subtotals.
+dashboard updates the qualifier and clears unavailable values. If coverage
+remains partial, the CLI scan summary labels the observed token count and
+any displayed cost estimate as partial. The full totals remain unknown.
+The `onUsage` and `onCost` observers still report only complete totals.
+Budget enforcement still uses known spending subtotals.
 
 Coverage applies to the tracked scan threads, including optional owner evidence
 recorded during the scan. Automatic owner reports validate that evidence without
@@ -200,6 +208,9 @@ without a model price. Repeated terminal updates reconcile late observations
 without changing the saved outcome or summing overlapping receipts. Component
 and bulk receipts also keep failed/canceled usage. Legacy receipt status values
 are preserved; their additive `outcome` distinguishes cancellation.
+When component usage is partial, read the observed subtotal from
+`measurement.cost` in `summary.json`. The component omits its top-level `cost`
+when it cannot report a complete estimate.
 Bulk recovery of an already sealed scan copies the saved `usage` object with its
 original source, observation time, coverage, and scope into the receipt without
 creating a new inference attempt or live measurement.

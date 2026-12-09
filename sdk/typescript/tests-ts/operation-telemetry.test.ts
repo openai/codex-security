@@ -9,6 +9,8 @@ import {
 } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { PolicyCostLimitExceededError } from "../src/errors.js";
+import { hostedScanFailureStatus } from "../src/scan-executor.js";
 import {
   OperationTelemetry,
   readOperationTelemetry,
@@ -21,6 +23,11 @@ import { workflowFixture } from "./support/workflow-fixture.js";
 
 const { temporaryDirectory, cleanup } = createApiTestFixtures("telemetry-");
 afterEach(cleanup);
+
+test("a late caller abort cannot turn a policy cost limit into a cancellation", () => {
+  const stop = new PolicyCostLimitExceededError("over budget");
+  expect(hostedScanFailureStatus(stop, AbortSignal.abort())).toBe("failed");
+});
 
 type Dependencies = Parameters<typeof TestClient.withDependencies>[0];
 function trackedClient(
@@ -240,7 +247,6 @@ test("reports corrupt records, including an interrupted final write, while retai
     { type: "attempt_started" },
     { ...events[0], eventId: terminal.eventId, failureCategory: "input" },
     { durationMs: -1 },
-    { measurement: { coverage: "complete", cost: {} } },
     { reusedResult: "false" },
     { outcome: "unknown" },
     { outcome: undefined },
@@ -359,6 +365,31 @@ test.each(["scan", "validate"] as const)(
     await retry.activatePersistence([], { bindingId: "saved" });
     expect(retry.context.operationId).toBe(initialId);
     await retry.finish("completed");
+  },
+);
+
+test.each([{}, { estimatedUsd: -1 }])(
+  "a saved cost with no valid estimate leaves the attempt unpriced: %p",
+  async (cost) => {
+    const directory = await temporaryDirectory();
+    const journal = new OperationTelemetry({ directory, ...journalOptions });
+    await journal.start();
+    await journal.finish("failed");
+    const { events } = await readOperationTelemetry(directory);
+    await writeFile(
+      join(directory, "telemetry", `${journal.attemptId}.jsonl`),
+      JSON.stringify({
+        ...events[1],
+        measurement: { coverage: "complete", cost },
+      }),
+    );
+    const saved = await readOperationTelemetry(directory);
+    expect(summarizeOperationTelemetry(saved.events)).toMatchObject({
+      attempts: 1,
+      pricedAttempts: 0,
+      observedCostUsd: 0,
+      totalEstimatedCostUsd: null,
+    });
   },
 );
 
@@ -641,6 +672,39 @@ async function checkAttemptSummary(deferred: boolean) {
     findingCount: 2,
   });
   expect(reused?.measurement).toBeUndefined();
+  const priced = events.filter((event) => event.attemptId === retry.attemptId);
+  const cachedPrice = { ...reused!, measurement: measurement(20) };
+  expect(summarizeOperationTelemetry([]).totalEstimatedCostUsd).toBeNull();
+  expect(summarizeOperationTelemetry([cachedPrice])).toMatchObject({
+    pricedAttempts: 0,
+    observedCostUsd: 0,
+    totalEstimatedCostUsd: null,
+  });
+  expect(summarizeOperationTelemetry([...priced, cachedPrice])).toMatchObject({
+    pricedAttempts: 1,
+    totalEstimatedCostUsd: 3,
+  });
+  const terminal = priced.find((event) => event.type === "attempt_finished")!;
+  expect(
+    summarizeOperationTelemetry([{ ...terminal, measurement: measurement(0) }])
+      .totalEstimatedCostUsd,
+  ).toBe(0);
+  expect(
+    summarizeOperationTelemetry([
+      { ...terminal, measurement: { ...measurement(3), coverage: "partial" } },
+    ]).totalEstimatedCostUsd,
+  ).toBeNull();
+  const unpriced = {
+    ...terminal,
+    eventId: "unpriced",
+    attemptId: "unpriced",
+    usageScopeId: "unpriced",
+    measurement: { ...measurement(5), cost: null },
+  };
+  expect(summarizeOperationTelemetry([terminal, unpriced])).toMatchObject({
+    observedCostUsd: 3,
+    totalEstimatedCostUsd: null,
+  });
   for (const receipts of [events, [...events].reverse()]) {
     expect(summarizeOperationTelemetry(receipts.concat(events))).toMatchObject({
       attempts: 5,
@@ -652,6 +716,7 @@ async function checkAttemptSummary(deferred: boolean) {
       usageCoverage: { complete: 2, partial: 1, unavailable: 1 },
       pricedAttempts: 3,
       observedCostUsd: 18,
+      totalEstimatedCostUsd: null,
     });
   }
 }

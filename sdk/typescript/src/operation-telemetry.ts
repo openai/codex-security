@@ -16,8 +16,7 @@ import {
   ConfigurationError,
   InvalidTargetError,
   OutputDirectoryError,
-  PolicyCostLimitExceededError,
-  ScanCostLimitExceededError,
+  isCostLimitExceeded,
 } from "./errors.js";
 import type { ScanFailureStatus } from "./scan-executor.js";
 import {
@@ -42,11 +41,7 @@ export type OperationFailureCategory =
   | "canceled";
 
 function failureCategory(error: unknown): OperationFailureCategory {
-  if (
-    error instanceof ScanCostLimitExceededError ||
-    error instanceof PolicyCostLimitExceededError
-  )
-    return "budget";
+  if (isCostLimitExceeded(error)) return "budget";
   if (error instanceof AuthenticationRequiredError) return "authentication";
   if (error instanceof ConfigurationError) return "configuration";
   if (
@@ -421,7 +416,6 @@ function validReceipt(event: OperationTelemetryEvent): boolean {
       event.reusedResult === undefined &&
       event.measurement === undefined
     );
-  const cost = event.measurement?.cost;
   return (
     event.type === "attempt_finished" &&
     ["completed", "failed", "canceled", "unresolved"].includes(
@@ -434,9 +428,7 @@ function validReceipt(event: OperationTelemetryEvent): boolean {
     (event.measurement === undefined ||
       ["complete", "partial", "unavailable"].includes(
         event.measurement?.coverage,
-      )) &&
-    (cost == null ||
-      (Number.isFinite(cost.estimatedUsd) && cost.estimatedUsd >= 0))
+      ))
   );
 }
 
@@ -493,8 +485,7 @@ export function summarizeOperationTelemetry(
     )
       attempts.set(event.attemptId, event);
   }
-  const operations = new Set<string>();
-  const successfulOperations = new Set<string>();
+  const operations = new Map<string, boolean>();
   const outcomes = { completed: 0, failed: 0, canceled: 0, unresolved: 0 };
   const usageCoverage = { complete: 0, partial: 0, unavailable: 0 };
   const durationMs: number[] = [];
@@ -503,20 +494,23 @@ export function summarizeOperationTelemetry(
   let reusedAttempts = 0;
   const costsByScope = new Map<string, number>();
   for (const event of attempts.values()) {
-    operations.add(event.operationId);
-    if (event.outcome === "completed")
-      successfulOperations.add(event.operationId);
+    operations.set(
+      event.operationId,
+      operations.get(event.operationId) === true ||
+        event.outcome === "completed",
+    );
     outcomes[event.outcome ?? "unresolved"]++;
-    if (event.reusedResult === true) reusedAttempts++;
-    else usageCoverage[event.measurement?.coverage ?? "unavailable"]++;
     if (event.durationMs !== undefined) durationMs.push(event.durationMs);
-    if (event.measurement?.cost != null) {
+    if (event.reusedResult === true) {
+      reusedAttempts++;
+      continue;
+    }
+    usageCoverage[event.measurement?.coverage ?? "unavailable"]++;
+    const estimate = event.measurement?.cost?.estimatedUsd;
+    if (estimate !== undefined && Number.isFinite(estimate) && estimate >= 0) {
       costsByScope.set(
         event.usageScopeId,
-        Math.max(
-          costsByScope.get(event.usageScopeId) ?? 0,
-          event.measurement.cost.estimatedUsd,
-        ),
+        Math.max(costsByScope.get(event.usageScopeId) ?? 0, estimate),
       );
       pricedAttempts++;
     }
@@ -524,12 +518,18 @@ export function summarizeOperationTelemetry(
   for (const cost of costsByScope.values()) observedCostUsd += cost;
   return {
     operations: operations.size,
-    successfulOperations: successfulOperations.size,
+    successfulOperations: [...operations.values()].filter(Boolean).length,
     attempts: attempts.size,
     outcomes,
     usageCoverage,
     durationMs,
     observedCostUsd,
+    totalEstimatedCostUsd:
+      pricedAttempts > 0 &&
+      pricedAttempts === attempts.size - reusedAttempts &&
+      usageCoverage.complete === pricedAttempts
+        ? observedCostUsd
+        : null,
     pricedAttempts,
     reusedAttempts,
     duplicates,

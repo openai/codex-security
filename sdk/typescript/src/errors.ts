@@ -102,6 +102,13 @@ export class PolicyCostLimitExceededError extends CodexSecurityError {
   public override name = CodexSecurityError.name;
 }
 
+export function isCostLimitExceeded(error: unknown): boolean {
+  return (
+    error instanceof ScanCostLimitExceededError ||
+    error instanceof PolicyCostLimitExceededError
+  );
+}
+
 export class ScanCostLimitExceededError extends ScanInterruptedError {
   public readonly maxCostUsd: number;
   public readonly cost: Readonly<ScanCost>;
@@ -110,9 +117,10 @@ export class ScanCostLimitExceededError extends ScanInterruptedError {
     maxCostUsd: number,
     cost: Readonly<ScanCost>,
     scanDir: string,
+    complete = true,
   ) {
     super(
-      `Scan stopped: short-context budget baseline ${formatUsd(cost.estimatedUsd)} exceeded the ${formatUsd(maxCostUsd)} limit; estimated cost ${formatScanCost(cost)}; scan output directory: ${scanDir}.`,
+      `Scan stopped: short-context budget baseline ${formatUsd(cost.estimatedUsd)} exceeded the ${formatUsd(maxCostUsd)} limit; estimated cost ${formatScanCost(cost)}${complete ? "" : " (partial, total unknown)"}; scan output directory: ${scanDir}.`,
       scanDir,
     );
     this.maxCostUsd = maxCostUsd;

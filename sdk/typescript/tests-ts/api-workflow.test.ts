@@ -284,6 +284,17 @@ const openRangeCost = {
   estimatedUsdRange: { ...historicalRange, max: null },
   pricing: historicalPricing,
 };
+const measuredUsage = {
+  source: "codex_runtime",
+  coverage: "complete",
+  threadCount: 1,
+  inputTokens: 10,
+  cachedInputTokens: 2,
+  cacheWriteInputTokens: 0,
+  outputTokens: 3,
+  reasoningOutputTokens: 0,
+  totalTokens: 13,
+};
 const fallbackModel = "gpt-5.6-sol";
 const turnUsage = {
   input_tokens: 10,
@@ -314,6 +325,32 @@ test.each([
       cacheWriteInputTokensReported: "false",
     },
     historicalCost,
+  ],
+  [
+    "partial worker usage",
+    {
+      usage: { ...measuredUsage, coverage: "partial", missingThreadCount: 1 },
+      cost: fullCost,
+    },
+    null,
+  ],
+  [
+    "earlier cost estimate",
+    {
+      usage: {
+        ...measuredUsage,
+        inputTokens: 23,
+        warnings: ["cost_estimate_covers_earlier_usage"],
+        totalTokens: 26,
+      },
+      cost: fullCost,
+    },
+    null,
+  ],
+  [
+    "complete measured usage",
+    { usage: measuredUsage, cost: fullCost },
+    fullCost,
   ],
   ["different scan directory", fullCost, null],
   [
@@ -352,7 +389,8 @@ test.each([
         turnResult: {
           status: "completed",
           model:
-            scenario === "unreadable cost"
+            scenario === "unreadable cost" ||
+            (typeof saved === "object" && "usage" in saved)
               ? fallbackModel
               : historicalCost.model,
           usage: turnUsage,
