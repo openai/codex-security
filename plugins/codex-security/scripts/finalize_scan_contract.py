@@ -2793,7 +2793,7 @@ def build_sarif_projection(
     manifest, findings, coverage, _ = _read_sealed_scan(scan_dir, schema_dir, "SARIF projection")
     sarif = build_sarif(manifest, findings, source_root, coverage_mode=coverage["mode"])
     execution_successful = manifest["scan"]["status"] == "completed"
-    messages = [item["reason"] for item in coverage["deferred"]]
+    messages = [item["reason"] for item in coverage.get("deferred", [])]
     if note := report_projection.deferred_review_note(manifest["scan"]):
         messages.append(note)
     for warning in manifest["scan"].get("warnings", []):

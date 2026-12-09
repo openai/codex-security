@@ -823,10 +823,8 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         self.assertEqual(row["remediation"], "' \t＋1+1")
 
     def test_export_when_legacy_schema_allows_missing_deferred(self) -> None:
-        self.write_sealed_scan()
-        coverage = self.read_json("coverage.json")
-        del coverage["deferred"]
-        self.rewrite_sealed_artifact("coverage.json", coverage)
+        del self.coverage["deferred"]
+        self.write_scan()
         schemas = shutil.copytree(
             EXAMPLE_DIR.parents[1] / "schemas", self.scan_dir.parent / "schemas"
         )
@@ -835,6 +833,11 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         schema["required"].remove("deferred")
         path.write_text(json.dumps(schema), encoding="utf-8")
 
+        FINALIZER.finalize_scan(self.scan_dir, schema_dir=schemas)
+
+        run = self.read_json("exports/results.sarif")["runs"][0]
+        self.assertEqual(len(run["results"]), 1)
+        self.assertNotIn("invocations", run)
         exported = FINALIZER.build_findings_export(self.scan_dir, "json", schema_dir=schemas)
         self.assertEqual(exported, (self.scan_dir / "findings.json").read_bytes())
 
