@@ -1900,7 +1900,10 @@ def test_budget_exhaustion_preserves_validated_standard_results_without_candidat
     assert sarif["runs"][0]["invocations"] == [
         {
             "executionSuccessful": True,
-            "toolExecutionNotifications": [{"level": "warning", "message": {"text": warning}}],
+            "toolExecutionNotifications": [
+                {"level": "warning", "message": {"text": "Deferred review items: 1"}},
+                {"level": "warning", "message": {"text": warning}},
+            ],
         }
     ]
     assert not (scan_dir / "artifacts" / "02_discovery").exists()

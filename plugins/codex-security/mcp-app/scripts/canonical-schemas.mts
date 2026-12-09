@@ -250,6 +250,7 @@ const scanManifest = z.looseObject({
       review: z
         .looseObject({
           excludedPaths: strings,
+          deferredCount: z.number().int().nonnegative().optional(),
           unresolvedCandidates: deferredRows
             .meta({
               description:

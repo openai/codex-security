@@ -484,6 +484,7 @@ def assert_published_aggregate(scan):
     else:
         assert manifest["scan"]["review"] == {
             "excludedPaths": [item["pattern"] for item in scan.coverage["explicitExclusions"]],
+            "deferredCount": len(scan.coverage.get("deferred", [])),
         }
         assert not (scan.scan_dir / "coverage.json").exists()
     assert (scan.scan_dir / "report.md").is_file()

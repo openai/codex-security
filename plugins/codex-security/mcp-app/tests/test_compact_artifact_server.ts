@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { withDatabase } from "./support/workbench-database.ts";
 import test from "node:test";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import { gitText } from "../scripts/git.mjs";
@@ -39,6 +39,7 @@ type CompletedResult = {
   };
   review: {
     excludedPaths: string[];
+    deferredCount?: number;
     unresolvedCandidates?: {
       candidateId: string;
       candidate: { evidence: string };
@@ -837,6 +838,7 @@ test("standard checkpoints assign and retain task identities through phase chang
   assert.deepEqual(manifest.scope.excludePaths, []);
   assert.deepEqual(results.review, {
     excludedPaths: [],
+    deferredCount: 3,
     unresolvedCandidates: remaining,
   });
   const findings = results.findings.findings;
@@ -1030,15 +1032,12 @@ test("only the live continuation can read and update a deep scan's saved invento
   });
   assert.deepEqual(rows[1], { ...second, validation: suppressed });
 
-  const db = new DatabaseSync(path.join(state, "workbench.sqlite3"));
-  try {
+  withDatabase(state, (db) => {
     db.prepare("UPDATE scans SET handoff_claim_token = ? WHERE id = ?").run(
       randomUUID(),
       scanId,
     );
-  } finally {
-    db.close();
-  }
+  });
   for (const [name, args] of [
     [listItems, { scanId }],
     [listCandidates, { scanId }],

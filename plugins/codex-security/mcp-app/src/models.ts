@@ -79,6 +79,7 @@ export interface ScanManifest {
       | "deep_repository";
     review?: {
       excludedPaths: string[];
+      deferredCount?: number;
       /**
        * Saved candidate proof gaps. Multiple rows may describe the same candidate.
        */

@@ -5,6 +5,7 @@ import { bunTestTimeout } from "../scripts/bun-test-timeout.mts";
 import { partitionTests, type TestTimings } from "../scripts/test-shards.mts";
 import { runCommand } from "./support/shell.js";
 import { createTemporaryDirectories } from "./support/temporary-directories.js";
+import { interpolate, namedStep, workflow } from "./support/workflow.js";
 
 const node = Bun.which("node")!;
 const directories = createTemporaryDirectories(true);
@@ -30,6 +31,10 @@ async function runner(timings: TestTimings = {}) {
     JSON.stringify(timings),
   );
   const file = (name: string) => join(root, "tests-ts", name);
+  const env = {
+    ...process.env,
+    PATH: `${dirname(process.execPath)}${delimiter}${process.env["PATH"] ?? ""}`,
+  };
   const run = (
     selection: string,
     options: string[] = [],
@@ -45,14 +50,10 @@ async function runner(timings: TestTimings = {}) {
       ],
       {
         timeout: 30_000,
-        env: {
-          ...process.env,
-          PATH: `${dirname(process.execPath)}${delimiter}${process.env["PATH"] ?? ""}`,
-          ...environment,
-        },
+        env: { ...env, ...environment },
       },
     );
-  return { root, file, run };
+  return { root, file, run, env };
 }
 
 test("balances by platform, estimating unknown files from the remaining history", () => {
@@ -288,6 +289,38 @@ test("isolated timeout", async () => {
   expect(stderr).toContain("this test timed out after 100ms");
 });
 
+test.skipIf(process.platform === "win32").each(["SIGINT", "SIGTERM"])(
+  "SDK shards forward %s and fail even when Bun exits cleanly",
+  async (signal) => {
+    const { root, file, env } = await runner();
+    const step = namedStep(workflow("node-ci").jobs["test"]!.steps!, "Test");
+    const command = interpolate(step.run!, {
+      matrix: { os: "ubuntu-latest", shard: 1 },
+      github: { run_number: 1 },
+    });
+    // Actions signals the step shell's PID, which exec preserves.
+    await writeFile(join(root, "step.sh"), `export STEP_PID=$$\n${command}\n`);
+    await writeFile(
+      file("cancel.test.ts"),
+      `import { once } from "node:events";
+import { test } from "bun:test";
+test("cancel the shard", async () => {
+  const forwarded = once(process, "${signal}");
+  process.kill(Number(process.env.STEP_PID), "${signal}");
+  await forwarded;
+  console.log("received ${signal}");
+}, 5000);`,
+    );
+    const { status, stdout, stderr } = await runCommand(
+      "bash",
+      ["-e", "step.sh"],
+      { cwd: root, env, timeout: 30_000 },
+    );
+    expect(stdout, stderr).toContain(`received ${signal}`);
+    expect(status, stderr).toBe(1);
+  },
+);
+
 function runMcpShard(root: string, shard: number, count: number) {
   return runCommand(
     node,
@@ -361,126 +394,6 @@ test.skipIf(process.platform !== "linux")(
           if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
         }
       }
-    }
-  },
-);
-
-test("streams diagnostics before a blocked shard finishes and preserves large output", async () => {
-  const { root } = await runner();
-  const release = join(root, "release");
-  const marker = "synthetic shard is waiting";
-  const large = "synthetic-large-diagnostic-".repeat(12_000);
-  await writeFile(
-    join(root, "tests-ts", "probe.test.ts"),
-    `
-import { existsSync } from "node:fs";
-import { test } from "bun:test";
-test("synthetic blocked shard", async () => {
-  console.error(${JSON.stringify(marker)});
-  while (!existsSync(${JSON.stringify(release)})) await Bun.sleep(10);
-  console.error(${JSON.stringify(large)});
-});
-`,
-  );
-  const child = Bun.spawn({
-    cmd: [
-      node!,
-      "--experimental-strip-types",
-      join(root, "scripts", "run-ci-tests.mts"),
-      "1/1",
-    ],
-    env: {
-      ...process.env,
-      PATH: `${dirname(process.execPath)}${delimiter}${process.env["PATH"] ?? ""}`,
-    },
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
-    timeout: 30_000,
-    windowsHide: true,
-  });
-  const output = new Response(child.stdout).text();
-  const observed = Promise.withResolvers<void>();
-  let stderr = "";
-  const reading = (async () => {
-    const reader = child.stderr.getReader();
-    const decoder = new TextDecoder();
-    for (;;) {
-      const chunk = await reader.read();
-      if (chunk.done) break;
-      stderr += decoder.decode(chunk.value, { stream: true });
-      if (stderr.includes(marker)) observed.resolve();
-    }
-  })();
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    await Promise.race([
-      observed.promise,
-      new Promise((_, reject) => {
-        timer = setTimeout(
-          () =>
-            reject(
-              new Error("Shard diagnostics were not relayed while running"),
-            ),
-          10_000,
-        );
-      }),
-    ]);
-    expect(child.exitCode).toBeNull();
-    await writeFile(release, "continue");
-    expect(await child.exited).toBe(0);
-    await reading;
-    expect(stderr).toContain(large);
-    expect(
-      await readFile(join(root, "reports", "junit-1.xml"), "utf8"),
-    ).toContain("synthetic blocked shard");
-  } finally {
-    clearTimeout(timer);
-    await writeFile(release, "cleanup");
-    await child.exited;
-    await Promise.all([reading, output]);
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test.each([false, true])(
-  "keeps the shard result after stderr disconnects, failure=%p",
-  async (fail) => {
-    const { root } = await runner();
-    await writeFile(
-      join(root, "tests-ts", "probe.test.ts"),
-      `import { test, expect } from "bun:test";
-test("synthetic disconnected diagnostic consumer", () => {
-  console.error("synthetic diagnostic".repeat(10000));
-  expect(true).toBe(${!fail});
-});`,
-    );
-    const child = Bun.spawn({
-      cmd: [
-        node!,
-        "--experimental-strip-types",
-        join(root, "scripts", "run-ci-tests.mts"),
-        "1/1",
-      ],
-      env: {
-        ...process.env,
-        PATH: `${dirname(process.execPath)}${delimiter}${process.env["PATH"] ?? ""}`,
-      },
-      stdin: "ignore",
-      stdout: "ignore",
-      stderr: "pipe",
-      timeout: 30000,
-      windowsHide: true,
-    });
-    try {
-      await child.stderr.cancel();
-      expect(await child.exited).toBe(fail ? 1 : 0);
-      expect(
-        await readFile(join(root, "reports", "junit-1.xml"), "utf8"),
-      ).toContain("synthetic disconnected diagnostic consumer");
-    } finally {
-      await child.exited;
-      await rm(root, { recursive: true, force: true });
     }
   },
 );

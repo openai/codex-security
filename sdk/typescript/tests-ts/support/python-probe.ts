@@ -49,8 +49,13 @@ export function execNodePython(
   python: string,
   args: string[],
   env: NodeJS.ProcessEnv,
+  input?: string,
 ) {
-  return execFileSync(python, ["-I", "-B", ...args], { encoding: "utf8", env });
+  return execFileSync(python, ["-I", "-B", ...args], {
+    encoding: "utf8",
+    env,
+    input,
+  });
 }
 
 export function createPythonVenv(python: string, runtime: string) {

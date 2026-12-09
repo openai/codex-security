@@ -103,6 +103,35 @@ const observedUsage: ScanTokenUsage = {
   total_tokens: 1280,
 };
 
+test.each([
+  { writes: 0, reported: false },
+  { writes: 25, reported: false },
+  { writes: 0, reported: true },
+])(
+  "verbose cost updates show cache writes ($writes, reported: $reported)",
+  async ({ writes, reported }) => {
+    const scan = fakeResult([], "complete", {
+      ...observedUsage,
+      cache_write_input_tokens: writes,
+      cache_write_input_tokens_reported: reported,
+    });
+    const stderr = captureCli(main, "stderr");
+    expect(
+      await stderr.run(
+        ["scan", "--verbose"],
+        dependencies({ result: scan, costUpdates: [scan.cost!] }),
+      ),
+    ).toBe(0);
+    const update = stderr
+      .text()
+      .split("\n")
+      .find((line) => line.includes("debug: cost.updated "));
+    expect(update).toContain(`cache_write_input_tokens=${writes} `);
+    expect(update).toContain(`cache_write_input_tokens_reported=${reported}`);
+    expect(update).not.toContain("estimated_usd=");
+  },
+);
+
 test("headless scan reports account limits independently of token receipts", async () => {
   const { stdout, stderr, runCli } = createCliTest(main);
   const deps = dependencies();
@@ -299,3 +328,52 @@ test.each([
     );
   },
 );
+
+test.each([
+  { priced: true, showCost: true },
+  { priced: false, showCost: true },
+  { priced: true, showCost: false },
+])(
+  "keeps partial usage in the final report (priced: $priced, showCost: $showCost)",
+  async ({ priced, showCost }) => {
+    const output = await runProgress(
+      async (options) => {
+        await options.onMeasurement?.(
+          measurement(observedUsage, priced, "complete"),
+        );
+        await options.onMeasurement?.(
+          measurement(increasedUsage, priced, "partial"),
+        );
+      },
+      fakeResult(),
+      showCost ? ["--show-cost"] : [],
+    );
+    const summary = output.split("REPORT")[1]!;
+    expect(summary).toContain("1,380 subtotal");
+    expect(summary).not.toContain("1,280 total");
+    expect(summary).toContain("total unknown");
+    expect(summary.includes("COST")).toBe(showCost);
+    if (showCost) {
+      expect(summary).toMatch(
+        priced ? /COST.*\$.*partial/ : /COST.*unavailable/,
+      );
+    } else expect(summary).not.toContain("$");
+  },
+);
+
+test("clears a stale subtotal when the last measurement is unavailable", async () => {
+  const output = await runProgress(async (options) => {
+    const partial = measurement(observedUsage, true, "partial");
+    await options.onMeasurement?.(partial);
+    await options.onMeasurement?.({
+      ...partial,
+      coverage: "unavailable",
+      usage: null,
+      cost: null,
+    });
+  }, fakeResult());
+  const summary = output.split("REPORT")[1]!;
+  expect(summary).not.toContain("1,280");
+  expect(summary).not.toContain("$");
+  expect(summary).toMatch(/COST.*unavailable/);
+});

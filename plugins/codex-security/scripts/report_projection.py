@@ -271,6 +271,12 @@ def _cell(value: Any) -> str:
     return _text(value, "none").replace("|", "\\|").replace("\n", "<br>")
 
 
+def explicit_candidate_id_values(finding: dict[str, Any]) -> Iterator[Any]:
+    for field in ("provenance", "extensions"):
+        if isinstance(metadata := finding.get(field), dict):
+            yield metadata.get("candidateId")
+
+
 def _deep_report_id(finding: dict[str, Any]) -> str:
     extensions = finding.get("extensions")
     if isinstance(extensions, dict):
@@ -966,6 +972,13 @@ def _has_distinct_model(reviews: object, canonical: dict[str, Any]) -> bool:
     )
 
 
+def deferred_review_note(scan: dict[str, Any]) -> str | None:
+    """Legacy reports already list individual deferred items from coverage.json."""
+    if "coverageRef" not in scan and (count := scan.get("review", {}).get("deferredCount")):
+        return f"Deferred review items: {count}"
+    return None
+
+
 def build_report_markdown(
     manifest: dict[str, Any], findings_document: dict[str, Any], coverage: dict[str, Any]
 ) -> str:
@@ -1017,8 +1030,6 @@ def build_report_markdown(
     hardening_portfolio_path = _hardening_portfolio_path(scan)
     include_paths = coverage.get("includePaths", scope.get("includePaths", []))
     exclude_paths = coverage.get("excludePaths", scope.get("excludePaths", []))
-    limitations = _strings(scope.get("limitations"))
-    explicit_exclusions = coverage.get("explicitExclusions", [])
     lines = [
         f"# Security Review: {_text(target['displayName'], 'Unknown target')}",
         "",
@@ -1034,18 +1045,21 @@ def build_report_markdown(
         f"- Included paths: {_path_list(include_paths)}",
         f"- Excluded paths: {_path_list(exclude_paths)}",
     ]
+    if note := deferred_review_note(scan):
+        lines.append(f"- {note}")
     artifacts_reviewed = _strings(scope.get("artifactsReviewed"))
     if artifacts_reviewed:
         lines.extend(["- Artifacts reviewed: " + ", ".join(artifacts_reviewed)])
     context = _text(scope.get("context"), "")
     if context:
         lines.extend([f"- Scan context: {context}"])
-    for exclusion in explicit_exclusions:
+    limitations = _strings(scope.get("limitations"))
+    for exclusion in coverage.get("explicitExclusions", []):
         if isinstance(exclusion, dict):
-            limitations.append(
-                f"Excluded {_text(exclusion.get('pattern'), 'unspecified')}: "
-                f"{_text(exclusion.get('reason'), 'reason not recorded')}"
-            )
+            pattern = exclusion.get("pattern")
+            label = _path_text(pattern) if isinstance(pattern, str) and pattern else "unspecified"
+            reason = _text(exclusion.get("reason"), "reason not recorded")
+            limitations.append(f"Excluded {label}: {reason}")
     lines.extend(_bullet_section("Limitations and exclusions:", limitations))
     summary_count_lines = (
         [
