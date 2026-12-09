@@ -46,35 +46,61 @@ function* tokenChunks(tokens: number[]) {
     yield tokens.slice(start, start + MAX_INPUT_TOKENS);
 }
 
+/** Full OpenAI-compatible endpoint and expected embedding space. */
+export interface EmbeddingEndpoint {
+  url: string;
+  model: string;
+  dimensions: number;
+}
+
+// OpenAI v3 accepts cl100k_base token IDs and shortened vectors directly.
+// A gateway serving the same model may require text.
+export function usesOpenAiTokens(endpoint: EmbeddingEndpoint): boolean {
+  return (
+    endpoint.url === EMBEDDINGS_URL &&
+    endpoint.model.startsWith("text-embedding-3-")
+  );
+}
+
 export class OpenAiFindingEmbedder implements FindingEmbedder {
   private readonly encode;
+  private readonly url;
   private readonly model;
   private readonly dimensions;
 
   constructor(
     private readonly apiKey:
-      string | (() => string | Promise<string>) | undefined,
+      string | (() => string | Promise<string>) | null | undefined,
     private readonly request: (
       url: string,
       init: RequestInit,
     ) => Promise<Response> = fetch,
-    private readonly url: string = EMBEDDINGS_URL,
+    endpoint: string | EmbeddingEndpoint = EMBEDDINGS_URL,
     private readonly signal?: AbortSignal,
     private readonly onUsage?: EmbeddingUsageObserver,
-    custom?: { model: string; dimensions: number },
   ) {
-    const { model, dimensions } = custom ?? DEFAULT_EMBEDDING;
+    const { url, model, dimensions } =
+      typeof endpoint === "string"
+        ? { url: endpoint, ...DEFAULT_EMBEDDING }
+        : endpoint;
+    this.url = url;
     this.model = model;
     this.dimensions = dimensions;
-    this.encode = custom ? undefined : createEmbeddingEncoder();
+    this.encode =
+      typeof endpoint === "string" || usesOpenAiTokens(endpoint)
+        ? createEmbeddingEncoder()
+        : undefined;
   }
 
   async embed(findings: readonly Finding[]): Promise<FindingEmbedding[]> {
     if (findings.length === 0) return [];
-    if (!this.apiKey) {
+    // null explicitly selects an endpoint without bearer authentication.
+    if (this.apiKey !== null && !this.apiKey) {
       throw new FindingsError(
         "embedding_unavailable",
-        "Set CODEX_SECURITY_EMBEDDINGS_API_KEY, OPENAI_API_KEY or CODEX_API_KEY to generate embeddings.",
+        this.apiKey === ""
+          ? "CODEX_SECURITY_EMBEDDINGS_API_KEY is empty. Set it or unset it."
+          : "Set CODEX_SECURITY_EMBEDDINGS_API_KEY, OPENAI_API_KEY or CODEX_API_KEY to generate embeddings.",
       );
     }
 
@@ -151,12 +177,13 @@ export class OpenAiFindingEmbedder implements FindingEmbedder {
       const apiKey =
         typeof this.apiKey === "function" ? await this.apiKey() : this.apiKey;
       this.signal?.throwIfAborted();
-      if (!apiKey) throw new Error("Missing embedding credentials");
+      if (this.apiKey !== null && !apiKey)
+        throw new Error("Missing embedding credentials");
       response = await this.request(this.url, {
         method: "POST",
         ...(this.signal === undefined ? {} : { signal: this.signal }),
         headers: {
-          Authorization: `Bearer ${apiKey}`,
+          ...(apiKey && { Authorization: `Bearer ${apiKey}` }),
           "Content-Type": "application/json",
           "User-Agent": `codex-security/${VERSION}`,
         },
@@ -178,7 +205,11 @@ export class OpenAiFindingEmbedder implements FindingEmbedder {
       void response.body?.cancel().catch(() => undefined);
       throw new FindingsError(
         "embedding_failed",
-        `Embedding provider returned HTTP ${response.status}.`,
+        `Embedding provider returned HTTP ${response.status}.` +
+          (this.apiKey === null &&
+          (response.status === 401 || response.status === 403)
+            ? " If the endpoint requires a bearer token, set CODEX_SECURITY_EMBEDDINGS_API_KEY or pass a key to OpenAiFindingEmbedder."
+            : ""),
       );
     }
 
@@ -201,7 +232,6 @@ export class OpenAiFindingEmbedder implements FindingEmbedder {
     )
       onUsage(inputTokens);
     if (payload?.model !== this.model) {
-      if (this.encode) throw invalidEmbeddingResponse();
       const returned =
         typeof payload?.model === "string"
           ? `model ${JSON.stringify(payload.model)}`
@@ -219,7 +249,6 @@ export class OpenAiFindingEmbedder implements FindingEmbedder {
       const embedding: unknown = item?.embedding;
       if (!Array.isArray(embedding)) throw invalidEmbeddingResponse();
       if (embedding.length !== this.dimensions) {
-        if (this.encode) throw invalidEmbeddingResponse();
         throw invalidEmbeddingResponse(
           `a vector of length ${embedding.length}. Expected ${this.dimensions}`,
         );

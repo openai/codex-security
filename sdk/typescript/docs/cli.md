@@ -1306,9 +1306,9 @@ stages.
 
 `codex-security dedupe --scan SCAN_ID --json` prepares embeddings and deduplicates
 directly in local SQLite. An optional `--findings-url URL` selects an existing
-findings service instead. Local mode needs an embedding API key for missing or
-stale vectors and a model provider for fresh reviews; it does not publish to
-Cloud. See [deduplication](findings-service.md#deduplicate-a-scan) for scope,
+findings service instead. Local mode uses an [embedding provider](findings-service.md#choose-an-embedding-provider)
+for missing or stale vectors and a separate Codex provider for fresh reviews.
+It does not publish to Cloud. See [deduplication](findings-service.md#deduplicate-a-scan) for scope,
 credentials, and workflow resume behavior.
 
 For `dedupe --scan latest`, matching across worktrees or clones requires a Git
@@ -1452,8 +1452,8 @@ For filesystem and approval behavior, see the
 | `CODEX_SECURITY_LINEAR_API_KEY`                                             | Linear personal API key.                                                                                             |
 | `CODEX_SECURITY_CLOUD_BASE_URL`                                             | Cloud API root for discovery, imports, and scan publication. Defaults to `https://chatgpt.com/backend-api/aardvark`. |
 | `CODEX_SECURITY_CLOUD_WEB_URL`                                              | Cloud app URL for repository links when an alternate deployment serves its UI separately.                            |
-| `CODEX_SECURITY_EMBEDDINGS_URL`                                             | Local dedupe and findings service embeddings endpoint.                                                               |
-| `CODEX_SECURITY_EMBEDDINGS_API_KEY`                                         | Bearer token for local dedupe embeddings. Defaults to `OPENAI_API_KEY` or `CODEX_API_KEY` when unset.                |
+| `CODEX_SECURITY_EMBEDDINGS_URL`                                             | Full embeddings URL for local saved-scan dedupe.                                                                     |
+| `CODEX_SECURITY_EMBEDDINGS_API_KEY`                                         | Dedicated bearer token. A custom URL with a model override never inherits OpenAI or Codex keys.                      |
 | `CODEX_SECURITY_EMBEDDINGS_MODEL`, `CODEX_SECURITY_EMBEDDINGS_DIMENSIONS`   | Custom local dedupe embedding model and its vector length. Set both together.                                        |
 | `GH_HOST`                                                                   | GitHub Enterprise host for bulk discovery.                                                                           |
 | `CODEX_SECURITY_NO_UPDATE_NOTICE`, `NO_UPDATE_NOTIFIER`                     | Disable interactive update notices.                                                                                  |

@@ -138,6 +138,7 @@ import {
   readCodexHomeConfig,
   withoutOpenAiApiKeys,
 } from "./auth.js";
+import { definedEnvironment } from "./codex-sdk-environment.js";
 import { loadContract, sha256Text } from "./contract.js";
 import type { DeepScanDiagnostic } from "./deep-scan.js";
 import {
@@ -1896,7 +1897,7 @@ export async function runCodexSkillCommand(
       args,
       output,
       command,
-      processEnvironment,
+      definedEnvironment(processEnvironment),
       input,
     );
     const canceled =
@@ -6167,7 +6168,7 @@ export async function main(
         { suffix: "--records" },
       ],
       examples: [{ options: { scan: "latest" } }],
-      hint: "Service-backed deduplication can save duplicate groups to the selected findings service. Use --records alone for host-provided reviews over JSON-RPC.",
+      hint: "For local embeddings, set CODEX_SECURITY_EMBEDDINGS_MODEL and CODEX_SECURITY_EMBEDDINGS_DIMENSIONS together. CODEX_SECURITY_EMBEDDINGS_URL and CODEX_SECURITY_EMBEDDINGS_API_KEY select the endpoint and credential. Service-backed deduplication can save duplicate groups to the selected findings service. Use --records alone for host-provided reviews over JSON-RPC.",
       destructive: true,
       options: z.object({
         concurrency: positiveInteger
