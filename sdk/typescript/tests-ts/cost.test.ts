@@ -949,6 +949,12 @@ describe("live scan cost tracking", () => {
 
   test.each([
     ["matching totals", basicUsage(200, 20), 24],
+    ["missing writes on the second response", basicUsage(200, 20), 12, true],
+    [
+      "different reasoning counts",
+      { ...basicUsage(200, 20), reasoning_output_tokens: 5 },
+      undefined,
+    ],
     [
       "explicit zero",
       { ...basicUsage(200, 20), cache_write_input_tokens: 0 },
@@ -963,7 +969,7 @@ describe("live scan cost tracking", () => {
     ],
   ] as const)(
     "reconciles cache writes from native responses with %s",
-    async (_name, total, writes) => {
+    async (_name, total, writes, partial = false) => {
       const home = await codexHome();
       const usage = { ...basicUsage(100, 10), cache_write_input_tokens: 12 };
       const first = nativeUsageRecord(scanThreadId, "first", usage);
@@ -971,7 +977,12 @@ describe("live scan cost tracking", () => {
         { type: "session_meta", payload: { id: scanThreadId } },
         first,
         first,
-        nativeUsageRecord(scanThreadId, "second", usage, total),
+        nativeUsageRecord(
+          scanThreadId,
+          "second",
+          partial ? basicUsage(100, 10) : usage,
+          total,
+        ),
       ]);
       const model = "gpt-6-astra";
       const tracker = new ScanCostTracker({ codexHome: home, model });
@@ -982,37 +993,14 @@ describe("live scan cost tracking", () => {
         cache_write_input_tokens: writes ?? 0,
       });
       expect(snapshot.cost).toEqual(
-        estimateScanCost(model, { ...total, cache_write_input_tokens: writes }),
+        estimateScanCost(model, {
+          ...total,
+          cache_write_input_tokens: writes,
+          ...(partial ? { cache_write_input_tokens_reported: false } : {}),
+        }),
       );
     },
   );
-
-  test("retains measured cache writes when another response omits them", async () => {
-    const home = await codexHome();
-    await writeRollout(home, scanThreadId, [
-      { type: "session_meta", payload: { id: scanThreadId } },
-      nativeUsageRecord(scanThreadId, "first", {
-        ...basicUsage(100, 10),
-        cache_write_input_tokens: 12,
-      }),
-      nativeUsageRecord(
-        scanThreadId,
-        "second",
-        basicUsage(100, 10),
-        basicUsage(200, 20),
-      ),
-    ]);
-    const tracker = new ScanCostTracker({
-      codexHome: home,
-      model: "gpt-6-astra",
-    });
-    tracker.start(scanThreadId);
-    const snapshot = await tracker.stop();
-    expect(snapshot.cost).toMatchObject({
-      cacheWriteInputTokens: 12,
-      cacheWriteInputTokensReported: false,
-    });
-  });
 
   test("reports a resumed compaction before the next token count and bills its replay once", async () => {
     // Codex 0.172.0, exec then resume with auto-compaction at 100 tokens.

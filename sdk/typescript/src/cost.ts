@@ -3396,19 +3396,12 @@ function readSessionEvent(
     // scoped to thread_id, unlike inherited legacy token_count snapshots.
     const total = tokenUsage(payload["thread_token_usage"]);
     const responses = session.responseUsage;
-    // Only use response-level cache writes when they cover the same usage.
-    // A resumed thread's cumulative receipt can include earlier responses.
     const recorded =
-      total === null ||
-      total.total_tokens < responses.total_tokens ||
-      (total.cache_write_input_tokens_reported === false &&
-        responses.cache_write_input_tokens >= total.cache_write_input_tokens &&
-        total.input_tokens === responses.input_tokens &&
-        total.output_tokens === responses.output_tokens &&
-        total.cached_input_tokens === responses.cached_input_tokens &&
-        total.reasoning_output_tokens === responses.reasoning_output_tokens)
-        ? responses
-        : total;
+      total !== null &&
+      total.total_tokens >= responses.total_tokens &&
+      !losesCacheWriteDetail(responses, total)
+        ? total
+        : responses;
     if (
       session.usage === null ||
       recorded.total_tokens >= session.usage.total_tokens
@@ -3600,6 +3593,23 @@ function readSessionEvent(
     payload["rate_limits"],
   );
   if (measured) session.usage = ownUsage;
+}
+
+// A legacy counter can replay the same usage without the cache-write field.
+function losesCacheWriteDetail(
+  previous: ScanTokenUsage,
+  next: ScanTokenUsage,
+): boolean {
+  return (
+    next.cache_write_input_tokens_reported === false &&
+    (previous.cache_write_input_tokens > next.cache_write_input_tokens ||
+      (previous.cache_write_input_tokens === next.cache_write_input_tokens &&
+        previous.cache_write_input_tokens_reported !== false)) &&
+    previous.input_tokens === next.input_tokens &&
+    previous.cached_input_tokens === next.cached_input_tokens &&
+    previous.output_tokens === next.output_tokens &&
+    previous.reasoning_output_tokens === next.reasoning_output_tokens
+  );
 }
 
 function observeUsageEvent(
