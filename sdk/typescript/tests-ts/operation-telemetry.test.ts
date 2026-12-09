@@ -4,6 +4,7 @@ import {
   appendFile,
   mkdir,
   readdir,
+  readFile,
   rename,
   writeFile,
 } from "node:fs/promises";
@@ -165,6 +166,45 @@ test("rejected workflow state paths leave sealed artifacts unchanged", async () 
     collection: { persisted: 0, writeFailures: 0 },
   });
 });
+
+test.each([2, 0, undefined])(
+  "reports the saved deferred count (%p) in scan receipts",
+  async (deferredCount) => {
+    await using fixture = await workflowFixture("completed-scan");
+    const { scanDir } = fixture;
+    const path = join(scanDir, "scan-manifest.json");
+    const manifest = JSON.parse(await readFile(path, "utf8"));
+    manifest.scan.review.deferredCount = deferredCount;
+    await writeFile(path, JSON.stringify(manifest));
+    await using client = trackedClient(fixture.environment, {
+      runWorkbench: async () => ({
+        workflow: {
+          id: "synthetic-workflow",
+          scanId: manifest.scan.id,
+          scanDir,
+          stages: { scan: { status: "completed" } },
+        },
+      }),
+    });
+
+    const observed: OperationTelemetryEvent[] = [];
+    await client.run(fixture.repository, {
+      mode: "standard",
+      workflowId: "synthetic-workflow",
+      onTelemetry: (event) => observed.push(event),
+    });
+    const { events } = await readOperationTelemetry(
+      fixture.environment.CODEX_SECURITY_STATE_DIR,
+    );
+    expect(observed.at(-1)).toEqual(events.at(-1));
+    const finished = events.find((event) => event.type === "attempt_finished");
+    expect(finished).toMatchObject({
+      outcome: "completed",
+      reusedResult: true,
+    });
+    expect(finished?.deferredCount).toBe(deferredCount);
+  },
+);
 
 test.each(["saved", "requested"])(
   "%s workflow artifacts cannot become the journal directory",
@@ -541,16 +581,19 @@ test("counts cumulative resume costs, retries, cached results and interrupted ca
     pricedAttempts: 0,
     observedCostUsd: 0,
     totalEstimatedCostUsd: null,
+    observedTokens: 0,
+    totalTokens: null,
   });
   expect(summarizeOperationTelemetry([...priced, cachedPrice])).toMatchObject({
     pricedAttempts: 1,
     totalEstimatedCostUsd: 3,
+    observedTokens: 3,
+    totalTokens: 3,
   });
   const terminal = priced.find((event) => event.type === "attempt_finished")!;
   expect(
-    summarizeOperationTelemetry([{ ...terminal, measurement: measurement(0) }])
-      .totalEstimatedCostUsd,
-  ).toBe(0);
+    summarizeOperationTelemetry([{ ...terminal, measurement: measurement(0) }]),
+  ).toMatchObject({ totalEstimatedCostUsd: 0, totalTokens: 0 });
   expect(
     summarizeOperationTelemetry([
       { ...terminal, measurement: { ...measurement(3), coverage: "partial" } },
@@ -566,7 +609,31 @@ test("counts cumulative resume costs, retries, cached results and interrupted ca
   expect(summarizeOperationTelemetry([terminal, unpriced])).toMatchObject({
     observedCostUsd: 3,
     totalEstimatedCostUsd: null,
+    observedTokens: 8,
+    totalTokens: 8,
   });
+  const partial = {
+    ...unpriced,
+    outcome: "failed" as const,
+    measurement: { ...unpriced.measurement, coverage: "partial" as const },
+  };
+  expect(summarizeOperationTelemetry([terminal, partial])).toMatchObject({
+    observedTokens: 8,
+    totalTokens: null,
+  });
+  expect(
+    summarizeOperationTelemetry([
+      terminal,
+      { ...unpriced, measurement: measurement(Number.MAX_SAFE_INTEGER) },
+    ]),
+  ).toMatchObject({ observedTokens: null, totalTokens: null });
+  for (const usage of [null, { ...measurement(3).usage, total_tokens: 4 }]) {
+    expect(
+      summarizeOperationTelemetry([
+        { ...terminal, measurement: { ...measurement(3), usage } },
+      ]),
+    ).toMatchObject({ observedTokens: 0, totalTokens: null });
+  }
   for (const receipts of [events, [...events].reverse()]) {
     expect(summarizeOperationTelemetry(receipts.concat(events))).toMatchObject({
       attempts: 5,
@@ -578,6 +645,8 @@ test("counts cumulative resume costs, retries, cached results and interrupted ca
       usageCoverage: { complete: 2, partial: 1, unavailable: 1 },
       pricedAttempts: 3,
       observedCostUsd: 18,
+      observedTokens: 18,
+      totalTokens: null,
       totalEstimatedCostUsd: null,
     });
   }
