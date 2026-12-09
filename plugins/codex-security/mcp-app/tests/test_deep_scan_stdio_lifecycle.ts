@@ -122,7 +122,6 @@ for (const restart of [false, true])
   lifecycle(
     `a terminal refusal in the ${restart ? "resuming" : "initiating"} native turn stops the pending worker`,
     async (fixture) => {
-      const rollout = path.join(fixture.codexHome, threadId + ".jsonl");
       const refusal = "The input was rejected by the content policy.";
       const completed = (turnId: string) => ({
         type: "event_msg",
@@ -135,7 +134,7 @@ for (const restart of [false, true])
       const terminal = jsonLines([completed("active")]);
       // The native writer can append a terminal record across multiple reads.
       await writeFile(
-        rollout,
+        fixture.rollout,
         jsonLines([
           { type: "turn_context", payload: { turn_id: "active" } },
           completed("older"),
@@ -156,7 +155,7 @@ for (const restart of [false, true])
         [turnMetadata]: { thread_id: threadId, turn_id: "active" },
       });
       const worker = (await fixture.workers(restart ? 2 : 1)).at(-1)!;
-      await appendFile(rollout, terminal.slice(32));
+      await appendFile(fixture.rollout, terminal.slice(32));
       const answer = await server.rpc.waitForResponse(id);
       assert.ok(toolError(answer).includes(refusal));
       const joined = await server.call(startTool, { scanId });
@@ -302,9 +301,8 @@ lifecycle(
     const { targetPath, projectConfigPath } = fixture;
     await fixture.workerMode("checkpoint-on-exit");
     await writeFile(projectConfigPath, "scan: {max_time_minutes: 30}\n");
-    await mkdir(path.join(fixture.codexHome, "sessions"), { recursive: true });
     await writeFile(
-      path.join(fixture.codexHome, "sessions", threadId + ".jsonl"),
+      fixture.rollout,
       jsonLines([
         { type: "session_meta", payload: { id: threadId } },
         {
@@ -926,6 +924,8 @@ async function createFixture(t: TestContext) {
   const starts = () => readLogLines(env.FAKE_CODEX_START_LOG);
   const helpers = () => readLogLines(env.FAKE_WORKBENCH_LAUNCH_LOG);
   const failNext = (op: string) => writeFile(env.FAKE_WORKBENCH_FAILURE, op);
+  const rollout = path.join(codexHome, "sessions", threadId + ".jsonl");
+  await mkdir(path.dirname(rollout), { recursive: true });
   await mkdir(targetPath);
   await writeFile(at("target", "fixture.py"), "print('fixture')\n");
   await mkdir(path.join(codexHome, "codex-security"), { recursive: true });
@@ -1012,6 +1012,7 @@ async function createFixture(t: TestContext) {
     scanRoot,
     stateDir,
     codexHome,
+    rollout,
     credentialHome,
     python,
     sandbox,
@@ -1268,7 +1269,7 @@ ${jsonLineInputSource(`      if (message.method === 'initialized') return;
       if (message.method === 'initialize') {
         result = { userAgent: 'fixture', codexHome: '/fixture', platformFamily: 'unix', platformOs: 'macos' };
       } else if (message.method === 'thread/read') {
-        result = { thread: { id: message.params.threadId, path: path.join(process.env.CODEX_HOME, message.params.threadId + '.jsonl') } };
+        result = { thread: { id: message.params.threadId, path: path.join(process.env.CODEX_HOME, 'sessions', message.params.threadId + '.jsonl') } };
       } else if (message.method === 'config/read') {
         result = { config: { default_permissions: 'codex_security_deep_scan_worker', permissions: { codex_security_deep_scan_worker: workerProfile } }, origins: {}, layers: null };
       } else if (message.method === 'permissionProfile/list') {
