@@ -44,7 +44,7 @@ test("a benchmark row requires exactly one matching scanner finding and a suppor
   );
   assert.throws(
     () => verdict(answer({ ...finding, verdict: "unexpected" })),
-    /unsupported verdict/,
+    /findings\/0\/verdict/,
   );
 });
 
@@ -54,6 +54,7 @@ test("the assertion and counters require the selected verdict to match the schem
     metadata: { ground_truth: "true_positive", sample_weight: 2.5 },
   };
   for (const output of [
+    answer({ ...finding, verdict: undefined }),
     answer({ ...finding, evidence: undefined }),
     answer({ ...finding, evidence: [42] }),
     answer({ ...finding, boundary_assessment: {} }),
