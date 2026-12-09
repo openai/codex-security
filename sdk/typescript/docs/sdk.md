@@ -143,6 +143,7 @@ permissions; newly created directories are private to you by default.
 | `findings.findings`               | Findings from this scan.                                         |
 | `reportPath`                      | Path to the Markdown report.                                     |
 | `review.excludedPaths`            | Additional paths the scan excluded.                              |
+| `review.deferredCount`            | Deferred review items at publication, if recorded.               |
 | `repositoryFindings`              | This scan's findings plus earlier open findings, when available. |
 | `sarifPath`                       | SARIF export path, or `null`.                                    |
 | `threatModel` / `threatModelPath` | Saved threat model and document path; either can be `null`.      |
@@ -194,7 +195,7 @@ is no exclusions. Requested exclusions are recorded in `result.manifest.scan.sco
 | `scanPrompt` / `scanPromptFile`             | Additional scan instructions. Inline text takes precedence.                    |
 | `validationPrompt` / `validationPromptFile` | Custom validation instructions for standard scans.                             |
 | `validationProvider`                        | Host-side provider configuration; pass it to `validate()` after `run()`.       |
-| `postScanPrompt` / `postScanPromptFile`     | Follow-up instructions after the scan.                                         |
+| `postScanPrompt` / `postScanPromptFile`     | Follow-up instructions. Skipped on a known primary local Standard refusal.     |
 | `ownerSuggestions`                          | Write optional owner suggestions after a committed scan (default: `false`).    |
 | `outputDir`                                 | Results directory; omit to use the state directory.                            |
 | `archiveExisting`                           | Move previous results aside before reusing `outputDir`.                        |
@@ -299,12 +300,12 @@ The bundled runtime and plugin are used by default. `pythonPath` overrides the
 `PYTHON` environment variable. To choose a model, set `codexOverrides.model`.
 For a custom `pluginPath`, check [custom plugin compatibility](#custom-plugins).
 
-To enable Daybreak on Codex 0.163.0 or later, set `codexOverrides.daybreak: true`.
-The toggle defaults off; an explicit `false` keeps it off. The setting reaches
-Deep Scan discovery workers, including resumed workers. Scans use
-isolated configuration, so a desktop toggle or personal Codex configuration does
-not configure an SDK scan. See [Daybreak opt-in](cli.md#daybreak-opt-in) for
-CLI, project-file, and direct plugin configuration.
+With bundled Codex, OpenAI scans automatically request Daybreak Blue when the
+selected model advertises it for the scan's credentials. Set `cyberAccessProgram`
+on the scan to choose a program explicitly. When discovery cannot verify the
+model's programs, the scan reports the Standard fallback through `onWarning`.
+Resuming with a different program raises a configuration error. Custom
+launchers keep their native defaults. See [Cyber access programs](cli.md#select-a-cyber-access-program).
 
 Deep Scan workers, including resumed workers, inherit per-scan provider,
 authentication, environment, and executable settings with read-only permissions.
@@ -910,8 +911,10 @@ Saved-scan deduplication uses local SQLite directly:
 cs dedupe --scan SCAN_ID --json
 ```
 
-The [findings guide](findings-service.md) covers local storage, embedding
-credentials, deduplication, backups, and independently operated HTTP endpoints.
+`deduplicateScan` and `deduplicateScanDirectory` use the same
+[embedding provider settings](findings-service.md#choose-an-embedding-provider).
+Pass an [embedding binding](findings-service.md#use-sqlite-from-the-sdk) to
+choose an adapter per call without changing process-wide settings.
 For an older service deployment, see [migration guidance](findings-service.md#local-service-removal).
 For records stored in your own system, see
 [SDK records deduplication](dedupe-records.md).

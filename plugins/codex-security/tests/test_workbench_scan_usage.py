@@ -1768,6 +1768,26 @@ def test_scan_accounting_failure_does_not_replace_stopped_outcome(
     assert "Synthetic accounting storage failure." in capsys.readouterr().err
 
 
+@pytest.mark.parametrize(("previous", "corrected"), [(12, 3), (3, 12)])
+def test_rereading_an_old_rollout_keeps_a_newer_cache_correction(scan, previous, corrected):
+    updated = scan.started_at + timedelta(microseconds=1)
+    scan.write_parent_rollout([_token_event(updated, 150, writes=corrected)])
+    initial = scan.fail()["scan"]["usage"]
+    assert initial["cacheWriteInputTokens"] == corrected
+
+    _rollout(
+        scan.target.parent, "scan-parent", [_token_event(scan.started_at, 150, writes=previous)]
+    )
+    replayed = scan.fail()["scan"]["usage"]
+    assert replayed["cacheWriteInputTokens"] == corrected
+    assert replayed["tokensUpdatedAt"] == updated.isoformat()
+    assert replayed["observedAt"] > initial["observedAt"]
+
+    later = updated + timedelta(microseconds=1)
+    _rollout(scan.target.parent, "scan-parent", [_token_event(later, 150, writes=7)])
+    assert scan.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 7
+
+
 @pytest.mark.parametrize("runtime_ahead", [False, True])
 def test_late_missing_worker_invalidates_saved_complete_coverage(
     scan, tmp_path: Path, runtime_ahead: bool
@@ -2298,11 +2318,13 @@ def test_worker_discovery_matches_platform_path_spelling(
 def test_unmeasured_worker_still_contributes_the_latest_owned_account_snapshot(scan):
     first = scan.started_at
     latest = first + timedelta(microseconds=1)
+    without_windows = {"type": "token_count", "info": None, "rate_limits": {}}
     scan.write_parent_rollout(
         [
             _token_event(first, 10, 3),
             _allowance_event(first, 6),
             _allowance_event(first, 2, "another-limit"),
+            _event(latest + timedelta(microseconds=1), "event_msg", without_windows),
             _allowance_event(first + timedelta(days=1), 99),
         ]
     )

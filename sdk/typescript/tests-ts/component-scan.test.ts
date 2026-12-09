@@ -1,3 +1,5 @@
+import { Thread } from "@openai/codex-sdk";
+import * as cyberAccess from "../src/scan-cyber-access.js";
 import { requestMetadata } from "./support/request-metadata.js";
 import { codexWithRun } from "./support/codex.js";
 import { createCliTest } from "./support/cli-run.js";
@@ -32,6 +34,7 @@ import {
   type ComponentPlanningOptions,
 } from "../src/component-plan.js";
 import {
+  resumeComponentMatching,
   runComponentScans,
   type ComponentScanEvent,
   type ComponentScanOptions,
@@ -89,6 +92,9 @@ async function fixture() {
 }
 
 const pair = components.slice(0, 2);
+const nativeModelCatalog = fileURLToPath(
+  new URL("./fixtures/native-skill-model-catalog.json", import.meta.url),
+);
 const measurement = {
   coverage: "partial" as const,
   cost: null,
@@ -290,6 +296,37 @@ function uncertain(
   };
 }
 
+test("keeps partial component costs out of receipt totals", async () => {
+  const paths = await fixture();
+  const cost = fakeResult([], "complete", measurement.usage).cost!;
+  const partial = { ...measurement, cost };
+  const complete = {
+    ...partial,
+    coverage: "complete" as const,
+    missingThreadCount: 0,
+  };
+  const summary = await scan(paths, {
+    createSecurity: client(async (repository, options) => {
+      options.onMeasurement?.(complete);
+      const path = scope(repository, options);
+      if (path !== "shared") options.onMeasurement?.(partial);
+      if (path === "apps/web") throw new Error("Synthetic component failure");
+      return new ScanResult({
+        ...(await completed(repository, options, [])),
+        recordedCost: cost,
+      });
+    }),
+  });
+  const saved = await json(summary.summaryPath!);
+  expect(saved.components).toMatchObject([
+    { status: "completed", measurement: partial },
+    { status: "failed", measurement: partial },
+    { status: "completed", measurement: complete, cost },
+  ]);
+  expect(saved.components[0].cost).toBeUndefined();
+  expect(saved.components[1].cost).toBeUndefined();
+});
+
 test("retains component models and failed usage without a scan event observer", async () => {
   const paths = await fixture();
   git(paths.repository, "init", "-q");
@@ -420,6 +457,55 @@ test.each([
     expect(matchFindings).not.toHaveBeenCalled();
   },
 );
+
+test("resumes skipped matching from saved findings without repeating scans", async () => {
+  const paths = await fixture();
+  const run = mock(completed);
+  const summary = await scan(paths, {
+    maxTotalCostUsd: 9,
+    createSecurity: client(run),
+    matchFindings: rejecting("unmetered call"),
+  });
+  const saved = await json(summary.findingsPath!);
+  const { repository } = paths;
+  const retry = () =>
+    resumeComponentMatching(saved, {
+      repository,
+      matchFindings: rejecting("unavailable"),
+    });
+  await expect(retry()).rejects.toThrow("unavailable");
+  const result = await resumeComponentMatching(saved, {
+    repository,
+    matchFindings: matcher(({ after }, options) => {
+      expect(options.componentRepository).toBe(repository);
+      return after[0]!.occurrenceId === "apps/web"
+        ? { matches: [match(["apps/api"], ["apps/web"])], uncertain: [] }
+        : { matches: [], uncertain: [uncertain("apps/api", "shared")] };
+    }),
+  });
+  expect(groups(result)).toEqual([["apps/api", "apps/web"], ["shared"]]);
+  expect(result.uncertain).toHaveLength(1);
+  expect(run).toHaveBeenCalledTimes(3);
+  expect(saved).toEqual(await json(summary.findingsPath!));
+});
+
+test("rejects already matched or inconsistent component results before matching", async () => {
+  const paths = await fixture();
+  const summary = await scan(paths, { maxTotalCostUsd: 9 });
+  const saved = await json(summary.findingsPath!);
+  const matchFindings = mock(rejecting("unexpected model call"));
+  const resume = () =>
+    resumeComponentMatching(saved, {
+      repository: paths.repository,
+      matchFindings,
+    });
+  saved.findings.push(saved.findings[0]);
+  await expect(resume()).rejects.toThrow("distinct source");
+  saved.findings.pop();
+  saved.deduplication.status = "completed";
+  await expect(resume()).rejects.toThrow("skipped matching");
+  expect(matchFindings).not.toHaveBeenCalled();
+});
 
 test("rejects unmetered planning and post-scan prompts under a total limit", async () => {
   const paths = await fixture();
@@ -669,6 +755,15 @@ test("forwards scan events with their component identity without letting observe
   }
 });
 
+const progressCost = {
+  model: "gpt-5.6",
+  inputTokens: 100,
+  cachedInputTokens: 10,
+  cacheWriteInputTokens: 0,
+  outputTokens: 20,
+  estimatedUsd: 0.00123,
+};
+
 test.each([
   ["dashboard", []],
   ["dashboard", ["--show-cost"]],
@@ -727,15 +822,7 @@ test.each([
             filesCompleted: 2,
             filesTotal: 2,
           });
-          if (presentation !== "unpriced")
-            options.onCost?.({
-              model: "gpt-5.6",
-              inputTokens: 100,
-              cachedInputTokens: 10,
-              cacheWriteInputTokens: 0,
-              outputTokens: 20,
-              estimatedUsd: 0.00123,
-            });
+          if (presentation !== "unpriced") options.onCost?.(progressCost);
           options.onUsage?.({
             ...measurement.usage,
             cache_write_input_tokens_reported: true,
@@ -775,6 +862,56 @@ test.each([
       );
       expect(stderr).toMatch(/apps\/api \| .*07:08:09 UTC/u);
       expect(stderr).toContain("apps/api completed");
+    }
+  },
+);
+
+test.each([false, true])(
+  "headless component usage follows measurement coverage (show cost: %s)",
+  async (showCost) => {
+    const paths = await fixture();
+    const { code, stdout, stderr } = await cli(
+      paths,
+      [
+        "--component",
+        "apps/api",
+        "--headless",
+        ...(showCost ? ["--show-cost"] : []),
+      ],
+      {
+        createSecurity: client(async (repository, options) => {
+          options.onMeasurement?.({ ...measurement, cost: progressCost });
+          options.onMeasurement?.({
+            ...measurement,
+            coverage: "unavailable",
+            usage: null,
+          });
+          options.onMeasurement?.({
+            ...measurement,
+            coverage: "complete",
+            missingThreadCount: 0,
+            cost: progressCost,
+          });
+          options.onUsage?.(measurement.usage);
+          options.onCost?.(progressCost);
+          return completed(repository, options);
+        }),
+      },
+    );
+    expect(code).toBe(0);
+    expect(JSON.parse(stdout)).toMatchObject({ completed: 1 });
+    const readings = stderr
+      .split("\n")
+      .filter((line) => line.includes("apps/api | Tokens:"));
+    expect(readings).toHaveLength(3);
+    expect(readings[0]).toContain("120 total (partial)");
+    expect(readings[1]).toContain("Tokens: unavailable");
+    expect(readings[2]).toContain("120 total");
+    expect(readings[2]).not.toContain("partial");
+    expect(stderr.match(/Cost: /g) ?? []).toHaveLength(showCost ? 3 : 0);
+    if (showCost) {
+      expect(stderr).toMatch(/Cost: \$0\.00123.*\(partial\)/u);
+      expect(stderr).toContain("Cost: unavailable");
     }
   },
 );
@@ -897,7 +1034,7 @@ test("merges confirmed root causes with complete evidence and the highest severi
   ]);
   expect(summary.deduplication).toEqual({
     status: "completed",
-    confirmedGroups: 3,
+    confirmedGroups: 2,
     uncertainPairs: 0,
   });
   const saved = await json(summary.findingsPath!);
@@ -910,6 +1047,7 @@ test("merges confirmed root causes with complete evidence and the highest severi
     severity: { level: "critical" },
   });
   expect(saved.deduplication.matches).toHaveLength(3);
+  expect(saved.deduplication.confirmedGroups).toBe(2);
   expect(saved.deduplication.uncertain).toEqual([]);
   expect(
     (await json(join(paths.outputDir, "component-1", "findings.json")))
@@ -958,6 +1096,33 @@ test("keeps related and uncertain findings separate even when fingerprints agree
     uncertain: [maybe],
     related: [related],
   });
+});
+
+test("filters only related pairs joined by a later component", async () => {
+  const paths = await fixture();
+  const batches = [
+    [finding("a")],
+    [finding("b"), finding("c")],
+    [finding("d")],
+  ];
+  const separate = uncertain("a", "c");
+  const summary = await scan(paths, {
+    createSecurity: client(async (repository, options) =>
+      completed(repository, options, batches.shift()),
+    ),
+    matchFindings: matcher(({ after }) =>
+      after.length === 2
+        ? {
+            matches: [],
+            uncertain: [],
+            related: [uncertain("a", "b"), separate],
+          }
+        : { matches: [match(["a", "b"], ["d"])], uncertain: [] },
+    ),
+  });
+  const saved = await json(summary.findingsPath!);
+  expect(groups(saved)).toEqual([["a", "b", "d"], ["c"]]);
+  expect(saved.deduplication.related).toEqual([separate]);
 });
 
 test.each([0, 1])(
@@ -1357,6 +1522,66 @@ test("batches root files, package scopes and manifests without losing prompt ent
   expect(inventories.flatMap((row) => row.manifests)).toEqual(manifests);
 });
 
+async function bundledScanOptions(model = "gpt-test") {
+  return {
+    environment: {
+      PATH: process.env["PATH"],
+      SystemRoot: process.env["SystemRoot"],
+      CODEX_HOME: await temporaryDirectory(),
+      OPENAI_API_KEY: "synthetic-key",
+      CODEX_API_KEY: "secondary",
+    },
+    config: {
+      codexOverrides: {
+        model,
+        model_catalog_json: nativeModelCatalog,
+        chatgpt_base_url: "http://127.0.0.1:1",
+        openai_base_url: "http://127.0.0.1:1/v1",
+      },
+    },
+  };
+}
+
+const bundledTurn = (response: unknown) =>
+  spyOn(Thread.prototype, "run").mockResolvedValue({
+    finalResponse: JSON.stringify(response),
+    items: [],
+    usage: null,
+  });
+
+test("planning requests Standard when a fallback warning observer throws or rejects", async () => {
+  const repository = await temporaryDirectory();
+  await writeFile(join(repository, "index.ts"), "export {};");
+  const options = await bundledScanOptions("absent-from-catalog");
+  const plan = { components: [{ name: "App", paths: ["index.ts"] }] };
+  using turn = bundledTurn(plan);
+  for (const observer of [
+    throwing("logger failed"),
+    rejecting("logger failed"),
+  ]) {
+    const onWarning = mock(observer);
+    expect(await planComponents(repository, { ...options, onWarning })).toEqual(
+      plan,
+    );
+    expect(onWarning).toHaveBeenCalledTimes(1);
+    expect(turn.mock.lastCall?.[1]?.cyberAccessProgram).toBe("standard");
+  }
+});
+
+test("component matching requests Blue with the bundled model catalog", async () => {
+  const paths = await fixture();
+  using turn = bundledTurn(noMatches);
+  const result = await scan(paths, {
+    components: pair,
+    matchFindings: undefined,
+    ...(await bundledScanOptions()),
+  });
+  expect(result.deduplication?.error).toBeUndefined();
+  expect(
+    turn.mock.calls.map(([, options]) => options?.cyberAccessProgram),
+  ).toEqual(["daybreak_blue"]);
+});
+
 test("plans and fills gaps within each batch, enforcing its scope and cancellation boundary", async () => {
   const repository = await temporaryDirectory();
   const branches = ["apps/api", "apps/sdk", "apps/web", "apps/worker"];
@@ -1369,24 +1594,33 @@ test("plans and fills gaps within each batch, enforcing its scope and cancellati
       await writeFile(join(path, `${i}-${"m".repeat(45)}.csproj`), "");
   }
   const batches: string[][] = [];
-  const startThread = mock(() => ({
-    run: async (prompt: string, options?: { cyberAccessProgram?: string }) => {
-      expect(options?.cyberAccessProgram).toBe("daybreak_red");
+  const threads = new Set<Thread>();
+  using discovery = spyOn(cyberAccess, "resolveScanCyberAccessProgram");
+  using _turn = spyOn(Thread.prototype, "run").mockImplementation(
+    async function (this: Thread, input, options) {
+      threads.add(this);
+      expect(options?.cyberAccessProgram).toBe("daybreak_blue");
+      const prompt = String(input);
+      expect(prompt.length).toBeLessThanOrEqual(1_048_576);
       const { scopes } = JSON.parse(prompt.split("\n").at(-1)!);
       batches.push(scopes);
       return {
         finalResponse: JSON.stringify({
           components: [{ name: "Selected", paths: [scopes[0]] }],
         }),
+        items: [],
+        usage: null,
       };
     },
-  }));
-  const plan = await planComponents(repository, {
-    codex: { startThread },
-    cyberAccessProgram: "daybreak_red",
-  });
-  expect(batches.length).toBeGreaterThan(1);
-  expect(startThread).toHaveBeenCalledTimes(batches.length);
+  );
+  const options = await bundledScanOptions();
+  const plan = await planComponents(repository, options);
+  expect(discovery).toHaveBeenCalledTimes(1);
+  expect(discovery.mock.calls[0]![0].environment["CODEX_API_KEY"]).toBe(
+    options.environment.OPENAI_API_KEY,
+  );
+  expect(threads.size).toBeGreaterThan(1);
+  expect(threads.size).toBe(batches.length);
   expect(plan.components.some(({ name }) => name === "Other files")).toBe(true);
   expect(plan.components.flatMap(({ paths }) => paths).sort()).toEqual(
     branches,
@@ -1649,9 +1883,13 @@ test("CLI writes a reusable component plan with safe replay options", async () =
   );
 });
 
-test.each(["auto", "chatgpt"] as const)(
-  "CLI uses %s authentication and the selected Cyber program for planning, scans, and matching",
-  async (auth) => {
+test.each([
+  ["auto", undefined],
+  ["auto", "daybreak_blue"],
+  ["chatgpt", "daybreak_blue"],
+] as const)(
+  "headless CLI forwards %s auth and program %p and reports warnings from each stage",
+  async (auth, program) => {
     const paths = await fixture();
     const environment = {
       OPENAI_API_KEY: "synthetic-openai-key",
@@ -1660,14 +1898,12 @@ test.each(["auto", "chatgpt"] as const)(
     };
     const expectedEnvironment =
       auth === "chatgpt" ? { CODEX_HOME: environment.CODEX_HOME } : environment;
-    let planned = false,
-      matched = false;
     const result = await cli(
       paths,
       [
         "--auto",
-        "--cyber-access-program",
-        "daybreak_blue",
+        "--headless",
+        ...(program ? ["--cyber-access-program", program] : []),
         ...(auth === "auto" ? [] : ["--auth", auth]),
       ],
       {
@@ -1675,28 +1911,32 @@ test.each(["auto", "chatgpt"] as const)(
         planComponents: async (_repository, options) => {
           expect(options?.surface).toBe("cli");
           expect(options?.auth).toBe(auth);
-          expect(options?.cyberAccessProgram).toBe("daybreak_blue");
+          expect(options?.cyberAccessProgram).toBe(program);
           expect(options?.environment).toEqual(expectedEnvironment);
-          planned = true;
+          options?.onWarning?.("planning warning");
           return { components: pair };
         },
         createSecurity: client(async (repository, options) => {
           expect(options.auth).toBe(auth);
-          expect(options.cyberAccessProgram).toBe("daybreak_blue");
+          expect(options.cyberAccessProgram).toBe(program);
+          options.onWarning?.("scan warning");
           return completed(repository, options);
         }),
         matchFindings: async (_input, options) => {
           expect(options?.auth).toBe(auth);
-          expect(options?.cyberAccessProgram).toBe("daybreak_blue");
+          expect(options?.cyberAccessProgram).toBe(program);
           expect(options?.environment).toEqual(expectedEnvironment);
-          matched = true;
+          options?.onWarning?.("matching warning");
           return noMatches;
         },
       },
     );
     expect(result.code).toBe(0);
-    expect([planned, matched]).toEqual([true, true]);
     expect(environment.OPENAI_API_KEY).toBe("synthetic-openai-key");
+    expect(result.stderr).toContain("warning: planning warning");
+    expect(result.stderr).toContain("API | warning: scan warning");
+    expect(result.stderr).toContain("Web | warning: scan warning");
+    expect(result.stderr).toContain("warning: matching warning");
   },
 );
 

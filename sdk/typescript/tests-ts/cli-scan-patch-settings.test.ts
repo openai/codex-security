@@ -27,6 +27,10 @@ async function patchSettings(
     home?: JsonObject;
     standalone?: boolean;
     flags?: string[];
+    scanProgram?: ReturnType<
+      typeof resultWithFindings
+    >["requestedCyberAccessProgram"];
+    onValidate?: NonNullable<Parameters<typeof dependencies>[0]>["onValidate"];
     beforeChild?: () => Promise<void>;
   } = {},
 ) {
@@ -45,7 +49,10 @@ async function patchSettings(
   await writeCodexConfig(configPath, options.home ?? {});
   const homeBefore = await readFile(configPath, "utf8");
   await writeFile(join(repository, "app.ts"), "const value = 1;\n");
-  const result = resultWithFindings(["high"]);
+  const result = Object.assign(resultWithFindings(["high"]), {
+    scanDir: temp.path,
+    requestedCyberAccessProgram: options.scanProgram,
+  });
   result.findings.findings[0]!.locations[0]!.path = "app.ts";
   const { stderr, stdout, runCli } = createCliTest(main);
   const receipt = capture();
@@ -68,6 +75,7 @@ async function patchSettings(
       ...(options.flags ?? []),
     ],
     dependencies({
+      onValidate: options.onValidate,
       currentDirectory: repository,
       environment,
       result,
@@ -97,6 +105,28 @@ async function patchSettings(
   const child = JSON.parse(receipt.text());
   return { ...child, daybreakEnabled: child.thread.daybreakEnabled ?? null };
 }
+
+test("validation and patching reuse the scan’s selected program", async () => {
+  const validationPrograms: Array<string | undefined> = [];
+  const child = await patchSettings(
+    {},
+    {
+      flags: ["--validate"],
+      scanProgram: "daybreak_blue",
+      onValidate: async (validation) => {
+        validationPrograms.push(validation.cyberAccessProgram);
+        return {
+          disposition: "deferred",
+          report: "Additional evidence needed.",
+          threadId: "validation-thread",
+          outputDir: "evidence",
+        };
+      },
+    },
+  );
+  expect(validationPrograms).toEqual(["daybreak_blue"]);
+  expect(child.program).toBe("daybreakBlue");
+});
 
 const gates = (enabled: boolean) => ({
   cli_daybreak: enabled,
@@ -279,3 +309,34 @@ test("a profile-only external provider retains its defaults with partial overrid
     },
   });
 });
+
+test.each([false, true])(
+  "routes the xAI patch child through its adapter (standalone %s)",
+  async (standalone) => {
+    const xai = {
+      name: "xAI",
+      base_url: "https://API.X.AI:443/v1/",
+      env_key: "SYNTHETIC_PROVIDER_KEY",
+      wire_api: "responses",
+    };
+    const child = await patchSettings(
+      {
+        model_provider: "xai",
+        "model_providers.xai": xai,
+      },
+      { standalone },
+    );
+    expect(child).toMatchObject({
+      modelProvider: "xai",
+      providerKey: "SYNTHETIC_PROVIDER_VALUE",
+      config: {
+        model_providers: {
+          xai: {
+            ...xai,
+            base_url: expect.stringMatching(/^http:\/\/127\.0\.0\.1:\d+\//),
+          },
+        },
+      },
+    });
+  },
+);
