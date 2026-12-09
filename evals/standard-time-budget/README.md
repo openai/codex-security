@@ -39,6 +39,42 @@ minutes are accepted. Production deadline validation runs before either arm
 starts. Ctrl+C saves the interrupted attempt, stops future arms, and waits for
 child processes before cleaning temporary state.
 
+## Compare resource use at fixed prices
+
+To separate changes in token use from changes in billing, reprice a saved
+`runs.json` with one reference rate card for both arms. Save the reference
+rates in a local `prices.json`. Pass the saved `experiment.json` as the
+last argument to check both arms against the planned number of pairs.
+A missing result leaves totals unknown. Without the plan, the output
+labels totals as covering recorded attempts only. This example uses
+synthetic values.
+
+```json
+{
+  "usdPerMillion": { "input": 2, "cachedInput": 1, "output": 4 },
+  "chargedUsd": { "pair-1-baseline": 0, "pair-1-time-aware": 0.12 }
+}
+```
+
+```sh
+node --experimental-strip-types evals/standard-time-budget/compare-costs.mts path/to/runs.json prices.json path/to/experiment.json
+```
+
+Use the same rates for every experiment you compare. The input rate covers
+all input except cache reads, including cache writes. Reasoning tokens are
+already part of output. This is a resource comparison at fixed rates,
+independent of service tiers and context pricing.
+
+For actual charges, optionally supply one reconciled USD amount per attempt
+using the attempt directory name from that experiment. Include worker costs
+once. Omit unavailable amounts or use `null`. Keep billing files private.
+Both columns include failures. Each reports a known subtotal, a count of
+incomplete attempts and a null total when any value is missing. Partial usage
+contributes only to the fixed-price subtotal.
+Check attempt counts before comparing interrupted runs.
+Older reports can omit worker usage without indicating the gap. Verify
+coverage before using those totals.
+
 ## Fixture and isolation
 
 The synthetic application covers tenant authorization, SQL injection, file
@@ -158,10 +194,10 @@ A different CWE, another equivalent source location, or missing roles in both
 the location and its evidence can leave a valid finding unmatched. Adjudicate
 these reports before counting discovery misses. Duplicates do not increase recall.
 Safe-control overlaps, unmatched findings, and citation errors are separate
-signals; overlaps and unmatched findings require adjudication, not automatic
-false-positive labels. Free-text location roles can flag benign context
-citations. Preserve raw scores and record adjudication separately: source
-matching is a heuristic, not independent exploit validation.
+signals. Review all three before labeling false positives. A finding can support
+one case and lack evidence for another. Free-text location roles can flag
+benign context citations. Preserve raw scores and record adjudication separately.
+Source matching is a heuristic, not independent exploit validation.
 
 Each attempt records the latest cumulative `usage`, including delegated workers,
 even when completion or grading fails. Complete measurements expose token counts
@@ -199,3 +235,48 @@ previously accepted findings, source evidence, and validation details in the
 sealed scan. Each accepted finding must appear in the generated report. A
 control leaves one candidate in deferred work and verifies that discovery
 text earns no recall.
+
+## Score reviewer-visible results
+
+Use [summarizeDelivery](delivery.mts) offline after blinded adjudication. Keep
+the automatic scores intact. Freeze the case list, deadline and acceptance
+criteria before looking at results. Match revision, scope, runtime, cache and
+load within each pair and retain every planned pair, including empty scans.
+The evaluator expects the caller to verify the pairings and completeness.
+
+For example, run this from the repository root with Node 22. A failed candidate
+still gets credit for one verified result. Its second attempt has unknown cost.
+
+```sh
+node --experimental-strip-types --input-type=module <<'JS'
+import { summarizeDelivery } from "./evals/standard-time-budget/delivery.mts";
+const review = { issueId: "a", confirmed: true, visibleMs: 900, reviewMinutes: 2 };
+console.log(summarizeDelivery([{
+  repository: "sample", revision: "v1", pairId: "1",
+  known: [{ issueId: "a", severity: "high" }],
+  baseline: { completedMs: 950, costsUsd: [1], reviews: [review] },
+  candidate: { completedMs: null, costsUsd: [0.5, null], reviews: [review] },
+}], 1000));
+JS
+```
+
+- Measure visibility to an authorized reviewer and completion from each arm's
+  scheduled start. Use null completion for failures or unfinished work. Include
+  a cost per attempt, including retries. Use null for unknown amounts. To
+  compare at fixed prices, score again with repriced costs for the same attempts.
+- Give duplicate reports the same adjudicated issue ID across both arms. Use
+  a known ID only for a verified match to that case. Use separate IDs for new
+  confirmations and false positives. Record minutes spent on each report.
+  Include every report a reviewer spent time on, even after the deadline.
+  Set the blind review window to cover the last such report. Pass the
+  original visibility times to the scorer so only on-time issues earn credit.
+  No reports means an empty reviews array.
+- Recall counts known in-scope cases visible by the inclusive deadline. Precision
+  counts distinct confirmed issues among distinct delivered issues. Each pair
+  contributes once per issue, even across retries. All costs and review minutes
+  count, including late work. Missing costs leave a subtotal and prevent a
+  cost-per-confirmation estimate.
+- Inspect losses individually, especially critical cases. Compare the pooled
+  counts with each repository. Timing means cover only arms reaching the
+  corresponding milestone, with counts shown alongside. Repeated trials on one
+  repository do not establish independent evidence of equal recall.
