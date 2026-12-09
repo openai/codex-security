@@ -125,6 +125,48 @@ test("repeated scans can reverse the cost comparison across revisions", () => {
   ]);
 });
 
+test("pooled recall can hide a loss on a less frequently scanned revision", () => {
+  const inputs = ["1", "2", "3", "4"].map(pair);
+  for (const input of inputs) {
+    input.known = input.known.slice(0, 2);
+    input.baseline.reviews = [review("a")];
+    input.candidate.reviews = [review("a"), review("b")];
+  }
+  const rare = inputs[3];
+  rare.revision = "b";
+  rare.baseline.reviews.push(review("b"));
+  rare.candidate = { completedMs: null, costsUsd: [null], reviews: [] };
+
+  const result = summarizeDelivery(inputs, 10);
+  assert.equal(result.baseline.overall.recall, 5 / 8);
+  assert.equal(result.candidate.overall.recall, 6 / 8);
+  assert.deepEqual(result.equalRevisionRecall, {
+    overall: { revisions: 2, baseline: 0.75, candidate: 0.5 },
+    critical: { revisions: 2, baseline: 1, candidate: 0.5 },
+    high: { revisions: 2, baseline: 0.5, candidate: 0.5 },
+  });
+});
+
+test("each severity includes only revisions with known cases at that severity", () => {
+  const first = pair();
+  first.known = first.known.slice(0, 1);
+  const second = pair("2");
+  second.known = first.known;
+  second.candidate.reviews = [review("a", 11)];
+  const other = pair();
+  other.repository = "other";
+  other.known = other.known.slice(2);
+  const control = pair();
+  control.known = [];
+  control.revision = "control";
+  const result = summarizeDelivery([first, second, other, control], 10);
+  assert.deepEqual(result.equalRevisionRecall, {
+    overall: { revisions: 2, baseline: (1 + 2 / 3) / 2, candidate: 0.75 },
+    critical: { revisions: 1, baseline: 1, candidate: 0.5 },
+    high: { revisions: 0, baseline: null, candidate: null },
+  });
+});
+
 test("separate repositories with the same revision and keep missing retry costs unknown", () => {
   const other = pair();
   other.repository = "other";

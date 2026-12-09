@@ -199,6 +199,15 @@ attempt cost makes that arm's mean unknown in comparisons that include it.
 Relative change is null for missing costs, a zero baseline or no remaining
 revisions. These comparisons do not measure recall or predict hourly spend.
 
+### Compare recall across revisions
+
+Check `equalRevisionRecall` alongside pooled recall. It averages the fraction
+of known cases delivered by the deadline within each repository and revision,
+giving each revision equal weight. This can reveal a loss hidden by repeated
+scans of an easier revision. Failed scans still count and receive credit for
+verified partial results. The overall, critical and high estimates each show
+how many revisions had matching known cases. An estimate is null if none did.
+
 ### Interpret delivery and recall
 
 - Measure visibility to an authorized reviewer and completion from each arm's
