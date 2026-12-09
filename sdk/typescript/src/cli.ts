@@ -8820,10 +8820,8 @@ export async function main(
   if (escapeFrameworkOutput)
     frameworkOutput = escapeTerminalText(frameworkOutput, true);
   const writeUpdateNotice = () => {
-    if (notice === undefined || batchedVerification) return;
-    try {
-      errorOutput.write(formatUpdateNotice(notice));
-    } catch {}
+    if (notice !== undefined && !batchedVerification)
+      writeOptionalDiagnostic(errorOutput, formatUpdateNotice(notice));
   };
   if (deferredVerificationDiagnostic === undefined) writeUpdateNotice();
   if (frameworkExit !== undefined) {

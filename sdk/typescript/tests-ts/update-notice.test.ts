@@ -1,4 +1,4 @@
-import { createCliTest } from "./support/cli-run.js";
+import { createCliTest, failingOutput } from "./support/cli-run.js";
 import {
   copyFileSync,
   existsSync,
@@ -355,7 +355,10 @@ test("a failed registry lookup or banner write preserves command results and can
     onRun: () => signals.emit("SIGINT"),
   });
   const out = capture();
-  expect(await main(info, out.stream, stderr.stream, deps)).toBe(0);
+  const banner = failingOutput("async");
+  const tty = Object.assign(banner.stream, { isTTY: true });
+  expect(await main(info, out.stream, tty, deps)).toBe(0);
+  await banner.check();
   expect(JSON.parse(out.text())).toHaveProperty("cliVersion");
   const canceled = capture();
   expect(
@@ -366,7 +369,7 @@ test("a failed registry lookup or banner write preserves command results and can
     message: "Scan canceled by Ctrl-C.",
   });
   expect(signals.listeners.get("SIGINT")?.size ?? 0).toBe(0);
-  expect(banners).toBe(2);
+  expect(banners).toBe(1);
   expect(
     await main(
       info,
