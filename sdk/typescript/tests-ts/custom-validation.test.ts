@@ -42,6 +42,7 @@ import {
   type CoverageDocument,
   type FindingsDocument,
   type ScanManifest,
+  type ScanUsageMeasurement,
 } from "../src/index.js";
 import { createMarketplace, resolveCodexCommand } from "../src/runtime.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
@@ -991,6 +992,37 @@ describe("custom validation", () => {
     });
     expect(await f.report()).toContain("No findings");
   });
+
+  test.each([false, true])(
+    "accounts for interrupted validation (saved usage: %p)",
+    async (saved) => {
+      await using f = await validationScan();
+      const measurements: Readonly<ScanUsageMeasurement>[] = [];
+      async function* interrupted(): AsyncGenerator<ThreadEvent> {
+        yield { type: "thread.started", thread_id: "validation-thread" };
+        yield { type: "turn.started" };
+        if (saved)
+          await writeSession(
+            f.codexHome,
+            "validation-thread",
+            basicUsage(25, 8),
+          );
+        throw new Error("Validation interrupted");
+      }
+      f.stages.validate = async () => interrupted();
+      await expect(
+        f.run({ onMeasurement: (value) => measurements.push(value) }),
+      ).rejects.toThrow("Validation interrupted");
+      expect(f.finishCommands()).toEqual(["fail-scan"]);
+      expect(measurements.at(-1)).toMatchObject({
+        coverage: saved ? "complete" : "partial",
+        missingThreadCount: saved ? 0 : 1,
+        usage: saved
+          ? { input_tokens: 35, output_tokens: 11 }
+          : { input_tokens: 10, output_tokens: 3 },
+      });
+    },
+  );
 
   test("preserves findings when validation cannot finish", async () => {
     await using f = await validationScan();

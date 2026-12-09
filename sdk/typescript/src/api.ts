@@ -3906,8 +3906,11 @@ export class CodexSecurity {
                     if (
                       event.type === "thread.started" &&
                       typeof event["thread_id"] === "string"
-                    )
+                    ) {
                       validationThreadId = event["thread_id"];
+                      // Keep validation in scope even if its stream ends before turn.completed.
+                      tracker.recordUsage(null, validationThreadId);
+                    }
                   },
                   onReconnect: (message, attempts) =>
                     notifyObserver(options, "onReconnect")(
