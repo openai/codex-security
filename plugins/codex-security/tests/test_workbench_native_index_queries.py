@@ -296,6 +296,32 @@ def test_scan_list_returns_lightweight_running_first_summaries(workbench_api, in
     assert "findings" not in scans[0]
 
 
+@pytest.mark.cross_platform
+def test_worktree_preference_respects_scan_sort_before_paging(workbench_api, indexed_collections):
+    db, targets = indexed_collections
+    db.execute("UPDATE scans SET target_id = ?", (stable_target_id(targets[2]),))
+    db.executemany(
+        "UPDATE scans SET status = ?, started_at = ? WHERE id = ?",
+        [
+            ("running", "2026-08-10T12:00:00.000000001+02:00", SCAN_IDS[0]),
+            ("failed", "2026-08-10T10:00:00.000000002Z", SCAN_IDS[1]),
+        ],
+    )
+
+    def page(offset, sort):
+        args = query_args(
+            repository=str(targets[2]), prefer_worktree=True, sort=sort, limit=1, offset=offset
+        )
+        return workbench_api["scan_history"].list_scans(db, args)["scans"][0]["scanId"]
+
+    assert page(0, "started_desc") == SCAN_IDS[2]  # Prefer the current worktree.
+    assert page(1, "started_desc") == SCAN_IDS[1]
+    assert page(1, "started_asc") == SCAN_IDS[0]
+    assert page(1, "name_asc") == SCAN_IDS[0]
+    assert page(1, "name_desc") == SCAN_IDS[1]
+    assert page(1, None) == SCAN_IDS[0]  # Unsorted history still puts running scans first.
+
+
 @pytest.mark.parametrize(
     "simulate_windows",
     [
@@ -707,12 +733,16 @@ def test_finding_page_and_total_share_triage_snapshot(
 
 
 @pytest.mark.parametrize("sort", ["name_asc", "name_desc"])
+@pytest.mark.parametrize(
+    "newest",
+    ["2026-01-01T11:30:00-01:00", "2026-01-01T12:00:00.000000001Z", "2026-01-02T03:30:00+15:00"],
+)
 def test_same_name_scan_pages_order_by_start_instant_then_id(
-    workbench_api, indexed_collections, sort
+    workbench_api, indexed_collections, sort, newest
 ):
     db, targets = indexed_collections
     scans = workbench_api["scan_history"].list_scans
-    starts = ["2026-01-01T12:00:00Z", "2026-01-01T13:00:00+01:00", "2026-01-01T11:30:00-01:00"]
+    starts = ["2026-01-01T12:00:00Z", "2026-01-01T13:00:00+01:00", newest]
     db.executemany(
         "UPDATE scans SET target_path = ?, started_at = ? WHERE id = ?",
         [(str(targets[0]), start, scan_id) for start, scan_id in zip(starts, SCAN_IDS)],
