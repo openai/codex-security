@@ -29,7 +29,8 @@ function measurement(value: number) {
 }
 
 function identifier(value: string) {
-  if (!value.trim()) throw new Error("Expected a nonempty identifier");
+  if (!value || value !== value.trim())
+    throw new Error("Expected a nonempty, trimmed identifier");
   return value;
 }
 
@@ -169,33 +170,15 @@ function change({ baseline, candidate }: Costs) {
     : null;
 }
 
-function equalRevisionCost(scores: Score[]) {
-  const groups = Map.groupBy(scores, ({ pair: { repository, revision } }) =>
-    JSON.stringify([repository, revision]),
-  );
-  const revisions = Array.from(groups.values(), (group) => {
-    const { repository, revision } = group[0].pair;
-    function meanCost(arm: keyof Costs) {
-      let total = 0;
-      for (const { pair } of group) {
-        for (const cost of pair[arm].costsUsd) {
-          if (cost === null) return null;
-          total += cost;
-        }
-      }
-      return total / group.length;
-    }
-    return {
-      repository,
-      revision,
-      pairs: group.length,
-      costs: {
-        baseline: meanCost("baseline"),
-        candidate: meanCost("candidate"),
-      },
-    };
-  });
-
+function equalRevisionCost(
+  revisions: {
+    repository: string;
+    revision: string;
+    pairs: number;
+    costs: Costs;
+    confirmed: Record<keyof Costs, number>;
+  }[],
+) {
   // Sum both sides of each omission so one unknown price only affects
   // comparisons that include it. This also avoids subtracting large outliers.
   const zero = { baseline: 0, candidate: 0 };
@@ -209,11 +192,10 @@ function equalRevisionCost(scores: Score[]) {
     const spend = total[arm];
     if (spend === null) return null;
     // Match the sum of revision means used for spend, including empty scans.
-    let confirmed = 0;
-    for (const group of groups.values()) {
-      const count = group.reduce((sum, score) => sum + score[arm].confirmed, 0);
-      confirmed += count / group.length;
-    }
+    const confirmed = revisions.reduce(
+      (sum, revision) => sum + revision.confirmed[arm] / revision.pairs,
+      0,
+    );
     return ratio(spend, confirmed);
   }
 
@@ -226,10 +208,10 @@ function equalRevisionCost(scores: Score[]) {
     baselinePerConfirmedUsd: perConfirmed("baseline"),
     candidatePerConfirmedUsd: perConfirmed("candidate"),
     changeFraction: change(total),
-    omissions: revisions.map(({ costs, ...revision }, i) => {
+    omissions: revisions.map(({ costs, repository, revision, pairs }, i) => {
       const changeWithoutRevision = change(addCosts(prefix, suffix[i]));
       prefix = addCosts(prefix, costs);
-      return { ...revision, changeWithoutRevision };
+      return { repository, revision, pairs, changeWithoutRevision };
     }),
   };
 }
@@ -251,10 +233,36 @@ export function summarizeDelivery(pairs: DeliveryPair[], deadlineMs: number) {
     baseline: summarizeArm(group, "baseline"),
     candidate: summarizeArm(group, "candidate"),
   });
+  const groups = Array.from(
+    Map.groupBy(scores, ({ pair }) =>
+      JSON.stringify([pair.repository, pair.revision]),
+    ).values(),
+    (group) => {
+      const { repository, revision } = group[0].pair;
+      return { repository, revision, ...summarize(group) };
+    },
+  );
+  const revisions = groups.map(
+    ({ repository, revision, pairs, baseline, candidate }) => ({
+      repository,
+      revision,
+      pairs,
+      confirmed: {
+        baseline: baseline.confirmed,
+        candidate: candidate.confirmed,
+      },
+      costs: {
+        baseline: baseline.missingCosts ? null : baseline.knownCostUsd / pairs,
+        candidate: candidate.missingCosts
+          ? null
+          : candidate.knownCostUsd / pairs,
+      },
+    }),
+  );
   return {
     deadlineMs,
     ...summarize(scores),
-    equalRevisionCost: equalRevisionCost(scores),
+    equalRevisionCost: equalRevisionCost(revisions),
     byRepository: Object.fromEntries(
       Array.from(
         Map.groupBy(scores, (score) => score.pair.repository),
