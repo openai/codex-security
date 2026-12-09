@@ -48,7 +48,7 @@ function save(
 function begin(
   scanId: string,
   findingIds: string[],
-): Severity.SeverityCheckpoint {
+): Extract<Severity.SeverityCheckpoint, { action: "begin" }> {
   return {
     action: "begin",
     scanId,
@@ -200,4 +200,38 @@ test("old database reads use legacy assessments without migrating or changing th
   const missing = join(directory, "missing.sqlite3");
   assert.throws(() => readSeverityClassification(missing, "scan"));
   await assert.rejects(stat(missing), { code: "ENOENT" });
+});
+
+test("a late severity vote cannot replace a newer classification with different settings", (t) => {
+  const database = open(t);
+  const start = begin("scan", ["finding"]);
+  const earlier = save("finding");
+  earlier.assessment.classificationRuns = 1;
+  severityCheckpoint(database, { ...start, classificationRuns: 1 }, "first");
+
+  const current = save("finding");
+  current.assessment.classificationRuns = 3;
+  current.assessment.level = "critical";
+  const settings = { ...start, classificationRuns: 3 };
+  severityCheckpoint(database, settings, "second");
+  severityCheckpoint(database, current, "completed");
+
+  assert.throws(
+    () => severityCheckpoint(database, earlier, "late"),
+    /Severity classification settings changed/,
+  );
+  for (const field of ["rubricSha256", "knowledgeBaseSha256"] as const) {
+    const stale = save("finding");
+    stale.assessment.classificationRuns = 3;
+    stale.assessment[field] = "different";
+    assert.throws(
+      () => severityCheckpoint(database, stale, "late"),
+      /Severity classification settings changed/,
+    );
+  }
+  const expected = [{ ...current.assessment, assessedAt: "completed" }];
+  assert.deepEqual(assessments(database, ["finding"]), expected);
+  assert.deepEqual(severityCheckpoint(database, settings, "resume"), {
+    assessments: expected,
+  });
 });
