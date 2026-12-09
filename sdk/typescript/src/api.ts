@@ -5778,7 +5778,7 @@ export class CodexSecurity {
       );
       // Stable fixture identities are indexed by complete-scan without model matching.
       result.repositoryFindings = (await listRepositoryFindings(
-        (args) => workbench(workbenchOptions, args),
+        (args, input) => workbench(workbenchOptions, args, input),
         targetId,
       )) as RepositoryFinding[] | undefined;
       return result;
@@ -6051,7 +6051,7 @@ export class CodexSecurity {
 }
 
 export async function listRepositoryFindings(
-  workbench: (args: readonly string[]) => Promise<JsonObject>,
+  workbench: (args: readonly string[], input?: string) => Promise<JsonObject>,
   target: string | { repository: string },
   status: "open" | "all" = "open",
 ): Promise<JsonObject[] | undefined> {
@@ -6062,17 +6062,23 @@ export async function listRepositoryFindings(
       : ["--repository", target.repository];
   let offset: number | undefined;
   do {
-    const page = await workbench([
-      "list-global-findings",
-      ...selector,
-      ...(status === "open" ? ["--status", "open"] : []),
-      ...(offset === undefined ? [] : ["--offset", String(offset)]),
-    ]);
+    const page = await workbench(
+      [
+        "list-global-findings",
+        ...selector,
+        ...(status === "open" ? ["--status", "open"] : []),
+        ...(offset === undefined ? [] : ["--offset", String(offset)]),
+      ],
+      offset === undefined ? "finding-pages" : undefined,
+    );
     if (
       page["projectionAvailable"] === false ||
       !Array.isArray(page["findings"])
     ) {
       return undefined;
+    }
+    if (offset === undefined && typeof page["nextOffset"] !== "number") {
+      return page["findings"] as JsonObject[];
     }
     findings.push(...(page["findings"] as JsonObject[]));
     offset =

@@ -719,3 +719,41 @@ def test_repository_pages_sort_by_activity_instant(
             for i in range(3)
         ]
         assert [page["repositories"][0]["targetId"] for page in pages] == expected
+
+
+@pytest.mark.cross_platform
+def test_global_finding_pages_keep_snapshot_during_triage(
+    workbench_api, indexed_collections, tmp_path
+):
+    source, targets = indexed_collections
+    with source:
+        for index in (1, 2):
+            add_occurrence(source, SCAN_IDS[0], f"extra-{index}")
+    path = tmp_path / "history.sqlite"
+    index = workbench_api["native_indexes"]
+    args = query_args(target_id=stable_target_id(targets[0]), status="open", limit=1)
+    with closing(sqlite3.connect(path)) as reader, closing(sqlite3.connect(path)) as writer:
+        source.backup(reader)
+        reader.row_factory = sqlite3.Row
+        reader.execute("PRAGMA journal_mode = WAL")
+        pages = index.iter_global_findings_pages(reader, args)
+        first = next(pages)
+        # Closing the first row moves the next one behind a fresh offset of one.
+        with writer:
+            writer.execute(
+                "INSERT INTO finding_triage (occurrence_id, status, close_reason, note, updated_at) "
+                "VALUES (?, 'closed', 'false_positive', 'Reviewed', ?)",
+                (first["findings"][0]["occurrenceId"], NOW),
+            )
+        snapshot = [first, *pages]
+        assert [page["nextOffset"] for page in snapshot] == [1, 2, None]
+        assert [page["findings"][0]["occurrenceId"] for page in snapshot] == [
+            "extra-1",
+            "extra-2",
+            "occurrence-0",
+        ]
+        assert not reader.in_transaction
+        refreshed = index.list_global_findings(
+            reader, query_args(target_id=stable_target_id(targets[0]), status="open")
+        )
+        assert [row["occurrenceId"] for row in refreshed["findings"]] == ["extra-2", "occurrence-0"]

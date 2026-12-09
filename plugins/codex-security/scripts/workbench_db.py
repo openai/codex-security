@@ -3311,6 +3311,12 @@ def main(*, before_archive: Callable[[], None] | None = None) -> None:
             ),
             "export-findings": partial(publication.export_findings, _WORKBENCH_PUBLICATION_CONTEXT),
         }
+        if args.command == "list-global-findings" and getattr(
+            sys, "_codex_security_finding_pages", False
+        ):
+            for page in native_indexes.iter_global_findings_pages(connection, args):
+                print(json.dumps(page, allow_nan=False, sort_keys=True))
+            return
         if handler := handlers.get(args.command):
             result = handler(connection, args)
         elif args.command == "get-workspace":

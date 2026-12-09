@@ -1111,6 +1111,26 @@ export async function runWorkbench(
   const script = join(options.pluginRoot, "scripts", "workbench_db.py");
   const signal = options.signal;
   // Explicitly selected external plugins retain their own workbench protocol.
+  const requestPages =
+    args[0] === "list-global-findings" && input === "finding-pages";
+  if (requestPages) input = undefined;
+  const streamPages =
+    requestPages &&
+    (await sameFile(options.pluginRoot, await bundledPluginRoot()));
+  const findings: JsonObject[] = [];
+  let lastPage: JsonObject | undefined;
+  function readPage(line: string) {
+    const page: JsonObject = JSON.parse(line);
+    if (
+      !Array.isArray(page["findings"]) ||
+      page["offset"] !== findings.length ||
+      (lastPage && lastPage["nextOffset"] !== page["offset"])
+    ) {
+      throw new Error("Invalid workbench finding page.");
+    }
+    findings.push(...(page["findings"] as JsonObject[]));
+    lastPage = page;
+  }
   const nativeLocalDedupe =
     args[0] === "local-dedupe" &&
     (await sameFile(options.pluginRoot, await bundledPluginRoot()));
@@ -1175,6 +1195,9 @@ export async function runWorkbench(
             "-B",
             "-c",
             WORKBENCH_ARGUMENTS_PROGRAM +
+              (streamPages
+                ? "sys._codex_security_finding_pages = True\n"
+                : "") +
               (registrationHandshake
                 ? WORKBENCH_REGISTRATION_PROGRAM
                 : WORKBENCH_SCRIPT_PROGRAM),
@@ -1212,6 +1235,7 @@ export async function runWorkbench(
       signal,
       {
         registrationHandshake,
+        onStdoutLine: streamPages ? readPage : undefined,
         // Frame Python arguments on stdin to preserve NUL and long diagnostics.
         stdinPrefix: native
           ? undefined
@@ -1261,6 +1285,15 @@ export async function runWorkbench(
   }
   let result: unknown;
   try {
+    if (streamPages) {
+      if (!lastPage || lastPage["nextOffset"] !== null || stdout.trim()) {
+        throw new Error("Incomplete workbench finding pages.");
+      }
+      return {
+        findings,
+        projectionAvailable: lastPage["projectionAvailable"] === true,
+      };
+    }
     result = JSON.parse(stdout);
   } catch (error) {
     throw new CodexSecurityError(
@@ -3222,10 +3255,12 @@ export async function runCodexCommand(
   launchSignal?: AbortSignal | (() => AbortSignal),
   {
     registrationHandshake = false,
+    onStdoutLine,
     stdinPrefix,
     cwd,
   }: {
     registrationHandshake?: boolean;
+    onStdoutLine?: (line: string) => void;
     stdinPrefix?: string;
     cwd?: string;
   } = {},
@@ -3270,7 +3305,19 @@ export async function runCodexCommand(
   child.stdout.setEncoding("utf8");
   child.stderr.setEncoding("utf8");
   child.stdout.on("data", (chunk: string) => {
-    stdout += chunk;
+    if (!onStdoutLine) {
+      stdout += chunk;
+      return;
+    }
+    if (processError) return;
+    const lines = chunk.split("\n");
+    lines[0] = stdout + lines[0];
+    stdout = lines.pop()!;
+    try {
+      for (const line of lines) onStdoutLine(line);
+    } catch (error) {
+      processError = error as Error;
+    }
   });
   child.stderr.on("data", (chunk: string) => {
     stderr += chunk;

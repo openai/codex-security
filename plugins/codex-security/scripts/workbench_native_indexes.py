@@ -6,6 +6,7 @@ import sqlite3
 import sys
 from collections import Counter
 from collections.abc import Iterator
+from contextlib import closing
 from functools import cache
 from itertools import islice
 from pathlib import Path
@@ -29,6 +30,27 @@ def list_global_findings(
     args: argparse.Namespace,
 ) -> dict[str, Any]:
     """Return a page of indexed findings after applying the requested filters, with nextOffset for continuation."""
+    with closing(iter_global_findings_pages(connection, args)) as pages:
+        return next(pages)
+
+
+def iter_global_findings_pages(
+    connection: sqlite3.Connection, args: argparse.Namespace
+) -> Iterator[dict[str, Any]]:
+    """Keep filtering and pagination on the same history, even during triage."""
+    owns_snapshot = not connection.in_transaction
+    if owns_snapshot:
+        connection.execute("BEGIN")
+    try:
+        yield from _finding_pages(connection, args)
+    finally:
+        if owns_snapshot:
+            connection.rollback()
+
+
+def _finding_pages(
+    connection: sqlite3.Connection, args: argparse.Namespace
+) -> Iterator[dict[str, Any]]:
     limit = min(args.limit, FINDINGS_PAGE_MAX)
     query = args.query.strip().casefold() if args.query else ""
     identities = RepositoryIdentityCache(connection)
@@ -62,37 +84,44 @@ def list_global_findings(
             )
         )
     )
-    rows = list(islice(findings, args.offset, args.offset + limit + 1))
-    has_more = len(rows) > limit
-    return {
-        "findings": [
-            {
-                "confirmedInLatestScan": row["confirmed_in_latest_scan"],
-                "createdAt": row["created_at"],
-                "findingId": row["finding_id"],
-                "knownSince": row["known_since"],
-                "knownScanIds": row["known_scan_ids"],
-                "locationPath": row["location_path"],
-                "matchedFindingIds": row["matched_finding_ids"],
-                "occurrenceCount": row["occurrence_count"],
-                "occurrenceId": row["occurrence_id"],
-                "scanId": row["scan_id"],
-                "scope": row["scope"],
-                "severity": {"level": row["severity"]},
-                "status": row["status"],
-                "summary": bounded_output_text(row["summary"], FINDING_SUMMARY_BYTES),
-                "targetId": row["target_id"],
-                "targetPath": row["target_path"],
-                "title": bounded_output_text(row["title"], FINDING_TITLE_BYTES),
-                "updatedAt": row["updated_at"],
-            }
-            for row in rows[:limit]
-        ],
-        "limit": limit,
-        "nextOffset": args.offset + limit if has_more else None,
-        "offset": args.offset,
-        "projectionAvailable": requested is None or requested.ownership_matches,
-    }
+    offset = args.offset
+    remaining = islice(findings, offset, None)
+    rows = list(islice(remaining, limit + 1))
+    while True:
+        more = len(rows) > limit
+        yield {
+            "findings": [
+                {
+                    "confirmedInLatestScan": row["confirmed_in_latest_scan"],
+                    "createdAt": row["created_at"],
+                    "findingId": row["finding_id"],
+                    "knownSince": row["known_since"],
+                    "knownScanIds": row["known_scan_ids"],
+                    "locationPath": row["location_path"],
+                    "matchedFindingIds": row["matched_finding_ids"],
+                    "occurrenceCount": row["occurrence_count"],
+                    "occurrenceId": row["occurrence_id"],
+                    "scanId": row["scan_id"],
+                    "scope": row["scope"],
+                    "severity": {"level": row["severity"]},
+                    "status": row["status"],
+                    "summary": bounded_output_text(row["summary"], FINDING_SUMMARY_BYTES),
+                    "targetId": row["target_id"],
+                    "targetPath": row["target_path"],
+                    "title": bounded_output_text(row["title"], FINDING_TITLE_BYTES),
+                    "updatedAt": row["updated_at"],
+                }
+                for row in rows[:limit]
+            ],
+            "limit": limit,
+            "nextOffset": offset + limit if more else None,
+            "offset": offset,
+            "projectionAvailable": requested is None or requested.ownership_matches,
+        }
+        if not more:
+            return
+        offset += limit
+        rows = rows[limit:] + list(islice(remaining, limit))
 
 
 def _legacy_generations(
