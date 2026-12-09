@@ -862,7 +862,7 @@ test("merges confirmed root causes with complete evidence and the highest severi
   };
   const inputs: ScanComparisonInput[] = [];
   const batches = [
-    [finding("a1"), finding("a2"), finding("u1"), finding("r1")],
+    [finding("a1"), finding("a2"), finding("u1")],
     [finding("b1"), finding("b2", "critical"), finding("u2")],
     [finding("c1"), finding("c2")],
   ];
@@ -884,13 +884,9 @@ test("merges confirmed root causes with complete evidence and the highest severi
         ? {
             matches: [match(["a1", "a2"], ["b1", "b2"])],
             uncertain: [uncertain("u1", "u2")],
-            related: [uncertain("r1", "u2"), uncertain("r1", "b1")],
           }
         : {
-            matches: [
-              match(["a1", "b1"], ["c1"]),
-              match(["u1", "u2", "r1"], ["c2"]),
-            ],
+            matches: [match(["a1", "b1"], ["c1"]), match(["u1", "u2"], ["c2"])],
             uncertain: [],
           };
     }),
@@ -900,7 +896,6 @@ test("merges confirmed root causes with complete evidence and the highest severi
     "a1",
     "a2",
     "u1",
-    "r1",
     "b1",
     "b2",
     "u2",
@@ -913,7 +908,7 @@ test("merges confirmed root causes with complete evidence and the highest severi
   const saved = await json(summary.findingsPath!);
   expect(groups(saved)).toEqual([
     ["a1", "a2", "b1", "b2", "c1"],
-    ["u1", "r1", "u2", "c2"],
+    ["u1", "u2", "c2"],
   ]);
   expect(saved.findings[0].finding).toMatchObject({
     occurrenceId: "b2",
@@ -921,7 +916,6 @@ test("merges confirmed root causes with complete evidence and the highest severi
   });
   expect(saved.deduplication.matches).toHaveLength(3);
   expect(saved.deduplication.uncertain).toEqual([]);
-  expect(saved.deduplication.related).toEqual([uncertain("r1", "b1")]);
   expect(
     (await json(join(paths.outputDir, "component-1", "findings.json")))
       .findings,
@@ -969,6 +963,33 @@ test("keeps related and uncertain findings separate even when fingerprints agree
     uncertain: [maybe],
     related: [related],
   });
+});
+
+test("filters only related pairs joined by a later component", async () => {
+  const paths = await fixture();
+  const batches = [
+    [finding("a")],
+    [finding("b"), finding("c")],
+    [finding("d")],
+  ];
+  const separate = uncertain("a", "c");
+  const summary = await scan(paths, {
+    createSecurity: client(async (repository, options) =>
+      completed(repository, options, batches.shift()),
+    ),
+    matchFindings: matcher(({ after }) =>
+      after.length === 2
+        ? {
+            matches: [],
+            uncertain: [],
+            related: [uncertain("a", "b"), separate],
+          }
+        : { matches: [match(["a", "b"], ["d"])], uncertain: [] },
+    ),
+  });
+  const saved = await json(summary.findingsPath!);
+  expect(groups(saved)).toEqual([["a", "b", "d"], ["c"]]);
+  expect(saved.deduplication.related).toEqual([separate]);
 });
 
 test.each([0, 1])(
