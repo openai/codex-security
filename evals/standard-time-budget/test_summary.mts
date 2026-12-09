@@ -3,12 +3,7 @@ import test from "node:test";
 import { summarizeRuns } from "./summary.mts";
 import { createFixture } from "./fixtures.mts";
 import { gradeResult } from "./grade.mts";
-import type {
-  CompletedRunRecord,
-  RunRecord,
-  RunReport,
-  Variant,
-} from "./experiment.mts";
+import type { CompletedRunRecord, RunReport, Variant } from "./experiment.mts";
 
 function attempt(pair: number, variant: Variant) {
   return {
@@ -41,10 +36,6 @@ function completed(
   };
 }
 
-function summarizeTwoCases(records: RunRecord[]) {
-  return summarizeRuns(records, 2);
-}
-
 test("treatment deltas include only completed pairs, while arm totals include orphans", () => {
   const matched = { recall: 1, foundCount: 2 };
   const unknown = {
@@ -52,7 +43,7 @@ test("treatment deltas include only completed pairs, while arm totals include or
     title: "unmatched",
     reason: "unknown source",
   };
-  const { arms, paired } = summarizeTwoCases([
+  const { arms, paired } = summarizeRuns([
     completed(2, "time-aware", matched),
     completed(3, "baseline", matched),
     completed(1, "baseline", { recall: 0.5, foundCount: 1 }),
@@ -67,11 +58,7 @@ test("treatment deltas include only completed pairs, while arm totals include or
         ],
       }),
       elapsedMs: 300,
-      usage: {
-        input_tokens: 180,
-        cached_input_tokens: 60,
-        output_tokens: 60,
-      },
+      usage: { input_tokens: 180, cached_input_tokens: 60, output_tokens: 60 },
     },
   ]);
   assert.equal(arms.baseline.foundCount, 3);
@@ -113,7 +100,7 @@ test("treatment deltas include only completed pairs, while arm totals include or
 });
 
 test("a failed run contributes known tokens and latency, and an unmetered success contributes recall", () => {
-  const { arms, paired } = summarizeTwoCases([
+  const { arms, paired } = summarizeRuns([
     completed(1, "baseline"),
     {
       ...completed(1, "time-aware", { recall: 1, foundCount: 2 }),
@@ -124,6 +111,7 @@ test("a failed run contributes known tokens and latency, and an unmetered succes
     {
       ...attempt(3, "baseline"),
       status: "failed",
+      expectedCount: 2,
       error: "scan failed",
       elapsedMs: 700,
       usage: { input_tokens: 10, output_tokens: 5 },
@@ -162,8 +150,13 @@ test("a failed run contributes known tokens and latency, and an unmetered succes
 });
 
 test("an empty arm and an entirely failed arm have distinct success rates and no measured quality", () => {
-  const { arms, paired } = summarizeTwoCases([
-    { ...attempt(1, "time-aware"), status: "failed", error: "scan failed" },
+  const { arms, paired } = summarizeRuns([
+    {
+      ...attempt(1, "time-aware"),
+      status: "failed",
+      expectedCount: 2,
+      error: "scan failed",
+    },
   ]);
   assert.partialDeepStrictEqual(arms.baseline, {
     delivery: { expectedCount: 0, recall: null, tokensPerFound: null },
@@ -189,13 +182,12 @@ test("an empty arm and an entirely failed arm have distinct success rates and no
     excludedPairs: 1,
     meanDelta: { recall: null, elapsedMs: null },
   });
-  assert.equal(summarizeTwoCases([]).paired.totalPairs, 0);
+  assert.equal(summarizeRuns([]).paired.totalPairs, 0);
 });
 
 test("duplicate arms cannot silently bias results", () => {
   assert.throws(
-    () =>
-      summarizeTwoCases([completed(1, "baseline"), completed(1, "baseline")]),
+    () => summarizeRuns([completed(1, "baseline"), completed(1, "baseline")]),
     /Duplicate run for pair 1\/baseline/,
   );
 });
@@ -207,27 +199,25 @@ test("delivery counts failed attempts even when completed pairs favor treatment"
     cached_input_tokens: 40,
     output_tokens: 20,
   };
-  const { arms, paired } = summarizeRuns(
-    [
-      { ...completed(1, "baseline", baseline), usage },
-      { ...completed(2, "baseline", baseline), usage },
-      {
-        ...completed(1, "time-aware", {
-          expectedCount: 5,
-          foundCount: 5,
-          recall: 1,
-        }),
-        usage,
-      },
-      {
-        ...attempt(2, "time-aware"),
-        status: "failed",
-        error: "scan failed",
-        usage: { ...usage, input_tokens: 140 },
-      },
-    ],
-    5,
-  );
+  const { arms, paired } = summarizeRuns([
+    { ...completed(1, "baseline", baseline), usage },
+    { ...completed(2, "baseline", baseline), usage },
+    {
+      ...completed(1, "time-aware", {
+        expectedCount: 5,
+        foundCount: 5,
+        recall: 1,
+      }),
+      usage,
+    },
+    {
+      ...attempt(2, "time-aware"),
+      status: "failed",
+      expectedCount: 5,
+      error: "scan failed",
+      usage: { ...usage, input_tokens: 140 },
+    },
+  ]);
   assert.equal(paired.completedPairs, 1);
   assert.equal(paired.meanDelta.recall, 1 - 0.8);
   assert.deepEqual(arms.baseline.delivery, {

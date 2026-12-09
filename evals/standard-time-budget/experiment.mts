@@ -29,7 +29,7 @@ interface RunMetadata {
 }
 type RunOutcome =
   | { status: "completed"; report: RunReport; error?: never }
-  | { status: "failed"; error: string; report?: never };
+  | { status: "failed"; expectedCount: number; error: string; report?: never };
 export type RunRecord = RunMetadata & RunOutcome;
 export type CompletedRunRecord = Extract<RunRecord, { status: "completed" }>;
 interface ComparisonOptions {
@@ -143,6 +143,7 @@ export async function runComparison({
         if (error instanceof StateCleanupError) cleanupFailure = error;
         outcome = {
           status: "failed",
+          expectedCount: prepared.fixture.positives.length,
           error: error instanceof Error ? error.message : String(error),
         };
       }

@@ -38,7 +38,7 @@ function sumKnown(values: (number | null)[]) {
     : null;
 }
 
-function summarizeArm(records: RunRecord[], positivesPerRun: number) {
+function summarizeArm(records: RunRecord[]) {
   const completed = records.filter(
     (record): record is CompletedRunRecord => record.status === "completed",
   );
@@ -47,7 +47,14 @@ function summarizeArm(records: RunRecord[], positivesPerRun: number) {
       ? completed.reduce((total, record) => total + getValue(record.report), 0)
       : null;
   const foundCount = qualityCount((report) => report.foundCount);
-  const expected = records.length * positivesPerRun;
+  const expected = records.reduce(
+    (total, record) =>
+      total +
+      (record.status === "completed"
+        ? record.report.expectedCount
+        : record.expectedCount),
+    0,
+  );
   const tokens = sumKnown(records.map(totalTokens));
   return {
     delivery: {
@@ -85,7 +92,7 @@ function summarizeArm(records: RunRecord[], positivesPerRun: number) {
   };
 }
 
-export function summarizeRuns(records: RunRecord[], positivesPerRun: number) {
+export function summarizeRuns(records: RunRecord[]) {
   const pairs = new Map<number, Partial<Record<Variant, RunRecord>>>();
   for (const record of records) {
     const variant = record.variant;
@@ -120,10 +127,7 @@ export function summarizeRuns(records: RunRecord[], positivesPerRun: number) {
     arms: Object.fromEntries(
       variants.map((variant) => [
         variant,
-        summarizeArm(
-          records.filter((record) => record.variant === variant),
-          positivesPerRun,
-        ),
+        summarizeArm(records.filter((record) => record.variant === variant)),
       ]),
     ),
     paired: {

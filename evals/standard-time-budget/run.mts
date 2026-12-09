@@ -47,7 +47,6 @@ await withEvalState(
   undefined,
   async ({ root, home, signal }) => {
     const prepared = await prepareStandardEval(root, pluginRoot);
-    const positivesPerRun = prepared.fixture.positives.length;
     await saveJson(join(reportDirectory, "experiment.json"), {
       ...config,
       reasoningEffort: "xhigh",
@@ -98,16 +97,14 @@ await withEvalState(
         await saveJson(join(reportDirectory, "runs.json"), completedRecords);
         await saveJson(
           join(reportDirectory, "summary.json"),
-          summarizeRuns(completedRecords, positivesPerRun),
+          summarizeRuns(completedRecords),
         );
         console.log(
           `${record.variant}: ${record.status}, ${(record.elapsedMs / 1000).toFixed(1)}s`,
         );
       },
     });
-    console.log(
-      JSON.stringify(summarizeRuns(records, positivesPerRun), null, 2),
-    );
+    console.log(JSON.stringify(summarizeRuns(records), null, 2));
     process.exitCode = records.some((record) => record.status === "failed")
       ? 1
       : 0;
