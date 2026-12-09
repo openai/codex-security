@@ -447,6 +447,21 @@ def activity_timestamp_key(value: str) -> tuple[bool, int | Fraction | None, str
     return instant is not None, instant, value
 
 
+def timestamp_collation(*, descending: bool) -> Callable[[str, str], int]:
+    # SQLite's julianday rounds to milliseconds and rejects some RFC 3339 offsets.
+    instant = cache(_timestamp_ns)
+
+    def compare(left: str, right: str) -> int:
+        a, b = instant(left), instant(right)
+        if a is None or b is None:
+            return (a is None) - (b is None)
+        if descending:
+            a, b = b, a
+        return (a > b) - (a < b)
+
+    return compare
+
+
 def scan_summary(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "completedAt": row["completed_at"],
@@ -575,18 +590,9 @@ def list_scans(
             connection.create_function("basename", 1, os.path.basename, deterministic=True)
             order = f"casefold(basename(scans.target_path)) {direction}, scans.started_at DESC"
         else:
-            # SQLite's julianday rounds to milliseconds and rejects some RFC 3339 offsets.
-            instant = cache(_timestamp_ns)
-
-            def compare_starts(left: str, right: str) -> int:
-                a, b = instant(left), instant(right)
-                if a is None or b is None:
-                    return (a is None) - (b is None)
-                if sort == "started_desc":
-                    a, b = b, a
-                return (a > b) - (a < b)
-
-            connection.create_collation("scan_start", compare_starts)
+            connection.create_collation(
+                "scan_start", timestamp_collation(descending=sort == "started_desc")
+            )
             order = "scans.started_at COLLATE scan_start NULLS LAST"
     if limit is not None:
         total = connection.execute(

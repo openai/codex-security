@@ -18,6 +18,7 @@ from workbench_constants import (
     PRIMARY_FINDING_LOCATION_SQL,
 )
 from workbench_native_indexes import _indexed_findings, _legacy_generations
+from workbench_scan_history import timestamp_collation
 from workbench_target_state import RepositoryIdentityCache
 from workbench_validation import bounded_output_text
 
@@ -59,6 +60,7 @@ def get_scan_feedback(connection: sqlite3.Connection, scan: sqlite3.Row) -> dict
     decision_values = (
         (legacy_generation, legacy_generation) if legacy_generation is not None else ()
     )
+    connection.create_collation("latest_first", timestamp_collation(descending=True))
     rows = connection.execute(
         f"""
         WITH ranked_decisions AS (
@@ -76,8 +78,8 @@ def get_scan_feedback(connection: sqlite3.Connection, scan: sqlite3.Row) -> dict
                     PARTITION BY findings.id, {decision_generation},
                         CASE WHEN {decision_generation} IS NULL THEN source_scans.target_id END
                     ORDER BY
-                        julianday(upper(COALESCE(triage.updated_at, source_scans.completed_at))) DESC,
-                        julianday(upper(source_scans.completed_at)) DESC,
+                        COALESCE(triage.updated_at, source_scans.completed_at, '') COLLATE latest_first,
+                        COALESCE(source_scans.completed_at, '') COLLATE latest_first,
                         source_scans.id DESC, occurrences.id DESC
                 ) AS decision_rank
             FROM finding_occurrences AS occurrences
@@ -98,8 +100,8 @@ def get_scan_feedback(connection: sqlite3.Connection, scan: sqlite3.Row) -> dict
             AND close_reason = 'false_positive'
             AND note IS NOT NULL
             AND trim(note) != ''
-        ORDER BY julianday(upper(updated_at)) DESC,
-            julianday(upper(source_completed_at)) DESC,
+        ORDER BY COALESCE(updated_at, '') COLLATE latest_first,
+            COALESCE(source_completed_at, '') COLLATE latest_first,
             source_scan_id DESC, finding_id DESC
         """,
         (*decision_values, *source_values, scan["id"]),
