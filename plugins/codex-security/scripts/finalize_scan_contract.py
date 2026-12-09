@@ -2952,7 +2952,7 @@ def build_findings_export(
     )
     scan = manifest["scan"]
     count = (
-        len(coverage["deferred"])
+        len(coverage.get("deferred", []))
         if "coverageRef" in scan
         else scan.get("review", {}).get("deferredCount")
     )

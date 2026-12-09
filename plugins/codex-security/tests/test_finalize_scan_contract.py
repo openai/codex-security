@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -810,6 +811,22 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         self.assertEqual(row["title"], "'\n=1+1")
         self.assertEqual(row["summary"], "'＝1+1")
         self.assertEqual(row["remediation"], "' \t＋1+1")
+
+    def test_export_when_legacy_schema_allows_missing_deferred(self) -> None:
+        self.write_sealed_scan()
+        coverage = self.read_json("coverage.json")
+        del coverage["deferred"]
+        self.rewrite_sealed_artifact("coverage.json", coverage)
+        schemas = shutil.copytree(
+            EXAMPLE_DIR.parents[1] / "schemas", self.scan_dir.parent / "schemas"
+        )
+        path = schemas / "coverage.schema.json"
+        schema = json.loads(path.read_bytes())
+        schema["required"].remove("deferred")
+        path.write_text(json.dumps(schema), encoding="utf-8")
+
+        exported = FINALIZER.build_findings_export(self.scan_dir, "json", schema_dir=schemas)
+        self.assertEqual(exported, (self.scan_dir / "findings.json").read_bytes())
 
     def test_exports_reject_unsealed_and_tampered_scans(self) -> None:
         self.write_scan()
