@@ -77,6 +77,7 @@ export function startDeepScanEngine(options: {
       store: options.store,
       prepareExecutor: async (active) =>
         new CodexSdkWorkerExecutor({
+          parentTurn: options.parentTurn,
           ...restoredDeepScanWorkerSettings(
             await executionSettings(active),
             options.parentSandbox,
