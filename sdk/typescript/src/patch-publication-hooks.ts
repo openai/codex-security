@@ -60,6 +60,7 @@ export function patchCredentialKind(
   name: string,
 ): "file" | "absolute-file" | "directory" | "value" | "kerberos" | undefined {
   if (/^KRB5(?:CCNAME|_(?:CLIENT_)?KTNAME)$/iu.test(name)) return "kerberos";
+  if (/^(?:OP_SESSION(?:_|$)|BW_SESSION$)/iu.test(name)) return "value";
   if (
     /^(?:(?:ENCRYPTED_)?CREDENTIALS_DIRECTORY|SYSTEMD_(?:ENCRYPTED_)?SYSTEM_CREDENTIALS_DIRECTORY|NOMAD_SECRETS_DIR|GCM_PLAINTEXT_STORE_PATH|SENTRY_CONFIG_DIR)$/iu.test(
       name,

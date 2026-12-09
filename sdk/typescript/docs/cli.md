@@ -3348,6 +3348,7 @@ including `CREDENTIALS_DIRECTORY` and `ENCRYPTED_CREDENTIALS_DIRECTORY`.
 For Erlang, the rules cover `~/.erlang.cookie` and `erlang/.erlang.cookie`
 in the platform’s user configuration directory, including `XDG_CONFIG_HOME`.
 Git delegates drop `RABBITMQ_ERLANG_COOKIE` and `RELEASE_COOKIE`.
+They also drop 1Password's `OP_SESSION_*` and Bitwarden's `BW_SESSION`.
 For Pulumi, the rules cover `credentials.json` in `~/.pulumi` and in the
 directories selected by `PULUMI_HOME` and `PULUMI_CREDENTIALS_PATH`. They
 also cover the shared agent's `credentials.json` and `agent-claim.json` files
