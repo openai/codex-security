@@ -930,6 +930,7 @@ for (const {
         await expect(
           client.run(repository, {
             mode: "deep",
+            cyberAccessProgram: recoverOwners ? "daybreak_blue" : undefined,
             excludePaths,
             postScanPrompt: resumedStop ? undefined : followUp,
             ...(budgeted || recoveryBudget ? { maxCostUsd: 0.004 } : {}),
@@ -1420,6 +1421,8 @@ for (const {
         ...(restart ? { resumeScanId: scanId, outputDir: scanDir } : {}),
       });
       expect(result.threadId).toBe(threadId);
+      if (recoverOwners)
+        expect(result.requestedCyberAccessProgram).toBe("daybreak_blue");
       if (outcome === "restart-missing-logs") {
         const path = join(scanDir, "owner-suggestions.json");
         expect(result.ownerSuggestionsPath).toBe(path);

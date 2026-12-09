@@ -388,15 +388,13 @@ test("does not multiply pending inventory work across idle refreshes", async () 
   await tracker.stop();
 });
 
-function observedUsage(input: number, percent: number, timestamp: string) {
+function observedUsage(input: number, percent: number | null, at: string) {
   const receipt = legacyUsageRecord(basicUsage(input, 0));
+  const primary = percent === null ? null : { used_percent: percent };
   return {
     ...receipt,
-    timestamp,
-    payload: {
-      ...receipt.payload,
-      rate_limits: { primary: { used_percent: percent } },
-    },
+    timestamp: at,
+    payload: { ...receipt.payload, rate_limits: { primary } },
   };
 }
 
@@ -901,6 +899,7 @@ describe("live scan cost tracking", () => {
           { ...receipt, timestamp: tokensAt },
           { ...receipt, timestamp: later },
           limit(older, 3),
+          observedUsage(ownedSdkUsage.input_tokens, null, later),
         ]);
         expect((await tracker.refresh()).usage).toEqual(
           sharedOwner
@@ -5518,3 +5517,41 @@ test("attribution caching notices database replacement and writes during a read"
   expect((await reader())?.startedAt).toBe("replacement-committed-during-read");
   expect(reads).toBe(3);
 });
+
+test.each([
+  [0, 0],
+  [40, 0],
+  [0, 20],
+])(
+  "a late receipt replaces overlapping later counters (prior %d, restarted %d)",
+  async (prior, restarted) => {
+    const home = await codexHome();
+    const tracker = costTracker(home);
+    const context = (turn_id: string, model: string) => ({
+      type: "turn_context",
+      payload: { turn_id, model },
+    });
+    const receipt = (response_id: string, input: number) => ({
+      type: "token_usage_record",
+      payload: { turn_id: "a", response_id, usage: basicUsage(input, 0) },
+    });
+    const counter = (input: number) => legacyUsageRecord(basicUsage(input, 0));
+    await writeRollout(home, "worker", [
+      { type: "session_meta", payload: { id: "worker" } },
+      context("a", "gpt-5.6-sol"),
+      ...(prior ? [counter(prior)] : []),
+      context("b", "gpt-6-astra"),
+      counter(150),
+      ...(restarted ? [context("c", "gpt-6-astra"), counter(restarted)] : []),
+      receipt("a1", 60),
+      receipt("a2", 40),
+    ]);
+    tracker.start("worker");
+    const result = await tracker.stop();
+    expect(result.usage).toMatchObject({ input_tokens: 150 + restarted });
+    expect(result.cost?.modelCosts).toMatchObject([
+      { model: "gpt-5.6-sol", inputTokens: 100 },
+      { model: "gpt-6-astra", inputTokens: 50 + restarted },
+    ]);
+  },
+);

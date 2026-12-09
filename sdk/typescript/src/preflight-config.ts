@@ -1,5 +1,6 @@
 import {
   bedrockProviderConfig,
+  isBedrockProvider,
   safeConfigString as safeString,
   workerModelSelection,
 } from "./codex-profile.js";
@@ -168,8 +169,8 @@ export function scanPreflightCodexConfig(
     result["model_providers"] = {
       [modelProvider]: { ...EXTERNAL_CODEX_PROVIDERS[modelProvider] },
     };
-  } else if (modelProvider === "amazon-bedrock") {
-    const provider = bedrockProviderConfig(resolved);
+  } else if (isBedrockProvider(modelProvider)) {
+    const provider = bedrockProviderConfig(resolved, modelProvider);
     if (provider !== undefined) result["model_providers"] = provider;
   }
   const rootMarkers = config["project_root_markers"];

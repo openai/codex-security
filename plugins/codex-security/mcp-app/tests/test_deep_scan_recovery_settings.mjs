@@ -386,7 +386,12 @@ http_headers = { Authorization = "synthetic-secret" }
   assert.equal(captured.serviceTier, "flex");
   assert.equal(captured.providerConfig, undefined);
   assert.equal(JSON.stringify(captured).includes("synthetic-secret"), false);
-  for (const modelProvider of ["openrouter", "fireworks", "amazon-bedrock"]) {
+  for (const modelProvider of [
+    "openrouter",
+    "fireworks",
+    "amazon-bedrock",
+    "amazon-bedrock-runtime",
+  ]) {
     await writeFile(
       configPath,
       `model_provider = ${JSON.stringify(modelProvider)}
@@ -398,14 +403,13 @@ access_key_id = "synthetic-secret"
     );
     const selected = await captureSettings({}, noDenials, captureEnvironment);
     assert.equal(selected.modelProvider, modelProvider);
-    const expectedProvider =
-      modelProvider === "amazon-bedrock"
-        ? {
-            "amazon-bedrock": {
-              aws: { region: "us-west-2", profile: "fixture-profile" },
-            },
-          }
-        : undefined;
+    const expectedProvider = modelProvider.startsWith("amazon-bedrock")
+      ? {
+          [modelProvider]: {
+            aws: { region: "us-west-2", profile: "fixture-profile" },
+          },
+        }
+      : undefined;
     assert.deepEqual(
       selected.providerConfig,
       expectedProvider,

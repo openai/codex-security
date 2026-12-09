@@ -10,6 +10,7 @@ import {
   readdir,
   realpath,
   rm,
+  stat,
   symlink,
   writeFile,
 } from "node:fs/promises";
@@ -242,6 +243,7 @@ describe("CodexSecurity policy API", () => {
     try {
       await Promise.all(sessions.map(({ f }) => f.generate()));
       for (const { f, sandbox } of sessions) {
+        expect((await stat(f.runtime.configPath!)).isFile()).toBe(true);
         const configuration = f.configuration();
         expect(configuration.config?.["windows"]).toEqual({ sandbox });
         const filesystem = policyFilesystem(f);
@@ -1496,11 +1498,23 @@ describe("CodexSecurity policy API", () => {
     await using f = await setup();
     await writeFile(join(f.root, "codex-home", "sessions"), "not a directory");
     const warnings: string[] = [];
+    const costs = mock();
+    const observed: OperationTelemetryEvent[] = [];
     const result = await f.generate({
       onWarning: (warning) => warnings.push(warning),
+      onCost: costs,
+      onTelemetry: (event) => observed.push(event),
     });
     expect(result.content).toBe(POLICY);
-    expect(result.cost?.inputTokens).toBe(300);
+    expect(result.cost).toBeNull();
+    expect(costs).not.toHaveBeenCalled();
+    expect(observed.at(-1)).toMatchObject({
+      outcome: "completed",
+      measurement: {
+        coverage: "partial",
+        usage: { input_tokens: 300, output_tokens: 30 },
+      },
+    });
     expect(warnings.some((warning) => warning.includes("track"))).toBe(true);
   });
 

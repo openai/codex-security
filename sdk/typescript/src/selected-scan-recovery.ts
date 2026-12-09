@@ -63,6 +63,7 @@ export async function recoverSelectedScanStartup<T>(input: {
     },
     command: WorkbenchCommandOptions,
     threadId: string,
+    recipe: Record<string, unknown>,
   ) => void;
   cost: (cost: Readonly<ScanCost>) => void;
   collect: (context: {
@@ -242,6 +243,7 @@ export async function recoverSelectedScanStartup<T>(input: {
       },
       command,
       threadId,
+      recipe,
     );
     let lowerBound: Readonly<ScanCost> | null = null;
     const tracker = new ScanCostTracker({

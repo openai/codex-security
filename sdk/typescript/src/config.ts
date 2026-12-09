@@ -5,6 +5,8 @@ import type { CyberAccessProgram } from "@openai/codex-sdk";
 import { parse, stringify } from "smol-toml";
 import {
   NULL_TOML_VALUE_MESSAGE,
+  normalizeCyberSettings,
+  isBedrockProvider,
   deepMerge,
   isObject,
   resolveCodexProfile,
@@ -13,7 +15,12 @@ import {
   type JsonValue,
 } from "./codex-profile.js";
 /** @internal */
-export { deepMerge, selectedScanProfile } from "./codex-profile.js";
+export {
+  deepMerge,
+  selectedScanProfile,
+  DAYBREAK_FEATURES,
+  isBedrockProvider,
+} from "./codex-profile.js";
 export {
   resolveCodexProfile,
   type JsonObject,
@@ -65,12 +72,6 @@ export function isExternalModelProvider(
     Object.hasOwn(EXTERNAL_CODEX_PROVIDERS, provider)
   );
 }
-
-export const DAYBREAK_FEATURES = [
-  "cli_daybreak",
-  "api_key_cyber_access_programs",
-  "api_key_model_discovery",
-] as const;
 
 export const MODEL_FILE_SETTINGS = [
   "model_instructions_file",
@@ -172,6 +173,17 @@ export function scanModelProvider(config: Readonly<JsonObject>): unknown {
   return selectedSetting(config, "model_provider");
 }
 
+/** @internal */
+export function validateScanCyberAccessProgram(
+  provider: unknown,
+  program: CyberAccessProgram | undefined,
+) {
+  if (program !== undefined && isBedrockProvider(provider))
+    throw new ConfigurationError(
+      "Amazon Bedrock selects Cyber access through the provisioned model ID. Remove --cyber-access-program and choose the appropriate Bedrock model.",
+    );
+}
+
 function bedrockPricingRegion(
   provider: JsonValue | undefined,
   environment: Readonly<Record<string, string | undefined>>,
@@ -208,7 +220,7 @@ export function scanPricingContext(
     : config;
   const providers = resolved["model_providers"];
   const provider = isObject(providers) ? providers[selected] : undefined;
-  if (selected === "amazon-bedrock" || selected === "amazon-bedrock-runtime") {
+  if (isBedrockProvider(selected)) {
     return {
       provider: "amazon-bedrock",
       region: bedrockPricingRegion(provider, environment),
@@ -259,7 +271,8 @@ export function scanProviderAuth(
   let providerEnvKey: string | undefined;
   if (
     typeof modelProvider === "string" &&
-    !["openai", "ollama", "lmstudio", "amazon-bedrock"].includes(modelProvider)
+    !isBedrockProvider(modelProvider) &&
+    !["openai", "ollama", "lmstudio"].includes(modelProvider)
   ) {
     const key = provider?.["env_key"];
     if (typeof key === "string") providerEnvKey = key;
@@ -310,13 +323,15 @@ export function modelProviderConfigOverride(config: JsonObject): string[] {
     : [`model_providers=${inlineToml(config["model_providers"])}`];
 }
 
-/** @internal Resolve settings; literal-key tables use native file layers. */
+/** @internal Literal-key tables belong in native files, never SDK flags. */
+export function splitCodexConfig(config: JsonObject = {}) {
+  const resolved = resolveCodexProfile(config);
+  const { projects, permissions, model_providers, ...structured } = resolved;
+  return { resolved, structured };
+}
+
 export function structuredCodexConfig(config: JsonObject = {}): JsonObject {
-  const structured = resolveCodexProfile(config);
-  delete structured["projects"];
-  delete structured["permissions"];
-  delete structured["model_providers"];
-  return structured;
+  return splitCodexConfig(config).structured;
 }
 
 /** @internal Quote a TOML string without changing its contents. */
@@ -346,6 +361,7 @@ export function scanApprovalPolicy(
   return configured === "never" ? "never" : "on-request";
 }
 
+/** @internal */
 /** @internal */
 export function scanCyberAccessConfig(
   config: JsonObject,
@@ -460,6 +476,15 @@ export async function mergedCodexConfig(
   profileHome?: string,
   purpose: "scan" | "login" = "scan",
 ): Promise<JsonObject> {
+  return (await loadCodexConfig(config, profileHome, purpose)).config;
+}
+
+/** @internal Keep the requested settings and SDK defaults from a single profile read. */
+export async function loadCodexConfig(
+  config: CodexSecurityConfig,
+  profileHome?: string,
+  purpose: "scan" | "login" = "scan",
+) {
   if (config.codexOverrides !== undefined && !isObject(config.codexOverrides)) {
     throw new ConfigurationError("codexOverrides must be an object.");
   }
@@ -477,11 +502,14 @@ export async function mergedCodexConfig(
     );
   const effectiveOverrides = deepMerge(nativeProfile, overrides);
   validateNativeMultiAgentV2Overrides(effectiveOverrides);
-  if (scanModelProvider(effectiveOverrides) === "amazon-bedrock") {
+  if (isBedrockProvider(scanModelProvider(effectiveOverrides))) {
     // Bedrock models can reject reasoning.summary before the scan starts.
     defaults["model_reasoning_summary"] = "none";
   }
-  return deepMerge(defaults, effectiveOverrides);
+  return {
+    config: deepMerge(defaults, effectiveOverrides),
+    overrides: effectiveOverrides,
+  };
 }
 
 /** @internal Preserve existing native Windows backend selections. */
@@ -568,6 +596,7 @@ function prepareOverrides(overrides: JsonObject): void {
       );
     }
     normalizeLegacyWindowsSandboxOverride(table);
+    normalizeCyberSettings(table);
   }
 }
 

@@ -45,9 +45,60 @@ export function serializeCodexConfig(config: JsonObject): string {
   }
 }
 
+export const DAYBREAK_FEATURES = [
+  "cli_daybreak",
+  "api_key_cyber_access_programs",
+  "api_key_model_discovery",
+] as const;
+
+/** @internal Mantle and Runtime both authenticate with AWS and select Daybreak by model ID. */
+export function isBedrockProvider(
+  provider: unknown,
+): provider is "amazon-bedrock" | "amazon-bedrock-runtime" {
+  return provider === "amazon-bedrock" || provider === "amazon-bedrock-runtime";
+}
+
+// TOML emits literal scalar flags before nested tables. Fold these per layer
+// so inline profiles win and workers can forward a single features table.
+export function normalizeCyberSettings(layer: JsonObject): void {
+  for (const name of DAYBREAK_FEATURES) {
+    const key = `features.${name}`;
+    const value = layer[key];
+    if (typeof value !== "boolean") continue;
+    const features = isObject(layer["features"]) ? layer["features"] : {};
+    features[name] ??= value;
+    layer["features"] = features;
+    delete layer[key];
+  }
+  // Keep literal OpenAI catalog overrides in the private provider table,
+  // including on replay. The SDK would otherwise emit their URLs as flags.
+  const leaf = layer["model_providers.openai.model_catalog_url"];
+  const table = layer["model_providers.openai"];
+  if (
+    typeof leaf === "string" ||
+    (isObject(table) && typeof table["model_catalog_url"] === "string")
+  ) {
+    const providers = isObject(layer["model_providers"])
+      ? layer["model_providers"]
+      : {};
+    const provider = providers["openai"];
+    providers["openai"] = {
+      ...(isObject(provider) ? provider : {}),
+      ...(typeof leaf === "string" && { model_catalog_url: leaf }),
+      ...(isObject(table) && table),
+    };
+    layer["model_providers"] = providers;
+    delete layer["model_providers.openai"];
+    delete layer["model_providers.openai.model_catalog_url"];
+  }
+}
+
 export function resolveCodexProfile(config: JsonObject): JsonObject {
   const normalized = parse(serializeCodexConfig(config)) as JsonObject;
-  const resolved = deepMerge(normalized, selectedScanProfile(normalized) ?? {});
+  const selected = selectedScanProfile(normalized) ?? {};
+  normalizeCyberSettings(normalized);
+  normalizeCyberSettings(selected);
+  const resolved = deepMerge(normalized, selected);
   delete resolved["profile"];
   delete resolved["profiles"];
   return resolved;
@@ -99,11 +150,10 @@ export function workerModelSelection(source: JsonObject): JsonObject {
 
 export function bedrockProviderConfig(
   source: JsonObject,
+  name: string,
 ): JsonObject | undefined {
   const providers = source["model_providers"];
-  const provider = isRecord(providers)
-    ? providers["amazon-bedrock"]
-    : undefined;
+  const provider = isRecord(providers) ? providers[name] : undefined;
   const aws = isRecord(provider) ? provider["aws"] : undefined;
   if (isRecord(aws)) {
     const sanitized: JsonObject = {};
@@ -113,7 +163,7 @@ export function bedrockProviderConfig(
     }
     if (Object.keys(sanitized).length > 0) {
       return {
-        "amazon-bedrock": { aws: sanitized },
+        [name]: { aws: sanitized },
       };
     }
   }

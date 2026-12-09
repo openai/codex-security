@@ -353,6 +353,15 @@ interface StreamedProgressItem {
   after?: number;
 }
 
+type ModelUsage = Map<string | null, ScanTokenUsage>;
+
+interface TurnUsage {
+  model?: string | null;
+  receipts: ModelUsage;
+  counters: ModelUsage;
+  beforeReset?: ModelUsage;
+}
+
 interface SessionUsage {
   messages: ReturnType<typeof createMessageProjections>;
   offset: number;
@@ -372,11 +381,10 @@ interface SessionUsage {
   model: string | null;
   modelUsage: Map<string | null, ScanTokenUsage>;
   counterModelUsage: Map<string | null, ScanTokenUsage>;
-  legacyTurnUsage: Map<string, Map<string | null, ScanTokenUsage>>;
+  turnUsage: Map<string | null, TurnUsage>;
   usageAtCounterBoundary: ScanTokenUsage | null | undefined;
   priorCounterEpochs: ScanTokenUsage | null;
   currentTurnId: string | null;
-  turnModels: Map<string | null, string | null>;
   previousUsage: ScanTokenUsage | null;
   responseIds: Set<string>;
   responseTurns: Set<string | null>;
@@ -496,11 +504,10 @@ function createSessionUsage(observeUsage: boolean): SessionUsage {
     model: null,
     modelUsage: new Map(),
     counterModelUsage: new Map(),
-    legacyTurnUsage: new Map(),
+    turnUsage: new Map(),
     usageAtCounterBoundary: undefined,
     priorCounterEpochs: null,
     currentTurnId: null,
-    turnModels: new Map(),
     previousUsage: null,
     responseIds: new Set(),
     responseTurns: new Set(),
@@ -3944,7 +3951,7 @@ function modelForTurn(
   model: unknown,
 ): string | null {
   if (typeof model === "string") return model;
-  const recorded = session.turnModels.get(turnId);
+  const recorded = session.turnUsage.get(turnId)?.model;
   // A known turn can have no model. Only use the running context for older logs.
   return recorded === undefined ? session.model : recorded;
 }
@@ -3959,7 +3966,61 @@ function updateSessionTurn(
     session.currentTurnId = turnId;
   }
   session.model = modelForTurn(session, session.currentTurnId, model);
-  session.turnModels.set(session.currentTurnId, session.model);
+  // Reserve the turn's place even if its first usage arrives after later counters.
+  usageForTurn(session, session.currentTurnId).model = session.model;
+}
+
+function usageForTurn(session: SessionUsage, id: string | null): TurnUsage {
+  let turn = session.turnUsage.get(id);
+  if (!turn) {
+    turn = { counters: new Map(), receipts: new Map() };
+    session.turnUsage.set(id, turn);
+  }
+  return turn;
+}
+
+function addModelUsage(
+  parts: ModelUsage,
+  model: string | null,
+  usage: ScanTokenUsage,
+) {
+  parts.set(model, addTokenUsage(parts.get(model) ?? null, usage));
+}
+
+// Settle exact receipts against cumulative deltas in turn order. A later
+// counter may be the first to include usage from an earlier turn.
+function reconcileTurnUsage(session: SessionUsage): ScanTokenUsage {
+  session.modelUsage.clear();
+  let total: ScanTokenUsage | null = null;
+  let unmatched: ScanTokenUsage | null = null;
+  for (const turn of session.turnUsage.values()) {
+    if (turn.receipts.size && turn.beforeReset) unmatched = null;
+    for (const [model, receipt] of turn.receipts) {
+      addModelUsage(session.modelUsage, model, receipt);
+      total = addTokenUsage(total, receipt);
+      unmatched = addTokenUsage(unmatched, receipt);
+    }
+    for (const parts of [turn.beforeReset, turn.counters]) {
+      if (!parts) continue;
+      for (const [model, delta] of parts) {
+        if (!turn.receipts.size) {
+          const extra = unmatched
+            ? tokenUsageRemainder(delta, unmatched)
+            : delta;
+          if (extra.total_tokens) {
+            addModelUsage(session.modelUsage, model, extra);
+            total = addTokenUsage(total, extra);
+          }
+        }
+        if (unmatched) {
+          unmatched = tokenUsageRemainder(unmatched, delta);
+          if (!unmatched.total_tokens) unmatched = null;
+        }
+      }
+      if (!turn.receipts.size && parts === turn.beforeReset) unmatched = null;
+    }
+  }
+  return total!;
 }
 
 function readSessionEvent(
@@ -4099,7 +4160,9 @@ function readSessionEvent(
       if (
         !responseUsageObserved &&
         prior &&
-        session.legacyTurnUsage.size === 0 &&
+        !session.turnUsage
+          .values()
+          .some((turn) => turn.counters.size || turn.beforeReset?.size) &&
         isDeepStrictEqual(prior, session.usage)
       )
         session.confirmedLegacyPrefix = prior.total_tokens;
@@ -4112,43 +4175,21 @@ function readSessionEvent(
     session.responseEpochUsageObserved = true;
     session.responseTurns.add(turnId);
     session.regressedTurns.delete(turnId);
-    if (!responseUsageObserved) {
-      // Only counters from a different identified turn are independent of this receipt.
-      session.usage = null;
-      session.modelUsage.clear();
-      if (turnId === null) session.legacyTurnUsage.clear();
-      else session.legacyTurnUsage.delete(turnId);
-      for (const models of session.legacyTurnUsage.values()) {
-        for (const [model, tokens] of models) {
-          session.usage = addTokenUsage(session.usage, tokens);
-          session.modelUsage.set(
-            model,
-            addTokenUsage(session.modelUsage.get(model) ?? null, tokens),
-          );
-        }
-      }
-    } else if (turnId !== null) {
-      // A delayed receipt replaces its own turn's provisional model subtotal.
-      for (const [model, tokens] of session.legacyTurnUsage.get(turnId) ?? []) {
-        session.usage = subtractTokenUsage(session.usage!, tokens);
-        const remaining = subtractTokenUsage(
-          session.modelUsage.get(model)!,
-          tokens,
-        );
-        if (remaining && remaining.total_tokens > 0)
-          session.modelUsage.set(model, remaining);
-        else session.modelUsage.delete(model);
-      }
-      session.legacyTurnUsage.delete(turnId);
-    }
+    if (!responseUsageObserved && turnId === null) session.turnUsage.clear();
+    const turn = usageForTurn(session, turnId);
     const model = modelForTurn(session, turnId, payload["model"]);
-    const measured = addTokenUsage(session.usage, usage);
+    const reconcile =
+      !responseUsageObserved ||
+      (turn.receipts.size === 0 &&
+        (turn.counters.size || turn.beforeReset?.size)) ||
+      turnId !== session.currentTurnId;
+    addModelUsage(turn.receipts, model, usage);
+    const measured = reconcile
+      ? reconcileTurnUsage(session)
+      : addTokenUsage(session.usage, usage);
+    if (!reconcile) addModelUsage(session.modelUsage, model, usage);
     observeUsageEvent(session, event["timestamp"], measured);
     session.usage = measured;
-    session.modelUsage.set(
-      model,
-      addTokenUsage(session.modelUsage.get(model) ?? null, usage),
-    );
     session.events?.push(sessionObservation(session, event));
     return;
   }
@@ -4366,6 +4407,11 @@ function readSessionEvent(
       if (attribution) session.counterUsage = boundary;
     }
     session.priorCounterEpochs = priorLegacy;
+    const turn = usageForTurn(session, turnId);
+    if (!turn.beforeReset) {
+      turn.beforeReset = turn.counters;
+      turn.counters = new Map();
+    }
   }
   const ownUsage =
     session.inheritedUsage === null
@@ -4386,41 +4432,25 @@ function readSessionEvent(
     if (delta !== null) {
       const model =
         !hadPreviousUsage && responseUsageObserved ? null : session.model;
-      session.counterModelUsage.set(
-        model,
-        addTokenUsage(session.counterModelUsage.get(model) ?? null, delta),
-      );
-      let provisional = delta;
-      const legacyTurn = turnId !== null && !session.responseTurns.has(turnId);
-      if (legacyTurn) {
-        if (responseUsageObserved && session.usage) {
-          // A cumulative delta can include preceding receipts that had no matching
-          // counter. Credit only its unmeasured portion to this legacy-only turn.
-          const overlap = priorLegacy
-            ? tokenUsageRemainder(session.usage, priorLegacy)
-            : session.usage;
-          provisional = tokenUsageRemainder(delta, overlap);
-          const measured = addTokenUsage(session.usage, provisional);
-          observeUsageEvent(session, event["timestamp"], measured);
-          session.usage = measured;
-        }
-        const models =
-          session.legacyTurnUsage.get(turnId) ??
-          new Map<string | null, ScanTokenUsage>();
-        models.set(
+      addModelUsage(session.counterModelUsage, model, delta);
+      if (turnId !== null)
+        addModelUsage(
+          usageForTurn(session, turnId).counters,
           session.model,
-          addTokenUsage(models.get(session.model) ?? null, provisional),
+          delta,
         );
-        session.legacyTurnUsage.set(turnId, models);
+      if (!responseUsageObserved) {
+        addModelUsage(session.modelUsage, session.model, delta);
+      } else if (turnId !== null && !session.responseTurns.has(turnId)) {
+        const overlap = priorLegacy
+          ? tokenUsageRemainder(session.usage!, priorLegacy)
+          : session.usage!;
+        const provisional = tokenUsageRemainder(delta, overlap);
+        const measured = addTokenUsage(session.usage, provisional);
+        observeUsageEvent(session, event["timestamp"], measured);
+        session.usage = measured;
+        addModelUsage(session.modelUsage, session.model, provisional);
       }
-      if (!responseUsageObserved || legacyTurn)
-        session.modelUsage.set(
-          session.model,
-          addTokenUsage(
-            session.modelUsage.get(session.model) ?? null,
-            provisional,
-          ),
-        );
     }
     const counterTotal = session.priorCounterEpochs
       ? addTokenUsage(session.priorCounterEpochs, ownUsage)
@@ -4458,7 +4488,7 @@ function observeUsageEvent(
     session.tokensUpdatedAt = observedAt;
   if (rateLimits == null) return;
   const parsed = rateLimitSnapshot.safeParse(rateLimits);
-  if (parsed.success) {
+  if (parsed.success && (parsed.data.primary || parsed.data.secondary)) {
     retainLatestRateLimit(session.accountRateLimits, {
       limitId: parsed.data.limit_id || "codex",
       observedAt,
@@ -4899,8 +4929,11 @@ function missingResponseTokens(session: SessionUsage): boolean {
   }
   if (session.responseTokens >= session.expectedResponseTokens) return false;
   let accounted = session.responseTokens + session.confirmedLegacyPrefix;
-  for (const models of session.legacyTurnUsage.values())
-    for (const usage of models.values()) accounted += usage.total_tokens;
+  // Reconciled usage includes only the independent legacy remainder.
+  accounted += session.usage?.total_tokens ?? 0;
+  for (const turn of session.turnUsage.values())
+    for (const receipt of turn.receipts.values())
+      accounted -= receipt.total_tokens;
   return accounted < session.expectedResponseTokens;
 }
 

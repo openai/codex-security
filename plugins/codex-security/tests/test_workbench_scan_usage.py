@@ -2329,11 +2329,13 @@ def test_worker_discovery_matches_platform_path_spelling(
 def test_unmeasured_worker_still_contributes_the_latest_owned_account_snapshot(scan):
     first = scan.started_at
     latest = first + timedelta(microseconds=1)
+    without_windows = {"type": "token_count", "info": None, "rate_limits": {}}
     scan.write_parent_rollout(
         [
             _token_event(first, 10, 3),
             _allowance_event(first, 6),
             _allowance_event(first, 2, "another-limit"),
+            _event(latest + timedelta(microseconds=1), "event_msg", without_windows),
             _allowance_event(first + timedelta(days=1), 99),
         ]
     )

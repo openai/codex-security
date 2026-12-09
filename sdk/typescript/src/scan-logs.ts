@@ -195,12 +195,11 @@ export async function readScanLogs(options: ScanLogOptions) {
   const completedAt = attribution
     ? attribution.completedAt
     : options.completedAt;
+  const recordedStart = sessionStartedAt(scanStart);
   const startedAt =
-    scanStart === undefined
-      ? root && traversed.has(root.threadId)
-        ? root.startedAt
-        : null
-      : sessionStartedAt(scanStart);
+    scanStart === undefined && root && traversed.has(root.threadId)
+      ? root.startedAt
+      : recordedStart;
   if (options.scanDirectory && startedAt !== null) {
     const directories = [options.scanDirectory];
     const name = basename(options.scanDirectory);
@@ -287,21 +286,37 @@ export async function readScanLogs(options: ScanLogOptions) {
     sessions.push(session);
   }
   const events: Record<string, unknown>[] = [];
-  // Recorded completion can precede the scan turn's final response. Keep that
-  // turn's remaining events, then stop before a post-completion turn starts.
+  const logStart =
+    completedAt === null || sessionStartedAt(options.logCompletedAt) !== null
+      ? recordedStart
+      : null;
+  // A scan can begin and finish inside a turn. Keep both boundary turns.
   for (const session of sessions) {
+    let firstTurn: number | undefined;
     for await (const event of attributedSessionEvents(
       session.path,
       session,
       attribution,
     )) {
+      const payload = isRecord(event["payload"]) ? event["payload"] : undefined;
+      const message = event["type"] === "event_msg" ? payload : undefined;
+      const taskStarted = message?.["type"] === "task_started";
+      if (taskStarted) {
+        if (startsAfterCompletion(event["timestamp"])) break;
+        firstTurn ??= events.length;
+      }
+      // A later start also ends an interrupted turn. Retain the session preamble.
       if (
-        event["type"] === "event_msg" &&
-        isRecord(event["payload"]) &&
-        event["payload"]["type"] === "task_started" &&
-        startsAfterCompletion(event["timestamp"])
-      )
-        break;
+        logStart !== null &&
+        firstTurn !== undefined &&
+        (taskStarted ||
+          message?.["type"] === "task_complete" ||
+          message?.["type"] === "turn_aborted") &&
+        (sessionStartedAt(event["timestamp"]) ?? Infinity) < logStart
+      ) {
+        events.length = firstTurn;
+        if (!taskStarted) continue;
+      }
       events.push({ threadId: session.threadId, event });
     }
   }

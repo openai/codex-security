@@ -6,6 +6,7 @@ import type { CodexOptions, CyberAccessProgram } from "@openai/codex-sdk";
 import { parse as parseToml } from "smol-toml";
 import {
   bedrockProviderConfig,
+  isBedrockProvider,
   resolveCodexProfile,
   workerModelSelection,
   type JsonObject,
@@ -58,8 +59,8 @@ export interface DeepScanExecutionSettingsSnapshot {
 function recoveryModelConfig(config: JsonObject): JsonObject {
   const resolved = resolveCodexProfile(config);
   const selected = workerModelSelection(resolved);
-  if (selected.model_provider === "amazon-bedrock") {
-    const provider = bedrockProviderConfig(resolved);
+  if (isBedrockProvider(selected.model_provider)) {
+    const provider = bedrockProviderConfig(resolved, selected.model_provider);
     if (provider) selected.model_providers = provider;
   }
   return selected;
@@ -411,10 +412,9 @@ export async function loadDeepScanExecutionSettings(
         native.nativeServiceTierAbsent
           ? { nativeServiceTierAbsent: true as const }
           : {}),
-        providerConfig:
-          selected.model_provider === "amazon-bedrock"
-            ? (selected.model_providers as JsonObject | undefined)
-            : undefined,
+        providerConfig: isBedrockProvider(selected.model_provider)
+          ? (selected.model_providers as JsonObject | undefined)
+          : undefined,
       };
     }
     throw new Error(
@@ -586,15 +586,11 @@ function executionSettings(
   // Only Bedrock's per-scan AWS selectors need persistence. Other provider
   // definitions remain in the original native home.
   const provider =
-    value.modelProvider === "amazon-bedrock"
-      ? (recoveryModelConfig({
-          ...(value.modelProvider === undefined
-            ? {}
-            : { model_provider: value.modelProvider }),
-          ...(value.providerConfig === undefined
-            ? {}
-            : { model_providers: value.providerConfig }),
-        }).model_providers as JsonObject | undefined)
+    isBedrockProvider(value.modelProvider) && value.providerConfig
+      ? bedrockProviderConfig(
+          { model_providers: value.providerConfig },
+          value.modelProvider,
+        )
       : undefined;
   const settings: DeepScanExecutionSettings = {
     codexPath: value.codexPath,
