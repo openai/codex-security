@@ -6,7 +6,7 @@ import argparse
 import json
 import re
 import sys
-from bisect import bisect_right
+from collections.abc import Iterator
 from itertools import islice
 from pathlib import Path
 from typing import Any
@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from report_projection import code_evidence_rows, merged_root_cause
 from workbench_constants import (
     FINDING_ATTACK_PATH_PREVIEW_BYTES,
-    FINDING_CODE_EVIDENCE_LIMIT,
+    FINDING_CODE_EVIDENCE_RESERVED_ROWS,
     FINDING_CODE_EVIDENCE_SNIPPET_BYTES,
     FINDING_DETAILS_PREVIEW_BYTES,
     FINDING_EVIDENCE_EXCERPT_BYTES,
@@ -24,6 +24,8 @@ from workbench_constants import (
     FINDING_SUMMARY_BYTES,
     FINDING_VALIDATION_PREVIEW_BYTES,
 )
+
+_COMPACT_JSON = json.JSONEncoder(separators=(",", ":"))
 
 
 def bounded_finding_details(value: Any) -> dict[str, Any]:
@@ -37,7 +39,7 @@ def bounded_finding_details(value: Any) -> dict[str, Any]:
     core: dict[str, Any] = {}
     writeup = value.get("writeup")
     if isinstance(writeup, dict) and isinstance(writeup.get("reportPath"), str):
-        core["writeup"] = {"reportPath": bounded_json_text(writeup["reportPath"], 512)}
+        core["writeup"] = {"reportPath": writeup["reportPath"]}
 
     root_key, root_cause = merged_root_cause(value)
     for key, maximum_bytes, priority_keys, reserved_fields in (
@@ -128,12 +130,10 @@ def bounded_finding_details(value: Any) -> dict[str, Any]:
                     section[assessment] = {assessment_key: assessment_value}
         core[key] = bounded_finding_section(section, maximum_bytes, priority_keys, reserved_fields)
 
-    evidence_key, evidence = merged_bounded_code_evidence(value)
-    if evidence_key is not None:
-        core[evidence_key] = evidence
-    for key in ("provenance", "evidence", "evidenceExcerpt"):
+    for key in ("codeEvidence", "code_evidence", "provenance", "evidence", "evidenceExcerpt"):
         if key in value:
             core[key] = value[key]
+    evidence_key, more = reserve_code_evidence(core)
     if isinstance(core.get("evidenceExcerpt"), str):
         core["evidenceExcerpt"] = bounded_json_text(
             core["evidenceExcerpt"], FINDING_EVIDENCE_EXCERPT_BYTES
@@ -168,29 +168,31 @@ def bounded_finding_details(value: Any) -> dict[str, Any]:
         key: [items[0][:1]] if items and isinstance(items[0], str) else []
         for key, items in guidance.items()
     }
-    projected_core = {}
     for selected_guidance in (complete_guidance, minimum_guidance):
-        # Keep raw guidance inline to preserve its JSON-encoding recursion boundary.
-        reserved = (
-            len(json.dumps(selected_guidance, separators=(",", ":"))) - 1
-            if selected_guidance
-            else 0
-        )
-        if metadata:
-            reserved += json_size(metadata) - 1
-        if reserved >= FINDING_DETAILS_PREVIEW_BYTES:
-            continue
-        projected_core = bounded_json_value(
-            core, FINDING_DETAILS_PREVIEW_BYTES - reserved, max_depth=5
-        )
-        if all(key in projected_core for key in core):
+        fixed = {**metadata, **selected_guidance}
+        reserved = json_size(fixed) - 1 if fixed else 0
+        budget = FINDING_DETAILS_PREVIEW_BYTES - reserved
+        projected_core = bounded_json_value(core, budget, max_depth=5) or {}
+        if projected_core.keys() == core.keys() and projected_core.get("writeup") == core.get(
+            "writeup"
+        ):
             break
     ordered_guidance = dict(sorted(guidance.items(), key=lambda entry: bool(entry[1])))
-    return bounded_json_value(
+    preview = bounded_json_value(
         {**metadata, **projected_core, **ordered_guidance, **non_list_guidance},
         FINDING_DETAILS_PREVIEW_BYTES,
         max_depth=5,
     )
+    # Fill spare space with complete evidence rows after budgeting all other fields.
+    selected = preview.get(evidence_key)
+    if isinstance(selected, list) and len(selected) == FINDING_CODE_EVIDENCE_RESERVED_ROWS:
+        remaining = FINDING_DETAILS_PREVIEW_BYTES - json_size(preview)
+        for row in more:
+            if bounded_json_value(row, remaining - 1, max_depth=3) != row:
+                break
+            selected.append(row)
+            remaining -= json_size(row) + 1
+    return preview
 
 
 def bounded_finding_section(
@@ -211,68 +213,48 @@ def bounded_finding_section(
     for key in (*priority_keys, *value):
         if key in value and key not in ordered:
             ordered[key] = value[key]
-    evidence_key, evidence = merged_bounded_code_evidence(ordered)
-    if evidence_key is not None:
-        ordered[evidence_key] = evidence
-        ordered.pop("code_evidence" if evidence_key == "codeEvidence" else "codeEvidence", None)
+    reserve_code_evidence(ordered)
     return bounded_json_value(ordered, maximum_bytes)
 
 
-def merged_bounded_code_evidence(value: dict[str, Any]) -> tuple[str | None, Any]:
-    """Return the preferred evidence key and the preview data to store under it.
+def reserve_code_evidence(fields: dict[str, Any]) -> tuple[str, Iterator[dict[str, Any]]]:
+    """Store the first four merged snippets and return their field name and remaining rows."""
+    key = "codeEvidence" if "codeEvidence" in fields else "code_evidence"
+    primary = fields.get(key)
+    alias = fields.pop("code_evidence", None) if key == "codeEvidence" else None
+    rows = _preview_evidence_rows(primary, alias)
+    if isinstance(primary, list) or isinstance(alias, list):
+        fields[key] = list(islice(rows, FINDING_CODE_EVIDENCE_RESERVED_ROWS))
+    return key, rows
 
-    Merge camelCase and snake_case catalogs by evidence ID, keeping the first
-    eligible snippet per ID. Return (None, None) if both keys are absent.
-    If neither value is a list, preserve the first supplied value.
-    """
-    evidence_keys = [key for key in ("codeEvidence", "code_evidence") if key in value]
-    if not evidence_keys:
-        return None, None
-    catalogs = [value[key] for key in evidence_keys if isinstance(value[key], list)]
-    if not catalogs:
-        return evidence_keys[0], value[evidence_keys[0]]
-    bounded = {}
-    for item in code_evidence_rows(*catalogs):
-        if not isinstance(item.get("id"), str) or not item["id"].strip():
+
+def _preview_evidence_rows(primary: Any, alias: Any) -> Iterator[dict[str, Any]]:
+    seen = set()
+    for item in code_evidence_rows(primary, alias):
+        key = item.get("id")
+        if not isinstance(key, str) or not key.strip() or key in seen:
             continue
-        if item["id"] in bounded:
+        seen.add(key)
+        code = bounded_json_text(item["code"], FINDING_CODE_EVIDENCE_SNIPPET_BYTES)
+        if len(seen) > FINDING_CODE_EVIDENCE_RESERVED_ROWS and code != item["code"]:
             continue
-        if len(bounded) >= FINDING_CODE_EVIDENCE_LIMIT:
-            return evidence_keys[0], list(bounded.values())
-        evidence = dict(item)
-        for field in ("explanation", "label", "language", "path"):
-            if field in evidence and not isinstance(evidence[field], str):
-                evidence.pop(field)
-        if (
-            "role" in evidence
-            and evidence["role"] is not None
-            and not isinstance(evidence["role"], str)
-        ):
-            evidence.pop("role")
-        start_line = evidence.get("startLine")
-        if "startLine" in evidence and (
-            not isinstance(start_line, int) or isinstance(start_line, bool) or start_line < 1
-        ):
-            evidence.pop("startLine")
-        end_line = evidence.get("endLine")
-        if (
-            "endLine" in evidence
-            and end_line is not None
-            and (not isinstance(end_line, int) or isinstance(end_line, bool) or end_line < 1)
-        ):
-            evidence.pop("endLine")
-        evidence["code"] = bounded_json_text(
-            evidence["code"],
-            FINDING_CODE_EVIDENCE_SNIPPET_BYTES,
-        )
-        bounded[item["id"]] = evidence
-    return evidence_keys[0], list(bounded.values())
+        evidence = {**item, "code": code}
+        for field in ("explanation", "label", "language", "path", "role"):
+            text = evidence.get(field)
+            if not isinstance(text, str) and not (field == "role" and text is None):
+                evidence.pop(field, None)
+        for field in ("startLine", "endLine"):
+            line = evidence.get(field)
+            if field == "endLine" and line is None:
+                continue
+            if not isinstance(line, int) or isinstance(line, bool) or line < 1:
+                evidence.pop(field, None)
+        yield evidence
 
 
 def json_size(value: Any) -> int:
     """Return the byte count of the compact, ASCII-escaped JSON representation."""
-    # ASCII output gives byte length; strings can use the cached default encoder.
-    return len(json.dumps(value, separators=None if isinstance(value, str) else (",", ":")))
+    return len(_COMPACT_JSON.encode(value))
 
 
 def bounded_json_value(
@@ -309,10 +291,10 @@ def bounded_json_value(
         for key, item in islice(value.items(), 20):
             if remaining <= 0 or not isinstance(key, str):
                 break
-            bounded_key = bounded_json_text(key, min(remaining, 512))
-            remaining -= json_size(bounded_key) + 1
-            if remaining <= 0:
-                break
+            key_size = json_size(key[:512])
+            if key_size > 512 or key_size + 1 >= remaining:
+                continue
+            remaining -= key_size + 1
             item_budget = remaining
             if depth == 0 and key == "remediationTests":
                 controls = value.get("preventiveControls")
@@ -339,17 +321,31 @@ def bounded_json_value(
             if size > remaining or (isinstance(item, str) and item and bounded_item == ""):
                 break
             remaining -= size + 1
-            result[bounded_key] = bounded_item
+            result[key] = bounded_item
         return result
     return None
 
 
 def bounded_json_text(value: str, maximum_bytes: int) -> str:
     """Find the longest prefix that fits, counting quotes and JSON escapes. Default to empty."""
-    length = bisect_right(
-        range(min(len(value), maximum_bytes) + 1), maximum_bytes, key=lambda n: json_size(value[:n])
-    )
-    return value[: max(0, length - 1)]
+    remaining = maximum_bytes - 2  # Exclude the surrounding quotes.
+    # ASCII controls use one Unicode escape, supplementary characters use two.
+    widest = 6 if value.isascii() else 12
+    accepted = 0
+    limit = min(len(value), remaining)
+    end = limit
+    while accepted < limit:
+        if widest * (limit - accepted) <= remaining:
+            return value[:limit]
+        size = json_size(value[accepted:end]) - 2
+        if size <= remaining:
+            accepted = end
+            remaining -= size
+        else:
+            # Discard at least ceil(excess / widest) characters before bisecting.
+            limit = end - (size - remaining + widest - 1) // widest
+        end = (accepted + limit + 1) // 2
+    return value[:accepted]
 
 
 if __name__ == "__main__":

@@ -72,11 +72,11 @@ function commandEvent(command: string, id: string, timestamp?: string) {
   };
 }
 
-function taskStarted(turnId: string, timestamp?: string) {
+function taskEvent(type: string, turnId: string, timestamp?: string) {
   return {
     type: "event_msg",
     ...(timestamp === undefined ? {} : { timestamp }),
-    payload: { type: "task_started", turn_id: turnId },
+    payload: { type, turn_id: turnId },
   };
 }
 
@@ -343,22 +343,29 @@ describe("saved scan logs", () => {
     ).toEqual({ completedAt: null, logCompletedAt: null });
   });
 
-  test("a persisted boundary keeps the finishing turn through its reply, then excludes new turns and workers", async () => {
+  test("a persisted boundary keeps the launching and finishing turns and excludes other work", async () => {
     const home = await temporaryHome();
     const cwd = join(home, "artifacts");
+    const earlier = [
+      taskEvent("task_started", "earlier", before),
+      taskEvent("task_complete", "earlier", before),
+      taskEvent("task_started", "interrupted", before),
+      legacyMessage("previous prompt"),
+    ];
     const finishing = [
-      taskStarted("missing"),
-      taskStarted("invalid", "invalid"),
-      taskStarted("resumed", during),
+      taskEvent("task_started", "launching", before),
+      taskEvent("task_complete", "launching", during),
+      taskEvent("task_started", "missing"),
+      taskEvent("task_started", "invalid", "invalid"),
+      taskEvent("task_started", "resumed", during),
       { ...legacyMessage("report ready"), timestamp: later },
     ];
     const followup = [
-      taskStarted("followup", finish),
+      taskEvent("task_started", "followup", finish),
       legacyMessage("private followup"),
     ];
-    await writeSession(home, "parent", [...finishing, ...followup], {
-      timestamp: before,
-    });
+    const history = [...earlier, ...finishing, ...followup];
+    await writeSession(home, "parent", history, { timestamp: before });
     await writeSession(home, "resumed", [], { timestamp: during, cwd });
     await writeSession(home, "replacement", [], { timestamp: finish, cwd });
     await writeSession(home, "recorded", [], { timestamp: later, cwd });
@@ -372,6 +379,7 @@ describe("saved scan logs", () => {
     });
     const scan = {
       ...parentScan(),
+      lifecycle: { startedAt: start },
       executionThreadIds: ["parent", "recorded"],
       mode: "deep",
       scanDir: home,
@@ -404,13 +412,13 @@ describe("saved scan logs", () => {
         "recorded",
         "resume-child",
       ]);
-      expect(parentEvents(legacy)).toEqual([...finishing, ...followup]);
+      expect(parentEvents(legacy)).toEqual(history);
     }
     const invalid = await readSavedScanLogs(
       { ...scan, logCompletedAt: "invalid" },
       home,
     );
-    expect(parentEvents(invalid)).toEqual([...finishing, ...followup]);
+    expect(parentEvents(invalid)).toEqual(history);
   });
 
   test("excludes inherited turns until the worker reaches its own starting second", async () => {
@@ -489,23 +497,29 @@ describe("saved scan logs", () => {
     });
   });
 
-  test("rejects a truncated final frame in the selected compressed rollout", async () => {
+  test("skips damaged headers only when all requested logs are readable", async () => {
     const home = await temporaryHome();
-    const path = await writeSession(home, "parent");
+    const owner = await writeSession(home, "owner");
+    await writeSession(home, "worker");
+    const read = () => readSavedScanLogs(desktop, home, allowMissingRoot);
+    const complete = await read();
+    const frame = zstdCompressSync(await readFile(owner));
+    await writeFile(owner + ".zst", frame.subarray(0, 6));
+    expect(await read()).toEqual(complete);
+    expect((await findScanSession(home, "worker"))?.threadId).toBe("worker");
+    const truncated = /EOF|unexpected end|truncated/i;
+    unlinkSync(owner);
+    await expect(read()).rejects.toThrow(truncated);
+
+    // A readable header still requires a complete body when its session is selected.
     const tail = zstdCompressSync(
       JSON.stringify(legacyMessage("reply")) + "\n",
     );
     await writeFile(
-      path + ".zst",
-      Buffer.concat([
-        zstdCompressSync(await readFile(path)),
-        tail.subarray(0, -1),
-      ]),
+      owner + ".zst",
+      Buffer.concat([frame, tail.subarray(0, -1)]),
     );
-    unlinkSync(path);
-    await expect(readParentLogs(home)).rejects.toThrow(
-      /EOF|unexpected end|truncated/i,
-    );
+    await expect(read()).rejects.toThrow(truncated);
   });
 
   test("does not parse unrelated saved session bodies even when selecting between copies", async () => {
@@ -536,9 +550,16 @@ describe("saved scan logs", () => {
       payload: { output: "x".repeat(2 * 1024 * 1024 + 1) },
     };
     const path = await writeSession(home, "parent", [event]);
-    await writeFile(path, `not json\n42\n${await readFile(path, "utf8")}`);
-    expect((await readParentLogs(home)).events.at(-1)?.["event"]).toEqual(
-      event,
+    const invalid = "not json\n \n42\nnull\n[]\n";
+    const lines = await readFile(path, "utf8");
+    await writeFile(
+      path,
+      invalid + lines.replaceAll("\n", "\n" + invalid) + "\n" + invalid,
     );
+    const logs = await readParentLogs(home);
+    expect(logs.events.map(({ event }) => event)).toEqual([
+      { type: "session_meta", payload: { id: "parent" } },
+      event,
+    ]);
   });
 });

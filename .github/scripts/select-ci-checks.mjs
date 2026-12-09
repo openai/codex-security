@@ -1,14 +1,14 @@
 import { execFileSync } from "node:child_process";
 import { appendFileSync, readFileSync } from "node:fs";
-import { pathToFileURL } from "node:url";
+import { isMain } from "../../sdk/typescript/scripts/is-main.mjs";
 import { checkoutBase } from "./verify-pr-source.mjs";
 
 const documentation =
   /^(?:README\.md|CONTRIBUTING\.md|CODE_OF_CONDUCT\.md|docs\/.*\.md|github-action\/README\.md|docker\/README\.md)$/;
 const ordinarySource =
-  /^(?:sdk\/typescript\/(?:src|tests-ts)|plugins\/codex-security\/mcp-app\/(?:src|tests))\/.*\.ts$/;
+  /^(?:sdk\/typescript\/src|plugins\/codex-security\/mcp-app\/(?:src|tests))\/.*\.ts$/;
 const pythonTest = /^plugins\/codex-security\/tests\/test_[^/]*\.py$/;
-const sdkTest = /^sdk\/typescript\/tests-ts\/[^/]+\.test\.ts$/;
+const sdkTest = /^sdk\/typescript\/tests-ts\/.*\.m?ts$/;
 const actionFiles =
   /^(?:action\.yml|github-action\/(?:README\.md|(?:runtime\/)?package(?:-lock)?\.json|dist\/(?:index|post)\.cjs|(?:src|scripts|tests)\/[^/]+\.(?:mjs|ts)))$/;
 const evalFiles =
@@ -27,6 +27,7 @@ const packagedDocs = new Set(
 );
 const isDocumentation = (path) =>
   documentation.test(path) || packagedDocs.has(path);
+const isSource = (path) => ordinarySource.test(path) || sdkTest.test(path);
 
 function scopeFor(paths, { event, baseChanged, modifiedOnly }) {
   if (event !== "pull_request" || baseChanged || !paths.length) return "full";
@@ -39,7 +40,7 @@ function scopeFor(paths, { event, baseChanged, modifiedOnly }) {
   }
   if (paths.every((path) => actionFiles.test(path))) return "action";
   if (paths.every((path) => evalFiles.test(path))) return "evals";
-  if (paths.every((path) => ordinarySource.test(path) || isDocumentation(path)))
+  if (paths.every((path) => isSource(path) || isDocumentation(path)))
     return "source";
   return "full";
 }
@@ -139,10 +140,7 @@ export function selectChecks(paths, options) {
   };
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url === pathToFileURL(process.argv[1]).href
-) {
+if (isMain(import.meta.url)) {
   const event = process.env.EVENT_NAME;
   const baseChanged = process.env.BASE_CHANGED === "true";
   if (event === "pull_request" && baseChanged) {

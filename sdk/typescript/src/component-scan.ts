@@ -6,9 +6,8 @@ import { basename, join, relative, resolve, sep } from "node:path";
 import {
   CodexSecurity,
   DEFAULT_DEPENDENCIES,
-  scanAuthentication,
   scanCodexHome,
-  selectedScanEnvironment,
+  scanHelperEnvironment,
   type CodexSecuritySurface,
   type ScanAuthentication,
   type ScanLifecycle,
@@ -20,13 +19,7 @@ import {
   type ComponentPlan,
   type ComponentPlanningOptions,
 } from "./component-plan.js";
-import {
-  hasCommandAuth,
-  mergedCodexConfig,
-  scanModelProvider,
-  scanProviderEnvKey,
-  type CodexSecurityConfig,
-} from "./config.js";
+import { mergedCodexConfig, type CodexSecurityConfig } from "./config.js";
 import type {
   ScanCost,
   ScanSessionEvent,
@@ -43,7 +36,7 @@ import {
 import type { Finding } from "./models.js";
 import type { ScanResult } from "./result.js";
 import type { ScanActivity } from "./scan-activity.js";
-import type { DeepScanProgress } from "./scan-progress.js";
+import { formatItemCount, type DeepScanProgress } from "./scan-progress.js";
 import type { ScanSettings } from "./scan-settings.js";
 import { BatchCostPool, batchScanBudget } from "./batch-cost.js";
 import type { ScanProgress, ScanWorkerStatus } from "./worker-progress.js";
@@ -80,6 +73,7 @@ export interface ComponentScanOptions {
   matchFindings?: typeof matchScanFindingsInternal;
   onPlan?: (components: ComponentReceipt[]) => void;
   onScanEvent?: (event: ComponentScanEvent) => void;
+  onWarning?: (message: string) => void;
   onComplete?: (result: ComponentScanResult) => void;
   onDeduplicationStarted?: () => void;
   onProgress?: (component: ComponentReceipt) => void;
@@ -184,23 +178,7 @@ export async function runComponentScans(
       options.config ?? {},
       scanCodexHome(source),
     );
-    const provider = scanModelProvider(configuration);
-    const providerEnvKey = scanProviderEnvKey(configuration);
-    scanAuthentication(
-      source,
-      auth,
-      provider,
-      hasCommandAuth(configuration),
-      false,
-      providerEnvKey,
-    );
-    environment = selectedScanEnvironment(
-      source,
-      auth,
-      provider,
-      providerEnvKey,
-      configuration,
-    );
+    environment = scanHelperEnvironment(source, auth, configuration);
   }
   const repository = await normalizeRepository(
     options.repository,
@@ -218,6 +196,8 @@ export async function runComponentScans(
       throw new OutputDirectoryNotEmptyError(error.directory, "component");
     throw error;
   });
+  const onWarning = (message: string): void =>
+    notify(() => options.onWarning?.(message));
   const plan = await normalizeComponentPlan(
     repository,
     options.auto
@@ -227,6 +207,7 @@ export async function runComponentScans(
           cyberAccessProgram: options.scanOptions?.cyberAccessProgram,
           config: options.config,
           environment,
+          onWarning,
           signal: options.signal,
         })
       : { components: options.components },
@@ -375,7 +356,12 @@ export async function runComponentScans(
     }
   }
   const { findings, matches, uncertain, related, error, skipped } =
-    await deduplicateFindings(receipts, results, { ...options, environment });
+    await deduplicateFindings(receipts, results, {
+      ...options,
+      repository,
+      environment,
+      onWarning,
+    });
   const deduplication: ComponentDeduplicationSummary = {
     status: skipped ? "skipped" : error === undefined ? "completed" : "failed",
     confirmedGroups: matches.length,
@@ -489,11 +475,13 @@ async function deduplicateFindings(
       )(
         { before: [...previous], after: current },
         {
+          componentRepository: options.repository,
           allowHistoricalUncertainty: true,
           auth: options.scanOptions?.auth,
           cyberAccessProgram: options.scanOptions?.cyberAccessProgram,
           config: options.config ?? {},
           environment: options.environment,
+          onWarning: options.onWarning,
           signal: options.signal,
           workingDirectory: tmpdir(),
         },
@@ -569,7 +557,7 @@ function renderReport(
   return [
     "# Component scan report",
     "",
-    `${summary.completed} complete, ${summary.failed} failed. ${findings.length} finding groups.`,
+    `${summary.completed} complete, ${summary.failed} failed. ${formatItemCount(findings.length, "finding group")}.`,
     ...(summary.deduplication?.status === "skipped"
       ? [
           "",
@@ -582,7 +570,7 @@ function renderReport(
     ...(summary.deduplication?.uncertainPairs
       ? [
           "",
-          `${summary.deduplication.uncertainPairs} possible duplicate pairs remain separate. See findings.json.`,
+          `Kept ${formatItemCount(summary.deduplication.uncertainPairs, "possible duplicate pair")} separate. See findings.json.`,
         ]
       : []),
     "",

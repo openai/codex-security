@@ -168,6 +168,17 @@ after logout completes.
 Scans and status checks expand a home-relative `CODEX_HOME` using the caller's
 `HOME` or `USERPROFILE` environment setting.
 
+On Windows, if your sandbox can write to your profile, provision a state
+directory outside its writable tree and the scanned repository. Only you and
+trusted administrators should be able to access its contents or replace it.
+New entries should inherit those permissions. Protect any credentials and
+reports left in the previous directory. Set the new path in each PowerShell
+session before using the CLI or SDK.
+
+```powershell
+$env:CODEX_SECURITY_STATE_DIR = (Resolve-Path -LiteralPath 'D:\Private\MyAccount\codex-security' -ErrorAction Stop).ProviderPath
+```
+
 If you use file-based ChatGPT credentials with both Codex and Codex Security,
 run `codex-security login` before your first scan or status check to give Codex
 Security its own session. An imported sign-in shares a single-use refresh token.
@@ -188,8 +199,9 @@ Some cybersecurity requests and protected findings require
 
 ### Daybreak opt-in
 
-Codex 0.163.0 and later default the Daybreak toggle to off. Enable it through
-the existing native configuration override:
+Use `--codex daybreak=true` for native Codex selection. This can choose Red
+when a model offers Red without Blue. Leave the toggle unset for the
+[scan default](#select-a-cyber-access-program), or set it to `false` for Standard.
 
 ```bash
 codex-security scan . --codex daybreak=true
@@ -221,6 +233,8 @@ takes precedence over the toggle for that turn.
 
 On Amazon Bedrock, set `AWS_REGION` and pass
 `--provider amazon-bedrock --model <mantle-model-id>` for your provisioned model.
+Bedrock selects Daybreak through the model ID. Scans reject
+`--cyber-access-program` with Bedrock, even for `standard`.
 See [Daybreak model IDs and Mantle regions](https://github.com/openai/codex-security/blob/main/docs/bedrock.md#daybreak-blue-and-red).
 
 ### Daybreak Blue with an API key
@@ -230,7 +244,7 @@ can apply Daybreak Blue to compatible mainline models when the API organization
 and project have access. An omitted `access_programs.cyber` field does not by
 itself mean that Daybreak treatment is disabled.
 
-Choose a compatible model available to your project and select Daybreak Blue
+To require Daybreak Blue, select a compatible model and request Blue
 explicitly. If you use `--max-cost` or the SDK's `maxCostUsd`, choose a model
 with built-in pricing so the scan can enforce the limit.
 
@@ -241,39 +255,39 @@ codex-security scan /path/to/repository \
 
 In the SDK, select your model through `codexOverrides.model` and pass
 `auth: "api-key"` and `cyberAccessProgram: "daybreak_blue"` in the scan options.
-Use `--mode deep` in the CLI or `mode: "deep"` in SDK scan options for Deep Scan.
-The selection reaches discovery workers, including resumed workers. See [Select a Cyber access program](#select-a-cyber-access-program)
-for configuration precedence and the API-key feature setting.
-
 `access_programs.cyber` is a Responses API field. Use `--cyber-access-program`
 instead of passing it as a `--codex` configuration key.
 
 ### Select a Cyber access program
 
-For the built-in OpenAI provider, choose `standard`, `daybreak_blue`, or
-`daybreak_red`:
+With bundled Codex and the built-in OpenAI provider, scans check the selected
+model's catalog entry for the scan credentials. They prefer Blue, then Standard.
+If automatic selection finds only Red in the catalog, the scan stops before inference.
+`init` and `scan --dry-run` stay offline.
 
-```bash
-codex-security scan . --auth api-key --cyber-access-program daybreak_blue
-```
+When a scan uses a separate OpenAI API key, Codex reads workspace policy using
+the saved workspace login and its `chatgpt_base_url`. The project's
+`openai_base_url` routes model requests.
 
-```ts
-await security.run("/path/to/repository", {
-  auth: "api-key",
-  cyberAccessProgram: "daybreak_blue",
-});
-```
+If metadata is missing, policy prevents discovery, or a saved login cannot use
+a private catalog URL, the scan warns and requests Standard. This can override
+an API default of Blue. Supply a local `model_catalog_json` or choose a program
+explicitly to avoid that fallback.
 
-`scan-components` accepts the same flag. Project files use
-`scan.cyber_access_program`, including for bulk scans. Explicit CLI or SDK values
-override the file; omission preserves Codex defaults. `standard` explicitly
-selects the standard program.
+For `scan` and `scan-components`, pass `--cyber-access-program` with `standard`,
+`daybreak_blue`, or `daybreak_red`. CLI and SDK choices override
+`scan.cyber_access_program` in project files, including for bulk scans.
+An explicit program overrides the native `daybreak` toggle. Custom launchers
+keep their native defaults, which can include Red.
 
-The selection applies to workers, resumed scans, planning, matching, and scan
-follow-ups. Recipes retain it for resume and rerun. API-key selection enables
-Codex's experimental Cyber support unless native configuration explicitly disables
-`features.api_key_cyber_access_programs`. A selection does not grant entitlement;
-explicit disables and access denials remain errors.
+Automatic selection requests Standard when `features.cli_daybreak` is off.
+Explicit API-key choices enable program forwarding unless
+`features.api_key_cyber_access_programs` is disabled. With forwarding disabled,
+automatic API-key scans stop before inference to avoid a server default of Red.
+
+Workers, planning, matching, and follow-ups use the selected program.
+Resuming a scan preserves its program. A fresh rerun repeats automatic
+selection unless the original program was explicit.
 
 ### Native command authentication and other providers
 
@@ -658,8 +672,11 @@ requested work separately from optional `coverage.openQuestions` follow-up.
 Human-readable output quotes ambiguous paths, while JSON retains their original strings.
 
 A dry run reports `stateDirectory`, the root for saved scan state. It checks the
-storage location without creating a scan directory. Pass boolean scan options
-as bare flags or use lowercase `=true` or `=false`.
+storage location without creating a scan directory. Deep dry runs report on
+stderr that the [worker sandbox](../../../docs/project-configuration.md#deep-scan-sandbox-qualification)
+is untested because no workers start.
+
+Pass boolean scan options as bare flags or use lowercase `=true` or `=false`.
 
 When a cost limit is configured, `scan --dry-run` shows the resolved
 `maxCostUsd` and a `costLimitNote` explaining how the scan measures usage
@@ -701,6 +718,9 @@ from the invocation directory. Bulk scans share this context with every reposito
 Select external documents directly. Links in a checkout
 must stay inside it. For bulk scans with bare or separate Git storage, use
 canonical paths for shared documents and prompt files.
+
+For DOCX files, put guidance in the main document body (`word/document.xml`).
+Extraction reads that part and preserves ordinary and positional tabs between words.
 
 Use `--output-dir DIR` to choose where a scan saves its results. The directory
 must be empty and outside the scanned directory and enclosing Git worktree.
@@ -1307,6 +1327,26 @@ Include custom provider definitions in the file so the scan
 can use them from its isolated Codex home. An absent file contributes no
 settings. Existing inline `profiles` tables still work.
 
+For API Route, set `API_ROUTE_API_KEY` in the scan environment and put the
+following settings in `review.config.toml`. Replace `<model-id>` with a model
+available to your key. Its route must support streaming Responses and
+namespaced tools, plus web search if enabled. See the
+[API Route specification](https://www.api-route.com/openapi.json).
+
+```toml
+model = "<model-id>"
+model_provider = "api-route"
+
+[model_providers.api-route]
+name = "API Route"
+base_url = "https://global.api-route.com/v1"
+wire_api = "responses"
+env_key = "API_ROUTE_API_KEY"
+```
+
+Verification covered a request to a local Responses endpoint. Scan completion
+through the hosted gateway remains unverified.
+
 Choose plugins with `--plugin-path`; native plugin and marketplace overrides are
 rejected. New and resumed Deep Scans require the current plugin's direct engine,
 worker provider snapshot, and isolated worker configuration capabilities. Update
@@ -1391,6 +1431,7 @@ For filesystem and approval behavior, see the
 | `CODEX_SECURITY_PROJECT_CONFIG`                                             | Selected project file; `-c` overrides it.                                                                            |
 | `CODEX_HOME`                                                                | Ambient Codex home; default `~/.codex`.                                                                              |
 | `CODEX_CLI_PATH`                                                            | Codex executable for login, setup, scans, and workers.                                                               |
+| `CODEX_MCP_NODE_PATH`                                                       | Node executable for the MCP plugin launcher. See [helper Node runtime](#helper-node-runtime).                        |
 | `PYTHON`                                                                    | Python interpreter unless an explicit option overrides it.                                                           |
 | `CODEX_SECURITY_LOG_LEVEL`                                                  | CLI diagnostics; `debug` enables verbose output.                                                                     |
 | `LOG_LEVEL`                                                                 | Fallback if `CODEX_SECURITY_LOG_LEVEL` is unset or blank.                                                            |
@@ -1417,6 +1458,23 @@ On POSIX, `CODEX_CLI_PATH` and `PYTHON` preserve trailing whitespace in an
 explicit path that selects an executable. Use an absolute path or a `./`
 prefix for filenames beginning or ending in whitespace. Bare command names
 are trimmed before lookup.
+
+#### Helper Node runtime
+
+If macOS reports `different Team IDs` when loading `unix.node`, update the
+CLI or plugin that launched the helper. The npm CLI removed the addon in
+[0.12.0](https://github.com/openai/codex-security/releases/tag/npm-v0.12.0).
+
+For a pinned build, install `node@24` with Homebrew and select its executable.
+
+```sh
+node_prefix=$(brew --prefix --installed node@24) &&
+  test -x "$node_prefix/bin/node" &&
+  export CODEX_MCP_NODE_PATH="$node_prefix/bin/node"
+```
+
+Restart the CLI or plugin host from that terminal. To restore automatic
+selection, run `unset CODEX_MCP_NODE_PATH` and restart.
 
 ### Troubleshooting
 
@@ -1453,9 +1511,16 @@ Sandbox startup errors include the native diagnostic followed by a command to
 reproduce it. Linux namespace and AppArmor guidance appears only on Linux.
 
 On Windows, the CLI creates `codex-home` inside its state directory using
-normal filesystem permissions. The state directory controls who can access
-stored credentials. Staged plugin files inherit permissions from their
-containing directory.
+normal filesystem permissions. Staged plugin files inherit permissions from
+their containing directory.
+
+Check who can access credential files or replace the state directory and its
+ancestors. For each path, inspect explicit and inherited permissions with
+`(Get-Acl -LiteralPath $path).Sddl` in PowerShell. In an allow entry applying
+to a directory, `DC` (`0x2`, `FILE_ADD_FILE`) grants file creation and
+`DT` (`0x40`, `FILE_DELETE_CHILD`) grants deletion even of protected children.
+Entries flagged `IO` (inherit only) apply to descendants. Restrict deletion
+rights on credential paths to trusted accounts.
 
 ### Progress and cost
 
@@ -2441,8 +2506,8 @@ With an omitted ID or the literal `latest`, `scans show` selects the latest comp
 selects the latest scan of any status. Both prefer a scan in the current
 worktree when one qualifies. After a successful scan followed by a
 failed or active scan, these defaults refer to different runs. Human output
-identifies the selected run, labels its saved update time, and gives matching
-commands with its full scan ID:
+identifies the selected run, its recorded start and finish times, and any
+distinct last update. Use the full scan ID for both commands.
 
 ```bash
 codex-security scans show SCAN_ID
@@ -2514,11 +2579,11 @@ directory, set `CODEX_SECURITY_GIT` to the absolute path of a trusted Git
 executable outside the checkouts. If you use a system Python instead of the
 Codex managed runtime, set `PYTHON` to the absolute path of your interpreter.
 
-Saved scan logs retain the finishing turn, including its final response, and
-exclude later turns once the scan records a completion boundary. Older scans
-retain the full history of their attributed sessions and keep their existing
-worker-selection boundaries. This also applies to logs attached with
-`feedback --include-logs`.
+Running scans omit turns that ended before registration. After completion,
+saved logs keep the full launching and finishing turns, including the final
+response, and omit later turns. Older completed scans without a recorded log
+boundary retain the full history of their attributed sessions. The same
+boundaries apply to logs attached with `feedback --include-logs`.
 
 Codex may compress saved session logs to `.jsonl.zst`. Plain and compressed logs
 work on all supported Node.js versions, including logs, feedback attachments,
@@ -2679,6 +2744,11 @@ codex-security export /path/to/scan-results --source-root . --output results.sar
 
 The `.` selects the current directory as the source root. Its source files must
 be unchanged since the scan. `--source-root` is supported only for SARIF.
+
+In SARIF, read the scan ID from `runs[].properties.codexSecurityScanId`.
+For older, unmodified exports, fall back to `runs[].automationDetails.id`.
+New exports leave `automationDetails` unset so GitHub's `upload-sarif` step
+can apply your workflow's `category`.
 
 If export fails, it exits with `2`. Fix the reported error and rerun the export;
 the saved scan remains available, so you don't need to run another scan.
@@ -3159,7 +3229,8 @@ an installed executable, use its name or path with `--exec` and repeat
 `--arg=VALUE` for each argument. Each value is stored literally, including
 spaces, empty arguments, and leading dashes. To run an npm package, select
 `--package NAME`. The existing `--command` accepts a command line or HTTP(S)
-URL. Quotes group command-line words, and backslashes are literal. A bare
+URL. HTTP and HTTPS schemes accept any ASCII letter case.
+Quotes group command-line words, and backslashes are literal. A bare
 executable name is stored directly. Use `--exec` for a path with
 spaces, including when the executable will be installed on another machine.
 
