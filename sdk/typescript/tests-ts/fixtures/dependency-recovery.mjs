@@ -104,15 +104,18 @@ for await (const raw of createInterface({ input: process.stdin })) {
     if (scenario === "feedback") {
       activeTurn = "turn-" + turnCount;
       result(id, { turn: { id: activeTurn } });
-      send({
-        method: "thread/tokenUsage/updated",
-        params: {
-          threadId: "original-thread",
-          tokenUsage: {
-            total: { inputTokens: turnCount * 4, outputTokens: turnCount },
+      // Replay the first snapshot after the second turn has been counted.
+      for (const turn of turnCount === 3 ? [1, 3] : [turnCount]) {
+        send({
+          method: "thread/tokenUsage/updated",
+          params: {
+            threadId: "original-thread",
+            tokenUsage: {
+              total: { inputTokens: turn * 4, outputTokens: turn },
+            },
           },
-        },
-      });
+        });
+      }
       reply({ ...answer, text: "Submission " + turnCount });
       endTurn("completed");
       continue;

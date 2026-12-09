@@ -114,6 +114,11 @@ test("the coordinator collects commands and linked evidence only from its own th
           threadId: "child",
           tokenUsage: { total: { inputTokens: 7, outputTokens: 4 } },
         });
+        // An older snapshot must not replace the final child total.
+        notify("thread/tokenUsage/updated", {
+          threadId: "child",
+          tokenUsage: { total: { inputTokens: 5, outputTokens: 3 } },
+        });
         notify("item/completed", {
           threadId: "root",
           turnId: "turn",
