@@ -15,8 +15,7 @@ import { z } from "zod";
 import { characterCount, MAX_CODEX_INPUT_CHARACTERS } from "./codex-prompt.js";
 import {
   scanCodexHome,
-  scanAuthentication,
-  selectedScanEnvironment,
+  scanHelperEnvironment,
   definedEnvironment,
   type CodexSecuritySurface,
   type ScanAuthMode,
@@ -32,27 +31,30 @@ import {
   DEFAULT_CODEX_CONFIG,
   deepMerge,
   hasCommandAuth,
+  isBedrockProvider,
   isExternalModelProvider,
-  scanProviderEnvKey,
-  mergedCodexConfig,
-  readCodexFileProfile,
+  validateScanCyberAccessProgram,
+  scanProviderAuth,
+  loadCodexConfig,
   normalizeLegacyWindowsSandboxOverride,
   resolveCodexProfile,
   resolveCommandAuthConfig,
   scanCyberAccessConfig,
   scanModelConfiguration,
   scanModelProvider,
-  structuredCodexConfig,
+  splitCodexConfig,
   type CodexSecurityConfig,
   type JsonObject,
 } from "./config.js";
 import { CodexSecurityError, ConfigurationError } from "./errors.js";
 import { codexSecurityRequestContext } from "./request-metadata.js";
+import { resolveScanCyberAccessProgram } from "./scan-cyber-access.js";
 import {
   createProfileCodex,
   createProviderProfile,
   preflightReadOnlyProfileCodex,
   providerPreflightCommand,
+  workspacePolicyConfig,
 } from "./provider-profile.js";
 import {
   compactFinding,
@@ -64,12 +66,15 @@ import {
 } from "./finding-catalogue.js";
 import {
   codexSecurityCredentialHome,
+  environmentWithGit,
   executablePathForSpawn,
   prepareCodexSecurityCredentialHome,
   resolveCodexCommand,
   runCodexCommand,
   type CodexCommand,
 } from "./runtime.js";
+import { gitMarkerRoot } from "./targets.js";
+import { inspectTrustedExecutable } from "./trusted-executable.js";
 import {
   CODEX_SECURITY_THREAD_SOURCES,
   type CodexSecurityThreadSource,
@@ -98,6 +103,7 @@ interface SavedComparisonContext {
 }
 
 export interface ScanMatchingBatch {
+  supportsBatchSave?: boolean;
   afterScanId: string;
   afterFindings?: readonly Finding[];
   beforeScans: ({
@@ -147,7 +153,12 @@ export function resolveMatchingBatch(
     ...(ids.length ? { crossModeOccurrenceIds: ids } : {}),
     ...(knownFindingGroups === undefined ? {} : { knownFindingGroups }),
   };
-  return { beforeScans, afterScanId, input };
+  return {
+    beforeScans,
+    afterScanId,
+    input,
+    supportsBatchSave: batch.supportsBatchSave,
+  };
 }
 
 export interface ScanComparisonProgress {
@@ -178,7 +189,21 @@ interface ReadOnlyCodex {
   };
 }
 
+interface ReadOnlyCodexRuntime {
+  surface: CodexSecuritySurface;
+  command: string;
+  threadSource: ReadOnlyCodexThreadSource;
+  nativeProviderEnvironment?: Record<string, string>;
+}
+
+/** @internal */
+export type StartReadOnlyThread = () => {
+  run(prompt: string): Promise<string>;
+};
+
 export interface ReadOnlyCodexOptions {
+  /** @internal Repository being scanned when this helper plans or matches components. */
+  componentRepository?: string;
   /** @internal Authentication already selected by the calling scan. */
   auth?: ScanAuthMode;
   /** @internal Cyber access program already selected by the calling scan. */
@@ -192,6 +217,7 @@ export interface ReadOnlyCodexOptions {
   model?: string;
   /** Passed through to Codex; support depends on the runtime, model, and provider. */
   reasoningEffort?: string;
+  onWarning?: (message: string) => void;
   signal?: AbortSignal;
   workingDirectory?: string;
 }
@@ -347,11 +373,6 @@ export async function matchScanFindingsInternal(
       crossModeSites,
     ));
   }
-  const { thread, cleanup } = await startReadOnlyCodexThread(options, {
-    ...runtimeOptions,
-    command: "compare",
-    threadSource: CODEX_SECURITY_THREAD_SOURCES.scanComparison,
-  });
   const remainingPages = new Set(pages.keys());
   remainingPages.delete(0);
   const cursorBySelection = new Map<string, EvidenceCursor>();
@@ -367,23 +388,16 @@ export async function matchScanFindingsInternal(
       }),
     );
   };
-  const turnOptions = {
-    // Native structured output requires every field; saved results can omit related.
-    outputSchema: z.toJSONSchema(matchingTurnSchema.required(), {
-      target: "draft-7",
-    }),
-    cyberAccessProgram: options.cyberAccessProgram,
-    signal: options.signal,
-  };
-  let prompt = comparisonPrompt(pages[0]!, 0, pages.length, crossModeSites);
-  progress("catalogue", 1);
-  try {
+  const compare = async (startThread: StartReadOnlyThread) => {
+    const thread = startThread();
+    let prompt = comparisonPrompt(pages[0]!, 0, pages.length, crossModeSites);
+    progress("catalogue", 1);
     for (;;) {
       options.signal?.throwIfAborted();
-      const turn = await thread.run(prompt, turnOptions);
+      const finalResponse = await thread.run(prompt);
       let response: unknown;
       try {
-        response = JSON.parse(turn.finalResponse);
+        response = JSON.parse(finalResponse);
       } catch (error) {
         throw new CodexSecurityError("Scan comparison returned invalid JSON.", {
           cause: error,
@@ -507,28 +521,35 @@ export async function matchScanFindingsInternal(
       progress("complete");
       return comparison;
     }
-  } finally {
-    await cleanup?.();
-  }
+  };
+  return await withReadOnlyCodex(
+    options,
+    {
+      ...runtimeOptions,
+      command: "compare",
+      threadSource: CODEX_SECURITY_THREAD_SOURCES.scanComparison,
+    },
+    // Native structured output requires every field; saved results can omit related.
+    z.toJSONSchema(matchingTurnSchema.required(), { target: "draft-7" }),
+    compare,
+  );
 }
 
-async function startReadOnlyCodexThread(
+/** @internal Prepare one read-only client. Each new thread starts with an empty conversation. */
+export async function withReadOnlyCodex<T>(
   options: ReadOnlyCodexOptions,
-  runtimeOptions: Parameters<typeof runReadOnlyCodex>[3] & {
-    nativeProviderEnvironment?: Record<string, string>;
-  },
-): Promise<{
-  thread: ReturnType<ReadOnlyCodex["startThread"]>;
-  cleanup?: () => Promise<void>;
-}> {
-  const source = {
+  runtimeOptions: ReadOnlyCodexRuntime,
+  outputSchema: unknown,
+  use: (startThread: StartReadOnlyThread) => Promise<T>,
+): Promise<T> {
+  let source: NodeJS.ProcessEnv = {
     ...(options.environment ?? process.env),
     CODEX_HOME: scanCodexHome(options.environment ?? process.env),
   };
-  const config =
+  const { config, overrides } =
     options.config === undefined
-      ? undefined
-      : await mergedCodexConfig(options.config, configuredCodexHome(source));
+      ? {}
+      : await loadCodexConfig(options.config, configuredCodexHome(source));
   const configuredModel =
     config === undefined ? undefined : scanModelConfiguration(config);
   const model = options.model ?? configuredModel?.model;
@@ -546,34 +567,42 @@ async function startReadOnlyCodexThread(
     workingDirectory: options.workingDirectory ?? process.cwd(),
     skipGitRepoCheck: true,
   };
-  if (options.codex !== undefined) {
-    return { thread: options.codex.startThread(threadOptions) };
+  const turnOptions: TurnOptions = {
+    outputSchema,
+    cyberAccessProgram: options.cyberAccessProgram,
+    signal: options.signal,
+  };
+  const useClient = (client: ReadOnlyCodex) =>
+    use(() => {
+      const thread = client.startThread(threadOptions);
+      return {
+        run: async (prompt) =>
+          (await thread.run(prompt, turnOptions)).finalResponse,
+      };
+    });
+  if (options.codex !== undefined) return useClient(options.codex);
+  const { componentRepository } = options;
+  if (componentRepository !== undefined) {
+    const root =
+      (await gitMarkerRoot(componentRepository, options.signal, "outermost")) ??
+      componentRepository;
+    const git = await inspectTrustedExecutable("git", source, root);
+    source = environmentWithGit(source, git);
   }
   const homeConfig = await readCodexHomeConfig(source, options.signal);
   const homeExecutionConfig = resolveCodexProfile(homeConfig);
   normalizeLegacyWindowsSandboxOverride(homeExecutionConfig);
+  const { resolved, structured: sdkConfig } = splitCodexConfig(config);
   const providerConfig = resolveCommandAuthConfig(
-    deepMerge(
-      structuredClone(homeExecutionConfig),
-      resolveCodexProfile(config ?? {}),
-    ),
+    deepMerge(structuredClone(homeExecutionConfig), resolved),
     configuredCodexHome(source),
   );
-  const suppliedConfig = resolveCodexProfile(
-    deepMerge(
-      await readCodexFileProfile(
-        options.config?.codexOverrides ?? {},
-        configuredCodexHome(source),
-      ),
-      options.config?.codexOverrides ?? {},
-    ),
-  );
-  normalizeLegacyWindowsSandboxOverride(suppliedConfig);
   const windows =
-    suppliedConfig["windows"] === undefined
+    resolveCodexProfile(overrides ?? {})["windows"] === undefined
       ? (homeExecutionConfig["windows"] ?? DEFAULT_CODEX_CONFIG["windows"])
-      : resolveCodexProfile(config ?? {})["windows"];
-  const commandAuth = hasCommandAuth(providerConfig);
+      : resolved["windows"];
+  const { modelProvider, commandAuth, providerEnvKey } =
+    scanProviderAuth(providerConfig);
   if (
     commandAuth &&
     options.auth !== undefined &&
@@ -586,7 +615,6 @@ async function startReadOnlyCodexThread(
         "Remove the conflicting provider configuration or select command authentication through codexOverrides.",
     );
   }
-  const sdkConfig = structuredCodexConfig(config);
   const requestContext = codexSecurityRequestContext(
     {
       ...sdkConfig,
@@ -604,14 +632,15 @@ async function startReadOnlyCodexThread(
   );
   delete sdkConfig["responses_api_metadata"];
   delete sdkConfig["default_permissions"];
-  const providerSettings = commandAuth ? providerConfig : (config ?? {});
-  const effectiveFeatures = resolveCodexProfile(
-    scanCyberAccessConfig(providerConfig, options.cyberAccessProgram),
+  const providerSettings = commandAuth ? providerConfig : resolved;
+  validateScanCyberAccessProgram(modelProvider, options.cyberAccessProgram);
+  const effectiveFeatures = scanCyberAccessConfig(
+    providerConfig,
+    options.cyberAccessProgram,
   )["features"] as JsonObject | undefined;
-  const modelProvider = scanModelProvider(providerConfig);
   const nativeKey =
     !commandAuth && !isExternalModelProvider(modelProvider)
-      ? scanProviderEnvKey(providerConfig)
+      ? providerEnvKey
       : undefined;
   const environment = await comparisonEnvironment(
     source,
@@ -623,8 +652,9 @@ async function startReadOnlyCodexThread(
     options.auth,
   );
   const command = resolveCodexCommand(environment);
-  const codexOptions: CodexOptions = {
-    configOverrides: [requestContext.configOverride],
+  const configOverrides: string[] = [requestContext.configOverride];
+  const codexOptions = {
+    configOverrides,
     codexPathOverride: executablePathForSpawn(command.command),
     env: environment,
     // The SDK forwards its apiKey option as CODEX_API_KEY for Codex exec.
@@ -666,8 +696,15 @@ async function startReadOnlyCodexThread(
         exclude: ["CODEX_HOME", "*KEY*", "*SECRET*", "*TOKEN*"],
       },
     } as NonNullable<CodexOptions["config"]>,
-  };
-  const providers = resolveCodexProfile(providerSettings)["model_providers"];
+  } satisfies CodexOptions;
+  const openAI = (modelProvider ?? "openai") === "openai";
+  const projectKey = openAI ? codexOptions.apiKey : undefined;
+  codexOptions.config = workspacePolicyConfig(
+    codexOptions.config,
+    projectKey,
+    "inference",
+  );
+  const providers = providerSettings["model_providers"];
   const ownProfile =
     options.nativeProfile === undefined &&
     isRecord(providers) &&
@@ -683,7 +720,18 @@ async function startReadOnlyCodexThread(
     if (profile !== undefined) {
       delete threadOptions.sandboxMode;
       const permissions = await preflightReadOnlyProfileCodex(
-        codexOptions,
+        {
+          ...codexOptions,
+          ...(projectKey && {
+            apiKey: undefined,
+            env: withoutOpenAiApiKeys(environment),
+          }),
+          config: workspacePolicyConfig(
+            codexOptions.config,
+            projectKey,
+            "preflight",
+          ),
+        },
         {
           extends: ":read-only",
           filesystem: {
@@ -708,6 +756,32 @@ async function startReadOnlyCodexThread(
         ...environment,
       };
     }
+    if (
+      turnOptions.cyberAccessProgram === undefined &&
+      openAI &&
+      componentRepository !== undefined &&
+      model !== undefined
+    ) {
+      // The helper may use a different credential home than the caller.
+      // Only send configuration that this Codex process actually receives.
+      turnOptions.cyberAccessProgram = await resolveScanCyberAccessProgram({
+        command,
+        cwd: threadOptions.workingDirectory!,
+        environment: {
+          ...codexOptions.env,
+          ...(projectKey && { CODEX_API_KEY: projectKey }),
+        },
+        config: {
+          ...(codexOptions.config as JsonObject),
+          responses_api_metadata: requestContext.metadata,
+          ...(isRecord(providers) ? { model_providers: providers } : {}),
+        },
+        model,
+        nativeProfile: profile !== undefined,
+        signal: options.signal ?? new AbortController().signal,
+        onWarning: options.onWarning,
+      });
+    }
     const codex =
       profile === undefined
         ? new Codex(codexOptions)
@@ -716,13 +790,9 @@ async function startReadOnlyCodexThread(
             profile.name,
             requestedPermissionProfile,
           );
-    return {
-      thread: codex.startThread(threadOptions),
-      ...(ownProfile === undefined ? {} : { cleanup: ownProfile.cleanup }),
-    };
-  } catch (error) {
+    return await useClient(codex);
+  } finally {
     await ownProfile?.cleanup();
-    throw error;
   }
 }
 
@@ -730,26 +800,14 @@ export async function runReadOnlyCodex(
   prompt: string,
   outputSchema: unknown,
   options: ReadOnlyCodexOptions,
-  runtimeOptions: {
-    surface: CodexSecuritySurface;
-    command: string;
-    threadSource: ReadOnlyCodexThreadSource;
-  },
+  runtimeOptions: ReadOnlyCodexRuntime,
 ): Promise<string> {
-  const { thread, cleanup } = await startReadOnlyCodexThread(
+  return withReadOnlyCodex(
     options,
     runtimeOptions,
+    outputSchema,
+    (startThread) => startThread().run(prompt),
   );
-  try {
-    const turn = await thread.run(prompt, {
-      outputSchema,
-      cyberAccessProgram: options.cyberAccessProgram,
-      signal: options.signal,
-    });
-    return turn.finalResponse;
-  } finally {
-    await cleanup?.();
-  }
 }
 
 export async function disabledMcpServers(
@@ -984,12 +1042,16 @@ export function comparisonsForScans(
 }
 
 export async function saveMatchingBatch(
-  { beforeScans, afterScanId }: ReturnType<typeof resolveMatchingBatch>,
+  {
+    beforeScans,
+    afterScanId,
+    supportsBatchSave,
+  }: ReturnType<typeof resolveMatchingBatch>,
   comparison: ScanComparisonResult,
   options: Pick<CompletedScanMatchingOptions, "workbench" | "signal">,
 ) {
   const projections = comparisonsForScans(comparison, beforeScans);
-  for (const [index, { scanId }] of beforeScans.entries()) {
+  async function save(scanId: string, payload: unknown) {
     options.signal?.throwIfAborted();
     await options.workbench(
       workbenchArgs("save-scan-comparison", {
@@ -997,8 +1059,18 @@ export async function saveMatchingBatch(
         afterScanId,
         matchesJsonStdin: true,
       }),
-      JSON.stringify(projections[index]!),
+      JSON.stringify(payload),
     );
+  }
+  if (supportsBatchSave && beforeScans.length > 1) {
+    await save(beforeScans[0]!.scanId, {
+      comparisons: Object.fromEntries(
+        beforeScans.map(({ scanId }, index) => [scanId, projections[index]!]),
+      ),
+    });
+  } else {
+    for (const [index, { scanId }] of beforeScans.entries())
+      await save(scanId, projections[index]!);
   }
   return projections;
 }
@@ -1216,14 +1288,10 @@ export async function comparisonEnvironment(
   prepareCredentialHome: typeof prepareCodexSecurityCredentialHome = prepareCodexSecurityCredentialHome,
   config?: JsonObject,
   nativeKey?: string,
-  auth: ScanAuthMode = "api-key",
+  auth?: ScanAuthMode,
 ): Promise<Record<string, string>> {
   signal?.throwIfAborted();
-  const environment = Object.fromEntries(
-    Object.entries(source).filter(
-      (entry): entry is [string, string] => entry[1] !== undefined,
-    ),
-  );
+  let environment = definedEnvironment(source);
   const home = configuredCodexHome(environment);
   for (const key of Object.keys(environment)) {
     const name = process.platform === "win32" ? key.toUpperCase() : key;
@@ -1231,17 +1299,23 @@ export async function comparisonEnvironment(
       environment[key] = home;
     }
   }
-  if (nativeKey !== undefined && config !== undefined) {
-    const provider = scanModelProvider(config);
-    scanAuthentication(environment, auth, provider, false, false, nativeKey);
+  const effectiveConfig =
+    config ?? (await readCodexHomeConfig(environment, signal));
+  if (hasCommandAuth(effectiveConfig)) {
+    return withoutOpenAiApiKeys(environment);
+  }
+  const provider = scanModelProvider(effectiveConfig) ?? "openai";
+  if (
+    isBedrockProvider(provider) ||
+    nativeKey !== undefined ||
+    (auth === "api-key" && provider === "openai")
+  ) {
     return definedEnvironment(
-      selectedScanEnvironment(environment, auth, provider, nativeKey, config),
+      scanHelperEnvironment(environment, auth, effectiveConfig),
     );
   }
-  if (
-    hasCommandAuth(config ?? (await readCodexHomeConfig(environment, signal)))
-  ) {
-    return withoutOpenAiApiKeys(environment);
+  if (auth === "chatgpt" && !isExternalModelProvider(provider)) {
+    environment = withoutOpenAiApiKeys(environment);
   }
   if (environmentEntry(environment, "CODEX_SECURITY_SCAN_ID") !== undefined) {
     return environment;

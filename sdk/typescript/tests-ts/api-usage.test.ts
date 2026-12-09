@@ -103,6 +103,7 @@ test.each([false, true])(
         }),
       ).rejects.toMatchObject({
         name: ScanCostLimitExceededError.name,
+        message: expect.stringContaining("partial, total unknown"),
         maxCostUsd: raiseLimit ? 0.01 : 0.005,
         cost: { inputTokens: 3_000, estimatedUsd: 0.015 },
       });

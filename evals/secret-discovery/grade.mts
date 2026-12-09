@@ -112,7 +112,7 @@ function matches(
   )
     return false;
   const cwes = codes.map((value) =>
-    value.trim().replace(/^cwe-0*(\d+)$/i, "CWE-$1"),
+    value.trim().replace(/^cwe-0*([1-9]\d*|0)$/i, "CWE-$1"),
   );
   if (
     expected.id === "private-key" &&

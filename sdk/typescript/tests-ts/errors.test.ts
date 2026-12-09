@@ -45,10 +45,15 @@ describe("error messages", () => {
       cost,
       scanDir: "/scan",
     });
+    expect(limit.message).not.toContain("partial");
     expect(limit.message).toContain("$1.00");
     expect(limit.message).toContain("short-context budget baseline $2.00");
     expect(limit.message).toContain("legacy estimate, context unknown");
     expect(limit.message).toContain("scan output directory: /scan");
+    const partial = new ScanCostLimitExceededError(1, cost, "/scan", false);
+    expect(partial.cost).toBe(cost);
+    expect(partial.message).toContain("partial, total unknown");
+    expect(partial.message).toContain("scan output directory: /scan");
   });
 
   test("keeps diagnostic text verbatim from an Error or thrown string", () => {
