@@ -19,7 +19,7 @@ import { DiffTarget } from "../src/targets.js";
 import { captureCodexTurn } from "./support/codex.js";
 import { TestClient, mockWorkbench } from "./support/api-client.js";
 import { preparedRuntime } from "./support/api-events.js";
-import { dependencies } from "./cli-fixtures.js";
+import { dependencies, fakeResult } from "./cli-fixtures.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { rejecting } from "./support/errors.js";
 import {
@@ -129,10 +129,107 @@ second,${source.path},${source.revision}
       ),
     );
     expect(limits).toEqual([2, 1]);
-    expect(summary).toMatchObject({ failed: 3 });
-    expect((await results(summary.resultsPath)).at(-1)?.["error"]).toContain(
-      "invocation cost limit is exhausted",
+    expect(summary).toMatchObject({ failed: 2, deferred: 1 });
+    expect(
+      (await results(summary.resultsPath)).map((row) => row["id"]),
+    ).toEqual(["first", "second"]);
+
+    const plans: unknown[] = [];
+    const recovered = await runMultiscan(
+      options(
+        paths,
+        client(async (_repo, scan = {}) => {
+          limits.push(scan.maxCostUsd!);
+          return completedScan(scan.outputDir!);
+        }),
+        {
+          maxAttempts: 1,
+          maxTotalCostUsd: 6,
+          recoverScan: async () => undefined,
+          onBudget: (plan) => plans.push(plan),
+        },
+      ),
     );
+    expect(plans).toEqual([{ repositories: 2, attempts: 2, shareUsd: 3 }]);
+    expect(limits).toEqual([2, 1, 3, 3]);
+    expect(recovered).toMatchObject({
+      completed: 2,
+      skipped: 1,
+      unstarted: 1,
+      failed: 0,
+    });
+    const resumed = await runMultiscan(options(paths, client(completeRun)));
+    expect(resumed).toMatchObject({ completed: 3, skipped: 2 });
+    expect((await results(summary.resultsPath)).at(-1)).toMatchObject({
+      id: "third",
+      attempt: 1,
+    });
+  });
+
+  test("preserves old budget denials without recovering unstarted rows", async () => {
+    const { paths } = await repositoryFixture("queued");
+    const configured = options(paths, client(completeRun));
+    const { resultsPath } = await runMultiscan(configured);
+    const legacy = {
+      id: "queued",
+      attempt: 1,
+      status: "failed",
+      error:
+        "The invocation cost limit is exhausted. No further scan attempts can start.",
+    };
+    await writeFile(resultsPath, JSON.stringify(legacy) + "\n");
+    await rm(join(paths.output, "artifacts", "queued"), { recursive: true });
+    expect(
+      await runMultiscan({ ...configured, recoverScan: async () => undefined }),
+    ).toMatchObject({
+      unstarted: 1,
+      skipped: 1,
+      completed: 0,
+    });
+    await runMultiscan(configured);
+    expect(await results(resultsPath)).toMatchObject([
+      legacy,
+      { id: "queued", attempt: 2, status: "completed" },
+    ]);
+  });
+
+  test("returns an incomplete CLI result when a successful scan consumes the budget", async () => {
+    const paths = await twoModes();
+    const { runCli, stderr, stdout } = createCliTest(main);
+    const code = await runCli(
+      [
+        "bulk-scan",
+        "repositories.csv",
+        "--output-dir",
+        "results",
+        "--workers",
+        "1",
+        "--max-total-cost",
+        "6",
+        "--json",
+      ],
+      dependencies({
+        currentDirectory: paths.root,
+        result: Object.assign(fakeResult(), {
+          cost: {
+            model: "gpt-5.6-sol",
+            inputTokens: 10,
+            cachedInputTokens: 0,
+            cacheWriteInputTokens: 0,
+            outputTokens: 10,
+            estimatedUsd: 6,
+          },
+        }),
+      }),
+    );
+    expect(code).toBe(2);
+    expect(JSON.parse(stdout.text())).toMatchObject({
+      completed: 1,
+      failed: 0,
+      deferred: 1,
+    });
+    expect(stderr.text()).toContain("$3.00");
+    expect(stderr.text()).toContain("without --recover");
   });
 
   test("prepares shared prompt files once while missing sources remain row failures", async () => {

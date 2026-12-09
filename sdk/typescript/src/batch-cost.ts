@@ -43,11 +43,17 @@ export class BatchCostPool {
   }
 
   reserve(share = this.share) {
-    const maxCostUsd = Math.min(share, this.#remaining);
-    if (maxCostUsd <= 0)
+    const reservation = this.tryReserve(share);
+    if (!reservation)
       throw new ConfigurationError(
         "The invocation cost limit is exhausted. No further scan attempts can start.",
       );
+    return reservation;
+  }
+
+  tryReserve(share = this.share) {
+    const maxCostUsd = Math.min(share, this.#remaining);
+    if (maxCostUsd <= 0) return undefined;
     this.#remaining -= maxCostUsd;
     let charged = maxCostUsd;
     return {

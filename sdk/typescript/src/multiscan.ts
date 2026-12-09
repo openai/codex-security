@@ -95,6 +95,7 @@ interface MultiscanReceipt extends MultiscanTask {
 }
 
 interface MultiscanHistory {
+  onlyBudgetDenials?: boolean;
   maxAttempt: number;
   scan?: MultiscanReceipt;
 }
@@ -142,6 +143,11 @@ export interface MultiscanOptions extends ScanPromptSettings {
     config: CodexSecurityConfig,
   ): Pick<CodexSecurity, "run" | "close">;
   signal?: AbortSignal;
+  onBudget?(plan: {
+    repositories: number;
+    attempts: number;
+    shareUsd: number;
+  }): void;
   onProgress?(event: {
     repository: string;
     status: "started" | "completed" | "failed";
@@ -157,6 +163,10 @@ export interface MultiscanResult {
   completed: number;
   failed: number;
   skipped: number;
+  /** Pending rows that could not start in this invocation. */
+  deferred?: number;
+  /** Rows with no prior attempts, excluded by recovery. */
+  unstarted?: number;
   resultsPath: string;
   warnings?: { repository: string; warnings: string[] }[];
   policyFailed?: boolean;
@@ -377,7 +387,10 @@ async function runCampaign(
       receipt === undefined ||
       knowledgeByMode[task.mode]?.failure !== undefined
     ) {
-      if (history === undefined && options.recoverScan !== undefined) {
+      if (
+        (!history || history.onlyBudgetDenials) &&
+        options.recoverScan !== undefined
+      ) {
         const attempts = await readdir(
           join(output, "artifacts", task.id),
         ).catch((error: NodeJS.ErrnoException) => {
@@ -470,11 +483,14 @@ async function runCampaign(
   }
   const skipped = completed + untouched;
   let failed = 0;
+  let deferred = 0;
   const summarize = (): MultiscanResult => ({
     total: tasks.length,
     completed,
     failed,
     skipped,
+    ...(deferred ? { deferred } : {}),
+    ...(untouched ? { unstarted: untouched } : {}),
     resultsPath: ledger,
     ...(warnings.length === 0 ? {} : { warnings }),
     ...(hasPolicy ? { policyFailed } : {}),
@@ -488,6 +504,15 @@ async function runCampaign(
           options.maxTotalCostUsd,
           pending.length * options.maxAttempts,
         );
+  if (pool) {
+    notify(() =>
+      options.onBudget?.({
+        repositories: pending.length,
+        attempts: pending.length * options.maxAttempts,
+        shareUsd: pool.share,
+      }),
+    );
+  }
   let next = 0;
   let receiptTail = Promise.resolve();
   const worker = async (
@@ -527,6 +552,13 @@ async function runCampaign(
       }
       for (let retry = 0; retry < options.maxAttempts; retry += 1) {
         options.signal?.throwIfAborted();
+        const reservation = pool?.tryReserve(budget.maxCostUsd);
+        if (pool && !reservation) {
+          // A denied retry still leaves a real failure from the prior attempt.
+          if (retry > 0) failed += 1;
+          else deferred += 1;
+          break;
+        }
         let attempt = maxAttempt;
         if (options.recoverScan === undefined) attempt = nextAttempt();
         else if (retry === 0) attempt = recoveryAttempt;
@@ -540,7 +572,6 @@ async function runCampaign(
         let attemptPolicyFailed: boolean | undefined;
         let cost: Readonly<ScanCost> | null = null;
         let measurement: Readonly<ScanUsageMeasurement> | null = null;
-        let reservation: ReturnType<BatchCostPool["reserve"]> | undefined;
         let savedUsage: JsonObject | undefined;
         const observers: Pick<ScanOptions, "onMeasurement" | "onTelemetry"> = {
           onMeasurement: (value) => {
@@ -558,7 +589,6 @@ async function runCampaign(
         let knowledgeBaseFailure = false;
         let checkoutOccupied = false;
         try {
-          reservation = pool?.reserve(budget.maxCostUsd);
           const maxCostUsd = reservation?.maxCostUsd ?? budget.maxCostUsd;
           await ensureOutputDirectory(artifactRoot);
           let result:
@@ -737,7 +767,6 @@ async function runCampaign(
           // Recovery retains its resumable attempt and checkout; SDK telemetry records cancellation.
           if (options.signal?.aborted && options.recoverScan !== undefined)
             options.signal.throwIfAborted();
-          if (pool && !reservation) exhaustedBudget = true;
           if (error instanceof ScanCostLimitExceededError) {
             cost = error.cost;
             reservation?.record(cost);
@@ -1257,8 +1286,26 @@ async function readReceipts(
     const receipt = saved as MultiscanReceipt;
     const id = receipt.id.toLowerCase();
     const previous = receipts.get(id);
+    const maxAttempt = Math.max(previous?.maxAttempt ?? 0, receipt.attempt);
+    // Older versions wrote failed receipts when reserve() denied dispatch.
+    // Keep the attempt number reserved without replacing the last real attempt.
+    if (
+      receipt.status === "failed" &&
+      receipt.error ===
+        "The invocation cost limit is exhausted. No further scan attempts can start." &&
+      receipt.operationId === previous?.scan?.operationId &&
+      !receipt.cost &&
+      !receipt.measurement
+    ) {
+      receipts.set(id, {
+        ...previous,
+        maxAttempt,
+        onlyBudgetDenials: !previous || previous.onlyBudgetDenials,
+      });
+      continue;
+    }
     receipts.set(id, {
-      maxAttempt: Math.max(previous?.maxAttempt ?? 0, receipt.attempt),
+      maxAttempt,
       // Pre-scan failures reserve an attempt but leave the last scan recoverable.
       scan:
         receipt.knowledgeBaseFailure || receipt.checkoutOccupied

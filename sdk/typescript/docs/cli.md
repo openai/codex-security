@@ -1765,6 +1765,17 @@ codex-security bulk-scan repositories.csv \
   --output-dir /path/outside/repositories/results --recover
 ```
 
+With `--max-total-cost`, the command shows the pending repository count and the
+budget per attempt, including retries. Each invocation divides its own budget.
+For example, recovering two failed rows with `--max-total-cost 12 --max-attempts 2`
+allocates up to $3 per attempt. Per-repository limits and overruns can reduce it.
+
+If the budget runs out before a row can start, the summary counts that row as
+`deferred`. The command exits with code 2 and writes no receipt for the denied
+attempt. A failed attempt still counts as `failed` if its retry cannot start.
+Recovery reports never-started rows as `unstarted` within `skipped`. Run again
+without `--recover` to include them.
+
 Recovery requires a matching campaign manifest. It skips completed results
 (including saved results with legacy coverage notes) and repositories never started. For each latest
 failed or interrupted attempt:
