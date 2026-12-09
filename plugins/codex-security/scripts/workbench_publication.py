@@ -346,7 +346,7 @@ def export_findings(
             "workspace": db.workspace_state(connection, scan["workspace_id"]),
         }
     try:
-        manifest, findings_document, _ = finalize_scan(
+        manifest, findings_document, coverage = finalize_scan(
             scan_dir,
             expected_coverage_mode=db.expected_coverage_mode(scan),
         )
@@ -368,8 +368,17 @@ def export_findings(
     del findings_document
     if path is None:
         raise SystemExit(f"Could not export Codex Security findings as {args.format.upper()}.")
+    saved = manifest["scan"]
+    deferred_count = (
+        len(coverage["deferred"])
+        if "coverageRef" in saved
+        else saved["review"].get("deferredCount")
+    )
+    export = {"format": args.format, "path": str(path)}
+    if deferred_count:
+        export["deferredCount"] = deferred_count
     return {
-        "export": {"format": args.format, "path": str(path)},
+        "export": export,
         "scan": db.scan_result(connection, scan),
         "workspace": db.workspace_state(connection, scan["workspace_id"]),
     }

@@ -76,6 +76,29 @@ def export_csv(state_dir, scan_id):
         return list(csv.DictReader(stream))
 
 
+def test_export_counts_deferred_items_from_separate_coverage(tmp_path: Path, workbench_api) -> None:
+    state, target, scan_id, directory = empty_target_scan(tmp_path)
+    documents = write_completed_contract(directory, scan_id, target)
+    coverage = documents["coverage"]
+    coverage["deferred"] = [
+        {"id": "first", "reason": "Review the queue."},
+        {"id": "second", "reason": "Review the worker."},
+    ]
+    (directory / "coverage.json").write_text(json.dumps(coverage))
+    with workbench_transaction(state) as connection:
+        connection.row_factory = sqlite3.Row
+        scan = workbench_api["require_scan"](connection, scan_id)
+        binding = workbench_api["workbench_completion_binding"](scan, workbench_api["now"]())
+    workbench_api["finalize_scan"](directory, completion_binding=binding)
+    scan_command(state, "complete-scan", scan_id)
+    sealed = (directory / "scan-manifest.json").read_bytes()
+    assert "coverageRef" in json.loads(sealed)["scan"]
+
+    result = scan_command(state, "export-findings", scan_id, "--format", "json")
+    assert result["export"]["deferredCount"] == 2
+    assert (directory / "scan-manifest.json").read_bytes() == sealed
+
+
 @pytest.mark.parametrize("termination", ["fail-scan", "cancel-scan"])
 def test_stopped_scan_keeps_saved_findings_and_exports(tmp_path: Path, termination: str) -> None:
     state_dir, target, scan_id, scan_dir = empty_target_scan(tmp_path)
