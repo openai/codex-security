@@ -356,14 +356,38 @@ tool calling and streaming. Verification covered profile loading and a request t
 a local Responses endpoint.
 See [Opper's Codex setup guide](https://docs.opper.ai/integrations/coding-agents/codex).
 
-### xAI Responses API through a local gateway
+### xAI Responses API
 
-Codex 0.167.0 sends collaboration and Codex Security MCP tools as `namespace`
-declarations. A direct scan against xAI can pass `--dry-run` and then fail with
-HTTP 422 on the first model request. CLIProxyAPI's xAI adapter exposes each
-namespace member to xAI as a plain function and restores the namespace when
-Codex receives a tool call. Both connections use the Responses API.
-[Direct xAI provider support](https://github.com/openai/codex-security/issues/2412)
+For streaming requests to `https://api.x.ai/v1`, the SDK starts a temporary
+adapter on `127.0.0.1`. It exposes the collaboration and Codex Security MCP
+tools as functions and replays plaintext subagent messages with their sender
+and recipient. The adapter sets `features.incremental_tools=false` so each
+request includes the current tool catalog, including when a worker resumes.
+xAI's search tool fetches live content. The adapter omits it
+when Codex requests cached-only access. [xAI Responses API](https://docs.x.ai/developers/rest-api-reference/inference/responses)
+
+The adapter uses `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY` from the scan
+environment. It cannot read OS proxy settings, so it stops before forwarding
+requests when `features.respect_system_proxy` is enabled. If you rely on system
+proxy settings, use a gateway that supports them.
+
+Set `CODEX_API_KEY` to your xAI key in the scan's environment. Run the command
+in a repository you can share with xAI. We verified a delegated Standard scan
+against a synthetic HTTPS endpoint. [Direct xAI provider issue](https://github.com/openai/codex-security/issues/2412)
+
+```bash
+codex-security scan . --auth api-key --model grok-4.7 --effort low \
+  --codex "model_provider='xai'" \
+  --codex "model_providers.xai.name='xAI'" \
+  --codex "model_providers.xai.base_url='https://api.x.ai/v1'" \
+  --codex "model_providers.xai.wire_api='responses'" \
+  --codex "model_providers.xai.env_key='CODEX_API_KEY'"
+```
+
+#### CLIProxyAPI gateway
+
+Profiles with WebSockets enabled and other endpoints, including local gateways,
+retain their native behavior. CLIProxyAPI provides its own namespace translation.
 
 Install CLIProxyAPI v8.0.59 and save this gateway config outside the scanned
 repository in a file readable only by the gateway user. Replace the placeholders
@@ -741,7 +765,8 @@ optional export fails, the scan can still complete. Use the
 
 `--post-scan-prompt-file FILE` sends the file contents as model instructions; it
 does not execute a shell script. This best-effort follow-up skips early setup
-failures, cancellation, and budget exhaustion. A bounded scan cannot run follow-up patching or validation.
+failures, cancellation, budget exhaustion, and recognized policy refusals from
+the primary local Standard turn. A bounded scan cannot run follow-up patching or validation.
 
 Completed scans exit with `0` by default. Configure `--fail-on-severity high`
 to return `1` for high or critical findings. Scope exclusions, skipped files, and follow-up notes
@@ -1306,9 +1331,9 @@ stages.
 
 `codex-security dedupe --scan SCAN_ID --json` prepares embeddings and deduplicates
 directly in local SQLite. An optional `--findings-url URL` selects an existing
-findings service instead. Local mode needs an embedding API key for missing or
-stale vectors and a model provider for fresh reviews; it does not publish to
-Cloud. See [deduplication](findings-service.md#deduplicate-a-scan) for scope,
+findings service instead. Local mode uses an [embedding provider](findings-service.md#choose-an-embedding-provider)
+for missing or stale vectors and a separate Codex provider for fresh reviews.
+It does not publish to Cloud. See [deduplication](findings-service.md#deduplicate-a-scan) for scope,
 credentials, and workflow resume behavior.
 
 For `dedupe --scan latest`, matching across worktrees or clones requires a Git
@@ -1452,7 +1477,9 @@ For filesystem and approval behavior, see the
 | `CODEX_SECURITY_LINEAR_API_KEY`                                             | Linear personal API key.                                                                                             |
 | `CODEX_SECURITY_CLOUD_BASE_URL`                                             | Cloud API root for discovery, imports, and scan publication. Defaults to `https://chatgpt.com/backend-api/aardvark`. |
 | `CODEX_SECURITY_CLOUD_WEB_URL`                                              | Cloud app URL for repository links when an alternate deployment serves its UI separately.                            |
-| `CODEX_SECURITY_EMBEDDINGS_URL`                                             | Local dedupe and findings service embeddings endpoint.                                                               |
+| `CODEX_SECURITY_EMBEDDINGS_URL`                                             | Full embeddings URL. Required for models other than `text-embedding-3-small` and `text-embedding-3-large`.           |
+| `CODEX_SECURITY_EMBEDDINGS_API_KEY`                                         | Dedicated bearer token. A custom URL with a model override never inherits OpenAI or Codex keys.                      |
+| `CODEX_SECURITY_EMBEDDINGS_MODEL`, `CODEX_SECURITY_EMBEDDINGS_DIMENSIONS`   | Custom local dedupe embedding model and its vector length. Set both together.                                        |
 | `GH_HOST`                                                                   | GitHub Enterprise host for bulk discovery.                                                                           |
 | `CODEX_SECURITY_NO_UPDATE_NOTICE`, `NO_UPDATE_NOTIFIER`                     | Disable interactive update notices.                                                                                  |
 | `CODEX_SECURITY_NPM_REGISTRY`, `npm_config_registry`, `NPM_CONFIG_REGISTRY` | Update registry, in precedence order.                                                                                |
@@ -1543,6 +1570,11 @@ directory name, so `scan .` shows the current directory's name. CI, redirected o
 summaries, and diagnostics go to stderr. Press `d` in the dashboard for details, then `a` for
 all sources, `m` for the main scan, or `1`–`9` for a worker.
 
+In plain progress output, `scan-components` marks token and cost subtotals
+as `(partial)` when some usage is missing. If there is no reading or estimate,
+the corresponding line says `unavailable`. Cost lines still require
+`--show-cost` or a cost limit.
+
 Token totals include input plus output; cache reads and writes are subsets of
 input. Missing cache-write usage makes the uncached/cache-write breakdown
 unavailable. The CLI cannot recover missing information already recorded as zero
@@ -1613,7 +1645,7 @@ the manifest's `scan.scope.limitations` record that validation was deferred.
 Reaching a configured limit with a valid finalized report returns `0` by default,
 or `1` if findings meet a configured failure threshold.
 
-When a worker turn fails with a known cybersecurity policy refusal or an
+When a worker turn fails with a known policy refusal or an
 exhausted usage limit, Deep Scan stops retries and replacements, cancels active
 siblings, and retains completed worker artifacts. A capability check can succeed
 before a later request is refused. Use `scans show SCAN_ID` to inspect the failed
@@ -1747,8 +1779,9 @@ overrides them with a path scope. `--output-dir` requires CSV input.
 
 Use `-c FILE` for shared settings; CSV mode/scope override file values.
 `--scan-prompt-file` adds shared instructions before each row's prompt.
-`--post-scan-prompt-file` runs a follow-up even after failure, but not after
-cancellation or a cost stop.
+`--post-scan-prompt-file` runs a follow-up after ordinary failures. Cancellation,
+a cost stop, or a recognized policy refusal from the primary local Standard
+turn skips the follow-up.
 
 By default, `bulk-scan` runs up to four repositories concurrently and tries each
 unfinished CSV row once per run. With `--max-attempts 2`, a row that fails
@@ -2065,11 +2098,15 @@ HTTP on `localhost`, `127.0.0.0/8`, or `::1`. An empty or invalid setting
 stops preparation before authentication or network requests. Leaving it unset
 selects production. For testing, use an isolated `CODEX_SECURITY_STATE_DIR`.
 
+For `publish scan --to cloud`, the legacy `CODEX_SECURITY_CLOUD_PUBLISH_URL`
+overrides the API root with a complete endpoint under the same HTTPS and loopback
+rules. Only the override accepts a routing query. Both settings reject embedded
+credentials and fragments before authentication.
+
 For a separately hosted Cloud UI, set `CODEX_SECURITY_CLOUD_WEB_URL` to the
 full app URL. The preview and result can then supply a repository-specific
 `cloudUrl`. With a custom API and no web URL, the CLI prints navigation
-instructions. API requests always use the API root. The older
-`CODEX_SECURITY_CLOUD_PUBLISH_URL` setting applies only to native scan publishing.
+instructions.
 
 ### Resume interrupted imports
 
@@ -2536,7 +2573,7 @@ a repository with no saved scan history separately from one with zero open findi
 From an unregistered Git subdirectory with no scan history of its own, it uses the worktree root.
 
 With an omitted ID or the literal `latest`, `scans show` selects the latest completed scan, while `scans logs`
-selects the latest scan of any status. Both prefer a scan in the current
+selects the most recently started scan of any status. Both prefer a scan in the current
 worktree when one qualifies. After a successful scan followed by a
 failed or active scan, these defaults refer to different runs. Human output
 identifies the selected run, its recorded start and finish times, and any
