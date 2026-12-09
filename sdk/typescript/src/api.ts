@@ -4607,11 +4607,15 @@ export class CodexSecurity {
           verifiedCost && verifiedCost.estimatedUsd >= failure.cost.estimatedUsd
             ? verifiedCost
             : null;
+        const complete =
+          finalCost !== null && snapshot?.measurement.coverage === "complete";
         failure = new ScanCostLimitExceededError(
           failure.maxCostUsd,
-          finalCost ?? failure.cost,
+          finalCost && !complete
+            ? { ...finalCost, coverage: "partial" }
+            : (finalCost ?? failure.cost),
           scanDir,
-          finalCost !== null && snapshot?.measurement.coverage === "complete",
+          complete,
         );
       }
       if (

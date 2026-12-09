@@ -1205,7 +1205,11 @@ for (const {
           .catch((error: unknown) => error);
         if (initialResumeUsage) {
           expect(error).toBeInstanceOf(ScanCostLimitExceededError);
-          expect(error).toBe(originalResumeSignal?.reason);
+          const interrupted = originalResumeSignal?.reason;
+          expect(interrupted).toBeInstanceOf(ScanCostLimitExceededError);
+          expect(interrupted.cost.coverage).toBe("partial");
+          const { coverage: _, ...confirmed } = interrupted.cost;
+          expect((error as ScanCostLimitExceededError).cost).toEqual(confirmed);
         } else {
           expect(error).toBeInstanceOf(ScanInterruptedError);
           expect((error as ScanInterruptedError).cause).toBe(
@@ -1240,7 +1244,10 @@ for (const {
         const { scan: published } = JSON.parse(
           await readFile(join(scanDir, "scan-manifest.json"), "utf8"),
         );
-        expect(published.review).toEqual({ excludedPaths: [] });
+        expect(published.review).toEqual({
+          excludedPaths: [],
+          deferredCount: 4,
+        });
         expect(
           published.preservedSources[originalFinalizationInput.resultPath],
         ).toMatch(/^[a-f0-9]{64}$/);

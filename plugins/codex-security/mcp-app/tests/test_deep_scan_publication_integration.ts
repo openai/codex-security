@@ -450,10 +450,11 @@ for (const claimed of [false, true]) {
     assert.ok(scan.artifacts.length);
     if (!claimed)
       assert.equal(scan.threatModel.summary, "Selected legacy model");
-    assert.deepEqual(
-      JSON.parse(completed.files["scan-manifest.json"]).scan.review,
-      JSON.parse(interrupted.files["scan-manifest.json"]).scan.review,
-    );
+    const saved = JSON.parse(interrupted.files["scan-manifest.json"]).scan;
+    assert.deepEqual(scan.review, {
+      ...saved.review,
+      deferredCount: saved.reviewState.deferred.length,
+    });
     assert.deepEqual(completed.checkpoints, interrupted.checkpoints);
     assert.equal((await store.get(run.scanId, owner)).terminalReason, "capped");
     const joined = await fixture.call(
