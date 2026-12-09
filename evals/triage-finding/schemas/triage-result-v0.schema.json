@@ -21,7 +21,7 @@
       "properties": {
         "path": {
           "type": "string",
-          "minLength": 1
+          "pattern": "\\S"
         },
         "revision": {
           "type": [
@@ -58,11 +58,11 @@
         "properties": {
           "triage_item_id": {
             "type": "string",
-            "minLength": 1
+            "pattern": "\\S"
           },
           "input_id": {
             "type": "string",
-            "minLength": 1
+            "pattern": "\\S"
           },
           "source_type": {
             "enum": [
@@ -78,7 +78,7 @@
           },
           "title": {
             "type": "string",
-            "minLength": 1
+            "pattern": "\\S"
           },
           "normalized_input": {
             "type": "object",
@@ -274,7 +274,7 @@
           },
           "recommended_next_step": {
             "type": "string",
-            "minLength": 1
+            "pattern": "\\S"
           },
           "fix_finding_handoff": {
             "type": [

@@ -31,6 +31,23 @@ test("SastBench accepts plain JSON or complete line-delimited blocks after malfo
     assert.throws(() => verdict(output), /parseable triage-finding/);
 });
 
+test("triage results require nonblank identifiers, title, repository path and next step", () => {
+  const blank = " \t\n";
+  const result = JSON.parse(json);
+  result.repository.path = blank;
+  for (const output of [
+    JSON.stringify(result),
+    answer({ ...finding, triage_item_id: blank }),
+    answer({ ...finding, title: blank }),
+    answer({ ...finding, recommended_next_step: blank }),
+  ])
+    assert.throws(() => verdict(output), /Invalid triage result/);
+  assert.throws(
+    () => parseCaseOutcome(answer({ ...finding, input_id: blank }), blank),
+    /Invalid triage result/,
+  );
+});
+
 test("a benchmark row requires exactly one matching scanner finding and a supported verdict", () => {
   assert.throws(() => verdict(answer()), /exactly one finding/);
   assert.throws(() => verdict(answer(finding, finding)), /exactly one finding/);
