@@ -7,7 +7,7 @@ import ntpath
 import sqlite3
 import sys
 from argparse import Namespace
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -17,6 +17,16 @@ from test_workbench_scan_history_queries import NOW, add_occurrence, add_scan, l
 from workbench_test_support import stable_target_id
 
 SCAN_IDS = [f"00000000-0000-4000-8000-{index:012d}" for index in range(3)]
+
+
+@contextmanager
+def wal_history(source, tmp_path):
+    path = tmp_path / "history.sqlite"
+    with closing(sqlite3.connect(path)) as reader, closing(sqlite3.connect(path)) as writer:
+        source.backup(reader)
+        reader.row_factory = sqlite3.Row
+        reader.execute("PRAGMA journal_mode = WAL")
+        yield reader, writer
 
 
 def query_args(**values):
@@ -459,13 +469,9 @@ def test_scan_page_and_total_share_a_snapshot_during_rename(
     workbench_api, indexed_collections, tmp_path
 ):
     source, _ = indexed_collections
-    path = tmp_path / "history.sqlite"
     history = workbench_api["scan_history"]
     args = query_args(query="new scan title", limit=1)
-    with closing(sqlite3.connect(path)) as reader, closing(sqlite3.connect(path)) as writer:
-        source.backup(reader)
-        reader.row_factory = sqlite3.Row
-        reader.execute("PRAGMA journal_mode = WAL")
+    with wal_history(source, tmp_path) as (reader, writer):
 
         def rename_before_page(sql):
             if "ORDER BY" in sql:
@@ -611,11 +617,7 @@ def test_repository_index_keeps_one_scan_cohort(
     query = workbench_api["native_indexes"].list_repositories
     with source:
         source.execute("DELETE FROM scans WHERE id = ?", (SCAN_IDS[1],))
-    database = tmp_path / "history.sqlite"
-    with closing(sqlite3.connect(database)) as reader, closing(sqlite3.connect(database)) as writer:
-        source.backup(reader)
-        reader.row_factory = sqlite3.Row
-        reader.execute("PRAGMA journal_mode=WAL")
+    with wal_history(source, tmp_path) as (reader, writer):
         before = query(reader)
         if in_transaction:
             reader.execute("BEGIN")
@@ -710,6 +712,39 @@ def test_sorted_index_pages_and_exact_scan_lookup(workbench_api, indexed_collect
         assert result["total"] == 1 and result["scans"][0]["scanId"] == SCAN_IDS[2]
     result = scans(db, query_args(scan_id=SCAN_IDS[2], target_id=stable_target_id(targets[0])))
     assert result["total"] == 0 and result["scans"] == []
+
+
+def test_finding_page_and_total_share_triage_snapshot(
+    workbench_api, indexed_collections, tmp_path, monkeypatch
+):
+    source, _ = indexed_collections
+    with wal_history(source, tmp_path) as (reader, writer):
+        with writer:
+            writer.execute(
+                "INSERT INTO finding_triage (occurrence_id,status,close_reason,updated_at) "
+                "VALUES ('occurrence-0','closed','false_positive',?)",
+                (NOW,),
+            )
+
+        history = workbench_api["scan_history"]
+        read_rows = history.finding_occurrence_rows
+
+        def reopen_after_read(*args, **kwargs):
+            rows = read_rows(*args, **kwargs)
+            with writer:
+                writer.execute("DELETE FROM finding_triage WHERE occurrence_id = 'occurrence-0'")
+            return rows
+
+        args = query_args(scan_id=SCAN_IDS[0], status="open")
+        query = workbench_api["list_findings"]
+        with monkeypatch.context() as patch:
+            patch.setattr(history, "finding_occurrence_rows", reopen_after_read)
+            page = query(reader, args)["findingsPage"]
+        assert page["findings"] == []
+        assert page["nextOffset"] is None
+        assert page["total"] == 0
+        assert not reader.in_transaction
+        assert query(reader, args)["findingsPage"]["total"] == 1
 
 
 def test_occurrence_severity_sort_precedes_paging(workbench_api, indexed_collections):
