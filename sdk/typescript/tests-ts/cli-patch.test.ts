@@ -1937,6 +1937,8 @@ describe("scan and patch workflow", () => {
                 directory,
                 "--status",
                 "complete",
+                "--limit",
+                "1",
               ]);
               return { scans: [{ scanId: "scan-complete" }] };
             case "get-scan":
