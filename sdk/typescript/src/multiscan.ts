@@ -120,6 +120,7 @@ export interface MultiscanOptions extends ScanPromptSettings {
     prompts: ScanPromptSettings &
       Pick<ScanOptions, "onMeasurement" | "onTelemetry" | "onWarning"> & {
         maxTotalCostShareUsd?: number;
+        onResume(maxCostUsd: number | undefined): void;
         knowledgeBaseSnapshot?: KnowledgeBaseSnapshot;
         /** @internal Preserve correlation when the resumed SDK has no saved binding. */
         telemetryContext?: { operationId: string; parentAttemptId?: string };
@@ -570,6 +571,13 @@ async function runCampaign(
           reservation = pool?.reserve(budget.maxCostUsd);
           const maxCostUsd = reservation?.maxCostUsd ?? budget.maxCostUsd;
           await ensureOutputDirectory(artifactRoot);
+          const notifyStarted = (limit: number | undefined) =>
+            notifyProgress(options, {
+              repository: task.id,
+              attempt,
+              status: "started",
+              maxCostUsd: limit,
+            });
           let result:
             | (Pick<ScanResult, "manifest" | "cost" | "findings"> &
                 Partial<Pick<ScanResult, "threatModelPath">> & {
@@ -600,18 +608,13 @@ async function runCampaign(
               );
               if (retained !== undefined) protectedRoot = retainedCheckout;
               attemptedResume = true;
-              notifyProgress(options, {
-                repository: task.id,
-                attempt,
-                status: "started",
-                maxCostUsd,
-              });
               if (knowledge?.failure !== undefined) {
                 knowledgeBaseFailure = true;
                 throw knowledge.failure.error;
               }
               result = await options.recoverScan(scanDir, {
                 ...options,
+                onResume: notifyStarted,
                 ...(options.maxTotalCostUsd === undefined
                   ? {}
                   : { maxTotalCostShareUsd: maxCostUsd }),
@@ -628,12 +631,7 @@ async function runCampaign(
           if (result === undefined) {
             if (options.recoverScan !== undefined) attempt = nextAttempt();
             scanDir = join(artifactRoot, `attempt-${attempt}`);
-            notifyProgress(options, {
-              repository: task.id,
-              attempt,
-              status: "started",
-              maxCostUsd,
-            });
+            notifyStarted(maxCostUsd);
             if (options.recoverScan === undefined)
               await validateOutputDir(scanDir);
             if (knowledge?.failure !== undefined) {

@@ -1793,7 +1793,8 @@ failed or interrupted attempt:
 
 - A sealed scan is recorded in `results.jsonl` without scanning again.
 - An eligible running Deep Scan resumes its original session, keeping its ID,
-  workers, artifacts, settings, and accumulated cost.
+  workers, artifacts, settings, and accumulated cost. The start message shows
+  the effective limit after applying both the saved limit and the new budget share.
 - An unavailable, failed, or canceled scan starts a new attempt at the pinned
   revision, preserving old artifacts and checkouts.
 
