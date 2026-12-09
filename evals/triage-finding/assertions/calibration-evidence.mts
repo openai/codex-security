@@ -1,6 +1,16 @@
 import type { AssertionContext } from "../types.ts";
 import { outputText, parseExpected } from "./output.mts";
 
+function citesPath(text: string, path: string) {
+  const literal = path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  // Allow checkout prefixes, line references and sentence punctuation.
+  // A longer filename or directory with the same stem is a different path.
+  return new RegExp(
+    `(?<![\\p{L}\\p{N}_.-])${literal}(?![\\p{L}\\p{N}_/+-]|\\.[\\p{L}\\p{N}_-])`,
+    "iu",
+  ).test(text);
+}
+
 export default (output: unknown, context: AssertionContext) => {
   const expectedTerms = parseExpected(
     context.vars.expected_evidence_terms,
@@ -14,10 +24,8 @@ export default (output: unknown, context: AssertionContext) => {
     };
   }
 
-  const normalizedOutput = outputText(output).toLowerCase();
-  const missingTerms = expectedTerms.filter(
-    (term) => !normalizedOutput.includes(term.toLowerCase()),
-  );
+  const text = outputText(output);
+  const missingTerms = expectedTerms.filter((term) => !citesPath(text, term));
 
   return {
     pass: missingTerms.length === 0,

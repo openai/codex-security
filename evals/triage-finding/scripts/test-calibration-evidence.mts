@@ -12,3 +12,19 @@ assert.match(partial.reason, /src\/Guard.ts/);
 const full = grade("Checked src/parser.ts and src/guard.ts", context);
 assert.equal(full.pass, true);
 assert.equal(full.score, 1);
+
+const otherFiles = grade("src/parser.tsx and src/guard.ts.bak", context);
+assert.equal(otherFiles.pass, false);
+assert.equal(otherFiles.score, 0);
+assert.equal(
+  grade("old-src/parser.ts and src/Guard.ts/test", context).score,
+  0,
+);
+assert.equal(grade("src/parserXts and src/guard.ts", context).score, 0.5);
+
+const cited = grade(
+  "See [parser](./src/parser.ts#L7) and `/checkout/src/Guard.ts:42`.",
+  context,
+);
+assert.equal(cited.pass, true);
+assert.equal(grade("src/parser.tsx, then src/parser.ts.", context).score, 0.5);
