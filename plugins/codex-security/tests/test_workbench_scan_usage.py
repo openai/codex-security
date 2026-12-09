@@ -1739,50 +1739,6 @@ def test_failed_scan_reconciles_runtime_subtotals_without_double_counting(scan) 
     assert reconciled["usage"]["coverage"] == "complete"
     assert "cost_estimate_covers_earlier_usage" not in reconciled["usage"].get("warnings", [])
 
-    # A delayed copy of the original receipt can arrive after the price refresh.
-    replay = scan.fail("--cost-json", json.dumps({"usage": runtime, "cost": cost}))["scan"]
-    assert replay["cost"] == refreshed_cost
-    assert replay["usage"]["totalTokens"] == 58
-    assert replay["usage"]["coverage"] == "complete"
-    assert "cost_estimate_covers_earlier_usage" not in replay["usage"].get("warnings", [])
-    assert replay["failureMessage"] == failed["failureMessage"]
-
-    corrected = {**refreshed_cost, "estimatedUsd": 0.009}
-    assert scan.fail("--cost-json", json.dumps(corrected))["scan"]["cost"] == corrected
-
-
-def test_replayed_estimate_keeps_the_price_for_the_corrected_cache_breakdown(scan) -> None:
-    def receipt(second: int, cached: int, usd: float) -> str:
-        usage = {
-            "coverage": "complete",
-            "source": "codex_runtime",
-            "threadCount": 1,
-            "observedAt": (START + timedelta(seconds=second)).isoformat(),
-            **_counts(40, cached, 5),
-        }
-        cost = scan_cost("fixture-model", input_tokens=40, cached=cached, output_tokens=5, usd=usd)
-        return json.dumps({"usage": usage, "cost": cost})
-
-    original = receipt(1, 0, 0.01)
-    scan.fail("--cost-json", original)
-    scan.fail("--cost-json", receipt(2, 12, 0.009))
-    replay = scan.fail("--cost-json", original)["scan"]
-    assert replay["usage"]["cachedInputTokens"] == 12
-    assert replay["cost"]["cachedInputTokens"] == 12
-    assert replay["cost"]["estimatedUsd"] == 0.009
-
-
-def test_price_refresh_sees_cache_updates_in_the_same_retry(scan) -> None:
-    path = scan.write_parent_rollout([_token_event(scan.started_at, 40, 5, cached_input_tokens=0)])
-    original = scan_cost("fixture-model", input_tokens=40, output_tokens=5, usd=0.01)
-    scan.fail("--cost-json", json.dumps(original))
-
-    _append(path, _token_event(scan.started_at, 40, 5, cached_input_tokens=10))
-    corrected = {**original, "cachedInputTokens": 10, "estimatedUsd": 0.008}
-    refreshed = scan.fail("--cost-json", json.dumps(corrected))["scan"]
-    assert refreshed["usage"]["cachedInputTokens"] == 10
-    assert refreshed["cost"] == corrected
-
 
 def test_scan_accounting_failure_does_not_replace_stopped_outcome(
     scan, workbench_api, monkeypatch: pytest.MonkeyPatch, capsys
@@ -2624,25 +2580,3 @@ def test_empty_later_worker_turn_does_not_mask_an_earlier_receipt(scan):
     assert usage["warnings"] == ["token_record_missing"]
     assert usage["totalTokens"] == 40
     assert usage["byRole"]["workers"]["totalTokens"] == 25
-
-
-@pytest.mark.parametrize("native_worker", [True, False])
-def test_replayed_worker_subtotal_preserves_known_cache_writes(deep, native_worker):
-    deep.write_parent_rollout([_token_event(deep.started_at, 0)])
-    for attempt, writes in enumerate((12, 0), start=1):
-        deep.receipt(
-            "worker",
-            {**_tokens(150, writes=writes), "cache_write_input_tokens_reported": False},
-            attempt=attempt,
-            delay=attempt,
-        )
-    if native_worker:
-        event = _token_event(deep.started_at, 150, writes=None)
-        deep.write_rollout("worker", [event], parent="scan-parent")
-
-    usage = deep.fail()["scan"]["usage"]
-    assert usage["totalTokens"] == 150
-    assert usage["cacheWriteInputTokens"] == 12
-    assert usage["cacheWriteInputTokensReported"] is False
-    assert usage["byRole"]["workers"]["cacheWriteInputTokens"] == 12
-    assert usage["coverage"] == ("complete" if native_worker else "partial")

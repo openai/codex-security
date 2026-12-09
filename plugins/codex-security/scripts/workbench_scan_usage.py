@@ -120,10 +120,9 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     latest_coverage: dict[str, Any] | None = None
     rate_limits: dict[str, dict[str, Any]] = {}
     readings = []
-    estimates = []
     for observation in observations:
         if isinstance(observation.get("cost"), dict):
-            estimates.append(observation["cost"])
+            merged["cost"] = observation["cost"]
         usage = observation.get("usage")
         if not isinstance(usage, dict):
             continue
@@ -138,11 +137,7 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     usage = _best_usage(readings) if readings else None
     if usage is not None:
         merged["usage"] = usage
-    # Prefer the fullest estimate, then the one matching the retained token breakdown.
-    # Read newest first so an equally applicable price correction wins the tie.
-    cost = max(reversed(estimates), key=lambda item: _cost_quality(item, usage), default=None)
-    if cost is not None:
-        merged["cost"] = cost
+    cost = merged.get("cost")
     if usage is not None and latest_coverage is not None and latest_coverage is not usage:
         usage = {**usage}
         for field in (
@@ -239,18 +234,8 @@ def _merge_usage_coverage(previous: dict[str, Any], observed: dict[str, Any]) ->
     return merged
 
 
-def _cost_quality(cost: Mapping[str, Any], usage: Mapping[str, Any] | None) -> tuple[int, bool]:
-    fields = ("inputTokens", "outputTokens", "cachedInputTokens", "cacheWriteInputTokens")
-    matches = usage is not None and all(usage.get(field) == cost[field] for field in fields)
-    return cost["inputTokens"] + cost["outputTokens"], matches
-
-
-def _token_quality(usage: Mapping[str, Any]) -> tuple[int, bool, int]:
-    reported = usage.get("cacheWriteInputTokensReported") is not False
-    # Partial counts are lower bounds. At the same cumulative total, keep the
-    # strongest bound but let newer fully reported counts correct older ones.
-    known_writes = 0 if reported else usage["cacheWriteInputTokens"]
-    return usage.get("totalTokens", -1), reported, known_writes
+def _token_quality(usage: Mapping[str, Any]) -> tuple[int, bool]:
+    return usage.get("totalTokens", -1), usage.get("cacheWriteInputTokensReported") is not False
 
 
 def _best_usage(readings: list[dict[str, Any]]) -> dict[str, Any]:
@@ -268,7 +253,7 @@ def _best_usage(readings: list[dict[str, Any]]) -> dict[str, Any]:
 
 def _usage_quality(
     usage: Mapping[str, Any], *, observed_at: datetime | None = None
-) -> tuple[int, bool, int, datetime]:
+) -> tuple[int, bool, datetime]:
     return (
         *_token_quality(usage),
         observed_at
