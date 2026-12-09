@@ -1567,7 +1567,9 @@ estimate. Models without known prices have no estimate.
 JSON, history, and bulk receipts include `cost.estimatedUsdRange` (`min`, `max`,
 and `context: "unknown"`). A null maximum means no upper estimate is available.
 `cost.pricing` records source, verification date, tier, and rates. Older results
-keep their legacy estimates. `cost.estimatedUsd` is the short-context baseline
+keep their legacy estimates. When a component total combines legacy estimates
+and ranges, it shows the sum of the baselines and marks the upper estimate
+unavailable. `cost.estimatedUsd` is the short-context baseline
 used for spending limits; use the range for reporting. Missing cache-write usage
 is recorded by `cacheWriteInputTokensReported: false`.
 

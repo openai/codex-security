@@ -258,8 +258,17 @@ export function formatScanCost(cost: Readonly<ScanCost>): string {
 }
 
 export function formatScanCosts(costs: readonly Readonly<ScanCost>[]): string {
+  const cacheWrites = costs.some(
+    (cost) => cost.cacheWriteInputTokensReported === false,
+  )
+    ? ", cache writes unknown"
+    : "";
   if (costs.some((cost) => cost.estimatedUsdRange === undefined)) {
-    return `${formatUsd(costs.reduce((sum, cost) => sum + cost.estimatedUsd, 0))} (legacy estimate, context unknown)`;
+    const baseline = costs.reduce((sum, cost) => sum + cost.estimatedUsd, 0);
+    const label = costs.some((cost) => cost.estimatedUsdRange !== undefined)
+      ? "includes legacy estimate, upper estimate unavailable"
+      : "legacy estimate, context unknown";
+    return `${formatUsd(baseline)} (${label}${cacheWrites})`;
   }
   const minimum = costs.reduce(
     (sum, cost) => sum + cost.estimatedUsdRange!.min,
@@ -268,11 +277,6 @@ export function formatScanCosts(costs: readonly Readonly<ScanCost>[]): string {
   const maximum = costs.some((cost) => cost.estimatedUsdRange!.max === null)
     ? null
     : costs.reduce((sum, cost) => sum + cost.estimatedUsdRange!.max!, 0);
-  const cacheWrites = costs.some(
-    (cost) => cost.cacheWriteInputTokensReported === false,
-  )
-    ? ", cache writes unknown"
-    : "";
   if (maximum === null) {
     return `at least ${formatUsd(minimum)} (standard, upper estimate unavailable${cacheWrites})`;
   }
