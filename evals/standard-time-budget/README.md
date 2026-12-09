@@ -194,10 +194,10 @@ A different CWE, another equivalent source location, or missing roles in both
 the location and its evidence can leave a valid finding unmatched. Adjudicate
 these reports before counting discovery misses. Duplicates do not increase recall.
 Safe-control overlaps, unmatched findings, and citation errors are separate
-signals; overlaps and unmatched findings require adjudication, not automatic
-false-positive labels. Free-text location roles can flag benign context
-citations. Preserve raw scores and record adjudication separately: source
-matching is a heuristic, not independent exploit validation.
+signals. Review all three before labeling false positives. A finding can support
+one case and lack evidence for another. Free-text location roles can flag
+benign context citations. Preserve raw scores and record adjudication separately.
+Source matching is a heuristic, not independent exploit validation.
 
 Each attempt records the latest cumulative `usage`, including delegated workers,
 even when completion or grading fails. Complete measurements expose token counts
@@ -242,7 +242,13 @@ Use [summarizeDelivery](delivery.mts) offline after blinded adjudication. Keep
 the automatic scores intact. Freeze the case list, deadline and acceptance
 criteria before looking at results. Match revision, scope, runtime, cache and
 load within each pair and retain every planned pair, including empty scans.
-The evaluator expects the caller to verify the pairings and completeness.
+For a scheduled trial, call `summarizePlannedDelivery(schedule.pilot, pairs, deadlineMs)`
+or pass `schedule.final` for the held-out phase. Supply the saved phase before
+filtering out failures. The scorer checks that every pair ID has both scheduled
+arms and one result for the same repository and revision, in any order. Record
+a failed arm with its attempt costs, null completion and any verified deliveries.
+Callers still verify the case list, settings and retries. For unscheduled data,
+check completeness manually before calling `summarizeDelivery`.
 
 For example, run this from the repository root with Node 22. A failed candidate
 still gets credit for one verified result. Its second attempt has unknown cost.
