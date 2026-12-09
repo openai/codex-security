@@ -34,6 +34,7 @@ import {
   type ComponentPlanningOptions,
 } from "../src/component-plan.js";
 import {
+  resumeComponentMatching,
   runComponentScans,
   type ComponentScanEvent,
   type ComponentScanOptions,
@@ -425,6 +426,55 @@ test.each([
     expect(matchFindings).not.toHaveBeenCalled();
   },
 );
+
+test("resumes skipped matching from saved findings without repeating scans", async () => {
+  const paths = await fixture();
+  const run = mock(completed);
+  const summary = await scan(paths, {
+    maxTotalCostUsd: 9,
+    createSecurity: client(run),
+    matchFindings: rejecting("unmetered call"),
+  });
+  const saved = await json(summary.findingsPath!);
+  const { repository } = paths;
+  const retry = () =>
+    resumeComponentMatching(saved, {
+      repository,
+      matchFindings: rejecting("unavailable"),
+    });
+  await expect(retry()).rejects.toThrow("unavailable");
+  const result = await resumeComponentMatching(saved, {
+    repository,
+    matchFindings: matcher(({ after }, options) => {
+      expect(options.componentRepository).toBe(repository);
+      return after[0]!.occurrenceId === "apps/web"
+        ? { matches: [match(["apps/api"], ["apps/web"])], uncertain: [] }
+        : { matches: [], uncertain: [uncertain("apps/api", "shared")] };
+    }),
+  });
+  expect(groups(result)).toEqual([["apps/api", "apps/web"], ["shared"]]);
+  expect(result.uncertain).toHaveLength(1);
+  expect(run).toHaveBeenCalledTimes(3);
+  expect(saved).toEqual(await json(summary.findingsPath!));
+});
+
+test("rejects already matched or inconsistent component results before matching", async () => {
+  const paths = await fixture();
+  const summary = await scan(paths, { maxTotalCostUsd: 9 });
+  const saved = await json(summary.findingsPath!);
+  const matchFindings = mock(rejecting("unexpected model call"));
+  const resume = () =>
+    resumeComponentMatching(saved, {
+      repository: paths.repository,
+      matchFindings,
+    });
+  saved.findings.push(saved.findings[0]);
+  await expect(resume()).rejects.toThrow("distinct source");
+  saved.findings.pop();
+  saved.deduplication.status = "completed";
+  await expect(resume()).rejects.toThrow("skipped matching");
+  expect(matchFindings).not.toHaveBeenCalled();
+});
 
 test("rejects unmetered planning and post-scan prompts under a total limit", async () => {
   const paths = await fixture();

@@ -167,19 +167,10 @@ export async function runComponentScans(
         );
   const budget = batchScanBudget(pool?.share, options.scanOptions ?? {});
   const auth = options.scanOptions?.auth;
-  let environment = options.environment;
-  if (
-    (!options.planOnly || options.auto) &&
-    auth !== undefined &&
-    auth !== "auto"
-  ) {
-    const source = environment ?? process.env;
-    const configuration = await mergedCodexConfig(
-      options.config ?? {},
-      scanCodexHome(source),
-    );
-    environment = scanHelperEnvironment(source, auth, configuration);
-  }
+  const environment =
+    options.planOnly && !options.auto
+      ? options.environment
+      : await matchingEnvironment(options);
   const repository = await normalizeRepository(
     options.repository,
     options.signal,
@@ -438,7 +429,7 @@ async function deduplicateFindings(
     const findings = results.get(receipt.id)?.findings.findings ?? [];
     return findings.length ? [{ receipt, findings }] : [];
   });
-  let findings: CombinedFinding[] = scans.flatMap(({ receipt, findings }) =>
+  const findings: CombinedFinding[] = scans.flatMap(({ receipt, findings }) =>
     findings.map((finding) => ({
       finding,
       sources: [
@@ -451,17 +442,115 @@ async function deduplicateFindings(
       ],
     })),
   );
+  if (scans.length > 1 && options.maxTotalCostUsd !== undefined)
+    return { matches: [], uncertain: [], findings, skipped: true };
+  return matchComponents(
+    findings,
+    scans.map(({ receipt, findings }) => ({ id: receipt.id, findings })),
+    options,
+  );
+}
+
+type MatchingOptions = Pick<
+  ComponentScanOptions,
+  | "repository"
+  | "config"
+  | "environment"
+  | "signal"
+  | "onWarning"
+  | "onDeduplicationStarted"
+> & {
+  /** @internal */
+  matchFindings?: typeof matchScanFindingsInternal;
+  /** @internal */
+  surface?: CodexSecuritySurface;
+  scanOptions?: Pick<ScanOptions, "auth" | "cyberAccessProgram">;
+};
+
+/** Match a skipped component findings document in memory, outside the scan budget. */
+export async function resumeComponentMatching(
+  saved: {
+    documentType: string;
+    schemaVersion: string;
+    findings: CombinedFinding[];
+    deduplication: ComponentDeduplicationSummary;
+  },
+  options: MatchingOptions,
+): Promise<ScanComparisonResult & { findings: CombinedFinding[] }> {
+  options.signal?.throwIfAborted();
+  if (
+    saved.documentType !== "codex-security.component-findings" ||
+    saved.schemaVersion !== "1.0" ||
+    saved.deduplication?.status !== "skipped" ||
+    !Array.isArray(saved.findings)
+  )
+    throw new Error(
+      "Expected findings.json from a component scan that skipped matching.",
+    );
+  const components = new Map<string, Finding[]>();
+  const seen = new Set<string>();
+  for (const { finding, sources } of saved.findings) {
+    const source = sources[0];
+    if (
+      sources.length !== 1 ||
+      !source?.componentId ||
+      !finding.occurrenceId ||
+      source.occurrenceId !== finding.occurrenceId ||
+      seen.has(source.occurrenceId)
+    )
+      throw new Error("Expected one distinct source per unmatched finding.");
+    seen.add(source.occurrenceId);
+    const findings = components.get(source.componentId) ?? [];
+    findings.push(finding);
+    components.set(source.componentId, findings);
+  }
+  const repository = await normalizeRepository(
+    options.repository,
+    options.signal,
+  );
+  const environment = await matchingEnvironment(options);
+  const result = await matchComponents(
+    saved.findings,
+    Array.from(components, ([id, findings]) => ({ id, findings })),
+    {
+      ...options,
+      repository,
+      environment,
+    },
+  );
+  options.signal?.throwIfAborted();
+  if (result.error !== undefined) throw new Error(result.error);
+  return result;
+}
+
+async function matchingEnvironment(options: MatchingOptions) {
+  const auth = options.scanOptions?.auth;
+  let environment = options.environment;
+  if (auth !== undefined && auth !== "auto") {
+    const source = environment ?? process.env;
+    const configuration = await mergedCodexConfig(
+      options.config ?? {},
+      scanCodexHome(source),
+    );
+    environment = scanHelperEnvironment(source, auth, configuration);
+  }
+  return environment;
+}
+
+async function matchComponents(
+  findings: CombinedFinding[],
+  scans: { id: string; findings: Finding[] }[],
+  options: MatchingOptions,
+) {
   const matching: ScanComparisonResult = { matches: [], uncertain: [] };
   const [first, ...remaining] = scans;
-  if (remaining.length && options.maxTotalCostUsd !== undefined)
-    return { ...matching, findings, skipped: true };
   const componentFindings = ({
-    receipt,
+    id,
     findings,
   }: (typeof scans)[number]): Finding[] =>
     findings.map((finding) => ({
       ...finding,
-      findingId: `${receipt.id}:${finding.findingId}`,
+      findingId: `${id}:${finding.findingId}`,
     }));
   const previous = first === undefined ? [] : componentFindings(first);
   let error: string | undefined;
@@ -574,7 +663,7 @@ function renderReport(
     ...(summary.deduplication?.status === "skipped"
       ? [
           "",
-          "Cross-component matching skipped under the total cost limit. Findings are listed separately.",
+          "Cross-component matching skipped under the total cost limit. Findings are listed separately. To match them later at additional cost, use resumeComponentMatching() in the SDK with the saved findings.json.",
         ]
       : []),
     ...(summary.deduplication?.status === "failed"
