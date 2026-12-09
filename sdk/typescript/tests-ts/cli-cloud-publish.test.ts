@@ -529,13 +529,21 @@ describe("publish scan to Cloud", () => {
     },
   );
 
-  test.each(["accepted", "lost receipt"])(
-    "does not resend a copied report in the same batch after %s",
+  test.each(["accepted", "lost receipt", "reordered manifest"])(
+    "does not resend a copied report in the same batch (%s)",
     async (outcome) => {
       const { scans, deps, run, root } = await signedIn();
       const [first, other] = scans;
       const copy = join(root, "copy");
       await cp(first!.scanDir, copy, { recursive: true });
+      if (outcome === "reordered manifest") {
+        const path = join(copy, "scan-manifest.json");
+        const manifest = JSON.parse(await readFile(path, "utf8"));
+        manifest.scan = Object.fromEntries(
+          Object.entries(manifest.scan).reverse(),
+        );
+        await writeFile(path, JSON.stringify(manifest));
+      }
       const attempts: string[] = [];
       deps.cloudFetch = async (_, request) => {
         attempts.push(JSON.parse(String(request.body)).scan.id);
@@ -553,11 +561,11 @@ describe("publish scan to Cloud", () => {
       expect(code).toBe(2);
       const { results, failed, notAttempted } = JSON.parse(stdout);
       expect(results).toMatchObject(
-        outcome === "accepted"
-          ? [{ scanDir: first!.scanDir }, { scanDir: other!.scanDir }]
-          : [{ scanDir: other!.scanDir }],
+        outcome === "lost receipt"
+          ? [{ scanDir: other!.scanDir }]
+          : [{ scanDir: first!.scanDir }, { scanDir: other!.scanDir }],
       );
-      expect(failed).toHaveLength(outcome === "accepted" ? 1 : 2);
+      expect(failed).toHaveLength(outcome === "lost receipt" ? 2 : 1);
       expect(failed.at(-1)).toMatchObject({
         scanDir: copy,
         error: expect.stringContaining(first!.scanId),

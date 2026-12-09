@@ -25,6 +25,7 @@ import {
   withCredentialHomeLock,
   expandHome,
 } from "./runtime.js";
+import { canonicalJson } from "./record.js";
 import { VERSION } from "./version.js";
 import { cloudBaseUrl } from "./cloud-endpoint.js";
 const CHATGPT_LOGIN_REQUIRED =
@@ -179,16 +180,16 @@ async function publishCloudPayload(
     environment,
     dependencies.signal,
   );
-  const body = JSON.stringify({
+  const payload = {
     schemaVersion: "1.0",
     // The v1 publication endpoint includes this legacy member in its payload identity.
     scan: { ...scan, sealedAt: scan.completedAt },
     findings,
-  });
+  };
   // Different directories can contain copies of the same sealed report.
   // A lost response is still an attempt, so record it before sending.
   if (dependencies.attemptedPayloads) {
-    const digest = sha256(body);
+    const digest = sha256(canonicalJson(payload));
     if (dependencies.attemptedPayloads.has(digest)) {
       throw new CodexSecurityError(
         `Skipped a duplicate upload for scan ${scan.id}. Check the earlier attempt in this batch before retrying.`,
@@ -210,7 +211,7 @@ async function publishCloudPayload(
         "Content-Type": "application/json",
         Accept: "application/json",
       },
-      body,
+      body: JSON.stringify(payload),
       redirect: "error",
       signal,
     });
