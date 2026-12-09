@@ -327,6 +327,20 @@ scans of an easier revision. Failed scans still count and receive credit for
 verified partial results. The overall, critical and high estimates each show
 how many revisions had matching known cases. An estimate is null if none did.
 
+### Check how repeated scans affect costs
+
+Compare total spend with `equalRevisionCost` in the same result. Each pair
+includes all attempts, even when the scan failed. Average within each
+repository and revision first, then give those averages equal weight.
+`changeFraction` is the difference between the two means divided by the
+baseline mean. For example, −0.2 means the candidate cost 20% less.
+
+Each entry in `omissions` shows the number of pairs removed and the change
+after leaving out that revision. Check for a reversal in sign. An unknown
+attempt cost makes that arm's mean unknown in comparisons that include it.
+Relative change is null for missing costs, a zero baseline or no remaining
+revisions. These comparisons do not measure recall or predict hourly spend.
+
 ### Interpret delivery and recall
 
 - Measure visibility to an authorized reviewer and completion from each arm's

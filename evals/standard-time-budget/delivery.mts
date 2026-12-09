@@ -162,6 +162,56 @@ function summarizeArm(
   };
 }
 
+type Costs = { baseline: number | null; candidate: number | null };
+
+function addCosts(a: Costs, b: Costs): Costs {
+  function add(x: number | null, y: number | null) {
+    return x === null || y === null ? null : x + y;
+  }
+  return {
+    baseline: add(a.baseline, b.baseline),
+    candidate: add(a.candidate, b.candidate),
+  };
+}
+
+function change({ baseline, candidate }: Costs) {
+  return baseline && candidate !== null
+    ? (candidate - baseline) / baseline
+    : null;
+}
+
+function equalRevisionCost(
+  revisions: {
+    repository: string;
+    revision: string;
+    pairs: number;
+    costs: Costs;
+  }[],
+) {
+  // Sum both sides of each omission so one unknown price only affects
+  // comparisons that include it. This also avoids subtracting large outliers.
+  const zero = { baseline: 0, candidate: 0 };
+  const suffix: Costs[] = [];
+  let total: Costs = zero;
+  for (let i = revisions.length - 1; i >= 0; i--) {
+    suffix[i] = total;
+    total = addCosts(revisions[i].costs, total);
+  }
+  let prefix: Costs = zero;
+  return {
+    baselineMeanUsd:
+      total.baseline === null ? null : total.baseline / revisions.length,
+    candidateMeanUsd:
+      total.candidate === null ? null : total.candidate / revisions.length,
+    changeFraction: change(total),
+    omissions: revisions.map(({ costs, ...revision }, i) => {
+      const changeWithoutRevision = change(addCosts(prefix, suffix[i]));
+      prefix = addCosts(prefix, costs);
+      return { ...revision, changeWithoutRevision };
+    }),
+  };
+}
+
 /** Score paired, adjudicated results independently of the automatic grader. */
 export function summarizeDelivery(pairs: DeliveryPair[], deadlineMs: number) {
   measurement(deadlineMs);
@@ -183,7 +233,23 @@ export function summarizeDelivery(pairs: DeliveryPair[], deadlineMs: number) {
     Map.groupBy(scores, ({ pair }) =>
       JSON.stringify([pair.repository, pair.revision]),
     ).values(),
-    summarize,
+    (group) => {
+      const { repository, revision } = group[0].pair;
+      return { repository, revision, ...summarize(group) };
+    },
+  );
+  const revisions = groups.map(
+    ({ repository, revision, pairs, baseline, candidate }) => ({
+      repository,
+      revision,
+      pairs,
+      costs: {
+        baseline: baseline.missingCosts ? null : baseline.knownCostUsd / pairs,
+        candidate: candidate.missingCosts
+          ? null
+          : candidate.knownCostUsd / pairs,
+      },
+    }),
   );
   function averageRevisions(
     rate: (
@@ -212,6 +278,7 @@ export function summarizeDelivery(pairs: DeliveryPair[], deadlineMs: number) {
   return {
     deadlineMs,
     ...summarize(scores),
+    equalRevisionCost: equalRevisionCost(revisions),
     equalRevisionRecall: {
       overall: averageRevisions((arm) => arm.overall.recall),
       critical: averageRevisions((arm) => arm.critical.recall),
