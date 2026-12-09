@@ -178,13 +178,17 @@ second,${source.path},${source.revision}
         "The invocation cost limit is exhausted. No further scan attempts can start.",
     };
     await writeFile(resultsPath, JSON.stringify(legacy) + "\n");
-    await rm(join(paths.output, "artifacts", "queued"), { recursive: true });
+    const artifactRoot = join(paths.output, "artifacts", "queued");
+    await rm(artifactRoot, { recursive: true });
     expect(
       await runMultiscan({ ...configured, recoverScan: async () => undefined }),
     ).toMatchObject({
       unstarted: 1,
       skipped: 1,
       completed: 0,
+    });
+    await expect(access(artifactRoot)).rejects.toMatchObject({
+      code: "ENOENT",
     });
     await runMultiscan(configured);
     expect(await results(resultsPath)).toMatchObject([

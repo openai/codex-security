@@ -391,12 +391,11 @@ async function runCampaign(
         (!history || history.onlyBudgetDenials) &&
         options.recoverScan !== undefined
       ) {
-        const attempts = await readdir(
-          join(output, "artifacts", task.id),
-        ).catch((error: NodeJS.ErrnoException) => {
-          if (error.code !== "ENOENT") throw error;
-          return [];
-        });
+        const root = join(output, "artifacts", task.id);
+        const existing = await lstat(root).catch(undefinedIfMissingFile);
+        const attempts = existing
+          ? await readdir(await ensureOutputDirectory(root))
+          : [];
         if (!attempts.some((name) => /^attempt-[1-9][0-9]*$/u.test(name))) {
           untouched += 1;
           continue;

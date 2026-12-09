@@ -755,6 +755,9 @@ describe("multiscan", () => {
     await expect(runMultiscan(configured)).rejects.toThrow("symbolic links");
     await rm(resultsPath);
     await rename(join(external, "attempt-1"), join(external, "retained"));
+    await expect(
+      runMultiscan({ ...configured, recoverScan: async () => undefined }),
+    ).rejects.toThrow("symbolic links");
     expect(await runMultiscan(configured)).toMatchObject({ failed: 1 });
     expect(await results(resultsPath)).toMatchObject([
       { error: expect.stringContaining("symbolic links") },
