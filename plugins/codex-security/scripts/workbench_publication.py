@@ -262,11 +262,6 @@ def finding_issues(db: Any, payload: Any) -> dict[str, Any]:
                             "The issue identifier is already associated with another finding "
                             "in this destination."
                         )
-                    readback = (
-                        json.dumps(receipt["readback"], ensure_ascii=False)
-                        if "readback" in receipt
-                        else None
-                    )
                     connection.execute(
                         """
                         INSERT INTO finding_issue_receipts (
@@ -287,7 +282,7 @@ def finding_issues(db: Any, payload: Any) -> dict[str, Any]:
                             receipt["issueIdentifier"],
                             receipt.get("url"),
                             receipt["operation"],
-                            readback,
+                            json.dumps(receipt["readback"]) if "readback" in receipt else None,
                             timestamp,
                             timestamp,
                         ),
