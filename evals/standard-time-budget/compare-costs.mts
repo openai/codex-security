@@ -1,6 +1,9 @@
 import { readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
-import { normalizeTokenUsage } from "../../sdk/typescript/src/token-usage.ts";
+import {
+  isSafeNonNegativeInteger as token,
+  normalizeTokenUsage,
+} from "../../sdk/typescript/src/token-usage.ts";
 import type { RunRecord, Variant } from "./experiment.mts";
 
 type Attempt = Pick<RunRecord, "pair" | "variant" | "status" | "usage">;
@@ -19,10 +22,6 @@ function dollars(value: number) {
     throw new Error("Expected a finite nonnegative USD amount");
   }
   return value;
-}
-
-function token(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
 function fixedPrice(usage: unknown, rates: Prices["usdPerMillion"]) {
@@ -153,6 +152,7 @@ export function compareCosts(
     };
   }
   return {
+    scope: experiment ? "planned attempts" : "recorded attempts only",
     usdPerMillion: rates,
     baseline: arm("baseline"),
     "time-aware": arm("time-aware"),

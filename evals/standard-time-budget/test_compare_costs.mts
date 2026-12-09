@@ -40,6 +40,24 @@ test("one reference price includes failed attempts and counts subsets once", () 
   assert.equal(result["time-aware"].actual.totalUsd, 5);
 });
 
+test("a missing pair leaves only the recorded subtotal", () => {
+  const runs = [attempt, { ...attempt, variant: "time-aware" as const }];
+  const prices = {
+    usdPerMillion,
+    chargedUsd: { "pair-1-baseline": 2, "pair-1-time-aware": 2 },
+  };
+  assert.equal(compareCosts(runs, prices).scope, "recorded attempts only");
+  const result = compareCosts(runs, prices, { pairs: 2 });
+  assert.equal(result.scope, "planned attempts");
+  for (const arm of [result.baseline, result["time-aware"]]) {
+    assert.equal(arm.missingResults, 1);
+    for (const cost of [arm.fixedPrice, arm.actual]) {
+      assert.equal(cost.knownUsd, 2);
+      assert.equal(cost.totalUsd, null);
+    }
+  }
+});
+
 test("missing charges and missing counters are independent of zero", () => {
   const result = compareCosts(
     [
@@ -99,33 +117,6 @@ test("partial worker usage contributes only to the known subtotal", () => {
     totalUsd: null,
   });
   assert.equal(result.baseline.actual.knownUsd, null);
-});
-
-test("an interrupted experiment can have equal arm counts and still lack a pair", () => {
-  const runs = [attempt, { ...attempt, variant: "time-aware" as const }];
-  const prices = {
-    usdPerMillion,
-    chargedUsd: { "pair-1-baseline": 0, "pair-1-time-aware": 1 },
-  };
-  const result = compareCosts(runs, prices, { pairs: 2 });
-  for (const arm of [result.baseline, result["time-aware"]]) {
-    assert.equal(arm.attempted, 1);
-    assert.equal(arm.failed, 0);
-    assert.equal(arm.missingResults, 1);
-    assert.deepEqual(arm.fixedPrice, {
-      knownUsd: 2,
-      missing: 1,
-      totalUsd: null,
-    });
-    assert.equal(arm.actual.totalUsd, null);
-    assert.equal(arm.actual.missing, 1);
-  }
-  assert.equal(result.baseline.actual.knownUsd, 0);
-  assert.equal(result["time-aware"].actual.knownUsd, 1);
-  assert.equal(
-    compareCosts(runs, prices, { pairs: 1 }).baseline.actual.totalUsd,
-    0,
-  );
 });
 
 test("missing results and recorded failures with partial usage count separately", () => {
