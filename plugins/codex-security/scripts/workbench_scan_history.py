@@ -440,13 +440,6 @@ def activity_timestamp_key(value: str) -> tuple[bool, int | Fraction | None, str
     return instant is not None, instant, value
 
 
-def _compare_scan_starts(left: str, right: str) -> int:
-    # Ignore the spelling so equal start instants fall through to the catalog order.
-    first = activity_timestamp_key(left)[:2]
-    second = activity_timestamp_key(right)[:2]
-    return (first > second) - (first < second)
-
-
 def scan_summary(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "completedAt": row["completed_at"],
@@ -519,10 +512,6 @@ def list_scans(
 
             connection.create_function("in_worktree", 1, in_worktree)
             worktree_order = "in_worktree(scans.target_path) DESC,"
-            if args.status is None:
-                # Latest logs use the start instant. SQLite's julianday rounds to milliseconds.
-                connection.create_collation("scan_start", _compare_scan_starts)
-                worktree_order += " scans.started_at COLLATE scan_start DESC,"
     if args is not None and args.scan_root:
         scan_root = str(Path(args.scan_root).expanduser().resolve())
         prefix = scan_root.rstrip(os.sep) + os.sep
@@ -574,12 +563,24 @@ def list_scans(
         julianday(upper(scans.started_at)) DESC
     """
     if sort:
-        direction = "ASC" if sort.endswith("_asc") else "DESC"
         if sort.startswith("name_"):
+            direction = "ASC" if sort.endswith("_asc") else "DESC"
             connection.create_function("basename", 1, os.path.basename, deterministic=True)
             order = f"casefold(basename(scans.target_path)) {direction}, scans.started_at DESC"
         else:
-            order = f"julianday(upper(scans.started_at)) {direction} NULLS LAST"
+            # SQLite's julianday rounds to milliseconds and rejects some RFC 3339 offsets.
+            instant = cache(_timestamp_ns)
+
+            def compare_starts(left: str, right: str) -> int:
+                a, b = instant(left), instant(right)
+                if a is None or b is None:
+                    return (a is None) - (b is None)
+                if sort == "started_desc":
+                    a, b = b, a
+                return (a > b) - (a < b)
+
+            connection.create_collation("scan_start", compare_starts)
+            order = "scans.started_at COLLATE scan_start NULLS LAST"
     if limit is not None:
         total = connection.execute(
             f"SELECT COUNT(*) FROM ({SCAN_SUMMARY_QUERY} {where})", values
