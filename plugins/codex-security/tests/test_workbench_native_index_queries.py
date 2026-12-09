@@ -51,6 +51,38 @@ def indexed_collections(workbench_db, tmp_path):
     return db, targets
 
 
+def test_repository_summary_uses_completion_time_without_sequence(
+    workbench_api, indexed_collections
+):
+    db, targets = indexed_collections
+    db.execute("ALTER TABLE scans RENAME COLUMN completion_sequence TO unused_sequence")
+    target_id = stable_target_id(targets[0])
+    db.execute("UPDATE scans SET target_id = ?", (target_id,))
+    db.execute(
+        "UPDATE scans SET completed_at = '2030-01-01T00:00:00Z' WHERE id = ?", (SCAN_IDS[0],)
+    )
+    indexes = workbench_api["native_indexes"]
+    (repository,) = indexes.list_repositories(db, query_args(target_id=target_id))["repositories"]
+    assert repository["latestScan"]["scanId"] == SCAN_IDS[0]
+
+
+def test_history_summaries_only_fetch_recipe_availability(workbench_api, indexed_collections):
+    db, _ = indexed_collections
+    db.execute("UPDATE scans SET recipe_json = '{}' WHERE id = ?", (SCAN_IDS[1],))
+    indexes = workbench_api["native_indexes"]
+    history = indexes.scan_history
+    row = db.execute(history.SCAN_SUMMARY_QUERY).fetchone()
+    assert "recipe_json" not in row.keys()
+    assert "user_context" not in row.keys()
+
+    scans = history.list_scans(db)["scans"]
+    repositories = indexes.list_repositories(db)["repositories"]
+    for summaries in (scans, [repo["latestScan"] for repo in repositories]):
+        assert len(summaries) == 3
+        for scan in summaries:
+            assert scan["recipeAvailable"] is (scan["scanId"] == SCAN_IDS[1])
+
+
 @pytest.mark.cross_platform
 def test_global_finding_filters_apply_before_pagination(workbench_api, indexed_collections):
     connection, targets = indexed_collections
