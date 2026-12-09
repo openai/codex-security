@@ -576,11 +576,6 @@ def list_scans(
     limit = (args.limit or FINDINGS_PAGE_MAX) if paginated else None
     pagination = "LIMIT ? OFFSET ?" if paginated else ""
     sort = getattr(args, "sort", None)
-    order = """
-        CASE WHEN scans.status = 'running' AND scans.canceled_at IS NULL THEN 0 ELSE 1 END,
-        MAX(julianday(upper(scans.updated_at)), julianday(upper(progress.updated_at))) DESC,
-        julianday(upper(scans.started_at)) DESC
-    """
     if sort:
         # SQLite's julianday rounds to milliseconds and rejects some RFC 3339 offsets.
         instant = cache(_timestamp_ns)
@@ -603,6 +598,20 @@ def list_scans(
             )
         else:
             order = "scans.started_at COLLATE scan_start NULLS LAST"
+    else:
+        activity_key = cache(lambda timestamp: activity_timestamp_key(timestamp)[:2])
+
+        def compare_activity(left: str, right: str) -> int:
+            a, b = activity_key(left), activity_key(right)
+            return (a > b) - (a < b)
+
+        connection.create_collation("scan_activity", compare_activity)
+        order = """
+            CASE WHEN scans.status = 'running' AND scans.canceled_at IS NULL THEN 0 ELSE 1 END,
+            MAX(scans.updated_at COLLATE scan_activity, progress.updated_at)
+                COLLATE scan_activity DESC,
+            scans.started_at COLLATE scan_activity DESC
+        """
     # Keep the count and page on one SQLite snapshot even if a scan is renamed.
     start_snapshot = limit is not None and not connection.in_transaction
     if start_snapshot:

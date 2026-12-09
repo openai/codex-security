@@ -562,7 +562,25 @@ def test_scan_page_preserves_the_callers_transaction(workbench_api, indexed_coll
     )
 
 
-@pytest.mark.parametrize(("timestamps", "order"), ORDER_CASES)
+@pytest.mark.cross_platform
+@pytest.mark.parametrize(
+    ("timestamps", "order"),
+    [
+        *ORDER_CASES,
+        (
+            [
+                "2026-10-08T01:00:00.000100Z",
+                "2026-10-08T03:00:00.000300+02:00",
+                "2026-10-08T01:00:00.000200Z",
+            ],
+            [1, 2, 0],
+        ),
+        (
+            ["2026-10-08T01:00:00Z", "2026-10-08T17:00:00+15:00", "2026-10-08T03:00:00Z"],
+            [2, 1, 0],
+        ),
+    ],
+)
 def test_scan_pages_compare_updates_and_preserve_ties(
     workbench_api, indexed_collections, timestamps, order
 ):
@@ -588,6 +606,18 @@ def test_scan_pages_compare_updates_and_preserve_ties(
         ]
         assert [page["nextOffset"] for page in pages] == [1, 2, None]
     assert connection.total_changes == before
+
+
+@pytest.mark.cross_platform
+def test_scan_activity_ties_use_exact_start_times(workbench_api, indexed_collections):
+    connection, _ = indexed_collections
+    for index, scan_id in enumerate(SCAN_IDS):
+        connection.execute(
+            "UPDATE scans SET started_at = ? WHERE id = ?",
+            (f"2026-10-07T01:00:00.000{index}00Z", scan_id),
+        )
+    scans = workbench_api["scan_history"].list_scans(connection, query_args())["scans"]
+    assert [scan["scanId"] for scan in scans] == SCAN_IDS[::-1]
 
 
 @pytest.mark.parametrize(
