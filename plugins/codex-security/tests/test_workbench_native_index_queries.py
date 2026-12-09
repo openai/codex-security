@@ -175,7 +175,34 @@ def test_global_findings_compare_decisions_and_return_original_update_text(
     )["findings"]
     assert finding["status"] == status
     assert finding["updatedAt"] == updated
+    (repository,) = workbench_api["native_indexes"].list_repositories(
+        connection, query_args(target_id=stable_target_id(targets[0]))
+    )["repositories"]
+    assert repository["openFindingsCount"] == int(status == "open")
     assert connection.execute("SELECT id, updated_at FROM scans ORDER BY id").fetchall() == before
+
+
+@pytest.mark.cross_platform
+def test_repository_counts_skip_finding_details(workbench_api, indexed_collections):
+    db, targets = indexed_collections
+    target = stable_target_id(targets[0])
+    db.execute("UPDATE scans SET target_id = ? WHERE id = ?", (target, SCAN_IDS[1]))
+    link(db, "occurrence-0", "occurrence-1")
+    add_occurrence(db, SCAN_IDS[0], "separate", path="source.py")
+
+    def deny_details(action, table, column, database, trigger):
+        if action == sqlite3.SQLITE_READ and (
+            table == "finding_locations"
+            or (table == "finding_occurrences" and column in {"title", "summary"})
+        ):
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    db.set_authorizer(deny_details)
+    (repository,) = workbench_api["native_indexes"].list_repositories(
+        db, query_args(target_id=target, status="open_findings")
+    )["repositories"]
+    assert repository["openFindingsCount"] == 2
 
 
 ORDER_CASES = [
