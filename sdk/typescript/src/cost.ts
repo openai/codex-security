@@ -406,6 +406,7 @@ function createSessionUsage(observeUsage: boolean) {
     startedAt: null as number | null,
     inheritedUsage: null as ScanTokenUsage | null,
     replaying: false,
+    firstReplayCounter: false,
     usage: null as ScanTokenUsage | null,
     tokensUpdatedAt: null as string | null,
     accountRateLimits: observeUsage
@@ -3347,6 +3348,7 @@ function readSessionEvent(
   if (event["type"] === "session_meta") {
     if (session.threadId !== null) {
       session.replaying = payload["id"] !== session.threadId;
+      session.firstReplayCounter = session.replaying;
       if (!session.replaying)
         session.events?.push(sessionObservation(session, event));
       return;
@@ -3366,7 +3368,17 @@ function readSessionEvent(
     if (event["type"] !== "event_msg") return;
     if (payload["type"] === "token_count" && isRecord(payload["info"])) {
       const usage = tokenUsage(payload["info"]["total_token_usage"]);
-      if (usage !== null) session.inheritedUsage = usage;
+      // Older cumulative snapshots can replay after a newer parent total.
+      // Compare only within one replay, since another fork can start lower.
+      if (
+        usage !== null &&
+        (session.firstReplayCounter ||
+          session.inheritedUsage === null ||
+          usage.total_tokens >= session.inheritedUsage.total_tokens)
+      ) {
+        session.inheritedUsage = usage;
+        session.firstReplayCounter = false;
+      }
     }
     if (
       payload["type"] === "task_started" &&

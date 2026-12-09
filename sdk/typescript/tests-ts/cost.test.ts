@@ -986,6 +986,31 @@ describe("live scan cost tracking", () => {
     );
   });
 
+  test.each([false, true])(
+    "subtracts the largest inherited counter within one replay (new replay: %p)",
+    async (newReplay) => {
+      const home = await codexHome();
+      await writeSession(home, scanThreadId, basicUsage(1000, 100));
+      const rollout = ownershipRollout([lowerUuid7Turn]);
+      // After the 1,100-token parent snapshot, replay a smaller total
+      // immediately before the worker's first turn.
+      rollout.splice(
+        -3,
+        0,
+        ...(newReplay
+          ? [{ type: "session_meta", payload: { id: "other" } }]
+          : []),
+        legacyUsageRecord(basicUsage(500, 50)),
+      );
+      await writeRollout(home, childUuid7Thread, rollout);
+      const tracker = costTracker(home);
+      tracker.start(scanThreadId);
+      expect((await tracker.stop()).usage).toMatchObject(
+        newReplay ? basicUsage(1600, 160) : basicUsage(1100, 110),
+      );
+    },
+  );
+
   test("bills a fork's receipts across compaction and resume, excluding parent receipts", async () => {
     const home = await codexHome();
     const inherited = basicUsage(1000, 100);
