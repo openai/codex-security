@@ -152,13 +152,19 @@ export async function publishFindingsCsvToCloud(
       },
     ],
   };
-  return publishCloudPayload(scan, findings, dependencies);
+  return publishCloudPayload(
+    scan,
+    findings,
+    dependencies,
+    ` CSV scan ${scanId}. To keep the same scan ID on retry, use the unchanged CSV and Codex Security ${VERSION}.`,
+  );
 }
 
 async function publishCloudPayload(
   scan: ScanManifest["scan"],
   findings: Finding[],
   dependencies: CloudPublicationDependencies,
+  retryHint = "",
 ): Promise<CloudPublicationResult> {
   dependencies.signal?.throwIfAborted();
   if (dependencies.dryRun) {
@@ -205,7 +211,7 @@ async function publishCloudPayload(
     dependencies.signal?.throwIfAborted();
     // A lost response does not establish whether the server accepted the POST.
     throw new CodexSecurityError(
-      `Cloud publication was not confirmed: ${errorMessage(error)}. The request was not retried; check whether it was accepted before submitting again.`,
+      `Cloud publication was not confirmed: ${errorMessage(error)}. The request was not retried; check whether it was accepted before submitting again.${retryHint}`,
       { cause: error },
     );
   }
@@ -220,7 +226,7 @@ async function publishCloudPayload(
             ? "Cloud publication is not available for this account or deployment."
             : "The request was not retried.";
     throw new CodexSecurityError(
-      `Cloud publication failed (HTTP ${response.status}). ${detail}`,
+      `Cloud publication failed (HTTP ${response.status}). ${detail}${retryHint}`,
     );
   }
   const receipt = receiptSchema.safeParse(
@@ -240,7 +246,7 @@ async function publishCloudPayload(
     new Set(receipt.data.finding_ids).size !== receipt.data.finding_ids.length
   ) {
     throw new CodexSecurityError(
-      "Cloud publication returned an invalid acceptance receipt. Check whether the request was accepted before submitting again.",
+      `Cloud publication returned an invalid acceptance receipt. Check whether the request was accepted before submitting again.${retryHint}`,
     );
   }
   return {
