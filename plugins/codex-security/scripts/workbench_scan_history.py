@@ -12,7 +12,7 @@ from fractions import Fraction
 from functools import cache
 from itertools import chain
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, TypeVar
+from typing import Any, Callable, Literal, TypeVar
 
 # Some plugin hosts launch Python with safe-path isolation enabled.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -332,6 +332,11 @@ def coverage_summary_for_history(
             summary["deferredReview"] = [
                 {"reason": row["reason"], "paths": row.get("paths", [])} for row in deferred
             ]
+        elif scan["seal_manifest_digest"] is not None and "coverageRef" not in saved_scan:
+            # A scan sealed before workbench completion may have only a summary.
+            count = saved_scan.get("review", {}).get("deferredCount")
+            if type(count) is int and 0 <= count <= 9_007_199_254_740_991:
+                summary["deferredCount"] = count
     return summary
 
 
@@ -369,6 +374,8 @@ def _same_repository(
         and before_state.resolved_path == after_state.resolved_path
     ):
         return before_stored is None or after_stored is None
+    if before_state.missing or after_state.missing:
+        return False
     if before_state.repository is None or after_state.repository is None:
         if same_repository_worktree(Path(before_state.target_path), Path(after_state.target_path)):
             return True
@@ -705,18 +712,19 @@ def list_unmatched_scan_pairs(
             continue
         available.append(scan)
 
-    saved_pairs = {
-        frozenset((row["before_scan_id"], row["after_scan_id"]))
-        for row in connection.execute("SELECT before_scan_id, after_scan_id FROM scan_comparisons")
-    }
     if focus_scan_id is not None and focus_scan_id not in scan_ids:
         raise SystemExit("The scan to match is not a completed scan in this repository.")
+    saved_pairs = set()
+    if not args.force and len(available) > 1:
+        saved_pairs = _saved_scan_pairs(
+            connection, {scan["id"] for scan in available}, focus_scan_id
+        )
     batches = []
     skipped = 0
     matching_findings: dict[str, list[dict[str, Any]]] = {}
     compact = os.environ.get("CODEX_SECURITY_MATCHING_PLAN_FORMAT") == "compact"
     sites: dict[str, _FindingSites] = {}
-    known_links: list[sqlite3.Row] | None = None
+    history = None
     for index, after in enumerate(available):
         if focus_scan_id is not None and after["id"] != focus_scan_id:
             continue
@@ -728,24 +736,30 @@ def list_unmatched_scan_pairs(
         previous = [
             before
             for before in candidates
-            if args.force or frozenset((before["id"], after["id"])) not in saved_pairs
+            if frozenset((before["id"], after["id"])) not in saved_pairs
         ]
         skipped += len(candidates) - len(previous)
         if not previous:
             continue
-        if known_links is None:
-            known_links = [] if args.force else _saved_finding_links(connection, set(scan_ids))
+        if args.force:
+            known_groups = []
+        elif focus_scan_id is not None:
+            # Only one batch can be requested, so only read links in its history.
+            through_after = set(scan_ids[: scan_ids.index(focus_scan_id) + 1])
+            known_groups = _known_finding_groups(_saved_finding_links(connection, through_after))
+        else:
+            if history is None:
+                history = _MatchingHistory(connection, scan_ids)
+            known_groups = history.through(after["id"])
         for scan in (*previous, after):
             if scan["id"] not in matching_findings:
                 backfill_finding_details(connection, scan)
                 matching_findings[scan["id"]] = [
-                    _matching_input(row) for row in _scan_findings(connection, scan["id"]).values()
+                    _matching_input(row)
+                    for row in _scan_findings(
+                        connection, scan["id"], include_evidence=True
+                    ).values()
                 ]
-        known_groups = []
-        if known_links:
-            # Unavailable scans can still contribute a saved finding identity.
-            through_after = set(scan_ids[: scan_ids.index(after["id"]) + 1])
-            known_groups = _known_finding_groups(known_links, through_after)
         batches.append(
             {
                 "afterScanId": after["id"],
@@ -770,6 +784,30 @@ def list_unmatched_scan_pairs(
         "scanCount": len(selected),
         "skippedPairs": skipped,
         "unavailableScans": len(selected) - len(available),
+    }
+
+
+def _saved_scan_pairs(
+    connection: sqlite3.Connection, scan_ids: set[str], focus_scan_id: str | None
+) -> set[frozenset[str]]:
+    # Explicit comparisons can have been saved in either direction.
+    if focus_scan_id is not None:
+        rows = connection.execute(
+            "SELECT before_scan_id, after_scan_id FROM scan_comparisons "
+            "WHERE before_scan_id = ? OR after_scan_id = ?",
+            (focus_scan_id, focus_scan_id),
+        )
+    else:
+        rows = _rows_for_ids(
+            connection,
+            "SELECT before_scan_id, after_scan_id FROM scan_comparisons "
+            "WHERE before_scan_id IN (SELECT value FROM json_each(?))",
+            scan_ids,
+        )
+    return {
+        frozenset((before, after))
+        for before, after in rows
+        if before in scan_ids and after in scan_ids
     }
 
 
@@ -798,8 +836,10 @@ _FindingKey = TypeVar("_FindingKey")
 
 def _finding_aliases(
     links: Iterable[tuple[_FindingKey, _FindingKey]],
+    parents: dict[_FindingKey, _FindingKey] | None = None,
 ) -> dict[_FindingKey, _FindingKey]:
-    parents: dict[_FindingKey, _FindingKey] = {}
+    if parents is None:
+        parents = {}
 
     def root(value: _FindingKey) -> _FindingKey:
         parents.setdefault(value, value)
@@ -815,16 +855,42 @@ def _finding_aliases(
     return parents
 
 
-def _known_finding_groups(links: list[sqlite3.Row], scan_ids: set[str]) -> list[list[str]]:
+def _known_finding_groups(
+    links: list[sqlite3.Row], aliases: dict[str, str] | None = None
+) -> list[list[str]]:
     aliases = _finding_aliases(
-        (link["before_finding_id"], link["after_finding_id"])
-        for link in links
-        if link["before_scan_id"] in scan_ids and link["after_scan_id"] in scan_ids
+        ((link["before_finding_id"], link["after_finding_id"]) for link in links),
+        aliases,
     )
     groups: dict[str, list[str]] = {}
     for finding_id, identity in aliases.items():
         groups.setdefault(identity, []).append(finding_id)
     return sorted(sorted(group) for group in groups.values() if len(group) > 1)
+
+
+class _MatchingHistory:
+    """Accumulate saved matches in batch order, including scans without artifacts."""
+
+    def __init__(self, connection: sqlite3.Connection, scan_ids: list[str]):
+        self.pending = iter(scan_ids)
+        self.aliases: dict[str, str] = {}
+        self.groups: list[list[str]] = []
+        self.links: dict[str, list[sqlite3.Row]] = {}
+        order = {scan_id: i for i, scan_id in enumerate(scan_ids)}
+        for link in _saved_finding_links(connection, set(scan_ids)):
+            # Comparisons can be saved in either direction. Wait for both endpoints.
+            later = max(link["before_scan_id"], link["after_scan_id"], key=order.__getitem__)
+            self.links.setdefault(later, []).append(link)
+
+    def through(self, after_id: str) -> list[list[str]]:
+        new_links = []
+        for scan_id in self.pending:
+            new_links.extend(self.links.pop(scan_id, []))
+            if scan_id == after_id:
+                break
+        if new_links:
+            self.groups = _known_finding_groups(new_links, self.aliases)
+        return self.groups
 
 
 def _reverse_comparison_hash(
@@ -844,7 +910,7 @@ def compare_scans(
     require_scan: Callable[[sqlite3.Connection, str], sqlite3.Row],
     read_coverage: Callable[[sqlite3.Row], dict[str, Any]],
     backfill_finding_details: Callable[[sqlite3.Connection, sqlite3.Row], None] | None = None,
-    include_matching_inputs: bool = False,
+    include_matching_inputs: Literal["always", "if-missing"] | None = None,
     require_matches: bool = False,
 ) -> dict[str, Any]:
     """Compare completed scans of the same repository, returning finding groups and any inputs needed for matching."""
@@ -872,12 +938,15 @@ def compare_scans(
         raise SystemExit(
             "No saved matches for these scans. Run 'codex-security scans compare BEFORE AFTER' first."
         )
-    if include_matching_inputs and backfill_finding_details is not None:
+    load_inputs = include_matching_inputs == "always" or (
+        include_matching_inputs == "if-missing" and cached is None
+    )
+    if load_inputs and backfill_finding_details is not None:
         backfill_finding_details(connection, before)
         backfill_finding_details(connection, after)
     after_coverage = read_coverage(after)
-    before_findings = _scan_findings(connection, before["id"])
-    after_findings = _scan_findings(connection, after["id"])
+    before_findings = _scan_findings(connection, before["id"], include_evidence=load_inputs)
+    after_findings = _scan_findings(connection, after["id"], include_evidence=load_inputs)
     matches = json.loads(cached["result_json"]) if cached is not None else None
     saved_matches = matches["matches"] if matches is not None else []
     occurrences = before_findings | after_findings
@@ -993,11 +1062,21 @@ def compare_scans(
                 for pair in related
             ]
     if include_matching_inputs:
+        result["matchingCached"] = cached is not None
+    if load_inputs:
         identities = RepositoryIdentityCache(connection)
         after_key = (timestamp_key(after["started_at"]), after["id"])
         known_scan_ids = {
             scan["id"]
-            for scan in connection.execute("SELECT * FROM scans WHERE status = 'complete'")
+            for scan in connection.execute(
+                """
+                SELECT * FROM scans
+                WHERE status = 'complete' AND (
+                    EXISTS (SELECT 1 FROM scan_comparisons WHERE before_scan_id = scans.id)
+                    OR EXISTS (SELECT 1 FROM scan_comparisons WHERE after_scan_id = scans.id)
+                )
+                """
+            )
             if (timestamp_key(scan["started_at"]), scan["id"]) <= after_key
             and _same_repository(connection, scan, after, identities=identities)
         }
@@ -1008,13 +1087,11 @@ def compare_scans(
                 for link in _saved_finding_links(connection, known_scan_ids)
                 if (link["before_scan_id"], link["after_scan_id"]) not in excluded_pairs
             ],
-            known_scan_ids,
         )
         inputs = {
             before["id"]: [_matching_input(row) for row in before_findings.values()],
             after["id"]: [_matching_input(row) for row in after_findings.values()],
         }
-        result["matchingCached"] = cached is not None
         result["matchingInputs"] = {
             "before": inputs[before["id"]],
             "after": inputs[after["id"]],
@@ -1587,11 +1664,19 @@ def finding_occurrence_conditions(
     return " AND ".join(conditions), values
 
 
-def _scan_findings(connection: sqlite3.Connection, scan_id: str) -> dict[str, sqlite3.Row]:
+def _scan_findings(
+    connection: sqlite3.Connection, scan_id: str, *, include_evidence: bool = False
+) -> dict[str, sqlite3.Row]:
     """Index one scan's finding rows by the occurrence IDs used in comparisons."""
+    evidence = (
+        "occurrences.details_json, occurrences.summary, occurrences.remediation,"
+        if include_evidence
+        else ""
+    )
     rows = connection.execute(
         f"""
-        SELECT occurrences.*,
+        SELECT occurrences.id, occurrences.finding_id, occurrences.title, occurrences.severity,
+            {evidence}
             COALESCE(triage.status, 'open') AS triage_status, triage.close_reason,
             (SELECT relative_path {PRIMARY_FINDING_LOCATION_SQL}) AS relative_path
         FROM finding_occurrences AS occurrences

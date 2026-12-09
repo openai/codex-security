@@ -352,6 +352,36 @@ def test_get_scan_projects_only_verified_deferred_review(
     assert after["findings"] == before["findings"]
 
 
+def test_get_scan_uses_pinned_count_when_review_details_are_unavailable(tmp_path: Path) -> None:
+    state, repo = empty_history_paths(tmp_path)
+    scan = create_cli_scan(state, tmp_path / "results", repo, inline_review=True, follow_up=True)
+    scan_id = scan["scanId"]
+    path = Path(scan["scanDir"]) / "scan-manifest.json"
+    manifest = json.loads(path.read_text())
+    # Simulate a producer that sealed the inline count before workbench completion.
+    manifest["scan"]["review"]["deferredCount"] = 1
+    path.write_text(json.dumps(manifest))
+    digest = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+    with sqlite3.connect(state / "workbench.sqlite3") as db:
+        db.execute(
+            "UPDATE scans SET seal_manifest_digest = ?, finalized_review_json = NULL WHERE id = ?",
+            (digest, scan_id),
+        )
+    coverage = get_scan(state, scan_id)["scan"]["coverage"]
+    assert "deferredCount" not in coverage
+    detailed = get_scan(state, scan_id, "--include-coverage-details")["scan"]
+    assert detailed["coverage"] == {**coverage, "deferredCount": 1}
+
+    path.write_bytes(path.read_bytes() + b"\n")
+    changed = get_scan(state, scan_id, "--include-coverage-details")["scan"]
+    assert "coverage" not in changed
+
+    manifest["scan"]["review"]["deferredCount"] = 2
+    path.write_text(json.dumps(manifest))
+    unpinned = legacy_scan_coverage(state, scan, "--include-coverage-details")
+    assert "deferredCount" not in unpinned.get("coverage", {})
+
+
 def test_get_scan_excludes_deferred_records_discarded_at_completion(tmp_path: Path) -> None:
     state_dir, repository = empty_history_paths(tmp_path)
     scan = create_cli_scan(
@@ -1301,7 +1331,9 @@ def test_semantic_scan_comparison_caches_matches_and_exposes_related_findings(
         assert db.execute(
             "SELECT COUNT(*) FROM finding_occurrences WHERE details_json='{}'"
         ).fetchone() == (2,)
-    baseline = compare_scan_pair(state_dir, before, after, "--include-matching-inputs")
+    baseline = compare_scan_pair(
+        state_dir, before, after, "--include-matching-inputs", "if-missing"
+    )
     assert baseline["matchingCached"] is False
     assert baseline["summary"]["new"] == 1
     assert baseline["summary"]["not_observed"] == 1
@@ -1342,9 +1374,18 @@ def test_semantic_scan_comparison_caches_matches_and_exposes_related_findings(
     assert sealed_findings.read_bytes() == original_findings
     assert sealed_manifest.read_bytes() == original_manifest
 
+    with sqlite3.connect(state_dir / "workbench.sqlite3") as db:
+        db.execute("UPDATE finding_occurrences SET details_json='{}'")
+    reused = compare_scan_pair(state_dir, before, after, "--include-matching-inputs", "if-missing")
+    assert reused == {**saved, "matchingCached": True}
+    with sqlite3.connect(state_dir / "workbench.sqlite3") as db:
+        assert db.execute(
+            "SELECT COUNT(*) FROM finding_occurrences WHERE details_json='{}'"
+        ).fetchone() == (2,)
+
     cached = compare_scan_pair(state_dir, before, after, "--include-matching-inputs")
     assert cached["matchingCached"] is True
-    assert cached["matchingInputs"]["before"][0]["occurrenceId"] == previous["occurrenceId"]
+    assert cached["matchingInputs"]["before"][0] == previous
 
     before_finding = first_finding(state_dir, before)
     after_finding = first_finding(state_dir, after)
