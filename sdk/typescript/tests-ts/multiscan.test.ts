@@ -56,6 +56,25 @@ afterEach(cleanup);
 const testPosix = test.skipIf(process.platform === "win32");
 
 describe("multiscan", () => {
+  test("keeps deferred review counts separate from completion in bulk receipts", async () => {
+    const paths = await twoModes();
+    const summary = await runMultiscan(
+      options(
+        paths,
+        client(async (_checkout, scan = {}) => {
+          const result = await completedScan(scan.outputDir!);
+          result.review["deferredCount"] = scan.mode === "deep" ? 2 : 0;
+          return result;
+        }),
+      ),
+    );
+    expect(summary).toMatchObject({ completed: 2, failed: 0 });
+    expect(await results(summary.resultsPath)).toMatchObject([
+      { id: "standard", deferredCount: 0 },
+      { id: "deep", deferredCount: 2 },
+    ]);
+  });
+
   test("divides an invocation budget across pending repositories and retries", async () => {
     const paths = await fixture();
     const source = await repository(paths.root, "source");

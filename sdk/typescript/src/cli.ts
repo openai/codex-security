@@ -6900,6 +6900,7 @@ export async function main(
                       return {
                         alreadyCompleted: true,
                         manifest: contract.manifest,
+                        review: contract.review,
                         findings: contract.findings,
                         cost:
                           (scan["cost"] as unknown as ScanCost | undefined) ??
