@@ -72,7 +72,10 @@ export type {
   ClassifyScanSeverityOptions,
   ScanSeverityClassification,
 } from "./classify-scan-severity.js";
-export { runComponentScans } from "./component-scan.js";
+export {
+  resumeComponentMatching,
+  runComponentScans,
+} from "./component-scan.js";
 export type {
   ComponentDeduplicationSummary,
   ComponentReceipt,

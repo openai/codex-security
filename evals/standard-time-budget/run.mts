@@ -64,6 +64,7 @@ await withEvalState(
       codexExecutable,
     });
     await saveJson(join(reportDirectory, "fixture.json"), prepared.fixture);
+    await saveJson(join(reportDirectory, "runs.json"), []);
     const summaryPath = join(reportDirectory, "summary.json");
     await saveJson(summaryPath, summarizeExperiment([], config.pairs));
     const records = await runComparison({
