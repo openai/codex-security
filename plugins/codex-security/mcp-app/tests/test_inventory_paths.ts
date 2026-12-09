@@ -174,10 +174,12 @@ for (const platform of ["linux", "win32"]) {
   });
 }
 
-const { createSourceSampler, sampleFile, PREVIEW_READ_BYTES } =
-  await importSource("src/helpers/source-preview.ts", {
+const { sampleFile, PREVIEW_READ_BYTES } = await importSource(
+  "src/helpers/source-preview.ts",
+  {
     define,
-  });
+  },
+);
 
 test("distinct inode numbers above the double precision limit remain distinct", async (t) => {
   const original = fs.statSync;
@@ -245,7 +247,11 @@ test(
   },
 );
 
-test("binary-only sampling retains just the BOM prefix and checks late NULs", () => {
+test("binary-only sampling retains just the BOM prefix and checks late NULs", async () => {
+  const { createSourceSampler } = await importSource(
+    "src/helpers/source-preview.ts",
+    { define },
+  );
   for (const binary of [false, true]) {
     const sampler = createSourceSampler({ preview: false });
     sampler.consume(utf16.subarray(0, 1));
