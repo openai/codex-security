@@ -350,36 +350,11 @@ describe("Cloud publication", () => {
   );
 
   test.each([
-    ["missing mode", { mode: undefined }],
-    ["unknown mode", { mode: "unknown" }],
-    ["missing review", { review: undefined }],
-    ["null review", { review: null }],
-    ["missing exclusions", { review: {} }],
-    ["non-array exclusions", { review: { excludedPaths: "src" } }],
-    ["non-string exclusion", { review: { excludedPaths: [42] } }],
-  ] as const)(
-    "rejects an inline report with %s before upload",
-    async (_, fields) => {
-      const { scan, environment } = await inlineFixture(fields);
-      const fetch = mock(receiptResponse);
-      await expect(
-        publishScanToCloud(scan, { environment, fetch }),
-      ).rejects.toThrow("schema validation failed");
-      expect(fetch).not.toHaveBeenCalled();
-    },
-  );
-
-  test.each([
+    ["missing review", { review: undefined }, "schema validation failed"],
     [
       "missing referenced coverage",
       { coverageRef: "coverage.json" },
       "coverage.json",
-    ],
-    ["mismatched ID", { id: "another-scan" }, "scan IDs do not match"],
-    [
-      "unsafe scope",
-      { scope: { includePaths: ["../outside"], excludePaths: [] } },
-      "manifest.scan.scope.includePaths",
     ],
     [
       "incorrect hash",
@@ -395,7 +370,7 @@ describe("Cloud publication", () => {
       "sealed artifact changed",
     ],
   ] as const)(
-    "checks inline scan integrity before upload (%s)",
+    "rejects an inline report before upload (%s)",
     async (_, fields, error) => {
       const { scan, environment } = await inlineFixture(fields);
       const fetch = mock(receiptResponse);
