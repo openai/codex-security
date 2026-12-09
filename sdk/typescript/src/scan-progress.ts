@@ -54,8 +54,7 @@ export class ScanProgressTracker {
   #timer: NodeJS.Timeout | null = null;
   #pending: Promise<void> | null = null;
   readonly #abortController = new AbortController();
-  #lastDeepProgress: DeepScanProgress | null = null;
-  #lastScanProgress: string | null = null;
+  readonly #lastProgress = { scan: "", deep: "" };
 
   public constructor(options: ScanProgressTrackerOptions) {
     this.#options = options;
@@ -73,25 +72,44 @@ export class ScanProgressTracker {
     poll();
   }
 
-  public async refresh(): Promise<void> {
-    if (this.#abortController.signal.aborted) return;
-    if (this.#pending !== null) return await this.#pending;
-    const abortController = this.#abortController;
-    let update: Promise<void> | null = null;
-    update = (async () => {
-      try {
-        const result = await this.#options.read(abortController.signal);
-        if (abortController.signal.aborted) return;
-        this.#report(result);
-      } catch (error) {
-        if (abortController.signal.aborted) return;
-        throw error;
-      } finally {
-        if (this.#pending === update) this.#pending = null;
-      }
-    })();
-    this.#pending = update;
-    await update;
+  public refresh(): Promise<void> {
+    const { signal } = this.#abortController;
+    if (signal.aborted) return Promise.resolve();
+    if (this.#pending) return this.#pending;
+    const { promise, resolve } = Promise.withResolvers<void>();
+    this.#pending = promise.finally(() => {
+      this.#pending = null;
+    });
+    resolve(this.#publishProgress(signal));
+    return this.#pending;
+  }
+
+  #changed<T>(kind: "scan" | "deep", progress: T | null): progress is T {
+    if (progress === null) return false;
+    const key = JSON.stringify(progress);
+    if (key === this.#lastProgress[kind]) return false;
+    this.#lastProgress[kind] = key;
+    return true;
+  }
+
+  #report(result: unknown, signal: AbortSignal): void {
+    const options = this.#options;
+    if (!signal.aborted && options.onProgress) {
+      const progress = scanProgressFromWorkbench(result);
+      if (this.#changed("scan", progress)) options.onProgress(progress);
+    }
+    if (!signal.aborted && options.onDeepProgress) {
+      const progress = deepScanProgressFromWorkbench(result);
+      if (this.#changed("deep", progress)) options.onDeepProgress(progress);
+    }
+  }
+
+  async #publishProgress(signal: AbortSignal) {
+    try {
+      this.#report(await this.#options.read(signal), signal);
+    } catch (error) {
+      if (!signal.aborted) throw error;
+    }
   }
 
   /** The findings poll owns this read and handles pagination and terminal delivery. */
@@ -107,12 +125,10 @@ export class ScanProgressTracker {
         result = await this.#options.read(combined, afterCursor);
       } catch {
         // A failed combined command may still permit both standalone reads.
-        if (combined.aborted) return;
-        const progress = await this.#options.read(combined);
-        if (!combined.aborted) this.#report(progress);
+        if (!combined.aborted) await this.#publishProgress(combined);
         return;
       }
-      if (!combined.aborted) this.#report(result);
+      this.#report(result, combined);
     } catch (error) {
       if (!combined.aborted) this.#options.onError?.(error);
     }
@@ -120,33 +136,6 @@ export class ScanProgressTracker {
     if (typeof result["findingUpdatesError"] === "string")
       throw new Error(result["findingUpdatesError"]);
     return result["findingUpdates"];
-  }
-
-  #report(result: unknown): void {
-    if (this.#options.onProgress !== undefined) {
-      const progress = scanProgressFromWorkbench(result);
-      if (progress !== null) {
-        const key = JSON.stringify(progress);
-        if (key !== this.#lastScanProgress) {
-          this.#lastScanProgress = key;
-          this.#options.onProgress(progress);
-        }
-      }
-    }
-    if (this.#options.onDeepProgress === undefined) return;
-    const progress = deepScanProgressFromWorkbench(result);
-    if (
-      this.#abortController.signal.aborted ||
-      progress === null ||
-      (progress.completed === this.#lastDeepProgress?.completed &&
-        progress.active === this.#lastDeepProgress?.active &&
-        progress.maximum === this.#lastDeepProgress?.maximum &&
-        progress.consolidating === this.#lastDeepProgress?.consolidating)
-    ) {
-      return;
-    }
-    this.#lastDeepProgress = progress;
-    this.#options.onDeepProgress(progress);
   }
 
   public stop(): void {

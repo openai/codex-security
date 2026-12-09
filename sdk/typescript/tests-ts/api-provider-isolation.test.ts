@@ -3,6 +3,7 @@ import { writeSession } from "./support/usage-rollout.js";
 import { DEFAULT_DEPENDENCIES } from "../src/api.js";
 import { resolveCodexCommand } from "../src/runtime.js";
 import { nativeRequest } from "./support/native-request.js";
+import { modelCatalog } from "./support/native-skill.js";
 import {
   codexFactory,
   codexWithStream,
@@ -25,6 +26,7 @@ import { dirname, join } from "node:path";
 import { copyCredentialTestPlugin, PLUGIN_ROOT } from "./plugin-root.js";
 import { profileConfigOverrides } from "../../../plugins/codex-security/scripts/codex_profile.mjs";
 import { TestClient, mockWorkbench } from "./support/api-client.js";
+import { chatGptTokens } from "./support/chatgpt-credentials.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 
 const workerExecutorUrl = new URL(
@@ -907,19 +909,112 @@ test("standard scans do not require Deep Scan plugin capabilities", async () => 
   }
 });
 
+async function xaiDiscoveryProbe(
+  repository: string,
+  catalogPath: string,
+  resume: boolean,
+) {
+  const undici = await import("undici/index.js");
+  const fetch = mock(
+    async (_url: URL, _options: { headers: HeadersInit; body: string }) =>
+      new Response(
+        'data: {"type":"response.completed","response":{"id":"synthetic","output":[]}}\n\n',
+        { headers: { "content-type": "text/event-stream" } },
+      ),
+  );
+  mock.module("undici/index.js", () => ({ ...undici, fetch }));
+  const { CodexSdkWorkerExecutor } = await import(workerExecutorUrl);
+  const promptPath = join(repository, "prompt");
+  await writeFile(promptPath, "Inspect the synthetic source.");
+  const catalog = JSON.parse(await readFile(modelCatalog, "utf8"));
+  Object.assign(catalog.models[0], {
+    slug: "grok-test",
+    use_responses_lite: resume,
+  });
+  await writeFile(catalogPath, JSON.stringify(catalog));
+  let threadId: string | undefined;
+  return async (environment: Record<string, string>) => {
+    const resumeThreadId = resume ? threadId : undefined;
+    // Lite sends an incremental declaration on resume if the profile fails
+    // to disable incremental_tools when the model catalog changes.
+    if (resumeThreadId) {
+      catalog.models[0].shell_type = "shell_command";
+      await writeFile(catalogPath, JSON.stringify(catalog));
+    }
+    // The child must take the bypass and key from this scan's worker snapshot.
+    Object.assign(process.env, environment, {
+      CODEX_CLI_PATH: resolveCodexCommand({}).command,
+      NO_PROXY: "coordinator.invalid",
+      no_proxy: "coordinator.invalid",
+      HTTP_PROXY: "http://127.0.0.1:1",
+      http_proxy: "http://127.0.0.1:1",
+      XAI_API_KEY: "coordinator-key",
+    });
+    const worker = new CodexSdkWorkerExecutor({
+      model: "grok-test",
+      parentSandbox: { filesystemDenies: [] },
+    });
+    const result = await worker.run({
+      kind: "discovery",
+      workingDirectory: repository,
+      promptPath,
+      subagents: 1,
+      resumeThreadId,
+      signal: AbortSignal.timeout(20_000),
+    });
+    expect(result.threadId).toBeTruthy();
+    if (resumeThreadId) expect(result.threadId).toBe(resumeThreadId);
+    threadId = result.threadId;
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const [url, options] = fetch.mock.calls[0]!;
+    expect(url.href).toBe("https://api.x.ai/v1/responses?version=preview");
+    expect(new Headers(options.headers).get("authorization")).toBe(
+      "Bearer synthetic-xai-key",
+    );
+    const { tools } = JSON.parse(options.body);
+    const hasTool = (name: string) =>
+      tools.some(
+        (tool: { type: string; name: string }) =>
+          tool.type === "function" && tool.name.includes(name),
+      );
+    expect(hasTool("spawn_agent")).toBe(true);
+    expect(hasTool("command")).toBe(Boolean(resumeThreadId));
+    fetch.mockClear();
+  };
+}
+
 test.each([
-  ["root", "openai", "rerun"],
-  ["profile", "openai", "resume"],
-  ["profile", "openrouter", "rerun"],
+  ["root", "openai", "rerun", "api-key"],
+  ["profile", "openai", "resume", "api-key"],
+  ["profile", "openai", "resume", "chatgpt"],
+  ["profile", "openrouter", "rerun", "api-key"],
+  ["root", "xai", "rerun", "api-key"],
+  ["profile", "xai", "resume", "api-key"],
 ] as const)(
-  "Deep workers inherit the %s %s endpoint across %s",
-  async (selection, provider, command) => {
+  "Deep workers inherit the %s %s endpoint across %s with %s auth",
+  async (selection, provider, command, auth) => {
+    if (
+      provider === "xai" &&
+      runTestInSubprocess(
+        import.meta.path,
+        `Deep workers inherit the ${selection} ${provider} endpoint across ${command} with ${auth} auth`,
+      )
+    )
+      return;
     const root = await temporaryDirectory();
     const repository = join(root, "repository");
     const scan = join(root, "scan");
     await mkdir(repository);
     await mkdir(scan, { mode: 0o700 });
-    const endpoint = "https://endpoint.example.test/v1";
+    const catalogPath = join(root, "catalog.json");
+    const probe =
+      provider === "xai"
+        ? await xaiDiscoveryProbe(repository, catalogPath, command === "resume")
+        : undefined;
+    const endpoint =
+      provider === "xai"
+        ? "https://api.x.ai/v1"
+        : "https://endpoint.example.test/v1";
     const routing: JsonObject =
       provider === "openai"
         ? {
@@ -927,20 +1022,39 @@ test.each([
             chatgpt_base_url: "https://account.example.test",
           }
         : {
+            ...(probe && {
+              model_catalog_json: catalogPath,
+              "features.incremental_tools": true,
+              features: { incremental_tools: true },
+              "features ": { incremental_tools: true },
+            }),
             model_provider: provider,
             model_providers: {
               [provider]: {
-                ...OPENROUTER_CODEX_PROVIDER,
+                ...(probe
+                  ? { name: "xAI", env_key: "XAI_API_KEY" }
+                  : OPENROUTER_CODEX_PROVIDER),
                 base_url: endpoint,
                 query_params: { version: "preview" },
               },
             },
           };
     const environment = {
+      CODEX_HOME: join(root, "ambient"),
       CODEX_SECURITY_STATE_DIR: join(root, "state"),
       OPENAI_API_KEY: "synthetic-openai-key",
+      CODEX_SECURITY_EMBEDDINGS_API_KEY: "synthetic-embedding-key",
       OPENROUTER_API_KEY: "synthetic-openrouter-key",
+      XAI_API_KEY: "synthetic-xai-key",
+      NO_PROXY: "example.invalid",
     };
+    await mkdir(environment.CODEX_HOME, { mode: 0o700 });
+    await writeFile(
+      join(environment.CODEX_HOME, "auth.json"),
+      JSON.stringify({ auth_mode: "chatgpt", tokens: chatGptTokens }),
+      { mode: 0o600 },
+    );
+    const { chatgpt_base_url, ...inference } = routing;
     let registration: JsonObject;
     const threadId = "11c6d280-0000-4400-8000-000000000001";
     const createSecurity = (config: CodexSecurityConfig) =>
@@ -963,14 +1077,39 @@ test.each([
           repositoryRevision: async () => "deadbeef",
           createCodex: async (options) => {
             const worker = await workerRuntimeSettings(options.env!);
+            for (const env of [options.env, worker.environment])
+              expect(
+                env?.["CODEX_SECURITY_EMBEDDINGS_API_KEY"],
+              ).toBeUndefined();
             const profile = worker.nativeProfile
               ? await readProviderProfile(
                   options.env!["CODEX_HOME"]!,
                   worker.nativeProfile,
                 )
               : {};
-            expect({ ...worker.config, ...profile }).toMatchObject(routing);
-            expect({ ...options.config, ...profile }).toMatchObject(routing);
+            for (const config of [worker.config, options.config]) {
+              const launched = { ...config, ...profile };
+              expect(launched).toMatchObject(
+                probe
+                  ? {
+                      model_provider: provider,
+                      features: { incremental_tools: false },
+                    }
+                  : inference,
+              );
+              expect(launched["chatgpt_base_url"]).toBe(
+                auth === "chatgpt" ? chatgpt_base_url : undefined,
+              );
+            }
+            if (probe) {
+              expect(options.configOverrides).toContain(
+                "features.incremental_tools=false",
+              );
+              expect(options.env!["NO_PROXY"]).toBe(
+                "example.invalid,127.0.0.1",
+              );
+              await probe(options.env!);
+            }
             if (command === "resume")
               await writeSession(
                 options.env!["CODEX_HOME"]!,
@@ -993,7 +1132,7 @@ test.each([
             },
     });
     await expect(
-      client.run(repository, { mode: "deep", outputDir: scan }),
+      client.run(repository, { mode: "deep", outputDir: scan, auth }),
     ).rejects.toThrow("worker snapshot ready");
     expect(JSON.stringify(registration!["recipe"])).not.toContain(endpoint);
     const { runCli, stderr, stdout } = createCliTest(main);

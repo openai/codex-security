@@ -229,6 +229,10 @@ def parse_args(description: str, *, inspection_only: bool = False) -> argparse.N
 
     list_scans = subparsers.add_parser("list-scans")
     list_scans.add_argument("--query")
+    list_scans.add_argument(
+        "--sort", choices=("started_desc", "started_asc", "name_desc", "name_asc")
+    )
+    list_scans.add_argument("--scan-id")
     list_scans.add_argument("--target-id")
     list_scans.add_argument("--status", choices=("running", "complete", "failed", "canceled"))
     list_scans.add_argument("--mode", choices=MODES)
@@ -278,7 +282,9 @@ def parse_args(description: str, *, inspection_only: bool = False) -> argparse.N
     get_cli_scan_resume.add_argument("--allow-unavailable", action="store_true")
 
     compare_scans = add_command("compare-scans", "--before-scan-id", "--after-scan-id")
-    compare_scans.add_argument("--include-matching-inputs", action="store_true")
+    compare_scans.add_argument(
+        "--include-matching-inputs", nargs="?", const="always", choices=("always", "if-missing")
+    )
     compare_scans.add_argument("--require-matches", action="store_true")
 
     save_scan_comparison = subparsers.add_parser(
@@ -287,6 +293,7 @@ def parse_args(description: str, *, inspection_only: bool = False) -> argparse.N
     )
     save_scan_comparison.add_argument("--before-scan-id", required=True)
     save_scan_comparison.add_argument("--after-scan-id", required=True)
+    save_scan_comparison.add_argument("--save-if-missing", action="store_true")
     matches = save_scan_comparison.add_mutually_exclusive_group(required=True)
     matches.add_argument("--matches-json")
     matches.add_argument("--matches-json-stdin", action="store_true")
@@ -302,6 +309,9 @@ def parse_args(description: str, *, inspection_only: bool = False) -> argparse.N
     list_global_findings.add_argument("--limit", type=positive_int, default=FINDINGS_PAGE_MAX)
     list_repositories = subparsers.add_parser("list-repositories")
     list_repositories.add_argument("--query")
+    list_repositories.add_argument(
+        "--sort", choices=("updated_desc", "updated_asc", "name_desc", "name_asc")
+    )
     list_repositories.add_argument("--target-id")
     list_repositories.add_argument("--status", choices=("scanned", "not_scanned", "open_findings"))
     list_repositories.add_argument("--offset", type=non_negative_int, default=0)
@@ -313,6 +323,8 @@ def parse_args(description: str, *, inspection_only: bool = False) -> argparse.N
 
     list_findings = add_command("list-findings", "--scan-id")
     list_findings.add_argument("--query")
+    list_findings.add_argument("--occurrence-hash")
+    list_findings.add_argument("--sort", choices=("severity_asc", "severity_desc"))
     list_findings.add_argument("--severity", choices=FINDING_SEVERITIES)
     list_findings.add_argument("--status", choices=FINDING_STATUSES)
     list_findings.add_argument("--offset", type=non_negative_int, default=0)

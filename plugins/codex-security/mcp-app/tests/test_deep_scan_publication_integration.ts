@@ -20,6 +20,7 @@ import {
 } from "./build-server.ts";
 import { importModule } from "./import-module.ts";
 import { readJson } from "./support/json.ts";
+import { withDatabase } from "./support/workbench-database.ts";
 import { readOnlyParentSandboxState } from "./sandbox-state.ts";
 import { finding as sourceFinding } from "./scan-draft-fixture.ts";
 import type { RunArtifactWorkbench } from "../src/artifact-context.ts";
@@ -242,7 +243,7 @@ test("recovery selects the exact numeric reducer despite misleading names, UUIDs
   const f = await createFixture(t, { cap: 4, streak: 4 });
   const { run, store, runWorkbench } = f;
   // Older runs use the other supported workflow identifier.
-  await f.sql(
+  f.sql(
     "UPDATE deep_scan_runs SET workflow_version = 'deep-security-scan/v1' WHERE scan_id = ?",
   );
   assertSuccess(await f.recordDraft(partial(run, "earlier-progress")));
@@ -603,26 +604,6 @@ async function createFixture(t: TestContext, { cap = 1, streak = 1 } = {}) {
     threadId: owner,
     scanRoot: environment.CODEX_SECURITY_SCAN_ROOT,
   });
-  async function sql(statement: string) {
-    const database = path.join(
-      environment.CODEX_SECURITY_STATE_DIR,
-      "workbench.sqlite3",
-    );
-    await execFileAsync(
-      python,
-      [
-        "-c",
-        `import sqlite3, sys
-with sqlite3.connect(sys.argv[1]) as c:
-    c.execute(sys.argv[2], (sys.argv[3],))
-`,
-        database,
-        statement,
-        run.scanId,
-      ],
-      { env: environment },
-    );
-  }
   async function call(
     name: string,
     args: Record<string, unknown> | ScanDraftInput,
@@ -649,7 +630,11 @@ with sqlite3.connect(sys.argv[1]) as c:
     store,
     runWorkbench,
     instant,
-    sql,
+    sql(statement: string) {
+      withDatabase(environment.CODEX_SECURITY_STATE_DIR, (db) =>
+        db.prepare(statement).run(run.scanId),
+      );
+    },
     environment,
     setTime(offset: number) {
       now = new Date(Date.parse(instant) + offset * 1_000).toISOString();
@@ -926,7 +911,7 @@ for (const [change, error] of [
         });
         assert.equal(run.coordinatorGeneration, 3);
       } else {
-        await f.sql(
+        f.sql(
           "UPDATE scans SET handoff_claim_token = '00000000-0000-4000-8000-000000000099', continuation_thread_id = 'new-owner' WHERE id = ?",
         );
       }
