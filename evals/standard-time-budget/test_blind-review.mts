@@ -111,3 +111,21 @@ test("reject zero-based and reversed source ranges before review", () => {
     );
   }
 });
+
+test("reject padded issue IDs before matching duplicate decisions", () => {
+  const { key } = prepareReview(arms, 10);
+  const decisions = key[0].items.map(({ id }) => ({
+    id,
+    issueId: "case one",
+    confirmed: true,
+    reviewMinutes: 1,
+  }));
+  const [first, second] = decisions;
+  for (const issueId of ["case one ", "\tcase one", "case one\n"]) {
+    assert.throws(
+      () => adjudicate(key, [first, { ...second, issueId }]),
+      /issue ID/,
+    );
+  }
+  assert.equal(adjudicate(key, decisions)[0].reviews[0].issueId, "case one");
+});
