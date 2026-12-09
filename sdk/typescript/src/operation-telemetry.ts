@@ -18,6 +18,7 @@ import {
   OutputDirectoryError,
   isCostLimitExceeded,
 } from "./errors.js";
+import { writeAtomicJson } from "./publication-state.js";
 import type { ScanFailureStatus } from "./scan-executor.js";
 import {
   canonicalConfigPath,
@@ -247,7 +248,7 @@ export class OperationTelemetry {
   // Publish the complete review ID once, even when two clients arrive together.
   async #claimReview(path: string): Promise<string | null> {
     const temporary = join(this.#directory, `${this.attemptId}.tmp`);
-    await writeFile(temporary, this.#bindingContents(), {
+    await writeFile(temporary, JSON.stringify(this.#bindingContents()), {
       mode: 0o600,
       flag: "wx",
     });
@@ -262,20 +263,20 @@ export class OperationTelemetry {
     }
   }
 
-  #bindingContents(): string {
-    return JSON.stringify({
-      operationId: this.operationId,
-      usageScopeId:
-        this.#options.command === "scan" ? this.#usageScopeId : undefined,
-    });
+  #bindingContents() {
+    return this.#options.command === "scan"
+      ? { ...this.context, usageScopeId: this.#usageScopeId }
+      : { operationId: this.operationId };
   }
 
   async bindOperation(bindingId: string): Promise<void> {
     if (!this.#ready) return;
     try {
-      await writeFile(this.#bindingPath(bindingId), this.#bindingContents(), {
-        mode: 0o600,
-      });
+      // A concurrent resume must never read a truncated cumulative usage scope.
+      await writeAtomicJson(
+        this.#bindingPath(bindingId),
+        this.#bindingContents(),
+      );
     } catch (error) {
       this.#error(error);
     }
