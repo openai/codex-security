@@ -374,6 +374,8 @@ def _same_repository(
         and before_state.resolved_path == after_state.resolved_path
     ):
         return before_stored is None or after_stored is None
+    if before_state.missing or after_state.missing:
+        return False
     if before_state.repository is None or after_state.repository is None:
         if same_repository_worktree(Path(before_state.target_path), Path(after_state.target_path)):
             return True
