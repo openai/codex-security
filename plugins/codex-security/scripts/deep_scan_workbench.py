@@ -1165,7 +1165,11 @@ def recover_expired_coordinator(
     connection.execute(
         """
         UPDATE deep_scan_workers
-        SET error_message = 'coordinator_shutdown_recovered: replacement attempt required',
+        SET error_message = CASE
+                WHEN instr(error_message, char(10)) > 0
+                    THEN 'Retry interrupted. ' || substr(error_message, instr(error_message, char(10)) + 1)
+                ELSE 'coordinator_shutdown_recovered: replacement attempt required'
+            END,
             updated_at = ?
         WHERE scan_id = ? AND status = 'canceled'
             AND (

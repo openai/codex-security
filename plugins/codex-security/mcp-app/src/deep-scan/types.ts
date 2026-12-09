@@ -75,7 +75,7 @@ export interface CodexWorkerRequest extends WorkerTelemetryOptions {
   resumeThreadId?: string;
   continuationPrompt?: string;
   artifactContext?: CodexWorkerArtifactContext;
-  onNonRetryableError?: (error: Error) => void;
+  onTurnFailed?: (error: Error) => void;
 }
 
 export interface WorkerTelemetryOptions {

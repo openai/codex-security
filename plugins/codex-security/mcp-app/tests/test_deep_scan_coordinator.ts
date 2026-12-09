@@ -1524,7 +1524,7 @@ async function testDiscoveryDeadlineWithoutAcceptedWorkersReturnsPartialEvidence
           "abort",
           () => {
             lateRefusal = true;
-            request.onNonRetryableError?.(
+            request.onTurnFailed?.(
               codexWorkerTurnError("Request blocked by cyberPolicy."),
             );
           },
@@ -1571,6 +1571,68 @@ async function testDiscoveryDeadlineWithoutAcceptedWorkersReturnsPartialEvidence
   assert.equal(store.iterations.length, 0);
 }
 
+test("a turn failure before the deadline survives executor cleanup", async (t) => {
+  const { fixture, store } = await coordinatorFixture();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const error = codexWorkerTurnError("Provider rejected the request.");
+  const terminal = await runCoordinator(
+    fixture,
+    store,
+    {
+      async run(request) {
+        request.onTurnFailed?.(error);
+        t.mock.timers.tick(500);
+        throw error;
+      },
+    },
+    { discoveryTimeoutMs: 500 },
+  );
+  assert.equal(terminal.status, "failed");
+  assert.ok(terminal.error?.includes(error.message));
+  assert.equal(discoveries(store)[0].error, error.message);
+});
+
+for (const accepted of [0, 1]) {
+  test(`deadline during retry after ${accepted} accepted reviews`, async (t) => {
+    const { fixture, store } = await coordinatorFixture(twoRunConfig());
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    // Native exec can omit the access-program code when the provider sends a message.
+    const message =
+      "unexpected status 403 Forbidden: Program unavailable for this project.";
+    const executor = new FakeExecutor({
+      discoveryFailureMessages: { [`discovery-000${accepted + 1}`]: message },
+    });
+    const terminal = await runCoordinator(fixture, store, executor, {
+      discoveryTimeoutMs: 500,
+      clock: { ...immediateClock, sleep: async () => t.mock.timers.tick(500) },
+    });
+    assert.equal(executor.discoveryCalls, accepted + 1);
+    assert.equal(store.finishCalls.length, accepted);
+    if (accepted)
+      assert.equal(terminal.terminalReason, "capped", terminal.error);
+    else {
+      assert.equal(terminal.status, "failed");
+      assert.ok(terminal.error?.includes(message));
+    }
+  });
+}
+
+test("an expired deadline on resume retains prior discovery failures", async () => {
+  const { fixture, store } = await coordinatorFixture();
+  fixture.run.persistedWorkers = [
+    { ...rejectedWorker("discovery-0001"), error: "Provider denied access" },
+    {
+      ...rejectedWorker("discovery-0002"),
+      error: "coordinator_shutdown_recovered: replacement attempt required",
+    },
+  ];
+  const terminal = await runCoordinator(fixture, store, new FakeExecutor(), {
+    discoveryTimeoutMs: 0,
+  });
+  assert.equal(terminal.status, "failed");
+  assert.match(terminal.error!, /Provider denied access/);
+});
+
 test("a sub-millisecond limit can expire before the first dispatch", async () => {
   const { fixture, store } = await coordinatorFixture({ maxTimeHours: 1e-12 });
   fixture.run.createdAt = new Date(immediateClock.now()).toISOString();
@@ -1613,7 +1675,7 @@ async function testTerminalFailureStopsDispatchBeforeWorkerShutdown() {
           if (attempts.length === 1)
             throw new Error("transient worker failure");
           const error = codexWorkerTurnError(message);
-          request.onNonRetryableError?.(error);
+          request.onTurnFailed?.(error);
           notified.resolve();
           await shutdown.promise;
           throw new Error("later cleanup failure");

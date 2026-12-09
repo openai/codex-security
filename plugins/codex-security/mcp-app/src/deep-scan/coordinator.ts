@@ -804,7 +804,24 @@ export class DeepScanCoordinator {
         streak >= config.stopAfterNoNew ||
         dispatched >= config.maxDiscoveryRuns
       ) {
-        if (!resultPath && !this.discoveryDeadlineReached) {
+        if (!resultPath && this.discoveryDeadlineReached) {
+          // A deadline can interrupt retry backoff before a failed worker is
+          // counted as exhausted. Do not publish an empty review in that case.
+          const error =
+            this.discoveryWorkers.lastAttemptError ??
+            persisted.findLast(
+              (w) =>
+                w.kind === "discovery" &&
+                w.error &&
+                w.error !== "coordinator_shutdown: mcp_transport_closed" &&
+                w.error !==
+                  "coordinator_shutdown_recovered: replacement attempt required",
+            )?.error;
+          if (error)
+            throw new Error(
+              `${NO_REVIEW_BEFORE_DEADLINE} Worker error: ${error}`,
+            );
+        } else if (!resultPath) {
           throw new Error(
             "Deep Scan reached its configured discovery limit without accepting a complete discovery" +
               (failure
