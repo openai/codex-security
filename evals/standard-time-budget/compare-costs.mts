@@ -1,10 +1,16 @@
 import { readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
+import { normalizeTokenUsage } from "../../sdk/typescript/src/token-usage.ts";
 import type { RunRecord, Variant } from "./experiment.mts";
 
 type Attempt = Pick<RunRecord, "pair" | "variant" | "status" | "usage">;
 interface Prices {
-  usdPerMillion: { input: number; cachedInput: number; output: number };
+  usdPerMillion: {
+    input: number;
+    cachedInput: number;
+    cacheWrite?: number;
+    output: number;
+  };
   chargedUsd?: Record<string, number | null>;
 }
 
@@ -20,22 +26,39 @@ function token(value: unknown): value is number {
 }
 
 function fixedPrice(usage: unknown, rates: Prices["usdPerMillion"]) {
-  if (!usage || typeof usage !== "object") return null;
+  const missing = { usd: null, incomplete: true };
+  if (!usage || typeof usage !== "object") return missing;
   const {
     input_tokens: input,
     cached_input_tokens: cached,
     output_tokens: output,
   } = usage as Record<string, unknown>;
   if (!token(input) || !token(cached) || !token(output) || cached > input) {
-    return null;
+    return missing;
   }
-  // The reference rate treats cache writes like any other non-read input.
-  return dollars(
-    ((input - cached) * rates.input +
-      cached * rates.cachedInput +
-      output * rates.output) /
-      1_000_000,
-  );
+  const writeRate = rates.cacheWrite ?? rates.input;
+  const separateWrites = writeRate !== rates.input;
+  const counts = separateWrites
+    ? normalizeTokenUsage(usage as Record<string, unknown>)
+    : null;
+  if (separateWrites && !counts) return missing;
+  const writes = counts?.cache_write_input_tokens ?? 0;
+  const remaining = input - cached - writes;
+  // When only some workers reported writes, unclassified input can be
+  // either regular input or writes. Keep the cheaper bound as a subtotal.
+  const incomplete =
+    counts?.cache_write_input_tokens_reported === false && remaining > 0;
+  const inputRate = incomplete ? Math.min(rates.input, writeRate) : rates.input;
+  return {
+    usd: dollars(
+      (remaining * inputRate +
+        writes * writeRate +
+        cached * rates.cachedInput +
+        output * rates.output) /
+        1_000_000,
+    ),
+    incomplete,
+  };
 }
 
 function observedPrice(usage: unknown, rates: Prices["usdPerMillion"]) {
@@ -46,12 +69,11 @@ function observedPrice(usage: unknown, rates: Prices["usdPerMillion"]) {
     (usage.coverage === "partial" || usage.coverage === "unavailable")
   ) {
     return {
-      usd: fixedPrice("knownUsage" in usage ? usage.knownUsage : null, rates),
+      ...fixedPrice("knownUsage" in usage ? usage.knownUsage : null, rates),
       incomplete: true,
     };
   }
-  const usd = fixedPrice(usage, rates);
-  return { usd, incomplete: usd === null };
+  return fixedPrice(usage, rates);
 }
 
 function summarize(
@@ -82,6 +104,9 @@ export function compareCosts(
   const rates = {
     input: dollars(usdPerMillion.input),
     cachedInput: dollars(usdPerMillion.cachedInput),
+    ...(usdPerMillion.cacheWrite === undefined
+      ? {}
+      : { cacheWrite: dollars(usdPerMillion.cacheWrite) }),
     output: dollars(usdPerMillion.output),
   };
   const keys = new Set<string>();

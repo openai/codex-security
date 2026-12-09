@@ -169,3 +169,75 @@ test("cost comparisons reject invalid plans and out-of-plan attempts", () => {
     /Invalid attempt/,
   );
 });
+
+test("separate write rates can reverse the comparison without changing charges", () => {
+  const candidate = {
+    ...attempt,
+    variant: "time-aware" as const,
+    usage: {
+      ...attempt.usage,
+      input_tokens: 900_000,
+      cache_write_input_tokens: 400_000,
+    },
+  };
+  const prices = {
+    usdPerMillion: { ...usdPerMillion, cacheWrite: 3 },
+    chargedUsd: { "pair-1-baseline": 1, "pair-1-time-aware": 0 },
+  };
+  const rows = [attempt, candidate];
+  const flat = compareCosts(rows, { usdPerMillion });
+  const priced = compareCosts(rows, prices);
+  assert.equal(flat.baseline.fixedPrice.totalUsd, 2);
+  assert.equal(flat["time-aware"].fixedPrice.totalUsd, 1.8);
+  assert.equal(priced.baseline.fixedPrice.totalUsd, 2.1);
+  assert.equal(priced["time-aware"].fixedPrice.totalUsd, 2.2);
+  assert.equal(priced.baseline.actual.totalUsd, 1);
+  assert.equal(priced["time-aware"].actual.totalUsd, 0);
+  assert.deepEqual(priced.usdPerMillion, prices.usdPerMillion);
+});
+
+test("unknown writes bound fixed costs without inventing a total", () => {
+  function cost(usage: unknown, cacheWrite: number) {
+    return compareCosts([{ ...attempt, status: "failed", usage }], {
+      usdPerMillion: { ...usdPerMillion, cacheWrite },
+    }).baseline.fixedPrice;
+  }
+  const { cache_write_input_tokens, ...legacy } = attempt.usage;
+  const partial = {
+    ...attempt.usage,
+    cache_write_input_tokens_reported: false,
+  };
+  assert.deepEqual(cost(legacy, 3), {
+    knownUsd: 2,
+    missing: 1,
+    totalUsd: null,
+  });
+  assert.deepEqual(cost(partial, 3), {
+    knownUsd: 2.1,
+    missing: 1,
+    totalUsd: null,
+  });
+  assert.deepEqual(cost(partial, 1), {
+    knownUsd: 1.4,
+    missing: 1,
+    totalUsd: null,
+  });
+  assert.equal(cost(legacy, 2).totalUsd, 2);
+  // Every input token is a known read or write.
+  assert.equal(cost({ ...partial, input_tokens: 500_000 }, 3).totalUsd, 1.1);
+  assert.equal(cost({ ...legacy, cache_write_input_tokens: 0 }, 3).totalUsd, 2);
+  assert.equal(
+    cost({ ...legacy, cache_write_tokens: cache_write_input_tokens }, 3)
+      .totalUsd,
+    2.1,
+  );
+  assert.equal(
+    cost({ ...legacy, cache_write_input_tokens: 700_000 }, 3).knownUsd,
+    null,
+  );
+  assert.deepEqual(
+    cost({ coverage: "partial", knownUsage: attempt.usage }, 3),
+    { knownUsd: 2.1, missing: 1, totalUsd: null },
+  );
+  assert.throws(() => cost(legacy, -1), /nonnegative/);
+});
