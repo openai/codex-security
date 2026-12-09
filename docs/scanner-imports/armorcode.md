@@ -34,14 +34,12 @@ ArmorCode and add `--source-repository-url URL` to the command. The import
 checks declared repository URLs against the checkout's configured remotes.
 A conflicting repository in the report causes the import to fail.
 
-The import preserves the complete source record as evidence. It maps severity,
-description, mitigation, finding URLs, CVE identifiers, file path and line
-number, and the last-updated timestamp when present.
-
+The import keeps the complete source record and maps severity, description,
+mitigation, CVE identifiers, file path, line number, and last update time.
 The scanner's `url` takes priority. If it is missing or null, the import
 validates ArmorCode's `findingUrl` as the primary link. If `url` is empty or
-contains only whitespace, the import uses `findingUrl` when valid and otherwise
-keeps the finding without a link.
+contains only whitespace, the import uses a valid `findingUrl` or keeps the
+finding without a link.
 
 Findings whose `scanType` contains `SAST` also expose their source status,
 scanner origin and verdict, rule IDs, CWE IDs, and mitigation as typed SAST

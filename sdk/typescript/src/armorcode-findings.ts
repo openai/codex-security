@@ -25,14 +25,12 @@ function armorCodeId(value: unknown): string {
   throw new Error("ArmorCode finding ID must be text or a safe integer.");
 }
 
-function stringValues(value: unknown): string[] {
-  const values = Array.isArray(value) ? value : [value];
-  return values.flatMap((item) => {
-    if (typeof item === "string" && item.trim()) return [item];
-    if (typeof item === "number" && Number.isSafeInteger(item))
-      return [String(item)];
-    return [];
-  });
+function stringValues(...values: unknown[]): string[] {
+  return values
+    .flat()
+    .flatMap((item) =>
+      Number.isSafeInteger(item) ? String(item) : (text(item) ?? []),
+    );
 }
 
 /** Recover the source repository independently of the finding's scan type. */
@@ -75,32 +73,25 @@ export function normalizeArmorCodeFindings(
   return normalizeRecords(
     raw as ArmorCodeFinding[],
     (finding) => {
-      const scannerUrl = finding["url"];
-      const url = text(scannerUrl ?? finding["findingUrl"]);
+      const { url: scannerUrl, findingUrl, cve, lastUpdated } = finding;
+      const url = text(scannerUrl ?? findingUrl);
       const fallback =
-        typeof scannerUrl === "string" && !url
-          ? text(finding["findingUrl"])
-          : null;
-      const locations = Array.isArray(finding["locations"])
-        ? finding["locations"]
-        : finding["location"]
-          ? [finding["location"]]
-          : [{ path: finding["filePath"], line: finding["lineNumber"] }];
+        typeof scannerUrl === "string" && !url ? text(findingUrl) : null;
+      const { locations, location, filePath, lineNumber } = finding;
+      const rawLocations = Array.isArray(locations)
+        ? locations
+        : [location || { path: filePath, line: lineNumber }];
       const description = text(
         finding["description"] ??
           finding["details"] ??
           finding["toolDescription"],
       );
       const mitigation = text(finding["mitigation"]);
-      const lastUpdated = finding["lastUpdated"];
       const isSast = strings(finding["scanType"]).some(
         (type) => type.toLowerCase() === "sast",
       );
       const ruleIds = stringValues(finding["ruleId"]);
-      const weaknessIds = [
-        ...stringValues(finding["cwe"]),
-        ...stringValues(finding["cwesStrings"]),
-      ];
+      const weaknessIds = stringValues(finding["cwe"], finding["cwesStrings"]);
       const repositoryUrl =
         armorCodeRepositoryUrl(finding, target) ?? declaredUrl;
       if (isSast && !repositoryUrl)
@@ -119,12 +110,10 @@ export function normalizeArmorCodeFindings(
             ? `${description}\n\nMitigation: ${mitigation}`
             : (description ?? mitigation),
         url,
-        ...(Array.isArray(finding["cve"]) && {
-          advisory_ids: finding["cve"].filter(
-            (value): value is string => typeof value === "string",
-          ),
+        ...(Array.isArray(cve) && {
+          advisory_ids: cve.filter((value) => typeof value === "string"),
         }),
-        locations: locations.flatMap((value) => {
+        locations: rawLocations.flatMap((value) => {
           if (!isRecord(value)) return [];
           const path = text(
             value["path"] ?? value["filePath"] ?? value["file"],
