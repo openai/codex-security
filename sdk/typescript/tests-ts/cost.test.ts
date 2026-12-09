@@ -3217,6 +3217,37 @@ describe("live scan cost tracking", () => {
     ]);
   });
 
+  test("counts readable worker receipts after the first read fails", async () => {
+    const home = await codexHome();
+    const { workerReceipts, save } = await receiptStore(home);
+    const measurements: Readonly<ScanUsageMeasurement>[] = [];
+    const tracker = costTracker(home, {
+      workerReceipts,
+      onMeasurement: (measurement) => measurements.push(measurement),
+    });
+    tracker.start("scan-thread");
+    await tracker.stop(basicUsage(100, 10));
+    for (const id of ["first", "second"]) {
+      await save(id, id, basicUsage(200, 20));
+    }
+    const failure = Object.assign(new Error("read failed"), { code: "EIO" });
+    using _reading = spyOn(filesystem, "readFile").mockRejectedValueOnce(
+      failure,
+    );
+    await expect(tracker.refresh()).rejects.toBe(failure);
+    expect(measurements.at(-1)).toMatchObject({
+      coverage: "partial",
+      threadCount: 2,
+      usage: { total_tokens: 330 },
+    });
+    expect(measurements.at(-1)?.coverageScope).toBeUndefined();
+    expect((await tracker.refresh()).measurement).toMatchObject({
+      coverage: "partial",
+      threadCount: 3,
+      usage: { total_tokens: 550 },
+    });
+  });
+
   test("retains the known worker subtotal through read failures, deleted receipts and recovery", async () => {
     const home = await codexHome();
     const { workerReceipts, save } = await receiptStore(home);
