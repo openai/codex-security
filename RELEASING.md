@@ -508,8 +508,12 @@ package or GitHub Release visible while later checks or Action publication
 remain incomplete; use the final workflow status to identify the remaining work.
 
 To repair categories on an existing release, correct the merged pull request's
-title or release label first, then rerun `node-github-release` for the tag. For
-a release that predates `.github/release-notes.md`, start the existing release
+title as needed and update its release labels directly. Automatic categorization
+uses title checks started while the PR was open. For a title changed from
+`test:` to `fix:` after merge, remove `skip-release-notes` and apply `bug` to
+include the PR under Fixes. Then rerun `node-github-release` for the tag.
+
+For a release that predates `.github/release-notes.md`, start the existing release
 body with this marker block. Keep a blank line between the end marker and the
 generated notes:
 

@@ -88,7 +88,8 @@ export async function runAction(actionRoot: string, overrides: Partial<Dependenc
       }
       if (!process.env.RUNNER_TEMP) throw new Error('RUNNER_TEMP is required.');
       tempRoot = await realpath(process.env.RUNNER_TEMP);
-      core.info(`Preparing Codex Security ${SUPPORTED_CLI_VERSION}. Scope: ${inputs.scope}; mode: ${inputs.mode}; effort: ${inputs.effort}.`);
+      const log = (message: string) => safeLogLines(message).forEach(core.info);
+      log(`Preparing Codex Security ${SUPPORTED_CLI_VERSION}. Scope: ${inputs.scope}; mode: ${inputs.mode}; effort: ${inputs.effort}.`);
       const preparationStarted = performance.now();
       let timer = heartbeat('CLI preparation', preparationStarted);
       try {
@@ -99,9 +100,6 @@ export async function runAction(actionRoot: string, overrides: Partial<Dependenc
       core.saveState('runtime-root', runtime.root);
       core.saveState('runtime-temp-root', tempRoot);
       const args = scanArguments(inputs, target, runtime.resultsDirectory);
-      const log = (message: string): void => {
-        for (const line of safeLogLines(message)) core.info(line);
-      };
       log(`Target commit: ${target.scannedSha}.${target.diffBase ? ` Diff: ${target.diffBase}..${target.diffHead}.` : ''}`);
       if (inputs.paths.length) log(`Paths: ${inputs.paths.join(', ')}.`);
       log(`Model: ${inputs.model || '(not specified)'}; estimated cost stop threshold: ${inputs.maxCost === undefined ? 'unset' : `$${inputs.maxCost}`}; findings failure threshold: ${inputs.failOnSeverity}.`);

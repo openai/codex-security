@@ -228,6 +228,10 @@ def parse_args(description: str, *, inspection_only: bool = False) -> argparse.N
 
     list_scans = subparsers.add_parser("list-scans")
     list_scans.add_argument("--query")
+    list_scans.add_argument(
+        "--sort", choices=("started_desc", "started_asc", "name_desc", "name_asc")
+    )
+    list_scans.add_argument("--scan-id")
     list_scans.add_argument("--target-id")
     list_scans.add_argument("--status", choices=("running", "complete", "failed", "canceled"))
     list_scans.add_argument("--mode", choices=MODES)
@@ -301,6 +305,9 @@ def parse_args(description: str, *, inspection_only: bool = False) -> argparse.N
     list_global_findings.add_argument("--limit", type=positive_int, default=FINDINGS_PAGE_MAX)
     list_repositories = subparsers.add_parser("list-repositories")
     list_repositories.add_argument("--query")
+    list_repositories.add_argument(
+        "--sort", choices=("updated_desc", "updated_asc", "name_desc", "name_asc")
+    )
     list_repositories.add_argument("--target-id")
     list_repositories.add_argument("--status", choices=("scanned", "not_scanned", "open_findings"))
     list_repositories.add_argument("--offset", type=non_negative_int, default=0)
@@ -308,6 +315,8 @@ def parse_args(description: str, *, inspection_only: bool = False) -> argparse.N
 
     list_findings = add_command("list-findings", "--scan-id")
     list_findings.add_argument("--query")
+    list_findings.add_argument("--occurrence-hash")
+    list_findings.add_argument("--sort", choices=("severity_asc", "severity_desc"))
     list_findings.add_argument("--severity", choices=FINDING_SEVERITIES)
     list_findings.add_argument("--status", choices=FINDING_STATUSES)
     list_findings.add_argument("--offset", type=non_negative_int, default=0)
