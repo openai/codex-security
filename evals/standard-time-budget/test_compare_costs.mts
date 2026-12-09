@@ -241,3 +241,68 @@ test("unknown writes bound fixed costs without inventing a total", () => {
   );
   assert.throws(() => cost(legacy, -1), /nonnegative/);
 });
+
+test("keep reconciled charges when a planned run stops before saving", () => {
+  const result = compareCosts(
+    [attempt],
+    {
+      usdPerMillion,
+      chargedUsd: { "pair-1-baseline": 3 },
+      chargesWithoutResultUsd: {
+        "pair-2-baseline": 4,
+        "pair-1-time-aware": 0,
+      },
+    },
+    { pairs: 2 },
+  );
+  assert.deepEqual(result.baseline.actual, {
+    knownUsd: 7,
+    missing: 1,
+    totalUsd: null,
+  });
+  assert.deepEqual(result.baseline.fixedPrice, {
+    knownUsd: 2,
+    missing: 1,
+    totalUsd: null,
+  });
+  assert.equal(result.baseline.attempted, 1);
+  assert.equal(result.baseline.failed, 0);
+  assert.equal(result.baseline.missingResults, 1);
+  assert.deepEqual(result["time-aware"].actual, {
+    knownUsd: 0,
+    missing: 2,
+    totalUsd: null,
+  });
+});
+
+test("only planned gaps accept charges without a result", () => {
+  const prices = {
+    usdPerMillion,
+    chargesWithoutResultUsd: { "pair-2-baseline": 1 },
+  };
+  assert.throws(() => compareCosts([attempt], prices), /Unmatched charge/);
+  for (const key of [
+    "pair-1-baseline",
+    "pair-3-baseline",
+    "pair-02-baseline",
+  ]) {
+    assert.throws(
+      () =>
+        compareCosts(
+          [attempt],
+          { usdPerMillion, chargesWithoutResultUsd: { [key]: 1 } },
+          { pairs: 2 },
+        ),
+      /Unmatched charge/,
+    );
+  }
+  assert.throws(
+    () =>
+      compareCosts(
+        [attempt],
+        { usdPerMillion, chargedUsd: { "pair-2-baseline": 1 } },
+        { pairs: 2 },
+      ),
+    /Unmatched charge/,
+  );
+});

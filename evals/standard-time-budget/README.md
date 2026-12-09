@@ -67,7 +67,13 @@ contributes only to the fixed-price subtotal.
 Use the saved experiment from the same run. Each arm reports `missingResults`
 for planned pairs without a record. These gaps keep both totals unknown even
 when the two arms have equal attempt counts. They do not count as failed
-attempts. Charges still require a matching record in `runs.json`.
+attempts. Each `chargedUsd` entry must match a record in `runs.json`.
+If a scan incurred a charge before it could save its result, verify the
+amount against that experiment and include it separately in `prices.json`,
+for example `"chargesWithoutResultUsd": { "pair-2-baseline": 0.25 }`.
+These amounts count only toward the actual charge subtotal. They require
+a planned attempt with no saved result.
+
 Omitting `experiment.json` limits totals to recorded attempts and leaves
 planned coverage unchecked.
 Older reports can omit worker usage without indicating the gap. Verify
