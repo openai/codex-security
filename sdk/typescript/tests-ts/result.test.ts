@@ -9,6 +9,19 @@ const { manifest, findings, review, mode, threadId, turnResult } = fakeResult();
 const options = { manifest, findings, review, mode, threadId, turnResult };
 
 describe("ScanResult", () => {
+  test("distinguishes an empty legacy deferred list from an unreported count", () => {
+    expect(fakeResult().toJSON()["review"]).toEqual({
+      excludedPaths: [],
+      deferredCount: 0,
+    });
+    const inline = new ScanResult({
+      ...options,
+      review: { excludedPaths: [] },
+      scanDir: "/tmp/scan",
+    });
+    expect(inline.toJSON()["review"]).toEqual({ excludedPaths: [] });
+  });
+
   test("validates the threshold even when there are no findings", () => {
     expect(() =>
       fakeResult().hasFindingsAtOrAbove("hihg" as SeverityLevel),

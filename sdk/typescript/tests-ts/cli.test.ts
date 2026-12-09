@@ -3270,6 +3270,8 @@ command="synthetic-auth"`,
     const { stdout, stderr, runCli } = createCliTest(main);
 
     const result = fakeResult(["high"], "complete", sampleUsage());
+    // Older inline reviews did not report a deferred count.
+    delete result.review["deferredCount"];
     result.manifest.scan.id = "12345678-abcd-4567-abcd-1234567890ab";
     result.manifest.scan.completedAt = "2026-01-01T00:06:37Z";
 

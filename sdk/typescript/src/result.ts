@@ -87,6 +87,9 @@ export class ScanResult {
     this.findings = options.findings;
     this.review = options.review ??
       options.manifest.scan.review ?? {
+        ...(Array.isArray(options.coverage!.deferred)
+          ? { deferredCount: options.coverage!.deferred.length }
+          : {}),
         excludedPaths: options.coverage!.explicitExclusions.map(
           (item) => item.pattern,
         ),
