@@ -22,23 +22,32 @@ export function resultTitle(result: ScanResults, inputs: Inputs): string {
   if (inputs.failOnSeverity === 'none') return 'Scan completed. Findings are reported without failing the job.';
   return 'Scan completed. No findings meet the failure threshold.';
 }
+export function formatEstimatedCost(result: ScanResults): string {
+  const range = result.estimatedCostRange;
+  if (range && range.max !== range.min) {
+    const lower = `$${range.min.toFixed(4)}`;
+    if (range.max === null) return `${lower} (upper estimate unavailable)`;
+    const upper = `$${range.max.toFixed(4)}`;
+    return lower === upper ? lower : `${lower}–${upper}`;
+  }
+  return result.estimatedCost === undefined ? 'unavailable' : `$${result.estimatedCost.toFixed(4)}`;
+}
+
 export function resultSummary(result: ScanResults, inputs: Inputs, target: Target, artifactUrl?: string): string {
   const esc = (value: string, limit = 4000) => html(plain(value, limit));
+  const code = (value: string) => `<code>${esc(value)}</code>`;
   const counts = result.counts ? Object.entries(result.counts).map(([level, count]) => `${level}: ${count}`).join(' · ') : 'unavailable';
   const usage = result.usage;
   const tokens = usage ? `${usage.input_tokens.toLocaleString('en-US')} input (${usage.cached_input_tokens.toLocaleString('en-US')} cached) · ${usage.output_tokens.toLocaleString('en-US')} output` : 'unavailable';
-  const range = result.estimatedCostRange;
-  const cost = range && range.max !== range.min
-    ? range.max === null ? `$${range.min.toFixed(4)} (upper estimate unavailable)` : `$${range.min.toFixed(4)}–$${range.max.toFixed(4)}`
-    : result.estimatedCost === undefined ? 'unavailable' : `$${result.estimatedCost.toFixed(4)}`;
   const parts = [
     `**Scan:** ${result.scanStatus} · **Findings policy:** ${result.policyStatus} · **Report:** ${result.reportStatus}`,
     ...(artifactUrl ? [`**Reports:** <a href="${html(artifactUrl)}">${esc(inputs.artifactName)}</a> · Retention: up to ${inputs.retentionDays} days.`] : []),
     `**Findings:** ${counts}`,
-    `**Scope:** ${inputs.scope}${inputs.paths.length ? ` <code>${esc(inputs.paths.join(', '))}</code>` : ''} · **Mode:** ${inputs.mode}`,
-    `**Commit:** <code>${target.scannedSha}</code>`,
-    `**Configured provider:** <code>${esc(inputs.provider)}</code> · **Model:** <code>${esc(inputs.model)}</code> · **Reasoning effort:** ${inputs.effort}`,
-    `**Tokens:** ${tokens} · **Estimated cost:** ${cost}`,
+    `**Deferred review items:** ${result.deferredCount ?? 'unavailable'}`,
+    `**Scope:** ${inputs.scope}${inputs.paths.length ? ` ${code(inputs.paths.join(', '))}` : ''} · **Mode:** ${inputs.mode}`,
+    `**Commit:** ${code(target.scannedSha)}`,
+    `**Configured provider:** ${code(inputs.provider)} · **Model:** ${code(inputs.model)} · **Reasoning effort:** ${code(inputs.effort)}`,
+    `**Tokens:** ${tokens} · **Estimated cost:** ${formatEstimatedCost(result)}`,
     `**Failure threshold:** ${inputs.failOnSeverity === 'none' ? 'report-only findings' : inputs.failOnSeverity + ' and above'}. Findings at or above the configured threshold fail the action. Scanner and required reporting errors also fail the action.`,
     ...(inputs.maxCost !== undefined ? [`**Stop threshold:** $${inputs.maxCost} (estimated; in-flight requests can exceed it)`] : []),
     'Applicable root and nested SECURITY.md policy is discovered by the scanner.',
