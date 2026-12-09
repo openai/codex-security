@@ -78,9 +78,26 @@ test("a verdict with a conflicting fix handoff gets no decision or abstention cr
   const test = {
     metadata: { ground_truth: "true_positive", sample_weight: 2.5 },
   };
+  for (const status of ["not_actionable", "needs_review"]) {
+    const output = answer({
+      ...finding,
+      verdict: status,
+      fix_finding_handoff: null,
+      exploitability_stack_rank: {
+        ...finding.exploitability_stack_rank,
+        rank_queue: status === "needs_review" ? status : null,
+        rank: status === "needs_review" ? 1 : null,
+      },
+    });
+    assert.equal(verdict(output), status);
+  }
   for (const [verdict, fix_finding_handoff] of [
     ["confirmed", null],
     ["confirmed", "  "],
+    ["not_actionable", ""],
+    ["not_actionable", "  "],
+    ["needs_review", ""],
+    ["needs_review", "  "],
     ["not_actionable", "Fix the example"],
     ["needs_review", "Fix the example"],
   ]) {
