@@ -40,7 +40,11 @@ test("SastBench accepts plain JSON or complete line-delimited blocks after malfo
 test("opposite verdict blocks earn no decision in either order", () => {
   const closed = fenced.replace(
     json,
-    answer({ ...finding, verdict: "not_actionable" }),
+    answer({
+      ...finding,
+      verdict: "not_actionable",
+      fix_finding_handoff: null,
+    }),
   );
   assert.equal(verdict(closed), "not_actionable");
   for (const output of [fenced + "\n" + closed, closed + "\n" + fenced]) {
