@@ -1,3 +1,4 @@
+import { isSafeNonNegativeInteger } from "./value.js";
 import type { ScanPricingContext } from "./cost-model.js";
 import { statSync } from "node:fs";
 import { join } from "node:path";
@@ -54,13 +55,20 @@ export interface ScanResultOptions {
   turnResult: TurnResultMetadata;
   /** @internal Preserve the scan's program for subsequent workflow steps. */
   requestedCyberAccessProgram?: ScanSettings["cyberAccessProgram"];
-  /** Cost saved when this scan completed. */
-  recordedCost?: Readonly<ScanCost>;
+  /** Saved cost. Explicit null means the saved estimate is incomplete. */
+  recordedCost?: Readonly<ScanCost> | null;
   sarifPath?: string | null;
   threatModelPath?: string | null;
   repositoryFindings?: readonly RepositoryFinding[];
   ownerSuggestionsPath?: string;
   ownerSuggestionsError?: string;
+}
+
+export function deferredReviewCount(
+  review: ScanResult["review"],
+): number | undefined {
+  const count = review["deferredCount"];
+  return isSafeNonNegativeInteger(count) ? count : undefined;
 }
 
 export class ScanResult {
@@ -100,12 +108,14 @@ export class ScanResult {
     this.ownerSuggestionsError = options.ownerSuggestionsError;
     this.threatModelPath = options.threatModelPath ?? null;
     this.cost =
-      options.recordedCost ??
-      estimateScanCost(
-        options.turnResult.model,
-        options.turnResult.usage,
-        options.turnResult.pricingContext ?? options.turnResult.bedrockRegion,
-      );
+      options.recordedCost !== undefined
+        ? options.recordedCost
+        : estimateScanCost(
+            options.turnResult.model,
+            options.turnResult.usage,
+            options.turnResult.pricingContext ??
+              options.turnResult.bedrockRegion,
+          );
     if (options.sarifPath !== undefined) {
       this.sarifPath = options.sarifPath;
     } else {
