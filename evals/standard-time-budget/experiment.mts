@@ -1,9 +1,13 @@
-import { createHash } from "node:crypto";
-import { readdir, readFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { GradeReport, Result } from "./grade.mts";
 import type { PreparedStandardEval } from "./fixtures.mts";
-import type { StandardRunner, StandardRunOptions } from "./production.mts";
+import type {
+  ObservedSession,
+  StandardRunner,
+  StandardRunOptions,
+} from "./production.mts";
 
 export interface ExperimentConfig {
   model: string;
@@ -27,6 +31,7 @@ interface RunMetadata {
   advisoryBudgetMinutes: number | null;
   promptSha256: string | null;
   elapsedMs: number;
+  sessions?: ObservedSession[];
   usage: unknown;
 }
 type RunOutcome =
@@ -69,6 +74,19 @@ export function validateExperiment(config: ExperimentConfig) {
     pairs: config.pairs,
     budgetMinutes: config.budgetMinutes,
   };
+}
+
+// Keep the previous attempt list or summary readable until the next is complete.
+export async function saveJson(path: string, value: unknown) {
+  const data = JSON.stringify(value, null, 2) + "\n";
+  const temporary = `${path}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(temporary, data, { mode: 0o600 });
+    await rename(temporary, path);
+  } catch (error) {
+    await rm(temporary, { force: true }).catch(() => {});
+    throw error;
+  }
 }
 
 export function hashText(text: string | Uint8Array) {
@@ -166,6 +184,7 @@ export async function runComparison({
           observation.prompt === undefined
             ? null
             : hashText(observation.prompt),
+        sessions: observation.sessions ?? [],
         ...outcome,
         elapsedMs,
         usage: observation.usage ?? null,

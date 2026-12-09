@@ -79,6 +79,7 @@ test("state cleanup failure saves the attempt and stops before the paired arm", 
   );
   assert.equal(states.length, 1);
   assert.equal(saved.length, 1);
+  assert.deepEqual(saved[0]!.sessions, []);
   assert.equal(saved[0]!.status, "failed");
   assert.match(saved[0]!.error!, /Synthetic scan failure/);
   assert.match(saved[0]!.error!, /Synthetic client close failure/);
@@ -144,4 +145,78 @@ test("the developer eval preflights API-key authentication and the production bu
       preflightStandardEval({ OPENAI_API_KEY: "synthetic-environment" }, 1e12),
     /deadline within the supported date range/,
   );
+});
+
+test("the latest coverage replaces earlier totals even when a scan fails", async (context) => {
+  const root = await temporaryDirectory("time-budget-usage-");
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const prepared = await prepareStandardEval(root, "/synthetic/plugin");
+  const usage = (input: number) => ({
+    input_tokens: input,
+    cached_input_tokens: 0,
+    cache_write_input_tokens: 0,
+    output_tokens: 0,
+    reasoning_output_tokens: 0,
+    total_tokens: input,
+  });
+  let attempts = 0;
+  const records = await runComparison({
+    prepared,
+    config: { model: "eval-model", pairs: 2, budgetMinutes: 5 },
+    run: createStandardRunner({
+      stateRoot: join(root, "states"),
+      outputRoot: join(root, "results"),
+      createClient: () => ({
+        run: async (_, options) => {
+          if (++attempts === 4) throw new Error("Failed before measurement");
+          const first = {
+            observedAt: new Date(0).toISOString(),
+            coverage: "complete" as const,
+            threadCount: 1,
+            missingThreadCount: 0,
+            usage: usage(400),
+            cost: null,
+          };
+          options?.onMeasurement?.(first);
+          options?.onUsage?.(first.usage);
+          options?.onMeasurement?.({
+            ...first,
+            coverage: "partial",
+            missingThreadCount: 1,
+            usage: usage(1200),
+          });
+          if (attempts === 2) {
+            options?.onMeasurement?.({
+              ...first,
+              threadCount: 2,
+              usage: usage(1400),
+            });
+          }
+          if (attempts === 3) {
+            options?.onMeasurement?.({
+              ...first,
+              coverage: "unavailable",
+              usage: null,
+              threadCount: 0,
+              missingThreadCount: 2,
+            });
+          }
+          throw new Error("Synthetic completion failure");
+        },
+        close: async () => {},
+      }),
+    }),
+  });
+  assert.deepEqual(records[0].usage, {
+    coverage: "partial",
+    knownUsage: usage(1200),
+    missingThreadCount: 1,
+  });
+  assert.deepEqual(records[1].usage, usage(1400));
+  assert.deepEqual(records[2].usage, {
+    coverage: "unavailable",
+    knownUsage: null,
+    missingThreadCount: 2,
+  });
+  assert.equal(records[3].usage, null);
 });
