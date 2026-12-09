@@ -1094,8 +1094,9 @@ export class ScanDashboard {
     let summary: string;
     if (costs.length) {
       const partial = this.#components.some(
-        ({ dashboard }) =>
-          dashboard.#cost === null || dashboard.#usageCoverage !== "complete",
+        ({ dashboard, receipt }) =>
+          !receipt.notStarted &&
+          (dashboard.#cost === null || dashboard.#usageCoverage !== "complete"),
       );
       summary = formatScanCosts(costs) + (partial ? " (partial)" : "");
     } else {

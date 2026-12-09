@@ -1425,3 +1425,41 @@ test("milestones and warnings stay distinguishable with and without color", () =
     } else expect(t.raw()).not.toMatch(/\u001B\[[\d;]*m/u);
   }
 });
+
+test.each(["complete", "partial", "missing"] as const)(
+  "unstarted components preserve %s cost coverage for dispatched scans",
+  (coverage) => {
+    using t = terminal({ presentation: "components", showCost: true }, 110, 20);
+    const receipts = components(["API", "Web", "Shared"]);
+    t.dashboard.setComponents(receipts);
+    t.dashboard.updateComponent({
+      ...receipts[0]!,
+      status: "completed",
+      cost: fakeCost(),
+    });
+    t.dashboard.updateComponent({
+      ...receipts[1]!,
+      status: "failed",
+      notStarted: true,
+    });
+    t.dashboard.updateComponent({
+      ...receipts[2]!,
+      status: coverage === "complete" ? "completed" : "failed",
+      measurement:
+        coverage === "missing"
+          ? undefined
+          : {
+              ...measurementFromUsage(
+                { input_tokens: 100, output_tokens: 5 },
+                "gpt-5.6-sol",
+              ),
+              coverage,
+              cost: fakeCost(),
+              missingThreadCount: coverage === "partial" ? 1 : 0,
+            },
+    });
+    expect(t.frame()).toContain("Not started");
+    expect(t.frame()).toMatch(/COST\s+(?:at least )?\$/);
+    expect(t.frame().includes("(partial)")).toBe(coverage !== "complete");
+  },
+);
