@@ -458,6 +458,59 @@ def test_automatic_matching_uses_completion_order(workbench_api, workbench_db, t
     assert planned("scan-2") == ([("scan-0", "scan-2"), ("scan-1", "scan-2")], 0)
 
 
+def test_matching_applies_saved_links_once_when_both_scans_are_visible(
+    workbench_api, workbench_db, tmp_path, monkeypatch
+):
+    history = workbench_api["scan_history"]
+    db = workbench_db
+    for scan in "abcdef":
+        add_scan(db, scan, tmp_path, target_id="target")
+        add_occurrence(db, scan, scan)
+    link(db, "b", "a")
+    link(db, "d", "b")
+    link(db, "d", "f")
+
+    applied = []
+    original = history._finding_aliases
+
+    def record(links, *args):
+        pairs = list(links)
+        applied.extend(pairs)
+        return original(pairs, *args)
+
+    monkeypatch.setattr(history, "_finding_aliases", record)
+    plan = history.list_unmatched_scan_pairs(
+        db,
+        Namespace(repository=str(tmp_path), force=False),
+        backfill_finding_details=lambda *_: None,
+        read_coverage=lambda _: {},
+    )
+    assert [(batch["afterScanId"], batch["knownFindingGroups"]) for batch in plan["batches"]] == [
+        ("c", [["a", "b"]]),
+        ("d", [["a", "b", "d"]]),
+        ("e", [["a", "b", "d"]]),
+        ("f", [["a", "b", "d", "f"]]),
+    ]
+    assert applied == [("b", "a"), ("d", "b"), ("d", "f")]
+
+    requested = []
+    saved_links = history._saved_finding_links
+
+    def record_scope(connection, ids):
+        requested.append(ids)
+        return saved_links(connection, ids)
+
+    monkeypatch.setattr(history, "_saved_finding_links", record_scope)
+    focused = history.list_unmatched_scan_pairs(
+        db,
+        Namespace(repository=str(tmp_path), force=False, after_scan_id="d"),
+        backfill_finding_details=lambda *_: None,
+        read_coverage=lambda _: {},
+    )
+    assert focused["batches"] == [plan["batches"][1]]
+    assert requested == [set("abcd")]
+
+
 def test_matching_reads_each_scan_once_and_skips_cached_links(
     workbench_api, workbench_db, tmp_path, monkeypatch
 ):
