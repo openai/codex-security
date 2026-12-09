@@ -352,6 +352,7 @@ export class DeepScanCoordinator {
 
       this.setupComplete = true;
       const loopResult = await this.runIterations();
+      await this.checkParentRefusal();
       if (this.canceled || this.externallyFailed) return;
       this.abortController.signal.throwIfAborted();
       const draft = loopResult.result
@@ -387,6 +388,8 @@ export class DeepScanCoordinator {
         },
       );
       if (this.canceled || this.externallyFailed) return;
+      await this.checkParentRefusal();
+      this.abortController.signal.throwIfAborted();
       const completed = await this.options.store.finish({
         scanId: this.state.scanId,
         reason: loopResult.reason,
@@ -585,6 +588,15 @@ export class DeepScanCoordinator {
     this.heartbeatTimeout.unref?.();
   }
 
+  private async checkParentRefusal(): Promise<void> {
+    if (this.abortController.signal.aborted || this.terminal) return;
+    const refusal = await this.options.executor.readParentRefusal?.();
+    if (!refusal || this.terminal || this.abortController.signal.aborted)
+      return;
+    this.abortController.abort(new DeepScanNonRetryableError(refusal));
+    this.publicationAbortController.abort(refusal);
+  }
+
   private async renewHeartbeat(): Promise<void> {
     const threadId = this.options.threadId;
     if (this.terminal || !threadId) return;
@@ -605,7 +617,7 @@ export class DeepScanCoordinator {
     if (this.terminal || this.ownershipCheck) return;
     this.ownershipCheck = this.stopAfterOwnershipChange(threadId);
     try {
-      await this.ownershipCheck;
+      if (!(await this.ownershipCheck)) await this.checkParentRefusal();
     } finally {
       this.ownershipCheck = undefined;
     }
