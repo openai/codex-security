@@ -316,8 +316,9 @@ document.addEventListener('click', event => {
     } else state.control = state.control === c.id ? null : c.id;
     render();
   } else if (t.hasAttribute('data-node')) {
-    state.node = t.dataset.node; render(); $('inspector').scrollIntoView({block:'nearest'});
-    if (event.detail === 0) $('close-inspector').focus({preventScroll:true});
+    state.node = t.dataset.node; render();
+    if (event.detail === 0) $('close-inspector').focus();
+    else $('inspector').scrollIntoView({block:'nearest'});
   } else if (t.hasAttribute('data-evidence')) showEvidence(t.dataset.evidence);
   else if (t.id === 'previous') { state.step--; render(); }
   else if (t.id === 'next') { state.step++; render(); }
@@ -326,8 +327,8 @@ document.addEventListener('click', event => {
   else if (t.id === 'close-inspector') {
     const node = state.node;
     state.node = null;
-    render();
-    if (node) restoreFocus('[data-node="' + CSS.escape(node) + '"]');
+    render(null);
+    $('map').querySelector(`[data-node="${CSS.escape(node)}"]`)?.focus();
   }
 });
 $('trace').addEventListener('keydown', event => {
