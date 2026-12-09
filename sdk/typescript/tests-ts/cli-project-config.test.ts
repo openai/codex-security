@@ -25,6 +25,7 @@ import { rejecting, throwing } from "./support/errors.js";
 import {
   createCliTest,
   captureCli,
+  failingOutput,
   runCapturedCli,
 } from "./support/cli-run.js";
 
@@ -163,6 +164,24 @@ test.each([undefined, "settings/starter.json", "link/../starter.json"])(
     const contents = await readFile(path, "utf8");
     expect(await runCapturedCli(main, args, deps)).toBe(2);
     expect(await readFile(path, "utf8")).toBe(contents);
+  },
+);
+
+test.each(["sync", "async"] as const)(
+  "init preserves the created path and overwrite error when stderr fails (%s)",
+  async (kind) => {
+    const deps = dependencies({ currentDirectory: await temporaryDirectory() });
+    for (const [args, status, expected] of [
+      [["init"], 0, "codex-security.yaml"],
+      [["init", "--json", "--full-output"], 2, "EEXIST"],
+    ] as const) {
+      const { stdout } = createCliTest(main);
+      const stderr = failingOutput(kind);
+      const code = await main(args, stdout.stream, stderr.stream, deps);
+      await stderr.check();
+      expect(code).toBe(status);
+      expect(stdout.text()).toContain(expected);
+    }
   },
 );
 

@@ -125,6 +125,20 @@
 - search and sort saved scans and resolve historical findings ([#3191](https://github.com/openai/codex-security/pull/3191))
 - categorize release notes after PR title validation ([#3041](https://github.com/openai/codex-security/pull/3041))
 - validate timezone minutes before sealing timestamps ([#3152](https://github.com/openai/codex-security/pull/3152))
+- make the hosted bundle checksum portable ([#3169](https://github.com/openai/codex-security/pull/3169))
+- preserve command results when previews or update notices fail ([#3172](https://github.com/openai/codex-security/pull/3172))
+- bump node from 26.13-bookworm-slim to 26.14-bookworm-slim ([#3149](https://github.com/openai/codex-security/pull/3149))
+- report exact malformed JSONL row numbers ([#3173](https://github.com/openai/codex-security/pull/3173))
+- preserve the Git diff base in saved threat models ([#3174](https://github.com/openai/codex-security/pull/3174))
+- support keyboard navigation between inspector tabs ([#3175](https://github.com/openai/codex-security/pull/3175))
+- preserve exact patterns in explicit scope exclusions ([#3176](https://github.com/openai/codex-security/pull/3176))
+- label linked checkouts in repository scan history ([#3178](https://github.com/openai/codex-security/pull/3178))
+- bound completed-scan lookup for explicit latest IDs ([#3180](https://github.com/openai/codex-security/pull/3180))
+- bump taiki-e/install-action in / ([#3373](https://github.com/openai/codex-security/pull/3373))
+- bump actions/setup-node from 7.1.0 to 7.2.0 ([#3374](https://github.com/openai/codex-security/pull/3374))
+- bump actions/setup-node from 7.1.0 to 7.2.0 in /.github/actions/check-action-candidate ([#3375](https://github.com/openai/codex-security/pull/3375))
+- bump actions/setup-node from 7.1.0 to 7.2.0 in /.github/actions/setup-release-npm ([#3376](https://github.com/openai/codex-security/pull/3376))
+- bump actions/setup-node from 7.1.0 to 7.2.0 in /.github/actions/setup-tools ([#3377](https://github.com/openai/codex-security/pull/3377))
 
 </details>
 
