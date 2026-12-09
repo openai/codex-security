@@ -44,6 +44,12 @@ test("opposite verdict blocks earn no decision in either order", () => {
       ...finding,
       verdict: "not_actionable",
       fix_finding_handoff: null,
+      exploitability_stack_rank: {
+        rank_queue: null,
+        rank: null,
+        drivers: [],
+        rationale: "Dismissed findings have no priority.",
+      },
     }),
   );
   assert.equal(verdict(closed), "not_actionable");
