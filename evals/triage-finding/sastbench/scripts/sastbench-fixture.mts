@@ -20,7 +20,7 @@ export const scannerFinding = {
   boundary_assessment: {
     product_surface: "example",
     source_trust: "unknown",
-    boundary_crossed: null,
+    boundary_crossed: true,
     policy_basis: "Example policy",
   },
   exploitability_stack_rank: {

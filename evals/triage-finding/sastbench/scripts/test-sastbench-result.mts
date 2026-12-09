@@ -136,6 +136,41 @@ test("a conflicting review queue earns no decision or abstention credit", () => 
   }
 });
 
+test("confirmed requires a supported security boundary crossing", () => {
+  const vars = { case_id: id };
+  const test = {
+    metadata: { ground_truth: "true_positive", sample_weight: 2.5 },
+  };
+  for (const boundary_crossed of [false, null]) {
+    const boundary_assessment = {
+      ...finding.boundary_assessment,
+      boundary_crossed,
+    };
+    const output = answer({ ...finding, boundary_assessment });
+    assert.match(grade(output, { vars, test }).reason, /boundary_crossed/);
+    const { namedScores } = afterEach({
+      test,
+      result: { vars, response: { output } },
+    }).result;
+    assert.equal(namedScores.invalid_output, 2.5);
+    assert.equal(namedScores.strict_fn, 2.5);
+    assert.equal(namedScores.confirmed_total, 0);
+    assert.equal(namedScores.decided_cases, 0);
+
+    const unresolved = {
+      ...finding,
+      boundary_assessment,
+      verdict: "needs_review",
+      fix_finding_handoff: null,
+      exploitability_stack_rank: {
+        ...finding.exploitability_stack_rank,
+        rank_queue: "needs_review",
+      },
+    };
+    assert.equal(verdict(answer(unresolved)), "needs_review");
+  }
+});
+
 test("a truncated answer records a weighted parse error and preserves the original result", () => {
   const result = {
     vars: { case_id: id },

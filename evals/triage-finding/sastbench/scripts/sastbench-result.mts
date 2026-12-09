@@ -65,5 +65,13 @@ export function parseCaseOutcome(output: unknown, expectedInputId: string) {
       `Invalid triage result: expected rank 1 in the ${finding.verdict} queue`,
     );
   }
+  if (
+    finding.verdict === "confirmed" &&
+    finding.boundary_assessment?.boundary_crossed !== true
+  ) {
+    throw new Error(
+      "Invalid triage result: confirmed requires boundary_crossed to be true",
+    );
+  }
   return { verdict: finding.verdict, result };
 }
