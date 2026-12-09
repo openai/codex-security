@@ -765,7 +765,8 @@ optional export fails, the scan can still complete. Use the
 
 `--post-scan-prompt-file FILE` sends the file contents as model instructions; it
 does not execute a shell script. This best-effort follow-up skips early setup
-failures, cancellation, and budget exhaustion. A bounded scan cannot run follow-up patching or validation.
+failures, cancellation, budget exhaustion, and recognized policy refusals from
+the primary local Standard turn. A bounded scan cannot run follow-up patching or validation.
 
 Completed scans exit with `0` by default. Configure `--fail-on-severity high`
 to return `1` for high or critical findings. Scope exclusions, skipped files, and follow-up notes
@@ -1637,7 +1638,7 @@ the manifest's `scan.scope.limitations` record that validation was deferred.
 Reaching a configured limit with a valid finalized report returns `0` by default,
 or `1` if findings meet a configured failure threshold.
 
-When a worker turn fails with a known cybersecurity policy refusal or an
+When a worker turn fails with a known policy refusal or an
 exhausted usage limit, Deep Scan stops retries and replacements, cancels active
 siblings, and retains completed worker artifacts. A capability check can succeed
 before a later request is refused. Use `scans show SCAN_ID` to inspect the failed
@@ -1771,8 +1772,9 @@ overrides them with a path scope. `--output-dir` requires CSV input.
 
 Use `-c FILE` for shared settings; CSV mode/scope override file values.
 `--scan-prompt-file` adds shared instructions before each row's prompt.
-`--post-scan-prompt-file` runs a follow-up even after failure, but not after
-cancellation or a cost stop.
+`--post-scan-prompt-file` runs a follow-up after ordinary failures. Cancellation,
+a cost stop, or a recognized policy refusal from the primary local Standard
+turn skips the follow-up.
 
 By default, `bulk-scan` runs up to four repositories concurrently and tries each
 unfinished CSV row once per run. With `--max-attempts 2`, a row that fails
@@ -3354,6 +3356,7 @@ including `CREDENTIALS_DIRECTORY` and `ENCRYPTED_CREDENTIALS_DIRECTORY`.
 For Erlang, the rules cover `~/.erlang.cookie` and `erlang/.erlang.cookie`
 in the platform’s user configuration directory, including `XDG_CONFIG_HOME`.
 Git delegates drop `RABBITMQ_ERLANG_COOKIE` and `RELEASE_COOKIE`.
+They also drop 1Password's `OP_SESSION_*` and Bitwarden's `BW_SESSION`.
 For Pulumi, the rules cover `credentials.json` in `~/.pulumi` and in the
 directories selected by `PULUMI_HOME` and `PULUMI_CREDENTIALS_PATH`. They
 also cover the shared agent's `credentials.json` and `agent-claim.json` files

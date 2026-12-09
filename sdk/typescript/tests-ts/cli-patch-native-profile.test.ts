@@ -1069,6 +1069,8 @@ test("patch model and clean filters cannot read selected authentication files", 
     PNPM_CONFIG__AUTH: '{"example.invalid":{"authToken":"synthetic"}}',
     YARN_NPM_AUTH_IDENT: "operator:synthetic",
     DENO_AUTH_TOKENS: "synthetic@example.invalid",
+    OP_SESSION_work: "synthetic 1Password session",
+    BW_SESSION: "synthetic Bitwarden session",
     NPM_CONFIG_USERCONFIG: at("selected npmrc"),
     npm_config_globalconfig: "${HOME}/selected global npmrc",
   };
