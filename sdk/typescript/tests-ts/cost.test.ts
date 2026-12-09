@@ -1832,10 +1832,11 @@ describe("live scan cost tracking", () => {
     "counts only attributable cache writes across a fork (%p to %p, %p known)",
     async (before, after, expected) => {
       const home = await codexHome();
-      await writeSession(home, scanThreadId, {
+      const inherited = {
         ...basicUsage(100, 10),
         ...(before !== null && { cache_write_input_tokens: before }),
-      });
+      };
+      await writeSession(home, scanThreadId, inherited);
       await writeRollout(home, "worker", [
         {
           type: "session_meta",
@@ -1846,10 +1847,7 @@ describe("live scan cost tracking", () => {
           },
         },
         { type: "session_meta", payload: { id: scanThreadId, source: "exec" } },
-        legacyUsageRecord({
-          ...basicUsage(100, 10),
-          ...(before !== null && { cache_write_input_tokens: before }),
-        }),
+        legacyUsageRecord(inherited),
         {
           type: "event_msg",
           payload: { type: "task_started", started_at: 1_785_067_320 },
