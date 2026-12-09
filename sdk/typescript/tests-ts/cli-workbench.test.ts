@@ -317,6 +317,7 @@ describe("CLI workbench", () => {
           "--after-scan-id",
           "latest",
           "--include-matching-inputs",
+          "if-missing",
         ],
       ]);
     },

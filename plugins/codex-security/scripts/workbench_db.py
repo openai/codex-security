@@ -2659,6 +2659,17 @@ def get_scan(connection: sqlite3.Connection, args: argparse.Namespace) -> dict[s
 def list_findings(connection: sqlite3.Connection, args: argparse.Namespace) -> dict[str, Any]:
     scan = require_scan(connection, args.scan_id)
     backfill_legacy_finding_details(connection, scan)
+    # Keep the rows, total and related findings on one snapshot after any legacy writes.
+    if connection.in_transaction:
+        return _finding_page(connection, scan, args)
+    with connection:
+        connection.execute("BEGIN")
+        return _finding_page(connection, scan, args)
+
+
+def _finding_page(
+    connection: sqlite3.Connection, scan: sqlite3.Row, args: argparse.Namespace
+) -> dict[str, Any]:
     limit = args.limit
     occurrence_hash = getattr(args, "occurrence_hash", None)
     rows = scan_history.finding_occurrence_rows(
