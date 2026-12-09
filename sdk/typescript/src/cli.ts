@@ -8592,6 +8592,8 @@ export async function main(
       }
       index += 1;
     }
+    const variadic =
+      command === "validate" || command === "verify-fix" || command === "patch";
     const beforeDelimiter = positionals.length;
     positionals.push(...literalArgs);
     if (command === "login" && !subcommand && positionals.length)
@@ -8604,14 +8606,14 @@ export async function main(
       for (const [index, key] of Object.keys(selected.args.shape).entries()) {
         const literal = literalArgs[index - beforeDelimiter];
         if (literal !== undefined)
-          shape[key] = selected.args.shape[key].prefault(literal);
+          shape[key] = selected.args.shape[key].prefault(
+            variadic ? literalArgs : literal,
+          );
       }
       selected.args = selected.args.extend(shape);
     }
     if (
-      command !== "validate" &&
-      command !== "verify-fix" &&
-      command !== "patch" &&
+      !variadic &&
       positionals.length >
         (selected && "args" in selected && selected.args
           ? Object.keys(selected.args.shape).length
