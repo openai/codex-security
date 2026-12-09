@@ -106,6 +106,13 @@ scan archival, cleanup, and grading, but not subsequent evaluator JSON writing.
 A canonical scan that misses a bug still completed successfully. The runner
 exits nonzero for execution failures, not low recall.
 
+Each attempt in `runs.json` and `report.json` lists the Codex `sessions`
+observed before success or failure. Check each session’s CLI version and
+per-turn model and reasoning effort against the requested settings. Delegated
+workers can use different settings. A null field or an empty list means no
+value was observed. Session events describe the local runtime and cannot
+verify which settings the provider applied.
+
 Automatic recall uses a finite set of accepted CWEs and source locations for
 each case. A `root_control` or `sink` location needs authentic source evidence.
 When an affected location omits its role or identifies an entrypoint

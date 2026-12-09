@@ -3,7 +3,11 @@ import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { GradeReport, Result } from "./grade.mts";
 import type { PreparedStandardEval } from "./fixtures.mts";
-import type { StandardRunner, StandardRunOptions } from "./production.mts";
+import type {
+  ObservedSession,
+  StandardRunner,
+  StandardRunOptions,
+} from "./production.mts";
 
 export interface ExperimentConfig {
   model: string;
@@ -25,6 +29,7 @@ interface RunMetadata {
   advisoryBudgetMinutes: number | null;
   promptSha256: string | null;
   elapsedMs: number;
+  sessions?: ObservedSession[];
   usage: unknown;
 }
 type RunOutcome =
@@ -157,6 +162,7 @@ export async function runComparison({
           observation.prompt === undefined
             ? null
             : hashText(observation.prompt),
+        sessions: observation.sessions ?? [],
         ...outcome,
         elapsedMs,
         usage: observation.usage ?? null,

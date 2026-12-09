@@ -47,13 +47,27 @@ export function preflightStandardEval(
   deepScanOptions({ mode: "standard", maxTimeMinutes: budgetMinutes });
 }
 
+export interface ObservedSession {
+  delegated: boolean;
+  cliVersion: string | null;
+  turns: { model: string | null; reasoningEffort: string | null }[];
+}
+
+function observedString(value: unknown) {
+  return typeof value === "string" && value.trim() ? value : null;
+}
+
 export interface StandardRunOptions {
   model: string;
   pair: number;
   variant: Variant;
   maxTimeMinutes?: number;
   signal?: AbortSignal;
-  observation: { prompt?: string; usage?: unknown };
+  observation: {
+    prompt?: string;
+    usage?: unknown;
+    sessions?: ObservedSession[];
+  };
 }
 
 export type StandardRunner = (
@@ -123,9 +137,34 @@ export function createStandardRunner({
         },
       },
     );
+    const sessions = new Map<string, ObservedSession>();
     let failure: unknown;
     try {
       const result = await client.run(prepared.repo, {
+        onSessionEvent({ threadId, parentThreadId, event }) {
+          const type = event["type"];
+          if (type !== "session_meta" && type !== "turn_context") return;
+          const payload = event["payload"];
+          if (!payload || typeof payload !== "object") return;
+          const fields = payload as Record<string, unknown>;
+          let session = sessions.get(threadId);
+          if (!session) {
+            session = {
+              delegated: parentThreadId !== null,
+              cliVersion: null,
+              turns: [],
+            };
+            sessions.set(threadId, session);
+          }
+          if (type === "session_meta") {
+            session.cliVersion = observedString(fields["cli_version"]);
+          } else {
+            session.turns.push({
+              model: observedString(fields["model"]),
+              reasoningEffort: observedString(fields["effort"]),
+            });
+          }
+        },
         mode: "standard",
         maxTimeMinutes: options.maxTimeMinutes,
         signal: options.signal,
@@ -157,6 +196,7 @@ export function createStandardRunner({
       failure = error;
       throw error;
     } finally {
+      options.observation.sessions = [...sessions.values()];
       const failures: unknown[] = failure === undefined ? [] : [failure];
       try {
         await client.close();

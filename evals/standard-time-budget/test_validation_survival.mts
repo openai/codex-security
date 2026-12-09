@@ -42,7 +42,9 @@ async function recordSessions(home: string) {
   await writeFile(
     join(sessions, `rollout-${threadId}.jsonl`),
     [
-      `{"type":"session_meta","payload":{"id":"${threadId}"}}`,
+      `{"type":"session_meta","payload":{"id":"${threadId}","cli_version":"1.2.3"}}`,
+      '{"type":"turn_context","payload":{"model":"parent","effort":"high","cwd":"private"}}',
+      '{"type":"turn_context","payload":{"model":"parent","effort":"xhigh"}}',
       '{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"output_tokens":20}}}}',
       "",
     ].join("\n"),
@@ -51,6 +53,7 @@ async function recordSessions(home: string) {
     join(sessions, "rollout-worker.jsonl"),
     [
       `{"type":"session_meta","payload":{"id":"worker","parent_thread_id":"${threadId}"}}`,
+      '{"type":"turn_context","payload":{"model":"delegate"}}',
       '{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":50,"output_tokens":7}}}}',
       "",
     ].join("\n"),
@@ -290,6 +293,26 @@ async function runPair(t: TestContext, attempts: Record<Variant, Attempt>) {
         { input_tokens: 150, output_tokens: 27 },
         record.error ?? "missing aggregate usage",
       );
+      assert.deepEqual(
+        record.sessions?.find((session) => !session.delegated),
+        {
+          delegated: false,
+          cliVersion: "1.2.3",
+          turns: [
+            { model: "parent", reasoningEffort: "high" },
+            { model: "parent", reasoningEffort: "xhigh" },
+          ],
+        },
+      );
+      assert.deepEqual(
+        record.sessions?.find((session) => session.delegated),
+        {
+          delegated: true,
+          cliVersion: null,
+          turns: [{ model: "delegate", reasoningEffort: null }],
+        },
+      );
+      assert.equal(record.sessions?.length, 2);
       const scanDir = join(outputRoot, `pair-1-${record.variant}`, "scan");
       const { deferLast = false, incomplete = false } =
         attempts[record.variant];
