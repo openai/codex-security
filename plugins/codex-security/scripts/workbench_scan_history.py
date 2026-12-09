@@ -570,23 +570,26 @@ def list_scans(
         julianday(upper(scans.started_at)) DESC
     """
     if sort:
+        # SQLite's julianday rounds to milliseconds and rejects some RFC 3339 offsets.
+        instant = cache(_timestamp_ns)
+
+        def compare_starts(left: str, right: str) -> int:
+            a, b = instant(left), instant(right)
+            if a is None or b is None:
+                return (a is None) - (b is None)
+            if sort != "started_asc":
+                a, b = b, a
+            return (a > b) - (a < b)
+
+        connection.create_collation("scan_start", compare_starts)
         if sort.startswith("name_"):
             direction = "ASC" if sort.endswith("_asc") else "DESC"
             connection.create_function("basename", 1, os.path.basename, deterministic=True)
-            order = f"casefold(basename(scans.target_path)) {direction}, scans.started_at DESC"
+            order = (
+                f"casefold(basename(scans.target_path)) {direction}, "
+                "scans.started_at COLLATE scan_start NULLS LAST"
+            )
         else:
-            # SQLite's julianday rounds to milliseconds and rejects some RFC 3339 offsets.
-            instant = cache(_timestamp_ns)
-
-            def compare_starts(left: str, right: str) -> int:
-                a, b = instant(left), instant(right)
-                if a is None or b is None:
-                    return (a is None) - (b is None)
-                if sort == "started_desc":
-                    a, b = b, a
-                return (a > b) - (a < b)
-
-            connection.create_collation("scan_start", compare_starts)
             order = "scans.started_at COLLATE scan_start NULLS LAST"
     if limit is not None:
         total = connection.execute(
@@ -776,6 +779,7 @@ def list_unmatched_scan_pairs(
             {
                 "afterScanId": after["id"],
                 "supportsBatchSave": True,
+                "saveIfMissing": not args.force,
                 **({} if compact else {"afterFindings": matching_findings[after["id"]]}),
                 "beforeScans": [
                     {
@@ -1144,7 +1148,14 @@ def save_scan_comparison(
                 "after": after_ids,
             }
             _validate_comparison(comparison, allowed)
-            _replace_comparison(connection, before, after, comparison, timestamp)
+            _save_comparison(
+                connection,
+                before,
+                after,
+                comparison,
+                timestamp,
+                save_if_missing=getattr(args, "save_if_missing", False),
+            )
     if batch:
         return {"saved": len(comparisons)}
     return compare_scans(connection, args, require_scan=require_scan, read_coverage=read_coverage)
@@ -1216,19 +1227,26 @@ def _validate_comparison(payload: Any, allowed: dict[str, set[str]]) -> None:
         related_pairs.add(pair)
 
 
-def _replace_comparison(
+def _save_comparison(
     connection: sqlite3.Connection,
     before: sqlite3.Row,
     after: sqlite3.Row,
     payload: dict[str, Any],
     timestamp: str,
+    *,
+    save_if_missing: bool,
 ) -> None:
-    connection.execute(
-        "DELETE FROM scan_comparisons "
+    pair = (
+        "FROM scan_comparisons "
         "WHERE (before_scan_id = ? AND after_scan_id = ?) "
-        "OR (before_scan_id = ? AND after_scan_id = ?)",
-        (before["id"], after["id"], after["id"], before["id"]),
+        "OR (before_scan_id = ? AND after_scan_id = ?)"
     )
+    ids = (before["id"], after["id"], after["id"], before["id"])
+    if save_if_missing:
+        if connection.execute("SELECT 1 " + pair, ids).fetchone():
+            raise SystemExit("A comparison was already saved. Rerun matching to refresh the plan.")
+    else:
+        connection.execute("DELETE " + pair, ids)
     connection.execute(
         """
         INSERT INTO scan_comparisons (

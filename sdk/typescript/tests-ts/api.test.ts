@@ -3135,13 +3135,20 @@ if __name__ == "__main__":
         createCodex: completedCodex(root),
       });
 
-      const scan = client.run(repository, {
+      const scan = await client.run(repository, {
         ...(enforceCostLimit ? { maxCostUsd: 1 } : {}),
         onActivity: () => {},
         onTelemetry: (event) => telemetry.push(event),
         onWarning: (warning) => warnings.push(warning),
       });
-      await expect(scan).resolves.toMatchObject({ threadId: "thread-1" });
+      expect(scan.threadId).toBe("thread-1");
+      expect(scan.findings.findings).toHaveLength(1);
+      if (enforceCostLimit) {
+        expect(scan.cost).toMatchObject({ inputTokens: 10, outputTokens: 3 });
+      } else {
+        expect(scan.turnResult.usage).toBeNull();
+        expect(scan.cost).toBeNull();
+      }
       expect(warnings).toContainEqual(
         expect.stringContaining("Could not track scan activity:"),
       );
@@ -3151,7 +3158,15 @@ if __name__ == "__main__":
       expect(
         telemetry.filter((event) => event.type === "attempt_finished"),
       ).toMatchObject([
-        { outcome: "completed", findingCount: 1, artifactComplete: true },
+        {
+          outcome: "completed",
+          findingCount: 1,
+          artifactComplete: true,
+          measurement: {
+            coverage: enforceCostLimit ? "complete" : "partial",
+            usage: { input_tokens: 10, output_tokens: 3, total_tokens: 13 },
+          },
+        },
       ]);
     },
   );
@@ -6874,6 +6889,11 @@ if __name__ == "__main__":
   });
 
   const prices = [
+    {
+      model: "gpt-6.2-sol",
+      provider: "openai",
+      range: { min: 0.0000462, max: 0.0000854 },
+    },
     {
       model: "gpt-6-cyber",
       provider: "openai",

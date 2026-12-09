@@ -1,6 +1,7 @@
 import { requestMetadata } from "./support/request-metadata.js";
 import { execFileSync } from "node:child_process";
 import { once } from "node:events";
+import * as filesystem from "node:fs/promises";
 import {
   chmod,
   cp,
@@ -1364,22 +1365,7 @@ describe("CodexSecurity policy API", () => {
     ).toBe(4);
   });
 
-  test("retains policy usage if a stage exits with an error after completion", async () => {
-    await using f = await setup({
-      stream: async function* (stage) {
-        yield* policyEvents(stage);
-        if (stage !== "architecture") throw new Error("Synthetic exit failure");
-      },
-    });
-    await expect(f.generate()).rejects.toThrow("Synthetic exit failure");
-    const { events } = await readOperationTelemetry(join(f.root, "state"));
-    expect(events.at(-1)).toMatchObject({
-      outcome: "failed",
-      measurement: { threadCount: 2, usage: { total_tokens: 220 } },
-    });
-  });
-
-  test("stops a policy stage at its measured budget while worker usage is missing", async () => {
+  test.each([false, true])("policy budget, read denied %p", async (deny) => {
     let interruptedStage: SecurityPolicyStage | undefined;
     await using f = await setup({
       stream: async function* (stage, signal) {
@@ -1395,11 +1381,22 @@ describe("CodexSecurity policy API", () => {
       "policy-architecture",
       basicUsage(3_000, 0),
     );
-    await writeSession(
+    const worker = await writeSession(
       f.runtime.codexHome,
       "policy-worker",
       {},
-      { parent: "policy-architecture" },
+      { parent: "policy-architecture", archived: true },
+    );
+    const open = filesystem.open;
+    using _opening = spyOn(filesystem, "open").mockImplementation(
+      async (...args: Parameters<typeof open>) => {
+        if (deny && args[0] === worker)
+          throw Object.assign(new Error("Worker read denied"), {
+            code: "EACCES",
+            syscall: "open",
+          });
+        return open(...args);
+      },
     );
     const costs = mock();
     const observed: OperationTelemetryEvent[] = [];
@@ -1416,14 +1413,17 @@ describe("CodexSecurity policy API", () => {
           onCost: costs,
           onTelemetry: (event) => observed.push(event),
         }),
-      ).rejects.toThrow("exceeded its $0.004 cost limit");
+      ).rejects.toThrow(
+        deny ? "Worker read denied" : "exceeded its $0.004 cost limit",
+      );
       expect(interruptedStage).toBe("architecture");
       expect(f.threads).toHaveLength(1);
       expect(costs).not.toHaveBeenCalled();
       expect(observed.at(-1)).toMatchObject({
         command: "policy",
         outcome: "failed",
-        failureCategory: "budget",
+        failureCategory: deny ? "execution" : "budget",
+        measurement: { coverage: "partial", usage: { input_tokens: 3_000 } },
       });
       await expect(
         readFile(join(f.outputDir, "project-spec.md")),
@@ -1472,6 +1472,28 @@ describe("CodexSecurity policy API", () => {
       },
     });
     expect(warnings.some((warning) => warning.includes("track"))).toBe(true);
+  });
+
+  test("keeps both stages' usage when the second stream fails after completion", async () => {
+    await using f = await setup({
+      stream: async function* (stage) {
+        yield* policyEvents(stage);
+        if (stage === "threat_model") throw new Error("stream cleanup failed");
+      },
+    });
+    const observed: OperationTelemetryEvent[] = [];
+    await expect(
+      f.generate({ onTelemetry: (event) => observed.push(event) }),
+    ).rejects.toThrow("stream cleanup failed");
+    expect(observed.at(-1)).toMatchObject({
+      outcome: "failed",
+      measurement: {
+        coverage: "complete",
+        threadCount: 2,
+        usage: { input_tokens: 200, output_tokens: 20 },
+        cost: { estimatedUsd: 0.0016 },
+      },
+    });
   });
 
   test("allows unavailable usage unless an explicit cost limit needs verification", async () => {

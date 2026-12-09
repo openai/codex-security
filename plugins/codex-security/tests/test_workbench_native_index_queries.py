@@ -732,6 +732,25 @@ def test_finding_page_and_total_share_triage_snapshot(
         assert query(reader, args)["findingsPage"]["total"] == 1
 
 
+@pytest.mark.parametrize("sort", ["name_asc", "name_desc"])
+@pytest.mark.parametrize(
+    "newest",
+    ["2026-01-01T11:30:00-01:00", "2026-01-01T12:00:00.000000001Z", "2026-01-02T03:30:00+15:00"],
+)
+def test_same_name_scan_pages_order_by_start_instant_then_id(
+    workbench_api, indexed_collections, sort, newest
+):
+    db, targets = indexed_collections
+    scans = workbench_api["scan_history"].list_scans
+    starts = ["2026-01-01T12:00:00Z", "2026-01-01T13:00:00+01:00", newest]
+    db.executemany(
+        "UPDATE scans SET target_path = ?, started_at = ? WHERE id = ?",
+        [(str(targets[0]), start, scan_id) for start, scan_id in zip(starts, SCAN_IDS)],
+    )
+    pages = [scans(db, query_args(sort=sort, limit=1, offset=i)) for i in range(3)]
+    assert [page["scans"][0]["scanId"] for page in pages] == [SCAN_IDS[2], SCAN_IDS[0], SCAN_IDS[1]]
+
+
 def test_occurrence_severity_sort_precedes_paging(workbench_api, indexed_collections):
     db, _ = indexed_collections
     add_occurrence(db, SCAN_IDS[0], "low", severity="low")
