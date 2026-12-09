@@ -20,6 +20,28 @@ const arms = [
   { armId: "candidate", deliveries: [] },
 ];
 
+test("equivalent single-line citations look the same across producers", () => {
+  const line = { path: "sample.ts", startLine: 5 };
+  const { packet } = prepareReview(
+    [line, { ...line, endLine: null }, { ...line, endLine: 5 }].map(
+      (citation, index) => ({
+        armId: String(index),
+        deliveries: [
+          {
+            visibleMs: 0,
+            finding: { title: "Example", locations: [citation] },
+          },
+        ],
+      }),
+    ),
+    0,
+  );
+  assert.equal(packet.length, 3);
+  for (const { locations } of packet) {
+    assert.deepEqual(locations, [{ ...line, endLine: 5 }]);
+  }
+});
+
 test("only on-time findings reach the reviewer, without arm or timing metadata", () => {
   const { packet, key } = prepareReview(arms, 10);
   assert.equal(packet.length, 2);

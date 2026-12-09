@@ -53,7 +53,7 @@ export function prepareReview(arms: Arm[], deadlineMs: number) {
               (!Number.isInteger(endLine) || endLine < startLine))
           )
             throw new Error("Invalid finding location.");
-          return { path, startLine, endLine };
+          return { path, startLine, endLine: endLine ?? startLine };
         }),
       });
       return [{ id, index, visibleMs }];
