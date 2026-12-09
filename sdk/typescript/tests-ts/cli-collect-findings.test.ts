@@ -169,6 +169,45 @@ test("single Continuum collection requires the repository URL before contacting 
   ).toMatchObject({ source: { provider: "continuum" }, read: 1 });
 });
 
+test.skipIf(process.platform === "win32")(
+  "Continuum preview cannot run Git from a separate source checkout",
+  async () => {
+    await using f = await setup();
+    await using source = await localFindingsFixture();
+    const nested = join(source.repository, "src");
+    await mkdir(nested, { recursive: true });
+    const git = join(source.repository, "git");
+    await writeFile(git, '#!/bin/sh\n: > "$0.launched"\nexit 1\n', {
+      mode: 0o755,
+    });
+    const preview = await f.collect(
+      [
+        "continuum",
+        "example",
+        "--finding-id",
+        "one",
+        "--source-root",
+        nested,
+        "--source-repository-url",
+        remote,
+        "--dry-run",
+      ],
+      {
+        collectContinuumFinding: async () => continuumDetail(),
+        environment: {
+          ...f.environment,
+          PATH: [source.repository, process.env["PATH"]].join(delimiter),
+        },
+      },
+    );
+    expect(preview).toMatchObject({
+      source: { provider: "continuum" },
+      read: 1,
+    });
+    expect(await Bun.file(git + ".launched").exists()).toBe(false);
+  },
+);
+
 test("Snyk and Semgrep fetch their own authenticated reports before local preview", async () => {
   await using f = await setup(snykOptions.sourceRepositoryUrl);
   const { sourceRepositoryUrl, organizationId, projectId } = snykOptions;
