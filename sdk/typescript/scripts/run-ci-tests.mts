@@ -13,10 +13,8 @@ if (!Number.isSafeInteger(count) || shard > count) {
     "Usage: node --experimental-strip-types scripts/run-ci-tests.mts <shard>/<count> [bun test options]",
   );
 }
-const root = new URL("../", import.meta.url);
-const entries = await readdir(new URL("tests-ts/", root), {
-  withFileTypes: true,
-});
+const root = join(import.meta.dirname, "..");
+const entries = await readdir(join(root, "tests-ts"), { withFileTypes: true });
 const tests = [];
 for (const entry of entries) {
   const { name } = entry;
@@ -28,14 +26,13 @@ for (const entry of entries) {
     : entry;
   if (target.isFile()) tests.push(name);
 }
-const selected = partitionTests(tests, count, timings, process.platform)[
-  shard - 1
-]!;
+const shards = partitionTests(tests, count, timings, process.platform);
+const selected = shards[shard - 1]!;
 if (selected.length === 0) {
   throw new Error(`Test shard ${shard}/${count} is empty.`);
 }
 console.log(`Test shard ${shard}/${count}: ${selected.join(" ")}`);
-await mkdir(new URL("reports/", root), { recursive: true }).catch(() => {
+await mkdir(join(root, "reports"), { recursive: true }).catch(() => {
   // Bun warns about report write failures without changing the test result.
 });
 const testArguments = [

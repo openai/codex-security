@@ -15,19 +15,15 @@ const defaultTimeoutMs = process.platform === "win32" ? "120000" : "30000";
 async function runner(timings: TestTimings = {}) {
   const root = join(await directories.create("sdk-shard-"), "sdk/typescript");
   const scripts = join(root, "scripts");
-  await mkdir(scripts, { recursive: true });
+  const source = join(import.meta.dir, "../scripts");
+  writeSource(scripts, "test-timings.json", JSON.stringify(timings));
   await mkdir(join(root, "tests-ts"));
   for (const name of [
     "run-ci-tests.mts",
     "test-shards.mts",
     "bun-test-timeout.mts",
-  ]) {
-    await copyFile(
-      new URL(`../scripts/${name}`, import.meta.url),
-      join(scripts, name),
-    );
-  }
-  await writeFile(join(scripts, "test-timings.json"), JSON.stringify(timings));
+  ])
+    await copyFile(join(source, name), join(scripts, name));
   const file = (name: string) => join(root, "tests-ts", name);
   const runnerPath = join(scripts, "run-ci-tests.mts");
   const run = (
