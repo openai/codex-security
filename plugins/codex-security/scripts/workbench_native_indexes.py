@@ -200,7 +200,11 @@ def _indexed_findings(
         ),
         key=scan_history._scan_completion_order,
     )
-    latest_scan_by_repository = {repository_group(row): row for row in completed_scans}
+    # Keep the sorted position so linked findings can compare repositories
+    # without parsing the same completion timestamps for each finding.
+    latest_scan_by_repository = {
+        repository_group(row): rank for rank, row in enumerate(completed_scans)
+    }
     selected_latest_scan_id = completed_scans[-1]["id"] if completed_scans else None
 
     grouped: dict[tuple[tuple[str, str], str], list[sqlite3.Row]] = {}
@@ -250,44 +254,41 @@ def _indexed_findings(
             partitions.setdefault(repository_group(row, infer_legacy=False), []).append(row)
         finding_groups.extend(partitions.values())
 
+    # Findings from a scan share timestamps. Limit reuse to this query.
+    parse_time = cache(timestamp_key)
     findings = []
     for occurrences in finding_groups:
         latest = max(
             occurrences,
-            key=lambda row: (timestamp_key(row["created_at"]), row["occurrence_id"]),
+            key=lambda row: (parse_time(row["created_at"]), row["occurrence_id"]),
         )
         decision = max(
             (row for row in occurrences if row["decision_status"] is not None),
-            key=lambda row: (timestamp_key(row["decision_updated_at"]), row["occurrence_id"]),
+            key=lambda row: (parse_time(row["decision_updated_at"]), row["occurrence_id"]),
             default=None,
         )
         status = decision["decision_status"] if decision is not None else "open"
         if (
             status == "closed"
             and decision["close_reason"] == "already_fixed"
-            and timestamp_key(latest["created_at"]) > timestamp_key(decision["decision_updated_at"])
+            and parse_time(latest["created_at"]) > parse_time(decision["decision_updated_at"])
         ):
             status = "open"
         scans = sorted(
             {(row["scan_started_at"], row["scan_id"]) for row in occurrences},
-            key=lambda scan: (timestamp_key(scan[0]), scan[1]),
+            key=lambda scan: (parse_time(scan[0]), scan[1]),
         )
-        component_latest_scan = max(
-            (
-                latest_scan_by_repository[repository]
-                for repository in {repository_group(row) for row in occurrences}
-                if repository in latest_scan_by_repository
-            ),
-            key=scan_history._scan_completion_order,
-            default=None,
-        )
-        latest_scan_id = (
-            selected_latest_scan_id
-            if scan_scope is not None
-            else component_latest_scan["id"]
-            if component_latest_scan is not None
-            else None
-        )
+        latest_scan_id = selected_latest_scan_id
+        if scan_scope is None:
+            latest_rank = max(
+                (
+                    latest_scan_by_repository[repository]
+                    for repository in {repository_group(row) for row in occurrences}
+                    if repository in latest_scan_by_repository
+                ),
+                default=None,
+            )
+            latest_scan_id = completed_scans[latest_rank]["id"] if latest_rank is not None else None
         findings.append(
             {
                 **dict(latest),
@@ -305,7 +306,7 @@ def _indexed_findings(
                     max(
                         latest["updated_at"],
                         decision["decision_updated_at"],
-                        key=lambda value: (timestamp_key(value), value),
+                        key=lambda value: (parse_time(value), value),
                     )
                     if decision is not None
                     else latest["updated_at"]
@@ -318,7 +319,7 @@ def _indexed_findings(
         key=lambda finding: (
             finding["status"] == "open",
             -scan_history.SEVERITY_ORDER.get(finding["severity"], 5),
-            timestamp_key(finding["created_at"]),
+            parse_time(finding["created_at"]),
         ),
         reverse=True,
     )

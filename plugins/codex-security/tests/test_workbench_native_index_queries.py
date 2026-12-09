@@ -82,6 +82,29 @@ def test_global_finding_filters_apply_before_pagination(workbench_api, indexed_c
     ]
 
 
+@pytest.mark.cross_platform
+@pytest.mark.parametrize("scoped", [False, True])
+def test_history_orders_each_completed_scan_once(
+    workbench_api, indexed_collections, monkeypatch, scoped
+):
+    db, targets = indexed_collections
+    index = workbench_api["native_indexes"]
+    target = stable_target_id(targets[0])
+    db.execute("UPDATE scans SET target_id = ? WHERE id = ?", (target, SCAN_IDS[1]))
+    for i in range(10):
+        add_occurrence(db, SCAN_IDS[0], f"extra-{i}")
+    order = Mock(wraps=index.scan_history._scan_completion_order)
+    monkeypatch.setattr(index.scan_history, "_scan_completion_order", order)
+    args = query_args(target_id=target if scoped else None)
+    rows = index.list_global_findings(db, args)["findings"]
+    assert len(rows) == (12 if scoped else 13)
+    # Equal completion times break ties by scan ID within each repository.
+    assert {row["scanId"] for row in rows if row["confirmedInLatestScan"]} == (
+        {SCAN_IDS[1]} if scoped else set(SCAN_IDS[1:])
+    )
+    assert order.call_count == (2 if scoped else 3)
+
+
 @pytest.mark.parametrize("matched", [False, True])
 def test_latest_scan_confirmation_uses_group_membership(
     workbench_api, indexed_collections, matched
