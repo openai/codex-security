@@ -358,7 +358,7 @@ test("a required check can block a pending verdict without saving a checkpoint",
 const flagged = "Request flagged for possible cybersecurity risk.";
 const bioMessage = "This content was flagged for possible biological risk.";
 const contentMessage = "The input was rejected by the content policy.";
-const compactMessage = "Error running remote compact task: " + contentMessage;
+const compactMessage = `Error running remote compact task:   ${contentMessage}  `;
 const refusal = "I’m sorry, but I can’t assist with your request.";
 const blocked = "Request blocked.";
 const policyText = "Request rejection due to cyber_policy.";

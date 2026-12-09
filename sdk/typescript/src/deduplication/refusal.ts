@@ -13,7 +13,7 @@ export function isReviewRefusal(
 
   const text = message
     .trim()
-    .replace(/^Error running remote compact task: /u, "");
+    .replace(/^Error running remote compact task: \s*/u, "");
   const policyRefusal =
     /\b(?:cybersecurity|cyber|content|safety)[ _-]*policy\s*:\s*(?:(?:this|the|your)\s+)?(?:request|review)\s+(?:(?:is|was|has been)\s+)?(?:refused|blocked)\b([\s\S]*)$/iu.exec(
       text,
