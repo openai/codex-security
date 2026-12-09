@@ -118,3 +118,45 @@ test("partial worker usage contributes only to the known subtotal", () => {
   });
   assert.equal(result.baseline.actual.knownUsd, null);
 });
+
+test("missing results and recorded failures with partial usage count separately", () => {
+  const result = compareCosts(
+    [
+      {
+        ...attempt,
+        status: "failed",
+        usage: { coverage: "partial", knownUsage: attempt.usage },
+      },
+    ],
+    { usdPerMillion },
+    { pairs: 2 },
+  );
+  assert.equal(result.baseline.failed, 1);
+  assert.equal(result.baseline.missingResults, 1);
+  assert.deepEqual(result.baseline.fixedPrice, {
+    knownUsd: 2,
+    missing: 2,
+    totalUsd: null,
+  });
+  assert.equal(result["time-aware"].attempted, 0);
+  assert.equal(result["time-aware"].missingResults, 2);
+  assert.deepEqual(result["time-aware"].actual, {
+    knownUsd: null,
+    missing: 2,
+    totalUsd: null,
+  });
+});
+
+test("cost comparisons reject invalid plans and out-of-plan attempts", () => {
+  for (const pairs of [0, -1, 1.5, NaN, Infinity]) {
+    assert.throws(
+      () => compareCosts([], { usdPerMillion }, { pairs }),
+      /pairs/,
+    );
+  }
+  assert.throws(
+    () =>
+      compareCosts([{ ...attempt, pair: 2 }], { usdPerMillion }, { pairs: 1 }),
+    /Invalid attempt/,
+  );
+});
