@@ -32,6 +32,8 @@ import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { parse as parseToml } from "smol-toml";
 import { strToU8, zipSync } from "fflate";
 import { main } from "../src/cli.js";
+import { estimateScanCost } from "../src/cost.js";
+import { ScanCostLimitExceededError } from "../src/errors.js";
 import { scanPreflightCodexConfig, type ScanOptions } from "../src/api.js";
 import { writeCodexConfig, type JsonObject } from "../src/config.js";
 import { resolvePluginSource, runWorkbench } from "../src/runtime.js";
@@ -64,6 +66,7 @@ afterEach(cleanup);
 type ResumeOptions = {
   mode?: "deep" | "standard";
   bulk?: boolean;
+  overrun?: boolean;
   settings?: Pick<
     ScanOptions,
     | "safetyIdentifier"
@@ -134,6 +137,7 @@ const context = "Keep the original scan instructions.";
 async function interruptedScan({
   mode = "deep",
   bulk = false,
+  overrun = false,
   settings = {},
   resolvedDeep = false,
   legacyKnowledge = false,
@@ -168,14 +172,18 @@ async function interruptedScan({
       revision: git(repository, "rev-parse", "HEAD"),
       mode,
     };
+    const tasks = overrun ? [{ ...task, id: "overrun" }, task] : [task];
     await writeFile(
       input,
-      `id,repository,revision,mode\nrepo,${source},${task.revision},${mode}\n`,
+      [
+        "id,repository,revision,mode",
+        ...tasks.map(({ id }) => `${id},${source},${task.revision},${mode}`),
+      ].join("\n"),
     );
 
     await writeJson(join(root, "manifest.json"), {
       version: 2,
-      tasks: [task],
+      tasks,
       knowledgeBaseDigests: knowledge
         ? { [mode]: workflowDigest(knowledge.documents) }
         : undefined,
@@ -185,6 +193,7 @@ async function interruptedScan({
       status: "failed",
       attempt: 1,
       outputDir: scanDir,
+      checkoutOccupied: overrun || undefined,
       error: "Occupied attempt",
     });
   }
@@ -1219,6 +1228,48 @@ test("an already finished coordinator resumes with terminal progress and cleared
   expect(result.manifest.scan.artifacts.length).toBeGreaterThan(0);
   expect(result.manifest.scan).not.toHaveProperty("sealedAt");
   expect(result.cost).toMatchObject({ inputTokens: 10000, outputTokens: 2000 });
+});
+
+test("bulk recovery registers a completed scan after exhausting the budget", async () => {
+  const f = await interruptedScan({ bulk: true, overrun: true });
+  const cost = estimateScanCost("gpt-5.6-sol", basicUsage(10000, 2000))!;
+  const deps = dependencies({
+    environment: f.environment,
+    onWorkbench: f.command,
+    onTurn: (_repo, { outputDir, maxCostUsd }) => {
+      throw new ScanCostLimitExceededError(maxCostUsd!, cost, outputDir!);
+    },
+  });
+  const ledger = join(f.root, "results.jsonl");
+  const args = [
+    ...f.args.filter((arg) => arg !== "--recover"),
+    "--workers=1",
+    `--max-total-cost=${cost.estimatedUsd}`,
+  ];
+  const run = async (...flags: string[]) => {
+    await createCliTest(main).runCli([...args, ...flags], deps);
+    return (await readJsonLines(ledger)).at(-1);
+  };
+  const denied = await run();
+  expect(denied).toMatchObject({ attempt: 1, reservationDenied: true });
+  // Earlier recovery wrote zero after a checkout collision. Ordinary retries advanced to two.
+  for (const attempt of [0, 2])
+    await appendRecord(ledger, {
+      ...denied,
+      reservationDenied: undefined,
+      attempt,
+      outputDir: join(dirname(f.scanDir), `attempt-${attempt}`),
+    });
+  expect(await run("--recover")).toMatchObject(denied);
+
+  await finishDiscovery(f);
+  await f.scanCommand("complete-scan");
+  expect(await run("--recover")).toMatchObject({
+    id: "repo",
+    attempt: 1,
+    outputDir: f.scanDir,
+    status: "completed",
+  });
 });
 
 test("bulk resume restores a lost completion receipt for the original attempt and skips it thereafter", async () => {

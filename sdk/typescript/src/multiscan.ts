@@ -25,7 +25,11 @@ import type { CodexSecurity, ScanOptions } from "./api.js";
 import type { CodexSecurityConfig, JsonObject } from "./config.js";
 import { ContractSchemaError, loadContract, readScanFile } from "./contract.js";
 import type { ScanCost, ScanUsageMeasurement } from "./cost.js";
-import { BatchCostPool, batchScanBudget } from "./batch-cost.js";
+import {
+  BatchCostPool,
+  batchScanBudget,
+  ReservationDeniedError,
+} from "./batch-cost.js";
 import { deepScanOptions } from "./deep-config.js";
 import { readThreatModelPath } from "./artifact-export.js";
 import {
@@ -91,6 +95,7 @@ interface MultiscanReceipt extends MultiscanTask {
   policyFailed?: boolean;
   knowledgeBaseFailure?: true;
   checkoutOccupied?: true;
+  reservationDenied?: true;
   cleanupPending?: "checkout" | "recovery-checkout";
 }
 
@@ -107,6 +112,11 @@ type MultiscanKnowledge = Partial<
   >
 >;
 
+type AttemptResult = Pick<ScanResult, "manifest" | "cost" | "findings"> & {
+  threatModelPath?: ScanResult["threatModelPath"];
+  usage?: JsonObject;
+};
+
 export interface MultiscanOptions extends ScanPromptSettings {
   inputPath: string;
   outputDir: string;
@@ -119,18 +129,14 @@ export interface MultiscanOptions extends ScanPromptSettings {
     scanDir: string,
     prompts: ScanPromptSettings &
       Pick<ScanOptions, "onMeasurement" | "onTelemetry"> & {
-        maxTotalCostShareUsd?: number;
+        startResume: (
+          settings: ScanSettings,
+        ) => ReturnType<typeof batchScanBudget>;
         knowledgeBaseSnapshot?: KnowledgeBaseSnapshot;
         /** @internal Preserve correlation when the resumed SDK has no saved binding. */
         telemetryContext?: { operationId: string; parentAttemptId?: string };
       },
-  ): Promise<
-    | (Pick<ScanResult, "manifest" | "cost" | "findings"> & {
-        usage?: JsonObject;
-        alreadyCompleted?: boolean;
-      })
-    | undefined
-  >;
+  ): Promise<AttemptResult | undefined>;
   maxCostUsd?: number;
   maxTotalCostUsd?: number;
   // Prompts are shared across modes and prepared from the top-level options.
@@ -513,7 +519,7 @@ async function runCampaign(
           );
         return ++maxAttempt;
       };
-      let recoveryAttempt = history?.scan?.attempt ?? 0;
+      let recoveryAttempt = history?.scan?.attempt ?? 1;
       const artifactRoot = join(output, "artifacts", task.id);
       if (options.recoverScan !== undefined) {
         await ensureOutputDirectory(artifactRoot);
@@ -525,11 +531,9 @@ async function runCampaign(
           }
         }
       }
+      let attempt = recoveryAttempt;
       for (let retry = 0; retry < options.maxAttempts; retry += 1) {
         options.signal?.throwIfAborted();
-        let attempt = maxAttempt;
-        if (options.recoverScan === undefined) attempt = nextAttempt();
-        else if (retry === 0) attempt = recoveryAttempt;
         let scanDir = join(artifactRoot, `attempt-${attempt}`);
         let checkout: string | undefined;
         let protectedRoot = join(output, "checkouts", task.id);
@@ -540,6 +544,7 @@ async function runCampaign(
         let attemptPolicyFailed: boolean | undefined;
         let cost: Readonly<ScanCost> | null = null;
         let measurement: Readonly<ScanUsageMeasurement> | null = null;
+        let reservationDenied: true | undefined;
         let reservation: ReturnType<BatchCostPool["reserve"]> | undefined;
         let savedUsage: JsonObject | undefined;
         const observers: Pick<ScanOptions, "onMeasurement" | "onTelemetry"> = {
@@ -554,24 +559,30 @@ async function runCampaign(
         };
         let threatModelPath: string | null | undefined;
         let exhaustedBudget = false;
+        const startAttempt = (saved?: ScanSettings) => {
+          const requested = saved
+            ? batchScanBudget(pool && budget.maxCostUsd, saved)
+            : budget;
+          reservation = pool?.reserve(requested.maxCostUsd);
+          if (!saved) attempt = nextAttempt();
+          const maxCostUsd = reservation?.maxCostUsd ?? requested.maxCostUsd;
+          notifyProgress(options, {
+            repository: task.id,
+            attempt,
+            status: "started",
+            maxCostUsd,
+          });
+          return { ...requested, maxCostUsd };
+        };
         let requiresRecovery = false;
         let knowledgeBaseFailure = false;
         let checkoutOccupied = false;
         try {
-          reservation = pool?.reserve(budget.maxCostUsd);
-          const maxCostUsd = reservation?.maxCostUsd ?? budget.maxCostUsd;
           await ensureOutputDirectory(artifactRoot);
-          let result:
-            | (Pick<ScanResult, "manifest" | "cost" | "findings"> &
-                Partial<Pick<ScanResult, "threatModelPath">> & {
-                  usage?: JsonObject;
-                  alreadyCompleted?: boolean;
-                })
-            | undefined;
+          let result: AttemptResult | undefined;
           if (
             options.recoverScan !== undefined &&
             retry === 0 &&
-            attempt > 0 &&
             !rejectedCompleted.has(scanDir)
           ) {
             const existing = await lstat(scanDir).catch(undefinedIfMissingFile);
@@ -583,29 +594,16 @@ async function runCampaign(
                 task.id,
                 `attempt-${attempt}`,
               );
-              const retained = await lstat(retainedCheckout).catch(
-                (error: NodeJS.ErrnoException) => {
-                  if (error.code !== "ENOENT") throw error;
-                  return undefined;
-                },
-              );
-              if (retained !== undefined) protectedRoot = retainedCheckout;
+              if (await lstat(retainedCheckout).catch(undefinedIfMissingFile))
+                protectedRoot = retainedCheckout;
               attemptedResume = true;
-              notifyProgress(options, {
-                repository: task.id,
-                attempt,
-                status: "started",
-                maxCostUsd,
-              });
               if (knowledge?.failure !== undefined) {
                 knowledgeBaseFailure = true;
                 throw knowledge.failure.error;
               }
               result = await options.recoverScan(scanDir, {
                 ...options,
-                ...(options.maxTotalCostUsd === undefined
-                  ? {}
-                  : { maxTotalCostShareUsd: maxCostUsd }),
+                startResume: startAttempt,
                 knowledgeBaseSnapshot: knowledge?.snapshot,
                 ...observers,
                 ...(operationId === undefined
@@ -616,14 +614,8 @@ async function runCampaign(
             }
           }
           if (result === undefined) {
-            if (options.recoverScan !== undefined) attempt = nextAttempt();
+            const reserved = startAttempt();
             scanDir = join(artifactRoot, `attempt-${attempt}`);
-            notifyProgress(options, {
-              repository: task.id,
-              attempt,
-              status: "started",
-              maxCostUsd,
-            });
             if (options.recoverScan === undefined)
               await validateOutputDir(scanDir);
             if (knowledge?.failure !== undefined) {
@@ -703,8 +695,7 @@ async function runCampaign(
               ...(options.postScanPrompt === undefined
                 ? {}
                 : { postScanPrompt: options.postScanPrompt }),
-              ...budget,
-              maxCostUsd,
+              ...reserved,
               ...observers,
               onWarning: (warning) => {
                 runWarnings.push(warning);
@@ -722,7 +713,7 @@ async function runCampaign(
           }
           threatModelPath = result.threatModelPath;
           cost = result.cost;
-          if (!result.alreadyCompleted) reservation?.record(cost);
+          reservation?.record(cost);
           savedUsage = result.usage;
           const failureSeverity = scanSettings?.failureSeverity;
           if (failureSeverity !== undefined) {
@@ -737,7 +728,7 @@ async function runCampaign(
           // Recovery retains its resumable attempt and checkout; SDK telemetry records cancellation.
           if (options.signal?.aborted && options.recoverScan !== undefined)
             options.signal.throwIfAborted();
-          if (pool && !reservation) exhaustedBudget = true;
+          if (error instanceof ReservationDeniedError) reservationDenied = true;
           if (error instanceof ScanCostLimitExceededError) {
             cost = error.cost;
             reservation?.record(cost);
@@ -787,6 +778,7 @@ async function runCampaign(
               : {}),
           ...(knowledgeBaseFailure ? { knowledgeBaseFailure: true } : {}),
           ...(checkoutOccupied ? { checkoutOccupied: true } : {}),
+          reservationDenied,
           ...(runWarnings.length === 0 ? {} : { warnings: runWarnings }),
           policyFailed: attemptPolicyFailed,
         };
@@ -815,6 +807,7 @@ async function runCampaign(
         }
         if (
           exhaustedBudget ||
+          reservationDenied ||
           attemptedResume ||
           requiresRecovery ||
           checkoutOccupied
@@ -1238,13 +1231,30 @@ async function readReceipts(
   for (const [index, line] of lines.entries()) {
     if (!line) continue;
     let saved;
+    let id: string;
+    let previous: MultiscanHistory | undefined;
+    let preScan: boolean;
     try {
       saved = JSON.parse(line);
       if (typeof saved?.id !== "string")
         throw new Error("Expected a receipt with a string id");
-      if (!campaignIds.has(saved.id.toLowerCase()))
-        throw new Error("Receipt task id is absent from the campaign manifest");
-      if (!Number.isSafeInteger(saved.attempt) || saved.attempt < 1)
+      id = saved.id.toLowerCase();
+      if (!campaignIds.has(id))
+        throw new Error(
+          "Receipt task id is absent from the requested inventory. If the campaign manifest does not match this inventory, retry with the original inventory",
+        );
+      previous = receipts.get(id);
+      if (saved.status === "completed_with_incomplete_coverage")
+        saved.status = "completed";
+      // Older budget denials lacked a marker and could record attempt zero.
+      preScan =
+        saved.status === "failed" &&
+        (saved.knowledgeBaseFailure ||
+          saved.checkoutOccupied ||
+          (saved.reservationDenied ??
+            saved.error === BatchCostPool.exhaustedMessage));
+      const minimum = preScan && previous && !previous.scan ? 0 : 1;
+      if (!Number.isSafeInteger(saved.attempt) || saved.attempt < minimum)
         throw new Error("Expected a positive integer receipt attempt");
     } catch (cause) {
       throw new Error(
@@ -1252,18 +1262,9 @@ async function readReceipts(
         { cause },
       );
     }
-    if (saved.status === "completed_with_incomplete_coverage")
-      saved.status = "completed";
-    const receipt = saved as MultiscanReceipt;
-    const id = receipt.id.toLowerCase();
-    const previous = receipts.get(id);
     receipts.set(id, {
-      maxAttempt: Math.max(previous?.maxAttempt ?? 0, receipt.attempt),
-      // Pre-scan failures reserve an attempt but leave the last scan recoverable.
-      scan:
-        receipt.knowledgeBaseFailure || receipt.checkoutOccupied
-          ? previous?.scan
-          : receipt,
+      maxAttempt: Math.max(previous?.maxAttempt ?? 0, saved.attempt),
+      scan: preScan ? previous?.scan : saved,
     });
   }
   if (contents.at(-1) !== 10) {
