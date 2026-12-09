@@ -819,6 +819,21 @@ describe("CLI skill commands", () => {
     expect(stderr.text()).toBe("");
   });
 
+  test("validate keeps all findings after -- literal", async () => {
+    const onCodex = mock<OnCodex>().mockReturnValue(0);
+    const findings = ["--help", "--json"];
+    await expectCliExit(
+      0,
+      ["validate", "--", ...findings],
+      dependencies({
+        currentDirectory: await skillState.temporaryDirectory(),
+        onCodex,
+      }),
+    );
+    const prompt = onCodex.mock.lastCall?.[3] ?? "";
+    expect(JSON.parse(prompt.split("\n").at(-1)!)).toEqual(findings);
+  });
+
   const missingLocalInput =
     "explicit local finding file URLs resolve escapes and fail before model work when missing";
   test(missingLocalInput, async () => {

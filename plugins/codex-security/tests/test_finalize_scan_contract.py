@@ -236,11 +236,13 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
             writer.writeheader()
             writer.writerows([{}, defaults, {"Application": "  "}])
         first = self.findings["findings"][0]
+        first["locations"] = [{"path": "src/report.py", "startLine": 7, "endLine": 13}]
         first["taxonomy"]["cwe"] = ["=bad", "CWE-" + "9" * 252, "cwe-22"]
         self.findings["findings"].append(
             {
                 **first,
                 "identity": {**first["identity"], "instance": "second"},
+                "locations": [{"path": "src/queue.py", "startLine": 8}],
                 "taxonomy": {**first["taxonomy"], "cwe": []},
                 "severity": {**first["severity"], "level": "informational"},
                 "summary": "x" * 1200,
@@ -261,6 +263,14 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         )
         self.assertEqual(b["RISK RATING"], "None")
         self.assertEqual(b["STEPS TO REPRODUCE"], "'=Read the cell\nInspect the result.")
+        self.assertEqual(
+            a["TECHNICAL DETAILS"].splitlines()[0],
+            f"{findings['findings'][0]['findingId']} | src/report.py:7-13",
+        )
+        self.assertEqual(
+            b["TECHNICAL DETAILS"].splitlines()[0],
+            f"{findings['findings'][1]['findingId']} | src/queue.py:8",
+        )
         self.assertEqual(len(b["TECHNICAL DETAILS"]), 1000)
         for row in (a, b):
             self.assertEqual((row["Application"], row["Release"]), ("Billing", "v1, beta"))

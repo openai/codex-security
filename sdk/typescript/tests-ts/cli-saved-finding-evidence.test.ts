@@ -212,10 +212,12 @@ test("saved patch and verification tasks receive complete sealed evidence and li
     "--scan-id",
     fixture.scanId,
   ]);
-  const previewFinding = (preview["scan"] as { findings: Finding[] })
-    .findings[0]!;
+  const previewFinding = (
+    preview["scan"] as { findings: Finding[] }
+  ).findings.find((finding) => finding.occurrenceId === full.occurrenceId)!;
   expect(previewFinding.codeEvidence).toHaveLength(4);
-  expect(previewFinding.writeup?.reportPath).not.toBe(full.writeup!.reportPath);
+  expect(previewFinding.writeup).toEqual(full.writeup);
+  expect(previewFinding["artifactPaths"]).toEqual([full.writeup!.reportPath]);
 
   const state = join(fixture.root, "state");
   const config = join(fixture.root, "project.json");

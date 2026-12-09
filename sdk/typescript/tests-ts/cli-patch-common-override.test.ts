@@ -31,6 +31,39 @@ import {
 
 const fixtures = patchDirectories();
 
+test("retains relative Git storage selected by a caller outside the worktree", async () => {
+  const root = await fixtures.create("patch-outside-storage-");
+  const caller = join(root, "separate", "caller");
+  const repository = join(root, "worktree");
+  await mkdir(caller, { recursive: true });
+  await mkdir(repository);
+  const git = initializePatchGit(repository);
+  const file = join(repository, "app.ts");
+  await writeFile(file, "before\n");
+  git("add", "app.ts");
+  git("commit", "-m", "Synthetic outside caller baseline");
+  const directory = join(repository, ".git");
+  const index = join(directory, "selected-index");
+  const objects = join(root, "objects");
+  await rename(join(directory, "objects"), objects);
+  await rename(join(directory, "index"), index);
+  const original = await readFile(index);
+  const { outcome } = await observeIssuePatch(
+    caller,
+    () => writeFile(file, "after\n"),
+    {
+      GIT_DIR: directory,
+      GIT_WORK_TREE: repository,
+      GIT_COMMON_DIR: relative(caller, directory),
+      GIT_INDEX_FILE: relative(caller, index),
+      GIT_OBJECT_DIRECTORY: relative(caller, objects),
+    },
+  );
+  expect(outcome.exitCode, outcome.stderr).toBe(0);
+  expect(JSON.parse(outcome.stdout).files).toEqual(["app.ts"]);
+  expect(await readFile(index)).toEqual(original);
+});
+
 async function prepareReplacement(
   source: string,
   replacement: string,
