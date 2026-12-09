@@ -325,16 +325,6 @@ def _indexed_findings(
     yield from findings
 
 
-def _completion_column(connection: sqlite3.Connection) -> str:
-    # Older histories use completion timestamps. Inspect the schema without fetching any rows.
-    columns = connection.execute("SELECT * FROM scans LIMIT 0").description
-    return (
-        "scans.completion_sequence"
-        if any(col[0] == "completion_sequence" for col in columns)
-        else "NULL"
-    )
-
-
 def list_repositories(
     connection: sqlite3.Connection,
     args: argparse.Namespace | None = None,
@@ -460,6 +450,16 @@ def list_repositories(
         except (OSError, RecursionError):
             repository["checkoutAvailable"] = False
     return {"repositories": repositories, **pagination}
+
+
+def _completion_column(connection: sqlite3.Connection) -> str:
+    # Older histories use completion timestamps. Inspect the schema without fetching any rows.
+    columns = connection.execute("SELECT * FROM scans LIMIT 0").description
+    return (
+        "scans.completion_sequence"
+        if any(col[0] == "completion_sequence" for col in columns)
+        else "NULL"
+    )
 
 
 if __name__ == "__main__":
