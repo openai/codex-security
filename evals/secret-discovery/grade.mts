@@ -109,7 +109,7 @@ function matches(
   return (
     !negatedCategory.test(category) &&
     cwes.some((value) => {
-      const cwe = value.trim().replace(/^cwe-0*(\d+)$/i, "CWE-$1");
+      const cwe = value.trim().replace(/^cwe-0*([1-9]\d*|0)$/i, "CWE-$1");
       if (expected.cwes.includes(cwe)) {
         return (
           relevantCategory ||
