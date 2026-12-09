@@ -151,9 +151,7 @@ export class WorkbenchDeepScanStore {
     threadId: string;
     modelThreadId?: string;
     scanRoot: string;
-  }): Promise<
-    DeepScanRunState & { initiated?: boolean; validationNotice?: string }
-  > {
+  }): Promise<DeepScanRunState & { validationNotice?: string }> {
     const userContext = input.userContext;
     const args = {
       threadId: input.threadId,
@@ -202,14 +200,8 @@ export class WorkbenchDeepScanStore {
       Array.isArray(result.otherRunningDeepScans)
     )
       throw new ConcurrentDeepScanConfirmation(result.otherRunningDeepScans);
+    const run = parseDeepScan(result);
     const startDisposition = result.startDisposition;
-    const run = {
-      ...parseDeepScan(result),
-      // Only an explicit resume can adopt a coordinator during begin.
-      initiated:
-        startDisposition === "created" ||
-        result.coordinatorDisposition === "adopted",
-    };
     if (startDisposition !== "created" && startDisposition !== "joined") {
       throw new Error(
         "Codex Security workbench returned an invalid Deep Scan start disposition.",

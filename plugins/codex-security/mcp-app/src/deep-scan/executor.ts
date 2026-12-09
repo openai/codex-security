@@ -69,7 +69,6 @@ export interface CodexSdkWorkerModelSettings {
   artifactContext?: CodexSdkWorkerArtifactContext;
   parentSandbox?: DeepWorkerParentSandbox;
   parentTurn?: DeepScanParentTurn;
-  watchParentTurn?: boolean;
 }
 
 /** The coordinator supplies scan identity; worker tools never choose paths. */
@@ -108,12 +107,17 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
     promise: Promise<BoundCodexExecutable>;
   };
   private parentTurn?: ReturnType<typeof readDeepScanParentTurn>;
+  private watchRefusal = false;
   readParentRefusal?: () => Promise<string | undefined>;
   private pluginVersion?: Promise<string | undefined>;
 
   constructor(
     private readonly modelSettings: CodexSdkWorkerModelSettings = {},
   ) {}
+
+  watchParentTurn(threadId: string): void {
+    this.watchRefusal = this.modelSettings.parentTurn?.threadId === threadId;
+  }
 
   async run(request: CodexWorkerRequest): Promise<CodexWorkerResult> {
     const { threadId, turnId, usage, diagnostics } =
@@ -406,7 +410,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         ? await (this.parentTurn ??= readDeepScanParentTurn({
             ...preflightOptions,
             parentTurn: this.modelSettings.parentTurn,
-            watchRefusal: this.modelSettings.watchParentTurn,
+            watchRefusal: this.watchRefusal,
           }).catch((error: unknown) => {
             this.parentTurn = undefined;
             throw error;

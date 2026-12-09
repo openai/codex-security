@@ -128,21 +128,6 @@ test("worker updates select the requested ID and distinguish a missing legacy co
   );
 });
 
-test("only creation and explicit resume start a new parent turn", async () => {
-  for (const [startDisposition, coordinatorDisposition, watches] of [
-    ["created", undefined, true],
-    ["joined", undefined, false],
-    ["joined", "adopted", true],
-  ] as const) {
-    const store = new WorkbenchDeepScanStore(async () => ({
-      ...state({ coordinatorGeneration: 2 }),
-      startDisposition,
-      coordinatorDisposition,
-    }));
-    assert.equal((await store.begin(begin)).initiated, watches);
-  }
-});
-
 test("a failed write releases queued progress and begin calls with the original claim", async () => {
   const gate = Promise.withResolvers<void>();
   const calls: string[][] = [];
