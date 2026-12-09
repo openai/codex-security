@@ -3518,6 +3518,8 @@ Publication checks the hosting client's configuration before its first
 request. Keep the configuration files and any GitHub CLI `http_unix_socket`
 outside the checkout and other directories the patch can write to. Use
 `GH_CONFIG_DIR` or `GLAB_CONFIG_DIR` to select an external directory.
+If a change of working directory could redirect GitLab configuration lookup,
+publication uses `glab config path` to pin the directory before patching.
 The socket path must reach the same socket from every publication directory.
 For socket paths with line breaks, use a double-quoted YAML value on one line
 with escapes such as `\n`.

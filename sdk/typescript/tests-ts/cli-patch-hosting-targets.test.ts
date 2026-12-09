@@ -10,7 +10,7 @@ import {
   readFile,
   rm,
 } from "node:fs/promises";
-import { join, relative } from "node:path";
+import { basename, delimiter, join, relative } from "node:path";
 import {
   publicationRepository,
   runGitRepositoryCommand,
@@ -874,6 +874,7 @@ test.each([
   { resolver: "xdg", kind: "home" },
   { resolver: "xdg", kind: "legacy precedence" },
   { resolver: "xdg", kind: "ignored relative xdg" },
+  { resolver: "xdg", kind: "outside caller" },
   { resolver: "xdg", kind: "empty explicit" },
   { resolver: "xdg", kind: "explicit" },
   ...(process.platform === "win32"
@@ -884,9 +885,13 @@ test.each([
   "preserves glab configuration after caller removal: $resolver, $kind",
   async ({ resolver, kind }) => {
     const { directory, git, remote } = await publicationRepository(fixtures);
-    const caller = join(directory, "component");
+    const outside = kind === "outside caller";
+    const support = await fixtures.create("patch-glab-configuration-");
+    const caller = outside
+      ? join(support, "caller")
+      : join(directory, "component");
     await mkdir(caller);
-    await writeFile(join(caller, "app.ts"), "before\n");
+    await writeFile(join(outside ? directory : caller, "app.ts"), "before\n");
     git("add", ".");
     git("commit", "-m", "Synthetic caller baseline");
     git(
@@ -895,10 +900,10 @@ test.each([
       "origin",
       "https://gitlab.com/example/repository.git",
     );
-    const support = await fixtures.create("patch-glab-configuration-");
     const home = join(support, "home");
     const expanded = kind.startsWith("expanded");
     const independent =
+      outside ||
       expanded ||
       kind === "ignored relative xdg" ||
       kind === "drive-relative xdg";
@@ -912,7 +917,7 @@ test.each([
             kind === "xdg" ||
             (kind === "empty explicit" && resolver === "legacy")
           ? join(xdg, "glab-cli")
-          : kind === "ignored relative xdg" || kind === "drive-relative xdg"
+          : independent
             ? join(system, "glab-cli")
             : join(home, ".config", "glab-cli");
     for (const path of [configuration, join(xdg, "glab-cli"), explicit]) {
@@ -925,6 +930,10 @@ test.each([
       );
     }
     const environment: NodeJS.ProcessEnv = {
+      ...(outside && {
+        GIT_DIR: join(directory, ".git"),
+        GIT_WORK_TREE: directory,
+      }),
       GLAB_CONFIG_DIR:
         kind === "explicit"
           ? relative(caller, explicit)
@@ -945,7 +954,9 @@ test.each([
                 : kind === "home"
                   ? undefined
                   : relative(caller, xdg),
-      XDG_CONFIG_DIRS: system,
+      XDG_CONFIG_DIRS: outside
+        ? [join("..", basename(directory)), system].join(delimiter)
+        : system,
       GIT_CONFIG_GLOBAL: join(support, "gitconfig"),
       GIT_CONFIG_NOSYSTEM: "1",
     };
@@ -974,7 +985,8 @@ test.each([
         ? path.join(env.XDG_CONFIG_HOME || path.join(home, ".config"), "glab-cli")
         : exists(legacy) ? legacy
         : xdg && path.isAbsolute(xdg) && exists(path.join(xdg, "glab-cli"))
-          ? path.join(xdg, "glab-cli") : path.join(env.XDG_CONFIG_DIRS, "glab-cli"));
+          ? path.join(xdg, "glab-cli")
+          : env.XDG_CONFIG_DIRS.split(path.delimiter).map(dir => path.join(dir, "glab-cli")).find(exists));
       const file = path.join(config, "config.yml");
       const selected = fs.readFileSync(file, "utf8");
       if (process.argv[2] === "config" && process.argv[3] === "path") process.stdout.write(file);
@@ -1028,6 +1040,13 @@ test.each([
         onCodex: async (_args, output) => {
           expect((await readFile(calls, "utf8")).trim()).not.toBe("");
           await rm(caller, { recursive: true });
+          if (outside) {
+            await mkdir(join(directory, "glab-cli"));
+            await writeFile(
+              join(directory, "glab-cli/config.yml"),
+              "synthetic-shadow-host\n",
+            );
+          }
           removed = true;
           output?.stdout.write("Synthetic patch complete.\n");
           return 0;

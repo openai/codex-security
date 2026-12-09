@@ -13189,14 +13189,15 @@ async function captureHostingClientConfig(
       ? githubConfigDirectory(inherited)
       : environmentEntry(inherited, key));
   let config = selected ? resolve(cwd, selected) : undefined;
-  let paths = config
-    ? []
-    : gitlabConfigFiles(inherited).map((path) => resolve(cwd, path));
+  const candidates = config ? [] : gitlabConfigFiles(inherited);
+  let paths = candidates.map((path) => resolve(cwd, path));
   const host = await resolvePath();
   const writable = paths.filter((path) => !host(path));
-  if (!captureFiles && writable.length) {
-    // glab versions differ on XDG expansion and file precedence. Ask the
-    // selected client about missing candidates before its first request.
+  const mayRebind =
+    cwd !== repository && candidates.some((path) => !isAbsolute(path));
+  if (!captureFiles && (writable.length || mayRebind)) {
+    // Pin glab's own selection before a patch can create a fallback file
+    // or remove the caller and change how relative XDG paths resolve.
     const existing = writable.find(existsSync);
     if (existing) throw unsafe(existing);
     const reported = (
@@ -13231,6 +13232,14 @@ async function captureHostingClientConfig(
   const socketConfig =
     provider === "gh" ? join(config!, "config.yml") : undefined;
   const verify = async (directory: string) => {
+    // A branch-conditioned switch from gh may have skipped glab preflight.
+    if (
+      mayRebind &&
+      !config &&
+      directory !== cwd &&
+      (await canonicalConfigPath(directory)) !== cwd
+    )
+      throw patchTransportChanged(provider);
     // Every link the client follows after this check must stay outside the
     // current write grants, including grants added by a later turn.
     const host = await resolvePath();
