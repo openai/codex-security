@@ -6900,12 +6900,14 @@ export async function main(
                       codexOverrides: recipe.codexOverrides,
                     });
                     try {
+                      const budget = batchScanBudget(
+                        prompts.maxTotalCostShareUsd,
+                        recipe,
+                      );
+                      prompts.onResume(budget.maxCostUsd);
                       return await security.run(recipe.repository!, {
                         ...pickScanSettings(recipe),
-                        ...batchScanBudget(
-                          prompts.maxTotalCostShareUsd,
-                          recipe,
-                        ),
+                        ...budget,
                         knowledgeBaseSnapshot: prompts.knowledgeBaseSnapshot,
                         telemetryContext: prompts.telemetryContext,
                         onTelemetry: prompts.onTelemetry,

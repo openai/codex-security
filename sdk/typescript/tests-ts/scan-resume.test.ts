@@ -1013,13 +1013,18 @@ test.each([
       currentDirectory: f.root,
       onTurn: (_repo, options) => seen.push(options),
     });
-    await f.resume(
+    const { error } = await f.resume(
       { ...deps, runWorkbench: f.command },
       "--max-attempts",
       "2",
       "--max-total-cost",
       "4",
     );
+    expect(
+      error.split("\n").filter((line) => line.includes("repo started")),
+    ).toEqual([
+      expect.stringContaining(`$${expected}.00 per repository attempt`),
+    ]);
     expect(seen).toMatchObject([
       {
         resumeScanId: f.scanId,
@@ -1246,6 +1251,7 @@ test("bulk resume restores a lost completion receipt for the original attempt an
   await writeFile(resultsPath, JSON.stringify(receipts[0]) + "\n");
   const restored = await f.resume(noLaunch(f));
   expect(restored.code, restored.error).toBe(0);
+  expect(restored.error).not.toContain("repo started");
   expect(JSON.parse(restored.output)).toMatchObject({
     completed: 1,
     failed: 0,
