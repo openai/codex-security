@@ -1,3 +1,4 @@
+import { syntheticDependencyResult } from "./support/sca-fixtures.js";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -25,72 +26,28 @@ const { create: temporaryDirectory, cleanup } = createTemporaryDirectories();
 afterEach(cleanup);
 
 function fixture(): ScaResult {
-  return {
-    schemaVersion: "sca/v0",
-    status: "completed",
-    startedAt: "2026-09-01T00:00:00Z",
-    completedAt: "2026-09-01T00:01:00Z",
-    repository: {
-      path: "/workspace/base",
-      revision: "synthetic-revision",
-      dirty: false,
-    },
-    scanner: {
-      name: "osv-scanner",
-      version: "2.6.0",
-      argv: ["scan", "source"],
-      startedAt: "2026-09-01T00:00:00Z",
-      completedAt: "2026-09-01T00:00:30Z",
-      exitCode: 1,
-      rawOutputPath: "/reports/base/osv.json",
-      stderrPath: "/reports/base/osv.stderr",
-      advisoryMode: "offline",
-      advisorySnapshotId: "synthetic-database-digest",
-    },
-    coverage: {
-      status: "complete",
-      inputs: [
-        {
-          path: "package-lock.json",
-          sha256: "base-digest",
-          format: "npm",
-          status: "scanned",
-          reason: null,
-        },
+  const result = syntheticDependencyResult("completed", "/reports/base");
+  result.repository.path = "/workspace/base";
+  result.scanner.exitCode = 1;
+  result.scanner.advisoryMode = "offline";
+  result.scanner.advisorySnapshotId = "synthetic-database-digest";
+  result.coverage.inputs[0]!.sha256 = "base-digest";
+  result.components[0]!.dependencyGroups = ["dev"];
+  result.matches = [
+    {
+      id: "match-1",
+      componentId: "component-1",
+      advisoryIds: ["SYNTHETIC-1"],
+      aliases: ["SYNTHETIC-ALIAS-1"],
+      sourceAdvisories: [
+        { id: "SYNTHETIC-1", modified: "2026-08-01T00:00:00Z" },
       ],
-      configFiles: [],
-      limitations: [],
-      unresolvedPackages: 0,
+      severity: "HIGH",
+      fixedVersions: ["1.0.2"],
+      advisoryModifiedAt: ["2026-08-01T00:00:00Z"],
     },
-    components: [
-      {
-        id: "component-1",
-        name: "synthetic-package",
-        version: "1.0.0",
-        ecosystem: "npm",
-        sourcePath: "package-lock.json",
-        dependencyGroups: ["dev"],
-      },
-    ],
-    matches: [
-      {
-        id: "match-1",
-        componentId: "component-1",
-        advisoryIds: ["SYNTHETIC-1"],
-        aliases: ["SYNTHETIC-ALIAS-1"],
-        sourceAdvisories: [
-          { id: "SYNTHETIC-1", modified: "2026-08-01T00:00:00Z" },
-        ],
-        severity: "HIGH",
-        fixedVersions: ["1.0.2"],
-        advisoryModifiedAt: ["2026-08-01T00:00:00Z"],
-      },
-    ],
-    assessments: [],
-    diagnostics: [],
-    model: { model: null, skillDigest: null, threadId: null, costUsd: null },
-    outputDir: "/reports/base",
-  };
+  ];
+  return result;
 }
 
 function triage(verdict: TriageFinding["verdict"]): TriageFinding {

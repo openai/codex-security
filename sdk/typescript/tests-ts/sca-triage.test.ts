@@ -1,3 +1,4 @@
+import { syntheticDependencyResult } from "./support/sca-fixtures.js";
 import { describe, expect, test } from "bun:test";
 import {
   copyFile,
@@ -58,58 +59,31 @@ test("skill digest tracks the required assessment references across installation
 });
 
 function fixture(): ScaResult {
-  return {
-    schemaVersion: "sca/v0",
-    status: "completed",
-    startedAt: "2026-09-01T00:00:00Z",
-    completedAt: "2026-09-01T00:01:00Z",
-    repository: {
-      path: "/work/synthetic-project",
-      revision: "synthetic-revision",
-      dirty: false,
-    },
-    scanner: {
-      name: "osv-scanner",
-      version: "2.6.0",
-      argv: [],
-      startedAt: "2026-09-01T00:00:00Z",
-      completedAt: "2026-09-01T00:00:30Z",
-      exitCode: 1,
-      rawOutputPath: "/reports/osv.json",
-      stderrPath: "/reports/osv.stderr",
-      advisoryMode: "offline",
-      advisorySnapshotId: "synthetic-snapshot",
-    },
-    coverage: {
-      status: "complete",
-      inputs: [],
-      configFiles: [],
-      limitations: [],
-      unresolvedPackages: 0,
-    },
-    components: [1, 2, 3].map((index) => ({
-      id: `component-${index}`,
-      name: `synthetic-package-${index}`,
-      version: "1.0.0",
-      ecosystem: "npm",
-      sourcePath: "package-lock.json",
-      dependencyGroups: [],
-    })),
-    matches: [1, 2, 3].map((index) => ({
-      id: `match-${index}`,
-      componentId: `component-${index}`,
-      advisoryIds: [`SYNTHETIC-${index}`],
-      aliases: [],
-      sourceAdvisories: [],
-      severity: null,
-      fixedVersions: [],
-      advisoryModifiedAt: [],
-    })),
-    assessments: [],
-    diagnostics: [],
-    model: { model: null, skillDigest: null, threadId: null, costUsd: null },
-    outputDir: "/reports",
-  };
+  const result = syntheticDependencyResult("completed", "/reports");
+  result.repository.path = "/work/synthetic-project";
+  result.scanner.argv = [];
+  result.scanner.exitCode = 1;
+  result.scanner.advisoryMode = "offline";
+  result.scanner.advisorySnapshotId = "synthetic-snapshot";
+  result.coverage.inputs = [];
+  const component = result.components[0]!;
+  result.components = [1, 2, 3].map((index) => ({
+    ...component,
+    id: `component-${index}`,
+    name: `synthetic-package-${index}`,
+    dependencyGroups: [],
+  }));
+  result.matches = [1, 2, 3].map((index) => ({
+    id: `match-${index}`,
+    componentId: `component-${index}`,
+    advisoryIds: [`SYNTHETIC-${index}`],
+    aliases: [],
+    sourceAdvisories: [],
+    severity: null,
+    fixedVersions: [],
+    advisoryModifiedAt: [],
+  }));
+  return result;
 }
 
 function finding(index: number): TriageFinding {

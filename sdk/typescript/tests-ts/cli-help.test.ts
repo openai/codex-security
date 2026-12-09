@@ -414,6 +414,16 @@ describe("CLI help", () => {
     expect(stderr.text()).toContain(`Did you mean '${verb}'?`);
   });
 
+  test("manifest typos keep the suggested integration verb and argument error", async () => {
+    const { stdout, stderr } = await expectCliExit(
+      2,
+      ["mcp", "doctr", "--llms", "--json", "--full-output"],
+      dependencies(),
+    );
+    expect(JSON.parse(stdout).error.code).toBe("INVALID_ARGUMENTS");
+    expect(stderr).toContain("Did you mean 'doctor'?");
+  });
+
   async function commandOutput(args: readonly string[]) {
     const { stdout, stderr } = await expectCliExit(0, args, dependencies());
     expect(stderr).toBe("");
