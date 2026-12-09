@@ -81,7 +81,7 @@ function launchChrome(executable, profile) {
   };
 }
 
-test('downloaded SVG preserves the selected route and unverified detection basis', {timeout: 60_000}, async t => {
+test('inspector keyboard navigation preserves the selected route and detection basis in SVG exports', {timeout: 60_000}, async t => {
   assert.ok(process.env.CHROME_PATH, 'Set CHROME_PATH to an installed Chrome/Chromium executable; this check never skips.');
   const work = await mkdtemp(join(tmpdir(), 'threat-model-browser-'));
   let server, chrome;
@@ -146,9 +146,39 @@ test('downloaded SVG preserves the selected route and unverified detection basis
     select.dispatchEvent(new Event('change', {bubbles: true}));
   })()`);
   assert.equal(await evaluate('document.querySelector("#route-select").value'), 'alternate-route');
-  await click('[data-panel="controls"]');
+  async function press(key, modifiers = 0) {
+    for (const type of ['keyDown', 'keyUp'])
+      await send('Input.dispatchKeyEvent', {type, key, code: key, modifiers, windowsVirtualKeyCode: key === 'Tab' ? 9 : undefined});
+  }
+  for (const target of ['panel', 'tab']) {
+    await click('[data-panel="controls"]');
+    if (target === 'panel') await press('Tab');
+    assert.equal(await evaluate('document.activeElement.id'), target + '-controls');
+    await evaluate(`new Promise(resolve => {
+      window.addEventListener('hashchange', () => resolve(), {once: true});
+      location.hash = '#scenario=H1&route=alternate-route';
+    })`);
+    assert.equal(await evaluate('document.activeElement.id'), target + '-path');
+  }
+  for (const [key, selected, modifiers = 0] of [
+    ['ArrowLeft', 'path', 1], // Alt+Left belongs to the browser.
+    ['ArrowRight', 'controls'], ['ArrowRight', 'path'],
+    ['End', 'controls'], ['Home', 'path'], ['ArrowLeft', 'controls'],
+  ]) {
+    await press(key, modifiers);
+    const tabs = await evaluate(`[...document.querySelectorAll('[role=tab]')].map(tab => {
+      const panel = document.getElementById(tab.getAttribute('aria-controls'));
+      return {id: tab.dataset.panel, focused: tab === document.activeElement, tabIndex: tab.tabIndex,
+        selected: tab.ariaSelected, hidden: panel.hidden, labelled: panel.getAttribute('aria-labelledby') === tab.id};
+    })`);
+    assert.deepEqual(tabs, ['path', 'controls'].map(id => ({
+      id, focused: id === selected, tabIndex: id === selected ? 0 : -1,
+      selected: String(id === selected), hidden: id !== selected, labelled: true,
+    })), key);
+  }
   await click('[data-control="audit"]');
   assert.equal(await evaluate('document.querySelector("[data-control=audit]").getAttribute("aria-pressed")'), 'true');
+  assert.equal(await evaluate('document.querySelector("[data-node=gateway]").getAttribute("role")'), 'button');
   await click('#in');
   assert.match(await evaluate('document.querySelector("#viewport").getAttribute("transform")'), /1\.2/);
   const downloaded = chrome.event('Browser.downloadProgress', value => value.state === 'completed');
@@ -166,6 +196,8 @@ test('downloaded SVG preserves the selected route and unverified detection basis
     const doc = new DOMParser().parseFromString(${JSON.stringify(svg)}, 'image/svg+xml');
     return {error: doc.querySelector('parsererror')?.textContent, root: doc.documentElement.localName,
       viewport: !!doc.querySelector('#viewport'), transform: doc.querySelector('#viewport')?.getAttribute('transform'),
+      interactive: doc.querySelectorAll('[role="button"], [tabindex]').length,
+      gatewayName: doc.querySelector('[data-node="gateway"]')?.getAttribute('aria-label'),
       active: doc.querySelector('[data-edge="alternate-flow"]')?.getAttribute('data-path-state'),
       other: doc.querySelector('[data-edge="primary-flow"]')?.getAttribute('data-path-state'),
       text: [...doc.querySelectorAll('text')].map(node => node.textContent).join(' ')};
@@ -174,6 +206,8 @@ test('downloaded SVG preserves the selected route and unverified detection basis
   assert.equal(exported.root, 'svg');
   assert.equal(exported.viewport, true);
   assert.equal(exported.transform, null, 'Downloaded map must remove the live zoom transform');
+  assert.equal(exported.interactive, 0, 'A standalone SVG cannot activate explorer controls');
+  assert.match(exported.gatewayName, /^Gateway/);
   assert.equal(exported.active, 'active');
   assert.equal(exported.other, 'context');
   assert.match(exported.text, /Documented flow: Alternate service flow/);

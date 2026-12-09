@@ -255,6 +255,8 @@ describe("publish scan to Cloud", () => {
       resolve(deps.currentDirectory()),
       "--status",
       "complete",
+      "--limit",
+      "1",
     ]);
     const receipts = scans
       .slice(0, 2)
