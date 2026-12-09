@@ -3793,6 +3793,7 @@ export class CodexSecurity {
         prompt += `\n\n${renderScanTimeBudgetPolicy(timePolicy, timing)}`;
       }
       tracker.beginParentTurn(resumeThreadId !== undefined);
+      if (!directDeepScan && thread.id !== null) tracker.start(thread.id);
       const events = directDeepScan
         ? (this.#dependencies.runDeepScan ?? runDeepScan)({
             onDiagnostic: this.#onDeepScanDiagnostic,
@@ -3827,6 +3828,7 @@ export class CodexSecurity {
         workbenchValidated: true,
         model,
         pricingContext,
+        onTurnUsage: (usage) => tracker.recordUsage(usage),
         onTurnStatus: (status, message, refused) => {
           scanTurnStatus = status;
           // A later caller abort during iterator cleanup cannot undo a reported failure.
@@ -6197,6 +6199,7 @@ interface ScanEventRunOptions extends Pick<ScanOptions, "onReconnect"> {
   model?: string;
   pricingContext?: ScanPricingContext;
   onFinalize?: (usage: unknown) => Promise<unknown>;
+  onTurnUsage?: (usage: unknown) => void;
   onTurnStatus?: (
     status: "completed" | "failed",
     message?: string,
@@ -6226,6 +6229,9 @@ export async function runScanEvents(
       events: options.events,
       onTurnStatus: options.onTurnStatus,
       onEvent: async (event) => {
+        // A stream error can prevent onFinalize from receiving the completed turn.
+        if (event.type === "turn.completed" && event["usage"] != null)
+          options.onTurnUsage?.(event["usage"]);
         if (
           !tacStatusReported &&
           !isBedrockProvider(options.modelProvider) &&
