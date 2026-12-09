@@ -1056,7 +1056,6 @@ def _read_rollout_usage(
                 # counters, including any inherited worker prefix.
                 if (
                     response_usage is not None
-                    and native_baseline is not None
                     and native_baseline["totalTokens"] > previous["totalTokens"]
                 ):
                     previous = native_baseline
@@ -1145,8 +1144,7 @@ def _read_rollout_usage(
                 if response_id in response_ids:
                     continue
                 response_ids.add(response_id)
-                if native_baseline is not None:
-                    _add_token_usage(native_baseline, usage)
+                _add_token_usage(native_baseline, usage)
                 _add_token_usage(observed_response_usage, usage)
                 turn_usage = _usage_counts(payload.get("turn_token_usage"))
                 if isinstance(receipt_turn_id, str):
@@ -1197,8 +1195,8 @@ def _read_rollout_usage(
                 continue
             reset = snapshot["totalTokens"] < previous["totalTokens"]
             if reset:
-                # The reset snapshot may precede or follow its receipt.
-                native_baseline = None
+                # Drop the old prefix, keeping receipts already seen in this turn.
+                native_baseline = (response_usage or _empty_token_usage()).copy()
                 prefix_unclassified = 0
             missing_cache = _missing_cache_fields(payload)
             cache_writes_reported = "cacheWriteInputTokens" not in missing_cache

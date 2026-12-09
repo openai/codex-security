@@ -633,12 +633,13 @@ def test_snapshot_reset_during_native_turn_starts_a_new_baseline(measure, snapsh
         _token_event(START - timedelta(seconds=1), 100, 10),
         _task(START, "task_started", "first"),
         *([reset, receipt] if snapshot_first else [receipt, reset]),
+        _response_event(START, "scan-parent", "r2", 30, 3, turn_id="first", turn_usage=(50, 5)),
         _task(START, "task_complete", "first"),
         _task(START, "task_started", "second"),
-        _token_event(START, 150, 15),
+        _token_event(START, 60, 6),
         _task(START, "task_complete", "second"),
     )
-    assert usage.tokens == _counts(150, 0, 15)
+    assert usage.tokens == _counts(60, 0, 6)
     assert not usage.warnings
 
 
