@@ -293,6 +293,7 @@ def parse_args(description: str, *, inspection_only: bool = False) -> argparse.N
     )
     save_scan_comparison.add_argument("--before-scan-id", required=True)
     save_scan_comparison.add_argument("--after-scan-id", required=True)
+    save_scan_comparison.add_argument("--save-if-missing", action="store_true")
     matches = save_scan_comparison.add_mutually_exclusive_group(required=True)
     matches.add_argument("--matches-json")
     matches.add_argument("--matches-json-stdin", action="store_true")

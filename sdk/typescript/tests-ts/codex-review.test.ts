@@ -614,6 +614,7 @@ test("starts an isolated read-only review with ephemeral credentials", async () 
   const server = await reviewServer();
   server.env["OPENAI_API_KEY"] = " \t";
   server.env["CODEX_API_KEY"] = apiKey;
+  server.env["CODEX_SECURITY_EMBEDDINGS_API_KEY"] = "synthetic-embedding-key";
   expect(await server.run()).toEqual(distinct);
   const session = server.sessions[0]!;
   const command = resolveCodexCommand({}).command;
@@ -624,6 +625,7 @@ test("starts an isolated read-only review with ephemeral credentials", async () 
   expect(existsSync(session.cwd)).toBe(false);
   expect(session.args).toContain('cli_auth_credentials_store="ephemeral"');
   expect(session.args.join(" ")).not.toContain(apiKey);
+  expect(session.env["CODEX_SECURITY_EMBEDDINGS_API_KEY"]).toBeUndefined();
   expect(configArg(session.args, "windows")).toEqual({
     sandbox: "elevated",
   });
