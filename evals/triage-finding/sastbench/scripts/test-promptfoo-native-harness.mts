@@ -255,6 +255,52 @@ try {
     model_error: 1.5,
     invalid_output: 1,
   });
+
+  // Promptfoo reports a thrown JavaScript grader as a failed assertion,
+  // even when the provider supplied a complete verdict.
+  const grader = path.join(dispatchRoot, "grader.mjs");
+  fs.writeFileSync(
+    grader,
+    'export default () => { throw new Error("grading aborted"); };',
+  );
+  const failedGrade = await evaluate(
+    {
+      writeLatestResults: false,
+      extensions: config.extensions.map(local),
+      prompts: ["{{case_id}}"],
+      providers: [
+        {
+          id: () => "synthetic",
+          async callApi() {
+            return {
+              output: results.find((r) => r.vars.case_id === "n-confirmed")!
+                .response!.output,
+            };
+          },
+        },
+      ],
+      tests: [
+        {
+          ...row(neg, "n-confirmed", 2.5),
+          assert: [
+            { ...verdict, value: local(verdict.value) },
+            { type: "javascript", value: "file://" + grader },
+          ],
+        },
+      ],
+    },
+    { cache: false },
+  );
+  const [failure] = (await failedGrade.toEvaluateSummary()).results;
+  assert.partialDeepStrictEqual(failure.metadata, {
+    sastbench: { status: "evaluation_error", verdict: null },
+  });
+  assert.partialDeepStrictEqual(failure.namedScores, {
+    evaluation_error: 2.5,
+    strict_fp: 2.5,
+    decided_cases: 0,
+    confirmed_total: 0,
+  });
 } finally {
   fs.rmSync(dispatchRoot, { recursive: true, force: true });
 }

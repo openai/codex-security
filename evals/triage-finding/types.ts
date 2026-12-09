@@ -20,6 +20,13 @@ export interface PromptfooRow {
   tokenUsage?: { total?: number; [key: string]: unknown };
   error?: unknown;
   failureReason?: unknown;
+  gradingResult?: {
+    componentResults?: {
+      pass: boolean;
+      reason: string;
+      assertion?: { type: string } | null;
+    }[];
+  };
   namedScores?: Record<string, number>;
   metadata?: Record<string, unknown>;
 }
