@@ -53,7 +53,7 @@ import {
   walk,
   windows,
 } from "./inventory-paths";
-import { createSourceSampler, previewForBytes } from "./source-preview";
+import { createSourceSampler, renderTextPreview } from "./source-preview";
 
 interface ToolResult {
   status: number | null;
@@ -1208,10 +1208,7 @@ export async function blobPreviews(
         const [sample, binary] = sampler.finish();
         result.push({
           binary,
-          preview:
-            binary || previewBytes <= 0
-              ? ""
-              : previewForBytes(sample, previewBytes)[0],
+          preview: binary ? "" : renderTextPreview(sample, previewBytes),
         });
         remaining = undefined;
       }

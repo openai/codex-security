@@ -46,7 +46,7 @@ import {
   ignoredTrackedPaths,
   runRipgrep,
 } from "./inventory-git";
-import { PREVIEW_BYTES, previewForBytes, sampleFile } from "./source-preview";
+import { PREVIEW_BYTES, renderTextPreview, sampleFile } from "./source-preview";
 import {
   writeHostedOutput,
   writeHostedScopeInventory,
@@ -404,14 +404,14 @@ export async function generateInventory(
       ({ status }) => mode === "revisions" || status === "D",
     );
     const samples = new Map(refs.map((change, index) => [change.path, index]));
+    const previewBytes = inventory
+      ? 0
+      : (options.previewBytes ?? PREVIEW_BYTES);
     const blobs = await blobPreviews(
       repo,
       refs.map(({ path, status }) => ({
         name: `${status === "D" ? base : head}:${path}`,
-        previewBytes:
-          inventory || status === "D"
-            ? 0
-            : (options.previewBytes ?? PREVIEW_BYTES),
+        previewBytes: status === "D" ? 0 : previewBytes,
       })),
     );
     for (const { path, status } of selectedChanges) {
@@ -435,14 +435,11 @@ export async function generateInventory(
           contained = false;
         }
         if (contained) {
-          const needsPreview =
-            !inventory && (options.previewBytes ?? PREVIEW_BYTES) > 0;
           const [sample, binary] = sampleFile(absolute, {
-            preview: needsPreview,
+            preview: previewBytes > 0,
           });
           if (binary) continue;
-          if (needsPreview)
-            preview = previewForBytes(sample, options.previewBytes)[0];
+          preview = renderTextPreview(sample, previewBytes);
         }
       }
       if (inventory) {

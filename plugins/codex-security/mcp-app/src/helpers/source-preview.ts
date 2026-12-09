@@ -37,12 +37,8 @@ export function truncateUtf8(text: string, budget: number): string {
   return bytes.subarray(0, end).toString("utf8");
 }
 
-export function previewForBytes(
-  data: Buffer,
-  budget = PREVIEW_BYTES,
-): [string, boolean] {
-  if (isBinarySample(data)) return ["", true];
-  if (budget <= 0) return ["", false];
+export function renderTextPreview(data: Buffer, budget: number): string {
+  if (budget <= 0) return "";
   let lines = decodeSource(data).replace(/\r\n?/gu, "\n").split("\n");
   let first = 0,
     last = lines.length;
@@ -50,7 +46,7 @@ export function previewForBytes(
   while (last > first && !lines[last - 1]!.trim()) last--;
   lines = lines.slice(first, last);
   const complete = lines.join("\n");
-  if (Buffer.byteLength(complete) <= budget) return [complete, false];
+  if (Buffer.byteLength(complete) <= budget) return complete;
   const nonblank = lines.filter((line) => line.trim());
   const remainder = nonblank.slice(12);
   lines =
@@ -65,9 +61,9 @@ export function previewForBytes(
               remainder[Math.floor((index * (remainder.length - 1)) / 9)]!,
           ),
         ];
-  if (!lines.length) return ["", false];
+  if (!lines.length) return "";
   const sampled = lines.join("\n");
-  if (Buffer.byteLength(sampled) <= budget) return [sampled, false];
+  if (Buffer.byteLength(sampled) <= budget) return sampled;
   const render = (size: number) =>
     lines
       .map((line) => (line === "..." ? line : truncateUtf8(line, size)))
@@ -83,10 +79,9 @@ export function previewForBytes(
       low = middle + 1;
     } else high = middle - 1;
   }
-  return [
-    best.trim() && best.trim() !== "..." ? best : truncateUtf8(sampled, budget),
-    false,
-  ];
+  return best.trim() && best.trim() !== "..."
+    ? best
+    : truncateUtf8(sampled, budget);
 }
 
 /** Share bounded preview and binary classification across file and Git reads. */
