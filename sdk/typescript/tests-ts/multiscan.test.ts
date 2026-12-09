@@ -19,7 +19,7 @@ import { DiffTarget } from "../src/targets.js";
 import { captureCodexTurn } from "./support/codex.js";
 import { TestClient, mockWorkbench } from "./support/api-client.js";
 import { preparedRuntime } from "./support/api-events.js";
-import { dependencies } from "./cli-fixtures.js";
+import { dependencies, fakeSecurity } from "./cli-fixtures.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { rejecting } from "./support/errors.js";
 import {
@@ -582,6 +582,42 @@ second,${source.path},${source.revision}
     expect(await results(summary.resultsPath)).toMatchObject([
       { id: "over-budget", status: "failed", attempt: 1, cost },
     ]);
+  });
+
+  test("shows deferred review work on completed and reused bulk scans", async () => {
+    const paths = await twoModes();
+    const run = mock<SecurityClient["run"]>(async (_, scan = {}) => {
+      const result = await completedScan(scan.outputDir!);
+      result.review["deferredCount"] = scan.mode === "deep" ? 2 : 0;
+      return result;
+    });
+    for (const skipped of [0, 2]) {
+      const { runCli, stdout, stderr } = createCliTest(main);
+      expect(
+        await runCli(
+          [
+            "bulk-scan",
+            "repositories.csv",
+            "--output-dir",
+            "results",
+            "--json",
+          ],
+          {
+            ...dependencies({ currentDirectory: paths.root }),
+            createSecurity: () => fakeSecurity(run),
+          },
+        ),
+      ).toBe(0);
+      expect(JSON.parse(stdout.text())).toMatchObject({
+        completed: 2,
+        skipped,
+      });
+      expect(stderr.text()).toContain(
+        "deep completed (attempt 1, 2 review items deferred)",
+      );
+      expect(stderr.text()).not.toContain("0 review items deferred");
+      expect(run).toHaveBeenCalledTimes(2);
+    }
   });
 
   test("forwards a bulk CLI cost limit and rejects zero", async () => {

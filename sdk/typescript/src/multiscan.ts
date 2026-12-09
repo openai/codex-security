@@ -148,6 +148,7 @@ export interface MultiscanOptions extends ScanPromptSettings {
     status: "started" | "completed" | "failed";
     attempt: number;
     maxCostUsd?: number;
+    deferredCount?: number;
     error?: string;
     warning?: string;
   }): void;
@@ -462,6 +463,19 @@ async function runCampaign(
         }
       }
       if (completedReceipt) {
+        const { deferredCount } = receipt;
+        if (
+          deferredCount !== undefined &&
+          Number.isSafeInteger(deferredCount) &&
+          deferredCount > 0
+        ) {
+          notifyProgress(options, {
+            repository: task.id,
+            status: "completed",
+            attempt: receipt.attempt,
+            deferredCount,
+          });
+        }
         policyFailed ||= receipt.policyFailed === true;
         completed += 1;
         continue;
@@ -809,6 +823,7 @@ async function runCampaign(
           repository: task.id,
           attempt,
           status,
+          ...(deferredCount ? { deferredCount } : {}),
           ...(reportedError === undefined ? {} : { error: reportedError }),
         });
         if (failure === undefined) {
