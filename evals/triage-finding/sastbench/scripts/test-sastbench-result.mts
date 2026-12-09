@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
 import test from "node:test";
+import { ResultFailureReason } from "promptfoo";
 import { parseCaseOutcome } from "./sastbench-result.mts";
 import { afterEach } from "../assertions/sastbench-metrics.mts";
 
@@ -69,4 +70,61 @@ test("a truncated answer records a weighted parse error and preserves the origin
   assert.match(row.metadata.sastbench.error!, /parseable triage-finding/);
   assert.equal(row.namedScores.invalid_output, 2.5);
   assert.equal(row.namedScores.strict_fn, 2.5);
+});
+
+test("provider errors take precedence over complete or truncated output", () => {
+  for (const output of [json, truncated]) {
+    const result = {
+      vars: { case_id: id },
+      response: { output, error: "Provider timed out" },
+      cost: 0.25,
+    };
+    const metadata = { ground_truth: "true_positive", sample_weight: 2.5 };
+    const row = afterEach({ test: { metadata }, result }).result;
+    assert.partialDeepStrictEqual(row, result);
+    assert.deepEqual(row.metadata.sastbench, {
+      status: "model_error",
+      verdict: null,
+      error: "Provider timed out",
+      sampleWeight: 2.5,
+    });
+    assert.partialDeepStrictEqual(row.namedScores, {
+      model_error: 2.5,
+      invalid_output: 0,
+      execution_or_parse_error: 2.5,
+      strict_fn: 2.5,
+      decided_cases: 0,
+      confirmed_total: 0,
+    });
+  }
+});
+
+test("evaluation errors exclude a decision but incorrect verdicts still count", () => {
+  const score = (failureReason: ResultFailureReason, error: string) =>
+    afterEach({
+      test: { metadata: { ground_truth: "false_positive" } },
+      result: {
+        vars: { case_id: id },
+        response: { output: json },
+        failureReason,
+        error,
+      },
+    }).result;
+  const failed = score(ResultFailureReason.ERROR, "Grading aborted");
+  assert.equal(failed.metadata.sastbench.status, "evaluation_error");
+  assert.equal(failed.metadata.sastbench.error, "Grading aborted");
+  assert.partialDeepStrictEqual(failed.namedScores, {
+    evaluation_error: 1,
+    execution_or_parse_error: 1,
+    model_error: 0,
+    decided_cases: 0,
+    strict_fp: 1,
+  });
+  const wrong = score(ResultFailureReason.ASSERT, "Wrong verdict");
+  assert.equal(wrong.metadata.sastbench.status, "ok");
+  assert.partialDeepStrictEqual(wrong.namedScores, {
+    execution_or_parse_error: 0,
+    decided_cases: 1,
+    decided_fp: 1,
+  });
 });
