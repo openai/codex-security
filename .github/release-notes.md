@@ -250,6 +250,10 @@
 - group shared actions and review Incur separately ([#3383](https://github.com/openai/codex-security/pull/3383))
 - resolve a relative scan scope inside the target ([#3183](https://github.com/openai/codex-security/pull/3183))
 - record native biological and content policy blocks as review refusals ([#2872](https://github.com/openai/codex-security/pull/2872))
+- refresh Debian packages and retain npm for custom workflows ([#3386](https://github.com/openai/codex-security/pull/3386))
+- bump aws-actions/configure-aws-credentials from 6.2.4 to 6.3.2 in /examples/github-actions ([#3388](https://github.com/openai/codex-security/pull/3388))
+- expose deferred review counts to later workflow steps ([#3327](https://github.com/openai/codex-security/pull/3327))
+- avoid counting parent tokens twice when a fork replays stale usage ([#3328](https://github.com/openai/codex-security/pull/3328))
 
 </details>
 
