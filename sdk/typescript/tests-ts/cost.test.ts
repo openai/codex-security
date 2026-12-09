@@ -867,6 +867,8 @@ describe("live scan cost tracking", () => {
     [basicUsage(100, 10), 12, true],
     [basicUsage(101, 10), 0, false],
     [basicUsage(99, 11), 0, false],
+    [{ ...basicUsage(100, 10), cached_input_tokens: 5 }, 0, false],
+    [{ ...basicUsage(100, 10), reasoning_output_tokens: 5 }, 0, false],
     [{ ...basicUsage(100, 10), cache_write_input_tokens: 0 }, 0, true],
   ] as const)(
     "keeps earlier cache writes only for a matching legacy replay (%p)",
@@ -885,15 +887,9 @@ describe("live scan cost tracking", () => {
         output_tokens: next.output_tokens,
         cache_write_input_tokens: writes,
       });
-      if (reported)
-        expect(snapshot.usage).not.toHaveProperty(
-          "cache_write_input_tokens_reported",
-          false,
-        );
-      else
-        expect(snapshot.usage).toMatchObject({
-          cache_write_input_tokens_reported: false,
-        });
+      expect(snapshot.usage?.cache_write_input_tokens_reported !== false).toBe(
+        reported,
+      );
     },
   );
 
