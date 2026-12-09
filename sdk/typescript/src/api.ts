@@ -849,6 +849,7 @@ interface ClientDependencies {
   runWorkbench?: typeof runWorkbench;
   matchFindings?: typeof matchScanFindingsInternal;
   runOsvScan?: typeof runOsvScan;
+  canRunDependencyTriage?: () => boolean;
   sourceSnapshot?: FindingWorkflow["sourceSnapshot"];
   chooseDependencyAuthentication?: (
     auth: ScanAuthMode | undefined,
@@ -1211,6 +1212,15 @@ export class CodexSecurity {
       // Authentication is deliberately deferred until deterministic evidence is durable.
       try {
         if ("error" in source) throw source.error;
+        // The elevated Windows sandbox requires host-wide reads. Keep the OSV
+        // evidence and stop before authentication when scoped reads are unavailable.
+        if (!(
+          this.#dependencies.canRunDependencyTriage?.() ??
+          (process.platform === "linux" || process.platform === "darwin")
+        ))
+          throw new CodexSecurityError(
+            "Dependency assessment requires a sandbox with scoped filesystem reads. Run the assessment on Linux or macOS.",
+          );
         const auth =
           this.#dependencies.chooseDependencyAuthentication === undefined
             ? options.auth
@@ -1264,6 +1274,13 @@ export class CodexSecurity {
               this.#dependencies.environment,
               runtime.codexHome,
               outputDir,
+              [
+                inputs.repository,
+                runtime.plugin.pluginRoot,
+                ...(await codexExecutableReadPaths(command.command)),
+                // Custom launchers can delegate to the bundled native executable.
+                resolveCodexCommand({}).command,
+              ],
             ),
             cwd: outputDir,
             signal,
@@ -7927,6 +7944,7 @@ function dependencyPermissions(
   environment: ProcessEnvironment,
   runtimeHome: string,
   workingDirectory: string,
+  readPaths: readonly string[],
 ): JsonObject {
   const ambientHome = configuredCodexHome(environment);
   const defaultHome = configuredCodexHome({});
@@ -8070,8 +8088,11 @@ function dependencyPermissions(
     ...[defaultHome, ambientHome].map((home) => join(home, "history.jsonl")),
   ];
   return {
-    extends: ":read-only",
     filesystem: {
+      ":minimal": "read",
+      ...Object.fromEntries(
+        [workingDirectory, ...readPaths].map((path) => [path, { ".": "read" }]),
+      ),
       ...Object.fromEntries(
         privatePaths.map((path) =>
           process.platform === "win32" && !privateDirectories.has(path)

@@ -3579,9 +3579,14 @@ describe overall execution separately from OSV's retained process exit codes.
 
 OSV sends package identities to its advisory service, not repository source.
 The assessment uses the existing Codex provider/model/authentication settings
-and a read-only, offline tool permission profile. Codex authentication files
-and protected credential homes stay inaccessible to model tools. It executes no
-application code or vulnerability reproductions. OSV configuration exclusions
+and a read-only, offline tool permission profile. Tools can read the selected
+source, plugin, output directory, Codex executables and minimal system files.
+Protected credential paths remain denied. On Windows, the native sandbox
+cannot enforce these read limits. A scan with matches saves the OSV evidence
+and returns a partial result before authentication. Run the assessment on
+Linux or macOS. Scans with no matches need no assessment.
+The assessment executes no application code or vulnerability reproductions.
+OSV configuration exclusions
 remain effective and are reported; a missing source inventory requires a scanner
 receipt showing empty input or package filtering. Exact suppressed counts and
 dependency introduction chains are unavailable. Unsupported lockfiles and
