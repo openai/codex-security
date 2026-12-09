@@ -148,8 +148,15 @@ export function publishGitHubRelease(env, workspace, run = runCommand) {
       existingNotes,
     ),
   );
-  const notesFile = join(workspace, "published-notes.md");
-  writeFileSync(notesFile, notes);
+  const args = [`--latest=${makeLatest}`];
+  const notesChanged =
+    existing === undefined ||
+    !Buffer.from(existingNotes).equals(Buffer.from(notes));
+  if (notesChanged) {
+    const notesFile = join(workspace, "published-notes.md");
+    writeFileSync(notesFile, notes);
+    args.push("--notes-file", notesFile);
+  }
   if (existing !== undefined) {
     const latest = githubResource(
       run,
@@ -163,10 +170,7 @@ export function publishGitHubRelease(env, workspace, run = runCommand) {
     )
       throw new Error("Unable to resolve the current Latest GitHub Release.");
     const currentlyLatest = latest?.tag_name === tag;
-    const notesChanged = !Buffer.from(existingNotes).equals(Buffer.from(notes));
     if (notesChanged || currentlyLatest !== makeLatest) {
-      const args = [`--latest=${makeLatest}`];
-      if (notesChanged) args.push("--notes-file", notesFile);
       verifyTag();
       release("edit", args);
       if (notesChanged)
@@ -181,14 +185,7 @@ export function publishGitHubRelease(env, workspace, run = runCommand) {
   verifyTag();
   release(
     "create",
-    [
-      "--title",
-      `Codex Security ${version}`,
-      "--verify-tag",
-      "--notes-file",
-      notesFile,
-      `--latest=${makeLatest}`,
-    ],
+    ["--title", `Codex Security ${version}`, "--verify-tag", ...args],
     [archive],
   );
 }

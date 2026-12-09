@@ -1995,6 +1995,7 @@ ${verify}`,
       composed,
     ],
     [{ existingNotes: `Generated title\n${reviewed}` }, "Generated"],
+    [{ existingNotes: "A\nB", generatedNotes: "A  \r\nB" }, "A  \nB"],
     [
       { existingNotes: "Generated\0old", generatedNotes: "Generated\0new" },
       "Generated\0new",
