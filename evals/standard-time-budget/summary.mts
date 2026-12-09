@@ -160,3 +160,20 @@ export function summarizeRuns(records: RunRecord[]) {
     },
   };
 }
+
+export function summarizeExperiment(
+  records: RunRecord[],
+  plannedPairs: number,
+) {
+  const summary = summarizeRuns(records);
+  return {
+    progress: {
+      plannedPairs,
+      missingResults: {
+        baseline: plannedPairs - summary.arms.baseline.attempted,
+        "time-aware": plannedPairs - summary.arms["time-aware"].attempted,
+      },
+    },
+    ...summary,
+  };
+}

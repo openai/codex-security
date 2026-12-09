@@ -23,7 +23,7 @@ import {
   snapshotFiles,
   validateExperiment,
 } from "./experiment.mts";
-import { summarizeRuns } from "./summary.mts";
+import { summarizeExperiment } from "./summary.mts";
 
 const config = validateExperiment(
   JSON.parse(
@@ -65,6 +65,8 @@ await withEvalState(
       codexExecutable,
     });
     await saveJson(join(reportDirectory, "fixture.json"), prepared.fixture);
+    const summaryPath = join(reportDirectory, "summary.json");
+    await saveJson(summaryPath, summarizeExperiment([], config.pairs));
     const records = await runComparison({
       prepared,
       config,
@@ -95,15 +97,17 @@ await withEvalState(
         await saveJson(join(directory, "report.json"), record);
         await saveJson(join(reportDirectory, "runs.json"), completedRecords);
         await saveJson(
-          join(reportDirectory, "summary.json"),
-          summarizeRuns(completedRecords),
+          summaryPath,
+          summarizeExperiment(completedRecords, config.pairs),
         );
         console.log(
           `${record.variant}: ${record.status}, ${(record.elapsedMs / 1000).toFixed(1)}s`,
         );
       },
     });
-    console.log(JSON.stringify(summarizeRuns(records), null, 2));
+    console.log(
+      JSON.stringify(summarizeExperiment(records, config.pairs), null, 2),
+    );
     process.exitCode = records.some((record) => record.status === "failed")
       ? 1
       : 0;
