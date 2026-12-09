@@ -307,15 +307,13 @@ test("keeps partial component costs out of receipt totals", async () => {
   const summary = await scan(paths, {
     createSecurity: client(async (repository, options) => {
       options.onMeasurement?.(complete);
-      if (scope(repository, options) === "shared")
-        return new ScanResult({
-          ...(await completed(repository, options, [])),
-          recordedCost: cost,
-        });
-      options.onMeasurement?.(partial);
-      if (scope(repository, options) === "apps/web")
-        throw new Error("Synthetic component failure");
-      return completed(repository, options, []);
+      const path = scope(repository, options);
+      if (path !== "shared") options.onMeasurement?.(partial);
+      if (path === "apps/web") throw new Error("Synthetic component failure");
+      return new ScanResult({
+        ...(await completed(repository, options, [])),
+        recordedCost: cost,
+      });
     }),
   });
   const saved = await json(summary.summaryPath!);
