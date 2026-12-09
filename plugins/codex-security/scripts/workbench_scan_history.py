@@ -733,15 +733,22 @@ def list_unmatched_scan_pairs(
         skipped += len(candidates) - len(previous)
         if not previous:
             continue
-        if history is None and not args.force:
-            history = _MatchingHistory(connection, scan_ids)
+        if args.force:
+            known_groups = []
+        elif focus_scan_id is not None:
+            # Only one batch can be requested, so only read links in its history.
+            through_after = set(scan_ids[: scan_ids.index(focus_scan_id) + 1])
+            known_groups = _known_finding_groups(_saved_finding_links(connection, through_after))
+        else:
+            if history is None:
+                history = _MatchingHistory(connection, scan_ids)
+            known_groups = history.through(after["id"])
         for scan in (*previous, after):
             if scan["id"] not in matching_findings:
                 backfill_finding_details(connection, scan)
                 matching_findings[scan["id"]] = [
                     _matching_input(row) for row in _scan_findings(connection, scan["id"]).values()
                 ]
-        known_groups = history.through(after["id"]) if history else []
         batches.append(
             {
                 "afterScanId": after["id"],
