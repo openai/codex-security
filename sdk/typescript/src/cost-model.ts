@@ -67,6 +67,10 @@ const gpt56Sol = directRate(
   [10_000, 1_000, 12_500, 45_000],
   "https://developers.openai.com/api/docs/models/gpt-5.6-sol",
 );
+const solRates = [
+  [2_000, 100, 2_500, 10_000],
+  [4_000, 200, 5_000, 15_000],
+] as const;
 const directPricing: Readonly<Record<string, ReturnType<typeof directRate>>> = {
   "gpt-5.5": gpt55,
   "gpt-5.5-2026-04-23": gpt55,
@@ -76,10 +80,11 @@ const directPricing: Readonly<Record<string, ReturnType<typeof directRate>>> = {
     [4_000, 400, 5_000, 15_000],
     "https://developers.openai.com/api/docs/models/gpt-6-sol",
   ),
-  "gpt-6.1-sol": directRate(
-    "2026-12-04",
-    [2_000, 100, 2_500, 10_000],
-    [4_000, 200, 5_000, 15_000],
+  "gpt-6.1-sol": directRate("2026-12-04", ...solRates),
+  "gpt-6.2-sol": directRate(
+    "2026-12-06",
+    ...solRates,
+    "https://developers.openai.com/api/docs/models/gpt-6.2-sol",
   ),
   "gpt-6-astra": directRate(
     "2026-12-04",
@@ -150,7 +155,7 @@ export function subtractTokenUsage(
   });
 }
 
-function providerModelPricing(
+export function providerModelPricing(
   model: string,
   context?: ScanPricingContext | string | null,
 ) {
