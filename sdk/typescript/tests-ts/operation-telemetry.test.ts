@@ -253,6 +253,28 @@ test("reports corrupt records, including an interrupted final write, while retai
   });
 });
 
+test("a saved cost without an estimate leaves the attempt unpriced", async () => {
+  const directory = await temporaryDirectory();
+  const journal = new OperationTelemetry({ directory, ...journalOptions });
+  await journal.start();
+  await journal.finish("failed");
+  const { events } = await readOperationTelemetry(directory);
+  await writeFile(
+    join(directory, "telemetry", `${journal.attemptId}.jsonl`),
+    JSON.stringify({
+      ...events[1],
+      measurement: { coverage: "complete", cost: {} },
+    }),
+  );
+  const saved = await readOperationTelemetry(directory);
+  expect(summarizeOperationTelemetry(saved.events)).toMatchObject({
+    attempts: 1,
+    pricedAttempts: 0,
+    observedCostUsd: 0,
+    totalEstimatedCostUsd: null,
+  });
+});
+
 test("deferred resume failures emit matching in-memory start and terminal events", async () => {
   const directory = join(await temporaryDirectory(), "not-created");
   const observed: OperationTelemetryEvent[] = [];

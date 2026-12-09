@@ -400,13 +400,11 @@ export function summarizeOperationTelemetry(
       continue;
     }
     usageCoverage[event.measurement?.coverage ?? "unavailable"]++;
-    if (event.measurement?.cost != null) {
+    const estimate = event.measurement?.cost?.estimatedUsd;
+    if (estimate !== undefined && Number.isFinite(estimate)) {
       costsByScope.set(
         event.usageScopeId,
-        Math.max(
-          costsByScope.get(event.usageScopeId) ?? 0,
-          event.measurement.cost.estimatedUsd,
-        ),
+        Math.max(costsByScope.get(event.usageScopeId) ?? 0, estimate),
       );
       pricedAttempts++;
     }
