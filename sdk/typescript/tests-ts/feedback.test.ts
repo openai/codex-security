@@ -25,6 +25,7 @@ const scan = {
   scanId: "scan-1",
   continuationThreadId: "owner",
   progress: { status: "complete" },
+  lifecycle: { startedAt: "2026-08-21T12:01:59.500Z" },
   logCompletedAt: cutoff,
   executionThreadIds: ["owner"],
 };
@@ -52,12 +53,15 @@ const finishingTurn = [
   event("01:59", { type: "task_started", turn_id: "scan-turn" }),
   event("02:01", { type: "agent_message", message: "The scan is complete." }),
 ];
-const nextTurn = [
-  event("03:00", { type: "task_started", turn_id: "configured-followup" }),
-  event("03:01", {
-    type: "user_message",
-    message: "Configured follow-up prompt.",
-  }),
+const active = [
+  ...finishingTurn,
+  event("03:00", { type: "task_started", turn_id: "followup" }),
+  event("03:01", { type: "user_message", message: "Follow-up prompt." }),
+];
+const history = [
+  event("00:10", { type: "task_started" }),
+  event("00:11", { type: "user_message", message: "Earlier activity" }),
+  ...active,
 ];
 
 test("attaches bound discovery and reducer logs from the recorded worker home", async () => {
@@ -66,10 +70,7 @@ test("attaches bound discovery and reducer logs from the recorded worker home", 
     context.options.workingDirectory,
     "original-worker-home",
   );
-  await writeSessionEvents(context.home, "thread-1", [
-    ...finishingTurn,
-    ...nextTurn,
-  ]);
+  await writeSessionEvents(context.home, "thread-1", active);
   await writeSessionEvents(recordedHome, "worker-1", [], {
     parent: "thread-1",
   });
@@ -110,14 +111,15 @@ test("attaches bound discovery and reducer logs from the recorded worker home", 
 });
 
 test.each([
-  ["complete", cutoff, false],
-  ["complete", null, true],
-  ["running", cutoff, true],
+  ["complete", cutoff, undefined, finishingTurn],
+  ["complete", null, "owner", history],
+  ["running", cutoff, undefined, active],
+  ["running", null, undefined, active],
 ] as const)(
   "scopes the uploaded conversation for a %s scan with completion time %s",
-  async (status, logCompletedAt, full) => {
+  async (status, logCompletedAt, threadId, expected) => {
     const { send, home, options, receipt } = await setup();
-    await writeSessionEvents(home, "owner", [...finishingTurn, ...nextTurn]);
+    await writeSessionEvents(home, "owner", history);
     await writeSessionEvents(home, "worker", [], { parent: "owner" });
     await writeSessionEvents(home, "unrelated");
     expect(
@@ -143,7 +145,7 @@ test.each([
         codex_security_scan_id: "scan-1",
       },
     });
-    expect(params["threadId"]).toBe(full ? "owner" : undefined);
+    expect(params["threadId"]).toBe(threadId);
     expect(logs).toHaveLength(1);
     const attachment = logs[0]!;
     expect(attachment.sessions.map((row) => row.threadId)).toEqual([
@@ -154,9 +156,7 @@ test.each([
       .filter((row) => row["threadId"] === "owner")
       .slice(1)
       .map((row) => row["event"]);
-    expect(events).toEqual(
-      full ? [...finishingTurn, ...nextTurn] : finishingTurn,
-    );
+    expect(events).toEqual(expected);
   },
 );
 

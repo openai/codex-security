@@ -373,15 +373,13 @@ test("does not multiply pending inventory work across idle refreshes", async () 
   await tracker.stop();
 });
 
-function observedUsage(input: number, percent: number, timestamp: string) {
+function observedUsage(input: number, percent: number | null, at: string) {
   const receipt = legacyUsageRecord(basicUsage(input, 0));
+  const primary = percent === null ? null : { used_percent: percent };
   return {
     ...receipt,
-    timestamp,
-    payload: {
-      ...receipt.payload,
-      rate_limits: { primary: { used_percent: percent } },
-    },
+    timestamp: at,
+    payload: { ...receipt.payload, rate_limits: { primary } },
   };
 }
 
@@ -853,6 +851,7 @@ describe("live scan cost tracking", () => {
         { ...receipt, timestamp: tokensAt },
         { ...receipt, timestamp: later },
         limit(older, 3),
+        observedUsage(ownedSdkUsage.input_tokens, null, later),
       ]);
       expect((await tracker.refresh()).usage).toEqual(ownedSdkUsage);
       await tracker.refresh();

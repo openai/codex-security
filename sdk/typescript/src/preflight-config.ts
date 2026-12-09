@@ -4,6 +4,7 @@ import {
   DAYBREAK_FEATURES,
   EXTERNAL_CODEX_PROVIDERS,
   MODEL_FILE_SETTINGS,
+  isBedrockProvider,
   isExternalModelProvider,
   resolveCodexProfile,
   scanModelProvider,
@@ -171,7 +172,7 @@ export function scanPreflightCodexConfig(
     result["model_providers"] = {
       [modelProvider]: { ...EXTERNAL_CODEX_PROVIDERS[modelProvider] },
     };
-  } else if (modelProvider === "amazon-bedrock") {
+  } else if (isBedrockProvider(modelProvider)) {
     const providers = resolved["model_providers"];
     const provider = isRecord(providers) ? providers[modelProvider] : undefined;
     const aws = isRecord(provider) ? provider["aws"] : undefined;

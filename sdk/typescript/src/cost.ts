@@ -4507,7 +4507,7 @@ function observeUsageEvent(
     session.tokensUpdatedAt = observedAt;
   if (rateLimits == null) return;
   const parsed = rateLimitSnapshot.safeParse(rateLimits);
-  if (parsed.success) {
+  if (parsed.success && (parsed.data.primary || parsed.data.secondary)) {
     retainLatestRateLimit(session.accountRateLimits, {
       limitId: parsed.data.limit_id || "codex",
       observedAt,

@@ -279,8 +279,32 @@ export async function readScanLogs(options: ScanLogOptions) {
     sessions.push(session);
   }
   const events: Record<string, unknown>[] = [];
+  // Explicit attribution already filters turns. Otherwise retain both boundary turns.
+  const logStart =
+    !attribution &&
+    (options.completedAt === null ||
+      sessionStartedAt(options.logCompletedAt) !== null)
+      ? sessionStartedAt(options.startedAt)
+      : null;
   for (const session of sessions) {
+    let firstTurn: number | undefined;
     for await (const event of selectedEvents(session)) {
+      const message =
+        event["type"] === "event_msg" ? asRecord(event["payload"]) : undefined;
+      const taskStarted = message?.["type"] === "task_started";
+      if (taskStarted) firstTurn ??= events.length;
+      // A later start also ends an interrupted turn. Retain the session preamble.
+      if (
+        logStart !== null &&
+        firstTurn !== undefined &&
+        (taskStarted ||
+          message?.["type"] === "task_complete" ||
+          message?.["type"] === "turn_aborted") &&
+        (sessionStartedAt(event["timestamp"]) ?? Infinity) < logStart
+      ) {
+        events.length = firstTurn;
+        if (!taskStarted) continue;
+      }
       events.push({ threadId: session.threadId, event });
     }
   }

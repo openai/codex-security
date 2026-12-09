@@ -114,6 +114,14 @@ def reconcile_completed_scan_cost(
         )
 
 
+def _retain_rate_limit(limits: dict[str, dict[str, Any]], snapshot: dict[str, Any] | None) -> None:
+    if not snapshot or not (snapshot.get("primary") or snapshot.get("secondary")):
+        return
+    key = snapshot["limitId"]
+    if key not in limits or snapshot["observedAt"] >= limits[key]["observedAt"]:
+        limits[key] = snapshot
+
+
 def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     """Reconcile overlapping measurements without summing the same execution twice."""
 
@@ -127,9 +135,7 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
         if not isinstance(usage, dict):
             continue
         for snapshot in usage.get("accountRateLimits", []):
-            key = snapshot["limitId"]
-            if key not in rate_limits or snapshot["observedAt"] >= rate_limits[key]["observedAt"]:
-                rate_limits[key] = snapshot
+            _retain_rate_limit(rate_limits, snapshot)
         previous = merged.get("usage")
         if previous is None or _usage_quality(usage) >= _usage_quality(previous):
             merged["usage"] = usage
@@ -1693,15 +1699,8 @@ def _read_rollout_usage(
                 and (owner_turn_id is None or current_turn_id == owner_turn_id)
             )
             if in_window:
-                limits = _rate_limit_snapshot(payload.get("rate_limits"), timestamp)
-                if limits is not None:
-                    key = limits["limitId"]
-                    if (
-                        key not in result.rate_limits
-                        or limits["observedAt"] >= result.rate_limits[key]["observedAt"]
-                    ):
-                        result.rate_limits[key] = limits
-            # Native rate-limit updates can carry no token usage.
+                limit = _rate_limit_snapshot(payload.get("rate_limits"), timestamp)
+                _retain_rate_limit(result.rate_limits, limit)
             if "info" in payload and payload["info"] is None:
                 continue
             snapshot = _token_snapshot(payload)
