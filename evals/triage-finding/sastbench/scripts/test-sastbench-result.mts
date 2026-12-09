@@ -78,7 +78,10 @@ test("the assertion and counters require the selected verdict to match the schem
     answer({ ...finding, boundary_assessment: {} }),
     answer({
       ...finding,
-      boundary_assessment: { ...finding.boundary_assessment, policy_basis: " " },
+      boundary_assessment: {
+        ...finding.boundary_assessment,
+        policy_basis: " ",
+      },
     }),
     answer({
       ...finding,
