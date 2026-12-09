@@ -3126,13 +3126,24 @@ if __name__ == "__main__":
         createCodex: completedCodex(root),
       });
 
-      const scan = client.run(repository, {
+      const result = await client.run(repository, {
         ...(enforceCostLimit ? { maxCostUsd: 1 } : {}),
         onActivity: () => {},
         onTelemetry: (event) => telemetry.push(event),
         onWarning: (warning) => warnings.push(warning),
       });
-      await expect(scan).resolves.toMatchObject({ threadId: "thread-1" });
+      expect(result.threadId).toBe("thread-1");
+      expect(result.findings.findings).toHaveLength(1);
+      if (enforceCostLimit) {
+        expect(result.cost).toMatchObject({ inputTokens: 10, outputTokens: 3 });
+      } else {
+        expect(result.cost).toBeNull();
+        expect(result.turnResult.usage).toBeNull();
+        expect(telemetry.at(-1)?.measurement).toMatchObject({
+          coverage: "partial",
+          usage: { input_tokens: 10, output_tokens: 3 },
+        });
+      }
       expect(warnings).toContainEqual(
         expect.stringContaining("Could not track scan activity:"),
       );
