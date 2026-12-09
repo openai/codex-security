@@ -538,6 +538,54 @@ second,${source.path},${source.revision}
     },
   );
 
+  test.each(["failed", "over budget", "complete usage"])(
+    "keeps incomplete costs out of bulk attempt totals: %s",
+    async (scenario) => {
+      const { paths } = await repositoryFixture("bulk-cost");
+      const cost = {
+        model: "gpt-5.6-sol",
+        inputTokens: 100,
+        cachedInputTokens: 0,
+        cacheWriteInputTokens: 0,
+        outputTokens: 5,
+        estimatedUsd: 2,
+      };
+      const complete = scenario === "complete usage";
+      const summary = await runMultiscan(
+        options(
+          paths,
+          client(async (_repository, scan = {}) => {
+            scan.onMeasurement?.({
+              coverage: complete ? "complete" : "partial",
+              cost,
+              usage: {
+                input_tokens: 100,
+                cached_input_tokens: 0,
+                cache_write_input_tokens: 0,
+                output_tokens: 5,
+                reasoning_output_tokens: 0,
+                total_tokens: 105,
+              },
+              observedAt: "2026-10-01T00:00:00.000Z",
+              threadCount: 1,
+              missingThreadCount: complete ? 0 : 1,
+            });
+            if (scenario === "over budget")
+              throw new ScanCostLimitExceededError(1, cost, scan.outputDir!);
+            throw new Error("Synthetic failure");
+          }),
+          { maxAttempts: 1 },
+        ),
+      );
+      const [receipt] = await results(summary.resultsPath);
+      expect(receipt).toMatchObject({
+        status: "failed",
+        measurement: { cost, coverage: complete ? "complete" : "partial" },
+      });
+      expect(receipt?.["cost"]).toEqual(complete ? cost : undefined);
+    },
+  );
+
   test("records an exhausted repository budget without retrying the scan", async () => {
     const { paths } = await repositoryFixture("over-budget");
     const cost = {

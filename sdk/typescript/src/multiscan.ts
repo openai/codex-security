@@ -790,6 +790,13 @@ async function runCampaign(
           ...(runWarnings.length === 0 ? {} : { warnings: runWarnings }),
           policyFailed: attemptPolicyFailed,
         };
+        // Partial estimates count against the budget but only describe measured work.
+        if (
+          receipt.status === "failed" &&
+          receipt.measurement &&
+          receipt.measurement.coverage !== "complete"
+        )
+          delete receipt.cost;
         const receiptLine = `${JSON.stringify(receipt)}\n`;
         receiptTail = receiptTail.then(() =>
           appendReceipt(ledger, receiptLine),
