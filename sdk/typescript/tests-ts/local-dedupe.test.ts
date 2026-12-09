@@ -207,6 +207,24 @@ test("the primary key and custom endpoint survive a copied Windows environment",
   });
 });
 
+test.each(["qwen3-embedding:0.6b", "text-embedding-3-private"])(
+  "rejects %s without an explicit endpoint before embedding",
+  (model) => {
+    expect(
+      () =>
+        new LocalDeduplication(
+          {
+            CODEX_SECURITY_EMBEDDINGS_MODEL: model,
+            CODEX_SECURITY_EMBEDDINGS_DIMENSIONS: "1024",
+            CODEX_SECURITY_EMBEDDINGS_API_KEY: "synthetic-embedding-key",
+          },
+          { repositoryId: "synthetic" },
+          ".",
+        ),
+    ).toThrow("CODEX_SECURITY_EMBEDDINGS_URL");
+  },
+);
+
 test("custom endpoints isolate review credentials and reuse text embeddings until the model changes", async () => {
   const f = await fixture();
   const requests: object[] = [];

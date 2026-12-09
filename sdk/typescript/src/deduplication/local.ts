@@ -37,7 +37,7 @@ export interface FindingEmbeddingBinding {
   readonly cacheNamespace: string;
 }
 
-function customEmbeddingEndpoint(env: NodeJS.ProcessEnv, url: string) {
+function customEmbeddingEndpoint(env: NodeJS.ProcessEnv, url?: string) {
   const model = environmentEntry(
     env,
     "CODEX_SECURITY_EMBEDDINGS_MODEL",
@@ -52,11 +52,15 @@ function customEmbeddingEndpoint(env: NodeJS.ProcessEnv, url: string) {
     throw new CodexSecurityError(
       "Set CODEX_SECURITY_EMBEDDINGS_MODEL with CODEX_SECURITY_EMBEDDINGS_DIMENSIONS, a positive vector length.",
     );
-  if (!url.trim())
+  const endpoint = { model, dimensions, url: url ?? EMBEDDINGS_URL };
+  if (
+    !endpoint.url.trim() ||
+    (url === undefined && !usesOpenAiTokens(endpoint))
+  )
     throw new CodexSecurityError(
-      "CODEX_SECURITY_EMBEDDINGS_URL is empty. Set an endpoint or unset it to use OpenAI.",
+      "Set CODEX_SECURITY_EMBEDDINGS_URL to the full embeddings URL for this model.",
     );
-  return { model, dimensions, url };
+  return endpoint;
 }
 
 function embeddingApiKey(env: NodeJS.ProcessEnv, custom?: EmbeddingEndpoint) {
@@ -90,7 +94,7 @@ export class LocalDeduplication {
     const url = environmentEntry(environment, "CODEX_SECURITY_EMBEDDINGS_URL");
     const custom = embedding
       ? undefined
-      : customEmbeddingEndpoint(environment, url ?? EMBEDDINGS_URL);
+      : customEmbeddingEndpoint(environment, url);
     const endpoint = url || EMBEDDINGS_URL;
     this.embedding = embedding ?? {
       ...(custom ?? DEFAULT_EMBEDDING),

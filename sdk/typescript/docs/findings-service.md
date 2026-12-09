@@ -315,16 +315,16 @@ Configure [the review provider](#reviews-concurrency-and-failures) separately.
 
 | Environment variable                   | Meaning                                                                                                      |
 | -------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
-| `CODEX_SECURITY_EMBEDDINGS_URL`        | Full POST URL, including the embeddings path. Defaults to `https://api.openai.com/v1/embeddings`.            |
+| `CODEX_SECURITY_EMBEDDINGS_URL`        | Full POST URL. Required except for `text-embedding-3-small` and `text-embedding-3-large`.                    |
 | `CODEX_SECURITY_EMBEDDINGS_MODEL`      | Model identifier the endpoint accepts and returns. Set together with the vector length.                      |
-| `CODEX_SECURITY_EMBEDDINGS_DIMENSIONS` | Expected vector length, a positive integer.                                                                  |
+| `CODEX_SECURITY_EMBEDDINGS_DIMENSIONS` | Positive vector length. Requested from the direct OpenAI v3 API and checked on every response.               |
 | `CODEX_SECURITY_EMBEDDINGS_API_KEY`    | Dedicated bearer token. Keep it out of the URL. An explicitly empty token fails when new vectors are needed. |
 
 Unset both model and dimensions to restore the default. Empty values for either
 setting, or an empty URL with a model override, fail before a request is sent.
 
 **OpenAI.** With no model override, the adapter requests `text-embedding-3-large`
-at 1,536 dimensions. At the default URL, the [OpenAI v3 models](https://developers.openai.com/api/docs/guides/embeddings)
+at 1,536 dimensions. At the default URL (`https://api.openai.com/v1/embeddings`), the [OpenAI v3 models](https://developers.openai.com/api/docs/guides/embeddings)
 accept a requested length up to 1,536 for `small` or 3,072 for `large`.
 The adapter encodes the full finding JSON with `cl100k_base`, splits long
 inputs into chunks and combines their vectors weighted by token count.

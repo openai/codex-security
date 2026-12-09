@@ -58,7 +58,8 @@ export interface EmbeddingEndpoint {
 export function usesOpenAiTokens(endpoint: EmbeddingEndpoint): boolean {
   return (
     endpoint.url === EMBEDDINGS_URL &&
-    endpoint.model.startsWith("text-embedding-3-")
+    (endpoint.model === EMBEDDING_MODEL ||
+      endpoint.model === "text-embedding-3-small")
   );
 }
 
