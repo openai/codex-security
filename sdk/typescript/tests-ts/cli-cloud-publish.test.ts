@@ -1,6 +1,7 @@
 import { setImmediate } from "node:timers/promises";
 import { writePublicationFindings } from "./support/sealed-scan.js";
 import {
+  cp,
   mkdir,
   readFile,
   realpath,
@@ -558,6 +559,51 @@ describe("publish scan to Cloud", () => {
         expect(stderr.text()).toBe(
           `codex-security: ${dirs[1]}: Cloud failed: ${SYNTHETIC_CREDENTIALS} [2J continued\n`,
         );
+    },
+  );
+
+  test.each(["accepted", "lost receipt", "reordered manifest"])(
+    "does not resend a copied report in the same batch (%s)",
+    async (outcome) => {
+      const { scans, deps, run, root } = await signedIn();
+      const [first, other] = scans;
+      const copy = join(root, "copy");
+      await cp(first!.scanDir, copy, { recursive: true });
+      if (outcome === "reordered manifest") {
+        const path = join(copy, "scan-manifest.json");
+        const manifest = JSON.parse(await readFile(path, "utf8"));
+        manifest.scan = Object.fromEntries(
+          Object.entries(manifest.scan).reverse(),
+        );
+        await writeFile(path, JSON.stringify(manifest));
+      }
+      const attempts: string[] = [];
+      deps.cloudFetch = async (_, request) => {
+        attempts.push(JSON.parse(String(request.body)).scan.id);
+        if (attempts.length === 1 && outcome === "lost receipt")
+          throw new Error("connection lost");
+        return accepted("accepted-finding");
+      };
+      const { code, stdout } = await run(
+        ...[first!.scanDir, copy, other!.scanDir].flatMap((dir) => [
+          "--scan-dir",
+          dir,
+        ]),
+      );
+      expect(attempts).toEqual([first!.scanId, other!.scanId]);
+      expect(code).toBe(2);
+      const { results, failed, notAttempted } = JSON.parse(stdout);
+      expect(results).toMatchObject(
+        outcome === "lost receipt"
+          ? [{ scanDir: other!.scanDir }]
+          : [{ scanDir: first!.scanDir }, { scanDir: other!.scanDir }],
+      );
+      expect(failed).toHaveLength(outcome === "lost receipt" ? 2 : 1);
+      expect(failed.at(-1)).toMatchObject({
+        scanDir: copy,
+        error: expect.stringContaining(first!.scanId),
+      });
+      expect(notAttempted).toEqual([]);
     },
   );
 

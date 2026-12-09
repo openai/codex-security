@@ -2187,6 +2187,9 @@ account, so Cloud publication requires an explicit file store for an ambient log
 Use `publish scan DIR --to cloud` for one directory outside history. For
 multiple directories, repeat `--scan-dir PATH`. Each must contain one completed sealed scan, not a bulk-run
 directory or `results.jsonl`. Do not mix directories with `--scan`.
+If separate directories produce identical uploads, the CLI sends the first
+once and lists later copies in `failed`, even if the first receipt was lost.
+Check the first attempt before retrying. Dry runs still preview each copy.
 Cloud also accepts exported CSV:
 
 ```bash
