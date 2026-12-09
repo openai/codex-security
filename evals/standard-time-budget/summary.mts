@@ -50,6 +50,9 @@ function summarizeArm(records: RunRecord[]) {
     attempted: records.length,
     completed: completed.length,
     failed: records.length - completed.length,
+    pairsNeedingAdjudication: records.flatMap(({ pair, report }) =>
+      report?.needsAdjudication ? [pair] : [],
+    ),
     successRate: records.length ? completed.length / records.length : null,
     meanElapsedMs: mean(records.map((record) => record.elapsedMs)),
     meanRecall: mean(completed.map((record) => record.report.recall)),

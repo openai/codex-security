@@ -99,6 +99,10 @@ Open `evals/standard-time-budget/reports/run-*/summary.json` for the paired comp
 - `pair-<number>-<variant>/prompt.txt`: the actual first dispatched scan prompt.
 - Per-arm `scan/`, `result.json`, and `report.json`: canonical scan artifacts,
   semantic output, grading, usage, elapsed time, and exact failure text.
+  Check each arm’s `pairsNeedingAdjudication` in `summary.json` before comparing
+  recall. For each listed pair, open `pair-<number>-<variant>/report.json`
+  to see why the grader flagged it. A report can match every expected case
+  and still need review. Record manual decisions separately from raw grades.
 - `runs.json` and `summary.json`: all attempts and the paired comparison.
 
 Elapsed time is monotonic and includes SDK setup, investigation, finalization,
