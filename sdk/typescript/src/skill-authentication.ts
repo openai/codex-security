@@ -124,6 +124,7 @@ export function resolveSkillAuthentication(
     configOverrides = modelProviderConfigOverride(overrides);
   }
   return {
+    overrides,
     config,
     authentication,
     provider,
