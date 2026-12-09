@@ -5555,3 +5555,45 @@ test.each([
     ]);
   },
 );
+
+for (const late of [false, true])
+  test.each([50, 150])(
+    `counter %d after a receipt-only reconnect (late: ${late})`,
+    async (count) => {
+      const home = await codexHome();
+      const tracker = costTracker(home);
+      const meta = { type: "session_meta", payload: { id: "worker" } };
+      const usage = basicUsage(100, 0);
+      const receipt = {
+        type: "token_usage_record",
+        payload: {
+          turn_id: "a",
+          response_id: "a",
+          usage,
+          thread_token_usage: usage,
+        },
+      };
+      await writeRollout(home, "worker", [
+        meta,
+        {
+          type: "turn_context",
+          payload: { turn_id: "a", model: "gpt-5.6-sol" },
+        },
+        ...(!late ? [receipt] : []),
+        meta,
+        {
+          type: "turn_context",
+          payload: { turn_id: "b", model: "gpt-6-astra" },
+        },
+        ...(late ? [receipt] : []),
+        legacyUsageRecord(basicUsage(count, 0)),
+      ]);
+      tracker.start("worker");
+      const result = await tracker.stop();
+      expect(result.usage).toMatchObject({ input_tokens: 150 });
+      expect(result.cost?.modelCosts).toMatchObject([
+        { model: "gpt-5.6-sol", inputTokens: 100 },
+        { model: "gpt-6-astra", inputTokens: 50 },
+      ]);
+    },
+  );

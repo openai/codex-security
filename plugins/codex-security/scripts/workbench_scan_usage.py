@@ -1327,6 +1327,8 @@ def _read_rollout_usage_with_extent(
     warnings = result.warnings
     previous = _empty_token_usage()
     previous_counter_turn: str | None = None
+    receipt_counter = None
+    boundary_turn = None
     after_compaction = False
     previous_cache_writes_reported = True
     prefix_unclassified = 0
@@ -1341,6 +1343,12 @@ def _read_rollout_usage_with_extent(
     response_baseline_tokens = 0
     response_counter_baseline: tuple[int, datetime] | None = None
     response_counter_records: dict[str, _ResponseCounterRecord] = {}
+
+    def advance_counter(cumulative):
+        # A completed turn may have only receipts, including delayed ones.
+        nonlocal previous
+        if cumulative is not None and cumulative["totalTokens"] > previous["totalTokens"]:
+            previous = cumulative
 
     def record_receipt_counter(
         response_id: str, tokens: int, cumulative: int, timestamp: datetime, kind: str
@@ -1522,6 +1530,10 @@ def _read_rollout_usage_with_extent(
                     and next_turn_id != completed_turn_id
                 ):
                     break
+                if next_turn_id != current_turn_id:
+                    boundary_turn = current_turn_id
+                    advance_counter(receipt_counter)
+                    receipt_counter = None
                 current_turn_id = next_turn_id if isinstance(next_turn_id, str) else None
                 turn = turns.setdefault(current_turn_id, _TurnUsage())
                 turn.model = current_model
@@ -1673,6 +1685,11 @@ def _read_rollout_usage_with_extent(
                 model = payload.get("model", receipt_turn.model)
                 if not isinstance(model, str):
                     model = None
+                if cumulative is not None:
+                    if receipt_turn_id == current_turn_id:
+                        receipt_counter = cumulative
+                    elif receipt_turn_id == boundary_turn:
+                        advance_counter(cumulative)
                 _add_token_usage(receipt_turn.total, usage)
                 _add_token_usage(receipt_turn.models.setdefault(model, _empty_token_usage()), usage)
                 if (
@@ -1757,6 +1774,9 @@ def _read_rollout_usage_with_extent(
             ):
                 delta["cacheWriteInputTokensReported"] = False
             previous = baseline
+            boundary_turn = None
+            if reset:
+                receipt_counter = None
             previous_counter_turn = current_turn_id
             if reset and turn.exact_at_reconnect is not None:
                 # The previous turn total covers only work before the reconnect.
