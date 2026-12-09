@@ -3133,6 +3133,7 @@ if __name__ == "__main__":
         onWarning: (warning) => warnings.push(warning),
       });
       expect(scan.threadId).toBe("thread-1");
+      expect(scan.findings.findings).toHaveLength(1);
       if (enforceCostLimit) {
         expect(scan.cost).toMatchObject({ inputTokens: 10, outputTokens: 3 });
       } else {
@@ -3154,7 +3155,7 @@ if __name__ == "__main__":
           artifactComplete: true,
           measurement: {
             coverage: enforceCostLimit ? "complete" : "partial",
-            usage: { total_tokens: 13 },
+            usage: { input_tokens: 10, output_tokens: 3, total_tokens: 13 },
           },
         },
       ]);
@@ -7207,6 +7208,41 @@ if __name__ == "__main__":
         [Symbol.dispose]: () => starting.mockRestore(),
       };
     }
+
+    test.each([
+      { coverage: "partial", input: 2000 },
+      { coverage: "partial", input: 1000 },
+      { coverage: "unavailable", input: 2000 },
+      { coverage: "complete", input: 2000 },
+    ])(
+      "reports $coverage coverage at budget stop with $input final input tokens",
+      async ({ coverage, input }) => {
+        using f = await budgetFixture();
+        const { createCodex } = captureCodexTurn(async function* (signal) {
+          yield thread;
+          await f.spend({
+            ...measuredScanUsage(2000, 0, 0),
+            coverage: coverage === "complete" ? "partial" : "complete",
+          });
+          await f.spend({ ...measuredScanUsage(input, 0, 0), coverage });
+          signal.throwIfAborted();
+        });
+        await using client = TestClient.withDependencies({
+          ...f.dependencies,
+          createCodex,
+        });
+        await expect(
+          client.run(f.repository, { maxCostUsd }),
+        ).rejects.toMatchObject({
+          name: ScanCostLimitExceededError.name,
+          cost: { estimatedUsd: 0.01 },
+          message:
+            coverage === "complete"
+              ? expect.not.stringContaining("partial")
+              : expect.stringContaining("partial, total unknown"),
+        });
+      },
+    );
 
     test("shares one cleanup failure across closes reentered from the budget abort listener", async () => {
       using f = await budgetFixture();
