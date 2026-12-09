@@ -3902,12 +3902,21 @@ export class CodexSecurity {
                       outputSchema,
                     })
                   ).events,
-                  onEvent: (event) => {
+                  onEvent: async (event) => {
                     if (
                       event.type === "thread.started" &&
                       typeof event["thread_id"] === "string"
-                    )
+                    ) {
                       validationThreadId = event["thread_id"];
+                      // Record the validator even if its turn fails before reporting usage.
+                      if (scanThreadId)
+                        await readScanBudgetUsage(
+                          (args) => workbench(workbenchOptions, args),
+                          scanId,
+                          scanThreadId,
+                          validationThreadId,
+                        ).catch(warnTrackingError);
+                    }
                   },
                   onReconnect: (message, attempts) =>
                     notifyObserver(options, "onReconnect")(

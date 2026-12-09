@@ -704,6 +704,7 @@ def test_completion_counts_only_scan_owned_parent_and_descendants(tmp_path, mode
     scan.write_rollout("unrelated", [_token_event(at, 600)])
     completed = scan.complete()
     usage = completed["scan"]["usage"]
+    assert [s["threadId"] for s in completed["scan"]["rolloutSessions"]] == ["scan-parent"]
     assert usage["coverage"] == "complete"
     assert usage["source"] == "codex_rollout"
     assert usage["totalTokens"] == 116
@@ -1181,7 +1182,11 @@ def test_completion_counts_deep_worker_retries_and_descendants(deep):
     for thread, tokens in [("earlier", 20), ("retry", 30)]:
         deep.write_rollout(thread, [_token_event(at, tokens)])
     deep.write_rollout("child", [_token_event(at, 7)], parent="earlier")
-    usage = deep.complete()["scan"]["usage"]
+    deep.locate_threads({"child": (deep.scan_dir / "artifacts" / "worker", at)})
+    completed = deep.complete()["scan"]
+    child = next(s for s in completed["rolloutSessions"] if s["threadId"] == "child")
+    assert (child["parentThreadId"], child["attribution"]) == ("earlier", "inferred")
+    usage = completed["usage"]
     assert usage["coverage"] == "complete"
     assert usage["totalTokens"] == 70
     assert usage["coverageScope"] == [
@@ -1704,6 +1709,39 @@ def test_stopped_scan_retains_measured_usage(scan, outcome: str) -> None:
     assert "cost" not in stopped
 
 
+def test_rejected_completion_keeps_its_thread_out_of_saved_lineage(scan):
+    with pytest.raises(SystemExit, match="invalid measured token usage"):
+        scan.complete("--thread-id", "rejected", "--turn-id", "")
+    completed = scan.command("complete-scan")["scan"]
+    assert [row["threadId"] for row in completed["rolloutSessions"]] == ["scan-parent"]
+
+
+def test_failed_scan_preserves_own_lineage_after_rollout_cleanup(tmp_path):
+    scan = _start_scan(tmp_path, registered=True)
+    root = str(uuid.uuid4())
+    scan.command("set-scan-thread", "--thread-id", root)
+    at = scan.started_at
+    scan.write_rollout(root, []).unlink()
+    scan.write_rollout("worker", [], parent=root, task_started_at=at)
+    scan.write_rollout("verifier", [], parent="worker", task_started_at=at)
+    scan.write_rollout("early", [], parent=root, task_started_at=at - timedelta(seconds=1))
+    scan.write_rollout("late", [], parent=root, task_started_at=at + timedelta(days=1))
+    scan.write_rollout("wrong", [], parent=root, recorded_thread_id="another", task_started_at=at)
+    scan.command("read-scan-usage", "--thread-id", root)
+    owner = {"threadId": root, "parentThreadId": None, "attribution": "recorded"}
+    assert scan.saved()["rolloutSessions"] == [owner]
+    scan.fail()
+    for path in (tmp_path / "rollouts").iterdir():
+        path.unlink()
+    scan.state_db.unlink()
+    scan.fail()
+    assert scan.saved()["rolloutSessions"] == [
+        owner,
+        {"threadId": "worker", "parentThreadId": root, "attribution": "inferred"},
+        {"threadId": "verifier", "parentThreadId": "worker", "attribution": "inferred"},
+    ]
+
+
 def test_failed_scan_reconciles_runtime_subtotals_without_double_counting(scan) -> None:
     runtime = {
         "coverage": "partial",
@@ -2031,6 +2069,11 @@ def test_cumulative_worker_receipts_count_once_without_native_database(deep):
         assert usage["threadCount"] == 1
         assert usage["missingThreadCount"] == 3
         assert "worker_usage_unavailable" in usage["warnings"]
+    assert {row["threadId"]: row["attribution"] for row in deep.saved()["rolloutSessions"]} == {
+        "scan-parent": "recorded",
+        "receipt-worker": "recorded",
+        "unmeasured": "recorded",
+    }
 
 
 def test_native_receipt_supersedes_equal_cumulative_sdk_measurement(deep):

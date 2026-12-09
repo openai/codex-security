@@ -357,13 +357,16 @@ async function runInstalledSdk(pluginRoot, executable) {
     });
     const { targetId, displayName, snapshotDigest } =
       result.manifest.scan.target;
-    await assertExecutions(f, scanId, {
+    const workerIds = await assertExecutions(f, scanId, {
       kind: "directory_snapshot",
       targetId,
       displayName,
       snapshotDigest,
     });
     assert.equal(result.threadId, owner);
+    const sessions = await sdk.readScanSessions(scanId, { environment: f.env });
+    const savedIds = sessions.map(({ threadId }) => threadId);
+    assert.deepEqual(new Set(savedIds), new Set([owner, ...workerIds]));
     assert.equal(result.manifest.scan.status, "completed");
     assert.ok(result.manifest.scan.artifacts.length);
     assert.equal(result.manifest.scan.id, scanId);
@@ -421,4 +424,5 @@ async function assertExecutions(f, scanId, expectedTarget = {}) {
     );
     assert.ok(execution.args.includes('approval_policy="never"'));
   }
+  return workers.map((worker) => worker.threadId);
 }

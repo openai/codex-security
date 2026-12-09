@@ -84,6 +84,7 @@ export type {
   ComponentPlan,
   ComponentPlanningOptions,
 } from "./component-plan.js";
+export { readScanSessions, type ScanSession } from "./saved-scan.js";
 export { estimateScanCost } from "./cost.js";
 export type {
   ScanAccountRateLimit,

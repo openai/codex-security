@@ -432,6 +432,11 @@ and the plugin version used at launch. Missing fields stay unknown.
 If `run()` rejects before you receive a registration, record the error separately
 from saved scan outcomes. The caller may have missed the registration receipt.
 
+Keep the `scanId` from `onLifecycle` to look up worker relationships after
+`run()` settles, including after a failure. Import `readScanSessions` from
+`@openai/codex-security` and call `await readScanSessions(scanId)` using the
+same local state directory.
+
 Use `onProgress` for scan progress and `onMeasurement` for observed token/cost
 subtotals, coverage, and collection time. `onCost` and `onUsage` report complete
 totals. `onUsageObservation` reports the native token measurement time

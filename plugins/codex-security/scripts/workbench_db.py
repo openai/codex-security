@@ -1435,9 +1435,11 @@ def complete_scan_locked(
         context["targetWarnings"] = target_warnings
         return context
 
+    pending_sessions: scan_usage.SessionIndex = {}
     measured_usage = scan_usage.collect_scan_usage_safely(
         connection,
         scan,
+        pending_sessions=pending_sessions,
         thread_id=thread_id,
         completed_at=completion_timestamp,
     )
@@ -1526,6 +1528,7 @@ def complete_scan_locked(
         )
         if updated.rowcount != 1:
             raise SystemExit("Only a running scan can be completed.")
+    scan_usage.save_scan_sessions(connection, scan_id, pending_sessions)
     context = scan_context(connection, scan["id"])
     context["targetWarnings"] = target_warnings
     return context
