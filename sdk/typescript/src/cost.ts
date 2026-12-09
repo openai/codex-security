@@ -3599,7 +3599,8 @@ function readSessionEvent(
     (session.usage === null ||
       ownUsage.total_tokens > session.usage.total_tokens ||
       (session.responseUsage === null &&
-        ownUsage.total_tokens === session.usage.total_tokens));
+        ownUsage.total_tokens === session.usage.total_tokens &&
+        !losesCacheWriteDetail(session.usage, ownUsage)));
   observeUsageEvent(
     session,
     event["timestamp"],
