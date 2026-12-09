@@ -3,9 +3,16 @@ import test from "node:test";
 import { adjudicate, prepareReview } from "./blind-review.mts";
 
 const location = { path: "sample.ts", startLine: 1, endLine: 3 };
+const line = { path: "sample.ts", startLine: 5 };
+const single = { ...line, endLine: 5 };
 const finding = {
   title: "Example",
-  locations: [{ ...location, metadata: "private" }],
+  locations: [
+    { ...location, metadata: "private" },
+    line,
+    { ...line, endLine: null },
+    single,
+  ],
   provenance: "private",
 };
 const arms = [
@@ -20,28 +27,6 @@ const arms = [
   { armId: "candidate", deliveries: [] },
 ];
 
-test("equivalent single-line citations look the same across producers", () => {
-  const line = { path: "sample.ts", startLine: 5 };
-  const { packet } = prepareReview(
-    [line, { ...line, endLine: null }, { ...line, endLine: 5 }].map(
-      (citation, index) => ({
-        armId: String(index),
-        deliveries: [
-          {
-            visibleMs: 0,
-            finding: { title: "Example", locations: [citation] },
-          },
-        ],
-      }),
-    ),
-    0,
-  );
-  assert.equal(packet.length, 3);
-  for (const { locations } of packet) {
-    assert.deepEqual(locations, [{ ...line, endLine: 5 }]);
-  }
-});
-
 test("only on-time findings reach the reviewer, without arm or timing metadata", () => {
   const { packet, key } = prepareReview(arms, 10);
   assert.equal(packet.length, 2);
@@ -51,7 +36,7 @@ test("only on-time findings reach the reviewer, without arm or timing metadata",
     assert.deepEqual(item, {
       id: item.id,
       title: "Example",
-      locations: [location],
+      locations: [location, single, single, single],
     });
   }
   assert.deepEqual(
