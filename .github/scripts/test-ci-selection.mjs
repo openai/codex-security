@@ -472,6 +472,8 @@ test("audits changed dependency inputs and checks every inventory on full event 
   const pr = { event: "pull_request" };
   const mcp = "plugins/codex-security/mcp-app/pnpm-lock.yaml";
   const evals = "evals/triage-finding/pnpm-lock.yaml";
+  const mutation = "sdk/mutation/pnpm-lock.yaml";
+  assert.equal(selectLockfileAudits([mutation], pr), "mutation");
   assert.equal(selectLockfileAudits([mcp], pr), "mcp");
   assert.equal(selectLockfileAudits([evals], pr), "evals");
   assert.equal(selectLockfileAudits([mcp, evals], pr), "mcp evals");
@@ -483,16 +485,19 @@ test("audits changed dependency inputs and checks every inventory on full event 
     assert.equal(selectLockfileAudits([input], pr), "tokenizer");
   assert.equal(selectLockfileAudits(["README.md"], pr), "");
   for (const event of ["schedule", "workflow_dispatch", "push"])
-    assert.equal(selectLockfileAudits([], { event }), "mcp evals tokenizer");
+    assert.equal(
+      selectLockfileAudits([], { event }),
+      "mcp evals mutation tokenizer",
+    );
   assert.equal(
     selectLockfileAudits([], { ...pr, baseChanged: true }),
-    "mcp evals tokenizer",
+    "mcp evals mutation tokenizer",
   );
   assert.equal(
     selectLockfileAudits(
       [".github/actions/audit-pnpm-lockfiles/action.yml"],
       pr,
     ),
-    "mcp evals tokenizer",
+    "mcp evals mutation tokenizer",
   );
 });

@@ -861,6 +861,7 @@ interface ClientDependencies {
   runWorkbench?: typeof runWorkbench;
   matchFindings?: typeof matchScanFindingsInternal;
   runOsvScan?: typeof runOsvScan;
+  canRunDependencyTriage?: () => boolean;
   sourceSnapshot?: FindingWorkflow["sourceSnapshot"];
   chooseDependencyAuthentication?: (
     auth: ScanAuthMode | undefined,
@@ -1234,6 +1235,15 @@ export class CodexSecurity {
       try {
         reportProgress?.({ phase: "preparing_assessment" });
         if ("error" in source) throw source.error;
+        // The elevated Windows sandbox requires host-wide reads. Keep the OSV
+        // evidence and stop before authentication when scoped reads are unavailable.
+        if (!(
+          this.#dependencies.canRunDependencyTriage?.() ??
+          (process.platform === "linux" || process.platform === "darwin")
+        ))
+          throw new CodexSecurityError(
+            "Dependency assessment requires a sandbox with scoped filesystem reads. Run the assessment on Linux or macOS.",
+          );
         const auth =
           this.#dependencies.chooseDependencyAuthentication === undefined
             ? options.auth
@@ -1287,6 +1297,13 @@ export class CodexSecurity {
               this.#dependencies.environment,
               runtime.codexHome,
               outputDir,
+              [
+                inputs.repository,
+                runtime.plugin.pluginRoot,
+                ...(await codexExecutableReadPaths(command.command)),
+                // Custom launchers can delegate to the bundled native executable.
+                resolveCodexCommand({}).command,
+              ],
             ),
             cwd: outputDir,
             signal,
@@ -3002,6 +3019,7 @@ export class CodexSecurity {
           scanDir,
           workerProviderEnvironment,
           session.nativeProviderEnvironment,
+          runtime.providerProfile,
         );
       const sqliteHome = workerRuntimeConfig["sqlite_home"];
       const sqliteEnvironment: Record<string, string> =
@@ -5621,13 +5639,17 @@ export class CodexSecurity {
         CODEX_CLI_PATH: selected.executable,
       });
     }
-    const codexOptions: CodexOptions & { nativeProfile?: string } = {
+    const codexOptions: CodexOptions = {
       ...(codexPathOverride === undefined
         ? {}
         : { codexPathOverride: executablePathForSpawn(codexPathOverride) }),
       ...(providerEnvKey !== undefined || apiKey === null ? {} : { apiKey }),
-      configOverrides: [...configOverrides, requestContext.configOverride],
-      env: sdkEnvironment,
+      configOverrides: [
+        ...configOverrides,
+        requestContext.configOverride,
+        ...(runtime.providerProfile?.configOverrides ?? []),
+      ],
+      env: { ...sdkEnvironment, ...runtime.providerProfile?.environment },
       config: sdkCodexConfig as NonNullable<CodexOptions["config"]>,
     };
     if (readOnlyProfile !== undefined) {
@@ -5839,6 +5861,7 @@ export class CodexSecurity {
         runtime.providerProfile = await createProviderProfile(
           runtimeHome,
           effectiveConfig,
+          { environment: runtime.environment },
         );
       } else {
         delete runtime.providerProfile;
@@ -7961,6 +7984,7 @@ function dependencyPermissions(
   environment: ProcessEnvironment,
   runtimeHome: string,
   workingDirectory: string,
+  readPaths: readonly string[],
 ): JsonObject {
   const ambientHome = configuredCodexHome(environment);
   const defaultHome = configuredCodexHome({});
@@ -8104,8 +8128,11 @@ function dependencyPermissions(
     ...[defaultHome, ambientHome].map((home) => join(home, "history.jsonl")),
   ];
   return {
-    extends: ":read-only",
     filesystem: {
+      ":minimal": "read",
+      ...Object.fromEntries(
+        [workingDirectory, ...readPaths].map((path) => [path, { ".": "read" }]),
+      ),
       ...Object.fromEntries(
         privatePaths.map((path) =>
           process.platform === "win32" && !privateDirectories.has(path)
@@ -8501,15 +8528,18 @@ function selectedWorkerRuntimeConfig(
   workingDirectory: string,
   environment: ProcessEnvironment,
   nativeProviderEnvironment?: Record<string, string>,
+  profile?: ProviderProfile,
 ): JsonObject {
   const provider =
     typeof selectedProvider === "string" ? selectedProvider : undefined;
   const { resolved, structured } = splitCodexConfig(config);
   const providers = resolved["model_providers"];
   resolveNestedConfigPaths(structured, workingDirectory);
-  const providerEnvironment =
-    nativeProviderEnvironment ??
-    declaredProviderEnvironment(providers, environment);
+  const providerEnvironment = {
+    ...(nativeProviderEnvironment ??
+      declaredProviderEnvironment(providers, environment)),
+    ...profile?.environment,
+  };
   // Workers use separate directories; preserve the parent scan's native paths.
   for (const key of [...MODEL_FILE_SETTINGS, "sqlite_home"]) {
     const file = structured[key];

@@ -1,11 +1,6 @@
 import { syntheticDependencyResult } from "./support/sca-fixtures.js";
 import { requestMetadata } from "./support/request-metadata.js";
-import {
-  macOsSandboxUnavailable,
-  shouldScheduleNativeSandboxTests,
-  waitForWindowsSandboxSetup,
-} from "./support/native-sandbox.js";
-import { nodeCommand } from "./support/shell.js";
+import { macOsSandboxUnavailable } from "./support/native-sandbox.js";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import * as childProcess from "node:child_process";
@@ -15,7 +10,6 @@ import {
   mkdir,
   readFile,
   realpath,
-  stat,
   symlink,
   writeFile,
 } from "node:fs/promises";
@@ -34,10 +28,7 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import { parse as parseToml, stringify as stringifyToml } from "smol-toml";
 import { FIREWORKS_CODEX_PROVIDER, type JsonObject } from "../src/config.js";
 import { codexSecurityPrivatePaths } from "../src/auth.js";
-import {
-  createProfileCodex,
-  nativeProfileClient,
-} from "../src/provider-profile.js";
+import { createProfileCodex } from "../src/provider-profile.js";
 import { estimateScanCost, ScanCostTracker } from "../src/cost.js";
 import {
   ScanInterruptedError,
@@ -236,6 +227,7 @@ async function fixture(
     ) => Codex | Promise<Codex>;
     linkedCodex?: boolean;
     codexLauncher?: string;
+    scopedReads?: boolean;
     wrappedCodex?: boolean;
     ambientOutput?: boolean;
     advisoryDetails?: string;
@@ -379,6 +371,12 @@ process.exit(child.status ?? 1);
     },
     {
       environment,
+      // Windows cannot run a real scoped assessment. Only synthetic clients
+      // advertise support there, and the refusal case uses the native default.
+      canRunDependencyTriage:
+        options.scopedReads === false && process.platform === "win32"
+          ? undefined
+          : () => options.scopedReads ?? true,
       chooseDependencyAuthentication: options.chooseDependencyAuthentication,
       repositoryRevision: async () => {
         if (options.abortAt === "revision")
@@ -1134,6 +1132,8 @@ nativeDependencyTest.each([
       "hosts.yml",
     );
     const privateFiles = [
+      join(f.selectedUserHome, ".kube", "config"),
+      join(f.selectedUserHome, ".docker", "config.json"),
       ...npmFiles,
       ...configuredStores,
       ...cargoFiles,
@@ -1244,6 +1244,8 @@ nativeDependencyTest.each([
     expect(options.env!["npm_config_userconfig"]).toBe(npmFiles[2]);
 
     const source = join(f.repository, "usage.txt");
+    const linked = join(f.repository, "outside");
+    await symlink(privateFiles[0]!, linked);
     const configArgs = [
       ...options.configOverrides!.flatMap((value) => ["--config", value]),
       "--config",
@@ -1260,11 +1262,12 @@ nativeDependencyTest.each([
         f.outputDir,
         "/bin/sh",
         "-c",
-        'set -eu; cat "$1" >/dev/null; "$2" --version; if printf changed >"$3" 2>/dev/null; then exit 1; fi; shift 3; failed=0; for private in "$@"; do if cat "$private" >/dev/null 2>&1; then printf "readable private fixture: %s\\n" "$private" >&2; failed=1; fi; done; exit "$failed"',
+        'set -eu; cat "$1" "$3" >/dev/null; "$2" --version; if printf changed >"$3" 2>/dev/null; then exit 1; fi; shift 3; failed=0; for private in "$@"; do if cat "$private" >/dev/null 2>&1; then printf "readable private fixture: %s\\n" "$private" >&2; failed=1; fi; done; exit "$failed"',
         "sca-permissions",
         join(f.outputDir, "sca-result.json"),
         native,
         source,
+        linked,
         ...privateFiles,
       ],
       options.env!,
@@ -1277,123 +1280,19 @@ nativeDependencyTest.each([
   },
 );
 
-test.skipIf(
-  process.platform !== "win32" ||
-    !shouldScheduleNativeSandboxTests(process.platform, process.env),
-)(
-  "dependency tools leave absent Windows credential files absent and deny files created before a later child",
-  async () => {
-    await waitForWindowsSandboxSetup();
-    await using f = await fixture({
-      ambientOutput: true,
-      homeVariable: "HOME",
-    });
-    const temporary = join(dirname(f.repository), "temp");
-    await mkdir(temporary);
-    Object.assign(f.environment, {
-      TEMP: temporary,
-      TMP: temporary,
-      TMPDIR: temporary,
-    });
-    const overrides = {
-      NPM_CONFIG_USERCONFIG: join(f.selectedUserHome, "!!!"),
-      NETRC: join(f.selectedUserHome, "^^^"),
-      AWS_SHARED_CREDENTIALS_FILE: join(
-        f.selectedUserHome,
-        "registry [user]{set},private.json",
-      ),
-    };
-    Object.assign(f.environment, overrides);
-    const privateFiles = [
-      ...Object.values(overrides),
-      join(f.selectedUserHome, ".npmrc"),
-      join(f.selectedUserHome, ".cargo", "credentials.toml"),
-      join(f.ambientHome, ".credentials.json"),
-      join(f.ambientHome, "config.toml"),
-      join(f.ambientHome, "synthetic_provider.config.toml"),
-      join(f.ambientHome, ".synthetic.config.toml.tmp"),
-    ];
-    for (const path of privateFiles)
-      await mkdir(dirname(path), { recursive: true });
-    const publicSibling = `${overrides.AWS_SHARED_CREDENTIALS_FILE}.public`;
-    await writeFile(publicSibling, "synthetic public sibling");
-    expect((await f.scan()).status).toBe("completed");
-    const options = f.captured.codex!;
-    expect(options.nativeProfile).toBeDefined();
-    expect(options.config!["windows"]).toEqual({ sandbox: "elevated" });
-    const client = await nativeProfileClient();
-    const configOverrides = [
-      ...client.profileConfigOverrides(options.config ?? {}),
-      ...options.configOverrides!,
-    ];
-    const sandbox = (profile: string, command: string[]) =>
-      runCodexCommand(
-        resolveCodexCommand(f.environment),
-        [
-          ...configOverrides.flatMap((value: string) => ["--config", value]),
-          "sandbox",
-          "--profile",
-          options.nativeProfile!,
-          "-P",
-          profile,
-          "-C",
-          f.outputDir,
-          ...command,
-        ],
-        options.env!,
-      );
-    const probe = async (denied: string[]) => {
-      const result = await sandbox("codex_security_dependencies", [
-        nodeCommand().command,
-        "-e",
-        `const fs = require('node:fs');
-fs.readFileSync(process.argv[1]);
-fs.readFileSync(process.argv[2]);
-for (const path of process.argv.slice(3)) {
-  let readable = false;
-  try { fs.readFileSync(path); readable = true; } catch {}
-  if (readable) throw new Error('readable private fixture: ' + path);
-}
-console.log(JSON.stringify({ denied: process.argv.length - 3 }));`,
-        join(f.outputDir, "sca-result.json"),
-        publicSibling,
-        ...denied,
-      ]);
-      expect(result.success, result.stderr).toBe(true);
-      expect(result.stdout.trim()).toBe(
-        JSON.stringify({ denied: denied.length }),
-      );
-    };
-    try {
-      // Scan workspace grants are synchronous; finish the background read ACLs
-      // before probing the read-only profile, as in the native config tests.
-      const setup = await sandbox("codex_security_scan", [
-        join(process.env["SystemRoot"] ?? "C:\\Windows", "System32", "cmd.exe"),
-        "/d",
-        "/c",
-        "exit",
-        "0",
-      ]);
-      expect(setup.success, setup.stderr).toBe(true);
-      await waitForWindowsSandboxSetup();
-      await probe([]);
-      await waitForWindowsSandboxSetup();
-      for (const path of privateFiles) {
-        await expect(stat(path)).rejects.toMatchObject({ code: "ENOENT" });
-        await writeFile(path, "# synthetic private credential\n");
-      }
-      await probe([]);
-      await waitForWindowsSandboxSetup();
-      await probe(privateFiles);
-      for (const path of privateFiles)
-        expect(await readFile(path, "utf8")).toBe(
-          "# synthetic private credential\n",
-        );
-    } finally {
-      await waitForWindowsSandboxSetup();
-    }
-  },
-);
+test("an unsupported sandbox keeps the inventory without authenticating or starting triage", async () => {
+  await using f = await fixture({
+    scopedReads: false,
+    chooseDependencyAuthentication: async () => {
+      throw new Error("unexpected authentication");
+    },
+  });
+  const result = await f.scan();
+  expect(result.status).toBe("partial");
+  expect(result.matches).toHaveLength(1);
+  expect(result.assessments[0]?.error).toContain("scoped filesystem reads");
+  expect(f.calls).toEqual({ runtime: 0, model: 0, scanner: 1 });
+});
 
 test.each(["absolute", "relative"] as const)(
   "dependency triage isolates %s credential-store overrides across concurrent scans",
@@ -1624,7 +1523,14 @@ test.each([
       }
       expect(options.env!["npm_config_userconfig"]).toBe(configured);
       expect(f.captured.thread!.workingDirectory).toBe(f.outputDir);
-      expect(filesystem[f.repository]).toBeUndefined();
+      expect(filesystem[f.repository]).toEqual({ ".": "read" });
+      expect(filesystem[f.outputDir]).toEqual({ ".": "read" });
+      expect(filesystem[PLUGIN_ROOT]).toEqual({ ".": "read" });
+      expect(filesystem[":minimal"]).toBe("read");
+      expect(filesystem[":root"]).toBeUndefined();
+      expect(
+        permissions["codex_security_dependencies"]!["extends"],
+      ).toBeUndefined();
     }
   },
 );
@@ -2097,6 +2003,7 @@ test.each([
 
 test("complete zero-match scan needs no authentication or model", async () => {
   await using f = await fixture({
+    scopedReads: false,
     matched: false,
   });
   const result = await f.scan();
