@@ -193,6 +193,14 @@ JS
   a known ID only for a verified match to that case. Use separate IDs for new
   confirmations and false positives. Record minutes spent on each report.
   No reports means an empty reviews array.
+- `criticalRetention` counts known critical issues the baseline delivered by
+  the deadline and how many the candidate missed in the same pairs. With
+  zero losses in 12 independent detections, the one-sided 95% upper bound on
+  loss probability is still 22.1%. `zeroLossUpper95IfIndependent` is a fraction.
+  It stays null for any loss, no baseline detections, or multiple detections
+  from one repository. Interpret it only for a fixed sample of independent
+  cases with a common loss probability. Different repositories can still
+  share code or failure modes.
 - Recall counts known in-scope cases visible by the inclusive deadline. Precision
   counts distinct confirmed issues among distinct delivered issues. Each pair
   contributes once per issue, even across retries. All costs and review minutes

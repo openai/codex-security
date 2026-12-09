@@ -88,6 +88,33 @@ function scorePair(pair: DeliveryPair, deadlineMs: number) {
 
 type Score = ReturnType<typeof scorePair>;
 
+function criticalRetention(scores: Score[]) {
+  let baselineDetections = 0;
+  let losses = 0;
+  const repositories = new Set<string>();
+  for (const { pair, baseline, candidate } of scores) {
+    for (const { issueId, severity } of pair.known) {
+      if (severity !== "critical" || !baseline.delivered.has(issueId)) continue;
+      baselineDetections++;
+      repositories.add(pair.repository);
+      if (!candidate.delivered.has(issueId)) losses++;
+    }
+  }
+  // Solve (1 - p)^n = 0.05 for the one-sided upper limit on loss.
+  // Withhold it for clustered observations, including repeat scans.
+  return {
+    baselineDetections,
+    losses,
+    repositories: repositories.size,
+    zeroLossUpper95IfIndependent:
+      losses === 0 &&
+      baselineDetections > 0 &&
+      repositories.size === baselineDetections
+        ? -Math.expm1(Math.log(0.05) / baselineDetections)
+        : null,
+  };
+}
+
 function summarizeArm(scores: Score[], key: "baseline" | "candidate") {
   let delivered = 0;
   let confirmed = 0;
@@ -170,6 +197,7 @@ export function summarizeDelivery(pairs: DeliveryPair[], deadlineMs: number) {
   });
   return {
     deadlineMs,
+    criticalRetention: criticalRetention(scores),
     ...summarize(scores),
     byRepository: Object.fromEntries(
       Array.from(
