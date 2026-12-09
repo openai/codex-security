@@ -29,6 +29,7 @@ import {
   snykTransport,
 } from "./support/snyk-rest-fixtures.js";
 
+const markerScript = '#!/bin/sh\n: > "$0.launched"\nexit 1\n';
 const remote = "https://github.com/example/project";
 async function setup(url = remote) {
   const local = await localFindingsFixture({ remote: url });
@@ -148,65 +149,44 @@ test("GitHub advisory and Continuum live selections use the local file readers",
   expect(await f.imports()).toHaveLength(0);
 });
 
-test("single Continuum collection requires the repository URL before contacting AWS", async () => {
+test("single Continuum preview requires the URL and protects a separate source checkout", async () => {
   await using f = await setup();
+  await using source = await localFindingsFixture();
+  const nested = join(source.repository, "src");
+  await mkdir(nested, { recursive: true });
+  const git = join(
+    source.repository,
+    process.platform === "win32" ? "git.exe" : "git",
+  );
+  await writeFile(git, markerScript, { mode: 0o755 });
   const args = [
     "continuum",
     "example",
     "--finding-id",
     "one",
     "--source-root",
+    nested,
+    "--repository",
     f.repository,
     "--dry-run",
   ];
   const collectContinuumFinding = mock(async () => continuumDetail());
-  const input = { collectContinuumFinding };
+  const input = {
+    collectContinuumFinding,
+    currentDirectory: () => f.root,
+    environment: {
+      ...f.environment,
+      PATH: [source.repository, process.env["PATH"]].join(delimiter),
+    },
+  };
   const failure = await f.collect(args, input, 2);
   expect(collectContinuumFinding).not.toHaveBeenCalled();
   expect(failure.message).toContain("--source-repository-url");
   expect(
     await f.collect([...args, "--source-repository-url", remote], input),
   ).toMatchObject({ source: { provider: "continuum" }, read: 1 });
+  expect(await Bun.file(git + ".launched").exists()).toBe(false);
 });
-
-test.skipIf(process.platform === "win32")(
-  "Continuum preview cannot run Git from a separate source checkout",
-  async () => {
-    await using f = await setup();
-    await using source = await localFindingsFixture();
-    const nested = join(source.repository, "src");
-    await mkdir(nested, { recursive: true });
-    const git = join(source.repository, "git");
-    await writeFile(git, '#!/bin/sh\n: > "$0.launched"\nexit 1\n', {
-      mode: 0o755,
-    });
-    const preview = await f.collect(
-      [
-        "continuum",
-        "example",
-        "--finding-id",
-        "one",
-        "--source-root",
-        nested,
-        "--source-repository-url",
-        remote,
-        "--dry-run",
-      ],
-      {
-        collectContinuumFinding: async () => continuumDetail(),
-        environment: {
-          ...f.environment,
-          PATH: [source.repository, process.env["PATH"]].join(delimiter),
-        },
-      },
-    );
-    expect(preview).toMatchObject({
-      source: { provider: "continuum" },
-      read: 1,
-    });
-    expect(await Bun.file(git + ".launched").exists()).toBe(false);
-  },
-);
 
 test("Snyk and Semgrep fetch their own authenticated reports before local preview", async () => {
   await using f = await setup(snykOptions.sourceRepositoryUrl);
@@ -348,9 +328,8 @@ test.skipIf(process.platform === "win32").each([
     await symlink(join(other.repository, "child"), join(caller, "portal"));
     await symlink(f.repository, join(other.repository, "child", "selected"));
     const directories = [f.repository, other.repository, tools];
-    const script = '#!/bin/sh\n: > "$0.launched"\nexit 1\n';
     for (const directory of directories)
-      await writeFile(join(directory, tool), script, { mode: 0o755 });
+      await writeFile(join(directory, tool), markerScript, { mode: 0o755 });
     await f.collect(
       [provider, target, "--repository", selection, "--dry-run"],
       {
