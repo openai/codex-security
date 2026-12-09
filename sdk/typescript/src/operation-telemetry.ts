@@ -422,7 +422,7 @@ export function summarizeOperationTelemetry(
       measuredAttempts++;
     }
     const estimate = event.measurement?.cost?.estimatedUsd;
-    if (estimate !== undefined && Number.isFinite(estimate)) {
+    if (estimate !== undefined && Number.isFinite(estimate) && estimate >= 0) {
       costsByScope.set(
         event.usageScopeId,
         Math.max(costsByScope.get(event.usageScopeId) ?? 0, estimate),
@@ -430,8 +430,11 @@ export function summarizeOperationTelemetry(
       pricedAttempts++;
     }
   }
-  let observedTokens = 0;
-  for (const tokens of tokensByScope.values()) observedTokens += tokens;
+  let tokenSum = 0;
+  for (const tokens of tokensByScope.values()) tokenSum += tokens;
+  const observedTokens = Number.isSafeInteger(tokenSum) ? tokenSum : null;
+  const newAttempts = attempts.size - reusedAttempts;
+  const complete = newAttempts > 0 && usageCoverage.complete === newAttempts;
   for (const cost of costsByScope.values()) observedCostUsd += cost;
   return {
     operations: operations.size,
@@ -440,23 +443,12 @@ export function summarizeOperationTelemetry(
     outcomes,
     usageCoverage,
     durationMs,
-    observedTokens: Number.isSafeInteger(observedTokens)
-      ? observedTokens
-      : null,
+    observedTokens,
     totalTokens:
-      measuredAttempts > 0 &&
-      measuredAttempts === attempts.size - reusedAttempts &&
-      usageCoverage.complete === measuredAttempts &&
-      Number.isSafeInteger(observedTokens)
-        ? observedTokens
-        : null,
+      complete && measuredAttempts === newAttempts ? observedTokens : null,
     observedCostUsd,
     totalEstimatedCostUsd:
-      pricedAttempts > 0 &&
-      pricedAttempts === attempts.size - reusedAttempts &&
-      usageCoverage.complete === pricedAttempts
-        ? observedCostUsd
-        : null,
+      complete && pricedAttempts === newAttempts ? observedCostUsd : null,
     pricedAttempts,
     reusedAttempts,
     duplicates,

@@ -155,9 +155,11 @@ The observation contains `usage`, `cost`, `coverage`, `observedAt`, measured
 counts. Complete coverage means all discovered threads are accounted for;
 descendants absent from native metadata and worker receipts cannot be detected.
 A newly discovered worker can change complete usage to partial. The
-dashboard updates the qualifier and clears unavailable values. Existing
-`onUsage` and `onCost` observers retain their complete-only behavior; budget
-enforcement still uses known spending subtotals.
+dashboard updates the qualifier and clears unavailable values. If coverage
+remains partial, the CLI scan summary labels the observed token count and
+any displayed cost estimate as partial. The full totals remain unknown.
+The `onUsage` and `onCost` observers still report only complete totals.
+Budget enforcement still uses known spending subtotals.
 
 Coverage applies to the tracked scan threads, including optional owner evidence
 recorded during the scan. Automatic owner reports validate that evidence without
@@ -182,6 +184,9 @@ without a model price. Repeated terminal updates reconcile late observations
 without changing the saved outcome or summing overlapping receipts. Component
 and bulk receipts also keep failed/canceled usage. Legacy receipt status values
 are preserved; their additive `outcome` distinguishes cancellation.
+When component usage is partial, read the observed subtotal from
+`measurement.cost` in `summary.json`. The component omits its top-level `cost`
+when it cannot report a complete estimate.
 Bulk recovery of an already sealed scan copies the saved `usage` object with its
 original source, observation time, coverage, and scope into the receipt without
 creating a new inference attempt or live measurement.
