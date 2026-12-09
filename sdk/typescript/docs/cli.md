@@ -2563,7 +2563,7 @@ a repository with no saved scan history separately from one with zero open findi
 From an unregistered Git subdirectory with no scan history of its own, it uses the worktree root.
 
 With an omitted ID or the literal `latest`, `scans show` selects the latest completed scan, while `scans logs`
-selects the latest scan of any status. Both prefer a scan in the current
+selects the most recently started scan of any status. Both prefer a scan in the current
 worktree when one qualifies. After a successful scan followed by a
 failed or active scan, these defaults refer to different runs. Human output
 identifies the selected run, its recorded start and finish times, and any
