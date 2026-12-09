@@ -215,6 +215,14 @@ test("matches sealed scan history end to end without merging related findings", 
     return finding!;
   };
 
+  expect(
+    await cli("scans", "compare", second.scanId, fourth.scanId, "--skip-model"),
+  ).toMatchObject({
+    beforeScanId: second.scanId,
+    afterScanId: fourth.scanId,
+    summary: { new: 1, not_observed: 1, persisting: 0 },
+  });
+  expect(threads).toHaveLength(0);
   const model = ["--model", "chosen", "--effort", "high"];
   expect(await cli("scans", "compare", second.scanId, ...model)).toMatchObject({
     beforeScanId: second.scanId,
@@ -281,6 +289,7 @@ test("matches sealed scan history end to end without merging related findings", 
   expect(threads).toHaveLength(4);
 
   const saved = await cli("scans", "compare");
+  expect(await cli("scans", "compare", "--skip-model")).toEqual(saved);
   expect(saved).toMatchObject({
     beforeScanId: third.scanId,
     afterScanId: fourth.scanId,

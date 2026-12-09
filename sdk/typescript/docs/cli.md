@@ -2690,7 +2690,14 @@ Comparisons classify findings as new, persisting, reopened, not observed, resolv
 or unknown. An absent finding in the later scope is not observed; absence alone
 does not verify remediation. A finding is resolved only after it was explicitly
 closed as already fixed. Excluded paths and uncertain matches remain unknown.
-One comparison ID is compared with the latest completed scan.
+With one ID, `scans compare` uses the latest completed scan as the second scan.
+
+Use `scans compare --skip-model` to compare the latest two completed scans using
+finding IDs and saved matches without calling a model or saving new decisions.
+You can also pass one or both scan IDs, earlier scan first. Omit `--force`,
+`--model`, and `--effort`. Without a saved match, a changed ID can make one issue
+appear as both `new` and `not_observed`. Reused IDs can make distinct issues look
+`persisting`. Check the finding details in both scans if you suspect ID reuse.
 
 ```bash
 codex-security scans match --all --force --model gpt-6.1-sol --effort high
