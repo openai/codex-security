@@ -6949,7 +6949,7 @@ export async function main(
           });
           if (result.deferred)
             errorOutput.write(
-              `codex-security: The invocation cost limit is exhausted. Pending repositories unable to start: ${result.deferred}. Run again without --recover to include unstarted rows.\n`,
+              `codex-security: The budget ran out before ${result.deferred} pending ${result.deferred === 1 ? "row" : "rows"} could start in this invocation. Use --recover to retry failed or interrupted scans. Run without --recover to include unstarted rows.\n`,
             );
           if (result.unstarted)
             errorOutput.write(

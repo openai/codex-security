@@ -193,11 +193,11 @@ second,${source.path},${source.revision}
     ]);
   });
 
-  test("returns an incomplete CLI result when a successful scan consumes the budget", async () => {
-    const paths = await twoModes();
-    const { runCli, stderr, stdout } = createCliTest(main);
-    const code = await runCli(
-      [
+  test.each([false, true])(
+    "reports budget deferrals without replacing earlier receipts (recover=%p)",
+    async (recover) => {
+      const paths = await twoModes();
+      const args = [
         "bulk-scan",
         "repositories.csv",
         "--output-dir",
@@ -207,30 +207,54 @@ second,${source.path},${source.revision}
         "--max-total-cost",
         "6",
         "--json",
-      ],
-      dependencies({
-        currentDirectory: paths.root,
-        result: Object.assign(fakeResult(), {
-          cost: {
-            model: "gpt-5.6-sol",
-            inputTokens: 10,
-            cachedInputTokens: 0,
-            cacheWriteInputTokens: 0,
-            outputTokens: 10,
-            estimatedUsd: 6,
-          },
+      ];
+      if (recover) {
+        const initial = createCliTest(main);
+        expect(
+          await initial.runCli(
+            args,
+            dependencies({
+              currentDirectory: paths.root,
+              onTurn: () => {
+                throw new Error("Initial failure");
+              },
+            }),
+          ),
+        ).toBe(2);
+        expect(JSON.parse(initial.stdout.text())).toMatchObject({ failed: 2 });
+      }
+      const { runCli, stderr, stdout } = createCliTest(main);
+      const code = await runCli(
+        recover ? [...args, "--recover"] : args,
+        dependencies({
+          currentDirectory: paths.root,
+          result: Object.assign(fakeResult(), {
+            cost: {
+              model: "gpt-5.6-sol",
+              inputTokens: 10,
+              cachedInputTokens: 0,
+              cacheWriteInputTokens: 0,
+              outputTokens: 10,
+              estimatedUsd: 6,
+            },
+          }),
         }),
-      }),
-    );
-    expect(code).toBe(2);
-    expect(JSON.parse(stdout.text())).toMatchObject({
-      completed: 1,
-      failed: 0,
-      deferred: 1,
-    });
-    expect(stderr.text()).toContain("$3.00");
-    expect(stderr.text()).toContain("without --recover");
-  });
+      );
+      expect(code).toBe(2);
+      expect(JSON.parse(stdout.text())).toMatchObject({
+        completed: 1,
+        failed: 0,
+        deferred: 1,
+      });
+      expect(stderr.text()).toContain("$3.00");
+      expect(stderr.text()).toContain("Use --recover");
+      expect(stderr.text()).toContain("without --recover");
+      const receipts = await results(join(paths.output, "results.jsonl"));
+      expect(receipts.filter((row) => row["id"] === "deep")).toHaveLength(
+        recover ? 1 : 0,
+      );
+    },
+  );
 
   test("prepares shared prompt files once while missing sources remain row failures", async () => {
     const paths = await fixture();

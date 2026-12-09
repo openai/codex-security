@@ -1770,8 +1770,9 @@ budget per attempt, including retries. Each invocation divides its own budget.
 For example, recovering two failed rows with `--max-total-cost 12 --max-attempts 2`
 allocates up to $3 per attempt. Per-repository limits and overruns can reduce it.
 
-If the budget runs out before a row can start, the summary counts that row as
-`deferred`. The command exits with code 2 and writes no receipt for the denied
+If the budget runs out before a row starts in this invocation, the summary
+counts it as `deferred`. A previous failure still qualifies for `--recover`.
+The command exits with code 2 and writes no receipt for the denied
 attempt. A failed attempt still counts as `failed` if its retry cannot start.
 Recovery reports never-started rows as `unstarted` within `skipped`. Run again
 without `--recover` to include them.
