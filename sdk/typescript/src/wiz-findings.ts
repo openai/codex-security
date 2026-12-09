@@ -1,11 +1,11 @@
-import { CodexSecurityError } from "./errors.js";
+import { CodexSecurityError, errorMessage } from "./errors.js";
 import {
   repositoryUrlKey,
   validateExternalEvidence,
   type ExternalImportTarget,
 } from "./external-import-contract.js";
 import { asRecord, canonicalJson } from "./record.js";
-import { parseJsonl, readScannerText, text } from "./scanner-import.js";
+import { parseJsonOrJsonl, readScannerText, text } from "./scanner-import.js";
 import { isGitHubCloudHost } from "./git-remote.js";
 import { readWizCsv, wizCsvFinding, wizCsvRepositoryUrl } from "./wiz-csv.js";
 import type {
@@ -415,11 +415,7 @@ function records(payload: unknown): FindingInput {
     throw new Error(
       `Wiz ${countedCollection}.totalCount reports findings, but the export contains no finding nodes.`,
     );
-  if (found)
-    return {
-      records: selected,
-      repositories,
-    };
+  if (found) return { records: selected, repositories };
   throw new Error(
     "Unsupported Wiz export. Supply repository vulnerability CSV, vulnerability finding objects, named sastFindings/secretInstances/iacFindings collections, or normalized JSONL. Other CSV reports need an explicit normalized JSONL mapping.",
   );
@@ -500,22 +496,20 @@ export async function readWizSelection(
 async function readFindingInput(path: string): Promise<FindingInput> {
   try {
     const contents = await readScannerText(path);
-    let payload: unknown;
     try {
-      payload = JSON.parse(contents);
-    } catch {
-      const csv = readWizCsv(contents);
-      if (csv)
-        return {
-          records: csv.map((value) => ({ value, kind: "sca_csv" })),
-          repositories: new Map(),
-        };
-      payload = parseJsonl(contents);
+      return records(parseJsonOrJsonl(contents));
+    } catch (error) {
+      // Only probe CSV if even the first JSON record failed to parse.
+      const csv = error instanceof SyntaxError && readWizCsv(contents);
+      if (!csv) throw error;
+      return {
+        records: csv.map((value) => ({ value, kind: "sca_csv" })),
+        repositories: new Map(),
+      };
     }
-    return records(payload);
   } catch (cause) {
     throw new CodexSecurityError(
-      `Could not read vendor findings as UTF-8 JSON, JSONL, or Wiz CSV: ${cause instanceof Error ? cause.message : String(cause)}`,
+      `Could not read vendor findings as UTF-8 JSON, JSONL, or Wiz CSV: ${errorMessage(cause)}`,
       { cause },
     );
   }
@@ -636,7 +630,7 @@ function normalizeFindings(
           item.kind === "sca_csv"
             ? text(record?.["ID"])
             : (text(record?.["source_finding_id"]) ?? text(record?.["id"])),
-        reason: error instanceof Error ? error.message : String(error),
+        reason: errorMessage(error),
       });
     }
   }
