@@ -32,6 +32,9 @@ from workbench_source_scopes import ordinary_path, requested_scan_paths, safe_so
 from workbench_target import require_scan_target_identity
 from workbench_validation import bounded_output_text
 
+FINDING_ARTIFACT_DIRECTORIES_LIMIT = 80
+FINDING_ARTIFACTS_LIMIT = 40
+
 
 def legacy_finding_matches(row: sqlite3.Row, finding: Any) -> bool:
     if not isinstance(finding, dict):
@@ -193,46 +196,48 @@ def finding_result(
     )
     if source_excerpt:
         result["sourceExcerpt"] = source_excerpt
-    artifact_paths = finding_artifact_paths(Path(scan["scan_dir"]), details)
-    result["artifactPaths"] = artifact_paths
+    result["artifactPaths"] = finding_artifact_paths(
+        Path(scan["scan_dir"]), details, full_details=full_details
+    )
     return result
 
 
-def finding_artifact_paths(scan_dir: Path, details: dict[str, Any]) -> list[str]:
+def finding_artifact_paths(
+    scan_dir: Path, details: dict[str, Any], *, full_details: bool
+) -> list[str]:
     writeup = details.get("writeup")
-    if not isinstance(writeup, dict):
+    report_path = writeup.get("reportPath") if isinstance(writeup, dict) else None
+    if not isinstance(report_path, str) or not WRITEUP_REPORT_PATH_RE.fullmatch(report_path):
         return []
-    report_path = writeup.get("reportPath")
-    if not isinstance(report_path, str) or WRITEUP_REPORT_PATH_RE.fullmatch(report_path) is None:
-        return []
-    report_relative = PurePosixPath(report_path)
-    artifacts = []
-    if scan_local_regular_file(scan_dir, report_path):
-        artifacts.append(report_path)
-
-    poc_relative = report_relative.parent / "poc"
+    artifacts = [report_path] if scan_local_regular_file(scan_dir, report_path) else []
+    poc_relative = PurePosixPath(report_path).parent / "poc"
     poc_root = scan_dir
     for part in poc_relative.parts:
         poc_root = poc_root / part
         if not ordinary_directory(poc_root):
             return artifacts
 
-    for current_directory, directory_names, file_names in os.walk(
-        poc_root, topdown=True, followlinks=False
-    ):
-        current_path = Path(current_directory)
-        directory_names[:] = [
-            name for name in sorted(directory_names) if ordinary_directory(current_path / name)
-        ]
-        for file_name in sorted(file_names):
-            candidate = current_path / file_name
-            try:
-                relative_path = candidate.relative_to(scan_dir).as_posix()
-            except ValueError:
-                continue
-            if not scan_local_regular_file(scan_dir, relative_path):
-                continue
-            artifacts.append(relative_path)
+    # Keep the bounded overview a prefix of the full, breadth-first detail view.
+    directories = [poc_relative]
+    visited = 0
+    while visited < len(directories):
+        directory = directories[visited]
+        visited += 1
+        root = scan_dir / directory
+        if not ordinary_directory(root):
+            continue
+        _, children, files = next(os.walk(root), (None, [], []))
+        for name in sorted(files):
+            path = (directory / name).as_posix()
+            if scan_local_regular_file(scan_dir, path):
+                artifacts.append(path)
+                if not full_details and len(artifacts) >= FINDING_ARTIFACTS_LIMIT:
+                    return artifacts
+        for name in sorted(children):
+            if not full_details and len(directories) >= FINDING_ARTIFACT_DIRECTORIES_LIMIT:
+                break
+            if ordinary_directory(root / name):
+                directories.append(directory / name)
     return artifacts
 
 

@@ -26,6 +26,7 @@ from workbench_test_support import (
     empty_target_paths,
     empty_target_scan,
     fail_scan,
+    finding_detail,
     get_scan,
     git_head,
     git_in,
@@ -1699,12 +1700,13 @@ def test_writeup_and_poc_projection_keeps_safe_artifacts_and_omits_escaped_sourc
         f"findings/{slug}/poc/README.md",
         f"findings/{slug}/poc/scripts/reproduce.py",
         *(f"findings/{slug}/poc/fixtures/samples/{index:02}.txt" for index in range(40)),
-    ][:40]
-    assert finding["artifactPaths"] == expected
+    ]
+    assert finding_detail(state, finding["occurrenceId"])["artifactPaths"] == expected
+    assert finding["artifactPaths"] == expected[:40]
     if os.name != "nt" and sys.platform != "darwin":
         # A supplemental file with a non-UTF-8 name cannot be served through JSON.
         (poc / os.fsdecode(b"caf\xe9.txt")).write_text("Supplemental fixture.\n")
-        assert get_scan(state, scan_id)["scan"]["findings"][0]["artifactPaths"] == expected
+        assert get_scan(state, scan_id)["scan"]["findings"][0]["artifactPaths"] == expected[:40]
 
 
 # The 2048-byte display limit cuts through the first multibyte character,
