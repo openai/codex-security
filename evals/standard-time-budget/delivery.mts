@@ -88,6 +88,50 @@ function scorePair(pair: DeliveryPair, deadlineMs: number) {
 
 type Score = ReturnType<typeof scorePair>;
 
+function meanWait(
+  scores: Score[],
+  key: "baseline" | "candidate",
+  deadlineMs: number,
+) {
+  let first = 0;
+  let completion = 0;
+  for (const score of scores) {
+    first += score[key].firstMs ?? deadlineMs;
+    completion += Math.min(
+      score.pair[key].completedMs ?? deadlineMs,
+      deadlineMs,
+    );
+  }
+  return {
+    meanWaitForFirstConfirmedMs: first / scores.length,
+    meanWaitForCompletionMs: completion / scores.length,
+  };
+}
+
+function equalRevisionWait(scores: Score[], deadlineMs: number) {
+  const groups = Map.groupBy(scores, ({ pair }) =>
+    JSON.stringify([pair.repository, pair.revision]),
+  );
+  function average(key: "baseline" | "candidate") {
+    let first = 0;
+    let completion = 0;
+    for (const group of groups.values()) {
+      const wait = meanWait(group, key, deadlineMs);
+      first += wait.meanWaitForFirstConfirmedMs;
+      completion += wait.meanWaitForCompletionMs;
+    }
+    return {
+      meanWaitForFirstConfirmedMs: first / groups.size,
+      meanWaitForCompletionMs: completion / groups.size,
+    };
+  }
+  return {
+    revisions: groups.size,
+    baseline: average("baseline"),
+    candidate: average("candidate"),
+  };
+}
+
 function summarizeArm(
   scores: Score[],
   key: "baseline" | "candidate",
@@ -100,8 +144,6 @@ function summarizeArm(
   let withConfirmation = 0;
   let completionMs = 0;
   let completed = 0;
-  let firstWaitMs = 0;
-  let completionWaitMs = 0;
   let knownCostUsd = 0;
   let attempts = 0;
   let missingCosts = 0;
@@ -115,8 +157,6 @@ function summarizeArm(
       withConfirmation++;
     }
     const arm = score.pair[key];
-    firstWaitMs += result.firstMs ?? deadlineMs;
-    completionWaitMs += Math.min(arm.completedMs ?? deadlineMs, deadlineMs);
     if (arm.completedMs !== null) {
       completionMs += measurement(arm.completedMs);
       completed++;
@@ -151,8 +191,7 @@ function summarizeArm(
     meanFirstConfirmedMs: ratio(firstMs, withConfirmation),
     completed,
     meanCompletionMs: ratio(completionMs, completed),
-    meanWaitForFirstConfirmedMs: firstWaitMs / scores.length,
-    meanWaitForCompletionMs: completionWaitMs / scores.length,
+    ...meanWait(scores, key, deadlineMs),
     reviewMinutes,
     attempts,
     knownCostUsd,
@@ -179,6 +218,7 @@ export function summarizeDelivery(pairs: DeliveryPair[], deadlineMs: number) {
     candidate: summarizeArm(group, "candidate", deadlineMs),
   });
   return {
+    equalRevisionWait: equalRevisionWait(scores, deadlineMs),
     deadlineMs,
     ...summarize(scores),
     byRepository: Object.fromEntries(
