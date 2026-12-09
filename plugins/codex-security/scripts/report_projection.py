@@ -299,6 +299,23 @@ def _deep_report_id(finding: dict[str, Any]) -> str:
     )
 
 
+def _deep_candidate_key(finding: dict[str, Any]) -> str | CandidateKey:
+    candidate = finding_candidate_key(finding)
+    if candidate is None:
+        return _deep_report_id(finding)
+    provenance = finding.get("provenance")
+    if not isinstance(provenance, dict):
+        return candidate
+    # The reducer keeps the first worker:index source as its representative.
+    sources = provenance.get("sourceFindingIds") or provenance.get("sourceFindings")
+    if isinstance(sources, list) and sources:
+        first = sources[0]
+        source = first.get("id") if isinstance(first, dict) else first
+        if isinstance(source, str) and (match := re.fullmatch(r"(.+):[0-9]+", source)):
+            return match[1], candidate[1]
+    return candidate
+
+
 def _has_deep_child_metadata(finding: dict[str, Any]) -> bool:
     candidate = finding_candidate_key(finding)
     if candidate is not None and candidate[0] is not None:
@@ -1021,12 +1038,11 @@ def build_report_markdown(
     sealed = manifest_is_sealed(scan)
     pending_rows = unresolved_candidate_rows(coverage, findings_document["findings"], sealed=sealed)
     pending_count = len({coverage_candidate_key(row) for row in pending_rows})
-    deep_finding_groups: dict[CandidateKey, list[tuple[int, dict[str, Any], str | None]]] = {}
+    deep_finding_groups: dict[str | CandidateKey, list[tuple[int, dict[str, Any], str | None]]] = {}
     if deep_presentation:
         for entry in numbered_findings:
             _, finding, _ = entry
-            key = finding_candidate_key(finding) or (None, _deep_report_id(finding))
-            deep_finding_groups.setdefault(key, []).append(entry)
+            deep_finding_groups.setdefault(_deep_candidate_key(finding), []).append(entry)
     hardening_portfolio_path = _hardening_portfolio_path(scan)
     include_paths = coverage.get("includePaths", scope.get("includePaths", []))
     exclude_paths = coverage.get("excludePaths", scope.get("excludePaths", []))
