@@ -460,6 +460,10 @@ Anyone signed in to GitHub with read access to the repository can download the
 reports, which can contain source code and vulnerability details. Set
 `retention-days` to change the default of seven days.
 
+The job summary and log show how many review items the scan deferred, even
+when it reported no findings. If the CLI omitted that information, the Action
+shows `unavailable`. Deferred items do not change the severity policy.
+
 When the scan records scope limitations, the job summary displays them. For
 example, a time-limited Deep scan can finish before any source review completes.
 

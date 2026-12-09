@@ -36,6 +36,7 @@ export interface ScanResults {
   reportStatus: ReportStatus;
   findings: Finding[];
   scopeLimitations?: string[];
+  deferredCount?: number;
   counts?: Record<Severity, number>;
   usage?: { input_tokens: number; cached_input_tokens: number; output_tokens: number };
   estimatedCost?: number;
@@ -160,6 +161,9 @@ export async function analyzeResults(options: ResultOptions): Promise<ScanResult
     result.errors.push((error as Error).message);
     return result;
   }
+  const deferredCount = value.review?.deferredCount ?? value.manifest.scan.review?.deferredCount;
+  if (Number.isSafeInteger(deferredCount) && deferredCount >= 0) result.deferredCount = deferredCount;
+  else if (Array.isArray(value.coverage?.deferred)) result.deferredCount = value.coverage.deferred.length;
   const limitations = value.manifest.scan.scope?.limitations;
   if (Array.isArray(limitations)) result.scopeLimitations = limitations.filter((item: unknown) => typeof item === 'string');
   result.counts = { critical: 0, high: 0, medium: 0, low: 0, informational: 0 };
