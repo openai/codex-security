@@ -22,10 +22,17 @@ function decodeSource(data: Buffer): string {
   return units.toString("utf16le").replace(/[\ud800-\udfff]/gu, "");
 }
 
+// A UTF-16 NUL is two aligned zero bytes in either byte order.
+// As in decodeSource, ignore an incomplete final code unit.
+function hasUtf16Null(data: Buffer): boolean {
+  for (let i = 0; i + 1 < data.length; i += 2) {
+    if (data[i] === 0 && data[i + 1] === 0) return true;
+  }
+  return false;
+}
+
 export function isBinarySample(data: Buffer): boolean {
-  return bomEncoding(data) === "utf-8"
-    ? data.includes(0)
-    : decodeSource(data).includes("\0");
+  return bomEncoding(data) === "utf-8" ? data.includes(0) : hasUtf16Null(data);
 }
 
 export function truncateUtf8(text: string, budget: number): string {
@@ -93,7 +100,7 @@ export function previewForBytes(
 export function createSourceSampler() {
   let sample = Buffer.alloc(0),
     binary = false,
-    bom = Buffer.alloc(0),
+    utf16 = false,
     unitTail = Buffer.alloc(0);
   return {
     consume(data: Buffer): boolean {
@@ -105,17 +112,14 @@ export function createSourceSampler() {
       const classified = unitTail.length
         ? Buffer.concat([unitTail, data])
         : data;
-      if (!bom.length && sample.length >= 2 && bomEncoding(sample) !== "utf-8")
-        bom = sample.subarray(0, 2);
+      if (!utf16 && sample.length >= 2) utf16 = bomEncoding(sample) !== "utf-8";
       // Hold one byte until encoding can be identified, and preserve UTF-16 unit alignment.
       const classifyLength =
         classified.length -
-        (bom.length || sample.length < 2 ? classified.length % 2 : 0);
+        (utf16 || sample.length < 2 ? classified.length % 2 : 0);
       if (classifyLength)
-        binary ||= bom.length
-          ? isBinarySample(
-              Buffer.concat([bom, classified.subarray(0, classifyLength)]),
-            )
+        binary ||= utf16
+          ? hasUtf16Null(classified)
           : classified.subarray(0, classifyLength).includes(0);
       if (classifyLength < classified.length)
         unitTail = Buffer.from(classified.subarray(classifyLength));
@@ -123,7 +127,7 @@ export function createSourceSampler() {
       return !binary;
     },
     finish(): [Buffer, boolean] {
-      if (!bom.length && unitTail.length) binary ||= unitTail.includes(0);
+      if (!utf16 && unitTail.length) binary ||= unitTail.includes(0);
       return [binary ? Buffer.alloc(0) : sample, binary];
     },
   };

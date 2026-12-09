@@ -259,3 +259,28 @@ test(
     }
   },
 );
+
+test("UTF-16 binary checks ignore zeros across code unit boundaries", async () => {
+  const { createSourceSampler, isBinarySample } = await importSource(
+    "src/helpers/source-preview.ts",
+    { define },
+  );
+  // Both byte orders have adjacent zero bytes between characters.
+  const text = Buffer.from("\ufeffaĀa", "utf16le");
+  for (const bytes of [text, Buffer.from(text).swap16()]) {
+    for (const zeros of [0, 1, 2]) {
+      const input = Buffer.concat([bytes, Buffer.alloc(zeros)]);
+      const binary = zeros === 2;
+      assert.equal(isBinarySample(input), binary);
+      for (let split = 1; split < input.length; split++) {
+        const sampler = createSourceSampler();
+        sampler.consume(input.subarray(0, split));
+        sampler.consume(input.subarray(split));
+        assert.deepEqual(sampler.finish(), [
+          binary ? Buffer.alloc(0) : input,
+          binary,
+        ]);
+      }
+    }
+  }
+});
