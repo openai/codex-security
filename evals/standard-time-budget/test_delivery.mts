@@ -193,6 +193,32 @@ test("compare precision only where both arms delivered by the deadline", () => {
   });
 });
 
+test("repeated short reviews can hide more work on another revision", () => {
+  const inputs = ["1", "2", "3", "4"].map(pair);
+  for (const input of inputs) {
+    input.baseline.reviews = [review("a"), review("b")];
+  }
+  inputs[0].candidate = { completedMs: null, costsUsd: [1], reviews: [] };
+  inputs[1].candidate.reviews = [review("a")];
+  inputs[2].candidate.reviews = [review("a"), review("b")];
+  inputs[3].revision = "b";
+  inputs[3].candidate.reviews = [
+    review("a"),
+    review("a"),
+    review("noise", 8, false),
+    review("b", 11),
+  ];
+
+  const result = summarizeDelivery(inputs, 10);
+  assert.equal(result.baseline.reviewMinutes, 16);
+  assert.equal(result.candidate.reviewMinutes, 14);
+  assert.deepEqual(result.equalRevisionReviewMinutes, {
+    revisions: 2,
+    baseline: 4,
+    candidate: 5,
+  });
+});
+
 test("pooled recall can hide a loss on a less frequently scanned revision", () => {
   const inputs = ["1", "2", "3", "4"].map(pair);
   for (const input of inputs) {
