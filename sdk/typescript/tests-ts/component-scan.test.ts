@@ -997,6 +997,33 @@ test("keeps related and uncertain findings separate even when fingerprints agree
   });
 });
 
+test("filters only related pairs joined by a later component", async () => {
+  const paths = await fixture();
+  const batches = [
+    [finding("a")],
+    [finding("b"), finding("c")],
+    [finding("d")],
+  ];
+  const separate = uncertain("a", "c");
+  const summary = await scan(paths, {
+    createSecurity: client(async (repository, options) =>
+      completed(repository, options, batches.shift()),
+    ),
+    matchFindings: matcher(({ after }) =>
+      after.length === 2
+        ? {
+            matches: [],
+            uncertain: [],
+            related: [uncertain("a", "b"), separate],
+          }
+        : { matches: [match(["a", "b"], ["d"])], uncertain: [] },
+    ),
+  });
+  const saved = await json(summary.findingsPath!);
+  expect(groups(saved)).toEqual([["a", "b", "d"], ["c"]]);
+  expect(saved.deduplication.related).toEqual([separate]);
+});
+
 test.each([0, 1])(
   "skips matching with %i populated components",
   async (populated) => {
