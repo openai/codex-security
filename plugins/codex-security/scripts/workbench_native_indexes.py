@@ -6,7 +6,6 @@ import sqlite3
 import sys
 from collections import Counter
 from collections.abc import Iterator
-from fractions import Fraction
 from functools import cache
 from itertools import islice
 from pathlib import Path
@@ -332,7 +331,7 @@ def list_repositories(
 ) -> dict[str, Any]:
     """Return tracked targets with scan summaries, finding counts, and current checkout availability."""
     by_target: dict[str, dict[str, Any]] = {}
-    latest_complete: dict[str, tuple[int, int | Fraction, str]] = {}
+    latest_rows: dict[str, sqlite3.Row] = {}
     for row in connection.execute(
         f"""
         SELECT targets.id AS repository_id, targets.display_name, targets.current_path,
@@ -360,16 +359,14 @@ def list_repositories(
         repository = by_target[target_id]
         scan = scan_history.scan_summary(row)
         repository["scanCount"] += 1
-        # A newer active or failed scan takes precedence over older completions.
-        if repository["scanCount"] == 1:
+        previous = latest_rows.get(target_id)
+        if previous is None or (
+            previous["status"] == row["status"] == "complete"
+            and scan_history._scan_completion_order(row)
+            > scan_history._scan_completion_order(previous)
+        ):
+            latest_rows[target_id] = row
             repository["latestScan"] = scan
-            if row["status"] == "complete":
-                latest_complete[target_id] = scan_history._scan_completion_order(row)
-        elif row["status"] == "complete" and target_id in latest_complete:
-            order = scan_history._scan_completion_order(row)
-            if order > latest_complete[target_id]:
-                latest_complete[target_id] = order
-                repository["latestScan"] = scan
 
     identities = RepositoryIdentityCache(connection)
     legacy_generations = _legacy_generations(connection, identities)
