@@ -14,6 +14,7 @@ interface Workload {
 interface Trial {
   baseline: { model: string; reasoningEffort: string };
   candidateEffort: string;
+  budgetMinutes: number;
   workloads: Workload[];
   heldOutRepositories: string[];
 }
@@ -27,13 +28,22 @@ function required(value: string, name: string) {
 
 /** Keep this schedule private until reviewers have recorded their judgments. */
 export function planEffortTrial(
-  { baseline, candidateEffort, workloads, heldOutRepositories }: Trial,
+  {
+    baseline,
+    candidateEffort,
+    budgetMinutes,
+    workloads,
+    heldOutRepositories,
+  }: Trial,
   candidateFirst = () => randomInt(2) === 1,
 ) {
   const model = required(baseline.model, "model");
   const control = required(baseline.reasoningEffort, "baseline effort");
   if (required(candidateEffort, "candidate effort") === control) {
     throw new Error("The two reasoning efforts must differ.");
+  }
+  if (!Number.isFinite(budgetMinutes) || budgetMinutes <= 0) {
+    throw new Error("Expected a positive time allowance in minutes.");
   }
   const holdout = new Set(heldOutRepositories);
   const repositories = new Set(workloads.map((work) => work.repository));
@@ -66,6 +76,7 @@ export function planEffortTrial(
       cache: required(work.cache, "cache condition"),
       concurrency: work.concurrency,
       arrivalsPerHour: work.arrivalsPerHour,
+      budgetMinutes,
       model,
     };
     const arms = [

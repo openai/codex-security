@@ -75,6 +75,7 @@ const conditions = {
 const schedule = planEffortTrial({
   baseline: scanModelConfiguration(DEFAULT_CODEX_CONFIG),
   candidateEffort: "high",
+  budgetMinutes: 30,
   workloads: [
     { ...conditions, pairId: "p1", repository: "alpha", revision: "a1" },
     { ...conditions, pairId: "p2", repository: "beta", revision: "b1" },
@@ -91,8 +92,9 @@ before the pilot. Reuse it for retries. Freeze the review deadline, recall and
 precision tolerances, and decision rule before opening final results.
 
 For each scheduled row, use its `model` and `reasoningEffort` as the SDK model
-and `model_reasoning_effort` overrides. Restore the same cache state for both
-arms. Verify effective settings, concurrency and arrival rate for every attempt.
+and `model_reasoning_effort` overrides. Pass `maxTimeMinutes: row.budgetMinutes`
+to both SDK runs. Restore the same cache state for both arms. Verify effective
+settings, concurrency and arrival rate for every attempt.
 Retain failures, retries and deviations. A planned setting cannot establish what
 ran. Keep arm labels hidden during review. Compare delivery, total spend and
 elapsed time by repository, with high and critical cases reported separately.

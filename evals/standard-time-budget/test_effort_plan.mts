@@ -15,6 +15,7 @@ const work = {
 const trial = {
   baseline: { model: "fixture", reasoningEffort: "default-effort" },
   candidateEffort: "alternate-effort",
+  budgetMinutes: 30,
   workloads: [
     work,
     { ...work, pairId: "b1", repository: "b" },
@@ -25,7 +26,8 @@ const trial = {
 
 test("both orders keep workloads matched and reserve every revision of a repository", () => {
   for (const reverse of [true, false]) {
-    const plan = planEffortTrial(trial, () => reverse);
+    const schedule = planEffortTrial(trial, () => reverse);
+    const plan: typeof schedule = JSON.parse(JSON.stringify(schedule));
     assert.deepEqual(
       plan.pilot.map((w) => w.pairId),
       ["b1", "b1"],
@@ -40,6 +42,7 @@ test("both orders keep workloads matched and reserve every revision of a reposit
           ? [phase[i + 1], phase[i]]
           : [phase[i], phase[i + 1]];
         assert.equal(baseline.arm, "baseline");
+        assert.equal(baseline.budgetMinutes, trial.budgetMinutes);
         assert.equal(baseline.reasoningEffort, trial.baseline.reasoningEffort);
         assert.deepEqual(candidate, {
           ...baseline,
@@ -52,6 +55,12 @@ test("both orders keep workloads matched and reserve every revision of a reposit
 });
 
 test("rejects ambiguous pairs, missing conditions and invalid repository splits", () => {
+  for (const budgetMinutes of [0, -1, NaN, Infinity]) {
+    assert.throws(
+      () => planEffortTrial({ ...trial, budgetMinutes }),
+      /time allowance/,
+    );
+  }
   for (const heldOutRepositories of [[], ["a", "b"], ["c"]]) {
     assert.throws(
       () => planEffortTrial({ ...trial, heldOutRepositories }),
