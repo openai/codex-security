@@ -3825,15 +3825,16 @@ export class CodexSecurity {
         workbenchValidated: true,
         model,
         pricingContext,
-        onTurnStatus: (status, message) => {
+        onTurnStatus: (status, message, refused) => {
           scanTurnStatus = status;
           // A later caller abort during iterator cleanup cannot undo a reported failure.
           if (
             status === "failed" &&
             !directDeepScan &&
-            !this.#dependencies.hostedScan &&
+            !hosted &&
             !signal.aborted
           ) {
+            if (refused && mode === "standard") runPostScan = null;
             nativeTurnFailure = message;
             if (this.#operationTelemetry !== null)
               this.#operationTelemetry.nativeTurnFailed = true;
@@ -6191,7 +6192,11 @@ interface ScanEventRunOptions extends Pick<ScanOptions, "onReconnect"> {
   model?: string;
   pricingContext?: ScanPricingContext;
   onFinalize?: (usage: unknown) => Promise<unknown>;
-  onTurnStatus?: (status: "completed" | "failed", message?: string) => void;
+  onTurnStatus?: (
+    status: "completed" | "failed",
+    message?: string,
+    refused?: boolean,
+  ) => void;
   onThreadStarted?: (threadId: string) => Promise<void> | void;
   onScanStarted?: () => void;
   onTrustedAccessStatus?: (status: ScanTrustedAccessStatus) => void;
@@ -6214,11 +6219,8 @@ export async function runScanEvents(
     const turn = await readCodexTurn({
       thread: options.thread,
       events: options.events,
+      onTurnStatus: options.onTurnStatus,
       onEvent: async (event) => {
-        if (event.type === "turn.completed")
-          options.onTurnStatus?.("completed");
-        if (event.type === "turn.failed")
-          options.onTurnStatus?.("failed", turnFailureMessage(event["error"]));
         if (
           !tacStatusReported &&
           !isBedrockProvider(options.modelProvider) &&
@@ -6404,6 +6406,7 @@ function codexTurnError(error: unknown): CodexSecurityError {
 async function readCodexTurn(options: {
   thread: Pick<CodexThreadLike, "id">;
   events: AsyncGenerator<ScanEvent>;
+  onTurnStatus?: ScanEventRunOptions["onTurnStatus"];
   onEvent?: (event: ScanEvent) => Promise<void> | void;
   onReconnect?: (message: string, attempts: [number, number]) => void;
 }): Promise<{
@@ -6413,7 +6416,7 @@ async function readCodexTurn(options: {
   usage: unknown;
   lastStreamError: string | null;
 }> {
-  const { readCodexSessionTurn } = await import(
+  const { readCodexSessionTurn, isPolicyRefusal } = await import(
     pathToFileURL(
       join(await bundledPluginRoot(), "scripts", "codex_session.mjs"),
     ).href
@@ -6431,23 +6434,26 @@ async function readCodexTurn(options: {
     ...options,
     events: transportEvents(),
     onEvent: async (event: ScanEvent) => {
+      let message: string | undefined;
+      if (event.type === "turn.completed") options.onTurnStatus?.("completed");
+      else if (event.type === "turn.failed")
+        message = turnFailureMessage(event["error"]);
+      else if (event.type === "error" && typeof event["message"] === "string")
+        message = event["message"];
+
+      const refused = message !== undefined && isPolicyRefusal(message);
+      const terminalFailure = event.type === "turn.failed" || refused;
+      if (terminalFailure) options.onTurnStatus?.("failed", message, refused);
       await options.onEvent?.(event);
-      if (event.type === "turn.failed") {
-        throw codexTurnError(turnFailureMessage(event["error"]));
+      if (message === undefined) return;
+      if (terminalFailure) throw codexTurnError(message);
+      const classification = classifyConnectionFailure(message);
+      if (classification === "unauthorized" || classification === "forbidden") {
+        throw new CodexSecurityError(message);
       }
-      if (event.type === "error" && typeof event["message"] === "string") {
-        const message = event["message"];
-        const classification = classifyConnectionFailure(message);
-        if (
-          classification === "unauthorized" ||
-          classification === "forbidden"
-        ) {
-          throw new CodexSecurityError(message);
-        }
-        const reconnect = reconnectAttempt(message);
-        if (reconnect !== null) options.onReconnect?.(message, reconnect);
-        else if (!waitingForNetwork(message)) throw codexTurnError(message);
-      }
+      const reconnect = reconnectAttempt(message);
+      if (reconnect !== null) options.onReconnect?.(message, reconnect);
+      else if (!waitingForNetwork(message)) throw codexTurnError(message);
     },
   });
 }
