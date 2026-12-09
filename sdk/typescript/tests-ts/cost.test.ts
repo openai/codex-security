@@ -885,9 +885,15 @@ describe("live scan cost tracking", () => {
         output_tokens: next.output_tokens,
         cache_write_input_tokens: writes,
       });
-      expect(snapshot.usage?.cache_write_input_tokens_reported !== false).toBe(
-        reported,
-      );
+      if (reported)
+        expect(snapshot.usage).not.toHaveProperty(
+          "cache_write_input_tokens_reported",
+          false,
+        );
+      else
+        expect(snapshot.usage).toMatchObject({
+          cache_write_input_tokens_reported: false,
+        });
     },
   );
 
