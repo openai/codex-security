@@ -96,6 +96,37 @@ test("verified partial deliveries count once by the deadline, including new conf
   assert.throws(() => summarizeDelivery([input], 10), /trimmed identifier/);
 });
 
+test("waiting through the deadline includes scans that never deliver", () => {
+  const failed = pair("2");
+  failed.repository = "other";
+  failed.candidate = { completedMs: null, costsUsd: [1], reviews: [] };
+  const { baseline, candidate, byRepository } = summarizeDelivery(
+    [pair(), failed],
+    20,
+  );
+  assert.equal(candidate.meanFirstConfirmedMs, 8);
+  assert.equal(baseline.meanFirstConfirmedMs, 10);
+  assert.equal(candidate.meanWaitForFirstConfirmedMs, 14);
+  assert.equal(baseline.meanWaitForFirstConfirmedMs, 10);
+  assert.equal(candidate.meanWaitForCompletionMs, 14.5);
+  assert.equal(baseline.meanWaitForCompletionMs, 11);
+  assert.equal(byRepository.other.candidate.meanWaitForFirstConfirmedMs, 20);
+  assert.equal(byRepository.other.candidate.meanWaitForCompletionMs, 20);
+});
+
+test("partial delivery and late completion use independent clocks", () => {
+  const input = pair();
+  input.candidate.completedMs = null;
+  input.candidate.reviews = [review("a", 0)];
+  const { baseline, candidate } = summarizeDelivery([input], 10);
+  assert.equal(candidate.meanWaitForFirstConfirmedMs, 0);
+  assert.equal(candidate.meanWaitForCompletionMs, 10);
+  assert.equal(baseline.meanWaitForFirstConfirmedMs, 10);
+  assert.equal(baseline.withConfirmation, 1);
+  assert.equal(baseline.meanWaitForCompletionMs, 10);
+  assert.equal(baseline.meanCompletionMs, 11);
+});
+
 test("separate repositories retain empty controls and unknown ratios", () => {
   const control = pair();
   control.repository = "control";
