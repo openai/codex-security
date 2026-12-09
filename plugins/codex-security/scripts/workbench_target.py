@@ -1537,9 +1537,15 @@ def require_remediation_target(value: str) -> Path:
         # A component of the recorded checkout path now names a non-directory.
         resolved = None
     except OSError as exc:
-        raise SystemExit(
-            "Remediation is unavailable because the selected checkout is no longer accessible."
-        ) from exc
+        # Windows can report a non-directory ancestor as ERROR_PATH_NOT_FOUND.
+        if getattr(exc, "winerror", None) == 3 and any(
+            os.path.isfile(parent) for parent in stored.parents
+        ):
+            resolved = None
+        else:
+            raise SystemExit(
+                "Remediation is unavailable because the selected checkout is no longer accessible."
+            ) from exc
     if resolved != stored or not stored.is_dir():
         raise SystemExit(
             "Remediation is unavailable because the selected checkout path was replaced. Start a new scan."

@@ -125,7 +125,7 @@ def junction_factory(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyP
     return create
 
 
-@pytest.mark.skipif(os.name != "posix", reason="requires POSIX directory component errors")
+@pytest.mark.cross_platform
 def test_recorded_checkout_distinguishes_a_replaced_parent_from_a_missing_path(
     tmp_path: Path,
 ) -> None:
@@ -139,6 +139,8 @@ def test_recorded_checkout_distinguishes_a_replaced_parent_from_a_missing_path(
     with pytest.raises(SystemExit, match="no longer accessible"):
         workbench_target.require_remediation_target(str(checkout))
     parent.rmdir()
+    with pytest.raises(SystemExit, match="no longer accessible"):
+        workbench_target.require_remediation_target(str(checkout))
     parent.write_text("ordinary file")
     with pytest.raises(SystemExit, match="checkout path was replaced"):
         workbench_target.require_remediation_target(str(checkout))
