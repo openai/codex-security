@@ -466,6 +466,13 @@ export async function runCustomValidation(options: {
       ),
     ),
   ]);
+  function reserveId(base: string): string {
+    let id = base;
+    for (let suffix = 2; reservedIds.has(id); suffix++)
+      id = `${base}-${suffix}`;
+    reservedIds.add(id);
+    return id;
+  }
   const previousDeferred = new Map<string, DeferredCoverage[]>();
   coverage.deferred = coverage.deferred.filter((item) => {
     const key = coverageCandidateKey(item);
@@ -546,13 +553,10 @@ export async function runCustomValidation(options: {
           (row) => row.surfaceIds ?? [],
         ),
       );
-      const sharedSurfaceIds = new Set(
-        coverage.deferred.flatMap((row) => row.surfaceIds ?? []),
-      );
       for (const surface of coverage.surfaces) {
         if (
           surface.disposition !== "needs_follow_up" ||
-          sharedSurfaceIds.has(surface.id)
+          retainedSurfaceIds.has(surface.id)
         )
           continue;
         const surfaceKey = coverageCandidateKey(surface);
@@ -579,14 +583,9 @@ export async function runCustomValidation(options: {
       : undefined;
     const retainedCandidateId = previous?.candidateId ?? candidateId;
     if (validation.disposition === "deferred") {
-      const baseId = `custom-validation-${candidate.candidateId}`;
-      let deferredId = previous?.id ?? baseId;
-      let suffix = 2;
-      if (previous === undefined) {
-        while (reservedIds.has(deferredId))
-          deferredId = `${baseId}-${suffix++}`;
-      }
-      reservedIds.add(deferredId);
+      const deferredId =
+        previous?.id ?? reserveId(`custom-validation-${candidate.candidateId}`);
+      for (const id of surfaceIds) retainedSurfaceIds.add(id);
       coverage.deferred.push({
         ...previous,
         id: deferredId,
@@ -603,11 +602,7 @@ export async function runCustomValidation(options: {
       validation.disposition === "not_applicable"
     ) {
       if (key !== undefined) {
-        const baseId = `custom-validation-${candidate.candidateId}`;
-        let id = baseId;
-        let suffix = 2;
-        while (reservedIds.has(id)) id = `${baseId}-${suffix++}`;
-        reservedIds.add(id);
+        const id = reserveId(`custom-validation-${candidate.candidateId}`);
         coverage.surfaces.push({
           ...previous,
           id,
@@ -661,11 +656,7 @@ export async function runCustomValidation(options: {
       !surfaceCandidateKeys.get(surface.id)?.has(surfaceKey)
     ) {
       if (!candidateIdentityCounts.has(surfaceKey)) {
-        const baseId = `${surface.id}-decision`;
-        let id = baseId;
-        let suffix = 2;
-        while (reservedIds.has(id)) id = `${baseId}-${suffix++}`;
-        reservedIds.add(id);
+        const id = reserveId(`${surface.id}-decision`);
         independentDecisions.push({ ...structuredClone(surface), id });
       }
       delete surface.candidateId;
