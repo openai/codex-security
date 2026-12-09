@@ -93,3 +93,16 @@ test("known charges can prove an overrun despite an unpriced attempt", () => {
   assert.equal(result.targeted.totalCost, null);
   assert.equal(result.equalSpend, null);
 });
+
+test("a padded replay cannot make unequal charges look equal", () => {
+  const charges = attempts.map((attempt) => ({
+    ...attempt,
+    cost: attempt.arm === "random" && attempt.id === "review" ? 10 : 5,
+  }));
+  assert.equal(compareFollowUpSpend(plan, charges).equalSpend, false);
+  const replay = { ...charges[1], attemptId: charges[1].attemptId + " " };
+  assert.throws(
+    () => compareFollowUpSpend(plan, [...charges, replay]),
+    /unique ID/,
+  );
+});

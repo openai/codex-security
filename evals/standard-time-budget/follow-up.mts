@@ -48,10 +48,11 @@ export function planFollowUps({
   const ids = new Set<string>();
   const pool = candidates.map((candidate) => {
     const { id, lowRisk, deferred, boundaryChanged, similarToMiss } = candidate;
-    if (!id.trim() || ids.has(id)) {
+    const key = id.trim();
+    if (!key || ids.has(key)) {
       throw new Error("Supply one unique ID per review unit");
     }
-    ids.add(id);
+    ids.add(key);
     const signals = [deferred, boundaryChanged, similarToMiss];
     if ([lowRisk, ...signals].some((flag) => typeof flag !== "boolean")) {
       throw new Error("Include all first-pass labels");
@@ -116,10 +117,11 @@ export function compareFollowUpSpend(
     if (arm !== "targeted" && arm !== "random") {
       throw new Error("Unknown follow-up arm");
     }
-    if (!attemptId.trim() || seen.has(attemptId)) {
+    const key = attemptId.trim();
+    if (!key || seen.has(key)) {
       throw new Error("Supply a unique ID for every attempt across both arms");
     }
-    seen.add(attemptId);
+    seen.add(key);
   }
 
   function summarize(arm: Attempt["arm"]) {

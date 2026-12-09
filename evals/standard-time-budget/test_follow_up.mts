@@ -69,6 +69,18 @@ test("vary arm order and audits while respecting equal caps without replacement"
   assert.deepEqual(audited, new Set(["unit-5", "unit-6", "unit-7"]));
 });
 
+test("a padded copy of an audit cannot consume a second review slot", () => {
+  const audit = candidates[7];
+  assert.throws(
+    () =>
+      planFollowUps({
+        ...trial,
+        candidates: [audit, { ...audit, id: " " + audit.id }],
+      }),
+    /unique ID/,
+  );
+});
+
 test("leave excess budget unused when the pool or budget runs out", () => {
   for (const budget of [0, 4, 5, 100]) {
     const plan = planFollowUps({ ...trial, audits: 0, budget });
