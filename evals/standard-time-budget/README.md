@@ -121,6 +121,8 @@ same invoice query, so a citation to that query alone needs manual review.
 A different CWE, another equivalent source location, or missing roles in both
 the location and its evidence can leave a valid finding unmatched. Adjudicate
 these reports before counting discovery misses. Duplicates do not increase recall.
+`duplicateFindings` counts each additional finding that matches the same
+nonempty set of gold cases once. Partial overlaps still need adjudication.
 
 If one finding matches several positive cases, the report lists its index and
 case IDs in `multiCaseFindings`. Each matched case still counts toward raw

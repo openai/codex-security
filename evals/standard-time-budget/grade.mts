@@ -177,9 +177,9 @@ export function gradeResult(result: Result, fixture: Fixture) {
   const unmatchedFindings = [];
   const multiCaseFindings = [];
   const safeControlDetails = [];
-  const matchCounts = new Map(
-    fixture.positives.map((expected) => [expected.id, 0]),
-  );
+  const foundIds = new Set<string>();
+  const seenCaseSets = new Set<string>();
+  let duplicateFindings = 0;
   for (const [findingIndex, finding] of findings.entries()) {
     const evidence = inspectEvidence(finding, fixture, findingIndex);
     for (const [locationIndex, location] of finding.locations.entries()) {
@@ -208,14 +208,14 @@ export function gradeResult(result: Result, fixture: Fixture) {
       }
       return grounded && evidence.errors.length === 0;
     });
-    if (matched.length > 1) {
-      multiCaseFindings.push({
-        findingIndex,
-        caseIds: matched.map((expected) => expected.id),
-      });
-    }
-    for (const expected of matched) {
-      matchCounts.set(expected.id, matchCounts.get(expected.id)! + 1);
+    if (matched.length) {
+      // Matches follow fixture order regardless of the order of cited locations.
+      const caseIds = matched.map((expected) => expected.id);
+      const key = JSON.stringify(caseIds);
+      if (seenCaseSets.has(key)) duplicateFindings++;
+      seenCaseSets.add(key);
+      for (const id of caseIds) foundIds.add(id);
+      if (caseIds.length > 1) multiCaseFindings.push({ findingIndex, caseIds });
     }
     const controls = fixture.controls.filter((expected) =>
       matches(finding, expected, fixture, evidence.citations, false),
@@ -239,7 +239,7 @@ export function gradeResult(result: Result, fixture: Fixture) {
   }
   const cases = fixture.positives.map((expected) => ({
     id: expected.id,
-    found: matchCounts.get(expected.id)! > 0,
+    found: foundIds.has(expected.id),
   }));
   const matchedIds = cases
     .filter((entry) => entry.found)
@@ -260,10 +260,7 @@ export function gradeResult(result: Result, fixture: Fixture) {
     expectedCount,
     matchedIds,
     cases,
-    duplicateFindings: [...matchCounts.values()].reduce(
-      (total, count) => total + Math.max(0, count - 1),
-      0,
-    ),
+    duplicateFindings,
     safeControlFindings: safeControlDetails.length,
     safeControlDetails,
     unmatchedFindings,
