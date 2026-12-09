@@ -67,6 +67,10 @@ const gpt56Sol = directRate(
   [10_000, 1_000, 12_500, 45_000],
   "https://developers.openai.com/api/docs/models/gpt-5.6-sol",
 );
+const solRates = [
+  [2_000, 100, 2_500, 10_000],
+  [4_000, 200, 5_000, 15_000],
+] as const;
 const directPricing: Readonly<Record<string, ReturnType<typeof directRate>>> = {
   "gpt-5.5": gpt55,
   "gpt-5.5-2026-04-23": gpt55,
@@ -76,10 +80,11 @@ const directPricing: Readonly<Record<string, ReturnType<typeof directRate>>> = {
     [4_000, 400, 5_000, 15_000],
     "https://developers.openai.com/api/docs/models/gpt-6-sol",
   ),
-  "gpt-6.1-sol": directRate(
-    "2026-12-04",
-    [2_000, 100, 2_500, 10_000],
-    [4_000, 200, 5_000, 15_000],
+  "gpt-6.1-sol": directRate("2026-12-04", ...solRates),
+  "gpt-6.2-sol": directRate(
+    "2026-12-06",
+    ...solRates,
+    "https://developers.openai.com/api/docs/models/gpt-6.2-sol",
   ),
   "gpt-6-astra": directRate(
     "2026-12-04",
@@ -126,7 +131,7 @@ export function tokenUsage(value: unknown): ScanTokenUsage | null {
   return isRecord(value) ? normalizeTokenUsage(value) : null;
 }
 
-function providerModelPricing(
+export function providerModelPricing(
   model: string,
   context?: ScanPricingContext | string | null,
 ) {
@@ -216,7 +221,10 @@ export function estimateScanCost(
   };
 }
 
-export function formatTokenUsage(value: unknown): string | null {
+export function formatTokenUsage(
+  value: unknown,
+  totalLabel: "total" | "subtotal" = "total",
+): string | null {
   const usage = tokenUsage(value);
   if (usage === null) return null;
   const writes = usage.cache_write_input_tokens;
@@ -235,7 +243,7 @@ export function formatTokenUsage(value: unknown): string | null {
     `${format(usage.cached_input_tokens)} cache reads`,
     `${writeCount} cache writes`,
     `${format(usage.output_tokens)} output`,
-    `${format(usage.total_tokens)} total`,
+    `${format(usage.total_tokens)} ${totalLabel}`,
   ].join(", ");
 }
 
@@ -254,8 +262,17 @@ export function formatScanCost(cost: Readonly<ScanCost>): string {
 }
 
 export function formatScanCosts(costs: readonly Readonly<ScanCost>[]): string {
+  const cacheWrites = costs.some(
+    (cost) => cost.cacheWriteInputTokensReported === false,
+  )
+    ? ", cache writes unknown"
+    : "";
   if (costs.some((cost) => cost.estimatedUsdRange === undefined)) {
-    return `${formatUsd(costs.reduce((sum, cost) => sum + cost.estimatedUsd, 0))} (legacy estimate, context unknown)`;
+    const baseline = costs.reduce((sum, cost) => sum + cost.estimatedUsd, 0);
+    const label = costs.some((cost) => cost.estimatedUsdRange !== undefined)
+      ? "includes legacy estimate, upper estimate unavailable"
+      : "legacy estimate, context unknown";
+    return `${formatUsd(baseline)} (${label}${cacheWrites})`;
   }
   const minimum = costs.reduce(
     (sum, cost) => sum + cost.estimatedUsdRange!.min,
@@ -264,11 +281,6 @@ export function formatScanCosts(costs: readonly Readonly<ScanCost>[]): string {
   const maximum = costs.some((cost) => cost.estimatedUsdRange!.max === null)
     ? null
     : costs.reduce((sum, cost) => sum + cost.estimatedUsdRange!.max!, 0);
-  const cacheWrites = costs.some(
-    (cost) => cost.cacheWriteInputTokensReported === false,
-  )
-    ? ", cache writes unknown"
-    : "";
   if (maximum === null) {
     return `at least ${formatUsd(minimum)} (standard, upper estimate unavailable${cacheWrites})`;
   }
