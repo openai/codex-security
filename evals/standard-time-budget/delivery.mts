@@ -271,15 +271,20 @@ export function summarizeDelivery(pairs: DeliveryPair[], deadlineMs: number) {
       candidate: ratio(candidate, revisions),
     };
   }
+  const precision = averageRevisions((arm) => arm.precision);
   return {
     deadlineMs,
     ...summarize(scores),
+    equalRevisionCost: equalRevisionCost(revisions),
     equalRevisionRecall: {
       overall: averageRevisions((arm) => arm.overall.recall),
       critical: averageRevisions((arm) => arm.critical.recall),
       high: averageRevisions((arm) => arm.high.recall),
     },
-    equalRevisionCost: equalRevisionCost(revisions),
+    equalRevisionPrecision: {
+      ...precision,
+      excluded: groups.length - precision.revisions,
+    },
     byRepository: Object.fromEntries(
       Array.from(
         Map.groupBy(scores, (score) => score.pair.repository),
