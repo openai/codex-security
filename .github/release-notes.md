@@ -214,6 +214,7 @@
 - keep scan details when an artifact is inaccessible ([#2940](https://github.com/openai/codex-security/pull/2940))
 - translate namespaced tools for direct xAI HTTP scans ([#2707](https://github.com/openai/codex-security/pull/2707))
 - stop Deep retries and Standard follow-ups after policy refusals ([#2657](https://github.com/openai/codex-security/pull/2657))
+- stop workers when the initiating Codex turn is refused ([#2710](https://github.com/openai/codex-security/pull/2710))
 
 </details>
 
