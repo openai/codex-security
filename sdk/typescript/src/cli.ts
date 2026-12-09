@@ -6910,6 +6910,7 @@ export async function main(
                         telemetryContext: prompts.telemetryContext,
                         onTelemetry: prompts.onTelemetry,
                         onMeasurement: prompts.onMeasurement,
+                        onWarning: prompts.onWarning,
                         resumeScanId: scan.scanId,
                         outputDir: scanDir,
                         safetyIdentifier: recipe.safetyIdentifier,

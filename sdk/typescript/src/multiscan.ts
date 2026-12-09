@@ -107,6 +107,11 @@ type MultiscanKnowledge = Partial<
   >
 >;
 
+type AttemptObservers = Pick<
+  ScanOptions,
+  "onMeasurement" | "onTelemetry" | "onWarning"
+>;
+
 export interface MultiscanOptions extends ScanPromptSettings {
   inputPath: string;
   outputDir: string;
@@ -118,7 +123,7 @@ export interface MultiscanOptions extends ScanPromptSettings {
   recoverScan?(
     scanDir: string,
     prompts: ScanPromptSettings &
-      Pick<ScanOptions, "onMeasurement" | "onTelemetry"> & {
+      AttemptObservers & {
         maxTotalCostShareUsd?: number;
         knowledgeBaseSnapshot?: KnowledgeBaseSnapshot;
         /** @internal Preserve correlation when the resumed SDK has no saved binding. */
@@ -542,7 +547,16 @@ async function runCampaign(
         let measurement: Readonly<ScanUsageMeasurement> | null = null;
         let reservation: ReturnType<BatchCostPool["reserve"]> | undefined;
         let savedUsage: JsonObject | undefined;
-        const observers: Pick<ScanOptions, "onMeasurement" | "onTelemetry"> = {
+        const observers: AttemptObservers = {
+          onWarning: (warning) => {
+            runWarnings.push(warning);
+            notifyProgress(options, {
+              repository: task.id,
+              attempt,
+              status: "started",
+              warning,
+            });
+          },
           onMeasurement: (value) => {
             reservation?.record(value.cost);
             measurement = value;
@@ -706,15 +720,6 @@ async function runCampaign(
               ...budget,
               maxCostUsd,
               ...observers,
-              onWarning: (warning) => {
-                runWarnings.push(warning);
-                notifyProgress(options, {
-                  repository: task.id,
-                  attempt,
-                  status: "started",
-                  warning,
-                });
-              },
               ...(options.signal === undefined
                 ? {}
                 : { signal: options.signal }),
