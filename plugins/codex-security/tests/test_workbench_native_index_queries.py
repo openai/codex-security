@@ -669,6 +669,43 @@ def test_sorted_index_pages_and_exact_scan_lookup(workbench_api, indexed_collect
     assert result["total"] == 0 and result["scans"] == []
 
 
+def test_finding_page_and_total_share_triage_snapshot(
+    workbench_api, indexed_collections, tmp_path, monkeypatch
+):
+    source, _ = indexed_collections
+    path = tmp_path / "history.sqlite3"
+    with closing(sqlite3.connect(path)) as reader, closing(sqlite3.connect(path)) as writer:
+        source.backup(reader)
+        reader.row_factory = sqlite3.Row
+        reader.execute("PRAGMA journal_mode = WAL")
+        with writer:
+            writer.execute(
+                "INSERT INTO finding_triage (occurrence_id,status,close_reason,updated_at) "
+                "VALUES ('occurrence-0','closed','false_positive',?)",
+                (NOW,),
+            )
+
+        history = workbench_api["scan_history"]
+        read_rows = history.finding_occurrence_rows
+
+        def reopen_after_read(*args, **kwargs):
+            rows = read_rows(*args, **kwargs)
+            with writer:
+                writer.execute("DELETE FROM finding_triage WHERE occurrence_id = 'occurrence-0'")
+            return rows
+
+        args = query_args(scan_id=SCAN_IDS[0], status="open")
+        query = workbench_api["list_findings"]
+        with monkeypatch.context() as patch:
+            patch.setattr(history, "finding_occurrence_rows", reopen_after_read)
+            page = query(reader, args)["findingsPage"]
+        assert page["findings"] == []
+        assert page["nextOffset"] is None
+        assert page["total"] == 0
+        assert not reader.in_transaction
+        assert query(reader, args)["findingsPage"]["total"] == 1
+
+
 @pytest.mark.parametrize("sort", ["name_asc", "name_desc"])
 def test_same_name_scan_pages_order_by_start_instant_then_id(
     workbench_api, indexed_collections, sort
