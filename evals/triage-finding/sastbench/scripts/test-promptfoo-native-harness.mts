@@ -175,10 +175,16 @@ try {
           async callApi(id: string) {
             if (id === "unavailable") return { error: "worker offline" };
             if (id === "malformed") return { output: "invalid output" };
+            const verdict = id.split("-")[1];
             const finding = {
               input_id: id,
               source_type: "scanner_ticket",
-              verdict: id.split("-")[1],
+              verdict,
+              boundary_assessment: {
+                boundary_crossed: verdict === "confirmed",
+              },
+              fix_finding_handoff:
+                verdict === "confirmed" ? "Check input validation" : null,
             };
             const json = JSON.stringify({
               schema_version: "triage-finding/v0",
