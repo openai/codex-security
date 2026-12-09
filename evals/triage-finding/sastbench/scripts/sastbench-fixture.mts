@@ -24,8 +24,8 @@ export const scannerFinding = {
     policy_basis: "Example policy",
   },
   exploitability_stack_rank: {
-    rank_queue: null,
-    rank: null,
+    rank_queue: "confirmed",
+    rank: 1,
     rationale: "Single alert",
     drivers: [],
   },

@@ -181,6 +181,11 @@ try {
               ...scannerFinding,
               input_id: id,
               verdict,
+              exploitability_stack_rank: {
+                ...scannerFinding.exploitability_stack_rank,
+                rank_queue: verdict === "not_actionable" ? null : verdict,
+                rank: verdict === "not_actionable" ? null : 1,
+              },
               fix_finding_handoff:
                 verdict === "confirmed"
                   ? scannerFinding.fix_finding_handoff

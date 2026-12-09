@@ -97,6 +97,45 @@ test("a verdict with a conflicting fix handoff gets no decision or abstention cr
   }
 });
 
+test("a conflicting review queue earns no decision or abstention credit", () => {
+  const vars = { case_id: id };
+  for (const [verdict, rank_queue, rank, drivers] of [
+    ["confirmed", null, null, []],
+    ["confirmed", "confirmed", 2, []],
+    ["needs_review", "confirmed", 1, []],
+    ["not_actionable", "needs_review", 1, []],
+    ["not_actionable", null, null, ["priority"]],
+  ] as const) {
+    const output = answer({
+      ...finding,
+      verdict,
+      fix_finding_handoff:
+        verdict === "confirmed" ? finding.fix_finding_handoff : null,
+      exploitability_stack_rank: {
+        ...finding.exploitability_stack_rank,
+        rank_queue,
+        rank,
+        drivers,
+      },
+    });
+    const test = {
+      metadata: {
+        ground_truth:
+          verdict === "confirmed" ? "true_positive" : "false_positive",
+        sample_weight: 2.5,
+      },
+    };
+    assert.match(grade(output, { vars, test }).reason, /rank/);
+    const { namedScores } = afterEach({
+      test,
+      result: { vars, response: { output } },
+    }).result;
+    assert.equal(namedScores.invalid_output, 2.5);
+    assert.equal(namedScores.decided_cases, 0);
+    assert.equal(namedScores.abstention, 0);
+  }
+});
+
 test("a truncated answer records a weighted parse error and preserves the original result", () => {
   const result = {
     vars: { case_id: id },

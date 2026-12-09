@@ -31,6 +31,7 @@ export interface TriageFinding {
   exploitability_stack_rank?: {
     rank: number | null;
     rank_queue: string | null;
+    drivers?: string[];
   };
   fix_finding_handoff?: string | null;
   [key: string]: unknown;
