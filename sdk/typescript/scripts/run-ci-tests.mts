@@ -52,9 +52,8 @@ const child = spawn("bun", testArguments, {
   stdio: "inherit",
   windowsHide: true,
 });
-let cancelled = false;
 function cancel(signal: NodeJS.Signals) {
-  cancelled = true;
+  process.exitCode = 1;
   child.kill(signal);
 }
 process.once("SIGINT", cancel);
@@ -63,5 +62,5 @@ child.once("error", console.error);
 child.once("close", (code) => {
   process.removeListener("SIGINT", cancel);
   process.removeListener("SIGTERM", cancel);
-  process.exitCode = cancelled ? 1 : (code ?? 1);
+  process.exitCode ??= code ?? 1;
 });

@@ -5,6 +5,7 @@ import { bunTestTimeout } from "../scripts/bun-test-timeout.mts";
 import { partitionTests, type TestTimings } from "../scripts/test-shards.mts";
 import { runCommand } from "./support/shell.js";
 import { createTemporaryDirectories } from "./support/temporary-directories.js";
+import { interpolate, namedStep, workflow } from "./support/workflow.js";
 
 const node = Bun.which("node")!;
 const directories = createTemporaryDirectories(true);
@@ -30,6 +31,10 @@ async function runner(timings: TestTimings = {}) {
     JSON.stringify(timings),
   );
   const file = (name: string) => join(root, "tests-ts", name);
+  const env = {
+    ...process.env,
+    PATH: `${dirname(process.execPath)}${delimiter}${process.env["PATH"] ?? ""}`,
+  };
   const run = (
     selection: string,
     options: string[] = [],
@@ -45,14 +50,10 @@ async function runner(timings: TestTimings = {}) {
       ],
       {
         timeout: 30_000,
-        env: {
-          ...process.env,
-          PATH: `${dirname(process.execPath)}${delimiter}${process.env["PATH"] ?? ""}`,
-          ...environment,
-        },
+        env: { ...env, ...environment },
       },
     );
-  return { root, file, run };
+  return { root, file, run, env };
 }
 
 test("balances by platform, estimating unknown files from the remaining history", () => {
@@ -288,50 +289,35 @@ test("isolated timeout", async () => {
   expect(stderr).toContain("this test timed out after 100ms");
 });
 
-test.skipIf(process.platform === "win32")(
-  "terminating an SDK shard stops its active Bun test process",
-  async () => {
-    const { root, file } = await runner();
-    const pid = Bun.file(join(root, "bun-test.pid"));
-    const stopped = Bun.file(join(root, "bun-test.stopped"));
+test.skipIf(process.platform === "win32").each(["SIGINT", "SIGTERM"])(
+  "SDK shards forward %s and fail even when Bun exits cleanly",
+  async (signal) => {
+    const { root, file, env } = await runner();
+    const step = namedStep(workflow("node-ci").jobs["test"]!.steps!, "Test");
+    const command = interpolate(step.run!, {
+      matrix: { os: "ubuntu-latest", shard: 1 },
+      github: { run_number: 1 },
+    });
+    // Actions signals the step shell's PID, which exec preserves.
+    await writeFile(join(root, "step.sh"), `export STEP_PID=$$\n${command}\n`);
     await writeFile(
       file("cancel.test.ts"),
-      `import { writeFileSync } from "node:fs";
+      `import { once } from "node:events";
 import { test } from "bun:test";
-test("stop the wrapper after registering the child handler", async () => {
-  process.once("SIGTERM", () => {
-    writeFileSync("bun-test.stopped", "SIGTERM");
-    process.exit(0);
-  });
-  writeFileSync("bun-test.pid", String(process.pid));
-  process.kill(process.ppid, "SIGTERM");
-  await new Promise(() => {});
-});`,
+test("cancel the shard", async () => {
+  const forwarded = once(process, "${signal}");
+  process.kill(Number(process.env.STEP_PID), "${signal}");
+  await forwarded;
+  console.log("received ${signal}");
+}, 5000);`,
     );
-    const shard = Bun.spawn(
-      [node, join(root, "scripts/run-ci-tests.mts"), "1/1"],
-      {
-        cwd: root,
-        env: {
-          ...process.env,
-          PATH: `${dirname(process.execPath)}${delimiter}${process.env["PATH"] ?? ""}`,
-        },
-        stdout: "ignore",
-        stderr: "ignore",
-      },
+    const { status, stdout, stderr } = await runCommand(
+      "bash",
+      ["-e", "step.sh"],
+      { cwd: root, env, timeout: 30_000 },
     );
-    try {
-      expect(await shard.exited).not.toBe(0);
-      expect(await stopped.text()).toBe("SIGTERM");
-    } finally {
-      if (!(await stopped.exists()) && (await pid.exists())) {
-        try {
-          process.kill(Number(await pid.text()), "SIGKILL");
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
-        }
-      }
-    }
+    expect(stdout, stderr).toContain(`received ${signal}`);
+    expect(status, stderr).toBe(1);
   },
 );
 

@@ -295,7 +295,7 @@ jobs:
           TMP: ${{ runner.temp }}
           TMPDIR: ${{ runner.temp }}
           CODEX_SECURITY_ALLOW_MACHINE_POLICY_TEST: "false"
-        run: node --experimental-strip-types scripts/run-ci-tests.mts ${{ matrix.suite }}/3
+        run: exec node --experimental-strip-types scripts/run-ci-tests.mts ${{ matrix.suite }}/3
       - name: Test MCP app
         if: matrix.suite == 'mcp'
         run: pnpm --dir sdk/typescript run test:mcp
