@@ -261,6 +261,21 @@ test("only selected anchors are screened, including one selected twice and an is
 function pairName(a: string, b: string) {
   return [a, b].sort().join("");
 }
+
+test("repeated IDs retain their last index for grouping ties", () => {
+  expect(
+    contradictionFreeSubgroups(
+      ["a", "b", "a", "c", "d"],
+      [
+        ["a", "d"],
+        ["b", "c"],
+        ["b", "d"],
+      ],
+      [["a", "c"]],
+    ),
+  ).toEqual([["b", "c", "d"]]);
+});
+
 test("checks every tied neighbor of the earliest winning group", () => {
   expect(
     contradictionFreeSubgroups(

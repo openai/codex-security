@@ -109,6 +109,8 @@ export function contradictionFreeSubgroups(
   const clusters = new Map<string, Cluster>();
   for (const [index, id] of findingIds.entries())
     clusters.set(id, { index, members: [id], support: null, conflicts: null });
+  // Repeated IDs retain their first map position but take their last index.
+  const inIndexOrder = clusters.size === findingIds.length;
   let maxGain = 0;
   for (const [a, b] of samePairs) {
     const left = clusters.get(a)!;
@@ -157,7 +159,7 @@ export function contradictionFreeSubgroups(
       }
       // Penalties only reduce gain. Once a row reaches the upper bound,
       // later left indices lose every tie, even if the bound is stale.
-      if (best?.net === maxGain) break;
+      if (inIndexOrder && best?.net === maxGain) break;
     }
     if (!best)
       return [...clusters.values()]
