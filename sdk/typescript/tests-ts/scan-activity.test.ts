@@ -512,24 +512,48 @@ describe("scan activity", () => {
     ).toBe(run + " After");
   });
 
-  test("describes worker messages and hides malformed tool arguments", () => {
-    const tool = "send_message";
-    const args = { target: "worker-4", message: "Check login" };
-    const expected = {
-      kind: "tool",
-      description: "send_message → worker-4: Check login",
-    };
-    expect(call(tool, args)).toMatchObject(expected);
+  test("live and saved tools show the same recipient and task, including Unicode preview limits", () => {
+    function check(tool: string, args: Payload, description: string) {
+      const item = {
+        id: "worker",
+        type: "mcp_tool_call",
+        tool,
+        arguments: args,
+      };
+      const expected = { kind: "tool", description, paths: [] };
+      expect(
+        scanActivitiesFromEvent({ type: "item.started", item }, repo),
+      ).toEqual([expect.objectContaining(expected)]);
+      expect(call(tool, args)).toMatchObject(expected);
+    }
+    check(
+      "send_message",
+      { target: "worker-4", message: "Check login" },
+      "send_message → worker-4: Check login",
+    );
+    check(
+      "followup_task",
+      { recipient: "worker-2", text: "**Review** scope" },
+      "followup_task → worker-2: Review scope",
+    );
+    const task = "🧪".repeat(999);
+    check("spawn_agent", { task: task + "a" }, "spawn_agent · " + task + "a");
+    check(
+      "spawn_agent",
+      { task: "fallback", message: task + "ab" },
+      "spawn_agent · " + task + "…",
+    );
+  });
+
+  test("malformed arguments reveal only the tool name", () => {
+    const args = "invalid secret=do-not-print";
+    const expected = { description: "read_file", paths: [] };
     expect(
-      live({ type: "mcp_tool_call", tool, arguments: args }),
+      session({ type: "function_call", name: "read_file", arguments: args }),
     ).toMatchObject(expected);
     expect(
-      session({
-        type: "function_call",
-        name: "read_file",
-        arguments: "invalid secret=do-not-print",
-      }),
-    ).toMatchObject({ description: "read_file", paths: [] });
+      live({ type: "mcp_tool_call", tool: "read_file", arguments: args }),
+    ).toMatchObject(expected);
   });
 
   test("extracts commands from worker code with quoted and unquoted keys", () => {
@@ -556,6 +580,8 @@ describe("scan activity", () => {
     ],
     ["await tools.multi_agent_v1__spawn_agent({})", "spawn_agent"],
     ["await tools.update_plan({})", "update_plan"],
+    ["await tools.exec_command({cmd: dynamic})", "exec · run shell command"],
+    ["await tools.apply_patch(patch)", "exec · apply patch"],
   ])("identifies the tool in %s", (input, description) => {
     expect(customExec(input)).toMatchObject({ kind: "tool", description });
   });

@@ -8,6 +8,7 @@ const SHELL_TOKEN = /"(?:\\.|[^"\\])*"|'[^']*'|[^\s|;&<>]+/gu;
 const POSIX_TOKEN =
   /(?:"(?:\\[\s\S]|[^"\\])*"|'[^']*'|\\[\s\S]|[^\s|;&<>'"\\])+/gu;
 const POSIX_SHELL = /(?:^|\/)(?:sh|bash|zsh)$/u;
+const POWERSHELL = /(?:^|[\\/])(?:pwsh|powershell)(?:\.exe)?$/iu;
 
 type SameDirectory = (repository: string, candidate: string) => boolean;
 
@@ -39,10 +40,11 @@ export function scanActivitiesFromEvent(
     return [activity];
   }
 
-  const summaries = Array.from(item["text"].matchAll(/\*\*([^*\r\n]+)\*\*/gu));
+  const heading = /\*\*([^*\r\n]+)\*\*/gu;
+  const summaries = Array.from(item["text"].matchAll(heading));
   if (
     summaries.length < 2 ||
-    item["text"].replaceAll(/\*\*[^*\r\n]+\*\*/gu, "").trim() !== ""
+    item["text"].replaceAll(heading, "").trim() !== ""
   ) {
     return [activity];
   }
@@ -99,18 +101,13 @@ export function scanActivityFromEvent(
             arguments_["shell"] ?? item["shell"],
             sameDirectory,
           )
-        : {
-            description: toolDescription(
-              item["tool"],
-              arguments_,
-              item["arguments"],
-            ),
-            paths: argumentRepositoryPaths(
-              arguments_,
-              repository,
-              sameDirectory,
-            ),
-          };
+        : toolDetails(
+            item["tool"],
+            arguments_,
+            item["arguments"],
+            repository,
+            sameDirectory,
+          );
     return { id: item["id"], kind: "tool", status, ...details };
   }
 
@@ -185,12 +182,7 @@ function unwrapCommand(command: string) {
           normalized,
         )
       : null;
-  if (
-    powershell !== null &&
-    /(?:^|[\\/])(?:powershell|pwsh)(?:\.exe)?$/iu.test(
-      powershell[1] ?? powershell[2]!,
-    )
-  ) {
+  if (powershell !== null && POWERSHELL.test(powershell[1] ?? powershell[2]!)) {
     return { text: powershell[4]! };
   }
   const match =
@@ -292,8 +284,13 @@ export function scanActivityFromSessionEvent(
     id,
     kind: "tool",
     status: "running",
-    description: toolDescription(name, arguments_, payload["input"]),
-    paths: argumentRepositoryPaths(arguments_, repository, sameDirectory),
+    ...toolDetails(
+      name,
+      arguments_,
+      payload["input"],
+      repository,
+      sameDirectory,
+    ),
   };
 }
 
@@ -386,6 +383,21 @@ function customShellCommand(name: string, value: unknown): string | null {
     return parseJson(() => quoted) as string | null;
   }
   return quoted.slice(1, -1).replaceAll(/\\(['`\\])/gu, "$1");
+}
+
+function toolDetails(
+  name: string,
+  args: Readonly<Record<string, unknown>>,
+  input: unknown,
+  repository: string,
+  sameDirectory?: SameDirectory,
+) {
+  const description = toolDescription(name, args, input);
+  const candidates = [args["path"], args["file_path"], args["paths"]].flat();
+  return {
+    description,
+    paths: operandRepositoryPaths(candidates, repository, sameDirectory),
+  };
 }
 
 function toolDescription(
@@ -522,9 +534,7 @@ function literalRepositoryPaths(
   // The shell's -c argument is source text. Its positional arguments are literal.
   const executable = argv[0] ?? "";
   const posix = POSIX_SHELL.test(executable);
-  const powershell = /(?:^|[\\/])(?:pwsh|powershell)(?:\.exe)?$/iu.test(
-    executable,
-  );
+  const powershell = POWERSHELL.test(executable);
   let operands = argv;
   if (posix || powershell) {
     for (let i = 1; i < argv.length; i++) {
@@ -615,16 +625,6 @@ function commandRepositoryPaths(
     if (paths.size >= MAX_ACTIVITY_PATHS) break;
   }
   return [...paths];
-}
-
-function argumentRepositoryPaths(
-  value: unknown,
-  repository: string,
-  sameDirectory?: SameDirectory,
-): string[] {
-  if (!isRecord(value)) return [];
-  const candidates = [value["path"], value["file_path"], value["paths"]].flat();
-  return operandRepositoryPaths(candidates, repository, sameDirectory);
 }
 
 function operandRepositoryPaths(

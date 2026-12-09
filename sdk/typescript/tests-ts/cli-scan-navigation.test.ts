@@ -1,6 +1,7 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Writable } from "node:stream";
+import { stripVTControlCharacters } from "node:util";
 import { describe, expect, test } from "bun:test";
 import { main } from "../src/cli.js";
 import { ScanResult } from "../src/result.js";
@@ -12,6 +13,7 @@ import {
   mustNotInitializeCodex,
 } from "./cli-fixtures.js";
 import { createCliTest, failingOutput } from "./support/cli-run.js";
+import { throwing } from "./support/errors.js";
 import { writeJsonLines } from "./support/json.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
@@ -64,9 +66,12 @@ async function history(root: string, status = "failed") {
         );
         if (!args.includes("--prefer-worktree"))
           return { scans: [{ scanId: "newer-sibling-scan" }] };
-        return {
-          scans: args.includes("complete") ? [completed] : [latest, completed],
-        };
+        if (args.includes("complete")) {
+          expect(args).not.toContain("--sort");
+          return { scans: [completed] };
+        }
+        expect(args[args.indexOf("--sort") + 1]).toBe("started_desc");
+        return { scans: [latest] };
       }
       if (args[0] === "get-scan") {
         const scan = [completed, latest].find(({ scanId }) =>
@@ -82,21 +87,36 @@ async function history(root: string, status = "failed") {
 }
 
 describe("scan navigation", () => {
-  test("a synchronous navigation failure still returns the requested result", async () => {
-    const stderr = failingOutput("sync");
-    const stdout = capture();
-    const deps = dependencies({ onWorkbench: () => ({ scan: completed }) });
-    expect(
-      await main(
-        ["scans", "show", completedId],
-        stdout.stream,
-        stderr.stream,
-        deps,
-      ),
-    ).toBe(0);
-    await stderr.check();
-    expect(stdout.text()).toContain(completedId);
-  });
+  test.each(["sync", "async"] as const)(
+    "returns the saved result or history error after a %s stderr failure",
+    async (kind) => {
+      const show = async (
+        onWorkbench: () => JsonObject,
+        ...flags: string[]
+      ) => {
+        const stderr = failingOutput(kind);
+        const stdout = capture();
+        const status = await main(
+          ["scans", "show", completedId, ...flags],
+          stdout.stream,
+          stderr.stream,
+          dependencies({ onWorkbench }),
+        );
+        await stderr.check();
+        return { status, text: stdout.text() };
+      };
+      const saved = await show(() => ({ scan: completed }));
+      expect(saved.status).toBe(0);
+      expect(saved.text).toContain(completedId);
+      const message = "Saved scan no longer exists.";
+      const failed = await show(throwing(message), "--json", "--full-output");
+      expect(failed.status).toBe(2);
+      expect(JSON.parse(failed.text)).toMatchObject({
+        ok: false,
+        error: { message },
+      });
+    },
+  );
 
   test.each(["EPIPE", "ENOSPC"])(
     "still returns saved activity when the navigation stream emits %s",
@@ -174,6 +194,24 @@ describe("scan navigation", () => {
     expect(await json.runCli(["scans", "show", "--json"], deps)).toBe(0);
     expect(JSON.parse(json.stdout.text())).toEqual(completed);
     expect(json.stderr.text()).toBe("");
+  });
+
+  test("uses the lifecycle start in navigation and interactive saved details", async () => {
+    const startedAt = "2026-01-01T10:00:00Z";
+    const scan = { ...completed, lifecycle: { startedAt } };
+    const deps = dependencies({ onWorkbench: () => ({ scan }) });
+    const cli = createCliTest(main, { stdout: true });
+    expect(await cli.runCli(["scans", "show", completedId], deps)).toBe(0);
+    expect(cli.stderr.text()).toContain(`started ${startedAt}`);
+    expect(stripVTControlCharacters(cli.stdout.text())).toContain(
+      `STARTED  ${startedAt}`,
+    );
+
+    const json = createCliTest(main);
+    expect(
+      await json.runCli(["scans", "show", completedId, "--json"], deps),
+    ).toBe(0);
+    expect(JSON.parse(json.stdout.text())).toEqual(scan);
   });
 
   test("points to saved history when there are no completed scans", async () => {
