@@ -6,6 +6,7 @@ import { stripVTControlCharacters } from "node:util";
 import { afterEach, expect, test, mock, jest } from "bun:test";
 import type { ComponentReceipt } from "../src/component-scan.js";
 import type { ScanActivity } from "../src/scan-activity.js";
+import { measurementFromUsage } from "../src/scan-measurement.js";
 import { ScanDashboard } from "../src/scan-dashboard.js";
 import { capture, fakeResult } from "./cli-fixtures.js";
 
@@ -158,12 +159,19 @@ test("partial and unavailable usage supersede complete totals", () => {
   t.dashboard.setMeasurement({ ...sample, coverage: "complete" });
   expect(t.frame()).toMatch(/105\s+total/);
   expect(t.frame()).not.toContain("partial");
-  t.dashboard.setMeasurement({
+  const partial = {
     ...sample,
     coverage: "partial",
     missingThreadCount: 1,
-  });
-  expect(t.frame()).toContain("(partial)");
+  } as const;
+  t.stream.columns = 40;
+  t.stream.rows = 8;
+  t.dashboard.setMeasurement(partial);
+  expect(t.frame()).toMatch(/TOKENS\s+\(partial\) 100/);
+  expect(t.frame()).toContain("Full readings in details");
+  t.stream.rows = 12;
+  t.dashboard.setMeasurement(partial);
+  expect(t.frame()).toMatch(/COST\s+\(partial\) \$/);
   t.dashboard.setMeasurement({
     ...sample,
     coverage: "unavailable",
@@ -671,6 +679,40 @@ function components(names: string[]): ComponentReceipt[] {
     outputDir: "/synthetic/results/" + index,
   }));
 }
+
+test("component costs distinguish unpriced usage from pending and priced scans", () => {
+  using t = terminal({ presentation: "components", showCost: true }, 110, 20);
+  const receipts = components(["API", "Web"]);
+  t.dashboard.setComponents(receipts);
+  expect(t.frame()).toContain("waiting for usage");
+
+  const measurement = measurementFromUsage(
+    { input_tokens: 100, output_tokens: 1 },
+    "unpriced-model",
+  );
+  for (const receipt of receipts)
+    t.dashboard.updateComponent({ ...receipt, status: "started", measurement });
+  expect(t.frame()).toMatch(/COST\s+unavailable/);
+  expect(t.frame()).not.toContain("waiting for usage");
+
+  for (const [index, receipt] of receipts.entries()) {
+    t.dashboard.recordComponentEvent({
+      componentId: receipt.id,
+      type: "cost",
+      value: fakeCost(),
+    });
+    expect(t.frame()).toMatch(/COST\s+(?:at least )?\$/);
+    expect(t.frame().includes("(partial)")).toBe(index === 0);
+  }
+});
+
+test("a failed component without a measurement stops waiting for usage", () => {
+  using t = terminal({ presentation: "components", showCost: true });
+  const receipts = components(["API"]);
+  t.dashboard.setComponents(receipts);
+  t.dashboard.updateComponent({ ...receipts[0]!, status: "failed" });
+  expect(t.frame()).toMatch(/COST\s+unavailable/);
+});
 
 test("concurrent components combine costs but isolate activity, session details and account usage", () => {
   using t = terminal({ presentation: "components", showCost: true }, 110, 20);
