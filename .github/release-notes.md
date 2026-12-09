@@ -198,6 +198,16 @@
 - explain missing token prices when rejecting a scan cost limit ([#3037](https://github.com/openai/codex-security/pull/3037))
 - retry progress reads after a synchronous failure ([#3162](https://github.com/openai/codex-security/pull/3162))
 - stop export helpers when the output stream fails ([#3069](https://github.com/openai/codex-security/pull/3069))
+- select the most recently started scan for logs ([#3095](https://github.com/openai/codex-security/pull/3095))
+- distinguish unreadable reviewed notes from missing notes ([#3184](https://github.com/openai/codex-security/pull/3184))
+- stop Bun when a running SDK test shard is cancelled ([#3185](https://github.com/openai/codex-security/pull/3185))
+- restore focus around component inspection ([#3188](https://github.com/openai/codex-security/pull/3188))
+- complete values attached to long options ([#3189](https://github.com/openai/codex-security/pull/3189))
+- preserve the previous hosted bundle when compression fails ([#3190](https://github.com/openai/codex-security/pull/3190))
+- include workflow examples in Dependabot updates ([#3168](https://github.com/openai/codex-security/pull/3168))
+- audit the mutation test lockfile ([#3382](https://github.com/openai/codex-security/pull/3382))
+- audit the fresh npm consumer before loading the SDK ([#3380](https://github.com/openai/codex-security/pull/3380))
+- use the same provenance action for Debian and Wolfi ([#3381](https://github.com/openai/codex-security/pull/3381))
 
 </details>
 
