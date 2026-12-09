@@ -177,6 +177,24 @@ export function summarizeDelivery(pairs: DeliveryPair[], deadlineMs: number) {
         ([repo, group]) => [repo, summarize(group)] as const,
       ),
     ),
+    criticalMisses: scores.flatMap(({ pair, baseline, candidate }) =>
+      pair.known.flatMap(({ issueId, severity }) => {
+        if (severity !== "critical") return [];
+        const baselineMissed = !baseline.delivered.has(issueId);
+        const candidateMissed = !candidate.delivered.has(issueId);
+        if (!baselineMissed && !candidateMissed) return [];
+        return [
+          {
+            repository: pair.repository,
+            revision: pair.revision,
+            pairId: pair.pairId,
+            issueId,
+            baselineMissed,
+            candidateMissed,
+          },
+        ];
+      }),
+    ),
     losses: scores.flatMap(({ pair, baseline, candidate }) =>
       pair.known
         .filter(

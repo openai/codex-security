@@ -189,6 +189,10 @@ JS
   scheduled start. Use null completion for failures or unfinished work. Include
   a cost per attempt, including retries. Use null for unknown amounts. To
   compare at fixed prices, score again with repriced costs for the same attempts.
+- `criticalMisses` lists known critical cases that either arm missed by the
+  deadline. Each entry identifies the pair, the issue and which arms missed it.
+  Check `candidateMissed` even when `losses` is empty. The latter counts only
+  cases the baseline delivered and the candidate missed.
 - Give duplicate reports the same adjudicated issue ID across both arms. Use
   a known ID only for a verified match to that case. Use separate IDs for new
   confirmations and false positives. Record minutes spent on each report.
