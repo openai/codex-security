@@ -53,6 +53,7 @@ import {
   createProfileCodex,
   createProviderProfile,
   preflightReadOnlyProfileCodex,
+  type ProviderProfile,
   providerPreflightCommand,
   workspacePolicyConfig,
 } from "./provider-profile.js";
@@ -103,6 +104,8 @@ interface SavedComparisonContext {
 }
 
 export interface ScanMatchingBatch {
+  supportsBatchSave?: boolean;
+  saveIfMissing?: boolean;
   afterScanId: string;
   afterFindings?: readonly Finding[];
   beforeScans: ({
@@ -152,7 +155,13 @@ export function resolveMatchingBatch(
     ...(ids.length ? { crossModeOccurrenceIds: ids } : {}),
     ...(knownFindingGroups === undefined ? {} : { knownFindingGroups }),
   };
-  return { beforeScans, afterScanId, input };
+  return {
+    beforeScans,
+    afterScanId,
+    input,
+    supportsBatchSave: batch.supportsBatchSave,
+    saveIfMissing: batch.saveIfMissing,
+  };
 }
 
 export interface ScanComparisonProgress {
@@ -204,7 +213,7 @@ export interface ReadOnlyCodexOptions {
   cyberAccessProgram?: CyberAccessProgram;
   config?: CodexSecurityConfig;
   /** @internal Private native profile owned by the calling scan. */
-  nativeProfile?: { name: string; path: string };
+  nativeProfile?: Omit<ProviderProfile, "cleanup">;
   /** @internal */
   codex?: ReadOnlyCodex;
   environment?: NodeJS.ProcessEnv;
@@ -706,12 +715,14 @@ export async function withReadOnlyCodex<T>(
       ? await createProviderProfile(
           configuredCodexHome(environment),
           providerSettings,
+          { environment },
         )
       : undefined;
   const profile = options.nativeProfile ?? ownProfile;
   try {
     let requestedPermissionProfile: string | undefined;
     if (profile !== undefined) {
+      configOverrides.push(...(profile.configOverrides ?? []));
       delete threadOptions.sandboxMode;
       const permissions = await preflightReadOnlyProfileCodex(
         {
@@ -750,6 +761,11 @@ export async function withReadOnlyCodex<T>(
         ...environment,
       };
     }
+    if (profile?.environment)
+      codexOptions.env = {
+        ...(codexOptions.env ?? environment),
+        ...profile.environment,
+      };
     if (
       turnOptions.cyberAccessProgram === undefined &&
       openAI &&
@@ -1036,21 +1052,37 @@ export function comparisonsForScans(
 }
 
 export async function saveMatchingBatch(
-  { beforeScans, afterScanId }: ReturnType<typeof resolveMatchingBatch>,
+  {
+    beforeScans,
+    afterScanId,
+    supportsBatchSave,
+    saveIfMissing,
+  }: ReturnType<typeof resolveMatchingBatch>,
   comparison: ScanComparisonResult,
   options: Pick<CompletedScanMatchingOptions, "workbench" | "signal">,
 ) {
   const projections = comparisonsForScans(comparison, beforeScans);
-  for (const [index, { scanId }] of beforeScans.entries()) {
+  async function save(scanId: string, payload: unknown) {
     options.signal?.throwIfAborted();
     await options.workbench(
       workbenchArgs("save-scan-comparison", {
         beforeScanId: scanId,
         afterScanId,
         matchesJsonStdin: true,
+        saveIfMissing,
       }),
-      JSON.stringify(projections[index]!),
+      JSON.stringify(payload),
     );
+  }
+  if (supportsBatchSave && beforeScans.length > 1) {
+    await save(beforeScans[0]!.scanId, {
+      comparisons: Object.fromEntries(
+        beforeScans.map(({ scanId }, index) => [scanId, projections[index]!]),
+      ),
+    });
+  } else {
+    for (const [index, { scanId }] of beforeScans.entries())
+      await save(scanId, projections[index]!);
   }
   return projections;
 }

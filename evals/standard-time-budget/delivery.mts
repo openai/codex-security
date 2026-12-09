@@ -29,7 +29,8 @@ function measurement(value: number) {
 }
 
 function identifier(value: string) {
-  if (!value.trim()) throw new Error("Expected a nonempty identifier");
+  if (!value || value !== value.trim())
+    throw new Error("Expected a nonempty, trimmed identifier");
   return value;
 }
 
@@ -89,46 +90,28 @@ function scorePair(pair: DeliveryPair, deadlineMs: number) {
 type Score = ReturnType<typeof scorePair>;
 
 function meanWait(
-  scores: Score[],
+  groups: Score[][],
   key: "baseline" | "candidate",
   deadlineMs: number,
 ) {
   let first = 0;
   let completion = 0;
-  for (const score of scores) {
-    first += score[key].firstMs ?? deadlineMs;
-    completion += Math.min(
-      score.pair[key].completedMs ?? deadlineMs,
-      deadlineMs,
-    );
-  }
-  return {
-    meanWaitForFirstConfirmedMs: first / scores.length,
-    meanWaitForCompletionMs: completion / scores.length,
-  };
-}
-
-function equalRevisionWait(scores: Score[], deadlineMs: number) {
-  const groups = Map.groupBy(scores, ({ pair }) =>
-    JSON.stringify([pair.repository, pair.revision]),
-  );
-  function average(key: "baseline" | "candidate") {
-    let first = 0;
-    let completion = 0;
-    for (const group of groups.values()) {
-      const wait = meanWait(group, key, deadlineMs);
-      first += wait.meanWaitForFirstConfirmedMs;
-      completion += wait.meanWaitForCompletionMs;
+  for (const group of groups) {
+    let firstWait = 0;
+    let completionWait = 0;
+    for (const score of group) {
+      firstWait += score[key].firstMs ?? deadlineMs;
+      completionWait += Math.min(
+        score.pair[key].completedMs ?? deadlineMs,
+        deadlineMs,
+      );
     }
-    return {
-      meanWaitForFirstConfirmedMs: first / groups.size,
-      meanWaitForCompletionMs: completion / groups.size,
-    };
+    first += firstWait / group.length;
+    completion += completionWait / group.length;
   }
   return {
-    revisions: groups.size,
-    baseline: average("baseline"),
-    candidate: average("candidate"),
+    meanWaitForFirstConfirmedMs: first / groups.length,
+    meanWaitForCompletionMs: completion / groups.length,
   };
 }
 
@@ -191,7 +174,7 @@ function summarizeArm(
     meanFirstConfirmedMs: ratio(firstMs, withConfirmation),
     completed,
     meanCompletionMs: ratio(completionMs, completed),
-    ...meanWait(scores, key, deadlineMs),
+    ...meanWait([scores], key, deadlineMs),
     reviewMinutes,
     attempts,
     knownCostUsd,
@@ -217,8 +200,17 @@ export function summarizeDelivery(pairs: DeliveryPair[], deadlineMs: number) {
     baseline: summarizeArm(group, "baseline", deadlineMs),
     candidate: summarizeArm(group, "candidate", deadlineMs),
   });
+  const groups = Array.from(
+    Map.groupBy(scores, ({ pair }) =>
+      JSON.stringify([pair.repository, pair.revision]),
+    ).values(),
+  );
   return {
-    equalRevisionWait: equalRevisionWait(scores, deadlineMs),
+    equalRevisionWait: {
+      revisions: groups.length,
+      baseline: meanWait(groups, "baseline", deadlineMs),
+      candidate: meanWait(groups, "candidate", deadlineMs),
+    },
     deadlineMs,
     ...summarize(scores),
     byRepository: Object.fromEntries(

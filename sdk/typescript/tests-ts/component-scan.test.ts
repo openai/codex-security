@@ -295,6 +295,37 @@ function uncertain(
   };
 }
 
+test("keeps partial component costs out of receipt totals", async () => {
+  const paths = await fixture();
+  const cost = fakeResult([], "complete", measurement.usage).cost!;
+  const partial = { ...measurement, cost };
+  const complete = {
+    ...partial,
+    coverage: "complete" as const,
+    missingThreadCount: 0,
+  };
+  const summary = await scan(paths, {
+    createSecurity: client(async (repository, options) => {
+      options.onMeasurement?.(complete);
+      const path = scope(repository, options);
+      if (path !== "shared") options.onMeasurement?.(partial);
+      if (path === "apps/web") throw new Error("Synthetic component failure");
+      return new ScanResult({
+        ...(await completed(repository, options, [])),
+        recordedCost: cost,
+      });
+    }),
+  });
+  const saved = await json(summary.summaryPath!);
+  expect(saved.components).toMatchObject([
+    { status: "completed", measurement: partial },
+    { status: "failed", measurement: partial },
+    { status: "completed", measurement: complete, cost },
+  ]);
+  expect(saved.components[0].cost).toBeUndefined();
+  expect(saved.components[1].cost).toBeUndefined();
+});
+
 test("retains component models and failed usage without a scan event observer", async () => {
   const paths = await fixture();
   git(paths.repository, "init", "-q");
@@ -674,6 +705,15 @@ test("forwards scan events with their component identity without letting observe
   }
 });
 
+const progressCost = {
+  model: "gpt-5.6",
+  inputTokens: 100,
+  cachedInputTokens: 10,
+  cacheWriteInputTokens: 0,
+  outputTokens: 20,
+  estimatedUsd: 0.00123,
+};
+
 test.each([
   ["dashboard", []],
   ["dashboard", ["--show-cost"]],
@@ -732,15 +772,7 @@ test.each([
             filesCompleted: 2,
             filesTotal: 2,
           });
-          if (presentation !== "unpriced")
-            options.onCost?.({
-              model: "gpt-5.6",
-              inputTokens: 100,
-              cachedInputTokens: 10,
-              cacheWriteInputTokens: 0,
-              outputTokens: 20,
-              estimatedUsd: 0.00123,
-            });
+          if (presentation !== "unpriced") options.onCost?.(progressCost);
           options.onUsage?.({
             ...measurement.usage,
             cache_write_input_tokens_reported: true,
@@ -780,6 +812,56 @@ test.each([
       );
       expect(stderr).toMatch(/apps\/api \| .*07:08:09 UTC/u);
       expect(stderr).toContain("apps/api completed");
+    }
+  },
+);
+
+test.each([false, true])(
+  "headless component usage follows measurement coverage (show cost: %s)",
+  async (showCost) => {
+    const paths = await fixture();
+    const { code, stdout, stderr } = await cli(
+      paths,
+      [
+        "--component",
+        "apps/api",
+        "--headless",
+        ...(showCost ? ["--show-cost"] : []),
+      ],
+      {
+        createSecurity: client(async (repository, options) => {
+          options.onMeasurement?.({ ...measurement, cost: progressCost });
+          options.onMeasurement?.({
+            ...measurement,
+            coverage: "unavailable",
+            usage: null,
+          });
+          options.onMeasurement?.({
+            ...measurement,
+            coverage: "complete",
+            missingThreadCount: 0,
+            cost: progressCost,
+          });
+          options.onUsage?.(measurement.usage);
+          options.onCost?.(progressCost);
+          return completed(repository, options);
+        }),
+      },
+    );
+    expect(code).toBe(0);
+    expect(JSON.parse(stdout)).toMatchObject({ completed: 1 });
+    const readings = stderr
+      .split("\n")
+      .filter((line) => line.includes("apps/api | Tokens:"));
+    expect(readings).toHaveLength(3);
+    expect(readings[0]).toContain("120 total (partial)");
+    expect(readings[1]).toContain("Tokens: unavailable");
+    expect(readings[2]).toContain("120 total");
+    expect(readings[2]).not.toContain("partial");
+    expect(stderr.match(/Cost: /g) ?? []).toHaveLength(showCost ? 3 : 0);
+    if (showCost) {
+      expect(stderr).toMatch(/Cost: \$0\.00123.*\(partial\)/u);
+      expect(stderr).toContain("Cost: unavailable");
     }
   },
 );
@@ -902,7 +984,7 @@ test("merges confirmed root causes with complete evidence and the highest severi
   ]);
   expect(summary.deduplication).toEqual({
     status: "completed",
-    confirmedGroups: 3,
+    confirmedGroups: 2,
     uncertainPairs: 0,
   });
   const saved = await json(summary.findingsPath!);
@@ -915,6 +997,7 @@ test("merges confirmed root causes with complete evidence and the highest severi
     severity: { level: "critical" },
   });
   expect(saved.deduplication.matches).toHaveLength(3);
+  expect(saved.deduplication.confirmedGroups).toBe(2);
   expect(saved.deduplication.uncertain).toEqual([]);
   expect(
     (await json(join(paths.outputDir, "component-1", "findings.json")))
@@ -963,6 +1046,33 @@ test("keeps related and uncertain findings separate even when fingerprints agree
     uncertain: [maybe],
     related: [related],
   });
+});
+
+test("filters only related pairs joined by a later component", async () => {
+  const paths = await fixture();
+  const batches = [
+    [finding("a")],
+    [finding("b"), finding("c")],
+    [finding("d")],
+  ];
+  const separate = uncertain("a", "c");
+  const summary = await scan(paths, {
+    createSecurity: client(async (repository, options) =>
+      completed(repository, options, batches.shift()),
+    ),
+    matchFindings: matcher(({ after }) =>
+      after.length === 2
+        ? {
+            matches: [],
+            uncertain: [],
+            related: [uncertain("a", "b"), separate],
+          }
+        : { matches: [match(["a", "b"], ["d"])], uncertain: [] },
+    ),
+  });
+  const saved = await json(summary.findingsPath!);
+  expect(groups(saved)).toEqual([["a", "b", "d"], ["c"]]);
+  expect(saved.deduplication.related).toEqual([separate]);
 });
 
 test.each([0, 1])(
