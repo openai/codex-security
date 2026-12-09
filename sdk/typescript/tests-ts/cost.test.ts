@@ -1824,6 +1824,56 @@ describe("live scan cost tracking", () => {
     },
   );
 
+  test.each([
+    [10, null, 10],
+    [null, 20, 0],
+    [null, 110, 10],
+  ] as const)(
+    "counts only attributable cache writes across a fork (%p to %p, %p known)",
+    async (before, after, expected) => {
+      const home = await codexHome();
+      const inherited = {
+        ...basicUsage(100, 10),
+        ...(before !== null && { cache_write_input_tokens: before }),
+      };
+      await writeSession(home, scanThreadId, inherited);
+      await writeRollout(home, "worker", [
+        {
+          type: "session_meta",
+          payload: {
+            id: "worker",
+            timestamp: "2026-07-26T12:02:00.250Z",
+            ...parentMetadata(scanThreadId, "source"),
+          },
+        },
+        { type: "session_meta", payload: { id: scanThreadId, source: "exec" } },
+        legacyUsageRecord(inherited),
+        {
+          type: "event_msg",
+          payload: { type: "task_started", started_at: 1_785_067_320 },
+        },
+        legacyUsageRecord({
+          ...basicUsage(140, 18),
+          ...(after !== null && { cache_write_input_tokens: after }),
+        }),
+      ]);
+      const tracker = new ScanCostTracker({
+        codexHome: home,
+        model: "gpt-5.6-terra",
+      });
+      tracker.start(scanThreadId);
+      const snapshot = await tracker.stop();
+      expect(snapshot.usage).toMatchObject({
+        input_tokens: 140,
+        output_tokens: 18,
+        total_tokens: 158,
+        cache_write_input_tokens: expected,
+        cache_write_input_tokens_reported: false,
+      });
+      expect(snapshot.cost?.cacheWriteInputTokensReported).toBe(false);
+    },
+  );
+
   test("reports the worker's commands and adds only its own spend after a fork", async () => {
     const home = await codexHome();
     const command =
