@@ -2580,9 +2580,8 @@ def _sarif_result(
         "occurrenceId": finding["occurrenceId"],
         "severity": finding["severity"]["level"],
     }
-    extensions = finding.get("extensions")
-    candidate_id = extensions.get("candidateId") if isinstance(extensions, dict) else None
-    if isinstance(candidate_id, str) and candidate_id:
+    explicit = report_projection.explicit_candidate_id_values(finding)
+    if candidate_id := next(filter(_has_identity_text, explicit), None):
         properties["candidateId"] = candidate_id
     partial_fingerprints = {
         "codexSecurity/v1": finding["fingerprints"]["primary"],
