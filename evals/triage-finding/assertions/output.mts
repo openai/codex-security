@@ -35,6 +35,27 @@ export function hasTriageJson(text: string) {
       // Ignore quoted prose that is not a JSON field.
     }
   }
+  for (const { start, end } of objectSpans(text)) {
+    try {
+      const result = JSON.parse(text.slice(start, end));
+      if (
+        !("schema_version" in result) &&
+        Array.isArray(result.findings) &&
+        (result.findings.length === 0 ||
+          result.findings.some(
+            (finding: { message?: unknown } | null) =>
+              typeof finding?.message !== "string",
+          ))
+      )
+        return true;
+    } catch {
+      // Keep prose and incomplete JSON out of the findings-envelope check.
+    }
+  }
+  return false;
+}
+
+function* objectSpans(text: string) {
   let depth = 0;
   let start = 0;
   for (const match of text.matchAll(
@@ -43,24 +64,9 @@ export function hasTriageJson(text: string) {
     if (match[0] === "{") {
       if (depth++ === 0) start = match.index;
     } else if (match[0] === "}" && depth > 0 && --depth === 0) {
-      try {
-        const result = JSON.parse(text.slice(start, match.index + 1));
-        if (
-          !("schema_version" in result) &&
-          Array.isArray(result.findings) &&
-          (result.findings.length === 0 ||
-            result.findings.some(
-              (finding: { message?: unknown } | null) =>
-                typeof finding?.message !== "string",
-            ))
-        )
-          return true;
-      } catch {
-        // Keep prose and incomplete JSON out of the findings-envelope check.
-      }
+      yield { start, end: match.index + 1 };
     }
   }
-  return false;
 }
 
 export function parseExpected(
@@ -84,11 +90,17 @@ function parseTriageJson(candidate: string) {
 }
 
 function hasStandaloneResult(text: string) {
-  if (parseTriageJson(text)) return true;
-  // A heading may separate a single-line JSON answer from the next fence.
-  return text
-    .split("\n")
-    .some((line) => line.trimStart().startsWith("{") && parseTriageJson(line));
+  for (const { start, end } of objectSpans(text)) {
+    const lineStart = text.lastIndexOf("\n", start - 1) + 1;
+    const lineEnd = text.indexOf("\n", end);
+    if (
+      !text.slice(lineStart, start).trim() &&
+      !text.slice(end, lineEnd < 0 ? undefined : lineEnd).trim() &&
+      parseTriageJson(text.slice(start, end))
+    )
+      return true;
+  }
+  return false;
 }
 
 export function extractTriageResult(

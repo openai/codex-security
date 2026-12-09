@@ -24,6 +24,8 @@ test("SastBench accepts plain JSON or complete line-delimited blocks after malfo
   for (const output of [
     json,
     fenced.replaceAll("\n", "\r\n"),
+    "Example: " + json + "\n" + fenced,
+    fenced + "\n" + json + " (example)",
     "```typescript\n{}\n```\n" + fenced.replace("```json", "```"),
     truncated + "\n```\n" + fenced,
   ])
@@ -50,6 +52,7 @@ test("opposite verdict blocks earn no decision in either order", () => {
     },
   });
   const closed = fenced.replace(json, dismissal);
+  const multiline = JSON.stringify(JSON.parse(dismissal), null, 2);
   assert.equal(verdict(closed), "not_actionable");
   for (const output of [
     fenced + "\n" + closed,
@@ -58,7 +61,9 @@ test("opposite verdict blocks earn no decision in either order", () => {
     fenced + "\n" + dismissal,
     json + "\n" + closed,
     closed + "\n" + json,
-    fenced + "\n" + JSON.stringify(JSON.parse(dismissal), null, 2),
+    fenced + "\n" + multiline,
+    multiline + "\n" + fenced,
+    fenced + "\nSummary\n" + multiline,
   ]) {
     assert.throws(() => verdict(output), /multiple result blocks/);
     const row = afterEach({
