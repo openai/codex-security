@@ -49,6 +49,12 @@ test("a benchmark row requires exactly one matching scanner finding and a suppor
 });
 
 test("the assertion and counters require the selected verdict to match the schema", () => {
+  const claim = (fields: Record<string, unknown>) =>
+    answer({
+      ...finding,
+      normalized_input: { ...finding.normalized_input, ...fields },
+    });
+  assert.equal(verdict(claim({ claimed_source: "unknown" })), "confirmed");
   const vars = { case_id: id };
   const test = {
     metadata: { ground_truth: "true_positive", sample_weight: 2.5 },
@@ -58,6 +64,14 @@ test("the assertion and counters require the selected verdict to match the schem
     answer({ ...finding, evidence: [42] }),
     answer({ ...finding, boundary_assessment: {} }),
     answer({ ...finding, proof_gaps: undefined }),
+    claim({ vulnerable_component: " " }),
+    claim({ claimed_source: "\t" }),
+    claim({ claimed_sink: "\n" }),
+    claim({ claimed_control: " " }),
+    claim({ affected_version_or_path: "\u00a0" }),
+    claim({ impact: " " }),
+    claim({ preconditions: ["Signed in", " "] }),
+    claim({ references: ["example.ts", ""] }),
     "```json\n" + answer({ ...finding, evidence: null }) + "\n```\n" + fenced,
   ]) {
     assert.match(grade(output, { vars, test }).reason, /Invalid triage result/);
@@ -88,25 +102,4 @@ test("a truncated answer records a weighted parse error and preserves the origin
   assert.match(row.metadata.sastbench.error!, /parseable triage-finding/);
   assert.equal(row.namedScores.invalid_output, 2.5);
   assert.equal(row.namedScores.strict_fn, 2.5);
-});
-
-test("normalized claims distinguish unknown values from blank text", () => {
-  const claim = (fields: Record<string, unknown>) =>
-    answer({
-      ...finding,
-      normalized_input: { ...finding.normalized_input, ...fields },
-    });
-  assert.equal(verdict(claim({ claimed_source: "unknown" })), "confirmed");
-  for (const fields of [
-    { vulnerable_component: " " },
-    { claimed_source: "\t" },
-    { claimed_sink: "\n" },
-    { claimed_control: " " },
-    { affected_version_or_path: "\u00a0" },
-    { impact: " " },
-    { preconditions: ["Signed in", " "] },
-    { references: ["example.ts", ""] },
-  ]) {
-    assert.throws(() => verdict(claim(fields)), /normalized_input/);
-  }
 });
