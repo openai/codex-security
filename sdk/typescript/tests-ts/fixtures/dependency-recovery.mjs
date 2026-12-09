@@ -111,7 +111,11 @@ for await (const raw of createInterface({ input: process.stdin })) {
           params: {
             threadId: "original-thread",
             tokenUsage: {
-              total: { inputTokens: turn * 4, outputTokens: turn },
+              total: {
+                inputTokens: turn * 4,
+                outputTokens: turn,
+                ...(turn === 2 ? { cacheWriteInputTokens: 1 } : {}),
+              },
             },
           },
         });

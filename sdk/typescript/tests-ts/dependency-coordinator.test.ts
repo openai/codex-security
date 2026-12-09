@@ -286,6 +286,7 @@ test("coordinator recovery keeps token deltas when cumulative cache writes disap
   update(12, 3);
   // At most seven of the eight writes could precede this update.
   update(15, 4, 8);
+  update(15, 4, 5);
   update(16, 5, 8);
   session.close();
 
