@@ -3894,6 +3894,9 @@ export class CodexSecurity {
                   skipGitRepoCheck: true,
                   approvalPolicy,
                 });
+                validationThreadId = validationThread.id ?? undefined;
+                if (validationThreadId !== undefined)
+                  tracker.recordUsage(null, validationThreadId);
                 const turn = await readCodexTurn({
                   thread: validationThread,
                   events: (
