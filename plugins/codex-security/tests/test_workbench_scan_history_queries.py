@@ -192,6 +192,25 @@ def test_comparison_migration_preserves_indexed_relations_in_both_directions(
             assert any(f"{key}=?" in step and "AUTOMATIC" not in step for step in plan), plan
 
 
+def test_legacy_comparison_skips_git_when_a_checkout_is_missing(
+    workbench_api, workbench_db, tmp_path, monkeypatch
+):
+    history = workbench_api["scan_history"]
+    missing = tmp_path / "missing"
+    for scan, path in (("first", missing), ("second", missing), ("third", tmp_path)):
+        add_scan(workbench_db, scan, path)
+    first, second, third = workbench_db.execute("SELECT * FROM scans ORDER BY id")
+
+    def unexpected(*args):
+        pytest.fail("A missing checkout cannot supply a Git identity.")
+
+    monkeypatch.setattr(history, "same_repository_worktree", unexpected)
+    monkeypatch.setattr(history, "repository_relative_path", unexpected)
+    assert history._same_repository(workbench_db, first, second)
+    assert not history._same_repository(workbench_db, first, third)
+    assert not history._same_repository(workbench_db, third, first)
+
+
 def test_invalid_comparison_preserves_saved_groups_and_related_pairs(
     workbench_db, workbench_api, tmp_path
 ):
