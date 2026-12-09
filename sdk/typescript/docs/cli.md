@@ -1178,6 +1178,33 @@ Use `auto: true`, `planOnly: true`, and `scanOptions.auth` for the corresponding
 planning and authentication choices. Custom `createSecurity` clients receive
 absolute targets; saved plans and component receipts retain relative paths.
 
+#### Resume skipped component matching
+
+When `summary.json` reports `deduplication.status` as `skipped`, the group
+count can include the same vulnerability in several components. To combine
+matches without scanning again, pass the combined `findings.json` to the SDK.
+This makes separate model calls **outside the original budget**. Supply the
+original checkout and reapply any authentication or model settings.
+
+```ts
+import { readFile } from "node:fs/promises";
+import { resumeComponentMatching } from "@openai/codex-security";
+
+const saved = JSON.parse(await readFile("results/findings.json", "utf8"));
+const result = await resumeComponentMatching(saved, { repository: "./repo" });
+console.log(
+  result.findings.length,
+  "groups",
+  result.uncertain.length,
+  "uncertain pairs",
+);
+```
+
+Each group retains its sources and the highest severity. Uncertain pairs
+stay separate. The SDK returns results in memory and leaves the original
+files unchanged. If matching fails, retry with the original document.
+A retry repeats matching calls and can incur additional charges.
+
 ### Choose a severity rubric
 
 Standalone Standard and Deep scans grade findings with the bundled rubric by
