@@ -356,6 +356,8 @@ interface StreamedProgressItem {
 type ModelUsage = Map<string | null, ScanTokenUsage>;
 
 interface TurnUsage {
+  firstCounter?: number;
+  receiptCounter?: number;
   model?: string | null;
   receipts: ModelUsage;
   counters: ModelUsage;
@@ -4008,7 +4010,21 @@ function reconcileTurnUsage(session: SessionUsage): ScanTokenUsage {
   session.modelUsage.clear();
   let total: ScanTokenUsage | null = null;
   let unmatched: ScanTokenUsage | null = null;
-  for (const turn of session.turnUsage.values()) {
+  let priorReceipt = 0;
+  let restored: ScanTokenUsage | null = null;
+  for (const [id, turn] of session.turnUsage) {
+    // A late receipt can prove that the next turn had already restarted its counter.
+    if (turn.firstCounter !== undefined && turn.firstCounter < priorReceipt) {
+      unmatched = null;
+      if (!turn.receipts.size) session.regressedTurns.add(id);
+      if (
+        total &&
+        total.total_tokens > (session.priorCounterEpochs?.total_tokens ?? 0)
+      )
+        restored = session.priorCounterEpochs = total;
+    }
+    priorReceipt =
+      turn.firstCounter === undefined ? (turn.receiptCounter ?? 0) : 0;
     if (turn.receipts.size && turn.beforeReset) unmatched = null;
     for (const [model, receipt] of turn.receipts) {
       addModelUsage(session.modelUsage, model, receipt);
@@ -4018,6 +4034,7 @@ function reconcileTurnUsage(session: SessionUsage): ScanTokenUsage {
     for (const parts of [turn.beforeReset, turn.counters]) {
       if (!parts) continue;
       for (const [model, delta] of parts) {
+        if (restored) restored = addTokenUsage(restored, delta);
         if (!turn.receipts.size) {
           const extra = unmatched
             ? tokenUsageRemainder(delta, unmatched)
@@ -4035,6 +4052,11 @@ function reconcileTurnUsage(session: SessionUsage): ScanTokenUsage {
       if (!turn.receipts.size && parts === turn.beforeReset) unmatched = null;
     }
   }
+  if (
+    restored &&
+    restored.total_tokens > (session.counterUsage?.total_tokens ?? 0)
+  )
+    session.counterUsage = restored;
   return total!;
 }
 
@@ -4207,6 +4229,11 @@ function readSessionEvent(
     session.regressedTurns.delete(turnId);
     if (!responseUsageObserved && turnId === null) session.turnUsage.clear();
     const turn = usageForTurn(session, turnId);
+    if (cumulative)
+      turn.receiptCounter = Math.max(
+        turn.receiptCounter ?? 0,
+        cumulative.total_tokens,
+      );
     const model = modelForTurn(session, turnId, payload["model"]);
     const reconcile =
       !responseUsageObserved ||
@@ -4462,6 +4489,8 @@ function readSessionEvent(
     if (attribution && at !== null && at < Date.parse(attribution.startedAt))
       session.responseBaseline = usage.total_tokens;
     if (!attributable) return;
+    if (turnId !== null)
+      usageForTurn(session, turnId).firstCounter ??= usage.total_tokens;
     if (delta !== null) {
       const model =
         !hadPreviousUsage && responseUsageObserved ? null : session.model;

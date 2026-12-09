@@ -1307,6 +1307,8 @@ class _TurnUsage:
         self.ambiguous_cache = False
         self.ambiguous_model = False
         self.counter_regressed = False
+        self.receipt_counter: dict[str, int] | None = None
+        self.initial_counter: tuple[int, str | None] | None = None
 
 
 def _read_rollout_usage_with_extent(
@@ -1327,7 +1329,6 @@ def _read_rollout_usage_with_extent(
     warnings = result.warnings
     previous = _empty_token_usage()
     previous_counter_turn: str | None = None
-    receipt_counter = None
     boundary_turn = None
     after_compaction = False
     previous_cache_writes_reported = True
@@ -1532,8 +1533,7 @@ def _read_rollout_usage_with_extent(
                     break
                 if next_turn_id != current_turn_id:
                     boundary_turn = current_turn_id
-                    advance_counter(receipt_counter)
-                    receipt_counter = None
+                    advance_counter(turn.receipt_counter)
                 current_turn_id = next_turn_id if isinstance(next_turn_id, str) else None
                 turn = turns.setdefault(current_turn_id, _TurnUsage())
                 turn.model = current_model
@@ -1686,9 +1686,8 @@ def _read_rollout_usage_with_extent(
                 if not isinstance(model, str):
                     model = None
                 if cumulative is not None:
-                    if receipt_turn_id == current_turn_id:
-                        receipt_counter = cumulative
-                    elif receipt_turn_id == boundary_turn:
+                    receipt_turn.receipt_counter = cumulative
+                    if receipt_turn_id != current_turn_id and receipt_turn_id == boundary_turn:
                         advance_counter(cumulative)
                 _add_token_usage(receipt_turn.total, usage)
                 _add_token_usage(receipt_turn.models.setdefault(model, _empty_token_usage()), usage)
@@ -1773,10 +1772,12 @@ def _read_rollout_usage_with_extent(
                 or previous.get("cacheWriteInputTokensReported") is False
             ):
                 delta["cacheWriteInputTokensReported"] = False
+            if in_window and boundary_turn is not None and not previous["totalTokens"]:
+                turn.initial_counter = snapshot["totalTokens"], current_model
             previous = baseline
             boundary_turn = None
             if reset:
-                receipt_counter = None
+                turn.receipt_counter = None
             previous_counter_turn = current_turn_id
             if reset and turn.exact_at_reconnect is not None:
                 # The previous turn total covers only work before the reconnect.
@@ -1864,7 +1865,25 @@ def _read_rollout_usage_with_extent(
                 _add_token_usage(turn.total, delta)
                 _add_token_usage(turn.models.setdefault(current_model, _empty_token_usage()), delta)
 
+    prior = None
     for turn in turns.values():
+        # A late receipt can establish the missing baseline of the first legacy counter.
+        if prior and turn.initial_counter:
+            count, model = turn.initial_counter
+            if count < prior["totalTokens"]:
+                turn.counter_regressed = True
+            elif not turn.has_receipts:
+                for part in (turn.counters, turn.total, turn.models[model]):
+                    for key in TOKEN_FIELDS.values():
+                        part[key] = max(0, part[key] - prior[key])
+                    part["totalTokens"] = part["inputTokens"] + part["outputTokens"]
+                    if _uncached_input(part) < 0:
+                        warnings.add("token_breakdown_unavailable")
+                        part["cachedInputTokens"] = part["cacheWriteInputTokens"] = 0
+                    part["reasoningOutputTokens"] = min(
+                        part["reasoningOutputTokens"], part["outputTokens"]
+                    )
+        prior = turn.receipt_counter
         if turn.ambiguous_cache and not turn.has_receipts:
             warnings.add("token_breakdown_unavailable")
         # Turn receipts supersede overlapping legacy counters. Older receipts

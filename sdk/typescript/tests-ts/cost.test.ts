@@ -5556,44 +5556,60 @@ test.each([
   },
 );
 
-for (const late of [false, true])
-  test.each([50, 150])(
-    `counter %d after a receipt-only reconnect (late: ${late})`,
-    async (count) => {
-      const home = await codexHome();
-      const tracker = costTracker(home);
-      const meta = { type: "session_meta", payload: { id: "worker" } };
-      const usage = basicUsage(100, 0);
-      const receipt = {
-        type: "token_usage_record",
-        payload: {
-          turn_id: "a",
-          response_id: "a",
-          usage,
-          thread_token_usage: usage,
-        },
-      };
-      await writeRollout(home, "worker", [
-        meta,
-        {
-          type: "turn_context",
-          payload: { turn_id: "a", model: "gpt-5.6-sol" },
-        },
-        ...(!late ? [receipt] : []),
-        meta,
-        {
-          type: "turn_context",
-          payload: { turn_id: "b", model: "gpt-6-astra" },
-        },
-        ...(late ? [receipt] : []),
-        legacyUsageRecord(basicUsage(count, 0)),
-      ]);
-      tracker.start("worker");
-      const result = await tracker.stop();
-      expect(result.usage).toMatchObject({ input_tokens: 150 });
-      expect(result.cost?.modelCosts).toMatchObject([
-        { model: "gpt-5.6-sol", inputTokens: 100 },
-        { model: "gpt-6-astra", inputTokens: 50 },
-      ]);
-    },
-  );
+for (const attributed of [false, true])
+  for (const index of [1, 3, 4])
+    test.each([50, 150])(
+      `counter %d after a receipt-only reconnect (receipt index ${index}, attributed ${attributed})`,
+      async (count) => {
+        const home = await codexHome();
+        const tracker = costTracker(home);
+        const timestamp = "2026-09-01T00:00:00Z";
+        if (attributed)
+          tracker.setAttributionReader(async () => ({
+            formatVersion: 1,
+            executionThreadIds: ["worker"],
+            owner: { threadId: "worker", turnId: null, startedAt: timestamp },
+            startedAt: timestamp,
+            completedAt: null,
+          }));
+        const meta = { type: "session_meta", payload: { id: "worker" } };
+        const usage = basicUsage(100, 0);
+        const receipt = {
+          type: "token_usage_record",
+          payload: {
+            turn_id: "a",
+            response_id: "a",
+            usage,
+            thread_token_usage: usage,
+          },
+        };
+        const events: object[] = [
+          {
+            type: "turn_context",
+            payload: { turn_id: "a", model: "gpt-5.6-sol" },
+          },
+          meta,
+          {
+            type: "turn_context",
+            payload: { turn_id: "b", model: "gpt-6-astra" },
+          },
+          legacyUsageRecord(basicUsage(count, 0)),
+        ];
+        events.splice(index, 0, receipt);
+        if (index === 4)
+          events.push(legacyUsageRecord(basicUsage(count + 10, 0)));
+        for (const event of events) Object.assign(event, { timestamp });
+        await writeRollout(home, "worker", [meta, ...events]);
+        tracker.start("worker");
+        const result = await tracker.stop();
+        const second = index === 4 ? 60 : 50;
+        expect(result.cost?.coverage).toBe(
+          count === 50 ? "partial" : undefined,
+        );
+        expect(result.usage).toMatchObject({ input_tokens: 100 + second });
+        expect(result.cost?.modelCosts).toMatchObject([
+          { model: "gpt-5.6-sol", inputTokens: 100 },
+          { model: "gpt-6-astra", inputTokens: second },
+        ]);
+      },
+    );
