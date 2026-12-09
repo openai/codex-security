@@ -3701,6 +3701,7 @@ export async function main(
       return await withTerminalErrorsHandled(errorOutput, async () => {
         const controller = new AbortController();
         let cloudRequestStarted = false;
+        let singleCloudScanId: string | undefined;
         const cloudFetch = (
           url: string,
           options: RequestInit,
@@ -4149,6 +4150,7 @@ export async function main(
               }
               return cloudBatch;
             }
+            singleCloudScanId = selectedScans[0]?.scanId;
             const result = await (
               dependencies.publishScanToCloud ?? publishScanToCloud
             )(resolveCliPath(currentDirectory, scanDir), {
@@ -4156,9 +4158,9 @@ export async function main(
               dryRun: options.dryRun,
               signal: controller.signal,
               fetch: cloudFetch,
-              ...(selectedScans[0]?.scanId === undefined
+              ...(singleCloudScanId === undefined
                 ? {}
-                : { expectedScanId: selectedScans[0].scanId }),
+                : { expectedScanId: singleCloudScanId }),
             });
             return { ...result };
           }
@@ -4238,6 +4240,14 @@ export async function main(
           }
           return { ...result };
         } catch (error) {
+          // A retry of "latest" could resolve to a different scan.
+          if (singleCloudScanId !== undefined && cloudRequestStarted) {
+            notify(() =>
+              errorOutput.write(
+                `codex-security: Selected scan: ${diagnosticValue(singleCloudScanId)}\n`,
+              ),
+            );
+          }
           if (!finishCancellation(error)) {
             notify(() =>
               errorOutput.write(`codex-security: ${diagnosticValue(error)}\n`),

@@ -2189,7 +2189,10 @@ failures, returning `2` if any fail. Cancellation returns results so far with
 Save receipts: Cloud does not store them in local history. IDs are Cloud finding
 IDs in request order. Uploads are not retried automatically. A missing receipt
 can still mean the upload succeeded; check Cloud before retrying and do not
-resend a confirmed upload.
+resend a confirmed upload. If a single upload from history fails after the
+request starts, the CLI prints the selected scan ID on stderr. Once you confirm
+the upload was rejected, run `codex-security publish scan --scan SCAN_ID --to cloud`
+with that full ID. Reusing `latest` could select a newer scan.
 
 ## Publish completed scans to Linear
 
