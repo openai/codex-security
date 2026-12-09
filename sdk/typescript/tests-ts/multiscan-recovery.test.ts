@@ -956,8 +956,10 @@ describe("multiscan", () => {
     ]);
   });
 
+  const warning = "Scan coverage is partial; results may be incomplete.";
   test.each([
     ["failed", incomplete, "partial", true],
+    [previousStatus, undefined, "partial", true],
     [previousStatus, incomplete, "unknown", true],
     ["failed", "Worker exited unexpectedly.", "partial", false],
   ] as const)(
@@ -975,12 +977,25 @@ describe("multiscan", () => {
         attempt: 1,
         outputDir,
         cost,
-        error,
+        ...(error === undefined
+          ? { warning, warnings: ["Repository changed"] }
+          : { error }),
       };
       const ledger = join(paths.output, "results.jsonl");
       await writeFile(ledger, JSON.stringify(receipt) + "\n");
       const run = mock(completeRun);
-      const summary = await runMultiscan(options(paths, client(run)));
+      const messages: string[] = [];
+      const summary = await runMultiscan(
+        options(paths, client(run), {
+          onProgress: (event) => {
+            if (event.warning) messages.push(event.warning);
+          },
+        }),
+      );
+      const expected =
+        error === undefined ? ["Repository changed", warning] : [];
+      expect(messages).toEqual(expected);
+      expect(summary.warnings?.[0]?.warnings ?? []).toEqual(expected);
       expect(summary).toMatchObject({ completed: 1, skipped: skip ? 1 : 0 });
       expect(run).toHaveBeenCalledTimes(skip ? 0 : 1);
       const rows = await results(ledger);
