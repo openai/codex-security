@@ -75,10 +75,12 @@ checks.
 
 The production dependency audit is a blocking step in CI package builds and npm
 release validation. `pnpm --dir sdk/typescript run audit:prod` checks the locked
-production graph at the existing high-severity threshold. High or critical
-advisories and audit service failures stop publication. Resolve dependency
-advisories with dependency and lockfile updates; retry service failures once
-the audit service is available.
+production graph. During release validation, npm can resolve different transitive
+versions when it installs the tarball in a fresh consumer project. The smoke test
+audits that project's generated lockfile before loading the SDK or CLI. High or
+critical advisories and audit service failures stop publication. Resolve
+advisories with dependency and lockfile updates. Retry service failures once the
+audit service is available.
 
 ## Version policy before 1.0
 
