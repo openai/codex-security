@@ -1251,14 +1251,17 @@ CodexSecurity.prototype.run = async (repository, options) => {
       handoffStatus: "delivered",
       recipeAvailable: true,
     };
-    const scans = [
-      { ...running, scanId: "failed", progress: { status: "failed" } },
+    const inactive = [
       { ...running, scanId: deepId },
       { ...running, scanId: standardId, mode: "standard" },
       { ...running, scanId: "diff", mode: "diff" },
       { ...running, scanId: "no-recipe", recipeAvailable: false },
       { ...running, scanId: "pending", handoffStatus: "pending" },
       { ...running, scanId: "no-thread", continuationThreadId: "" },
+    ];
+    const scans = [
+      { ...running, scanId: "failed", progress: { status: "failed" } },
+      ...inactive,
       { ...running, scanId: "recent", updatedAt: "2026-07-23T12:00:00.001Z" },
       {
         ...running,
@@ -1280,18 +1283,11 @@ CodexSecurity.prototype.run = async (repository, options) => {
     expect(stdout).toMatch(/completed\n.*sibling.*COMPLETE/);
     expect(stdout).toContain("local  ·  9 scans  ·  latest: 8 findings");
     expect(stdout).toMatch(/failed\n.*local.*FAILED/);
-    for (const id of [
-      deepId,
-      standardId,
-      "diff",
-      "no-recipe",
-      "pending",
-      "no-thread",
-    ])
+    for (const { scanId } of inactive)
       expect(stdout).toMatch(
-        new RegExp(id + "\n.*RUNNING\\n +Last activity: " + cutoff),
+        new RegExp(scanId + "\n.*RUNNING\n +Last activity: " + cutoff),
       );
-    expect(stdout.match(/Last activity:/g)).toHaveLength(6);
+    expect(stdout.match(/Last activity:/g)).toHaveLength(inactive.length);
     expect(stdout.match(/codex-security scans resume.*/g)).toEqual([
       `codex-security scans resume ${deepId}`,
       `codex-security scans resume ${standardId}`,
