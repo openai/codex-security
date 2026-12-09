@@ -219,26 +219,28 @@ export function estimateScanCost(
 export function formatTokenUsage(value: unknown): string | null {
   const usage = tokenUsage(value);
   if (usage === null) return null;
-  const writes =
-    usage.cache_write_input_tokens_reported === false
-      ? null
-      : usage.cache_write_input_tokens;
-  const uncached =
-    writes === null
-      ? null
-      : usage.input_tokens - usage.cached_input_tokens - writes;
+  const writes = usage.cache_write_input_tokens;
+  const partialWrites = usage.cache_write_input_tokens_reported === false;
+  const uncached = partialWrites
+    ? null
+    : usage.input_tokens - usage.cached_input_tokens - writes;
+  const writeCount = partialWrites
+    ? writes > 0
+      ? `at least ${writes.toLocaleString("en-US")}`
+      : null
+    : writes;
   return (
     [
       [uncached, "uncached input"],
       [usage.cached_input_tokens, "cache reads"],
-      [writes, "cache writes"],
+      [writeCount, "cache writes"],
       [usage.output_tokens, "output"],
       [usage.total_tokens, "total"],
     ] as const
   )
     .map(
       ([count, label]) =>
-        `${count === null ? "unavailable" : count.toLocaleString("en-US")} ${label}`,
+        `${typeof count === "number" ? count.toLocaleString("en-US") : (count ?? "unavailable")} ${label}`,
     )
     .join(", ");
 }
