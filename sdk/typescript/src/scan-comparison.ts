@@ -53,6 +53,7 @@ import {
   createProfileCodex,
   createProviderProfile,
   preflightReadOnlyProfileCodex,
+  type ProviderProfile,
   providerPreflightCommand,
   workspacePolicyConfig,
 } from "./provider-profile.js";
@@ -104,6 +105,7 @@ interface SavedComparisonContext {
 
 export interface ScanMatchingBatch {
   supportsBatchSave?: boolean;
+  saveIfMissing?: boolean;
   afterScanId: string;
   afterFindings?: readonly Finding[];
   beforeScans: ({
@@ -158,6 +160,7 @@ export function resolveMatchingBatch(
     afterScanId,
     input,
     supportsBatchSave: batch.supportsBatchSave,
+    saveIfMissing: batch.saveIfMissing,
   };
 }
 
@@ -210,7 +213,7 @@ export interface ReadOnlyCodexOptions {
   cyberAccessProgram?: CyberAccessProgram;
   config?: CodexSecurityConfig;
   /** @internal Private native profile owned by the calling scan. */
-  nativeProfile?: { name: string; path: string };
+  nativeProfile?: Omit<ProviderProfile, "cleanup">;
   /** @internal */
   codex?: ReadOnlyCodex;
   environment?: NodeJS.ProcessEnv;
@@ -712,12 +715,14 @@ export async function withReadOnlyCodex<T>(
       ? await createProviderProfile(
           configuredCodexHome(environment),
           providerSettings,
+          { environment },
         )
       : undefined;
   const profile = options.nativeProfile ?? ownProfile;
   try {
     let requestedPermissionProfile: string | undefined;
     if (profile !== undefined) {
+      configOverrides.push(...(profile.configOverrides ?? []));
       delete threadOptions.sandboxMode;
       const permissions = await preflightReadOnlyProfileCodex(
         {
@@ -756,6 +761,11 @@ export async function withReadOnlyCodex<T>(
         ...environment,
       };
     }
+    if (profile?.environment)
+      codexOptions.env = {
+        ...(codexOptions.env ?? environment),
+        ...profile.environment,
+      };
     if (
       turnOptions.cyberAccessProgram === undefined &&
       openAI &&
@@ -1046,6 +1056,7 @@ export async function saveMatchingBatch(
     beforeScans,
     afterScanId,
     supportsBatchSave,
+    saveIfMissing,
   }: ReturnType<typeof resolveMatchingBatch>,
   comparison: ScanComparisonResult,
   options: Pick<CompletedScanMatchingOptions, "workbench" | "signal">,
@@ -1058,6 +1069,7 @@ export async function saveMatchingBatch(
         beforeScanId: scanId,
         afterScanId,
         matchesJsonStdin: true,
+        saveIfMissing,
       }),
       JSON.stringify(payload),
     );
