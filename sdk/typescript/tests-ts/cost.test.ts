@@ -1011,6 +1011,42 @@ describe("live scan cost tracking", () => {
     },
   );
 
+  test.each([0, 12])(
+    "keeps %p parent cache writes when a fork replays the same counter without them",
+    async (writes) => {
+      const home = await codexHome();
+      const parent = {
+        ...basicUsage(1000, 100),
+        cache_write_input_tokens: writes,
+      };
+      await writeSession(home, scanThreadId, parent);
+      const rollout = ownershipRollout([lowerUuid7Turn]);
+      rollout.splice(
+        -4,
+        1,
+        legacyUsageRecord(parent),
+        legacyUsageRecord(basicUsage(1000, 100)),
+      );
+      rollout.splice(
+        -2,
+        1,
+        legacyUsageRecord({
+          ...basicUsage(1100, 110),
+          cache_write_input_tokens: 20,
+        }),
+      );
+      await writeRollout(home, childUuid7Thread, rollout);
+      const tracker = costTracker(home);
+      tracker.start(scanThreadId);
+      const snapshot = await tracker.stop();
+      expect(snapshot.usage).toMatchObject({
+        total_tokens: 1210,
+        cache_write_input_tokens: 20,
+      });
+      expect(snapshot.cost).not.toHaveProperty("cacheWriteInputTokensReported");
+    },
+  );
+
   test("bills a fork's receipts across compaction and resume, excluding parent receipts", async () => {
     const home = await codexHome();
     const inherited = basicUsage(1000, 100);
