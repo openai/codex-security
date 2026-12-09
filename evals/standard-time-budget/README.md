@@ -383,6 +383,10 @@ revisions. These comparisons do not measure recall or predict hourly spend.
   contribute the full deadline to the completion wait. A scan with no
   confirmed findings contributes the full deadline to the first wait,
   including on clean controls. Compare like workloads and inspect counts.
+- If repeat counts differ, compare `equalRevisionWait` with the pooled waits.
+  It averages the same two deadline-capped waits within each repository and
+  revision, then weights each revision equally. A frequently repeated fast
+  revision can otherwise make a slower candidate look faster.
 - `meanFirstConfirmedMs` covers only scans with a confirmation by the
   deadline. `meanCompletionMs` covers completed scans, including late ones.
   Inspect losses individually, especially critical cases. Compare the pooled

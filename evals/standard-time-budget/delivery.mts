@@ -288,6 +288,18 @@ export function summarizeDelivery(pairs: DeliveryPair[], deadlineMs: number) {
       candidate: ratio(candidate, revisions),
     };
   }
+  function meanWait(key: "baseline" | "candidate") {
+    let first = 0;
+    let completion = 0;
+    for (const group of groups) {
+      first += group[key].meanWaitForFirstConfirmedMs;
+      completion += group[key].meanWaitForCompletionMs;
+    }
+    return {
+      meanWaitForFirstConfirmedMs: first / groups.length,
+      meanWaitForCompletionMs: completion / groups.length,
+    };
+  }
   const precision = averageRevisions((arm) => arm.precision);
   const summary = {
     deadlineMs,
@@ -301,6 +313,11 @@ export function summarizeDelivery(pairs: DeliveryPair[], deadlineMs: number) {
     equalRevisionPrecision: {
       ...precision,
       excluded: groups.length - precision.revisions,
+    },
+    equalRevisionWait: {
+      revisions: groups.length,
+      baseline: meanWait("baseline"),
+      candidate: meanWait("candidate"),
     },
     equalRevisionReviewMinutes: averageRevisions(
       (arm, pairs) => arm.reviewMinutes / pairs,

@@ -205,6 +205,33 @@ test("waiting through the deadline includes scans that never deliver", () => {
   assert.equal(byRepository.other.candidate.meanWaitForCompletionMs, 20);
 });
 
+test("frequent fast repeats can hide a slower revision", () => {
+  const failed = pair("4");
+  failed.revision = "b";
+  failed.candidate = { completedMs: null, costsUsd: [1], reviews: [] };
+  const runs = [pair("1"), pair("2"), pair("3"), failed];
+  const { candidate, equalRevisionWait } = summarizeDelivery(runs, 14);
+  assert.equal(candidate.meanWaitForFirstConfirmedMs, 9.5);
+  assert.equal(candidate.meanWaitForCompletionMs, 10.25);
+  assert.deepEqual(equalRevisionWait, {
+    revisions: 2,
+    baseline: { meanWaitForFirstConfirmedMs: 10, meanWaitForCompletionMs: 11 },
+    candidate: {
+      meanWaitForFirstConfirmedMs: 11,
+      meanWaitForCompletionMs: 11.5,
+    },
+  });
+
+  // Identical revision labels in different repositories are separate samples.
+  failed.repository = "other";
+  failed.revision = "a";
+  failed.candidate.reviews = [review("a", 0)];
+  const partial = summarizeDelivery(runs, 14).equalRevisionWait;
+  assert.equal(partial.revisions, 2);
+  assert.equal(partial.candidate.meanWaitForFirstConfirmedMs, 4);
+  assert.equal(partial.candidate.meanWaitForCompletionMs, 11.5);
+});
+
 test("partial delivery and late completion use independent clocks", () => {
   const input = pair();
   input.candidate.completedMs = null;
