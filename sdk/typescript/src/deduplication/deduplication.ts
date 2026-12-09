@@ -127,10 +127,19 @@ export function contradictionFreeSubgroups(
   function blocked(left: Cluster, right: Cluster): number {
     if (!left.conflicts) return 0;
     let weight = 0;
+    // Only neighbors both in conflict with left and supported by right matter.
+    const support = right.support!;
+    if (support.size < left.conflicts.size) {
+      for (const [other, gain] of support) {
+        if (metrics) metrics.conflictNeighborChecks++;
+        if (left.conflicts.has(other) && !right.conflicts?.has(other))
+          weight += gain;
+      }
+      return weight;
+    }
     for (const other of left.conflicts) {
       if (metrics) metrics.conflictNeighborChecks++;
-      if (!right.conflicts?.has(other))
-        weight += right.support!.get(other) ?? 0;
+      if (!right.conflicts?.has(other)) weight += support.get(other) ?? 0;
     }
     return weight;
   }
