@@ -3294,6 +3294,10 @@ Databricks protection covers `~/.databrickscfg`, `~/.databricks/token-cache.json
 and files selected by `DATABRICKS_CONFIG_FILE` or `DATABRICKS_OIDC_TOKEN_FILEPATH`.
 GitLab CLI tokens are protected in `config.yml` under `GLAB_CONFIG_DIR`,
 the standard `glab-cli` configuration directories and Git administration.
+The rules cover DigitalOcean's `doctl/config.yaml` in platform and XDG
+configuration directories and the file selected by `DIGITALOCEAN_CONFIG`.
+They also protect Sentry's configuration directories, including `~/.sentry`
+and `SENTRY_CONFIG_DIR`, plus `~/.sentryclirc` and `SENTRY_PROPERTIES`.
 MySQL protection covers `~/.my.cnf` and `~/.mylogin.cnf` on Unix,
 `%APPDATA%\MySQL\.mylogin.cnf` on Windows, and the login file selected by
 `MYSQL_TEST_LOGIN_FILE`. In `MYSQL_HOME`, the rules protect `my.cnf` and, on
