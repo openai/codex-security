@@ -199,8 +199,9 @@ Some cybersecurity requests and protected findings require
 
 ### Daybreak opt-in
 
-Codex 0.163.0 and later default the Daybreak toggle to off. Enable it through
-the existing native configuration override:
+Use `--codex daybreak=true` for native Codex selection. This can choose Red
+when a model offers Red without Blue. Leave the toggle unset for the
+[scan default](#select-a-cyber-access-program), or set it to `false` for Standard.
 
 ```bash
 codex-security scan . --codex daybreak=true
@@ -232,6 +233,8 @@ takes precedence over the toggle for that turn.
 
 On Amazon Bedrock, set `AWS_REGION` and pass
 `--provider amazon-bedrock --model <mantle-model-id>` for your provisioned model.
+Bedrock selects Daybreak through the model ID. Scans reject
+`--cyber-access-program` with Bedrock, even for `standard`.
 See [Daybreak model IDs and Mantle regions](https://github.com/openai/codex-security/blob/main/docs/bedrock.md#daybreak-blue-and-red).
 
 ### Daybreak Blue with an API key
@@ -241,7 +244,7 @@ can apply Daybreak Blue to compatible mainline models when the API organization
 and project have access. An omitted `access_programs.cyber` field does not by
 itself mean that Daybreak treatment is disabled.
 
-Choose a compatible model available to your project and select Daybreak Blue
+To require Daybreak Blue, select a compatible model and request Blue
 explicitly. If you use `--max-cost` or the SDK's `maxCostUsd`, choose a model
 with built-in pricing so the scan can enforce the limit.
 
@@ -252,39 +255,39 @@ codex-security scan /path/to/repository \
 
 In the SDK, select your model through `codexOverrides.model` and pass
 `auth: "api-key"` and `cyberAccessProgram: "daybreak_blue"` in the scan options.
-Use `--mode deep` in the CLI or `mode: "deep"` in SDK scan options for Deep Scan.
-The selection reaches discovery workers, including resumed workers. See [Select a Cyber access program](#select-a-cyber-access-program)
-for configuration precedence and the API-key feature setting.
-
 `access_programs.cyber` is a Responses API field. Use `--cyber-access-program`
 instead of passing it as a `--codex` configuration key.
 
 ### Select a Cyber access program
 
-For the built-in OpenAI provider, choose `standard`, `daybreak_blue`, or
-`daybreak_red`:
+With bundled Codex and the built-in OpenAI provider, scans check the selected
+model's catalog entry for the scan credentials. They prefer Blue, then Standard.
+If automatic selection finds only Red in the catalog, the scan stops before inference.
+`init` and `scan --dry-run` stay offline.
 
-```bash
-codex-security scan . --auth api-key --cyber-access-program daybreak_blue
-```
+When a scan uses a separate OpenAI API key, Codex reads workspace policy using
+the saved workspace login and its `chatgpt_base_url`. The project's
+`openai_base_url` routes model requests.
 
-```ts
-await security.run("/path/to/repository", {
-  auth: "api-key",
-  cyberAccessProgram: "daybreak_blue",
-});
-```
+If metadata is missing, policy prevents discovery, or a saved login cannot use
+a private catalog URL, the scan warns and requests Standard. This can override
+an API default of Blue. Supply a local `model_catalog_json` or choose a program
+explicitly to avoid that fallback.
 
-`scan-components` accepts the same flag. Project files use
-`scan.cyber_access_program`, including for bulk scans. Explicit CLI or SDK values
-override the file; omission preserves Codex defaults. `standard` explicitly
-selects the standard program.
+For `scan` and `scan-components`, pass `--cyber-access-program` with `standard`,
+`daybreak_blue`, or `daybreak_red`. CLI and SDK choices override
+`scan.cyber_access_program` in project files, including for bulk scans.
+An explicit program overrides the native `daybreak` toggle. Custom launchers
+keep their native defaults, which can include Red.
 
-The selection applies to workers, resumed scans, planning, matching, and scan
-follow-ups. Recipes retain it for resume and rerun. API-key selection enables
-Codex's experimental Cyber support unless native configuration explicitly disables
-`features.api_key_cyber_access_programs`. A selection does not grant entitlement;
-explicit disables and access denials remain errors.
+Automatic selection requests Standard when `features.cli_daybreak` is off.
+Explicit API-key choices enable program forwarding unless
+`features.api_key_cyber_access_programs` is disabled. With forwarding disabled,
+automatic API-key scans stop before inference to avoid a server default of Red.
+
+Workers, planning, matching, and follow-ups use the selected program.
+Resuming a scan preserves its program. A fresh rerun repeats automatic
+selection unless the original program was explicit.
 
 ### Native command authentication and other providers
 
@@ -652,9 +655,10 @@ codex-security scan . --owner-suggestions
 codex-security scan . --output-dir /path/outside/repository/results --dry-run
 ```
 
-Standard mode runs discovery and validation for the selected scope. Deep mode
-uses repeated discovery workers, then combines and validates their findings.
-Deep scans support repository and path targets.
+Standard mode runs discovery and validation for the selected scope. Once it
+has a usable threat model, it can save a first draft before validating any
+findings. Deep mode uses repeated discovery workers, then combines and
+validates their findings. Deep scans support repository and path targets.
 
 `--path` selects files or directories. Repeat `--exclude-path` to exclude literal
 repository-relative files or directories, including all descendants of a directory.
@@ -871,8 +875,8 @@ codex-security scan . --validate -c codex-security.yaml
 ```
 
 To send findings from a completed scan, supply its scan ID and the selected
-occurrence IDs. Use `--scan latest` for the latest completed scan in the
-current directory. Omitting the IDs submits all open findings in that scan.
+occurrence IDs. `--scan latest` selects the repository's latest completed scan
+across linked worktrees. Omitting the IDs submits all open findings in that scan.
 
 Continuum receives titles, summaries, identifiers, severities, CWEs and code
 locations. Setting `scan.validation.continuum.include_local_validation` to
@@ -1205,6 +1209,9 @@ codex-security scan . --max-time 15
 codex-security scan . --diff origin/main --max-time 15
 codex-security scan . --mode deep --max-time 90
 ```
+
+For scans with a time budget, including Deep scans with the default limit,
+`scan --dry-run` shows `maxTimeMinutes` and explains its scope in `timeLimitNote`.
 
 `--max-time` accepts positive fractional **minutes**. Standard scans have no
 time allowance by default. When selected, it is advisory: spend the available
@@ -2576,11 +2583,11 @@ directory, set `CODEX_SECURITY_GIT` to the absolute path of a trusted Git
 executable outside the checkouts. If you use a system Python instead of the
 Codex managed runtime, set `PYTHON` to the absolute path of your interpreter.
 
-Saved scan logs retain the finishing turn, including its final response, and
-exclude later turns once the scan records a completion boundary. Older scans
-retain the full history of their attributed sessions and keep their existing
-worker-selection boundaries. This also applies to logs attached with
-`feedback --include-logs`.
+Running scans omit turns that ended before registration. After completion,
+saved logs keep the full launching and finishing turns, including the final
+response, and omit later turns. Older completed scans without a recorded log
+boundary retain the full history of their attributed sessions. The same
+boundaries apply to logs attached with `feedback --include-logs`.
 
 Codex may compress saved session logs to `.jsonl.zst`. Plain and compressed logs
 work on all supported Node.js versions, including logs, feedback attachments,
@@ -3048,9 +3055,12 @@ candidates.
 
 ### Patch existing findings
 
-`--scan latest` uses the current repository's latest completed scan. Patching
-supports JSON for saved findings, literal text, and files. Each finding gets a
-saved Codex desktop task. `--model` and `--effort` control the model.
+`patch --scan latest` and `verify-fix --scan latest` use the repository's latest
+completed scan across linked worktrees. `scans show latest` prefers the current
+worktree. To patch the scan you inspected, pass its ID with `--scan SCAN_ID`.
+
+Patching supports JSON for saved findings, literal text, and files. Each finding
+gets a saved Codex desktop task. `--model` and `--effort` control the model.
 Saved-scan patching and fix verification use the complete sealed finding evidence
 and exclude findings that are currently closed in triage.
 
