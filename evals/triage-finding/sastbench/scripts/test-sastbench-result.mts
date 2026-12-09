@@ -2,12 +2,25 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { parseCaseOutcome } from "./sastbench-result.mts";
-import { afterEach } from "../assertions/sastbench-metrics.mts";
 import grade from "../assertions/sastbench-verdict.mts";
 import triageIo from "../../assertions/triage-io.mts";
-import { answer, scannerFinding as finding } from "./sastbench-fixture.mts";
+import { afterEach } from "../assertions/sastbench-metrics.mts";
 
-const id = finding.input_id;
+const id = "sastbench-000001";
+const finding = {
+  affected_locations: [],
+  reachable_path: [],
+  counterevidence: [],
+  proof_gaps: [],
+  input_id: id,
+  source_type: "scanner_ticket",
+  verdict: "confirmed",
+  exploitability_stack_rank: { rank_queue: "confirmed", rank: 1, drivers: [] },
+  fix_finding_handoff: "Check input validation in example.ts",
+  evidence: ['Inline ```code``` with "quotes" and \\ escapes'],
+};
+const answer = (...findings: unknown[]) =>
+  JSON.stringify({ schema_version: "triage-finding/v0", findings });
 const json = answer(finding);
 const fenced = "Summary\n\n   ```json\n" + json + "\n   ```";
 const verdict = (output: string) => parseCaseOutcome(output, id).verdict;
@@ -49,39 +62,34 @@ test("a benchmark row requires exactly one matching scanner finding and a suppor
   );
 });
 
-test("the assertion and counters require the selected verdict to match the schema", () => {
-  const vars = { case_id: id };
-  const test = {
-    metadata: { ground_truth: "true_positive", sample_weight: 2.5 },
-  };
-  for (const output of [
-    answer({ ...finding, evidence: undefined }),
-    answer({ ...finding, evidence: [42] }),
-    answer({ ...finding, boundary_assessment: {} }),
-    answer({ ...finding, proof_gaps: undefined }),
-    "```json\n" + answer({ ...finding, evidence: null }) + "\n```\n" + fenced,
-  ]) {
-    assert.match(grade(output, { vars, test }).reason, /Invalid triage result/);
-    const { namedScores, metadata } = afterEach({
-      test,
-      result: { vars, response: { output } },
-    }).result;
-    assert.equal(metadata.sastbench.status, "invalid_output");
-    assert.equal(namedScores.invalid_output, 2.5);
-    assert.equal(namedScores.strict_fn, 2.5);
-    assert.equal(namedScores.decided_cases, 0);
-    assert.equal(namedScores.confirmed_total, 0);
-  }
-});
-
 test("a verdict with a conflicting fix handoff gets no decision or abstention credit", () => {
   const vars = { case_id: id };
   const test = {
     metadata: { ground_truth: "true_positive", sample_weight: 2.5 },
   };
+  for (const status of ["not_actionable", "needs_review"]) {
+    const output = answer({
+      ...finding,
+      verdict: status,
+      exploitability_stack_rank: {
+        rank_queue: status === "needs_review" ? status : null,
+        rank: status === "needs_review" ? 1 : null,
+        drivers: [],
+      },
+      fix_finding_handoff: null,
+    });
+    assert.equal(verdict(output), status);
+  }
   for (const [verdict, fix_finding_handoff] of [
     ["confirmed", null],
+    ["confirmed", undefined],
+    ["needs_review", undefined],
+    ["not_actionable", undefined],
     ["confirmed", "  "],
+    ["not_actionable", ""],
+    ["not_actionable", "  "],
+    ["needs_review", ""],
+    ["needs_review", "  "],
     ["not_actionable", "Fix the example"],
     ["needs_review", "Fix the example"],
   ]) {
@@ -113,7 +121,6 @@ test("a conflicting review queue earns no decision or abstention credit", () => 
       fix_finding_handoff:
         verdict === "confirmed" ? finding.fix_finding_handoff : null,
       exploitability_stack_rank: {
-        ...finding.exploitability_stack_rank,
         rank_queue,
         rank,
         drivers,

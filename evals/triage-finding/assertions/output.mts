@@ -6,11 +6,8 @@ export function fixHandoffError(finding: TriageFinding) {
     if (typeof handoff !== "string" || !handoff.trim()) {
       return "confirmed finding must include a non-empty fix_finding_handoff";
     }
-  } else if (
-    handoff !== null &&
-    !(typeof handoff === "string" && !handoff.trim())
-  ) {
-    return "non-confirmed finding must not include a fix_finding_handoff";
+  } else if (handoff !== null) {
+    return "non-confirmed finding must use null for fix_finding_handoff";
   }
 }
 
@@ -26,7 +23,7 @@ export function rankError(finding: TriageFinding) {
     }
   } else if (priority?.rank_queue !== finding.verdict) {
     return `rank_queue must match verdict ${finding.verdict}`;
-  } else if (!Number.isInteger(priority.rank) || priority.rank! < 1) {
+  } else if (!Number.isInteger(priority?.rank) || priority.rank! < 1) {
     return "actionable or unresolved finding must use a positive integer rank";
   }
 }

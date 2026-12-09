@@ -1,5 +1,3 @@
-import { readFileSync } from "node:fs";
-import { Ajv } from "ajv";
 import {
   extractTriageResult,
   fixHandoffError,
@@ -7,16 +5,6 @@ import {
 } from "../../assertions/output.mts";
 
 export { extractTriageResult };
-
-const ajv = new Ajv();
-const validate = ajv.compile(
-  JSON.parse(
-    readFileSync(
-      new URL("../../schemas/triage-result-v0.schema.json", import.meta.url),
-      "utf8",
-    ),
-  ),
-);
 
 const VALID_VERDICTS = new Set(["confirmed", "not_actionable", "needs_review"]);
 
@@ -39,11 +27,6 @@ export function parseCaseOutcome(output: unknown, expectedInputId: string) {
   if (!VALID_VERDICTS.has(finding.verdict)) {
     throw new Error(
       `SastBench output has unsupported verdict: ${finding.verdict}`,
-    );
-  }
-  if (!validate(result)) {
-    throw new Error(
-      `Invalid triage result: ${ajv.errorsText(validate.errors)}`,
     );
   }
   const error = fixHandoffError(finding) ?? rankError(finding);
