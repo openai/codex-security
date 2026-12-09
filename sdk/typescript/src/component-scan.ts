@@ -544,14 +544,16 @@ async function matchComponents(
 ) {
   const matching: ScanComparisonResult = { matches: [], uncertain: [] };
   const [first, ...remaining] = scans;
+  const ids = new Map<string, string>();
   const componentFindings = ({
     id,
     findings,
   }: (typeof scans)[number]): Finding[] =>
-    findings.map((finding) => ({
-      ...finding,
-      findingId: `${id}:${finding.findingId}`,
-    }));
+    findings.map((finding) => {
+      const findingId = `${id}:${finding.findingId}`;
+      ids.set(finding.occurrenceId, findingId);
+      return { ...finding, findingId };
+    });
   const previous = first === undefined ? [] : componentFindings(first);
   let error: string | undefined;
   try {
@@ -561,12 +563,6 @@ async function matchComponents(
       const current = componentFindings(component);
       // Present each confirmed group as one catalogue entry while keeping
       // every occurrence available for evidence requests.
-      const ids = new Map(
-        previous.map(({ occurrenceId, findingId }) => [
-          occurrenceId,
-          findingId,
-        ]),
-      );
       const knownFindingGroups = findings
         .filter(({ sources }) => sources.length > 1)
         .map(({ sources }) =>
