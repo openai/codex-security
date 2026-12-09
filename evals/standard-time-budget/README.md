@@ -36,7 +36,11 @@ child processes before cleaning temporary state.
 
 To separate changes in token use from changes in billing, reprice a saved
 `runs.json` with one reference rate card for both arms. Save the reference
-rates in a local `prices.json`. This example uses synthetic values.
+rates in a local `prices.json`. Pass the saved `experiment.json` as the
+last argument to check both arms against the planned number of pairs.
+A missing result leaves totals unknown. Without the plan, the output
+labels totals as covering recorded attempts only. This example uses
+synthetic values.
 
 ```json
 {
@@ -46,7 +50,7 @@ rates in a local `prices.json`. This example uses synthetic values.
 ```
 
 ```sh
-node --experimental-strip-types evals/standard-time-budget/compare-costs.mts path/to/runs.json prices.json
+node --experimental-strip-types evals/standard-time-budget/compare-costs.mts path/to/runs.json prices.json path/to/experiment.json
 ```
 
 Use the same rates for every experiment you compare. The input rate covers
