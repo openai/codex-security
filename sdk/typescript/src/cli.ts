@@ -6977,6 +6977,11 @@ export async function main(
                 }
               : {}),
             signal: controller.signal,
+            onBudget: ({ repositories, attempts, shareUsd }) => {
+              errorOutput.write(
+                `codex-security: Pending repositories: ${repositories}. Budget per attempt: ${formatUsd(shareUsd)} across ${attempts} slots before per-scan limits and overruns.\n`,
+              );
+            },
             onProgress: ({
               repository,
               status,
@@ -6995,9 +7000,21 @@ export async function main(
               );
             },
           });
+          if (result.deferred)
+            errorOutput.write(
+              `codex-security: The budget ran out before ${result.deferred} pending ${result.deferred === 1 ? "row" : "rows"} could start in this invocation. Use --recover to retry failed or interrupted scans. Run without --recover to include unstarted rows.\n`,
+            );
+          if (result.unstarted)
+            errorOutput.write(
+              `codex-security: Repositories skipped because they never started: ${result.unstarted}. Run again without --recover to include them.\n`,
+            );
           exitCode =
             interruptedExitCode(controller.signal) ??
-            (result.failed > 0 ? 2 : result.policyFailed ? 1 : 0);
+            (result.failed > 0 || result.deferred
+              ? 2
+              : result.policyFailed
+                ? 1
+                : 0);
           return { ...result };
         } catch (error) {
           exitCode =
