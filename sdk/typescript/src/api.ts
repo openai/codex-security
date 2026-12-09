@@ -64,6 +64,7 @@ import {
 import { z } from "zod";
 import { readThreatModelPath } from "./artifact-export.js";
 import { scanSkillConfig } from "./scan-skill-paths.js";
+import { resolveScanCyberAccessProgram } from "./scan-cyber-access.js";
 import { isRecord } from "./record.js";
 import {
   STANDALONE_REMEDIATION_EVIDENCE,
@@ -78,6 +79,7 @@ import {
   preflightReadOnlyProfileCodex,
   privateReplayOverrides,
   providerPreflightCommand,
+  workspacePolicyConfig,
   type ProviderProfile,
 } from "./provider-profile.js";
 
@@ -105,7 +107,9 @@ import {
   DAYBREAK_FEATURES,
   EXTERNAL_CODEX_PROVIDERS,
   inlineToml,
+  isBedrockProvider,
   isExternalModelProvider,
+  validateScanCyberAccessProgram,
   mergedCodexConfig,
   resolveCodexProfile,
   resolveCommandAuthConfig,
@@ -117,6 +121,7 @@ import {
   scanModelConfiguration,
   scanModelProvider,
   scanProviderAuth,
+  splitCodexConfig,
   structuredCodexConfig,
   hasCommandAuth,
   type CodexSecurityConfig,
@@ -135,7 +140,11 @@ import {
   type ScanUsageObservation,
   type ScanWorkerEvent,
 } from "./cost.js";
-import type { ScanPricingContext, ScanTokenUsage } from "./cost-model.js";
+import {
+  providerModelPricing,
+  type ScanPricingContext,
+  type ScanTokenUsage,
+} from "./cost-model.js";
 import { measuredScanCost, combineMeasurements } from "./scan-measurement.js";
 import { ScanProgressTracker, type DeepScanProgress } from "./scan-progress.js";
 import { findScanSession } from "./scan-logs.js";
@@ -309,9 +318,10 @@ import {
   logoutCredentialHome,
   executablePathForSpawn,
   expandHome,
-  importAmbientAuth,
+  type importAmbientAuth,
+  importManagedAmbientAuth,
   prepareCodexSecurityCredentialHome,
-  preserveCodexSecurityPluginRegistration,
+  preserveCredentialHomeSettings,
   pluginExecutionEnvironment,
   SDK_NODE_SEARCH_PATH,
   sdkNodeSearchPath,
@@ -481,6 +491,7 @@ export interface ScanOptions extends ScanSettings {
     scanId: string;
     scanDir: string;
     startedAt?: string;
+    cyberAccessProgram?: ScanSettings["cyberAccessProgram"];
   }) => void;
   onAuthentication?: (authentication: ScanAuthentication) => void;
   onTrustedAccessStatus?: (status: ScanTrustedAccessStatus) => void;
@@ -833,6 +844,7 @@ interface ClientDependencies {
   prepareScanArtifactRestorer?: typeof prepareScanArtifactRestorer;
   repositoryRevision?: typeof repositoryRevision;
   resolveCodexCommand?: () => CodexCommand;
+  resolveScanCyberAccessProgram?: typeof resolveScanCyberAccessProgram;
   probeCodexSandbox?: typeof probeCodexSandbox;
   runWorkbench?: typeof runWorkbench;
   matchFindings?: typeof matchScanFindingsInternal;
@@ -853,6 +865,7 @@ export const DEFAULT_DEPENDENCIES: ClientDependencies = {
     nativeProfile === undefined
       ? new Codex(options)
       : createProfileCodex(options, nativeProfile, requestedPermissionProfile),
+  resolveScanCyberAccessProgram,
   environment: process.env,
 };
 
@@ -998,6 +1011,7 @@ export class CodexSecurity {
       ScanResultOptions,
       | "threadId"
       | "turnResult"
+      | "requestedCyberAccessProgram"
       | "sarifPath"
       | "repositoryFindings"
       | "ownerSuggestionsPath"
@@ -1016,6 +1030,7 @@ export class CodexSecurity {
           metadata ??= {
             threadId: (scan["continuationThreadId"] as string) ?? "",
             turnResult: { status: "completed" },
+            requestedCyberAccessProgram: savedCyberAccessProgram(recipe),
           };
         else local.retryRecipe = isRecord(recipe) ? recipe : {};
       }
@@ -1053,6 +1068,7 @@ export class CodexSecurity {
       metadata = {
         threadId: result.threadId,
         turnResult: result.turnResult,
+        requestedCyberAccessProgram: result.requestedCyberAccessProgram,
         sarifPath: result.sarifPath,
         repositoryFindings: result.repositoryFindings,
         ownerSuggestionsPath: result.ownerSuggestionsPath,
@@ -1294,6 +1310,11 @@ export class CodexSecurity {
           else
             result!.diagnostics.push(`Cost tracking: ${errorMessage(error)}`);
         };
+        const collectionFailed = (error: unknown) => {
+          reportTrackingError(error);
+          if (options.maxCostUsd !== undefined) throw error;
+          return { cost: null };
+        };
         const verifyCost = (cost: Readonly<ScanCost> | null): void => {
           if (cost !== null) reportCost(cost);
           else {
@@ -1392,22 +1413,12 @@ export class CodexSecurity {
             result.assessments[index] = assessment;
             await saveDependencyScan(result);
             finishCheckpoint();
-            const snapshot = await tracker.refresh().catch((error: unknown) => {
-              reportTrackingError(error);
-              if (options.maxCostUsd !== undefined) throw error;
-              return { cost: null };
-            });
-            verifyCost(snapshot.cost);
+            verifyCost((await tracker.refresh().catch(collectionFailed)).cost);
             throwIfAborted(signal, outputDir);
           }
         } finally {
           finishCheckpoint();
-          const snapshot = await tracker.stop().catch((error: unknown) => {
-            reportTrackingError(error);
-            if (options.maxCostUsd !== undefined) throw error;
-            return { cost: null };
-          });
-          verifyCost(snapshot.cost);
+          verifyCost((await tracker.stop().catch(collectionFailed)).cost);
         }
         throwIfAborted(signal, outputDir);
         if ((await sourceDigest()) !== source.digest)
@@ -1430,9 +1441,6 @@ export class CodexSecurity {
           assessment.status = "failed";
           assessment.error = message;
         }
-        await saveDependencyScan(result);
-        throwIfAborted(signal, outputDir);
-        return result;
       }
       await saveDependencyScan(result);
       throwIfAborted(signal, outputDir);
@@ -2232,6 +2240,9 @@ export class CodexSecurity {
       scanCodexHome(this.#dependencies.environment),
     );
     const model = scanModelConfiguration(configuration);
+    const { modelProvider, commandAuth, providerEnvKey } =
+      scanProviderAuth(configuration);
+    validateScanCyberAccessProgram(modelProvider, options.cyberAccessProgram);
     validateScanCostLimit(
       options.maxCostUsd,
       model.model,
@@ -2242,8 +2253,6 @@ export class CodexSecurity {
         ? await planOutputArchive(inputs.outputDir)
         : null;
     this.#requireOpen();
-    const { modelProvider, commandAuth, providerEnvKey } =
-      scanProviderAuth(configuration);
     return {
       repository: inputs.repository,
       target: inputs.target,
@@ -2468,6 +2477,9 @@ export class CodexSecurity {
                 ),
               ),
             );
+      // The Windows sandbox creates directories for missing exact deny paths.
+      if (runtime.configPath !== undefined)
+        await writeCodexConfig(runtime.configPath, session.preflightConfig);
       const policyFilesystem = policyFilesystemPermissions(
         [
           session.runtimeHome,
@@ -2596,9 +2608,8 @@ export class CodexSecurity {
             warn(
               `Could not track policy-generation cost: ${errorMessage(error)}`,
             );
-            const cost = estimateScanCost(model.model, usage, pricingContext);
-            if (cost !== null) reportCost(cost);
-            return { usage, cost };
+            // Telemetry retains the subtotal, but worker usage may be missing.
+            return { cost: null };
           });
           stopped = true;
           if (snapshot.cost === null) {
@@ -2688,6 +2699,7 @@ export class CodexSecurity {
       signal,
       budgetAbortController.signal,
     ]);
+    let cyberAccessProgram = options.cyberAccessProgram;
     let maxCostUsd = options.maxCostUsd;
     let latestCost: Readonly<ScanCost> | null = null;
     let latestCostComplete = false;
@@ -2949,28 +2961,25 @@ export class CodexSecurity {
       const sqliteHome = workerRuntimeConfig["sqlite_home"];
       const sqliteEnvironment: Record<string, string> =
         typeof sqliteHome === "string" ? { CODEX_SQLITE_HOME: sqliteHome } : {};
-      const workerSnapshot: JsonObject = {
-        ...workerRuntimeConfig,
-        responses_api_metadata: codexSecurityRequestContext(effectiveConfig, {
+      workerRuntimeConfig["responses_api_metadata"] =
+        codexSecurityRequestContext(effectiveConfig, {
           ...this.#operationTelemetry?.context,
           surface: this.#surface,
           command: "scan",
           pluginVersion: runtime.plugin.version,
           mode,
-        }).metadata,
-        ...(workerEnvironment === undefined
-          ? {}
-          : { environment: workerEnvironment }),
-      };
-      delete workerSnapshot["model_providers"];
-      if (runtime.providerProfile !== undefined) {
-        workerSnapshot["native_profile"] = runtime.providerProfile.name;
-      }
+        }).metadata;
       if (deepScanConfiguration !== undefined) {
+        // Provider definitions stay in the private native profile.
+        const { model_providers, ...workerSnapshot } = workerRuntimeConfig;
+        if (workerEnvironment)
+          workerSnapshot["environment"] = workerEnvironment;
+        if (runtime.providerProfile)
+          workerSnapshot["native_profile"] = runtime.providerProfile.name;
         await writeDeepScanConfig(
           runtime.deepScanConfigPath!,
           deepScanConfiguration,
-          workerSnapshot,
+          workspacePolicyConfig(workerSnapshot, session.apiKey, "inference"),
         );
       }
       checkOpen();
@@ -3030,7 +3039,7 @@ export class CodexSecurity {
         options.resumeScanId === undefined &&
         environmentValue(runtime.environment, "CODEX_MCP_NODE_PATH") ===
           undefined &&
-        (modelProvider === "amazon-bedrock" ||
+        (isBedrockProvider(modelProvider) ||
           authentication.method === "api_key" ||
           (authentication.method === "stored_credentials" &&
             authentication.credentialType === "api_key")) &&
@@ -3329,13 +3338,69 @@ export class CodexSecurity {
         failureMessage: "Could not save the Codex Security scan",
       };
       checkOpen();
-      const registration =
+      const resumeRegistration =
         options.resumeScanId !== undefined
           ? await workbench(workbenchOptions, [
               "get-cli-scan-resume",
               "--scan-id",
               options.resumeScanId,
             ])
+          : undefined;
+      const discover = this.#dependencies.resolveScanCyberAccessProgram;
+      if (resumeRegistration || inputs.retryRecipe) {
+        const savedProgram = savedCyberAccessProgram(
+          resumeRegistration?.["recipe"] ?? inputs.retryRecipe,
+        );
+        if (cyberAccessProgram && cyberAccessProgram !== savedProgram) {
+          throw new ConfigurationError(
+            "The Cyber access program cannot change when continuing a saved scan.",
+          );
+        }
+        validateScanCyberAccessProgram(modelProvider, savedProgram);
+        cyberAccessProgram = savedProgram;
+      } else if (
+        cyberAccessProgram === undefined &&
+        discover &&
+        (modelProvider ?? "openai") === "openai"
+      ) {
+        // An empty sibling inherits the replacement output's project layers.
+        const archiveWorkspace =
+          options.archiveExisting && (await readdir(scanDir)).length > 0
+            ? await prepareOutputDir(undefined, "catalog", dirname(scanDir))
+            : undefined;
+        try {
+          cyberAccessProgram = await discover({
+            command: this.#codexCommand(),
+            cwd: archiveWorkspace ?? scanDir,
+            nativeProfile: runtime.providerProfile !== undefined,
+            environment: definedEnvironment({
+              ...environmentWithGit(workerProviderEnvironment, git),
+              CODEX_HOME: runtimeHome,
+            }),
+            config: workerRuntimeConfig,
+            model,
+            signal,
+            onWarning: notifyObserver(options, "onWarning"),
+          });
+        } finally {
+          if (archiveWorkspace !== undefined)
+            await cleanupSdkDirectory(archiveWorkspace);
+        }
+      }
+      if (cyberAccessProgram !== undefined) {
+        // A continuation restores the selection. A new rerun uses the caller's original choice.
+        if (options.cyberAccessProgram === undefined)
+          recipe["requestedCyberAccessProgram"] = cyberAccessProgram;
+        preflightConfig["codex_security"] = {
+          cyber_access_program: cyberAccessProgram,
+        };
+      }
+      if (runtime.configPath !== undefined)
+        await writeCodexConfig(runtime.configPath, preflightConfig);
+      checkOpen();
+      const registration =
+        resumeRegistration !== undefined
+          ? resumeRegistration
           : await workbench(
               workbenchOptions,
               workbenchArgs("register-cli-scan", {
@@ -3594,7 +3659,12 @@ export class CodexSecurity {
                   cost.estimatedUsd > maxCostUsd
                 ) {
                   costAbortController.abort(
-                    new ScanCostLimitExceededError(maxCostUsd, cost, scanDir),
+                    new ScanCostLimitExceededError(
+                      maxCostUsd,
+                      cost,
+                      scanDir,
+                      complete,
+                    ),
                   );
                   return;
                 }
@@ -3697,6 +3767,7 @@ export class CodexSecurity {
       )({
         scanId,
         scanDir,
+        ...(cyberAccessProgram === undefined ? {} : { cyberAccessProgram }),
         ...(typeof registration["startedAt"] === "string"
           ? { startedAt: registration["startedAt"] }
           : {}),
@@ -3910,7 +3981,7 @@ export class CodexSecurity {
         prompt += `\nExclude these literal repository-relative paths and all their descendants from review: ${jsonForPrompt(options.excludePaths)}. Exclusions take precedence over requested paths. Pass the same exclusions to every reviewer and worker. You may read excluded files as supporting context, but the affected operation must be in scope. Do not report findings located only in excluded paths. Inventory helpers apply the host-supplied exclusions automatically.`;
       if (
         standard &&
-        modelProvider !== "amazon-bedrock" &&
+        !isBedrockProvider(modelProvider) &&
         authentication.method === "stored_credentials"
       ) {
         const fileStore =
@@ -4027,10 +4098,7 @@ export class CodexSecurity {
         skipGitRepoCheck: true,
         approvalPolicy,
       };
-      const turnOptions: TurnOptions = {
-        signal,
-        cyberAccessProgram: options.cyberAccessProgram,
-      };
+      const turnOptions: TurnOptions = { signal, cyberAccessProgram };
       const postScanPrompt = options.postScanPrompt;
       const openThread = (client: CodexClientLike, id: unknown) => {
         if (typeof id !== "string") return client.startThread(threadOptions);
@@ -4249,6 +4317,9 @@ export class CodexSecurity {
                   skipGitRepoCheck: true,
                   approvalPolicy,
                 });
+                validationThreadId = validationThread.id ?? undefined;
+                if (validationThreadId !== undefined)
+                  tracker.recordUsage(null, validationThreadId);
                 const turn = await readCodexTurn({
                   thread: validationThread,
                   events: (
@@ -4261,8 +4332,16 @@ export class CodexSecurity {
                     if (
                       event.type === "thread.started" &&
                       typeof event["thread_id"] === "string"
-                    )
+                    ) {
                       validationThreadId = event["thread_id"];
+                      // Keep validation in scope even if its stream ends before turn.completed.
+                      tracker.recordUsage(null, validationThreadId);
+                    } else if (
+                      event.type === "turn.completed" &&
+                      validationThreadId !== undefined
+                    ) {
+                      tracker.recordUsage(event["usage"], validationThreadId);
+                    }
                   },
                   onReconnect: (message, attempts) =>
                     notifyObserver(options, "onReconnect")(
@@ -4505,10 +4584,7 @@ export class CodexSecurity {
           )(`Could not run post-scan instructions: ${errorMessage(error)}`);
         }
       }
-      const inferenceRuntimeConfig: JsonObject = {
-        ...structuredClone(workerRuntimeConfig),
-        responses_api_metadata: workerSnapshot["responses_api_metadata"]!,
-      };
+      const inferenceRuntimeConfig = structuredClone(workerRuntimeConfig);
       const inferenceFeatures = inferenceRuntimeConfig["features"];
       if (isRecord(inferenceFeatures)) delete inferenceFeatures["plugins"];
       const inferenceOptions = {
@@ -4523,7 +4599,7 @@ export class CodexSecurity {
           },
         },
         model,
-        cyberAccessProgram: options.cyberAccessProgram,
+        cyberAccessProgram,
         signal,
       };
       if (options.ownerSuggestions) {
@@ -4554,6 +4630,7 @@ export class CodexSecurity {
           )(`Could not generate owner suggestions: ${errorMessage(error)}`);
         }
       }
+      result.requestedCyberAccessProgram = cyberAccessProgram;
       if (this.#dependencies.hostedScan !== undefined) return result;
       try {
         const runWorkbench = (args: readonly string[], input?: string) =>
@@ -4631,15 +4708,17 @@ export class CodexSecurity {
       if (artifactRestorationFailure !== null) throw artifactRestorationFailure;
       const terminalTurnStatus = terminalScanTurnStatus();
       const verifiedCost = snapshot?.measurement.cost;
-      if (
-        failure instanceof ScanCostLimitExceededError &&
-        verifiedCost &&
-        verifiedCost.estimatedUsd > failure.cost.estimatedUsd
-      ) {
+      if (failure instanceof ScanCostLimitExceededError) {
+        // A missing or smaller reading cannot confirm the amount that stopped the scan.
+        const finalCost =
+          verifiedCost && verifiedCost.estimatedUsd >= failure.cost.estimatedUsd
+            ? verifiedCost
+            : null;
         failure = new ScanCostLimitExceededError(
           failure.maxCostUsd,
-          verifiedCost,
+          finalCost ?? failure.cost,
           scanDir,
+          finalCost !== null && snapshot?.measurement.coverage === "complete",
         );
       }
       if (
@@ -4694,6 +4773,7 @@ export class CodexSecurity {
             budgetRecovery.pythonPath,
             budgetRecovery.protectedRoot,
           );
+          result.requestedCyberAccessProgram = cyberAccessProgram;
           const completedScan = completion["scan"];
           const targetWarnings = new Set(
             Array.isArray(completion["targetWarnings"])
@@ -5420,7 +5500,11 @@ export class CodexSecurity {
     if (session.safetyIdentifier !== undefined) {
       environment[SAFETY_IDENTIFIER_ENV] = session.safetyIdentifier;
     }
-    const sdkCodexConfig = structuredCodexConfig(config ?? sessionConfig);
+    const sdkCodexConfig = workspacePolicyConfig(
+      structuredCodexConfig(config ?? sessionConfig),
+      apiKey,
+      "inference",
+    );
     // Windows configures sandbox ACL access for named roots, including private sources.
     const sourceReadRoot =
       process.platform === "win32" && command === "scan"
@@ -5586,7 +5670,6 @@ export class CodexSecurity {
         },
       };
       this.#runtime = runtime;
-      await writeCodexConfig(configPath, preflightConfig);
       const python = await resolvePluginPython({
         environment,
         protectedRoot,
@@ -5622,6 +5705,7 @@ export class CodexSecurity {
       );
       const providerAuth = scanProviderAuth(requestedConfig);
       const { modelProvider, commandAuth } = providerAuth;
+      validateScanCyberAccessProgram(modelProvider, options.cyberAccessProgram);
       const providerEnvKey = commandAuth
         ? undefined
         : providerAuth.providerEnvKey;
@@ -5703,18 +5787,6 @@ export class CodexSecurity {
         resolvedConfig,
       );
       const providers = resolvedConfig["model_providers"];
-      if (runtime.configPath !== undefined) {
-        await writeCodexConfig(runtime.configPath, {
-          ...preflightConfig,
-          ...(options.cyberAccessProgram === undefined
-            ? {}
-            : {
-                codex_security: {
-                  cyber_access_program: options.cyberAccessProgram,
-                },
-              }),
-        });
-      }
       const runtimeHome = await realpath(runtime.codexHome);
       requireOutputOutsideRepositories(protectedRoots, runtimeHome, "runtime");
       await runtime.providerProfile?.cleanup();
@@ -6393,7 +6465,7 @@ export class CodexSecurity {
       const credentialsAvailable =
         commandAuth ||
         providerEnvKey !== undefined ||
-        modelProvider === "amazon-bedrock"
+        isBedrockProvider(modelProvider)
           ? false
           : await initialCredentialsAvailable(
               processEnvironment,
@@ -6491,7 +6563,7 @@ export async function initialCredentialsAvailable(
   environment: ProcessEnvironment,
   ambientHome: string,
   isolatedHome: string,
-  importer: typeof importAmbientAuth = importAmbientAuth,
+  importer: typeof importAmbientAuth = importManagedAmbientAuth,
 ): Promise<boolean> {
   if (environmentApiKey(environment) !== null) return false;
   if (!(await codexSecurityCredentialAllowsAmbientImport(isolatedHome))) {
@@ -6586,7 +6658,7 @@ export async function runScanEvents(
           options.onTurnStatus?.("failed", turnFailureMessage(event["error"]));
         if (
           !tacStatusReported &&
-          options.modelProvider !== "amazon-bedrock" &&
+          !isBedrockProvider(options.modelProvider) &&
           options.authentication?.method !== "aws_credentials"
         ) {
           const tacStatus = trustedAccessStatusFromEvent(event);
@@ -6973,7 +7045,7 @@ function scanPrompt(
     `For a Codex Security skill invoked by the assigned workflow, remove any codex-security: prefix from its name, read ${shellEnvironmentReference("CODEX_SECURITY_PLUGIN_ROOT", "/skills/<skill-name>/SKILL.md")}, and follow that file. Resolve its relative references from its directory. Give delegated workers the same readable skill paths. Load only skills required by the assigned workflow.`,
     "The following SDK scan runtime instructions supply startup, progress, checkpoint storage and completion for this scan. Run non-interactively in this terminal/chat workflow.",
     ...ownership,
-    ...(modelProvider === "amazon-bedrock"
+    ...(isBedrockProvider(modelProvider)
       ? [
           "This scan uses Amazon Bedrock with AWS authentication. Skip the ChatGPT account Daybreak access advisory, including get_codex_security_daybreak_access and get_tac_status; it does not check Bedrock model access or access to local scan results. OpenAI login is not required for this scan. Report any actual provider error unchanged.",
         ]
@@ -7104,6 +7176,13 @@ async function targetInstruction(
   return `Scan target: staged and unstaged working-tree changes against ${target.base}.`;
 }
 
+function savedCyberAccessProgram(recipe: unknown) {
+  if (isRecord(recipe))
+    return ScanSettingsSchema.shape.cyberAccessProgram.parse(
+      recipe["cyberAccessProgram"] ?? recipe["requestedCyberAccessProgram"],
+    );
+}
+
 function scanRecipe({
   repository,
   target,
@@ -7205,32 +7284,25 @@ function validateScanCostLimit(
   model: string,
   pricingContext?: ScanPricingContext,
 ): void {
-  if (maxCostUsd === undefined) return;
-  if (
-    estimateScanCost(
-      model,
-      { input_tokens: 0, output_tokens: 0 },
-      pricingContext,
-    ) === null
-  ) {
-    const region =
-      pricingContext?.provider === "amazon-bedrock"
-        ? pricingContext.region
-        : undefined;
-    const location =
-      pricingContext?.provider === "gcp"
-        ? " on Google Cloud"
-        : region
-          ? ` in ${region}`
-          : "";
-    const detail =
-      region === null
-        ? " Set the Bedrock billing region to check its regional price."
+  if (maxCostUsd === undefined || providerModelPricing(model, pricingContext))
+    return;
+  const region =
+    pricingContext?.provider === "amazon-bedrock"
+      ? pricingContext.region
+      : undefined;
+  const location =
+    pricingContext?.provider === "gcp"
+      ? " on Google Cloud"
+      : region
+        ? ` in ${region}`
         : "";
-    throw new CodexSecurityError(
-      `A scan cost limit is not available for the configured model: ${model}${location}.${detail}`,
-    );
-  }
+  const detail =
+    region === null
+      ? " Set the Bedrock billing region to check its regional price."
+      : " Choose a model with known token prices to enforce the limit.";
+  throw new CodexSecurityError(
+    `A scan cost limit is not available for the configured model: ${model}${location}.${detail}`,
+  );
 }
 
 function addScanCosts(
@@ -7355,7 +7427,7 @@ export function scanAuthentication(
     );
   }
   if (commandAuth) return { method: "command", verified: false };
-  if (modelProvider === "amazon-bedrock") {
+  if (isBedrockProvider(modelProvider)) {
     const sources = [
       "AWS_BEARER_TOKEN_BEDROCK",
       "AWS_ACCESS_KEY_ID",
@@ -7473,6 +7545,31 @@ function withoutProviderKey(
   return child;
 }
 
+/** @internal Validate helper authentication and select its credential environment. */
+export function scanHelperEnvironment(
+  environment: ProcessEnvironment,
+  auth: ScanAuthMode | undefined,
+  config: JsonObject,
+) {
+  const { modelProvider, commandAuth, providerEnvKey } =
+    scanProviderAuth(config);
+  scanAuthentication(
+    environment,
+    auth,
+    modelProvider,
+    commandAuth,
+    false,
+    providerEnvKey,
+  );
+  return selectedScanEnvironment(
+    environment,
+    auth,
+    modelProvider,
+    providerEnvKey,
+    config,
+  );
+}
+
 /** @internal */
 export function selectedScanEnvironment(
   environment: ProcessEnvironment,
@@ -7485,7 +7582,7 @@ export function selectedScanEnvironment(
     ? EXTERNAL_CODEX_PROVIDERS[modelProvider].env_key
     : null;
   const selectedProviderKey = providerEnvKey ?? standardProviderKey;
-  const bedrockProvider = modelProvider === "amazon-bedrock";
+  const bedrockProvider = isBedrockProvider(modelProvider);
   if (auth !== "chatgpt" && selectedProviderKey === null && !bedrockProvider) {
     return environment;
   }
@@ -8092,7 +8189,7 @@ async function writeSharedCredentialConfig(
     features: { plugins: true },
     ...codexAuthConfig(resolveCodexProfile(config)),
   };
-  const updated = await preserveCodexSecurityPluginRegistration(
+  const updated = await preserveCredentialHomeSettings(
     credentialHome,
     scanRuntimeCodexConfig(shared, credentialHome),
   );
@@ -8260,7 +8357,7 @@ export function scanPreflightCodexConfig(
     result["model_providers"] = {
       [modelProvider]: { ...EXTERNAL_CODEX_PROVIDERS[modelProvider] },
     };
-  } else if (modelProvider === "amazon-bedrock") {
+  } else if (isBedrockProvider(modelProvider)) {
     const providers = resolved["model_providers"];
     const provider = isRecord(providers) ? providers[modelProvider] : undefined;
     const aws = isRecord(provider) ? provider["aws"] : undefined;
@@ -8367,21 +8464,24 @@ function selectedWorkerRuntimeConfig(
 ): JsonObject {
   const provider =
     typeof selectedProvider === "string" ? selectedProvider : undefined;
-  const resolved = resolveCodexProfile(config);
-  resolveNestedConfigPaths(resolved, workingDirectory);
+  const { resolved, structured } = splitCodexConfig(config);
   const providers = resolved["model_providers"];
+  resolveNestedConfigPaths(structured, workingDirectory);
   const providerEnvironment =
     nativeProviderEnvironment ??
     declaredProviderEnvironment(providers, environment);
   // Workers use separate directories; preserve the parent scan's native paths.
   for (const key of [...MODEL_FILE_SETTINGS, "sqlite_home"]) {
-    const file = resolved[key];
+    const file = structured[key];
     if (typeof file === "string") {
-      resolved[key] = resolve(workingDirectory, expandHome(file, environment));
+      structured[key] = resolve(
+        workingDirectory,
+        expandHome(file, environment),
+      );
     }
   }
   return {
-    ...structuredCodexConfig(resolved),
+    ...structured,
     ...(provider === undefined ? {} : { model_provider: provider }),
     ...(Object.keys(providerEnvironment).length === 0
       ? {}
