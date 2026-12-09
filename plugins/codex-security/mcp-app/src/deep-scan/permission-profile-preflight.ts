@@ -192,8 +192,9 @@ async function readParentRollout(
   let outcome: Promise<string | undefined> | undefined;
 
   async function refresh(initial = false) {
+    let file;
     try {
-      await using file = await open(path, "r");
+      file = await open(path, "r");
       const { dev, ino, size } = await file.stat();
       const id = `${dev}:${ino}`;
       identity ??= id;
@@ -237,6 +238,8 @@ async function readParentRollout(
       if (!incomplete) position = size;
     } catch (error) {
       if (initial && !context) throw error;
+    } finally {
+      await file?.close();
     }
     // Share reads across workers. Only terminal records keep a cached outcome.
     outcome = undefined;
