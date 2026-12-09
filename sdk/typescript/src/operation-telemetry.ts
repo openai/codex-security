@@ -394,9 +394,12 @@ export function summarizeOperationTelemetry(
         event.outcome === "completed",
     );
     outcomes[event.outcome ?? "unresolved"]++;
-    if (event.reusedResult === true) reusedAttempts++;
-    else usageCoverage[event.measurement?.coverage ?? "unavailable"]++;
     if (event.durationMs !== undefined) durationMs.push(event.durationMs);
+    if (event.reusedResult === true) {
+      reusedAttempts++;
+      continue;
+    }
+    usageCoverage[event.measurement?.coverage ?? "unavailable"]++;
     if (event.measurement?.cost != null) {
       costsByScope.set(
         event.usageScopeId,
@@ -417,6 +420,12 @@ export function summarizeOperationTelemetry(
     usageCoverage,
     durationMs,
     observedCostUsd,
+    totalEstimatedCostUsd:
+      pricedAttempts > 0 &&
+      pricedAttempts === attempts.size - reusedAttempts &&
+      usageCoverage.complete === pricedAttempts
+        ? observedCostUsd
+        : null,
     pricedAttempts,
     reusedAttempts,
     duplicates,

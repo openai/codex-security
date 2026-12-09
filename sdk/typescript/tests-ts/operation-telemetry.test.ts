@@ -509,6 +509,39 @@ test("counts cumulative resume costs, retries, cached results and interrupted ca
     findingCount: 2,
   });
   expect(reused?.measurement).toBeUndefined();
+  const priced = events.filter((event) => event.attemptId === retry.attemptId);
+  const cachedPrice = { ...reused!, measurement: measurement(20) };
+  expect(summarizeOperationTelemetry([]).totalEstimatedCostUsd).toBeNull();
+  expect(summarizeOperationTelemetry([cachedPrice])).toMatchObject({
+    pricedAttempts: 0,
+    observedCostUsd: 0,
+    totalEstimatedCostUsd: null,
+  });
+  expect(summarizeOperationTelemetry([...priced, cachedPrice])).toMatchObject({
+    pricedAttempts: 1,
+    totalEstimatedCostUsd: 3,
+  });
+  const terminal = priced.find((event) => event.type === "attempt_finished")!;
+  expect(
+    summarizeOperationTelemetry([{ ...terminal, measurement: measurement(0) }])
+      .totalEstimatedCostUsd,
+  ).toBe(0);
+  expect(
+    summarizeOperationTelemetry([
+      { ...terminal, measurement: { ...measurement(3), coverage: "partial" } },
+    ]).totalEstimatedCostUsd,
+  ).toBeNull();
+  const unpriced = {
+    ...terminal,
+    eventId: "unpriced",
+    attemptId: "unpriced",
+    usageScopeId: "unpriced",
+    measurement: { ...measurement(5), cost: null },
+  };
+  expect(summarizeOperationTelemetry([terminal, unpriced])).toMatchObject({
+    observedCostUsd: 3,
+    totalEstimatedCostUsd: null,
+  });
   for (const receipts of [events, [...events].reverse()]) {
     expect(summarizeOperationTelemetry(receipts.concat(events))).toMatchObject({
       attempts: 5,
@@ -520,6 +553,7 @@ test("counts cumulative resume costs, retries, cached results and interrupted ca
       usageCoverage: { complete: 2, partial: 1, unavailable: 1 },
       pricedAttempts: 3,
       observedCostUsd: 18,
+      totalEstimatedCostUsd: null,
     });
   }
 });
