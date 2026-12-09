@@ -228,6 +228,20 @@ test("a failed run contributes known tokens and latency, and an unmetered succes
   });
 });
 
+test("full recall still identifies reports that need adjudication by arm", () => {
+  const full = { recall: 1, foundCount: 2 };
+  const { arms } = summarizeRuns([
+    completed(1, "baseline", full),
+    completed(1, "time-aware", { ...full, needsAdjudication: true }),
+    completed(2, "time-aware", full),
+    completed(3, "baseline", { ...full, needsAdjudication: true }),
+  ]);
+
+  assert.deepEqual(arms.baseline.pairsNeedingAdjudication, [3]);
+  assert.deepEqual(arms["time-aware"].pairsNeedingAdjudication, [1]);
+  assert.equal(arms["time-aware"].meanRecall, 1);
+});
+
 test("an empty arm and an entirely failed arm have distinct success rates and no measured quality", () => {
   const { arms, paired } = summarizeRuns([
     { ...attempt(1, "time-aware"), status: "failed", error: "scan failed" },
