@@ -2244,7 +2244,9 @@ codex-security publish scan --scan SCAN_ID_A --scan SCAN_ID_B \
 The interactive picker starts with nothing selected; press Space to select and
 Enter to submit. Find IDs with `scans list --json`. Select by full ID, unique
 prefix of at least eight characters, or `latest` for the current repository.
-Local sealed artifacts are required. Dry runs need no login or network access.
+Local sealed artifacts are required. If two saved IDs point to the same
+directory, the CLI checks each ID against the sealed scan and reports any
+mismatch in the batch failures. Dry runs need no login or network access.
 
 Uploads require ChatGPT credentials saved to a file. Set
 `cli_auth_credentials_store = "file"` in Codex `config.toml`, then run
@@ -2746,6 +2748,9 @@ to update campaign receipts. Individual resume does not update `results.jsonl`.
 
 Use `scans compare BEFORE AFTER` to compare a pair. A cache miss can use the model
 and save its matching decisions. Pass `--force` to recompute saved matches.
+If another process changes the saved comparison while matching runs, the save stops with an error unless you use `--force`.
+Use the same scan order as the successful command to read its saved matches.
+Reversing that order recomputes the comparison and can replace the saved matches.
 The older `scans match BEFORE AFTER` spelling is also supported.
 Use `scans match --all` to match completed scans in this repository generation, including linked worktrees.
 The SDK accepts matching plans with inline findings and asks compatible workbenches to send each scan’s findings once.
