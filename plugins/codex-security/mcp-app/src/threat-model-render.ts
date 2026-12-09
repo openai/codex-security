@@ -19,23 +19,18 @@ const fields = [
   ["source", "Source"],
   ["scanId", "Scan"],
   ["target", "Target"],
+  ["baseRevision", "Diff base"],
   ["revision", "Revision"],
   ["snapshotDigest", "Snapshot"],
   ["status", "Result status"],
 ] as const;
 export interface ThreatModelRenderInput {
   threatModel: unknown;
-  provenance?: {
-    source?: string;
-    scanId?: string;
-    target?: string;
-    revision?: string;
-    snapshotDigest?: string;
-    status?: string;
+  provenance?: Partial<Record<(typeof fields)[number][0], string>> & {
     provisional?: boolean;
     scanScope?: {
-      includePaths: string[];
-      excludePaths?: string[];
+      includePaths: readonly string[];
+      excludePaths?: readonly string[];
       summary?: string;
     };
   };
@@ -108,26 +103,20 @@ function validateMarkdownMetadata(model: Record<string, unknown>): void {
   }
 }
 
+function isPathList(value: unknown): value is string[] {
+  return (
+    Array.isArray(value) && value.every((path) => typeof path === "string")
+  );
+}
+
 function scopeLines(scope: unknown, label: string): string[] {
-  if (
-    !isRecord(scope) ||
-    !Array.isArray(scope.includePaths) ||
-    !scope.includePaths.every((path) => typeof path === "string")
-  ) {
+  if (!isRecord(scope) || !isPathList(scope.includePaths))
     return [`- ${label}: not recorded`];
-  }
-  const lines = [
-    `- ${label}: ${scope.includePaths.map(pathText).join(", ") || "none"}`,
-  ];
-  if (
-    Array.isArray(scope.excludePaths) &&
-    scope.excludePaths.length &&
-    scope.excludePaths.every((path) => typeof path === "string")
-  ) {
-    lines.push(
-      `- ${label} exclusions: ${scope.excludePaths.map(pathText).join(", ") || "none"}`,
-    );
-  }
+  const { includePaths, excludePaths } = scope;
+  const paths = (items: string[]) => items.map(pathText).join(", ") || "none";
+  const lines = [`- ${label}: ${paths(includePaths)}`];
+  if (isPathList(excludePaths) && excludePaths.length)
+    lines.push(`- ${label} exclusions: ${paths(excludePaths)}`);
   if (typeof scope.summary === "string" && scope.summary)
     lines.push(
       `- ${label} description: ${text(scope.summary, "not recorded")}`,
