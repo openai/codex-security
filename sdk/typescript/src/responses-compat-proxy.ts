@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { once } from "node:events";
+import { isIP } from "node:net";
 import { json } from "node:stream/consumers";
 import { pipeline } from "node:stream/promises";
 import tls from "node:tls";
@@ -103,7 +104,8 @@ export async function startResponsesCompatProxy(
     environmentEntry(environment, name.toLowerCase()) ??
     "";
   // Load only for adapted providers. The explicit path avoids Bun’s partial built-in undici shim.
-  const { EnvHttpProxyAgent, fetch } = await import("undici/index.js");
+  const { EnvHttpProxyAgent, Pool, buildConnector, fetch } =
+    await import("undici/index.js");
   const caPath =
     environmentEntry(environment, "CODEX_CA_CERTIFICATE") ||
     environmentEntry(environment, "SSL_CERT_FILE");
@@ -128,7 +130,19 @@ export async function startResponsesCompatProxy(
     httpProxy: secure ? "" : uri,
     httpsProxy: secure ? uri : "",
     noProxy: bypass.split(/[,\s]/).includes("*") ? "*" : bypass,
-    ...(trust && { connect: trust, requestTls: trust, proxyTls: trust }),
+    ...(trust && { connect: trust, requestTls: trust }),
+    // Setting proxyTls also enables TLS on plain SOCKS proxies.
+    clientFactory(origin, options) {
+      if (origin.protocol !== "https:") return new Pool(origin, options);
+      const connect = buildConnector(trust ?? {});
+      return new Pool(origin, {
+        connect(options, callback) {
+          // Undici forces the proxy host into SNI. Keep the IP for SAN verification only.
+          if (isIP(options.hostname)) delete options.servername;
+          connect(options, callback);
+        },
+      });
+    },
   });
   const path = `/${randomUUID()}/v1`;
   const server = createServer(async (request, response) => {

@@ -1,6 +1,17 @@
-import { execFileSync } from "node:child_process";
-import { Readable } from "node:stream";
+import { execFile, execFileSync } from "node:child_process";
+import { once } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
+import { createServer as createHttpsServer } from "node:https";
+import {
+  connect,
+  createServer as createTcpServer,
+  type AddressInfo,
+} from "node:net";
 import { join } from "node:path";
+import { Readable } from "node:stream";
+import { promisify } from "node:util";
+import { nodeCommand } from "./support/shell.js";
+import { buildNodeModule } from "./support/test-subprocess.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { expect, test } from "bun:test";
 import { resolveCodexProfile } from "../src/config.js";
@@ -352,18 +363,21 @@ test("rejects invalid routes, redirects and conflicting completions before dispa
 });
 
 test.skipIf(!Bun.which("openssl"))(
-  "honors the selected CA bundle and port-specific proxy bypass",
+  "honors CA bundles and port bypass, verifies HTTPS proxy IPs and keeps SOCKS5 plaintext",
   async () => {
     await using fixture = await scopedTemporaryDirectory("provider-ca-");
     const cert = join(fixture.path, "server.pem");
-    execFileSync(
-      "openssl",
-      (
-        "req -x509 -newkey rsa:2048 -nodes -days 1 -keyout key.pem -out server.pem " +
-        "-subj /CN=fixture -addext subjectAltName=IP:127.0.0.1"
-      ).split(" "),
-      { cwd: fixture.path, stdio: "ignore" },
-    );
+    function certificate(ip: string) {
+      execFileSync(
+        "openssl",
+        (
+          "req -x509 -newkey rsa:2048 -nodes -days 1 -keyout key.pem -out server.pem " +
+          `-subj /CN=fixture -addext subjectAltName=IP:${ip},DNS:provider.test`
+        ).split(" "),
+        { cwd: fixture.path, stdio: "ignore" },
+      );
+    }
+    certificate("127.0.0.1");
     await using upstream = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
@@ -389,5 +403,71 @@ test.skipIf(!Bun.which("openssl"))(
     expect(await status(env)).toBe(502);
     expect(await status({ SSL_CERT_FILE: cert })).toBe(200);
     expect(await status({})).toBe(502);
+
+    // Accept the SOCKS5 no-auth greeting, then tunnel CONNECT to the TLS fixture.
+    await using socks = createTcpServer((socket) => {
+      socket.once("data", (greeting) => {
+        if (greeting[0] !== 5) return socket.destroy();
+        socket.write(Buffer.from([5, 0]));
+        socket.once("data", () => {
+          socket.write(Buffer.from([5, 0, 0, 1, 127, 0, 0, 1, 0, 0]));
+          socket.pipe(connect(upstream.port!, "127.0.0.1")).pipe(socket);
+        });
+      });
+    });
+    socks.listen(0, "127.0.0.1");
+    await once(socks, "listening");
+    const socksUrl = `socks5h://127.0.0.1:${(socks.address() as AddressInfo).port}`;
+    const target = `https://provider.test:${upstream.port}`;
+    await using adapter = await startResponsesCompatProxy(target, {
+      ALL_PROXY: socksUrl,
+      CODEX_CA_CERTIFICATE: cert,
+    });
+    expect((await post(adapter.baseUrl)).status).toBe(200);
+
+    // Node 26 rejects IP addresses in SNI before sending CONNECT.
+    const bundle = await mkdtemp(
+      join(import.meta.dirname, "..", ".proxy-request-"),
+    );
+    try {
+      const module = await buildNodeModule(
+        join(import.meta.dirname, "fixtures", "responses-proxy-request.ts"),
+        bundle,
+      );
+      const node = nodeCommand().command;
+      async function nodeStatus(proxy: string) {
+        const { stdout } = await promisify(execFile)(node, [
+          module,
+          target,
+          proxy,
+          cert,
+        ]);
+        return Number(stdout);
+      }
+      expect(await nodeStatus(socksUrl)).toBe(200);
+      for (const matches of [true, false]) {
+        if (!matches) certificate("127.0.0.2");
+        await using httpsProxy = createHttpsServer({
+          cert: await Bun.file(cert).text(),
+          key: await Bun.file(join(fixture.path, "key.pem")).text(),
+        });
+        let connected = false;
+        httpsProxy.on("secureConnection", (socket) => {
+          expect(socket.servername).toBeFalsy();
+        });
+        httpsProxy.on("connect", (_request, socket) => {
+          connected = true;
+          socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+          socket.pipe(connect(upstream.port!, "127.0.0.1")).pipe(socket);
+        });
+        httpsProxy.listen(0, "127.0.0.1");
+        await once(httpsProxy, "listening");
+        const proxy = `https://127.0.0.1:${(httpsProxy.address() as AddressInfo).port}`;
+        expect(await nodeStatus(proxy)).toBe(matches ? 200 : 502);
+        expect(connected).toBe(matches);
+      }
+    } finally {
+      await rm(bundle, { recursive: true, force: true });
+    }
   },
 );
