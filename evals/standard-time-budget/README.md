@@ -234,7 +234,7 @@ a subset of input tokens, and no dollar cost is inferred.
 Use the `fixtures.mts` hash in `experiment.json` to identify the corpus revision.
 If two runs have different revisions, compare their results on the shared case IDs.
 
-Review findings
+[Review findings](blind-review.md)
 without variant labels and compare grounded recall, adjudicated false
 positives, completion, tokens, and elapsed time together. More findings or a
 longer run alone is not an improvement, and these arms do not have matched
