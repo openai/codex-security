@@ -660,3 +660,23 @@ def test_confirmed_history_follows_recurring_ids_and_reverts_after_unlink(
     assert [m["scanId"] for m in matches] == ["c"]
     assert (first, bounds) == (times["c"], ["c", "e"])
     assert history("b") == ([], times["b"], ["b"])
+
+
+def test_matching_plan_reads_only_selected_pairs_in_either_direction(
+    workbench_api, workbench_db, tmp_path
+):
+    db = workbench_db
+    selected = {"first", "middle", "last"}
+    for scan in selected:
+        add_scan(db, scan, tmp_path, target_id="target")
+    for scan in ("other", "another"):
+        add_scan(db, scan, tmp_path / "other", target_id="other-target")
+    cache_comparison(db, "other", "another")
+    cache_comparison(db, "first", "middle")
+    cache_comparison(db, "last", "middle")
+    cache_comparison(db, "last", "first")
+
+    saved = workbench_api["scan_history"]._saved_scan_pairs
+    focused = {frozenset(("first", "middle")), frozenset(("last", "middle"))}
+    assert saved(db, selected, "middle") == focused
+    assert saved(db, selected, None) == focused | {frozenset(("first", "last"))}
