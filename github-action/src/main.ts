@@ -12,7 +12,7 @@ const SEVERITY_RANK: Record<Severity, number> = { critical: 0, high: 1, medium: 
 
 export const OUTPUT_NAMES = [
   'sarif-path', 'json-path', 'manifest-path', 'coverage-path', 'results-directory', 'scan-status', 'skip-reason',
-  'policy-status', 'report-status', 'exit-code', 'scanned-sha', 'analysis-ref', 'sarif-upload-ready',
+  'policy-status', 'report-status', 'exit-code', 'cli-version', 'scanned-sha', 'analysis-ref', 'sarif-upload-ready',
   'critical-count', 'high-count', 'medium-count', 'low-count', 'informational-count', 'estimated-cost',
 ] as const;
 interface Dependencies {
@@ -88,7 +88,8 @@ export async function runAction(actionRoot: string, overrides: Partial<Dependenc
       }
       if (!process.env.RUNNER_TEMP) throw new Error('RUNNER_TEMP is required.');
       tempRoot = await realpath(process.env.RUNNER_TEMP);
-      core.info(`Preparing Codex Security ${SUPPORTED_CLI_VERSION}. Scope: ${inputs.scope}; mode: ${inputs.mode}; effort: ${inputs.effort}.`);
+      const log = (message: string) => safeLogLines(message).forEach(core.info);
+      log(`Preparing Codex Security ${SUPPORTED_CLI_VERSION}. Scope: ${inputs.scope}; mode: ${inputs.mode}; effort: ${inputs.effort}.`);
       const preparationStarted = performance.now();
       let timer = heartbeat('CLI preparation', preparationStarted);
       try {
@@ -99,10 +100,8 @@ export async function runAction(actionRoot: string, overrides: Partial<Dependenc
       core.info(`CLI preparation completed in ${elapsed(preparationStarted)}.`);
       core.saveState('runtime-root', runtime.root);
       core.saveState('runtime-temp-root', tempRoot);
+      core.setOutput('cli-version', SUPPORTED_CLI_VERSION);
       const args = scanArguments(inputs, target, runtime.resultsDirectory);
-      const log = (message: string): void => {
-        for (const line of safeLogLines(message)) core.info(line);
-      };
       log(`Target commit: ${target.scannedSha}.${target.diffBase ? ` Diff: ${target.diffBase}..${target.diffHead}.` : ''}`);
       if (inputs.paths.length) log(`Paths: ${inputs.paths.join(', ')}.`);
       log(`Model: ${inputs.model || '(not specified)'}; estimated cost stop threshold: ${inputs.maxCost === undefined ? 'unset' : `$${inputs.maxCost}`}; findings failure threshold: ${inputs.failOnSeverity}.`);
