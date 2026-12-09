@@ -420,18 +420,17 @@ describe("Cloud publication", () => {
     const { scan, home, environment } = await fixture();
     await rm(join(home, "auth.json"));
     const fetch = mock(receiptResponse);
-    for (const endpoint of [
-      "http://127.0.0.1.example.test",
-      "https://user:pass@example.test",
-      "https://example.test/#",
-    ]) {
-      const env = {
-        ...environment,
-        CODEX_SECURITY_CLOUD_PUBLISH_URL: endpoint,
-      };
+    const override = "CODEX_SECURITY_CLOUD_PUBLISH_URL";
+    for (const [key, url] of [
+      ["CODEX_SECURITY_CLOUD_BASE_URL", "http://cloud.example.test"],
+      [override, "http://127.0.0.1.example.test"],
+      [override, "https://user:pass@example.test"],
+      [override, "https://example.test/#"],
+    ] as const) {
+      const env = { ...environment, [key]: url };
       await expect(
         publishScanToCloud(scan, { environment: env, fetch }),
-      ).rejects.toThrow("CODEX_SECURITY_CLOUD_PUBLISH_URL");
+      ).rejects.toThrow(key);
     }
     expect(fetch).not.toHaveBeenCalled();
   });
