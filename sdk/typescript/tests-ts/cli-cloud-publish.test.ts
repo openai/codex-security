@@ -235,6 +235,37 @@ describe("publish scan to Cloud", () => {
     },
   );
 
+  test("identifies the saved scan for a manual retry after latest changes", async () => {
+    const { scans, deps, run } = await signedIn();
+    const original = scans[0]!;
+    const requests: string[] = [];
+    deps.cloudFetch = async (_, request) => {
+      requests.push(String(request.body));
+      if (requests.length === 1) return new Response(null, { status: 502 });
+      return accepted("accepted-finding");
+    };
+
+    const failed = await run("--scan", "latest");
+    expect(failed.code).toBe(2);
+    expect(failed.stdout).toBe("");
+    expect(failed.stderr).toContain(original.scanId);
+    expect(failed.stderr).toMatch(/502.*check.*accepted/i);
+    expect(requests).toHaveLength(1);
+
+    scans.reverse();
+    const retry = createCliTest(main);
+    expect(
+      await retry.runCli(cloud("--scan", original.scanId, "--json"), deps),
+    ).toBe(0);
+    expect(requests).toHaveLength(2);
+    expect(requests[1]).toBe(requests[0]);
+    expect(JSON.parse(retry.stdout.text())).toEqual({
+      scanId: original.scanId,
+      findingCount: 1,
+      findingIds: ["accepted-finding"],
+    });
+  });
+
   test("resolves IDs, prefixes, and latest before publishing and deduplicates aliases", async () => {
     const { scans, deps, workbenchCalls } = await savedScansFixture();
     const [first, second, third] = scans;

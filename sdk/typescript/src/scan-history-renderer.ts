@@ -323,6 +323,7 @@ export function renderScanHistory(
       lines.push(`  ${strong(label.toUpperCase())}  ${clean(time)}`);
     const canonicalCoverage = result["coverage"] as
       | (CoverageSummary & {
+          deferredCount?: number;
           deferredReview?: { reason: string; paths: string[] }[];
         })
       | undefined;
@@ -412,9 +413,15 @@ export function renderScanHistory(
       }
       const deferred = canonicalCoverage?.deferredReview;
       lines.push(`  ${strong("DEFERRED REVIEW")}`);
-      if (!deferred?.length) {
+      const count = canonicalCoverage?.deferredCount;
+      if (!deferred && count !== undefined && count > 0) {
         wrap(
-          deferred
+          `${count} ${count === 1 ? "item" : "items"} deferred. Details unavailable.`,
+          4,
+        );
+      } else if (!deferred?.length) {
+        wrap(
+          deferred || count === 0
             ? "None recorded in saved review state"
             : "Saved review state unavailable or unverifiable",
           4,

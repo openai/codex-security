@@ -538,7 +538,7 @@ describe("CLI", () => {
     expect(completions.text()).toContain('export COMPLETE="bash"');
     for (const name of ["codex-security", "cs"]) {
       expect(completions.text()).toMatch(
-        new RegExp(`^complete .+ ${name}$`, "mu"),
+        new RegExp(`^ *complete .+ ${name}$`, "mu"),
       );
     }
   });
@@ -1182,6 +1182,8 @@ CodexSecurity.prototype.run = async (repository, options) => {
       [join(import.meta.dir, "../src/cli.ts"), "--mcp"],
       {
         env: { ...process.env, COMPLETE: "0" },
+        // Closing stdin disconnects the MCP client and cancels active requests.
+        responseLines: 4,
         input: [
           '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"codex-security-test","version":"1.0.0"}}}',
           '{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}',

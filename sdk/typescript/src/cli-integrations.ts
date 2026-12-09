@@ -252,7 +252,7 @@ function integrationGroups(
         return { name: cliName, ...result };
       },
     });
-  if (!invocation) {
+  function register() {
     cli
       .command(skills)
       .command(mcp)
@@ -264,7 +264,7 @@ function integrationGroups(
     // Incur mounts aliases for leaf commands, but not for a whole group.
     commands.set("skill", { _alias: true, target: "skills" });
   }
-  return { skills, mcp };
+  return { skills, mcp, register };
 }
 
 /** Complete shell words without dispatching or validating any command. */
@@ -298,7 +298,7 @@ export function completeCli(
       prefix = "";
     }
   }
-  integrationGroups(cli, cliOptions);
+  integrationGroups(cli, cliOptions).register();
   const commands = Cli.toCommands.get(cli)!;
   const complete = (value: string, reportFormat = false) =>
     Completions.complete(
@@ -389,7 +389,7 @@ export async function serveIntegration(
     Object.hasOwn(values, key),
   );
   const full = values["full-output"] === true;
-  const { skills, mcp } = integrationGroups(
+  const { skills, mcp, register } = integrationGroups(
     cli,
     cliOptions,
     manifest ? undefined : { output, plain, full },
@@ -407,6 +407,7 @@ export async function serveIntegration(
     }
   }
   if (manifest) {
+    register();
     // Put the mode first so a missing format/filter operand cannot consume it
     // and fall through to a command handler.
     const flag = argv.includes("--llms-full") ? "--llms-full" : "--llms";
