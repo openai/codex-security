@@ -19,7 +19,6 @@ export function splitCommand(
         word += next;
         index++;
       } else word += character;
-      started = true;
     } else if (
       character === "\\" &&
       quote !== "'" &&

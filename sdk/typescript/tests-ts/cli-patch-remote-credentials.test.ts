@@ -984,6 +984,7 @@ test.each([
       ERL_LIBS: directory,
       ERL_AFLAGS: erlFlags,
       ERL_FLAGS: erlFlags,
+      ELIXIR_ERL_OPTIONS: erlFlags,
       ERL_ZFLAGS: erlFlags,
       ERL_OTP27_FLAGS: erlFlags,
       ESCRIPT_EMULATOR: join(directory, "erl"),

@@ -2244,7 +2244,7 @@ function isPatchStartupOverride(name: string): boolean {
     // Bundler settings select Gemfiles and gem stores. BUNDLER_ORIG_* can
     // also restore interpreter overrides in a wrapper's children.
     /^BUNDLER?_/iu.test(name) ||
-    /^(?:ERL_(?:LIBS|[AZ]?FLAGS|OTP\d+_FLAGS)|ESCRIPT_EMULATOR)$/iu.test(
+    /^(?:ERL_(?:LIBS|[AZ]?FLAGS|OTP\d+_FLAGS)|ESCRIPT_EMULATOR|ELIXIR_ERL_OPTIONS)$/iu.test(
       name,
     ) ||
     /^fish_user_paths$/iu.test(name) ||
