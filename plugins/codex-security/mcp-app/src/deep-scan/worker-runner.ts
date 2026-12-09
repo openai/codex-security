@@ -77,11 +77,30 @@ type WorkerAttemptOutcome =
     }
   | { status: "canceled"; validated: boolean };
 
+// Workbench recovery refunds a canceled dispatch once and replaces this
+// marker with either the interrupted retry's diagnostic or the second marker.
+const SHUTDOWN = "coordinator_shutdown: mcp_transport_closed";
+const RECOVERED =
+  "coordinator_shutdown_recovered: replacement attempt required";
+
 /** Owns prompt rendering, retries, validation, and persistence for each worker. */
 export class DeepScanWorkerRunner {
-  lastAttemptError?: string;
+  private lastAttemptError?: string;
 
   constructor(private readonly options: DeepScanWorkerRunnerOptions) {}
+
+  lastDiscoveryError(persisted: readonly PersistedDeepScanWorker[]) {
+    return (
+      this.lastAttemptError ??
+      persisted.findLast(
+        ({ kind, status, error }) =>
+          kind === "discovery" &&
+          error &&
+          (status !== "canceled" ||
+            (error !== SHUTDOWN && error !== RECOVERED)),
+      )?.error
+    );
+  }
 
   async runDiscoveryWorker(
     workerId: string,
@@ -534,9 +553,7 @@ export class DeepScanWorkerRunner {
       // The first line refunds the dispatch on recovery. Retain the diagnostic
       // after it so a replacement coordinator can report an interrupted retry.
       error: coordinatorShutdown
-        ? ["coordinator_shutdown: mcp_transport_closed", worker.error]
-            .filter(Boolean)
-            .join("\n")
+        ? [SHUTDOWN, worker.error].filter(Boolean).join("\n")
         : worker.error,
     });
   }
