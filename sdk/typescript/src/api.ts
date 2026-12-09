@@ -2182,6 +2182,9 @@ export class CodexSecurity {
             thread,
             events,
             onEvent: (event) => {
+              // The stream can fail after reporting the stage's usage.
+              if (event.type === "turn.completed")
+                usage = event["usage"] ?? null;
               if (
                 event.type === "thread.started" &&
                 typeof event["thread_id"] === "string"
@@ -2191,7 +2194,6 @@ export class CodexSecurity {
             },
             onReconnect: warn,
           });
-          usage = turn.usage;
           signal.throwIfAborted();
           if (turn.status !== "completed")
             throw new CodexSecurityError(
@@ -3975,11 +3977,9 @@ export class CodexSecurity {
               throw error;
             }
             reportTrackingError(error);
-            return {
-              usage,
-              cost: estimateScanCost(model, usage, pricingContext),
-              measurement: latestMeasurement,
-            };
+            // The parent receipt cannot establish a total across workers.
+            // The tracker retains the observed subtotal in its measurement.
+            return { usage: null, cost: null, measurement: latestMeasurement };
           });
           throwIfAborted(signal, scanDir);
           if (maxCostUsd !== undefined && snapshot.cost === null) {
@@ -4857,11 +4857,16 @@ export class CodexSecurity {
       pending = operation();
       const result = await pending;
       await active.journalStarted;
+      const deferred =
+        result instanceof ScanResult
+          ? result.review["deferredCount"]
+          : undefined;
       await active.journal?.finish(
         "completed",
         result instanceof ScanResult
           ? {
               findingCount: result.findings.findings.length,
+              ...(safeInteger(deferred) ? { deferredCount: deferred } : {}),
               artifactComplete: result.manifest.scan.status === "completed",
             }
           : telemetry?.command === "validate"

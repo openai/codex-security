@@ -1571,6 +1571,11 @@ directory name, so `scan .` shows the current directory's name. CI, redirected o
 summaries, and diagnostics go to stderr. Press `d` in the dashboard for details, then `a` for
 all sources, `m` for the main scan, or `1`–`9` for a worker.
 
+In plain progress output, `scan-components` marks token and cost subtotals
+as `(partial)` when some usage is missing. If there is no reading or estimate,
+the corresponding line says `unavailable`. Cost lines still require
+`--show-cost` or a cost limit.
+
 Token totals include input plus output; cache reads and writes are subsets of
 input. Missing cache-write usage makes the uncached/cache-write breakdown
 unavailable. The CLI cannot recover missing information already recorded as zero
@@ -2728,6 +2733,8 @@ and save its matching decisions. Pass `--force` to recompute saved matches.
 The older `scans match BEFORE AFTER` spelling is also supported.
 Use `scans match --all` to match completed scans in this repository generation, including linked worktrees.
 The SDK accepts matching plans with inline findings and asks compatible workbenches to send each scan’s findings once.
+If another process saves a pair while `scans match --all` runs without `--force`,
+the current batch stops without overwriting it. Rerun the command to match the remaining pairs.
 Comparisons classify findings as new, persisting, reopened, not observed, resolved,
 or unknown. An absent finding in the later scope is not observed; absence alone
 does not verify remediation. A finding is resolved only after it was explicitly

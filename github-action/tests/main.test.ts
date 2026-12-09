@@ -225,7 +225,7 @@ test('scheduled complete report-only scan succeeds', async (t) => {
   process.env.INPUT_FOO = 'unrelated workflow value';
   app.setInput('effort', 'medium');
   app.configure({scanResult: value => {
-    value.turn = {usage: {input_tokens: 1200, output_tokens: 50}};
+    value.turn = {usage: {input_tokens: 1200, cached_input_tokens: 0, output_tokens: 50}};
   }});
   const result = await app.run();
   assertProvider(result.args, 'openai', 'api-key');
@@ -247,6 +247,23 @@ test('scheduled complete report-only scan succeeds', async (t) => {
   assert.match(result.logs, /Scan completed\. Findings are report-only\./);
   assert.match(result.summary, /\*\*Scan completed\. Findings are report-only\.\*\*/);
 });
+
+for (const [max, expected] of [
+  [0.125001, '$0.1250'],
+  [0.25, '$0.1250–$0.2500'],
+  [null, '$0.1250 (upper estimate unavailable)'],
+] as const) {
+  test(`scan log and summary agree on estimated cost: ${expected}`, async (t) => {
+    const app = await harness(t);
+    app.configure({scanResult: value => {
+      value.cost.estimatedUsdRange = {min: 0.125, max};
+    }});
+    const result = await app.run();
+    assert.ok(result.summary.includes(`**Estimated cost:** ${expected}`));
+    assert.ok(result.logs.includes(`Estimated cost: ${expected}.`));
+    assert.equal(result.outputs['estimated-cost'], '0.125');
+  });
+}
 
 test('Bedrock findings below the threshold pass with an explicit outcome', async (t) => {
   const app = await harness(t); app.setInput('fail-on-severity', 'critical');
@@ -389,6 +406,9 @@ test('scope exclusions and deferred notes do not fail completed scans or make fi
   assert.match(result.logs, /Findings:.*high: 1/);
   assert.doesNotMatch(result.logs, /Provisional|Scan coverage is partial|::error::/);
   assert.doesNotMatch(result.summary, /provisional|not evaluated|not-evaluated/i);
+  assert.ok(result.summary.includes('**Deferred review items:** 1'));
+  assert.match(result.logs, /Deferred review items: 1\./);
+  assert.doesNotMatch(result.summary, /Dependency/);
   const coverage = JSON.parse(await readFile(result.outputs['coverage-path'], 'utf8'));
   assert.equal(coverage.deferred[0].reason, 'Dependency <example> unavailable; validation deferred.');
 });
@@ -752,6 +772,23 @@ test('valid empty findings publish zero counts', async (t) => {
   assert.doesNotMatch(result.summary, /Scope limitations/);
 });
 
+for (const deferredCount of [0, 2, undefined]) {
+  test(`the summary distinguishes ${deferredCount ?? 'unknown'} deferred items from zero findings`, async t => {
+    const app = await harness(t);
+    app.configure({scanResult: value => {
+      value.findings.findings = [];
+      delete value.coverage;
+      delete value.manifest.scan.coverageRef;
+      value.review = value.manifest.scan.review = {excludedPaths: [], deferredCount};
+    }});
+    const result = await app.run();
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.outputs['policy-status'], 'passed');
+    assert.equal(result.outputs['sarif-upload-ready'], 'true');
+    assert.ok(result.summary.includes(`**Deferred review items:** ${deferredCount ?? 'unavailable'}`));
+  });
+}
+
 test('the job summary shows scope limitations from a completed scan with zero findings', async t => {
   const app = await harness(t);
   app.setInput('fail-on-severity', 'high');
@@ -780,4 +817,16 @@ test('changed checkout during a committed diff scan fails', async (t) => {
   assert.equal(result.outputs['scan-status'], 'failed');
   assert.equal(result.outputs['sarif-upload-ready'], 'false');
   assert.match(result.summary, /source checkout changed/);
+});
+
+test('missing output tokens leave findings and estimated cost available', async (t) => {
+  const app = await harness(t);
+  app.configure({scanResult: value => {
+    value.turn = {usage: {input_tokens: 1200, cached_input_tokens: 0}};
+  }});
+  const result = await app.run();
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.outputs['sarif-upload-ready'], 'true');
+  assert.ok(result.summary.includes('**Tokens:** unavailable · **Estimated cost:** $0.1250'));
+  assert.equal(result.outputs['high-count'], '1');
 });

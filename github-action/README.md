@@ -459,13 +459,19 @@ Anyone signed in to GitHub with read access to the repository can download the
 reports, which can contain source code and vulnerability details. Set
 `retention-days` to change the default of seven days.
 
+The job summary and log show how many review items the scan deferred, even
+when it reported no findings. If the CLI omitted that information, the Action
+shows `unavailable`. Deferred items do not change the severity policy.
+
 When the scan records scope limitations, the job summary displays them. For
 example, a time-limited Deep scan can finish before any source review completes.
 
-The job summary shows the configured provider, reported input/cached/output token
-usage, and estimated USD cost. If the CLI supplies a cost range, the summary
-shows it. Missing measurements or prices appear as `unavailable`; a measured zero
-appears as zero. Estimates are not billing totals.
+The job summary includes the configured provider, reported input/cached/output
+token usage, and estimated USD cost. Both the summary and the log show the
+CLI's cost range or indicate when the upper estimate is unavailable.
+The numeric `estimated-cost` output keeps the CLI's baseline estimate.
+Missing measurements or pricing appear as `unavailable`; measured zeros remain
+zero. Cost estimates are not billing totals.
 
 The Action reports through the normal Actions job check. The summary and final
 log message distinguish a severity-threshold failure from an incomplete scan or
