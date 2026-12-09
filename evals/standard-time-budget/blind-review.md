@@ -31,7 +31,7 @@ from completion or the presence of a draft.
 ]
 ```
 
-From this evaluation directory, point `DATA` at the private directory and set
+From this evaluation directory, export `DATA` as the private directory path and export
 `DEADLINE_MS` to the agreed deadline. Save the mapping once. Generating a
 new packet assigns fresh IDs.
 

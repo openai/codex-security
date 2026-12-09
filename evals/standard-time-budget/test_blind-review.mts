@@ -100,3 +100,14 @@ test("each arm keeps its own visibility time for a shared issue", () => {
     { armId: "b", reviews: [{ ...issue, visibleMs: 2 }] },
   ]);
 });
+
+test("reject zero-based and reversed source ranges before review", () => {
+  for (const range of [{ startLine: 0 }, { startLine: 3, endLine: 1 }]) {
+    const invalid = { ...finding, locations: [{ ...location, ...range }] };
+    const deliveries = [{ visibleMs: 0, finding: invalid }];
+    assert.throws(
+      () => prepareReview([{ armId: "a", deliveries }], 0),
+      /Invalid finding location/,
+    );
+  }
+});
