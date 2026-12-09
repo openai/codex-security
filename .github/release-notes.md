@@ -194,6 +194,10 @@
 - show the effective cost limit when resuming a scan ([#3367](https://github.com/openai/codex-security/pull/3367))
 - require a bulk scan CSV with --max-total-cost ([#3157](https://github.com/openai/codex-security/pull/3157))
 - read complete GitHub metadata during source qualification ([#3163](https://github.com/openai/codex-security/pull/3163))
+- add advisory npm archive capability comparison ([#3034](https://github.com/openai/codex-security/pull/3034))
+- explain missing token prices when rejecting a scan cost limit ([#3037](https://github.com/openai/codex-security/pull/3037))
+- retry progress reads after a synchronous failure ([#3162](https://github.com/openai/codex-security/pull/3162))
+- stop export helpers when the output stream fails ([#3069](https://github.com/openai/codex-security/pull/3069))
 
 </details>
 
