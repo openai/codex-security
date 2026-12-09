@@ -31,15 +31,27 @@ export function batchScanBudget(
 /** Reserve before dispatch, including in-flight attempts. Charge observed overruns to the remaining pool. */
 export class BatchCostPool {
   #remaining: number;
+  #correction = 0;
+  readonly #roundoff: number;
   readonly share: number;
 
   constructor(totalUsd: number, slots: number) {
     this.#remaining = totalUsd;
+    this.#roundoff = Number.EPSILON * totalUsd;
     this.share = totalUsd / slots;
     if (!Number.isFinite(this.share) || this.share <= 0)
       throw new ConfigurationError(
         "The total cost limit must allow a positive USD amount per scan attempt.",
       );
+  }
+
+  #charge(amount: number) {
+    // Carry subtraction error into the next debit so it cannot accumulate
+    // across a long queue. A rounding remainder cannot fund another scan.
+    const debit = amount - this.#correction;
+    const next = this.#remaining - debit;
+    this.#correction = this.#remaining - next - debit;
+    this.#remaining = next <= this.#roundoff ? 0 : next;
   }
 
   reserve(share = this.share) {
@@ -54,13 +66,13 @@ export class BatchCostPool {
   tryReserve(share = this.share) {
     const maxCostUsd = Math.min(share, this.#remaining);
     if (maxCostUsd <= 0) return undefined;
-    this.#remaining -= maxCostUsd;
+    this.#charge(maxCostUsd);
     let charged = maxCostUsd;
     return {
       maxCostUsd,
       record: (cost: Readonly<ScanCost> | null | undefined) => {
         if (cost && cost.estimatedUsd > charged) {
-          this.#remaining -= cost.estimatedUsd - charged;
+          this.#charge(cost.estimatedUsd - charged);
           charged = cost.estimatedUsd;
         }
       },
