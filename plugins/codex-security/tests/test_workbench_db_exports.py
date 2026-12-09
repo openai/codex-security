@@ -517,14 +517,21 @@ def test_export_validation_checks_binding_without_writing_or_pinning_legacy_arti
 
 
 @pytest.mark.cross_platform
-@pytest.mark.parametrize("kind", ["sarifReport", "markdownReport"])
-def test_inaccessible_artifacts_are_optional_in_get_scan(tmp_path, kind):
+@pytest.mark.parametrize("problem", ["blocked_exports", "non_text_path", "unreadable_report"])
+def test_inaccessible_artifacts_are_optional_in_get_scan(tmp_path, problem):
     state, target, scan_id, directory = empty_target_scan(tmp_path)
     write_completed_contract(directory, scan_id, target)
     scan_command(state, "complete-scan", scan_id)
     expected = get_scan(state, scan_id)["scan"]
+    kind = "sarifReport" if problem == "blocked_exports" else "markdownReport"
     path = Path(expected["artifacts"].pop(kind))
-    if kind == "sarifReport":
+    if problem == "non_text_path":
+        with closing(sqlite3.connect(state / "workbench.sqlite3")) as db, db:
+            db.execute(
+                "UPDATE scan_artifacts SET path = ? WHERE scan_id = ? AND kind = ?",
+                (b"report.md", scan_id, kind),
+            )
+    elif problem == "blocked_exports":
         shutil.rmtree(path.parent)
         path.parent.touch()
         csv = scan_command(state, "export-findings", scan_id, "--format", "csv", check=False)

@@ -2732,7 +2732,8 @@ def scan_result(
     scan = scan_history.scan_with_progress(connection, scan["id"])
     handoff.require_tokenless_scan_owner(connection, scan, model_thread_id)
     artifact_rows = connection.execute(
-        "SELECT kind, path FROM scan_artifacts WHERE scan_id = ?", (scan["id"],)
+        "SELECT kind, path FROM scan_artifacts WHERE scan_id = ? AND typeof(path) = 'text'",
+        (scan["id"],),
     )
     artifacts = {}
     for row in artifact_rows:
