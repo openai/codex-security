@@ -6,6 +6,7 @@
     "../../.github/scripts/*.mts",
     "../../examples/custom-validation/*.mts",
     "scripts/compare-test-reports.mts",
+    "scripts/measure-records-prompts.mts",
     "scripts/run-ci-tests.mts",
     "scripts/run-mcp-test-shard.mts",
     "scripts/update-test-timings.mts"

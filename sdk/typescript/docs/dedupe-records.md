@@ -384,3 +384,17 @@ errors for incomplete/uncertain remote outcomes, and owns remote cancellation
 and persistence. Fake-host tests do not establish live Managed Agents
 compatibility; that requires an integration test with the separately implemented
 adapter.
+
+## Measure repeated instructions offline
+
+From `sdk/typescript`, run `pnpm run build:plugin` and then
+`bun scripts/measure-records-prompts.mts`. The replay uses a fake host and
+three synthetic pairs. It counts `o200k_base` tokens in the trusted instructions
+and assignment for each screening and pair review. The compact column keeps
+the trusted instructions and the complete findings JSON, dropping the assignment
+preamble only after checking that it also appears in the trusted instructions.
+
+These counts exclude tool schemas, message framing, caching and output.
+The fake host checks grouping with scripted decisions. It cannot estimate
+billed usage or tell whether a model would merge distinct issues. Compare
+both with a labeled dataset before changing what a host sends.
