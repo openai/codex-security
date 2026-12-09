@@ -1097,6 +1097,7 @@ def test_occurrence_history_and_automatic_pairs_follow_start_instants_and_skip_c
 
     initial = matching_plan(state, repo)
     first, second = initial["batches"]
+    assert all(batch["saveIfMissing"] is True for batch in initial["batches"])
     assert initial["repository"] == str(repo.resolve())
     assert (initial["scanCount"], initial["skippedPairs"], initial["unavailableScans"]) == (3, 0, 0)
     assert first["afterScanId"] == middle
@@ -1112,7 +1113,10 @@ def test_occurrence_history_and_automatic_pairs_follow_start_instants_and_skip_c
     assert matching_plan(state, repo) == cached
     save_scan_matches(state, scans[0], scans[1])
     assert matching_plan(state, repo) == cached
-    assert matching_plan(state, repo, "--force") == initial
+    assert matching_plan(state, repo, "--force") == {
+        **initial,
+        "batches": [{**batch, "saveIfMissing": False} for batch in initial["batches"]],
+    }
 
 
 def test_scan_comparison_requires_saved_matches_and_remains_read_only(tmp_path: Path) -> None:
