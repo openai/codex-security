@@ -134,9 +134,12 @@ false-positive labels. Free-text location roles can flag benign context
 citations. Preserve raw scores and record adjudication separately: source
 matching is a heuristic, not independent exploit validation.
 
-Each attempt's top-level `usage` includes delegated
-workers, even when completion or grading fails. Missing usage stays unknown,
-cached input is a subset of input tokens, and no dollar cost is inferred.
+Each attempt records the latest cumulative `usage`, including delegated workers,
+even when completion or grading fails. Complete measurements expose token counts
+directly. If coverage becomes `partial` or `unavailable`, `usage.coverage` and
+`usage.missingThreadCount` describe the gap. `usage.knownUsage` holds the measured
+subtotal or `null`. The summary leaves affected totals unknown. Cached input is
+a subset of input tokens, and no dollar cost is inferred.
 
 ## Interpretation and checks
 

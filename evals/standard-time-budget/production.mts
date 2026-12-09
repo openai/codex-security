@@ -129,13 +129,16 @@ export function createStandardRunner({
         mode: "standard",
         maxTimeMinutes: options.maxTimeMinutes,
         signal: options.signal,
-        onUsage: (usage) => {
-          options.observation.usage = usage;
+        onMeasurement: ({ coverage, usage, missingThreadCount }) => {
+          // Measurements are cumulative. Only complete totals belong in summary math.
+          options.observation.usage =
+            coverage === "complete"
+              ? usage
+              : { coverage, knownUsage: usage, missingThreadCount };
         },
         outputDir: scanDirectory,
       });
-      options.observation.usage =
-        result.turnResult.usage ?? options.observation.usage;
+      options.observation.usage ??= result.turnResult.usage;
       const semanticResult = {
         findings: result.findings.findings,
         review: result.review,
