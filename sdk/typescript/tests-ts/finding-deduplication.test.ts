@@ -261,6 +261,20 @@ test("only selected anchors are screened, including one selected twice and an is
 function pairName(a: string, b: string) {
   return [a, b].sort().join("");
 }
+test("checks every tied neighbor of the earliest winning group", () => {
+  expect(
+    contradictionFreeSubgroups(
+      ["a", "b", "c", "d"],
+      [
+        ["a", "c"],
+        ["a", "b"],
+        ["c", "d"],
+      ],
+      [["b", "d"]],
+    ),
+  ).toEqual([["a", "b", "c"]]);
+});
+
 test("prefers a well-supported triangle over a conflicting single edge", () => {
   expect(
     contradictionFreeSubgroups(
@@ -331,7 +345,7 @@ test("scales contradiction grouping with conflict neighbors instead of all clust
     metrics,
   );
   expect(groups).toEqual([ids.slice(0, -1)]);
-  expect(metrics.candidateEvaluations).toBeLessThan(count * samePairs.length);
+  expect(metrics.candidateEvaluations).toBeLessThan(5 * samePairs.length);
   expect(metrics.conflictNeighborChecks).toBeLessThan(
     metrics.candidateEvaluations * 3,
   );
