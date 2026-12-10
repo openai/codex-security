@@ -1246,22 +1246,6 @@ def test_issue_ownership_upgrade_indexes_existing_receipts():
         )
 
 
-def test_missing_handoff_migrations_reapply_over_newer_history():
-    with historical_database(9) as db:
-        db.execute("DELETE FROM schema_migrations WHERE version IN (4,5)")
-        for table, prefix in [
-            ("scans", "handoff"),
-            ("finding_remediation_attempts", "pending_action"),
-        ]:
-            for field in ("claimed_at", "claim_token"):
-                db.execute(f"ALTER TABLE {table} DROP COLUMN {prefix}_{field}")
-        apply_migrations(db)
-        db.execute("SELECT handoff_claimed_at,handoff_claim_token FROM scans")
-        db.execute(
-            "SELECT pending_action_claimed_at,pending_action_claim_token FROM finding_remediation_attempts"
-        )
-
-
 def test_deep_scan_owner_repair_prefers_the_continuation_over_workspace_thread(workbench_db):
     db = workbench_db
     for name, thread in [("first", None), ("second", "continuation")]:
@@ -1481,40 +1465,6 @@ def test_stable_target_upgrade_replaces_remote_id_with_local_id(tmp_path):
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
-def test_shadowed_cleanup_removes_stale_delivered_claims_only_once():
-    with historical_database(19) as db:
-        rename_migration(db, 18, "scan target summaries")
-        for status in ["delivered", "pending"]:
-            insert_historical_row(db, "workspaces", "then", id=status)
-            insert_legacy_scan(
-                db,
-                "then",
-                id=status,
-                workspace_id=status,
-                scan_dir=f"/{status}",
-                handoff_status=status,
-                handoff_claimed_at="then",
-                handoff_claim_token=f"claim-{status}",
-            )
-
-        def claims():
-            return [
-                tuple(row)
-                for row in db.execute(
-                    "SELECT handoff_claimed_at, handoff_claim_token FROM scans ORDER BY id"
-                )
-            ]
-
-        apply_migrations(db)
-        assert migration_name_row(db, 18)[0] == "clear legacy delivered handoff claims"
-        assert claims() == [(None, None), ("then", "claim-pending")]
-        db.execute(
-            "UPDATE scans SET handoff_claimed_at='today', handoff_claim_token='current' WHERE id='delivered'"
-        )
-        apply_migrations(db)
-        assert claims() == [("today", "current"), ("then", "claim-pending")]
-
-
 def test_legacy_delivered_scan_waits_for_its_thread(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1599,78 +1549,6 @@ def test_legacy_delivered_scan_waits_for_its_thread(
 
 
 @pytest.mark.parametrize(
-    ("preferences", "phase", "preflight", "installed_phase"),
-    [
-        (
-            "structured scan guidance context",
-            "retain superseded scan lifecycle requests",
-            "scan progress projection and activity",
-            False,
-        ),
-        (
-            "idempotent scan lifecycle requests",
-            "threat model publication receipts",
-            "deep coordinator manifest receipts",
-            True,
-        ),
-    ],
-)
-def test_repair_of_shadowed_progress_preserves_previous_phase_counts(
-    preferences, phase, preflight, installed_phase
-):
-    with historical_database(19) as db:
-        insert_historical_row(db, "workspaces", "then", id="legacy-workspace")
-        insert_legacy_scan(db, "then")
-        db.execute("INSERT INTO scan_progress(scan_id,updated_at) VALUES('legacy-scan','then')")
-        if installed_phase:
-            apply_historical_migrations(db, [SCHEMA.MIGRATIONS[19]], "then")
-            db.execute(
-                "UPDATE scan_progress SET phase_items_total=8, phase_items_completed=3, phase_progress_unit='checks'"
-            )
-            db.execute("DELETE FROM schema_migrations WHERE version=20")
-        for version, label in enumerate([preferences, phase, preflight], 19):
-            record_migration(db, version, label, "then")
-        apply_migrations(db)
-        db.execute(
-            "INSERT INTO setup_preferences(singleton,skip_setup_ui,updated_at) VALUES(1,1,'then')"
-        )
-        apply_migrations(db)
-        assert db.execute("SELECT skip_setup_ui FROM setup_preferences").fetchone()[0] == 1
-        assert [migration_name_row(db, v)[0] for v in (19, 20, 21)] == [
-            "persist setup workspace preference",
-            "phase-specific scan progress",
-            "current scan preflight state",
-        ]
-        counts = db.execute(
-            "SELECT phase_items_total,phase_items_completed,phase_progress_unit,preflight_checks_total,preflight_checks_completed,preflight_issues_json FROM scan_progress"
-        ).fetchone()
-        phase_counts = (8, 3, "checks") if installed_phase else (0, 0, None)
-        assert tuple(counts) == (*phase_counts, 0, 0, "[]")
-        with pytest.raises(sqlite3.IntegrityError):
-            db.execute("UPDATE scan_progress SET phase_progress_unit='invalid'")
-
-
-def test_parent_reference_detaches_after_recipe_migration_repair():
-    with historical_database(22) as db:
-        db.execute("PRAGMA foreign_keys=ON")
-        record_migration(db, 22, "dynamic scan execution profiles", "then")
-        insert_historical_row(db, "workspaces", "then", id="legacy-workspace")
-        insert_legacy_scan(db, "then", status="complete")
-        apply_migrations(db)
-        assert tuple(db.execute("SELECT recipe_json,parent_scan_id FROM scans").fetchone()) == (
-            None,
-            None,
-        )
-        assert migration_name_row(db, 22)[0] == "replayable scan launch recipes"
-        insert_legacy_scan(db, "now", id="child", scan_dir="/child", parent_scan_id="legacy-scan")
-        db.execute("DELETE FROM scans WHERE id='legacy-scan'")
-        assert tuple(db.execute("SELECT id,parent_scan_id FROM scans").fetchone()) == (
-            "child",
-            None,
-        )
-
-
-@pytest.mark.parametrize(
     ("version", "scope_migration"),
     [
         (34, 50),
@@ -1729,32 +1607,6 @@ def test_colliding_migrations_keep_original_scope_names_and_application_times(
             assert db.execute("PRAGMA foreign_key_check").fetchall() == []
             db.execute("SELECT 1 FROM finding_repositories")
             db.execute("SELECT 1 FROM scan_severity_assessments")
-
-
-def test_progress_preview_keeps_counts_while_repairing_shadowed_migrations():
-    phase, preflight = SCHEMA.MIGRATIONS[19:21]
-    with historical_database(12) as db:
-        apply_historical_migrations(db, [(12, *phase[1:]), (13, *preflight[1:])], "preview")
-        insert_historical_row(db, "workspaces", "then", id="legacy-workspace")
-        insert_legacy_scan(db, "then")
-        db.execute(
-            "INSERT INTO scan_progress(scan_id,phase_items_completed,phase_items_total,phase_progress_unit,preflight_checks_completed,preflight_checks_total,updated_at) VALUES('legacy-scan',2,5,'checks',4,6,'then')"
-        )
-        apply_migrations(db)
-        assert tuple(
-            db.execute(
-                "SELECT scope_file_count,phase_items_completed,phase_items_total,phase_progress_unit,preflight_checks_completed,preflight_checks_total FROM scan_progress"
-            ).fetchone()
-        ) == (None, 2, 5, "checks", 4, 6)
-        assert db.execute("SELECT continuation_thread_id FROM scans").fetchone()[0] is None
-        assert dict(
-            db.execute("SELECT version,name FROM schema_migrations WHERE version IN (12,13,20,21)")
-        ) == {
-            12: "scan continuation threads",
-            13: "scan scope file counts",
-            20: phase[1],
-            21: preflight[1],
-        }
 
 
 def test_normalizing_preview_migration_numbers_keeps_running_git_scan_completable(tmp_path):

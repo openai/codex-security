@@ -421,6 +421,50 @@ describe("saved scan logs", () => {
     expect(parentEvents(invalid)).toEqual(history);
   });
 
+  test("honors sub-millisecond scan boundaries for turns and inferred sessions", async () => {
+    const home = await temporaryHome();
+    const cwd = join(home, "artifacts");
+    const startedAt = "2026-08-11T12:00:00.900500Z";
+    const earlier = "2026-08-11T12:00:00.900400Z";
+    const finalWorkerStart = "2026-08-11T12:03:00.123700Z";
+    const scanTurn = [
+      taskEvent("task_started", "scan", startedAt),
+      taskEvent("task_complete", "scan", during),
+    ];
+    await writeSession(home, "parent", [
+      taskEvent("task_started", "earlier", before),
+      taskEvent("task_complete", "earlier", earlier),
+      ...scanTurn,
+    ]);
+    await writeSession(home, "earlier", [], { cwd, timestamp: earlier });
+    await writeSession(home, "first", [], { cwd, timestamp: startedAt });
+    await writeSession(home, "last", [], { cwd, timestamp: finalWorkerStart });
+    await writeSession(home, "later", [], { cwd, timestamp: finish });
+    const scan = {
+      ...parentScan(),
+      lifecycle: { startedAt },
+      mode: "deep",
+      scanDir: home,
+      progress: { status: "complete", updatedAt: finish },
+    };
+    const sealed = await readSavedScanLogs(
+      { ...scan, logCompletedAt: finish },
+      home,
+    );
+    expect(
+      sealed.events
+        .filter((item) => item["threadId"] === "parent")
+        .slice(1)
+        .map((item) => item["event"]),
+    ).toEqual(scanTurn);
+    expect(ids(sealed)).toEqual(["first", "last", "parent"]);
+    expect(ids(await readSavedScanLogs(scan, home))).toEqual([
+      "first",
+      "last",
+      "parent",
+    ]);
+  });
+
   test("excludes inherited turns until the worker reaches its own starting second", async () => {
     const home = await temporaryHome();
     const turn = (seconds: number) => ({
@@ -571,8 +615,8 @@ describe("saved scan logs", () => {
 test("reads the complete worker log despite differing pre-scan history", async () => {
   const current = await temporaryHome();
   const recorded = await temporaryHome();
-  const before = "2026-08-11T12:00:00Z";
-  const startedAt = "2026-08-11T12:01:00Z";
+  const before = "2026-08-11T12:01:00.000400Z";
+  const startedAt = "2026-08-11T12:01:00.000500Z";
   const first = commandEvent("first", "first-call", startedAt);
   const last = commandEvent("last", "last-call", startedAt);
   await writeSession(current, "parent", []);
@@ -584,6 +628,7 @@ test("reads the complete worker log despite differing pre-scan history", async (
     commandEvent("other history", "other-call", before),
     first,
     last,
+    commandEvent("after", "after-call", "2026-08-11T12:01:00.000501Z"),
   ]);
 
   const result = await readSavedScanLogs(
@@ -596,7 +641,7 @@ test("reads the complete worker log despite differing pre-scan history", async (
         executionThreadIds: ["worker"],
         owner: { threadId: "parent", turnId: "scan-turn", startedAt },
         startedAt,
-        completedAt: null,
+        completedAt: startedAt,
       },
     },
     current,

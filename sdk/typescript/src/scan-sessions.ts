@@ -1,5 +1,6 @@
 import { isAbsolute, join, relative, sep } from "node:path";
 import { isRecord } from "./record.js";
+import { compareTimestamps } from "./timestamps.js";
 
 export interface ScanExecutionAttribution {
   formatVersion: 1;
@@ -32,12 +33,11 @@ export function isAttributedScanEvent(
   turnId: string | null,
   timestamp: unknown,
 ): boolean {
-  const time = sessionStartedAt(timestamp);
   if (
-    time === null ||
-    time < Date.parse(attribution.startedAt) ||
+    typeof timestamp !== "string" ||
+    !(compareTimestamps(timestamp, attribution.startedAt) >= 0) ||
     (attribution.completedAt !== null &&
-      time > Date.parse(attribution.completedAt))
+      !(compareTimestamps(timestamp, attribution.completedAt) <= 0))
   )
     return false;
   if (

@@ -153,6 +153,10 @@ Read `result.manifest.scan.status` and `result.manifest.scan.scope` alongside
 `result.review.excludedPaths` to see the outcome, the requested scope and any
 additional exclusions. A completed scan can report zero findings within that scope.
 
+For legacy reports with a coverage file, `result.review.deferredCount` counts
+open deferred items. It excludes resolved items. A missing count means the
+number of deferred items is unknown.
+
 If the run retained a draft or checkpoint, its `reviewState.deferred` lists
 unfinished work and `reviewState.openQuestions` lists follow-up questions.
 See [saved scan files](cli.md#understand-scan-scope-and-follow-up-work)

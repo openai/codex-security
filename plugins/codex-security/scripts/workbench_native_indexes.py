@@ -335,6 +335,7 @@ def list_repositories(
     for row in connection.execute(
         f"""
         SELECT targets.id AS repository_id, targets.display_name, targets.current_path,
+               {_completion_column(connection)} AS completion_sequence,
                {scan_history.SCAN_SUMMARY_COLUMNS}
         FROM security_targets AS targets
         LEFT JOIN scans ON scans.target_id = targets.id
@@ -343,7 +344,7 @@ def list_repositories(
         LEFT JOIN scan_lifecycles AS lifecycle ON lifecycle.scan_id = scans.id
         ORDER BY julianday(upper(scans.started_at)) DESC, scans.id DESC, targets.id
         """
-    ).fetchall():
+    ):
         target_id = row["repository_id"]
         if target_id not in by_target:
             by_target[target_id] = {
@@ -451,6 +452,16 @@ def list_repositories(
         except (OSError, RecursionError):
             repository["checkoutAvailable"] = False
     return {"repositories": repositories, **pagination}
+
+
+def _completion_column(connection: sqlite3.Connection) -> str:
+    # Older histories use completion timestamps. Inspect the schema without fetching any rows.
+    columns = connection.execute("SELECT * FROM scans LIMIT 0").description
+    return (
+        "scans.completion_sequence"
+        if any(col[0] == "completion_sequence" for col in columns)
+        else "NULL"
+    )
 
 
 if __name__ == "__main__":

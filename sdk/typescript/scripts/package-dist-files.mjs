@@ -81,6 +81,7 @@ const distModules = [
   "scanner-import",
   "armorcode-findings",
   "inspector-findings",
+  "integration-clients",
   "continuum-findings",
   "continuum-collector",
   "continuum-aws",
@@ -265,6 +266,14 @@ const distModules = [
 ];
 
 export const packageDistFiles = [
+  "package/bin/optimize-container/SKILL.md",
+  "package/bin/optimize-container/demo/.dockerignore",
+  "package/bin/optimize-container/demo/Dockerfile",
+  "package/bin/optimize-container/demo/probe.sh",
+  "package/bin/optimize-container/demo/run.mjs",
+  "package/bin/optimize-container/demo/serve.sh",
+  "package/bin/optimize-container/run.mjs",
+  "package/bin/optimize-container/scripts/compare.mjs",
   "package/dist/scan-policy-catalog.json",
   "package/dist/server/embedding-tokenizer.cdx.json",
   ...distModules.flatMap((module) =>

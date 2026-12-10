@@ -435,39 +435,41 @@ test("scan and standalone storage agree on named homes, relative settings and al
     path.join(relative, "padded", "scans", "repository"),
   );
 });
-test(
-  "an unwritable default state reports the failing directory and leaves the checkout intact",
-  { skip: windows || process.getuid?.() === 0 },
-  async (t) => {
-    const { root, repo, connect } = await artifactFixture(t, sourceServer);
-    const home = path.join(root, "readonly-home");
-    const dir = path.join(home, "state", "plugins", "codex-security");
-    const alias = path.join(root, "repository-alias");
-    await symlink(repo, alias, "dir");
-    await mkdir(dir, { recursive: true });
-    await chmod(dir, 0o500);
-    try {
-      const before = await readdir(repo);
-      const tools = await connect({
-        CODEX_HOME: home,
-        CODEX_SECURITY_STATE_DIR: undefined,
-        TMPDIR: alias,
-      });
-      const message = await tools.reject(
-        save,
-        {
-          targetPath: repo,
-          ...retained,
-          path: "artifacts/standalone.md",
-          content,
-        },
-        /EACCES: permission denied, mkdir/,
-      );
-      assert.ok(message.includes(path.join(dir, "scans")));
-      assert.deepEqual(await readdir(dir), []);
-      assert.deepEqual(await readdir(repo), before);
-    } finally {
-      await chmod(dir, 0o700);
-    }
-  },
-);
+for (const server of [sourceServer, undefined])
+  test(
+    `an unwritable default state reports the failing directory and leaves the checkout intact (${server ? "source" : "packaged"})`,
+    { skip: windows || process.getuid?.() === 0 },
+    async (t) => {
+      const { root, repo, connect } = await artifactFixture(t, server);
+      const home = path.join(root, "readonly-home");
+      const dir = path.join(home, "state", "plugins", "codex-security");
+      const alias = path.join(root, "repository-alias");
+      await symlink(repo, alias, "dir");
+      await mkdir(dir, { recursive: true });
+      await chmod(dir, 0o500);
+      try {
+        const before = await readdir(repo);
+        const tools = await connect({
+          CODEX_HOME: home,
+          CODEX_SECURITY_STATE_DIR: undefined,
+          codex_security_state_dir: path.join(root, "ignored"),
+          TMPDIR: alias,
+        });
+        const message = await tools.reject(
+          save,
+          {
+            targetPath: repo,
+            ...retained,
+            path: "artifacts/standalone.md",
+            content,
+          },
+          /EACCES: permission denied, mkdir/,
+        );
+        assert.ok(message.includes(path.join(dir, "scans")));
+        assert.deepEqual(await readdir(dir), []);
+        assert.deepEqual(await readdir(repo), before);
+      } finally {
+        await chmod(dir, 0o700);
+      }
+    },
+  );

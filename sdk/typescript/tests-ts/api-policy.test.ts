@@ -1389,6 +1389,25 @@ describe("CodexSecurity policy API", () => {
     },
   );
 
+  test("keeps unknown cache writes scoped to their policy stage in telemetry", async () => {
+    const observed: OperationTelemetryEvent[] = [];
+    await using f = await setup();
+    await writeSession(
+      f.runtime.codexHome,
+      "policy-worker",
+      basicUsage(1_000, 0),
+      { parent: "policy-architecture" },
+    );
+    const result = await f.generate({
+      onTelemetry: (event) => observed.push(event),
+    });
+    expect(result.cost?.inputTokens).toBe(1_300);
+    expect(result.cost?.cacheWriteInputTokensReported).toBe(false);
+    expect(observed.at(-1)?.measurement?.cost?.estimatedUsdRange).toEqual(
+      result.cost?.estimatedUsdRange,
+    );
+  });
+
   test("enforces one cost budget across stages and preserves completed evidence", async () => {
     await using f = await setup();
     const observed: OperationTelemetryEvent[] = [];
