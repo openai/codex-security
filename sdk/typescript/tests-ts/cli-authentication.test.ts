@@ -1146,6 +1146,30 @@ describe("skill authentication", () => {
     );
   });
 
+  test.each(["auto", "api-key"] as const)(
+    "validate uses the ambient provider's key with %s authentication",
+    async (auth) => {
+      const result = await runProviderSkill(stateDirectory, {
+        command: "validate",
+        auth,
+        overrides: [],
+        ambientConfig: [
+          'model_provider="gateway"',
+          ...GATEWAY_TABLE,
+          'env_key="GATEWAY_API_KEY"',
+          "requires_openai_auth=false",
+        ].join("\n"),
+        environment: { GATEWAY_API_KEY: "synthetic-key" },
+      });
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.launch.environment).toEqual({
+        GATEWAY_API_KEY: "synthetic-key",
+      });
+      expect(result.launch.home).toBe(join(stateDirectory, "ambient"));
+      expect(result.launch.args.join(" ")).not.toContain("synthetic-key");
+    },
+  );
+
   test("validate forwards a custom provider's OpenAI-named key through a null auth override", async () => {
     const result = await runProviderSkill(stateDirectory, {
       command: "validate",

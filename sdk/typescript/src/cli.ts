@@ -1954,10 +1954,11 @@ async function runCodexSkillProcess(
     let modelProvider: string | undefined;
     // runSkill selects auth; other process callers supply their own environment.
     if (output?.auth !== undefined) {
-      const ambientConfig =
-        output.appServer === undefined && output.command !== "exploitability"
-          ? {}
-          : resolveCodexProfile(await readCodexHomeConfig(processEnvironment));
+      const ambientAuthConfig = await readCodexHomeConfig(
+        processEnvironment,
+        output.signal,
+      );
+      const ambientConfig = resolveCodexProfile(ambientAuthConfig);
       const resolved = resolveSkillAuthentication(
         { ...output, auth: output.auth },
         processEnvironment,
@@ -1998,7 +1999,6 @@ async function runCodexSkillProcess(
           output.signal,
         );
         let credentialsAvailable: boolean;
-        const ambientAuthConfig = await readCodexHomeConfig(selected);
         credentialConfig = await readCodexHomeConfig({
           ...selected,
           CODEX_HOME: codexHome,
@@ -2136,8 +2136,7 @@ async function runCodexSkillProcess(
         ];
       }
       if (output.appServer === undefined || output.appServer.linkedEvidence) {
-        const authConfig =
-          credentialConfig ?? (await readCodexHomeConfig(selected));
+        const authConfig = credentialConfig ?? ambientAuthConfig;
         args = [
           ...args,
           ...CODEX_AUTH_CONFIG_KEYS.flatMap((key) =>

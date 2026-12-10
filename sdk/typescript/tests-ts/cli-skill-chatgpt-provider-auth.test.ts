@@ -16,6 +16,7 @@ const provider = {
 
 test.each([
   ["validate", "override", { ...key, ...bearer, requires_openai_auth: false }],
+  ["validate", "ambient", { ...key, ...bearer, requires_openai_auth: false }],
   ["patch", "ambient", { ...key, requires_openai_auth: true }],
   ["verify-fix", "profile", bearer],
 ] as const)(
