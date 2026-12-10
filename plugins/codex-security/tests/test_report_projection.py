@@ -616,6 +616,20 @@ def test_projection_preserves_url_entities_in_prose_and_tables():
     assert f"| Confidence rationale | {links} |" in markdown
 
 
+def test_projection_keeps_underscores_in_web_paths_and_escapes_neighboring_markup():
+    links = (
+        "https://example.com/_next/static https://example.com/__init__.py "
+        "https://example.com/\u1c89_x (www.example.com/_api/v1) "
+        "!https://example.com/path/_file.py"
+    )
+    markdown = report_with_finding(
+        summary=f"Keep {links} then __init__.py and https://example.com/_api/[text](more).",
+        confidence={"level": "high", "rationale": links},
+    )
+    assert rf"Keep {links} then \_\_init\_\_.py and https://example.com/_api/\[text\]" in markdown
+    assert f"| Confidence rationale | {links} |" in markdown
+
+
 def test_projection_preserves_inline_code_and_intraword_url_underscores() -> None:
     manifest, findings, coverage = canonical_documents()
     findings["findings"][0]["summary"] = (
