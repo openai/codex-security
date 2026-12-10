@@ -533,10 +533,23 @@ test(async function testStdioFailuresRemainRetryable() {
   }
 });
 
-test("only a native config type mismatch stops retries while preserving the RPC diagnostic", async () => {
+test("native config type mismatches and duplicate keys stop retries and preserve the RPC diagnostic", async () => {
   const mismatch =
     "invalid configuration: invalid type: integer `1`, expected a string\nin `model`\n";
+  const duplicate =
+    "failed to read configuration layers: /example home/config.toml:12:2: duplicate key";
   for (const [method, code, message, terminal, context] of [
+    ["config/read", -32603, duplicate, true],
+    ["config/read", -32603, duplicate, true, "parent"],
+    ["config/read", -32602, duplicate, false],
+    ["initialize", -32603, duplicate, false],
+    ["config/read", -32603, "transport error: " + duplicate, false],
+    [
+      "config/read",
+      -32603,
+      "failed to read configuration layers: duplicate key",
+      false,
+    ],
     ["config/read", -32603, mismatch, true],
     ["config/read", -32603, mismatch, true, "parent"],
     ["config/read", -32602, mismatch, false],
