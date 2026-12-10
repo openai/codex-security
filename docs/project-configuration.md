@@ -506,6 +506,14 @@ keep their names.
 The source map includes all wrapper settings, including unset values attributed
 to `default`; resolving preflight sources does not mutate previously returned maps.
 
+To check an explicit Cyber access program offline, use `info -c FILE --json`.
+Its `configuration.settings.cyberAccessProgram` shows the project value when set.
+If you pass `--cyber-access-program` to `scan`, that argument takes precedence.
+With `-c FILE --dry-run --json`, check
+`projectConfig.sources["scan.cyber_access_program"]` for `cli`, `project`, or
+`default`. The dry run shows the source only. Neither command verifies access or
+performs automatic program discovery.
+
 Help, version, and command schema output do not load project files. Missing,
 malformed, or invalid selected files exit `2`. Scan exit codes remain `0` for
 completion without a policy failure, `1` for the finding threshold, and `2` for
