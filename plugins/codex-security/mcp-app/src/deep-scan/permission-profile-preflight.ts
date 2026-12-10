@@ -134,6 +134,37 @@ export async function readDeepScanRuntimeConfigWithOrigins(
   );
 }
 
+/** Codex exec can omit the policy code and turn ID from its failure event. */
+export async function workerTurnWasRefused(
+  options: RuntimeConfigReadOptions,
+  threadId: string,
+  failure: { turnId?: string; startedAt: number; message: string },
+): Promise<boolean> {
+  return withPreflightClient(options, async (client) => {
+    const { data } = await client.request("thread/turns/list", {
+      threadId,
+      limit: 1,
+    });
+    const turn = Array.isArray(data) ? record(data[0]) : undefined;
+    if (turn?.status !== "failed") return false;
+    // A resumed thread may still show the previous failed attempt.
+    if (
+      failure.turnId !== undefined
+        ? turn.id !== failure.turnId
+        : typeof turn.startedAt !== "number" ||
+          turn.startedAt < failure.startedAt
+    )
+      return false;
+    const error = record(turn.error);
+    if (error?.message !== failure.message) return false;
+    return (
+      error.codexErrorInfo === "cyberPolicy" ||
+      error.codexErrorInfo === "bioPolicy" ||
+      error.codexErrorInfo === "misalignmentPolicyViolation"
+    );
+  });
+}
+
 export interface DeepScanParentTurn {
   readonly threadId: string;
   readonly turnId: string;
