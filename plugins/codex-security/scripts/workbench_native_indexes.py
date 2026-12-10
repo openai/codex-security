@@ -118,6 +118,7 @@ def _indexed_findings(
     identities: RepositoryIdentityCache | None = None,
     scan_scope: RepositoryScanScope | None = None,
     legacy_generations: dict[str, str] | None = None,
+    status_only: bool = False,
 ) -> Iterator[dict[str, Any]]:
     identities = identities or RepositoryIdentityCache(connection)
 
@@ -185,9 +186,12 @@ def _indexed_findings(
     completed_at_column = (
         "scans.completed_at" if "completed_at" in identities.scan_columns else "NULL"
     )
-    completed_scans = sorted(
-        connection.execute(
-            f"""
+    completed_scans = (
+        []
+        if status_only
+        else sorted(
+            connection.execute(
+                f"""
             SELECT scans.target_id, scans.id, scans.started_at,
                 {generation_sql("scans")} AS repository_generation,
                 {completed_at_column} AS completed_at,
@@ -196,9 +200,10 @@ def _indexed_findings(
             JOIN security_targets AS targets ON targets.id = scans.target_id
             WHERE scans.status = 'complete' AND {target_filter}
             """,
-            target_values,
-        ),
-        key=scan_history._scan_completion_order,
+                target_values,
+            ),
+            key=scan_history._scan_completion_order,
+        )
     )
     # Keep the sorted position so linked findings can compare repositories
     # without parsing the same completion timestamps for each finding.
@@ -207,27 +212,34 @@ def _indexed_findings(
     }
     selected_latest_scan_id = completed_scans[-1]["id"] if completed_scans else None
 
+    details = (
+        ""
+        if status_only
+        else f"""
+            occurrences.title,
+            occurrences.summary,
+            occurrences.severity,
+            targets.current_path AS target_path,
+            scans.scope,
+            (SELECT relative_path {PRIMARY_FINDING_LOCATION_SQL}) AS location_path,
+    """
+    )
     grouped: dict[tuple[tuple[str, str], str], list[sqlite3.Row]] = {}
     for row in connection.execute(
         f"""
         SELECT
             occurrences.id AS occurrence_id,
             occurrences.finding_id,
-            occurrences.severity,
+            {details}
             occurrences.created_at,
             scans.id AS scan_id,
             scans.started_at AS scan_started_at,
             scans.target_id,
             {generation_sql("scans")} AS repository_generation,
-            targets.current_path AS target_path,
-            scans.scope,
             scans.updated_at,
             triage.status AS decision_status,
             triage.close_reason,
-            triage.updated_at AS decision_updated_at,
-            occurrences.title,
-            occurrences.summary,
-            (SELECT relative_path {PRIMARY_FINDING_LOCATION_SQL}) AS location_path
+            triage.updated_at AS decision_updated_at
         FROM finding_occurrences AS occurrences
         JOIN scans ON scans.id = occurrences.scan_id
         JOIN security_targets AS targets ON targets.id = scans.target_id
@@ -274,6 +286,14 @@ def _indexed_findings(
             and parse_time(latest["created_at"]) > parse_time(decision["decision_updated_at"])
         ):
             status = "open"
+        if status_only:
+            # Keep timestamp validation even when the repository only needs a count.
+            for row in occurrences:
+                timestamp_key(row["scan_started_at"])
+            if decision is not None:
+                timestamp_key(latest["updated_at"])
+            yield {"status": status}
+            continue
         scans = sorted(
             {(row["scan_started_at"], row["scan_id"]) for row in occurrences},
             key=lambda scan: (parse_time(scan[0]), scan[1]),
@@ -399,6 +419,7 @@ def list_repositories(
                 identities=identities,
                 scan_scope=scope,
                 legacy_generations=legacy_generations,
+                status_only=True,
             )
         )
 
