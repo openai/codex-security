@@ -343,6 +343,41 @@ describe("saved scan logs", () => {
     ).toEqual({ completedAt: null, logCompletedAt: null });
   });
 
+  test("damaged turn starts cannot attach unrelated messages to a scan", async () => {
+    const home = await temporaryHome();
+    const scan = [
+      taskEvent("task_started", "scan", during),
+      commandEvent("scan", "in-scope", during),
+      { ...legacyMessage("final report"), timestamp: later },
+      taskEvent("task_complete", "scan", later),
+    ];
+    const damaged = taskEvent("task_started", "damaged");
+    const path = await writeSession(home, "parent", [
+      damaged,
+      commandEvent("earlier", "previous", before),
+      taskEvent("task_complete", "previous", before),
+      ...scan,
+      damaged,
+      { ...legacyMessage("follow-up"), timestamp: later },
+      taskEvent("task_complete", "next", later),
+    ]);
+    const lines = await readFile(path, "utf8");
+    await writeFile(
+      path,
+      lines.replaceAll(JSON.stringify(damaged), '{"partial":'),
+    );
+    const logs = await readSavedScanLogs(
+      {
+        ...parentScan(),
+        lifecycle: { startedAt: start },
+        progress: completion,
+        logCompletedAt: finish,
+      },
+      home,
+    );
+    expect(logs.events.slice(1).map(({ event }) => event)).toEqual(scan);
+  });
+
   test("a persisted boundary keeps the launching and finishing turns and excludes other work", async () => {
     const home = await temporaryHome();
     const cwd = join(home, "artifacts");

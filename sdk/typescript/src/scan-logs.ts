@@ -258,11 +258,32 @@ export async function readScanLogs(options: ScanLogOptions) {
   for (const session of sessions) {
     let firstTurn: number | undefined;
     let replaying = false;
+    let inTurn = false;
     for await (const event of sessionEvents(session.path)) {
       const payload = asRecord(event["payload"]);
       if (event["type"] === "session_meta" && payload)
         replaying = payload["id"] !== session.threadId;
       const message = event["type"] === "event_msg" ? payload : undefined;
+      // When a start marker is missing, only timestamps can place the
+      // orphaned messages inside the scan. Keep intact boundary turns whole.
+      if (message?.["type"] === "task_started") {
+        inTurn = true;
+      } else {
+        const time = event["timestamp"];
+        if (
+          !inTurn &&
+          (message || event["type"] === "response_item") &&
+          typeof time === "string" &&
+          (startsAfterCompletion(time) ||
+            (logStart !== undefined && compareTimestamps(time, logStart) < 0))
+        )
+          continue;
+        if (
+          message?.["type"] === "task_complete" ||
+          message?.["type"] === "turn_aborted"
+        )
+          inTurn = false;
+      }
       const taskStarted = message?.["type"] === "task_started";
       if (taskStarted) {
         if (replaying && !sessionOwnsTurn(session, message)) continue;
