@@ -332,6 +332,26 @@ args = ["read", "op://Private/OrcaRouter/credential"]
 
 This profile was tested up to the outgoing Responses request using a local service.
 
+For [Nodecode](https://nodecode.ai/docs/cyber) (Cyber v1, OpenAI Responses wire at
+`https://api.nodecode.ai/v1` with memory-only zero data retention), save this profile
+in `$CODEX_HOME/nodecode.config.toml` (default `~/.codex/nodecode.config.toml`), then run
+`codex-security scan . --codex 'profile="nodecode"'`. Replace the secret reference below
+with the credential entry holding your `sk-nc-...` API key.
+
+```toml
+model = "nodecode-cyber-v1"
+model_provider = "nodecode"
+
+[model_providers.nodecode]
+name = "Nodecode"
+base_url = "https://api.nodecode.ai/v1"
+wire_api = "responses"
+
+[model_providers.nodecode.auth]
+command = "op"
+args = ["read", "op://Private/Nodecode/credential"]
+```
+
 For other providers, set their key and select a model the provider supports:
 
 ```bash
