@@ -1,6 +1,7 @@
+import { assessment as riskReceipt } from "./support/patch-risk.js";
 import { errorMonitor } from "node:events";
 import { requestMetadata } from "./support/request-metadata.js";
-import { writeSource } from "./support/shell.js";
+import { gitText, writeSource } from "./support/shell.js";
 import { emptyPage } from "./support/linear-pagination.js";
 import {
   copyPublicationScan,
@@ -46,11 +47,10 @@ const CURRENT_REPOSITORY = resolve("/current/repository");
 const STATE_DIRECTORY = resolve("/tmp/codex-security-state");
 
 const summary = "### Recommendation: human review required\n\n/close";
-const receipt =
-  '\n\n```json\n{"schemaVersion":1,"recommendation":"merge","workflowLabel":"human_review_required"}\n```';
-function patchRiskAssessment(text = summary) {
+const receipt = "\n\n```json\n" + JSON.stringify(riskReceipt()) + "\n```";
+function patchRiskAssessment(text = summary, suffix = receipt) {
   return {
-    report: `<!-- codex-security:patch-risk-summary:start -->\n${text}\n<!-- codex-security:patch-risk-summary:end -->${receipt}`,
+    report: `<!-- codex-security:patch-risk-summary:start -->\n${text}\n<!-- codex-security:patch-risk-summary:end -->${suffix}`,
   };
 }
 
@@ -62,6 +62,8 @@ async function readRiskArtifact(prompt: string) {
   const bytes = await readFile(file.path);
   expect(hash("sha256", bytes)).toBe(file.sha256);
   return {
+    base: file.base,
+    head: file.head,
     patch: bytes.toString(),
     files: file.changedFiles,
     type: file.sourceType,
@@ -704,6 +706,35 @@ describe("scan and patch workflow", () => {
     expect(outcome.stderr).toContain("Patch risk assessment:");
   });
 
+  test.each([null, { schemaVersion: 999 }, { recommendation: "block" }])(
+    "rejects invalid patch-risk data (%p) before publication",
+    async (fields) => {
+      const fixtures = await publicationFixtures(initialPatchFiles);
+      const suffix = fields
+        ? "\n" + JSON.stringify({ ...riskReceipt(), ...fields })
+        : "";
+      const outcome = await runWorkflow(
+        [...savedPatch, "--assess-patch-risk", "--create-pr"],
+        { ...fixtures, onRepositoryCommand: runGitRepositoryCommand },
+        {
+          configure(deps) {
+            deps.assessPatchRisk = async () =>
+              patchRiskAssessment(summary, suffix);
+          },
+        },
+      );
+      expect(outcome.exitCode, outcome.stderr).toBe(2);
+      expect(outcome.stderr).toContain("Invalid patch risk assessment");
+      expect(outcome.stderr).not.toContain(summary);
+      expect(JSON.parse(outcome.stdout)).toMatchObject({
+        ok: false,
+        applied: true,
+        error: { code: "PATCH_FAILED" },
+      });
+      expect(fixtures.git("branch", "--show-current")).toBe("main");
+    },
+  );
+
   test("creates a draft pull request with the Linear patch-risk summary", async () => {
     const { currentDirectory: repository, git } = await publicationFixtures({
       "src/checkout-hook.sh": "unsafe\n",
@@ -1033,6 +1064,11 @@ describe("scan and patch workflow", () => {
           )
         ) {
           risk = await readRiskArtifact(output.appServer.prompt);
+          const env = { ...process.env, ...args[2] };
+          const source = (tree: string) =>
+            gitText(["show", tree + ":src/finding-1.ts"], { cwd, env }).trim();
+          expect(source(risk.base)).toBe("user edit");
+          expect(source(risk.head)).toBe("fixed");
           output.stdout.write(patchRiskAssessment().report);
           return 0;
         }
@@ -1043,7 +1079,11 @@ describe("scan and patch workflow", () => {
     expect(outcome.exitCode, outcome.stderr).toBe(0);
     expect(risk?.files).toEqual(["src/finding-1.ts"]);
     expect(risk?.patch).toContain("-user edit\n+fixed\n");
-    expect(JSON.parse(outcome.stdout).patchRisk.report).toContain(summary);
+    expect(risk?.patch).not.toContain("concurrent edit");
+    const report = JSON.parse(outcome.stdout).patchRisk.report;
+    expect(report).toContain(summary);
+    for (const output of [report, outcome.stderr])
+      expect(output).toMatch(/\b1 changed file\b.*outside/i);
   });
 
   describe("saved-finding Git publication", () => {
