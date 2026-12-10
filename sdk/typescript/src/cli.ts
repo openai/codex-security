@@ -5990,13 +5990,17 @@ export async function main(
             { encoding: "utf8", env: git.environment },
           ).replace(/\r?\n$/u, "");
           const hook = join(hooksDirectory, "pre-commit");
-          const command = [
-            realpathSync(process.execPath),
-            realpathSync(fileURLToPath(import.meta.url)),
-          ]
-            .map((path) => `'${path.replaceAll("'", `'"'"'`)}'`)
-            .join(" ");
-          await installManagedHook(hook, command, options.failOnSeverity);
+          const cli = realpathSync(fileURLToPath(import.meta.url));
+          const command = (entry: string) =>
+            [realpathSync(process.execPath), entry]
+              .map((path) => `'${path.replaceAll("'", `'"'"'`)}'`)
+              .join(" ");
+          await installManagedHook(
+            hook,
+            command(join(dirname(cli), `cli-pre-commit${extname(cli)}`)),
+            command(cli),
+            options.failOnSeverity,
+          );
           return {
             hook,
             failOnSeverity: options.failOnSeverity,
