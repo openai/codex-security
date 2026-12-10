@@ -325,11 +325,14 @@ def _best_usage(
 
     # Older events cannot choose the breakdown, but may still supply a
     # stronger partial write count for exactly the same breakdown.
+    def strongest_writes(breakdown):
+        best = breakdown
+        for reading in tied:
+            if _prefer_usage(reading, best):
+                best = reading
+        return best
+
     latest_reading = max(current, key=observation_order)
-    best = latest_reading
-    for reading in tied:
-        if _prefer_usage(reading, best):
-            best = reading
     # A delayed correction can displace the latest rollout without
     # displacing runtime usage. Keep one observation of each kind.
     timed = "tokensUpdatedAt" in latest_reading
@@ -338,7 +341,13 @@ def _best_usage(
         key=observation_order,
         default=None,
     )
-    return best, latest_reading, alternate
+    if alternate is not None:
+        strongest = strongest_writes(alternate)
+        if strongest is not alternate:
+            alternate = {**alternate, "cacheWriteInputTokens": strongest["cacheWriteInputTokens"]}
+            # The old role totals no longer add up to the revised subtotal.
+            alternate.pop("byRole", None)
+    return strongest_writes(latest_reading), latest_reading, alternate
 
 
 def _prefer_usage(candidate: Mapping[str, Any], previous: Mapping[str, Any]) -> bool:

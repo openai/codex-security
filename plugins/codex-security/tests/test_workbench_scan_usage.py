@@ -3046,6 +3046,26 @@ def test_saved_runtime_survives_a_delayed_rollout_correction(scan_usage, workben
         workbench_api["parse_scan_cost"](stored)
 
 
+def test_saved_alternate_keeps_compatible_writes_after_a_correction(scan_usage, workbench_api):
+    first = _partial_usage_receipt(1, 10, 8)
+    runtime = _partial_usage_receipt(3, 10, 0)
+    runtime["usage"]["byRole"] = {
+        "parent": {**_counts(100, 10, 0), "threadCount": 1},
+        "workers": {**_counts(0, 0, 0), "threadCount": 0},
+    }
+    rollout = _partial_usage_receipt(4, 20, 0, updated=1)
+    delayed = _partial_usage_receipt(2, 30, 0, updated=2)
+    merge = scan_usage.merge_scan_usage_fields
+    stored = workbench_api["encode_scan_cost"](merge(first, runtime, rollout))
+    saved = scan_usage.stored_scan_cost_fields(stored, for_merge=True)
+    result = merge(saved, delayed)
+    assert result["usage"]["cacheWriteInputTokens"] == 8
+    assert result["usage"]["tokensObservedAt"] == runtime["usage"]["observedAt"]
+    assert "byRole" not in saved["alternateUsage"]
+    assert "byRole" in runtime["usage"]
+    assert result == merge(first, runtime, rollout, delayed)
+
+
 def test_partial_writes_do_not_replace_the_newer_rollout_window(scan_usage):
     first = _partial_usage_receipt(2, 10, 8, updated=1)
     latest = _partial_usage_receipt(4, 10, 0, updated=3)
