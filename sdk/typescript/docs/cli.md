@@ -3280,6 +3280,10 @@ codex-security verify-fix finding.md --verification-mode static
 `--assess-patch-risk` runs an advisory assessment after patching. Human-readable
 output prints its report; saved-finding JSON includes `patchRisk.report`.
 With `--create-pr`, the draft description includes the concise Markdown summary.
+The CLI checks the returned JSON against the plugin's assessment schema and
+recommendation rules before displaying the report or creating a draft. If the
+assessment is missing or invalid, the command exits with code 2 and leaves
+the local edits available for review.
 The assessment does not change the patch or merge state.
 If a saved finding reports no change after editing files, or reports a verified
 patch without naming any files, the command exits with code 2 before assessment
