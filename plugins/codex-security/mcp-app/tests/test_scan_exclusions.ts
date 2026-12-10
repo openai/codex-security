@@ -12,82 +12,60 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-test("repository and scoped inventories exclude a directory and retain a similar prefix", async (t) => {
+const helper = join(
+  import.meta.dirname,
+  "../../../../sdk/typescript/_bundled_plugin/mcp/helpers.mjs",
+);
+
+test("inventory excludes directories through alternate scope spellings", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "scan-exclusions-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const repo = join(root, "repo");
-  for (const dir of ["src", "examples/nested", "examples-other"]) {
-    await mkdir(join(repo, dir), { recursive: true });
-    await writeFile(join(repo, dir, "app.py"), "print('fixture')\n");
-  }
-  const scopes = join(root, "scopes.json");
-  await writeFile(scopes, '["."]');
-  for (const command of ["generate-in-scope-files", "make-repo-scope-input"]) {
-    const out = join(root, command + ".txt");
-    const helper = join(
-      import.meta.dirname,
-      "../../../../sdk/typescript/_bundled_plugin/mcp/helpers.mjs",
-    );
-    const output = execFileSync(
-      process.execPath,
-      [
-        helper,
-        command,
-        "--repo",
-        repo,
-        "--out",
-        out,
-        ...(command === "generate-in-scope-files"
-          ? ["--scope", "."]
-          : ["--scopes-file", scopes]),
-      ],
-      {
-        encoding: "utf8",
-        env: { ...process.env, CODEX_SECURITY_EXCLUDE_PATHS: '["examples"]' },
-      },
-    );
-    assert.match(output, /2 (in-scope files|scoped paths)/);
-    const content = await readFile(out, "utf8");
-    assert.match(content, /src\/app.py/);
-    assert.match(content, /examples-other\/app.py/);
-    assert.doesNotMatch(content, /examples\/nested/);
-  }
-});
-
-test("inventory applies exclusions to normalized and resolved scope paths", async (t) => {
-  const repo = await mkdtemp(join(tmpdir(), "inventory-scope-"));
-  t.after(() => rm(repo, { recursive: true, force: true }));
+  const out = join(root, "inventory.txt");
   for (const dir of ["src/skip", "src/skip-other"]) {
     await mkdir(join(repo, dir), { recursive: true });
     await writeFile(join(repo, dir, "app.py"), "print('fixture')\n");
   }
-  await symlink(join(repo, "src"), join(repo, "alias"), "junction");
-  const helper = join(
-    import.meta.dirname,
-    "../../../../sdk/typescript/_bundled_plugin/mcp/helpers.mjs",
-  );
-  const out = join(repo, "inventory.txt");
-  for (const scope of ["src/./skip", "src//skip", "alias/skip", "alias"]) {
-    execFileSync(
+  function run(command: string, args: string[], exclude = "src/skip") {
+    return execFileSync(
       process.execPath,
-      [
-        helper,
-        "generate-in-scope-files",
-        "--repo",
-        repo,
-        "--out",
-        out,
-        "--scope",
-        scope,
-      ],
+      [helper, command, "--repo", repo, "--out", out, ...args],
       {
-        env: { ...process.env, CODEX_SECURITY_EXCLUDE_PATHS: '["src/skip"]' },
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          CODEX_SECURITY_EXCLUDE_PATHS: JSON.stringify([exclude]),
+        },
       },
     );
-    assert.equal(
-      await readFile(out, "utf8"),
-      scope === "alias" ? "alias/skip-other/app.py\n" : "",
-      scope,
-    );
   }
+  const scopes = join(root, "scopes.json");
+  await writeFile(scopes, '["."]');
+  assert.match(
+    run("make-repo-scope-input", ["--scopes-file", scopes]),
+    /1 scoped path/,
+  );
+  assert.match(await readFile(out, "utf8"), /src\/skip-other\/app.py/);
+
+  async function inventory(scope: string, exclude?: string) {
+    run("generate-in-scope-files", ["--scope", scope], exclude);
+    return readFile(out, "utf8");
+  }
+  assert.equal(await inventory("."), "./src/skip-other/app.py\n");
+  await symlink(join(repo, "src"), join(repo, "alias"), "junction");
+  for (const scope of ["src/./skip", "src//skip", "alias/skip"])
+    assert.equal(await inventory(scope), "", scope);
+  assert.equal(await inventory("alias"), "alias/skip-other/app.py\n");
+
+  if (process.platform === "win32") return;
+  await symlink("src/skip-other", join(repo, "deep"));
+  await writeFile(join(repo, ".gitignore"), "ignored.py\n");
+  await writeFile(join(repo, "src/skip/ignored.py"), "pass\n");
+  execFileSync("git", ["init", "-q", repo]);
+  execFileSync("git", ["-C", repo, "add", "-f", "src/skip/ignored.py"]);
+  assert.equal(
+    await inventory("deep/../skip", "skip"),
+    "deep/../skip/app.py\nsrc/skip/ignored.py\n",
+  );
+  assert.equal(await inventory("deep/../skip"), "");
 });

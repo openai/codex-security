@@ -317,8 +317,9 @@ export async function generateInventory(
   };
   if (inventory && !diff) {
     const absolute = resolveInventoryScope();
+    const resolvedScope = inside(repo, absolute);
     const requested = isAbsolute(expandHome(scope, home))
-      ? inside(repo, absolute)
+      ? resolvedScope
       : scope;
     const requestedRoot = resolve(repo, requested);
     const result = await runRipgrep(
@@ -345,7 +346,30 @@ export async function generateInventory(
       throw new Error(
         `ripgrep ${result.signal ? `terminated by ${result.signal}` : `exited with status ${result.status}`}${result.stderr.trim() ? `: ${result.stderr.trim()}` : ""}`,
       );
-    let bytes = result.stdout;
+    // Ripgrep prints the requested scope, while Git lists repository paths.
+    // Resolve link/.. before joining the suffix below the scope.
+    const alias =
+      requestedRoot !== absolute && !requested.split(sep).includes("..");
+    function record(path: string, root: string) {
+      if (exclusions.length && requested !== resolvedScope) {
+        const suffix = relative(root, resolve(repo, path));
+        if (excluded(inside(repo, resolve(absolute, suffix)), exclusions))
+          return;
+        if (
+          alias &&
+          excluded(inside(repo, resolve(requestedRoot, suffix)), exclusions)
+        )
+          return;
+      } else if (excluded(path, exclusions)) return;
+      if (path.split("/").some((part) => sourceMetadata.has(part))) return;
+      if (/[\r\n]/u.test(path))
+        throw new Error(
+          "Repository contains a path that cannot fit in the file inventory",
+        );
+      inventoryRows.push(encodePosixPath(path + "\n"));
+    }
+    for (const path of decodePosixBytes(result.stdout).split("\0"))
+      if (path) record(path, requestedRoot);
     const inWorktree = [...ancestors(repo)].some((path) => {
       const marker = append(path, ".git");
       // An empty .git directory can be a sandbox placeholder.
@@ -357,35 +381,10 @@ export async function generateInventory(
       );
     });
     if (inWorktree) {
-      const paths = (await ignoredTrackedPaths(repo, requested)).filter(
-        (path) => regular(append(repo, path)),
-      );
       const prefix =
         requested === "." || requested.startsWith("./") ? "./" : "";
-      bytes = Buffer.concat([
-        bytes,
-        encodeGitPath(paths.map((path) => prefix + path + "\0").join("")),
-      ]);
-    }
-    for (const path of decodePosixBytes(bytes).split("\0").filter(Boolean)) {
-      if (excluded(path, exclusions)) continue;
-      if (exclusions.length && requested !== ".") {
-        // Ripgrep preserves the requested spelling. Compare both the normalized
-        // name and the resolved scope without changing inventory output.
-        const file = resolve(repo, path);
-        if (excluded(relative(repo, file).split(sep).join("/"), exclusions))
-          continue;
-        if (requestedRoot !== absolute) {
-          const resolved = resolve(absolute, relative(requestedRoot, file));
-          if (excluded(inside(repo, resolved), exclusions)) continue;
-        }
-      }
-      if (path.split("/").some((part) => sourceMetadata.has(part))) continue;
-      if (/[\r\n]/u.test(path))
-        throw new Error(
-          "Repository contains a path that cannot fit in the file inventory",
-        );
-      inventoryRows.push(encodePosixPath(path + "\n"));
+      for (const path of await ignoredTrackedPaths(repo, resolvedScope))
+        if (regular(append(repo, path))) record(prefix + path, absolute);
     }
   } else if (diff) {
     if (
