@@ -46,12 +46,15 @@ example of the accepted JSON.
 
 ## Identity and evidence
 
-Each record uses the native finding `id` UUID within the source key. Display IDs
-such as `FIND-1` are retained as evidence, not used as occurrence IDs. Reuse the
-same application/Test source key for later exports of that Test. A repeat import
-updates matching evidence; omitted findings remain stored. A report containing
-multiple Tests or conflicting application IDs is rejected. Duplicate finding
-IDs are excluded rather than choosing one row.
+Each record uses the native finding `id` UUID within the source key. The reader
+uses lowercase UUIDs for matching and keeps the original spelling in the evidence.
+Older normalized imports retain their existing UUID spelling when replayed.
+The reader excludes rows with a display ID such as `FIND-1` in place of a UUID.
+
+Reuse the same application/Test source key for later exports of that Test.
+A repeat import updates matching evidence and keeps omitted findings.
+The reader rejects reports with multiple Tests or conflicting application IDs.
+It excludes every row with a duplicate finding UUID.
 
 The reader maps `name`, reported severity, description, impact, code-fix
 remediation, CVE and Test ID. Informational findings stay informational; missing

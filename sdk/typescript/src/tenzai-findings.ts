@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { CodexSecurityError } from "./errors.js";
 import type {
   ExternalFindings,
@@ -20,6 +21,15 @@ import {
 import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
 
 export const tenzaiReportFormat = "tenzai-test-findings/v1";
+
+const findingUuid = z.guid().toLowerCase();
+
+function findingId(finding: Record<string, unknown>) {
+  const id = findingUuid.safeParse(finding["id"]);
+  if (!id.success)
+    throw new CodexSecurityError("Expected a native Tenzai finding UUID.");
+  return id.data;
+}
 
 function testScope(rows: Record<string, unknown>[]) {
   const tests = new Set(
@@ -46,7 +56,8 @@ function reportRows(input: unknown) {
     const items = array(document["items"], "Tenzai findings");
     if (
       document["page"] !== 1 ||
-      (document["pages"] !== 0 && document["pages"] !== 1) ||
+      (document["pages"] !== 1 &&
+        !(document["pages"] === 0 && items.length === 0)) ||
       document["total"] !== items.length
     )
       throw new CodexSecurityError(
@@ -113,7 +124,7 @@ export async function readTenzaiFindings(
         "local",
       );
     },
-    (finding) => requiredText(finding["id"], "Tenzai finding ID"),
+    findingId,
     "local",
     { report: { format: tenzaiReportFormat, repositoryUrl, ...scope } },
   );
@@ -149,7 +160,7 @@ export function tenzaiSourceRepository(
     const finding = record(data?.["finding"], "Tenzai retained finding");
     if (
       data?.["format"] !== tenzaiReportFormat ||
-      finding["id"] !== source_finding_id ||
+      findingId(finding) !== source_finding_id.toLowerCase() ||
       finding["testId"] !== input.report!["testId"] ||
       (finding["appId"] != null && finding["appId"] !== input.report!["appId"])
     )
@@ -158,6 +169,12 @@ export function tenzaiSourceRepository(
       );
     return finding;
   });
+  // Older previews used the original UUID spelling as their storage key.
+  const ids = input.findings.map((row) => row.source_finding_id.toLowerCase());
+  if (new Set(ids).size !== rows.length)
+    throw new CodexSecurityError(
+      "Duplicate source finding ID in Tenzai import.",
+    );
   testScope(rows);
   return { url };
 }

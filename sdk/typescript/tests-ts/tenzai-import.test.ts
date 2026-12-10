@@ -27,6 +27,8 @@ test("Tenzai accepts a complete items page and rejects missing or inconsistent p
     await expect(read(incomplete)).rejects.toThrow("--paginate");
     await expect(read({ ...page, [field]: 2 })).rejects.toThrow("--paginate");
   }
+  await expect(read({ ...page, pages: 0 })).rejects.toThrow("--paginate");
+  expect((await read({ ...page, items: [], total: 0, pages: 0 })).read).toBe(0);
   await expect(read({ items: [finding] })).rejects.toThrow("--paginate");
   await expect(read({ error: "HTTP 403" })).rejects.toThrow(
     "Expected Tenzai Test findings",
@@ -46,10 +48,53 @@ test("Tenzai requires one Test and application, and excludes ambiguous finding i
   const result = await read([
     finding,
     finding,
-    { ...finding, id: "unique", name: "" },
+    { ...finding, id: "10000000-0000-4000-8000-000000000002", name: "" },
   ]);
   expect(result.findings).toEqual([]);
   expect(result.excluded.map(({ position }) => position)).toEqual([1, 2, 3]);
+});
+
+test("Tenzai matches native UUIDs across casing and excludes display IDs", async () => {
+  const id = "abcde000-0000-4000-8000-000000000001";
+  const upper = { ...finding, id: id.toUpperCase() };
+  const ambiguous = await read([
+    upper,
+    { ...finding, id },
+    { ...finding, id: finding.displayId },
+  ]);
+  expect(ambiguous.findings).toEqual([]);
+  expect(ambiguous.excluded.map(({ position }) => position)).toEqual([1, 2, 3]);
+
+  await using fixture = await checkout();
+  await fixture.writeJson(upper);
+  const { preview } = await fixture.prepare();
+  expect(preview.findings[0]).toMatchObject({
+    source_finding_id: id,
+    evidence: { source_data: { finding: upper } },
+  });
+  expect(
+    (await (await fixture.prepareNormalized(preview)).import()).counts.created,
+  ).toBe(1);
+  await fixture.writeJson({ ...finding, id });
+  expect((await (await fixture.prepare()).import()).counts.updated).toBe(1);
+});
+
+test("Tenzai replays older uppercase UUIDs without changing stored keys", async () => {
+  await using fixture = await checkout();
+  const id = "ABCDE000-0000-4000-8000-000000000001";
+  const prior = await read({ ...finding, id });
+  prior.findings[0]!.source_finding_id = id;
+  const replay = () => fixture.prepareNormalized(prior);
+  expect((await (await replay()).import()).counts.created).toBe(1);
+  expect((await (await replay()).import()).counts.unchanged).toBe(1);
+  expect((await fixture.read())[0]!.sourceFindingId).toBe(id);
+
+  prior.read++;
+  prior.findings.push({
+    ...prior.findings[0]!,
+    source_finding_id: id.toLowerCase(),
+  });
+  await expect(replay()).rejects.toThrow(/duplicate source finding id/iu);
 });
 
 test("Tenzai keeps informational and unknown severities and does not substitute CVSS for severity", async () => {
@@ -60,7 +105,12 @@ test("Tenzai keeps informational and unknown severities and does not substitute 
       status: "FIXED",
       cve: "CVE-2026-12345",
     },
-    { ...finding, id: "unknown", severity: "UNRATED", cvss: { score: 9.8 } },
+    {
+      ...finding,
+      id: "10000000-0000-4000-8000-000000000002",
+      severity: "UNRATED",
+      cvss: { score: 9.8 },
+    },
   ]);
   expect(findings[0]!.evidence).toMatchObject({
     severity: "informational",
