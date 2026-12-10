@@ -1,6 +1,3 @@
-import { randomUUID } from "node:crypto";
-import { rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
 import {
   classifySeverityInternal,
   validateSeverityClassification,
@@ -138,21 +135,7 @@ export async function classifyScanDirectorySeverityInternal(
     scanId: contract.manifest.scan.id,
   };
   options.signal?.throwIfAborted();
-  const temporary = join(
-    scanDirectory,
-    `.severity-classification-${randomUUID()}.json`,
-  );
-  try {
-    await writeFile(temporary, `${JSON.stringify(result, null, 2)}\n`, {
-      flag: "wx",
-      mode: 0o600,
-      signal: options.signal,
-    });
-    options.signal?.throwIfAborted();
-    await store.finish(result.scanId, temporary);
-  } finally {
-    await rm(temporary, { force: true });
-  }
+  await store.finish(result);
   return result;
 }
 
