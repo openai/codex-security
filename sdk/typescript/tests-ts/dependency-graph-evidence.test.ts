@@ -97,6 +97,23 @@ test("only a cited declaration can settle a catalog lookup; observed rows surviv
   await expect(tools([wrong])[resolve]!(input)).rejects.toThrow(
     /file or its project/,
   );
+  const imported = tools([
+    {
+      ...make({ services: [row] }),
+      arguments: {
+        arguments: { project: "jobs", file: "unrelated.js" },
+        provenance: "caller_imported",
+        verification: "unverified",
+      },
+    },
+  ])[resolve]!;
+  const select = (target: string[]) =>
+    imported({ ...input, lookups: [{ ...input.lookups[0], target }] });
+  expect(await select(["project"])).toMatchObject({
+    services: [{ name: "mailer" }],
+  });
+  expect(await select(["arguments", "project"])).toEqual(await imported(input));
+  await expect(select(["file"])).rejects.toThrow(/file or its project/);
 });
 
 test("keeps the exact text block and offset path of the original sampled resource", () => {
