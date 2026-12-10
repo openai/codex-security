@@ -28,7 +28,6 @@ import {
 } from "./support/semgrep-import-fixtures.js";
 import { endorFinding, endorSarif } from "./support/endor-import-fixtures.js";
 import { normalizeEndorFindings } from "../src/endor-findings.js";
-import { normalizeArmorCodeFindings } from "../src/armorcode-findings.js";
 import { execFile } from "node:child_process";
 import { hash } from "node:crypto";
 import { runInNewContext } from "node:vm";
@@ -306,45 +305,6 @@ test("Wiz's gzip JSON report retains finding identity, evidence and repository l
 
   expect([...f.reports.keys()]).toEqual([report.id, rows[1]!.id]);
 });
-
-test.each([false, true])(
-  "ArmorCode rejects a different Cloud repository even with a matching alias (%s)",
-  async (matchingAlias) => {
-    const sourceRepositoryUrl = "https://github.com/example/project";
-    const report = {
-      data: {
-        findings: [
-          {
-            id: 1,
-            title: "Unchecked index",
-            scanType: ["SAST"],
-            repositoryUrl: sourceRepositoryUrl,
-          },
-          {
-            id: 2,
-            title: "Vulnerable package",
-            scanType: ["SCA"],
-            ...(matchingAlias && { sourceRepositoryUrl }),
-            repositoryUrl: "https://github.com/example/other",
-          },
-        ],
-      },
-    };
-    const f = await fixture(report, sourceRepositoryUrl);
-    const selection = {
-      ...options,
-      provider: "armorcode" as const,
-      sourceRepositoryUrl,
-    };
-    await expect(f.prepareFile(selection)).rejects.toThrow(
-      "does not match the selected Cloud repository",
-    );
-    await expect(
-      f.prepareNormalized(normalizeArmorCodeFindings(report), selection),
-    ).rejects.toThrow("does not match the selected Cloud repository");
-    expect(f.posts).toHaveLength(0);
-  },
-);
 
 test("Wiz raw events explain the expected report before Cloud authentication", async () => {
   const f = await fixture({

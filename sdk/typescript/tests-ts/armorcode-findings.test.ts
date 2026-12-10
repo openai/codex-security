@@ -1,6 +1,10 @@
 import { expect, test } from "bun:test";
 import { normalizeArmorCodeFindings } from "../src/armorcode-findings.js";
 import { localReportFixture } from "./external-findings-local-helpers.js";
+import {
+  createPublicationFixture,
+  options,
+} from "./support/publication-fixture.js";
 
 const repositoryUrl = "https://github.com/example/project";
 const other = "https://github.com/example/other";
@@ -59,43 +63,75 @@ test("a declared checkout admits SAST rows and preserves both scanner links in s
   expect(stored?.evidence.source_data).toEqual(row);
 });
 
-test("checks all repository fields on one ArmorCode finding before binding the checkout", async () => {
+const sast = {
+  id: 1,
+  title: "Unchecked index",
+  scanType: ["SAST"],
+  repositoryUrl,
+};
+const sca = { id: 2, title: "Vulnerable package", scanType: ["SCA"] };
+const equivalent = {
+  ...sca,
+  sourceRepositoryUrl: repositoryUrl,
+  repositoryUrl: repositoryUrl + ".git",
+  repository: { url: repositoryUrl + "/" },
+};
+const conflicts = [
+  { ...equivalent, repositoryUrl: other },
+  { ...equivalent, repository: other },
+  { ...equivalent, repository: { url: other } },
+];
+
+test("ArmorCode checks every repository field against the checkout", async () => {
   await using fixture = await checkout();
-  const row = {
-    id: 1,
-    title: "Unchecked index",
-    sourceRepositoryUrl: repositoryUrl,
-    repositoryUrl: repositoryUrl + ".git",
-    repository: { url: repositoryUrl + "/" },
-  };
-  await fixture.writeJson([row]);
+  await fixture.writeJson([equivalent]);
   const { preview } = await fixture.prepare();
-  expect(preview.findings[0]?.evidence.source_data).toEqual(row);
-  for (const conflict of [
-    { repositoryUrl: other },
-    { repository: other },
-    { repository: { url: other } },
-  ]) {
-    const changed = { ...row, ...conflict };
-    await fixture.writeJson([changed]);
-    await expect(fixture.prepare()).rejects.toThrow(
-      /single source repository/iu,
-    );
-    preview.findings[0]!.evidence.source_data = changed;
-    await expect(fixture.prepareNormalized(preview)).rejects.toThrow(
-      /single source repository/iu,
-    );
+  expect(preview.findings[0]?.evidence.source_data).toEqual(equivalent);
+  await fixture.prepareNormalized(preview);
+  const mismatch = /single source repository/iu;
+  for (const row of conflicts) {
+    await fixture.writeJson([row]);
+    await expect(fixture.prepare()).rejects.toThrow(mismatch);
+    preview.findings[0]!.evidence.source_data = row;
+    await expect(fixture.prepareNormalized(preview)).rejects.toThrow(mismatch);
+  }
+});
+
+const cloud = createPublicationFixture();
+const selection = {
+  ...options,
+  provider: "armorcode" as const,
+  sourceRepositoryUrl: repositoryUrl,
+};
+
+test("ArmorCode accepts equivalent repository fields in Cloud", async () => {
+  const report = [equivalent];
+  const f = await cloud(report, repositoryUrl);
+  const file = await f.prepareFile(selection);
+  const replay = await f.prepareNormalized(
+    normalizeArmorCodeFindings(report),
+    selection,
+  );
+  expect(file.preview.findings[0]?.evidence.source_data).toEqual(equivalent);
+  expect(replay.preview.findings).toEqual(file.preview.findings);
+  expect(f.posts).toHaveLength(0);
+});
+
+test("ArmorCode rejects conflicting Cloud repositories with or without a matching alias", async () => {
+  const mismatch = "does not match the selected Cloud repository";
+  for (const row of [{ ...sca, repositoryUrl: other }, ...conflicts]) {
+    const report = { data: { findings: [sast, row] } };
+    const f = await cloud(report, repositoryUrl);
+    await expect(f.prepareFile(selection)).rejects.toThrow(mismatch);
+    await expect(
+      f.prepareNormalized(normalizeArmorCodeFindings(report), selection),
+    ).rejects.toThrow(mismatch);
+    expect(f.posts).toHaveLength(0);
   }
 });
 
 test("the API envelope binds generic findings to the same checkout as native SAST rows", async () => {
   await using fixture = await checkout();
-  const sast = {
-    id: 1,
-    title: "Unchecked index",
-    scanType: ["SAST"],
-    repositoryUrl,
-  };
   const config = {
     id: 1097722461,
     title: "Container(s) run as root",
