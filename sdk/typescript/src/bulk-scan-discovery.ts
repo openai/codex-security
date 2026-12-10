@@ -1,12 +1,12 @@
 import { createHash } from "node:crypto";
 import { lstat, mkdir, writeFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { stdin } from "node:process";
 import { Writable } from "node:stream";
 import type { Octokit } from "@octokit/core";
 import Papa from "papaparse";
 import { createAuthenticatedGitHub } from "./github.js";
-import { expandHome } from "./runtime.js";
+import { resolveInputPath, resolveScanOutputPath } from "./runtime.js";
 
 const GITHUB_REPOSITORIES_QUERY = `
   query($owner: String!, $cursor: String) {
@@ -153,14 +153,14 @@ export async function runBulkScanWizard(
     signal,
   );
 
-  const outputDir = resolve(
-    dependencies.currentDirectory(),
-    expandHome(
+  const outputDir = await resolveScanOutputPath(
+    resolveInputPath(
       await prompt.input(
         "Where should scan results be saved?",
         defaultOutputDir,
         signal,
       ),
+      dependencies.currentDirectory(),
     ),
   );
   const inputPath = join(outputDir, "repositories.csv");

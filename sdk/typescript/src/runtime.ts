@@ -3661,22 +3661,22 @@ export async function resolveParentTraversal(
   const parts = path.split(sep);
   const parent = parts.lastIndexOf("..");
   if (parent === -1) return path;
-  const prefix = parts.slice(0, parent + 1).join(sep);
-  // A new output directory can be spelled missing/../scan before its parent exists.
-  if (
-    allowMissing &&
-    (await stat(prefix).catch(nullIfMissingFileError)) === null
-  ) {
-    return resolve(path);
-  }
-  // Resolve each directory before moving to its parent. Some runtimes collapse
-  // a literal ".." inside realpath before consulting the filesystem.
+  // Resolve earlier traversals before deciding whether this directory exists.
+  // Collapsing the whole path for missing/.. would also collapse link/..
+  // without following the link.
   const before =
     parts.slice(0, parent).join(sep) || (isAbsolute(path) ? sep : ".");
-  const physical = dirname(
-    await realpath(await resolveParentTraversal(before)),
-  );
-  if (!(await sameFile(prefix, physical)))
+  const directory = await resolveParentTraversal(before, { allowMissing });
+  if (allowMissing && !(await lstat(directory).catch(nullIfMissingFileError)))
+    return join(dirname(directory), ...parts.slice(parent + 1));
+
+  const physical = dirname(await realpath(directory));
+  const prefix = parts.slice(0, parent + 1).join(sep);
+  const check =
+    allowMissing && !(await stat(prefix).catch(nullIfMissingFileError))
+      ? `${directory}${sep}..`
+      : prefix;
+  if (!(await sameFile(check, physical)))
     throw new InvalidTargetError(`Repository path changed: ${prefix}`);
   return join(physical, ...parts.slice(parent + 1));
 }
