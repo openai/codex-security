@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
 import {
+  appendFile,
   chmod,
   cp,
   mkdir,
@@ -104,6 +105,74 @@ function lifecycle(name: string, body: (fixture: Fixture) => Promise<void>) {
     },
   );
 }
+
+async function expireCoordinator(fixture: Fixture, scanId: string) {
+  const { scanDir, coordinatorGeneration } = await fixture.deep(scanId);
+  const heartbeat = "coordinator-heartbeat-" + coordinatorGeneration + ".json";
+  await rm(path.join(scanDir, "artifacts/deep_discovery", heartbeat), {
+    force: true,
+  });
+  fixture.query(
+    "UPDATE deep_scan_runs SET updated_at='2000-01-01T00:00:00Z' WHERE scan_id=?",
+    scanId,
+  );
+}
+
+for (const restart of [false, true])
+  lifecycle(
+    `a terminal refusal in the ${restart ? "resuming" : "initiating"} native turn stops the pending worker`,
+    async (fixture) => {
+      const rollout = path.join(fixture.codexHome, threadId + ".jsonl");
+      const refusal = "The input was rejected by the content policy.";
+      const completed = (turnId: string) => ({
+        type: "event_msg",
+        payload: {
+          type: "task_complete",
+          turn_id: turnId,
+          error: { message: refusal, codex_error_info: "invalid_prompt" },
+        },
+      });
+      const terminal = jsonLines([completed("active")]);
+      // The native writer can append a terminal record across multiple reads.
+      await writeFile(
+        rollout,
+        jsonLines([
+          { type: "turn_context", payload: { turn_id: "active" } },
+          completed("older"),
+        ]) + terminal.slice(0, 32),
+      );
+      await fixture.workerMode("wait");
+      let request: Record<string, unknown> = { targetPath: fixture.targetPath };
+      if (restart) {
+        const first = await fixture.connect();
+        const { scanId } = await first.start(request);
+        await fixture.workers(1);
+        await first.rpc.stop();
+        await expireCoordinator(fixture, scanId);
+        request = { scanId };
+      }
+      const server = await fixture.connect();
+      const { id, scanId } = await server.start(request, {
+        [turnMetadata]: { thread_id: threadId, turn_id: "active" },
+      });
+      const worker = (await fixture.workers(restart ? 2 : 1)).at(-1)!;
+      await appendFile(rollout, terminal.slice(32));
+      const answer = await server.rpc.waitForResponse(id);
+      assert.ok(toolError(answer).includes(refusal));
+      const joined = await server.call(startTool, { scanId });
+      assert.ok(toolError(joined).includes(refusal));
+      const state = await fixture.deep(scanId);
+      assert.equal(state.status, "failed");
+      assert.equal(state.error, refusal);
+      assert.ok(
+        state.workers.every(
+          (w: PersistedDeepScanWorker) =>
+            !["queued", "running"].includes(w.status),
+        ),
+      );
+      assert.throws(() => process.kill(worker.pid, 0), { code: "ESRCH" });
+    },
+  );
 
 lifecycle(
   "an expired deadline produces a report before discovery starts",
@@ -510,15 +579,7 @@ lifecycle(
     const reportPath = path.join(scanDir, "report.md");
     assert.ok(!existsSync(manifestPath));
 
-    const heartbeat =
-      "coordinator-heartbeat-" + partial.coordinatorGeneration + ".json";
-    await rm(path.join(scanDir, "artifacts/deep_discovery", heartbeat), {
-      force: true,
-    });
-    fixture.query(
-      "UPDATE deep_scan_runs SET updated_at='2000-01-01T00:00:00Z' WHERE scan_id=?",
-      scanId,
-    );
+    await expireCoordinator(fixture, scanId);
     await fixture.workerMode("complete");
     const next = await fixture.connect();
     const request = await next.start(resume, {
