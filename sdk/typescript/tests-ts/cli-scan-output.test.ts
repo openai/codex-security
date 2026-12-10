@@ -14,7 +14,7 @@ import {
   fakeResult,
   installStaleSkill,
 } from "./cli-fixtures.js";
-import { createCliTest } from "./support/cli-run.js";
+import { createCliTest, failingOutput } from "./support/cli-run.js";
 import { throwing } from "./support/errors.js";
 
 type CliOptions = Parameters<typeof dependencies>[0];
@@ -212,6 +212,29 @@ async function runInvalid(args: string[]) {
 }
 
 describe("scan argument errors", () => {
+  test.each(["sync", "async"] as const)(
+    "keeps the argument exit status when stderr fails (%s)",
+    async (kind) => {
+      const { stdout } = createCliTest(main);
+      const stderr = failingOutput(kind);
+      const code = await main(
+        ["scan", "--dry-run", "--mode", "bogus", "--json", "--full-output"],
+        stdout.stream,
+        stderr.stream,
+        dependencies(),
+      );
+      await stderr.check();
+      expect(code).toBe(2);
+      expect(JSON.parse(stdout.text())).toMatchObject({
+        ok: false,
+        error: {
+          code: "SCAN_FAILED",
+          message: expect.stringContaining("--mode"),
+        },
+      });
+    },
+  );
+
   test.each([
     { args: ["--json", "--mode", "bogus"], message: "--mode" },
     { args: ["--format=json", "--max-cost", "0"], message: "--max-cost" },

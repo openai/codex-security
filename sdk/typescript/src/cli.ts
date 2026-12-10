@@ -8740,7 +8740,10 @@ export async function main(
     code?: string,
     fieldErrors?: unknown[],
   ) => {
-    errorOutput.write(`codex-security: ${diagnosticLines(message)}\n`);
+    writeOptionalDiagnostic(
+      errorOutput,
+      `codex-security: ${diagnosticLines(message)}\n`,
+    );
     if (jsonFormat && (envelopeFormat || (scanCommand && !inspection))) {
       const envelope = argumentEnvelope(message, code, fieldErrors);
       const failure = envelopeFormat
@@ -8760,7 +8763,10 @@ export async function main(
             : rendered,
         );
       } catch (error) {
-        errorOutput.write(`codex-security: ${diagnosticValue(error)}\n`);
+        writeOptionalDiagnostic(
+          errorOutput,
+          `codex-security: ${diagnosticValue(error)}\n`,
+        );
       }
     }
     return 2;
@@ -8964,7 +8970,10 @@ export async function main(
       }
       // Handlers that set an exit code have already reported the execution error.
       if (exitCode === 0)
-        errorOutput.write(`codex-security: ${diagnosticLines(message)}\n`);
+        writeOptionalDiagnostic(
+          errorOutput,
+          `codex-security: ${diagnosticLines(message)}\n`,
+        );
       if (!structuredFailure) return 2;
       if (exitCode === 0) exitCode = 2;
       // Incur parses its built-in flags before selecting a format.
@@ -9062,7 +9071,10 @@ export async function main(
     await writeCliOutput(output, logOutput ?? response);
     return exitCode;
   } catch (error) {
-    errorOutput.write(`codex-security: ${diagnosticLines(error)}\n`);
+    writeOptionalDiagnostic(
+      errorOutput,
+      `codex-security: ${diagnosticLines(error)}\n`,
+    );
     return 2;
   } finally {
     if (deferredVerificationDiagnostic !== undefined) {
