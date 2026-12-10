@@ -1131,10 +1131,12 @@ def finding_summary(state, scan):
     ("prior_path", "inventory", "expected"),
     [
         ("src/extract.py", "README.md", 0),
+        ("src/extract.py", "src/control.py", 1),
         ("README.md", "README.md", 1),
         ("README.md", "./README.md", 1),
         ("./README.md", "README.md", 1),
         ("README.md", "src/../README.md", 0),
+        ("src/excluded.py", "src/excluded.py", 0),
         ("README.md", None, 0),
     ],
 )
@@ -1147,9 +1149,16 @@ def test_completion_summary_limits_absences_to_diff_inventory(
         tmp_path / "results",
         tmp_path / "target",
         target_revision=diff["headRevision"],
-        locations=[{"path": prior_path, "startLine": 1, "role": "sink"}],
+        # A diff can cover the sink without changing the primary control.
+        locations=[
+            {"path": "src/control.py", "startLine": 1, "role": "root_control"},
+            {"path": prior_path, "startLine": 1, "role": "sink"},
+        ],
     )
     draft.set_findings()
+    coverage = draft.coverage()
+    coverage["explicitExclusions"] = [{"pattern": "src/excluded.py", "reason": "Outside review."}]
+    draft.write("coverage", coverage)
     path = draft.directory / "artifacts" / "02_discovery" / "in_scope_files.txt"
     path.parent.mkdir(parents=True, exist_ok=True)
     if inventory is not None:
@@ -1163,7 +1172,7 @@ def test_completion_summary_limits_absences_to_diff_inventory(
     assert summary["notObserved"] == expected
     assert compare_scan_pair(draft.state, before, after)["summary"]["not_observed"] == expected
     if inventory and not expected:
-        path.write_text(prior_path + "\n")
+        path.write_text("src/control.py\n")
         assert finding_summary(draft.state, after)["notObserved"] == 0
         with pytest.raises(SystemExit, match="sealed artifact changed"):
             compare_scan_pair(draft.state, before, after)

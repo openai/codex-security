@@ -991,13 +991,39 @@ def diff_inventory(scan: sqlite3.Row) -> set[PurePosixPath] | None:
         return set()
 
 
+def covered_diff_occurrences(
+    connection: sqlite3.Connection, before_id: str, after: sqlite3.Row, coverage: dict[str, Any]
+) -> set[str] | None:
+    """A diff covers a finding when any one location is both reviewed and in scope."""
+    paths = diff_inventory(after)
+    if paths is None:
+        return None
+    if not paths:
+        return set()
+    locations = connection.execute(
+        """
+        SELECT locations.occurrence_id, locations.relative_path
+        FROM finding_occurrences AS occurrences
+        JOIN finding_locations AS locations ON locations.occurrence_id = occurrences.id
+        WHERE occurrences.scan_id = ?
+        """,
+        (before_id,),
+    )
+    return {
+        occurrence_id
+        for occurrence_id, path in locations
+        if PurePosixPath(path) in paths
+        and scan_covers_path(after, target_id=after["target_id"], path=path, coverage=coverage)
+    }
+
+
 def comparison_status(
     previous_rows: list[sqlite3.Row],
     current_rows: list[sqlite3.Row],
     uncertain: dict[str, str],
     after: sqlite3.Row,
     coverage: dict[str, Any],
-    diff_paths: set[PurePosixPath] | None,
+    diff_occurrences: set[str] | None,
 ) -> tuple[str, str | None]:
     """Classify one matched identity using the two scans' occurrences and the later scope."""
     if previous_rows and current_rows:
@@ -1013,8 +1039,9 @@ def comparison_status(
     if current_rows:
         return "new", None
     if not all(
-        (diff_paths is None or PurePosixPath(row["relative_path"]) in diff_paths)
-        and scan_covers_path(
+        row["id"] in diff_occurrences
+        if diff_occurrences is not None
+        else scan_covers_path(
             after, target_id=after["target_id"], path=row["relative_path"], coverage=coverage
         )
         for row in previous_rows
@@ -1080,7 +1107,7 @@ def compare_scans(
         backfill_finding_details(connection, before)
         backfill_finding_details(connection, after)
     after_coverage = read_coverage(after)
-    diff_paths = diff_inventory(after)
+    diff_occurrences = covered_diff_occurrences(connection, before["id"], after, after_coverage)
     before_findings = _scan_findings(connection, before["id"], include_evidence=load_inputs)
     after_findings = _scan_findings(connection, after["id"], include_evidence=load_inputs)
     matches = json.loads(cached["result_json"]) if cached is not None else None
@@ -1104,7 +1131,7 @@ def compare_scans(
             "title": selected["title"],
         }
         status, reason = comparison_status(
-            previous_rows, current_rows, uncertain, after, after_coverage, diff_paths
+            previous_rows, current_rows, uncertain, after, after_coverage, diff_occurrences
         )
         if match_reason is not None:
             item["matchReason"] = match_reason
