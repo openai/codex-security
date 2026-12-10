@@ -148,3 +148,40 @@ test("Tenzai verifies the declared checkout even for empty reports and normalize
     ),
   ).rejects.toThrow(/tenzai provider/u);
 });
+
+test("Tenzai keeps the SCM mapping and checks every retained repository", async () => {
+  const url = "https://git.example.test/team/project";
+  await using fixture = await localReportFixture(
+    "tenzai.json",
+    { ...source, sourceRepositoryUrl: url },
+    { remote: url },
+  );
+  await fixture.writeJson([finding]);
+  const { preview } = await fixture.prepare();
+  await expect(
+    fixture.prepareNormalized(preview, {
+      sourceRepositories: [{ url: url + ".git" }],
+    }),
+  ).rejects.toThrow(/repository/u);
+  const conflicting = structuredClone(preview);
+  conflicting.findings[0]!.evidence.details = {
+    kind: "sast",
+    repository: { url: url + "/other" },
+  };
+  await expect(fixture.prepareNormalized(conflicting)).rejects.toThrow(
+    /repository/u,
+  );
+  fixture.git(
+    "remote",
+    "set-url",
+    "origin",
+    "git@git.example.test:team/project.git",
+  );
+  await expect(fixture.prepareNormalized(preview)).rejects.toThrow(
+    /fetch remote/u,
+  );
+  const plan = await fixture.prepareNormalized(preview, {
+    sourceRepositories: [{ url, platform: "github" }],
+  });
+  expect(plan.matchesRepositoryRemote).toBe(true);
+});

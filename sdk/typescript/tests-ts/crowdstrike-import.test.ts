@@ -374,3 +374,18 @@ test("replayed findings keep the location of their native detection", async () =
     );
   }
 });
+
+test("CrowdStrike keeps distinct Git paths on an unknown host", async () => {
+  await using fixture = await checkout();
+  const url = "https://git.example.test/team/repo";
+  fixture.git("remote", "set-url", "origin", url);
+  await fixture.writeJson({ ...report, path: "git::" + url + ".git" });
+  await expect(fixture.prepare({ sourceRepositoryUrl: url })).rejects.toThrow(
+    /different repository/u,
+  );
+  await fixture.writeJson({ ...report, path: "git::" + url });
+  expect(
+    (await fixture.prepare({ sourceRepositoryUrl: url }))
+      .matchesRepositoryRemote,
+  ).toBe(true);
+});

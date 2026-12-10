@@ -157,3 +157,18 @@ test("file and normalized imports verify repository and finding identity, even f
   });
   expect(runWorkbench).not.toHaveBeenCalled();
 });
+
+test("Tenable keeps distinct Git paths on an unknown host", async () => {
+  await using fixture = await checkout();
+  const url = "https://git.example.test/team/repo";
+  fixture.git("remote", "set-url", "origin", url);
+  await fixture.writeJson({ ...report, repository_url: url + ".git" });
+  await expect(fixture.prepare({ sourceRepositoryUrl: url })).rejects.toThrow(
+    /repository/u,
+  );
+  await fixture.writeJson({ ...report, repository_url: url });
+  expect(
+    (await fixture.prepare({ sourceRepositoryUrl: url }))
+      .matchesRepositoryRemote,
+  ).toBe(true);
+});

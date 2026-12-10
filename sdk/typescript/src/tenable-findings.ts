@@ -1,21 +1,17 @@
 import { z } from "zod";
 import { CodexSecurityError } from "./errors.js";
 import { asRecord } from "./record.js";
-import { isGitHubCloudHost } from "./git-remote.js";
 import type {
   ExternalFindings,
   ExternalSourceRepository,
 } from "./external-findings.js";
-import {
-  repositoryUrlKey,
-  validateExternalEvidence,
-} from "./external-import-contract.js";
+import { validateExternalEvidence } from "./external-import-contract.js";
 import {
   readScannerJson,
   repositoryFilePath,
   scannerSeverity,
 } from "./scanner-import.js";
-import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
+import { localScannerRepository } from "./scanner-repository-url.js";
 
 export const tenableReportFormat = "tenable-one-code-repository/v1";
 
@@ -60,22 +56,12 @@ function findingLocations(rawPath?: string, rawLine?: number | string) {
   return [{ path, line }];
 }
 
-function assertRepository(claim: unknown, expected: string) {
-  const url = declaredScannerRepositoryUrl(claim, "Tenable", "local");
-  if (repositoryUrlKey(url) !== repositoryUrlKey(expected))
-    throw new CodexSecurityError(
-      "Tenable repository URL does not match --source-repository-url.",
-    );
-  return url;
-}
-
 /** Verify retained identities when importing a normalized selection through the SDK. */
 export function tenableSourceRepository(
   input: ExternalFindings,
   declared: string | undefined,
   references: readonly ExternalSourceRepository[],
 ): ExternalSourceRepository {
-  const url = declaredScannerRepositoryUrl(declared, "Tenable", "local");
   const asset = asRecord(input.report?.["asset"]);
   if (
     input.report?.["format"] !== tenableReportFormat ||
@@ -85,8 +71,12 @@ export function tenableSourceRepository(
     throw new CodexSecurityError(
       "Tenable imports require a report for one code repository asset.",
     );
-  assertRepository(input.report["repositoryUrl"], url);
-  for (const ref of references) assertRepository(ref.url, url);
+  const { source, check } = localScannerRepository(
+    declared,
+    references,
+    "Tenable",
+  );
+  check(input.report["repositoryUrl"]);
   for (const { source_finding_id, evidence } of input.findings) {
     validateExternalEvidence(evidence, "local");
     const data = evidence.source_data;
@@ -102,36 +92,24 @@ export function tenableSourceRepository(
       throw new CodexSecurityError(
         "Tenable findings must retain their native finding ID and one code repository asset.",
       );
-    assertRepository(data["repository_url"], url);
+    check(data["repository_url"]);
     if (evidence.details?.repository?.url !== undefined)
-      assertRepository(evidence.details.repository.url, url);
+      check(evidence.details.repository.url);
   }
-  const { hostname } = new URL(url);
-  return {
-    url,
-    platform: isGitHubCloudHost(hostname)
-      ? "github"
-      : hostname === "gitlab.com"
-        ? "gitlab"
-        : undefined,
-  };
+  return source;
 }
 
 export async function readTenableFindings(
   path: string,
   sourceRepositoryUrl: string,
 ): Promise<ExternalFindings> {
-  const declared = declaredScannerRepositoryUrl(
-    sourceRepositoryUrl,
-    "Tenable",
-    "local",
-  );
+  const { check } = localScannerRepository(sourceRepositoryUrl, [], "Tenable");
   const {
     asset,
     repository_url,
     findings: rows,
   } = selection.parse(await readScannerJson(path));
-  const repository = assertRepository(repository_url, declared);
+  const repository = check(repository_url);
   const ids = new Set<string>();
   const findings = rows.map((finding) => {
     if (finding.asset_id !== asset.asset_id)
