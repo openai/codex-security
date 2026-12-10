@@ -449,6 +449,34 @@ describe("multiscan", () => {
     ]);
   });
 
+  test("recovers an old attempt-zero denial after a pre-scan failure", async () => {
+    const { paths } = await repositoryFixture("denied");
+    await mkdir(join(paths.output, "checkouts", "denied"), { recursive: true });
+    const configured = options(paths, client(completeRun), { maxAttempts: 1 });
+    const { resultsPath } = await runMultiscan(configured);
+    const [previous] = await results(resultsPath);
+    expect(previous).toMatchObject({ checkoutOccupied: true, attempt: 1 });
+    const denied = {
+      ...previous,
+      checkoutOccupied: undefined,
+      attempt: 0,
+      outputDir: join(paths.output, "artifacts", "denied", "attempt-0"),
+      error:
+        "The invocation cost limit is exhausted. No further scan attempts can start.",
+    };
+    const before = await readFile(resultsPath, "utf8");
+    const recover = () =>
+      runMultiscan({ ...configured, recoverScan: async () => undefined });
+    await appendFile(
+      resultsPath,
+      JSON.stringify({ ...denied, error: "Other failure" }) + "\n",
+    );
+    await expect(recover()).rejects.toThrow("positive integer receipt attempt");
+    await writeFile(resultsPath, before + JSON.stringify(denied) + "\n");
+    expect(await recover()).toMatchObject({ completed: 1, skipped: 0 });
+    expect((await results(resultsPath)).at(-1)).toMatchObject({ attempt: 2 });
+  });
+
   test("pinpoints invalid committed receipts before scanning or backing up a torn tail", async () => {
     const { paths } = await repositoryFixture("repo");
     const run = mock(completeRun);
@@ -811,15 +839,15 @@ describe("multiscan", () => {
 
   test.each([
     ["high", {}, 3],
-    ["low", { deferredCount: 0 }, 0],
+    ["critical", { deferredCount: 0 }, 0],
   ] as const)(
-    "recovery applies the campaign severity policy to %s findings and retains the outcome",
+    "recovery applies the %s threshold to a saved High finding despite stale or missing policy flags",
     async (severity, summary, expectedCount) => {
       const { paths } = await repositoryFixture("policy-recovery", "repo");
       const configured = options(paths, client(rejecting("Interrupted scan")), {
         maxAttempts: 1,
         scanPrompt: "Shared scan instructions.",
-        scanOptionsByMode: { standard: { failureSeverity: "high" } },
+        scanOptionsByMode: { standard: { failureSeverity: severity } },
       });
       await runMultiscan(configured);
       await mkdir(join(paths.output, "artifacts", "repo", "attempt-1"), {
@@ -830,7 +858,7 @@ describe("multiscan", () => {
         recoverScan: async (scanDir, prompts) => {
           expect(prompts.scanPrompt).toBe("Shared scan instructions.");
           await completedScan(scanDir);
-          const recovered = fakeResult([severity]);
+          const recovered = fakeResult(["high"]);
           recovered.manifest.scan.review = {
             excludedPaths: [],
             deferredCount: 3,
@@ -856,11 +884,18 @@ describe("multiscan", () => {
         deferredCount: expectedCount,
         policyFailed: severity === "high",
       });
-      expect(await runMultiscan(configured)).toMatchObject({
-        completed: 1,
-        skipped: 1,
-        policyFailed: severity === "high",
-      });
+      for (const flag of [undefined, severity !== "high"]) {
+        receipts.at(-1)!["policyFailed"] = flag;
+        await writeFile(
+          result.resultsPath,
+          receipts.map((row) => JSON.stringify(row)).join("\n") + "\n",
+        );
+        expect(await runMultiscan(configured)).toMatchObject({
+          completed: 1,
+          skipped: 1,
+          policyFailed: severity === "high",
+        });
+      }
     },
   );
 
@@ -977,7 +1012,14 @@ describe("multiscan", () => {
     async (status, error, coverage, skip) => {
       const { paths, source } = await repositoryFixture("legacy");
       const outputDir = join(paths.output, "artifacts", "legacy", "attempt-1");
-      await completedScan(outputDir, coverage);
+      await runMultiscan(
+        options(
+          paths,
+          client((_checkout, scan = {}) =>
+            completedScan(scan.outputDir!, coverage),
+          ),
+        ),
+      );
       const receipt = {
         id: "legacy",
         repository: source.path,
@@ -1136,6 +1178,7 @@ describe("multiscan", () => {
   test.each([
     ["completed", "malformed manifest", false],
     ["completed", "invalid manifest", false],
+    ["completed", "different revision", true],
     ["completed", "changed findings", true],
     ["completed", "failed", true],
     ["completed", "canceled", false],
@@ -1160,12 +1203,14 @@ describe("multiscan", () => {
         await rm(join(scanDir, "report.md"));
       else {
         const value = JSON.parse(await readFile(manifest, "utf8"));
-        value.scan.status = problem;
+        if (problem === "different revision")
+          value.scan.target.revision = "0".repeat(40);
+        else value.scan.status = problem;
         await writeFile(manifest, JSON.stringify(value));
         expect(
           (await loadContract(scanDir, { pluginRoot: PLUGIN_ROOT })).manifest
             .scan.status,
-        ).toBe(problem);
+        ).toBe(problem === "different revision" ? "completed" : problem);
       }
       const bytes = await artifactBytes(scanDir);
       const recoverScan = mock(

@@ -1,9 +1,9 @@
 import { gitText } from "./shell.js";
-import { readJsonLines } from "./json.js";
+import { readJson, readJsonLines, writeJson } from "./json.js";
 import { reseal } from "./sealed-scan.js";
 export { reseal };
 import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { zipSync } from "fflate";
 import type { ScanResult } from "../../src/result.js";
 import type { runMultiscan } from "../../src/multiscan.js";
@@ -84,6 +84,16 @@ export async function completedScan(
   await mkdir(outputDir, { recursive: true, mode: 0o700 });
   await chmod(outputDir, 0o700);
   await copyCompletedScanFixture(outputDir);
+  const campaign = await readJson<{
+    tasks: { id: string; revision: string }[];
+  }>(join(outputDir, "../../..", "manifest.json"));
+  const id = basename(dirname(outputDir));
+  const manifestPath = join(outputDir, "scan-manifest.json");
+  const manifest = await readJson<ScanResult["manifest"]>(manifestPath);
+  manifest.scan.target.revision = campaign.tasks.find(
+    (task) => task.id === id,
+  )!.revision;
+  await writeJson(manifestPath, manifest);
   await writeFile(join(outputDir, "report.md"), "{}\n");
   if (completeness !== undefined) {
     const coveragePath = join(outputDir, "coverage.json");

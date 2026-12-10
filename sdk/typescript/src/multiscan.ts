@@ -23,7 +23,12 @@ import { promisify } from "node:util";
 import Papa from "papaparse";
 import type { CodexSecurity, ScanOptions } from "./api.js";
 import type { CodexSecurityConfig, JsonObject } from "./config.js";
-import { ContractSchemaError, loadContract, readScanFile } from "./contract.js";
+import {
+  ContractSchemaError,
+  type LoadedContract,
+  loadContract,
+  readScanFile,
+} from "./contract.js";
 import type { ScanCost, ScanUsageMeasurement } from "./cost.js";
 import {
   BATCH_COST_EXHAUSTED,
@@ -431,13 +436,24 @@ async function runCampaign(
     const artifactsPresent =
       selectedOutputMatches && (await hasArtifacts(artifactOutput));
     let deferredCount: unknown = receipt.deferredCount;
+    let saved: LoadedContract | undefined;
     if (completedReceipt && selectedOutputMatches) {
-      const review = await completedReview(
+      saved = await completedContract(
         artifactOutput,
         await resumePluginRoot(),
         options.signal,
       );
-      if (!review || !artifactsPresent) {
+      const review = saved?.review;
+      if (
+        !review ||
+        !artifactsPresent ||
+        receipt.repository !== task.repository ||
+        receipt.revision !== task.revision ||
+        receipt.mode !== task.mode ||
+        receipt.scope !== task.scope ||
+        receipt.prompt !== task.prompt ||
+        saved?.manifest.scan.target.revision !== task.revision
+      ) {
         rejectedCompleted.add(artifactOutput);
         pending.push(task);
         continue;
@@ -479,7 +495,12 @@ async function runCampaign(
           });
         }
       }
-      if (completedReceipt) {
+      if (saved) {
+        policyFailed ||=
+          failsSeverityPolicy(
+            saved.findings,
+            options.scanOptionsByMode?.[task.mode]?.failureSeverity,
+          ) === true;
         if (isSafeNonNegativeInteger(deferredCount) && deferredCount > 0) {
           notifyProgress(options, {
             repository: task.id,
@@ -488,7 +509,6 @@ async function runCampaign(
             deferredCount,
           });
         }
-        policyFailed ||= receipt.policyFailed === true;
         completed += 1;
         continue;
       }
@@ -773,12 +793,10 @@ async function runCampaign(
             result.review?.deferredCount ??
             result.manifest.scan.review?.deferredCount;
           if (isSafeNonNegativeInteger(count)) deferredCount = count;
-          const failureSeverity = scanSettings?.failureSeverity;
-          if (failureSeverity !== undefined) {
-            attemptPolicyFailed = result.findings.findings.some((finding) =>
-              meetsSeverity(finding, failureSeverity),
-            );
-          }
+          attemptPolicyFailed = failsSeverityPolicy(
+            result.findings,
+            scanSettings?.failureSeverity,
+          );
           if (result.manifest.scan.status !== "completed")
             throw new Error(`Multiscan scan ${result.manifest.scan.status}.`);
         } catch (error) {
@@ -1275,6 +1293,25 @@ async function ensureManifest(
   }
 }
 
+// Older versions wrote failed receipts when the budget denied dispatch.
+function budgetDenied(receipt: MultiscanReceipt, previous?: MultiscanHistory) {
+  return (
+    receipt.status === "failed" &&
+    receipt.error === BATCH_COST_EXHAUSTED &&
+    receipt.operationId === previous?.scan?.operationId &&
+    !receipt.cost &&
+    !receipt.measurement
+  );
+}
+
+function failsSeverityPolicy(
+  findings: ScanResult["findings"],
+  threshold: ScanSettings["failureSeverity"],
+) {
+  if (threshold === undefined) return undefined;
+  return findings.findings.some((finding) => meetsSeverity(finding, threshold));
+}
+
 async function readReceipts(
   path: string,
   campaignIds: ReadonlySet<string>,
@@ -1299,6 +1336,12 @@ async function readReceipts(
         throw new Error("Expected a receipt with a string id");
       if (!campaignIds.has(saved.id.toLowerCase()))
         throw new Error("Receipt task id is absent from the campaign manifest");
+      // Old budget denials after a pre-scan failure used zero because no scan ran.
+      if (saved.attempt === 0) {
+        const previous = receipts.get(saved.id.toLowerCase());
+        if (previous && !previous.scan && budgetDenied(saved, previous))
+          continue;
+      }
       if (!Number.isSafeInteger(saved.attempt) || saved.attempt < 1)
         throw new Error("Expected a positive integer receipt attempt");
     } catch (cause) {
@@ -1319,13 +1362,7 @@ async function readReceipts(
     const receipt = saved as MultiscanReceipt;
     const id = receipt.id.toLowerCase();
     const previous = receipts.get(id);
-    // Older versions wrote failed receipts when the budget denied dispatch.
-    const denied =
-      receipt.status === "failed" &&
-      receipt.error === BATCH_COST_EXHAUSTED &&
-      receipt.operationId === previous?.scan?.operationId &&
-      !receipt.cost &&
-      !receipt.measurement;
+    const denied = budgetDenied(receipt, previous);
     receipts.set(id, {
       maxAttempt: Math.max(previous?.maxAttempt ?? 0, receipt.attempt),
       onlyBudgetDenials: denied && (!previous || previous.onlyBudgetDenials),
@@ -1361,7 +1398,7 @@ async function hasArtifacts(path: string): Promise<boolean> {
   }
 }
 
-async function completedReview(
+async function completedContract(
   path: string,
   pluginRoot: string,
   signal?: AbortSignal,
@@ -1369,9 +1406,7 @@ async function completedReview(
   try {
     signal?.throwIfAborted();
     const contract = await loadContract(path, { pluginRoot, signal });
-    return contract.manifest.scan.status === "completed"
-      ? contract.review
-      : undefined;
+    return contract.manifest.scan.status === "completed" ? contract : undefined;
   } catch (error) {
     signal?.throwIfAborted();
     if (error instanceof ContractSchemaError) throw error;
