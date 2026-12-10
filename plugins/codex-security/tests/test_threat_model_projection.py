@@ -232,6 +232,34 @@ class ThreatModelProjectionTest(ScanFixtureTestCase):
                 path.write_bytes(stale)
                 self.assertIsNone(FINALIZER.describe_threat_model(self.scan_dir)["path"])
 
+    def test_recognizes_only_exact_legacy_url_escapes_in_saved_model_footer(self) -> None:
+        scan = self.manifest["scan"]
+        scan["target"]["displayName"] = "org.example/repo_name"
+        scan["threatModel"] = {
+            "summary": "See https://example.com/body_link.",
+            "scope": {
+                "includePaths": ["src/"],
+                "summary": "See https://example.com/policy_v1?q=&amp; and `code_sample`.",
+            },
+        }
+        self.write_sealed_scan()
+        path = self.scan_dir / "threatmodel.md"
+        document = path.read_bytes()
+        self.assertIn(b"policy_v1?q=&amp;", document)
+        legacy = document.replace(b"repo_name", rb"repo\_name").replace(
+            b"policy_v1", rb"policy\_v1"
+        )
+        path.write_bytes(legacy)
+        self.assertEqual(FINALIZER.describe_threat_model(self.scan_dir)["path"], str(path))
+        self.assertEqual(FINALIZER.build_threat_model_export(self.scan_dir), document)
+        for stale in (
+            legacy.replace(b"body_link", rb"body\_link"),
+            legacy.replace(b"code_sample", rb"code\_sample"),
+            legacy.replace(rb"policy\_v1", rb"policy\_v2"),
+        ):
+            path.write_bytes(stale)
+            self.assertIsNone(FINALIZER.describe_threat_model(self.scan_dir)["path"])
+
     def test_missing_threat_model_does_not_create_placeholder(self) -> None:
         self.write_sealed_scan()
         self.assertFalse((self.scan_dir / "threatmodel.md").exists())

@@ -21,11 +21,12 @@ const markdown = new RegExp(
 );
 
 /** Match report_projection._escape_markdown, including URL literals. */
-function escapeMarkdown(value: string): string {
+function escapeMarkdown(value: string, legacyUrlUnderscores: boolean): string {
   if (value.search(markdown) < 0) return value;
   const literal = new Uint8Array(value.length);
+  const pattern = legacyUrlUnderscores ? /&/gu : urlLiteral;
   for (const url of value.matchAll(urlTokens)) {
-    for (const match of url[0].matchAll(urlLiteral)) {
+    for (const match of url[0].matchAll(pattern)) {
       const start = url.index + match.index;
       literal.fill(1, start, start + match[0].length);
     }
@@ -62,7 +63,11 @@ export function pathText(value: string): string {
 }
 
 /** Plain metadata remains text; authored single-backtick spans remain intact. */
-export function text(value: unknown, fallback = ""): string {
+export function text(
+  value: unknown,
+  fallback = "",
+  legacyUrlUnderscores = false,
+): string {
   const candidate =
     typeof value === "string" && nonblank(value) ? value : fallback;
   const normalized = collapse(candidate);
@@ -72,5 +77,5 @@ export function text(value: unknown, fallback = ""): string {
     )
       ? `Text: ${normalized}`
       : normalized;
-  return escapeMarkdown(protectedText);
+  return escapeMarkdown(protectedText, legacyUrlUnderscores);
 }
