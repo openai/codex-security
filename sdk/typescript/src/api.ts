@@ -1867,7 +1867,7 @@ export class CodexSecurity {
       outputDir: inputs.outputDir,
       stateDirectory: inputs.stateDirectory,
       ...(archiveDir === null ? {} : { archiveDir }),
-      authentication: scanProviderAuthentication(
+      authentication: scanAuthentication(
         this.#dependencies.environment,
         options.auth,
         providerAuth,
@@ -5290,7 +5290,7 @@ export class CodexSecurity {
       const providerEnvKey = commandAuth
         ? undefined
         : providerAuth.providerEnvKey;
-      let authentication = scanProviderAuthentication(
+      let authentication = scanAuthentication(
         this.#dependencies.environment,
         options.auth,
         providerAuth,
@@ -6959,32 +6959,17 @@ async function collectResult(
   });
 }
 
-export function scanProviderAuthentication(
-  environment: ProcessEnvironment,
-  auth: ScanAuthMode | undefined,
-  provider: ReturnType<typeof scanProviderAuth>,
-  preflight = false,
-): ScanAuthentication {
-  if (provider.providerManaged && (auth ?? DEFAULT_SCAN_AUTH) === "auto")
-    return { method: "host", verified: false };
-  return scanAuthentication(
-    environment,
-    auth,
-    provider.modelProvider,
-    provider.commandAuth,
-    preflight,
-    provider.providerEnvKey,
-  );
-}
-
 /** @internal */
 export function scanAuthentication(
   environment: ProcessEnvironment,
   auth: ScanAuthMode = DEFAULT_SCAN_AUTH,
-  modelProvider?: unknown,
-  commandAuth = false,
+  {
+    modelProvider,
+    commandAuth,
+    providerManaged,
+    providerEnvKey,
+  }: Partial<ReturnType<typeof scanProviderAuth>> = {},
   preflight = false,
-  providerEnvKey?: string,
 ): ScanAuthentication {
   if (!SCAN_AUTH_MODES.includes(auth)) {
     throw new TypeError(
@@ -6992,6 +6977,8 @@ export function scanAuthentication(
     );
   }
   if (commandAuth) return { method: "command", verified: false };
+  if (providerManaged && auth === "auto")
+    return { method: "host", verified: false };
   if (isBedrockProvider(modelProvider)) {
     const sources = [
       "AWS_BEARER_TOKEN_BEDROCK",
@@ -7067,14 +7054,10 @@ export async function runtimeScanAuthentication(
   modelProvider?: unknown,
   providerEnvKey?: string,
 ): Promise<ScanAuthentication> {
-  const authentication = scanAuthentication(
-    environment,
-    auth,
+  const authentication = scanAuthentication(environment, auth, {
     modelProvider,
-    false,
-    false,
     providerEnvKey,
-  );
+  });
   if (authentication.method !== "stored_credentials") return authentication;
 
   try {
@@ -7117,11 +7100,7 @@ export function scanHelperEnvironment(
   config: JsonObject,
 ) {
   const provider = scanProviderAuth(config);
-  const authentication = scanProviderAuthentication(
-    environment,
-    auth,
-    provider,
-  );
+  const authentication = scanAuthentication(environment, auth, provider);
   return selectedScanEnvironment(
     authentication.method === "host"
       ? withoutOpenAiApiKeys(environment)

@@ -855,13 +855,15 @@ describe("CodexSecurity orchestration", () => {
       sources.map((name) => [name, "private"]),
     );
     for (const source of [...sources, "default_credential_chain"] as const) {
-      expect(scanAuthentication(environment, "auto", "amazon-bedrock")).toEqual(
-        {
-          method: "aws_credentials",
-          source,
-          verified: false,
-        },
-      );
+      expect(
+        scanAuthentication(environment, "auto", {
+          modelProvider: "amazon-bedrock",
+        }),
+      ).toEqual({
+        method: "aws_credentials",
+        source,
+        verified: false,
+      });
       delete environment[source];
     }
   });

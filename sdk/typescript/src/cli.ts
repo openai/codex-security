@@ -123,7 +123,6 @@ import {
   listRepositoryFindings,
   SCAN_AUTH_MODES,
   scanAuthentication,
-  scanProviderAuthentication,
   runtimeScanAuthentication,
   selectedScanEnvironment,
   type DeepScanOptions,
@@ -12229,19 +12228,16 @@ async function chooseInteractiveAuthentication(
 ): Promise<ScanAuthMode | undefined> {
   const { auth, config, signal } = options;
   if (errorOutput.isTTY !== true) return auth;
-  const { modelProvider, commandAuth, providerEnvKey, providerManaged } =
-    scanProviderAuth(config);
+  const provider = scanProviderAuth(config);
   if (
-    commandAuth ||
-    providerManaged ||
-    providerEnvKey !== undefined ||
+    provider.providerEnvKey !== undefined ||
     (auth !== undefined && auth !== "auto")
   )
     return auth;
   const authentication = scanAuthentication(
     dependencies.environment,
     auth,
-    modelProvider,
+    provider,
   );
   if (authentication.method !== "api_key") return auth;
   const prompt =
@@ -12492,7 +12488,7 @@ async function executeScan(
     }
     selectedAuthentication = arguments_.mock
       ? null
-      : scanProviderAuthentication(
+      : scanAuthentication(
           dependencies.environment,
           auth,
           providerAuth,
