@@ -226,16 +226,26 @@ export function resolveTargetPath(
   return `/${parts.join("/")}`;
 }
 
-function requireUtf8Path(
-  label: "Repository path" | "Path target",
+export function requireUtf8Path(
+  label: "Repository path" | "Path target" | "Document path",
   value: string,
-  resolved?: Buffer,
+  resolved: string | Buffer = value,
 ): void {
-  if (resolved === undefined ? !value.isWellFormed() : !isUtf8(resolved)) {
+  if (
+    typeof resolved === "string" ? !resolved.isWellFormed() : !isUtf8(resolved)
+  ) {
     throw new InvalidTargetError(
       `${label} cannot be represented as UTF-8: ${value}`,
     );
   }
+}
+
+/** Check canonical bytes before a string lookup can select a different sibling. */
+export async function realpathUtf8(path: string): Promise<string> {
+  requireUtf8Path("Path target", path);
+  const bytes = await realpath(path, { encoding: "buffer" });
+  requireUtf8Path("Path target", path, bytes);
+  return bytes.toString();
 }
 
 function requirePortableWindowsRepositoryPath(path: string): void {
@@ -1116,7 +1126,7 @@ export async function documentSourceRoot(
 ): Promise<string> {
   return (
     (await gitMarkerRoot(repository, signal, "nearest")) ??
-    (await realpath(repository))
+    (await realpathUtf8(repository))
   );
 }
 
@@ -1129,7 +1139,7 @@ export async function gitMarkerRoot(
   let current: string;
   while (true) {
     try {
-      const canonical = await abortable(() => realpath(candidate), signal);
+      const canonical = await abortable(() => realpathUtf8(candidate), signal);
       current = (await abortable(() => lstat(canonical), signal)).isDirectory()
         ? canonical
         : dirname(canonical);

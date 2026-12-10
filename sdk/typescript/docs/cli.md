@@ -785,8 +785,10 @@ model call. Missing hints abstain; invalid hints produce per-finding owner error
 Use the separate `suggest-owners` command for explicit owner-only jobs.
 
 Repeat `--knowledge-base PATH` for context: UTF-8 text files (including JSON and
-SARIF), PDF, DOCX, or directories. Directory traversal skips other binary files;
-explicit unsupported binary files are rejected. Supplying `--knowledge-base`
+SARIF), PDF, DOCX, or directories. Use valid UTF-8 paths, including file and
+directory names within the selected directories and link targets used to check
+checkout boundaries. Directory traversal skips other binary files. Explicit
+unsupported binary files are rejected. Supplying `--knowledge-base`
 replaces the configured context list. CLI context, prompt, and output paths resolve
 from the invocation directory. Bulk scans share this context with every repository.
 Select external documents directly. Links in a checkout

@@ -1,5 +1,5 @@
 import { constants, type BigIntStats } from "node:fs";
-import { lstat, open, readlink, realpath } from "node:fs/promises";
+import { lstat, open, readlink } from "node:fs/promises";
 import {
   basename,
   dirname,
@@ -12,6 +12,7 @@ import {
 import { sameCheckedFileDevice } from "./contract.js";
 import { CodexSecurityError } from "./errors.js";
 import { resolveInputPath, resolveParentTraversal } from "./runtime.js";
+import { realpathUtf8, requireUtf8Path } from "./targets.js";
 import { isWithin } from "./trusted-executable.js";
 import type { ScanPromptSettings } from "./scan-settings.js";
 
@@ -97,14 +98,16 @@ export async function checkDocumentPath(
         "Select the document by its canonical path when the source checkout is unknown.",
       );
     }
-    const owner = await realpath(await resolveParentTraversal(parsed.dir));
+    const owner = await realpathUtf8(await resolveParentTraversal(parsed.dir));
     if (outside.some((root) => isWithin(root, owner))) {
       throw new CodexSecurityError(
         `Input files must not follow repository directory links outside the selected repository: ${entry}`,
       );
     }
     // An external alias can point through a directory link inside a checkout.
-    const target = await readlink(entry);
+    const bytes = await readlink(entry, { encoding: "buffer" });
+    requireUtf8Path("Document path", entry, bytes);
+    const target = bytes.toString();
     directories.add(isAbsolute(target) ? target : `${owner}${sep}${target}`);
   }
 }
@@ -124,12 +127,13 @@ export async function readRegularInputFileBytes(
   repository: string | DocumentRootSource,
   metadata?: Pick<BigIntStats, "isFile" | "dev" | "ino">,
 ): Promise<Buffer> {
+  requireUtf8Path("Document path", path);
   const selected = metadata ?? (await lstat(path, { bigint: true }));
   if (!selected.isFile()) {
     throw new CodexSecurityError("Input files must be regular files.");
   }
   const canonical = join(
-    await realpath(await resolveParentTraversal(dirname(path))),
+    await realpathUtf8(await resolveParentTraversal(dirname(path))),
     basename(path),
   );
   const roots = typeof repository === "string" ? [repository] : repository;
@@ -139,7 +143,7 @@ export async function readRegularInputFileBytes(
     Array.isArray(roots)
       ? await Promise.all(
           roots.map(async (root: string) =>
-            realpath(await resolveParentTraversal(root)),
+            realpathUtf8(await resolveParentTraversal(root)),
           ),
         )
       : roots,

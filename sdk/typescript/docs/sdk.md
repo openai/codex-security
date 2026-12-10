@@ -198,7 +198,7 @@ is no exclusions. Requested exclusions are recorded in `result.manifest.scan.sco
 | ------------------------------------------- | ------------------------------------------------------------------------------ |
 | `target`                                    | Whole repository (default), repository-relative paths, or a `DiffTarget`.      |
 | `mode`                                      | `"standard"` (default) or `"deep"`. Deep scans support repositories and paths. |
-| `knowledgeBasePaths`                        | Supporting text, PDF, DOCX files, or directories.                              |
+| `knowledgeBasePaths`                        | Text, PDF, DOCX files, or directories with valid UTF-8 paths and entry names.  |
 | `scanPrompt` / `scanPromptFile`             | Additional scan instructions. Inline text takes precedence.                    |
 | `validationPrompt` / `validationPromptFile` | Custom validation instructions for standard scans.                             |
 | `validationProvider`                        | Host-side provider configuration; pass it to `validate()` after `run()`.       |
