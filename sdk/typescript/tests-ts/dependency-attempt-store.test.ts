@@ -101,35 +101,31 @@ test("two processes replacing the same claim revision leave one winner and prese
   }
 });
 
-test("earlier investigation files keep their original source notes intact", async () => {
-  await using directory = await scopedTemporaryDirectory("prior-state-");
+test.each([
+  {
+    name: "version 1 investigation with source notes",
+    sql: `
+      PRAGMA application_id = 0x43534941;
+      PRAGMA user_version = 1;
+      CREATE TABLE records (kind TEXT, id TEXT, value TEXT, PRIMARY KEY (kind, id));
+      INSERT INTO records VALUES ('source-note', 'sample', '{"investigator_assertion":{"claim":"decode"}}');
+    `,
+    error: /original CLI.*new --state/,
+  },
+  {
+    name: "database from another application",
+    sql: "CREATE TABLE jobs (name); INSERT INTO jobs VALUES ('running')",
+    error: /Unrecognized investigation database/,
+  },
+])("preserves a $name on open", async ({ sql, error }) => {
+  await using directory = await scopedTemporaryDirectory("existing-state-");
   const file = join(directory.path, "attempt.sqlite");
   const db = new Database(file);
-  db.exec(`
-    PRAGMA application_id = 0x43534941;
-    PRAGMA user_version = 1;
-    CREATE TABLE records (kind TEXT, id TEXT, value TEXT, PRIMARY KEY (kind, id));
-    INSERT INTO records VALUES ('source-note', 'sample', '{"investigator_assertion":{"claim":"decode"}}');
-  `);
+  db.exec(sql);
   db.close();
   const before = await readFile(file);
   for (const create of [false, true]) {
-    expect(() => new DependencyAttemptStore(file, { create })).toThrow(
-      /original CLI.*new --state/,
-    );
+    expect(() => new DependencyAttemptStore(file, { create })).toThrow(error);
     expect(await readFile(file)).toEqual(before);
   }
-});
-
-test("opening an unrelated SQLite database leaves it intact", async () => {
-  await using directory = await scopedTemporaryDirectory("unrelated-state-");
-  const file = join(directory.path, "existing.sqlite");
-  const db = new Database(file);
-  db.exec("CREATE TABLE jobs (name); INSERT INTO jobs VALUES ('running')");
-  db.close();
-  const before = await readFile(file);
-  expect(() => new DependencyAttemptStore(file)).toThrow(
-    /Unrecognized investigation database/,
-  );
-  expect(await readFile(file)).toEqual(before);
 });
