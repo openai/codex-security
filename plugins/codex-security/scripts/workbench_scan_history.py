@@ -511,6 +511,7 @@ def list_scans(
     clauses: list[str] = []
     values: list[Any] = []
     worktree_order = ""
+    completion_column = None
     if args is not None and args.repository:
         repository = Path(args.repository).expanduser().absolute()
         identities = RepositoryIdentityCache(connection)
@@ -520,6 +521,13 @@ def list_scans(
         )
         clauses.append(clause)
         values.extend(scope_values)
+        if args.status == "complete" and not getattr(args, "sort", None):
+            # Latest completed selections must survive later activity such as remediation.
+            completion_column = (
+                "scans.completion_sequence"
+                if "completion_sequence" in identities.scan_columns
+                else "NULL"
+            )
         if getattr(args, "prefer_worktree", False):
 
             @cache
@@ -581,7 +589,7 @@ def list_scans(
         MAX(julianday(upper(scans.updated_at)), julianday(upper(progress.updated_at))) DESC,
         julianday(upper(scans.started_at)) DESC
     """
-    if sort:
+    if sort or completion_column:
         # SQLite's julianday rounds to milliseconds and rejects some RFC 3339 offsets.
         instant = cache(_timestamp_ns)
 
@@ -594,7 +602,12 @@ def list_scans(
             return (a > b) - (a < b)
 
         connection.create_collation("scan_start", compare_starts)
-        if sort.startswith("name_"):
+        if completion_column:
+            order = (
+                f"{completion_column} DESC, "
+                "COALESCE(scans.completed_at, scans.started_at) COLLATE scan_start NULLS LAST"
+            )
+        elif sort.startswith("name_"):
             direction = "ASC" if sort.endswith("_asc") else "DESC"
             connection.create_function("basename", 1, os.path.basename, deterministic=True)
             order = (
@@ -617,7 +630,7 @@ def list_scans(
             f"""
             {SCAN_SUMMARY_QUERY}
             {where}
-            ORDER BY {worktree_order} {order}, scans.id
+            ORDER BY {worktree_order} {order}, scans.id {"DESC" if completion_column else "ASC"}
             {pagination}
             """,
             values,

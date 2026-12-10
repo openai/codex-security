@@ -386,6 +386,36 @@ def test_scan_list_returns_lightweight_running_first_summaries(workbench_api, in
 
 
 @pytest.mark.cross_platform
+@pytest.mark.parametrize("legacy", [False, True])
+def test_latest_completed_scans_ignore_later_activity(workbench_api, indexed_collections, legacy):
+    db, targets = indexed_collections
+    db.execute("UPDATE scans SET target_id = ?", (stable_target_id(targets[0]),))
+    db.executemany(
+        "UPDATE scans SET completion_sequence = ?, completed_at = ? WHERE id = ?",
+        [
+            (1, "2026-01-02T00:00:00Z", SCAN_IDS[0]),
+            (2, "2026-01-02T02:00:00.000000002+02:00", SCAN_IDS[1]),
+            (3, "2026-01-02T00:00:00.000000001Z", SCAN_IDS[2]),
+        ],
+    )
+    # Starting remediation on the oldest scan changes its activity.
+    db.execute("UPDATE scans SET updated_at = '2026-01-03T00:00:00Z' WHERE id = ?", (SCAN_IDS[0],))
+    if legacy:
+        db.execute("ALTER TABLE scans RENAME COLUMN completion_sequence TO unused_sequence")
+
+    def latest(**options):
+        args = query_args(repository=str(targets[0]), status="complete", limit=2, **options)
+        scans = workbench_api["scan_history"].list_scans(db, args)["scans"]
+        return [scan["scanId"] for scan in scans]
+
+    # The sequence takes precedence even when the clock moves backwards.
+    expected = [SCAN_IDS[1], SCAN_IDS[2]] if legacy else [SCAN_IDS[2], SCAN_IDS[1]]
+    assert latest() == expected
+    assert latest(prefer_worktree=True) == [SCAN_IDS[0], expected[0]]
+    assert latest(sort="name_asc") == SCAN_IDS[:2]
+
+
+@pytest.mark.cross_platform
 def test_worktree_preference_respects_scan_sort_before_paging(workbench_api, indexed_collections):
     db, targets = indexed_collections
     db.execute("UPDATE scans SET target_id = ?", (stable_target_id(targets[2]),))
