@@ -19,7 +19,14 @@ export async function writeHostArchive(bundle, output, identity) {
       stdio: "inherit",
     });
     const digest = await shaFile(archive);
-    await fs.writeFile(`${archive}.sha256`, `${digest}  ${basename(output)}\n`);
+    // GNU sha256sum marks escaped filenames with a backslash before the digest.
+    const name = basename(output);
+    const escaped = name
+      .replaceAll("\\", "\\\\")
+      .replaceAll("\n", "\\n")
+      .replaceAll("\r", "\\r");
+    const checksum = `${name === escaped ? "" : "\\"}${digest}  ${escaped}\n`;
+    await fs.writeFile(`${archive}.sha256`, checksum);
     await fs.writeFile(`${archive}.json`, metadata);
 
     // Check every destination first, then replace the archive last.

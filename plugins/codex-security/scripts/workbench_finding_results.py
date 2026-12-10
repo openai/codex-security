@@ -13,7 +13,12 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import workbench_scan_history as scan_history
-from finalize_scan_contract import _loads_json, open_scan_local_file_descriptor
+from finalize_scan_contract import (
+    ContractError,
+    _loads_json,
+    _require_scan_directory,
+    open_scan_local_file_descriptor,
+)
 from finding_preview import bounded_finding_details
 from report_projection import WRITEUP_REPORT_PATH_RE
 from workbench_constants import (
@@ -223,8 +228,9 @@ def finding_artifact_paths(
     while visited < len(directories):
         directory = directories[visited]
         visited += 1
-        root = scan_dir / directory
-        if not ordinary_directory(root):
+        try:
+            root = _require_scan_directory(scan_dir / directory)
+        except (ContractError, RuntimeError):
             continue
         _, children, files = next(os.walk(root), (None, [], []))
         for name in sorted(files):

@@ -210,6 +210,37 @@ def test_get_scan_projects_only_verified_deferred_review(
     assert after["findings"] == before["findings"]
 
 
+def test_export_recovers_deferred_count_only_from_the_matching_saved_review(tmp_path: Path):
+    state, repo = empty_history_paths(tmp_path)
+    scan = create_cli_scan(state, tmp_path / "results", repo, inline_review=True, follow_up=True)
+    scan_id = scan["scanId"]
+    path = Path(scan["scanDir"]) / "scan-manifest.json"
+    manifest = json.loads(path.read_bytes())
+    del manifest["scan"]["review"]["deferredCount"]
+    sealed = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode()
+    path.write_bytes(sealed)
+    digest = "sha256:" + hashlib.sha256(sealed).hexdigest()
+    export = partial(call_workbench, state, "export-findings", "--scan-id", scan_id)
+    with sqlite3.connect(state / "workbench.sqlite3") as db:
+        db.execute("UPDATE scans SET seal_manifest_digest = ? WHERE id = ?", (digest, scan_id))
+        db.commit()
+        assert "savedDeferredCount" not in export("--validate-only")["scan"]
+        assert "deferredCount" not in export("--format", "json")["export"]
+        db.execute(
+            "UPDATE scans SET finalized_review_json = json_set(finalized_review_json, "
+            "'$.manifestDigest', ?) WHERE id = ?",
+            (digest, scan_id),
+        )
+    assert export("--validate-only")["scan"]["savedDeferredCount"] == 1
+    for fmt in ("json", "csv", "sarif"):
+        result = export("--format", fmt)["export"]
+        assert result["deferredCount"] == 1
+    run = json.loads(Path(result["path"]).read_bytes())["runs"][0]
+    notes = run["invocations"][0]["toolExecutionNotifications"]
+    assert [note["message"]["text"] for note in notes] == ["Deferred review items: 1"]
+    assert path.read_bytes() == sealed
+
+
 def test_get_scan_uses_pinned_count_when_review_details_are_unavailable(tmp_path: Path) -> None:
     state, repo = empty_history_paths(tmp_path)
     scan = create_cli_scan(state, tmp_path / "results", repo, inline_review=True, follow_up=True)
@@ -435,6 +466,10 @@ def test_cli_scan_lifecycle_persists_recipes_lineage_and_filtered_history(tmp_pa
     assert detail["continuationThreadId"] == "thread-1"
     assert detail["threadIds"] == detail["executionThreadIds"] == ["thread-1"]
     fail_scan(state_dir, failed["scanId"], "interrupted")
+    stopped = get_scan(state_dir, failed["scanId"])["scan"]
+    for scan in (initial, stopped):
+        assert scan["model"] == "gpt-5.6-sol"
+        assert scan["reasoningEffort"] == "high"
 
     assert str(uuid.UUID(first["scanId"])) == first["scanId"]
     assert first["targetId"] == stable_target_id(repository)

@@ -1166,6 +1166,23 @@ test("malformed TOML explains shell quoting with a usable example", () => {
   });
 });
 
+test("Bedrock Runtime model errors name the native provider", async () => {
+  const input = await fixture({});
+  const flags = ["--codex", 'model_provider="amazon-bedrock-runtime"'];
+  await dryRun(
+    input,
+    flags,
+    {},
+    "--model is required when using the amazon-bedrock-runtime provider",
+  );
+  await dryRun(
+    input,
+    [...flags, "--codex", 'model=" "'],
+    {},
+    "--model must be a nonempty string when using the amazon-bedrock-runtime provider",
+  );
+});
+
 test("resolves project and profile models for an explicit provider before requiring a model", async () => {
   const flags = ["--provider", "amazon-bedrock", "--verbose"];
   const input = await fixture({
@@ -1274,6 +1291,7 @@ test("dry-run uses the real SDK without initializing its runtime and reports pro
   const input = await fixture({
     scan: {
       mode: "deep",
+      cyber_access_program: "daybreak_blue",
       scope: { paths: ["src"] },
       deep: { workers: 8, stop_after_consecutive_errors: 2 },
     },
@@ -1338,6 +1356,7 @@ test("dry-run uses the real SDK without initializing its runtime and reports pro
       },
     },
     failOnSeverity: "high",
+    cyberAccessProgram: "daybreak_blue",
   });
 });
 
@@ -1346,6 +1365,7 @@ test("reports a fractional standard time limit only when provided", async () => 
   const plan = await dryRun(input);
   expect(plan).not.toHaveProperty("maxTimeMinutes");
   expect(plan).not.toHaveProperty("timeLimitNote");
+  expect(plan).not.toHaveProperty("cyberAccessProgram");
   expect(await dryRun(input, ["--max-time", "2.5"])).toMatchObject({
     mode: "standard",
     maxTimeMinutes: 2.5,

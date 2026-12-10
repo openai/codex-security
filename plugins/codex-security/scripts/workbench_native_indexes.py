@@ -622,11 +622,21 @@ def _list_repositories(
     by_target: dict[str, dict[str, Any]] = {}
     scans_by_target: dict[str, list[sqlite3.Row]] = {}
     latest_rows: dict[str, sqlite3.Row] = {}
+    sort = getattr(args, "sort", None)
+    activity = {}
+    connection.create_collation("repository_start", scan_history.scan_start_order())
 
     def include_scan(row: sqlite3.Row) -> None:
         target_id = row["repository_id"]
         repository = by_target[target_id]
         repository["scanCount"] += 1
+        if sort in ("updated_asc", "updated_desc"):
+            # A scan that started earlier can still have the newest progress.
+            activity[target_id] = max(
+                activity.get(target_id, (False, None)),
+                scan_history.activity_timestamp_key(row["updated_at"])[:2],
+                scan_history.activity_timestamp_key(row["progress_updated_at"])[:2],
+            )
         latest = latest_rows.get(target_id)
         if latest is None or (
             latest["status"] == row["status"] == "complete"
@@ -652,7 +662,7 @@ def _list_repositories(
             AND scans.id IN (SELECT scan_id FROM scan_progress)
         LEFT JOIN scan_progress AS progress ON progress.scan_id = scans.id
         LEFT JOIN scan_lifecycles AS lifecycle ON lifecycle.scan_id = scans.id
-        ORDER BY julianday(upper(scans.started_at)) DESC, scans.id DESC, targets.id
+        ORDER BY scans.started_at COLLATE repository_start NULLS LAST, scans.id DESC, targets.id
         """
     ):
         target_id = row["repository_id"]
@@ -727,14 +737,9 @@ def _list_repositories(
             and (args.status != "not_scanned" or not owned_scans(repository["targetId"]))
             and (args.status != "open_findings" or open_findings_count(repository["targetId"]) > 0)
         ]
-        sort = getattr(args, "sort", None)
         if sort:
             # Detect identical checkout labels across page boundaries and searches.
-            names = Counter(
-                os.path.basename(row["targetPath"])
-                for row in by_target.values()
-                if owned_scans(row["targetId"])
-            )
+            names = Counter(os.path.basename(row["targetPath"]) for row in by_target.values())
             for row in repositories:
                 if sort.startswith("updated_"):
                     populate_scan_summary(row["targetId"])
@@ -745,9 +750,7 @@ def _list_repositories(
                 key=lambda row: (
                     os.path.basename(row["targetPath"]).casefold()
                     if sort.startswith("name_")
-                    else scan_history.activity_timestamp_key(
-                        (row["latestScan"] or {}).get("updatedAt", "")
-                    )[:2]
+                    else activity.get(row["targetId"], (False, None))
                 ),
                 reverse=sort.endswith("_desc"),
             )
