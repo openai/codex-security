@@ -3817,7 +3817,9 @@ describe("scan and patch workflow", () => {
       },
       onCodex: (_args, output) => {
         expect(output!.appServer!.directory).toBe(repository);
-        const patched = completePatch(output);
+        const patched = completePatch(output, {
+          files: [findings[1]!.locations[0]!.path],
+        });
         writeSource(repository, patched.locations[0]!.path, "fixed\n");
         expect(patched).toMatchObject({
           occurrenceId,

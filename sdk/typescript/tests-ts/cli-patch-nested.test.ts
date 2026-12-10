@@ -146,7 +146,7 @@ describe("patch change tracking", () => {
       const checkout = linked
         ? await fixtures.create("patch-linked-worktree-")
         : directory;
-      if (linked) git("worktree", "add", "--detach", checkout, "HEAD");
+      if (linked) git("worktree", "add", "-b", "linked", checkout, "HEAD");
       const parentGit = repositoryGit(checkout);
       const nestedName = linked ? `nested${delimiter}checkout` : "nested";
       const nested = join(checkout, nestedName);
@@ -176,12 +176,18 @@ describe("patch change tracking", () => {
       }
       const model = mock(async () => 0);
       const outcome = await runWorkflow(
-        ["patch", "Synthetic issue", "--assess-patch-risk", "--json"],
+        [
+          "patch",
+          "Synthetic issue",
+          "--assess-patch-risk",
+          "--create-pr",
+          "--json",
+        ],
         {
           currentDirectory: checkout,
           onRepositoryCommand: async (tool, args, cwd, options) => {
             if (!args.includes("pack-objects"))
-              return runGitRepositoryCommand(tool, args, cwd, options);
+              return runPublicationCommand(tool, args, cwd, options);
             expect(options?.patchSnapshot).toEqual([objectDirectory]);
             expect(options?.environment?.["GIT_OBJECT_DIRECTORY"]).toBe(
               objectDirectory,
@@ -565,7 +571,7 @@ describe("patch change tracking", () => {
     "assesses nested patch content from %s mode at %s for %s",
     async (mode, scope, change) => {
       const { directory, git } = await publicationRepository(fixtures);
-      const objectDirectory = await realpath(
+      const repositoryObjects = await realpath(
         git("rev-parse", "--path-format=absolute", "--git-path", "objects"),
       );
       const indexCommands = new Set<string>();
@@ -625,13 +631,20 @@ describe("patch change tracking", () => {
             scope === "root" ? directory : join(directory, "package"),
           onWorkbench: () => savedScan(result, "scan-1", directory),
           onRepositoryCommand: (command, args, cwd, options) => {
-            const index = options?.environment?.["GIT_INDEX_FILE"];
+            const environment = options?.environment;
+            const index = environment?.["GIT_INDEX_FILE"];
             if (
+              environment &&
               index &&
               basename(index) === "index" &&
               basename(dirname(index)).startsWith("codex-security-patch-risk-")
             ) {
               const indexDirectory = dirname(index);
+              const objectDirectory = environment["GIT_OBJECT_DIRECTORY"]!;
+              const alternate = environment["GIT_ALTERNATE_OBJECT_DIRECTORIES"];
+              expect(objectDirectory).toBeDefined();
+              expect(objectDirectory).not.toBe(repositoryObjects);
+              expect(resolve(JSON.parse(alternate!))).toBe(repositoryObjects);
               expect(options?.patchSnapshot).toEqual([
                 objectDirectory,
                 indexDirectory,
@@ -1054,12 +1067,22 @@ describe("patch change tracking", () => {
     await mkdir(join(nested, "outside"), { recursive: true });
     await writeFile(join(nested, "outside/removed"), "original\n");
     const operatorIndex = await readFile(join(nested, ".git/index"));
-    const nestedTrees: string[] = [];
+    const nestedTrees: string[][] = [];
+    let edited: string[] = [];
     const run = await runIssuePatch(root, {
       onRepositoryCommand: async (tool, args, cwd, options) => {
         const result = await runGitRepositoryCommand(tool, args, cwd, options);
-        if (args.includes("write-tree") && args.includes(nested))
-          nestedTrees.push(result.trim());
+        if (args.includes("write-tree") && args.includes(nested)) {
+          const snapshot = repositoryGit(nested, options?.environment);
+          const tree = result.trim();
+          const names = snapshot("ls-tree", "-r", "--name-only", tree).split(
+            "\n",
+          );
+          nestedTrees.push(names);
+          edited = ["included/new", "outside/edited", "outside/new"]
+            .filter((path) => names.includes(path))
+            .map((path) => snapshot("show", tree + ":" + path));
+        }
         return result;
       },
       onCodex: async (_args, output) => {
@@ -1082,19 +1105,11 @@ describe("patch change tracking", () => {
       "nested/outside/removed",
     ]);
     expect(nestedTrees.length).toBeGreaterThanOrEqual(2);
-    for (const tree of nestedTrees)
-      expect(inner("ls-tree", tree, "outside/absent")).toContain(
-        "outside/absent",
-      );
-    const finalTree = nestedTrees.at(-1)!;
-    expect(inner("ls-tree", nestedTrees[0]!, "outside/removed")).toContain(
-      "outside/removed",
-    );
-    expect(inner("ls-tree", finalTree, "outside/removed")).toBe("");
-    expect(inner("ls-tree", finalTree, "included/app")).toBe("");
-    expect(inner("show", finalTree + ":included/new")).toBe("included");
-    expect(inner("show", finalTree + ":outside/edited")).toBe("modified");
-    expect(inner("show", finalTree + ":outside/new")).toBe("added");
+    for (const names of nestedTrees) expect(names).toContain("outside/absent");
+    expect(nestedTrees[0]).toContain("outside/removed");
+    expect(nestedTrees.at(-1)).not.toContain("outside/removed");
+    expect(nestedTrees.at(-1)).not.toContain("included/app");
+    expect(edited).toEqual(["included", "modified", "added"]);
     expect(await readFile(join(nested, ".git/index"))).toEqual(operatorIndex);
   });
 
@@ -1142,7 +1157,8 @@ describe("patch change tracking", () => {
         "--",
         path,
       );
-      let tree = "";
+      let sparseEntry: string | undefined;
+      let other: string | undefined;
       const result = await runIssuePatch(root, {
         onRepositoryCommand: async (tool, args, cwd, options) => {
           const output = await runGitRepositoryCommand(
@@ -1151,7 +1167,11 @@ describe("patch change tracking", () => {
             cwd,
             options,
           );
-          if (args.includes("write-tree")) tree = output.trim();
+          if (args.includes("write-tree")) {
+            const snapshot = repositoryGit(root, options?.environment);
+            sparseEntry = snapshot("ls-tree", output.trim(), path);
+            other = snapshot("show", output.trim() + ":inside/other");
+          }
           return output;
         },
         onCodex: async (_args, output) => {
@@ -1196,11 +1216,10 @@ describe("patch change tracking", () => {
         return;
       }
       expect(result.exitCode, result.stderr).toBe(0);
-      expect(tree).not.toBe("");
-      expect(git("ls-tree", tree, path)).toBe(
+      expect(sparseEntry).toBe(
         operation === "stage the deletion" ? "" : git("ls-tree", "HEAD", path),
       );
-      expect(git("show", `${tree}:inside/other`)).toBe("edited");
+      expect(other).toBe("edited");
     },
   );
 
@@ -1343,6 +1362,8 @@ describe("patch change tracking", () => {
         await writeFile(join(nested, "build.log"), "ignored baseline\n");
       }
       const snapshots = new Map<string, Set<string>>();
+      let privateStore: string | undefined;
+      const nestedObjects = gitMetadata(inner, "objects");
       let boundToRoot = false;
       let afterTurn = false;
       let retiredAdministration: string | undefined;
@@ -1377,24 +1398,35 @@ describe("patch change tracking", () => {
             }
           }
           const environment = { ...gitEnvironment, ...options?.environment };
-          if (
+          const child =
             (args[0] === "-C" && args[1] === nested) ||
             (args[0] === "rev-parse" &&
               args[1] === "--resolve-git-dir" &&
-              resolve(args[2]!) === join(nested, ".git"))
-          ) {
+              resolve(args[2]!) === join(nested, ".git"));
+          const selected = child
+            ? undefined
+            : gitEnvironment["GIT_OBJECT_DIRECTORY"];
+          const active = environment["GIT_OBJECT_DIRECTORY"];
+          if (active !== selected) {
+            expect(active).toBeDefined();
+            privateStore ??= active;
+            expect(active).toBe(privateStore);
+            const alternate = environment["GIT_ALTERNATE_OBJECT_DIRECTORIES"];
+            expect(resolve(JSON.parse(alternate!))).toBe(
+              child ? nestedObjects : (selected ?? join(admin, "objects")),
+            );
+          }
+          if (child) {
             expect(environment["GIT_DIR"]).toBeUndefined();
             expect(environment["GIT_WORK_TREE"]).toBeUndefined();
-            expect(environment["GIT_OBJECT_DIRECTORY"]).toBeUndefined();
+            if (args.includes("--resolve-git-dir"))
+              expect(active).toBeUndefined();
             expect(environment["GIT_COMMON_DIR"]).toBeUndefined();
           } else {
             if (index === undefined)
               expect(environment["GIT_INDEX_FILE"]).toBe(
                 gitEnvironment["GIT_INDEX_FILE"],
               );
-            expect(environment["GIT_OBJECT_DIRECTORY"]).toBe(
-              gitEnvironment["GIT_OBJECT_DIRECTORY"],
-            );
             expect(environment["GIT_COMMON_DIR"]).toBe(
               gitEnvironment["GIT_COMMON_DIR"],
             );
