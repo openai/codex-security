@@ -137,9 +137,9 @@ export async function runHostedRemediation(
   if (input.operation === "patch") {
     prompt = [
       "Work in the supplied checkout and leave all patch edits uncommitted for the host to capture, even if repository or validation instructions ask you to commit or use a separate worktree.",
-      'Before editing, check each planned path from the repository root. Files listed by `git --literal-pathspecs ls-tree -z HEAD -- "$file"` are already tracked and remain eligible. For new paths, run `git check-ignore --no-index -- "./$file"`.',
-      'Do not create or force-add ignored files. Use a tracked or non-ignored path instead. If that would omit a required change, return blocked with "files": [] and explain why.',
-      `Keep HEAD at the pinned revision ${input.revision}. Before returning, check git rev-parse HEAD and git status --short to confirm the revision and the files you report.`,
+      'Before editing, check each planned patch path from the repository root. Only an exact blob match in `git --literal-pathspecs ls-tree -z HEAD -- "$file"` counts as tracked. For new paths run `git check-ignore --no-index -- "./$file"` (0 ignored, 1 unignored, otherwise resolve the error).',
+      'Do not create or force-add new ignored files as part of the patch. If no eligible path works, undo only your own edits where safe, return blocked with "files": [], and explain the blocker and any remaining edits in "reason".',
+      `Keep HEAD at the pinned revision ${input.revision}. After validation, confirm git rev-parse HEAD and check each reported path against git status --short --untracked-files=all. Repeat git check-ignore --no-index for new patch files, even if staged.`,
       prompt,
     ].join("\n");
   }
