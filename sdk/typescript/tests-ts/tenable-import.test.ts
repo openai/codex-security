@@ -166,6 +166,15 @@ test("Tenable keeps distinct Git paths on an unknown host", async () => {
   await expect(fixture.prepare({ sourceRepositoryUrl: url })).rejects.toThrow(
     /repository/u,
   );
+  const mapped = {
+    sourceRepositoryUrl: url,
+    sourceRepositories: [{ url, platform: "gitlab" as const }],
+  };
+  const { preview, matchesRepositoryRemote } = await fixture.prepare(mapped);
+  expect(matchesRepositoryRemote).toBe(true);
+  expect(
+    (await fixture.prepareNormalized(preview, mapped)).matchesRepositoryRemote,
+  ).toBe(true);
   await fixture.writeJson({ ...report, repository_url: url });
   expect(
     (await fixture.prepare({ sourceRepositoryUrl: url }))

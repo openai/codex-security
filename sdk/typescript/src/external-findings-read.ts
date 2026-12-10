@@ -200,7 +200,7 @@ export async function readExternalFindings(
   const url = options.sourceRepositoryUrl ?? "";
   if (provider === "tenable") {
     if (target === "cloud") requireCloudReader(options);
-    return { findings: await readTenableFindings(path, url) };
+    return { findings: await readTenableFindings(path, url, references) };
   }
   if (provider === "tenzai") {
     if (target === "cloud") requireCloudReader(options);

@@ -102,8 +102,13 @@ export function tenableSourceRepository(
 export async function readTenableFindings(
   path: string,
   sourceRepositoryUrl: string,
+  references: readonly ExternalSourceRepository[] = [],
 ): Promise<ExternalFindings> {
-  const { check } = localScannerRepository(sourceRepositoryUrl, [], "Tenable");
+  const { check } = localScannerRepository(
+    sourceRepositoryUrl,
+    references,
+    "Tenable",
+  );
   const {
     asset,
     repository_url,
