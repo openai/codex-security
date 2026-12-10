@@ -27,6 +27,8 @@ export function isReviewRefusal(
   }
   return [
     /^This content was flagged for possible biological risk\.$/u,
+    /^This request has been flagged for possible biological risk\.$/u,
+    /^This request was blocked due to a misalignment policy violation\.$/u,
     /^The input was rejected by the content policy\.$/u,
     /\bflagged for possible cybersecurity risk\b/iu,
     /\bflagged for potentially high-risk cyber activity\b/iu,
