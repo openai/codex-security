@@ -5510,7 +5510,6 @@ export async function main(
     description: "Find, review, and fix security issues in your code.",
     version: VERSION,
     mcp: {
-      command: "npx --yes @openai/codex-security --mcp",
       tools: { discovery: "direct", include: ["info"] },
       instructions:
         "Use info for read-only SDK metadata. Scans and other state-changing commands are CLI-only because the MCP transport cannot cancel active commands.",

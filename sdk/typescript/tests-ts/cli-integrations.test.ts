@@ -213,14 +213,14 @@ describe("integration command dispatch", () => {
     expect(local.status).toBe(0);
     expect(JSON.parse(local.stdout)).toMatchObject({
       agents: ["Cursor"],
-      command: "npx --yes @openai/codex-security --mcp",
+      command: expect.stringMatching(/ --mcp$/u),
     });
     const projectConfig = JSON.parse(
       await readFile(join(project, ".cursor", "mcp.json"), "utf8"),
     );
     expect(projectConfig.mcpServers["codex-security"]).toMatchObject({
-      command: "npx",
-      args: ["--yes", "@openai/codex-security", "--mcp"],
+      command: process.execPath,
+      args: [join(import.meta.dir, "../src/cli.ts"), "--mcp"],
     });
     expect(await readdir(home)).toEqual([]);
     const global = await run(
@@ -245,6 +245,40 @@ describe("integration command dispatch", () => {
       command: "my-tool",
       args: ["--mcp"],
     });
+  });
+
+  test("refreshes a user registration and starts the same CLI in another directory", async () => {
+    await using temp = await scopedTemporaryDirectory("cli-mcp-refresh-");
+    const { env, run } = await isolatedCli(temp.path, {
+      PATH: join(temp.path, "no-executables"),
+    });
+    const profile = env.CODEX_HOME;
+    await mkdir(profile);
+    const file = join(profile, "config.toml");
+    await writeFile(
+      file,
+      '[mcp_servers.codex-security]\ncommand = "npx"\nargs = ["--yes", "@openai/codex-security", "--mcp"]\n',
+    );
+    const result = await run("mcp", "add", "--agent=codex", "--json");
+    expect(result.status, result.stderr).toBe(0);
+    const config = Bun.TOML.parse(await readFile(file, "utf8")) as {
+      mcp_servers: { "codex-security": { command: string; args: string[] } };
+    };
+    const { command, args } = config.mcp_servers["codex-security"];
+    expect(command).toBe(process.execPath);
+    expect(args).toEqual([join(import.meta.dir, "../src/cli.ts"), "--mcp"]);
+    const child = await runCommand(command, args, {
+      cwd: temp.path,
+      env,
+      input:
+        '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}\n',
+      responseLines: 1,
+      timeout: cliTestTimeoutMs,
+    });
+    expect(child.status, child.stderr).toBe(0);
+    expect(JSON.parse(child.stdout).result.serverInfo.name).toBe(
+      "codex-security",
+    );
   });
 
   test("empty scopes require explicit targets and --all registers compatible project clients", async () => {

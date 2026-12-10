@@ -9,7 +9,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, extname, join } from "node:path";
 import { splitCommand } from "./command-words.js";
 import { isRecord } from "./record.js";
 import { isWithin } from "./trusted-executable.js";
@@ -40,10 +40,7 @@ type Launcher = {
   arg?: string[] | undefined;
 };
 
-function mcpServerConfig(
-  options: Launcher,
-  defaultCommand: string,
-): McpServerConfig {
+function mcpServerConfig(options: Launcher): McpServerConfig {
   const { command, exec, package: pkg, arg = [] } = options;
   if ([command, exec, pkg].filter((value) => value !== undefined).length > 1)
     throw new Error("Choose one of --exec, --package or --command.");
@@ -51,7 +48,15 @@ function mcpServerConfig(
   if (pkg !== undefined)
     return { command: "npx", args: ["--yes", "--", pkg, ...arg] };
   if (arg.length) throw new Error("Use --arg with --exec or --package.");
-  const value = (command ?? defaultCommand).trim();
+  if (command === undefined) {
+    // The client can start in a different directory from the installer.
+    const cli = join(
+      import.meta.dirname,
+      `cli${extname(import.meta.filename)}`,
+    );
+    return { command: process.execPath, args: [cli, "--mcp"] };
+  }
+  const value = command.trim();
   if (!value) throw new Error("--command requires a launcher.");
   if (/^https?:\/\//i.test(value)) return { url: value, type: "http" };
   // Preserve an existing literal path with spaces. Otherwise a path starts
@@ -125,11 +130,10 @@ export async function registerMcp(
     agent?: string[] | undefined;
     all?: boolean | undefined;
   },
-  defaultCommand: string,
   local: boolean,
 ) {
   const requested = options.agent ?? [];
-  const config = mcpServerConfig(options, defaultCommand);
+  const config = mcpServerConfig(options);
   if (options.all && requested.length)
     throw new Error("Choose --all or --agent NAME.");
   // Import from the SDK installation. Never resolve or launch a package manager
