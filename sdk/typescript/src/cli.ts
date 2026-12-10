@@ -360,8 +360,10 @@ import {
   resolvePluginPath,
   acquireCodexSecurityCredentialHomeLock,
   withCredentialHomeLock,
+  preserveCredentialHomeSettings,
   writeCredentialHomeConfig,
   requireOutputOutsideRepositories,
+  canonicalConfigPath,
   canonicalizeModelSafePath,
   codexSecurityCredentialAllowsAmbientImport,
   codexSecurityCredentialHome,
@@ -459,6 +461,7 @@ import {
 } from "./targets.js";
 import {
   inspectTrustedExecutable,
+  isWithin,
   resolveTrustedExecutable,
 } from "./trusted-executable.js";
 import {
@@ -1929,6 +1932,43 @@ export async function runCodexSkillCommand(
   }
 }
 
+// Codex uses ASCII lowercase for Windows project trust keys.
+function untrustedProject(directory: string) {
+  const key =
+    process.platform === "win32"
+      ? directory.replace(/[A-Z]/g, (letter) => letter.toLowerCase())
+      : directory;
+  return { [key]: { trust_level: "untrusted" } };
+}
+
+async function pinValidationHelper(
+  provider: JsonObject,
+  environment: NodeJS.ProcessEnv,
+  roots: string[],
+) {
+  const auth = asRecord(provider["auth"]);
+  if (!auth || typeof auth["command"] !== "string") return environment;
+  const helper = auth["command"];
+  const home = configuredCodexHome(environment);
+  const cwd = auth["cwd"];
+  const base =
+    typeof cwd === "string"
+      ? resolve(home, expandHome(cwd, environment))
+      : home;
+  // Resolve links before ".." in the helper name, just as the host does.
+  const candidate =
+    !isAbsolute(helper) && /[\\/]/u.test(helper)
+      ? `${base}${sep}${helper}`
+      : helper;
+  const trusted = await resolveTrustedExecutable(candidate, environment, roots);
+  if (!trusted)
+    throw new ConfigurationError(
+      "The provider auth command is not available on a trusted PATH.",
+    );
+  auth["command"] = trusted.executable;
+  return trusted.environment;
+}
+
 async function runCodexSkillProcess(
   args: readonly string[],
   output: SkillCommandOutput | undefined,
@@ -1937,7 +1977,7 @@ async function runCodexSkillProcess(
   input?: string,
 ): Promise<number> {
   let releaseCredentialHome: (() => Promise<void>) | undefined;
-  let stackHome: string | undefined;
+  let isolatedHome: string | undefined;
   let adapter: Awaited<ReturnType<typeof startXaiAdapter>>;
   try {
     let apiKey: string | undefined;
@@ -1945,10 +1985,41 @@ async function runCodexSkillProcess(
     let modelProvider: string | undefined;
     // runSkill selects auth; other process callers supply their own environment.
     if (output?.auth !== undefined) {
-      const ambientConfig =
-        output.appServer === undefined && output.command !== "exploitability"
-          ? {}
-          : resolveCodexProfile(await readCodexHomeConfig(processEnvironment));
+      const directory = await realpath(
+        output.directory ?? output.appServer?.directory ?? process.cwd(),
+      );
+      const protectedRoots = [
+        directory,
+        ...(await enclosingGitWorktreeRoots(directory, output.signal)),
+      ];
+      if (output.stackTarget)
+        protectedRoots.push(
+          ...(await enclosingGitWorktreeRoots(
+            output.stackTarget,
+            output.signal,
+          )),
+        );
+
+      // A checkout must not choose the endpoint for a provider credential.
+      const home = configuredCodexHome(processEnvironment);
+      const configPaths = [
+        home,
+        await canonicalConfigPath(home),
+        await canonicalConfigPath(join(home, "config.toml")),
+      ];
+      if (
+        protectedRoots.some((root) =>
+          configPaths.some((path) => isWithin(root, path)),
+        )
+      )
+        throw new ConfigurationError(
+          "Keep CODEX_HOME and its config.toml outside the target and any enclosing Git worktree.",
+        );
+      const ambientAuthConfig = await readCodexHomeConfig(
+        processEnvironment,
+        output.signal,
+      );
+      const ambientConfig = resolveCodexProfile(ambientAuthConfig);
       const resolved = resolveSkillAuthentication(
         { ...output, auth: output.auth },
         processEnvironment,
@@ -1962,44 +2033,51 @@ async function runCodexSkillProcess(
       } = resolved;
       authentication = resolved.authentication;
       modelProvider = output.modelProvider;
+      // Native exec ignores even a named profile with --ignore-user-config.
+      // Load just the selected provider in a private home, keeping inherited
+      // headers and credentials out of the process arguments.
+      const validationProvider =
+        output.command === "validate" &&
+        typeof provider === "string" &&
+        providerConfiguration !== undefined &&
+        (authentication.method === "command" ||
+          asRecord(ambientConfig["model_providers"])?.[provider] !== undefined);
       let credentialConfig: JsonObject | undefined;
       let selected = resolved.environment;
       args = [
         ...args,
         ...resolved.configOverrides.flatMap((value) => ["--config", value]),
       ];
-      if (
-        authentication.method === "stored_credentials" &&
-        requiresOpenAiAuth
-      ) {
-        const directory = await realpath(
-          output.directory ?? output.appServer?.directory ?? process.cwd(),
-        );
-        const protectedRoots = [
-          directory,
-          ...(await enclosingGitWorktreeRoots(directory, output.signal)),
-        ];
+      const stored =
+        authentication.method === "stored_credentials" && requiresOpenAiAuth;
+      const isolated =
+        !stored &&
+        (validationProvider ||
+          output.stackTarget ||
+          output.appServer?.linkedEvidence);
+      const checkHome = (path: string) =>
+        requireOutputOutsideRepositories(protectedRoots, path, "runtime");
+      if (stored) {
         const codexHome = await prepareCodexSecurityCredentialHome(
           selected,
-          (path) =>
-            requireOutputOutsideRepositories(protectedRoots, path, "runtime"),
+          checkHome,
         );
         releaseCredentialHome = await acquireCodexSecurityCredentialHomeLock(
           codexHome,
           output.signal,
         );
-        let credentialsAvailable: boolean;
-        const ambientAuthConfig = await readCodexHomeConfig(selected);
-        credentialConfig = await readCodexHomeConfig({
-          ...selected,
-          CODEX_HOME: codexHome,
-        });
-        // Let native Codex apply the ambient home's project-trust decisions.
-        for (const key of [
-          ...CODEX_AUTH_CONFIG_KEYS,
-          "projects",
-          "project_root_markers",
-        ]) {
+        // Validation loads this file to resolve the provider. Keep repository
+        // trust and unrelated server definitions out of that launch.
+        credentialConfig = validationProvider
+          ? await preserveCredentialHomeSettings(codexHome, {})
+          : await readCodexHomeConfig({
+              ...selected,
+              CODEX_HOME: codexHome,
+            });
+        const inheritedKeys = validationProvider
+          ? CODEX_AUTH_CONFIG_KEYS
+          : [...CODEX_AUTH_CONFIG_KEYS, "projects", "project_root_markers"];
+        for (const key of inheritedKeys) {
           const value = ambientAuthConfig[key];
           if (value === undefined) delete credentialConfig[key];
           else credentialConfig[key] = value;
@@ -2015,7 +2093,7 @@ async function runCodexSkillProcess(
             [provider]: providerConfiguration,
           };
         await writeCredentialHomeConfig(codexHome, credentialConfig);
-        credentialsAvailable = await initialCredentialsAvailable(
+        const credentialsAvailable = await initialCredentialsAvailable(
           selected,
           configuredCodexHome(selected),
           codexHome,
@@ -2093,22 +2171,40 @@ async function runCodexSkillProcess(
           selected = { ...selected, [providerEnvKey]: providerKey };
         }
       }
-      if (
-        (output.stackTarget || output.appServer?.linkedEvidence) &&
-        releaseCredentialHome === undefined
-      ) {
-        const protectedRoots = [
-          await realpath(output.directory!),
-          ...(await enclosingGitWorktreeRoots(
-            output.stackTarget ?? output.directory!,
-            output.signal,
-          )),
+      if (isolated) {
+        isolatedHome = await createIsolatedHome(undefined, checkHome);
+        if (validationProvider) {
+          selected = await pinValidationHelper(
+            providerConfiguration,
+            selected,
+            protectedRoots,
+          );
+          const config = resolveCommandAuthConfig(
+            {
+              model_provider: provider,
+              model_providers: { [provider]: providerConfiguration },
+            },
+            configuredCodexHome(processEnvironment),
+          );
+          await writeCodexConfig(join(isolatedHome, "config.toml"), config);
+        }
+        selected = { ...selected, CODEX_HOME: isolatedHome };
+      }
+      if (validationProvider) {
+        // Stored account auth already wrote the provider to its locked home.
+        args = [
+          ...args.filter((arg) => arg !== "--ignore-user-config"),
+          "--config",
+          "project_root_markers=[]",
+          "--config",
+          `projects=${inlineToml(untrustedProject(directory))}`,
+          "--config",
+          "mcp_servers={}",
+          "--disable",
+          "plugins",
         ];
-        stackHome = await createIsolatedHome(undefined, (path) =>
-          requireOutputOutsideRepositories(protectedRoots, path, "runtime"),
-        );
+      } else if (isolatedHome) {
         credentialConfig = ambientConfig;
-        selected = { ...selected, CODEX_HOME: stackHome };
         args = [
           ...args,
           "--config",
@@ -2120,15 +2216,24 @@ async function runCodexSkillProcess(
               [
                 configuredCodexHome(processEnvironment),
                 codexSecurityCredentialHome(processEnvironment),
-                stackHome,
+                isolatedHome,
               ],
             ),
           )}`,
         ];
+      } else if (
+        output.command === "validate" &&
+        !output.modelProvider &&
+        typeof provider === "string"
+      ) {
+        args = [
+          ...args,
+          "--config",
+          `model_provider=${quoteTomlString(provider)}`,
+        ];
       }
       if (output.appServer === undefined || output.appServer.linkedEvidence) {
-        const authConfig =
-          credentialConfig ?? (await readCodexHomeConfig(selected));
+        const authConfig = credentialConfig ?? ambientAuthConfig;
         args = [
           ...args,
           ...CODEX_AUTH_CONFIG_KEYS.flatMap((key) =>
@@ -2139,7 +2244,11 @@ async function runCodexSkillProcess(
           ),
         ];
       }
-      if (output.appServer === undefined && !output.stackTarget)
+      if (
+        output.appServer === undefined &&
+        !output.stackTarget &&
+        !validationProvider
+      )
         await releaseCredentialHome?.();
       adapter = await startXaiAdapter(resolved.config, selected, provider);
       if (adapter) {
@@ -2427,7 +2536,8 @@ async function runCodexSkillProcess(
       await adapter?.close();
     } finally {
       await releaseCredentialHome?.();
-      if (stackHome) await rm(stackHome, { recursive: true, force: true });
+      if (isolatedHome)
+        await rm(isolatedHome, { recursive: true, force: true });
     }
   }
 }
@@ -11181,10 +11291,6 @@ async function executeDependencyAgent(
       default_tools_approval_mode: "approve",
     };
   }
-  const trustKey =
-    process.platform === "win32"
-      ? request.directory.replace(/[A-Z]/g, (letter) => letter.toLowerCase())
-      : request.directory;
   const command = "exploitability";
   const settings: JsonObject = {
     ...overrides,
@@ -11209,7 +11315,7 @@ async function executeDependencyAgent(
     },
     project_doc_max_bytes: 0,
     project_root_markers: [],
-    projects: { [trustKey]: { trust_level: "untrusted" } },
+    projects: untrustedProject(request.directory),
     mcp_servers: servers,
     features: {
       // App tools are discovered independently of the native MCP server table.

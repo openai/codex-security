@@ -174,6 +174,10 @@ disables imports until you log in again. Status imports and logout share the
 credential-home lock so a concurrent status check cannot restore credentials
 after logout completes.
 
+For validation, patching, fix verification and dependency investigations, keep
+`CODEX_HOME` and its `config.toml` outside the target and any enclosing Git
+worktree. This also applies to linked homes and configuration files.
+
 Scans and status checks expand a home-relative `CODEX_HOME` using the caller's
 `HOME` or `USERPROFILE` environment setting.
 
@@ -1476,8 +1480,15 @@ codex-security patch "Security issue" --model gateway-model \
   --codex "model_providers.gateway.env_key='GATEWAY_API_KEY'"
 ```
 
-Set the provider's key environment variable before running. Patching and
-verification preserve unspecified provider settings from Codex configuration.
+Set the provider's key environment variable before running. Standalone
+validation, patching, and verification use the provider selected in Codex
+configuration unless you override it for the command. Standalone validation
+loads the selected provider without enabling checkout-specific configuration.
+Codex Security manages its private credential home. Store custom provider
+settings in your regular Codex home. For command authentication, install the
+helper outside the checkout and any enclosing Git worktree. Validation
+resolves the helper using a search path that excludes those directories.
+
 With `auto` or `api-key`, the provider's `env_key` takes precedence over OpenAI
 account authentication. For custom providers other than the `openrouter` and
 `fireworks` presets, explicit `--auth chatgpt` selects stored account auth,
