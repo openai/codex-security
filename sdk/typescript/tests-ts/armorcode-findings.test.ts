@@ -109,37 +109,27 @@ test("the API envelope binds generic findings to the same checkout as native SAS
 });
 
 test.each(["local", "cloud"] as const)(
-  "checks the primary ArmorCode link when the scanner URL is missing in %s imports",
+  "ArmorCode validates primary links and drops invalid optional links in %s imports",
   (target) => {
     const findingUrl = "https://armorcode.example/1";
     const { findings, excluded } = normalizeArmorCodeFindings(
       [
-        { id: 1, title: "Valid", findingUrl },
-        { id: 2, title: "Bad host", findingUrl: "https://bad host" },
-        { id: 3, title: "Bad port", url: null, findingUrl: "https://host:bad" },
-        { id: 4, title: "No link" },
+        { id: 1, title: "Primary", findingUrl },
+        { id: 2, title: "Optional", url: " ", findingUrl },
+        { id: 3, title: "Bad host", url: "", findingUrl: "https://bad host" },
+        { id: 4, title: "Unsafe", url: "", findingUrl: "https://user@host" },
+        { id: 5, title: "No link" },
+        { id: 6, title: "Bad host", findingUrl: "https://bad host" },
+        { id: 7, title: "Bad port", url: null, findingUrl: "https://host:bad" },
+        { id: 8, title: "Relative", findingUrl: "/relative" },
       ],
       target,
     );
-    expect(findings.map(({ evidence }) => evidence.url)).toEqual([
-      findingUrl,
-      null,
-    ]);
-    expect(excluded.map(({ position }) => position)).toEqual([2, 3]);
+    const urls = findings.map((f) => f.evidence.url);
+    expect(urls).toEqual([findingUrl, findingUrl, null, null, null]);
+    expect(excluded.map((e) => e.position)).toEqual([6, 7, 8]);
   },
 );
-
-test("a blank scanner URL allows an optional ArmorCode link", () => {
-  const findingUrl = "https://armorcode.example/1";
-  const { findings, excluded } = normalizeArmorCodeFindings([
-    { id: 1, title: "Valid", url: " ", findingUrl },
-    { id: 2, title: "Bad host", url: "", findingUrl: "https://bad host" },
-    { id: 3, title: "Unsafe", url: "", findingUrl: "https://user@host" },
-    { id: 4, title: "Bad primary", findingUrl: "/relative" },
-  ]);
-  expect(findings.map((f) => f.evidence.url)).toEqual([findingUrl, null, null]);
-  expect(excluded.map((e) => e.position)).toEqual([4]);
-});
 
 test("numeric and text aliases for the same ArmorCode ID exclude both rows", async () => {
   await using fixture = await checkout();
