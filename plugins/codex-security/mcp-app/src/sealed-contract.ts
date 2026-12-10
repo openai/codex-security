@@ -64,21 +64,35 @@ async function readThreatModelPath(
   signal?: AbortSignal,
 ): Promise<string | null> {
   const name = "threatmodel.md";
-  const markdown = renderThreatModel({
-    threatModel: scan.threatModel,
-    provenance: {
-      source: "scan",
-      scanId: scan.id,
-      target: scan.target.displayName,
-      revision: scan.target.revision || scan.target.headRevision,
-      snapshotDigest: scan.target.snapshotDigest,
-      scanScope: scan.scope,
-      status: scan.status,
-    },
-  });
-  return (await root.reader.matches(name, Buffer.from(markdown), signal))
-    ? join(root.path, name)
-    : null;
+  const matches = (text: string) =>
+    root.reader.matches(name, Buffer.from(text), signal);
+  const { target, threatModel } = scan;
+  const base = target.kind === "git_diff" && target.baseRevision;
+  // Earlier diff documents omitted the base and preferred revision over headRevision.
+  for (const baseRevision of base ? [base, undefined] : [undefined]) {
+    const input = {
+      threatModel,
+      provenance: {
+        source: "scan",
+        scanId: scan.id,
+        target: target.displayName,
+        baseRevision,
+        revision: baseRevision
+          ? target.headRevision || target.revision
+          : target.revision || target.headRevision,
+        snapshotDigest: target.snapshotDigest,
+        scanScope: scan.scope,
+        status: scan.status,
+      },
+    };
+    const current = renderThreatModel(input);
+    if (await matches(current)) return join(root.path, name);
+    if (!current.includes("_")) continue;
+    const legacy = renderThreatModel(input, { legacyUrlUnderscores: true });
+    if (legacy !== current && (await matches(legacy)))
+      return join(root.path, name);
+  }
+  return null;
 }
 
 export async function loadSealedContract(

@@ -11,7 +11,6 @@ import {
   validateExternalEvidence,
 } from "./external-import-contract.js";
 import { isGitHubCloudHost } from "./git-remote.js";
-import { isWithin } from "./trusted-executable.js";
 import {
   array,
   normalizeRecords,
@@ -27,6 +26,7 @@ import {
   declaredScannerRepositoryUrl,
   validScannerRepositoryUrl,
 } from "./scanner-repository-url.js";
+import { isWithin } from "./trusted-executable.js";
 import { abortable } from "./targets.js";
 
 export const crowdstrikeReportFormat = "crowdstrike-fcs-iac/v1";
@@ -243,30 +243,25 @@ export async function crowdstrikeCheckout(
       "CrowdStrike findings name a different repository than --source-repository-url.",
     );
   // Paths are relative to where FCS ran, so a missing file means a different root or checkout.
-  // FCS follows file symlinks and records each file's SHA-256; another version gives stale lines.
+  // FCS follows symlinks. Only verify targets inside the selected checkout.
   for (const [file, hashes] of files) {
-    const path = join(repository, ...file.split("/"));
-    const target =
-      cloudPrefix === undefined
-        ? path
-        : await abortable(() => realpath(path).catch(() => null), signal);
-    if (
-      target !== null &&
-      cloudPrefix !== undefined &&
-      !isWithin(repository, target)
-    )
+    const path = await abortable(
+      () => realpath(join(repository, file)).catch(() => null),
+      signal,
+    );
+    if (path !== null && !isWithin(repository, path))
       throw new CodexSecurityError(
-        `${JSON.stringify(file)} resolves outside the scanned checkout.`,
+        `${JSON.stringify(file)} resolves outside the checkout.`,
       );
     if (
-      target === null ||
-      !(await abortable(() => stat(target).catch(() => null), signal))?.isFile()
+      path === null ||
+      !(await abortable(() => stat(path).catch(() => null), signal))?.isFile()
     )
       throw new CodexSecurityError(
         `${JSON.stringify(file)} is not in ${JSON.stringify(repository)}. Select the checkout that FCS scanned, and run the FCS CLI from its root.`,
       );
     const hash = createHash("sha256")
-      .update(await abortable(() => readFile(target, { signal }), signal))
+      .update(await abortable(() => readFile(path, { signal }), signal))
       .digest("hex");
     if ([...hashes].some((expected) => expected !== hash))
       throw new CodexSecurityError(

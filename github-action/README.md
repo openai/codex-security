@@ -431,7 +431,9 @@ Keep unrelated credentials and deployment steps in separate jobs.
 - Set `paths` to newline-separated files or folders to scan part of a repository.
   Names such as `src/[slug]/page.tsx` are literal paths; glob characters are not expanded.
   This requires repository scope.
-- For diff scans outside PR events, set `diff-base`.
+- For diff scans outside PR events, set `diff-base`. Use a full ref such as
+  `refs/heads/release` or a commit ID if a branch and tag share a name.
+  The Action checks that the scan identifies the requested base and head.
 - Set `dry-run: 'true'` with `fail-on-severity: none` to check configuration and
   sandbox startup without an API key or model calls. Use a separate setup job;
   dry-run does not assess code or verify model access.
@@ -464,8 +466,11 @@ The job summary and log show how many review items the scan deferred, even
 when it reported no findings. If the CLI omitted that information, the Action
 shows `unavailable`. Deferred items do not change the severity policy.
 
-When the scan records scope limitations, the job summary displays them. For
-example, a time-limited Deep scan can finish before any source review completes.
+The summary shows scope limitations before up to 10 diagnostics and 30
+findings, highest severity first. If a finding does not fit, the summary omits
+it and the remaining findings. The summary counts entries omitted because
+of the display limits or the 58,000-byte budget. Check the reports for full
+findings and the logs for diagnostics.
 
 The job summary includes the configured provider, reported input/cached/output
 token usage, and estimated USD cost. Both the summary and the log show the
@@ -498,6 +503,10 @@ A dry run checks local setup and requires `fail-on-severity: none`.
 Use the [required PR check](#scan-pull-requests) to handle skipped scan jobs as
 well as the Action's own results.
 
+The Action checks that required JSON reports identify the same scan as the CLI
+result. It verifies the saved manifest's target and status and checks that the
+saved finding count matches the CLI result.
+
 After an execution failure, the Action returns paths to usable reports and sets
 `sarif-upload-ready: false`. Invalid or missing required reports, a changed
 checkout, and requested artifact-upload or runtime-cleanup failures also fail
@@ -511,6 +520,9 @@ produce the report or these checks fail, the Action warns and sets
 and JSON reports remain available, and the scan outcome is preserved. This report
 availability status does not describe scan coverage. A requested
 artifact upload that fails still fails the job.
+
+The Action also withholds SARIF if a run's scan ID differs from the scan
+manifest. This check applies to both current and legacy CLI exports.
 
 ### GitHub code scanning
 
@@ -608,6 +620,9 @@ and artifact uploads retain their existing controls.
 
 - **Checkout or history errors:** use the triggering revision, `fetch-depth: 0`
   for PRs, and `persist-credentials: false`.
+- **CLI installation errors:** Even dry runs need direct HTTPS access to
+  `registry.npmjs.org` with a certificate chain Node trusts. The installer
+  isolates npm configuration and ignores runner proxy settings and `NODE_EXTRA_CA_CERTS`.
 - **Authentication errors:** for OpenAI, check the repository secret and model access.
   For Bedrock, check the AWS identity, session expiry, region, and permission to
   invoke the exact model ID.

@@ -203,7 +203,7 @@ await workflow.run("dedupe", async () => {
   });
 });
 
-test("previewing a failed publication preserves its recorded failure until retry", async () => {
+test("a preview preserves a failed publication and a successful retry is reused", async () => {
   const { scanDir, environment, document } = await fixture();
   const options = {
     workflowId: "failed-publication",
@@ -249,6 +249,24 @@ test("previewing a failed publication preserves its recorded failure until retry
     status: "completed",
     result: receipt,
   });
+  const reused = await publishScanToCustomInternal(scanDir, options, {
+    environment,
+    fetch: rejecting("A completed publication must reuse its saved receipt"),
+  });
+  expect(reused.telemetry).toMatchObject({
+    destination: "custom",
+    outcome: "completed",
+    attempted: false,
+    counts: {
+      selected: document.findings.length,
+      submitted: 0,
+      created: 0,
+      reused: document.findings.length,
+      acknowledged: 0,
+      failed: 0,
+    },
+  });
+  expect(reused.telemetry!.attemptId).not.toBe(receipt.telemetry!.attemptId);
   expect(posts).toBe(2);
 });
 
@@ -283,24 +301,6 @@ test("an external directory resumes deduplication without republishing and retai
     options,
     dependencies,
   );
-  const reused = await publishScanToCustomInternal(scanDir, options, {
-    environment,
-    fetch: rejecting("A completed publication must reuse its saved receipt"),
-  });
-  expect(reused.telemetry).toMatchObject({
-    destination: "custom",
-    outcome: "completed",
-    attempted: false,
-    counts: {
-      selected: document.findings.length,
-      submitted: 0,
-      created: 0,
-      reused: document.findings.length,
-      acknowledged: 0,
-      failed: 0,
-    },
-  });
-  expect(reused.telemetry!.attemptId).not.toBe(receipt.telemetry!.attemptId);
   const dedupe = () =>
     deduplicateScanDirectoryInternal(scanDir, options, dependencies);
   await expect(dedupe()).rejects.toThrow("Synthetic lookup failure");

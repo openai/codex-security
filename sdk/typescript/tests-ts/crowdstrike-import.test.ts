@@ -341,7 +341,7 @@ test("native and normalized imports require the scanned file contents, including
   await expect(fixture.prepare()).rejects.toThrow(
     /"infra\/net\/main\.tf" is not in .*run the FCS CLI from its root/u,
   );
-  const target = join(fixture.root, "shared.tf");
+  const target = join(fixture.repository, "shared.tf");
   await writeFile(target, "");
   await symlink(target, file);
   await fixture.prepare();
@@ -349,6 +349,26 @@ test("native and normalized imports require the scanned file contents, including
   await expect(fixture.prepareNormalized(preview)).rejects.toThrow(
     /"infra\/net\/main\.tf" changed after the FCS scan/u,
   );
+  await rm(file);
+  const external = join(fixture.root, "external.tf");
+  await writeFile(external, "");
+  await symlink(external, file);
+  await expect(fixture.prepare()).rejects.toThrow(/outside the checkout/u);
+  await expect(fixture.prepareNormalized(preview)).rejects.toThrow(
+    /outside the checkout/u,
+  );
+});
+
+test("CrowdStrike checks directory links on the way to a scanned file", async () => {
+  await using fixture = await checkout();
+  const shared = join(fixture.root, "shared");
+  await mkdir(shared);
+  await writeFile(join(shared, "main.tf"), "");
+  await symlink(shared, join(fixture.repository, "linked"), "junction");
+  await fixture.writeJson(
+    withDetections({ ...detection, file: "linked/main.tf" }),
+  );
+  await expect(fixture.prepare()).rejects.toThrow(/outside the checkout/u);
 });
 
 test("binds native report and finding claims to the checkout, even with no detections", async () => {
@@ -417,8 +437,7 @@ test("Cloud rejects CrowdStrike detections that resolve outside the scanned chec
   await writeFile(outside, "");
   await rm(file);
   await symlink(outside, file);
-  // FCS follows symlinks for local imports; Cloud must bind locations to its checkout.
-  await fixture.prepare();
+  await expect(fixture.prepare()).rejects.toThrow(/outside the checkout/u);
   const unexpected = mock(async () => {
     throw new Error("Unexpected Cloud call");
   });
@@ -433,9 +452,7 @@ test("Cloud rejects CrowdStrike detections that resolve outside the scanned chec
     () => prepareExternalPublication(fixture.file, options, deps),
     () => prepareNormalizedExternalPublication(preview, options, deps),
   ])
-    await expect(prepare()).rejects.toThrow(
-      /resolves outside the scanned checkout/u,
-    );
+    await expect(prepare()).rejects.toThrow(/resolves outside the checkout/u);
   expect(unexpected).not.toHaveBeenCalled();
 
   await rm(file);
