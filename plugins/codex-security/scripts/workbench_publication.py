@@ -16,6 +16,7 @@ from typing import Any
 # Some plugin hosts launch Python with safe-path isolation enabled.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from finalize_scan_contract import (
+    EXPORT_PATHS,
     ContractError,
     SealedArtifactError,
     build_threat_model_export,
@@ -26,6 +27,7 @@ from finalize_scan_contract import (
     write_export_output,
     write_sarif_projection,
 )
+from review_state import deferred_review_count
 from snapshot_sqlite import readonly_sqlite_uri
 from validate_scan_contract import validate_contract
 from windows_scan_local_files import _extended_path
@@ -43,7 +45,7 @@ def destination_key(destination: Any) -> str:
     elif kind == "jira":
         required, optional = {"type", "cloudId", "projectId"}, set()
         parts = [kind, destination.get("cloudId"), destination.get("projectId")]
-    elif kind in {"github-issue", "github-advisory"}:
+    elif kind in ("github-issue", "github-advisory"):
         required, optional = {"type", "hostname", "repository"}, set()
         parts = [kind, destination.get("hostname"), destination.get("repository")]
     else:
@@ -157,7 +159,7 @@ def validate_issue_receipts(receipts: Any, selected: dict[str, str]) -> list[dic
             raise SystemExit(
                 "A finding issue receipt does not belong to the selected sealed findings."
             )
-        if receipt.get("operation") not in {"create", "update", "reuse"}:
+        if receipt.get("operation") not in ("create", "update", "reuse"):
             raise SystemExit("A finding issue receipt requires create, update, or reuse.")
         if "url" in receipt and (not isinstance(receipt["url"], str) or not receipt["url"].strip()):
             raise SystemExit("A finding issue URL must be a nonempty string when supplied.")
@@ -165,7 +167,7 @@ def validate_issue_receipts(receipts: Any, selected: dict[str, str]) -> list[dic
             readback = receipt["readback"]
             if (
                 not isinstance(readback, dict)
-                or readback.get("status") not in {"verified", "failed"}
+                or readback.get("status") not in ("verified", "failed")
                 or ("error" in readback and not isinstance(readback["error"], str))
             ):
                 raise SystemExit("A finding issue readback requires verified or failed status.")
@@ -173,11 +175,11 @@ def validate_issue_receipts(receipts: Any, selected: dict[str, str]) -> list[dic
 
 
 def finding_issues(db: Any, payload: Any) -> dict[str, Any]:
-    if not isinstance(payload, dict) or payload.get("action") not in {
+    if not isinstance(payload, dict) or payload.get("action") not in (
         "inspect",
         "prepare",
         "record",
-    }:
+    ):
         raise SystemExit("Finding issues require inspect, prepare, or record action.")
     if not isinstance(payload.get("scanDirectory"), str):
         raise SystemExit("Finding issues require a sealed scan directory.")
@@ -262,11 +264,6 @@ def finding_issues(db: Any, payload: Any) -> dict[str, Any]:
                             "The issue identifier is already associated with another finding "
                             "in this destination."
                         )
-                    readback = (
-                        json.dumps(receipt["readback"], ensure_ascii=False)
-                        if "readback" in receipt
-                        else None
-                    )
                     connection.execute(
                         """
                         INSERT INTO finding_issue_receipts (
@@ -287,7 +284,7 @@ def finding_issues(db: Any, payload: Any) -> dict[str, Any]:
                             receipt["issueIdentifier"],
                             receipt.get("url"),
                             receipt["operation"],
-                            readback,
+                            json.dumps(receipt["readback"]) if "readback" in receipt else None,
                             timestamp,
                             timestamp,
                         ),
@@ -346,7 +343,7 @@ def export_findings(
             "workspace": db.workspace_state(connection, scan["workspace_id"]),
         }
     try:
-        manifest, findings_document, _ = finalize_scan(
+        manifest, findings_document, coverage = finalize_scan(
             scan_dir,
             expected_coverage_mode=db.expected_coverage_mode(scan),
         )
@@ -368,8 +365,12 @@ def export_findings(
     del findings_document
     if path is None:
         raise SystemExit(f"Could not export Codex Security findings as {args.format.upper()}.")
+    deferred_count = deferred_review_count(manifest["scan"], coverage)
+    export = {"format": args.format, "path": str(path)}
+    if deferred_count:
+        export["deferredCount"] = deferred_count
     return {
-        "export": {"format": args.format, "path": str(path)},
+        "export": export,
         "scan": db.scan_result(connection, scan),
         "workspace": db.workspace_state(connection, scan["workspace_id"]),
     }
@@ -405,11 +406,10 @@ def write_csv_export(
         values["path"] = row["relative_path"]
         values["candidate_id"] = candidate_ids_by_occurrence.get(row["occurrence_id"])
         writer.writerow(csv_cell(values[column]) for column in columns)
-    destination = scan_dir / "exports" / "findings.csv"
     try:
         write_export_output(
             scan_dir,
-            destination,
+            scan_dir / EXPORT_PATHS["csv"],
             "csv",
             output.getvalue().encode("utf-8"),
         )
@@ -419,10 +419,7 @@ def write_csv_export(
         raise SystemExit(
             "exports: expected a regular directory inside the scan directory."
         ) from exc
-    path = db.available_artifact_path(scan_dir, destination)
-    if path is None:
-        raise SystemExit("findings.csv: expected a regular file inside the scan directory.")
-    return path
+    return db.artifact_path(scan_dir, EXPORT_PATHS["csv"], required=True)
 
 
 def finding_export_rows(connection: sqlite3.Connection, scan_id: str) -> sqlite3.Cursor:
