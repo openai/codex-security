@@ -242,42 +242,47 @@ test("native permission table merging cannot silently widen linked evidence sess
   expect(dependencyCoordinatorPermissionsMatch(config, [])).toBe(false);
 });
 
-test("coordinator recovery ignores lower cache writes at unchanged totals", () => {
-  const deltas: ScanTokenUsage[] = [];
-  const recovery: DependencyCoordinatorRecovery = {
-    sent: true,
-    terminalError: false,
-    parents: new Map(),
-    pendingWrites: new Set(),
-    usage: new Map(),
-  };
-  const session = createDependencyCoordinatorSession(
-    { async item() {}, usage: (value) => deltas.push(value) },
-    () => {},
-    recovery,
-  );
-  session.register("root");
-  function update(
-    inputTokens: number,
-    outputTokens: number,
-    cacheWriteInputTokens?: number,
-  ) {
-    session.receive({
-      method: "thread/tokenUsage/updated",
-      params: {
-        threadId: "root",
-        tokenUsage: {
-          total: { inputTokens, outputTokens, cacheWriteInputTokens },
+test.each([0, 8])(
+  "coordinator recovery preserves %i measured writes at unchanged totals",
+  (writes) => {
+    const deltas: ScanTokenUsage[] = [];
+    const recovery: DependencyCoordinatorRecovery = {
+      sent: true,
+      terminalError: false,
+      parents: new Map(),
+      pendingWrites: new Set(),
+      usage: new Map(),
+    };
+    const session = createDependencyCoordinatorSession(
+      { async item() {}, usage: (value) => deltas.push(value) },
+      () => {},
+      recovery,
+    );
+    session.register("root");
+    function update(
+      inputTokens: number,
+      outputTokens: number,
+      cacheWriteInputTokens?: number,
+    ) {
+      session.receive({
+        method: "thread/tokenUsage/updated",
+        params: {
+          threadId: "root",
+          tokenUsage: {
+            total: { inputTokens, outputTokens, cacheWriteInputTokens },
+          },
         },
-      },
-    });
-  }
+      });
+    }
 
-  update(15, 4, 8);
-  update(15, 4);
-  update(15, 4, 5);
-  update(16, 5, 8);
-  session.close();
+    update(15, 4, writes);
+    update(15, 4);
+    if (writes > 0) update(15, 4, 5);
+    update(16, 5, writes === 0 ? 1 : writes);
+    session.close();
 
-  expect(deltas.map((delta) => delta.total_tokens)).toEqual([19, 2]);
-});
+    expect(deltas.map((delta) => delta.total_tokens)).toEqual([19, 2]);
+    expect(deltas[1]?.cache_write_input_tokens).toBe(writes === 0 ? 1 : 0);
+    expect(deltas[1]?.cache_write_input_tokens_reported).not.toBe(false);
+  },
+);
