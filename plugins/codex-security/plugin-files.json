@@ -134,6 +134,8 @@
     "skills/fix-finding/agents/openai.yaml",
     "skills/fix-finding/references/summary.md",
     "skills/fix-finding/references/verification-standard.md",
+    "skills/optimize-container/SKILL.md",
+    "skills/optimize-container/agents/openai.yaml",
     "skills/propose-security-hardening/SKILL.md",
     "skills/propose-security-hardening/agents/openai.yaml",
     "skills/propose-security-hardening/references/proposal-format.md",
