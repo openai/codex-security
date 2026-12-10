@@ -46,10 +46,10 @@ Run the following with the reviewed plan.
 codex-security optimize-container --experimental --plan plan.json > comparison.json
 ```
 
-The helper compares each phase against the corresponding original, samples PID 1 UIDs before and after the workload, verifies matching USER settings and the running dev shell’s UIDs, cleans up its containers and volumes, and selects the smallest fully passing pair. Shutdown must exit with code 0 or 143 (SIGTERM) and no OOM kill. A failed baseline or no passing candidate exits nonzero. Check savedBytes before claiming a size reduction. A valid non-root candidate can be larger.
+The helper compares each phase against the corresponding original, samples PID 1 UIDs and primary GIDs before and after the workload, verifies matching USER settings and the same non-root IDs in the running dev shell, cleans up its containers and volumes, and selects the smallest fully passing pair. Shutdown must exit with code 0 or 143 (SIGTERM) and no OOM kill. A failed baseline or no passing candidate exits nonzero. Check savedBytes before claiming a size reduction. A valid non-root candidate can be larger.
 
 ## Deliver
 
-Compare PID 1 UID, effective and bounding capability masks, NoNewPrivs and seccomp before and after each workload. Report Docker privilege, capability overrides and read-only root settings separately. A missing field means unknown.
+Compare PID 1 UID, primary GID, effective and bounding capability masks, NoNewPrivs and seccomp before and after each workload. Report Docker privilege, capability overrides and read-only root settings separately. A missing field means unknown.
 
 Show the before/after recipe, inspected image sizes, user, outcomes per deployment, rejected attempts, coverage limits and reproduction commands. Report vulnerabilities as **not scanned**. There is no bundled scanner or advisory data. Only compare separately supplied, authorized scan results if bound to the exact image IDs with matching scanner version, database and scope. A higher count does not invalidate a migration. Non-root execution alone does not establish privilege escalation resistance. Keep read-only root filesystems and capability changes separate.
