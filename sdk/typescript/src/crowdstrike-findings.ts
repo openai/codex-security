@@ -27,6 +27,7 @@ import {
   declaredScannerRepositoryUrl,
   validScannerRepositoryUrl,
 } from "./scanner-repository-url.js";
+import { abortable } from "./targets.js";
 
 export const crowdstrikeReportFormat = "crowdstrike-fcs-iac/v1";
 
@@ -165,6 +166,7 @@ export async function crowdstrikeCheckout(
   declared: string | undefined,
   references: readonly ExternalSourceRepository[],
   repository: string,
+  signal?: AbortSignal,
   cloudPrefix?: string,
 ): Promise<ExternalSourceRepository | undefined> {
   if (input.report?.["format"] !== crowdstrikeReportFormat)
@@ -245,7 +247,9 @@ export async function crowdstrikeCheckout(
   for (const [file, hashes] of files) {
     const path = join(repository, ...file.split("/"));
     const target =
-      cloudPrefix === undefined ? path : await realpath(path).catch(() => null);
+      cloudPrefix === undefined
+        ? path
+        : await abortable(() => realpath(path).catch(() => null), signal);
     if (
       target !== null &&
       cloudPrefix !== undefined &&
@@ -254,12 +258,15 @@ export async function crowdstrikeCheckout(
       throw new CodexSecurityError(
         `${JSON.stringify(file)} resolves outside the scanned checkout.`,
       );
-    if (target === null || !(await stat(target).catch(() => null))?.isFile())
+    if (
+      target === null ||
+      !(await abortable(() => stat(target).catch(() => null), signal))?.isFile()
+    )
       throw new CodexSecurityError(
         `${JSON.stringify(file)} is not in ${JSON.stringify(repository)}. Select the checkout that FCS scanned, and run the FCS CLI from its root.`,
       );
     const hash = createHash("sha256")
-      .update(await readFile(target))
+      .update(await abortable(() => readFile(target, { signal }), signal))
       .digest("hex");
     if ([...hashes].some((expected) => expected !== hash))
       throw new CodexSecurityError(
