@@ -185,6 +185,60 @@ async function fixture(extraFiles: Record<string, string> = {}) {
   };
 }
 
+test("a disposition can revise an approved use only for the reviewed caller", async () => {
+  await using f = await fixture();
+  let replacement;
+  const batch = await f.check(
+    { vulnDescription: "Parser issue" },
+    {
+      async runAgent(req) {
+        if (!req.coordinator) {
+          const { claims } = agentInput(req.prompt);
+          if (claims[0].payload.kind === "disposition")
+            replacement = claims[0].previousUse;
+          return approvedReview(claims);
+        }
+        const { call } = await req.investigationTools!();
+        const id = "handler";
+        await call("record-assessments", {
+          assessments: [{ id, expectedRevision: 0, use: f.use }],
+        });
+        await call("query-claims", { ids: ["assessment:handler"], wait: true });
+        const dismiss = (path: string) =>
+          call("record-assessments", {
+            assessments: [
+              {
+                id,
+                expectedRevision: 1,
+                disposition: {
+                  kind: "dismissed",
+                  scope: f.use.scope,
+                  locations: [{ path, line: 2 }],
+                  reason: "Only called in a test fixture.",
+                  evidence: [
+                    { path, startLine: 1, endLine: 2, supports: ["context"] },
+                  ],
+                  observations: [],
+                },
+              },
+            ],
+          });
+        await expect(dismiss("secondary.js")).rejects.toThrow(
+          "same scope and caller",
+        );
+        await dismiss("app.js");
+        return proposalJson();
+      },
+    },
+  );
+  expect(batch.status).toBe("complete");
+  expect(replacement).toMatchObject({
+    id: "assessment:handler",
+    revision: 1,
+    payload: { kind: "use", use: { proof: f.use.proof } },
+  });
+});
+
 test("a large coverage review keeps every approved caller and can page the original source", async () => {
   const app =
     'import parse from "fixture-parser";\nparse(request.body); // ' +
