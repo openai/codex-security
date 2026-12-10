@@ -720,7 +720,9 @@ second,${source.path},${source.revision}
     manifest.scan.artifacts = manifest.scan.artifacts.filter(
       (artifact: { path: string }) => artifact.path !== "coverage.json",
     );
-    manifest.scan.mode = "repository";
+    manifest.scan.mode = JSON.parse(
+      await readFile(join(outputDir, "coverage.json"), "utf8"),
+    ).mode;
     manifest.scan.review = { excludedPaths: [], deferredCount };
     await writeFile(path, JSON.stringify(manifest));
     result.review["deferredCount"] = receiptCount;
