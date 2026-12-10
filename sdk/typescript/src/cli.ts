@@ -1939,6 +1939,43 @@ export async function runCodexSkillCommand(
   }
 }
 
+// Codex uses ASCII lowercase for Windows project trust keys.
+function untrustedProject(directory: string) {
+  const key =
+    process.platform === "win32"
+      ? directory.replace(/[A-Z]/g, (letter) => letter.toLowerCase())
+      : directory;
+  return { [key]: { trust_level: "untrusted" } };
+}
+
+async function pinValidationHelper(
+  provider: JsonObject,
+  environment: NodeJS.ProcessEnv,
+  roots: string[],
+) {
+  const auth = asRecord(provider["auth"]);
+  if (!auth || typeof auth["command"] !== "string") return environment;
+  const helper = auth["command"];
+  const home = configuredCodexHome(environment);
+  const cwd = auth["cwd"];
+  const base =
+    typeof cwd === "string"
+      ? resolve(home, expandHome(cwd, environment))
+      : home;
+  // Resolve links before ".." in the helper name, just as the host does.
+  const candidate =
+    !isAbsolute(helper) && /[\\/]/u.test(helper)
+      ? `${base}${sep}${helper}`
+      : helper;
+  const trusted = await resolveTrustedExecutable(candidate, environment, roots);
+  if (!trusted)
+    throw new ConfigurationError(
+      "The provider auth command is not available on a trusted PATH.",
+    );
+  auth["command"] = trusted.executable;
+  return trusted.environment;
+}
+
 async function runCodexSkillProcess(
   args: readonly string[],
   output: SkillCommandOutput | undefined,
@@ -1981,39 +2018,42 @@ async function runCodexSkillProcess(
         typeof provider === "string" &&
         providerConfiguration !== undefined &&
         (authentication.method === "command" ||
-          asRecord(ambientConfig["model_providers"])?.[provider] !== undefined)
-          ? {
-              model_provider: provider,
-              model_providers: { [provider]: providerConfiguration },
-            }
-          : undefined;
+          asRecord(ambientConfig["model_providers"])?.[provider] !== undefined);
       let credentialConfig: JsonObject | undefined;
       let selected = resolved.environment;
       args = [
         ...args,
         ...resolved.configOverrides.flatMap((value) => ["--config", value]),
       ];
-      if (
-        authentication.method === "stored_credentials" &&
-        requiresOpenAiAuth
-      ) {
-        const directory = await realpath(
-          output.directory ?? output.appServer?.directory ?? process.cwd(),
+      const stored =
+        authentication.method === "stored_credentials" && requiresOpenAiAuth;
+      const isolated =
+        !stored &&
+        (validationProvider ||
+          output.stackTarget ||
+          output.appServer?.linkedEvidence);
+      const cwd =
+        output.directory ?? output.appServer?.directory ?? process.cwd();
+      const directory = stored || isolated ? await realpath(cwd) : cwd;
+      const protectedRoots = [directory];
+      if (stored || isolated)
+        protectedRoots.push(
+          ...(await enclosingGitWorktreeRoots(
+            isolated && output.stackTarget ? output.stackTarget : directory,
+            output.signal,
+          )),
         );
-        const protectedRoots = [
-          directory,
-          ...(await enclosingGitWorktreeRoots(directory, output.signal)),
-        ];
+      const checkHome = (path: string) =>
+        requireOutputOutsideRepositories(protectedRoots, path, "runtime");
+      if (stored) {
         const codexHome = await prepareCodexSecurityCredentialHome(
           selected,
-          (path) =>
-            requireOutputOutsideRepositories(protectedRoots, path, "runtime"),
+          checkHome,
         );
         releaseCredentialHome = await acquireCodexSecurityCredentialHomeLock(
           codexHome,
           output.signal,
         );
-        let credentialsAvailable: boolean;
         // Validation loads this file to resolve the provider. Keep repository
         // trust and unrelated server definitions out of that launch.
         credentialConfig = validationProvider
@@ -2041,7 +2081,7 @@ async function runCodexSkillProcess(
             [provider]: providerConfiguration,
           };
         await writeCredentialHomeConfig(codexHome, credentialConfig);
-        credentialsAvailable = await initialCredentialsAvailable(
+        const credentialsAvailable = await initialCredentialsAvailable(
           selected,
           configuredCodexHome(selected),
           codexHome,
@@ -2119,75 +2159,33 @@ async function runCodexSkillProcess(
           selected = { ...selected, [providerEnvKey]: providerKey };
         }
       }
-      if (
-        (validationProvider ||
-          output.stackTarget ||
-          output.appServer?.linkedEvidence) &&
-        releaseCredentialHome === undefined
-      ) {
-        const directory = await realpath(output.directory ?? process.cwd());
-        const protectedRoots = [
-          directory,
-          ...(await enclosingGitWorktreeRoots(
-            output.stackTarget ?? directory,
-            output.signal,
-          )),
-        ];
+      if (isolated) {
+        isolatedHome = await createIsolatedHome(undefined, checkHome);
         if (validationProvider) {
-          const auth = asRecord(providerConfiguration?.["auth"]);
-          const helper = auth?.["command"];
-          if (auth && typeof helper === "string") {
-            const home = configuredCodexHome(processEnvironment);
-            const cwd = auth["cwd"];
-            const directory =
-              typeof cwd === "string"
-                ? resolve(home, expandHome(cwd, processEnvironment))
-                : home;
-            const candidate =
-              !isAbsolute(helper) && /[\\/]/u.test(helper)
-                ? `${directory}${sep}${helper}`
-                : helper;
-            const trusted = await resolveTrustedExecutable(
-              candidate,
-              selected,
-              protectedRoots,
-            );
-            if (!trusted)
-              throw new ConfigurationError(
-                "The provider auth command is not available on a trusted PATH.",
-              );
-            // Pin the helper and keep its own PATH lookups outside the target.
-            auth["command"] = trusted.executable;
-            selected = trusted.environment;
-          }
+          selected = await pinValidationHelper(
+            providerConfiguration,
+            selected,
+            protectedRoots,
+          );
+          const config = resolveCommandAuthConfig(
+            {
+              model_provider: provider,
+              model_providers: { [provider]: providerConfiguration },
+            },
+            configuredCodexHome(processEnvironment),
+          );
+          await writeCodexConfig(join(isolatedHome, "config.toml"), config);
         }
-        isolatedHome = await createIsolatedHome(undefined, (path) =>
-          requireOutputOutsideRepositories(protectedRoots, path, "runtime"),
-        );
         selected = { ...selected, CODEX_HOME: isolatedHome };
       }
       if (validationProvider) {
-        if (isolatedHome) {
-          await writeCodexConfig(
-            join(isolatedHome, "config.toml"),
-            resolveCommandAuthConfig(
-              validationProvider,
-              configuredCodexHome(processEnvironment),
-            ),
-          );
-        }
         // Stored account auth already wrote the provider to its locked home.
-        const directory = await realpath(output.directory ?? process.cwd());
-        const trustKey =
-          process.platform === "win32"
-            ? directory.replace(/[A-Z]/g, (letter) => letter.toLowerCase())
-            : directory;
         args = [
           ...args.filter((arg) => arg !== "--ignore-user-config"),
           "--config",
           "project_root_markers=[]",
           "--config",
-          `projects=${inlineToml({ [trustKey]: { trust_level: "untrusted" } })}`,
+          `projects=${inlineToml(untrustedProject(directory))}`,
           "--config",
           "mcp_servers={}",
           "--disable",
@@ -11233,10 +11231,6 @@ async function executeDependencyAgent(
       default_tools_approval_mode: "approve",
     };
   }
-  const trustKey =
-    process.platform === "win32"
-      ? request.directory.replace(/[A-Z]/g, (letter) => letter.toLowerCase())
-      : request.directory;
   const command = "exploitability";
   const settings: JsonObject = {
     ...overrides,
@@ -11261,7 +11255,7 @@ async function executeDependencyAgent(
     },
     project_doc_max_bytes: 0,
     project_root_markers: [],
-    projects: { [trustKey]: { trust_level: "untrusted" } },
+    projects: untrustedProject(request.directory),
     mcp_servers: servers,
     features: {
       // App tools are discovered independently of the native MCP server table.

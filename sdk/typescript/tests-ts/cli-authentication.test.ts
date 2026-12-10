@@ -1153,21 +1153,17 @@ describe("skill authentication", () => {
   test.each([false, true])(
     "native validation keeps the selected provider in a trusted checkout (stored credentials %p)",
     async (stored) => {
-      const requests: { path: string; authorization: string | null }[] = [];
+      const requests: Array<[string, string | null]> = [];
       using server = Bun.serve({
         hostname: "127.0.0.1",
         port: 0,
-        fetch(request) {
-          if (request.method !== "POST")
-            return new Response(null, { status: 426 });
-          requests.push({
-            path: new URL(request.url).pathname,
-            authorization: request.headers.get("authorization"),
-          });
-          return Response.json(
-            { error: { message: "synthetic validation" } },
-            { status: 400 },
-          );
+        fetch({ method, url, headers }) {
+          if (method === "POST")
+            requests.push([
+              new URL(url).pathname,
+              headers.get("authorization"),
+            ]);
+          return new Response(null, { status: method === "POST" ? 400 : 426 });
         },
       });
       const environment = nativeSkillEnvironment(stateDirectory);
@@ -1228,12 +1224,10 @@ describe("skill authentication", () => {
         }),
       );
       expect(requests).toEqual([
-        {
-          path: "/gateway/v1/responses",
-          authorization: stored
-            ? "Bearer SYNTHETIC_STORED_KEY"
-            : "Bearer synthetic-key",
-        },
+        [
+          "/gateway/v1/responses",
+          stored ? "Bearer SYNTHETIC_STORED_KEY" : "Bearer synthetic-key",
+        ],
       ]);
     },
   );
@@ -1248,12 +1242,20 @@ describe("skill authentication", () => {
       await writeFile(join(repository, filename), "", { mode: 0o700 });
       const host = join(stateDirectory, filename);
       if (lookup !== "missing") await writeFile(host, "", { mode: 0o700 });
-      const command =
-        lookup === "relative"
-          ? `./${filename}`
-          : lookup === "absolute"
-            ? host
-            : "helper";
+      const command = {
+        relative: `./${filename}`,
+        absolute: host,
+        bare: "helper",
+        explicit: "helper",
+        missing: "helper",
+      }[lookup];
+      const config = [
+        'model_provider="gateway"',
+        ...GATEWAY_TABLE,
+        "[model_providers.gateway.auth]",
+        `command=${JSON.stringify(command)}`,
+        'cwd=".."',
+      ].join("\n");
       const result = await runProviderSkill(stateDirectory, {
         command: "validate",
         auth: "auto",
@@ -1265,16 +1267,7 @@ describe("skill authentication", () => {
                 'model_providers.gateway.auth.command="helper"',
               ]
             : [],
-        ambientConfig:
-          lookup === "explicit"
-            ? undefined
-            : [
-                'model_provider="gateway"',
-                ...GATEWAY_TABLE,
-                "[model_providers.gateway.auth]",
-                `command=${JSON.stringify(command)}`,
-                'cwd=".."',
-              ].join("\n"),
+        ambientConfig: lookup === "explicit" ? undefined : config,
         environment: { PATH: [repository, stateDirectory].join(delimiter) },
       });
       if (lookup === "missing") {
