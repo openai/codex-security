@@ -139,6 +139,14 @@ equivalent(
   { target: "R&D &lt;workspace&gt;" },
 );
 equivalent(
+  "web paths with leading underscores and letters added in Unicode 16",
+  markdownModel,
+  {
+    target:
+      "https://example.com/_next/static https://example.com/__init__.py https://example.com/\u1c89_x //example.com/\u1c89_x (www.example.com/_api/v1) !https://example.com/path/_file.py then __init__.py",
+  },
+);
+equivalent(
   "URL query parameters beside prose and code entities",
   markdownModel,
   {

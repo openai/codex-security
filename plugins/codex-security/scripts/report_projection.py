@@ -39,8 +39,13 @@ URL_TOKEN_RE = re.compile(
     r"(?<![^\s<>])(?:[^\s<>]*//|[^./\s<>]*\.[^\s<>]*[/?#])[^\s<>]*"
     r"|(?<![^\s*_~(])(?i:www)\.[^\s<>]+"
 )
-# Backslashes alter GFM link destinations. Intraword runs cannot delimit emphasis.
-URL_LITERAL_RE = re.compile(r"(?<=[^\W_])_+(?=[^\W_])|&")
+# GFM keeps backslashes in bare web links. For ambiguous tokens such as
+# relative file paths, use ASCII word boundaries so escaping does not depend
+# on the Unicode versions shipped by Python and Node.
+URL_LITERAL_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?ai:https?://[^./?#\s<>]+\.|www\.)[^\s<>]+"
+    r"|(?<=[A-Za-z0-9])_+(?=[A-Za-z0-9])|&"
+)
 MARKDOWN_ESCAPE_RE = re.compile(rf"[\\`*_\[\]<>]|{ENTITY_AMP_RE}")
 MARKDOWN_SPAN_RE = re.compile(f"{INLINE_CODE_RE}|{MARKDOWN_ESCAPE_RE.pattern}")
 
@@ -77,7 +82,7 @@ def _escape_markdown(value: str) -> str:
             literal[match.start() : match.end()] = b"\x01" * len(match[0])
 
     def escape(match: re.Match[str]) -> str:
-        if len(match[0]) > 1 or literal[match.start()]:
+        if len(match[0]) > 1 or (match[0] in "_&" and literal[match.start()]):
             return match[0]
         return "\\" + match[0]
 
