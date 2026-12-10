@@ -3373,10 +3373,7 @@ function readSessionEvent(
       if (
         usage !== null &&
         (session.firstReplayCounter ||
-          session.inheritedUsage === null ||
-          usage.total_tokens > session.inheritedUsage.total_tokens ||
-          (usage.total_tokens === session.inheritedUsage.total_tokens &&
-            !losesCacheWriteDetail(session.inheritedUsage, usage)))
+          shouldReplaceUsage(session.inheritedUsage, usage))
       ) {
         session.inheritedUsage = usage;
         session.firstReplayCounter = false;
@@ -3411,16 +3408,10 @@ function readSessionEvent(
     const total = tokenUsage(payload["thread_token_usage"]);
     const responses = session.responseUsage;
     const recorded =
-      total !== null &&
-      total.total_tokens >= responses.total_tokens &&
-      !losesCacheWriteDetail(responses, total)
+      total !== null && shouldReplaceUsage(responses, total)
         ? total
         : responses;
-    if (
-      session.usage === null ||
-      (recorded.total_tokens >= session.usage.total_tokens &&
-        !losesCacheWriteDetail(session.usage, recorded))
-    ) {
+    if (shouldReplaceUsage(session.usage, recorded)) {
       observeUsageEvent(session, event["timestamp"], recorded);
       session.usage = recorded;
     }
@@ -3593,16 +3584,10 @@ function readSessionEvent(
     session.inheritedUsage === null || usage === null
       ? usage
       : subtractTokenUsage(usage, session.inheritedUsage);
-  // A legacy snapshot can add missing cache writes to matching native usage.
-  // Otherwise prefer the native counters on ties, as snapshots can lag compaction.
+  // Legacy snapshots can lag compaction, so prefer native counters on ties.
   const measured =
     ownUsage !== null &&
-    (session.usage === null ||
-      ownUsage.total_tokens > session.usage.total_tokens ||
-      (ownUsage.total_tokens === session.usage.total_tokens &&
-        (session.responseUsage === null
-          ? !losesCacheWriteDetail(session.usage, ownUsage)
-          : losesCacheWriteDetail(ownUsage, session.usage))));
+    shouldReplaceUsage(session.usage, ownUsage, session.responseUsage !== null);
   observeUsageEvent(
     session,
     event["timestamp"],
@@ -3612,7 +3597,20 @@ function readSessionEvent(
   if (measured) session.usage = ownUsage;
 }
 
-// Native thread totals and legacy replays can omit cache writes for the same usage.
+function shouldReplaceUsage(
+  previous: ScanTokenUsage | null,
+  next: ScanTokenUsage,
+  preferPreviousOnTie = false,
+): boolean {
+  if (previous === null) return true;
+  if (next.total_tokens !== previous.total_tokens)
+    return next.total_tokens > previous.total_tokens;
+  // Either source can omit cache writes for the same usage.
+  return preferPreviousOnTie
+    ? losesCacheWriteDetail(next, previous)
+    : !losesCacheWriteDetail(previous, next);
+}
+
 function losesCacheWriteDetail(
   previous: ScanTokenUsage,
   next: ScanTokenUsage,

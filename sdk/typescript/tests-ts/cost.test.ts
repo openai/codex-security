@@ -47,6 +47,7 @@ import {
   parentMetadata,
   writeRollout,
   writeSession,
+  writeSessionEvents,
   ownershipRollout,
   readPythonRolloutUsage,
   scanThreadId,
@@ -894,27 +895,23 @@ describe("live scan cost tracking", () => {
   );
 
   test.each([
-    ["missing writes", basicUsage(100, 10), 12],
-    [
-      "reported zero",
-      { ...basicUsage(100, 10), cache_write_input_tokens: 0 },
-      0,
-    ],
-    ["different counts", basicUsage(99, 11), undefined],
+    [basicUsage(100, 10), 12],
+    [{ ...basicUsage(100, 10), cache_write_input_tokens: 0 }, 0],
+    [basicUsage(99, 11), undefined],
   ] as const)(
-    "reconciles a legacy snapshot with a native record with %s in either order",
-    async (_name, usage, writes) => {
-      for (const nativeFirst of [true, false]) {
+    "reconciles native usage %p with a legacy snapshot in either order",
+    async (usage, writes) => {
+      const native = nativeUsageRecord(scanThreadId, "response", usage);
+      const legacy = legacyUsageRecord({
+        ...basicUsage(100, 10),
+        cache_write_input_tokens: 12,
+      });
+      for (const records of [
+        [native, legacy],
+        [legacy, native],
+      ]) {
         const home = await codexHome();
-        const native = nativeUsageRecord(scanThreadId, "response", usage);
-        const legacy = legacyUsageRecord({
-          ...basicUsage(100, 10),
-          cache_write_input_tokens: 12,
-        });
-        await writeRollout(home, scanThreadId, [
-          { type: "session_meta", payload: { id: scanThreadId } },
-          ...(nativeFirst ? [native, legacy] : [legacy, native]),
-        ]);
+        await writeSessionEvents(home, scanThreadId, records);
         const tracker = costTracker(home);
         tracker.start(scanThreadId);
         expect((await tracker.stop()).cost).toEqual(
