@@ -47,10 +47,9 @@ def test_local_diff_expands_untracked_repositories(tmp_path: Path) -> None:
     (nested / ".git" / "info" / "exclude").write_text("*.md\n")
     (nested / "ignored.md").write_text("ignored")
     (nested / "new.py").write_text("pass\n")
-    assert workbench_target.git_changed_paths(target, "HEAD", "HEAD", "local-patch") == [
-        (nested / "README.md", "A"),
-        (nested / "new.py", "A"),
-    ]
+    expected = [(nested / "README.md", "A"), (nested / "new.py", "A")]
+    changed = workbench_target.git_changed_paths(target, "HEAD", "HEAD", "local-patch")
+    assert changed == sorted(expected)
 
 
 @pytest.mark.cross_platform
