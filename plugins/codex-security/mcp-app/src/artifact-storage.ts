@@ -2,20 +2,13 @@ import { normalizePath } from "./helpers/helper-files.js";
 import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { tmpdir } from "node:os";
-import {
-  basename,
-  dirname,
-  isAbsolute,
-  join,
-  relative,
-  resolve,
-  sep,
-} from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import * as z from "zod/v4";
 import reservedArtifactPaths from "../../scripts/reserved_artifact_paths.json";
 import { requireArtifactRoot, type ArtifactContext } from "./artifact-io.js";
 import type { RunArtifactWorkbench } from "./artifact-context.js";
 import { openScanReadRoot } from "./scan-read-root.js";
+import { isWithin } from "./trusted-executable.js";
 import { trackingPortableRelativePath } from "./tracking-contract-compat.js";
 import { handoffClaimTokenSchema } from "./server/handoff-tools.js";
 import { usesLoadedWorkbench } from "./workbench/loaded-plugin.js";
@@ -84,18 +77,13 @@ export async function standaloneArtifactContext(
     // the persistent collection. storageContext prepares the temporary root.
     return { root: await resolveStoragePath(root), repoRoot, layout: "scan" };
   }
-  for (const storagePath of [scanRoot, root]) {
-    const existingRoot = await resolveStoragePath(storagePath);
-    const relativeRoot = relative(repoRoot, existingRoot);
-    if (
-      !isAbsolute(relativeRoot) &&
-      relativeRoot !== ".." &&
-      !relativeRoot.startsWith(".." + sep)
-    ) {
-      throw new Error(
-        "Artifact storage must be outside the target repository.",
-      );
-    }
+  const base = await resolveStoragePath(scanRoot);
+  const collection = await resolveStoragePath(root);
+  if (isWithin(repoRoot, base) || isWithin(repoRoot, collection)) {
+    throw new Error("Artifact storage must be outside the target repository.");
+  }
+  if (!isWithin(base, collection)) {
+    throw new Error("Artifact storage must stay within the scan root.");
   }
   if (create) await fs.mkdir(root, { recursive: true, mode: 0o700 });
   return {
@@ -223,19 +211,15 @@ export async function saveCodexSecurityArtifact(
     if (input.storage !== "persistent")
       throw new Error("Import retained files into persistent storage.");
     const scratch = await storageContext(context, "temporary", false);
-    const source = relative(scratch.root, resolve(input.sourcePath));
-    if (
-      isAbsolute(source) ||
-      source === ".." ||
-      source.startsWith(".." + sep)
-    ) {
+    const source = resolve(input.sourcePath);
+    if (!isWithin(scratch.root, source)) {
       throw new Error(
         "Import source must be inside this artifact context's temporary directory.",
       );
     }
     bytes = await readArtifactBytes(
       scratch,
-      components(source.split(sep).join("/")),
+      components(relative(scratch.root, source).split(sep).join("/")),
       runWorkbench,
     );
   } else {
