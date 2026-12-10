@@ -1,11 +1,12 @@
 import { expect, test } from "bun:test";
 import { hash } from "node:crypto";
-import { basename } from "node:path";
+import { copyFile, unlink } from "node:fs/promises";
+import { basename, join } from "node:path";
 import {
   readDependencySourceCitation,
   readDependencyTarget,
 } from "../src/exploitability/source-identity.js";
-import { git } from "./git-fixture.js";
+import { git, initGitFixture } from "./git-fixture.js";
 import { writeSource } from "./support/shell.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
@@ -55,6 +56,29 @@ test("a citation hashes the whole committed blob and decodes only the requested 
     await expect(
       readDependencySourceCitation(repo, rev, { ...range, path: file }),
     ).rejects.toThrow(reason);
+});
+
+test("a source citation checks the committed blob against the bytes read", async () => {
+  await using directory = await scopedTemporaryDirectory("source-integrity-");
+  const repo = directory.path;
+  initGitFixture(repo, { "one.txt": "first\n", "two.txt": "other\n" });
+  const commit = git(repo, "rev-parse", "HEAD");
+  const cite = () =>
+    readDependencySourceCitation(repo, commit, {
+      path: "one.txt",
+      startLine: 1,
+      endLine: 1,
+    });
+  expect((await cite()).excerpt).toBe("first\n");
+
+  // Simulate a damaged loose object in the throwaway checkout.
+  const objectPath = (name: string) => {
+    const id = git(repo, "rev-parse", "HEAD:" + name);
+    return join(repo, ".git", "objects", id.slice(0, 2), id.slice(2));
+  };
+  await unlink(objectPath("one.txt"));
+  await copyFile(objectPath("two.txt"), objectPath("one.txt"));
+  await expect(cite()).rejects.toThrow(/object ID/);
 });
 
 test("target labels use the remote repository path without credentials or local directories", async () => {
