@@ -7994,7 +7994,8 @@ function bindRuntimeEnvironment(
 
 export { definedEnvironment };
 
-function withoutCodexHome(
+/** @internal */
+export function withoutCodexHome(
   environment: ProcessEnvironment,
 ): Record<string, string> {
   return Object.fromEntries(
