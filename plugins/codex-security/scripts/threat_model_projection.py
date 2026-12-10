@@ -68,7 +68,9 @@ def threat_model_body(model: dict[str, Any]) -> str:
             raise ValueError("threatModel.content: expected non-empty Markdown")
         raise ValueError("threatModel.summary: expected a non-empty string")
     sections = [
-        summary if summary.strip() else "No explicit canonical threat-model summary was recorded."
+        report._escape_block_marker(summary)
+        if summary.strip()
+        else "No explicit canonical threat-model summary was recorded."
     ]
     for heading, key in report.THREAT_MODEL_SECTIONS:
         values = model.get(key, [])
@@ -80,7 +82,11 @@ def threat_model_body(model: dict[str, Any]) -> str:
             if not isinstance(value, str) or not value:
                 raise ValueError(f"threatModel.{key}[{index}]: expected a non-empty string")
         sections.append(f"## {heading}")
-        sections.append("\n".join("- " + value.replace("\n", "\n  ") for value in values))
+        sections.append(
+            "\n".join(
+                "- " + report._escape_block_marker(value).replace("\n", "\n  ") for value in values
+            )
+        )
     return "\n\n".join(sections)
 
 

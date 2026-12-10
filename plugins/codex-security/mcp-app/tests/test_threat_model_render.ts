@@ -47,6 +47,26 @@ equivalent("all structured sections and multiline bodies", {
   securityObjectives: ["Keep [records] private"],
   assumptions: ["Authenticated callers"],
 });
+equivalent("marker-only structured fields alongside authored Markdown", {
+  summary: "---",
+  assets: [
+    "#",
+    "1.",
+    "---",
+    "+",
+    "999999999)",
+    "1.\n",
+    "*",
+    "***",
+    "_ _ _",
+    ">",
+    "~~~",
+    "```",
+    "**Records**",
+    "First\n- Nested",
+  ],
+});
+equivalent("authored Markdown rule", { format: "markdown", content: "---" });
 equivalent("whitespace-only structured strings", {
   summary: " \n\t",
   assets: [" \n\t"],

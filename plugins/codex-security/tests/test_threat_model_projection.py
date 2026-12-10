@@ -177,6 +177,19 @@ class ThreatModelProjectionTest(ScanFixtureTestCase):
         self.assertIn("Original queue", (self.scan_dir / "threatmodel.md").read_text())
         self.assertIn(b"Updated queue", FINALIZER.build_threat_model_export(self.scan_dir))
 
+    def test_marker_only_structured_values_remain_visible(self) -> None:
+        self.manifest["scan"]["threatModel"] = {
+            "summary": "---",
+            "assets": ["#", "1.", "---", "**Records**", "First\n- Nested"],
+            "assumptions": ["*", "***", "_ _ _", ">", "~~~", "```"],
+        }
+        self.write_scan()
+        document = FINALIZER.build_threat_model_export(self.scan_dir).decode()
+        self.assertIn(r"\---", document.split("## Assets")[0])
+        for marker in ("*", "***", "_ _ _", ">", "~~~", "```"):
+            self.assertIn(f"- \\{marker}\n", document)
+        self.assertIn("- \\#\n- 1\\.\n- \\---\n- **Records**\n- First\n  - Nested", document)
+
     def test_exports_provisional_model_without_sealing_or_collapsing_summary_markdown(self) -> None:
         body = "A summary.\n\n- First boundary\n- Second boundary\n\n```text\nA -> B\n```"
         self.manifest["scan"]["threatModel"] = {"summary": body, "assets": ["Stored records"]}
