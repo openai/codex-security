@@ -682,14 +682,7 @@ second,${source.path},${source.revision}
   );
 
   test("charges an unconfirmed stop estimate without presenting it as a final cost", async () => {
-    const { paths, source } = await repositoryFixture("first");
-    await writeFile(
-      paths.input,
-      `id,repository,revision
-first,${source.path},${source.revision}
-second,${source.path},${source.revision}
-`,
-    );
+    const paths = await twoModes();
     const measurement = (tokens: number) =>
       measurementFromUsage(
         { input_tokens: tokens, output_tokens: 0, cache_write_input_tokens: 0 },
