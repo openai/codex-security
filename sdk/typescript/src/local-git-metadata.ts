@@ -1,5 +1,5 @@
 import { constants } from "node:fs";
-import { lstat, open, readFile, realpath, stat } from "node:fs/promises";
+import { lstat, open, realpath, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { environmentEntry } from "./auth.js";
 import { abortReason } from "./errors.js";
@@ -8,8 +8,10 @@ import {
   abortable,
   gitMarkerRoot,
   gitProtectionRoots,
+  isGitHead,
   nullIfMissingPath,
   pathAncestors,
+  readGitPointer,
 } from "./targets.js";
 
 function readIfPresent<T>(read: () => Promise<T>, signal?: AbortSignal) {
@@ -27,11 +29,15 @@ async function bareMetadataRoots(
       readIfPresent(() => lstat(join(directory, name)), signal);
     // Git also discovers bare repositories and linked metadata without .git.
     const head = await entry("HEAD");
+    if (!head?.isFile() && !head?.isSymbolicLink()) continue;
+    const common = await entry("commondir");
     if (
-      (head?.isFile() || head?.isSymbolicLink()) &&
-      ((await entry("commondir")) ||
-        ((await entry("objects")) && (await entry("refs"))))
+      common &&
+      !common.isFile() &&
+      !(await isGitHead(directory, head, signal))
     )
+      continue;
+    if (common || ((await entry("objects")) && (await entry("refs"))))
       roots.push(directory);
   }
   return roots;
@@ -40,7 +46,10 @@ async function bareMetadataRoots(
 // Fall back to Git for large, special or changing metadata.
 async function readStartupMetadata(path: string, size: number) {
   if (size > 1024 * 1024) return null;
-  const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
+  const file = await open(
+    path,
+    constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0),
+  );
   try {
     if (!(await file.stat()).isFile()) return null;
     const buffer = Buffer.alloc(size + 1);
@@ -63,13 +72,15 @@ async function metadataPointer(
   context: MetadataContext,
   signal?: AbortSignal,
 ): Promise<string | null> {
-  const metadata = await readIfPresent(() => stat(path), signal);
-  if (!metadata?.isFile()) return null;
-  const text = context.startup
-    ? (await readStartupMetadata(path, metadata.size))?.toString("utf8")
-    : await abortable(() => readFile(path, "utf8"), signal);
-  if (!text?.startsWith(prefix) || (prefix === "" && text.length === 0))
-    return null;
+  let text: string | null | undefined;
+  if (context.startup) {
+    const metadata = await readIfPresent(() => lstat(path), signal);
+    if (!metadata?.isFile()) return null;
+    text = (await readStartupMetadata(path, metadata.size))?.toString("utf8");
+  } else {
+    text = await readIfPresent(() => readGitPointer(path, signal), signal);
+  }
+  if (!text || !text.startsWith(prefix)) return null;
   const payload = text.slice(prefix.length).replace(/[\r\n]+$/u, "");
   if (prefix !== "" && payload.length === 0) return null;
   if (
@@ -108,6 +119,7 @@ async function metadataStorage(
   if (!head || (!head.isFile() && !head.isSymbolicLink())) return null;
   const commonMarker = join(directory, "commondir");
   const hasCommon = await readIfPresent(() => lstat(commonMarker), signal);
+  if (hasCommon?.isDirectory()) return null;
   const storage = hasCommon
     ? await metadataPointer(commonMarker, "", context, signal)
     : directory;

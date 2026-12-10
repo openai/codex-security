@@ -1,5 +1,6 @@
+import { assessment as riskReceipt } from "./support/patch-risk.js";
 import { errorMonitor } from "node:events";
-import { writeSource } from "./support/shell.js";
+import { gitText, writeSource } from "./support/shell.js";
 import { requestMetadata } from "./support/request-metadata.js";
 import { emptyPage } from "./support/linear-pagination.js";
 import {
@@ -1205,6 +1206,42 @@ describe("scan and patch workflow", () => {
     },
   );
 
+  test.each([null, { schemaVersion: 999 }, { recommendation: "block" }])(
+    "rejects invalid patch-risk data (%p) before publication",
+    async (fields) => {
+      const fixtures = await publicationFixtures(initialPatchFiles);
+      const suffix = fields
+        ? "\n" + JSON.stringify({ ...riskReceipt(), ...fields })
+        : "";
+      const outcome = await runWorkflow(
+        [
+          "patch",
+          "--scan",
+          "scan-1",
+          "--json",
+          "--assess-patch-risk",
+          "--create-pr",
+        ],
+        { ...fixtures, onRepositoryCommand: runPublicationCommand },
+        {
+          configure(deps) {
+            deps.assessPatchRisk = async () =>
+              patchRiskAssessment(patchRiskSummary(), suffix);
+          },
+        },
+      );
+      expect(outcome.exitCode, outcome.stderr).toBe(2);
+      expect(outcome.stderr).toContain("Invalid patch risk assessment");
+      expect(outcome.stderr).not.toContain(patchRiskSummary());
+      expect(JSON.parse(outcome.stdout)).toMatchObject({
+        ok: false,
+        applied: true,
+        error: { code: "PATCH_FAILED" },
+      });
+      expect(fixtures.git("branch", "--show-current")).toBe("main");
+    },
+  );
+
   test("creates a draft pull request with the Linear patch-risk summary", async () => {
     const directory = await temporaryDirectory(
       "codex-security-linear-patch-pr-",
@@ -1750,6 +1787,79 @@ describe("scan and patch workflow", () => {
         ),
       ).toBe(true);
     }
+  });
+
+  test("the severity gate requires edits from the same finding's turn", async () => {
+    const fixtures = await publicationFixtures(initialPatchFiles, [
+      "high",
+      "high",
+    ]);
+    const outcome = await runWorkflow(
+      ["scan", "--patch", "--fail-on-severity", "high", "--json"],
+      {
+        ...fixtures,
+        onRepositoryCommand: runGitRepositoryCommand,
+        onCodex: (_args, output) => {
+          const finding = completePatch(output, {
+            files: ["./src/finding-1.ts"],
+          });
+          const path = finding.locations[0]!.path;
+          writeSource(fixtures.currentDirectory, path, "updated\n");
+          return 0;
+        },
+      },
+    );
+    expect(outcome.exitCode, outcome.stderr).toBe(2);
+    expect(JSON.parse(outcome.stdout).patches).toMatchObject([
+      { occurrenceId: "occ_1", status: "verified" },
+      { occurrenceId: "occ_2", status: "failed" },
+    ]);
+  });
+
+  test("assesses only verified saved patch changes against the initial worktree", async () => {
+    const fixtures = await publicationFixtures(initialPatchFiles);
+    const cwd = fixtures.currentDirectory;
+    await writeFile(join(cwd, "src/finding-1.ts"), "user edit\n");
+    let risk: ReturnType<typeof patchArtifactFromPrompt> | undefined;
+    let patch: string | undefined;
+    const outcome = await runWorkflow(
+      ["patch", "--scan", "scan-1", "--json", "--assess-patch-risk"],
+      {
+        ...fixtures,
+        onRepositoryCommand: runGitRepositoryCommand,
+        onCodex: async (...args) => {
+          const output = args[1];
+          if (
+            output?.appServer?.prompt.includes(
+              "$codex-security:assess-patch-risk",
+            )
+          ) {
+            risk = patchArtifactFromPrompt(output.appServer.prompt);
+            patch = await readFile(risk.path, "utf8");
+            const env = { ...process.env, ...args[2] };
+            const source = (tree: string) =>
+              gitText(["show", tree + ":src/finding-1.ts"], {
+                cwd,
+                env,
+              }).trim();
+            expect(source(risk.base)).toBe("user edit");
+            expect(source(risk.head)).toBe("fixed");
+            output.stdout.write(patchRiskAssessment().report);
+            return 0;
+          }
+          await writeFile(join(cwd, "unrelated.ts"), "concurrent edit\n");
+          return fixtures.onCodex(...args);
+        },
+      },
+    );
+    expect(outcome.exitCode, outcome.stderr).toBe(0);
+    expect(risk?.changedFiles).toEqual(["src/finding-1.ts"]);
+    expect(patch).toContain("-user edit\n+fixed\n");
+    expect(patch).not.toContain("concurrent edit");
+    const report = JSON.parse(outcome.stdout).patchRisk.report;
+    expect(report).toContain(patchRiskSummary());
+    for (const output of [report, outcome.stderr])
+      expect(output).toMatch(/\b1 changed file\b.*outside/i);
   });
 
   describe("saved-finding Git publication", () => {
@@ -3443,9 +3553,7 @@ describe("scan and patch workflow", () => {
           hostingOrigin: `https://${provider}.com/example/repository.git`,
           configure: (current) => {
             Object.assign(current, {
-              assessPatchRisk: async () => ({
-                report: `<!-- codex-security:patch-risk-summary:start -->\n${summary}\n<!-- codex-security:patch-risk-summary:end -->`,
-              }),
+              assessPatchRisk: async () => patchRiskAssessment(summary),
             });
           },
         },
@@ -3454,7 +3562,9 @@ describe("scan and patch workflow", () => {
       const fence = mode === "resume embedded CR" ? ">>>>" : ">>>>>>";
       expect(publishedBody).toBe(gitlab ? `${fence}\n${savedBody}` : savedBody);
       if (!resumed)
-        expect(JSON.parse(outcome.stdout).patchRisk.report).toBe(summary);
+        expect(JSON.parse(outcome.stdout).patchRisk.report).toBe(
+          patchRiskReport(summary),
+        );
     },
   );
 

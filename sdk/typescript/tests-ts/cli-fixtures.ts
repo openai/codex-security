@@ -220,6 +220,9 @@ export class FakeSignals {
   }
 }
 
+// The default patch response and synthetic Git diff describe the same edit.
+const patchFile = "src/finding-1.ts";
+
 export function dependencies(
   options: {
     onConfig?: (config: CodexSecurityConfig) => void;
@@ -452,7 +455,7 @@ export function completePatch(
         {
           occurrenceId: finding.occurrenceId,
           status: "verified",
-          files: [finding.locations[0]!.path],
+          files: [patchFile],
           verification: "Focused checks pass.",
           ...patch,
         },

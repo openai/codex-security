@@ -1,3 +1,4 @@
+import { assessment as riskReceipt } from "./support/patch-risk.js";
 import { afterAll, afterEach, beforeAll, beforeEach, expect } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
@@ -117,6 +118,7 @@ export function patchArtifactFromPrompt(prompt: string): {
   path: string;
   sourceType: string;
   base: string;
+  head: string;
   changedFiles: string[];
   sha256: string;
 } {
@@ -136,28 +138,19 @@ export function patchRiskSummary() {
   ].join("\n");
 }
 
-export function patchRiskAssessment(summary = patchRiskSummary()) {
+const receipt = "\n\n```json\n" + JSON.stringify(riskReceipt()) + "\n```";
+
+export function patchRiskAssessment(
+  summary = patchRiskSummary(),
+  suffix = receipt,
+) {
   return {
-    report: [
-      "<!-- codex-security:patch-risk-summary:start -->",
-      summary,
-      "<!-- codex-security:patch-risk-summary:end -->",
-      "",
-      "```json",
-      '{"schemaVersion":1,"recommendation":"merge","workflowLabel":"human_review_required"}',
-      "```",
-    ].join("\n"),
+    report: `<!-- codex-security:patch-risk-summary:start -->\n${summary}\n<!-- codex-security:patch-risk-summary:end -->${suffix}`,
   };
 }
 
 export function patchRiskReport(summary = patchRiskSummary()) {
-  return [
-    summary,
-    "",
-    "```json",
-    '{"schemaVersion":1,"recommendation":"merge","workflowLabel":"human_review_required"}',
-    "```",
-  ].join("\n");
+  return summary + receipt;
 }
 
 export function patchDependencies(
