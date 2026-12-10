@@ -72,6 +72,8 @@ native evidence; terminal snapshots are not backfilled.
 The outcome is `completed`, `failed`, `canceled`, or `unresolved`. A hosted
 submission with unknown acceptance is unresolved. A start without a terminal
 receipt, including process loss, also remains unresolved when summarized.
+If a spending limit ends a scan with an error, the outcome is `failed` and
+the failure category is `budget`, including when the scan was resumed.
 Completion describes operation execution; finding counts do not measure accuracy.
 A terminal `reusedResult: true` identifies a cached workflow return. The summary
 counts these as `reusedAttempts`; exclude them from new-work, finding-yield, and

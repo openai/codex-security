@@ -7255,12 +7255,19 @@ if __name__ == "__main__":
           await f.spend({ ...measuredScanUsage(input, 0, 0), coverage });
           signal.throwIfAborted();
         });
+        const telemetry: Readonly<OperationTelemetryEvent>[] = [];
         await using client = TestClient.withDependencies({
           ...f.dependencies,
           createCodex,
+          environment: { CODEX_SECURITY_STATE_DIR: join(f.root, "journal") },
+          createOperationTelemetry: (options) =>
+            new OperationTelemetry(options),
         });
         await expect(
-          client.run(f.repository, { maxCostUsd }),
+          client.run(f.repository, {
+            maxCostUsd,
+            onTelemetry: (event) => telemetry.push(event),
+          }),
         ).rejects.toMatchObject({
           name: ScanCostLimitExceededError.name,
           cost: { estimatedUsd: 0.01 },
@@ -7268,6 +7275,11 @@ if __name__ == "__main__":
             coverage === "complete"
               ? expect.not.stringContaining("partial")
               : expect.stringContaining("partial, total unknown"),
+        });
+        expect(telemetry.at(-1)).toMatchObject({
+          type: "attempt_finished",
+          outcome: "failed",
+          failureCategory: "budget",
         });
       },
     );
