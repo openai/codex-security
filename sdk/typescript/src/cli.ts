@@ -108,6 +108,7 @@ import {
   resolveSavedArtifactDirectory,
   runArtifactExport,
   writeArtifactOutput as writeCliOutput,
+  writeOptionalDiagnostic,
   type ArtifactExportArguments,
 } from "./artifact-export.js";
 export { exportEnvironment } from "./artifact-export.js";
@@ -2628,26 +2629,6 @@ async function skillStartupConfigOverrides(
     overrides.push("--config", `${key}=${inlineToml(inherited[key]!)}`);
   }
   return overrides;
-}
-
-function writeOptionalDiagnostic(stream: Writable, message: string): void {
-  try {
-    if (!(stream instanceof NodeWritable)) {
-      stream.write(message);
-    } else if (stream.writable) {
-      stream.write(message, (error) => {
-        // Node calls the write callback before emitting its error. A stalled
-        // write needs no listener, and other consumers still receive the event.
-        if (
-          error &&
-          !stream.closed &&
-          stream.errored === error &&
-          !stream.listenerCount("error")
-        )
-          stream.once("error", () => {});
-      });
-    }
-  } catch {}
 }
 
 function guardDisconnectedVerificationTerminal(stream: Writable): void {
@@ -7196,7 +7177,10 @@ export async function main(
               await writeCliOutput(output, Buffer.from(contents));
             }
           } else {
-            errorOutput.write(`${format.toUpperCase()}: ${outputPath}\n`);
+            writeOptionalDiagnostic(
+              errorOutput,
+              `${format.toUpperCase()}: ${outputPath}\n`,
+            );
           }
           exitCode = 0;
         } catch (error) {
