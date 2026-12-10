@@ -175,7 +175,7 @@ export async function crowdstrikeCheckout(
   // FCS follows symlinks. Only verify targets inside the selected checkout.
   for (const [file, hashes] of files) {
     const path = await abortable(
-      () => realpath(join(repository, ...file.split("/"))).catch(() => null),
+      () => realpath(join(repository, file)).catch(() => null),
       signal,
     );
     if (path !== null && !isWithin(repository, path))
