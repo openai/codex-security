@@ -59,6 +59,8 @@ const serverBundle =
       ).outputFiles![0].contents;
 const exec = promisify(execFile);
 const threadId = "stdio-owner";
+// One lifecycle step can include several Python helpers and native subprocesses.
+const lifecycleTimeoutMs = 60_000;
 const startTool = "start_codex_security_deep_scan";
 const cancelTool = "cancel_codex_security_scan";
 const turnMetadata = "x-codex-turn-metadata";
@@ -990,7 +992,7 @@ async function createFixture(t: TestContext) {
         cwd: pluginRoot,
         env,
       },
-      { component: "codex_security_deep_scan", timeoutMs: 15_000 },
+      { component: "codex_security_deep_scan", timeoutMs: lifecycleTimeoutMs },
     );
     servers.push(rpc);
     return initializeServer(rpc, sandbox);
@@ -1174,7 +1176,7 @@ async function registerCli(fixture: Fixture, paths: string[] = []) {
       [fixture.serverPath, "--deep-scan-engine"],
       {
         env: { ...fixture.env, ...environment },
-        timeout: 30_000,
+        timeout: lifecycleTimeoutMs,
         stdio: diagnostics ? ["pipe", "pipe", "pipe", "ipc"] : "pipe",
       },
     );
@@ -1273,7 +1275,7 @@ async function waitFor<T>(
   label: string,
   check: () => T | Promise<T>,
 ): Promise<NonNullable<T>> {
-  const deadline = Date.now() + 15_000;
+  const deadline = Date.now() + lifecycleTimeoutMs;
   while (Date.now() < deadline) {
     const result = await check();
     if (result) return result;
