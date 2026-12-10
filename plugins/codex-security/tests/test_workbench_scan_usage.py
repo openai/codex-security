@@ -1826,7 +1826,11 @@ def test_retry_keeps_newer_rollout_even_with_a_delayed_runtime_receipt(scan):
     assert retry["cost"] == corrected
 
 
-def test_replayed_receipt_keeps_newer_price_for_identical_counts(scan):
+@pytest.mark.parametrize("native", [False, True])
+def test_replayed_receipt_keeps_newer_price_for_identical_counts(scan, native):
+    if native:
+        scan.write_parent_rollout([_token_event(scan.started_at, 40, 5)])
+
     def receipt(second, price):
         usage = {
             "coverage": "complete",
@@ -1840,7 +1844,14 @@ def test_replayed_receipt_keeps_newer_price_for_identical_counts(scan):
 
     original = receipt(1, 0.01)
     scan.fail("--cost-json", original)
-    scan.fail("--cost-json", receipt(2, 0.009))
+    corrected = scan.fail("--cost-json", receipt(2, 0.009))["scan"]
+    assert corrected["cost"]["estimatedUsd"] == 0.009
+    assert "costObservedAt" not in corrected
+    if native:
+        # A newer observation of the same rollout must not age the price correction.
+        assert datetime.fromisoformat(corrected["usage"]["observedAt"]) > START + timedelta(
+            seconds=2
+        )
     assert scan.fail("--cost-json", original)["scan"]["cost"]["estimatedUsd"] == 0.009
 
 
@@ -1888,7 +1899,18 @@ def test_receipt_replay_preserves_submicrosecond_corrections(scan_usage, cached)
     earlier = receipt("2026-01-01T11:00:00.123456001+01:00", 0, 0.01, 10)
     later = receipt("2026-01-01T10:00:00.123456999Z", cached, 0.009, 20)
     merge = scan_usage.merge_scan_usage_fields
-    assert merge(earlier, later, earlier) == later
+    corrected = merge(earlier, later, earlier)
+    assert corrected == {**later, "costObservedAt": later["usage"]["observedAt"]}
+    # A later coverage observation does not change the time of the stored price.
+    coverage = {"usage": {**later["usage"], "observedAt": "2026-01-01T10:00:01Z"}}
+    stored = scan_usage.stored_scan_cost_fields(
+        json.dumps(merge(earlier, coverage)), for_merge=True
+    )
+    assert stored["costObservedAt"] == earlier["usage"]["observedAt"]
+    repriced = merge(stored, later)
+    assert repriced["cost"] == later["cost"]
+    assert repriced["costObservedAt"] == later["usage"]["observedAt"]
+    assert merge(repriced, earlier) == repriced
     # A new observation of the earlier event cannot undo a newer cache breakdown.
     earlier["usage"]["observedAt"] = "2026-01-01T10:00:01Z"
     assert merge(later, earlier)["usage"]["cachedInputTokens"] == cached

@@ -54,7 +54,7 @@ class RolloutUsage:
     rate_limits: dict[str, dict[str, Any]]
 
 
-def stored_scan_cost_fields(value: str | None) -> dict[str, Any]:
+def stored_scan_cost_fields(value: str | None, *, for_merge: bool = False) -> dict[str, Any]:
     """Project measured usage without changing the existing legacy cost contract."""
 
     if value is None:
@@ -64,10 +64,13 @@ def stored_scan_cost_fields(value: str | None) -> dict[str, Any]:
         return {}
     if "usage" not in stored:
         return {"cost": stored}
-    return {
-        "usage": stored["usage"],
-        **({"cost": stored["cost"]} if isinstance(stored.get("cost"), dict) else {}),
-    }
+    fields = {"usage": stored["usage"]}
+    if isinstance(stored.get("cost"), dict):
+        fields["cost"] = stored["cost"]
+        if for_merge:
+            # Older records lack a price timestamp. Their usage can be newer than the price.
+            fields["costObservedAt"] = stored.get("costObservedAt")
+    return fields
 
 
 def reconcile_completed_scan_cost(
@@ -77,7 +80,7 @@ def reconcile_completed_scan_cost(
 ) -> None:
     """Persist authoritative SDK cost without discarding measured worker usage."""
 
-    stored = stored_scan_cost_fields(scan["cost_json"])
+    stored = stored_scan_cost_fields(scan["cost_json"], for_merge=True)
     completion = stored.get("usage", {}).get("completion")
     native = collect_scan_usage_safely(
         connection,
@@ -127,8 +130,9 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     for observation in observations:
         usage = observation.get("usage")
         if isinstance(observation.get("cost"), dict):
-            observed = _timestamp_ns(usage.get("observedAt")) if isinstance(usage, dict) else None
-            estimates.append((observation["cost"], observed))
+            # Only a fresh receipt derives the price time from its own usage.
+            observed = usage.get("observedAt") if isinstance(usage, dict) else None
+            estimates.append((observation["cost"], observation.get("costObservedAt", observed)))
         if not isinstance(usage, dict):
             continue
         for snapshot in usage.get("accountRateLimits", []):
@@ -143,24 +147,28 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     if usage is not None:
         merged["usage"] = usage
     # Prefer the fullest estimate, then the one matching the retained token breakdown.
-    # Compare equally applicable receipts by observation time. Legacy price-only
-    # corrections have no timestamp, so keep their arrival order.
+    # Read newest first so an equally applicable price correction wins the tie.
+    # Only a later observation can supersede a matching price that arrived last.
     cost = None
     cost_time = None
-    for estimate, observed in estimates:
+    cost_observed_at = None
+    for estimate, timestamp in reversed(estimates):
+        observed = _timestamp_ns(timestamp)
         if cost is not None:
             current = _cost_quality(cost, usage)
             candidate = _cost_quality(estimate, usage)
-            if candidate < current or (
-                candidate == current
-                and observed is not None
-                and cost_time is not None
-                and observed < cost_time
+            if candidate < current:
+                continue
+            if candidate == current and (
+                observed is None or cost_time is None or observed <= cost_time
             ):
                 continue
-        cost, cost_time = estimate, observed
+        cost, cost_time, cost_observed_at = estimate, observed, timestamp
     if cost is not None:
         merged["cost"] = cost
+        if cost_time is not None:
+            # Keep the original precision when the price is saved for a later merge.
+            merged["costObservedAt"] = cost_observed_at
     if usage is not None and latest_coverage is not None and latest_coverage is not usage:
         usage = {**usage}
         for field in (
@@ -286,12 +294,12 @@ def _best_usage(readings: list[dict[str, Any]]) -> dict[str, Any]:
     # Eliminate stale events before comparing observation times. Runtime
     # readings without event timestamps still compete by observation time.
     updates = [_timestamp_ns(item.get("tokensUpdatedAt")) for item in tied]
-    latest = max((update for update in updates if update is not None), default=None)
-    tied = [
-        item
-        for item, update in zip(tied, updates, strict=True)
-        if update is None or update == latest
-    ]
+    known = [update for update in updates if update is not None]
+    if known:
+        latest = max(known)
+        # Untimed readings stay tied with the latest event for the observation-time comparison.
+        updates = [latest if update is None else update for update in updates]
+        tied = [item for item, update in zip(tied, updates, strict=True) if update == latest]
 
     # Persisted receipts can distinguish instants within the same microsecond.
     def observation_order(reading):
