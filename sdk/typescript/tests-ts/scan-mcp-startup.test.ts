@@ -94,6 +94,8 @@ test.each([
       codexPathOverride: resolveCodexCommand({}).command,
       env: environment,
       config: {
+        // Marketplace sync can keep the temporary Codex home open on Windows.
+        features: { plugins: false },
         model_provider: "synthetic",
         model_providers: {
           synthetic: {
