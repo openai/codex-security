@@ -489,8 +489,12 @@ completes, fails, or is canceled.
 Costs estimate API-equivalent model usage, not your bill or ChatGPT subscription
 allowance. Use `cost.estimatedUsdRange` for reporting. `maxCostUsd` uses the
 short-context estimate; in-flight requests can exceed it. Post-scan prompts run
-outside that limit. With a cost limit, completing the scan requires verifiable
-usage for the scan and its workers. Matching earlier findings can also make model calls.
+outside that limit. Verifying that the scan stayed within the limit requires
+complete usage for the scan and its workers. After successful Deep discovery,
+an observed subtotal above the limit can still yield a completed report.
+If usage is partial, `cost` and `turnResult.usage` are null. Use `onMeasurement`
+for the subtotal and `onWarning` for the cost stop.
+Matching earlier findings can also make model calls.
 See [progress and cost](cli.md#progress-and-cost) for accounting and budget callbacks.
 
 ### Validate an existing finding

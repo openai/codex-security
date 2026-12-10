@@ -13416,6 +13416,7 @@ async function executeScan(
     deepScanStop = (await readDeepScanStop(
       result,
       maxCostUsd,
+      latestMeasurement,
       dependencies.runWorkbench,
     ).catch(() => undefined)) ?? {
       reason: "Stop reason unavailable. See the report for details.",
@@ -13842,13 +13843,11 @@ interface DeepScanStop {
 async function readDeepScanStop(
   result: ScanResult,
   maxCostUsd: number | undefined,
+  measurement: Readonly<ScanUsageMeasurement> | null,
   runWorkbench: CliDependencies["runWorkbench"],
 ): Promise<DeepScanStop | undefined> {
-  if (
-    maxCostUsd !== undefined &&
-    result.cost !== null &&
-    result.cost.estimatedUsd > maxCostUsd
-  ) {
+  const cost = result.cost ?? measurement?.cost;
+  if (maxCostUsd !== undefined && cost && cost.estimatedUsd > maxCostUsd) {
     return {
       reason: `Reached the ${formatUsd(maxCostUsd)} cost limit. More issues may remain.`,
       nextStep: "To scan further, rerun with a higher --max-cost.",
