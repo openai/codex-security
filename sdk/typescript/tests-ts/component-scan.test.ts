@@ -535,29 +535,32 @@ test("rejects already matched or inconsistent component results before matching"
   const summary = await scan(paths, { maxTotalCostUsd: 9 });
   const saved = await json(summary.findingsPath!);
   const matchFindings = mock(rejecting("unexpected model call"));
-  const resume = (document = saved) =>
+  const resume = (document: typeof saved) =>
     resumeComponentMatching(document, {
       repository: paths.repository,
       matchFindings,
     });
   await expect(resume(null)).rejects.toThrow("skipped matching");
-  const first = saved.findings[0];
-  const source = first.sources[0];
-  for (const findings of [
-    [first, first],
-    [{ ...first, sources: [{ ...source, scanId: undefined }] }],
-    [{ ...first, sources: [{ ...source, scanDir: undefined }] }],
-    [{ ...first, sources: [{ ...source, componentId: 42 }] }],
-    [{ ...first, sources: undefined }],
-    [{ ...first, finding: null }],
-    [null],
+  await expect(
+    resume({ ...saved, deduplication: { status: "completed" } }),
+  ).rejects.toThrow("skipped matching");
+
+  const [first, second] = saved.findings;
+  const source = second.sources[0];
+  for (const invalid of [
+    first,
+    { ...second, sources: [{ ...source, scanId: undefined }] },
+    { ...second, sources: [{ ...source, scanDir: undefined }] },
+    { ...second, sources: [{ ...source, componentId: 42 }] },
+    { ...second, sources: undefined },
+    { ...second, finding: { occurrenceId: source.occurrenceId } },
+    { ...second, finding: null },
+    null,
   ]) {
-    await expect(resume({ ...saved, findings })).rejects.toThrow(
-      "distinct source",
-    );
+    await expect(
+      resume({ ...saved, findings: [first, invalid] }),
+    ).rejects.toThrow("distinct source");
   }
-  saved.deduplication.status = "completed";
-  await expect(resume()).rejects.toThrow("skipped matching");
   expect(matchFindings).not.toHaveBeenCalled();
 });
 
