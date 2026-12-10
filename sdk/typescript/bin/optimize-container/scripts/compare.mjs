@@ -60,11 +60,42 @@ export function docker(...args) {
   }
 }
 
+class CleanupError extends Error {}
+
+export function remove(resource, names, execute = docker) {
+  const args =
+    resource === "container"
+      ? ["rm", "-fv", ...names]
+      : [resource, "rm", ...names];
+  try {
+    execute(...args);
+  } catch {
+    // Only cleanup commands with generated resource names reach this path.
+    throw new CleanupError(`Docker ${args.join(" ")} failed or timed out`);
+  }
+}
+
+// A container that could not be removed can also keep its volume in use.
+// Keep the original failure alongside any subsequent cleanup errors.
+export function withCleanup(action, cleanup) {
+  let failure;
+  try {
+    return action();
+  } catch (error) {
+    failure = error;
+    throw error;
+  } finally {
+    try {
+      cleanup();
+    } catch (error) {
+      if (failure)
+        throw new CleanupError(`${failure.message}\n${error.message}`);
+      throw error;
+    }
+  }
+}
+
 function inspect(id) {
-  requireThat(
-    typeof id === "string" && /^sha256:[0-9a-f]{64}$/.test(id),
-    "Expected a local image ID",
-  );
   const [image] = JSON.parse(docker("image", "inspect", id));
   requireThat(
     image.Id === id &&
@@ -83,11 +114,10 @@ function inspectContainer(id, format) {
 // Explicit create/start separates resource ownership from workload success.
 function container(options, command, action) {
   const id = docker("create", "--pull=never", ...options, ...command);
-  try {
-    return action(id);
-  } finally {
-    docker("rm", "-fv", id);
-  }
+  return withCleanup(
+    () => action(id),
+    () => remove("container", [id]),
+  );
 }
 
 function once(options, command) {
@@ -102,11 +132,31 @@ function once(options, command) {
   });
 }
 
-export function differences(expected, actual, checks) {
+export function parseProbe(raw) {
+  let actual;
+  try {
+    actual = JSON.parse(raw);
+  } catch {
+    throw new Error("Probe did not return JSON");
+  }
   requireThat(
     actual && typeof actual === "object" && !Array.isArray(actual),
     "Expected a JSON object",
   );
+  // A probe is flat. Count separators outside strings because JSON.parse
+  // silently replaces duplicate keys, including equivalent Unicode escapes.
+  let members = 0;
+  for (const [token] of raw.matchAll(/"(?:[^"\\]|\\.)*"|:/gu)) {
+    if (token === ":") members++;
+  }
+  requireThat(
+    members === Object.keys(actual).length,
+    "Expected a flat probe object with unique check names",
+  );
+  return actual;
+}
+
+export function differences(expected, actual, checks) {
   requireThat(
     Object.keys(actual).every((key) => checks.includes(key)),
     "Unexpected check",
@@ -122,10 +172,24 @@ export function differences(expected, actual, checks) {
   );
 }
 
-function uidOf(image) {
-  const match = /^([1-9]\d*)(?::[1-9]\d*)?$/.exec(image.Config.User);
+function identityOf(image) {
+  const match = /^([1-9]\d*)(?::([1-9]\d*))?$/.exec(image.Config.User);
   requireThat(match, "Set an explicit non-root numeric USER");
-  return match[1];
+  return { uid: match[1], gid: match[2] };
+}
+
+function fieldsOf(status) {
+  const fields = Object.fromEntries(
+    status.split("\n").map((line) => line.split(/:\s+/)),
+  );
+  return {
+    uids: fields.Uid?.split(/\s+/) ?? [],
+    gids: fields.Gid?.split(/\s+/) ?? [],
+    capEff: fields.CapEff,
+    capBnd: fields.CapBnd,
+    noNewPrivs: fields.NoNewPrivs ?? null,
+    seccomp: fields.Seccomp ?? null,
+  };
 }
 
 function observe(probe, app) {
@@ -142,27 +206,21 @@ function observe(probe, app) {
     [
       probe,
       "-c",
-      'while read -r key rest; do case "$key" in Uid:|CapEff:|CapBnd:|NoNewPrivs:|Seccomp:) echo "$key $rest";; esac; done < /proc/1/status',
+      'while read -r key rest; do case "$key" in Uid:|Gid:|CapEff:|CapBnd:|NoNewPrivs:|Seccomp:) echo "$key $rest";; esac; done < /proc/1/status',
     ],
   );
-  const fields = Object.fromEntries(
-    status.split("\n").map((line) => line.split(/:\s+/)),
-  );
+  const fields = fieldsOf(status);
   requireThat(
-    /^\d+\s+\d+\s+\d+\s+\d+$/.test(fields.Uid),
+    [fields.uids, fields.gids].every(
+      (ids) => ids.length === 4 && ids.every((id) => /^\d+$/.test(id)),
+    ),
     "Unable to observe PID 1",
   );
   requireThat(
-    [fields.CapEff, fields.CapBnd].every((x) => /^[0-9a-f]{16}$/i.test(x)),
+    [fields.capEff, fields.capBnd].every((x) => /^[0-9a-f]{16}$/i.test(x)),
     "Unable to observe capability masks",
   );
-  return {
-    uids: fields.Uid.split(/\s+/),
-    capEff: fields.CapEff,
-    capBnd: fields.CapBnd,
-    noNewPrivs: fields.NoNewPrivs ?? null,
-    seccomp: fields.Seccomp ?? null,
-  };
+  return fields;
 }
 
 export function checkShutdown(status) {
@@ -172,14 +230,21 @@ export function checkShutdown(status) {
   );
 }
 
-export function checkShell(status, uid) {
+export function checkIdentity({ uids, gids }, { uid, gid = gids[0] }, label) {
   requireThat(
-    status === [uid, uid, uid, uid].join(" "),
-    "Dev shell UID mismatch",
+    uids.length === 4 && uids.every((value) => value === uid),
+    label + " UID mismatch",
   );
+  requireThat(
+    /^[1-9]\d*$/.test(gid) &&
+      gids.length === 4 &&
+      gids.every((value) => value === gid),
+    label + " GID mismatch or root group",
+  );
+  return { uid, gid };
 }
 
-function runDeployment(plan, run, expected, uid) {
+function runDeployment(plan, run, expected, identity) {
   const { id, phase } = run;
   docker("start", id);
   const { ReadonlyRootfs, Privileged, CapAdd, CapDrop } = JSON.parse(
@@ -188,19 +253,12 @@ function runDeployment(plan, run, expected, uid) {
   run.runtime = { ReadonlyRootfs, Privileged, CapAdd, CapDrop };
   run.before = observe(plan.probe, id);
   const raw = once(["--network", `container:${id}`], [plan.probe, phase]);
-  let actual;
-  try {
-    actual = JSON.parse(raw);
-  } catch {
-    throw new Error("Probe did not return JSON");
-  }
+  const actual = parseProbe(raw);
   run.failed = differences(expected, actual, plan.checks);
   run.after = observe(plan.probe, id);
-  if (uid) {
-    requireThat(
-      [...run.before.uids, ...run.after.uids].every((value) => value === uid),
-      "Runtime UID mismatch",
-    );
+  if (identity) {
+    checkIdentity(run.before, identity, "Runtime");
+    checkIdentity(run.after, identity, "Runtime");
   }
   requireThat(!run.failed.length, "Functional regression or failed check");
   requireThat(
@@ -217,35 +275,46 @@ function runDeployment(plan, run, expected, uid) {
   return actual;
 }
 
-function exercise(plan, result, reference, uid) {
+function exercise(plan, result, reference, identity, upgrade = false) {
   const volumes = [];
   const options = ["--network=none", ...plan.env.flatMap((e) => ["--env", e])];
   const observations = {};
-  try {
-    for (const path of plan.state) {
-      const volume = docker(
-        "volume",
-        "create",
-        `codex-security-${randomUUID()}`,
-      );
-      volumes.push(volume);
-      options.push("--mount", `type=volume,source=${volume},target=${path}`);
-    }
-    for (const phase of ["fresh", "replacement"]) {
-      observations[phase] = container(
-        options,
-        [result.id, ...plan.args],
-        (id) => {
-          const run = { phase, id };
-          result.deployments.push(run);
-          return runDeployment(plan, run, reference?.[phase], uid);
-        },
-      );
-    }
-    return observations;
-  } finally {
-    if (volumes.length) docker("volume", "rm", ...volumes);
-  }
+  return withCleanup(
+    () => {
+      for (const path of plan.state) {
+        const volume = docker(
+          "volume",
+          "create",
+          `codex-security-${randomUUID()}`,
+        );
+        volumes.push(volume);
+        options.push("--mount", `type=volume,source=${volume},target=${path}`);
+      }
+      for (const phase of ["fresh", "replacement"]) {
+        // Seed new volumes per candidate so one upgrade cannot affect the next.
+        const seed = upgrade && phase === "fresh";
+        const image = seed ? plan.source : result.id;
+        observations[phase] = container(
+          options,
+          [image, ...plan.args],
+          (id) => {
+            const run = { phase, id, image, upgrade };
+            result.deployments.push(run);
+            return runDeployment(
+              plan,
+              run,
+              reference?.[phase],
+              seed ? undefined : identity,
+            );
+          },
+        );
+      }
+      return observations;
+    },
+    () => {
+      if (volumes.length) remove("volume", volumes);
+    },
+  );
 }
 
 function checkVolumes(image, state) {
@@ -259,7 +328,7 @@ function describe({ Id, Size, Config }) {
   return { id: Id, bytes: Size, user: Config.User || "root", deployments: [] };
 }
 
-function validatePlan({ checks, candidates, args, env, state }) {
+function validatePlan({ source, probe, checks, candidates, args, env, state }) {
   const strings = (list) =>
     Array.isArray(list) && list.every((x) => typeof x === "string");
   requireThat(
@@ -275,6 +344,15 @@ function validatePlan({ checks, candidates, args, env, state }) {
       candidates.length <= 5,
     "Provide one to five candidates",
   );
+  for (const pair of candidates) {
+    requireThat(
+      pair &&
+        typeof pair === "object" &&
+        !Array.isArray(pair) &&
+        Object.keys(pair).every((key) => key === "app" || key === "dev"),
+      "Candidates accept only app and dev. Set shared runtime options on the plan.",
+    );
+  }
   requireThat(
     strings(args) && strings(env) && env.every((x) => /^[a-zA-Z_]\w*=/.test(x)),
     "Invalid runtime arguments or environment",
@@ -289,6 +367,21 @@ function validatePlan({ checks, candidates, args, env, state }) {
           !path.split("/").some((part) => part === "." || part === ".."),
       ),
     "Invalid volume path",
+  );
+  const images = candidates.flatMap(({ app, dev }) => [app, dev]);
+  for (const id of [source, probe, ...images]) {
+    requireThat(
+      typeof id === "string" && /^sha256:[0-9a-f]{64}$/.test(id),
+      "Expected a local image ID",
+    );
+  }
+}
+
+export function smallerPair(candidate, current) {
+  return (
+    !current ||
+    candidate.bytes < current.bytes ||
+    (candidate.bytes === current.bytes && candidate.devBytes < current.devBytes)
   );
 }
 
@@ -335,26 +428,33 @@ export function compare(input) {
       const app = inspect(pair.app);
       Object.assign(result, describe(app));
       checkVolumes(app, plan.state);
-      const uid = uidOf(app);
+      const user = identityOf(app);
       const dev = inspect(pair.dev);
       requireThat(app.Config.User === dev.Config.User, "Dev user differs");
       result.dev = dev.Id;
+      result.devBytes = dev.Size;
       const shell = once(
         ["--network=none", "--entrypoint=/bin/sh"],
         [
           dev.Id,
           "-c",
-          'while read -r key r e s f; do if [ "$key" = Uid: ]; then echo "$r $e $s $f"; exit; fi; done < /proc/self/status',
+          'while read -r key rest; do case "$key" in Uid:|Gid:) echo "$key $rest";; esac; done < /proc/self/status',
         ],
       );
-      checkShell(shell, uid);
+      // A numeric USER without a group uses the image's account database.
+      const identity = checkIdentity(fieldsOf(shell), user, "Dev shell");
       result.devShell = true;
-      exercise(plan, result, reference, uid);
+      exercise(plan, result, reference, identity);
+      if (plan.state.length && app.Id !== source.Id)
+        exercise(plan, result, reference, identity, true);
       result.savedBytes = source.Size - app.Size;
-      if (!report.selected || result.bytes < report.selected.bytes)
-        report.selected = result;
+      if (smallerPair(result, report.selected)) report.selected = result;
     } catch (error) {
       result.error = error.message;
+      if (error instanceof CleanupError) {
+        report.selected = null;
+        return report;
+      }
     }
   }
   return report;

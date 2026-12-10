@@ -58,6 +58,8 @@ test("unblinding preserves duplicate review time and empty arms regardless of de
     reviewMinutes: index + 1,
     visibleMs: 0,
   }));
+  // At a 5 ms scoring deadline the 10 ms window retains a late duplicate.
+  assert.equal(prepareReview(arms, 5).packet.length, 1);
   assert.deepEqual(adjudicate(key, decisions.reverse()), [
     {
       armId: "baseline",

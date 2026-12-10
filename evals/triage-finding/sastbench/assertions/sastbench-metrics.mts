@@ -20,6 +20,14 @@ export function afterEach(context: {
   const caseId = String(row.vars.case_id || "");
   const expectedGroundTruth = String(context.test.metadata?.ground_truth || "");
   const output = row.response?.output;
+  // Promptfoo reports thrown JavaScript assertions as ASSERT. Another
+  // assertion can fail first, so the row error alone can hide the exception.
+  const graderFailure = row.gradingResult?.componentResults?.find(
+    (component) =>
+      !component.pass &&
+      component.assertion?.type === "javascript" &&
+      component.reason.startsWith("Custom function threw error:"),
+  );
   let status = "model_error";
   let verdict: string | null = null;
   let error: string | null = null;
@@ -30,10 +38,10 @@ export function afterEach(context: {
         row.failureReason ||
         "Model returned no output",
     );
-  } else if (row.failureReason === ResultFailureReason.ERROR) {
+  } else if (graderFailure || row.failureReason === ResultFailureReason.ERROR) {
     // Promptfoo also sets row.error for ordinary assertion failures.
     status = "evaluation_error";
-    error = String(row.error || "Evaluation failed");
+    error = graderFailure?.reason ?? String(row.error || "Evaluation failed");
   } else {
     try {
       verdict = parseCaseOutcome(output, caseId).verdict;
