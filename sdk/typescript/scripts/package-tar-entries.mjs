@@ -59,7 +59,7 @@ const tar = await resolveNpmTar();
 function readNpmInventory(bytes, entries, files) {
   const pending = new Set(entries.map(({ path }) => path));
   const npmFiles = new Map();
-  let valid = true;
+  let valid = pending.size === entries.length;
   let finished = false;
   const reject = () => {
     valid = false;
