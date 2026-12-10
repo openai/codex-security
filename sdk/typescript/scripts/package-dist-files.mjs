@@ -81,6 +81,7 @@ const distModules = [
   "scanner-import",
   "armorcode-findings",
   "inspector-findings",
+  "integration-clients",
   "continuum-findings",
   "continuum-collector",
   "continuum-aws",

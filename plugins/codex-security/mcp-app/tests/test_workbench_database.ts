@@ -953,6 +953,23 @@ test("recorded additive migrations restore missing columns and configured error 
   );
 });
 
+const reviewBinding = {
+  version: 1,
+  codexVersion: "1.0.0",
+  source: {
+    repository: "/synthetic/repository",
+    revision: "revision",
+    refsDigest: "refs",
+    content: "content",
+  },
+  scope: { repositoryId: "repository", allRepositories: false },
+  model: "synthetic-model",
+  effort: "high",
+  settingsDigest: "settings",
+  promptDigest: "prompt",
+  contractDigest: "contract",
+};
+
 test("workflow and review checkpoints upgrade atomically with their preserved result data", (t) => {
   const database = memory(t, 37);
   const state = {
@@ -968,22 +985,6 @@ test("workflow and review checkpoints upgrade atomically with their preserved re
       publish: { status: "failed", error: "diagnostic\0retained tail" },
       dedupe: { status: "running", pendingWrite: { digest: "pending" } },
     },
-  };
-  const binding = {
-    version: 1,
-    codexVersion: "1.0.0",
-    source: {
-      repository: "/synthetic/repository",
-      revision: "revision",
-      refsDigest: "refs",
-      content: "content",
-    },
-    scope: { repositoryId: "repository", allRepositories: false },
-    model: "synthetic-model",
-    effort: "high",
-    settingsDigest: "settings",
-    promptDigest: "prompt",
-    contractDigest: "contract",
   };
   const workflowIds = ["workflow", "workflow\0one"];
   const reviewKeys = ["review", "review\0one"];
@@ -1017,7 +1018,7 @@ test("workflow and review checkpoints upgrade atomically with their preserved re
         id,
         key,
         JSON.stringify({
-          ...binding,
+          ...reviewBinding,
           promptDigest: `prompt-${index}-${keyIndex}`,
         }),
         JSON.stringify({ retained: `${index}-${keyIndex}` }),
@@ -1120,17 +1121,40 @@ test("a storage failure preserves its error and the original migration state", (
   );
 });
 
-test("an up-to-date database-info reader does not wait for a writer", async () => {
-  const directory = await temporary.create("workbench-reader-");
-  const first = await databaseInfo(directory);
-  const writer = new DatabaseSync(first.databasePath);
-  try {
-    writer.exec("BEGIN IMMEDIATE; UPDATE workspaces SET updated_at = 'writer'");
-    assert.deepEqual(await databaseInfo(directory), first);
-  } finally {
-    writer.exec("ROLLBACK");
-    writer.close();
+test("database info and workflow reviews read during a WAL write, and review saves retry", async (t) => {
+  const { workbenchCommand } = (await importSource(
+    "src/workbench/commands.ts",
+    { define: bundledMcpDefine("server") },
+  )) as typeof import("../src/workbench/commands.ts");
+  const stateDirectory = await temporary.create("workbench-review-");
+  const info = await databaseInfo(stateDirectory);
+  const writer = openRaw(t, info.databasePath);
+  writer.exec(`
+    BEGIN IMMEDIATE;
+    INSERT INTO finding_workflows (id, results_json, created_at, updated_at)
+    VALUES ('workflow', '{}', 'created', 'updated');
+  `);
+  // Surface contention immediately so the retry can yield to this writer.
+  const exec = DatabaseSync.prototype.exec;
+  function noWait(this: DatabaseSync, sql: string) {
+    exec.call(this, sql);
+    exec.call(this, "PRAGMA busy_timeout = 0");
   }
+  t.mock.method(DatabaseSync.prototype, "exec", noWait);
+  function request(action: string, fields = {}) {
+    const payload = { id: "workflow", key: "key", action, ...fields };
+    return workbenchCommand(
+      "finding-workflow-review",
+      JSON.stringify({ stateDirectory, payload }),
+    );
+  }
+  assert.deepEqual(await databaseInfo(stateDirectory), info);
+  assert.deepEqual(await request("get-review"), { review: null });
+  const result = { outcome: "distinct" };
+  const saving = request("save-review", { binding: reviewBinding, result });
+  queueMicrotask(() => writer.exec("COMMIT"));
+  await saving;
+  assert.deepEqual(await request("get-review"), { review: result });
 });
 
 test("retries a blocked schema upgrade after the active WAL writer commits", async () => {
