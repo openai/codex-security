@@ -14514,10 +14514,9 @@ function requireExternalProviderModel(
   if (isExternalModelProvider(provider) || isBedrockProvider(provider)) {
     const selectedModel = scanModel(config);
     if (typeof selectedModel !== "string" || !selectedModel.trim()) {
-      const selection =
-        provider === "amazon-bedrock-runtime"
-          ? `the ${provider} provider`
-          : `--provider ${provider}`;
+      const selection = PROVIDER_OPTION.safeParse(provider).success
+        ? `--provider ${provider}`
+        : `the ${provider} provider`;
       throw new CodexSecurityError(
         command === "info"
           ? `Set codex.model or the model in the selected profile to a nonempty string for provider ${provider}.`
