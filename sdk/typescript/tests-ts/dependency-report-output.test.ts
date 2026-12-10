@@ -323,6 +323,7 @@ test("synthesis cannot discard an exploitable finding or publish a rejected resu
 test("report and progress aliases are rejected before investigation", async () => {
   await using dir = await scopedTemporaryDirectory("report-progress-");
   const reportFile = join(dir.path, "output.json");
+  const options = { subject: "npm:sample", reportFile, signal, warn: () => {} };
   const alias = join(dir.path, "alias");
   await symlink(
     dir.path,
@@ -331,18 +332,9 @@ test("report and progress aliases are rejected before investigation", async () =
   );
   for (const progressEvents of [reportFile, join(alias, "output.json")]) {
     await expect(
-      withDependencyCheckOutput(
-        {
-          subject: "npm:sample",
-          reportFile,
-          progressEvents,
-          signal,
-          warn: () => {},
-        },
-        async () => {
-          throw new Error("Unexpected investigation");
-        },
-      ),
+      withDependencyCheckOutput({ ...options, progressEvents }, async () => {
+        throw new Error("Unexpected investigation");
+      }),
     ).rejects.toThrow(/different paths/u);
     expect(await readdir(dir.path)).toEqual(["alias"]);
   }
