@@ -362,6 +362,26 @@ test("temporary evidence survives a blocked persistent root and can be imported 
   });
   assert.equal(await readFile(imported.path, "utf8"), content);
 });
+test(
+  "a scan root alias with non-UTF-8 bytes cannot select another directory",
+  {
+    skip: windows || process.platform === "darwin",
+  },
+  async (t) => {
+    const { repo, root, connect } = await artifactFixture(t, sourceServer);
+    const prefix = path.join(root, "raw-");
+    const raw = Buffer.concat([Buffer.from(prefix), Buffer.from([0xff])]);
+    await mkdir(raw);
+    const alias = path.join(root, "alias");
+    await symlink(raw, alias);
+    const tools = await connect({ CODEX_SECURITY_SCAN_ROOT: alias });
+    const location = { targetPath: repo, ...retained, path: file };
+    await tools.reject(save, { ...location, content }, /UTF-8 scan root/);
+    assert.deepEqual(await readdir(raw), []);
+    await assert.rejects(stat(prefix + "\ufffd"), { code: "ENOENT" });
+  },
+);
+
 test("scan and standalone storage agree on named homes, relative settings and aliased roots", async (t) => {
   const { repo, root, connect } = await artifactFixture(t, sourceServer);
   const relative = path.join(root, "relative-settings");

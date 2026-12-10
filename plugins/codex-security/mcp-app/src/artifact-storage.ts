@@ -75,6 +75,9 @@ export async function standaloneArtifactContext(
   const name =
     basename(repoRoot).replace(/[^a-zA-Z0-9._-]+/g, "-") || "repository";
   const identity = createHash("sha256").update(repoRoot).digest("hex");
+  if (!scanRoot.isWellFormed()) {
+    throw new Error("Artifact storage requires a UTF-8 scan root.");
+  }
   const root = join(scanRoot, name, `artifacts-${identity}`);
   if (storage === "temporary") {
     // Resolve existing ancestors for stable imports without creating or requiring
