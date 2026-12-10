@@ -18,6 +18,7 @@ import {
 import { parseArgs } from "node:util";
 import { mkdir, readFile, writeFile } from "./helper-files";
 import { expandHome } from "./resolve-security-md";
+import { isWithin } from "../trusted-executable";
 import { decodePosixBytes, encodePosixPath } from "./posix-path";
 import { compareCodePoints, stringifyJson } from "./json";
 import { print, reportCommandError, ArgumentError } from "./rank-worklists";
@@ -39,14 +40,14 @@ import {
   windows,
 } from "./inventory-paths";
 import {
-  blobSamples,
+  blobPreviews,
   changedPaths,
   directoryPaths,
   encodeGitPath,
   ignoredTrackedPaths,
   runRipgrep,
 } from "./inventory-git";
-import { PREVIEW_BYTES, previewForBytes, sampleFile } from "./source-preview";
+import { PREVIEW_BYTES, renderTextPreview, sampleFile } from "./source-preview";
 import {
   writeHostedOutput,
   writeHostedScopeInventory,
@@ -69,6 +70,10 @@ export interface InventoryOptions {
   head?: string;
   mode?: string;
   excludePaths?: readonly string[];
+}
+
+function isSourceMetadata(path: string): boolean {
+  return path.split("/").some((part) => sourceMetadata.has(part));
 }
 
 function excluded(path: string, exclusions: readonly string[]): boolean {
@@ -286,7 +291,8 @@ export async function generateInventory(
   options: InventoryOptions,
   home = environmentValue("HOME"),
 ): Promise<{ count: number; output: string }> {
-  const repo = canonical(expandHome(options.repo, home));
+  const repoPath = expandHome(options.repo, home);
+  const repo = canonical(repoPath);
   if (!directory(repo)) throw new Error(`Repo path not found: ${repo}`);
   const outputPath = expandHome(options.out, home),
     inventory = command === "generate-in-scope-files";
@@ -317,9 +323,26 @@ export async function generateInventory(
   };
   if (inventory && !diff) {
     const absolute = resolveInventoryScope();
-    const requested = isAbsolute(expandHome(scope, home))
-      ? inside(repo, absolute)
-      : scope;
+    const resolvedScope = inside(repo, absolute);
+    const expanded = expandHome(scope, home);
+    const requested = isAbsolute(expanded) ? resolvedScope : scope;
+    // Only use an alias if normalizing link/.. still selects the same scope.
+    const alias =
+      isAbsolute(expanded) && isWithin(repoPath, expanded)
+        ? resolve(repo, relative(repoPath, expanded))
+        : resolve(repo, expanded);
+    const roots = [absolute];
+    if (
+      exclusions.length &&
+      alias !== absolute &&
+      isWithin(repo, alias) &&
+      sameFile(alias, absolute)
+    )
+      roots.push(alias);
+    if (isSourceMetadata(resolvedScope)) {
+      replaceInventory(output, []);
+      return { count: 0, output };
+    }
     const result = await runRipgrep(
       [
         "--files",
@@ -344,7 +367,28 @@ export async function generateInventory(
       throw new Error(
         `ripgrep ${result.signal ? `terminated by ${result.signal}` : `exited with status ${result.status}`}${result.stderr.trim() ? `: ${result.stderr.trim()}` : ""}`,
       );
-    let bytes = result.stdout;
+    // Ripgrep preserves the requested spelling. Git reports resolved paths.
+    const direct = roots.length === 1 && requested === resolvedScope;
+    function record(path: string, root: string) {
+      if (isSourceMetadata(path)) return;
+      if (exclusions.length && !direct) {
+        const suffix = relative(root, resolve(repo, path));
+        if (
+          roots.some((dir) =>
+            excluded(inside(repo, resolve(dir, suffix)), exclusions),
+          )
+        )
+          return;
+      } else if (excluded(path, exclusions)) return;
+      if (/[\r\n]/u.test(path))
+        throw new Error(
+          "Repository contains a path that cannot fit in the file inventory",
+        );
+      inventoryRows.push(encodePosixPath(path + "\n"));
+    }
+    const requestedRoot = resolve(repo, requested);
+    for (const path of decodePosixBytes(result.stdout).split("\0"))
+      if (path) record(path, requestedRoot);
     const inWorktree = [...ancestors(repo)].some((path) => {
       const marker = append(path, ".git");
       // An empty .git directory can be a sandbox placeholder.
@@ -356,24 +400,10 @@ export async function generateInventory(
       );
     });
     if (inWorktree) {
-      const paths = (await ignoredTrackedPaths(repo, requested)).filter(
-        (path) => regular(append(repo, path)),
-      );
       const prefix =
         requested === "." || requested.startsWith("./") ? "./" : "";
-      bytes = Buffer.concat([
-        bytes,
-        encodeGitPath(paths.map((path) => prefix + path + "\0").join("")),
-      ]);
-    }
-    for (const path of decodePosixBytes(bytes).split("\0").filter(Boolean)) {
-      if (excluded(path, exclusions)) continue;
-      if (path.split("/").some((part) => sourceMetadata.has(part))) continue;
-      if (/[\r\n]/u.test(path))
-        throw new Error(
-          "Repository contains a path that cannot fit in the file inventory",
-        );
-      inventoryRows.push(encodePosixPath(path + "\n"));
+      for (const path of await ignoredTrackedPaths(repo, resolvedScope))
+        if (regular(append(repo, path))) record(prefix + path, absolute);
     }
   } else if (diff) {
     if (
@@ -404,9 +434,15 @@ export async function generateInventory(
       ({ status }) => mode === "revisions" || status === "D",
     );
     const samples = new Map(refs.map((change, index) => [change.path, index]));
-    const blobs = await blobSamples(
+    const previewBytes = inventory
+      ? 0
+      : (options.previewBytes ?? PREVIEW_BYTES);
+    const blobs = await blobPreviews(
       repo,
-      refs.map(({ path, status }) => `${status === "D" ? base : head}:${path}`),
+      refs.map(({ path, status }) => ({
+        name: `${status === "D" ? base : head}:${path}`,
+        previewBytes: status === "D" ? 0 : previewBytes,
+      })),
     );
     for (const { path, status } of selectedChanges) {
       let preview = "";
@@ -416,9 +452,8 @@ export async function generateInventory(
           throw new Error(
             `Unable to read committed diff blob: ${status === "D" ? base : head}:${path}`,
           );
-        if (sample[1]) continue;
-        if (!inventory && status !== "D")
-          preview = previewForBytes(sample[0], options.previewBytes)[0];
+        if (sample.binary) continue;
+        preview = sample.preview;
       } else {
         const absolute = append(repo, path);
         if (!regular(absolute)) continue;
@@ -430,10 +465,11 @@ export async function generateInventory(
           contained = false;
         }
         if (contained) {
-          const [sample, binary] = sampleFile(absolute);
+          const [sample, binary] = sampleFile(absolute, {
+            preview: previewBytes > 0,
+          });
           if (binary) continue;
-          if (!inventory)
-            preview = previewForBytes(sample, options.previewBytes)[0];
+          preview = renderTextPreview(sample, previewBytes);
         }
       }
       if (inventory) {
@@ -460,7 +496,7 @@ export async function generateInventory(
         } catch {
           continue;
         }
-        if (name.split("/").some((part) => sourceMetadata.has(part))) continue;
+        if (isSourceMetadata(name)) continue;
         if (excluded(name, exclusions)) continue;
         rankRows.set(name, { path: name });
       }
