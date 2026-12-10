@@ -349,6 +349,32 @@ test("capture parsing preserves input positions, empty searches, and opaque cata
   );
 });
 
+test.skipIf(process.platform !== "linux")(
+  "directory and glob inputs reject capture names that alias after UTF-8 decoding",
+  async () => {
+    await using dir = await scopedTemporaryDirectory("stack-filenames-");
+    const { repo, stacksPath } = await sample(dir.path, false);
+    const folder = join(dir.path, "captures");
+    await mkdir(folder);
+    const document = await readFile(stacksPath);
+    await writeFile(join(folder, "\ufffd.json"), document);
+    const load = (input: string) =>
+      prepareStackInput({ repository: repo, input, cve });
+    const inputs = [folder, join(folder, "*.json")];
+    for (const input of inputs)
+      expect((await load(input)).stacks.captures).toHaveLength(1);
+
+    const raw = Buffer.concat([
+      Buffer.from(folder + "/"),
+      Buffer.from([0xff]),
+      Buffer.from(".json"),
+    ]);
+    await writeFile(raw, document);
+    for (const input of inputs)
+      await expect(load(input)).rejects.toThrow(/UTF-8/u);
+  },
+);
+
 test("a glob preserves identical captures from separate files in lexical order", async () => {
   await using dir = await scopedTemporaryDirectory("stack-glob-order-");
   const { repo, stacksPath } = await sample(dir.path, false);
