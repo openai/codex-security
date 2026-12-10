@@ -12,6 +12,27 @@ function cost(estimatedUsd: number) {
   };
 }
 
+test("exact decimal shares remain intact through the last attempt", () => {
+  for (const [total, slots, share] of [
+    [1, 5, 0.2],
+    [0.21, 3, 0.07],
+  ] as const) {
+    const pool = new BatchCostPool(total, slots);
+    for (let index = 0; index < slots; index++) {
+      const attempt = pool.tryReserve()!;
+      expect(attempt.maxCostUsd).toBe(share);
+      attempt.record(cost(share));
+    }
+    expect(pool.tryReserve()).toBeUndefined();
+  }
+});
+
+test("a repeating share cannot fund another attempt", () => {
+  const pool = new BatchCostPool(1, 3);
+  for (let i = 0; i < 3; i++) expect(pool.tryReserve()).toBeDefined();
+  expect(pool.tryReserve()).toBeUndefined();
+});
+
 test("a rounding remainder after an overrun cannot fund another attempt", () => {
   const pool = new BatchCostPool(1, 100);
   const first = pool.tryReserve()!;

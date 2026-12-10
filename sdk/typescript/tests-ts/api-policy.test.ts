@@ -1001,6 +1001,7 @@ describe("CodexSecurity policy API", () => {
     const observed: SecurityPolicyStage[] = [];
     const costs: number[] = [];
     const result = await f.generate({
+      maxCostUsd: 0.0024,
       onStage: (stage) => observed.push(stage),
       onCost: (cost) => costs.push(cost.estimatedUsd),
       answerQuestions: async () => "Authenticated clients only.",
@@ -1046,8 +1047,9 @@ describe("CodexSecurity policy API", () => {
     expect(f.configuration().env?.["CODEX_SECURITY_SCAN_ID"]).toBeUndefined();
     expect(result.cost?.inputTokens).toBe(300);
     expect(result.cost?.outputTokens).toBe(30);
-    expect(result.cost?.estimatedUsdRange?.min).toBeCloseTo(0.0024, 12);
-    expect(result.cost?.estimatedUsdRange?.max).toBeCloseTo(0.00435, 12);
+    expect(result.cost?.estimatedUsd).toBe(0.0024);
+    expect(result.cost?.estimatedUsdRange?.min).toBe(0.0024);
+    expect(result.cost?.estimatedUsdRange?.max).toBe(0.00435);
     expect(result.cost?.estimatedUsdRange?.context).toBe("unknown");
     expect(result.cost?.pricing?.longContextUsdPerMillionTokens?.input).toBe(
       10,

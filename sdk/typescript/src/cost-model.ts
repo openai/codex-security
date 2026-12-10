@@ -2,6 +2,7 @@ import { vertexModelPricing } from "./vertex-pricing.js";
 import { bedrockModelPricing } from "./bedrock-pricing.js";
 import { isRecord } from "./record.js";
 import { normalizeTokenUsage, type ScanTokenUsage } from "./token-usage.js";
+import { unitsToUsd, usdUnits } from "./usd.js";
 export type { ScanTokenUsage } from "./token-usage.js";
 
 export type ScanPricingContext =
@@ -262,14 +263,18 @@ export function formatScanCost(cost: Readonly<ScanCost>): string {
 }
 
 export function sumScanCostRanges(costs: readonly Readonly<ScanCost>[]) {
-  let min = 0;
-  let max: number | null = 0;
+  let min = 0n;
+  let max: bigint | null = 0n;
   for (const cost of costs) {
     const range = cost.estimatedUsdRange;
-    min += range?.min ?? cost.estimatedUsd;
-    max = max === null || range?.max == null ? null : max + range.max;
+    min += usdUnits(range?.min ?? cost.estimatedUsd);
+    max = max === null || range?.max == null ? null : max + usdUnits(range.max);
   }
-  return { context: "unknown" as const, min, max };
+  return {
+    context: "unknown" as const,
+    min: unitsToUsd(min),
+    max: max === null ? null : unitsToUsd(max),
+  };
 }
 
 export function formatScanCosts(costs: readonly Readonly<ScanCost>[]): string {
