@@ -2620,11 +2620,7 @@ async function testWorkerTerminalEvents() {
     ]);
     for (const [message, permanent, resumeThreadId] of [
       [policy, true, undefined],
-      [
-        "This content was flagged for possible cybersecurity risk. ",
-        true,
-        undefined,
-      ],
+      [policy + " ", true, undefined],
       ["Error running remote compact task: " + refusal + "\r\n", true, "prior"],
       ["Command failed: " + refusal + "\n", false, "prior"],
       ["Error running remote compact task: " + refusal, true, "prior"],
