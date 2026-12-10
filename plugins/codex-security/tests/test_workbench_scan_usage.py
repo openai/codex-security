@@ -1802,6 +1802,65 @@ def test_failed_scan_reconciles_runtime_subtotals_without_double_counting(scan) 
     assert scan.fail("--cost-json", json.dumps(corrected))["scan"]["cost"] == corrected
 
 
+def test_retry_keeps_newer_rollout_even_with_a_delayed_runtime_receipt(scan):
+    current = scan.started_at + timedelta(microseconds=1)
+    scan.write_parent_rollout([_token_event(current, 150, writes=3)])
+    corrected = scan_cost(
+        "fixture-model", input_tokens=150, cache_write=3, output_tokens=0, usd=0.012
+    )
+    scan.fail("--cost-json", json.dumps(corrected))
+    _rollout(scan.target.parent, "scan-parent", [_token_event(scan.started_at, 150, writes=12)])
+    delayed = {
+        "usage": {
+            "coverage": "complete",
+            "source": "codex_runtime",
+            "threadCount": 1,
+            "observedAt": scan.started_at.isoformat(),
+            **_counts(150, 0, 0, cache_write_input_tokens=12),
+        },
+        "cost": {**corrected, "cacheWriteInputTokens": 12, "estimatedUsd": 0.019},
+    }
+    retry = scan.fail("--cost-json", json.dumps(delayed))["scan"]
+    assert retry["usage"]["tokensUpdatedAt"] == current.isoformat()
+    assert retry["usage"]["cacheWriteInputTokens"] == 3
+    assert retry["cost"] == corrected
+
+
+def test_replayed_receipt_keeps_newer_price_for_identical_counts(scan):
+    def receipt(second, price):
+        usage = {
+            "coverage": "complete",
+            "source": "codex_runtime",
+            "threadCount": 1,
+            "observedAt": (START + timedelta(seconds=second)).isoformat(),
+            **_counts(40, 0, 5),
+        }
+        cost = scan_cost("fixture-model", input_tokens=40, output_tokens=5, usd=price)
+        return json.dumps({"usage": usage, "cost": cost})
+
+    original = receipt(1, 0.01)
+    scan.fail("--cost-json", original)
+    scan.fail("--cost-json", receipt(2, 0.009))
+    assert scan.fail("--cost-json", original)["scan"]["cost"]["estimatedUsd"] == 0.009
+
+
+def test_allowance_recency_compares_instants_across_timestamp_formats(scan_usage):
+    def receipt(observed_at, percent):
+        snapshot = {
+            "limitId": "codex",
+            "primary": {"usedPercent": percent, "windowMinutes": 60, "resetsAt": None},
+            "secondary": None,
+            "observedAt": observed_at,
+        }
+        return {"usage": {"accountRateLimits": [snapshot], "coverage": "unavailable"}}
+
+    before = receipt("2026-01-01T10:00:00Z", 10)
+    after = receipt("2026-01-01T10:00:00.500Z", 90)
+    for pair in ((before, after), (after, before)):
+        usage = scan_usage.merge_scan_usage_fields(*pair)["usage"]
+        assert usage["accountRateLimits"] == after["usage"]["accountRateLimits"]
+
+
 def test_replayed_estimate_keeps_the_price_for_the_corrected_cache_breakdown(scan) -> None:
     def receipt(second: int, cached: int, usd: float) -> str:
         usage = {

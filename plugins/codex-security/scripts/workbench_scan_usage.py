@@ -109,7 +109,9 @@ def _retain_rate_limit(limits: dict[str, dict[str, Any]], snapshot: dict[str, An
     if not snapshot or not (snapshot.get("primary") or snapshot.get("secondary")):
         return
     key = snapshot["limitId"]
-    if key not in limits or snapshot["observedAt"] >= limits[key]["observedAt"]:
+    if key not in limits or _timestamp(snapshot["observedAt"]) >= _timestamp(
+        limits[key]["observedAt"]
+    ):
         limits[key] = snapshot
 
 
@@ -122,9 +124,10 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     estimates = []
     readings = []
     for observation in observations:
-        if isinstance(observation.get("cost"), dict):
-            estimates.append(observation["cost"])
         usage = observation.get("usage")
+        if isinstance(observation.get("cost"), dict):
+            observed = _timestamp(usage.get("observedAt")) if isinstance(usage, dict) else None
+            estimates.append((observation["cost"], observed))
         if not isinstance(usage, dict):
             continue
         for snapshot in usage.get("accountRateLimits", []):
@@ -139,8 +142,22 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     if usage is not None:
         merged["usage"] = usage
     # Prefer the fullest estimate, then the one matching the retained token breakdown.
-    # Read newest first so an equally applicable price correction wins the tie.
-    cost = max(reversed(estimates), key=lambda item: _cost_quality(item, usage), default=None)
+    # Compare equally applicable receipts by observation time. Legacy price-only
+    # corrections have no timestamp, so keep their arrival order.
+    cost = None
+    cost_time = None
+    for estimate, observed in estimates:
+        if cost is not None:
+            current = _cost_quality(cost, usage)
+            candidate = _cost_quality(estimate, usage)
+            if candidate < current or (
+                candidate == current
+                and observed is not None
+                and cost_time is not None
+                and observed < cost_time
+            ):
+                continue
+        cost, cost_time = estimate, observed
     if cost is not None:
         merged["cost"] = cost
     if usage is not None and latest_coverage is not None and latest_coverage is not usage:
@@ -265,12 +282,15 @@ def _best_usage(readings: list[dict[str, Any]]) -> dict[str, Any]:
     quality = max(map(_token_quality, readings))
     tied = [item for item in reversed(readings) if _token_quality(item) == quality]
     # A fresh read of an old rollout can undo a newer token correction.
-    # Compare event times only when all contenders have them. Runtime reports
-    # can carry just the observation time, which also breaks event-time ties.
+    # Eliminate stale events before comparing observation times. Runtime
+    # readings without event timestamps still compete by observation time.
     updates = [_timestamp(item.get("tokensUpdatedAt")) for item in tied]
-    if None not in updates:
-        latest = max(updates)
-        tied = [item for item, update in zip(tied, updates, strict=True) if update == latest]
+    latest = max((update for update in updates if update is not None), default=None)
+    tied = [
+        item
+        for item, update in zip(tied, updates, strict=True)
+        if update is None or update == latest
+    ]
     return max(tied, key=_usage_quality)
 
 
