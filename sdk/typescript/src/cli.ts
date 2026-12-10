@@ -10636,21 +10636,15 @@ async function assessPatchRisk(
         `Patch risk assessment exited with status ${status}.`,
       );
     }
-    let text = report.text().trim();
-    if (text && request.observedFiles) {
-      const assessed = new Set(changedFiles);
-      const omitted = request.observedFiles.filter(
-        (file) => !assessed.has(file),
-      ).length;
-      if (omitted > 0) {
-        const note =
-          omitted === 1
-            ? "1 changed file was outside this assessment."
-            : `${omitted} changed files were outside this assessment.`;
-        text = `${note} Review those local changes separately.\n\n${text}`;
-      }
-    }
-    return { report: text };
+    const text = report.text().trim();
+    const assessed = new Set(changedFiles);
+    const omitted = request.observedFiles?.filter(
+      (file) => !assessed.has(file),
+    ).length;
+    if (!text || !omitted) return { report: text };
+    return {
+      report: `Review ${formatItemCount(omitted, "changed file")} outside this assessment separately.\n\n${text}`,
+    };
   } finally {
     await rm(root, { recursive: true, force: true });
   }
