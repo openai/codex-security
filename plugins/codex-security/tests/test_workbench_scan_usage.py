@@ -655,6 +655,37 @@ def test_reset_excludes_the_snapshot_before_scan_start(measure, order):
     assert not usage.warnings
 
 
+@pytest.mark.parametrize(
+    ("snapshot", "thread_input", "resume_at_end"),
+    [(True, 110, False), (True, 60, False), (False, 110, False), (False, 110, True)],
+)
+def test_two_resumes_keep_the_full_receipt_baseline(measure, snapshot, thread_input, resume_at_end):
+    second = _response_event(START, "scan-parent", "r2", 30, 3, turn_id="first", turn_usage=(50, 5))
+    third = _response_event(
+        START, "scan-parent", "r3", 60, 6, turn_id="first", turn_usage=(110, 11)
+    )
+    # The thread may extend the delayed snapshot or start fresh with the third receipt.
+    third["payload"]["thread_token_usage"] = _tokens(thread_input, thread_input // 10)
+    usage = measure(
+        _token_event(START - timedelta(seconds=1), 100, 10),
+        _task(START, "task_started", "first"),
+        _response_event(START, "scan-parent", "r1", 20, 2, turn_id="first"),
+        _task(START, "task_started", "first"),
+        second,
+        _task(START, "task_started", "first"),
+        second,
+        *([_token_event(START, 50, 5)] if snapshot else []),
+        third,
+        *([_task(START, "task_started", "first")] if resume_at_end else []),
+        _task(START, "task_complete", "first"),
+        _task(START, "task_started", "second"),
+        _token_event(START, thread_input + 10, thread_input // 10 + 1),
+        _task(START, "task_complete", "second"),
+    )
+    assert usage.tokens == _counts(120, 0, 12)
+    assert not usage.warnings
+
+
 def test_uncounted_snapshot_is_not_a_receipt_from_before_resume(measure):
     receipt = _response_event(START, "scan-parent", "only", 30, 3, turn_id="second")
     receipt["payload"]["thread_token_usage"] = _tokens(50, 5)

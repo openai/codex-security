@@ -971,6 +971,7 @@ def _read_rollout_usage(
     previous = _empty_token_usage()
     native_baseline = previous.copy()
     last_thread_usage = None
+    pre_scan_baseline = False
     previous_cache_writes_reported = True
     prefix_unclassified = 0
     prefix_missing_cache: set[str] = set()
@@ -979,7 +980,7 @@ def _read_rollout_usage(
     legacy_usage = _empty_token_usage()
     completed_legacy_usage = _empty_token_usage()
     response_usage: dict[str, int] | None = None
-    counted_before_resume: dict[str, int] | None = None
+    period_receipts = _empty_token_usage()
     observed_response_usage = _empty_token_usage()
     response_ids: set[str] = set()
     current_turn_id: str | None = None
@@ -1090,26 +1091,42 @@ def _read_rollout_usage(
                     _add_token_usage(completed_legacy_usage, legacy_usage)
                     if ambiguous_legacy_cache:
                         warnings.add("token_breakdown_unavailable")
-                # A turn can end before its final cumulative snapshot arrives.
-                # Carry its unique receipts forward from the turn's starting
-                # counters, including any inherited worker prefix.
+                new_turn = payload.get("turn_id") != current_turn_id
+                # If the reset snapshot never arrives, the thread total can
+                # confirm that the receipts exclude the pre-scan counters.
+                carry = None
                 if (
+                    new_turn
+                    and pre_scan_baseline
+                    and last_thread_usage is not None
+                    and period_receipts["totalTokens"] > 0
+                    and all(
+                        last_thread_usage[key] == period_receipts[key]
+                        for key in ("inputTokens", "outputTokens")
+                    )
+                ):
+                    prefix_unclassified = 0
+                    carry = period_receipts
+                elif (
                     response_usage is not None
                     and native_baseline["totalTokens"] > previous["totalTokens"]
                 ):
-                    previous = native_baseline
+                    # Include receipts newer than the snapshot and any inherited worker prefix.
+                    carry = native_baseline
+                if carry is not None:
+                    previous = carry
                     previous_cache_writes_reported = previous.get(
                         "cacheWriteInputTokensReported", True
                     )
                 native_baseline = previous.copy()
                 ambiguous_legacy_cache = False
                 legacy_usage = _empty_token_usage()
-                if payload.get("turn_id") != current_turn_id:
+                if new_turn:
+                    if period_receipts["totalTokens"]:
+                        pre_scan_baseline = False
                     last_thread_usage = None
                     observed_response_usage = _empty_token_usage()
-                    counted_before_resume = None
-                elif response_usage is not None and response_usage["totalTokens"] > 0:
-                    counted_before_resume = response_usage
+                    period_receipts = _empty_token_usage()
                 response_usage = None
                 current_turn_id = payload.get("turn_id")
                 if not isinstance(current_turn_id, str) or not current_turn_id or timestamp is None:
@@ -1221,28 +1238,32 @@ def _read_rollout_usage(
                     )
                     prefix_unclassified = 0
                     native_baseline = thread_usage.copy()
+                    pre_scan_baseline = False
+                    period_receipts = _empty_token_usage()
                 else:
-                    # A delayed snapshot can cover receipts already billed before
-                    # a resume. An empty baseline alone cannot establish that.
+                    # A delayed snapshot can span several resumes. Only restore
+                    # receipts billed before this segment if the thread extends them.
                     restore = (
                         native_baseline["totalTokens"] == 0
-                        and counted_before_resume is not None
+                        and response_usage["totalTokens"] == 0
+                        and period_receipts["totalTokens"] > 0
                         and thread_usage is not None
                         and all(
-                            counted_before_resume[key] == previous[key]
+                            period_receipts[key] == previous[key]
                             and thread_usage[key] == previous[key] + usage[key]
                             for key in ("inputTokens", "outputTokens")
                         )
                     )
                     if restore:
                         native_baseline = previous.copy()
+                    elif native_baseline["totalTokens"] == 0:
+                        period_receipts = _empty_token_usage()
                     _add_token_usage(native_baseline, usage)
                     if restore and thread_usage.get("cacheWriteInputTokensReported") is not False:
                         native_baseline["cacheWriteInputTokens"] = thread_usage[
                             "cacheWriteInputTokens"
                         ]
                         native_baseline.pop("cacheWriteInputTokensReported", None)
-                counted_before_resume = None
                 last_thread_usage = thread_usage
                 _add_token_usage(observed_response_usage, usage)
                 turn_usage = _usage_counts(payload.get("turn_token_usage"))
@@ -1260,6 +1281,8 @@ def _read_rollout_usage(
                     warnings.add("token_record_incomplete")
                 result.tokens_updated_at = max(result.tokens_updated_at or timestamp, timestamp)
                 _add_token_usage(response_usage, usage)
+                if receipt_turn_id == current_turn_id:
+                    _add_token_usage(period_receipts, usage)
                 if (
                     resume_owner
                     and receipt_turn_id == current_turn_id
@@ -1336,11 +1359,12 @@ def _read_rollout_usage(
             ):
                 delta["cacheWriteInputTokensReported"] = False
             previous = baseline
+            pre_scan_baseline = timestamp < started_at
             if past_scan_end(timestamp, current_turn_id):
                 continue
             if isinstance(current_turn_id, str):
                 measured_turns.add(current_turn_id)
-            if timestamp < started_at:
+            if pre_scan_baseline:
                 prefix_unclassified = _uncached_input(baseline)
                 prefix_missing_cache = missing_cache
                 continue
