@@ -1078,14 +1078,10 @@ test.each([
           repositoryRevision: async () => "deadbeef",
           createCodex: async (options) => {
             const worker = await workerRuntimeSettings(options.env!);
-            for (const env of [options.env, worker.environment]) {
-              expect(
-                env?.["CODEX_SECURITY_EMBEDDINGS_API_KEY"],
-              ).toBeUndefined();
-              expect(
-                env?.["Codex_Security_Embeddings_Api_Key"],
-              ).toBeUndefined();
-            }
+            const keys = Object.keys({ ...options.env, ...worker.environment });
+            expect(keys.map((key) => key.toUpperCase())).not.toContain(
+              "CODEX_SECURITY_EMBEDDINGS_API_KEY",
+            );
             const profile = worker.nativeProfile
               ? await readProviderProfile(
                   options.env!["CODEX_HOME"]!,
