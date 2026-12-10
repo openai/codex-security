@@ -124,13 +124,19 @@ export async function loadSealedContract(
     const fileDigests = new Map<string, string>();
     const payloads: Record<string, unknown> = {};
     const manifestFile = "scan-manifest.json";
-    const rawManifest = await readScanJson(
-      scanRoot,
-      manifestFile,
-      fileDigests,
-      operation,
-      options.signal,
-    );
+    async function readScanJson(filename: keyof typeof DOCUMENTS) {
+      const bytes = await readHeldFile(
+        scanRoot,
+        filename,
+        filename,
+        options.signal,
+      );
+      fileDigests.set(filename, hash("sha256", bytes));
+      const path =
+        profile === "tracking" ? filename : join(scanRoot.path, filename);
+      return parseJson(path, bytes, operation);
+    }
+    const rawManifest = await readScanJson(manifestFile);
     if (
       options.expectedManifestDigest !== undefined &&
       options.expectedManifestDigest !==
@@ -146,13 +152,7 @@ export async function loadSealedContract(
       rawManifest["scan"]["coverageRef"] !== undefined;
     for (const filename of ["findings.json", "coverage.json"] as const) {
       if (filename === "coverage.json" && !hasCoverage) continue;
-      payloads[filename] = await readScanJson(
-        scanRoot,
-        filename,
-        fileDigests,
-        operation,
-        options.signal,
-      );
+      payloads[filename] = await readScanJson(filename);
     }
     throwIfAborted(options.signal);
 
@@ -892,22 +892,6 @@ async function readHeldFile(
     file.close();
   }
   return Buffer.concat(chunks);
-}
-
-async function readScanJson(
-  root: ScanRoot,
-  relativePath: keyof typeof DOCUMENTS,
-  fileDigests: Map<string, string>,
-  operation: ContractProfile,
-  signal?: AbortSignal,
-): Promise<Record<string, unknown>> {
-  const bytes = await readHeldFile(root, relativePath, relativePath, signal);
-  fileDigests.set(relativePath, hash("sha256", bytes));
-  return parseJson(
-    root.profile === "tracking" ? relativePath : join(root.path, relativePath),
-    bytes,
-    operation,
-  );
 }
 
 async function sha256ScanFile(
