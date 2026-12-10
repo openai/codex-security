@@ -263,37 +263,31 @@ describe("semantic scan comparison", () => {
 
   test("comparisons adapt a direct xAI provider selected in the Codex home", async () => {
     const home = await temporaryDirectory();
-    const settings = selection(
-      {
-        ...provider,
-        base_url: "https://api.x.ai/v1",
-        env_key: "GATEWAY_KEY",
-      },
-      "gateway",
-    );
+    const settings = selection({
+      ...provider,
+      base_url: "https://api.x.ai/v1",
+      env_key: "GATEWAY_KEY",
+    });
     await writeFile(join(home, "config.toml"), stringify(settings));
     const model = captureModel(home);
-    const options = comparisonOptions(
-      home,
-      {},
-      {
-        GATEWAY_KEY: "synthetic-key",
-        HTTPS_PROXY: "http://127.0.0.1:1",
-      },
-    );
+    const env = {
+      GATEWAY_KEY: "synthetic-key",
+      HTTPS_PROXY: "http://127.0.0.1:1",
+    };
+    const options = comparisonOptions(home, {}, env);
     await matchScanFindings(pair, options);
     const turn = JSON.parse(await readFile(model.records[0]!, "utf8"));
     expect(parse(turn.contents)).toMatchObject({
       model_providers: {
-        gateway: {
+        [settings.model_provider]: {
           base_url: expect.stringMatching(/^http:\/\/127\.0\.0\.1:\d+\//u),
           env_key: "GATEWAY_KEY",
         },
       },
     });
     expect(overrides(turn.args)).toContain("features.incremental_tools=false");
-    expect(turn.env["GATEWAY_KEY"]).toBe("synthetic-key");
-    expect(turn.args.join(" ")).not.toContain("synthetic-key");
+    expect(turn.env["GATEWAY_KEY"]).toBe(env.GATEWAY_KEY);
+    expect(turn.args.join(" ")).not.toContain(env.GATEWAY_KEY);
     expect(existsSync(turn.profile)).toBe(false);
 
     await expect(

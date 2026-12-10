@@ -47,8 +47,8 @@ import {
   type JsonObject,
 } from "./config.js";
 import { CodexSecurityError, ConfigurationError } from "./errors.js";
-import { codexSecurityRequestContext } from "./request-metadata.js";
 import { directXaiProvider } from "./responses-compat-proxy.js";
+import { codexSecurityRequestContext } from "./request-metadata.js";
 import { resolveScanCyberAccessProgram } from "./scan-cyber-access.js";
 import {
   createProfileCodex,
