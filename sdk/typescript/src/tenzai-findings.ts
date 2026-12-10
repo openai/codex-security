@@ -4,10 +4,7 @@ import type {
   ExternalFindings,
   ExternalSourceRepository,
 } from "./external-findings.js";
-import {
-  repositoryUrlKey,
-  validateExternalEvidence,
-} from "./external-import-contract.js";
+import { validateExternalEvidence } from "./external-import-contract.js";
 import { asRecord } from "./record.js";
 import {
   array,
@@ -18,7 +15,10 @@ import {
   scannerSeverity,
   text,
 } from "./scanner-import.js";
-import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
+import {
+  declaredScannerRepositoryUrl,
+  localScannerRepository,
+} from "./scanner-repository-url.js";
 
 export const tenzaiReportFormat = "tenzai-test-findings/v1";
 
@@ -135,26 +135,20 @@ export function tenzaiSourceRepository(
   declared: string | undefined,
   references: readonly ExternalSourceRepository[],
 ): ExternalSourceRepository {
-  const url = declaredScannerRepositoryUrl(declared, "Tenzai", "local");
   if (input.report?.["format"] !== tenzaiReportFormat)
     throw new CodexSecurityError(
       "Tenzai imports require a report from the tenzai reader.",
     );
-  for (const claim of [
-    input.report["repositoryUrl"],
-    ...references.map((ref) => ref.url),
-  ]) {
-    if (
-      repositoryUrlKey(
-        declaredScannerRepositoryUrl(claim, "Tenzai", "local"),
-      ) !== repositoryUrlKey(url)
-    )
-      throw new CodexSecurityError(
-        "Tenzai repository URL does not match --source-repository-url.",
-      );
-  }
+  const { source, check } = localScannerRepository(
+    declared,
+    references,
+    "Tenzai",
+  );
+  check(input.report["repositoryUrl"]);
   const rows = input.findings.map(({ source_finding_id, evidence }) => {
     validateExternalEvidence(evidence, "local");
+    if (evidence.details?.repository?.url !== undefined)
+      check(evidence.details.repository.url);
     const data = evidence.source_data;
     const finding = record(data?.["finding"], "Tenzai retained finding");
     if (
@@ -177,5 +171,5 @@ export function tenzaiSourceRepository(
       "Duplicate source finding ID in Tenzai import.",
     );
   testScope(rows);
-  return { url };
+  return source;
 }
