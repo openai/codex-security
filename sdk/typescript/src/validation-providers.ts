@@ -1,4 +1,6 @@
+import { asRecord } from "./record.js";
 import { continuumProviderFromConfig } from "./continuum-validation-provider.js";
+import { tenzaiProviderFromConfig } from "./tenzai-validation-provider.js";
 import type {
   ValidationProvider,
   ValidationProviderConfiguration,
@@ -7,17 +9,11 @@ import type {
 /** Resolve built-ins without leaking provider-specific options into callers. */
 export function validationProviderFromConfiguration(
   configuration: ValidationProviderConfiguration,
+  tenzaiToken?: string,
 ): ValidationProvider {
   const name = configuration.provider.trim().toLowerCase();
-  if (name === "continuum") {
-    const selected = configuration["continuum"];
-    return continuumProviderFromConfig(
-      selected !== null &&
-        typeof selected === "object" &&
-        !Array.isArray(selected)
-        ? (selected as Record<string, unknown>)
-        : {},
-    );
-  }
+  const settings = asRecord(configuration[name]) ?? {};
+  if (name === "continuum") return continuumProviderFromConfig(settings);
+  if (name === "tenzai") return tenzaiProviderFromConfig(settings, tenzaiToken);
   throw new Error(`Unknown validation provider: ${configuration.provider}`);
 }

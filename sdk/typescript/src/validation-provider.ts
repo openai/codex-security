@@ -31,6 +31,8 @@ export interface ValidationItemRecord {
   scoringArtifactId?: string;
   /** True when a completed validation is still waiting for a linked issue score. */
   scoringPending?: boolean;
+  /** An explicit retry may replace this test if the service confirms the failure. */
+  restartRequired?: true;
   /** The local serializer rejected the input before any upload. */
   invalidInput?: boolean;
   disposition?: ValidationProviderAssessment["disposition"];
@@ -78,6 +80,8 @@ export interface ValidationProviderAssessment {
 }
 
 export interface ValidationProviderContext {
+  /** Authorize replacement of a failed paid test for explicitly selected findings. */
+  restartFailedOccurrences?: ReadonlySet<string>;
   repositoryPath: string;
   signal?: AbortSignal;
   /** Verify a saved scan's target before a new external submission. */
@@ -111,22 +115,31 @@ export type ValidationProviderConfiguration = {
   [provider: string]: unknown;
 };
 
-/** Failed validation runs are terminal. A missing score or transport failure can resume. */
+/** A terminal run is final unless the provider explicitly allows replacement. */
 export function retryableAssessment(
   item: ValidationProviderAssessment,
 ): boolean {
   if (item.record?.invalidInput) return false;
   return Boolean(
+    item.record?.restartRequired ||
     item.record?.scoringPending ||
     (item.unavailable && !item.record?.terminalStatus),
   );
+}
+
+/**
+ * Providers that save each accepted submission, so a repeated request polls
+ * the same external work instead of starting it again.
+ */
+export function resumableValidationProvider(name: string | undefined): boolean {
+  return name === "continuum" || name === "tenzai";
 }
 
 export function supplementalValidationStatus(
   provider: ValidationProvider | undefined,
   assessments: readonly ValidationProviderAssessment[] | undefined,
 ): "complete" | "incomplete" {
-  return provider?.name === "continuum" &&
+  return resumableValidationProvider(provider?.name) &&
     assessments?.some((item) => item.disposition === "deferred")
     ? "incomplete"
     : "complete";

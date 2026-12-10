@@ -897,6 +897,15 @@ An inconclusive assessment can return `incomplete` with exit code 0. JSON
 also includes the AWS finding ID and ARN after acceptance and the issue ID
 and ARN when found.
 
+Tenzai starts a paid test per selected finding on the authorized
+`scan.validation.tenzai.target_url` in the existing `application_id`.
+Set `TENZAI_SERVICE_ACCOUNT_TOKEN` in the host environment. For a tenant
+with multiple organizations, set `TENZAI_ORG_ID` to the application's
+organization UUID. Automatic
+validation reuses accepted tests, including blocked tests. To authorize a
+replacement paid test after resolving a blocker, name the occurrence ID
+in `validate --scan`. See [Tenzai validation](https://github.com/openai/codex-security/blob/main/docs/tenzai-validation.md).
+
 To resume, use the original scan ID, pending occurrence IDs, configuration
 and private host state. New uploads and retries without receipts require
 the original checkout and scan snapshot. With a receipt, the host can poll

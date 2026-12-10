@@ -36,8 +36,13 @@ function unavailable(): never {
   );
 }
 
+export const sameTenzaiDestination: (
+  left: Record<string, unknown>,
+  right: Record<string, unknown>,
+) => boolean = unavailable;
 export const validationProviderFromConfiguration: (
   configuration: ValidationProviderConfiguration,
+  tenzaiToken?: string,
 ) => unknown = unavailable;
 export const assessPluginFindings: (...args: unknown[]) => never = unavailable;
 // Source-only builds can read the protected cache written by the packaged SDK.

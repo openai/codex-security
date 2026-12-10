@@ -1,3 +1,4 @@
+import { takeTenzaiToken } from "../src/tenzai-host.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
@@ -16,6 +17,16 @@ import { finding as draftFinding } from "./scan-draft-fixture.ts";
 import { readJson } from "./support/json.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 import type * as Host from "../src/validation-provider.js";
+
+test("the validation host retains its credential outside the worker environment", () => {
+  const environment = {
+    TENZAI_SERVICE_ACCOUNT_TOKEN: "synthetic",
+    Tenzai_Service_Account_Token: "duplicate",
+    OPENAI_API_KEY: "model",
+  };
+  assert.equal(takeTenzaiToken(environment), "synthetic");
+  assert.deepEqual(environment, { OPENAI_API_KEY: "model" });
+});
 
 const plugin = join(import.meta.dirname, "../..");
 const runtime = join(import.meta.dirname, "../../../../sdk/typescript");
@@ -360,54 +371,84 @@ test("explicit completion retries pending assessments and preserves terminal res
 
 test("a conflicting rejoin blocks automatic upload by the original caller", async (t) => {
   const root = await validationRoot(t);
-  const enabled = {
+  const continuum = {
     ...configuration,
     continuum: { ...configuration.continuum, include_local_validation: true },
   };
+  const app = {
+    application_id: "aaaaaaaa-1111-4222-8333-444444444444",
+    target_url: "https://staging.example.test/",
+  };
+  const tenzai = { provider: "tenzai", tenzai: app };
+  const selected = (change: Partial<typeof app>) => ({
+    provider: "Tenzai",
+    tenzai: { ...app, ...change, wait_minutes: 3 },
+  });
+  const consoleConfig = {
+    provider: "tenzai",
+    tenzai: { ...app, application_id: "5C2goB0vVRsXMguFbVunOA" },
+  };
+  const cases = [
+    [consoleConfig, selected({ application_id: "5C2goB0vVRsXMguFbVunOa" })],
+    [continuum, configuration],
+    [tenzai, undefined],
+    [tenzai, selected({ target_url: "https://other.example.test/" })],
+    [
+      tenzai,
+      selected({ application_id: "bbbbbbbb-1111-4222-8333-444444444444" }),
+    ],
+  ] as const;
   const resolveProvider = t.mock.fn(() => {
     throw new Error("unexpected upload");
   });
   for (const mode of ["standard", "deep"] as const) {
-    const { scan } = await sealedScan(root, root, mode);
     const file = join(root, "project.json");
     const selection = { file, target: root, mode };
-    await bindValidationProviderConfiguration(scan.scanId, enabled, true);
-    await writeFile(
-      file,
-      JSON.stringify({ scan: { mode, validation: enabled } }),
-    );
-    assert.equal(
-      await bindValidationProviderConfiguration(
-        scan.scanId,
-        enabled,
-        false,
-        selection,
-      ),
-      undefined,
-    );
-    // A scan-ID-only recovery keeps the original grant without reading the file.
-    await rm(file);
-    assert.equal(
-      await bindValidationProviderConfiguration(scan.scanId, enabled, false),
-      undefined,
-    );
-    await writeFile(
-      file,
-      JSON.stringify({ scan: { mode, validation: configuration } }),
-    );
-    const notice = await bindValidationProviderConfiguration(
-      scan.scanId,
-      enabled,
-      false,
-      selection,
-    );
-    assert.match(String(notice), /Automatic Continuum validation is disabled/);
-    // Neither a detached original caller nor later recovery can reuse the old grant.
-    await bindValidationProviderConfiguration(scan.scanId, enabled, true);
-    const result = await validateCompletedScan(scan, resolveProvider);
-    assert.equal(result?.status, "failed");
-    assert.equal(result?.message, notice);
-    assert.deepEqual(await readCompletedValidation(scan), result);
+    const select = (validation: unknown) =>
+      writeFile(file, JSON.stringify({ scan: { mode, validation } }));
+    for (const [i, [enabled, withdrawn]] of cases.entries()) {
+      const { scan } = await sealedScan(root, root, `${mode}-${i}`);
+      const rejoin = () =>
+        bindValidationProviderConfiguration(
+          scan.scanId,
+          enabled,
+          false,
+          selection,
+        );
+      await bindValidationProviderConfiguration(scan.scanId, enabled, true);
+      await select(
+        enabled === tenzai
+          ? selected({
+              application_id: app.application_id.toUpperCase(),
+              target_url: "https://STAGING.example.test:443",
+            })
+          : enabled === consoleConfig
+            ? selected({
+                application_id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+              })
+            : enabled,
+      );
+      assert.equal(await rejoin(), undefined);
+      // A scan-ID-only recovery keeps the original grant without reading the file.
+      await rm(file);
+      assert.equal(
+        await bindValidationProviderConfiguration(scan.scanId, enabled, false),
+        undefined,
+      );
+      await select(withdrawn);
+      const notice = await rejoin();
+      assert.match(
+        String(notice),
+        /Automatic (Continuum|Tenzai) validation is disabled/,
+      );
+      // Neither a detached original caller nor later recovery can reuse the old grant.
+      await bindValidationProviderConfiguration(scan.scanId, enabled, true);
+      const result = await validateCompletedScan(scan, resolveProvider);
+      assert.equal(result?.provider, enabled.provider);
+      assert.equal(result?.status, "failed");
+      assert.equal(result?.message, notice);
+      assert.deepEqual(await readCompletedValidation(scan), result);
+    }
   }
   assert.equal(resolveProvider.mock.callCount(), 0);
 });

@@ -26,12 +26,12 @@ import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
 
 export const tenzaiReportFormat = "tenzai-test-findings/v1";
 
-const tenzaiUUID =
+export const tenzaiUUID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 const BASE62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
 // Tenzai console links encode the API UUID as 22 base62 characters.
-function testUuid(input: string): string {
+export function tenzaiId(input: string, label = "Tenzai Test ID"): string {
   const value = input.trim();
   if (tenzaiUUID.test(value)) return value.toLowerCase();
   if (/^[0-9A-Za-z]{22}$/u.test(value)) {
@@ -50,7 +50,7 @@ function testUuid(input: string): string {
     }
   }
   throw new CodexSecurityError(
-    "Tenzai Test ID must be a UUID or the 22-character ID in the Tenzai console link.",
+    `${label} must be a UUID or the 22-character ID in the Tenzai console link.`,
   );
 }
 
@@ -63,7 +63,7 @@ export interface TenzaiCollectionOptions {
   signal?: AbortSignal;
 }
 
-function sameTenzaiId(a: unknown, b: unknown) {
+export function sameTenzaiId(a: unknown, b: unknown) {
   return (
     typeof a === "string" &&
     typeof b === "string" &&
@@ -71,7 +71,7 @@ function sameTenzaiId(a: unknown, b: unknown) {
   );
 }
 
-function testScope(
+export function testScope(
   rows: Iterable<Record<string, unknown>>,
   testId: string | null = null,
   appId: string | null = null,
@@ -115,7 +115,7 @@ export async function collectTenzaiFindings(
     options.signal,
     JSON.parse,
   );
-  const testId = testUuid(options.testId);
+  const testId = tenzaiId(options.testId);
   const wanted = options.findingIds?.slice();
   const get = async (path: string) => {
     const url = new URL(`/v1/tests/${testId}${path}`, origin);

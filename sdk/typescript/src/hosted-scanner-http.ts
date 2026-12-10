@@ -181,15 +181,26 @@ function retryAfterMs(response: Response): number | undefined {
 // Bound only the remote diagnostic; successful vendor findings use the normal parser.
 const HTTP_ERROR_DETAIL_BYTES = 64 * 1024;
 
+export class ScannerHttpError extends CodexSecurityError {
+  constructor(
+    readonly status: number,
+    message: string,
+    options?: ErrorOptions,
+  ) {
+    super(message, options);
+  }
+}
+
 async function scannerHttpError(
+  method: "GET" | "POST",
   url: URL,
   response: Response,
   signal?: AbortSignal,
 ) {
   const retry = response.headers.get("retry-after");
-  const status = `GET ${url.origin}${url.pathname} failed (HTTP ${response.status})${retry ? `; Retry-After: ${retry}` : ""}`;
+  const status = `${method} ${url.origin}${url.pathname} failed (HTTP ${response.status})${retry ? `; Retry-After: ${retry}` : ""}`;
   const reader = response.body?.getReader();
-  if (!reader) return new CodexSecurityError(`${status}.`);
+  if (!reader) return new ScannerHttpError(response.status, `${status}.`);
   const decoder = new TextDecoder();
   let remaining = HTTP_ERROR_DETAIL_BYTES;
   let detail = "";
@@ -210,16 +221,21 @@ async function scannerHttpError(
       }
     }
   } catch (cause) {
-    signal?.throwIfAborted();
+    // Preserve a rejected POST status even when cancellation interrupts its diagnostics.
+    if (method === "GET") signal?.throwIfAborted();
     const received = detail ? `: ${detail}` : "";
-    return new CodexSecurityError(
+    return new ScannerHttpError(
+      response.status,
       `${status}${received}\nReading the error response failed: ${errorMessage(cause)}`,
       { cause },
     );
   } finally {
     reader.releaseLock();
   }
-  return new CodexSecurityError(`${status}${detail ? `: ${detail}` : "."}`);
+  return new ScannerHttpError(
+    response.status,
+    `${status}${detail ? `: ${detail}` : "."}`,
+  );
 }
 
 export function hostedScannerHttp(
@@ -234,34 +250,40 @@ export function hostedScannerHttp(
       : (callerSignal ?? transportSignal);
   signal?.throwIfAborted();
   const request = dependencies.fetch?.bind(dependencies) ?? fetch;
-  async function getJson(url: URL, authorization: string): Promise<unknown> {
+  async function requestText(url: URL, authorization: string, body?: object) {
     signal?.throwIfAborted();
     if (/[\0\r\n]/u.test(authorization))
       throw new Error("Scanner API token cannot contain a NUL or line break.");
-    const get = () =>
+    const method = body === undefined ? "GET" : "POST";
+    const attempt = () =>
       request(new URL(url), {
-        method: "GET",
+        method,
         headers: {
           accept: "application/vnd.api+json, application/json",
           authorization,
+          ...(body && { "content-type": "application/json" }),
         },
+        ...(body && { body: JSON.stringify(body) }),
         redirect: "error",
         signal,
       });
-    let response = await get();
-    const delay = retryAfterMs(response);
+    let response = await attempt();
+    // A POST can start a paid test. Only replay reads.
+    const delay = method === "GET" ? retryAfterMs(response) : undefined;
     if (delay !== undefined) {
       void response.body?.cancel().catch(() => undefined);
       if (delay > 0) await waitForRetry(delay, signal);
       signal?.throwIfAborted();
-      response = await get();
+      response = await attempt();
     }
-    if (!response.ok) throw await scannerHttpError(url, response, signal);
-    return parse(
-      new TextDecoder("utf-8", { fatal: true }).decode(
-        await response.arrayBuffer(),
-      ),
+    if (!response.ok)
+      throw await scannerHttpError(method, url, response, signal);
+    return new TextDecoder("utf-8", { fatal: true }).decode(
+      await response.arrayBuffer(),
     );
   }
-  return { signal, getJson };
+  async function getJson(url: URL, authorization: string): Promise<unknown> {
+    return parse(await requestText(url, authorization));
+  }
+  return { signal, getJson, requestText };
 }

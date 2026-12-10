@@ -1,3 +1,4 @@
+import { withoutTenzaiToken } from "../tenzai-environment.js";
 import { spawn } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
@@ -309,7 +310,7 @@ export class CodexReviewRunner {
         {
           // Keep host-side auth helpers outside the source checkout.
           cwd: directory,
-          env: environment,
+          env: withoutTenzaiToken(environment),
           stdio: ["pipe", "pipe", "pipe"],
           windowsHide: true,
           signal: this.signal,
