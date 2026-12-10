@@ -6880,10 +6880,18 @@ export async function main(
             ...(options.recover
               ? {
                   recoverScan: async (scanDir, prompts) => {
-                    const history = await dependencies.runWorkbench(
+                    const readHistory = (args: string[]) =>
+                      dependencies.runWorkbench(
+                        args,
+                        undefined,
+                        controller.signal,
+                        options.python,
+                        undefined,
+                        undefined,
+                        options.pluginPath,
+                      );
+                    const history = await readHistory(
                       workbenchArgs("list-scans", { scanRoot: scanDir }),
-                      undefined,
-                      controller.signal,
                     );
                     const scan = (history["scans"] as SavedScan[]).find(
                       (scan) => resolve(scan.scanDir) === scanDir,
@@ -6892,7 +6900,7 @@ export async function main(
                     const status = (scan["progress"] as JsonObject)["status"];
                     if (status === "complete") {
                       const contract = await loadContract(scanDir, {
-                        pluginRoot: await bundledPluginRoot(),
+                        pluginRoot: await prompts.resumePluginRoot(),
                         expectedScanId: scan.scanId,
                         signal: controller.signal,
                       });
@@ -6909,13 +6917,11 @@ export async function main(
                     }
                     if (status !== "running" || scan["mode"] !== "deep")
                       return undefined;
-                    const saved = await dependencies.runWorkbench(
+                    const saved = await readHistory(
                       workbenchArgs("get-cli-scan-resume", {
                         scanId: scan.scanId,
                         allowUnavailable: true,
                       }),
-                      undefined,
-                      controller.signal,
                     );
                     if (typeof saved["unavailable"] === "string") {
                       errorOutput.write(

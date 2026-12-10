@@ -1870,6 +1870,10 @@ attempt. A failed attempt still counts as `failed` if its retry cannot start.
 Recovery reports never-started rows as `unstarted` within `skipped`. Run again
 without `--recover` to include them.
 
+Recovery uses the campaign’s `--python` and `--plugin-path` selections when
+looking up saved scans and retrieving Deep Scan sessions. The selected plugin
+also validates sealed scans whose receipts have yet to be recorded.
+
 Recovery requires a matching campaign manifest. It skips completed results
 (including saved results with legacy coverage notes) and repositories never started. For each latest
 failed or interrupted attempt:
