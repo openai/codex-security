@@ -17,6 +17,7 @@ import {
   scanCodexHome,
   scanHelperEnvironment,
   definedEnvironment,
+  withoutCodexHome,
   type CodexSecuritySurface,
   type ScanAuthMode,
 } from "./api.js";
@@ -47,12 +48,17 @@ import {
   type JsonObject,
 } from "./config.js";
 import { CodexSecurityError, ConfigurationError } from "./errors.js";
+import { directXaiProvider } from "./responses-compat-proxy.js";
 import { codexSecurityRequestContext } from "./request-metadata.js";
-import { resolveScanCyberAccessProgram } from "./scan-cyber-access.js";
+import {
+  resolveScanCyberAccessProgram,
+  scanRoutingFeatures,
+} from "./scan-cyber-access.js";
 import {
   createProfileCodex,
   createProviderProfile,
   preflightReadOnlyProfileCodex,
+  type ProviderProfile,
   providerPreflightCommand,
   workspacePolicyConfig,
 } from "./provider-profile.js";
@@ -65,10 +71,13 @@ import {
   type ComparisonFinding as Finding,
 } from "./finding-catalogue.js";
 import {
+  canonicalConfigPath,
   codexSecurityCredentialHome,
+  codexSecurityStateDirectory,
   environmentWithGit,
   executablePathForSpawn,
   prepareCodexSecurityCredentialHome,
+  requireOutputOutsideRepository,
   resolveCodexCommand,
   runCodexCommand,
   type CodexCommand,
@@ -103,6 +112,8 @@ interface SavedComparisonContext {
 }
 
 export interface ScanMatchingBatch {
+  supportsBatchSave?: boolean;
+  saveIfMissing?: boolean;
   afterScanId: string;
   afterFindings?: readonly Finding[];
   beforeScans: ({
@@ -152,7 +163,13 @@ export function resolveMatchingBatch(
     ...(ids.length ? { crossModeOccurrenceIds: ids } : {}),
     ...(knownFindingGroups === undefined ? {} : { knownFindingGroups }),
   };
-  return { beforeScans, afterScanId, input };
+  return {
+    beforeScans,
+    afterScanId,
+    input,
+    supportsBatchSave: batch.supportsBatchSave,
+    saveIfMissing: batch.saveIfMissing,
+  };
 }
 
 export interface ScanComparisonProgress {
@@ -204,7 +221,7 @@ export interface ReadOnlyCodexOptions {
   cyberAccessProgram?: CyberAccessProgram;
   config?: CodexSecurityConfig;
   /** @internal Private native profile owned by the calling scan. */
-  nativeProfile?: { name: string; path: string };
+  nativeProfile?: Omit<ProviderProfile, "cleanup">;
   /** @internal */
   codex?: ReadOnlyCodex;
   environment?: NodeJS.ProcessEnv;
@@ -576,17 +593,24 @@ export async function withReadOnlyCodex<T>(
     });
   if (options.codex !== undefined) return useClient(options.codex);
   const { componentRepository } = options;
+  let componentRoot: string | undefined;
   if (componentRepository !== undefined) {
-    const root =
+    componentRoot =
       (await gitMarkerRoot(componentRepository, options.signal, "outermost")) ??
       componentRepository;
-    const git = await inspectTrustedExecutable("git", source, root);
+    const git = await inspectTrustedExecutable("git", source, componentRoot);
     source = environmentWithGit(source, git);
   }
   const homeConfig = await readCodexHomeConfig(source, options.signal);
   const homeExecutionConfig = resolveCodexProfile(homeConfig);
   normalizeLegacyWindowsSandboxOverride(homeExecutionConfig);
-  const { resolved, structured: sdkConfig } = splitCodexConfig(config);
+  // Component helpers use the scan's provider, even if the user's default
+  // Codex provider differs. Standalone comparisons inherit the home selection.
+  const { resolved, structured: sdkConfig } = splitCodexConfig(
+    componentRepository === undefined
+      ? config
+      : { model_provider: "openai", ...config },
+  );
   const providerConfig = resolveCommandAuthConfig(
     deepMerge(structuredClone(homeExecutionConfig), resolved),
     configuredCodexHome(source),
@@ -626,17 +650,20 @@ export async function withReadOnlyCodex<T>(
   );
   delete sdkConfig["responses_api_metadata"];
   delete sdkConfig["default_permissions"];
-  const providerSettings = commandAuth ? providerConfig : resolved;
+  const providerSettings =
+    commandAuth || directXaiProvider(providerConfig) !== undefined
+      ? providerConfig
+      : resolved;
   validateScanCyberAccessProgram(modelProvider, options.cyberAccessProgram);
   const effectiveFeatures = scanCyberAccessConfig(
     providerConfig,
     options.cyberAccessProgram,
-  )["features"] as JsonObject | undefined;
+  )["features"];
   const nativeKey =
     !commandAuth && !isExternalModelProvider(modelProvider)
       ? providerEnvKey
       : undefined;
-  const environment = await comparisonEnvironment(
+  let environment = await comparisonEnvironment(
     source,
     accountStatus,
     options.signal,
@@ -645,19 +672,40 @@ export async function withReadOnlyCodex<T>(
     nativeKey,
     options.auth,
   );
+  // The SDK forwards its apiKey option as CODEX_API_KEY for Codex exec.
+  const apiKey =
+    nativeKey !== undefined
+      ? undefined
+      : environmentEntry(environment, "OPENAI_API_KEY")?.trim() ||
+        environmentEntry(environment, "CODEX_API_KEY")?.trim() ||
+        undefined;
+  const openAI = (modelProvider ?? "openai") === "openai";
+  const projectKey = openAI ? apiKey : undefined;
+  if (componentRoot !== undefined && projectKey) {
+    // Workspace policy belongs to the same dedicated home as the scan, even
+    // on the first run. Only model requests use the project key.
+    const state = codexSecurityStateDirectory(environment);
+    requireOutputOutsideRepository(
+      componentRoot,
+      await canonicalConfigPath(state),
+      "state",
+    );
+    const home = await prepareCodexSecurityCredentialHome(environment, (path) =>
+      requireOutputOutsideRepository(componentRoot, path, "runtime"),
+    );
+    environment = {
+      ...withoutCodexHome(environment),
+      CODEX_HOME: home,
+      CODEX_SECURITY_STATE_DIR: state,
+    };
+  }
   const command = resolveCodexCommand(environment);
   const configOverrides: string[] = [requestContext.configOverride];
   const codexOptions = {
     configOverrides,
     codexPathOverride: executablePathForSpawn(command.command),
     env: environment,
-    // The SDK forwards its apiKey option as CODEX_API_KEY for Codex exec.
-    apiKey:
-      nativeKey !== undefined
-        ? undefined
-        : environmentEntry(environment, "OPENAI_API_KEY")?.trim() ||
-          environmentEntry(environment, "CODEX_API_KEY")?.trim() ||
-          undefined,
+    apiKey,
     config: {
       ...sdkConfig,
       windows,
@@ -670,10 +718,7 @@ export async function withReadOnlyCodex<T>(
       allow_login_shell: false,
       project_doc_max_bytes: 0,
       features: {
-        cli_daybreak: effectiveFeatures?.["cli_daybreak"],
-        api_key_cyber_access_programs:
-          effectiveFeatures?.["api_key_cyber_access_programs"],
-        api_key_model_discovery: effectiveFeatures?.["api_key_model_discovery"],
+        ...scanRoutingFeatures(effectiveFeatures),
         apps: false,
         code_mode: false,
         code_mode_only: false,
@@ -691,8 +736,6 @@ export async function withReadOnlyCodex<T>(
       },
     } as NonNullable<CodexOptions["config"]>,
   } satisfies CodexOptions;
-  const openAI = (modelProvider ?? "openai") === "openai";
-  const projectKey = openAI ? codexOptions.apiKey : undefined;
   codexOptions.config = workspacePolicyConfig(
     codexOptions.config,
     projectKey,
@@ -706,12 +749,14 @@ export async function withReadOnlyCodex<T>(
       ? await createProviderProfile(
           configuredCodexHome(environment),
           providerSettings,
+          { environment },
         )
       : undefined;
   const profile = options.nativeProfile ?? ownProfile;
   try {
     let requestedPermissionProfile: string | undefined;
     if (profile !== undefined) {
+      configOverrides.push(...(profile.configOverrides ?? []));
       delete threadOptions.sandboxMode;
       const permissions = await preflightReadOnlyProfileCodex(
         {
@@ -750,6 +795,11 @@ export async function withReadOnlyCodex<T>(
         ...environment,
       };
     }
+    if (profile?.environment)
+      codexOptions.env = {
+        ...(codexOptions.env ?? environment),
+        ...profile.environment,
+      };
     if (
       turnOptions.cyberAccessProgram === undefined &&
       openAI &&
@@ -1036,21 +1086,37 @@ export function comparisonsForScans(
 }
 
 export async function saveMatchingBatch(
-  { beforeScans, afterScanId }: ReturnType<typeof resolveMatchingBatch>,
+  {
+    beforeScans,
+    afterScanId,
+    supportsBatchSave,
+    saveIfMissing,
+  }: ReturnType<typeof resolveMatchingBatch>,
   comparison: ScanComparisonResult,
   options: Pick<CompletedScanMatchingOptions, "workbench" | "signal">,
 ) {
   const projections = comparisonsForScans(comparison, beforeScans);
-  for (const [index, { scanId }] of beforeScans.entries()) {
+  async function save(scanId: string, payload: unknown) {
     options.signal?.throwIfAborted();
     await options.workbench(
       workbenchArgs("save-scan-comparison", {
         beforeScanId: scanId,
         afterScanId,
         matchesJsonStdin: true,
+        saveIfMissing,
       }),
-      JSON.stringify(projections[index]!),
+      JSON.stringify(payload),
     );
+  }
+  if (supportsBatchSave && beforeScans.length > 1) {
+    await save(beforeScans[0]!.scanId, {
+      comparisons: Object.fromEntries(
+        beforeScans.map(({ scanId }, index) => [scanId, projections[index]!]),
+      ),
+    });
+  } else {
+    for (const [index, { scanId }] of beforeScans.entries())
+      await save(scanId, projections[index]!);
   }
   return projections;
 }
@@ -1313,13 +1379,10 @@ export async function comparisonEnvironment(
   if (existsSync(credentialHome)) {
     const canonicalCredentialHome = await prepareCredentialHome(source);
     signal?.throwIfAborted();
-    const storedEnvironment = withoutOpenAiApiKeys(environment);
-    for (const key of Object.keys(storedEnvironment)) {
-      if (key.toUpperCase() === "CODEX_HOME") {
-        delete storedEnvironment[key];
-      }
-    }
-    storedEnvironment["CODEX_HOME"] = canonicalCredentialHome;
+    const storedEnvironment = {
+      ...withoutCodexHome(withoutOpenAiApiKeys(environment)),
+      CODEX_HOME: canonicalCredentialHome,
+    };
     const status = await nativeAccountStatus(
       await providerPreflightCommand(resolveCodexCommand(source), config ?? {}),
       storedEnvironment,

@@ -8,7 +8,7 @@ import {
   unlink,
   writeFile,
 } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join, resolve, sep } from "node:path";
 import { homedir } from "node:os";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { runCommand } from "./support/shell.js";
@@ -134,6 +134,14 @@ describe("integration command dispatch", () => {
     ["bash", "codex-security scan --mode d --mcp --format=invalid", 3, "deep"],
     ["bash", "cs scan --mode", 3, "standard\vdeep"],
     ["bash", "cs exploitability check --format ht", undefined, "html"],
+    ["zsh", "cs info --format=ya --help", 2, "--format=yaml"],
+    ["bash", "cs info --format=ya", undefined, "--format=yaml"],
+    ["bash", "cs scan --mode =", 3, "standard\vdeep"],
+    ["bash", "cs info --format = ya", 4, "yaml"],
+    ["bash", "cs --unknown = sk", 3, ""],
+    ["nushell", "cs --unknown=sk", undefined, "[]"],
+    ["fish", "cs skills add --scope=pro", undefined, "--scope=project"],
+    ["nushell", "cs info --format=js", undefined, '"value":"--format=json"'],
     ["fish", "cs scans sh", undefined, "show\t"],
     ["nushell", "cs sk", undefined, '"value":"skills"'],
   ] as const)(
@@ -148,7 +156,8 @@ describe("integration command dispatch", () => {
       });
       const result = await run("--", ...words.split(" "));
       expect(result.status).toBe(0);
-      expect(result.stdout).toContain(candidate);
+      if (shell === "bash") expect(result.stdout).toBe(candidate);
+      else expect(result.stdout).toContain(candidate);
       expect(result.stderr).toBe("");
       expect(await readdir(home)).toEqual([]);
       expect(await readdir(project)).toEqual([]);
@@ -290,8 +299,9 @@ describe("integration command dispatch", () => {
     const home = homedir();
     const { expectCliExit } = await import("./support/cli-expect.js");
     const executable = String.raw`C:\Program Files\tool's "server".exe`;
-    const existingExecutable = join(temp.path, "server with spaces");
-    await writeFile(existingExecutable, "", { mode: 0o700 });
+    const filename = "server with spaces.exe";
+    await mkdir("server");
+    await writeFile(filename, "", { mode: 0o700 });
     const args = ["--mcp", "", "two words", "--json", "one=two"];
     const httpUrl = "HTTP://mcp.example.invalid/MCP?mode=ReadOnly";
     const nonAsciiScheme = "httpſ://mcp.example.invalid";
@@ -317,9 +327,16 @@ describe("integration command dispatch", () => {
           args: [String.raw`C:\tools\server.js`, "--label=two words", "--mcp"],
         },
       ],
+      ...[
+        resolve(filename),
+        "." + sep + filename,
+        join("..", basename(process.cwd()), filename),
+      ].map(
+        (command) => [[`--command=${command}`], { command, args: [] }] as const,
+      ),
       [
-        [`--command=${existingExecutable}`],
-        { command: existingExecutable, args: [] },
+        [`--command=.\\"${filename}" --mcp`],
+        { command: `.\\${filename}`, args: ["--mcp"] },
       ],
       [
         ['--command=/usr/bin/node "server entry.js" --mcp'],

@@ -54572,6 +54572,8 @@ async function gitResult(repository, args, acceptedExitCodes = [0]) {
     "-c",
     "core.untrackedCache=false",
     "-c",
+    "core.warnAmbiguousRefs=true",
+    "-c",
     "credential.helper=",
     "-c",
     "core.askPass=/bin/false",
@@ -54585,7 +54587,10 @@ async function git(repository, args) {
   return (await gitResult(repository, args)).stdout;
 }
 async function commit(repository, value) {
-  const sha = (await git(repository, ["rev-parse", "--verify", "--end-of-options", `${value}^{commit}`])).trim();
+  const result = await gitResult(repository, ["rev-parse", "--verify", "--end-of-options", `${value}^{commit}`]);
+  if (/\bis ambiguous\b/.test(result.stderr))
+    throw new Error("Git revision is ambiguous. Use a full ref name or commit ID.");
+  const sha = result.stdout.trim();
   if (!SHA.test(sha)) throw new Error("Git revision did not resolve to a commit ID.");
   return sha;
 }
@@ -54778,8 +54783,17 @@ async function regularFile(path6) {
   if (!info2.isFile()) throw new Error("Runtime prerequisite must be a regular file.");
   return target;
 }
-function captureRunnerPath(value = process.env.PATH ?? "/usr/bin:/bin", cwd = process.cwd()) {
-  return value.split(import_node_path4.delimiter).map((entry) => (0, import_node_path4.resolve)(cwd, entry)).join(import_node_path4.delimiter);
+function captureRunnerPath(value = process.env.PATH ?? "/usr/bin:/bin", cwd = process.cwd(), repository) {
+  const directories = value.split(import_node_path4.delimiter).map((entry) => (0, import_node_path4.resolve)(cwd, entry));
+  if (!repository) return directories.join(import_node_path4.delimiter);
+  const prefix2 = (0, import_node_path4.join)(repository, import_node_path4.sep);
+  const inCheckout = (path6) => path6 === repository || path6.startsWith(prefix2);
+  const runner = directories.filter((directory) => {
+    if (inCheckout(directory)) return false;
+    return ![directory, (0, import_node_path4.join)(directory, "npm"), (0, import_node_path4.join)(directory, "python3")].some((path6) => import_node_fs.default.existsSync(path6) && inCheckout(import_node_fs.default.realpathSync.native(path6)));
+  });
+  if (!runner.length) throw new Error("Runner PATH must include tools outside the repository.");
+  return runner.join(import_node_path4.delimiter);
 }
 async function resolveTool(name, runnerPath = captureRunnerPath()) {
   for (const directory of runnerPath.split(import_node_path4.delimiter)) {
@@ -54885,7 +54899,7 @@ async function setupRuntime(options) {
   if (process.platform !== "linux" || process.arch !== "x64") throw new Error("Codex Security Action currently supports Linux x64 runners only.");
   if (Number(process.versions.node.split(".")[0]) !== 24) throw new Error("Codex Security Action requires the Node 24 GitHub Actions runtime.");
   if (!(0, import_node_path4.isAbsolute)(options.actionRoot) || !(0, import_node_path4.isAbsolute)(options.tempRoot)) throw new Error("Action and temporary roots must be absolute.");
-  const runnerPath = captureRunnerPath();
+  const runnerPath = captureRunnerPath(process.env.PATH, process.cwd(), options.repository);
   const runnerTrackingId = process.env.RUNNER_TRACKING_ID;
   const runnerLibraryPath = process.env.LD_LIBRARY_PATH;
   const tempRoot = await (0, import_promises3.realpath)(options.tempRoot);
@@ -54957,7 +54971,24 @@ function isRecord(value) {
 function safeSourcePath(value) {
   return typeof value === "string" && value.length > 0 && !/[\\\x00-\x1f\x7f]/u.test(value) && !value.startsWith("/") && !/^(?:[a-z]:|[a-z][a-z0-9+.-]*:\/\/)/iu.test(value) && value.split("/").every((part) => part !== "..");
 }
-function assertSafeSarif(value) {
+function memberCount(source) {
+  let count = 0;
+  let quoted = false;
+  for (let i = 0; i < source.length; i++) {
+    if (quoted && source[i] === "\\") i++;
+    else if (source[i] === '"') quoted = !quoted;
+    else if (!quoted && source[i] === ":") count++;
+  }
+  return count;
+}
+function isSarifReport(value) {
+  return isRecord(value) && value.version === "2.1.0" && Array.isArray(value.runs) && value.runs.length > 0 && value.runs.every((run) => isRecord(run) && isRecord(run.tool) && isRecord(run.tool.driver) && typeof run.tool.driver.name === "string" && run.tool.driver.name.length > 0);
+}
+function parseSarif(bytes) {
+  const source = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  const value = JSON.parse(source);
+  if (!isSarifReport(value)) throw new Error("Invalid SARIF report.");
+  let members = 0;
   const pending = [value];
   while (pending.length) {
     const item = pending.pop();
@@ -54965,6 +54996,7 @@ function assertSafeSarif(value) {
       for (const child of item) pending.push(child);
     } else if (isRecord(item)) {
       for (const [key, child] of Object.entries(item)) {
+        members++;
         if (key === "externalPropertyFileReferences" || key === "originalUriBaseIds")
           throw new Error("External SARIF references are unsupported.");
         if (key === "artifactLocation") {
@@ -54974,6 +55006,8 @@ function assertSafeSarif(value) {
       }
     }
   }
+  if (members !== memberCount(source)) throw new Error("Duplicate SARIF object member.");
+  return value;
 }
 
 // src/results.ts
@@ -55026,14 +55060,12 @@ async function processReportFile(root, name, adapt) {
 async function readReportFile(root, name) {
   return processReportFile(root, name);
 }
-async function prepareSarif(root) {
+async function prepareSarif(root, scanId) {
   await processReportFile(root, "exports/results.sarif", (bytes) => {
-    const sarif = JSON.parse(bytes.toString("utf8"));
-    assertSafeSarif(sarif);
-    if (!isRecord(sarif) || !Array.isArray(sarif.runs)) return;
+    const sarif = parseSarif(bytes);
     let changed = false;
     for (const run of sarif.runs) {
-      if (!isRecord(run) || run.automationDetails === void 0) continue;
+      if (run.automationDetails === void 0) continue;
       const details = run.automationDetails;
       if (isRecord(details) && typeof details.id === "string") {
         const properties = isRecord(run.properties) ? run.properties : {};
@@ -55042,6 +55074,11 @@ async function prepareSarif(root) {
       }
       delete run.automationDetails;
       changed = true;
+    }
+    for (const run of sarif.runs) {
+      if (!isRecord(run) || !isRecord(run.properties)) continue;
+      const id = run.properties.codexSecurityScanId;
+      if (id !== void 0 && id !== scanId) throw new Error("SARIF scan ID does not match the manifest.");
     }
     if (changed) return Buffer.from(JSON.stringify(sarif));
   });
@@ -55073,10 +55110,14 @@ async function analyzeResults(options) {
     result.errors.push("CLI report directory does not match the private output directory.");
     return result;
   }
-  const target = value.manifest.scan.target;
-  const revision = target.kind === "git_diff" ? target.headRevision : target.kind === "git_revision" ? target.revision : void 0;
-  if (revision !== options.scannedSha) {
-    result.errors.push("CLI scan revision does not match the requested checkout commit.");
+  const { id, status, target } = value.manifest.scan;
+  if (typeof id !== "string" || !id || value.findings.scanId !== id || value.coverage && value.coverage.scanId !== id) {
+    result.errors.push("CLI scan reports do not identify the same scan.");
+    return result;
+  }
+  const matches = options.diffBase === void 0 ? target.kind === "git_revision" && target.revision === options.scannedSha : target.kind === "git_diff" && target.baseRevision === options.diffBase && target.headRevision === options.scannedSha;
+  if (!matches) {
+    result.errors.push("CLI scan revision does not match the requested checkout commit or diff range.");
     return result;
   }
   try {
@@ -55097,14 +55138,26 @@ async function analyzeResults(options) {
     result.errors.push(error2.message);
     return result;
   }
+  const deferredCount = value.review?.deferredCount ?? value.manifest.scan.review?.deferredCount;
+  if (Number.isSafeInteger(deferredCount) && deferredCount >= 0) result.deferredCount = deferredCount;
+  else if (Array.isArray(value.coverage?.deferred)) result.deferredCount = value.coverage.deferred.length;
   const limitations = value.manifest.scan.scope?.limitations;
   if (Array.isArray(limitations)) result.scopeLimitations = limitations.filter((item) => typeof item === "string");
   result.counts = { critical: 0, high: 0, medium: 0, low: 0, informational: 0 };
   for (const finding of result.findings) result.counts[finding.severity] += 1;
   const usage = value.turn?.usage;
-  result.usage = usage == null ? void 0 : { ...usage, cached_input_tokens: usage.cached_input_tokens ?? 0 };
-  result.estimatedCost = value.cost?.estimatedUsd;
-  result.estimatedCostRange = value.cost?.estimatedUsdRange;
+  if (usage != null) {
+    const { input_tokens, cached_input_tokens, output_tokens } = usage;
+    if ([input_tokens, cached_input_tokens, output_tokens].every((count) => Number.isSafeInteger(count) && count >= 0) && cached_input_tokens <= input_tokens) {
+      result.usage = { input_tokens, cached_input_tokens, output_tokens };
+    }
+  }
+  const estimate = value.cost?.estimatedUsd;
+  const range2 = value.cost?.estimatedUsdRange;
+  if (Number.isFinite(estimate) && estimate >= 0) result.estimatedCost = estimate;
+  if (Number.isFinite(range2?.min) && range2.min >= 0 && (range2.max === null || Number.isFinite(range2.max) && range2.max >= range2.min))
+    result.estimatedCostRange = range2;
+  result.reportIdentity = { id, status, target };
   result.paths = {
     resultsDirectory: options.resultsDirectory,
     manifestPath: (0, import_node_path5.join)(options.resultsDirectory, "scan-manifest.json"),
@@ -55113,7 +55166,7 @@ async function analyzeResults(options) {
     sarifPath: ""
   };
   const warnings = value.warnings ?? [];
-  if (options.executionFailed || value.manifest.scan.status !== "completed" || warnings.length > 0 || options.exitCode !== 0 && options.exitCode !== 1) {
+  if (options.executionFailed || status !== "completed" || warnings.length > 0 || options.exitCode !== 0 && options.exitCode !== 1) {
     result.errors.push("CLI did not complete successfully. See the CLI diagnostics.");
   } else {
     result.scanStatus = "completed";
@@ -55124,10 +55177,10 @@ async function analyzeResults(options) {
   if (value.sarifPath != null) {
     try {
       if (value.sarifPath !== sarifPath) throw new Error("SARIF path is outside the expected report location.");
-      await prepareSarif(options.resultsDirectory);
+      await prepareSarif(options.resultsDirectory, value.manifest.scan.id);
       result.paths.sarifPath = sarifPath;
     } catch {
-      result.errors.push("SARIF report is missing, unsafe, or unreadable.");
+      result.errors.push("SARIF report is missing, unsafe, unreadable, or from a different scan.");
     }
   }
   result.reportStatus = result.paths.sarifPath ? "ready" : "partial";
@@ -98125,8 +98178,10 @@ var client = new DefaultArtifactClient();
 // src/artifacts.ts
 var import_promises9 = require("node:fs/promises");
 var import_node_path6 = require("node:path");
+var import_node_util4 = require("node:util");
 async function collectReports(result) {
   const reports = /* @__PURE__ */ new Map();
+  const expected = result.reportIdentity;
   for (const [name, path6] of [
     ["scan-manifest.json", result.paths.manifestPath],
     ["findings.json", result.paths.jsonPath],
@@ -98135,6 +98190,18 @@ async function collectReports(result) {
   ]) {
     if (!path6) continue;
     const data = await readReportFile(result.paths.resultsDirectory, name);
+    if (name !== "exports/results.sarif") {
+      let document2;
+      try {
+        document2 = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(data));
+      } catch (error2) {
+        throw new Error(`Invalid required report: ${name}. ${error2 instanceof Error ? error2.message : String(error2)}`);
+      }
+      const scanId = name === "scan-manifest.json" ? document2?.scan?.id : document2?.scanId;
+      const valid = name === "findings.json" ? Array.isArray(document2?.findings) && document2.findings.length === result.findings.length : name === "scan-manifest.json" ? document2?.scan?.status === expected?.status && (0, import_node_util4.isDeepStrictEqual)(document2?.scan?.target, expected?.target) : document2?.documentType === "codex-security.coverage";
+      if (!valid || !expected || scanId !== expected.id)
+        throw new Error(`Required report is invalid or belongs to a different scan: ${name}.`);
+    }
     reports.set(name, data);
   }
   return reports;
@@ -98175,45 +98242,79 @@ function resultTitle(result, inputs) {
   if (inputs.failOnSeverity === "none") return "Scan completed. Findings are reported without failing the job.";
   return "Scan completed. No findings meet the failure threshold.";
 }
+function formatEstimatedCost(result) {
+  const range2 = result.estimatedCostRange;
+  if (range2 && range2.max !== range2.min) {
+    const lower = `$${range2.min.toFixed(4)}`;
+    if (range2.max === null) return `${lower} (upper estimate unavailable)`;
+    const upper = `$${range2.max.toFixed(4)}`;
+    return lower === upper ? lower : `${lower}\u2013${upper}`;
+  }
+  return result.estimatedCost === void 0 ? "unavailable" : `$${result.estimatedCost.toFixed(4)}`;
+}
 function resultSummary(result, inputs, target, artifactUrl) {
   const esc = (value, limit = 4e3) => html(plain(value, limit));
+  const code = (value) => `<code>${esc(value)}</code>`;
   const counts = result.counts ? Object.entries(result.counts).map(([level, count]) => `${level}: ${count}`).join(" \xB7 ") : "unavailable";
   const usage = result.usage;
   const tokens = usage ? `${usage.input_tokens.toLocaleString("en-US")} input (${usage.cached_input_tokens.toLocaleString("en-US")} cached) \xB7 ${usage.output_tokens.toLocaleString("en-US")} output` : "unavailable";
-  const range2 = result.estimatedCostRange;
-  const cost = range2 && range2.max !== range2.min ? range2.max === null ? `$${range2.min.toFixed(4)} (upper estimate unavailable)` : `$${range2.min.toFixed(4)}\u2013$${range2.max.toFixed(4)}` : result.estimatedCost === void 0 ? "unavailable" : `$${result.estimatedCost.toFixed(4)}`;
   const parts = [
     `**Scan:** ${result.scanStatus} \xB7 **Findings policy:** ${result.policyStatus} \xB7 **Report:** ${result.reportStatus}`,
     ...artifactUrl ? [`**Reports:** <a href="${html(artifactUrl)}">${esc(inputs.artifactName)}</a> \xB7 Retention: up to ${inputs.retentionDays} days.`] : [],
     `**Findings:** ${counts}`,
-    `**Scope:** ${inputs.scope}${inputs.paths.length ? ` <code>${esc(inputs.paths.join(", "))}</code>` : ""} \xB7 **Mode:** ${inputs.mode}`,
-    `**Commit:** <code>${target.scannedSha}</code>`,
-    `**Configured provider:** <code>${esc(inputs.provider)}</code> \xB7 **Model:** <code>${esc(inputs.model)}</code> \xB7 **Reasoning effort:** ${inputs.effort}`,
-    `**Tokens:** ${tokens} \xB7 **Estimated cost:** ${cost}`,
+    `**Deferred review items:** ${result.deferredCount ?? "unavailable"}`,
+    `**Scope:** ${inputs.scope}${inputs.paths.length ? ` ${code(inputs.paths.join(", "))}` : ""} \xB7 **Mode:** ${inputs.mode}`,
+    `**Commit:** ${code(target.scannedSha)}`,
+    `**Configured provider:** ${code(inputs.provider)} \xB7 **Model:** ${code(inputs.model)} \xB7 **Reasoning effort:** ${code(inputs.effort)}`,
+    `**Tokens:** ${tokens} \xB7 **Estimated cost:** ${formatEstimatedCost(result)}`,
     `**Failure threshold:** ${inputs.failOnSeverity === "none" ? "report-only findings" : inputs.failOnSeverity + " and above"}. Findings at or above the configured threshold fail the action. Scanner and required reporting errors also fail the action.`,
     ...inputs.maxCost !== void 0 ? [`**Stop threshold:** $${inputs.maxCost} (estimated; in-flight requests can exceed it)`] : [],
     "Applicable root and nested SECURITY.md policy is discovered by the scanner."
   ];
-  if (result.scopeLimitations?.length) {
-    parts.push("**Scope limitations**\n\n" + result.scopeLimitations.map((note) => `- ${esc(note)}`).join("\n"));
+  const notices = [];
+  if (result.reportStatus === "partial") notices.push("SARIF report is unavailable; scan results and other reports are still available.");
+  if (result.scanStatus !== "completed") notices.push("**Scan execution failed. Retained findings may be incomplete, and absence of findings is inconclusive.**");
+  const footer = "Use the action outputs for full JSON and SARIF. Upload SARIF only when sarif-upload-ready is true. Reports can contain source code and vulnerability details.";
+  const notes = result.scopeLimitations ?? [];
+  const omitted = { metadata: parts.length, diagnostics: result.errors.length, findings: result.findings.length, "scope limitations": notes.length };
+  const blocks2 = [];
+  let remaining = 58e3 - Buffer.byteLength([...notices, footer].join("\n\n"));
+  function append(kind, text) {
+    const bytes = Buffer.byteLength(text) + 2;
+    if (bytes > remaining) return false;
+    remaining -= bytes;
+    blocks2.push({ kind, text });
+    omitted[kind]--;
+    return true;
   }
-  if (result.reportStatus === "partial") parts.push("SARIF report is unavailable; scan results and other reports are still available.");
-  if (result.scanStatus !== "completed") parts.push("**Scan execution failed. Retained findings are shown below; absence of findings is inconclusive.**");
-  for (const error2 of result.errors.slice(0, 10)) parts.push(`<pre>${esc(error2)}</pre>`);
-  const shown = result.findings.slice(0, 30);
-  for (const finding of shown) {
-    parts.push(`<h3>${finding.severity.toUpperCase()}: ${esc(finding.title, 200)}</h3>
+  for (const part of parts) append("metadata", part);
+  for (const [index, note] of notes.entries()) {
+    if (!append("scope limitations", (index ? "" : "**Scope limitations**\n\n") + `- ${esc(note)}`)) break;
+  }
+  const noticeIndex = blocks2.length;
+  for (const error2 of result.errors.slice(0, 10)) append("diagnostics", `<pre>${esc(error2)}</pre>`);
+  for (const finding of result.findings.slice(0, 30)) {
+    const block = `<h3>${finding.severity.toUpperCase()}: ${esc(finding.title, 200)}</h3>
 
 <code>${esc(finding.path ?? "No source location")}:${finding.startLine ?? "?"}</code>
 
-<pre>${esc(finding.summary, 1200)}</pre>`);
+<pre>${esc(finding.summary, 1200)}</pre>`;
+    if (!append("findings", block)) break;
   }
-  const additional = result.findings.length - shown.length;
-  if (additional > 0) parts.push(`${additional} additional ${additional === 1 ? "finding is" : "findings are"} available in the JSON/SARIF reports.`);
-  parts.push("Use the action outputs for full JSON and SARIF. Upload SARIF only when sarif-upload-ready is true. Reports can contain source code and vulnerability details.");
-  const buffer2 = Buffer.alloc(58e3);
-  const length = buffer2.write(parts.join("\n\n"));
-  return buffer2.toString("utf8", 0, length);
+  for (; ; ) {
+    const counts2 = Object.entries(omitted).filter(([, count]) => count > 0).map(([kind, count]) => `${kind}: ${count}`);
+    const notice2 = counts2.length ? `**Omitted from this summary:** ${counts2.join(" \xB7 ")}
+
+` : "";
+    if (Buffer.byteLength(notice2) <= remaining) {
+      const kept = blocks2.map((block) => block.text);
+      kept.splice(noticeIndex, 0, ...notices);
+      return [...kept, notice2 + footer].join("\n\n");
+    }
+    const last = blocks2.pop();
+    remaining += Buffer.byteLength(last.text) + 2;
+    omitted[last.kind]++;
+  }
 }
 function emitAnnotations(result) {
   for (const finding of result.findings.slice(0, 50)) {
@@ -98242,6 +98343,7 @@ var OUTPUT_NAMES = [
   "policy-status",
   "report-status",
   "exit-code",
+  "cli-version",
   "scanned-sha",
   "analysis-ref",
   "sarif-upload-ready",
@@ -98250,6 +98352,7 @@ var OUTPUT_NAMES = [
   "medium-count",
   "low-count",
   "informational-count",
+  "deferred-count",
   "estimated-cost"
 ];
 async function context5() {
@@ -98280,6 +98383,7 @@ function outputs(result, target, exitCode) {
     "scanned-sha": target.scannedSha,
     "analysis-ref": target.analysisRef,
     "sarif-upload-ready": result.sarifUploadReady,
+    "deferred-count": result.deferredCount ?? "",
     "estimated-cost": result.estimatedCost ?? ""
   };
   for (const [level, count] of Object.entries(result.counts ?? {})) values[`${level}-count`] = count;
@@ -98329,7 +98433,8 @@ async function runAction(actionRoot, overrides = {}) {
       }
       if (!process.env.RUNNER_TEMP) throw new Error("RUNNER_TEMP is required.");
       tempRoot = await (0, import_promises10.realpath)(process.env.RUNNER_TEMP);
-      info(`Preparing Codex Security ${SUPPORTED_CLI_VERSION}. Scope: ${inputs.scope}; mode: ${inputs.mode}; effort: ${inputs.effort}.`);
+      const log2 = (message) => safeLogLines(message).forEach(info);
+      log2(`Preparing Codex Security ${SUPPORTED_CLI_VERSION}. Scope: ${inputs.scope}; mode: ${inputs.mode}; effort: ${inputs.effort}.`);
       const preparationStarted = performance.now();
       let timer = heartbeat("CLI preparation", preparationStarted);
       try {
@@ -98340,10 +98445,8 @@ async function runAction(actionRoot, overrides = {}) {
       info(`CLI preparation completed in ${elapsed(preparationStarted)}.`);
       saveState("runtime-root", runtime.root);
       saveState("runtime-temp-root", tempRoot);
+      setOutput("cli-version", SUPPORTED_CLI_VERSION);
       const args = scanArguments(inputs, target, runtime.resultsDirectory);
-      const log2 = (message) => {
-        for (const line of safeLogLines(message)) info(line);
-      };
       log2(`Target commit: ${target.scannedSha}.${target.diffBase ? ` Diff: ${target.diffBase}..${target.diffHead}.` : ""}`);
       if (inputs.paths.length) log2(`Paths: ${inputs.paths.join(", ")}.`);
       log2(`Model: ${inputs.model || "(not specified)"}; estimated cost stop threshold: ${inputs.maxCost === void 0 ? "unset" : `$${inputs.maxCost}`}; findings failure threshold: ${inputs.failOnSeverity}.`);
@@ -98389,6 +98492,7 @@ async function runAction(actionRoot, overrides = {}) {
           stdout: execution.stdout,
           resultsDirectory: runtime.resultsDirectory,
           scannedSha: target.scannedSha,
+          diffBase: target.diffBase,
           exitCode: execution.exitCode,
           executionFailed: interrupted || !!checkoutError,
           publishable: target.publishable
@@ -98416,8 +98520,9 @@ async function runAction(actionRoot, overrides = {}) {
         }
         outputs(result, target, execution.exitCode);
         info(`Scan: ${result.scanStatus}; findings policy: ${result.policyStatus}; report: ${result.reportStatus}; SARIF upload ready: ${result.sarifUploadReady}.`);
+        info(`Deferred review items: ${result.deferredCount ?? "unavailable"}.`);
         info(`Findings: ${result.counts ? Object.entries(result.counts).map(([level, count]) => `${level}: ${count}`).join(", ") : "unavailable"}.`);
-        info(`Estimated cost: ${result.estimatedCost === void 0 ? "unavailable" : `$${result.estimatedCost.toFixed(4)}`}.`);
+        info(`Estimated cost: ${formatEstimatedCost(result)}.`);
         for (const error2 of result.errors) log2(`Report diagnostic: ${error2}`);
         const displayResult = {
           ...result,
