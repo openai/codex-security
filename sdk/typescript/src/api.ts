@@ -1,7 +1,7 @@
 /// <reference lib="esnext.disposable" preserve="true" />
+import { preloadIntegrationClients } from "./integration-clients.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 
-import { isSafeNonNegativeInteger as safeInteger } from "./value.js";
 import { scanPreflightCodexConfig } from "./preflight-config.js";
 import { captureOriginalReasoningSummary } from "./reasoning-summary.js";
 export { scanPreflightCodexConfig } from "./preflight-config.js";
@@ -32,6 +32,7 @@ import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { isDeepStrictEqual } from "node:util";
 import { pathToFileURL } from "node:url";
+import { contractHelper } from "./bundled-plugin.js";
 import {
   basename,
   dirname,
@@ -51,7 +52,10 @@ import {
   type TurnOptions,
 } from "@openai/codex-sdk";
 import { z } from "zod";
-import { readThreatModelPath } from "./artifact-export.js";
+import {
+  readThreatModelPath,
+  type ModelPathOptions,
+} from "./artifact-export.js";
 import { scanSkillConfig } from "./scan-skill-paths.js";
 import { resolveScanCyberAccessProgram } from "./scan-cyber-access.js";
 import { isRecord } from "./record.js";
@@ -72,6 +76,7 @@ import {
 import {
   NO_CREDENTIALS_MESSAGE,
   accountStatus,
+  isChatGPTLogin,
   configuredCodexHome,
   environmentEntry,
   CodexLoginHandle,
@@ -131,7 +136,11 @@ import {
   type ScanPricingContext,
   type ScanTokenUsage,
 } from "./cost-model.js";
-import { measuredScanCost, combineMeasurements } from "./scan-measurement.js";
+import {
+  addScanCosts,
+  measuredScanCost,
+  combineMeasurements,
+} from "./scan-measurement.js";
 import { ScanProgressTracker, type DeepScanProgress } from "./scan-progress.js";
 import { findScanSession } from "./scan-logs.js";
 import {
@@ -227,6 +236,7 @@ import {
 } from "./finding-workflow.js";
 import { reviewSqliteHome } from "./deduplication/codex-review.js";
 import {
+  deferredReviewCount,
   ScanResult,
   type RepositoryFinding,
   type TurnResultMetadata,
@@ -330,6 +340,7 @@ import {
   resolvePluginPython,
   resolveScanOutputPath,
   runWorkbench,
+  setScanThread,
   setCodexSecurityCredentialLogout,
   type CodexCommand,
   type PluginInstall,
@@ -1019,8 +1030,8 @@ export class CodexSecurity {
           ...metadata,
           recordedCost: verified.recordedCost,
           threatModelPath: await readThreatModelPath(state.scanDir, {
-            pythonPath: this.config.pythonPath,
-            protectedRoot: local.protectedRoot,
+            ...this.#modelPathOptions(local.protectedRoot),
+            manifest: contract.manifest,
             signal,
           }),
         });
@@ -2152,11 +2163,9 @@ export class CodexSecurity {
           onMeasurement: (measurement) => {
             stageMeasurements.set(measurementId, measurement);
             if (this.#operationTelemetry !== null)
-              this.#operationTelemetry.measurement = combineMeasurements(
-                [...stageMeasurements.values()],
-                model.model,
-                pricingContext,
-              );
+              this.#operationTelemetry.measurement = combineMeasurements([
+                ...stageMeasurements.values(),
+              ]);
           },
           onCost:
             options.onCost === undefined && options.maxCostUsd === undefined
@@ -2325,8 +2334,7 @@ export class CodexSecurity {
     let budgetRecovery: {
       expectation: ScanExpectation;
       pluginRoot: string;
-      pythonPath: string;
-      protectedRoot: string;
+      modelPathOptions: ModelPathOptions;
       model: string;
       pricingContext?: ScanPricingContext;
       threadId: string | null;
@@ -2360,6 +2368,7 @@ export class CodexSecurity {
         const writer = await prepareArtifactRestorer(
           workbenchOptions,
           result.scanDir,
+          "publish",
         );
         result.ownerSuggestionsPath = await writeScanOwnerSuggestions(
           repository,
@@ -2428,8 +2437,10 @@ export class CodexSecurity {
             context.expectation,
             signal,
             true,
-            context.command.python,
-            context.expectation.repository,
+            this.#modelPathOptions(
+              context.expectation.repository,
+              context.command.python,
+            ),
           );
           result.requestedCyberAccessProgram = cyberAccessProgram;
           if (!options.ownerSuggestions) return result;
@@ -2872,12 +2883,15 @@ export class CodexSecurity {
       };
       const { model } = scanModelConfiguration(effectiveConfig);
       validateScanCostLimit(options.maxCostUsd, model, pricingContext);
+      const modelPathOptions = this.#modelPathOptions(
+        protectedRoot,
+        session.python,
+      );
       if (mode === "deep" && options.maxCostUsd !== undefined) {
         budgetRecovery = {
           expectation,
           pluginRoot: runtime.plugin.installedRoot,
-          pythonPath: session.python,
-          protectedRoot,
+          modelPathOptions,
           model,
           pricingContext,
           threadId: null,
@@ -4067,6 +4081,7 @@ export class CodexSecurity {
         ? await this.#providerPreflightCommand(effectiveConfig)
         : undefined;
       tracker.beginParentTurn(resumeThreadId !== undefined);
+      if (!directDeepScan && thread.id !== null) tracker.start(thread.id);
       // Only Deep Scan can recover a selected result if opening its stream fails.
       const events =
         mode === "deep"
@@ -4116,14 +4131,14 @@ export class CodexSecurity {
         scanDir,
         scanId,
         pluginRoot: runtime.plugin.installedRoot,
-        pythonPath: session.python,
-        protectedRoot,
+        modelPathOptions,
         expectation,
         authentication,
         modelProvider,
         workbenchValidated: true,
         model,
         pricingContext,
+        onTurnUsage: (usage) => tracker.recordUsage(usage),
         onTurnStatus: (status, message, refused) => {
           scanTurnStatus = status;
           // A later caller abort during iterator cleanup cannot undo a reported failure.
@@ -4155,16 +4170,13 @@ export class CodexSecurity {
             tracker.recordUsage(DIRECT_DEEP_SCAN_CONTROL_USAGE, threadId);
           tracker.start(threadId);
           try {
-            await workbench(
-              workbenchOptions,
-              workbenchArgs("set-scan-thread", {
-                scanId,
-                threadId,
-                ...(registration["canSaveTimeBudgetStart"] === true && {
-                  timeBudgetStartedAt,
-                }),
+            await setScanThread(workbench, workbenchOptions, {
+              scanId,
+              threadId,
+              ...(registration["canSaveTimeBudgetStart"] === true && {
+                timeBudgetStartedAt,
               }),
-            );
+            });
           } catch (error) {
             notifyObserver(
               options,
@@ -4448,8 +4460,7 @@ export class CodexSecurity {
             scanDir,
             scanId,
             pluginRoot: runtime.plugin.installedRoot,
-            pythonPath: session.python,
-            protectedRoot,
+            modelPathOptions,
             expectation,
             model,
             pricingContext,
@@ -4493,8 +4504,7 @@ export class CodexSecurity {
             expectation,
             signal,
             true,
-            session.python,
-            protectedRoot,
+            modelPathOptions,
           );
           notifyObserver(
             options,
@@ -4710,8 +4720,7 @@ export class CodexSecurity {
             budgetRecovery.expectation,
             callerSignal,
             true,
-            budgetRecovery.pythonPath,
-            budgetRecovery.protectedRoot,
+            budgetRecovery.modelPathOptions,
           );
           result.requestedCyberAccessProgram = cyberAccessProgram;
           const completedScan = completion["scan"];
@@ -5240,14 +5249,14 @@ export class CodexSecurity {
       await active.journalStarted;
       const deferred =
         result instanceof ScanResult
-          ? result.review["deferredCount"]
+          ? deferredReviewCount(result.review)
           : undefined;
       await active.journal?.finish(
         "completed",
         result instanceof ScanResult
           ? {
               findingCount: result.findings.findings.length,
-              ...(safeInteger(deferred) ? { deferredCount: deferred } : {}),
+              ...(deferred !== undefined ? { deferredCount: deferred } : {}),
               artifactComplete: result.manifest.scan.status === "completed",
             }
           : telemetry?.command === "validate"
@@ -5617,6 +5626,7 @@ export class CodexSecurity {
     temporaryRoot?: string,
     deepScan = false,
   ): Promise<PreparedSession> {
+    await preloadIntegrationClients();
     if (this.#activeOperation?.journalStarted)
       await this.#activeOperation.journalStarted;
     if (this.#dependencies.hostedScan !== undefined) {
@@ -5819,7 +5829,7 @@ export class CodexSecurity {
           runtime.environment,
           signal,
         );
-        nativeChatGptLogin = /^Logged in using ChatGPT$/im.test(status.details);
+        nativeChatGptLogin = isChatGPTLogin(status);
         runtime.credentialsAvailable = status.authenticated;
       }
       if (
@@ -6011,6 +6021,19 @@ export class CodexSecurity {
       gitMetadataPaths: [
         ...new Set([...protectedRoots.slice(1), ...sources.gitMetadataPaths]),
       ],
+    };
+  }
+
+  #modelPathOptions(
+    protectedRoot: string,
+    pythonPath = this.config.pythonPath,
+  ): ModelPathOptions {
+    return {
+      pythonPath,
+      protectedRoot,
+      bundled:
+        this.config.pluginPath === undefined &&
+        this.config.pythonPath === undefined,
     };
   }
 
@@ -6219,8 +6242,7 @@ export class CodexSecurity {
         },
         signal,
         true,
-        python,
-        local.protectedRoot,
+        this.#modelPathOptions(local.protectedRoot, python),
       );
       // Stable fixture identities are indexed by complete-scan without model matching.
       result.repositoryFindings = (await listRepositoryFindings(
@@ -6614,8 +6636,7 @@ interface ScanEventRunOptions extends Pick<ScanOptions, "onReconnect"> {
   signal: AbortSignal;
   scanDir: string;
   pluginRoot: string;
-  pythonPath?: string;
-  protectedRoot?: string;
+  modelPathOptions?: ModelPathOptions;
   expectation: ScanExpectation;
   authentication?: ScanAuthentication;
   modelProvider?: unknown;
@@ -6623,6 +6644,7 @@ interface ScanEventRunOptions extends Pick<ScanOptions, "onReconnect"> {
   model?: string;
   pricingContext?: ScanPricingContext;
   onFinalize?: (usage: unknown) => Promise<unknown>;
+  onTurnUsage?: (usage: unknown) => void;
   onTurnStatus?: (
     status: "completed" | "failed",
     message?: string,
@@ -6655,6 +6677,9 @@ export async function runScanEvents(
           events: options.events,
           onTurnStatus: options.onTurnStatus,
           onEvent: async (event) => {
+            // Capture usage even if the stream ends before finalization.
+            if (event.type === "turn.completed" && event["usage"] != null)
+              options.onTurnUsage?.(event["usage"]);
             if (
               !tacStatusReported &&
               !isBedrockProvider(options.modelProvider) &&
@@ -6773,11 +6798,7 @@ export async function runScanEvents(
         await options.reconcileCheckpoint();
         documents = await readDocuments();
       }
-      const helper = (
-        await import(
-          pathToFileURL(join(await bundledPluginRoot(), "mcp/helpers.mjs")).href
-        )
-      ).default;
+      const helper = await contractHelper();
       const draft = helper.parseCanonicalScanDraft(
         { scanId: options.scanId ?? documents.manifest.scan.id, ...documents },
         options.acceptedFindings?.(documents),
@@ -6824,8 +6845,7 @@ export async function runScanEvents(
       options.expectation,
       options.signal,
       options.workbenchValidated,
-      options.pythonPath,
-      options.protectedRoot,
+      options.modelPathOptions,
     );
     if (options.signal.aborted) {
       throw new ScanInterruptedError(
@@ -7340,49 +7360,6 @@ function validateScanCostLimit(
   );
 }
 
-function addScanCosts(
-  previous: Readonly<ScanCost> | null,
-  current: Readonly<ScanCost>,
-): ScanCost {
-  if (previous === null) return { ...current };
-  const { estimatedUsdRange: currentRange, ...currentCost } = current;
-  const previousRange = previous.estimatedUsdRange!;
-  return {
-    ...currentCost,
-    inputTokens: previous.inputTokens + current.inputTokens,
-    cachedInputTokens: previous.cachedInputTokens + current.cachedInputTokens,
-    cacheWriteInputTokens:
-      previous.cacheWriteInputTokens + current.cacheWriteInputTokens,
-    outputTokens: previous.outputTokens + current.outputTokens,
-    estimatedUsd: previous.estimatedUsd + current.estimatedUsd,
-    ...(previous.coverage === "partial" || current.coverage === "partial"
-      ? { coverage: "partial" as const }
-      : {}),
-    ...(previous.modelCosts ||
-    current.modelCosts ||
-    previous.model !== current.model
-      ? {
-          modelCosts: [
-            ...(previous.modelCosts ?? [previous]),
-            ...(current.modelCosts ?? [current]),
-          ],
-        }
-      : {}),
-    ...(previous.cacheWriteInputTokensReported === false ||
-    current.cacheWriteInputTokensReported === false
-      ? { cacheWriteInputTokensReported: false }
-      : {}),
-    estimatedUsdRange: {
-      context: "unknown" as const,
-      min: previousRange.min + currentRange!.min,
-      max:
-        previousRange.max === null || currentRange!.max === null
-          ? null
-          : previousRange.max + currentRange!.max,
-    },
-  };
-}
-
 async function requireScanArtifacts(
   scanDir: string,
   required: readonly string[],
@@ -7416,8 +7393,7 @@ async function collectResult(
   expectation: ScanExpectation,
   signal: AbortSignal,
   workbenchValidated = false,
-  pythonPath?: string,
-  protectedRoot?: string,
+  modelPathOptions?: ModelPathOptions,
 ): Promise<ScanResult> {
   await requireScanArtifacts(
     scanDir,
@@ -7453,9 +7429,9 @@ async function collectResult(
     turnResult,
     sarifPath,
     threatModelPath: await readThreatModelPath(scanDir, {
+      ...modelPathOptions,
+      manifest: contract.manifest,
       pluginRoot,
-      pythonPath,
-      protectedRoot,
       signal,
     }),
   });

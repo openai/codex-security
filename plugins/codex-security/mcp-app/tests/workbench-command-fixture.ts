@@ -44,7 +44,7 @@ export function createWorkbenchRunner(
   return async (
     args: string[],
     input?: string | Buffer,
-    options: WorkbenchOptions = {},
+    options: WorkbenchOptions & { format?: "text" } = {},
   ) => {
     const interrupt = interruptFinalization && args[0] === "fail-scan";
     const command = interrupt
@@ -66,7 +66,7 @@ export function createWorkbenchRunner(
     if (!interrupt) execution.child.stdin!.write(JSON.stringify(args) + "\n");
     execution.child.stdin!.end(input);
     const { stdout } = await execution;
-    return JSON.parse(stdout);
+    return options.format === "text" ? stdout : JSON.parse(stdout);
   };
 }
 

@@ -195,12 +195,15 @@ export async function readScanLogs(options: ScanLogOptions) {
   const completedAt = attribution
     ? attribution.completedAt
     : options.completedAt;
-  const recordedStart = sessionStartedAt(scanStart);
   const startedAt =
     scanStart === undefined && root && traversed.has(root.threadId)
-      ? root.startedAt
-      : recordedStart;
-  if (options.scanDirectory && startedAt !== null) {
+      ? root.timestamp
+      : scanStart;
+  if (
+    options.scanDirectory &&
+    typeof startedAt === "string" &&
+    sessionStartedAt(startedAt) !== null
+  ) {
     const directories = [options.scanDirectory];
     const name = basename(options.scanDirectory);
     const parent = dirname(options.scanDirectory);
@@ -288,8 +291,8 @@ export async function readScanLogs(options: ScanLogOptions) {
   const events: Record<string, unknown>[] = [];
   const logStart =
     completedAt === null || sessionStartedAt(options.logCompletedAt) !== null
-      ? recordedStart
-      : null;
+      ? scanStart
+      : undefined;
   // A scan can begin and finish inside a turn. Keep both boundary turns.
   for (const session of sessions) {
     let firstTurn: number | undefined;
@@ -306,13 +309,15 @@ export async function readScanLogs(options: ScanLogOptions) {
         firstTurn ??= events.length;
       }
       // A later start also ends an interrupted turn. Retain the session preamble.
+      const timestamp = event["timestamp"];
       if (
-        logStart !== null &&
+        logStart !== undefined &&
+        typeof timestamp === "string" &&
         firstTurn !== undefined &&
         (taskStarted ||
           message?.["type"] === "task_complete" ||
           message?.["type"] === "turn_aborted") &&
-        (sessionStartedAt(event["timestamp"]) ?? Infinity) < logStart
+        compareTimestamps(timestamp, logStart) < 0
       ) {
         events.length = firstTurn;
         if (!taskStarted) continue;
@@ -340,7 +345,7 @@ async function* attributedSessionEvents(
 ): AsyncGenerator<Record<string, unknown>> {
   let replaying = false;
   let finishingOwnerTurn = false;
-  const completedAt = sessionStartedAt(attribution?.completedAt);
+  const completedAt = attribution?.completedAt;
   let turnId: string | null = null;
   for await (const event of sessionEvents(path)) {
     const payload = event["payload"];
@@ -357,12 +362,14 @@ async function* attributedSessionEvents(
       finishingOwnerTurn = false;
     replaying = replayingSessionEvent(event, session, replaying);
     if (replaying) continue;
-    const time = sessionStartedAt(event["timestamp"]);
+    const time = event["timestamp"];
+    const completionOrder =
+      typeof time === "string" && typeof completedAt === "string"
+        ? compareTimestamps(time, completedAt)
+        : Number.NaN;
     if (turnMarker) {
       finishingOwnerTurn =
-        completedAt !== null &&
-        time !== null &&
-        (finishingOwnerTurn || time <= completedAt) &&
+        (finishingOwnerTurn || completionOrder <= 0) &&
         attribution?.owner.threadId === session.threadId &&
         typeof attribution.owner.turnId === "string" &&
         isRecord(payload) &&
@@ -372,9 +379,7 @@ async function* attributedSessionEvents(
     // Extend the log only for the already-active, explicitly bound owner turn.
     const ownerTail =
       finishingOwnerTurn &&
-      time !== null &&
-      completedAt !== null &&
-      time > completedAt &&
+      completionOrder > 0 &&
       isRecord(payload) &&
       (payload["turn_id"] === undefined || payload["turn_id"] === turnId);
     if (
@@ -407,22 +412,23 @@ async function* attributedSessionEvents(
 function belongsToScan(
   session: SessionLog,
   directories: string[],
-  startedAt: number,
+  startedAt: string,
   options: ScanLogOptions,
 ): boolean {
-  const cwd = session.workingDirectory;
+  const { workingDirectory: cwd, timestamp } = session;
   if (
     cwd === null ||
+    timestamp === null ||
     session.startedAt === null ||
-    session.startedAt < startedAt
+    compareTimestamps(timestamp, startedAt) < 0
   ) {
     return false;
   }
   const beforeCompletion =
-    typeof options.logCompletedAt === "string" && session.timestamp !== null
-      ? compareTimestamps(session.timestamp, options.logCompletedAt) < 0
+    typeof options.logCompletedAt === "string"
+      ? compareTimestamps(timestamp, options.logCompletedAt) < 0
       : options.completedAt == null ||
-        session.startedAt < Date.parse(options.completedAt);
+        compareTimestamps(timestamp, options.completedAt) < 0;
   return (
     beforeCompletion &&
     directories.some((root) => isScanArtifactDirectory(root, cwd))

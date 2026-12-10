@@ -421,6 +421,50 @@ describe("saved scan logs", () => {
     expect(parentEvents(invalid)).toEqual(history);
   });
 
+  test("honors sub-millisecond scan boundaries for turns and inferred sessions", async () => {
+    const home = await temporaryHome();
+    const cwd = join(home, "artifacts");
+    const startedAt = "2026-08-11T12:00:00.900500Z";
+    const earlier = "2026-08-11T12:00:00.900400Z";
+    const finalWorkerStart = "2026-08-11T12:03:00.123700Z";
+    const scanTurn = [
+      taskEvent("task_started", "scan", startedAt),
+      taskEvent("task_complete", "scan", during),
+    ];
+    await writeSession(home, "parent", [
+      taskEvent("task_started", "earlier", before),
+      taskEvent("task_complete", "earlier", earlier),
+      ...scanTurn,
+    ]);
+    await writeSession(home, "earlier", [], { cwd, timestamp: earlier });
+    await writeSession(home, "first", [], { cwd, timestamp: startedAt });
+    await writeSession(home, "last", [], { cwd, timestamp: finalWorkerStart });
+    await writeSession(home, "later", [], { cwd, timestamp: finish });
+    const scan = {
+      ...parentScan(),
+      lifecycle: { startedAt },
+      mode: "deep",
+      scanDir: home,
+      progress: { status: "complete", updatedAt: finish },
+    };
+    const sealed = await readSavedScanLogs(
+      { ...scan, logCompletedAt: finish },
+      home,
+    );
+    expect(
+      sealed.events
+        .filter((item) => item["threadId"] === "parent")
+        .slice(1)
+        .map((item) => item["event"]),
+    ).toEqual(scanTurn);
+    expect(ids(sealed)).toEqual(["first", "last", "parent"]);
+    expect(ids(await readSavedScanLogs(scan, home))).toEqual([
+      "first",
+      "last",
+      "parent",
+    ]);
+  });
+
   test("excludes inherited turns until the worker reaches its own starting second", async () => {
     const home = await temporaryHome();
     const turn = (seconds: number) => ({
@@ -974,13 +1018,44 @@ describe("saved scan logs", () => {
     ).toBe(path);
   });
 
+  test("includes only worker events inside the exact attribution window", async () => {
+    const home = await temporaryHome();
+    const startedAt = "2026-08-11T12:00:00.000002Z";
+    const completedAt = "2026-08-11T12:00:00.000003Z";
+    const first = commandEvent("first", "first", startedAt);
+    const last = commandEvent("last", "last", completedAt);
+    await writeSession(home, "worker", [
+      commandEvent("earlier", "earlier", "2026-08-11T12:00:00.000001Z"),
+      first,
+      last,
+      commandEvent("later", "later", "2026-08-11T12:00:00.000004Z"),
+    ]);
+    const result = await readScanLogs({
+      scanId: "scan",
+      threadId: "worker",
+      codexHome: home,
+      executionAttribution: {
+        formatVersion: 1,
+        executionThreadIds: ["worker"],
+        owner: { threadId: null, turnId: null, startedAt },
+        startedAt,
+        completedAt,
+      },
+    });
+    expect(result.events.map(({ event }) => event)).toEqual([
+      { type: "session_meta", payload: { id: "worker" } },
+      first,
+      last,
+    ]);
+  });
+
   test.each(["bound", "unbound", "late", "legacy"] as const)(
     "retains only the finishing bound owner turn after completion (%s)",
     async (binding) => {
       const home = await temporaryHome();
       const start = "2026-08-11T12:00:00.000Z";
-      const end = "2026-08-11T12:00:05.000Z";
-      const later = "2026-08-11T12:00:06.000Z";
+      const end = "2026-08-11T12:00:05.000100Z";
+      const later = "2026-08-11T12:00:05.000101Z";
       const reply = {
         type: "response_item",
         timestamp: later,

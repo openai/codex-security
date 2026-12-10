@@ -116,6 +116,30 @@ def test_projection_normalizes_block_syntax_and_preserves_inline_tildes() -> Non
     assert f"Text: {instruction}" in markdown
 
 
+@pytest.mark.parametrize(
+    "escaped", [r"\#", r"\######", r"\+", r"\-", r"1\.", r"999999999\)", r"\--", r"\-- -"]
+)
+def test_projection_keeps_markers_literal_in_paragraphs_and_lists(escaped):
+    marker = escaped.replace("\\", "")
+    markdown = report_with_finding(
+        summary=f" {marker} ", remediation=marker, remediationTests=[marker, "--flag"]
+    )
+    for heading in ("Summary", "Remediation"):
+        assert section(markdown, heading).strip().splitlines()[0] == escaped
+    assert f"\n- {escaped}\n- --flag\n" in markdown
+
+
+def test_projection_keeps_heading_hashes_visible_and_preserves_inline_values():
+    manifest, findings, coverage = canonical_documents()
+    manifest["scan"]["target"].update(displayName="C# ##", revision="1.")
+    findings["findings"][0]["title"] = "#"
+    markdown = PROJECTION.build_report_markdown(manifest, findings, coverage)
+    assert "# Security Review: C# #\\#\n" in markdown
+    assert "### [1] \\#\n" in markdown
+    assert "[#](#finding-1)" in markdown
+    assert "- Revision: 1.\n" in markdown
+
+
 @pytest.mark.parametrize("writeup", [None, {"reportPath": "findings/parser/parser.md"}])
 def test_projection_merges_unique_fixes_from_each_source(writeup):
     original = {
@@ -592,11 +616,11 @@ def test_projection_preserves_url_entities_in_prose_and_tables():
     assert f"| Confidence rationale | {links} |" in markdown
 
 
-def test_projection_preserves_inline_code_and_existing_url_escapes() -> None:
+def test_projection_preserves_inline_code_and_intraword_url_underscores() -> None:
     manifest, findings, coverage = canonical_documents()
     findings["findings"][0]["summary"] = (
         "Compare `&amp;` and `https://example.com/?a=1&b=2 &amp;` with "
-        "https://example.com/a_b?first=1&second=2 and &amp;. "
+        "https://example.com/a__b_café_été?first=1&second=2 and a__b_c &amp;. "
         "Keep https://example.com/`a _b_` as written."
     )
     coverage["includePaths"] = [
@@ -613,7 +637,7 @@ def test_projection_preserves_inline_code_and_existing_url_escapes() -> None:
     markdown = PROJECTION.build_report_markdown(manifest, findings, coverage)
 
     assert "Compare `&amp;` and `https://example.com/?a=1&b=2 &amp;`" in markdown
-    assert r"https://example.com/a\_b?first=1&second=2 and \&amp;." in markdown
+    assert r"https://example.com/a__b_café_été?first=1&second=2 and a\_\_b\_c \&amp;." in markdown
     assert "Keep https://example.com/`a _b_` as written." in markdown
     assert "- Included paths: `docs/www.example.com/&lt;tag&gt;.md`" in markdown
     assert "``docs/`&lt;tag&gt;`.md``" in markdown

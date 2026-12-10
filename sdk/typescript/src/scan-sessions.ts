@@ -1,7 +1,7 @@
 import { realpath, stat } from "node:fs/promises";
 import { isAbsolute, join, relative, sep } from "node:path";
 export { sessionOwnsTurn, sessionStartedAt } from "./session-lines.js";
-import { sessionStartedAt } from "./session-lines.js";
+import { compareTimestamps } from "./timestamps.js";
 import { isRecord } from "./record.js";
 
 export async function recordedScanCodexHome(
@@ -98,12 +98,11 @@ export function isAttributedScanEvent(
   turnId: string | null,
   timestamp: unknown,
 ): boolean {
-  const time = sessionStartedAt(timestamp);
   if (
-    time === null ||
-    time < Date.parse(attribution.startedAt) ||
+    typeof timestamp !== "string" ||
+    !(compareTimestamps(timestamp, attribution.startedAt) >= 0) ||
     (attribution.completedAt !== null &&
-      time > Date.parse(attribution.completedAt))
+      !(compareTimestamps(timestamp, attribution.completedAt) <= 0))
   )
     return false;
   if (

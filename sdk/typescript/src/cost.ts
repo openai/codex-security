@@ -376,6 +376,7 @@ interface SessionUsage {
   startedAt: number | null;
   inheritedUsage: ScanTokenUsage | null;
   replaying: boolean;
+  firstReplayCounter: boolean;
   usage: ScanTokenUsage | null;
   tokensUpdatedAt: string | null;
   accountRateLimits: Map<string, ScanAccountRateLimit> | null;
@@ -504,6 +505,7 @@ function createSessionUsage(observeUsage: boolean): SessionUsage {
     startedAt: null as number | null,
     inheritedUsage: null as ScanTokenUsage | null,
     replaying: false,
+    firstReplayCounter: false,
     usage: null,
     tokensUpdatedAt: null,
     accountRateLimits: observeUsage ? new Map() : null,
@@ -4075,6 +4077,7 @@ function readSessionEvent(
   if (event["type"] === "session_meta") {
     if (session.threadId !== null) {
       session.replaying = payload["id"] !== session.threadId;
+      session.firstReplayCounter = session.replaying;
       if (!session.replaying) {
         markCounterBoundary(session);
         session.events?.push(sessionObservation(session, event));
@@ -4097,8 +4100,18 @@ function readSessionEvent(
     if (event["type"] !== "event_msg") return;
     if (payload["type"] === "token_count" && isRecord(payload["info"])) {
       const usage = tokenUsage(payload["info"]["total_token_usage"]);
-      if (usage !== null) {
+      // Older cumulative snapshots can replay after a newer parent total.
+      // Compare only within one replay, since another fork can start lower.
+      if (
+        usage !== null &&
+        (session.firstReplayCounter ||
+          session.inheritedUsage === null ||
+          usage.total_tokens > session.inheritedUsage.total_tokens ||
+          (usage.total_tokens === session.inheritedUsage.total_tokens &&
+            !losesCacheWriteDetail(session.inheritedUsage, usage)))
+      ) {
         session.inheritedUsage = usage;
+        session.firstReplayCounter = false;
         session.responseBaseline = usage.total_tokens;
       }
     }
@@ -4241,10 +4254,33 @@ function readSessionEvent(
         (turn.counters.size || turn.beforeReset?.size)) ||
       turnId !== session.currentTurnId;
     addModelUsage(turn.receipts, model, usage);
-    const measured = reconcile
-      ? reconcileTurnUsage(session)
-      : addTokenUsage(session.usage, usage);
-    if (!reconcile) addModelUsage(session.modelUsage, model, usage);
+    let measured: ScanTokenUsage;
+    if (
+      attribution === null &&
+      turnId === null &&
+      model === null &&
+      session.inheritedUsage === null &&
+      session.turnUsage.size === 1 &&
+      turn.receipts.size === 1
+    ) {
+      // Legacy receipts have no turn or model attribution. A newer receipt's
+      // model cannot price a gap in the thread total, so reconcile those below.
+      const responses = turn.receipts.get(model)!;
+      measured =
+        cumulative !== null &&
+        payload["thread_id"] === session.threadId &&
+        cumulative.total_tokens >= responses.total_tokens &&
+        !losesCacheWriteDetail(responses, cumulative)
+          ? cumulative
+          : responses;
+      if (session.usage && session.usage.total_tokens > measured.total_tokens)
+        measured = session.usage;
+      session.modelUsage.set(model, measured);
+    } else if (reconcile) measured = reconcileTurnUsage(session);
+    else {
+      measured = addTokenUsage(session.usage, usage);
+      addModelUsage(session.modelUsage, model, usage);
+    }
     observeUsageEvent(session, event["timestamp"], measured);
     session.usage = measured;
     session.events?.push(sessionObservation(session, event));
@@ -4479,6 +4515,11 @@ function readSessionEvent(
       : subtractTokenUsage(usage, session.inheritedUsage);
   if (ownUsage !== null) {
     delete session.counterBoundary;
+    if (
+      session.previousUsage &&
+      losesCacheWriteDetail(session.previousUsage, ownUsage)
+    )
+      return;
     const hadPreviousUsage = session.previousUsage !== null;
     const delta =
       session.previousUsage === null
@@ -4530,6 +4571,23 @@ function readSessionEvent(
       session.usage = session.counterUsage;
     }
   }
+}
+
+// Native thread totals and legacy replays can omit cache writes for the same usage.
+function losesCacheWriteDetail(
+  previous: ScanTokenUsage,
+  next: ScanTokenUsage,
+): boolean {
+  return (
+    next.cache_write_input_tokens_reported === false &&
+    (previous.cache_write_input_tokens > next.cache_write_input_tokens ||
+      (previous.cache_write_input_tokens === next.cache_write_input_tokens &&
+        previous.cache_write_input_tokens_reported !== false)) &&
+    previous.input_tokens === next.input_tokens &&
+    previous.cached_input_tokens === next.cached_input_tokens &&
+    previous.output_tokens === next.output_tokens &&
+    previous.reasoning_output_tokens === next.reasoning_output_tokens
+  );
 }
 
 function observeUsageEvent(
