@@ -1,3 +1,4 @@
+import { normalizePath } from "./helpers/helper-files.js";
 import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { tmpdir } from "node:os";
@@ -14,7 +15,10 @@ import * as z from "zod/v4";
 import reservedArtifactPaths from "../../scripts/reserved_artifact_paths.json";
 import { requireArtifactRoot, type ArtifactContext } from "./artifact-io.js";
 import type { RunArtifactWorkbench } from "./artifact-context.js";
+import { openScanReadRoot } from "./scan-read-root.js";
+import { trackingPortableRelativePath } from "./tracking-contract-compat.js";
 import { handoffClaimTokenSchema } from "./server/handoff-tools.js";
+import { usesLoadedWorkbench } from "./workbench/loaded-plugin.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 
 const locationShape = {
@@ -39,6 +43,26 @@ export const readArtifactInputSchema = z.strictObject({
 
 export type ArtifactLocation = z.infer<typeof saveArtifactInputSchema>;
 
+async function standaloneTarget(
+  targetPath: string,
+  runWorkbench: RunArtifactWorkbench,
+) {
+  if (usesLoadedWorkbench()) {
+    const canonical = await requireArtifactRoot(
+      targetPath,
+      "Standalone target",
+    ).catch(() => null);
+    // Compare without collapsing link-sensitive ".." segments.
+    if (canonical === normalizePath(targetPath)) return canonical;
+  }
+  const target = await runWorkbench(
+    workbenchArgs("inspect-target", { targetPath }),
+  );
+  if (typeof target.targetPath !== "string")
+    throw new Error("Missing artifact target.");
+  return fs.realpath(target.targetPath);
+}
+
 /** Standalone phase documents share a target-bound collection, not a running scan. */
 export async function standaloneArtifactContext(
   targetPath: string,
@@ -47,12 +71,7 @@ export async function standaloneArtifactContext(
   scanRoot: string,
   storage: ArtifactLocation["storage"],
 ): Promise<ArtifactContext> {
-  const target = await runWorkbench(
-    workbenchArgs("inspect-target", { targetPath }),
-  );
-  if (typeof target.targetPath !== "string")
-    throw new Error("Missing artifact target.");
-  const repoRoot = await fs.realpath(target.targetPath);
+  const repoRoot = await standaloneTarget(targetPath, runWorkbench);
   const name =
     basename(repoRoot).replace(/[^a-zA-Z0-9._-]+/g, "-") || "repository";
   const identity = createHash("sha256").update(repoRoot).digest("hex");
@@ -271,13 +290,39 @@ async function readArtifactBytes(
   parts: string[],
   runWorkbench: RunArtifactWorkbench,
 ): Promise<Buffer> {
+  const artifactPath = parts.join("/");
+  const bytes = await tryReadSupplementalFile(context.root, artifactPath);
+  if (bytes) return bytes;
   const result = await runWorkbench(
     workbenchArgs("read-artifact", {
       artifactRoot: context.root,
-      artifactPath: parts.join("/"),
+      artifactPath,
     }),
   );
   if (typeof result.content !== "string")
     throw new Error("Missing artifact content.");
   return Buffer.from(result.content, "base64");
+}
+
+async function tryReadSupplementalFile(
+  directory: string,
+  relativePath: string,
+) {
+  if (process.platform !== "linux" || !usesLoadedWorkbench()) return;
+  let reader;
+  try {
+    relativePath = trackingPortableRelativePath(
+      relativePath.toWellFormed(),
+      "Saved artifact",
+    );
+    reader = openScanReadRoot(directory, true);
+  } catch {
+    return;
+  }
+  try {
+    const file = reader.openFile(relativePath, "parent");
+    if (file) return await file.readAndClose();
+  } finally {
+    reader.close();
+  }
 }

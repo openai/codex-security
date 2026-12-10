@@ -1390,9 +1390,6 @@ def record_stopped_scan_usage(
         fields = db.scan_usage.merge_scan_usage_fields(
             db.scan_usage.stored_scan_cost_fields(scan["cost_json"]),
             db.scan_usage.stored_scan_cost_fields(cost_json),
-        )
-        fields = db.scan_usage.merge_scan_usage_fields(
-            fields,
             {"usage": db.scan_usage.collect_scan_usage_safely(connection, scan)},
         )
         if fields:

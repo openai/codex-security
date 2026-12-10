@@ -481,9 +481,25 @@ async function securityPolicyPaths(
     const directory = directories.pop()!;
     if (isGitData(directory)) continue;
     const entries = await readdir(directory, { withFileTypes: true });
+    // Ignored trees can still point to Git storage outside the tree. Walk
+    // their directories, but use the listing to avoid probing absent files.
+    // Fall back to filesystem lookup for DOS aliases and Unicode folding.
+    let hasGitEntry = false;
+    let mayHaveGitMetadata = false;
+    let mayHavePolicy = false;
+    for (const entry of entries) {
+      const name = entry.name.toLowerCase();
+      hasGitEntry ||= name === ".git";
+      if (entry.isDirectory()) continue;
+      const mayBeAlias =
+        process.platform === "win32" || /[^\x00-\x7f]/u.test(entry.name);
+      mayHaveGitMetadata ||= mayBeAlias || name === "head" || name === "config";
+      mayHavePolicy ||= mayBeAlias || name === "security.md";
+    }
     let gitMetadata: boolean;
     try {
-      gitMetadata = await isGitMetadataDirectory(directory, signal);
+      gitMetadata =
+        mayHaveGitMetadata && (await isGitMetadataDirectory(directory, signal));
     } catch (error) {
       // POSIX can permit listing a directory but deny lookups of its children.
       // A leaf containing only unrelated regular files needs no further lookups.
@@ -512,13 +528,15 @@ async function securityPolicyPaths(
     }
     if (
       !knownRoots.has(directory) &&
-      entries.some((entry) => entry.name.toLowerCase() === ".git") &&
+      hasGitEntry &&
       (await lstat(join(directory, ".git")).catch(nullIfMissingFile)) !== null
     ) {
       await addRoot(directory);
     }
     const path = join(directory, "SECURITY.md");
-    const metadata = await lstat(path).catch(nullIfMissingPath);
+    const metadata = mayHavePolicy
+      ? await lstat(path).catch(nullIfMissingPath)
+      : null;
     if (
       (metadata?.isFile() || metadata?.isSymbolicLink()) &&
       !reportingPaths.has(path)
