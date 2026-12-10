@@ -286,6 +286,8 @@
 - exclude thrown JavaScript graders from SastBench decisions ([#3236](https://github.com/openai/codex-security/pull/3236))
 - show deferred review counts in bulk scan progress ([#3268](https://github.com/openai/codex-security/pull/3268))
 - combine component matches in one pass per comparison ([#3299](https://github.com/openai/codex-security/pull/3299))
+- show deferred work when older bulk receipts lack a count ([#3280](https://github.com/openai/codex-security/pull/3280))
+- skip preview copies for local file lists ([#3361](https://github.com/openai/codex-security/pull/3361))
 
 </details>
 
