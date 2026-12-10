@@ -157,7 +157,7 @@ second,${source.path},${source.revision}
         { workers: 1, maxAttempts: 1, maxTotalCostUsd: total },
       ),
     );
-    expect(limits).toEqual(expected);
+    expect(limits).toEqual([...expected]);
     expect(summary).toMatchObject({ failed: 2, deferred: 1 });
     expect(
       (await results(summary.resultsPath)).map((row) => row["id"]),

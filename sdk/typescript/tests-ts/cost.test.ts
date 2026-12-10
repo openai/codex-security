@@ -47,7 +47,6 @@ import {
   ownedSdkUsage,
   parentMetadata,
   writeRollout,
-  writeSessionEvents,
   writeSession,
   writeSessionEvents,
   ownershipRollout,
