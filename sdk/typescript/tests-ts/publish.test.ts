@@ -1600,25 +1600,21 @@ describe("connected Linear publication", () => {
   test("installs a complete recovery snapshot while earlier readers retain the original", async () => {
     const publication = preparedPublication();
     let file = "";
-    let reader: filesystem.FileHandle | undefined;
-    try {
-      await expect(
-        publish(publication, OPTIONS, {
-          runCodex: async (_command, _args, input) => {
-            file = publicationData(input).handoffFile;
-            reader = await filesystem.open(file, "r");
-            return successfulCodexResult(issueEvent(publication.issues[0]!));
-          },
-          recordPublishedIssues: rejecting("History unavailable"),
-        }),
-      ).rejects.toThrow("History unavailable");
-      expect(await readJsonLines(file)).toMatchObject([
-        { findingId: "finding-1", issueIdentifier: "SEC-1" },
-      ]);
-      expect(await reader!.readFile("utf8")).toBe("");
-    } finally {
-      await reader?.close();
-    }
+    await expect(
+      publish(publication, OPTIONS, {
+        runCodex: async (_command, _args, input) => {
+          file = publicationData(input).handoffFile;
+          // Keep the original available without holding a Windows file lock.
+          await filesystem.link(file, `${file}.previous`);
+          return successfulCodexResult(issueEvent(publication.issues[0]!));
+        },
+        recordPublishedIssues: rejecting("History unavailable"),
+      }),
+    ).rejects.toThrow("History unavailable");
+    expect(await readJsonLines(file)).toMatchObject([
+      { findingId: "finding-1", issueIdentifier: "SEC-1" },
+    ]);
+    expect(await readFile(`${file}.previous`, "utf8")).toBe("");
   });
 
   test("retains verified issue mappings after model-authored failures if the publication database fails", async () => {
