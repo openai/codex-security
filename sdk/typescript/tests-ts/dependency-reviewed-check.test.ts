@@ -1202,13 +1202,25 @@ function deploymentFor(
 
 test("deployment and caller access must cover this workload and selected build", async () => {
   await using f = await fixture({
-    "package-lock.json":
-      '{"packages":{"node_modules/fixture-parser":{"version":"1.0.0"}}}\n',
+    "package-lock.json": JSON.stringify({
+      packages: {
+        "node_modules/helper": {
+          version: "2.0.0",
+          dependencies: { "fixture-parser": "3.0.0" },
+        },
+        "node_modules/fixture-parser": { version: "1.0.0" },
+      },
+    }),
   });
   const { positive } = deploymentFor(f, "example");
   const running = positive.observations[0]!.quote;
   const access = positive.observations[1]!.quote;
-  function verify(build: string, caller: string, scope = f.scope) {
+  function verify(
+    build: string,
+    caller: string,
+    scope = f.scope,
+    version = positive.version,
+  ) {
     const records = [
       returnedEvidence("running", build),
       returnedEvidence("access", caller),
@@ -1220,12 +1232,26 @@ test("deployment and caller access must cover this workload and selected build",
     }));
     return validateDraftFinding({
       ...context(f.path, scope, records),
-      use: { ...positive, observations },
+      use: { ...positive, version, observations },
     });
   }
   await verify(running, access);
   const deployed = `Deployed example at ${f.revision}`;
   await verify(deployed, access);
+  for (const other of ["2.0.0", "3.0.0"])
+    await expect(verify(deployed, access, f.scope, other)).rejects.toThrow(
+      "version",
+    );
+  await verify(
+    `${deployed} with {"packages":[{"name":"helper","version":"1.0.0"},{"version":"2.0.0","package":"fixture-parser"}]}`,
+    access,
+    f.scope,
+    "2.0.0",
+  );
+  await verify(
+    `${deployed} with helper@2.0.0 and fixture-parser@1.0.0.`,
+    access,
+  );
   await verify(running.replace("@1.0.0", " version v1.0.0"), access);
   await verify(`${deployed} with fixture-parser.`, access);
   await verify(deployed, `${deployed} accepts unauthenticated calls.`);
@@ -1247,6 +1273,10 @@ test("deployment and caller access must cover this workload and selected build",
     verify(running.replace("example", "example-worker"), access),
   ).rejects.toThrow("workload");
   for (const copy of [
+    "fixture-parser@2.0.0 and helper@1.0.0.",
+    "helper@1.0.0, fixture-parser@2.0.0",
+    '{"packages":[{"version":"2.0.0","name":"fixture-parser"},{"name":"helper","version":"1.0.0"}]}',
+    '{"dependencies":{"fixture-parser":"2.0.0","helper":"1.0.0"}}',
     "fixture-parser@1.0.0-rc1",
     "fixture-parser 2.0.0",
     "fixture-parser version v2.0.0",
@@ -1259,6 +1289,29 @@ test("deployment and caller access must cover this workload and selected build",
   await expect(
     verify(running, access.replace("example", "other")),
   ).rejects.toThrow("access");
+});
+
+test("running evidence cannot combine one service's label with a different service's revision", async () => {
+  await using f = await fixture();
+  const { positive, records } = deploymentFor(f, "example");
+  const deployment = positive.observations[0]!;
+  const builds = [
+    deployment.quote.replace(f.revision, "0".repeat(40)),
+    deployment.quote.replace("example", "other"),
+  ].map((quote) => {
+    const record = returnedEvidence("running", quote);
+    records.push(record);
+    return { ...deployment, quote, sha256: record.sha256 };
+  });
+  await expect(
+    validateDraftFinding({
+      ...context(f.path, f.scope, records),
+      use: {
+        ...positive,
+        observations: [...builds, positive.observations[1]!],
+      },
+    }),
+  ).rejects.toThrow("revision");
 });
 
 test("the reviewer corrects an omitted direct access citation without repeating the investigation", async () => {
