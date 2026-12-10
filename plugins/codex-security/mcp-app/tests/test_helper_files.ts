@@ -392,34 +392,30 @@ test(
     nodeFs.copyFileSync(process.execPath, join(shim, "rg.exe"));
     process.env.INVENTORY_PROCESS_FIXTURE = "target setting";
     delete process.env.NoDefaultCurrentDirectoryInExePath;
-    for (const location of ["relative PATH", "PATH collision", "cwd only"]) {
-      process.env.PATH = location === "relative PATH" ? "tools" : tools;
-      process.execPath =
-        location === "PATH collision"
-          ? join(shim, "node.exe")
-          : originalExecutable;
-      if (location === "cwd only")
-        nodeFs.renameSync(join(tools, "rg.exe"), join(repo, "rg.exe"));
-      {
-        const argument = "出力";
-        const result = await runTool(
-          "rg",
-          [
-            "-e",
-            "process.stdout.write(JSON.stringify({executable:process.execPath,cwd:process.cwd(),setting:process.env.INVENTORY_PROCESS_FIXTURE}));",
-            argument,
-          ],
-          repo,
-        );
-        assert.equal(result.status, 0, result.stderr);
-        assert.deepEqual(JSON.parse(result.stdout.toString()), {
-          executable: join(location === "cwd only" ? repo : tools, "rg.exe"),
-          cwd: repo,
-          setting: "target setting",
-        });
-        assert.equal(result.stderr, "");
-        assert.equal(process.cwd(), callerCwd);
-      }
+    for (const [path, cwd, executable] of [
+      ["tools", repo, originalExecutable],
+      [tools, repo, join(shim, "node.exe")],
+      [repo, tools, originalExecutable], // Only the working directory contains rg.exe.
+    ] as const) {
+      process.env.PATH = path;
+      process.execPath = executable;
+      const result = await runTool(
+        "rg",
+        [
+          "-e",
+          "process.stdout.write(JSON.stringify({executable:process.execPath,cwd:process.cwd(),setting:process.env.INVENTORY_PROCESS_FIXTURE}));",
+          "出力",
+        ],
+        cwd,
+      );
+      assert.equal(result.status, 0, result.stderr);
+      assert.deepEqual(JSON.parse(result.stdout.toString()), {
+        executable: join(tools, "rg.exe"),
+        cwd,
+        setting: "target setting",
+      });
+      assert.equal(result.stderr, "");
+      assert.equal(process.cwd(), callerCwd);
     }
   },
 );
