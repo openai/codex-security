@@ -7858,6 +7858,37 @@ if __name__ == "__main__":
     expect(existsSync(join(result.scanDir, "scan-manifest.json"))).toBe(true);
   });
 
+  test("keeps scan state and artifacts outside nested repositories' enclosing worktrees", async () => {
+    const { root, repository } = await repositoryDirectories();
+    const nested = join(repository, "nested");
+    await mkdir(nested);
+    initGit(repository);
+    initGit(nested);
+    const state = join(repository, "state");
+    const output = join(repository, "output");
+    await using client = TestClient.withDependencies({
+      environment: { CODEX_SECURITY_STATE_DIR: state },
+      prepareRuntime: async () => fail("Runtime must not start"),
+      createCodex: codexMustNotStart,
+    });
+    for (const operation of ["preflight", "run"] as const) {
+      for (const [pathKind, outputDir] of [
+        ["state", join(root, "outside")],
+        ["output", output],
+      ] as const) {
+        await expect(
+          client[operation](nested, { outputDir }),
+        ).rejects.toMatchObject({
+          name: OutputInsideProtectedRootError.name,
+          protectedRoot: repository,
+          pathKind,
+        });
+      }
+    }
+    expect(existsSync(state)).toBe(false);
+    expect(existsSync(output)).toBe(false);
+  });
+
   test("rejects state directories overlapping the selected repository", async () => {
     const { root, repository } = await repositoryDirectories();
     const linkedState = join(root, "linked-state");

@@ -1297,13 +1297,18 @@ test("rejects escaped component paths and output inside the enclosing worktree",
   ).rejects.toThrow("outside the repository");
   expect(observeRuns).toHaveBeenCalledTimes(0);
   git(paths.repository, "init", "-q");
-  await expect(
-    scan(paths, {
-      repository: join(paths.repository, "apps"),
-      outputDir: join(paths.repository, "results"),
-      components: [{ name: "API", paths: ["api"] }],
-    }),
-  ).rejects.toThrow("must be outside the protected scan root");
+  const apps = join(paths.repository, "apps");
+  const rejectOutput = () =>
+    expect(
+      scan(paths, {
+        repository: apps,
+        outputDir: join(paths.repository, "results"),
+        components: [{ name: "API", paths: ["api"] }],
+      }),
+    ).rejects.toThrow("must be outside the protected scan root");
+  await rejectOutput();
+  git(apps, "init", "-q");
+  await rejectOutput();
 });
 
 test.skipIf(process.platform === "win32")(

@@ -50,7 +50,7 @@ import {
   type ScanComparisonResult,
 } from "./scan-comparison.js";
 import { prepareOutputDir, requireOutputOutsideRepository } from "./runtime.js";
-import { enclosingGitWorktreeRoot, normalizeRepository } from "./targets.js";
+import { gitMarkerRoot, normalizeRepository } from "./targets.js";
 
 export interface ComponentScanOptions {
   /** @internal Calling surface, inherited by planning, scans, and matching. */
@@ -183,7 +183,8 @@ export async function runComponentScans(
     options.signal,
   );
   const protectedRoot =
-    (await enclosingGitWorktreeRoot(repository, options.signal)) ?? repository;
+    (await gitMarkerRoot(repository, options.signal, "outermost")) ??
+    repository;
   const output = await prepareOutputDir(
     options.outputDir,
     basename(repository),
