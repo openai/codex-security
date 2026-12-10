@@ -15,6 +15,7 @@ import { afterEach, describe, expect, spyOn, test, mock } from "bun:test";
 import { main } from "../src/cli.js";
 import { ScanCostLimitExceededError } from "../src/errors.js";
 import { runMultiscan } from "../src/multiscan.js";
+import { OperationTelemetry } from "../src/operation-telemetry.js";
 import { measurementFromUsage } from "../src/scan-measurement.js";
 import { DiffTarget } from "../src/targets.js";
 import { captureCodexTurn } from "./support/codex.js";
@@ -57,6 +58,31 @@ afterEach(cleanup);
 const testPosix = test.skipIf(process.platform === "win32");
 
 describe("multiscan", () => {
+  testPosix(
+    "follows the physical parent of an output alias on run and resume",
+    async () => {
+      const { paths, source } = await repositoryFixture("dir/repo", "repo");
+      await symlink(source.path, join(paths.root, "alias"));
+      const run = mock(completeRun);
+      const config = options(paths, client(run), {
+        outputDir: `${paths.root}/alias/../campaign`,
+      });
+      const { resultsPath } = await runMultiscan(config);
+      const expected = join(paths.root, "dir", "campaign", "results.jsonl");
+      expect(resultsPath).toBe(expected);
+      const replay = await runMultiscan({
+        ...config,
+        outputDir: `${paths.root}/alias/missing/../../campaign`,
+      });
+      expect(replay).toMatchObject({ completed: 1, skipped: 1 });
+      expect(run).toHaveBeenCalledTimes(1);
+      await expect(access(join(paths.root, "campaign"))).rejects.toHaveProperty(
+        "code",
+        "ENOENT",
+      );
+    },
+  );
+
   test("divides an invocation budget across pending repositories and retries", async () => {
     const paths = await fixture();
     const source = await repository(paths.root, "source");
@@ -96,7 +122,10 @@ second,${source.path},${source.revision}
     expect(limits).toEqual([2, 2, 2, 2]);
   });
 
-  test("charges observed overruns before dispatching queued repository attempts", async () => {
+  test.each([
+    { total: 6, charges: [5, 2], expected: [2, 1] },
+    { total: 0.05, charges: [0.02, 0.03], expected: [0.05 / 3, 0.05 / 3] },
+  ])("charges overruns (%p)", async ({ total, charges, expected }) => {
     const paths = await fixture();
     const source = await repository(paths.root, "source");
     const rows = ["first", "second", "third"].map(
@@ -112,7 +141,7 @@ second,${source.path},${source.revision}
         paths,
         client(async (_repo, scan = {}) => {
           limits.push(scan.maxCostUsd!);
-          const estimatedUsd = limits.length === 1 ? 5 : 2;
+          const estimatedUsd = charges[limits.length - 1]!;
           throw new ScanCostLimitExceededError(
             scan.maxCostUsd!,
             {
@@ -126,10 +155,10 @@ second,${source.path},${source.revision}
             scan.outputDir!,
           );
         }),
-        { workers: 1, maxAttempts: 1, maxTotalCostUsd: 6 },
+        { workers: 1, maxAttempts: 1, maxTotalCostUsd: total },
       ),
     );
-    expect(limits).toEqual([2, 1]);
+    expect(limits).toEqual([...expected]);
     expect(summary).toMatchObject({ failed: 2, deferred: 1 });
     expect(
       (await results(summary.resultsPath)).map((row) => row["id"]),
@@ -152,7 +181,7 @@ second,${source.path},${source.revision}
       ),
     );
     expect(plans).toEqual([{ repositories: 2, attempts: 2, shareUsd: 3 }]);
-    expect(limits).toEqual([2, 1, 3, 3]);
+    expect(limits).toEqual([...expected, 3, 3]);
     expect(recovered).toMatchObject({
       completed: 2,
       skipped: 1,
@@ -626,6 +655,9 @@ second,${source.path},${source.revision}
   test.each([
     ["unpriced failure", "failed", "synthetic-unpriced-model"],
     ["cancellation", "canceled", "synthetic-unpriced-model"],
+    ["deadline", "failed", "synthetic-unpriced-model"],
+    ["late cancel", "completed", "synthetic-unpriced-model"],
+    ["failure then cancel", "failed", "synthetic-unpriced-model"],
     ["partial failure", "failed", "gpt-5.6-sol"],
     ["budget stop", "failed", "gpt-5.6-sol"],
     ["complete failure", "failed", "gpt-5.6-sol"],
@@ -635,10 +667,19 @@ second,${source.path},${source.revision}
     async (scenario, outcome, model) => {
       const { paths } = await repositoryFixture("bulk-usage");
       const controller = new AbortController();
+      const reason =
+        scenario === "deadline"
+          ? new DOMException("Timed out", "TimeoutError")
+          : new Error("Synthetic cancellation");
       const measurement = measurementFromUsage(
         { input_tokens: 100, output_tokens: 5, cache_write_input_tokens: 0 },
         model,
       );
+      const aborted =
+        scenario === "cancellation" ||
+        scenario === "deadline" ||
+        scenario === "failure then cancel" ||
+        scenario === "late cancel";
       const complete = scenario === "complete failure";
       if (!complete) {
         measurement.coverage = "partial";
@@ -649,12 +690,26 @@ second,${source.path},${source.revision}
           paths,
           client(async (_repository, scan = {}) => {
             scan.onMeasurement?.(measurement);
+            if (scenario === "late cancel") {
+              const result = await completedScan(scan.outputDir!);
+              controller.abort(reason);
+              return result;
+            }
+            if (scenario === "failure then cancel") {
+              const journal = new OperationTelemetry({
+                command: "scan",
+                surface: "cli",
+                directory: paths.root,
+                onEvent: scan.onTelemetry,
+              });
+              await journal.start();
+              await journal.finish("failed");
+            }
             if (outcome === "completed")
               return Object.assign(await completedScan(scan.outputDir!), {
                 cost: measurement.cost,
               });
-            if (outcome === "canceled")
-              controller.abort(new Error("Synthetic cancellation"));
+            if (aborted) controller.abort(reason);
             if (scenario === "budget stop")
               throw new ScanCostLimitExceededError(
                 0.00001,
@@ -666,8 +721,7 @@ second,${source.path},${source.revision}
           { maxAttempts: 1, signal: controller.signal },
         ),
       );
-      if (outcome === "canceled")
-        await expect(run).rejects.toThrow("Synthetic cancellation");
+      if (aborted) await expect(run).rejects.toBe(reason);
       else await run;
       const [receipt] = await results(join(paths.output, "results.jsonl"));
       expect(receipt).toMatchObject({
@@ -680,6 +734,39 @@ second,${source.path},${source.revision}
       );
     },
   );
+
+  test("charges an unconfirmed stop estimate without presenting it as a final cost", async () => {
+    const paths = await twoModes();
+    const measurement = (tokens: number) =>
+      measurementFromUsage(
+        { input_tokens: tokens, output_tokens: 0, cache_write_input_tokens: 0 },
+        "gpt-5.6-sol",
+      );
+    const stop = measurement(2_000).cost!;
+    const final = measurement(1_000);
+    const summary = await runMultiscan(
+      options(
+        paths,
+        client(async (_repo, scan = {}) => {
+          scan.onMeasurement?.(final);
+          throw new ScanCostLimitExceededError(
+            scan.maxCostUsd!,
+            stop,
+            scan.outputDir!,
+            false,
+          );
+        }),
+        { maxAttempts: 1, maxTotalCostUsd: stop.estimatedUsd },
+      ),
+    );
+    expect(summary).toMatchObject({ failed: 1, deferred: 1 });
+    const [receipt] = await results(summary.resultsPath);
+    expect(receipt).toMatchObject({
+      measurement: final,
+      error: expect.stringContaining("partial, total unknown"),
+    });
+    expect(receipt).not.toHaveProperty("cost");
+  });
 
   test("records an exhausted repository budget without retrying the scan", async () => {
     const { paths } = await repositoryFixture("over-budget");
@@ -708,12 +795,62 @@ second,${source.path},${source.revision}
     ]);
   });
 
+  async function scanWithReview(
+    outputDir: string,
+    deferredCount?: number,
+    receiptCount?: number,
+  ) {
+    const result = await completedScan(outputDir);
+    const path = join(outputDir, "scan-manifest.json");
+    const manifest = JSON.parse(await readFile(path, "utf8"));
+    delete manifest.scan.coverageRef;
+    manifest.scan.artifacts = manifest.scan.artifacts.filter(
+      (artifact: { path: string }) => artifact.path !== "coverage.json",
+    );
+    manifest.scan.mode = JSON.parse(
+      await readFile(join(outputDir, "coverage.json"), "utf8"),
+    ).mode;
+    manifest.scan.review = { excludedPaths: [], deferredCount };
+    await writeFile(path, JSON.stringify(manifest));
+    result.review["deferredCount"] = receiptCount;
+    return result;
+  }
+
+  test.each([
+    [undefined, 3],
+    [0, 3],
+    [5, 3],
+    [5, 0],
+    [3, undefined],
+  ] as const)(
+    "replays deferred work with receipt count %s and report count %s",
+    async (count, reportCount) => {
+      const { paths } = await repositoryFixture("older");
+      const run = mock<SecurityClient["run"]>((_, scan = {}) =>
+        scanWithReview(scan.outputDir!, reportCount, count),
+      );
+      const config = options(paths, client(run));
+      const first = await runMultiscan(config);
+      const ledger = await readFile(first.resultsPath, "utf8");
+      expect(JSON.parse(ledger).deferredCount).toBe(count);
+      const onProgress = mock(() => {});
+      const reused = await runMultiscan({ ...config, onProgress });
+      expect(reused).toMatchObject({ completed: 1, skipped: 1 });
+      if (reportCount === 0) expect(onProgress).not.toHaveBeenCalled();
+      else
+        expect(onProgress).toHaveBeenCalledWith(
+          expect.objectContaining({ status: "completed", deferredCount: 3 }),
+        );
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(await readFile(first.resultsPath, "utf8")).toBe(ledger);
+    },
+  );
+
   test("shows deferred review work on completed and reused bulk scans", async () => {
     const paths = await twoModes();
     const run = mock<SecurityClient["run"]>(async (_, scan = {}) => {
-      const result = await completedScan(scan.outputDir!);
-      result.review["deferredCount"] = scan.mode === "deep" ? 2 : 0;
-      return result;
+      const count = scan.mode === "deep" ? 2 : 0;
+      return scanWithReview(scan.outputDir!, count, count);
     });
     const deps = dependencies({ currentDirectory: paths.root });
     const args = [

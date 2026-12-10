@@ -53,7 +53,7 @@ import {
   walk,
   windows,
 } from "./inventory-paths";
-import { createSourceSampler, previewForBytes } from "./source-preview";
+import { createSourceSampler, renderTextPreview } from "./source-preview";
 
 interface ToolResult {
   status: number | null;
@@ -1140,8 +1140,25 @@ export async function changedPaths(
     requireSuccess(
       await git(repo, ["ls-files", "--others", "--exclude-standard", "-z"]),
     ),
-  ))
-    if (!path.endsWith("/") && localStatus(path, "A")) selected.set(path, "A");
+  )) {
+    if (!path.endsWith("/")) {
+      if (localStatus(path, "A")) selected.set(path, "A");
+      continue;
+    }
+    // Git reports an untracked nested repository as a single directory.
+    // Use the nested index and ignore rules, just like a directory scan.
+    if (path.split("/").some((part) => sourceMetadata.has(part))) continue;
+    const directory = append(repo, path.slice(0, -1));
+    if (linkedParent(repo, directory) || !lstat(directory).isDirectory())
+      continue;
+    const files = await directoryPaths(directory);
+    if (!files)
+      throw new Error("Could not inspect untracked directory: " + path);
+    for (const child of files) {
+      const name = inside(repo, child);
+      if (localStatus(name, "A")) selected.set(name, "A");
+    }
+  }
   return [...selected].map(([path, status]) => ({ path, status }));
 }
 
@@ -1208,10 +1225,7 @@ export async function blobPreviews(
         const [sample, binary] = sampler.finish();
         result.push({
           binary,
-          preview:
-            binary || previewBytes <= 0
-              ? ""
-              : previewForBytes(sample, previewBytes)[0],
+          preview: binary ? "" : renderTextPreview(sample, previewBytes),
         });
         remaining = undefined;
       }

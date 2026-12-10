@@ -28,6 +28,18 @@ the provider applied. To compare effort, vary only this field between runs
 and compare the same arm across runs. Randomize run order and include failed
 attempts when comparing usage and coverage.
 
+Use [pairEffortRuns](effort-pairs.mts) offline to match two report directories.
+Pass each as `{ experiment, runs }` using the parsed `experiment.json` and
+`runs.json` files. The saved settings and snapshots must match exactly except
+for effort. For each repeat, the helper pairs the two baseline runs without
+an allowance and separately pairs the two runs with the same advisory
+allowance. Both comparisons use existing reports. Planning a new trial with
+one common allowance for every run is a separate step.
+
+A failed attempt stays in its slot. A `null` slot means no result was saved.
+Recover missing records before drawing conclusions about cost or recall.
+Check cache conditions and actual runtime settings separately.
+
 Rebuild the bundle after a plugin change. For a harness-only check, run the [deterministic tests](#interpretation-and-checks) after the builds and omit the model command. To choose the model, reasoning effort, pair count, or allowance, pass a configuration file:
 
 ```sh
@@ -202,6 +214,87 @@ tenant’s private statement and distinguishes the session-selected sibling.
 For comparisons, keep the fixture, model, effort and packet fixed and record
 incomplete attempts separately.
 
+## Plan a follow-up comparison offline
+
+Use [planFollowUps](follow-up.mts) to compare targeted and random reviews
+under the same spending cap. This optional step only assigns work. It makes
+no model calls and leaves the time-budget experiment unchanged.
+
+Freeze one pool per matched revision before grading. Assign each review unit
+an opaque ID and record all four first-pass labels. IDs must be unique after
+trimming whitespace. Include units from scans
+rated low risk even if they produced no findings. Pick a unique seed per pair
+in advance and retain it with the inputs so the plan can be replayed.
+
+Run this synthetic example from the repository root with Node 22.18 or later.
+
+```sh
+node --experimental-strip-types --input-type=module <<'JS'
+import { planFollowUps } from "./evals/standard-time-budget/follow-up.mts";
+
+const plan = planFollowUps({
+  seed: "pair-1",
+  dispatchOrder: "randomized",
+  budget: 17,
+  costPerReview: 5,
+  audits: 1,
+  candidates: Array.from({ length: 8 }, (_, i) => ({
+    id: `unit-${i}`,
+    lowRisk: i >= 5,
+    deferred: i <= 1,
+    boundaryChanged: i === 0 || i === 2,
+    similarToMiss: i === 0 || i === 3,
+  })),
+});
+console.log(plan);
+JS
+```
+
+Each arm allocates 15 of 17 units, including the same randomly chosen
+low-risk audit. The targeted arm ranks the remaining candidates by the number
+of signals present (deferred work, changed trust boundary or similarity to a
+past miss), breaking ties randomly. The control samples without replacement
+from that same pool. The two arms can overlap. Use `first` to vary arm order
+and give each assignment an independent session with identical settings.
+
+Choose the dispatch order before grading. The example uses a seeded random
+ranking independent of selection. Both arms dispatch shared units in the
+same relative order, including audits. Match concurrency and deadlines.
+Different workloads can still affect when a shared review finishes.
+
+Use the default `"selection"` order to study prioritization too. It puts
+audits first and can deliver flagged reviews sooner even when both arms
+select every unit. The plan records the resolved `dispatchOrder`.
+
+Use one fixed price per pool in integer units. If prices differ, split the
+budget into fixed-price groups before sampling. Keep the plan private from
+graders. Record actual charges including retries and failed attempts, and
+compare distinct confirmed results visible by the same deadline. Equal caps
+alone cannot establish equal spend or higher recall.
+
+To check actual spend, call `compareFollowUpSpend(plan, attempts)` from
+[follow-up.mts](follow-up.mts) with the original plan and one row per
+attempt, including failures and retries. For example, an audit that costs
+five units in the targeted arm has the following row.
+
+```json
+{ "arm": "targeted", "id": "unit-7", "attemptId": "t1", "cost": 5 }
+```
+
+Match the exact planned unit ID when recording charges. Attempt IDs must
+be unique across both arms and free of surrounding whitespace. Record
+each incremental charge in the same integer units as the budget. Use `0`
+for a measured zero and `null` for a missing charge. A missing assignment
+or unknown price leaves `equalSpend` unknown while preserving each known
+subtotal. Check both arms for budget overruns even when totals match.
+A paid retry can hide a missing bill if you start from charges alone.
+When execution and billing records are separate, use
+`compareFollowUpCharges(plan, executions, charges)`. Include every attempt
+in `executions` with its `arm`, `id` and `attemptId`. Supply at most one
+`{ attemptId, cost }` per attempt in `charges`. The helper matches exact
+attempt IDs, rejects duplicate or unmatched bills and treats an absent bill
+as unknown. It cannot detect a retry absent from both logs.
+
 ## Results
 
 Open `evals/standard-time-budget/reports/run-*/summary.json` for the paired comparison. Each delta is treatment minus baseline for completed pairs. The summary lists excluded pairs separately.
@@ -214,6 +307,13 @@ still contributes to delivery. An incomplete draft or failed archive earns
 zero credit. An arm with no attempts has null recall.
 `tokensPerFound` divides all attempts’ input and output tokens by credited
 cases. It stays null if usage is missing or no cases were found.
+
+`delivery.reportQuality` counts graded reports, including those saved before
+cleanup failed. The `needsAdjudication` count includes every report the grader
+flags for review, even when one finding matches several cases with valid evidence.
+It also totals safe-control findings, duplicates, unmatched findings
+and evidence errors across those reports. These counts can overlap. Unmatched
+findings still need review. With no graded reports, the field is null.
 
 The existing arm quality fields, including `meanRecall`, describe completed
 runs only. These scores measure local grading. The harness does not observe
