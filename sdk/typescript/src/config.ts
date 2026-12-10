@@ -385,7 +385,8 @@ function normalizeCyberSettings(layer: JsonObject): void {
     delete layer[key];
   }
   // Literal SDK overrides and nested provider tables must share the same
-  // private profile. Merge provider tables last to preserve catalog precedence.
+  // private profile. Merge provider tables last so they win over sibling fields.
+  const providerFields: JsonObject = {};
   const providerTables: JsonObject = {};
   for (const [key, value] of Object.entries(layer)) {
     const [table, id, ...fields] = key
@@ -397,34 +398,38 @@ function normalizeCyberSettings(layer: JsonObject): void {
       delete layer[key];
       continue;
     }
-    const provider = fields.length ? { [fields.join(".")]: value } : value;
+    const provider = fields.length
+      ? providerField(fields.join("."), value)
+      : value;
     if (!isObject(provider)) continue;
-    if (
-      fields.length &&
-      fields[0] !== "http_headers" &&
-      !(id === "openai" && "model_catalog_url" in provider)
-    )
-      continue;
-    const setting = { model_providers: { [id]: provider } };
+    const setting = { [id]: provider };
     validateOverrideKeys(setting);
-    deepMerge(fields.length ? layer : providerTables, setting);
+    deepMerge(fields.length ? providerFields : providerTables, setting);
     delete layer[key];
   }
-  deepMerge(layer, providerTables);
-  const providers = layer["model_providers"];
-  if (!isObject(providers)) return;
+  const nested = layer["model_providers"];
+  if (isObject(nested)) deepMerge(providerFields, nested);
+  const providers = deepMerge(providerFields, providerTables);
+  if (!Object.keys(providers).length) return;
+  layer["model_providers"] = providers;
   for (const provider of Object.values(providers)) {
     if (!isObject(provider)) continue;
-    for (const [name, header] of Object.entries(provider)) {
-      if (!name.startsWith("http_headers.")) continue;
-      const setting = {
-        http_headers: { [name.slice("http_headers.".length)]: header },
-      };
+    for (const [name, value] of Object.entries(provider)) {
+      if (!name.includes(".")) continue;
+      const setting = providerField(name, value);
       validateOverrideKeys(setting);
       deepMerge(provider, setting);
       delete provider[name];
     }
   }
+}
+
+// Only split the provider field. Header and query parameter names may contain dots.
+function providerField(name: string, value: JsonValue): JsonObject {
+  const dot = name.indexOf(".");
+  return dot < 0
+    ? { [name]: value }
+    : { [name.slice(0, dot)]: { [name.slice(dot + 1)]: value } };
 }
 
 export function resolveCodexProfile(config: JsonObject): JsonObject {

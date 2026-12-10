@@ -1024,6 +1024,7 @@ test.each([
       base_url: endpoint,
       query_params: { version: "preview" },
     };
+    const overridden = "https://unused-provider.example.test/v1";
     const routing: JsonObject =
       provider === "openai"
         ? {
@@ -1121,6 +1122,7 @@ test.each([
                 options.configOverrides,
               ];
               expect(JSON.stringify(flags)).not.toContain(workerHeader);
+              expect(JSON.stringify(flags)).not.toContain(overridden);
               expect(profile).toMatchObject({
                 model_providers: {
                   xai: { http_headers: { "X-Synthetic": workerHeader } },
@@ -1146,14 +1148,16 @@ test.each([
         },
       );
     await using client = createSecurity({
-      codexOverrides:
-        selection === "root"
+      codexOverrides: {
+        ...(probe && { "model_providers.xai.base_url": overridden }),
+        ...(selection === "root"
           ? routing
           : {
               openai_base_url: "https://unused.example.test/v1",
               profile: "selected",
               profiles: { selected: routing },
-            },
+            }),
+      },
     });
     await expect(
       client.run(repository, { mode: "deep", outputDir: scan, auth }),

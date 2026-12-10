@@ -240,6 +240,38 @@ test("literal provider tables merge with sibling catalog overrides in either ord
   }
 });
 
+test("provider routes stay private and respect table and profile precedence", () => {
+  const gateway = {
+    name: "Synthetic",
+    base_url: "https://gateway.example.test",
+  };
+  const table = { "model_providers.gateway": gateway };
+  const leaves = {
+    "model_providers.gateway.base_url": "https://unused.example.test",
+    "model_providers.gateway.env_key": "SYNTHETIC_KEY",
+    "model_providers.gateway.query_params.api.version": "preview",
+  };
+  for (const settings of [
+    { ...table, ...leaves },
+    { ...leaves, ...table },
+    { ...leaves, model_providers: { gateway } },
+    { ...leaves, profile: "review", profiles: { review: table } },
+  ]) {
+    expect(splitCodexConfig(settings)).toEqual({
+      structured: {},
+      resolved: {
+        model_providers: {
+          gateway: {
+            ...gateway,
+            env_key: "SYNTHETIC_KEY",
+            query_params: { "api.version": "preview" },
+          },
+        },
+      },
+    });
+  }
+});
+
 test("provider header overrides merge into the private profile before launch", async () => {
   const home = await temporaryDirectory();
   const settings = {
