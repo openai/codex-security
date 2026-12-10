@@ -45,6 +45,7 @@ import { type DocumentRoots, resolveScanPrompts } from "./prompt-files.js";
 import {
   requireSecureOutputAncestry,
   resolvePluginPath,
+  resolveScanOutputPath,
   validateOutputDir,
 } from "./runtime.js";
 import {
@@ -212,7 +213,7 @@ export async function runMultiscan(
   let pendingRoots: Promise<DocumentRoots> | undefined;
   const documentRoots = () =>
     (pendingRoots ??= bulkDocumentRoots(tasks, options.signal));
-  const requestedOutput = resolve(options.outputDir);
+  const requestedOutput = await resolveScanOutputPath(options.outputDir);
   const localSources = [
     ...new Set(tasks.map((task) => task.repository).filter(isAbsolute)),
   ];
@@ -233,6 +234,7 @@ export async function runMultiscan(
   );
   const resolvedOptions: MultiscanOptions = {
     ...options,
+    outputDir: requestedOutput,
     ...prompts,
     ...(options.scanOptionsByMode === undefined
       ? {}
@@ -416,7 +418,7 @@ async function runCampaign(
     );
     const artifactOutput = join(artifactRoot, `attempt-${receipt.attempt}`);
     const selectedArtifactOutput = join(
-      resolve(options.outputDir),
+      options.outputDir,
       "artifacts",
       task.id,
       `attempt-${receipt.attempt}`,
