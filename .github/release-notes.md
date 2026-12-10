@@ -292,6 +292,7 @@
 - skip workbench inspection for canonical standalone artifact targets ([#3042](https://github.com/openai/codex-security/pull/3042))
 - avoid conflating checkout names during discovery ([#3158](https://github.com/openai/codex-security/pull/3158))
 - stream artifact hashes for hosted scan receipts ([#3023](https://github.com/openai/codex-security/pull/3023))
+- honor exact scan start and completion times ([#3394](https://github.com/openai/codex-security/pull/3394))
 
 </details>
 
