@@ -502,6 +502,28 @@ describe("CLI", () => {
         expect(cli.stdout.text()).not.toContain("Deferred review items");
       }
     }
+
+    const diagnostics = new Writable({
+      write(_chunk, _encoding, done) {
+        setImmediate(() => done(new Error("Diagnostic pipe closed")));
+      },
+    });
+    const closed = new Promise<void>((resolve) =>
+      diagnostics.once("close", resolve),
+    );
+    const output = capture();
+    expect(
+      await main(
+        ["export", scan, "--export-format", "json", "--output", "-"],
+        output.stream,
+        diagnostics,
+      ),
+    ).toBe(0);
+    await closed;
+    expect(output.text()).toBe(
+      await readFile(join(scan, "findings.json"), "utf8"),
+    );
+    expect(diagnostics.listenerCount("error")).toBe(0);
   });
 
   test("streams a large JSON export to a slow caller without ending stdout", async () => {
