@@ -1,6 +1,8 @@
+export type AttemptCost = number | null | { partialUsd: number };
+
 interface Scan {
   scanId: string;
-  costsUsd: (number | null)[];
+  costsUsd: AttemptCost[];
 }
 
 interface Hour {
@@ -10,29 +12,48 @@ interface Hour {
 }
 
 function recordId(seen: Set<string>, id: string) {
-  const key = typeof id === "string" ? id.trim() : "";
-  if (!key || seen.has(key)) {
-    throw new Error("Expected a distinct nonempty ID");
+  if (typeof id !== "string" || !id || id !== id.trim() || seen.has(id)) {
+    throw new Error(
+      "Expected a distinct, nonempty ID without surrounding whitespace",
+    );
   }
-  seen.add(key);
+  seen.add(id);
+}
+
+export function summarizeCosts(scans: { costsUsd: AttemptCost[] }[]) {
+  let knownUsd = 0;
+  let missingCosts = 0;
+  let attempts = 0;
+  for (const { costsUsd } of scans) {
+    if (!costsUsd.length) throw new Error("Missing attempt costs");
+    for (const cost of costsUsd) {
+      attempts++;
+      if (cost === null) {
+        missingCosts++;
+        continue;
+      }
+      const partial = typeof cost === "object";
+      const amount = partial ? cost.partialUsd : cost;
+      if (
+        !Number.isFinite(amount) ||
+        amount < 0 ||
+        !Number.isFinite(knownUsd + amount)
+      ) {
+        throw new Error(
+          "Expected a finite nonnegative cost measurement or null",
+        );
+      }
+      if (partial) missingCosts++;
+      knownUsd += amount;
+    }
+  }
+  return { attempts, knownUsd, missingCosts };
 }
 
 function summarize(scans: Scan[], hours: number) {
   const ids = new Set<string>();
-  let knownUsd = 0;
-  let missingCosts = 0;
-  let attempts = 0;
-  for (const { scanId, costsUsd } of scans) {
-    recordId(ids, scanId);
-    if (!costsUsd.length) throw new Error("Missing attempt costs");
-    for (const cost of costsUsd) {
-      attempts++;
-      if (cost === null) missingCosts++;
-      else if (!Number.isFinite(cost) || cost < 0) {
-        throw new Error("Expected a nonnegative cost or null");
-      } else knownUsd += cost;
-    }
-  }
+  for (const { scanId } of scans) recordId(ids, scanId);
+  const { attempts, knownUsd, missingCosts } = summarizeCosts(scans);
   return {
     starts: scans.length,
     attempts,
@@ -47,8 +68,10 @@ function summarize(scans: Scan[], hours: number) {
 /**
  * Supply every matched hour, including [] for an observed idle arm.
  * Charge each scan and all its retries to the hour of its first start.
- * Use null for each missing charge, including failures. If either schedule
- * has gaps in start records, recover those records before comparing costs.
+ * For each attempt, including failures, supply the full cost, null if unknown,
+ * or { partialUsd: 3 } if only $3 is known. Partial amounts count toward
+ * knownUsd and leave both cost rates unknown for that schedule.
+ * Recover any gaps in start records before comparing costs.
  * Different start counts can explain a change in spend even when individual
  * scans cost less. Matching counts alone cannot establish equivalent work.
  *
