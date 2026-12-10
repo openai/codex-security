@@ -82,6 +82,7 @@ try {
   await test("Deep worker lifecycle", async (t) => {
     await check(t, testWorkerCancellation, "worker cancellation");
     await check(t, testWorkerTerminalEvents);
+    await check(t, testWorkerPolicyOutcome);
     await check(t, testCompletedWorkerSettlesWithoutWaitingForProcessExit);
     if (process.platform !== "win32") {
       await check(t, testStreamTerminationWithoutTerminalEventFails);
@@ -2554,6 +2555,56 @@ async function withWorkerFixture<Result>(
   } finally {
     restoreSpawn();
   }
+}
+
+async function testWorkerPolicyOutcome() {
+  await withWorkerFixture(async (fixture, prompt, output) => {
+    const message = "Synthetic provider response";
+    const failure = { type: "turn.failed", error: { message } };
+    for (const [code, previous, turn, permanent] of [
+      ["cyberPolicy", undefined, {}, true],
+      ["bioPolicy", "prior", { id: "current" }, true],
+      ["misalignmentPolicyViolation", "prior", {}, true],
+      ["cyberPolicy", "prior", { id: "earlier" }, false],
+      ["cyberPolicy", "prior", { startedAt: 1 }, false],
+      [
+        "cyberPolicy",
+        "prior",
+        { error: { message: "Other", codexErrorInfo: "cyberPolicy" } },
+        false,
+      ],
+      ["other", undefined, {}, false],
+    ] as const) {
+      await writeFile(
+        fixture.preflightMarkerPath + ".turn",
+        JSON.stringify({
+          status: "failed",
+          error: { message, codexErrorInfo: code },
+          ...turn,
+        }),
+      );
+      await writeFile(
+        prompt,
+        "STREAM_EVENTS\n" +
+          JSON.stringify([
+            {
+              type: "turn.started",
+              ...("id" in turn && { turn_id: "current" }),
+            },
+            failure,
+          ]),
+      );
+      const onNonRetryableError = mock.fn();
+      await assert.rejects(
+        runWorker(prompt, output, {
+          onNonRetryableError,
+          resumeThreadId: previous,
+        }),
+        { name: permanent ? "DeepScanNonRetryableError" : "Error", message },
+      );
+      assert.equal(onNonRetryableError.mock.callCount(), permanent ? 1 : 0);
+    }
+  });
 }
 
 async function testWorkerTerminalEvents() {

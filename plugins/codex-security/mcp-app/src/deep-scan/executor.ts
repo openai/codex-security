@@ -49,6 +49,7 @@ import {
   deepScanPermissionProfileFallbackError,
   preflightDeepScanWorkerPermissionProfile,
   readDeepScanParentTurn,
+  workerTurnWasRefused,
   type DeepScanParentTurn,
 } from "./permission-profile-preflight.js";
 import type { DeepWorkerParentSandbox } from "./parent-sandbox.js";
@@ -512,6 +513,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         if (refusal) throw new DeepScanNonRetryableError(refusal);
         // Detect updates during preflight before starting a fresh or resumed worker.
         await verifyBoundCodexExecutable(executable, controller.signal);
+        const startedAt = Math.floor(Date.now() / 1000);
         const { events } = await thread.runStreamed(input, {
           signal: controller.signal,
           ...(request.kind === "compare" && { outputSchema: request.schema }),
@@ -556,7 +558,18 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
             } else if (event.type === "turn.completed") {
               request.signal.removeEventListener("abort", forwardAbort);
             } else if (event.type === "turn.failed") {
-              const error = codexWorkerTurnError(event.error.message);
+              const { message } = event.error;
+              let error = codexWorkerTurnError(message);
+              if (!(error instanceof DeepScanNonRetryableError) && thread.id) {
+                await verifyBoundCodexExecutable(executable, controller.signal);
+                const refused = await workerTurnWasRefused(
+                  preflightOptions,
+                  thread.id,
+                  { turnId, startedAt, message },
+                ).catch(() => false);
+                controller.signal.throwIfAborted();
+                if (refused) error = new DeepScanNonRetryableError(message);
+              }
               if (error instanceof DeepScanNonRetryableError)
                 discovery?.onNonRetryableError?.(error);
               throw error;

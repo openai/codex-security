@@ -47,6 +47,9 @@ ${jsonLineInputSource(`      if (message.method === 'initialized') return;
       let result;
       if (message.method === 'initialize') {
         result = { userAgent: 'fixture', codexHome: '/fixture', platformFamily: 'unix', platformOs: 'macos' };
+      } else if (message.method === 'thread/turns/list' && existsSync(preflightMarkerPath + '.turn')) {
+        const turn = JSON.parse(readFileSync(preflightMarkerPath + '.turn', 'utf8'));
+        result = { data: [{ startedAt: Math.floor(Date.now() / 1000), ...turn }] };
       } else if (message.method === 'thread/read') {
         preflight.requests.push({ method: message.method, threadId: message.params.threadId });
         writeFileSync(preflightMarkerPath, JSON.stringify(preflight));
