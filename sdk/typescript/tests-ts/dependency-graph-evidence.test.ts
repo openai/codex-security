@@ -57,14 +57,17 @@ test("only a cited declaration can settle a catalog lookup; observed rows surviv
       },
     ],
   };
-  const lookup = (data: object, complete?: boolean) =>
+  const lookup = (data: object, page = {}, envelope = {}) =>
     tools([
       {
         ...make(data),
-        result: { structuredContent: { data, coverage: { complete } } },
+        result: { ...envelope, structuredContent: { data, ...page } },
       },
     ])[resolve]!(input);
-  expect(await lookup({ services: [] }, true)).toMatchObject({
+  const complete = { coverage: { complete: true } };
+  const empty = { services: [] };
+  const match = { services: [row] };
+  expect(await lookup(empty, complete)).toMatchObject({
     complete: true,
     services: [],
     receiptSelections: [
@@ -72,20 +75,37 @@ test("only a cited declaration can settle a catalog lookup; observed rows surviv
       { record: ["coverage", "complete"] },
     ],
   });
-  expect(await lookup({ services: [row] }, false)).toMatchObject({
-    complete: false,
-    services: [
-      {
-        scope: "service-registry:93",
-        name: "mailer",
-        receiptSelections: [{ record: ["data", "services", 0] }],
-      },
-    ],
-  });
-  expect(await lookup({ services: [] }, false)).toMatchObject({
-    complete: false,
-  });
-  expect(await lookup({ services: [] })).toMatchObject({ complete: false });
+  for await (const result of [
+    lookup(match, { coverage: { complete: false } }),
+    lookup({ ...match, hasMore: true }, complete),
+    lookup(match, complete, { nextCursor: "page-2" }),
+  ]) {
+    expect(result).toMatchObject({
+      complete: false,
+      services: [
+        {
+          scope: "service-registry:93",
+          name: "mailer",
+          receiptSelections: [{ record: ["data", "services", 0] }],
+        },
+      ],
+    });
+  }
+  for (const page of [
+    {},
+    { coverage: { complete: false } },
+    { coverage: { complete: true, truncated: true } },
+    { ...complete, truncated: true },
+    { ...complete, hasMore: true },
+    { ...complete, nextCursor: "page-2" },
+  ])
+    expect(await lookup(empty, page)).toMatchObject({
+      complete: false,
+      services: [],
+    });
+  expect(
+    await lookup(empty, { ...complete, nextCursor: null, hasMore: false }),
+  ).toMatchObject({ complete: true });
   const linked = {
     ...make({ services: [], everyPageRead: true }),
     tool: "read_mcp_resource",

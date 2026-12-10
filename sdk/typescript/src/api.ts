@@ -198,6 +198,7 @@ import {
   loadContract,
   readScanFile,
   requireScanFile,
+  snapshotHostedSources,
   type ScanExpectation,
 } from "./contract.js";
 import {
@@ -4350,6 +4351,7 @@ export class CodexSecurity {
         onWarning: options.onWarning,
         onObserverError: options.onObserverError,
       });
+      if (hosted) await snapshotHostedSources(scanDir, result.manifest);
       checkOpen();
       const completionArgs = [
         "complete-scan",

@@ -343,6 +343,33 @@ describe("saved scan logs", () => {
     ).toEqual({ completedAt: null, logCompletedAt: null });
   });
 
+  test("omits messages outside the scan when turn starts are missing", async () => {
+    const home = await temporaryHome();
+    const scan = [
+      taskEvent("task_started", "scan", during),
+      commandEvent("scan", "in-scope", during),
+      { ...legacyMessage("final report"), timestamp: later },
+      taskEvent("task_complete", "scan", later),
+    ];
+    await writeSession(home, "parent", [
+      commandEvent("earlier", "previous", before),
+      taskEvent("task_complete", "previous", before),
+      ...scan,
+      { ...legacyMessage("follow-up"), timestamp: later },
+      taskEvent("task_complete", "next", later),
+    ]);
+    const logs = await readSavedScanLogs(
+      {
+        ...parentScan(),
+        lifecycle: { startedAt: start },
+        progress: completion,
+        logCompletedAt: finish,
+      },
+      home,
+    );
+    expect(logs.events.slice(1).map(({ event }) => event)).toEqual(scan);
+  });
+
   test("a persisted boundary keeps the launching and finishing turns and excludes other work", async () => {
     const home = await temporaryHome();
     const cwd = join(home, "artifacts");
@@ -1131,11 +1158,9 @@ describe("saved scan logs", () => {
             (event) => (event as { timestamp?: string }).timestamp === later,
           ),
       ).toEqual(
-        binding === "bound"
+        binding === "bound" || binding === "legacy"
           ? [sameTurnContext, reply, final, complete]
-          : binding === "legacy"
-            ? [sameTurnContext, reply, final, complete, orphan]
-            : [],
+          : [],
       );
     },
   );

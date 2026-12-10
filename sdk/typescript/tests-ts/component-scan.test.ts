@@ -40,8 +40,10 @@ import {
   type ComponentScanOptions,
 } from "../src/component-scan.js";
 import * as deepScan from "../src/deep-scan.js";
+import { ScanCostLimitExceededError } from "../src/errors.js";
 import type { Finding, SeverityLevel } from "../src/models.js";
 import { ScanResult } from "../src/result.js";
+import { measurementFromUsage } from "../src/scan-measurement.js";
 import * as runtime from "../src/runtime.js";
 import { normalizeTarget, nullIfMissingFile } from "../src/targets.js";
 import {
@@ -325,6 +327,38 @@ test("keeps partial component costs out of receipt totals", async () => {
   ]);
   expect(saved.components[0].cost).toBeUndefined();
   expect(saved.components[1].cost).toBeUndefined();
+});
+
+test("keeps a lower final reading separate from the component budget stop", async () => {
+  const reading = (tokens: number) =>
+    measurementFromUsage(
+      { input_tokens: tokens, output_tokens: 0, cache_write_input_tokens: 0 },
+      "gpt-5.6-sol",
+    );
+  const stop = reading(2_000);
+  const lower = reading(1_000);
+  const maxCostUsd = reading(1_500).cost!.estimatedUsd;
+  const summary = await scan(await fixture(), {
+    components: pair,
+    scanOptions: { maxCostUsd },
+    createSecurity: client(async (repository, options) => {
+      const confirmed = scope(repository, options) === "apps/web";
+      options.onMeasurement?.(stop);
+      if (!confirmed) options.onMeasurement?.(lower);
+      throw new ScanCostLimitExceededError(
+        options.maxCostUsd!,
+        stop.cost!,
+        options.outputDir!,
+        confirmed,
+      );
+    }),
+  });
+  const saved = await json(summary.summaryPath!);
+  expect(saved.components).toMatchObject([
+    { status: "failed", measurement: lower },
+    { status: "failed", measurement: stop, cost: stop.cost },
+  ]);
+  expect(saved.components[0].cost).toBeUndefined();
 });
 
 test("retains component models and failed usage without a scan event observer", async () => {

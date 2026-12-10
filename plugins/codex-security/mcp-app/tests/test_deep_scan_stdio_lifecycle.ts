@@ -60,6 +60,8 @@ const serverBundle =
       ).outputFiles![0].contents;
 const exec = promisify(execFile);
 const threadId = "stdio-owner";
+// One lifecycle step can include several Python helpers and native subprocesses.
+const lifecycleTimeoutMs = 60_000;
 const startTool = "start_codex_security_deep_scan";
 const cancelTool = "cancel_codex_security_scan";
 const turnMetadata = "x-codex-turn-metadata";
@@ -741,23 +743,26 @@ lifecycle(
   async (fixture) => {
     await fixture.singleReview();
     const { targetPath, projectConfigPath } = fixture;
-    // Empty reviews reach provider validation without contacting AWS.
+    // One empty discovery run reaches validation without contacting AWS.
     await writeFile(
       projectConfigPath,
-      "scan: {validation: {provider: continuum, continuum: {environment_id: synthetic}}}\n",
+      "scan:\n  deep: {max_discovery_runs: 1, stop_after_no_new: 1}\n  validation: {provider: continuum, continuum: {environment_id: synthetic}}\n",
     );
     const request = { targetPath, projectConfigPath };
     const first = await fixture.connect();
     const { id, scanId } = await first.start(request);
     first.detach(id);
     const { scanDir } = await fixture.deep(scanId);
+    await waitFor("detached discovery", () =>
+      first.events("coordinator_terminal").find((e) => e.scanId === scanId),
+    );
     await waitFor("detached validation", () =>
       existsSync(path.join(scanDir, "validation.json")),
     );
     assert.equal((await fixture.scan(scanId)).progress.status, "complete");
     assert.equal(first.rpc.response(id)?.result?.structuredContent, undefined);
     const report = await readFile(path.join(scanDir, "report.md"), "utf8");
-    const count = (await fixture.starts()).length;
+    assert.equal((await fixture.starts()).length, 1);
     await first.rpc.stop();
     const next = await fixture.connect();
     const replay = await next.success(startTool, request);
@@ -766,13 +771,18 @@ lifecycle(
     assert.equal(replay.scanDir, scanDir);
     assert.equal(replay.completion.scan.reportAvailable, true);
     assert.equal(await readFile(replay.reportPath, "utf8"), report);
-    assert.equal((await fixture.starts()).length, count);
+    assert.equal((await fixture.starts()).length, 1);
 
     await fixture.failNext("complete-scan");
-    const failed = await next.call(startTool, request);
+    const failedId = next.send(startTool, request);
+    const fresh = await waitFor("fresh discovery", () =>
+      next.events("coordinator_terminal").find((e) => e.scanId !== scanId),
+    );
+    const failed = await next.rpc.waitForResponse(failedId);
     assert.match(toolError(failed), /injected complete-scan failure/);
     const retryId = failed.result.structuredContent.scanId;
     assert.ok(retryId);
+    assert.equal(retryId, fresh.scanId);
     assert.notEqual(
       retryId,
       scanId,
@@ -1124,7 +1134,7 @@ async function createFixture(t: TestContext) {
         cwd: pluginRoot,
         env,
       },
-      { component: "codex_security_deep_scan", timeoutMs: 15_000 },
+      { component: "codex_security_deep_scan", timeoutMs: lifecycleTimeoutMs },
     );
     servers.push(rpc);
     return initializeServer(rpc, sandbox);
@@ -1316,7 +1326,7 @@ async function registerCli(fixture: Fixture, paths: string[] = []) {
       [fixture.serverPath, "--deep-scan-engine"],
       {
         env: { ...fixture.env, ...environment },
-        timeout: 30_000,
+        timeout: lifecycleTimeoutMs,
         stdio: diagnostics ? ["pipe", "pipe", "pipe", "ipc"] : "pipe",
       },
     );
@@ -1415,7 +1425,7 @@ async function waitFor<T>(
   label: string,
   check: () => T | Promise<T>,
 ): Promise<NonNullable<T>> {
-  const deadline = Date.now() + 15_000;
+  const deadline = Date.now() + lifecycleTimeoutMs;
   while (Date.now() < deadline) {
     const result = await check();
     if (result) return result;

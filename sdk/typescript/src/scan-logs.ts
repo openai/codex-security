@@ -293,9 +293,11 @@ export async function readScanLogs(options: ScanLogOptions) {
     completedAt === null || sessionStartedAt(options.logCompletedAt) !== null
       ? scanStart
       : undefined;
-  // A scan can begin and finish inside a turn. Keep both boundary turns.
+  // Keep the preamble and both boundary turns, even if a scan starts or
+  // finishes mid-turn. Another start ends an interrupted turn.
   for (const session of sessions) {
     let firstTurn: number | undefined;
+    let inTurn = false;
     for await (const event of attributedSessionEvents(
       session.path,
       session,
@@ -304,12 +306,28 @@ export async function readScanLogs(options: ScanLogOptions) {
       const payload = isRecord(event["payload"]) ? event["payload"] : undefined;
       const message = event["type"] === "event_msg" ? payload : undefined;
       const taskStarted = message?.["type"] === "task_started";
+      const timestamp = event["timestamp"];
       if (taskStarted) {
-        if (startsAfterCompletion(event["timestamp"])) break;
+        if (startsAfterCompletion(timestamp)) break;
         firstTurn ??= events.length;
       }
-      // A later start also ends an interrupted turn. Retain the session preamble.
-      const timestamp = event["timestamp"];
+      // Bound orphaned messages by their own time.
+      inTurn ||= taskStarted;
+      if (
+        !attribution &&
+        !inTurn &&
+        (message || event["type"] === "response_item") &&
+        typeof timestamp === "string" &&
+        (startsAfterCompletion(timestamp) ||
+          (logStart !== undefined &&
+            compareTimestamps(timestamp, logStart) < 0))
+      )
+        continue;
+      if (
+        message?.["type"] === "task_complete" ||
+        message?.["type"] === "turn_aborted"
+      )
+        inTurn = false;
       if (
         logStart !== undefined &&
         typeof timestamp === "string" &&
