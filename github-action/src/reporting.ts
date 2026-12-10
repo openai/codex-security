@@ -54,12 +54,13 @@ export function resultSummary(result: ScanResults, inputs: Inputs, target: Targe
   ];
   const notices = [];
   if (result.reportStatus === 'partial') notices.push('SARIF report is unavailable; scan results and other reports are still available.');
-  if (result.scanStatus !== 'completed') notices.push('**Scan execution failed. Retained findings are shown below; absence of findings is inconclusive.**');
+  if (result.scanStatus !== 'completed') notices.push('**Scan execution failed. Retained findings may be incomplete, and absence of findings is inconclusive.**');
   const footer = 'Use the action outputs for full JSON and SARIF. Upload SARIF only when sarif-upload-ready is true. Reports can contain source code and vulnerability details.';
   const notes = result.scopeLimitations ?? [];
-  const omitted = {metadata: parts.length + notices.length, diagnostics: result.errors.length, findings: result.findings.length, 'scope limitations': notes.length};
+  const omitted = {metadata: parts.length, diagnostics: result.errors.length, findings: result.findings.length, 'scope limitations': notes.length};
   const blocks: {kind: keyof typeof omitted, text: string}[] = [];
-  let remaining = 58_000 - Buffer.byteLength(footer);
+  // Preserve failure and SARIF warnings even when the scope notes fill the summary.
+  let remaining = 58_000 - Buffer.byteLength([...notices, footer].join('\n\n'));
   function append(kind: keyof typeof omitted, text: string) {
     const bytes = Buffer.byteLength(text) + 2; // Include the blank line before the next block.
     if (bytes > remaining) return false;
@@ -72,7 +73,7 @@ export function resultSummary(result: ScanResults, inputs: Inputs, target: Targe
   for (const [index, note] of notes.entries()) {
     if (!append('scope limitations', (index ? '' : '**Scope limitations**\n\n') + `- ${esc(note)}`)) break;
   }
-  for (const notice of notices) append('metadata', notice);
+  const noticeIndex = blocks.length;
   for (const error of result.errors.slice(0, 10)) append('diagnostics', `<pre>${esc(error)}</pre>`);
   for (const finding of result.findings.slice(0, 30)) {
     append('findings', `<h3>${finding.severity.toUpperCase()}: ${esc(finding.title, 200)}</h3>\n\n<code>${esc(finding.path ?? 'No source location')}:${finding.startLine ?? '?'}</code>\n\n<pre>${esc(finding.summary, 1200)}</pre>`);
@@ -81,7 +82,11 @@ export function resultSummary(result: ScanResults, inputs: Inputs, target: Targe
   for (;;) {
     const counts = Object.entries(omitted).filter(([,count]) => count > 0).map(([kind,count]) => `${kind}: ${count}`);
     const notice = counts.length ? `**Omitted from this summary:** ${counts.join(' · ')}\n\n` : '';
-    if (Buffer.byteLength(notice) <= remaining) return [...blocks.map(block => block.text), notice + footer].join('\n\n');
+    if (Buffer.byteLength(notice) <= remaining) {
+      const kept = blocks.map(block => block.text);
+      kept.splice(noticeIndex, 0, ...notices);
+      return [...kept, notice + footer].join('\n\n');
+    }
     const last = blocks.pop()!;
     remaining += Buffer.byteLength(last.text) + 2;
     omitted[last.kind]++;

@@ -44,7 +44,12 @@ test('an exact byte fit keeps the whole scope note, and a larger one is counted 
   assert.doesNotMatch(larger, /😀/);
   assert.match(larger, /Omitted from this summary:.*scope limitations: 1/);
   assert.ok(larger.includes('Use the action outputs'));
-  const crowded = summarize({scopeLimitations: [...limitations, fill + '😀', 'one more']});
+  const full = [...limitations, fill + '😀'];
+  const failure = summarize({scopeLimitations: full, scanStatus:'failed', reportStatus:'partial'});
+  assert.match(failure, /Scope limitations.*SARIF report is unavailable.*Scan execution failed/s);
+  assert.match(failure, /Omitted from this summary:.*scope limitations: 1/);
+  assert.ok(Buffer.byteLength(failure) <= 58_000);
+  const crowded = summarize({scopeLimitations: [...full, 'one more']});
   assert.match(crowded, /Omitted from this summary:.*scope limitations: 2/);
   assert.ok(Buffer.byteLength(crowded) <= 58_000);
 });

@@ -98214,12 +98214,12 @@ function resultSummary(result, inputs, target, artifactUrl) {
   ];
   const notices = [];
   if (result.reportStatus === "partial") notices.push("SARIF report is unavailable; scan results and other reports are still available.");
-  if (result.scanStatus !== "completed") notices.push("**Scan execution failed. Retained findings are shown below; absence of findings is inconclusive.**");
+  if (result.scanStatus !== "completed") notices.push("**Scan execution failed. Retained findings may be incomplete, and absence of findings is inconclusive.**");
   const footer = "Use the action outputs for full JSON and SARIF. Upload SARIF only when sarif-upload-ready is true. Reports can contain source code and vulnerability details.";
   const notes = result.scopeLimitations ?? [];
-  const omitted = { metadata: parts.length + notices.length, diagnostics: result.errors.length, findings: result.findings.length, "scope limitations": notes.length };
+  const omitted = { metadata: parts.length, diagnostics: result.errors.length, findings: result.findings.length, "scope limitations": notes.length };
   const blocks2 = [];
-  let remaining = 58e3 - Buffer.byteLength(footer);
+  let remaining = 58e3 - Buffer.byteLength([...notices, footer].join("\n\n"));
   function append(kind, text) {
     const bytes = Buffer.byteLength(text) + 2;
     if (bytes > remaining) return false;
@@ -98232,7 +98232,7 @@ function resultSummary(result, inputs, target, artifactUrl) {
   for (const [index, note] of notes.entries()) {
     if (!append("scope limitations", (index ? "" : "**Scope limitations**\n\n") + `- ${esc(note)}`)) break;
   }
-  for (const notice2 of notices) append("metadata", notice2);
+  const noticeIndex = blocks2.length;
   for (const error2 of result.errors.slice(0, 10)) append("diagnostics", `<pre>${esc(error2)}</pre>`);
   for (const finding of result.findings.slice(0, 30)) {
     append("findings", `<h3>${finding.severity.toUpperCase()}: ${esc(finding.title, 200)}</h3>
@@ -98246,7 +98246,11 @@ function resultSummary(result, inputs, target, artifactUrl) {
     const notice2 = counts2.length ? `**Omitted from this summary:** ${counts2.join(" \xB7 ")}
 
 ` : "";
-    if (Buffer.byteLength(notice2) <= remaining) return [...blocks2.map((block) => block.text), notice2 + footer].join("\n\n");
+    if (Buffer.byteLength(notice2) <= remaining) {
+      const kept = blocks2.map((block) => block.text);
+      kept.splice(noticeIndex, 0, ...notices);
+      return [...kept, notice2 + footer].join("\n\n");
+    }
     const last = blocks2.pop();
     remaining += Buffer.byteLength(last.text) + 2;
     omitted[last.kind]++;
