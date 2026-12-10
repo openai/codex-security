@@ -590,11 +590,7 @@ def test_failed_remediation_steps_can_retry_or_regenerate(tmp_path):
         replacement.start(token)
         stale = request.claim_resend(str(uuid.uuid4()), check=False)
         assert "Only the latest remediation attempt" in stale["stderr"]
-        restored = replacement.cancel(token)["scan"]["findings"][0]["remediationState"]
-        assert restored["requestId"] == request.id
-        assert restored["pendingAction"] == failed["pendingAction"]
-        assert restored["version"] == failed["version"]
-        assert restored["actionClaimToken"] is None
+        assert replacement.cancel(token)["scan"]["findings"][0]["remediationState"] == failed
 
     state_dir, target = empty_target_paths(tmp_path)
     source = target / "source.txt"
