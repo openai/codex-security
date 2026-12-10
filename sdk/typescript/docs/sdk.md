@@ -489,8 +489,11 @@ completes, fails, or is canceled.
 Costs estimate API-equivalent model usage, not your bill or ChatGPT subscription
 allowance. Use `cost.estimatedUsdRange` for reporting. `maxCostUsd` uses the
 short-context estimate; in-flight requests can exceed it. Post-scan prompts run
-outside that limit. With a cost limit, completing the scan requires verifiable
-usage for the scan and its workers. Matching earlier findings can also make model calls.
+outside that limit. Matching earlier findings can also make model calls.
+
+With a cost limit, the SDK checks recorded usage for the scan and its workers.
+A provider can omit usage for one response without leaving a detectable gap
+in the session total. In that case, `maxCostUsd` applies to the reported subtotal.
 See [progress and cost](cli.md#progress-and-cost) for accounting and budget callbacks.
 
 ### Validate an existing finding

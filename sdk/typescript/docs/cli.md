@@ -1658,6 +1658,12 @@ is recorded by `cacheWriteInputTokensReported: false`.
 `--max-cost USD` stops the scan and workers after estimated cost exceeds the
 limit; in-flight requests can finish above it. Bulk limits apply per repository
 attempt. No cost limit is set unless selected by flag or configuration.
+
+A single Codex turn can involve multiple model requests. If a custom provider
+omits usage for one response, the remaining usage can still look complete in
+the session records. In that case, `--max-cost` checks only the reported
+subtotal. For a hard spending limit, use a provider-side cap where available.
+
 Post-scan prompts run after cost tracking. Run follow-up patching or validation
 separately when a scan has a budget.
 Automatic history matching gets at most one extra call with a limit; if more
