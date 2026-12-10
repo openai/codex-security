@@ -490,7 +490,6 @@ export async function resumeComponentMatching(
       !isNonEmptyString(source?.componentId) ||
       !isNonEmptyString(source?.scanId) ||
       !isNonEmptyString(source?.scanDir) ||
-      !isNonEmptyString(entry?.finding?.findingId) ||
       !isNonEmptyString(occurrenceId) ||
       source?.occurrenceId !== occurrenceId ||
       seen.has(occurrenceId)
