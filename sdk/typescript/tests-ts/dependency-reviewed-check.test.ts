@@ -1202,7 +1202,8 @@ function deploymentFor(
 
 test("deployment and caller access must cover this workload and selected build", async () => {
   await using f = await fixture({
-    "package-lock.json": '{"name":"fixture-parser","version":"1.0.0"}\n',
+    "package-lock.json":
+      '{"packages":{"node_modules/fixture-parser":{"version":"1.0.0"}}}\n',
   });
   const { positive } = deploymentFor(f, "example");
   const running = positive.observations[0]!.quote;
@@ -1225,6 +1226,7 @@ test("deployment and caller access must cover this workload and selected build",
   await verify(running, access);
   const deployed = `Deployed example at ${f.revision}`;
   await verify(deployed, access);
+  await verify(running.replace("@1.0.0", " version v1.0.0"), access);
   await verify(`${deployed} with fixture-parser.`, access);
   await verify(deployed, `${deployed} accepts unauthenticated calls.`);
   await verify(running, access, {
@@ -1247,7 +1249,7 @@ test("deployment and caller access must cover this workload and selected build",
   for (const copy of [
     "fixture-parser@1.0.0-rc1",
     "fixture-parser 2.0.0",
-    "fixture-parser version 2.0.0",
+    "fixture-parser version v2.0.0",
     '{"package":"fixture-parser","version":"2.0.0"}',
   ])
     await expect(verify(`${deployed} with ${copy}`, access)).rejects.toThrow(
