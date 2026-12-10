@@ -253,7 +253,7 @@ function workspacePolicyEndpoints(
   const inference = "/project/v1/responses";
   const requests: { path: string; headers: Headers }[] = [];
   const programs: unknown[] = [];
-  const tools: string[] = [];
+  const tools = new Set<string>();
   const policy = {
     id: "managed",
     name: "Disabled Daybreak",
@@ -278,7 +278,7 @@ function workspacePolicyEndpoints(
       if (request.method !== "POST") return new Response(null, { status: 426 });
       const body = await request.json();
       programs.push(body.access_programs?.cyber);
-      for (const tool of body.tools ?? []) tools.push(tool.name);
+      for (const { name } of body.tools ?? []) tools.add(name);
       return Response.json(
         { error: { message: "synthetic inference" } },
         { status: 400 },
