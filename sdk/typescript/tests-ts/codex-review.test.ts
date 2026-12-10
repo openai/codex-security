@@ -357,6 +357,10 @@ test("a required check can block a pending verdict without saving a checkpoint",
 
 const flagged = "Request flagged for possible cybersecurity risk.";
 const bioMessage = "This content was flagged for possible biological risk.";
+const bioRequest =
+  "This request has been flagged for possible biological risk.";
+const misalignment =
+  "This request was blocked due to a misalignment policy violation.";
 const contentMessage = "The input was rejected by the content policy.";
 const compactMessage = `Error running remote compact task:   ${contentMessage}  `;
 const refusal = "I’m sorry, but I can’t assist with your request.";
@@ -378,6 +382,8 @@ test.each([
   ["bare policy code", failedTurn("cyber_policy", "other"), "cyber_policy"],
   ["biological policy code", failedTurn(blocked, "bioPolicy"), blocked],
   ["legacy biological policy", failedTurn(bioMessage, "other"), bioMessage],
+  ["biological request", failedRequest(bioRequest), bioRequest],
+  ["misalignment wording", failedTurn(misalignment, "other"), misalignment],
   ["content policy", failedTurn(contentMessage, "other"), contentMessage],
   ["remote compaction", failedTurn(compactMessage, "other"), compactMessage],
   ["assistant response", { turns: [[response(refusal), completed]] }, refusal],
@@ -1033,6 +1039,8 @@ test.each([
   "Failed to contact safety policy: request refused by upstream with 503",
   "Connection refused while fetching content-policy.ts",
   "Command failed: " + contentMessage,
+  "Command failed: " + bioRequest,
+  "Command failed: " + misalignment,
   "Artifact upload failed due to content policy violation",
   "Artifact upload failed due to safety policy violation",
   "Content policy refusal report upload failed",
