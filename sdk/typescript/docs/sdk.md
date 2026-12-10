@@ -227,8 +227,9 @@ const result = await security.run("/path/to/repository", options);
 The exported `LeadCatalog` type describes the
 [JSON format](lead-scans.md#prepare-a-lead-catalog). If you omit `leadsFile`,
 Leads checks for [a local OSV database](lead-scans.md#match-dependency-advisories)
-in the state directory. Without one it uses the checkout alone.
-An empty match list cannot establish that dependencies are safe.
+in the state directory. With no input or no selected leads or source
+files, Leads uses Standard discovery. An empty match list cannot
+establish that dependencies are safe.
 
 Set `ownerSuggestions: true` or run `codex-security scan --owner-suggestions`
 to write `owner-suggestions.json` beside a completed committed Git scan. Project

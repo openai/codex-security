@@ -14,6 +14,7 @@ import { readScanLeads } from "../src/scan-leads.js";
 import { copyCredentialTestPlugin } from "./plugin-root.js";
 import { TestClient } from "./support/api-client.js";
 import {
+  codexWithStream,
   preparedRuntime,
   scanRuntimeDependencies,
 } from "./support/api-events.js";
@@ -248,8 +249,61 @@ test("stores literal search terms under the normalized PyPI name", async () => {
   );
 });
 
+test("without selected evidence Leads uses the Standard prompt and stages no catalog", async () => {
+  const { repo, root, file, output } = await fixture({
+    version: 1,
+    matchDependencies: true,
+    sources: [source],
+  });
+  const home = join(root, "home");
+  await mkdir(home);
+  let prompt = "";
+  let staged = false;
+  await using client = TestClient.withDependencies({
+    ...scanRuntimeDependencies(home, output),
+    environment: { CODEX_SECURITY_STATE_DIR: join(root, "state") },
+    createCodex: (options) =>
+      codexWithStream(async (input: string) => {
+        staged = Boolean(options.env?.["CODEX_SECURITY_LEAD_INDEX"]);
+        prompt = input;
+        throw new Error("Stopped before inference");
+      }),
+  });
+  async function launch(mode: "standard" | "leads", leadsFile?: string) {
+    await expect(client.run(repo, { mode, leadsFile })).rejects.toThrow(
+      "Stopped before inference",
+    );
+    return { prompt, staged };
+  }
+  const standard = await launch("standard");
+  expect(standard.prompt).toContain("security-scan/SKILL.md");
+  expect(standard.staged).toBe(false);
+  expect(await launch("leads")).toEqual(standard);
+  expect(await launch("leads", file)).toEqual(standard);
+  await mkdir(join(root, "state"), { recursive: true });
+  await writeFile(join(root, "state", "advisories.jsonl"), "");
+  expect(await launch("leads")).toEqual(standard);
+
+  await writeFile(
+    join(repo, "package-lock.json"),
+    JSON.stringify({
+      lockfileVersion: 3,
+      packages: { "node_modules/@example/codec": { version: source.version } },
+    }),
+  );
+  const guided = await launch("leads", file);
+  expect(guided.staged).toBe(true);
+  expect(guided.prompt).toContain("security-scan/references/leads.md");
+  expect(guided.prompt).toContain(
+    "Standard scan workflow with the supplied catalog",
+  );
+});
+
 test("Leads requires the selected workflow and an explicit plugin capability before inference", async () => {
-  const { repo, root, file, output } = await fixture({ version: 1 });
+  const { repo, root, file, output } = await fixture({
+    version: 1,
+    leads: [hint],
+  });
   const home = join(root, "home");
   await mkdir(home);
   const plugin = await copyCredentialTestPlugin(root);
@@ -265,9 +319,9 @@ test("Leads requires the selected workflow and an explicit plugin capability bef
       throw new Error("Unexpected model invocation");
     },
   });
-  await expect(client.run(repo, { mode: "leads" })).rejects.toThrow(
-    "missing scan skill: security-scan/references/leads.md",
-  );
+  await expect(
+    client.run(repo, { mode: "leads", leadsFile: file }),
+  ).rejects.toThrow("missing scan skill: security-scan/references/leads.md");
   const guides = join(plugin, "skills/security-scan/references");
   await mkdir(guides);
   await writeFile(join(guides, "leads.md"), "Read lead-catalog.md");

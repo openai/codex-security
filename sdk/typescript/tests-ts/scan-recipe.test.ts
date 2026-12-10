@@ -238,7 +238,8 @@ test("lead scans retain their mode and catalog identity across registration and 
   expect(changed.launch).toBeUndefined();
   await writeFile(file, original);
   const resumed = await replay("resume");
-  expect(resumed.prompt).toMatch(/continue.*Leads scan/i);
+  expect(resumed.prompt).toMatch(/continue.*Standard scan/i);
+  expect(resumed.prompt).not.toContain("references/leads.md");
   const same = await attempt(["scans", "rerun", id]);
   expect(same.stderr).toContain(interrupted);
   expect(same.stderr).not.toContain("lead catalog changed");

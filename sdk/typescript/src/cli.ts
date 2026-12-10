@@ -5777,7 +5777,7 @@ export async function main(
             "Git base ref for --working-tree (default: HEAD).",
           ),
           mode: ScanSettingsSchema.shape.mode.describe(
-            "Standard is the default. Leads traces possible vulnerabilities from source and optional hints. Deep repeats discovery across workers. Diffs require Standard.",
+            "Standard is the default. Leads adds a focused review when local evidence matches. Deep repeats discovery across workers. Diffs require Standard.",
           ),
           leadsFile: ScanSettingsSchema.shape.leadsFile,
           maxTime: ScanSettingsSchema.shape.maxTimeMinutes,

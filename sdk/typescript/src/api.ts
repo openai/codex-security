@@ -2417,13 +2417,19 @@ export class CodexSecurity {
         deepScanConfiguration,
         prompts,
       } = inputs;
+      // Keep the requested mode and digest for history and resume even when nothing matched.
+      const catalog =
+        inputs.leads?.summary.leads || inputs.leads?.summary.sources
+          ? inputs.leads
+          : undefined;
+      const discoveryMode = mode === "leads" && !catalog ? "standard" : mode;
       options = { ...options, ...prompts, excludePaths: inputs.excludePaths };
       checkOpen();
       let temporaryRoot: string | undefined;
       if (
         requestedOutput === null ||
         this.#runtime === null ||
-        inputs.leads ||
+        catalog ||
         options.knowledgeBasePaths?.length
       ) {
         temporaryRoot = await checkedTemporaryRoot(inputs.protectedRoots);
@@ -2642,7 +2648,7 @@ export class CodexSecurity {
         stagedPluginRoot = staged?.root;
       }
       const shellPluginRoot = stagedPluginRoot ?? runtime.plugin.pluginRoot;
-      const skillName = skillNameFor(normalized, mode);
+      const skillName = skillNameFor(normalized, discoveryMode);
       // Native no-turn resume retains saved permissions; exec refreshes them.
       // Keep the parent for its ChatGPT advisory and configured Node launcher.
       const directDeepScan =
@@ -2681,9 +2687,12 @@ export class CodexSecurity {
           resolveCodexProfile(session.sessionConfig),
           runtime.plugin.installedRoot,
         );
-      const required = [scanWorkflow(mode, skillName)];
-      if (inputs.leads)
-        required.push("security-scan/references/lead-catalog.md");
+      const required = [`${skillName}/SKILL.md`];
+      if (catalog)
+        required.push(
+          scanWorkflow(discoveryMode, skillName),
+          "security-scan/references/lead-catalog.md",
+        );
       for (const workflow of required) {
         const skillPath = join(shellPluginRoot, "skills", workflow);
         if (!(await lstat(skillPath).catch(() => null))?.isFile())
@@ -2691,11 +2700,11 @@ export class CodexSecurity {
             `Installed plugin is missing scan skill: ${mode === "leads" ? workflow : skillName}`,
           );
       }
-      if (inputs.leads) {
+      if (catalog) {
         leadsDirectory = await mkdtemp(
           join(temporaryRoot!, "codex-security-leads-"),
         );
-        await inputs.leads.stage(leadsDirectory, signal);
+        await catalog.stage(leadsDirectory, signal);
       }
       checkOpen();
       const readRepositoryRevision =
@@ -3582,7 +3591,7 @@ export class CodexSecurity {
         localStandard && normalized.kind === "paths"
           ? `Resolve the requested source inventory before reviewing files. Follow ${shellEnvironmentReference("CODEX_SECURITY_PLUGIN_ROOT", "/skills/security-scan/references/scoped-paths.md")}. Pass the result to every reviewer.`
           : await targetInstruction(normalized, shellPluginRoot, hosted),
-        mode,
+        discoveryMode,
         expectedCoverageMode(normalized, mode),
         targetInstructions,
         skillName,
@@ -3669,7 +3678,7 @@ export class CodexSecurity {
         prompt +=
           mode === "deep"
             ? "\nResume the existing Deep Scan through its coordinator. Preserve completed workers and saved artifacts; do not recreate the scan directory or restart completed analysis. If the coordinator already finished, continue with completion of this same scan."
-            : `\nContinue this ${mode === "leads" ? "Leads" : "Standard"} scan from the saved scan-manifest.json, findings.json, and review checkpoints in its output directory. Keep existing evidence, validation decisions, finding IDs, and surface IDs. Finish outstanding work and finalize the same scan.`;
+            : `\nContinue this ${discoveryMode === "leads" ? "Leads" : "Standard"} scan from the saved scan-manifest.json, findings.json, and review checkpoints in its output directory. Keep existing evidence, validation decisions, finding IDs, and surface IDs. Finish outstanding work and finalize the same scan.`;
       }
       const feedbackFile = "artifacts/01_context/false_positive_feedback.json";
       const hasFeedback =
@@ -6705,7 +6714,7 @@ function scanPrompt(
         `Follow ${skillPath}. Resolve Markdown links and bare reference filenames from the file that names them. Resolve plugin resources such as schemas/ and examples/ from ${shellEnvironmentReference("CODEX_SECURITY_PLUGIN_ROOT")}.`,
       `The SDK has already registered this scan. Use ${JSON.stringify(scanId)} and ${scanDir}. Do not call scan-start or completion tools. Return the unsealed result to the SDK.`,
       mode === "leads"
-        ? "This is a Leads scan. Follow the selected discovery workflow with the registered Standard artifact handoff. Scout from source before consulting a catalog. The independent and focused reviewers in that workflow are authorized."
+        ? "Follow the Standard scan workflow with the supplied catalog. The independent baseline auditor and focused investigators are authorized."
         : "This Standard scan authorizes its independent baseline auditor and focused investigators. Review the source yourself if workers are unavailable.",
       `Resolve inherited SECURITY.md in the scan shell when reviewing each starting scope, or the repository root for a repository-wide scan. Read starting paths from the supplied scope file when present. Use the resolve-security-md helper described in ${shellEnvironmentReference("CODEX_SECURITY_PLUGIN_ROOT", "/references/security-guidance.md")}.`,
       `At the first usable threat model, checkpoint with record_codex_security_scan_draft from [$codex-security](mcp://codex-security). Follow ${shellEnvironmentReference("CODEX_SECURITY_PLUGIN_ROOT", "/skills/security-scan/references/scan-results.md")} for checkpoints and the SDK handoff.`,

@@ -16,18 +16,32 @@ size limit prevent the defect? Leads is experimental.
 | Get a verdict on a particular CVE or package                                  | [`cs exploitability check`](dependency-exploitability.md)                      | Enable this separate workflow to get a reviewed result and remaining questions for each alert. |
 | Repeat broad discovery on the same scope                                      | [`cs scan . --mode deep`](cli.md#configure-deep-scans)                         | Deep runs multiple discovery passes and combines their findings.                               |
 
-With only the checkout, Leads found **fewer known bugs** than Standard in
-two local comparisons. The largest gap was on repositories with several
-known bugs. Focused evidence helped uncover selected dependency issues.
-Standard also benefited when given the same evidence as reference text.
-See the [benchmark results](../../../evals/lead-scan/RESULTS.md) and
-[run the two-application example](../../../evals/lead-scan/README.md).
+**When nothing matches, Leads uses Standard discovery.** An earlier
+version changed the investigation even without evidence and missed
+more known bugs on some projects. The current version keeps the
+Standard audit and adds a focused review when it can select hints
+or source files. The two reviews share the scan budget.
 
-Leads starts from two questions. Where does the application perform
-sensitive operations? Where does it check who can perform them? When
-delegation is available, it also asks a reviewer to look for problems
-without using the supplied hints. This separation depends on instructions
-to the reviewers. All work shares the scan budget.
+When delegation is available, one reviewer examines the application
+without supplied hints while another follows promising callers. Their
+independence relies on instructions. On a small target or without a
+spare worker, the scan coordinator can review the catalog directly.
+
+### What does Leads add to a regular scan?
+
+An advisory might identify a decoder that handles untrusted input.
+Leads matches the version, gives the reviewer the relevant library
+code if supplied, and asks which callers can reach that operation.
+Findings can cite the records that helped establish the path.
+Standard can also search the same evidence through `--knowledge-base`.
+
+In a [five-repository benchmark](../../../evals/lead-scan/RESULTS.md#five-repository-benchmark)
+with the same file available to both modes, 41 issues appeared in
+both sets of reports, 16 only in Leads and 24 only in Standard.
+Repeating Standard also changed the results. Use Leads for a
+focused follow-up when you have evidence to investigate.
+[Try the example](../../../evals/lead-scan/README.md) to see how
+two applications with the same lockfile can face different risks.
 
 ## Check the input before scanning
 
@@ -40,14 +54,17 @@ cs scan . --mode leads --leads-file ../catalog.json --dry-run --json
 
 Check `leadsFile` and `leadCatalog` in the output.
 
-- **No `leadCatalog`** means Leads has no external catalog. It can
-  still examine the application and vendored code. No CVE database is bundled.
-- **`leads: 0`** means the selected input yielded no hints. Check
-  `sources` for usable library files. For a database, also check
-  `dependencies.manifests` and `dependencies.unresolved`.
-- **One or more leads** means there are questions to investigate.
-  Different records about the same defect and different affected
-  packages can count separately.
+| Dry run                             | What happens                                                                                         |
+| ----------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| No `leadCatalog`                    | No input file was found. The scan uses Standard discovery. No CVE database is bundled.               |
+| Zero `leads` and zero `sources`     | The file supplied no usable evidence. The scan uses Standard discovery and retains the input digest. |
+| Zero `leads`, one or more `sources` | The scan can follow callers into the supplied library code without an advisory.                      |
+| One or more `leads`                 | The scan investigates selected questions. Several records can refer to one defect.                   |
+
+For an unexpected zero, check the selected file and the
+`leadCatalog.dependencies` counts. If `manifests` is zero, include
+the lockfile in scope. Inspect unparsed manifests or unresolved
+version comparisons. A malformed catalog fails preflight.
 
 Remove `--dry-run` to scan. Use the same scope and file you inspected.
 For example, include the lockfile when restricting the scan to a service.
@@ -85,6 +102,12 @@ find ../advisory-database/advisories/github-reviewed -name '*.json' \
   -exec jq -c . {} + > ../advisories.jsonl
 cs scan . --mode leads --leads-file ../advisories.jsonl --dry-run --json
 ```
+
+To use this database automatically, keep it in the state directory
+as `advisories.jsonl` and omit `--leads-file`. If an affected
+transitive dependency is missing from the lockfile, you can supply a
+[curated catalog](#prepare-a-lead-catalog) with its exact release,
+supporting code and evidence of how it enters the build.
 
 The SDK compares in-scope versions with the advisory's affected releases
 and supported intervals. It keeps High and Critical entries by

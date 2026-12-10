@@ -73,12 +73,13 @@ of an unfamiliar project, or a Git diff.
 - Choose experimental [Leads mode](sdk/typescript/docs/lead-scans.md)
   when a dependency advisory, a library implementation, or a previous
   finding suggests a specific path to check. Supply a local advisory
-  database or a catalog to match dependency versions.
+  database or a catalog to match dependency versions. If it selects
+  no clues or source files, Leads uses Standard discovery.
 - Choose [Deep mode](sdk/typescript/docs/cli.md#configure-deep-scans)
   for repeated discovery across the same scope.
 
-See the [benchmark results and trade-offs](evals/lead-scan/RESULTS.md)
-and [try a paired example](evals/lead-scan/README.md).
+See [which issues each mode found across five repositories](evals/lead-scan/RESULTS.md#five-repository-benchmark)
+or [try a paired example](evals/lead-scan/README.md).
 
 ```bash
 # Scan selected paths.

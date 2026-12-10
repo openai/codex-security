@@ -710,8 +710,8 @@ codex-security scan . --output-dir /path/outside/repository/results --dry-run
 
 Standard mode runs discovery and validation for the selected scope. Once it
 has a usable threat model, it can save a first draft before validating any
-findings. [Leads mode](#experimental-lead-driven-scans) adds focused questions
-from the code and optional local evidence. Deep mode uses repeated discovery
+findings. [Leads mode](#experimental-lead-driven-scans) adds a focused review
+when local evidence is available. Deep mode uses repeated discovery
 workers, then combines and validates their findings. Leads and Deep scans
 support repository and path targets.
 
@@ -1361,8 +1361,8 @@ cs scan . --mode leads --leads-file ../catalog.json
 
 The dry run shows whether Leads found advisory data and how many leads
 and source files are available. An explicit file overrides the project
-setting and the default local database. With neither a file nor a
-database, Leads uses code in the checkout alone.
+setting and the default local database. With no input or no selected
+leads or source files, Leads uses Standard discovery.
 
 See the [Leads guide](lead-scans.md) to
 [choose a mode](lead-scans.md#choose-a-workflow),

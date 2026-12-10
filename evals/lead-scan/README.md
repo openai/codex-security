@@ -3,8 +3,8 @@
 Two applications pin the same fictional npm dependency. Its page renderer can
 share a pending read between requests. Only one application lets requests from
 different accounts use that renderer together.
-See the [observed results and costs](RESULTS.md#can-the-scanner-distinguish-an-exposed-caller-from-a-protected-one)
-or [choose a scan mode](../../sdk/typescript/docs/lead-scans.md#choose-a-workflow).
+See the [results for this pair](RESULTS.md#can-the-scanner-distinguish-an-exposed-caller-from-a-protected-one)
+or [compare the two modes across five real repositories](RESULTS.md#five-repository-benchmark).
 
 ## Check the pair offline
 
@@ -71,6 +71,32 @@ answer key, sibling target and other outputs inaccessible to each
 scanner. To repeat the comparison, generate a fresh pair and vary the
 order. Record the model, settings, CLI and plugin versions, and estimated
 cost of each run.
+
+## Isolate the two inputs
+
+To check whether the advisory or the implementation helps on its own,
+split the same synthetic catalog with `jq`. First inspect both inputs offline.
+
+```sh
+jq '{version, matchDependencies, sources}' "${root:?}/catalog.json" >"$root/sources.json"
+for target in A B; do
+  mkdir -m 700 "$root/state-$target-advisory"
+  jq -c '.osv[]' "$root/catalog.json" >"$root/state-$target-advisory/advisories.jsonl"
+done
+
+isolate() {
+  for target in A B; do
+    scan "$target" advisory --mode leads "$@"
+    scan "$target" source --mode leads --leads-file "$root/sources.json" "$@"
+  done
+}
+isolate --dry-run --json
+```
+
+The first command for each target automatically reads `advisories.jsonl` from
+its state directory. Expect one lead and zero sources. For the second, expect
+zero leads and one source. To run four more model scans with the same budgets,
+use `isolate "${budget[@]:?Set budget first}"` in the same Bash shell.
 
 ## Grade the sealed findings by hand
 
