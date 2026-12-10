@@ -510,8 +510,9 @@ def list_scans(
         connection.create_function("codex_security_path_key", 1, _windows_path_key)
     clauses: list[str] = []
     values: list[Any] = []
+    sort = getattr(args, "sort", None)
     worktree_order = ""
-    completion_column = None
+    completion_order = ""
     if args is not None and args.repository:
         repository = Path(args.repository).expanduser().absolute()
         identities = RepositoryIdentityCache(connection)
@@ -521,13 +522,6 @@ def list_scans(
         )
         clauses.append(clause)
         values.extend(scope_values)
-        if args.status == "complete" and not getattr(args, "sort", None):
-            # Latest completed selections must survive later activity such as remediation.
-            completion_column = (
-                "scans.completion_sequence"
-                if "completion_sequence" in identities.scan_columns
-                else "NULL"
-            )
         if getattr(args, "prefer_worktree", False):
 
             @cache
@@ -539,6 +533,11 @@ def list_scans(
 
             connection.create_function("in_worktree", 1, in_worktree)
             worktree_order = "in_worktree(scans.target_path) DESC,"
+        # Remediation activity must not change the latest completed scan.
+        if args.status == "complete" and not sort:
+            completion_order = "COALESCE(scans.completed_at, scans.started_at) COLLATE scan_start"
+            if "completion_sequence" in identities.scan_columns:
+                completion_order = f"scans.completion_sequence DESC, {completion_order}"
     if args is not None and args.scan_root:
         scan_root = str(Path(args.scan_root).expanduser().resolve())
         prefix = scan_root.rstrip(os.sep) + os.sep
@@ -583,13 +582,12 @@ def list_scans(
     paginated = args is not None and (args.limit is not None or args.offset != 0)
     limit = (args.limit or FINDINGS_PAGE_MAX) if paginated else None
     pagination = "LIMIT ? OFFSET ?" if paginated else ""
-    sort = getattr(args, "sort", None)
     order = """
         CASE WHEN scans.status = 'running' AND scans.canceled_at IS NULL THEN 0 ELSE 1 END,
         MAX(julianday(upper(scans.updated_at)), julianday(upper(progress.updated_at))) DESC,
         julianday(upper(scans.started_at)) DESC
     """
-    if sort or completion_column:
+    if sort or completion_order:
         # SQLite's julianday rounds to milliseconds and rejects some RFC 3339 offsets.
         instant = cache(_timestamp_ns)
 
@@ -602,11 +600,8 @@ def list_scans(
             return (a > b) - (a < b)
 
         connection.create_collation("scan_start", compare_starts)
-        if completion_column:
-            order = (
-                f"{completion_column} DESC, "
-                "COALESCE(scans.completed_at, scans.started_at) COLLATE scan_start NULLS LAST"
-            )
+        if completion_order:
+            order = f"{completion_order} NULLS LAST"
         elif sort.startswith("name_"):
             direction = "ASC" if sort.endswith("_asc") else "DESC"
             connection.create_function("basename", 1, os.path.basename, deterministic=True)
@@ -630,7 +625,7 @@ def list_scans(
             f"""
             {SCAN_SUMMARY_QUERY}
             {where}
-            ORDER BY {worktree_order} {order}, scans.id {"DESC" if completion_column else "ASC"}
+            ORDER BY {worktree_order} {order}, scans.id {"DESC" if completion_order else "ASC"}
             {pagination}
             """,
             values,
