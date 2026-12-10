@@ -1211,7 +1211,10 @@ test("deployment and caller access must cover this workload and selected build",
         "node_modules/fixture-parser": { version: "1.0.0" },
       },
     }),
-    "pnpm-lock.yaml": "packages:\n  fixture-parser@4.0.0:\n",
+    "pnpm-lock.yaml":
+      "packages:\n  fixture-parser@4.0.0:\n  helper@1.0.0(fixture-parser@1.0.0):\n",
+    "importer/pnpm-lock.yaml":
+      "  fixture-parser:\n    specifier: ^4.0.0\n    version: 4.0.4(helper@1.0.0)\n  helper:\n    version: 1.0.0\n",
     "v6/pnpm-lock.yaml":
       'packages:\n  /fixture-parser@4.0.1:\n  "/@other/fixture-parser@1.0.0":\n',
     "yarn.lock":
@@ -1249,7 +1252,8 @@ test("deployment and caller access must cover this workload and selected build",
     });
   }
   for (const [path, endLine, ecosystem, version] of [
-    ["pnpm-lock.yaml", 2, "npm", "4.0.0"],
+    ["pnpm-lock.yaml", 3, "npm", "4.0.0"],
+    ["importer/pnpm-lock.yaml", 5, "npm", "4.0.4"],
     ["v6/pnpm-lock.yaml", 3, "npm", "4.0.1"],
     ["yarn.lock", 4, "npm", "4.0.2"],
     ["Cargo.lock", 6, "crates.io", "4.0.3"],
