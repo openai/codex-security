@@ -60,20 +60,38 @@ export async function processTrace(
   const onStop = () => interrupted.resolve(undefined);
   stopped.addEventListener("abort", onStop, { once: true });
   const scopes: TraceResult["scopes"] = [];
-  const scheduled = new Set<string>();
+  const scheduled = new Map<string, number>();
+  const children = new Map<number, TraceScope[]>();
   const frontier = new Map<string, TraceScope>();
   const limits = new Set<string>();
 
   function schedule(scope: TraceScope, hops: number) {
     const key = scopeKey(scope);
-    if (scheduled.has(key)) return;
+    const existing = scheduled.get(key);
+    if (existing !== undefined) {
+      // A later completion can reveal a shorter path to an already visited
+      // scope. Reuse its children at the new depth without another lookup.
+      if (hops < scopes[existing].hops) {
+        scopes[existing].hops = hops;
+        expand(existing);
+      }
+      return;
+    }
     if (hops > request.max_hops) {
       frontier.set(key, scope);
       return;
     }
     frontier.delete(key);
-    scheduled.add(key);
+    scheduled.set(key, scopes.length);
     scopes.push({ scope, hops, evidence: [], complete: false });
+  }
+
+  function expand(id: number) {
+    const { scope, hops } = scopes[id];
+    // Scanning a discovered file batch is part of the same search.
+    const discovery = scope.kind === "search" && scope.source_terms;
+    for (const child of children.get(id) ?? [])
+      schedule(child, discovery ? hops : hops + 1);
   }
 
   const running = new Map<
@@ -139,10 +157,8 @@ export async function processTrace(
       if (result.ruleExecution) node.ruleExecution = result.ruleExecution;
       if (result.textMatches?.length) node.textMatches = result.textMatches;
       if (result.omissions?.length) node.omissions = result.omissions;
-      // Scanning a discovered file batch is part of the same search.
-      const discovery = node.scope.kind === "search" && node.scope.source_terms;
-      for (const scope of result.next)
-        schedule(scope, discovery ? node.hops : node.hops + 1);
+      children.set(id, result.next);
+      expand(id);
     }
     signal?.throwIfAborted();
     if (request.source_terms) {
