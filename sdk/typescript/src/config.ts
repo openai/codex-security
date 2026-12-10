@@ -399,11 +399,12 @@ function normalizeCyberSettings(layer: JsonObject): void {
     }
     const provider = fields.length ? { [fields.join(".")]: value } : value;
     if (!isObject(provider)) continue;
-    const hasCatalog = id === "openai" && "model_catalog_url" in provider;
-    const hasHeaders = Object.keys(provider).some(
-      (field) => field === "http_headers" || field.startsWith("http_headers."),
-    );
-    if (!hasHeaders && !hasCatalog) continue;
+    if (
+      fields.length &&
+      fields[0] !== "http_headers" &&
+      !(id === "openai" && "model_catalog_url" in provider)
+    )
+      continue;
     const setting = { model_providers: { [id]: provider } };
     validateOverrideKeys(setting);
     deepMerge(fields.length ? layer : providerTables, setting);

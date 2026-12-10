@@ -1017,6 +1017,13 @@ test.each([
       provider === "xai"
         ? "https://api.x.ai/v1"
         : "https://endpoint.example.test/v1";
+    const providerTable = {
+      ...(probe
+        ? { name: "xAI", env_key: "XAI_API_KEY" }
+        : OPENROUTER_CODEX_PROVIDER),
+      base_url: endpoint,
+      query_params: { version: "preview" },
+    };
     const routing: JsonObject =
       provider === "openai"
         ? {
@@ -1041,15 +1048,9 @@ test.each([
               "features ": { incremental_tools: true },
             }),
             model_provider: provider,
-            model_providers: {
-              [provider]: {
-                ...(probe
-                  ? { name: "xAI", env_key: "XAI_API_KEY" }
-                  : OPENROUTER_CODEX_PROVIDER),
-                base_url: endpoint,
-                query_params: { version: "preview" },
-              },
-            },
+            ...(probe
+              ? { "model_providers.xai": providerTable }
+              : { model_providers: { [provider]: providerTable } }),
           };
     const environment = {
       CODEX_HOME: join(root, "ambient"),

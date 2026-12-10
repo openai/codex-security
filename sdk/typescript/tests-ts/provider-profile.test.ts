@@ -214,18 +214,29 @@ test("saved provider reads preserve JSON parse and permission failures", async (
   }
 });
 
-test("literal catalog tables take precedence over dotted values in either order", async () => {
-  const openai = { model_catalog_url: "https://example.test/table" };
-  const table = { "model_providers.openai": openai };
-  const leaf = {
-    "model_providers.openai.model_catalog_url": "https://example.test/leaf",
-  };
-  for (const codexOverrides of [
-    { ...table, ...leaf },
-    { ...leaf, ...table },
+test("literal provider tables merge with sibling catalog overrides in either order", async () => {
+  const leaf = "https://example.test/leaf";
+  const provider = { name: "Synthetic", base_url: "https://example.test/v1" };
+  for (const openai of [
+    provider,
+    { ...provider, model_catalog_url: "https://example.test/table" },
   ]) {
-    const { overrides } = await loadCodexConfig({ codexOverrides });
-    expect(overrides).toEqual({ model_providers: { openai } });
+    const table = { "model_providers.openai": openai };
+    const catalog = { "model_providers.openai.model_catalog_url": leaf };
+    for (const codexOverrides of [
+      { ...table, ...catalog },
+      { ...catalog, ...table },
+    ]) {
+      const { overrides } = await loadCodexConfig({ codexOverrides });
+      const resolved = {
+        model_providers: { openai: { model_catalog_url: leaf, ...openai } },
+      };
+      expect(overrides).toEqual(resolved);
+      expect(splitCodexConfig(codexOverrides)).toEqual({
+        resolved,
+        structured: {},
+      });
+    }
   }
 });
 
