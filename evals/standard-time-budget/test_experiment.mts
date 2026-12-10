@@ -149,6 +149,8 @@ test("retains exact failures and still runs the paired arm", async () => {
   ]);
   assert.equal(records[0].error, "model stream failed: synthetic diagnostic");
   assert.equal(records[0].promptSha256, null);
+  assert.equal(records[0].status, "failed");
+  assert.equal(records[0].expectedCount, preparedStub.fixture.positives.length);
 });
 
 test("explicit cancellation saves the interrupted attempt and stops the comparison", async () => {
