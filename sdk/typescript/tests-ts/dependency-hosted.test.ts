@@ -754,6 +754,61 @@ test("profiler receipts preserve page coverage and convert root-first frames onc
   expect((await run(["next"])).observations).toHaveLength(8);
 });
 
+test("the input digest includes appended captures without changing receipt IDs", async () => {
+  async function investigate(append: boolean) {
+    await using dir = await scopedTemporaryDirectory("hosted-digest-");
+    const { repo, run } = await fixture(dir.path);
+    const first = document("handler"),
+      second = document("worker");
+    const file = join(dir.path, "capture.json");
+    await writeFile(
+      file,
+      JSON.stringify({
+        format: first.format,
+        captures: append
+          ? first.captures
+          : [...first.captures, ...second.captures],
+      }),
+    );
+    await run([
+      "init",
+      ...hypothesis,
+      "--repo",
+      repo,
+      "--analyzer-input",
+      "stacks=" + file,
+    ]);
+    const submit = async (index: number) => {
+      const { id, receiptId } = (await run(["next"])).observations[index];
+      await run(["record-assessments"], {
+        items: [
+          {
+            id: "request-" + index,
+            observationId: id,
+            use: { ...handler, receiptSelections: selectFrames(receiptId) },
+          },
+        ],
+      });
+      return receiptId;
+    };
+    const digest = async () =>
+      (await run(["draft"])).report.vulnerabilities[0].analyses[0].audit
+        .inputDigest;
+    const original = await submit(0);
+    const before = append && (await digest());
+    if (append) {
+      await run(["record-observations"], second);
+      expect((await run(["next"])).observations[0].receiptId).toBe(original);
+    }
+    await submit(1);
+    const after = await digest();
+    expect(after).toMatch(/^[0-9a-f]{64}$/);
+    if (append) expect(after).not.toBe(before);
+    return after;
+  }
+  expect(await investigate(true)).toBe(await investigate(false));
+});
+
 test("empty searches stay in coverage and require current evidence at export", async () => {
   await using dir = await scopedTemporaryDirectory("hosted-empty-");
   const { repo, run } = await fixture(dir.path);
