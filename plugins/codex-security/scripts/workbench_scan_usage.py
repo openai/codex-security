@@ -974,6 +974,7 @@ def _read_rollout_usage(
     prefix_missing_cache: set[str] = set()
     ambiguous_legacy_cache = False
     boundary_reached = False
+    first_replay_counter = True
     legacy_usage = _empty_token_usage()
     completed_legacy_usage = _empty_token_usage()
     response_usage: dict[str, int] | None = None
@@ -1055,9 +1056,18 @@ def _read_rollout_usage(
                         warnings.add("thread_outside_scan_window")
                         return result
                     boundary_reached = True
+                elif event.get("type") == "session_meta":
+                    first_replay_counter = True
                 elif event.get("type") == "event_msg" and payload.get("type") == "token_count":
                     inherited_usage = _token_snapshot(payload)
                     if inherited_usage is not None:
+                        # Copied snapshots may arrive out of order. A different
+                        # replay can start from a smaller parent total.
+                        if first_replay_counter:
+                            previous = _empty_token_usage()
+                            first_replay_counter = False
+                        elif inherited_usage["totalTokens"] < previous["totalTokens"]:
+                            continue
                         missing_cache = _missing_cache_fields(payload)
                         baseline = _retain_cache_baseline(previous, inherited_usage, missing_cache)
                         if baseline is None:
