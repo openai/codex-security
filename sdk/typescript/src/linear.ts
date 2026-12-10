@@ -181,13 +181,14 @@ export function linearIssueReference(input: string): {
 } {
   if (!/^https?:\/\//iu.test(input)) return { id: input };
   const url = new URL(input);
-  const match = /^\/([^/]+)\/issue\/([^/]+)(?:\/|$)/iu.exec(url.pathname);
-  if (
-    url.hostname !== "linear.app" ||
-    match === null ||
-    !isLinearIssueIdentifier(match[2]!)
-  ) {
+  const reference = linearIssuePath(url);
+  if (url.hostname !== "linear.app" || !reference)
     throw new CodexSecurityError("Linear issue URL is invalid.");
-  }
+  return reference;
+}
+
+export function linearIssuePath(url: URL) {
+  const match = /^\/([^/]+)\/issue\/([^/]+)(?:\/|$)/iu.exec(url.pathname);
+  if (!match || !isLinearIssueIdentifier(match[2]!)) return undefined;
   return { id: match[2]!, workspace: match[1]!.toLowerCase() };
 }
