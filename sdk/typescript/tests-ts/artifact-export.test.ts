@@ -530,6 +530,34 @@ describe("offline artifact export", () => {
     ).rejects.toThrow("Synthetic path lookup cancellation");
   });
 
+  test("recognizes the earlier URL escaping in sealed models", async () => {
+    const root = await fixtures.temporaryDirectory();
+    const directory = await copyCompletedScan(root);
+    const path = join(directory, "scan-manifest.json");
+    const draft = JSON.parse(await readFile(path, "utf8"));
+    draft.scan.threatModel = {
+      summary: "Service.",
+      scope: {
+        includePaths: ["src/"],
+        summary: "https://example.com/a_b/_next",
+      },
+    };
+    await writeFile(path, JSON.stringify(draft));
+    const options = { pluginRoot: PLUGIN_ROOT, pythonPath: PYTHON };
+    await writeThreatModel(directory, options);
+    const { manifest } = await loadContract(directory, options);
+    const lookup = () =>
+      readThreatModelPath(directory, { ...options, manifest, bundled: true });
+    const modelPath = join(directory, "threatmodel.md");
+    const current = await readFile(modelPath, "utf8");
+    const earlier = current.replace("a_b/_next", "a_b/\\_next");
+    expect(earlier).not.toBe(current);
+    await writeFile(modelPath, earlier);
+    expect(await lookup()).toBe(modelPath);
+    await writeFile(modelPath, earlier + "stale");
+    expect(await lookup()).toBeNull();
+  });
+
   test("exports canonical policy Markdown before completion without its convenience file", async () => {
     const root = await fixtures.temporaryDirectory();
     const source = join(root, "policy");
