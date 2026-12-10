@@ -38,6 +38,7 @@ import { findingIdentity } from "./finding-catalogue.js";
 import type { Finding } from "./models.js";
 import { deferredReviewCount, type ScanResult } from "./result.js";
 import type { ScanActivity } from "./scan-activity.js";
+import { explicitlyCanceled } from "./scan-executor.js";
 import {
   formatComponentFailures,
   formatItemCount,
@@ -274,7 +275,6 @@ export async function runComponentScans(
               : {
                   onAuthentication: (value) =>
                     emit({ type: "authentication", value }),
-                  onLifecycle: (value) => emit({ type: "lifecycle", value }),
                   onProgress: (value) => emit({ type: "progress", value }),
                   onDeepProgress: (value) =>
                     emit({ type: "deep-progress", value }),
@@ -301,6 +301,15 @@ export async function runComponentScans(
               ...budget,
               maxCostUsd: receipt.maxCostUsd,
               ...observers,
+              // Older workbenches can store canceled scans as failed to retain cost.
+              onTelemetry: ({ outcome }) => {
+                if (outcome === "failed" || outcome === "canceled")
+                  receipt.outcome ??= outcome;
+              },
+              onLifecycle: (value) => {
+                if (value.status === "canceled") receipt.outcome = value.status;
+                emit({ type: "lifecycle", value });
+              },
               onScanRegistered: ({ scanId }) => {
                 receipt.scanId = scanId;
               },
@@ -340,7 +349,9 @@ export async function runComponentScans(
             }
             if (receipt.status === "pending") receipt.notStarted = true;
             receipt.status = "failed";
-            receipt.outcome = options.signal?.aborted ? "canceled" : "failed";
+            receipt.outcome ??= explicitlyCanceled(options.signal)
+              ? "canceled"
+              : "failed";
             receipt.error = errorMessage(error);
             if (!receipt.notStarted && !options.signal?.aborted) {
               const path = await readThreatModelPath(receipt.outputDir, {
@@ -366,8 +377,9 @@ export async function runComponentScans(
     if (receipt.status === "pending" || receipt.status === "started") {
       if (receipt.status === "pending") receipt.notStarted = true;
       receipt.status = "failed";
-      receipt.outcome = options.signal?.aborted ? "canceled" : "failed";
-      receipt.error = options.signal?.aborted
+      const canceled = explicitlyCanceled(options.signal);
+      receipt.outcome = canceled ? "canceled" : "failed";
+      receipt.error = canceled
         ? "Scan canceled."
         : "Component scan did not finish.";
       notify(() => options.onProgress?.(copyReceipt(receipt)));

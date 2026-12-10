@@ -45,6 +45,7 @@ import {
 } from "node:path";
 import {
   Codex,
+  Thread,
   type CodexOptions,
   type ModelReasoningEffort,
   type ThreadOptions,
@@ -132,6 +133,7 @@ import {
   type ScanPricingContext,
   type ScanTokenUsage,
 } from "./cost-model.js";
+import { normalizeTokenUsage } from "./token-usage.js";
 import {
   addScanCosts,
   measuredScanCost,
@@ -879,6 +881,7 @@ export class CodexSecurity {
     done: Promise<void>;
     journal?: OperationTelemetry | null;
     journalStarted?: Promise<void>;
+    failureStatus?: ReturnType<typeof hostedScanFailureStatus>;
   } | null = null;
   #runtime: PreparedRuntime | null = null;
   #closed: Promise<void> | null = null;
@@ -1500,12 +1503,11 @@ export class CodexSecurity {
         cyberAccessProgram: options.cyberAccessProgram,
         outputSchema,
       });
-      const { status, finalResponse, threadId, usage } = await readCodexTurn({
+      const { status, finalResponse, threadId } = await readCodexTurn({
         thread,
         events,
+        onTurnUsage: (usage) => (finalUsage = usage),
         onEvent: (event) => {
-          if (event.type === "turn.completed")
-            finalUsage = event["usage"] ?? null;
           if (
             event.type === "thread.started" &&
             typeof event["thread_id"] === "string"
@@ -1515,7 +1517,6 @@ export class CodexSecurity {
           throwIfAborted(signal, outputDir);
         },
       });
-      finalUsage = usage;
       throwIfAborted(signal, outputDir);
       if (status !== "completed") {
         throw new CodexSecurityError("Finding validation did not complete.");
@@ -1723,9 +1724,8 @@ export class CodexSecurity {
       const turn = await readCodexTurn({
         thread,
         events,
+        onTurnUsage: (usage) => (finalUsage = usage),
         onEvent: (event) => {
-          if (event.type === "turn.completed")
-            finalUsage = event["usage"] ?? null;
           throwIfPatchAborted(signal, repository);
           if (
             event.type === "thread.started" &&
@@ -1743,7 +1743,6 @@ export class CodexSecurity {
             reconnectDetails(message),
           ),
       });
-      finalUsage = turn.usage;
       throwIfPatchAborted(signal, repository);
       if (turn.status !== "completed") {
         throw new CodexSecurityError("Finding patch did not complete.");
@@ -2131,7 +2130,8 @@ export class CodexSecurity {
         complete = true,
       ): void => {
         const total = addScanCosts(accumulatedCost, current);
-        if (completeCost && complete) notifyObserver(options, "onCost")(total);
+        if (completeCost && complete && options.onCost !== undefined)
+          notifyObserver(options, "onCost")(structuredClone(total));
         enforceCostLimit(total);
       };
       const outputSchema = securityPolicyStageOutputSchema();
@@ -2188,10 +2188,8 @@ export class CodexSecurity {
           const turn = await readCodexTurn({
             thread,
             events,
+            onTurnUsage: (value) => (usage = value),
             onEvent: (event) => {
-              // The stream can fail after reporting the stage's usage.
-              if (event.type === "turn.completed")
-                usage = event["usage"] ?? null;
               if (
                 event.type === "thread.started" &&
                 typeof event["thread_id"] === "string"
@@ -2587,6 +2585,7 @@ export class CodexSecurity {
           surface: this.#surface,
           command: "scan",
           pluginVersion: runtime.plugin.version,
+          providerResolved: !hosted,
           mode,
         }).metadata;
       if (deepScanConfiguration !== undefined) {
@@ -3983,8 +3982,6 @@ export class CodexSecurity {
           ) {
             if (refused && mode === "standard") runPostScan = null;
             nativeTurnFailure = message;
-            if (this.#operationTelemetry !== null)
-              this.#operationTelemetry.nativeTurnFailed = true;
           }
         },
         onThreadStarted: async (threadId) => {
@@ -4020,7 +4017,6 @@ export class CodexSecurity {
         onFinalize: async (usage) => {
           await recoverSelectedCompletion();
           if (options.validationPrompt !== undefined) {
-            tracker.recordUsage(usage);
             await tracker.refresh().catch(reportTrackingError);
             checkOpen();
             await runCustomValidation({
@@ -4061,6 +4057,11 @@ export class CodexSecurity {
                       outputSchema,
                     })
                   ).events,
+                  onTurnUsage: (usage) =>
+                    tracker.recordUsage(
+                      usage,
+                      validationThreadId ?? validationThread.id,
+                    ),
                   onEvent: (event) => {
                     if (
                       event.type === "thread.started" &&
@@ -4069,11 +4070,6 @@ export class CodexSecurity {
                       validationThreadId = event["thread_id"];
                       // Keep validation in scope even if its stream ends before turn.completed.
                       tracker.recordUsage(null, validationThreadId);
-                    } else if (
-                      event.type === "turn.completed" &&
-                      validationThreadId !== undefined
-                    ) {
-                      tracker.recordUsage(event["usage"], validationThreadId);
                     }
                   },
                   onReconnect: (message, attempts) =>
@@ -4096,7 +4092,6 @@ export class CodexSecurity {
                   );
                 }
                 validationThreadId = turn.threadId ?? undefined;
-                tracker.recordUsage(turn.usage, turn.threadId);
                 await tracker.refresh().catch(reportTrackingError);
                 checkOpen();
                 return turn.finalResponse;
@@ -4234,6 +4229,8 @@ export class CodexSecurity {
       }
       scanProgressTracker?.stop();
       if (runPostScan !== null) {
+        // Error cleanup must not refresh scan usage with follow-up events.
+        costTracker = null;
         const followUp = runPostScan;
         runPostScan = null;
         const completedArtifacts = await Promise.all(
@@ -4416,6 +4413,7 @@ export class CodexSecurity {
       return result;
     } catch (error) {
       // Capture who stopped the scan before cleanup can fire another signal.
+      const aborted = signal.aborted;
       const callerCancellation =
         callerSignal.aborted && Object.is(signal.reason, callerSignal.reason)
           ? callerSignal
@@ -4424,9 +4422,15 @@ export class CodexSecurity {
         ? nativeTurnFailure
         : undefined;
       let failure =
-        signal.aborted && callerCancellation === undefined
-          ? signal.reason
-          : error;
+        aborted && callerCancellation === undefined ? signal.reason : error;
+      // Closing a client during local publication preserves the selected
+      // partial report. Only an explicit caller cancellation discards it.
+      const failureStatus =
+        priorTurnFailure !== undefined ||
+        (selectedDeepFinalization && this.#closed && !options.signal?.aborted)
+          ? "failed"
+          : hostedScanFailureStatus(failure, callerCancellation);
+      this.#activeOperation!.failureStatus = failureStatus;
       // Hosted terminal failures can carry the only receipt for consumed tokens.
       const measuredExecution =
         error instanceof ScanExecutionError && error.receiptMatchesRequest
@@ -4641,7 +4645,9 @@ export class CodexSecurity {
         }
       }
       const callerCanceledDeepScan =
-        activeScan?.mode === "deep" && options.signal?.aborted;
+        activeScan?.mode === "deep" &&
+        failureStatus === "canceled" &&
+        options.signal?.aborted;
       if (activeScan !== null && callerCanceledDeepScan) {
         const workbenchOptions = { ...activeScan.options, signal: undefined };
         // The workbench owns the running-state check and repeated cancellation.
@@ -4685,12 +4691,7 @@ export class CodexSecurity {
             workbench,
             activeScan,
             options,
-            this.#dependencies.hostedScan
-              ? hostedScanFailureStatus(failure, callerCancellation) ===
-                  "canceled"
-              : !selectedDeepFinalization &&
-                  priorTurnFailure === undefined &&
-                  explicitlyCanceled(callerCancellation),
+            failureStatus === "canceled",
             priorTurnFailure ?? failure,
             measured ??
               (failure instanceof ScanCostLimitExceededError
@@ -4720,11 +4721,11 @@ export class CodexSecurity {
       }
       if (this.#closed) this.#requireOpen();
       if (
-        signal.aborted &&
         !(failure instanceof ScanInterruptedError) &&
         !(failure instanceof ScanExecutionError)
       ) {
-        throwIfAborted(signal, scanDir);
+        // Final usage can still trigger a budget stop during cleanup.
+        throwIfAborted(aborted ? signal : costAbortController.signal, scanDir);
       }
       throw failure;
     } finally {
@@ -5077,9 +5078,8 @@ export class CodexSecurity {
       );
       return result;
     } catch (error) {
-      const status = active.journal?.nativeTurnFailed
-        ? "failed"
-        : hostedScanFailureStatus(error, callerSignal);
+      const status =
+        active.failureStatus ?? hostedScanFailureStatus(error, callerSignal);
       const canceled = status === "canceled";
       if (pending === undefined) release();
       await active.journalStarted;
@@ -5173,20 +5173,19 @@ export class CodexSecurity {
     environment: ProcessEnvironment;
     codexOptions: CodexOptions & { nativeProfile?: string };
   }> {
+    const hosted = this.#dependencies.hostedScan;
     const requestContext = codexSecurityRequestContext(
       config ?? session.sessionConfig,
       {
         surface: this.#surface,
         command,
         pluginVersion: session.runtime.plugin.version,
+        providerResolved: hosted === undefined,
         mode,
         ...this.#operationTelemetry?.context,
       },
     );
-    this.#operationTelemetry?.describe({
-      pluginVersion: session.runtime.plugin.version,
-      providerFamily: requestContext.metadata["codex_security_provider"],
-    });
+    this.#operationTelemetry?.describe(requestContext.metadata);
     const pluginPaths = {
       ...runtimePaths,
       [SDK_NODE_SEARCH_PATH]:
@@ -5194,7 +5193,6 @@ export class CodexSecurity {
           ? undefined
           : await sdkNodeSearchPath(session.toolRoots),
     };
-    const hosted = this.#dependencies.hostedScan;
     if (hosted !== undefined) {
       const workbench = this.#dependencies.runWorkbench ?? runWorkbench;
       const environment = bindRuntimeEnvironment(
@@ -6461,11 +6459,9 @@ export async function runScanEvents(
         (await readCodexTurn({
           thread: options.thread,
           events: options.events,
+          onTurnUsage: options.onTurnUsage,
           onTurnStatus: options.onTurnStatus,
           onEvent: async (event) => {
-            // Capture usage even if the stream ends before finalization.
-            if (event.type === "turn.completed" && event["usage"] != null)
-              options.onTurnUsage?.(event["usage"]);
             if (
               !tacStatusReported &&
               !isBedrockProvider(options.modelProvider) &&
@@ -6657,6 +6653,7 @@ function codexTurnError(error: unknown): CodexSecurityError {
 async function readCodexTurn(options: {
   thread: Pick<CodexThreadLike, "id">;
   events: AsyncGenerator<ScanEvent>;
+  onTurnUsage?: (usage: unknown) => void;
   onTurnStatus?: ScanEventRunOptions["onTurnStatus"];
   onEvent?: (event: ScanEvent) => Promise<void> | void;
   onReconnect?: (message: string, attempts: [number, number]) => void;
@@ -6686,8 +6683,19 @@ async function readCodexTurn(options: {
     events: transportEvents(),
     onEvent: async (event: ScanEvent) => {
       let message: string | undefined;
-      if (event.type === "turn.completed") options.onTurnStatus?.("completed");
-      else if (event.type === "turn.failed")
+      if (event.type === "turn.completed") {
+        const usage = event["usage"];
+        if (
+          options.thread instanceof Thread &&
+          isRecord(usage) &&
+          normalizeTokenUsage(usage, true)
+            ?.cache_write_input_tokens_reported === false
+        )
+          usage["cache_write_input_tokens_reported"] = false;
+        // Stream cleanup or cancellation can still fail after this receipt.
+        options.onTurnUsage?.(usage ?? null);
+        options.onTurnStatus?.("completed");
+      } else if (event.type === "turn.failed")
         message = turnFailureMessage(event["error"]);
       else if (event.type === "error" && typeof event["message"] === "string")
         message = event["message"];

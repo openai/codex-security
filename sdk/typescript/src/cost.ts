@@ -53,6 +53,7 @@ export { estimateScanCost, formatUsd, type ScanCost } from "./cost-model.js";
 
 function workbenchTokens(
   result: Record<string, unknown>,
+  cacheWritesReported: boolean,
 ): ScanTokenUsage | null {
   const counts = {
     input_tokens: result["inputTokens"],
@@ -62,7 +63,10 @@ function workbenchTokens(
     reasoning_output_tokens: result["reasoningOutputTokens"],
   };
   return Object.values(counts).every(Number.isSafeInteger)
-    ? tokenUsage(counts)
+    ? tokenUsage({
+        ...counts,
+        cache_write_input_tokens_reported: cacheWritesReported,
+      })
     : null;
 }
 
@@ -76,7 +80,11 @@ export async function readScanBudgetUsage(
   const result = await workbench(
     workbenchArgs("read-scan-usage", { scanId, threadId, validationThreadId }),
   );
-  const usage = workbenchTokens(result);
+  // Older workbenches sum writes without tracking omitted counters.
+  const usage = workbenchTokens(
+    result,
+    result["cacheWriteInputTokensReported"] === true,
+  );
   const scope = result["coverageScope"];
   const warnings = result["warnings"];
   const ownership = {
@@ -114,25 +122,21 @@ export async function readScanBudgetUsage(
   const modelUsage = Array.isArray(parts)
     ? parts.map((part) => {
         if (!isRecord(part)) return null;
-        const tokens = workbenchTokens(part);
+        const tokens = workbenchTokens(
+          part,
+          part["cacheWriteInputTokensReported"] !== false,
+        );
         if (!tokens || tokens.total_tokens !== part["totalTokens"]) return null;
         return {
           ...tokens,
           model: part["model"],
-          ...(part["cacheWriteInputTokensReported"] === false
-            ? { cache_write_input_tokens_reported: false }
-            : {}),
         };
       })
     : undefined;
   return {
     ...ownership,
-    // Older workbenches sum cache writes without tracking omitted counters.
     usage: {
       ...usage,
-      ...(result["cacheWriteInputTokensReported"] === true
-        ? {}
-        : { cache_write_input_tokens_reported: false }),
       ...(modelUsage === undefined ? {} : { modelUsage }),
     },
     complete: coverage === "complete" && (!requireWorkerUsage || hasWorkers),
@@ -511,6 +515,8 @@ function createSessionUsage(observeUsage: boolean): SessionUsage {
     startedAt: null as number | null,
     inheritedUsage: null as ScanTokenUsage | null,
     replaying: false,
+    ownedTurnStarted: false,
+    interrupted: false,
     firstReplayCounter: false,
     usage: null,
     tokensUpdatedAt: null,
@@ -2770,6 +2776,7 @@ export class ScanCostTracker {
     const incomplete = new Set(workerReceipts.usages.keys());
     const usageSessions = new Map<string, SessionUsage>();
     const counterSessions = new Map<string, SessionUsage>();
+    let interrupted = false;
     for (const [path, tracked] of this.#sessions) {
       const threadId = tracked.threadId;
       if (threadId === null || !included.has(threadId)) continue;
@@ -2834,6 +2841,7 @@ export class ScanCostTracker {
           collectionErrors.push(error);
         }
       }
+      interrupted ||= session.interrupted;
       const receipt = usages.get(threadId);
       if (
         session.usage !== null &&
@@ -2847,11 +2855,8 @@ export class ScanCostTracker {
       if (
         session.usage !== null &&
         (session.usage.total_tokens > (receipt?.total_tokens ?? -1) ||
-          // Worker receipts retain field presence; the SDK may default to zero.
           (session.usage.total_tokens === receipt?.total_tokens &&
-            (receipt.cache_write_input_tokens_reported === false ||
-              (receipt === this.#receipts.get(threadId) &&
-                receipt.cache_write_input_tokens === 0))))
+            receipt.cache_write_input_tokens_reported === false))
       ) {
         usages.set(threadId, session.usage);
       }
@@ -3052,11 +3057,12 @@ export class ScanCostTracker {
     }
     if (collectionErrors.length > 0)
       missingThreadCount = Math.max(1, missingThreadCount);
-    const complete = missingThreadCount === 0 && usage !== null;
+    const complete = missingThreadCount === 0 && usage !== null && !interrupted;
     if (observeUsage)
       this.#reportUsageObservation(
         usages,
         threadCount === usages.size &&
+          !interrupted &&
           !unconfirmedWorkerReceipt &&
           collectionErrors.length === 0,
       );
@@ -3173,6 +3179,7 @@ export class ScanCostTracker {
           complete,
           threadCount,
           missingThreadCount,
+          ...(interrupted && { warnings: ["turn_interrupted"] }),
           coverageScope:
             collectionErrors.length === 0
               ? [
@@ -4039,6 +4046,14 @@ function readSessionEvent(
     session.events?.push(sessionObservation(session, event));
     return;
   }
+  if (
+    event["type"] === "event_msg" &&
+    payload["type"] === "task_started" &&
+    sessionOwnsTurn(session, payload, event["timestamp"])
+  ) {
+    session.ownedTurnStarted = true;
+    session.replaying = false;
+  }
   if (session.replaying) {
     if (event["type"] !== "event_msg") return;
     if (payload["type"] === "token_count" && isRecord(payload["info"])) {
@@ -4057,14 +4072,6 @@ function readSessionEvent(
           timestamp: sessionStartedAt(event["timestamp"]),
         };
       }
-    }
-    if (
-      payload["type"] === "task_started" &&
-      sessionOwnsTurn(session, payload)
-    ) {
-      session.replaying = false;
-      updateSessionTurn(session, payload["turn_id"]);
-      session.events?.push(sessionObservation(session, event));
     }
     return;
   }
@@ -4328,6 +4335,12 @@ function readSessionEvent(
     return;
   }
   if (event["type"] !== "event_msg") return;
+  // A worker can inherit aborts even without a second session_meta record.
+  if (
+    payload["type"] === "turn_aborted" &&
+    (session.parentThreadId === null || session.ownedTurnStarted)
+  )
+    session.interrupted = true;
   if (
     session.threadId === progressThread &&
     payload["type"] === "item_completed"
