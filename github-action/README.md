@@ -509,6 +509,9 @@ and JSON reports remain available, and the scan outcome is preserved. This repor
 availability status does not describe scan coverage. A requested
 artifact upload that fails still fails the job.
 
+The Action also withholds SARIF if a run's scan ID differs from the scan
+manifest. This check applies to both current and legacy CLI exports.
+
 ### GitHub code scanning
 
 Grant the job `security-events: write` and, for private repositories,

@@ -55026,7 +55026,7 @@ async function processReportFile(root, name, adapt) {
 async function readReportFile(root, name) {
   return processReportFile(root, name);
 }
-async function prepareSarif(root) {
+async function prepareSarif(root, scanId) {
   await processReportFile(root, "exports/results.sarif", (bytes) => {
     const sarif = JSON.parse(bytes.toString("utf8"));
     assertSafeSarif(sarif);
@@ -55042,6 +55042,11 @@ async function prepareSarif(root) {
       }
       delete run.automationDetails;
       changed = true;
+    }
+    for (const run of sarif.runs) {
+      if (!isRecord(run) || !isRecord(run.properties)) continue;
+      const id = run.properties.codexSecurityScanId;
+      if (id !== void 0 && id !== scanId) throw new Error("SARIF scan ID does not match the manifest.");
     }
     if (changed) return Buffer.from(JSON.stringify(sarif));
   });
@@ -55132,10 +55137,10 @@ async function analyzeResults(options) {
   if (value.sarifPath != null) {
     try {
       if (value.sarifPath !== sarifPath) throw new Error("SARIF path is outside the expected report location.");
-      await prepareSarif(options.resultsDirectory);
+      await prepareSarif(options.resultsDirectory, value.manifest.scan.id);
       result.paths.sarifPath = sarifPath;
     } catch {
-      result.errors.push("SARIF report is missing, unsafe, or unreadable.");
+      result.errors.push("SARIF report is missing, unsafe, unreadable, or from a different scan.");
     }
   }
   result.reportStatus = result.paths.sarifPath ? "ready" : "partial";

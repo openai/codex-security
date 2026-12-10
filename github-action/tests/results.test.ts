@@ -252,6 +252,29 @@ test('SARIF preparation migrates legacy scan IDs and preserves current exports',
   assert.equal(await readFile(value.sarifPath, 'utf8'), current);
 });
 
+test('SARIF from another scan is omitted without changing the scan or policy outcome', async t => {
+  const {value, analyze} = await fixture(t);
+  const sarif = JSON.parse(await readFile(value.sarifPath, 'utf8'));
+  const [run] = sarif.runs;
+  for (const other of [
+    {...run, automationDetails: {id: 'another-scan'}},
+    {...run, automationDetails: undefined, properties: {codexSecurityScanId: 'another-scan'}, results: []},
+  ]) {
+    const input = JSON.stringify({...sarif, runs: [run, other]});
+    await writeFile(value.sarifPath, input);
+    const result = await analyze({exitCode: 1});
+    assert.equal(result.scanStatus, 'completed');
+    assert.equal(result.policyStatus, 'failed');
+    assert.equal(result.reportStatus, 'partial');
+    assert.equal(result.sarifUploadReady, false);
+    assert.equal(result.paths.sarifPath, '');
+    const reports = await collectReports(result);
+    assert.ok(reports.has('findings.json'));
+    assert.ok(!reports.has('exports/results.sarif'));
+    assert.equal(await readFile(value.sarifPath, 'utf8'), input);
+  }
+});
+
 test('SARIF preparation never rewrites linked report files', async t => {
   const {root, value, analyze} = await fixture(t);
   const path = value.sarifPath;
