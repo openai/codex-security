@@ -909,6 +909,136 @@ test("standard scans do not require Deep Scan plugin capabilities", async () => 
   }
 });
 
+test("fresh and resumed discovery use native provider auth without OpenAI credentials", async () => {
+  if (
+    runTestInSubprocess(
+      import.meta.path,
+      "fresh and resumed discovery use native provider auth without OpenAI credentials",
+    )
+  )
+    return;
+  const root = await temporaryDirectory();
+  const repository = join(root, "repository");
+  const home = join(root, "ambient");
+  const state = join(root, "state");
+  await mkdir(repository);
+  await mkdir(home, { mode: 0o700 });
+  await writeFile(
+    join(home, "auth.json"),
+    JSON.stringify({
+      auth_mode: "apikey",
+      OPENAI_API_KEY: "synthetic-ambient",
+    }),
+    { mode: 0o600 },
+  );
+  const inference: boolean[] = [];
+  const accountRequests: string[] = [];
+  using server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      const path = new URL(request.url).pathname;
+      const hasAccount =
+        request.headers.has("authorization") ||
+        request.headers.has("chatgpt-account-id");
+      if (hasAccount) accountRequests.push(path);
+      if (path !== "/v1/responses") return Response.json({});
+      inference.push(hasAccount);
+      return new Response(
+        'data: {"type":"response.completed","response":{"id":"synthetic","output":[]}}\n\n',
+        { headers: { "content-type": "text/event-stream" } },
+      );
+    },
+  });
+  const managed = join(state, "codex-home");
+  await mkdir(managed, { recursive: true, mode: 0o700 });
+  await writeFile(
+    join(managed, "config.toml"),
+    stringifyToml({ chatgpt_base_url: new URL("/workspace", server.url).href }),
+    { mode: 0o600 },
+  );
+  const { CodexSdkWorkerExecutor } = await import(workerExecutorUrl);
+  const promptPath = join(repository, "prompt");
+  await writeFile(promptPath, "Inspect the synthetic source.");
+  await using client = new TestClient(
+    {
+      pluginPath: PLUGIN_ROOT,
+      codexOverrides: {
+        model: "gpt-test",
+        model_catalog_json: modelCatalog,
+        profile: "selected",
+        profiles: {
+          selected: {
+            model_provider: "gateway",
+            chatgpt_base_url: new URL("/project", server.url).href,
+          },
+        },
+        model_providers: {
+          gateway: {
+            name: "Gateway",
+            base_url: new URL("/v1", server.url).href,
+            wire_api: "responses",
+            requires_openai_auth: false,
+            supports_websockets: false,
+          },
+        },
+      },
+    },
+    {
+      environment: {
+        CODEX_HOME: home,
+        CODEX_SECURITY_STATE_DIR: state,
+        OPENAI_API_KEY: "synthetic-openai",
+        CODEX_API_KEY: "synthetic-codex",
+      },
+      resolvePluginPython: async () => "/managed/python",
+      repositoryRevision: async () => "deadbeef",
+      createCodex: async (options) => {
+        expect(options.apiKey).toBeUndefined();
+        expect(options.env).not.toHaveProperty("OPENAI_API_KEY");
+        expect(options.env).not.toHaveProperty("CODEX_API_KEY");
+        expect(options.config).not.toHaveProperty("chatgpt_base_url");
+        const login = join(options.env!["CODEX_HOME"]!, "auth.json");
+        expect(existsSync(login)).toBe(false);
+        const stored = JSON.stringify({
+          auth_mode: "chatgpt",
+          tokens: { ...chatGptTokens, account_id: "synthetic-account" },
+          last_refresh: new Date().toISOString(),
+        });
+        await writeFile(login, stored, { mode: 0o600 });
+        Object.assign(process.env, options.env, {
+          CODEX_CLI_PATH: resolveCodexCommand({}).command,
+        });
+        const worker = new CodexSdkWorkerExecutor({
+          model: "gpt-test",
+          parentSandbox: { filesystemDenies: [] },
+        });
+        const run = (resumeThreadId?: string) =>
+          worker.run({
+            kind: "discovery",
+            workingDirectory: repository,
+            promptPath,
+            subagents: 0,
+            resumeThreadId,
+            signal: AbortSignal.timeout(20_000),
+          });
+        const first = await run();
+        expect(first.threadId).toBeTruthy();
+        expect((await run(first.threadId)).threadId).toBe(first.threadId);
+        expect(inference).toEqual([false, false]);
+        expect(accountRequests.length).toBeGreaterThan(0);
+        for (const path of accountRequests)
+          expect(path).toStartWith("/workspace/");
+        expect(await readFile(login, "utf8")).toBe(stored);
+        throw new Error("discovery complete");
+      },
+    },
+  );
+  await expect(
+    client.run(repository, { mode: "deep", outputDir: join(root, "scan") }),
+  ).rejects.toThrow("discovery complete");
+});
+
 async function xaiDiscoveryProbe(
   repository: string,
   catalogPath: string,

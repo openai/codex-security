@@ -143,6 +143,12 @@ starting the scan. To use `--auth chatgpt`, select a provider configured for
 account authentication. A custom provider that requires its own key cannot
 honor that combination.
 
+If a custom provider sets `requires_openai_auth = false` and declares neither
+an `env_key` nor an authentication command, `auto` uses the native provider
+configuration. Model requests need no OpenAI key or saved sign-in. Codex
+can still use the saved workspace login and its endpoint for workspace policy.
+The SDK reports this as `authentication.method = "host"`.
+
 Stored OpenAI credentials live in
 `$CODEX_SECURITY_STATE_DIR/codex-home`, or
 `$CODEX_HOME/state/plugins/codex-security/codex-home`. Keep this private home

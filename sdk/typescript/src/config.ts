@@ -262,6 +262,7 @@ export function scanProviderAuth(
       : undefined;
   const provider = isObject(entry) ? entry : undefined;
   let providerEnvKey: string | undefined;
+  let providerManaged = false;
   if (
     typeof modelProvider === "string" &&
     !isBedrockProvider(modelProvider) &&
@@ -271,11 +272,16 @@ export function scanProviderAuth(
     if (typeof key === "string") providerEnvKey = key;
     else if (isExternalModelProvider(modelProvider))
       providerEnvKey = EXTERNAL_CODEX_PROVIDERS[modelProvider].env_key;
+    else
+      providerManaged =
+        provider?.["requires_openai_auth"] === false &&
+        provider["auth"] == null;
   }
   // Native Codex validates the auth table, including invalid selections.
   return {
     modelProvider,
     providerEnvKey,
+    providerManaged,
     commandAuth: provider?.["auth"] != null,
   };
 }

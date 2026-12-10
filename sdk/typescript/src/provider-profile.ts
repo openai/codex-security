@@ -37,13 +37,17 @@ export interface ProviderProfile {
   cleanup(): Promise<void>;
 }
 
-/** With a separate OpenAI key, native Codex still reads policy with the saved workspace login. */
+/** Keep the saved workspace login on its own route when inference uses separate credentials. */
 export function workspacePolicyConfig<T extends Record<string, unknown>>(
   config: T,
   projectKey: string | null | undefined,
   operation: "preflight" | "inference",
+  providerManaged = false,
 ) {
-  if (!projectKey || (config["model_provider"] ?? "openai") !== "openai")
+  if (
+    !providerManaged &&
+    (!projectKey || (config["model_provider"] ?? "openai") !== "openai")
+  )
     return config;
   const workspace = { ...config };
   delete workspace["chatgpt_base_url"];

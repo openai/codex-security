@@ -123,6 +123,7 @@ import {
   listRepositoryFindings,
   SCAN_AUTH_MODES,
   scanAuthentication,
+  scanProviderAuthentication,
   runtimeScanAuthentication,
   selectedScanEnvironment,
   type DeepScanOptions,
@@ -12228,10 +12229,11 @@ async function chooseInteractiveAuthentication(
 ): Promise<ScanAuthMode | undefined> {
   const { auth, config, signal } = options;
   if (errorOutput.isTTY !== true) return auth;
-  const { modelProvider, commandAuth, providerEnvKey } =
+  const { modelProvider, commandAuth, providerEnvKey, providerManaged } =
     scanProviderAuth(config);
   if (
     commandAuth ||
+    providerManaged ||
     providerEnvKey !== undefined ||
     (auth !== undefined && auth !== "auto")
   )
@@ -12453,11 +12455,11 @@ async function executeScan(
         : { ...DEFAULT_CODEX_CONFIG, ...config.codexOverrides };
     effectiveModel = scanModelConfiguration(effectiveConfiguration);
     resolvedConfiguration = resolveCodexProfile(effectiveConfiguration);
-    const {
-      modelProvider: provider,
-      commandAuth,
-      providerEnvKey,
-    } = scanProviderAuth(effectiveConfiguration, resolvedConfiguration);
+    const providerAuth = scanProviderAuth(
+      effectiveConfiguration,
+      resolvedConfiguration,
+    );
+    const { modelProvider: provider } = providerAuth;
     const otel = resolvedConfiguration["otel"];
     if (isJsonObject(otel)) patchOtel = otel;
     auth =
@@ -12490,13 +12492,11 @@ async function executeScan(
     }
     selectedAuthentication = arguments_.mock
       ? null
-      : scanAuthentication(
+      : scanProviderAuthentication(
           dependencies.environment,
           auth,
-          provider,
-          commandAuth,
+          providerAuth,
           arguments_.dryRun,
-          providerEnvKey,
         );
     diagnostic("scan.configuration", {
       cli_version: VERSION,
@@ -12811,7 +12811,9 @@ async function executeScan(
                 ? `Using AWS credentials from ${authentication.source}`
                 : authentication.method === "command"
                   ? "Using native Codex command authentication"
-                  : "Using stored Codex credentials",
+                  : authentication.method === "host"
+                    ? "Using native provider configuration"
+                    : "Using stored Codex credentials",
           );
           if (bedrock) {
             dashboard.note(
@@ -12834,6 +12836,8 @@ async function executeScan(
           );
         } else if (authentication.method === "command") {
           progress?.stage("Authentication: native Codex command.");
+        } else if (authentication.method === "host") {
+          progress?.stage("Authentication: native provider configuration.");
         } else {
           progress?.stage("Authentication: stored Codex credentials.");
         }

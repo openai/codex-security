@@ -743,6 +743,44 @@ describe("CodexSecurity orchestration", () => {
       ).toEqual([]);
   });
 
+  test("auto starts a custom native provider without an OpenAI login", async () => {
+    const f = await scanDirectories();
+    await using start = captureScanStart(
+      f,
+      {
+        codexOverrides: {
+          model_provider: "gateway",
+          model_providers: {
+            gateway: {
+              name: "Gateway",
+              base_url: "https://gateway.example.test/v1",
+              requires_openai_auth: false,
+            },
+          },
+        },
+      },
+      {
+        prepareRuntime: unauthenticatedRuntime(f.codexHome),
+        resolveCodexCommand: throwing("Unexpected native login"),
+      },
+    );
+    const authentication = { method: "host", verified: false } as const;
+    expect((await start.client.preflight(f.repository)).authentication).toEqual(
+      authentication,
+    );
+    await expect(
+      start.client.preflight(f.repository, { auth: "api-key" }),
+    ).rejects.toBeInstanceOf(AuthenticationRequiredError);
+    expect(
+      (await start.client.preflight(f.repository, { auth: "chatgpt" }))
+        .authentication.method,
+    ).toBe("stored_credentials");
+    const onAuthentication = mock();
+    const { codex } = await start.run({ onAuthentication });
+    expect(onAuthentication).toHaveBeenCalledWith(authentication);
+    expect(codex.apiKey).toBeUndefined();
+  });
+
   test.each(EXTERNAL_PROVIDER_CASES)(
     "requires its own %s key at startup despite competing credentials",
     async (name, provider, key, model, providerConfig) => {
