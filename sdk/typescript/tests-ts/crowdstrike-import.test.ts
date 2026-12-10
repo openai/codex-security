@@ -337,7 +337,7 @@ test("native and normalized imports require the scanned file contents, including
   await expect(fixture.prepare()).rejects.toThrow(
     /"infra\/net\/main\.tf" is not in .*run the FCS CLI from its root/u,
   );
-  const target = join(fixture.root, "shared.tf");
+  const target = join(fixture.repository, "shared.tf");
   await writeFile(target, "");
   await symlink(target, file);
   await fixture.prepare();
@@ -345,6 +345,26 @@ test("native and normalized imports require the scanned file contents, including
   await expect(fixture.prepareNormalized(preview)).rejects.toThrow(
     /"infra\/net\/main\.tf" changed after the FCS scan/u,
   );
+  await rm(file);
+  const external = join(fixture.root, "external.tf");
+  await writeFile(external, "");
+  await symlink(external, file);
+  await expect(fixture.prepare()).rejects.toThrow(/outside the checkout/u);
+  await expect(fixture.prepareNormalized(preview)).rejects.toThrow(
+    /outside the checkout/u,
+  );
+});
+
+test("CrowdStrike checks directory links on the way to a scanned file", async () => {
+  await using fixture = await checkout();
+  const shared = join(fixture.root, "shared");
+  await mkdir(shared);
+  await writeFile(join(shared, "main.tf"), "");
+  await symlink(shared, join(fixture.repository, "linked"), "junction");
+  await fixture.writeJson(
+    withDetections({ ...detection, file: "linked/main.tf" }),
+  );
+  await expect(fixture.prepare()).rejects.toThrow(/outside the checkout/u);
 });
 
 test("binds native report and finding claims to the checkout, even with no detections", async () => {

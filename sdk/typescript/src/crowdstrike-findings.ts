@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { readFile, stat } from "node:fs/promises";
+import { readFile, realpath, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { CodexSecurityError } from "./errors.js";
 import type {
@@ -26,6 +26,7 @@ import {
   declaredScannerRepositoryUrl,
   validScannerRepositoryUrl,
 } from "./scanner-repository-url.js";
+import { isWithin } from "./trusted-executable.js";
 import { abortable } from "./targets.js";
 
 export const crowdstrikeReportFormat = "crowdstrike-fcs-iac/v1";
@@ -171,14 +172,20 @@ export async function crowdstrikeCheckout(
       "CrowdStrike findings name a different repository than --source-repository-url.",
     );
   // Paths are relative to where FCS ran, so a missing file means a different root or checkout.
-  // FCS follows file symlinks and records each file's SHA-256; another version gives stale lines.
+  // FCS follows symlinks. Only verify targets inside the selected checkout.
   for (const [file, hashes] of files) {
-    const path = join(repository, ...file.split("/"));
-    const metadata = await abortable(
-      () => stat(path).catch(() => null),
+    const path = await abortable(
+      () => realpath(join(repository, ...file.split("/"))).catch(() => null),
       signal,
     );
-    if (!metadata?.isFile())
+    if (path !== null && !isWithin(repository, path))
+      throw new CodexSecurityError(
+        `${JSON.stringify(file)} resolves outside the checkout.`,
+      );
+    if (
+      path === null ||
+      !(await abortable(() => stat(path).catch(() => null), signal))?.isFile()
+    )
       throw new CodexSecurityError(
         `${JSON.stringify(file)} is not in ${JSON.stringify(repository)}. Select the checkout that FCS scanned, and run the FCS CLI from its root.`,
       );
