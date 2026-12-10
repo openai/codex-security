@@ -53,7 +53,7 @@ function escapeMarker(value: string): string {
     : value;
 }
 
-function body(model: Record<string, unknown>): string {
+function body(model: Record<string, unknown>, legacyMarkers: boolean): string {
   const markdown = markdownContent(model);
   const structured = shapes.schema.options[0].safeParse(model);
   if (markdown !== undefined) {
@@ -75,10 +75,12 @@ function body(model: Record<string, unknown>): string {
         : `threatModel.${String(key)}[${String(index)}]: expected a non-empty string`,
     );
   }
+  const field = (value: string) =>
+    legacyMarkers ? value : escapeMarker(value);
   const { summary } = structured.data;
   const result = [
     nonblank(summary)
-      ? escapeMarker(summary)
+      ? field(summary)
       : "No explicit canonical threat-model summary was recorded.",
   ];
   for (const [heading, key] of sections) {
@@ -87,7 +89,7 @@ function body(model: Record<string, unknown>): string {
       result.push(
         `## ${heading}`,
         values
-          .map((value) => "- " + escapeMarker(value).replaceAll("\n", "\n  "))
+          .map((value) => "- " + field(value).replaceAll("\n", "\n  "))
           .join("\n"),
       );
   }
@@ -140,12 +142,13 @@ function scopeLines(
 export function renderThreatModel(
   input: ThreatModelRenderInput,
   urlPattern?: RegExp,
+  legacyMarkers = false,
 ): string {
   const field = (value: unknown) => text(value, "not recorded", urlPattern);
   const model = input.threatModel;
   if (!isRecord(model)) throw new Error("threatModel: expected an object");
   const provenance = input.provenance ?? {};
-  const rendered = body(model);
+  const rendered = body(model, legacyMarkers);
   const footer = ["---", "", "## Saved Model Context", ""];
   for (const [key, label] of fields) {
     const value = provenance[key];

@@ -278,6 +278,23 @@ class ThreatModelProjectionTest(ScanFixtureTestCase):
                 path.write_bytes(stale)
                 self.assertIsNone(FINALIZER.describe_threat_model(self.scan_dir)["path"])
 
+    def test_reopen_previous_structured_markers(self) -> None:
+        self.manifest["scan"]["threatModel"] = {"summary": "---", "assets": ["#"]}
+        self.write_sealed_scan()
+        path = self.scan_dir / "threatmodel.md"
+        current = path.read_bytes()
+        self.assertIn(rb"\---", current)
+        partial = current.replace(rb"\---", b"---")
+        path.write_bytes(partial)
+        self.assertIsNone(FINALIZER.describe_threat_model(self.scan_dir)["path"])
+        earlier = partial.replace(rb"- \#", b"- #")
+        path.write_bytes(earlier)
+        self.assertEqual(FINALIZER.describe_threat_model(self.scan_dir)["path"], str(path))
+        self.assertEqual(FINALIZER.build_threat_model_export(self.scan_dir), current)
+        self.assertEqual(path.read_bytes(), earlier)
+        path.write_bytes(earlier + b"stale")
+        self.assertIsNone(FINALIZER.describe_threat_model(self.scan_dir)["path"])
+
     def test_missing_threat_model_does_not_create_placeholder(self) -> None:
         self.write_sealed_scan()
         self.assertFalse((self.scan_dir / "threatmodel.md").exists())

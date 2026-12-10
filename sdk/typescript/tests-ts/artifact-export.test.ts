@@ -530,13 +530,14 @@ describe("offline artifact export", () => {
     ).rejects.toThrow("Synthetic path lookup cancellation");
   });
 
-  test("recognizes the earlier URL escaping in sealed models", async () => {
+  test("recognizes earlier marker and URL escaping in sealed models", async () => {
     const root = await fixtures.temporaryDirectory();
     const directory = await copyCompletedScan(root);
     const path = join(directory, "scan-manifest.json");
     const draft = JSON.parse(await readFile(path, "utf8"));
     draft.scan.threatModel = {
-      summary: "Service.",
+      summary: "---",
+      assets: ["#"],
       scope: {
         includePaths: ["src/"],
         summary: "https://example.com/a_b/_next",
@@ -550,11 +551,16 @@ describe("offline artifact export", () => {
       readThreatModelPath(directory, { ...options, manifest, bundled: true });
     const modelPath = join(directory, "threatmodel.md");
     const current = await readFile(modelPath, "utf8");
-    const earlier = current.replace("a_b/_next", "a_b/\\_next");
-    expect(earlier).not.toBe(current);
-    await writeFile(modelPath, earlier);
-    expect(await lookup()).toBe(modelPath);
-    await writeFile(modelPath, earlier + "stale");
+    const oldBody = current.replace("\\---", "---").replace("- \\#", "- #");
+    const oldUrl = (doc: string) => doc.replace("a_b/_next", "a_b/\\_next");
+    for (const stored of [oldBody, oldUrl(current), oldUrl(oldBody)]) {
+      expect(stored).not.toBe(current);
+      await writeFile(modelPath, stored);
+      expect(await lookup()).toBe(modelPath);
+    }
+    await writeFile(modelPath, current.replace("\\---", "---"));
+    expect(await lookup()).toBeNull();
+    await writeFile(modelPath, oldUrl(oldBody) + "stale");
     expect(await lookup()).toBeNull();
   });
 

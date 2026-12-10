@@ -88,10 +88,18 @@ async function readThreatModelPath(
     };
     const current = renderThreatModel(input);
     if (await matches(current)) return join(root.path, name);
-    if (!current.includes("_")) continue;
-    for (const pattern of earlierUrlLiterals) {
-      const legacy = renderThreatModel(input, pattern);
-      if (legacy !== current && (await matches(legacy)))
+    // Compare complete documents. Older structured bodies left block markers
+    // unescaped, independently of the URL spelling in the generated footer.
+    const patterns = current.includes("_")
+      ? [undefined, ...earlierUrlLiterals]
+      : [undefined];
+    for (const pattern of patterns) {
+      const rendered = pattern ? renderThreatModel(input, pattern) : current;
+      if (pattern && rendered === current) continue;
+      if (pattern && (await matches(rendered))) return join(root.path, name);
+      if (!rendered.includes("\\")) continue;
+      const earlier = renderThreatModel(input, pattern, true);
+      if (earlier !== rendered && (await matches(earlier)))
         return join(root.path, name);
     }
   }
