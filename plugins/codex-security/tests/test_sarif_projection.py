@@ -69,19 +69,12 @@ class SarifProjectionTest(TestCase):
 
     @pytest.mark.cross_platform
     def test_sarif_uses_the_same_nested_evidence_span_as_markdown(self) -> None:
+        span = {"path": "proof.py", "startLine": 17, "endLine": 19}
+        line = {"path": "proof.py", "startLine": 24}
         self.finding["rootCause"] = {
             "codeEvidence": [
-                {
-                    "path": "proof.py",
-                    "location": {"path": "proof.py", "startLine": 17, "endLine": 19},
-                    "code": "read()",
-                },
-                {
-                    "path": "other.py",
-                    "startLine": 39,
-                    "location": {"path": "proof.py", "startLine": 24},
-                    "code": "check()",
-                },
+                {"path": "proof.py", "location": span, "code": "read()"},
+                {"path": "other.py", "startLine": 39, "location": line, "code": "check()"},
             ]
         }
         coverage = json.loads((EXAMPLE_DIR / "coverage.json").read_text())
