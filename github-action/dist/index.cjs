@@ -98235,11 +98235,12 @@ function resultSummary(result, inputs, target, artifactUrl) {
   const noticeIndex = blocks2.length;
   for (const error2 of result.errors.slice(0, 10)) append("diagnostics", `<pre>${esc(error2)}</pre>`);
   for (const finding of result.findings.slice(0, 30)) {
-    append("findings", `<h3>${finding.severity.toUpperCase()}: ${esc(finding.title, 200)}</h3>
+    const block = `<h3>${finding.severity.toUpperCase()}: ${esc(finding.title, 200)}</h3>
 
 <code>${esc(finding.path ?? "No source location")}:${finding.startLine ?? "?"}</code>
 
-<pre>${esc(finding.summary, 1200)}</pre>`);
+<pre>${esc(finding.summary, 1200)}</pre>`;
+    if (!append("findings", block)) break;
   }
   for (; ; ) {
     const counts2 = Object.entries(omitted).filter(([, count]) => count > 0).map(([kind, count]) => `${kind}: ${count}`);

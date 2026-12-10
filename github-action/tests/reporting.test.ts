@@ -10,9 +10,11 @@ function summarize(fields: Partial<ScanResults>, inputs: Record<string, string> 
     findings:[], errors:[], paths:{resultsDirectory:'', manifestPath:'', jsonPath:'', coveragePath:'', sarifPath:''},
     ...fields,
   };
-  return resultSummary(result, parseInputs(name => inputs[name] ?? '', '/checkout'), {
+  const summary = resultSummary(result, parseInputs(name => inputs[name] ?? '', '/checkout'), {
     repository:'/checkout', scannedSha:'a'.repeat(40), analysisRef:'refs/heads/main', publishable:true, emptyDiff:false,
   });
+  assert.ok(Buffer.byteLength(summary) <= 58_000);
+  return summary;
 }
 
 test('normalization removes controls while preserving the full diagnostic', () => {
@@ -40,7 +42,6 @@ test('an exact byte fit keeps the whole scope note, and a larger one is counted 
   assert.ok(exact.includes(fill + '😀'));
   assert.doesNotMatch(exact, /Omitted from this summary/);
   const larger = render(fill + '😀x');
-  assert.ok(Buffer.byteLength(larger) <= 58_000);
   assert.doesNotMatch(larger, /😀/);
   assert.match(larger, /Omitted from this summary:.*scope limitations: 1/);
   assert.ok(larger.includes('Use the action outputs'));
@@ -48,10 +49,8 @@ test('an exact byte fit keeps the whole scope note, and a larger one is counted 
   const failure = summarize({scopeLimitations: full, scanStatus:'failed', reportStatus:'partial'});
   assert.match(failure, /Scope limitations.*SARIF report is unavailable.*Scan execution failed/s);
   assert.match(failure, /Omitted from this summary:.*scope limitations: 1/);
-  assert.ok(Buffer.byteLength(failure) <= 58_000);
   const crowded = summarize({scopeLimitations: [...full, 'one more']});
   assert.match(crowded, /Omitted from this summary:.*scope limitations: 2/);
-  assert.ok(Buffer.byteLength(crowded) <= 58_000);
 });
 
 test('long multibyte findings keep complete blocks and count every omission', () => {
@@ -63,19 +62,19 @@ test('long multibyte findings keep complete blocks and count every omission', ()
   assert.ok(summary.includes('**Deferred review items:** 2'));
   assert.ok(summary.includes(`Omitted from this summary:** findings: ${31 - shown}`));
   assert.ok(summary.includes('Use the action outputs'));
-  assert.ok(Buffer.byteLength(summary) <= 58_000);
 });
 
-test('crowded summaries retain scope limitations before diagnostics and findings', () => {
+test('crowded summaries retain scope, diagnostics and the highest-severity findings in order', () => {
   const note = 'n'.repeat(4000);
   const finding = {severity:'high', title:'Finding', summary:'x'.repeat(1200)} as const;
   const summary = summarize({
-    scopeLimitations:Array(13).fill(note), errors:['Diagnostic'], findings:Array(30).fill(finding),
+    scopeLimitations:Array(13).fill(note), errors:['Diagnostic'],
+    findings:[...Array(29).fill(finding), {severity:'low', title:'Short', summary:'Fits'}],
   });
   assert.equal(summary.split(note).length - 1, 13);
   assert.match(summary, /Deferred review items.*Scope limitations.*<pre>Diagnostic<\/pre>.*<h3>HIGH: Finding/s);
+  assert.doesNotMatch(summary, /LOW: Short/);
   assert.match(summary, /Omitted from this summary:\*\* findings: [1-9]/);
-  assert.ok(Buffer.byteLength(summary) <= 58_000);
 });
 
 test('the summary counts findings and diagnostics past their display limits', () => {

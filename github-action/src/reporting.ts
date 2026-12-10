@@ -76,7 +76,8 @@ export function resultSummary(result: ScanResults, inputs: Inputs, target: Targe
   const noticeIndex = blocks.length;
   for (const error of result.errors.slice(0, 10)) append('diagnostics', `<pre>${esc(error)}</pre>`);
   for (const finding of result.findings.slice(0, 30)) {
-    append('findings', `<h3>${finding.severity.toUpperCase()}: ${esc(finding.title, 200)}</h3>\n\n<code>${esc(finding.path ?? 'No source location')}:${finding.startLine ?? '?'}</code>\n\n<pre>${esc(finding.summary, 1200)}</pre>`);
+    const block = `<h3>${finding.severity.toUpperCase()}: ${esc(finding.title, 200)}</h3>\n\n<code>${esc(finding.path ?? 'No source location')}:${finding.startLine ?? '?'}</code>\n\n<pre>${esc(finding.summary, 1200)}</pre>`;
+    if (!append('findings', block)) break;
   }
   // Make room for a notice only when needed, removing whole blocks and counting them too.
   for (;;) {
