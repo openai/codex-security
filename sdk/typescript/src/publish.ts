@@ -18,6 +18,7 @@ import {
 import { createHash, randomUUID } from "node:crypto";
 import {
   appendFile,
+  lstat,
   mkdir,
   mkdtemp,
   open,
@@ -975,7 +976,8 @@ async function createPublicationHandoff(
     const writeOptions = { flag: "wx", mode: 0o600 };
     await writeFile(file, "", writeOptions);
     await writeFile(publicationFile, JSON.stringify(plan), writeOptions);
-    return { directory, file, publicationFile, issues, ...plan };
+    const identity = await lstat(file, { bigint: true });
+    return { directory, file, identity, publicationFile, issues, ...plan };
   } catch (error) {
     await rm(directory, { recursive: true, force: true }).catch(
       () => undefined,
@@ -1001,6 +1003,28 @@ async function collectPublicationHandoffEvidence(
 ): Promise<PublicationHandoffEvidence[]> {
   let content: string;
   try {
+    const current = await lstat(publication.file, { bigint: true }).catch(
+      (error: unknown) => {
+        if (isRecord(error) && error["code"] === "ENOENT") return undefined;
+        throw error;
+      },
+    );
+    if (
+      !current?.isFile() ||
+      current.dev !== publication.identity.dev ||
+      current.ino !== publication.identity.ino
+    ) {
+      // Preserve the connector's confirmed results separately from the replaced file.
+      const recovery = join(
+        dirname(publication.directory),
+        `recovered-${randomUUID()}.jsonl`,
+      );
+      await writeFile(recovery, "", { flag: "wx", mode: 0o600 });
+      publication.file = recovery;
+      throw new CodexSecurityError(
+        "The original Linear publication handoff was replaced or removed.",
+      );
+    }
     content = await readPublicationHandoff(publication.file);
   } catch (error) {
     return [

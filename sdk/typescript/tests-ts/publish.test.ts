@@ -188,7 +188,7 @@ test("returns completed publication when cancellation arrives during receipt per
   expect(result.counts).toEqual({ findings: 1, created: 1, failed: 0 });
 });
 
-test("preserves unreadable handoff diagnostics when every connector outcome failed", async () => {
+test("preserves replaced handoff diagnostics when every connector outcome failed", async () => {
   const publication = preparedPublication();
   const receipts: PublishScanResult[] = [];
   const injected = dependencies(publication, {
@@ -208,13 +208,13 @@ test("preserves unreadable handoff diagnostics when every connector outcome fail
     },
   });
   await expect(publishScanInternal("scan", OPTIONS, injected)).rejects.toThrow(
-    "Input files must be regular files.",
+    "handoff was replaced or removed.",
   );
   expect(receipts.length).toBeGreaterThan(0);
   for (const receipt of receipts) {
     expect(receipt.indeterminate).toBe(true);
     expect(receipt.warnings?.join(" ")).toContain(
-      "Input files must be regular files.",
+      "handoff was replaced or removed.",
     );
     expect(receipt.failed[0]?.error).toBe("Synthetic connector failure");
   }
@@ -1545,6 +1545,55 @@ describe("connected Linear publication", () => {
       expect(await readJsonLines(file)).toEqual(
         append ? [replacement, verified] : [replacement],
       );
+    },
+  );
+
+  test.each(["removed", "replaced", "linked", "dangling"] as const)(
+    "retains verified connector results when the original handoff is %s",
+    async (change) => {
+      const publication = preparedPublication();
+      const issue = publication.issues[0]!;
+      const persisted = mock(copyPublishedIssues);
+      let other = "";
+      const injected = dependencies(publication, {
+        runCodex: async (_command, _args, input) => {
+          const { handoffFile } = publicationData(input);
+          other = join(dirname(handoffFile), "other.jsonl");
+          if (change !== "dangling") await writeFile(other, "original");
+          await rename(handoffFile, handoffFile + ".saved");
+          if (change === "replaced") {
+            await writeHandoff(input, [
+              handoffRecord(publication, issue, { identifier: "SEC-2" }),
+            ]);
+          } else if (change !== "removed") {
+            await filesystem.symlink(other, handoffFile, "file");
+          }
+          return successfulCodexResult(issueEvent(issue));
+        },
+        recordPublishedIssues: persisted,
+      });
+      const root = publicationHandoffRoot(injected);
+      const error = await publishScanInternal("scan", OPTIONS, injected).catch(
+        (error: unknown) => error,
+      );
+      expect(error).toBeInstanceOf(CodexSecurityError);
+      expect(persisted.mock.calls[0]?.[1]).toMatchObject([
+        { issueIdentifier: "SEC-1" },
+      ]);
+      const recovered = (await readdir(root)).filter((name) =>
+        name.startsWith("recovered-"),
+      );
+      expect(recovered).toHaveLength(1);
+      const file = join(root, recovered[0]!);
+      expect(String(error)).toContain(file);
+      expect(await readJsonLines(file)).toMatchObject([
+        { issueIdentifier: "SEC-1", findingId: issue.findingId },
+      ]);
+      if (change === "dangling") {
+        await expect(stat(other)).rejects.toMatchObject({ code: "ENOENT" });
+      } else {
+        expect(await readFile(other, "utf8")).toBe("original");
+      }
     },
   );
 
