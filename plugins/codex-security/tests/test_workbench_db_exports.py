@@ -569,6 +569,24 @@ def test_inaccessible_artifacts_are_optional_in_get_scan(tmp_path, problem):
     assert get_scan(state, scan_id)["scan"] == expected
 
 
+def test_data_exports_preserve_source_aware_sarif(tmp_path: Path) -> None:
+    from finalize_scan_contract import write_sarif_projection
+
+    state, target, scan_id, directory = empty_target_scan(tmp_path)
+    source = target / "src/extract.py"
+    source.parent.mkdir()
+    source.write_text("example line\n" * 45)
+    write_completed_contract(directory, scan_id, target)
+    scan_command(state, "complete-scan", scan_id)
+    write_sarif_projection(directory, source_root=target)
+    path = directory / "exports/results.sarif"
+    original = path.read_bytes()
+    assert b"primaryLocationLineHash" in original
+    for export_format in ("json", "csv"):
+        scan_command(state, "export-findings", scan_id, "--format", export_format)
+        assert path.read_bytes() == original
+
+
 @pytest.mark.cross_platform
 def test_completed_findings_export_inside_scan_directory(tmp_path: Path) -> None:
     state_dir, target = empty_target_paths(tmp_path)

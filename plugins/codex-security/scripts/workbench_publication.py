@@ -346,6 +346,7 @@ def export_findings(
         manifest, findings_document, coverage = finalize_scan(
             scan_dir,
             expected_coverage_mode=db.expected_coverage_mode(scan),
+            refresh_projections=False,
         )
     except ContractError as exc:
         raise SystemExit(str(exc)) from exc

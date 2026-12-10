@@ -3349,6 +3349,7 @@ def finalize_scan(
     expected_coverage_mode: str | None = None,
     completion_binding: dict[str, Any] | None = None,
     projection_warnings: list[str] | None = None,
+    refresh_projections: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     prepared = _prepare_scan_finalization(
         scan_dir,
@@ -3356,6 +3357,10 @@ def finalize_scan(
         expected_coverage_mode=expected_coverage_mode,
         completion_binding=completion_binding,
     )
+    if prepared.was_sealed and not refresh_projections:
+        # Export validation must preserve other projections, including SARIF
+        # previously generated with an explicit source root.
+        return prepared.manifest, prepared.findings, prepared.coverage
     return _write_prepared_scan_finalization(
         prepared, source_root, projection_warnings=projection_warnings
     )
