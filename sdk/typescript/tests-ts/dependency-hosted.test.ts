@@ -587,24 +587,18 @@ test("a finalized investigation from another report version gives recovery instr
   const store = new DependencyAttemptStore(state, { create: false });
   try {
     store.set("investigation", "final", prior);
+    for (const args of [
+      ["next"],
+      ["finalize", "--json"],
+      ["finalize", "--format", "md", "--report-file", "review.md"],
+      ["finalize", "--format", "html", "--report-file", "review.html"],
+    ])
+      await expect(run(args)).rejects.toThrow(
+        /schema version 3.*original.*new --state/u,
+      );
+    expect(store.get("investigation", "final")).toEqual(prior);
   } finally {
     store.close();
-  }
-  for (const args of [
-    ["next"],
-    ["finalize", "--json"],
-    ["finalize", "--format", "md", "--report-file", "review.md"],
-    ["finalize", "--format", "html", "--report-file", "review.html"],
-  ]) {
-    await expect(run(args)).rejects.toThrow(
-      /schema version 3.*original.*new --state/u,
-    );
-  }
-  const reopened = new DependencyAttemptStore(state, { create: false });
-  try {
-    expect(reopened.get("investigation", "final")).toEqual(prior);
-  } finally {
-    reopened.close();
   }
 });
 
