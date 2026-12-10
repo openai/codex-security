@@ -3,7 +3,7 @@ import { copyFile, mkdir, open, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import { zstdCompressSync } from "node:zlib";
+import { constants, zstdCompressSync } from "node:zlib";
 import { afterEach, beforeAll, expect, test } from "bun:test";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
@@ -52,6 +52,8 @@ for (const capabilities of ["native", "without zstd"]) {
     ["complete", true],
     ["truncated", false],
     ["truncated", true],
+    ["bad checksum", false],
+    ["bad checksum", true],
   ] as const)(
     `accounts for every compressed frame in Node with ${capabilities} capabilities (%s; session events=%p)`,
     async (tail, observeSessionEvents) => {
@@ -64,6 +66,9 @@ for (const capabilities of ["native", "without zstd"]) {
       const frame = (records: unknown[]) =>
         zstdCompressSync(
           `${records.map((record) => JSON.stringify(record)).join("\n")}\n`,
+          tail === "bad checksum"
+            ? { params: { [constants.ZSTD_c_checksumFlag]: 1 } }
+            : undefined,
         );
       const usage = (input: number, output: number) => ({
         type: "event_msg",
@@ -82,6 +87,10 @@ for (const capabilities of ["native", "without zstd"]) {
         usage(900, 90),
       ]);
       const lastFrame = frame([usage(1_900, 190)]);
+      if (tail === "bad checksum") {
+        const offset = lastFrame.length - 1;
+        lastFrame[offset] = lastFrame[offset]! ^ 1;
+      }
       await writeFile(
         join(home, "sessions", "rollout-worker.jsonl.zst"),
         Buffer.concat([
@@ -127,7 +136,7 @@ for (const capabilities of ["native", "without zstd"]) {
           `,
       );
       const result = JSON.parse(stdout);
-      if (tail === "truncated") {
+      if (tail !== "complete") {
         expect(result.error).not.toBeNull();
         expect(result.measurement.coverage).toBe("partial");
         expect(result.measurement.missingThreadCount).toBeGreaterThan(0);
