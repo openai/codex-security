@@ -295,6 +295,31 @@ directly. If coverage becomes `partial` or `unavailable`, `usage.coverage` and
 subtotal or `null`. The summary leaves affected totals unknown. Cached input is
 a subset of input tokens, and no dollar cost is inferred.
 
+## Check observed settings against a trial plan
+
+For a trial that expects the same CLI version, model and effort across workers,
+use [checkRuntime](runtime-check.mts) offline. Pass a row from the planner’s
+`pilot` or `final` list and the corresponding run records in attempt order,
+including failures and retries. The checker reads the planned CLI version,
+model and effort from the row and the observed settings from each record’s
+`sessions`. Try this minimal example from this directory with Node 22:
+
+```sh
+node --experimental-strip-types --input-type=module <<'JS'
+import { checkRuntime } from "./runtime-check.mts";
+const plan = { runtimeVersion: "1", model: "example", reasoningEffort: "high" };
+const turns = [{ model: "example", reasoningEffort: "medium" }];
+const sessions = [{ delegated: false, cliVersion: "1", turns }];
+console.log(JSON.stringify(checkRuntime(plan, [{ sessions }, {}])));
+JS
+```
+
+The first attempt reports an effort difference. The second lacks a main
+session. Review differences and missing evidence separately before comparing
+arms. Keep every attempt in cost and recall totals. An empty diagnostic only
+covers observed sessions. It cannot rule out missing workers, verify provider
+behavior or establish that the workload and cache conditions matched.
+
 ## Interpretation and checks
 
 Use the `fixtures.mts` hash in `experiment.json` to identify the corpus revision.
