@@ -303,7 +303,7 @@ export async function runArtifactExport(
     },
   );
   if (artifact === "findings" && result.stderr) {
-    diagnostics.write(result.stderr);
+    writeOptionalDiagnostic(diagnostics, result.stderr);
   }
   return (arguments_.output === "-" && output === undefined) ||
     arguments_.includeMetadata
@@ -496,6 +496,29 @@ export async function exportArtifact(
     path: arguments_.output === "-" ? null : arguments_.output,
     provenance: description?.provenance ?? null,
   };
+}
+
+export function writeOptionalDiagnostic(
+  stream: ArtifactOutput,
+  message: string,
+): void {
+  try {
+    if (!(stream instanceof Writable)) {
+      stream.write(message);
+    } else if (stream.writable) {
+      stream.write(message, (error) => {
+        // Node calls the write callback before emitting its error. A stalled
+        // write needs no listener, and other consumers still receive the event.
+        if (
+          error &&
+          !stream.closed &&
+          stream.errored === error &&
+          !stream.listenerCount("error")
+        )
+          stream.once("error", () => {});
+      });
+    }
+  } catch {}
 }
 
 export async function writeArtifactOutput(

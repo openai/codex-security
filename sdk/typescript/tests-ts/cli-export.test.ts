@@ -42,6 +42,7 @@ import {
   createCliTest,
   runCapturedCli,
   captureCli,
+  failingOutput,
 } from "./support/cli-run.js";
 
 const { temporaryDirectory, cleanup } = createApiTestFixtures(
@@ -502,6 +503,20 @@ describe("CLI", () => {
         expect(cli.stdout.text()).not.toContain("Deferred review items");
       }
     }
+
+    const diagnostics = failingOutput("async");
+    const output = capture();
+    expect(
+      await main(
+        ["export", scan, "--export-format", "json", "--output", "-"],
+        output.stream,
+        diagnostics.stream,
+      ),
+    ).toBe(0);
+    await diagnostics.check();
+    expect(output.text()).toBe(
+      await readFile(join(scan, "findings.json"), "utf8"),
+    );
   });
 
   test("streams a large JSON export to a slow caller without ending stdout", async () => {

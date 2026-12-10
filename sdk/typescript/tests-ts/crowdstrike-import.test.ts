@@ -1,8 +1,10 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs/promises";
 import { readCrowdStrikeFindings } from "../src/crowdstrike-findings.js";
 import { prepareNormalizedLocalImport } from "../src/external-findings-local.js";
 import {
   createAndReplayFinding,
+  expectLookupCancellation,
   localReportFixture,
   updateStoredFinding,
 } from "./external-findings-local-helpers.js";
@@ -304,6 +306,27 @@ test("a plain directory imports without Git or a repository URL", async () => {
     },
   );
 });
+
+test.each(["stat", "readFile"] as const)(
+  "cancels checkout verification during %s without checking the next file",
+  async (method) => {
+    await using fixture = await checkout();
+    const findings = await read(report);
+    const controller = new AbortController();
+    const path = join(fixture.repository, detection.file);
+    const nextPath = join(fixture.repository, secret.detections[0]!.file);
+    using next = spyOn(fs, method === "stat" ? "readFile" : "stat");
+    await expectLookupCancellation(method, path, controller, () =>
+      prepareNormalizedLocalImport(
+        findings,
+        { ...source, repository: fixture.repository },
+        { environment: fixture.environment, signal: controller.signal },
+      ),
+    );
+    const unexpected = method === "stat" ? path : nextPath;
+    expect(next.mock.calls.map(([file]) => file)).not.toContain(unexpected);
+  },
+);
 
 test("native and normalized imports require the scanned file contents, including symlink targets", async () => {
   await using fixture = await checkout();

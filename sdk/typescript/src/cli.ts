@@ -108,6 +108,7 @@ import {
   resolveSavedArtifactDirectory,
   runArtifactExport,
   writeArtifactOutput as writeCliOutput,
+  writeOptionalDiagnostic,
   type ArtifactExportArguments,
 } from "./artifact-export.js";
 export { exportEnvironment } from "./artifact-export.js";
@@ -133,6 +134,7 @@ import {
 } from "./api.js";
 import {
   accountStatus,
+  isChatGPTLogin,
   nativeLogoutArgs,
   prepareLoginConfig,
   NO_CREDENTIALS_MESSAGE,
@@ -1519,7 +1521,7 @@ interface SkillRunOptions {
   outputSchema?: string;
   externalSandbox?: boolean;
   readonly auth?: ScanAuthMode;
-  serviceTier?: JsonValue;
+  scanOverrides?: JsonObject;
   daybreakFeatures?: JsonObject;
   cyberAccessProgram?: ScanOptions["cyberAccessProgram"];
   safetyIdentifier?: string;
@@ -1699,7 +1701,7 @@ export async function hasStoredChatGPTSignIn(
       { ...storedEnvironment, CODEX_HOME: home },
       signal,
     );
-    if (dedicated.authenticated) return /\bchatgpt\b/iu.test(dedicated.details);
+    if (dedicated.authenticated) return isChatGPTLogin(dedicated);
     try {
       if (
         !(await codexSecurityCredentialAllowsAmbientImport(home)) ||
@@ -1713,7 +1715,7 @@ export async function hasStoredChatGPTSignIn(
     }
   }
   const ambient = await accountStatus(command, storedEnvironment, signal);
-  return ambient.authenticated && /\bchatgpt\b/iu.test(ambient.details);
+  return isChatGPTLogin(ambient);
 }
 
 const DEFAULT_DEPENDENCIES: CliDependencies = {
@@ -2627,26 +2629,6 @@ async function skillStartupConfigOverrides(
     overrides.push("--config", `${key}=${inlineToml(inherited[key]!)}`);
   }
   return overrides;
-}
-
-function writeOptionalDiagnostic(stream: Writable, message: string): void {
-  try {
-    if (!(stream instanceof NodeWritable)) {
-      stream.write(message);
-    } else if (stream.writable) {
-      stream.write(message, (error) => {
-        // Node calls the write callback before emitting its error. A stalled
-        // write needs no listener, and other consumers still receive the event.
-        if (
-          error &&
-          !stream.closed &&
-          stream.errored === error &&
-          !stream.listenerCount("error")
-        )
-          stream.once("error", () => {});
-      });
-    }
-  } catch {}
 }
 
 function guardDisconnectedVerificationTerminal(stream: Writable): void {
@@ -7195,7 +7177,10 @@ export async function main(
               await writeCliOutput(output, Buffer.from(contents));
             }
           } else {
-            errorOutput.write(`${format.toUpperCase()}: ${outputPath}\n`);
+            writeOptionalDiagnostic(
+              errorOutput,
+              `${format.toUpperCase()}: ${outputPath}\n`,
+            );
           }
           exitCode = 0;
         } catch (error) {
@@ -8090,7 +8075,7 @@ export async function main(
           }
         },
       }).command("status", {
-        description: "Check effective scan authentication.",
+        description: "Check authentication in the default CLI environment.",
         hint: "Use codex-security login status --json for automation. With stored credentials, the first check can import an existing Codex sign-in.",
         output: z
           .object({
@@ -11309,8 +11294,7 @@ async function runSkill(
       "Skill commands only support model, model_reasoning_effort, model_provider, model_providers, daybreak, and analytics.enabled overrides.",
     );
   }
-  if (options.serviceTier !== undefined)
-    overrides["service_tier"] = options.serviceTier;
+  Object.assign(overrides, options.scanOverrides);
   const { model, reasoningEffort } = scanModelConfiguration(
     await mergedCodexConfig({ codexOverrides: overrides }),
   );
@@ -11486,8 +11470,8 @@ async function runSkill(
       const configure = (value: string) => args.push("--config", value);
       configure(`model=${quoteTomlString(model)}`);
       configure(`model_reasoning_effort=${quoteTomlString(reasoningEffort)}`);
-      if (overrides["service_tier"] !== undefined)
-        configure(`service_tier=${JSON.stringify(overrides["service_tier"])}`);
+      for (const [key, value] of Object.entries(options.scanOverrides ?? {}))
+        configure(`${key}=${inlineToml(value)}`);
       if (overrides["daybreak"] !== undefined)
         configure(`daybreak=${inlineToml(overrides["daybreak"])}`);
       for (const [key, value] of Object.entries(options.daybreakFeatures ?? {}))
@@ -13519,6 +13503,19 @@ async function executeScan(
 
   let patches: FindingPatch[] = [];
   if (patchThreshold !== undefined) {
+    const { service_tier, openai_base_url, chatgpt_base_url } =
+      resolvedConfiguration;
+    const scanOverrides: JsonObject = {
+      service_tier: service_tier ?? "default",
+    };
+    if (providerOptions.provider === "openai" && openai_base_url != null)
+      scanOverrides["openai_base_url"] = openai_base_url;
+    // A project API key must leave workspace routing to the saved login.
+    if (
+      selectedAuthentication?.method !== "api_key" &&
+      chatgpt_base_url != null
+    )
+      scanOverrides["chatgpt_base_url"] = chatgpt_base_url;
     const analytics = resolvedConfiguration["analytics"];
     const features = resolvedConfiguration["features"];
     const featureSettings = isJsonObject(features) ? features : {};
@@ -13560,7 +13557,7 @@ async function executeScan(
         dependencies,
         {
           ...providerOptions,
-          serviceTier: resolvedConfiguration["service_tier"] ?? "default",
+          scanOverrides,
           requestMetadata: codexSecurityRequestContext(resolvedConfiguration, {
             surface: "cli",
             command: "scan",
