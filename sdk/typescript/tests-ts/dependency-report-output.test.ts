@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { readFile, readdir, stat } from "node:fs/promises";
+import { readFile, readdir, stat, symlink } from "node:fs/promises";
 import { join } from "node:path";
 import {
   runPreparedAnalyzers,
@@ -318,6 +318,49 @@ test("synthesis cannot discard an exploitable finding or publish a rejected resu
     ).rejects.toThrow(reason);
     expect(responses.length).toBe(verdict === "ruled_out" ? 1 : 0);
   }
+});
+
+test("progress cannot occupy the report destination, including through a directory alias", async () => {
+  await using dir = await scopedTemporaryDirectory("report-alias-");
+  const alias = join(dir.path, "alias");
+  await symlink(dir.path, alias, "junction");
+  const reportFile = join(dir.path, "report.json");
+  let calls = 0;
+  for (const progressEvents of [reportFile, join(alias, "report.json")]) {
+    await expect(
+      withDependencyCheckOutput(
+        {
+          subject: "npm:example",
+          reportFile,
+          progressEvents,
+          signal,
+          warn: () => {},
+        },
+        async () => {
+          calls++;
+          throw new Error("Unexpected analyzer call.");
+        },
+      ),
+    ).rejects.toThrow(/different files/u);
+    expect(calls).toBe(0);
+    expect(await readdir(dir.path)).toEqual(["alias"]);
+  }
+});
+
+test("an interrupted report write leaves the destination available for a retry", async () => {
+  await using dir = await scopedTemporaryDirectory("report-interrupt-");
+  const path = join(dir.path, "report.json");
+  const controller = new AbortController();
+  const writing = writeDependencyReportFile(
+    path,
+    { value: 1 },
+    controller.signal,
+  );
+  controller.abort(new Error("cancelled"));
+  await expect(writing).rejects.toThrow("cancelled");
+  expect(await readdir(dir.path)).toEqual([]);
+  await writeDependencyReportFile(path, { value: 2 }, signal);
+  expect(JSON.parse(await readFile(path, "utf8"))).toEqual({ value: 2 });
 });
 
 test("failed rendering and concurrent saves do not replace another report", async () => {
