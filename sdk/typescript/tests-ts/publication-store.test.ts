@@ -115,10 +115,15 @@ test("inspection reads uncheckpointed receipts from native paths without tempora
 test("inspection rejects unusable issue identities from earlier publications", async () => {
   const f = await fixture();
   const issue = f.issue(0);
+  issue.url = "https://app.linear.app/example/issue/EXAMPLE-1";
   await f.record([issue]);
+  expect(await f.inspect()).toEqual([issue]);
   for (const [identifier, url] of [
     ["not-an-issue", null],
     [issue.issueIdentifier, "invalid:untrusted"],
+    [issue.issueIdentifier, "https://example.invalid/example/issue/EXAMPLE-1"],
+    [issue.issueIdentifier, "https://linear.app/example/issue/invalid"],
+    [issue.issueIdentifier, "https://app.linear.app/example/issue/EXAMPLE-2"],
     [issue.issueIdentifier, "https://linear.app/example/issue/EXAMPLE-2"],
   ] as const) {
     f.sql(
