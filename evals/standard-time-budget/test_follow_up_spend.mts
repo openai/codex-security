@@ -66,16 +66,19 @@ test("missing audit and unpriced retry leave the comparison unknown", () => {
 });
 
 test("reject replayed charges, unplanned work and invalid amounts", () => {
-  assert.throws(
-    () =>
-      compareFollowUpSpend(
-        { ...plan, targeted: [...plan.targeted, plan.targeted[0]] },
-        attempts,
-      ),
-    /Duplicate follow-up unit/,
-  );
+  for (const id of [plan.targeted[0], plan.targeted[0] + " "]) {
+    assert.throws(
+      () =>
+        compareFollowUpSpend(
+          { ...plan, targeted: [...plan.targeted, id] },
+          attempts,
+        ),
+      /Duplicate follow-up unit/,
+    );
+  }
   for (const change of [
     { attemptId: attempts[0].attemptId },
+    { attemptId: attempts[0].attemptId + " " },
     { attemptId: " extra" },
     { attemptId: "" },
     { id: "other" },

@@ -20,6 +20,7 @@ const trial = {
 test("charge the shared audit once per arm and replay after input reordering", () => {
   const plan = planFollowUps(trial);
   assert.deepEqual(plan, {
+    dispatchOrder: "selection",
     targeted: ["unit-7", "unit-0", "unit-2"],
     random: ["unit-7", "unit-3", "unit-1"],
     audits: ["unit-7"],
@@ -82,6 +83,12 @@ test("leave excess budget unused when the pool or budget runs out", () => {
 test("reject duplicate units, invalid charges and infeasible audit requests", () => {
   for (const changes of [
     { candidates: [...candidates, candidates[0]] },
+    {
+      candidates: [
+        ...candidates,
+        { ...candidates[0], id: " " + candidates[0].id },
+      ],
+    },
     { budget: -1 },
     { costPerReview: 0 },
     { costPerReview: 0.5 },
@@ -90,4 +97,46 @@ test("reject duplicate units, invalid charges and infeasible audit requests", ()
   ]) {
     assert.throws(() => planFollowUps({ ...trial, ...changes }));
   }
+});
+
+test("isolate selection from priority when comparing delivery by a deadline", () => {
+  const orders = new Set<string>();
+  for (let i = 0; i < 16; i++) {
+    const pair = { ...trial, seed: `pair-${i}` };
+    const original = planFollowUps(pair);
+    const randomized = { ...pair, dispatchOrder: "randomized" as const };
+    const full = planFollowUps({ ...randomized, budget: 40 });
+    assert.deepEqual(full.targeted, full.random);
+    orders.add(full.targeted.join(","));
+    const unlabeled = candidates.map(({ id, lowRisk }) => ({
+      id,
+      lowRisk,
+      deferred: false,
+      boundaryChanged: false,
+      similarToMiss: false,
+    }));
+    assert.deepEqual(
+      planFollowUps({
+        ...randomized,
+        budget: 40,
+        candidates: unlabeled,
+        audits: 0,
+      }).targeted,
+      full.targeted,
+    );
+
+    // Each smaller sample follows the same order, even for shared audits.
+    const plan = planFollowUps(randomized);
+    assert.deepEqual(plan, {
+      ...original,
+      dispatchOrder: "randomized",
+      targeted: full.targeted.filter((id) => original.targeted.includes(id)),
+      random: full.random.filter((id) => original.random.includes(id)),
+    });
+    assert.deepEqual(
+      planFollowUps({ ...randomized, candidates: [...candidates].reverse() }),
+      plan,
+    );
+  }
+  assert.ok(orders.size > 1);
 });
