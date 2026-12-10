@@ -57,26 +57,24 @@ afterEach(cleanup);
 const testPosix = test.skipIf(process.platform === "win32");
 
 describe("multiscan", () => {
-  test.skipIf(process.platform === "win32")(
+  testPosix(
     "follows the physical parent of an output alias on run and resume",
     async () => {
-      const { paths } = await repositoryFixture("project");
-      const root = await filesystem.realpath(paths.root);
-      const parent = join(root, "physical");
-      await mkdir(join(parent, "child"), { recursive: true });
-      await symlink(join(parent, "child"), join(root, "alias"));
+      const { paths, source } = await repositoryFixture("dir/repo", "repo");
+      await symlink(source.path, join(paths.root, "alias"));
       const run = mock(completeRun);
       const config = options(paths, client(run), {
-        outputDir: `${root}/alias/../campaign`,
+        outputDir: `${paths.root}/alias/../campaign`,
       });
-      const first = await runMultiscan(config);
-      expect(first.resultsPath).toBe(join(parent, "campaign", "results.jsonl"));
+      const { resultsPath } = await runMultiscan(config);
+      const expected = join(paths.root, "dir", "campaign", "results.jsonl");
+      expect(resultsPath).toBe(expected);
       expect(await runMultiscan(config)).toMatchObject({
         completed: 1,
         skipped: 1,
       });
       expect(run).toHaveBeenCalledTimes(1);
-      await expect(access(join(root, "campaign"))).rejects.toHaveProperty(
+      await expect(access(join(paths.root, "campaign"))).rejects.toHaveProperty(
         "code",
         "ENOENT",
       );
