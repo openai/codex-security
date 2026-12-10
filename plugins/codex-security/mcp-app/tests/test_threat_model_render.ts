@@ -143,7 +143,7 @@ equivalent(
   markdownModel,
   {
     target:
-      "https://example.com/_next/static https://example.com/__init__.py https://example.com/\u1c89_x //example.com/\u1c89_x (www.example.com/_api/v1) !https://example.com/path/_file.py then __init__.py",
+      "https://example.com/_next/static https://example.com/__init__.py HtTpS://example.com/\u1c89_x //example.com/\u1c89_x //example.com/\u212a_x (www.example.com/_api/v1) !https://example.com/path/_file.py then __init__.py",
   },
 );
 equivalent(

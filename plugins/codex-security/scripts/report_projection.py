@@ -43,8 +43,9 @@ URL_TOKEN_RE = re.compile(
 # relative file paths, use ASCII word boundaries so escaping does not depend
 # on the Unicode versions shipped by Python and Node.
 URL_LITERAL_RE = re.compile(
-    r"(?<![A-Za-z0-9])(?ai:https?://[^./?#\s<>]+\.|www\.)[^\s<>]+"
-    r"|(?<=[A-Za-z0-9])_+(?=[A-Za-z0-9])|&"
+    r"(?<![a-z0-9])(?:https?://[^./?#\s<>]+\.|www\.)[^\s<>]+"
+    r"|(?<=[a-z0-9])_+(?=[a-z0-9])|&",
+    re.ASCII | re.IGNORECASE,
 )
 MARKDOWN_ESCAPE_RE = re.compile(rf"[\\`*_\[\]<>]|{ENTITY_AMP_RE}")
 MARKDOWN_SPAN_RE = re.compile(f"{INLINE_CODE_RE}|{MARKDOWN_ESCAPE_RE.pattern}")

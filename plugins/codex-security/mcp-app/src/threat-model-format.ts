@@ -14,8 +14,9 @@ function collapse(value: string): string {
 // with /, ? or #, and bare www links inside Markdown punctuation.
 const urlTokens =
   /(?<![^ <>])(?:[^ <>]*\/\/|[^./ <>]*\.[^ <>]*[/?#])[^ <>]*|(?<![^ *_~(])www\.[^ <>]+/giu;
+// Match Python's ASCII case folding. With /iu, [a-z] also matches ſ and K.
 const urlLiteral =
-  /(?<![A-Za-z0-9])(?:[Hh][Tt]{2}[Pp][Ss]?:\/\/[^./?# <>]+\.|[Ww]{3}\.)[^ <>]+|(?<=[A-Za-z0-9])_+(?=[A-Za-z0-9])|&/gu;
+  /(?<![a-z0-9])(?:https?:\/\/[^./?# <>]+\.|www\.)[^ <>]+|(?<=[a-z0-9])_+(?=[a-z0-9])|&/gi;
 const markdown = new RegExp(
   /(?<!`)`[^`\n]+`(?!`)|[\\`*_\[\]<>]/u.source + "|" + entityAmp.source,
   "gu",
