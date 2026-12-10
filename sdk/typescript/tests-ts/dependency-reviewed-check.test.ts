@@ -1212,6 +1212,8 @@ test("deployment and caller access must cover this workload and selected build",
       },
     }),
     "pnpm-lock.yaml": "packages:\n  fixture-parser@4.0.0:\n",
+    "v6/pnpm-lock.yaml":
+      'packages:\n  /fixture-parser@4.0.1:\n  "/@other/fixture-parser@1.0.0":\n',
     "yarn.lock":
       'fixture-parser@^4.0.0:\n  version "4.0.2"\nhelper@^1:\n  version "1.0.0"\n',
     "Cargo.lock":
@@ -1248,6 +1250,7 @@ test("deployment and caller access must cover this workload and selected build",
   }
   for (const [path, endLine, ecosystem, version] of [
     ["pnpm-lock.yaml", 2, "npm", "4.0.0"],
+    ["v6/pnpm-lock.yaml", 3, "npm", "4.0.1"],
     ["yarn.lock", 4, "npm", "4.0.2"],
     ["Cargo.lock", 6, "crates.io", "4.0.3"],
   ] as const) {
