@@ -130,7 +130,7 @@ export class OpenAiFindingEmbedder implements FindingEmbedder {
     if (chunks.length > 0) await this.embedChunks(chunks, vectors);
 
     return vectors.map((vector) => {
-      const norm = Math.hypot(...vector);
+      const norm = vector.reduce((length, x) => Math.hypot(length, x), 0);
       if (norm === 0 || !Number.isFinite(norm))
         throw invalidEmbeddingResponse();
       return {
