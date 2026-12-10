@@ -49,7 +49,10 @@ import {
   type TurnOptions,
 } from "@openai/codex-sdk";
 import { z } from "zod";
-import { readThreatModelPath } from "./artifact-export.js";
+import {
+  readThreatModelPath,
+  type ModelPathOptions,
+} from "./artifact-export.js";
 import { scanSkillConfig } from "./scan-skill-paths.js";
 import { resolveScanCyberAccessProgram } from "./scan-cyber-access.js";
 import { isRecord } from "./record.js";
@@ -1021,8 +1024,8 @@ export class CodexSecurity {
           ...metadata,
           recordedCost: verified.recordedCost,
           threatModelPath: await readThreatModelPath(state.scanDir, {
-            pythonPath: this.config.pythonPath,
-            protectedRoot: local.protectedRoot,
+            ...this.#modelPathOptions(local.protectedRoot),
+            manifest: contract.manifest,
             signal,
           }),
         });
@@ -2318,8 +2321,7 @@ export class CodexSecurity {
     let budgetRecovery: {
       expectation: ScanExpectation;
       pluginRoot: string;
-      pythonPath: string;
-      protectedRoot: string;
+      modelPathOptions: ModelPathOptions;
       model: string;
       pricingContext?: ScanPricingContext;
       threadId: string | null;
@@ -2676,12 +2678,15 @@ export class CodexSecurity {
       };
       const { model } = scanModelConfiguration(effectiveConfig);
       validateScanCostLimit(options.maxCostUsd, model, pricingContext);
+      const modelPathOptions = this.#modelPathOptions(
+        protectedRoot,
+        session.python,
+      );
       if (mode === "deep" && options.maxCostUsd !== undefined) {
         budgetRecovery = {
           expectation,
           pluginRoot: runtime.plugin.installedRoot,
-          pythonPath: session.python,
-          protectedRoot,
+          modelPathOptions,
           model,
           pricingContext,
           threadId: null,
@@ -3826,8 +3831,7 @@ export class CodexSecurity {
         scanDir,
         scanId,
         pluginRoot: runtime.plugin.installedRoot,
-        pythonPath: session.python,
-        protectedRoot,
+        modelPathOptions,
         expectation,
         authentication,
         modelProvider,
@@ -4122,8 +4126,7 @@ export class CodexSecurity {
             scanDir,
             scanId,
             pluginRoot: runtime.plugin.installedRoot,
-            pythonPath: session.python,
-            protectedRoot,
+            modelPathOptions,
             expectation,
             model,
             pricingContext,
@@ -4167,8 +4170,7 @@ export class CodexSecurity {
             expectation,
             signal,
             true,
-            session.python,
-            protectedRoot,
+            modelPathOptions,
           );
           notifyObserver(
             options,
@@ -4363,8 +4365,7 @@ export class CodexSecurity {
             budgetRecovery.expectation,
             callerSignal,
             true,
-            budgetRecovery.pythonPath,
-            budgetRecovery.protectedRoot,
+            budgetRecovery.modelPathOptions,
           );
           result.requestedCyberAccessProgram = cyberAccessProgram;
           const completedScan = completion["scan"];
@@ -5608,6 +5609,19 @@ export class CodexSecurity {
     };
   }
 
+  #modelPathOptions(
+    protectedRoot: string,
+    pythonPath = this.config.pythonPath,
+  ): ModelPathOptions {
+    return {
+      pythonPath,
+      protectedRoot,
+      bundled:
+        this.config.pluginPath === undefined &&
+        this.config.pythonPath === undefined,
+    };
+  }
+
   async #runMock(
     repository: string,
     options: ScanOptions,
@@ -5813,8 +5827,7 @@ export class CodexSecurity {
         },
         signal,
         true,
-        python,
-        local.protectedRoot,
+        this.#modelPathOptions(local.protectedRoot, python),
       );
       // Stable fixture identities are indexed by complete-scan without model matching.
       result.repositoryFindings = (await listRepositoryFindings(
@@ -6195,8 +6208,7 @@ interface ScanEventRunOptions extends Pick<ScanOptions, "onReconnect"> {
   signal: AbortSignal;
   scanDir: string;
   pluginRoot: string;
-  pythonPath?: string;
-  protectedRoot?: string;
+  modelPathOptions?: ModelPathOptions;
   expectation: ScanExpectation;
   authentication?: ScanAuthentication;
   modelProvider?: unknown;
@@ -6383,8 +6395,7 @@ export async function runScanEvents(
       options.expectation,
       options.signal,
       options.workbenchValidated,
-      options.pythonPath,
-      options.protectedRoot,
+      options.modelPathOptions,
     );
     if (options.signal.aborted) {
       throw new ScanInterruptedError(
@@ -6919,8 +6930,7 @@ async function collectResult(
   expectation: ScanExpectation,
   signal: AbortSignal,
   workbenchValidated = false,
-  pythonPath?: string,
-  protectedRoot?: string,
+  modelPathOptions?: ModelPathOptions,
 ): Promise<ScanResult> {
   await requireScanArtifacts(
     scanDir,
@@ -6956,9 +6966,9 @@ async function collectResult(
     turnResult,
     sarifPath,
     threatModelPath: await readThreatModelPath(scanDir, {
+      ...modelPathOptions,
+      manifest: contract.manifest,
       pluginRoot,
-      pythonPath,
-      protectedRoot,
       signal,
     }),
   });
