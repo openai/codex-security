@@ -63,6 +63,7 @@ import {
   VerificationModeSchema,
 } from "./remediation.js";
 import {
+  configuredParentSessionThreadLimit,
   createProfileCodex,
   createProviderProfile,
   privateReplayOverrides,
@@ -761,6 +762,8 @@ export interface ScanPreflight extends DeepScanOptions, ScanModelConfiguration {
   archiveDir?: string;
   authentication: ScanAuthentication;
   modelProvider?: string;
+  /** Configured thread limit of the parent Codex session, including its root thread. */
+  configuredParentSessionThreadLimit?: number;
   maxCostUsd?: number;
   deepScanSources?: DeepScanSources;
 }
@@ -1836,8 +1839,11 @@ export class CodexSecurity {
       scanCodexHome(this.#dependencies.environment),
     );
     const model = scanModelConfiguration(configuration);
-    const { modelProvider, commandAuth, providerEnvKey } =
-      scanProviderAuth(configuration);
+    const resolved = resolveCodexProfile(configuration);
+    const { modelProvider, commandAuth, providerEnvKey } = scanProviderAuth(
+      configuration,
+      resolved,
+    );
     validateScanCyberAccessProgram(modelProvider, options.cyberAccessProgram);
     validateScanCostLimit(
       options.maxCostUsd,
@@ -1849,6 +1855,9 @@ export class CodexSecurity {
         ? await planOutputArchive(inputs.outputDir)
         : null;
     this.#requireOpen();
+    const parentThreadLimit = this.#dependencies.hostedScan
+      ? undefined
+      : configuredParentSessionThreadLimit(resolved);
     return {
       repository: inputs.repository,
       target: inputs.target,
@@ -1876,6 +1885,9 @@ export class CodexSecurity {
       ),
       ...model,
       ...(typeof modelProvider === "string" ? { modelProvider } : {}),
+      ...(parentThreadLimit === undefined
+        ? {}
+        : { configuredParentSessionThreadLimit: parentThreadLimit }),
       ...(options.maxCostUsd === undefined
         ? {}
         : { maxCostUsd: options.maxCostUsd }),

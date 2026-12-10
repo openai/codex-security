@@ -7,6 +7,7 @@ import { parse } from "smol-toml";
 import { configuredCodexHome } from "./auth.js";
 import { startXaiAdapter } from "./responses-compat-proxy.js";
 import { CodexSecurityError } from "./errors.js";
+import { isSafeNonNegativeInteger } from "./value.js";
 import {
   resolveCodexProfile,
   deepMerge,
@@ -69,6 +70,34 @@ function sdkConfigFlags(config: JsonObject, prefix = ""): string[] {
       ? sdkConfigFlags(value, path)
       : [`${path}=${inlineToml(value)}`];
   });
+}
+
+export function configuredParentSessionThreadLimit(
+  resolved: JsonObject,
+): number | undefined {
+  const key = "max_concurrent_threads_per_session";
+  const { features, model_providers: providers } = resolved;
+  if (!isRecord(features) || !isRecord(features["multi_agent_v2"])) return;
+  const limit = features["multi_agent_v2"][key];
+  if (!isSafeNonNegativeInteger(limit) || limit === 0) return;
+
+  // Native provider profiles emit whole top-level tables. The stock SDK emits leaves.
+  const flags =
+    isRecord(providers) && Object.keys(providers).length
+      ? Object.keys(resolved)
+      : sdkConfigFlags(resolved);
+  const target = `features.multi_agent_v2.${key}`;
+  const overlapping = flags.filter((flag) => {
+    const name = flag
+      .split("=", 1)[0]!
+      .replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+    return (
+      name === target ||
+      name.startsWith(target + ".") ||
+      target.startsWith(name + ".")
+    );
+  });
+  return overlapping.length === 1 ? limit : undefined;
 }
 
 /** Keep provider metadata, analytics consent, and attribution on no-turn commands. */

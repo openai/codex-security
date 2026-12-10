@@ -546,6 +546,7 @@ describe("CodexSecurity orchestration", () => {
       outputDir,
       model: "gpt-5.6-sol",
       reasoningEffort: "xhigh",
+      configuredParentSessionThreadLimit: 9,
     });
     expect(existsSync(outputDir)).toBe(false);
   });
@@ -569,6 +570,35 @@ describe("CodexSecurity orchestration", () => {
       reasoningEffort: "low",
       maxCostUsd: 5,
     });
+  });
+
+  test("reports a parent thread limit only when the configured value is unambiguous and positive", async () => {
+    const { repository } = await repositoryDirectories();
+    const table = "features.multi_agent_v2";
+    const key = "max_concurrent_threads_per_session";
+    const alias = { "features ": { plugins: false } };
+    const model_providers = { example: { name: "Example" } };
+    const overrides: [JsonObject, number | undefined][] = [
+      [alias, 9],
+      [{ model_providers }, 9],
+      [{ ...alias, model_providers }, undefined],
+      [{ [table]: { enabled: true } }, 9],
+      [{ [`.${table}`]: { [key]: 3 } }, 9],
+      [{ features: { multi_agent_v2: { [key]: 1 } } }, 1],
+      [{ features: { multi_agent_v2: { [key]: 0 } } }, undefined],
+      [{ [table]: { [`${key}\u0085`]: 3 } }, undefined],
+      [{ [`${table}.${key}.value`]: 3 }, undefined],
+      [{ [`${table}.${key}=3#`]: 0 }, undefined],
+      [{ [table]: {} }, undefined],
+      [{ [table]: { [key]: 4 } }, undefined],
+    ];
+    for (const [settings, expected] of overrides) {
+      await using client = localClient({
+        codexOverrides: { profile: "review", profiles: { review: settings } },
+      }).client;
+      const plan = await client.preflight(repository);
+      expect(plan.configuredParentSessionThreadLimit).toBe(expected);
+    }
   });
 
   test("rejects invalid settings during preflight", async () => {

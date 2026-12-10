@@ -1340,7 +1340,9 @@ resume and rerun do not depend on later changes to legacy defaults.
 
 Scans use an isolated Codex configuration. The default model and effort are
 `gpt-5.6-sol` and `xhigh`. Multi-agent v2 allows nine concurrent threads: the
-parent and up to eight delegated workers. That limit is separate from Deep Scan
+parent and up to eight delegated workers. To check the configured ceiling after
+profile and CLI overrides, read `configuredParentSessionThreadLimit` in
+`scan --dry-run --json`. That limit is separate from Deep Scan
 and bulk worker counts.
 
 ```bash
