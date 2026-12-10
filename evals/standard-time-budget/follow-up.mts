@@ -14,7 +14,16 @@ type Trial = {
   costPerReview: number;
   audits: number;
   candidates: readonly Candidate[];
+  dispatchOrder?: "selection" | "randomized";
 };
+
+function recordUnit(keys: Set<string>, id: string) {
+  const key = id.trim();
+  if (!key || keys.has(key)) {
+    throw new Error("Duplicate follow-up unit or empty unit ID");
+  }
+  keys.add(key);
+}
 
 // One matched revision and one fixed-price review unit per plan.
 export function planFollowUps({
@@ -23,7 +32,11 @@ export function planFollowUps({
   costPerReview,
   audits,
   candidates,
+  dispatchOrder = "selection",
 }: Trial) {
+  if (dispatchOrder !== "selection" && dispatchOrder !== "randomized") {
+    throw new Error("Choose selection or randomized dispatch order");
+  }
   if (!seed.trim()) throw new Error("Provide a trial seed");
   if (!Number.isSafeInteger(budget) || budget < 0) {
     throw new Error("Use a nonnegative integer budget");
@@ -48,11 +61,7 @@ export function planFollowUps({
   const ids = new Set<string>();
   const pool = candidates.map((candidate) => {
     const { id, lowRisk, deferred, boundaryChanged, similarToMiss } = candidate;
-    const key = id.trim();
-    if (!key || ids.has(key)) {
-      throw new Error("Supply one unique ID per review unit");
-    }
-    ids.add(key);
+    recordUnit(ids, id);
     const signals = [deferred, boundaryChanged, similarToMiss];
     if ([lowRisk, ...signals].some((flag) => typeof flag !== "boolean")) {
       throw new Error("Include all first-pass labels");
@@ -86,11 +95,19 @@ export function planFollowUps({
         return a[arm].localeCompare(b[arm]);
       })
       .slice(0, slots - audits);
-    return [...auditIds, ...selected.map((item) => item.id)];
+    const ids = [...auditIds, ...selected.map((item) => item.id)];
+    if (dispatchOrder === "selection") return ids;
+
+    // Use the same independent rank for shared units, including audits.
+    return ids
+      .map((id) => ({ id, rank: draw("dispatch", id) }))
+      .sort((a, b) => a.rank.localeCompare(b.rank))
+      .map((item) => item.id);
   }
 
   const allocated = slots * costPerReview;
   return {
+    dispatchOrder,
     targeted: select("targeted"),
     random: select("random"),
     audits: [...auditIds],
@@ -124,10 +141,9 @@ export function compareFollowUpSpend(
   }
 
   function summarize(arm: Attempt["arm"]) {
+    const keys = new Set<string>();
+    for (const id of plan[arm]) recordUnit(keys, id);
     const planned = new Set(plan[arm]);
-    if (planned.size !== plan[arm].length) {
-      throw new Error("Duplicate follow-up unit in the saved plan");
-    }
     const attempted = new Set<string>();
     let count = 0;
     let knownCost = 0;

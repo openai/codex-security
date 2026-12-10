@@ -8,6 +8,9 @@ import type { FindingsDocument, JsonObject } from "../src/index.js";
 import { resolvePluginPython } from "../src/runtime.js";
 import {
   matchScanFindings,
+  resolveMatchingBatch,
+  saveMatchingBatch,
+  type ScanMatchingPlan,
   type ScanComparisonInput,
   type ScanComparisonOptions,
   type ScanComparisonResult,
@@ -124,6 +127,15 @@ test("matches sealed scan history end to end without merging related findings", 
       artifacts.map(async (path) => hash("sha256", await readFile(path))),
     );
   const originalArtifacts = await digest();
+  const plan = (await workbench([
+    "list-unmatched-scan-pairs",
+    "--repository",
+    repository,
+  ])) as ScanMatchingPlan;
+  const pending = resolveMatchingBatch(
+    plan.batches.find((batch) => batch.afterScanId === second.scanId)!,
+    plan.findingsByScanId,
+  );
   const inline = [
     "save-scan-comparison",
     "--before-scan-id",
@@ -136,7 +148,41 @@ test("matches sealed scan history end to end without merging related findings", 
   await expect(workbench([...inline, "--matches-json-stdin"])).rejects.toThrow(
     "not allowed with argument",
   );
-  await workbench(inline);
+  // A separate writer saves a match while both the single and batch plans are pending.
+  for (const reverseExists of [false, true]) {
+    if (reverseExists) {
+      await workbench([
+        "save-scan-comparison",
+        "--before-scan-id",
+        second.scanId,
+        "--after-scan-id",
+        first.scanId,
+        "--matches-json",
+        JSON.stringify({ matches: [], uncertain: [] }),
+      ]);
+    }
+    const { stderr, runCli } = createCliTest(main);
+    expect(
+      await runCli(
+        ["scans", "compare", first.scanId, second.scanId, "--json"],
+        dependencies({
+          currentDirectory: repository,
+          environment,
+          onWorkbench: workbench,
+          async onMatch() {
+            await workbench(inline);
+            return { matches: [], uncertain: [] };
+          },
+        }),
+      ),
+    ).toBe(2);
+    expect(stderr.text()).toContain(
+      reverseExists ? "saved comparison changed" : "already saved",
+    );
+  }
+  await expect(
+    saveMatchingBatch(pending, { matches: [], uncertain: [] }, { workbench }),
+  ).rejects.toThrow("already saved");
 
   const oversized = "x".repeat(128 * 1024) + "🙂";
   const replies = [
@@ -315,5 +361,31 @@ test("matches sealed scan history end to end without merging related findings", 
   });
   expect(linkedComparison["related"]).toBeUndefined();
   expect((await detail())["related"]).toBeUndefined();
+  // Reject the entire write if a later projection names another scan's finding.
+  const save = (previous: Occurrence) =>
+    workbench(
+      [
+        "save-scan-comparison",
+        "--before-scan-id",
+        first.scanId,
+        "--after-scan-id",
+        third.scanId,
+        "--matches-json-stdin",
+      ],
+      JSON.stringify({
+        comparisons: {
+          [first.scanId]: confirmed([a], c, "Revised control"),
+          [second.scanId]: confirmed([previous], c),
+        },
+      }),
+    );
+  await expect(save(a)).rejects.toThrow("distinct scan findings");
+  expect(await compare()).toEqual(linkedComparison);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    expect(await save(b)).toEqual({ saved: 2 });
+    expect((await compare())["findings"]).toContainEqual(
+      expect.objectContaining({ matchReason: "Revised control" }),
+    );
+  }
   expect(await digest()).toEqual(originalArtifacts);
 });
