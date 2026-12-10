@@ -1849,6 +1849,22 @@ def test_replayed_price_cannot_undercut_observed_worker_writes(scan, priced_writ
     assert replay["cost"] == corrected
 
 
+def test_corrected_usage_prefers_its_price_over_a_larger_legacy_estimate(scan) -> None:
+    legacy = scan_cost("fixture-model", input_tokens=80, output_tokens=10, usd=0.02)
+    corrected = scan_cost("fixture-model", input_tokens=40, output_tokens=5, usd=0.01)
+    scan.fail("--cost-json", json.dumps(legacy))
+    scan.write_parent_rollout([_token_event(scan.started_at, 40, 5)])
+
+    stale = scan.fail()["scan"]
+    assert stale["usage"]["warnings"] == ["cost_estimate_covers_earlier_usage"]
+    refreshed = scan.fail("--cost-json", json.dumps(corrected))["scan"]
+    assert refreshed["usage"]["totalTokens"] == 45
+    assert refreshed["usage"]["coverage"] == "complete"
+    assert "cost_estimate_covers_earlier_usage" not in refreshed["usage"].get("warnings", [])
+    assert refreshed["cost"] == corrected
+    assert scan.fail("--cost-json", json.dumps(legacy))["scan"]["cost"] == corrected
+
+
 def test_price_refresh_sees_cache_updates_in_the_same_retry(scan) -> None:
     path = scan.write_parent_rollout([_token_event(scan.started_at, 40, 5, cached_input_tokens=0)])
     original = scan_cost("fixture-model", input_tokens=40, output_tokens=5, usd=0.01)
