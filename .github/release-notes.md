@@ -288,6 +288,10 @@
 - combine component matches in one pass per comparison ([#3299](https://github.com/openai/codex-security/pull/3299))
 - show deferred work when older bulk receipts lack a count ([#3280](https://github.com/openai/codex-security/pull/3280))
 - skip preview copies for local file lists ([#3361](https://github.com/openai/codex-security/pull/3361))
+- avoid redundant filesystem probes during policy discovery ([#3062](https://github.com/openai/codex-security/pull/3062))
+- skip workbench inspection for canonical standalone artifact targets ([#3042](https://github.com/openai/codex-security/pull/3042))
+- avoid conflating checkout names during discovery ([#3158](https://github.com/openai/codex-security/pull/3158))
+- stream artifact hashes for hosted scan receipts ([#3023](https://github.com/openai/codex-security/pull/3023))
 
 </details>
 

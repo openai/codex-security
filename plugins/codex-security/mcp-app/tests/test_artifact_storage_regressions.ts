@@ -9,11 +9,20 @@ import { importSource } from "./import-module.ts";
 import { fixturePython } from "./support/python.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 
+function importStorage(pluginRoot = "") {
+  return importSource("src/artifact-storage.ts", {
+    define: {
+      __dirname: JSON.stringify(applicationRoot),
+      "process.env.CODEX_SECURITY_PLUGIN_ROOT": JSON.stringify(pluginRoot),
+    },
+  });
+}
+
 const {
   readCodexSecurityArtifact: read,
   saveCodexSecurityArtifact: save,
   standaloneArtifactContext,
-} = await importSource("src/artifact-storage.ts");
+} = await importStorage();
 
 const noWorkbench = () => assert.fail("unexpected workbench invocation");
 
@@ -51,6 +60,36 @@ test("scan writes reject unsafe names and host-owned documents before dispatch",
     await assert.rejects(write(name), /canonical artifacts/, name);
 });
 
+test("a separately selected workbench resolves canonical standalone targets", async (t) => {
+  const root = await fs.realpath(applicationRoot);
+  const dirs = createTemporaryDirectories(true);
+  t.after(() => dirs.cleanup());
+  const alternate = await dirs.create("alternate-workbench-");
+  const child = path.join(alternate, "child");
+  await fs.symlink(root, child, "junction");
+  const throughParent = child + path.sep + "..";
+  const redirected = path.dirname(root);
+  const redirect = async () => ({ targetPath: redirected });
+  async function loadResolver(plugin: string) {
+    const { standaloneArtifactContext: select } = await importStorage(plugin);
+    return async (target = root) =>
+      (await select(target, redirect, false, root, "temporary")).repoRoot;
+  }
+
+  for (const plugin of [alternate, throughParent]) {
+    const inspect = await loadResolver(plugin);
+    assert.equal(await inspect(), redirected);
+  }
+  const alias = path.join(alternate, "selected");
+  await fs.symlink(redirected, alias, "junction");
+  const inspect = await loadResolver(alias);
+  assert.equal(await inspect(), root);
+  assert.equal(await inspect(throughParent), redirected);
+  await fs.unlink(alias);
+  await fs.symlink(root, alias, "junction");
+  assert.equal(await inspect(), redirected);
+});
+
 test("a repository can store persistent artifacts in a sibling, including one sharing its name prefix", async (t) => {
   const dirs = createTemporaryDirectories(true);
   t.after(() => dirs.cleanup());
@@ -58,15 +97,11 @@ test("a repository can store persistent artifacts in a sibling, including one sh
   const repo = path.join(root, "repository");
   await fs.mkdir(repo);
   const context = (target: string, scanRoot: string, storage = "persistent") =>
-    standaloneArtifactContext(
-      target,
-      async () => ({ targetPath: target }),
-      true,
-      scanRoot,
-      storage,
-    );
+    standaloneArtifactContext(target, noWorkbench, true, scanRoot, storage);
   const sibling = repo + "-scans";
   const result = await context(repo, sibling);
+  for (const spelling of [repo + path.sep, repo + path.sep + "." + path.sep])
+    assert.deepEqual(await context(spelling, sibling), result);
   assert.equal(path.dirname(path.dirname(result.root)), sibling);
   const filesystemRoot = path.parse(repo).root;
   const nested = path.join(repo, "scans");
