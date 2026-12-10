@@ -7844,6 +7844,7 @@ export async function main(
                 patchRisk = await runPatchRiskAssessment(
                   {
                     repository: selected.repository,
+                    environment: snapshots.assessmentEnvironment(),
                     base: publication?.parent ?? patchBase,
                     head: publication?.tree,
                     files,
@@ -7962,7 +7963,7 @@ export async function main(
             ? await runPatchRiskAssessment(
                 {
                   repository,
-                  environment,
+                  environment: snapshots.assessmentEnvironment(environment),
                   base: patchGitBase!,
                   files,
                   configuration: options,
@@ -10650,6 +10651,10 @@ async function assessPatchRisk(
 function patchSnapshots(dependencies: CliDependencies, publish = false) {
   const local = { ...dependencies };
   let directory: string | undefined;
+  const inherited =
+    dependencies.environment["GIT_ALTERNATE_OBJECT_DIRECTORIES"];
+  const alternate = (path: string) =>
+    [JSON.stringify(path), inherited].filter(Boolean).join(delimiter);
   let alternates: string | undefined;
   if (!publish) {
     local.runRepositoryCommand = async (command, args, repository, options) => {
@@ -10662,12 +10667,7 @@ function patchSnapshots(dependencies: CliDependencies, publish = false) {
           ["rev-parse", "--path-format=absolute", "--git-path", "objects"],
           repository,
         );
-        alternates = [
-          JSON.stringify(objects),
-          dependencies.environment["GIT_ALTERNATE_OBJECT_DIRECTORIES"],
-        ]
-          .filter(Boolean)
-          .join(delimiter);
+        alternates = alternate(objects);
         directory = await mkdtemp(
           join(await realpath(tmpdir()), "codex-security-patch-objects-"),
         );
@@ -10686,6 +10686,14 @@ function patchSnapshots(dependencies: CliDependencies, publish = false) {
   }
   return {
     dependencies: local,
+    assessmentEnvironment(environment?: NodeJS.ProcessEnv) {
+      // Only the read-only assessor needs to resolve the supplied tree IDs.
+      if (!directory) return environment;
+      return {
+        ...(environment ?? dependencies.environment),
+        GIT_ALTERNATE_OBJECT_DIRECTORIES: alternate(directory),
+      };
+    },
     async close() {
       if (directory) await rm(directory, { recursive: true, force: true });
     },

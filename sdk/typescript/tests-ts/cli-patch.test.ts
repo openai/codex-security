@@ -1,6 +1,6 @@
 import { errorMonitor } from "node:events";
 import { requestMetadata } from "./support/request-metadata.js";
-import { writeSource } from "./support/shell.js";
+import { gitText, writeSource } from "./support/shell.js";
 import { emptyPage } from "./support/linear-pagination.js";
 import {
   copyPublicationScan,
@@ -62,6 +62,8 @@ async function readRiskArtifact(prompt: string) {
   const bytes = await readFile(file.path);
   expect(hash("sha256", bytes)).toBe(file.sha256);
   return {
+    base: file.base,
+    head: file.head,
     patch: bytes.toString(),
     files: file.changedFiles,
     type: file.sourceType,
@@ -1033,6 +1035,11 @@ describe("scan and patch workflow", () => {
           )
         ) {
           risk = await readRiskArtifact(output.appServer.prompt);
+          const env = { ...process.env, ...args[2] };
+          const source = (tree: string) =>
+            gitText(["show", tree + ":src/finding-1.ts"], { cwd, env }).trim();
+          expect(source(risk.base)).toBe("user edit");
+          expect(source(risk.head)).toBe("fixed");
           output.stdout.write(patchRiskAssessment().report);
           return 0;
         }
