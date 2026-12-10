@@ -60,11 +60,11 @@ def workspace_confirmation_version(workspace: sqlite3.Row) -> str:
 
 
 def safe_segment(value: str) -> str:
-    """Normalize a filename segment, falling back to ``scan`` for an empty result."""
+    """Normalize a filename segment, falling back to ``scan`` for empty or dot segments."""
     segment = re.sub(r"[^\w.-]", "-", value)
     if segment != value:
         segment = segment.strip("-")
-    return segment or "scan"
+    return "scan" if segment in {"", ".", ".."} else segment
 
 
 def compact_timestamp() -> str:

@@ -382,6 +382,8 @@ export function validateExternalEvidenceFields(
     }
     if (
       !authority ||
+      // HTTP parsers can treat a backslash as a slash and select another authority.
+      authority.includes("\\") ||
       authority.includes("@") ||
       /[/?#@:]/u.test(normalizedAuthority) ||
       !validHost
