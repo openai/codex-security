@@ -819,6 +819,35 @@ async function localContext(
   };
 }
 
+function validateSelectionCounts(
+  current: ExternalFindings,
+  mode: "reader" | "custom",
+) {
+  // A reader can group traces or return a subset of the records it read.
+  const selected = current.findings.length + current.excluded.length;
+  if (
+    !Number.isSafeInteger(current.read) ||
+    current.read < selected ||
+    (mode === "custom" && current.read !== selected)
+  )
+    throw new CodexSecurityError(
+      "Every source record must be accounted for by a finding or exclusion.",
+    );
+  const positions = new Set<number>();
+  for (const { position } of current.excluded) {
+    if (
+      !Number.isSafeInteger(position) ||
+      position < 1 ||
+      position > current.read ||
+      positions.has(position)
+    )
+      throw new CodexSecurityError(
+        "An excluded position must be unique and within the reported record count.",
+      );
+    positions.add(position);
+  }
+}
+
 /** Prepare scanner evidence without writing state or performing a security assessment. */
 export async function prepareNormalizedLocalImport(
   input: ExternalFindings,
@@ -847,22 +876,8 @@ export async function prepareNormalizedLocalImport(
   validateFindingIds(current);
   if (current.report !== undefined && !isRecord(current.report))
     throw new CodexSecurityError("Report metadata must be an object.");
-  if (current.read !== current.findings.length + current.excluded.length)
-    throw new CodexSecurityError(
-      "Every source record must be accounted for by a finding or exclusion.",
-    );
-  const positions = new Set<number>();
-  for (const { position, source_finding_id, reason } of current.excluded) {
-    if (
-      !Number.isSafeInteger(position) ||
-      position < 1 ||
-      position > current.read ||
-      positions.has(position)
-    )
-      throw new CodexSecurityError(
-        "An excluded position must be unique and within the reported record count.",
-      );
-    positions.add(position);
+  validateSelectionCounts(current, "custom");
+  for (const { source_finding_id, reason } of current.excluded) {
     requireIdentity(reason, "Exclusion reason");
     if (source_finding_id !== null)
       requireIdentity(source_finding_id, "Excluded source finding id");
@@ -994,6 +1009,7 @@ export async function prepareLocalImport(
   checkTrivyReportProvider(options.provider, current.report);
   let dependabotSource: string | undefined;
   validateFindingIds(current);
+  if (parsedInput === undefined) validateSelectionCounts(current, "reader");
   for (const finding of current.findings) {
     checkRetainedTrivyProvider(options.provider, finding, "local");
     if (options.provider !== "github") continue;

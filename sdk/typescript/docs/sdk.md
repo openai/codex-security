@@ -734,7 +734,9 @@ For issue tracking, see [Linear publication](cli.md#publish-completed-scans-to-l
 For an agent-written parser, use the normalized import API. Pass an absolute
 checkout path, a stable source namespace and the repository URL when known.
 Count each input occurrence in `read` and supply its evidence or a numbered
-exclusion. Keep the upstream occurrence ID as a string.
+exclusion. Use each exclusion position once, from 1 through `read`. Keep
+the upstream occurrence ID as a string. If a built-in reader groups multiple
+input records into one finding, retain its original `read` count.
 
 ```ts
 import { prepareNormalizedLocalImport } from "@openai/codex-security";
