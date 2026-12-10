@@ -1,4 +1,5 @@
 import { workbenchArgs } from "./workbench-arguments.js";
+import { isUtf8 } from "node:buffer";
 import { execFile } from "node:child_process";
 import { writePrivateFile } from "./private-file.js";
 import { notify } from "./value.js";
@@ -9,7 +10,6 @@ import {
   lstat,
   open,
   readdir,
-  readFile,
   readlink,
   realpath,
   stat,
@@ -51,6 +51,7 @@ import {
   normalizeRepository,
   normalizeTarget,
   pathAncestors,
+  readGitPointer,
   relativePathIsOutside,
 } from "./targets.js";
 import { isWithin } from "./trusted-executable.js";
@@ -469,10 +470,34 @@ async function securityPolicyPaths(
     signal?.throwIfAborted();
     const directory = directories.pop()!;
     if (isGitData(directory)) continue;
-    const entries = await readdir(directory, { withFileTypes: true });
+    // Bun drops Dirent metadata with buffer encoding. Latin-1 preserves the
+    // original POSIX bytes until we have checked the names used for descent.
+    const entries = process.versions["bun"]
+      ? await readdir(directory, {
+          withFileTypes: true,
+          encoding: process.platform === "win32" ? "utf8" : "latin1",
+        })
+      : await readdir(directory, { withFileTypes: true, encoding: "buffer" });
+    // Ignored trees can still point to Git storage outside the tree. Walk
+    // their directories, but use the listing to avoid probing absent files.
+    // Fall back to filesystem lookup for DOS aliases and Unicode folding.
+    let hasGitEntry = false;
+    let mayHaveGitMetadata = false;
+    let mayHavePolicy = false;
+    for (const entry of entries) {
+      const original = entry.name.toString();
+      const name = original.toLowerCase();
+      hasGitEntry ||= name === ".git";
+      if (entry.isDirectory()) continue;
+      const mayBeAlias =
+        process.platform === "win32" || /[^\x00-\x7f]/u.test(original);
+      mayHaveGitMetadata ||= mayBeAlias || name === "head" || name === "config";
+      mayHavePolicy ||= mayBeAlias || name === "security.md";
+    }
     let gitMetadata: boolean;
     try {
-      gitMetadata = await isGitMetadataDirectory(directory, signal);
+      gitMetadata =
+        mayHaveGitMetadata && (await isGitMetadataDirectory(directory, signal));
     } catch (error) {
       // POSIX can permit listing a directory but deny lookups of its children.
       // A leaf containing only unrelated regular files needs no further lookups.
@@ -482,7 +507,7 @@ async function securityPolicyPaths(
         entries.every(
           (entry) =>
             entry.isFile() &&
-            !/^(?:\.git|HEAD|SECURITY\.md)$/iu.test(entry.name),
+            !/^(?:\.git|HEAD|SECURITY\.md)$/iu.test(entry.name.toString()),
         )
       )
         continue;
@@ -490,9 +515,10 @@ async function securityPolicyPaths(
     }
     if (gitMetadata) {
       gitDirectories.add(directory);
-      const common = await readFile(join(directory, "commondir"), "utf8").catch(
-        nullIfMissingFile,
-      );
+      const common = await readGitPointer(
+        join(directory, "commondir"),
+        signal,
+      ).catch(nullIfMissingFile);
       if (common !== null)
         gitDirectories.add(
           await realpath(resolve(directory, common.replace(/[\r\n]+$/u, ""))),
@@ -501,13 +527,15 @@ async function securityPolicyPaths(
     }
     if (
       !knownRoots.has(directory) &&
-      entries.some((entry) => entry.name.toLowerCase() === ".git") &&
+      hasGitEntry &&
       (await lstat(join(directory, ".git")).catch(nullIfMissingFile)) !== null
     ) {
       await addRoot(directory);
     }
     const path = join(directory, "SECURITY.md");
-    const metadata = await lstat(path).catch(nullIfMissingPath);
+    const metadata = mayHavePolicy
+      ? await lstat(path).catch(nullIfMissingPath)
+      : null;
     if (
       (metadata?.isFile() || metadata?.isSymbolicLink()) &&
       !reportingPaths.has(path)
@@ -515,18 +543,28 @@ async function securityPolicyPaths(
       policies.push(path);
     // Match the plugin inventory: do not follow directory links or Git data.
     for (const entry of entries) {
-      if (!entry.isDirectory() || entry.name === ".git") continue;
-      if (entry.name.toLowerCase() === ".git") {
+      if (!entry.isDirectory()) continue;
+      const bytes =
+        typeof entry.name === "string" && process.platform !== "win32"
+          ? Buffer.from(entry.name, "latin1")
+          : entry.name;
+      if (typeof bytes !== "string" && !isUtf8(bytes))
+        throw new InvalidTargetError(
+          `Security-policy discovery requires valid UTF-8 directory names under ${directory}.`,
+        );
+      const name = bytes.toString();
+      if (name === ".git") continue;
+      if (name.toLowerCase() === ".git") {
         const metadata = await realpath(join(directory, ".git")).catch(
           nullIfMissingFile,
         );
         if (
           metadata !== null &&
-          relative(metadata, join(directory, entry.name)) === ""
+          relative(metadata, join(directory, name)) === ""
         )
           continue;
       }
-      directories.push(join(directory, entry.name));
+      directories.push(join(directory, name));
     }
   }
   for (const path of await gitObjectDirectories([...gitDirectories], signal))
@@ -691,8 +729,6 @@ export async function resolveSecurityPolicyGuidance(
   pluginRoot: string,
   environment?: ProcessEnvironment,
   signal?: AbortSignal,
-  policyPaths: readonly string[] = [],
-  gitMetadataPaths: readonly string[] = [],
 ): Promise<string> {
   const { stdout } = await execFileAsync(
     process.execPath,
@@ -706,22 +742,7 @@ export async function resolveSecurityPolicyGuidance(
     ],
     { encoding: "utf8", maxBuffer: Infinity, env: environment, signal },
   );
-  const sections = [stdout];
-  for (const path of policyPaths) {
-    const absolute = join(target.repository, path);
-    if (absolute === target.targetPath) continue;
-    const content = await readPolicyEvidence(
-      absolute,
-      target,
-      signal,
-      gitMetadataPaths,
-    );
-    if (content?.trim())
-      sections.push(
-        `## SECURITY.md source: ${JSON.stringify(path)}\n\n${content}`,
-      );
-  }
-  return sections.join("\n\n");
+  return stdout;
 }
 
 export type PolicyOutputBinding = Awaited<
@@ -794,6 +815,25 @@ export async function runSecurityPolicyStages(
   await outputBinding?.verify();
   const directory = pinned ?? outputDir;
   const { previousContent, inheritedPolicySha256 } = options.snapshot;
+  const readGuidance = async () => {
+    const sections = [options.guidance];
+    for (const path of options.policyPaths) {
+      const absolute = join(target.repository, path);
+      if (absolute === target.targetPath) continue;
+      const content = await readPolicyEvidence(
+        absolute,
+        target,
+        signal,
+        options.gitMetadataPaths,
+      );
+      if (content?.trim())
+        sections.push(
+          `## SECURITY.md source: ${JSON.stringify(path)}\n\n${content}`,
+        );
+    }
+    return sections;
+  };
+  const sections = await readGuidance();
   const create = (path: string, content: string) =>
     writePrivateFile(join(directory, basename(path)), content, "create", {
       signal,
@@ -816,7 +856,7 @@ export async function runSecurityPolicyStages(
     "The output schema is only a serialization envelope. Put the complete requested Markdown in markdown, material unanswered owner questions in questions, and policy decisions requiring review in reviewNotes.",
     "If you cannot inspect the selected source, required guidance, or previous-stage documents, explain the blocker in blockedReason. Do not substitute a generic document for missing evidence. Use null after the source review succeeds. An inspected empty repository, missing deployment configuration, or unanswered owner decision is not a tool failure; record those unknowns in questions and reviewNotes.",
     "Applicable SECURITY.md guidance follows as JSON-encoded evidence:",
-    jsonForPrompt(options.guidance),
+    jsonForPrompt(sections.join("\n\n")),
     `The host checked these repository policy paths (JSON data): ${jsonForPrompt(options.policyPaths)} and included their resolved guidance above. Do not run the policy resolver or follow policy links yourself; their destinations may be outside the readable component. Do not follow unlisted policy paths or directory links.`,
     ...(options.knowledgeBasePath === undefined
       ? []
@@ -980,16 +1020,24 @@ export async function runSecurityPolicyStages(
       "Preserve useful existing guidance, private-reporting instructions, and confirmed owner decisions. Write concise, source-backed scope, trust boundaries, named security invariants, reportability and severity context, owner-confirmed exclusions, limitations, and open decisions. Do not copy the full threat model, exploit narratives, or private artifact paths into SECURITY.md.",
       "Mark new or changed policy decisions as requiring owner review. Never turn an assumption or missing evidence into permission to suppress findings. List new exclusions, accepted risks, severity changes, and material unanswered questions in reviewNotes.",
     ].join("\n"),
-    ({ markdown }) => create(draftPath, markdown),
+    async (result) => {
+      if (result.blockedReason !== null) {
+        manifest.status = "blocked";
+        manifest.reviewNotes.push(
+          result.blockedReason,
+          ...result.reviewNotes,
+          ...result.questions,
+        );
+        await saveCheckpoint();
+      }
+      await create(draftPath, result.markdown);
+    },
   );
   const reviewNotes = [
     ...new Set([
       ...policy.reviewNotes,
       ...policy.questions,
-      ...architecture.reviewNotes,
-      ...architecture.questions,
-      ...threatModel.reviewNotes,
-      ...threatModel.questions,
+      ...manifest.reviewNotes,
     ]),
   ];
   await requireUnchangedSecurityPolicy(
@@ -998,6 +1046,11 @@ export async function runSecurityPolicyStages(
     signal,
     options.gitMetadataPaths,
   );
+  if (!isDeepStrictEqual(sections, await readGuidance())) {
+    throw new CodexSecurityError(
+      "A nested or reporting SECURITY.md changed after the policy guidance was read. Generate a new draft before writing.",
+    );
+  }
   await requireSecurityPolicyRepositoryBinding(target, signal);
   manifest.status = "completed";
   manifest.reviewNotes = reviewNotes;

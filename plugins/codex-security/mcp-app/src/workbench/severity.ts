@@ -1,3 +1,5 @@
+import { renameSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { parseJson, stringifyJson } from "../helpers/json";
 import { sqliteFilename } from "../windows-path";
@@ -34,14 +36,22 @@ export type SeverityCheckpoint =
       findingIds: string[];
       assessedAt: string;
       rubricSha256: string | null;
-      rubric?: { sha256: string | null; revision?: number };
+      rubric?: { sha256: string | null; revision?: number; reviewId?: string };
       knowledgeBaseSha256: string | null;
       classificationRuns?: number;
     }
   | {
+      action: "finish";
+      reviewId: string;
+      scanId: string;
+      temporary: string;
+    }
+  | {
       action: "save";
+      reviewId?: string;
       scanId: string;
       finding: Finding;
+      previousInputSha256?: string | null;
       assessment: Assessment;
     };
 
@@ -132,6 +142,30 @@ export function severityCheckpoint(
         assessments: assessments(database, payload.findingIds, payload.scanId),
       };
     }
+    const requireCurrentReview = () => {
+      if (
+        !database
+          .prepare(
+            `SELECT 1 FROM scan_severity_classifications
+             WHERE scan_id = ? AND json_extract(rubric_binding_json, '$.reviewId') IS ?`,
+          )
+          .get(payload.scanId, payload.reviewId ?? null)
+      ) {
+        throw new Error(
+          "A newer severity classification superseded this review.",
+        );
+      }
+    };
+    if (payload.action === "finish") {
+      // Hold the same write transaction as begin through the atomic replacement.
+      // Even a cache-only review can be superseded before exporting its result.
+      requireCurrentReview();
+      renameSync(
+        payload.temporary,
+        join(dirname(payload.temporary), "severity-classification.json"),
+      );
+      return {};
+    }
     if (payload.action !== "save")
       throw new Error("Unknown severity checkpoint action.");
     const { finding } = payload;
@@ -148,6 +182,49 @@ export function severityCheckpoint(
         (value): value is string => typeof value === "string",
       ),
     ]);
+    // Another request can replace the scan settings while votes are in flight.
+    // Compare the same bindings used for cache hits before updating either cache.
+    if (
+      database
+        .prepare(
+          `SELECT 1 FROM scan_severity_classifications
+           WHERE scan_id = ? AND classification_runs IS NOT NULL
+             AND (classification_runs IS NOT ? OR rubric_sha256 IS NOT ?
+                  OR knowledge_base_sha256 IS NOT ?)`,
+        )
+        .get(
+          payload.scanId,
+          assessment.classificationRuns ?? null,
+          assessment.rubricSha256,
+          assessment.knowledgeBaseSha256,
+        )
+    ) {
+      throw new Error(
+        "Severity classification settings changed during review.",
+      );
+    }
+    // A concurrent review may have saved different evidence under the
+    // same settings. Leave both caches intact so a retry can resume.
+    if (
+      payload.previousInputSha256 !== undefined &&
+      database
+        .prepare(
+          `SELECT 1 FROM scan_severity_assessments
+           WHERE scan_id = ? AND finding_id = ?
+             AND input_sha256 IS NOT ? AND input_sha256 IS NOT ?`,
+        )
+        .get(
+          payload.scanId,
+          assessment.findingId,
+          payload.previousInputSha256,
+          assessment.inputSha256,
+        )
+    ) {
+      throw new Error(
+        "Severity evidence changed during review. Retry classification.",
+      );
+    }
+    requireCurrentReview();
     // External scan directories may not have been indexed on this machine.
     if (
       !database
