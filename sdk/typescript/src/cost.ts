@@ -375,6 +375,8 @@ interface SessionUsage {
   startedAt: number | null;
   inheritedUsage: ScanTokenUsage | null;
   replaying: boolean;
+  ownedTurnStarted: boolean;
+  interrupted: boolean;
   firstReplayCounter: boolean;
   usage: ScanTokenUsage | null;
   tokensUpdatedAt: string | null;
