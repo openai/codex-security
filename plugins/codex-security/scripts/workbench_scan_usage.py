@@ -146,28 +146,26 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     usage = _best_usage(readings) if readings else None
     if usage is not None:
         merged["usage"] = usage
-    # Prefer the fullest estimate, then the one matching the retained token breakdown.
-    # Read newest first so an equally applicable price correction wins the tie.
-    # Only a later observation can supersede a matching price that arrived last.
+    # Compare equally applicable prices by observation time. For legacy
+    # corrections missing a timestamp, prefer the last receipt.
     cost = None
+    quality = None
     cost_time = None
     cost_observed_at = None
     for estimate, timestamp in reversed(estimates):
+        candidate = _cost_quality(estimate, usage)
         observed = _timestamp_ns(timestamp)
-        if cost is not None:
-            current = _cost_quality(cost, usage)
-            candidate = _cost_quality(estimate, usage)
-            if candidate < current:
-                continue
-            if candidate == current and (
-                observed is None or cost_time is None or observed <= cost_time
-            ):
-                continue
-        cost, cost_time, cost_observed_at = estimate, observed, timestamp
+        if quality is not None and candidate < quality:
+            continue
+        if candidate == quality and (
+            observed is None or cost_time is None or observed <= cost_time
+        ):
+            continue
+        cost, quality, cost_time = estimate, candidate, observed
+        cost_observed_at = timestamp
     if cost is not None:
         merged["cost"] = cost
         if cost_time is not None:
-            # Keep the original precision when the price is saved for a later merge.
             merged["costObservedAt"] = cost_observed_at
     if usage is not None and latest_coverage is not None and latest_coverage is not usage:
         usage = {**usage}
@@ -294,12 +292,8 @@ def _best_usage(readings: list[dict[str, Any]]) -> dict[str, Any]:
     # Eliminate stale events before comparing observation times. Runtime
     # readings without event timestamps still compete by observation time.
     updates = [_timestamp_ns(item.get("tokensUpdatedAt")) for item in tied]
-    known = [update for update in updates if update is not None]
-    if known:
-        latest = max(known)
-        # Untimed readings stay tied with the latest event for the observation-time comparison.
-        updates = [latest if update is None else update for update in updates]
-        tied = [item for item, update in zip(tied, updates, strict=True) if update == latest]
+    latest = max((update for update in updates if update is not None), default=None)
+    tied = [item for item, update in zip(tied, updates, strict=True) if update in (None, latest)]
 
     # Persisted receipts can distinguish instants within the same microsecond.
     def observation_order(reading):
