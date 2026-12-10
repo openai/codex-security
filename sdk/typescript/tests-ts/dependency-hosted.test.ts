@@ -277,7 +277,9 @@ test("hosted assessments cite their own observations even when submitted in reve
     labels: { caller: name },
     frames: [
       { name: "decode" },
-      { name, location: path, line: i + 2, sourceRevision },
+      i === 0
+        ? { name, location: "./" + path, line: 2, sourceRevision }
+        : { name, location: path + ":3", sourceRevision },
     ],
   }));
   await writeFile(
@@ -384,7 +386,10 @@ test("hosted assessments cite their own observations even when submitted in reve
   await expect(submit([assess(handler, [1])])).rejects.toThrow(
     /Frame 1: .*proof\.sink\.function.*handler/i,
   );
-  await submit([assess(handler, [1, 0])]);
+  const dotted = structuredClone(handler);
+  dotted.evidence[0]!.path = "./" + path;
+  dotted.proof.sink.callSite.path = "./" + path;
+  await submit([assess(dotted, [1, 0])]);
   const { report } = await run(["finalize", "--json"]);
   const detail = await run(["query-graph"], {
     witness: sample.id,
