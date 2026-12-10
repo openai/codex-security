@@ -105,9 +105,10 @@ import {
   resolveArtifactFormat,
   artifactSourceProtectionRoots,
   resolveArtifactExportOutput,
-  resolveSavedArtifactDirectory,
+  resolveSavedArtifact,
   runArtifactExport,
   writeArtifactOutput as writeCliOutput,
+  writeOptionalDiagnostic,
   type ArtifactExportArguments,
 } from "./artifact-export.js";
 export { exportEnvironment } from "./artifact-export.js";
@@ -1520,7 +1521,7 @@ interface SkillRunOptions {
   outputSchema?: string;
   externalSandbox?: boolean;
   readonly auth?: ScanAuthMode;
-  serviceTier?: JsonValue;
+  scanOverrides?: JsonObject;
   daybreakFeatures?: JsonObject;
   cyberAccessProgram?: ScanOptions["cyberAccessProgram"];
   safetyIdentifier?: string;
@@ -2630,26 +2631,6 @@ async function skillStartupConfigOverrides(
   return overrides;
 }
 
-function writeOptionalDiagnostic(stream: Writable, message: string): void {
-  try {
-    if (!(stream instanceof NodeWritable)) {
-      stream.write(message);
-    } else if (stream.writable) {
-      stream.write(message, (error) => {
-        // Node calls the write callback before emitting its error. A stalled
-        // write needs no listener, and other consumers still receive the event.
-        if (
-          error &&
-          !stream.closed &&
-          stream.errored === error &&
-          !stream.listenerCount("error")
-        )
-          stream.once("error", () => {});
-      });
-    }
-  } catch {}
-}
-
 function guardDisconnectedVerificationTerminal(stream: Writable): void {
   if (stream !== process.stderr || !stream.isTTY) return;
   const stderr = process.stderr;
@@ -3737,6 +3718,7 @@ export async function main(
       return await withTerminalErrorsHandled(errorOutput, async () => {
         const controller = new AbortController();
         let cloudRequestStarted = false;
+        let csvRetryHint = "";
         let singleCloudScanId: string | undefined;
         const cloudFetch = (
           url: string,
@@ -3750,7 +3732,7 @@ export async function main(
           cloudRequestStarted &&
           controller.signal.aborted &&
           error === controller.signal.reason
-            ? "Any upload already in flight may have been accepted. Check Cloud before retrying."
+            ? `Any upload already in flight may have been accepted. Check Cloud before retrying.${csvRetryHint}`
             : errorMessage(error);
         let presentation: PublicationProgressPresenter | undefined;
         let firstSignalAt = 0;
@@ -3901,6 +3883,9 @@ export async function main(
               dependencies.publishFindingsCsvToCloud ??
               publishFindingsCsvToCloud
             )(csvPath, {
+              onRetryHint: (hint) => {
+                csvRetryHint = hint;
+              },
               environment: dependencies.environment,
               dryRun: options.dryRun,
               signal: controller.signal,
@@ -7144,8 +7129,12 @@ export async function main(
             sourceRoot,
             currentDirectory,
           );
-          let scanDir = args.scanDir;
-          if (scanDir === undefined) {
+          let source;
+          if (args.scanDir !== undefined) {
+            source = {
+              scanDir: resolveInputPath(args.scanDir, currentDirectory),
+            };
+          } else {
             let scanId = options.scan;
             if (!scanId || scanId === "latest") {
               const scans = await latestScans(1, "complete", {
@@ -7155,7 +7144,7 @@ export async function main(
               scanId = scans?.[0]?.scanId;
             }
             if (scanId === undefined) return;
-            scanDir = await resolveSavedArtifactDirectory(
+            source = await resolveSavedArtifact(
               scanId,
               options.artifact,
               (args) =>
@@ -7175,7 +7164,7 @@ export async function main(
               : resolveCliPath(currentDirectory, destination);
           const prepared = await resolveArtifactExportOutput(
             {
-              scanDir: resolveInputPath(scanDir, currentDirectory),
+              ...source,
               artifact: options.artifact,
               format,
               output: outputPath,
@@ -7196,7 +7185,10 @@ export async function main(
               await writeCliOutput(output, Buffer.from(contents));
             }
           } else {
-            errorOutput.write(`${format.toUpperCase()}: ${outputPath}\n`);
+            writeOptionalDiagnostic(
+              errorOutput,
+              `${format.toUpperCase()}: ${outputPath}\n`,
+            );
           }
           exitCode = 0;
         } catch (error) {
@@ -10019,7 +10011,7 @@ async function readSavedFindings(
   workbench: CliDependencies["runWorkbench"],
   expectedManifestDigest?: string,
 ): Promise<readonly Finding[]> {
-  const directory = await resolveSavedArtifactDirectory(
+  const { scanDir: directory } = await resolveSavedArtifact(
     scanId,
     "findings",
     workbench,
@@ -10853,6 +10845,15 @@ async function runFindingPatches(
           );
         } else if (parsed.data.status === "verified" && !changed) {
           patch = failed("No patch was applied; 0 files changed.");
+        } else if (parsed.data.status === "no_change" && changed) {
+          patch = failed("The patch reported no change, but files changed.");
+        } else if (
+          parsed.data.status === "verified" &&
+          parsed.data.files.length === 0
+        ) {
+          patch = failed(
+            "The verified patch did not identify any changed files.",
+          );
         } else {
           patch = parsed.data;
         }
@@ -11310,8 +11311,7 @@ async function runSkill(
       "Skill commands only support model, model_reasoning_effort, model_provider, model_providers, daybreak, and analytics.enabled overrides.",
     );
   }
-  if (options.serviceTier !== undefined)
-    overrides["service_tier"] = options.serviceTier;
+  Object.assign(overrides, options.scanOverrides);
   const { model, reasoningEffort } = scanModelConfiguration(
     await mergedCodexConfig({ codexOverrides: overrides }),
   );
@@ -11487,8 +11487,8 @@ async function runSkill(
       const configure = (value: string) => args.push("--config", value);
       configure(`model=${quoteTomlString(model)}`);
       configure(`model_reasoning_effort=${quoteTomlString(reasoningEffort)}`);
-      if (overrides["service_tier"] !== undefined)
-        configure(`service_tier=${JSON.stringify(overrides["service_tier"])}`);
+      for (const [key, value] of Object.entries(options.scanOverrides ?? {}))
+        configure(`${key}=${inlineToml(value)}`);
       if (overrides["daybreak"] !== undefined)
         configure(`daybreak=${inlineToml(overrides["daybreak"])}`);
       for (const [key, value] of Object.entries(options.daybreakFeatures ?? {}))
@@ -13520,6 +13520,19 @@ async function executeScan(
 
   let patches: FindingPatch[] = [];
   if (patchThreshold !== undefined) {
+    const { service_tier, openai_base_url, chatgpt_base_url } =
+      resolvedConfiguration;
+    const scanOverrides: JsonObject = {
+      service_tier: service_tier ?? "default",
+    };
+    if (providerOptions.provider === "openai" && openai_base_url != null)
+      scanOverrides["openai_base_url"] = openai_base_url;
+    // A project API key must leave workspace routing to the saved login.
+    if (
+      selectedAuthentication?.method !== "api_key" &&
+      chatgpt_base_url != null
+    )
+      scanOverrides["chatgpt_base_url"] = chatgpt_base_url;
     const analytics = resolvedConfiguration["analytics"];
     const features = resolvedConfiguration["features"];
     const featureSettings = isJsonObject(features) ? features : {};
@@ -13561,7 +13574,7 @@ async function executeScan(
         dependencies,
         {
           ...providerOptions,
-          serviceTier: resolvedConfiguration["service_tier"] ?? "default",
+          scanOverrides,
           requestMetadata: codexSecurityRequestContext(resolvedConfiguration, {
             surface: "cli",
             command: "scan",
@@ -14515,12 +14528,15 @@ function requireExternalProviderModel(
   if (isExternalModelProvider(provider) || isBedrockProvider(provider)) {
     const selectedModel = scanModel(config);
     if (typeof selectedModel !== "string" || !selectedModel.trim()) {
+      const selection = PROVIDER_OPTION.safeParse(provider).success
+        ? `--provider ${provider}`
+        : `the ${provider} provider`;
       throw new CodexSecurityError(
         command === "info"
           ? `Set codex.model or the model in the selected profile to a nonempty string for provider ${provider}.`
           : selectedModel === undefined
-            ? `--model is required when using --provider ${provider}`
-            : `--model must be a nonempty string when using --provider ${provider}`,
+            ? `--model is required when using ${selection}`
+            : `--model must be a nonempty string when using ${selection}`,
       );
     }
   }

@@ -21,13 +21,13 @@ import {
   mkdir,
   mkdtemp,
   open,
-  readFile,
   rename,
   rm,
   writeFile,
 } from "node:fs/promises";
-import { join, win32 } from "node:path";
+import { basename, dirname, join, win32 } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { readRegularInputFile } from "./prompt-files.js";
 import { isRecord } from "./record.js";
 import type { LinearClient, Team, User } from "@linear/sdk";
 import {
@@ -986,7 +986,7 @@ async function createPublicationHandoff(
 
 async function readPublicationHandoff(file: string): Promise<string> {
   try {
-    return await readFile(file, "utf8");
+    return await readRegularInputFile(file, []);
   } catch (error) {
     if (isRecord(error) && error["code"] === "ENOENT") return "";
     throw new CodexSecurityError(
@@ -1315,10 +1315,11 @@ async function preserveVerifiedHandoff(
   });
   if (records.length === 0) return;
   const prefix = current.length === 0 || current.endsWith("\n") ? "" : "\n";
-  await appendFile(file, `${prefix}${records.join("\n")}\n`, {
-    encoding: "utf8",
-    mode: 0o600,
-  });
+  await writePrivateFile(
+    file,
+    `${current}${prefix}${records.join("\n")}\n`,
+    "replace",
+  );
 }
 
 function codexFailureMessage(stderr: string, exitCode: number): string {
@@ -1532,16 +1533,8 @@ async function writePublicationEvents(
   events: readonly string[],
 ): Promise<string> {
   const file = join(directory, `events-${randomUUID()}.jsonl`);
-  const handle = await open(file, "wx", 0o600);
-  try {
-    await handle.writeFile(`${events.join("\n")}\n`, "utf8");
-    await handle.close();
-    return file;
-  } catch (error) {
-    await handle.close().catch(() => undefined);
-    await rm(file, { force: true }).catch(() => undefined);
-    throw error;
-  }
+  await writePrivateFile(file, `${events.join("\n")}\n`, "create");
+  return file;
 }
 
 async function writePublicationReceipt(
@@ -1556,20 +1549,28 @@ async function writePublicationReceipt(
   await mkdir(directory, { mode: 0o700, recursive: true });
   const name = createHash("sha256").update(result.scanId).digest("hex");
   const contents = JSON.stringify(result);
-  await writeFile(join(directory, `${name}-${randomUUID()}.json`), contents, {
-    encoding: "utf8",
-    flag: "wx",
-    mode: 0o600,
-  });
-  const temporary = join(directory, `.${name}-${randomUUID()}.json.tmp`);
-  const handle = await open(temporary, "wx", 0o600);
+  const archive = join(directory, `${name}-${randomUUID()}.json`);
+  await writePrivateFile(archive, contents, "create");
+  await writePrivateFile(join(directory, `${name}.json`), contents, "replace");
+}
+
+async function writePrivateFile(
+  file: string,
+  contents: string,
+  mode: "create" | "replace",
+) {
+  const path =
+    mode === "create"
+      ? file
+      : join(dirname(file), `.${randomUUID()}-${basename(file)}.tmp`);
+  const handle = await open(path, "wx", 0o600);
   try {
     await handle.writeFile(contents, "utf8");
     await handle.close();
-    await rename(temporary, join(directory, `${name}.json`));
+    if (mode === "replace") await rename(path, file);
   } catch (error) {
     await handle.close().catch(() => undefined);
-    await rm(temporary, { force: true }).catch(() => undefined);
+    await rm(path, { force: true }).catch(() => undefined);
     throw error;
   }
 }

@@ -24,7 +24,7 @@ import {
 } from "./private-finding-import.js";
 import { readCloudCredentials } from "./cloud-publish.js";
 import type { LocalExternalImportOptions } from "./external-findings-import.js";
-import { armorCodeRepositoryUrl } from "./armorcode-findings.js";
+import { armorCodeRepositoryUrls } from "./armorcode-findings.js";
 import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
 import {
   guardianFindingId,
@@ -1646,7 +1646,7 @@ async function preparePublicationInput(
         evidence.details?.repository?.url,
       ];
       if (provider === "armorcode") {
-        urls.push(armorCodeRepositoryUrl(evidence.source_data, "cloud"));
+        urls.push(...armorCodeRepositoryUrls(evidence.source_data, "cloud"));
       } else if (provider === "wiz") {
         const native =
           hasProjection ||

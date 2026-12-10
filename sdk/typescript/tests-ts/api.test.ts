@@ -1524,6 +1524,54 @@ describe("CodexSecurity orchestration", () => {
     },
   );
 
+  test.each(["standard", "deep", "mock"] as const)(
+    "cancels a committed %s scan even when the registration reply is lost",
+    async (mode) => {
+      const { root, repository, codexHome, scanDir } = await scanDirectories();
+      const environment = { CODEX_SECURITY_STATE_DIR: join(root, "state") };
+      const python = pythonExecutable()!;
+      const controller = new AbortController();
+      let registeredId: string | undefined;
+      await using client = new TestClient(
+        {},
+        {
+          environment,
+          prepareRuntime:
+            mode === "mock"
+              ? rejecting("Mock scan initialized Codex")
+              : async () => preparedRuntime(codexHome),
+          resolvePluginPython: async () => python,
+          repositoryRevision: async () => null,
+          runWorkbench: async (options, args, input) => {
+            const result = await runWorkbench(options, args, input);
+            if (args[0] === "register-cli-scan") {
+              registeredId = result["scanId"] as string;
+              controller.abort();
+              throw new DOMException("Lost reply", "AbortError");
+            }
+            return result;
+          },
+          createCodex: codexMustNotStart,
+        },
+      );
+      await expect(
+        client.run(repository, {
+          ...(mode === "mock" ? { mock: true } : { mode, outputDir: scanDir }),
+          signal: controller.signal,
+        }),
+      ).rejects.toThrow(ScanInterruptedError);
+      expect(registeredId).toEqual(expect.any(String));
+      const { scan } = await runWorkbench(
+        { environment, python, pluginRoot: PLUGIN_ROOT },
+        ["get-scan", "--scan-id", registeredId!],
+      );
+      expect(scan).toMatchObject({
+        scanId: registeredId,
+        lifecycle: { status: "canceled" },
+      });
+    },
+  );
+
   test.each([false, true])(
     "archives accepted output before starting, cancellation=%p",
     async (cancelRegistration) => {

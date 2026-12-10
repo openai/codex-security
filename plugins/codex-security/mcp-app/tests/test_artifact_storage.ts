@@ -362,6 +362,23 @@ test("temporary evidence survives a blocked persistent root and can be imported 
   });
   assert.equal(await readFile(imported.path, "utf8"), content);
 });
+test(
+  "standalone storage requires a lossless root for reads and writes",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const { repo, root, connect } = await artifactFixture(t, sourceServer);
+    const alias = path.join(root, "alias");
+    const raw = Buffer.concat([Buffer.from(root + "/scans-"), Buffer.of(0xff)]);
+    await mkdir(raw);
+    await symlink(raw, alias);
+    const tools = await connect({ CODEX_SECURITY_SCAN_ROOT: alias });
+    const location = { targetPath: repo, ...retained, path: file };
+    await tools.reject(save, { ...location, content }, /UTF-8/);
+    await tools.reject(read, location, /UTF-8/);
+    assert.deepEqual(await readdir(raw), []);
+    await assert.rejects(stat(raw.toString()), { code: "ENOENT" });
+  },
+);
 test("scan and standalone storage agree on named homes, relative settings and aliased roots", async (t) => {
   const { repo, root, connect } = await artifactFixture(t, sourceServer);
   const relative = path.join(root, "relative-settings");
