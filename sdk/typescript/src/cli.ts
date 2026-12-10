@@ -3469,6 +3469,10 @@ export async function main(
         let scanArguments: ScanArguments;
         try {
           let scanId = args.scanId;
+          if (scanId === "latest")
+            throw new CodexSecurityError(
+              "Omit latest to rerun the latest completed scan in this worktree. Use codex-security scans rerun.",
+            );
           let localScan: WorktreeScan | undefined;
           if (scanId === undefined) {
             localScan = await preferredScan(

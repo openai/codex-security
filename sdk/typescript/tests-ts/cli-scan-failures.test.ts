@@ -52,6 +52,19 @@ test.each([
   },
 );
 
+test("rerun explains how to select the latest completed scan", async () => {
+  const { stdout, stderr } = await expectCliExit(
+    2,
+    ["scans", "rerun", "latest", "--json"],
+    dependencies(),
+  );
+  expect(JSON.parse(stdout)).toMatchObject({
+    code: "SCAN_REPLAY_UNAVAILABLE",
+    message: expect.stringContaining("codex-security scans rerun."),
+  });
+  expect(stderr).toContain("latest completed scan in this worktree");
+});
+
 test("reports empty rerun history once with the replay failure code", async () => {
   const deps = dependencies({ onWorkbench: () => ({ scans: [] }) });
   const diagnostic = "No completed scans found for the current repository.";
