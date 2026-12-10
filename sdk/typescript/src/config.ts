@@ -378,9 +378,40 @@ export function selectedScanProfile(
   return isObject(configuredProfile) ? configuredProfile : undefined;
 }
 
+// Match native Codex's whitespace handling for the flags we read before
+// launch. Literal keys inside provider definitions and other tables stay intact.
+function normalizeScanFlags(
+  table: JsonObject,
+  names: readonly string[],
+  target = table,
+): void {
+  for (const [key, value] of Object.entries(table)) {
+    const name = key.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+    if (!names.includes(name)) continue;
+    if (key !== name || table !== target) delete table[key];
+    target[name] = value;
+  }
+}
+
 // TOML emits literal scalar flags before nested tables. Fold these per layer
 // so inline profiles win and workers can forward a single features table.
 function normalizeCyberSettings(layer: JsonObject): void {
+  normalizeScanFlags(layer, [
+    "chatgpt_base_url",
+    "openai_base_url",
+    "daybreak",
+    ...DAYBREAK_FEATURES.map((name) => `features.${name}`),
+  ]);
+  // The SDK emits a nested setting as `features.name`. Only leading
+  // whitespace on the table name reaches the outside of that flag.
+  const featureFlags: JsonObject = {};
+  for (const [key, value] of Object.entries(layer)) {
+    if (!/^\p{White_Space}*features$/u.test(key) || !isObject(value)) continue;
+    normalizeScanFlags(value, DAYBREAK_FEATURES, featureFlags);
+    if (key !== "features" && !Object.keys(value).length) delete layer[key];
+  }
+  if (Object.keys(featureFlags).length)
+    deepMerge(layer, { features: featureFlags });
   for (const name of DAYBREAK_FEATURES) {
     const key = `features.${name}`;
     const value = layer[key];
