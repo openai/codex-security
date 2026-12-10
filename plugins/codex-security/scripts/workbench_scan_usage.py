@@ -149,29 +149,6 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
             usage if latest_coverage is None else _merge_usage_coverage(latest_coverage, usage)
         )
     usage = _best_usage(readings) if readings else None
-    if usage is not None:
-        merged["usage"] = usage
-    # Compare equally applicable prices by observation time. For legacy
-    # corrections missing a timestamp, prefer the last receipt.
-    cost = None
-    quality = None
-    cost_time = None
-    cost_observed_at = None
-    for estimate, timestamp in reversed(estimates):
-        candidate = _cost_quality(estimate, usage)
-        observed = _timestamp_ns(timestamp)
-        if quality is not None and candidate < quality:
-            continue
-        if candidate == quality and (
-            observed is None or cost_time is None or observed <= cost_time
-        ):
-            continue
-        cost, quality, cost_time = estimate, candidate, observed
-        cost_observed_at = timestamp
-    if cost is not None:
-        merged["cost"] = cost
-        if cost_time is not None:
-            merged["costObservedAt"] = cost_observed_at
     if usage is not None and latest_coverage is not None and latest_coverage is not usage:
         # A later coverage check can measure fewer tokens.
         token_time = usage.get("observedAt")
@@ -198,7 +175,30 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
             usage.get(field) != latest_coverage.get(field) for field in TOKEN_FIELDS.values()
         ):
             usage.pop("byRole")
+    if usage is not None:
         merged["usage"] = usage
+    # Match complete usage first. For partial readings keep the fullest estimate.
+    # Compare equally applicable prices by observation time. For legacy
+    # corrections missing a timestamp, prefer the last receipt.
+    cost = None
+    quality = None
+    cost_time = None
+    cost_observed_at = None
+    for estimate, timestamp in reversed(estimates):
+        candidate = _cost_quality(estimate, usage)
+        observed = _timestamp_ns(timestamp)
+        if quality is not None and candidate < quality:
+            continue
+        if candidate == quality and (
+            observed is None or cost_time is None or observed <= cost_time
+        ):
+            continue
+        cost, quality, cost_time = estimate, candidate, observed
+        cost_observed_at = timestamp
+    if cost is not None:
+        merged["cost"] = cost
+        if cost_time is not None:
+            merged["costObservedAt"] = cost_observed_at
     cost_warning = "cost_estimate_covers_earlier_usage"
     if (
         cost is not None
@@ -208,11 +208,7 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     ):
         warnings = set(usage.get("warnings", []))
         warnings.discard(cost_warning)
-        priced_tokens = cost["inputTokens"] + cost["outputTokens"]
-        # A late cache breakdown can change the price without adding tokens.
-        if usage["totalTokens"] > priced_tokens or (
-            usage["totalTokens"] == priced_tokens and not _cost_matches_usage(cost, usage)
-        ):
+        if not _cost_matches_usage(cost, usage):
             warnings.add(cost_warning)
         if warnings != set(usage.get("warnings", [])):
             updated = {**usage}
@@ -235,6 +231,9 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _cost_matches_usage(cost: Mapping[str, Any], usage: Mapping[str, Any]) -> bool:
+    if usage.get("totalTokens") != cost["inputTokens"] + cost["outputTokens"]:
+        return False
+    # A late cache breakdown can change the price without adding tokens.
     fields = ["inputTokens", "outputTokens", "cachedInputTokens"]
     if usage.get("cacheWriteInputTokensReported") is not False:
         fields.append("cacheWriteInputTokens")
@@ -285,9 +284,12 @@ def _merge_usage_coverage(previous: dict[str, Any], observed: dict[str, Any]) ->
     return merged
 
 
-def _cost_quality(cost: Mapping[str, Any], usage: Mapping[str, Any] | None) -> tuple[int, bool]:
+def _cost_quality(
+    cost: Mapping[str, Any], usage: Mapping[str, Any] | None
+) -> tuple[bool, int, bool]:
     matches = usage is not None and _cost_matches_usage(cost, usage)
-    return cost["inputTokens"] + cost["outputTokens"], matches
+    complete = usage is not None and usage.get("coverage") == "complete"
+    return complete and matches, cost["inputTokens"] + cost["outputTokens"], matches
 
 
 def _token_quality(usage: Mapping[str, Any]) -> tuple[int, bool]:
