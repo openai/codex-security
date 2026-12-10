@@ -193,6 +193,29 @@ def test_keeps_all_short_cited_snippets_across_legacy_catalogs():
     assert result == {**guidance, "codeEvidence": valid}
 
 
+@pytest.mark.parametrize("position", [0, 4, 5])
+def test_oversized_evidence_metadata_leaves_room_for_later_citations(position):
+    rows = [{"id": str(i), "code": f"call_{i}()"} for i in range(4)]
+    cited = {"id": "cited", "code": "check()"}
+    rows.append(cited)
+    rows.insert(position, {"explanation": "😀" * 2_000, "code": "long()", "id": "verbose"})
+    result = bounded({"rootCause": {"evidenceRefs": ["cited"]}, "codeEvidence": rows})
+    snippets = result["codeEvidence"]
+    assert cited in snippets
+    assert [row["id"] for row in snippets if row["id"] != "verbose"] == [
+        "0",
+        "1",
+        "2",
+        "3",
+        "cited",
+    ]
+    if position == 0:
+        assert snippets[0]["id"] == "verbose"
+        assert snippets[0]["code"] == "long()"
+    else:
+        assert len(snippets) == 5
+
+
 def test_large_code_preview_avoids_oversized_encoding_probes(monkeypatch):
     original = preview.json_size
 

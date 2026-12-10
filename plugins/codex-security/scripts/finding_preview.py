@@ -173,6 +173,24 @@ def bounded_finding_details(value: Any) -> dict[str, Any]:
         reserved = json_size(fixed) - 1 if fixed else 0
         budget = FINDING_DETAILS_PREVIEW_BYTES - reserved
         projected_core = bounded_json_value(core, budget, max_depth=5) or {}
+        reserved_rows = core.get(evidence_key)
+        if (
+            isinstance(reserved_rows, list)
+            and reserved_rows
+            and projected_core.get(evidence_key) != reserved_rows
+        ):
+            # Only redistribute space when the reserved rows overflow. Keep
+            # each snippet identifiable even when its metadata comes first.
+            share = budget // len(reserved_rows)
+            compact = [
+                bounded_json_value(
+                    {"id": row["id"], "code": row["code"], **row}, share, max_depth=3
+                )
+                for row in reserved_rows
+            ]
+            projected_core = (
+                bounded_json_value({**core, evidence_key: compact}, budget, max_depth=5) or {}
+            )
         if projected_core.keys() == core.keys() and projected_core.get("writeup") == core.get(
             "writeup"
         ):
@@ -188,8 +206,10 @@ def bounded_finding_details(value: Any) -> dict[str, Any]:
     if isinstance(selected, list) and len(selected) == FINDING_CODE_EVIDENCE_RESERVED_ROWS:
         remaining = FINDING_DETAILS_PREVIEW_BYTES - json_size(preview)
         for row in more:
-            if bounded_json_value(row, remaining - 1, max_depth=3) != row:
+            if remaining <= 1:
                 break
+            if bounded_json_value(row, remaining - 1, max_depth=3) != row:
+                continue
             selected.append(row)
             remaining -= json_size(row) + 1
     return preview
