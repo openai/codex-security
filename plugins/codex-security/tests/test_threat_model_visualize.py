@@ -508,6 +508,13 @@ def test_invalid_utf8_fails_before_quote_validation(model, tmp_path):
     assert not output.exists()
 
 
+def symlink(link, source):
+    try:
+        link.symlink_to(source, target_is_directory=source.is_dir())
+    except OSError as exc:
+        pytest.skip(f"creating a symbolic link requires host support: {exc}")
+
+
 @pytest.mark.parametrize("alias", ["direct", "symlink", "hardlink"])
 def test_build_does_not_overwrite_inputs(model, tmp_path, alias):
     base, source = inputs(tmp_path, model)
@@ -515,10 +522,7 @@ def test_build_does_not_overwrite_inputs(model, tmp_path, alias):
     if alias == "direct":
         output = base
     elif alias == "symlink":
-        try:
-            output.symlink_to(source)
-        except OSError as exc:
-            pytest.skip(f"creating a symbolic link requires host support: {exc}")
+        symlink(output, source)
     else:
         output.hardlink_to(source)
     build(base, source, output, "output must not overwrite" if alias == "direct" else "links")
@@ -544,10 +548,7 @@ def test_build_leaves_linked_output_alone(model, tmp_path, link):
     if link == "hardlink":
         output.hardlink_to(previous)
     else:
-        try:
-            output.symlink_to(previous)
-        except OSError as exc:
-            pytest.skip(f"creating a symbolic link requires host support: {exc}")
+        symlink(output, previous)
     build(base, source, output, "links")
     if link == "dangling":
         assert not previous.exists()
@@ -560,17 +561,14 @@ def test_build_rejects_linked_paths(model, tmp_path, path):
     base, source = inputs(tmp_path, model)
     output = tmp_path / "new" / "explorer.html"
     link = tmp_path / "link"
-    try:
-        if path == "directory":
-            link.symlink_to(tmp_path, target_is_directory=True)
-            output = link / "new" / "explorer.html"
-        elif path == "model":
-            link.symlink_to(base)
-            base = link
-        else:
-            link.symlink_to(source)
-            source = link
-    except OSError as exc:
-        pytest.skip(f"creating a symbolic link requires host support: {exc}")
+    if path == "directory":
+        symlink(link, tmp_path)
+        output = link / "new" / "explorer.html"
+    elif path == "model":
+        symlink(link, base)
+        base = link
+    else:
+        symlink(link, source)
+        source = link
     build(base, source, output, "link")
     assert not output.parent.exists()

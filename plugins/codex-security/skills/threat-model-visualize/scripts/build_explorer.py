@@ -508,7 +508,7 @@ def connector_warnings(model):
                 yield f"{edge['id']}: enters node {node['id']}. Route outside its box."
 
 
-def check_file(path: Path, *, output=False):
+def check_file(path: Path, *, output=False) -> os.stat_result | None:
     """Check parents before using them, including when creating a new output tree."""
     for parent in reversed(path.parents):
         try:
@@ -533,11 +533,12 @@ def check_file(path: Path, *, output=False):
         info = path.lstat()
     except FileNotFoundError:
         if output:
-            return
+            return None
         raise
     require(stat.S_ISREG(info.st_mode), f"Expected regular file without symbolic links: {path}")
     if output:
         require(info.st_nlink == 1, f"Output must not have hard links: {path}")
+    return info
 
 
 def main():
@@ -548,16 +549,15 @@ def main():
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
     try:
-        check_file(args.model)
-        check_file(args.assessment)
+        inputs = (check_file(args.model), check_file(args.assessment))
         model = json.loads(args.model.read_text(encoding="utf-8-sig"))
         assessment_bytes = args.assessment.read_bytes()
         assessment = assessment_bytes.decode("utf-8")
         validate(model, assessment_bytes)
-        check_file(args.output, output=True)
-        if args.output.exists():
+        output = check_file(args.output, output=True)
+        if output is not None:
             require(
-                not any(args.output.samefile(path) for path in (args.model, args.assessment)),
+                not any(os.path.samestat(output, source) for source in inputs),
                 "output must not overwrite the model or assessment input",
             )
         assets = Path(__file__).resolve().parents[1] / "assets"
