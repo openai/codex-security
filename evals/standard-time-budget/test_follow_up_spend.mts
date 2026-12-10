@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { planFollowUps, compareFollowUpSpend } from "./follow-up.mts";
+import {
+  planFollowUps,
+  compareFollowUpSpend,
+  compareFollowUpCharges,
+} from "./follow-up.mts";
 
 const plan = planFollowUps({
   seed: "pair-1",
@@ -114,4 +118,45 @@ test("known charges can prove an overrun despite an unpriced attempt", () => {
   assert.equal(result.targeted.overBudget, true);
   assert.equal(result.targeted.totalCost, null);
   assert.equal(result.equalSpend, null);
+});
+
+test("a priced retry cannot hide a missing bill for the first attempt", () => {
+  const failed = {
+    arm: "targeted" as const,
+    id: "review",
+    attemptId: "failed",
+  };
+  const executions = [failed, ...attempts];
+  const priced = attempts.map((attempt, index) => ({
+    ...attempt,
+    cost: index + 1,
+  }));
+  const bills = priced
+    .map(({ attemptId, cost }) => ({ attemptId, cost }))
+    .reverse();
+  for (const cost of [null, 0, 2]) {
+    const charges =
+      cost === null ? bills : [...bills, { attemptId: failed.attemptId, cost }];
+    assert.deepEqual(
+      compareFollowUpCharges(plan, executions, charges),
+      compareFollowUpSpend(plan, [{ ...failed, cost }, ...priced]),
+    );
+  }
+});
+
+test("reject duplicate bills, unmatched bills and duplicate executions", () => {
+  const bill = { attemptId: attempts[0].attemptId, cost: 5 };
+  assert.throws(
+    () => compareFollowUpCharges(plan, attempts, [bill, bill]),
+    /Duplicate/,
+  );
+  assert.throws(
+    () =>
+      compareFollowUpCharges(plan, attempts, [{ ...bill, attemptId: "other" }]),
+    /matching execution/,
+  );
+  assert.throws(
+    () => compareFollowUpCharges(plan, [...attempts, attempts[0]], [bill]),
+    /unique ID/,
+  );
 });
