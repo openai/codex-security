@@ -1704,9 +1704,11 @@ def test_stopped_scan_retains_measured_usage(scan, outcome: str) -> None:
     assert "cost" not in stopped
 
 
-@pytest.mark.parametrize(("cached", "writes"), [(10, 0), (0, 10)])
-def test_corrected_cache_counts_invalidate_a_saved_price(scan, cached, writes) -> None:
-    cost = scan_cost("fixture-model", input_tokens=40, output_tokens=5, usd=0.01)
+@pytest.mark.parametrize(
+    ("inputs", "outputs", "cached", "writes"), [(40, 5, 10, 0), (40, 5, 0, 10), (80, 10, 0, 0)]
+)
+def test_corrected_token_counts_invalidate_a_saved_price(scan, inputs, outputs, cached, writes):
+    cost = scan_cost("fixture-model", input_tokens=inputs, output_tokens=outputs, usd=0.02)
     scan.fail("--cost-json", json.dumps(cost))
     scan.write_parent_rollout(
         [_token_event(scan.started_at, 40, 5, cached_input_tokens=cached, writes=writes)]
@@ -1717,15 +1719,20 @@ def test_corrected_cache_counts_invalidate_a_saved_price(scan, cached, writes) -
     assert reconciled["usage"]["warnings"] == ["cost_estimate_covers_earlier_usage"]
     assert reconciled["cost"] == cost
 
-    refreshed = {
-        **cost,
-        "cachedInputTokens": cached,
-        "cacheWriteInputTokens": writes,
-        "estimatedUsd": 0.02,
-    }
+    refreshed = scan_cost(
+        "fixture-model",
+        input_tokens=40,
+        output_tokens=5,
+        cached=cached,
+        cache_write=writes,
+        usd=0.03 if writes else 0.01,
+    )
     updated = scan.fail("--cost-json", json.dumps(refreshed))["scan"]
     assert updated["cost"] == refreshed
+    assert updated["usage"]["totalTokens"] == 45
+    assert updated["usage"]["coverage"] == "complete"
     assert "cost_estimate_covers_earlier_usage" not in updated["usage"].get("warnings", [])
+    assert scan.fail("--cost-json", json.dumps(cost))["scan"]["cost"] == refreshed
 
 
 @pytest.mark.parametrize("writes", [None, 0])
@@ -1849,24 +1856,10 @@ def test_replayed_price_cannot_undercut_observed_worker_writes(scan, priced_writ
     assert replay["cost"] == corrected
 
 
-def test_corrected_usage_prefers_its_price_over_a_larger_legacy_estimate(scan) -> None:
-    legacy = scan_cost("fixture-model", input_tokens=80, output_tokens=10, usd=0.02)
-    corrected = scan_cost("fixture-model", input_tokens=40, output_tokens=5, usd=0.01)
-    scan.fail("--cost-json", json.dumps(legacy))
-    scan.write_parent_rollout([_token_event(scan.started_at, 40, 5)])
-
-    stale = scan.fail()["scan"]
-    assert stale["usage"]["warnings"] == ["cost_estimate_covers_earlier_usage"]
-    refreshed = scan.fail("--cost-json", json.dumps(corrected))["scan"]
-    assert refreshed["usage"]["totalTokens"] == 45
-    assert refreshed["usage"]["coverage"] == "complete"
-    assert "cost_estimate_covers_earlier_usage" not in refreshed["usage"].get("warnings", [])
-    assert refreshed["cost"] == corrected
-    assert scan.fail("--cost-json", json.dumps(legacy))["scan"]["cost"] == corrected
-
-
-@pytest.mark.parametrize("missing", [True, False])
-def test_price_selection_uses_reconciled_worker_coverage(scan_usage, missing):
+@pytest.mark.parametrize(
+    ("missing", "total", "expect_larger"), [(True, 45, True), (False, 45, False), (False, 90, True)]
+)
+def test_price_selection_uses_reconciled_worker_coverage(scan_usage, missing, total, expect_larger):
     larger = scan_cost("fixture-model", input_tokens=80, output_tokens=10, usd=0.02)
     matching = scan_cost("fixture-model", input_tokens=40, output_tokens=5, usd=0.01)
 
@@ -1878,13 +1871,16 @@ def test_price_selection_uses_reconciled_worker_coverage(scan_usage, missing):
             **_counts(tokens, 0, 5),
         }
 
+    # A runtime receipt can report a total beyond the priced input/output breakdown.
+    stored = {**reading(40, not missing), "totalTokens": total}
     merged = scan_usage.merge_scan_usage_fields(
-        {"usage": reading(40, not missing), "cost": larger},
-        {"cost": matching},
-        {"usage": reading(24, missing)},
+        {"usage": stored, "cost": larger}, {"cost": matching}, {"usage": reading(24, missing)}
     )
-    assert merged["usage"]["totalTokens"] == 45
-    assert merged["cost"] == (larger if missing else matching)
+    assert merged["usage"]["totalTokens"] == total
+    assert merged["usage"]["coverage"] == ("partial" if missing else "complete")
+    assert merged["cost"] == (larger if expect_larger else matching)
+    stale = "cost_estimate_covers_earlier_usage" in merged["usage"].get("warnings", [])
+    assert stale is expect_larger
 
 
 def test_price_refresh_sees_cache_updates_in_the_same_retry(scan) -> None:
