@@ -974,6 +974,41 @@ test("a CLI verdict from before unlinking cannot return when plugin retries fini
   expect((await selected())?.verdict).toBe(opposite.verdict);
 });
 
+test.each([
+  ["older validation", olderValidation, "EXPLOITABLE"],
+  [
+    "sibling-only validation",
+    { ...newerValidation, resultScope: "issue", siblingOnly: true },
+    "EXPLOITABLE",
+  ],
+  [
+    "equal-time validation",
+    { ...completed, validationArtifactId: "other" },
+    "UNKNOWN",
+  ],
+] as const)(
+  "retrying a missing score cannot finalize a contrary %s",
+  async (_, replacement, verdict) => {
+    await pollPlugin(pendingScore);
+    const result = await pollPlugin({
+      ...replacement,
+      scoringPending: undefined,
+      scoringArtifactId: "other-score",
+      verdict: "NOT_EXPLOITABLE",
+    });
+    expect(result.status).toBe("incomplete");
+    expect(result.records.items[0]?.verdict).toBe(verdict);
+    expect(result.records.items[0]?.scoringArtifactId).toBeUndefined();
+    if (verdict === "EXPLOITABLE") {
+      expect(await selected()).toEqual(expectedPending);
+      expect((await pollPlugin(scored)).status).toBe("complete");
+    } else {
+      expect((await pollPlugin(scored)).status).toBe("incomplete");
+      expect((await pollPlugin(newerValidation)).status).toBe("complete");
+    }
+  },
+);
+
 test("a newer score cannot resolve conflicting validations at the same time", async () => {
   await pollPlugin(scoreTie);
   const conflict = await pollPlugin({
