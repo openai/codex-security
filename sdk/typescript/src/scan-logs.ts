@@ -256,7 +256,7 @@ export async function readScanLogs(options: ScanLogOptions) {
       : undefined;
   // A scan can begin and finish inside a turn. Keep both boundary turns.
   for (const session of sessions) {
-    let firstTurn: number | undefined;
+    let pendingTurn: number | undefined;
     let replaying = false;
     for await (const event of sessionEvents(session.path)) {
       const payload = asRecord(event["payload"]);
@@ -264,26 +264,41 @@ export async function readScanLogs(options: ScanLogOptions) {
         replaying = payload["id"] !== session.threadId;
       const message = event["type"] === "event_msg" ? payload : undefined;
       const taskStarted = message?.["type"] === "task_started";
+      const timestamp = event["timestamp"];
       if (taskStarted) {
         if (replaying && !sessionOwnsTurn(session, message)) continue;
-        if (startsAfterCompletion(event["timestamp"])) break;
+        if (startsAfterCompletion(timestamp)) break;
         replaying = false;
-        firstTurn ??= events.length;
+        // A new turn ends an interrupted predecessor, even if the new
+        // turn starts after registration. Keep the session preamble.
+        if (pendingTurn !== undefined) events.length = pendingTurn;
+        pendingTurn =
+          logStart !== undefined &&
+          typeof timestamp === "string" &&
+          compareTimestamps(timestamp, logStart) < 0
+            ? events.length
+            : undefined;
       }
       if (replaying) continue;
-      // A later start also ends an interrupted turn. Retain the session preamble.
-      const timestamp = event["timestamp"];
       if (
+        !taskStarted &&
+        pendingTurn !== undefined &&
         logStart !== undefined &&
-        typeof timestamp === "string" &&
-        firstTurn !== undefined &&
-        (taskStarted ||
-          message?.["type"] === "task_complete" ||
-          message?.["type"] === "turn_aborted") &&
-        compareTimestamps(timestamp, logStart) < 0
+        typeof timestamp === "string"
       ) {
-        events.length = firstTurn;
-        if (!taskStarted) continue;
+        const order = compareTimestamps(timestamp, logStart);
+        if (order >= 0) {
+          // A turn with activity during the scan belongs to it in full.
+          pendingTurn = undefined;
+        } else if (
+          order < 0 &&
+          (message?.["type"] === "task_complete" ||
+            message?.["type"] === "turn_aborted")
+        ) {
+          events.length = pendingTurn;
+          pendingTurn = undefined;
+          continue;
+        }
       }
       events.push({ threadId: session.threadId, event });
     }

@@ -421,6 +421,36 @@ describe("saved scan logs", () => {
     expect(parentEvents(invalid)).toEqual(history);
   });
 
+  test.each([start, during])(
+    "drops an interrupted prior turn when the scan turn starts at %s",
+    async (launch) => {
+      const home = await temporaryHome();
+      const scanTurn = [
+        taskEvent("task_started", "scan", launch),
+        legacyMessage("scan prompt"),
+      ];
+      await writeSession(home, "parent", [
+        taskEvent("task_started", "earlier", before),
+        legacyMessage("earlier prompt"),
+        ...scanTurn,
+      ]);
+      for (const status of ["running", "complete"]) {
+        const logs = await readSavedScanLogs(
+          {
+            ...parentScan(),
+            lifecycle: { startedAt: start },
+            progress: { status },
+            logCompletedAt: finish,
+          },
+          home,
+        );
+        expect(logs.events.slice(1).map((row) => row["event"])).toEqual(
+          scanTurn,
+        );
+      }
+    },
+  );
+
   test("honors sub-millisecond scan boundaries for turns and inferred sessions", async () => {
     const home = await temporaryHome();
     const cwd = join(home, "artifacts");
