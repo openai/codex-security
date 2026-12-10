@@ -207,6 +207,88 @@ test("the primary key and custom endpoint survive a copied Windows environment",
   });
 });
 
+test.each(["qwen3-embedding:0.6b", "text-embedding-3-private"])(
+  "rejects %s without an explicit endpoint before embedding",
+  (model) => {
+    expect(
+      () =>
+        new LocalDeduplication(
+          {
+            CODEX_SECURITY_EMBEDDINGS_MODEL: model,
+            CODEX_SECURITY_EMBEDDINGS_DIMENSIONS: "1024",
+            CODEX_SECURITY_EMBEDDINGS_API_KEY: "synthetic-embedding-key",
+          },
+          { repositoryId: "synthetic" },
+          ".",
+        ),
+    ).toThrow("CODEX_SECURITY_EMBEDDINGS_URL");
+  },
+);
+
+test("custom endpoints isolate review credentials and reuse text embeddings until the model changes", async () => {
+  const f = await fixture();
+  const requests: object[] = [];
+  using server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      const body = (await request.json()) as { model: string; input: string[] };
+      requests.push({
+        ...body,
+        authorization: request.headers.get("authorization"),
+        input: body.input.map((text) => JSON.parse(text)),
+      });
+      return Response.json({
+        model: body.model,
+        data: [{ index: 0, embedding: [3, 4, 0] }],
+      });
+    },
+  });
+  const run = (
+    model: string,
+    dimensions = "3",
+    key?: string,
+    url = String(server.url),
+  ) =>
+    f.dedupe(
+      { embedding: undefined },
+      {
+        environment: {
+          ...f.environment,
+          OPENAI_API_KEY: "synthetic-review-key",
+          CODEX_SECURITY_EMBEDDINGS_API_KEY: key,
+          CODEX_SECURITY_EMBEDDINGS_URL: url,
+          CODEX_SECURITY_EMBEDDINGS_MODEL: model,
+          CODEX_SECURITY_EMBEDDINGS_DIMENSIONS: dimensions,
+        },
+        reviewer: emptyNeighborhoodReviewer(),
+      },
+    );
+  await run("first", "3", "synthetic-embedding-key");
+  await run("first", "3", "rotated-embedding-key");
+  await run("text-embedding-3-small");
+  const error = "CODEX_SECURITY_EMBEDDINGS_MODEL";
+  await expect(run("third", "3", "", "")).rejects.toThrow(
+    "CODEX_SECURITY_EMBEDDINGS_URL",
+  );
+  await expect(run("", "")).rejects.toThrow(error);
+  await expect(run("")).rejects.toThrow(error);
+  await expect(run("first", "")).rejects.toThrow(error);
+  await expect(run("first", "0")).rejects.toThrow(error);
+  await expect(run("third", "3", "")).rejects.toThrow(
+    "CODEX_SECURITY_EMBEDDINGS_API_KEY",
+  );
+  expect(requests).toEqual(
+    ["first", "text-embedding-3-small"].map((model) => ({
+      model,
+      authorization:
+        model === "first" ? "Bearer synthetic-embedding-key" : null,
+      encoding_format: "float",
+      input: [f.anchor],
+    })),
+  );
+});
+
 test("directory dedupe recovers from throttling and a lost connection, then reuses the measured embedding", async () => {
   const f = await fixture();
   const cancel = mock(() => new Promise<void>(() => {}));
@@ -219,11 +301,15 @@ test("directory dedupe recovers from throttling and a lost connection, then reus
     )
     .mockRejectedValueOnce(new TypeError("connection lost"));
   const onEmbeddingUsage = mock();
-  const run = () =>
+  const run = (settings: NodeJS.ProcessEnv = {}) =>
     f.dedupe(
       { embedding: undefined, onEmbeddingUsage },
       {
-        environment: { ...f.environment, OPENAI_API_KEY: "synthetic-key" },
+        environment: {
+          ...f.environment,
+          OPENAI_API_KEY: "synthetic-key",
+          ...settings,
+        },
         reviewer: emptyNeighborhoodReviewer(),
       },
     );
@@ -245,7 +331,11 @@ test("directory dedupe recovers from throttling and a lost connection, then reus
     outcome: "completed",
     durationMs: expect.any(Number),
   });
-  expect((await run()).deduplicationStatus).toBe("completed");
+  const explicitDefault = await run({
+    CODEX_SECURITY_EMBEDDINGS_MODEL: EMBEDDING_MODEL,
+    CODEX_SECURITY_EMBEDDINGS_DIMENSIONS: String(EMBEDDING_DIMENSIONS),
+  });
+  expect(explicitDefault.deduplicationStatus).toBe("completed");
   expect(request).toHaveBeenCalledTimes(3);
   expect(onEmbeddingUsage).toHaveBeenCalledTimes(1);
 });

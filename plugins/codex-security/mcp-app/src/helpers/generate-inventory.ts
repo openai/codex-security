@@ -39,7 +39,7 @@ import {
   windows,
 } from "./inventory-paths";
 import {
-  blobSamples,
+  blobPreviews,
   changedPaths,
   type DiffSelection,
   directoryPaths,
@@ -47,7 +47,7 @@ import {
   ignoredTrackedPaths,
   runRipgrep,
 } from "./inventory-git";
-import { PREVIEW_BYTES, previewForBytes, sampleFile } from "./source-preview";
+import { PREVIEW_BYTES, renderTextPreview, sampleFile } from "./source-preview";
 import {
   writeHostedOutput,
   writeHostedScopeInventory,
@@ -401,18 +401,26 @@ export async function generateInventory(
     const selectedChanges = changes.filter(
       ({ path }) => !excluded(path, exclusions),
     );
-    const refs = selectedChanges.flatMap(({ blob }) => (blob ? [blob] : []));
-    const samples = await blobSamples(repo, refs);
+    const previewBytes = inventory
+      ? 0
+      : (options.previewBytes ?? PREVIEW_BYTES);
+    const samples = await blobPreviews(
+      repo,
+      selectedChanges.flatMap(({ blob, status }) =>
+        blob
+          ? [{ name: blob, previewBytes: status === "D" ? 0 : previewBytes }]
+          : [],
+      ),
+    );
     let index = 0;
-    for (const { path, status, blob } of selectedChanges) {
+    for (const { path, blob } of selectedChanges) {
       let preview = "";
       if (blob) {
         const sample = samples[index++];
         if (!sample)
           throw new Error(`Unable to read committed diff blob: ${blob}`);
-        if (sample[1]) continue;
-        if (!inventory && status !== "D")
-          preview = previewForBytes(sample[0], options.previewBytes)[0];
+        if (sample.binary) continue;
+        preview = sample.preview;
       } else {
         const absolute = append(repo, path);
         if (!regular(absolute)) continue;
@@ -424,10 +432,11 @@ export async function generateInventory(
           contained = false;
         }
         if (contained) {
-          const [sample, binary] = sampleFile(absolute);
+          const [sample, binary] = sampleFile(absolute, {
+            preview: previewBytes > 0,
+          });
           if (binary) continue;
-          if (!inventory)
-            preview = previewForBytes(sample, options.previewBytes)[0];
+          preview = renderTextPreview(sample, previewBytes);
         }
       }
       if (inventory) {
