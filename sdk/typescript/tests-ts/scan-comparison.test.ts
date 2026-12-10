@@ -592,13 +592,7 @@ describe("semantic scan comparison", () => {
     await writeFile(join(repo, "source.ts"), "export {};\n");
     await writeFile(
       join(home, "config.toml"),
-      stringify(
-        selection({
-          ...provider,
-          base_url: "http://127.0.0.1:1/ambient",
-          requires_openai_auth: true,
-        }),
-      ),
+      stringify(selection({ ...provider, requires_openai_auth: true })),
     );
     const project = "http://127.0.0.1:1/project";
     const options = {
@@ -638,6 +632,8 @@ describe("semantic scan comparison", () => {
         api_key_cyber_access_programs: false,
         api_key_model_discovery: false,
         respect_system_proxy: true,
+        system_proxy_fallback: false,
+        psp: false,
         shell_tool: true,
       };
       const settings = { daybreak: true, features };

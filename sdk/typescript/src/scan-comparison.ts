@@ -49,7 +49,10 @@ import {
 } from "./config.js";
 import { CodexSecurityError, ConfigurationError } from "./errors.js";
 import { codexSecurityRequestContext } from "./request-metadata.js";
-import { resolveScanCyberAccessProgram } from "./scan-cyber-access.js";
+import {
+  resolveScanCyberAccessProgram,
+  scanRoutingFeatures,
+} from "./scan-cyber-access.js";
 import {
   createProfileCodex,
   createProviderProfile,
@@ -651,7 +654,7 @@ export async function withReadOnlyCodex<T>(
   const effectiveFeatures = scanCyberAccessConfig(
     providerConfig,
     options.cyberAccessProgram,
-  )["features"] as JsonObject | undefined;
+  )["features"];
   const nativeKey =
     !commandAuth && !isExternalModelProvider(modelProvider)
       ? providerEnvKey
@@ -711,13 +714,7 @@ export async function withReadOnlyCodex<T>(
       allow_login_shell: false,
       project_doc_max_bytes: 0,
       features: {
-        cli_daybreak: effectiveFeatures?.["cli_daybreak"],
-        api_key_cyber_access_programs:
-          effectiveFeatures?.["api_key_cyber_access_programs"],
-        api_key_model_discovery: effectiveFeatures?.["api_key_model_discovery"],
-        respect_system_proxy: effectiveFeatures?.["respect_system_proxy"],
-        system_proxy_fallback: effectiveFeatures?.["system_proxy_fallback"],
-        psp: effectiveFeatures?.["psp"],
+        ...scanRoutingFeatures(effectiveFeatures),
         apps: false,
         code_mode: false,
         code_mode_only: false,

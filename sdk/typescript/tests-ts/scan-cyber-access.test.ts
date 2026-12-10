@@ -296,6 +296,18 @@ function workspacePolicyEndpoints(
     bundle,
     projectBundle,
     login,
+    async saveLogin(environment: NodeJS.ProcessEnv) {
+      const managed =
+        await runtime.prepareCodexSecurityCredentialHome(environment);
+      const saved = JSON.stringify(login);
+      await writeFile(
+        join(managed, "config.toml"),
+        `chatgpt_base_url="${origin}/backend-api"\n`,
+        { mode: 0o600 },
+      );
+      await writeFile(join(managed, "auth.json"), saved, { mode: 0o600 });
+      return { managed, saved };
+    },
     checkAuthorization() {
       for (const { path, headers } of requests) {
         if (path === bundle) {
@@ -317,21 +329,13 @@ test.each(["cli_daybreak", "api_key_cyber_access_programs"])(
   "component planning honors the dedicated workspace's disabled %s",
   async (feature) => {
     const endpoints = workspacePolicyEndpoints(true, feature);
-    const { projectRoutes, requests, programs, bundle, login } = endpoints;
-    using server = endpoints.server;
+    const { projectRoutes, requests, programs, bundle } = endpoints;
+    using _server = endpoints.server;
     const repository = await temporaryDirectory();
     execFileSync("git", ["init", "-q", repository]);
     await writeFile(join(repository, "source.ts"), "export {};\n");
     const environment = keyEnvironment();
-    const managed =
-      await runtime.prepareCodexSecurityCredentialHome(environment);
-    await writeFile(
-      join(managed, "config.toml"),
-      `chatgpt_base_url="${server.url.origin}/backend-api"\n`,
-      { mode: 0o600 },
-    );
-    const saved = JSON.stringify(login);
-    await writeFile(join(managed, "auth.json"), saved, { mode: 0o600 });
+    const { managed, saved } = await endpoints.saveLogin(environment);
     const disabled = feature === "api_key_cyber_access_programs";
     if (disabled) await unlink(homeFile("auth.json"));
     const plan = planComponents(repository, {
@@ -413,7 +417,6 @@ test.each(["standard", "daybreak_blue"] as const)(
     using server = endpoints.server;
     const { origin } = server.url;
     const repository = await temporaryDirectory();
-    const saved = JSON.stringify(login);
     await writeFile(
       homeFile("config.toml"),
       `chatgpt_base_url="${origin}/ambient"\n`,
@@ -428,14 +431,7 @@ test.each(["standard", "daybreak_blue"] as const)(
       HTTPS_PROXY: endpoint,
       NO_PROXY: "127.0.0.1",
     };
-    const managed =
-      await runtime.prepareCodexSecurityCredentialHome(environment);
-    await writeFile(
-      join(managed, "config.toml"),
-      `chatgpt_base_url="${origin}/backend-api"\n`,
-      { mode: 0o600 },
-    );
-    await writeFile(join(managed, "auth.json"), saved, { mode: 0o600 });
+    const { managed, saved } = await endpoints.saveLogin(environment);
     const policyCache = join(managed, "cloud-config-bundle-cache.json");
     let beforeTurn = requests.length;
     await using client = new TestClient(

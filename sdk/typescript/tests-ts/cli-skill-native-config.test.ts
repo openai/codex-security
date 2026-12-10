@@ -447,12 +447,9 @@ test.each(["omitted", "explicit"] as const)(
           settings === "explicit" ? "synthetic-worker" : "synthetic-shared",
         metadataTag: settings === "explicit" ? "worker" : null,
       });
-      expect(baseline.respectSystemProxy).toBe(settings !== "explicit");
       if (settings === "explicit")
-        expect({
-          ...baseline.daybreakFeatures,
-          respect_system_proxy: baseline.respectSystemProxy,
-        }).toEqual(workerRuntime["features"]);
+        expect(baseline.daybreakFeatures).toEqual(workerRuntime["features"]);
+      else expect(baseline.daybreakFeatures.respect_system_proxy).toBe(true);
       expect(await worker("compare")).toMatchObject({
         ...baseline,
         tools: [],
