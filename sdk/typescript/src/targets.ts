@@ -347,17 +347,22 @@ function requireDirectGitEntry(path: string, entry: Stats) {
     );
 }
 
-async function gitMetadataEntry(path: string) {
+async function checkGitPointer(path: string) {
   const entry = await lstat(path);
   requireDirectGitEntry(path, entry);
-  return entry;
+  if (!entry.isFile())
+    throw new InvalidTargetError(`Git pointer must be a regular file: ${path}`);
 }
 
 /** @internal Git pointers may name relocated storage, but must be regular files. */
-export async function readGitPointer(path: string, signal?: AbortSignal) {
-  if (!(await gitMetadataEntry(path)).isFile())
-    throw new InvalidTargetError(`Git pointer must be a regular file: ${path}`);
+export async function readGitPointer(
+  path: string,
+  signal?: AbortSignal,
+  encoding: "utf8" | "latin1" = "utf8",
+) {
+  await checkGitPointer(path);
   return readFile(path, {
+    encoding,
     flag: constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0),
     signal,
   });
@@ -415,9 +420,7 @@ export async function isGitMetadataDirectory(
   }
   if (!head.isFile() && !head.isSymbolicLink()) return false;
   // Git consults commondir itself when resolving a candidate directory.
-  await gitMetadataEntry(join(repository, "commondir")).catch(
-    nullIfMissingPath,
-  );
+  await checkGitPointer(join(repository, "commondir")).catch(nullIfMissingPath);
   try {
     // Resolve from outside the candidate so Git does not load its configuration.
     const directory = await gitOutput(
@@ -457,8 +460,8 @@ export async function gitMetadataDirectories(
   return [...roots, ...(await gitObjectDirectories(roots, signal, options))];
 }
 
-function gitAlternatePaths(contents: Buffer): string[] {
-  const text = contents.toString("latin1").split("\0", 1)[0]!;
+function gitAlternatePaths(contents: string): string[] {
+  const text = contents.split("\0", 1)[0]!;
   const paths: string[] = [];
   const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   for (let offset = 0; offset < text.length;) {
@@ -538,11 +541,13 @@ export async function gitObjectDirectories(
     if (!(await stat(directory)).isDirectory()) continue;
     visited.add(directory);
     const info = join(directory, "info");
-    if (!(await gitMetadataEntry(info).catch(nullIfMissingPath))?.isDirectory())
-      continue;
+    const entry = await lstat(info).catch(nullIfMissingPath);
+    if (!entry) continue;
+    requireDirectGitEntry(info, entry);
     const contents = await readGitPointer(
       join(info, "alternates"),
       signal,
+      "latin1",
     ).catch(nullIfMissingPath);
     if (contents === null) continue;
     for (const path of gitAlternatePaths(contents)) {
@@ -594,10 +599,7 @@ async function requireGitWorktreeBinding(
           () => readGitPointer(join(directory, "gitdir"), signal),
           signal,
         );
-        const backlink = resolve(
-          directory,
-          contents.toString("utf8").trimEnd(),
-        );
+        const backlink = resolve(directory, contents.trimEnd());
         if (
           basename(backlink) === ".git" &&
           relative(

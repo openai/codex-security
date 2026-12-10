@@ -523,12 +523,7 @@ async function securityPolicyPaths(
       ).catch(nullIfMissingFile);
       if (common !== null)
         gitDirectories.add(
-          await realpath(
-            resolve(
-              directory,
-              common.toString("utf8").replace(/[\r\n]+$/u, ""),
-            ),
-          ),
+          await realpath(resolve(directory, common.replace(/[\r\n]+$/u, ""))),
         );
       continue;
     }

@@ -43,14 +43,8 @@ async function metadataPointer(
   context: { directory: string; environment: NodeJS.ProcessEnv },
   signal?: AbortSignal,
 ): Promise<string | null> {
-  const pointer = await readIfPresent(
-    () => readGitPointer(path, signal),
-    signal,
-  );
-  if (!pointer) return null;
-  const text = pointer.toString("utf8");
-  if (!text.startsWith(prefix) || (prefix === "" && text.length === 0))
-    return null;
+  const text = await readIfPresent(() => readGitPointer(path, signal), signal);
+  if (!text || !text.startsWith(prefix)) return null;
   const payload = text.slice(prefix.length).replace(/[\r\n]+$/u, "");
   if (prefix !== "" && payload.length === 0) return null;
   // Git checks emptiness before consuming the path as a NUL-terminated string.
