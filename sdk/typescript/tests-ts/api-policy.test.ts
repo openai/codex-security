@@ -1051,8 +1051,9 @@ describe("CodexSecurity policy API", () => {
     expect(f.configuration().env?.["CODEX_SECURITY_SCAN_ID"]).toBeUndefined();
     expect(result.cost?.inputTokens).toBe(300);
     expect(result.cost?.outputTokens).toBe(30);
-    expect(result.cost?.estimatedUsdRange?.min).toBeCloseTo(0.0024, 12);
-    expect(result.cost?.estimatedUsdRange?.max).toBeCloseTo(0.00435, 12);
+    expect(result.cost?.estimatedUsd).toBe(0.0024);
+    expect(result.cost?.estimatedUsdRange?.min).toBe(0.0024);
+    expect(result.cost?.estimatedUsdRange?.max).toBe(0.00435);
     expect(result.cost?.estimatedUsdRange?.context).toBe("unknown");
     expect(result.cost?.pricing?.longContextUsdPerMillionTokens?.input).toBe(
       10,
@@ -1306,6 +1307,25 @@ describe("CodexSecurity policy API", () => {
     ).toBe(true);
     await expect(readFile(extracted!)).rejects.toThrow();
     expect(await readdir(f.repository)).toEqual([]);
+  });
+
+  test("keeps unknown cache writes scoped to their policy stage in telemetry", async () => {
+    const observed: OperationTelemetryEvent[] = [];
+    await using f = await setup();
+    await writeSession(
+      f.runtime.codexHome,
+      "policy-worker",
+      basicUsage(1_000, 0),
+      { parent: "policy-architecture" },
+    );
+    const result = await f.generate({
+      onTelemetry: (event) => observed.push(event),
+    });
+    expect(result.cost?.inputTokens).toBe(1_300);
+    expect(result.cost?.cacheWriteInputTokensReported).toBe(false);
+    expect(observed.at(-1)?.measurement?.cost?.estimatedUsdRange).toEqual(
+      result.cost?.estimatedUsdRange,
+    );
   });
 
   test("enforces one cost budget across stages and preserves completed evidence", async () => {

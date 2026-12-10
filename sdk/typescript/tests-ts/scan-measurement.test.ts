@@ -17,7 +17,7 @@ test("combined usage retains its newest observation through delayed reconciliati
     [older, newer],
     [newer, older],
   ]) {
-    const combined = combineMeasurements(stages, model);
+    const combined = combineMeasurements(stages);
     expect(measuredScanCost(combined)?.usage.observedAt).toBe(newer.observedAt);
   }
 });
@@ -35,10 +35,7 @@ test("disjoint stage measurements retain the union of known coverage scopes", ()
     coverageScope: ["thread:second", "thread:missing", "worker-attempt:second"],
     warnings: ["turn_in_progress", "cost_estimate_covers_earlier_usage"],
   };
-  const combined = combineMeasurements(
-    [first, second],
-    "synthetic-unpriced-model",
-  );
+  const combined = combineMeasurements([first, second]);
   expect(combined.coverageScope).toEqual([
     "thread:first",
     "thread:missing",
@@ -53,10 +50,10 @@ test("disjoint stage measurements retain the union of known coverage scopes", ()
   expect(combined.coverage).toBe("partial");
   expect(combined.usage?.total_tokens).toBe(24);
   expect(
-    combineMeasurements(
-      [first, measurementFromUsage(usage, "synthetic-unpriced-model")],
-      "synthetic-unpriced-model",
-    ),
+    combineMeasurements([
+      first,
+      measurementFromUsage(usage, "synthetic-unpriced-model"),
+    ]),
   ).not.toHaveProperty("coverageScope");
 });
 
@@ -71,7 +68,7 @@ test("a stage with unknown cache writes only widens its own cost bound", () => {
     model,
   );
   expect(
-    combineMeasurements([known, unknown], model).cost?.estimatedUsdRange,
+    combineMeasurements([known, unknown]).cost?.estimatedUsdRange,
   ).toMatchObject({ min: 0.5005, max: 1.00125 });
 });
 
@@ -81,9 +78,41 @@ test("flat prices give identical policy cost bounds even with unknown writes", (
   const stages = [2003, 3003, 4003].map((input_tokens) =>
     measurementFromUsage({ input_tokens, output_tokens: 100 }, model, pricing),
   );
-  const { cost } = combineMeasurements(stages, model, pricing);
+  const { cost } = combineMeasurements(stages);
   expect(cost?.estimatedUsdRange).toMatchObject({
     min: 0.00091881,
     max: 0.00091881,
   });
+});
+
+test("distinguishes a missing stage from unpriced measured usage", () => {
+  const priced = measurementFromUsage(usage, "gpt-5.6-sol");
+  const missing = measurementFromUsage(null, "gpt-5.6-sol");
+  const partial = combineMeasurements([missing, priced]);
+  expect(partial.coverage).toBe("partial");
+  expect(partial.cost).toEqual(priced.cost);
+  expect(partial.missingThreadCount).toBe(1);
+  const unpriced = measurementFromUsage(usage, "synthetic-unpriced-model");
+  expect(combineMeasurements([priced, unpriced]).cost).toBeNull();
+});
+
+test("a legacy stage keeps the baseline but leaves the upper estimate unknown", () => {
+  const priced = measurementFromUsage(
+    { ...usage, cache_write_input_tokens: 0 },
+    "gpt-5.6-sol",
+  );
+  const stage = measurementFromUsage(usage, "gpt-5.6-sol");
+  const legacy = { ...stage, cost: { ...stage.cost! } };
+  delete legacy.cost.estimatedUsdRange;
+  const baseline = priced.cost!.estimatedUsd + legacy.cost.estimatedUsd;
+  for (const stages of [
+    [legacy, priced],
+    [priced, legacy],
+  ]) {
+    expect(combineMeasurements(stages).cost).toMatchObject({
+      estimatedUsd: baseline,
+      estimatedUsdRange: { min: baseline, max: null, context: "unknown" },
+      cacheWriteInputTokensReported: false,
+    });
+  }
 });

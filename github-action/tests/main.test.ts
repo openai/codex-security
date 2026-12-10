@@ -101,6 +101,7 @@ async function harness(t: TestContext, scenario: Scenario = 'schedule', serverUr
     if (configuration.missingSarif) await rm(sarifPath);
     const value = {...fixture, sarifPath: configuration.missingSarif ? null : sarifPath, cost: {estimatedUsd: 0.125}};
     configuration.scanResult?.(value);
+    await writeFile(join(runtime.resultsDirectory, 'findings.json'), JSON.stringify(value.findings));
     await writeFile(join(runtime.resultsDirectory, 'coverage.json'), JSON.stringify(coverage));
     await writeFile(join(runtime.resultsDirectory, 'scan-manifest.json'), JSON.stringify(manifest));
     if (configuration.missingReport) await rm(join(runtime.resultsDirectory, configuration.missingReport));
@@ -166,6 +167,7 @@ test('enterprise Bedrock PR forwards the captured session and threshold and reta
   assert.equal(result.outputs['scan-status'], 'completed'); assert.equal(result.outputs['policy-status'], 'failed');
   assert.equal(result.outputs['sarif-upload-ready'], 'true'); assert.equal(result.outputs['analysis-ref'], 'refs/pull/4/head');
   assert.equal(result.outputs['scanned-sha'], app.sha); assert.equal(result.outputs['high-count'], '1');
+  assert.equal(result.outputs['deferred-count'], '1');
   const sarif = JSON.parse(await readFile(result.outputs['sarif-path'], 'utf8'));
   assert.equal(sarif.runs[0].versionControlProvenance[0].repositoryUri, `${enterprise}/example/repo`);
   assertFlag(result.args, '--diff', app.base);
@@ -250,15 +252,17 @@ test('scheduled complete report-only scan succeeds', async (t) => {
 
 for (const [max, expected] of [
   [0.125001, '$0.1250'],
+  [undefined, '$0.1250'],
   [0.25, '$0.1250–$0.2500'],
   [null, '$0.1250 (upper estimate unavailable)'],
 ] as const) {
-  test(`scan log and summary agree on estimated cost: ${expected}`, async (t) => {
+  test(`scan log and summary agree on estimated cost with max ${max}`, async (t) => {
     const app = await harness(t);
     app.configure({scanResult: value => {
       value.cost.estimatedUsdRange = {min: 0.125, max};
     }});
     const result = await app.run();
+    assert.equal(result.exitCode, 0);
     assert.ok(result.summary.includes(`**Estimated cost:** ${expected}`));
     assert.ok(result.logs.includes(`Estimated cost: ${expected}.`));
     assert.equal(result.outputs['estimated-cost'], '0.125');
@@ -463,6 +467,20 @@ for (const missingReport of ['scan-manifest.json', 'findings.json', 'coverage.js
   });
 }
 
+for (const kind of ['git_revision', 'git_diff']) {
+  test(`PR scans reject a mismatched ${kind} target even with a matching head`, async (t) => {
+    const app = await harness(t, 'pr');
+    app.configure({scanResult: value => {
+      value.manifest.scan.target = {kind, revision: app.sha, headRevision: app.sha, baseRevision: app.sha};
+    }});
+    const result = await app.run();
+    assert.equal(result.exitCode, 1);
+    assert.equal(result.outputs['scan-status'], 'failed');
+    assert.equal(result.outputs['json-path'], '');
+    assert.equal(result.outputs['sarif-upload-ready'], 'false');
+  });
+}
+
 test('wrong checkout fails before setup or scanner execution', async (t) => {
   const app = await harness(t); process.env.GITHUB_SHA = '0'.repeat(40); const result = await app.run();
   assert.equal(result.exitCode, 1); assert.equal(result.setups, 0); assert.equal(result.processes, 0);
@@ -597,6 +615,7 @@ test('disabled summary leaves requested artifact upload and scan outcome intact'
   const upload = t.mock.method(DefaultArtifactClient.prototype, 'uploadArtifact', async () => ({id: 2468, size: 1}));
   const result = await app.run();
   assert.equal(result.exitCode, 0); assert.equal(upload.mock.callCount(), 1); assert.equal(result.summary, '');
+  assert.equal(result.outputs['deferred-count'], '0');
   assert.equal(result.outputs['report-status'], 'ready');
 });
 
@@ -785,6 +804,7 @@ for (const deferredCount of [0, 2, undefined]) {
     assert.equal(result.exitCode, 0);
     assert.equal(result.outputs['policy-status'], 'passed');
     assert.equal(result.outputs['sarif-upload-ready'], 'true');
+    assert.equal(result.outputs['deferred-count'], String(deferredCount ?? ''));
     assert.ok(result.summary.includes(`**Deferred review items:** ${deferredCount ?? 'unavailable'}`));
   });
 }

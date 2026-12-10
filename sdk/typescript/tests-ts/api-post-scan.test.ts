@@ -96,7 +96,8 @@ async function runPostScan(
   const programs: TurnOptions["cyberAccessProgram"][] = [];
   let mutated = false;
   const controller = new AbortController();
-  await using client: TestClient = TestClient.withDependencies({
+  const config = pluginRoot === PLUGIN_ROOT ? {} : { pluginPath: pluginRoot };
+  await using client: TestClient = new TestClient(config, {
     ...scanRuntimeDependencies(codexHome, scanDir),
     prepareRuntime: async () => prepared,
     resolvePluginPython: async () => PYTHON,
@@ -144,6 +145,7 @@ describe("completed scan follow-up instructions", () => {
     async (change) => {
       const root = await temporaryDirectory();
       const artifact = join(root, "scan", "threatmodel.md");
+      using python = spyOn(runtime, "resolvePluginPython");
       const result = await runPostScan(
         root,
         async (scanDir) => {
@@ -162,9 +164,13 @@ describe("completed scan follow-up instructions", () => {
               "Updated component boundaries.",
             );
           }
+          python.mockClear();
         },
         { end: "success" },
       );
+      if (process.platform === "linux" || process.platform === "darwin")
+        expect(python).not.toHaveBeenCalled();
+      else expect(python).toHaveBeenCalled();
       expect(result.threatModelPath).toBe(
         change === "unchanged" ? artifact : null,
       );
