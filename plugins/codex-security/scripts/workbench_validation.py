@@ -265,9 +265,18 @@ def parse_scan_cost(value: str | None, *, allow_lower_bound: bool = False) -> st
     if allow_lower_bound and isinstance(cost, dict) and set(cost) == {"lowerBound"}:
         if not _valid_legacy_scan_cost(cost["lowerBound"]):
             raise SystemExit("Scan cost lower bound must be a valid measured cost.")
-    elif isinstance(cost, dict) and "usage" in cost:
+        return json.dumps(cost, separators=(",", ":"), allow_nan=False)
+    return encode_scan_cost(cost, stored=False)
+
+
+def encode_scan_cost(cost: Any, *, stored: bool = True) -> str:
+    """Validate and encode a receipt. Only stored receipts carry a separate price timestamp."""
+    if isinstance(cost, dict) and "usage" in cost:
+        allowed = {"usage", "cost"}
+        if stored and "cost" in cost and usage_timestamp(cost.get("costObservedAt")) is not None:
+            allowed.add("costObservedAt")
         if (
-            not set(cost).issubset({"usage", "cost"})
+            not set(cost).issubset(allowed)
             or not _valid_measured_scan_usage(cost["usage"])
             or "cost" in cost
             and not _valid_legacy_scan_cost(cost["cost"])

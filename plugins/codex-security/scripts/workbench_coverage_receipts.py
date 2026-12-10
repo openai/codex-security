@@ -10,6 +10,7 @@ from typing import Any
 
 from finalize_scan_contract import (
     ContractError,
+    FindingScope,
     MissingScanLocalFileError,
     _require_portable_relative_path,
     _require_str,
@@ -60,11 +61,15 @@ def _worker_result_payload(draft: dict[str, Any]) -> dict[str, Any]:
 
 
 def _worker_checkpoint_payloads(
-    checkpoint: dict[str, Any], scope: Sequence[tuple[str, bool]], exclusions: Sequence[str]
+    checkpoint: dict[str, Any], scope: FindingScope, exclusions: Sequence[str]
 ) -> Iterator[dict[str, Any]]:
     payload = _worker_result_payload(checkpoint)
     yield payload
-    if not exclusions and any(path == "." for path, _ in scope):
+    if (
+        not exclusions
+        and not isinstance(scope, frozenset)
+        and any(path == "." for path, _ in scope)
+    ):
         return
     # Legacy writers checkpointed all findings before filtering the final result.
     yield {
@@ -80,7 +85,7 @@ def _worker_checkpoint_payloads(
 def matches_worker_checkpoint(
     checkpoint: dict[str, Any],
     result: Any,
-    scope: Sequence[tuple[str, bool]],
+    scope: FindingScope,
     exclusions: Sequence[str],
 ) -> bool:
     if not isinstance(result, dict):
@@ -95,7 +100,7 @@ def matches_worker_checkpoint(
 def retain_recorded_receipt_ownership(
     sources: list[tuple[str, dict[str, Any], str | None]],
     digest: Callable[[Any], str],
-    finding_scope: Sequence[tuple[str, bool]],
+    finding_scope: FindingScope,
     exclusions: Sequence[str],
 ) -> None:
     recorded: dict[Path, set[str]] = {}

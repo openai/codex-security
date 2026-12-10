@@ -45,6 +45,7 @@ import workbench_scan_usage as scan_usage
 from finalize_scan_contract import (
     PRODUCER_NAME,
     ContractError,
+    FindingScope,
     RecoverableContractError,
     _prepare_scan_finalization,
     _require_scan_directory,
@@ -158,6 +159,7 @@ from workbench_target_state import (
 )
 from workbench_validation import (
     bounded_output_text,
+    encode_scan_cost,
     optional_text,
     parse_budget_scan_cost,
     parse_scan_cost,
@@ -352,8 +354,17 @@ def requested_scan_file_paths(scan: sqlite3.Row) -> list[str]:
     return recipe.get("scopeFilePaths", [])
 
 
-def requested_finding_scope(scan: sqlite3.Row) -> list[tuple[str, bool]]:
-    """Return requested paths paired with whether the stored recipe identified each one as a file."""
+def requested_finding_scope(scan: sqlite3.Row) -> FindingScope:
+    """Use the frozen diff inventory when available, or the scan’s original path selection."""
+    if scan["mode"] == "diff" and scan["source_scopes_json"]:
+        saved = json.loads(scan["source_scopes_json"])
+        if "diffPaths" in saved:
+            if saved["diffPaths"] is None:
+                raise SystemExit(
+                    "Diff inventory was unavailable at registration. "
+                    "Start a new scan with the required Git objects available locally."
+                )
+            return frozenset(saved["diffPaths"])
     files = {PurePosixPath(path) for path in requested_scan_file_paths(scan)}
     return [(path, PurePosixPath(path) in files) for path in requested_scan_paths(scan)]
 
@@ -788,7 +799,7 @@ def start_scan(connection: sqlite3.Connection, args: argparse.Namespace) -> dict
             target,
             target_identity,
             [scope],
-            diff_target_kind=diff_target["kind"] if diff_target is not None else None,
+            diff_target=diff_target,
         )
         target_root = scan_target_root(args.scan_root, target)
         require_working_tree_unchanged(target, diff_target)
@@ -899,7 +910,7 @@ def _start_prompt_driven_scan(
         target,
         target_identity,
         [scope],
-        diff_target_kind=diff_target["kind"] if diff_target is not None else None,
+        diff_target=diff_target,
     )
     target_root = scan_target_root(args.scan_root, target)
 
@@ -1148,7 +1159,7 @@ def finalize_scan_usage(connection: sqlite3.Connection, args: argparse.Namespace
     scan_id = require_uuid(args.scan_id, "scan-id")
     with scan_completion_lock(scan_id):
         scan = require_scan(connection, scan_id)
-        stored = json.loads(scan["cost_json"]) if scan["cost_json"] is not None else {}
+        stored = scan_usage.stored_scan_cost_fields(scan["cost_json"], for_merge=True)
         usage = stored.get("usage", {})
         completion = usage.get("completion")
         if scan["status"] != "complete" or not completion:
@@ -1177,7 +1188,7 @@ def finalize_scan_usage(connection: sqlite3.Connection, args: argparse.Namespace
                 usage["completion"] = {**completion, "finalized": True}
             fields = scan_usage.merge_scan_usage_fields(stored, {"usage": usage})
             fields["usage"]["completion"] = usage["completion"]
-            cost_json = parse_scan_cost(json.dumps(fields))
+            cost_json = encode_scan_cost(fields)
             with connection:
                 connection.execute(
                     "UPDATE scans SET cost_json = ? WHERE id = ?", (cost_json, scan_id)
@@ -1346,7 +1357,7 @@ def complete_scan_locked(
                 recover_unsealed=scan["mode"] != "deep",
                 allow_missing_writeups=True,
                 draft_documents=draft_documents,
-                finding_scope=requested_finding_scope(scan) if scan["mode"] == "deep" else None,
+                finding_scope=requested_finding_scope(scan),
             )
         warnings.extend(warning for warning in prepared.warnings if warning not in warnings)
         add_warning()
@@ -1460,7 +1471,7 @@ def complete_scan_locked(
         measured_usage["warnings"] = sorted(
             {*measured_usage.get("warnings", []), "turn_in_progress"}
         )
-    cost_json = parse_scan_cost(json.dumps(cost_fields))
+    cost_json = encode_scan_cost(cost_fields)
     connection.execute("BEGIN IMMEDIATE")
     with connection:
         timestamp = manifest["scan"]["completedAt"]
@@ -1632,7 +1643,7 @@ def register_cli_scan(
         repository,
         target_identity,
         paths or ["."],
-        diff_target_kind=diff_target["kind"] if diff_target is not None else None,
+        diff_target=diff_target,
     )
     require_working_tree_unchanged(repository, diff_target)
     parent_scan_id = (
