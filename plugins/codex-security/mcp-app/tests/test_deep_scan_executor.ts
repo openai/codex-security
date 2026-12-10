@@ -2623,6 +2623,9 @@ async function testWorkerTerminalEvents() {
     ]);
     for (const [message, permanent, resumeThreadId] of [
       [policy, true, undefined],
+      [policy + " ", true, undefined],
+      ["Error running remote compact task: " + refusal + "\r\n", true, "prior"],
+      ["Command failed: " + refusal + "\n", false, "prior"],
       ["Error running remote compact task: " + refusal, true, "prior"],
       ["Error running remote compact task: " + quota, true, "prior"],
       ["429 Too Many Requests: " + policy, false, "prior"],
