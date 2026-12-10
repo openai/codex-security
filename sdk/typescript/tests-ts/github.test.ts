@@ -286,7 +286,9 @@ test("CLI exports the requested numbers on the selected ref for later file valid
           return Response.json(
             [7, 8, 12].map((number) => ({
               number,
-              most_recent_instance: { ref: review },
+              most_recent_instance: {
+                ref: number === 8 ? "refs/heads/main" : review,
+              },
             })),
           );
         }

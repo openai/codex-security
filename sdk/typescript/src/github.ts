@@ -5,7 +5,7 @@ import type { Octokit } from "@octokit/core";
 import { githubRepositoryParts } from "./github-identifiers.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import { resolveTrustedExecutable } from "./trusted-executable.js";
-import { isGitHubCloudHost } from "./git-remote.js";
+import { isGitHubCloudHost, qualifiedBranch } from "./git-remote.js";
 
 const execFile = promisify(execFileCallback);
 type GitHubAlert = Awaited<ReturnType<typeof fetchGitHubAlert>>;
@@ -197,7 +197,7 @@ export async function importGitHubCodeScanningAlerts(
   if (ref === "") {
     throw new CodexSecurityError("GitHub reference must not be empty.");
   }
-  const fullRef = ref && !ref.startsWith("refs/") ? `refs/heads/${ref}` : ref;
+  const fullRef = ref && qualifiedBranch(ref);
   try {
     const { github } = await connectGitHubImport(options, dependencies);
     const selected = new Map<number, GitHubAlert["most_recent_instance"]>();
@@ -218,18 +218,13 @@ export async function importGitHubCodeScanningAlerts(
           state: numbers.size > 0 || state === "all" ? undefined : state,
         });
         for (const alert of response.data) {
-          if (numbers.size === 0 || numbers.has(alert.number)) {
-            const instance = alert.most_recent_instance;
-            if (
-              ref !== undefined &&
-              instance?.ref !== ref &&
-              instance?.ref !== fullRef
-            )
-              throw new CodexSecurityError(
-                "GitHub returned an alert without a matching instance on the requested reference.",
-              );
-            selected.set(alert.number, instance);
-          }
+          if (numbers.size && !numbers.has(alert.number)) continue;
+          const instance = alert.most_recent_instance;
+          if (ref && instance?.ref !== ref && instance?.ref !== fullRef)
+            throw new CodexSecurityError(
+              "GitHub returned an alert without a matching instance on the requested reference.",
+            );
+          selected.set(alert.number, instance);
         }
         if (
           !response.headers.link?.includes('rel="next"') ||
@@ -248,10 +243,6 @@ export async function importGitHubCodeScanningAlerts(
     for (const number of numbers.size > 0 ? numbers : selected.keys()) {
       options.signal?.throwIfAborted();
       const alert = await fetchGitHubAlert(github, requestParams(), number);
-      if (alert.number !== number)
-        throw new CodexSecurityError(
-          "GitHub returned a different code scanning alert number.",
-        );
       // Detail requests use the default branch; retain the listed ref's evidence.
       const instance = selected.get(number);
       alerts.push({
@@ -286,5 +277,9 @@ async function fetchGitHubAlert(
     "GET /repos/{owner}/{repo}/code-scanning/alerts/{alert_number}",
     { ...params, alert_number: alertNumber },
   );
+  if (response.data.number !== alertNumber)
+    throw new CodexSecurityError(
+      "GitHub returned a different code scanning alert number.",
+    );
   return response.data;
 }
