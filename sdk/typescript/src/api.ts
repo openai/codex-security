@@ -74,6 +74,7 @@ import {
 import {
   NO_CREDENTIALS_MESSAGE,
   accountStatus,
+  isChatGPTLogin,
   configuredCodexHome,
   environmentEntry,
   CodexLoginHandle,
@@ -193,6 +194,7 @@ import {
   loadContract,
   readScanFile,
   requireScanFile,
+  snapshotHostedSources,
   type ScanExpectation,
 } from "./contract.js";
 import {
@@ -282,7 +284,11 @@ import {
   VERSION,
 } from "./version.js";
 import { SCAN_MODES } from "./scan-modes.js";
-import { readSavedScanLifecycle } from "./saved-scan-bootstrap.js";
+import {
+  readSavedScanLifecycle,
+  recoverScanRegistration,
+  type RegisteredScan,
+} from "./saved-scan-bootstrap.js";
 import {
   bundledCodexSdkEnvironment,
   definedEnvironment,
@@ -345,7 +351,6 @@ import {
   validateOutputDir,
 } from "./runtime.js";
 import {
-  enclosingGitWorktreeRoot,
   pathAncestors,
   normalizeRepository,
   normalizeTarget,
@@ -1119,7 +1124,7 @@ export class CodexSecurity {
             repository,
           ));
         protectedRoots = [
-          (await enclosingGitWorktreeRoot(repository, signal)) ?? repository,
+          (await gitMarkerRoot(repository, signal, "outermost")) ?? repository,
           ...(await knowledgeBaseProtectedRoots(snapshot, signal)),
         ];
       }
@@ -2039,8 +2044,6 @@ export class CodexSecurity {
         runtime.plugin.pluginRoot,
         session.scanEnvironment,
         signal,
-        inputs.policyPaths,
-        inputs.gitMetadataPaths,
       );
       await requireUnchangedSecurityPolicy(
         target,
@@ -2329,10 +2332,7 @@ export class CodexSecurity {
     let preparedTargetWarnings: string[] = [];
     let runPostScan: (() => ReturnType<CodexThreadLike["runStreamed"]>) | null =
       null;
-    let activeScan: {
-      id: string;
-      options: WorkbenchCommandOptions;
-    } | null = null;
+    let activeScan: RegisteredScan | null = null;
     let stopHeadDriftMonitor: (() => void) | undefined;
     const prepareArtifactRestorer =
       this.#dependencies.prepareScanArtifactRestorer ??
@@ -2676,7 +2676,8 @@ export class CodexSecurity {
         pluginVersion: runtime.plugin.version,
         excludePaths: options.excludePaths,
       };
-      const { model } = scanModelConfiguration(effectiveConfig);
+      const { model, reasoningEffort } =
+        scanModelConfiguration(effectiveConfig);
       validateScanCostLimit(options.maxCostUsd, model, pricingContext);
       const modelPathOptions = this.#modelPathOptions(
         protectedRoot,
@@ -2997,6 +2998,7 @@ export class CodexSecurity {
       if (runtime.configPath !== undefined)
         await writeCodexConfig(runtime.configPath, preflightConfig);
       checkOpen();
+      const requestedScanId = randomUUID();
       const registration =
         resumeRegistration !== undefined
           ? resumeRegistration
@@ -3010,19 +3012,25 @@ export class CodexSecurity {
                 parentScanId: options.parentScanId,
               }),
               JSON.stringify({
+                scanId: requestedScanId,
                 recipe,
                 ...(hosted && { hosted }),
                 surface: this.#surface,
                 packageVersion: VERSION,
+                model,
+                reasoningEffort,
                 userContext: options.scanPrompt,
                 workflowId: options.workflowId,
               }),
             ).catch(async (error: unknown) => {
+              activeScan =
+                recoverScanRegistration(workbenchOptions, requestedScanId) ??
+                null;
               const profile = savedProviderProfile;
-              if (profile !== undefined) {
-                // Registration can commit before cancellation or an output error.
-                // Delete the snapshot only after confirming no saved recipe owns it.
-                savedProviderProfile = undefined;
+              savedProviderProfile = undefined;
+              // A recovered registration owns its snapshot. Fall back to history
+              // only when we could not confirm the submitted ID.
+              if (!activeScan && profile !== undefined) {
                 try {
                   const lookupOptions = {
                     ...workbenchOptions,
@@ -3606,7 +3614,7 @@ export class CodexSecurity {
           "& {",
           "  $PSNativeCommandArgumentPassing = 'Legacy'",
           "  $PSNativeCommandUseErrorActionPreference = $false",
-          String.raw`  cmd.exe /d /v:off /s /c '""%CODEX_SECURITY_PLUGIN_ROOT%\scripts\launch_codex_security_mcp.cmd" --helper resolve-security-md --repo "%CODEX_SECURITY_REPOSITORY%\." --scope "%scopePolicyPath%" --out -"'`,
+          String.raw`  cmd.exe /d /v:off /s /c '""%CODEX_SECURITY_PLUGIN_ROOT%\scripts\launch_codex_security_mcp.cmd" --helper resolve-security-md --repo "%CODEX_SECURITY_REPOSITORY%\." --scope="%scopePolicyPath%" --out -"'`,
           "}",
           "if ($null -eq $global:LASTEXITCODE) { throw 'PowerShell did not return a cmd.exe exit code. Check PATH and PATHEXT.' }",
           "if ($global:LASTEXITCODE -ne 0) { exit $global:LASTEXITCODE }",
@@ -4037,6 +4045,7 @@ export class CodexSecurity {
         onWarning: options.onWarning,
         onObserverError: options.onObserverError,
       });
+      if (hosted) await snapshotHostedSources(scanDir, result.manifest);
       checkOpen();
       const completion = await workbench(workbenchOptions, [
         "complete-scan",
@@ -5414,7 +5423,7 @@ export class CodexSecurity {
           runtime.environment,
           signal,
         );
-        nativeChatGptLogin = /^Logged in using ChatGPT$/im.test(status.details);
+        nativeChatGptLogin = isChatGPTLogin(status);
         runtime.credentialsAvailable = status.authenticated;
       }
       if (
@@ -5638,8 +5647,7 @@ export class CodexSecurity {
       join(temporaryRoot, "codex-security-mock-"),
     );
     const workbench = this.#dependencies.runWorkbench ?? runWorkbench;
-    let activeScan:
-      { id: string; options: WorkbenchCommandOptions } | undefined;
+    let activeScan: RegisteredScan | undefined;
     let scanDir = "";
     try {
       const pluginRoot = await resolvePluginPath(
@@ -5709,6 +5717,7 @@ export class CodexSecurity {
         failureMessage: "Could not save the mock scan",
       };
       throwIfAborted(signal, scanDir);
+      const requestedScanId = randomUUID();
       const registration = await workbench(
         workbenchOptions,
         workbenchArgs("register-cli-scan", {
@@ -5719,6 +5728,7 @@ export class CodexSecurity {
           parentScanId: options.parentScanId,
         }),
         JSON.stringify({
+          scanId: requestedScanId,
           recipe: {
             ...scanRecipe({
               repository: local.repository,
@@ -5737,7 +5747,10 @@ export class CodexSecurity {
           userContext: options.scanPrompt,
           workflowId: options.workflowId,
         }),
-      );
+      ).catch((error: unknown) => {
+        activeScan = recoverScanRegistration(workbenchOptions, requestedScanId);
+        throw error;
+      });
       const scanId = registration["scanId"];
       const targetId = registration["targetId"];
       if (
@@ -5948,7 +5961,7 @@ export class CodexSecurity {
     throwIfAborted(signal);
     const protectedRoot =
       protectedRoots?.[0] ??
-      (await enclosingGitWorktreeRoot(repo, signal)) ??
+      (await gitMarkerRoot(repo, signal, "outermost")) ??
       repo;
     protectedRoots ??= [protectedRoot];
     const requestedOutput = await prepareScanOutputDir(
@@ -7201,7 +7214,7 @@ function notifyScanLifecycle(
 
 async function stopRegisteredScan(
   workbench: typeof runWorkbench,
-  activeScan: { id: string; options: WorkbenchCommandOptions },
+  activeScan: RegisteredScan,
   options: ScanOptions,
   canceled: boolean,
   error: unknown,
@@ -7244,8 +7257,7 @@ async function stopRegisteredScan(
 
 function observeSettledScan(
   options: ScanOptions,
-  activeScan:
-    { id: string; options: WorkbenchCommandOptions } | null | undefined,
+  activeScan: RegisteredScan | null | undefined,
 ): void {
   if (!activeScan || !options.onLifecycle) return;
   // An interrupted workbench command can commit before its caller receives the result.
@@ -7414,7 +7426,7 @@ export function classifyConnectionFailure(
     return "forbidden";
   }
   if (
-    /\b(?:ENOTFOUND|ECONNRESET|ECONNREFUSED|EHOSTUNREACH|ETIMEDOUT)\b|\b(?:network|connection|TLS|DNS)\b|\berror sending request\b/iu.test(
+    /\b(?:ENOTFOUND|ECONNRESET|ECONNREFUSED|EHOSTUNREACH|ETIMEDOUT)\b|\b(?:network|connection|TLS|DNS)\b|\berror sending request\b|\bstream closed before response\.completed\b/iu.test(
       message,
     )
   ) {
@@ -7985,7 +7997,8 @@ function bindRuntimeEnvironment(
 
 export { definedEnvironment };
 
-function withoutCodexHome(
+/** @internal */
+export function withoutCodexHome(
   environment: ProcessEnvironment,
 ): Record<string, string> {
   return Object.fromEntries(

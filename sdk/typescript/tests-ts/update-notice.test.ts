@@ -308,11 +308,17 @@ test("only a strictly newer valid release produces a notice", async () => {
 test("disabled notices, noninteractive output and metadata skip registry calls", async () => {
   const check = mock(async () => notice);
   const deps = dependencies({ onUpdateCheck: check });
+  await using dir = await scopedTemporaryDirectory("offline-init-");
   await createCliTest(main).runCli(info, deps);
   const cli = createCliTest(main, { stderr: true });
   for (const args of [
     ["--help"],
     ["--version"],
+    ["init", join(dir.path, "config.yaml")],
+    ["init", join(dir.path, "config.json"), "--json"],
+    ["scan", "--dry-run=true"],
+    ["scan", "--dryRun"],
+    ["scan", "--dryRun=true"],
     ["scan", "--dry-run"],
     ["info", "--workers"],
   ])
