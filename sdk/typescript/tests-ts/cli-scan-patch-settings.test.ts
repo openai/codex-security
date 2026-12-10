@@ -192,10 +192,7 @@ test("inline patches use each scan's inference endpoint and retain workspace rou
     patchSettings(routing, { home }),
     patchSettings(
       { ...routing, profile: "selected" },
-      {
-        home,
-        flags: ["--mode", "deep"],
-      },
+      { home, flags: ["--mode", "deep"] },
     ),
   ]);
   expect(standard.config).toMatchObject({ ...home, openai_base_url: root });
