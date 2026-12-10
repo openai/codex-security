@@ -12,6 +12,7 @@ from itertools import chain
 from typing import Any
 
 from review_state import deferred_review_count
+from scan_schema_values import ECMASCRIPT_WHITESPACE
 
 SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "informational": 4}
 CONFIDENCE_ORDER = {"high": 0, "medium": 1, "low": 2}
@@ -56,25 +57,20 @@ class ReportProjectionError(ValueError):
     """Raised when a canonical scan cannot be projected into a valid report."""
 
 
-def _string_field(record: Any, key: str) -> str | None:
+def _string_field(record: Any, key: str, *, whitespace: str | None = None) -> str | None:
     value = record.get(key) if isinstance(record, dict) else None
-    return value if isinstance(value, str) and value.strip() else None
+    return value if isinstance(value, str) and value.strip(whitespace) else None
 
 
 def _has_identity_text(value: Any) -> bool:
-    # Match JavaScript String.trim when selecting optional identity metadata.
-    return isinstance(value, str) and bool(
-        value.strip(
-            "\u0009\u000a\u000b\u000c\u000d\u0020\u00a0\u1680"
-            "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
-            "\u2028\u2029\u202f\u205f\u3000\ufeff"
-        )
-    )
+    return isinstance(value, str) and bool(value.strip(ECMASCRIPT_WHITESPACE))
 
 
 def markdown_threat_model_content(model: dict[str, Any]) -> str | None:
     """Return nonblank authored content for a Markdown model, otherwise None."""
-    return _string_field(model, "content") if model.get("format") == "markdown" else None
+    if model.get("format") != "markdown":
+        return None
+    return _string_field(model, "content", whitespace=ECMASCRIPT_WHITESPACE)
 
 
 def _escape_markdown(value: str, *, url_pattern: re.Pattern[str] = URL_LITERAL_RE) -> str:
