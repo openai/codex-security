@@ -140,15 +140,16 @@ async function confirmSources(
             "\n" +
             JSON.stringify(part.map(({ A, B }, id) => ({ id, A, B }))),
           sourceSchema,
+          readSources,
         ),
       ({ pair }, error) => {
         rejected.add(pair.id);
         onReviewError(error);
       },
     );
-    for await (const [part, response] of results) {
+    function readSources(response: string) {
       const { sources } = JSON.parse(response);
-      const same = new Set(
+      return new Set(
         unambiguous(
           sources as { id: number; same: boolean; survivingPaths: string[] }[],
           (s) => s.id,
@@ -156,6 +157,8 @@ async function confirmSources(
           .filter((s) => s.same === true && !s.survivingPaths.length)
           .map((s) => s.id),
       );
+    }
+    for await (const [part, same] of results) {
       for (const [id, { pair }] of part.entries())
         if (!same.has(id)) rejected.add(pair.id);
     }
@@ -286,9 +289,10 @@ export async function checkSameFix(
     return compare(
       instructions + "\n" + JSON.stringify({ pairs, reports }),
       schema,
+      (response) => readReviews(pairs, response),
     );
   }
-  async function acceptReviews(pairs: Pair[], response: string) {
+  function readReviews(pairs: Pair[], response: string) {
     const { reviews } = JSON.parse(response);
     const proposed: Pair[] = [];
     const decisions = unambiguous(
@@ -308,6 +312,9 @@ export async function checkSameFix(
       if (!path || path !== evidence[right]![rightEvidence]?.path) continue;
       proposed.push(candidate);
     }
+    return proposed;
+  }
+  async function acceptReviews(proposed: Pair[]) {
     for (const { left, right } of await confirmSources(
       proposed,
       claimsFor,
@@ -324,8 +331,7 @@ export async function checkSameFix(
       const results = gradeInContext(pairs, requestReview, (_pair, error) =>
         onReviewError(error),
       );
-      for await (const [part, response] of results)
-        await acceptReviews(part, response);
+      for await (const [, proposed] of results) await acceptReviews(proposed);
     } catch (error) {
       onReviewError(error);
     }

@@ -124,6 +124,29 @@ def test_global_finding_filters_apply_before_pagination(workbench_api, indexed_c
     ]
 
 
+@pytest.mark.cross_platform
+@pytest.mark.parametrize("scoped", [False, True])
+def test_history_orders_each_completed_scan_once(
+    workbench_api, indexed_collections, monkeypatch, scoped
+):
+    db, targets = indexed_collections
+    index = workbench_api["native_indexes"]
+    target = stable_target_id(targets[0])
+    db.execute("UPDATE scans SET target_id = ? WHERE id = ?", (target, SCAN_IDS[1]))
+    for i in range(10):
+        add_occurrence(db, SCAN_IDS[0], f"extra-{i}")
+    order = Mock(wraps=index.scan_history._scan_completion_order)
+    monkeypatch.setattr(index.scan_history, "_scan_completion_order", order)
+    args = query_args(target_id=target if scoped else None)
+    rows = index.list_global_findings(db, args)["findings"]
+    assert len(rows) == (12 if scoped else 13)
+    # Equal completion times break ties by scan ID within each repository.
+    assert {row["scanId"] for row in rows if row["confirmedInLatestScan"]} == (
+        {SCAN_IDS[1]} if scoped else set(SCAN_IDS[1:])
+    )
+    assert order.call_count == (2 if scoped else 3)
+
+
 @pytest.mark.parametrize("matched", [False, True])
 def test_latest_scan_confirmation_uses_group_membership(
     workbench_api, indexed_collections, matched
@@ -217,7 +240,39 @@ def test_global_findings_compare_decisions_and_return_original_update_text(
     )["findings"]
     assert finding["status"] == status
     assert finding["updatedAt"] == updated
+    (repository,) = workbench_api["native_indexes"].list_repositories(
+        connection, query_args(target_id=stable_target_id(targets[0]))
+    )["repositories"]
+    assert repository["openFindingsCount"] == int(status == "open")
     assert connection.execute("SELECT id, updated_at FROM scans ORDER BY id").fetchall() == before
+
+
+@pytest.mark.cross_platform
+def test_repository_counts_skip_finding_details(workbench_api, indexed_collections):
+    db, targets = indexed_collections
+    target = stable_target_id(targets[0])
+    db.execute("UPDATE scans SET target_id = ? WHERE id = ?", (target, SCAN_IDS[1]))
+    link(db, "occurrence-0", "occurrence-1")
+    add_occurrence(db, SCAN_IDS[0], "separate", path="source.py")
+
+    def deny_details(action, table, column, database, trigger):
+        if action == sqlite3.SQLITE_READ and (
+            table == "finding_locations"
+            or (table == "finding_occurrences" and column in {"title", "summary"})
+        ):
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    statements = []
+    db.set_trace_callback(statements.append)
+    db.set_authorizer(deny_details)
+    (repository,) = workbench_api["native_indexes"].list_repositories(
+        db, query_args(target_id=target, status="open_findings")
+    )["repositories"]
+    assert repository["openFindingsCount"] == 2
+    # Keep the repository summary but skip the separate latest completed scan lookup.
+    assert any("LEFT JOIN scans" in sql for sql in statements)
+    assert not any("FROM scans" in sql and "scans.status = 'complete'" in sql for sql in statements)
 
 
 ORDER_CASES = [
@@ -566,6 +621,45 @@ def test_requested_alias_keeps_its_own_legacy_scan_history(
         )
         assert result["scanCount"] == 1
         assert result["repository"] == str(targets[0])
+
+
+@pytest.mark.parametrize("caller_transaction", [False, True])
+def test_repository_filter_uses_one_snapshot_during_triage(
+    workbench_api, indexed_collections, tmp_path, monkeypatch, caller_transaction
+):
+    source, _ = indexed_collections
+    path = tmp_path / "history.sqlite"
+    indexes = workbench_api["native_indexes"]
+    read_findings = indexes._indexed_findings
+    with closing(sqlite3.connect(path)) as reader, closing(sqlite3.connect(path)) as writer:
+        source.backup(reader)
+        reader.row_factory = sqlite3.Row
+        reader.execute("PRAGMA journal_mode = WAL")
+
+        def close_after_first_repository(*args, **kwargs):
+            yield from read_findings(*args, **kwargs)
+            if not writer.total_changes:
+                with writer:
+                    writer.execute(
+                        "INSERT INTO finding_triage (occurrence_id,status,close_reason,updated_at) "
+                        "SELECT id,'closed','false_positive',? FROM finding_occurrences",
+                        (NOW,),
+                    )
+
+        args = query_args(status="open_findings", limit=2)
+        if caller_transaction:
+            reader.execute("BEGIN")
+        with monkeypatch.context() as patch:
+            patch.setattr(indexes, "_indexed_findings", close_after_first_repository)
+            page = indexes.list_repositories(reader, args)
+        assert page["total"] == 3
+        assert page["nextOffset"] == 2
+        assert [row["openFindingsCount"] for row in page["repositories"]] == [1, 1]
+        assert reader.in_transaction is caller_transaction
+        if caller_transaction:
+            assert indexes.list_repositories(reader, args)["total"] == 3
+            reader.rollback()
+        assert indexes.list_repositories(reader, args)["total"] == 0
 
 
 def test_unscanned_repositories_follow_scanned_rows_and_paginate(

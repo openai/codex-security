@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { fakeComparison } from "./deep_scan_coordinator_fixture.ts";
 import { importSource } from "./import-module.ts";
 
 const { checkSameFix } = await importSource("src/deep-scan/same-fix.ts");
@@ -38,7 +39,7 @@ for (const [pass, reviews, sources] of [
         [1, [{ title: "Confirmed" }]],
         [2, [{ title: "Alias" }]],
       ]),
-      async (prompt: string, schema: { properties: object }) => {
+      fakeComparison(async (prompt, schema) => {
         if ("reviews" in schema.properties)
           return JSON.stringify({
             reviews: [...reviews, { ...review, pair: 1 }],
@@ -52,7 +53,7 @@ for (const [pass, reviews, sources] of [
             return answers.map((answer) => ({ ...answer, id }));
           }),
         });
-      },
+      }),
       assert.fail,
     );
     assert.deepEqual(matches, new Map([[2, new Set([1])]]));
@@ -85,7 +86,7 @@ test("repeated observations are compared once without dropping distinct attack o
       [0, [left, reordered, changedAttack, changedValidation]],
       [1, [right, right]],
     ]),
-    async (prompt: string, schema: { properties: object }) => {
+    fakeComparison(async (prompt, schema) => {
       const input = JSON.parse(prompt.split("\n").at(-1)!);
       if ("reviews" in schema.properties) {
         assert.equal(input.reports[0].attached.length, 2);
@@ -98,7 +99,7 @@ test("repeated observations are compared once without dropping distinct attack o
           id,
         })),
       });
-    },
+    }),
     assert.fail,
   );
   assert.deepEqual(observed, [

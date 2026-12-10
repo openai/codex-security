@@ -1,4 +1,3 @@
-import { readdir } from "node:fs/promises";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
@@ -8,12 +7,17 @@ import type { ScanUnion } from "../src/deep-scan/artifact-validation.js";
 import {
   captureDrafts,
   coordinatorFixture,
+  fakeComparison,
   promptContext,
   runCoordinator,
   standardScanDraft,
   temporaryDirectories,
 } from "./deep_scan_coordinator_fixture.ts";
 import { importSource } from "./import-module.ts";
+import {
+  workerReceipts,
+  workerUsage,
+} from "./deep_scan_worker_usage_assertions.ts";
 
 const { recordCodexSecurityWorkerScanDraft } = await importSource(
   "src/artifact-scan-draft.ts",
@@ -146,7 +150,13 @@ async function merge(
       },
     },
   }));
-  return mergeBatch(result, inputs, "/tmp", compare(model), onError);
+  return mergeBatch(
+    result,
+    inputs,
+    "/tmp",
+    fakeComparison(compare(model)),
+    onError,
+  );
 }
 
 test("the next batch sees committed root locations, and reordered copies of a merged source saturate without another model call", async () => {
@@ -228,7 +238,7 @@ test("the next batch sees committed root locations, and reordered copies of a me
   assert.equal(drafts[0].reviewState.reviews.length, 3);
 });
 
-test("only dispatched comparisons create worker usage receipts", async () => {
+test("only dispatched comparisons create receipts and rejected reports retain usage", async () => {
   // Three reports exceed the native input limit. Any pair fits in Unicode characters.
   const reports = ["A", "B", "C"].map((title) => ({
     ...base,
@@ -242,9 +252,12 @@ test("only dispatched comparisons create worker usage receipts", async () => {
     fixture,
     store,
     {
-      async compareFindings(prompt) {
+      async compareFindings(prompt, _cwd, _signal, _schema, telemetry) {
         const rows: Report[] = JSON.parse(prompt.split("\n").at(-1)!);
         pairs.push(rows.map(({ title }) => title).sort());
+        await telemetry?.onUsage?.(workerUsage(1));
+        if (pairs.length === 3)
+          return JSON.stringify({ uncertain: [77], defects: [] });
         return JSON.stringify(uncertain(rows));
       },
       async run(request) {
@@ -274,7 +287,19 @@ test("only dispatched comparisons create worker usage receipts", async () => {
   ]);
   assert.equal(drafts[0].findings.length, 3);
   // One discovery and three pairwise comparisons.
-  assert.equal((await readdir(terminal.workerUsageDirectory!)).length, 4);
+  const receipts = await workerReceipts(terminal.workerUsageDirectory!);
+  assert.equal(receipts.length, 4);
+  const comparisons = receipts.filter((r) => r.kind === "compare");
+  assert.deepEqual(comparisons.map((r) => r.outcome).sort(), [
+    "failed",
+    "succeeded",
+    "succeeded",
+  ]);
+  assert.ok(comparisons.every((r) => r.usage?.total_tokens === 12));
+  assert.match(
+    drafts[0].scope?.limitations?.join(" ") ?? "",
+    /Invalid Deep Scan report ID/,
+  );
 });
 
 test("anchors distinguish findings from one worker while allowing other workers to use different names for the same issue", async () => {
