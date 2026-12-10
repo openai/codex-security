@@ -135,6 +135,53 @@ are not next to the model's working directory or included in prompts. This is la
 security boundary: production API-key authentication and root-read permissions
 remain unchanged. This eval does not test resumption or external publication.
 
+## Plan a separate reasoning effort trial
+
+The time comparison varies the allowance. To isolate effort, keep the allowance
+and model fixed across both runs of each pair. This optional planner draws the
+order independently for each pair and reserves entire repositories for a final
+test. It only produces a schedule. It does not launch scans or change defaults.
+
+After building the SDK, run this synthetic example from the repository root.
+
+```sh
+node --experimental-strip-types --input-type=module <<'JS'
+import { DEFAULT_CODEX_CONFIG, scanModelConfiguration } from "./sdk/typescript/dist/config.js";
+import { planEffortTrial } from "./evals/standard-time-budget/effort-plan.mts";
+
+const conditions = {
+  scope: "src", runtimeVersion: "fixture-v1", cache: "cold",
+  concurrency: 1, arrivalsPerHour: 2,
+};
+const schedule = planEffortTrial({
+  baseline: scanModelConfiguration(DEFAULT_CODEX_CONFIG),
+  candidateEffort: "high",
+  budgetMinutes: 30,
+  workloads: [
+    { ...conditions, pairId: "p1", repository: "alpha", revision: "a1" },
+    { ...conditions, pairId: "p2", repository: "beta", revision: "b1" },
+  ],
+  heldOutRepositories: ["beta"],
+});
+console.log(JSON.stringify(schedule, null, 2));
+JS
+```
+
+Use one stable ID per repository across all revisions and a unique pair ID per
+repeat. Pin the source, scope and runtime. Save the randomized schedule privately
+before the pilot. Reuse it for retries. Freeze the review deadline, recall and
+precision tolerances, and decision rule before opening final results.
+
+For each scheduled row, use its `model` and `reasoningEffort` as the SDK model
+and `model_reasoning_effort` overrides. Pass `maxTimeMinutes: row.budgetMinutes`
+to both SDK runs. Restore the same cache state for both arms. Verify effective
+settings, concurrency and arrival rate for every attempt.
+Retain failures, retries and deviations. A planned setting cannot establish what
+ran. Keep arm labels hidden during review. Compare delivery, total spend and
+elapsed time by repository, with high and critical cases reported separately.
+Stop on a new critical miss or an incorrect merge. This example supplies no
+evidence about recall.
+
 ## Focused investigator exercise
 
 Materialize the application source in a fresh directory from the repository root:
@@ -266,6 +313,31 @@ directly. If coverage becomes `partial` or `unavailable`, `usage.coverage` and
 `usage.missingThreadCount` describe the gap. `usage.knownUsage` holds the measured
 subtotal or `null`. The summary leaves affected totals unknown. Cached input is
 a subset of input tokens, and no dollar cost is inferred.
+
+## Check observed settings against a trial plan
+
+For a trial that expects the same CLI version, model and effort across workers,
+use [checkRuntime](runtime-check.mts) offline. Pass a row from the planner’s
+`pilot` or `final` list and the corresponding run records in attempt order,
+including failures and retries. The checker reads the planned CLI version,
+model and effort from the row and the observed settings from each record’s
+`sessions`. Try this minimal example from this directory with Node 22:
+
+```sh
+node --experimental-strip-types --input-type=module <<'JS'
+import { checkRuntime } from "./runtime-check.mts";
+const plan = { runtimeVersion: "1", model: "example", reasoningEffort: "high" };
+const turns = [{ model: "example", reasoningEffort: "medium" }];
+const sessions = [{ delegated: false, cliVersion: "1", turns }];
+console.log(JSON.stringify(checkRuntime(plan, [{ sessions }, {}])));
+JS
+```
+
+The first attempt reports an effort difference. The second lacks a main
+session. Review differences and missing evidence separately before comparing
+arms. Keep every attempt in cost and recall totals. An empty diagnostic only
+covers observed sessions. It cannot rule out missing workers, verify provider
+behavior or establish that the workload and cache conditions matched.
 
 ## Interpretation and checks
 
