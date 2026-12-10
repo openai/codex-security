@@ -912,14 +912,11 @@ export async function gitHistoryIdentity(
       );
       // Lossy decoding can make distinct checkouts appear identical.
       if (!isUtf8(stdout)) return null;
-      const value = stdout
-        .toString()
-        .replace(
-          process.platform === "win32" && args[0] !== "remote"
-            ? /\r?\n$/u
-            : /\n$/u,
-          "",
-        );
+      const newline =
+        process.platform === "win32" && args[0] !== "remote"
+          ? /\r?\n$/u
+          : /\n$/u;
+      const value = stdout.toString().replace(newline, "");
       return value || (allowEmpty ? "" : null);
     } catch {
       throwIfAborted(signal);
