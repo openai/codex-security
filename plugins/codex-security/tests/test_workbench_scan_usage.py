@@ -703,27 +703,34 @@ def test_snapshot_reset_during_native_turn_starts_a_new_baseline(
 
 
 @pytest.mark.parametrize("snapshot_first", [False, True])
-def test_reset_uses_response_writes_when_the_thread_omits_them(measure, snapshot_first):
+@pytest.mark.parametrize(
+    ("reads", "thread_reads", "thread_writes", "resume"),
+    [(0, 0, None, False), (5, 5, None, True), (5, None, 5, True), (5, None, None, True)],
+)
+def test_reset_fills_missing_cache_counts_from_response(
+    measure, snapshot_first, reads, thread_reads, thread_writes, resume
+):
     receipt = _response_event(
         START, "scan-parent", "r2", 30, 3, turn_id="first", turn_usage=(90, 9)
     )
     receipt["payload"].update(
-        usage=_tokens(30, 3, writes=5),
-        turn_token_usage=_tokens(90, 9, writes=5),
-        thread_token_usage=_tokens(30, 3, writes=None),
+        usage=_tokens(30, 3, cached_input_tokens=reads, writes=5),
+        turn_token_usage=_tokens(90, 9, cached_input_tokens=reads, writes=5),
+        thread_token_usage=_tokens(30, 3, cached_input_tokens=thread_reads, writes=thread_writes),
     )
-    snapshot = _token_event(START, 30, 3, writes=5)
+    snapshot = _token_event(START, 30, 3, cached_input_tokens=reads, writes=5)
     usage = measure(
         _task(START, "task_started", "first"),
         _response_event(START, "scan-parent", "r1", 60, 6, turn_id="first"),
         _token_event(START, 60, 6),
+        *([_task(START, "task_started", "first")] if resume else []),
         *([snapshot, receipt] if snapshot_first else [receipt, snapshot]),
         _task(START, "task_complete", "first"),
         _task(START, "task_started", "second"),
-        _token_event(START, 40, 4, writes=5),
+        _token_event(START, 40, 4, cached_input_tokens=reads, writes=5),
         _task(START, "task_complete", "second"),
     )
-    assert usage.tokens == _counts(100, 0, 10, cache_write_input_tokens=5)
+    assert usage.tokens == _counts(100, reads, 10, cache_write_input_tokens=5)
     assert not usage.warnings
 
 

@@ -1193,16 +1193,20 @@ def _read_rollout_usage(
                     and thread_usage is not None
                     and thread_usage["totalTokens"] < last_thread_usage["totalTokens"]
                 ):
-                    # A response covering the whole reset period can supply
-                    # writes omitted from the cumulative thread count.
+                    # When the response covers the reset period, fill only
+                    # omitted counters. An explicit zero is authoritative.
                     if (
-                        thread_usage.get("cacheWriteInputTokensReported") is False
-                        and usage.get("cacheWriteInputTokensReported") is not False
-                        and thread_usage["inputTokens"] == usage["inputTokens"]
+                        thread_usage["inputTokens"] == usage["inputTokens"]
                         and thread_usage["outputTokens"] == usage["outputTokens"]
                     ):
-                        thread_usage["cacheWriteInputTokens"] = usage["cacheWriteInputTokens"]
-                        thread_usage.pop("cacheWriteInputTokensReported")
+                        if "cached_input_tokens" not in payload["thread_token_usage"]:
+                            thread_usage["cachedInputTokens"] = usage["cachedInputTokens"]
+                        if (
+                            thread_usage.get("cacheWriteInputTokensReported") is False
+                            and usage.get("cacheWriteInputTokensReported") is not False
+                        ):
+                            thread_usage["cacheWriteInputTokens"] = usage["cacheWriteInputTokens"]
+                            thread_usage.pop("cacheWriteInputTokensReported")
                     # Reset the comparison counters while billing each response below.
                     previous = thread_usage
                     previous_cache_writes_reported = previous.get(
