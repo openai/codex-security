@@ -7728,6 +7728,7 @@ export async function main(
         };
         const snapshots = patchSnapshots(dependencies, options.createPr);
         try {
+          const { dependencies } = snapshots;
           if (options.host)
             throw new CodexSecurityError("Use patch --host alone.");
           if (options.resumePr !== undefined) {
@@ -7795,19 +7796,13 @@ export async function main(
             const patchBase =
               publication?.worktree ??
               (options.assessPatchRisk
-                ? await snapshotPatchTree(
-                    selected.repository,
-                    snapshots.dependencies,
-                  )
-                : await snapshotPatchState(
-                    selected.repository,
-                    snapshots.dependencies,
-                  ));
+                ? await snapshotPatchTree(selected.repository, dependencies)
+                : await snapshotPatchState(selected.repository, dependencies));
             const patches = await runFindingPatches(
               selected,
               options,
               errorOutput,
-              snapshots.dependencies,
+              dependencies,
               {
                 auth: options.auth,
                 externalSandbox: options.externalSandbox,
@@ -7820,7 +7815,7 @@ export async function main(
             const files = await changedPatchFiles(
               selected.repository,
               patchBase,
-              snapshots.dependencies,
+              dependencies,
               publication !== undefined,
             );
             patchResult = {
@@ -7856,7 +7851,7 @@ export async function main(
                     auth: options.auth,
                   },
                   errorOutput,
-                  snapshots.dependencies,
+                  dependencies,
                 );
               }
             }
@@ -7910,11 +7905,11 @@ export async function main(
               : withoutLinearCredentials(dependencies.environment);
           const patchGitBase =
             options.assessPatchRisk || options.createPr
-              ? await snapshotPatchTree(repository, snapshots.dependencies)
+              ? await snapshotPatchTree(repository, dependencies)
               : undefined;
           const patchBase =
             patchGitBase ??
-            (await snapshotPatchState(repository, snapshots.dependencies));
+            (await snapshotPatchState(repository, dependencies));
           if (options.createPr) {
             await requireCleanPatchPullRequestBase(
               repository,
@@ -7942,7 +7937,7 @@ export async function main(
           const files = await changedPatchFiles(
             repository,
             patchBase,
-            snapshots.dependencies,
+            dependencies,
           );
           patchResult = {
             repository,
@@ -7974,7 +7969,7 @@ export async function main(
                   auth: options.auth,
                 },
                 errorOutput,
-                snapshots.dependencies,
+                dependencies,
               )
             : undefined;
           let pullRequest: { branch: string; url: string } | undefined;
@@ -10653,53 +10648,44 @@ async function assessPatchRisk(
 // A private index still writes staged blobs into the checkout by default.
 // Keep local snapshots readable through assessment, then discard them together.
 function patchSnapshots(dependencies: CliDependencies, publish = false) {
+  const local = { ...dependencies };
   let directory: string | undefined;
   let alternates: string | undefined;
-  const run: CliDependencies["runRepositoryCommand"] = async (
-    command,
-    args,
-    repository,
-    options,
-  ) => {
-    if (
-      command === "git" &&
-      !directory &&
-      options?.environment?.["GIT_INDEX_FILE"]
-    ) {
-      const objects = await dependencies.runRepositoryCommand(
-        "git",
-        ["rev-parse", "--path-format=absolute", "--git-path", "objects"],
-        repository,
-      );
-      const inherited =
-        dependencies.environment["GIT_ALTERNATE_OBJECT_DIRECTORIES"];
-      alternates = [JSON.stringify(objects), inherited]
-        .filter(Boolean)
-        .join(delimiter);
-      directory = await mkdtemp(
-        join(await realpath(tmpdir()), "codex-security-patch-objects-"),
-      );
-    }
-    return dependencies.runRepositoryCommand(
-      command,
-      args,
-      repository,
-      command === "git" && directory
-        ? {
-            ...options,
-            environment: {
-              ...options?.environment,
-              GIT_OBJECT_DIRECTORY: directory,
-              GIT_ALTERNATE_OBJECT_DIRECTORIES: alternates,
-            },
-          }
-        : options,
-    );
-  };
+  if (!publish) {
+    local.runRepositoryCommand = async (command, args, repository, options) => {
+      const run = dependencies.runRepositoryCommand;
+      if (command !== "git") return run(command, args, repository, options);
+      // Non-Git directories skip the private index and never need a store.
+      if (!directory && options?.environment?.["GIT_INDEX_FILE"]) {
+        const objects = await run(
+          "git",
+          ["rev-parse", "--path-format=absolute", "--git-path", "objects"],
+          repository,
+        );
+        alternates = [
+          JSON.stringify(objects),
+          dependencies.environment["GIT_ALTERNATE_OBJECT_DIRECTORIES"],
+        ]
+          .filter(Boolean)
+          .join(delimiter);
+        directory = await mkdtemp(
+          join(await realpath(tmpdir()), "codex-security-patch-objects-"),
+        );
+      }
+      if (directory)
+        options = {
+          ...options,
+          environment: {
+            ...options?.environment,
+            GIT_OBJECT_DIRECTORY: directory,
+            GIT_ALTERNATE_OBJECT_DIRECTORIES: alternates,
+          },
+        };
+      return run(command, args, repository, options);
+    };
+  }
   return {
-    dependencies: publish
-      ? dependencies
-      : { ...dependencies, runRepositoryCommand: run },
+    dependencies: local,
     async close() {
       if (directory) await rm(directory, { recursive: true, force: true });
     },
