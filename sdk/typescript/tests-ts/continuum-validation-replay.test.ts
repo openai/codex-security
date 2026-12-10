@@ -97,6 +97,45 @@ function scoringFixture() {
   };
 }
 
+test.each(["missing", "invalid"])(
+  "uses artifact times when validation and score summaries have %s timestamps",
+  async (time) => {
+    const { fake, proof, score } = scoringFixture();
+    const olderProof = structuredClone(proof);
+    olderProof.artifactId = "earlier-validation";
+    olderProof.createdAt = "2026-11-06T15:39:00Z";
+    olderProof.body.validationEvidence.perFindingResults[0].exploitable =
+      "NOT_EXPLOITABLE";
+    addArtifact(fake, olderProof);
+    addArtifact(fake, {
+      ...score,
+      artifactId: "earlier-score",
+      createdAt: "2026-11-06T15:41:00Z",
+    });
+    const lists = fake.artifactLists;
+    for (const items of [
+      lists.VALIDATION_EVIDENCE.items,
+      lists.EVIDENCE.items,
+    ]) {
+      for (const item of items) {
+        if (time === "missing") delete item.createdAt;
+        else item.createdAt = "invalid";
+      }
+    }
+    for (let i = 0; i < 2; i++) {
+      lists.VALIDATION_EVIDENCE.items.reverse();
+      lists.EVIDENCE.items.reverse();
+      const result = await validate(fake);
+      expect(result.disposition).toBe("reportable");
+      expect(result.record).toMatchObject({
+        validationArtifactId: proofId,
+        scoringArtifactId: scoreId,
+        verdict: "EXPLOITABLE",
+      });
+    }
+  },
+);
+
 test.each(["member", "failed issue", "sibling"])(
   "tied member and %s validations are independent of list order",
   async (competitor) => {
