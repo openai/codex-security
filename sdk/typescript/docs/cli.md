@@ -1670,17 +1670,22 @@ separately when a scan has a budget.
 Automatic history matching gets at most one extra call with a limit; if more
 work is needed, the scan is preserved and you can run `scans match --all`.
 
-A scan with a cost limit requires complete token usage for its recorded scan,
-worker, and custom validation sessions before the SDK returns a completed result.
+The SDK normally needs complete token usage for the scan, worker, and
+custom validation sessions to verify a cost limit. Missing or unreadable
+usage fails verification, with one exception for Deep Scan.
 The workbench reads compressed `.jsonl.zst` sessions with `compression.zstd`
 (Python 3.14+) or `backports.zstd` when available. Otherwise it uses the
 Node.js decoder bundled with the plugin.
-Missing or unreadable usage fails budget verification. Without a limit, usage
-reporting remains best effort.
+Without a limit, usage reporting remains best effort.
 
-When Deep discovery has finished at a cost stop and usage is verified, the scan returns a sealed
-report and retains unvalidated candidates as follow-up work. The saved report and
-the manifest's `scan.scope.limitations` record that validation was deferred.
+If Deep Scan completes discovery and the measured cost already exceeds the
+limit, it can return a sealed report even with missing worker usage. When
+usage is incomplete, the SDK returns `cost: null` and warns that the estimate
+is partial.
+
+A report sealed at the cost limit retains unvalidated candidates as
+follow-up work. The saved report and the manifest's `scan.scope.limitations`
+record that validation was deferred.
 Reaching a configured limit with a valid finalized report returns `0` by default,
 or `1` if findings meet a configured failure threshold.
 
@@ -1866,6 +1871,11 @@ Use the original CSV, output directory, and options:
 codex-security bulk-scan repositories.csv \
   --output-dir /path/outside/repositories/results --recover
 ```
+
+Run one supervisor per campaign. After a crash, the CLI can still report
+that a supervisor is running for up to 30 seconds after its last heartbeat.
+Confirm the previous supervisor has stopped, then wait 30 seconds before
+retrying the same command.
 
 With `--max-total-cost`, the command shows the pending repository count and the
 budget per attempt, including retries. Each invocation divides its own budget.
