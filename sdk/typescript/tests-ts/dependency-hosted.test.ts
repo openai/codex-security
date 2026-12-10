@@ -716,22 +716,13 @@ test("profiler receipts preserve page coverage and convert root-first frames onc
   expect(evidence.result.structuredContent.query.selectors.query).toEqual(
     graph.metadata.scope.query,
   );
+  const use = {
+    ...handler,
+    verdict: "unknown",
+    receiptSelections: selectFrames(sample.receiptId),
+  };
   await run(["record-assessments"], {
-    items: [
-      {
-        id: "sample",
-        observationId: sample.id,
-        disposition: {
-          scope: "1.1",
-          kind: "unresolved",
-          reason: "No version was recorded.",
-          locations: [],
-          evidence: [],
-          observations: [],
-          receiptSelections: selectFrames(sample.receiptId),
-        },
-      },
-    ],
+    items: [{ id: "sample", observationId: sample.id, use }],
   });
   const { report } = await run(["draft"]);
   const receipts = report.vulnerabilities[0].analyses[0].evidence.receipts;
