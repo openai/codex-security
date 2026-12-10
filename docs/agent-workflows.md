@@ -105,9 +105,14 @@ scan directory root. The default is `scans/` under `CODEX_SECURITY_STATE_DIR`,
 which defaults to `$CODEX_HOME/state/plugins/codex-security`. Relative overrides
 resolve from the plugin directory. Existing scans keep their saved paths.
 
-A report with zero findings may still list exclusions or unresolved questions.
-Static triage explains what the source supports, and inconclusive fix
-verification identifies the missing evidence.
+For consistent storage across processes, use a stable absolute path outside
+the scan target. On Linux, avoid `/proc/self/cwd` and symlinks through it.
+The MCP server and workbench can have different working directories, so the
+same setting can point to different locations.
+
+A report with zero findings can still list exclusions or unresolved questions.
+Static triage reports what the source supports. An inconclusive fix verification
+identifies what evidence would resolve the question.
 
 For automation, scan exit codes distinguish these outcomes:
 

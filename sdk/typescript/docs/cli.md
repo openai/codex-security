@@ -117,11 +117,17 @@ codex-security patch OCCURRENCE_ID --auth chatgpt
 codex-security verify-fix OCCURRENCE_ID --auth api-key
 ```
 
-`--auth chatgpt` ignores environment API keys. `--auth api-key` requires a key.
+With the OpenAI provider, `--auth chatgpt` ignores environment API keys.
+`--auth api-key` requires a key.
 The default is `auto`. Scans, validation, patching, and fix verification share
 the stored login. Patch follow-up assessments and `scan --patch` retain the
 chosen authentication. Environment keys do not replace the saved login.
 The SDK uses `auth` on `run()`, `validate()`, and `preflight()`.
+
+The `openrouter` and `fireworks` presets use their provider API key even
+with `--auth chatgpt`. This also applies when you override the preset's
+endpoint or `env_key`. Requests use the account associated with that key.
+To use your ChatGPT sign-in, select the OpenAI provider instead.
 
 For a scan using a custom native provider, `auto` and `api-key` use the
 environment variable declared by `model_providers.<id>.env_key`, including
@@ -132,9 +138,10 @@ honor that combination.
 
 Stored OpenAI credentials live in
 `$CODEX_SECURITY_STATE_DIR/codex-home`, or
-`$CODEX_HOME/state/plugins/codex-security/codex-home`. Keep this private home
-outside the target and every enclosing Git worktree. It also serves providers
-with `requires_openai_auth = true`.
+`$CODEX_HOME/state/plugins/codex-security/codex-home`. Keep the state and
+output directories outside the target and every enclosing Git worktree,
+including when scanning a nested repository. This private home also serves
+providers with `requires_openai_auth = true`.
 
 If you manually hard-linked the two homes’ `auth.json` files, keep both homes
 accessible when running `codex-security logout`. When the CLI verifies the
@@ -354,6 +361,8 @@ adapter on `127.0.0.1`. It exposes the collaboration and Codex Security MCP
 tools as functions and replays plaintext subagent messages with their sender
 and recipient. The adapter sets `features.incremental_tools=false` so each
 request includes the current tool catalog, including when a worker resumes.
+Read-only comparisons also use this adapter when your Codex configuration
+selects the direct xAI HTTP provider.
 xAI's search tool fetches live content. The adapter omits it
 when Codex requests cached-only access. [xAI Responses API](https://docs.x.ai/developers/rest-api-reference/inference/responses)
 
@@ -587,14 +596,17 @@ codex-security policy . --path services/api --headless \
 | `previous-SECURITY.md` | Original policy used for the diff.              |
 | `policy-draft.json`    | Target, hashes, stage status, and review notes. |
 
-Keep supporting documents private until reviewed for disclosure. If governing
-policies change during generation, the documents remain for inspection but no
-completed-draft manifest is written. A preview failure reports saved paths.
+Keep supporting documents private until reviewed for disclosure. If a policy
+used for guidance changes during generation, including a nested or reporting
+policy, the documents remain for inspection but no completed-draft manifest
+is written. A preview failure reports saved paths.
 
 `--max-cost` applies to the whole generation. Progress goes to stderr;
 `--json` includes status and estimated cost. `--full-output` reports failures
 with `ok: false`. If a stage cannot inspect required evidence, generation stops
-and keeps completed documents. Fix the problem and retry in a new directory.
+and keeps completed documents. If the final stage produces a partial draft,
+check the `blocked` status and review notes in `policy-draft.json` for the
+reason. Fix the problem and retry in a new directory.
 
 ### Source access and restrictions
 
@@ -692,6 +704,11 @@ storage location without creating a scan directory. Deep dry runs report on
 stderr that the [worker sandbox](https://github.com/openai/codex-security/blob/main/docs/project-configuration.md#deep-scan-sandbox-qualification)
 is untested because no workers start.
 
+With or without a project file, `scan --dry-run --json` shows the selected
+`failOnSeverity`, `scanPromptFile`, `validationPromptFile`, and `postScanPromptFile`
+when set. It reports `cyberAccessProgram` only for an explicit choice. Dry runs
+do not check program availability or discover an automatic selection.
+
 Pass boolean scan options as bare flags or use lowercase `=true` or `=false`.
 
 When a cost limit is configured, `scan --dry-run` shows the resolved
@@ -707,6 +724,8 @@ scans committed changes from `REF` to `--head` (default: `HEAD`), and
 (default: `HEAD`). The two change selectors require Git. All three scope selectors
 are mutually exclusive.
 
+Working-tree scans read the files on disk. If a staged file has further
+unstaged edits or is missing from disk, the scan may miss the staged version.
 Working-tree snapshots include untracked nested Git repositories. Initialized
 submodules must be clean and at the commit recorded by the parent.
 
@@ -822,6 +841,8 @@ the next page when more tokens are available. `--token-count` returns the
 estimated size instead. A failed full-output JSON or JSONL response always
 retains its error code and message. If the failure carries result data,
 `--token-count` reports its size in `meta.tokenCount`.
+For invalid `scan` arguments, stderr still explains the error in full even
+when you request only a token count or a short excerpt.
 
 Always check the exit code before using scan results in automation. If the
 target changes during a scan, the command exits with code 2 because the results
@@ -1086,13 +1107,17 @@ to request JSON output. Existing scripts using `--csv FILE` or `--json FILE`
 can continue to select the input that way. The input must be a
 regular file with no symlinks or directory junctions in its path.
 
-Each import creates a completed scan in local history, retains the input under
-`artifacts/import/`, and preserves each occurrence, including duplicates.
-Original identifiers live in `extensions.import`; referenced writeup paths are
-metadata only. Completion means import finished; no security analysis occurred.
-Import needs no model calls or authentication. `--dry-run` validates without
-saving; `--output-dir` and `--archive-existing` control output. `scans rerun`
-reimports the retained input.
+Input rows may share a finding ID. Each occurrence ID (`occurrence_id` in CSV,
+`occurrenceId` in JSON) must be unique within the file.
+
+Import creates a completed scan in local history and retains the file under
+`artifacts/import/`. Each saved row gets its own finding and occurrence IDs.
+The original IDs remain in `extensions.import`. Referenced writeup paths are
+metadata only.
+
+Import runs no security analysis and needs no model calls or authentication.
+`--dry-run` validates without saving. `--output-dir` and `--archive-existing`
+control output. `scans rerun` reimports the retained input.
 
 For vendor exports, use [local vendor import](#import-vendor-findings-locally)
 instead. That flow retains unassessed source evidence without creating a scan.
@@ -1167,6 +1192,10 @@ codex-security scan-components . \
   --components-file /path/outside/project/plan/components.json \
   --output-dir /path/outside/project/results
 ```
+
+Automatic planning and finding matching use the scan's provider and proxy
+settings. With an OpenAI API key, they check the dedicated Codex Security
+home for workspace policy, including on the first run.
 
 `--plan-only` with `--component` or `--components-file` validates local paths
 without signing in. The CLI prints a command to scan the saved plan into a fresh
@@ -1248,9 +1277,12 @@ console.log(
 );
 ```
 
-Each group retains its sources and the highest severity. Uncertain pairs
-stay separate. The SDK returns results in memory and leaves the original
-files unchanged. If matching fails, retry with the original document.
+Each group retains its sources in input order. The first finding with the
+highest severity represents the group, even when later comparisons join
+earlier groups. The SDK rejects missing finding IDs and unknown severity
+levels before requesting comparisons. Uncertain pairs stay separate. The SDK
+returns results in memory and leaves the original files unchanged. If matching
+fails, retry with the original document.
 A retry repeats matching calls and can incur additional charges.
 
 ### Choose a severity rubric
@@ -1318,9 +1350,10 @@ findings. Each group keeps its first description, all reported locations, and
 the original observations. Later batches receive the titles and primary
 locations of retained findings so workers can investigate other reachable paths.
 `--stop-after-no-new` counts consecutive
-completed scans that added no findings. `--max-discovery-runs` caps the total
-number started, including failures. `--max-time` stops discovery and returns
-the findings from completed scans.
+completed scans that added no findings. `--max-discovery-runs` includes failed
+runs. On resume, a scan capped at three can start a fourth run to replace
+one interrupted by coordinator shutdown.
+`--max-time` stops discovery and returns the findings from completed scans.
 
 For TypeScript, see the [SDK Deep Scan example](sdk.md#configure-deep-scans).
 
@@ -1451,7 +1484,8 @@ codex-security patch "Security issue" --model gateway-model \
 Set the provider's key environment variable before running. Patching and
 verification preserve unspecified provider settings from Codex configuration.
 With `auto` or `api-key`, the provider's `env_key` takes precedence over OpenAI
-account authentication. Explicit `--auth chatgpt` selects stored account auth,
+account authentication. For custom providers other than the `openrouter` and
+`fireworks` presets, explicit `--auth chatgpt` selects stored account auth,
 omits the provider key, and clears any configured experimental bearer token for
 that command. Model, effort, and provider choices carry into patch-risk assessment.
 
@@ -1625,7 +1659,9 @@ by the runtime.
 Completed scan history also saves rollout observations under `usage`, alongside
 any `cost` estimate. `byRole` separates parent tokens from combined worker tokens.
 `window` bounds the counted events, `observedAt` records collection time, and
-`tokensUpdatedAt` records the newest token receipt. Partial coverage means some
+`tokensUpdatedAt` records the newest token receipt. When a later coverage check
+retains an earlier token subtotal, `tokensObservedAt` records when the collector
+observed that subtotal. Partial coverage means some
 work could not be measured, including in-flight turns or missing earlier attempts.
 The parent can continue after report completion, so final CLI tokens can exceed
 the saved measurement window. When a workflow reuses a completed scan, its
@@ -1910,9 +1946,10 @@ failed or interrupted attempt:
 When a scan reports deferred review work, its `results.jsonl` receipt includes
 `deferredCount`, the number of review items left unfinished. A completed scan
 can have a positive count. Zero means no items were deferred. Progress on
-stderr shows positive counts. When reusing a completed scan whose receipt
-lacks a count, the CLI checks the validated report for one and leaves the
-receipt unchanged. If neither records a count, the number is unknown.
+stderr shows positive counts. When reusing a completed scan, the CLI uses
+the count from the validated report and falls back to the receipt if the
+report omits it. The receipt stays unchanged. If neither records a count,
+the number is unknown.
 
 Keep `manifest.json` and `results.jsonl` together. If only the results remain,
 restore the original manifest before rerunning, or choose a new `--output-dir`.
@@ -1920,7 +1957,12 @@ Both files must be regular files. Keep the results free of other hard links
 so appends and interrupted-line repairs stay local to the campaign.
 
 Each nonempty committed line in `results.jsonl` must be valid JSON with a string
-task ID from the manifest and a positive safe integer attempt number. For an invalid line,
+task ID from the manifest and a positive safe integer attempt number. Recovery
+ignores an older attempt-zero budget denial after a pre-scan failure. The CLI
+checks a saved report's revision, coverage mode and paths against the campaign
+and reapplies the severity threshold to its findings before skipping a completed
+row. New receipts also record the scan ID and resolved path targets. A mismatch
+preserves the existing output and starts a fresh attempt. For an invalid line,
 the command reports its line number and preserves the ledger. Restore a complete
 ledger backup that includes every committed attempt, or start a separate campaign
 in a new `--output-dir`. If a repository exhausts its attempt numbers, starting
@@ -2378,6 +2420,13 @@ successful issue IDs separately from sealed artifacts. The CLI and the plugin's
 finding-tracking workflow share these records when using the same Codex Security
 state directory. Accepted writes remain recorded even if a later issue read fails.
 
+When the connected app provides an issue key only through the publication
+handoff, the CLI warns you to verify the key in Linear. The publisher keeps
+these keys in local history so a retry with `--skip-existing` can avoid
+creating duplicate issues. The warning also appears in partial receipts
+and when the CLI skips one of those keys on a later attempt. Older history
+does not distinguish handoff-only keys.
+
 By default, publishing the same scan again creates new issues. With
 `--skip-existing`, the CLI skips occurrences with a recorded success for the
 same team and project. This includes issues the plugin created or reused.
@@ -2469,13 +2518,15 @@ older checkpoint without it, triggers a fresh classification.
 Default-rubric assessments record `source: "rubric"` and a content hash. Former
 inherited assessments without a rubric hash are reclassified on the next run.
 Changing the bundled policy or switching between default and custom policies
-also invalidates matching checkpoints. Older results remain readable; publication
+also invalidates matching checkpoints. Older results remain readable. Publication
 does not silently run a model.
 
 Use `--reprocess` to replace assessments, including when only the model or effort
-changes. A successful run also writes `severity-classification.json`, but
-publication reads the database. Original findings and sealed artifacts remain
-unchanged.
+changes. If classifications overlap for the same scan, the last one to begin
+checkpointing owns the selection. An earlier review gets an error if it tries
+to save further votes or replace the JSON export. A successful run writes
+`severity-classification.json`. Publication reads the database. Original findings
+and sealed artifacts remain unchanged.
 
 Repeat `--finding-id ID` for a subset from the selected scan. Dedupe returns
 `scanRepresentativeFindingIds` for this selection, in the same order as its
@@ -2695,11 +2746,10 @@ the original custom prompt files for reruns. Structured history and log output
 and command selection defaults are unchanged.
 
 With `scans rerun` and `scans resume`, use `--json --filter-output findings`
-or `--json --filter-output=findings` to print only the findings. If the scan
-fails, the filter applies to retained `data`. Selecting an unavailable field
-can return `null` or omit `data`.
+or `--json --filter-output=findings` to print only the findings.
 
-Without an ID, rerun selects the latest completed scan in the current worktree.
+Run `codex-security scans rerun` with no ID to select the latest completed scan
+in the current worktree. Omit the word `latest` for this command.
 If only a related checkout has a completed scan, rerun shows its ID, path, and
 revision. Pass that ID to run the saved recipe using the files currently at its
 saved checkout and context paths. Reruns do not reload project files.
@@ -2907,6 +2957,8 @@ scan.
 When a scan records deferred review items, JSON, CSV, and ServiceNow AVIT
 exports print the count to stderr. The exported data stays unchanged.
 SARIF includes deferred review warnings in the report.
+For older results, select the saved scan by ID so the exporter can use the
+review stored in local history. A copied results directory may lack the count.
 
 JSON preserves the saved findings. CSV marks them open, omits local triage state,
 and retains distinct occurrence IDs. It escapes spreadsheet-formula prefixes and
@@ -3053,10 +3105,14 @@ or the [Bedrock workflow](https://github.com/openai/codex-security/blob/main/exa
 ### Local pre-commit checks
 
 The generated hook runs a `--working-tree` scan and blocks the commit on scan
-failure or findings at or above its threshold (`high` by default). It scans
-staged, unstaged, and untracked changes using the checkout's normal index, so it
-can include changes outside a partial commit and miss content staged only in a
-separate index.
+failure or findings at or above its threshold (`high` by default). Before the
+scan, the hook checks for unstaged changes to a staged path, including a missing
+file or an untracked replacement for a staged deletion. If Git reports such a
+change, stage or stash the remaining edits to that path and retry. Unstaged
+changes to other paths can still be scanned.
+
+The hook uses the checkout's normal index, so it can include changes outside
+a partial commit and miss content staged only in a separate index.
 Use required CI for enforcement because local hooks are optional.
 
 Install the CLI outside the target repository and run that copy directly. `npx`
@@ -3076,7 +3132,8 @@ codex-security install-hook /path/to/repository
 
 To migrate an existing generated hook, verify it is a regular file used only by
 this repository and contains only the generated commands. Rerun `install-hook`
-with the desired `--fail-on-severity` level to change the threshold. The installer
+with the desired `--fail-on-severity` level to enable the staged-path check
+or change the threshold. The installer
 recognizes the legacy `npx` hook and earlier generated templates with matching
 absolute Node and CLI paths. It refuses to replace a hand-edited hook.
 On POSIX, reinstalling a recognized hook restores its owner execute bit if Git
@@ -3269,7 +3326,14 @@ codex-security verify-fix finding.md --verification-mode static
 `--assess-patch-risk` runs an advisory assessment after patching. Human-readable
 output prints its report; saved-finding JSON includes `patchRisk.report`.
 With `--create-pr`, the draft description includes the concise Markdown summary.
+The CLI checks the returned JSON against the plugin's assessment schema and
+recommendation rules before displaying the report or creating a draft. If the
+assessment is missing or invalid, the command exits with code 2 and leaves
+the local edits available for review.
 The assessment does not change the patch or merge state.
+If a saved finding reports no change after editing files, or reports a verified
+patch without naming any files, the command exits with code 2 before assessment
+or publication. Inspect the local edits before retrying.
 
 Patching first checks that its sandbox can start. Failure reports
 `SANDBOX_UNAVAILABLE`; no file changes from the task reports `NO_PATCH_APPLIED`.
@@ -3381,7 +3445,7 @@ Codex Security CSV or JSON export.
 Use `--llms` for the command manifest, `--llms-full` for argument details, and
 `scan --schema --format json` for the scan schema. Both the manifests and shell
 completion include `scan import` alongside `scan [repository]`. Generate a
-completion script with `completions bash|fish|nushell|zsh`; add `--json` to return
+completion script with `completions bash|fish|nushell|zsh`. Add `--json` to return
 it as a JSON string. When an omitted command or subcommand displays help, `--json`
 returns the menu text, or puts it in `data` with `--full-output`.
 

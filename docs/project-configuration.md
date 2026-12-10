@@ -450,6 +450,8 @@ require standard mode. Worker and run counts must be within their allowed
 ranges. Zero subagents is valid, and discovery time cannot exceed 96 hours.
 `stop_after_no_new` counts consecutive discovery runs without new findings and
 resets when new findings appear.
+`max_discovery_runs` includes failures. On resume, runs interrupted by
+coordinator shutdown no longer count toward the limit.
 
 `scan.max_time_minutes` accepts positive fractional minutes: an optional advisory
 allowance in Standard, or the enforced discovery limit in Deep (default and

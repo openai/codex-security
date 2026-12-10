@@ -236,7 +236,8 @@ function requireIdentity(
     throw new CodexSecurityError(`${field} must contain valid Unicode.`);
 }
 
-function validateFindingIds(current: ExternalFindings) {
+function validateLocalFindings(current: ExternalFindings, selected: string) {
+  const formats = new Set([current.report?.["format"]]);
   const identities = new Set<string>();
   for (const finding of current.findings) {
     requireIdentity(finding.source_finding_id, "Source finding id");
@@ -254,7 +255,13 @@ function validateFindingIds(current: ExternalFindings) {
       throw new CodexSecurityError(
         "Imported evidence requires a title and severity.",
       );
+    formats.add(finding.evidence.source_data?.["format"]);
   }
+  for (const { provider, name, format } of localOnlyReaders)
+    if (selected !== provider && formats.has(format))
+      throw new CodexSecurityError(
+        `Retained ${name} evidence requires the ${provider} provider.`,
+      );
 }
 
 function checkStoredNumber(value: number): void {
@@ -807,6 +814,39 @@ async function localContext(
   };
 }
 
+function validateSourceRecords(
+  { read, findings, excluded }: ExternalFindings,
+  mode: "reader" | "custom",
+) {
+  // A reader can group traces or return a subset of the records it read.
+  const selected = findings.length + excluded.length;
+  if (
+    !Number.isSafeInteger(read) ||
+    (mode === "reader" ? read < selected : read !== selected)
+  )
+    throw new CodexSecurityError(
+      "Every source record must be accounted for by a finding or exclusion.",
+    );
+  const positions = new Set<number>();
+  for (const { position, source_finding_id, reason } of excluded) {
+    if (
+      !Number.isSafeInteger(position) ||
+      position < 1 ||
+      position > read ||
+      positions.has(position)
+    )
+      throw new CodexSecurityError(
+        "An excluded position must be unique and within the reported record count.",
+      );
+    positions.add(position);
+    if (mode === "custom") {
+      requireIdentity(reason, "Exclusion reason");
+      if (source_finding_id !== null)
+        requireIdentity(source_finding_id, "Excluded source finding id");
+    }
+  }
+}
+
 /** Prepare scanner evidence without writing state or performing a security assessment. */
 export async function prepareNormalizedLocalImport(
   input: ExternalFindings,
@@ -832,29 +872,10 @@ export async function prepareNormalizedLocalImport(
   requireIdentity(settings.provider, "Provider");
   requireIdentity(settings.sourceKey, "Source key");
   const current = snapshotNormalizedFindings(input, checkStoredNumber);
-  validateFindingIds(current);
+  validateLocalFindings(current, settings.provider);
   if (current.report !== undefined && !isRecord(current.report))
     throw new CodexSecurityError("Report metadata must be an object.");
-  if (current.read !== current.findings.length + current.excluded.length)
-    throw new CodexSecurityError(
-      "Every source record must be accounted for by a finding or exclusion.",
-    );
-  const positions = new Set<number>();
-  for (const { position, source_finding_id, reason } of current.excluded) {
-    if (
-      !Number.isSafeInteger(position) ||
-      position < 1 ||
-      position > current.read ||
-      positions.has(position)
-    )
-      throw new CodexSecurityError(
-        "An excluded position must be unique and within the reported record count.",
-      );
-    positions.add(position);
-    requireIdentity(reason, "Exclusion reason");
-    if (source_finding_id !== null)
-      requireIdentity(source_finding_id, "Excluded source finding id");
-  }
+  validateSourceRecords(current, "custom");
 
   const platform = references.find((ref) => ref.platform)?.platform;
   const urls = new Set(references.map(({ url }) => url));
@@ -956,17 +977,9 @@ export async function prepareLocalImport(
     "local",
     options.provider,
   );
-  const formats = new Set([current.report?.["format"]]);
-  for (const finding of current.findings)
-    formats.add(finding.evidence?.source_data?.["format"]);
-  for (const { provider, name, format } of localOnlyReaders)
-    if (options.provider !== provider && formats.has(format))
-      throw new CodexSecurityError(
-        `Retained ${name} evidence requires the ${provider} provider.`,
-      );
+  validateLocalFindings(current, options.provider);
   checkTrivyReportProvider(options.provider, current.report);
   let dependabotSource: string | undefined;
-  validateFindingIds(current);
   for (const finding of current.findings) {
     checkRetainedTrivyProvider(options.provider, finding, "local");
     if (options.provider !== "github") continue;
@@ -986,6 +999,7 @@ export async function prepareLocalImport(
       );
     dependabotSource = native;
   }
+  if (parsedInput === undefined) validateSourceRecords(current, "reader");
   const context = await localContext(options.repository, dependencies);
   const references = [...readerSources, ...parsedSources];
   const { provider } = options;

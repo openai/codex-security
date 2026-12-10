@@ -60,11 +60,42 @@ export function docker(...args) {
   }
 }
 
+class CleanupError extends Error {}
+
+export function remove(resource, names, execute = docker) {
+  const args =
+    resource === "container"
+      ? ["rm", "-fv", ...names]
+      : [resource, "rm", ...names];
+  try {
+    execute(...args);
+  } catch {
+    // Only cleanup commands with generated resource names reach this path.
+    throw new CleanupError(`Docker ${args.join(" ")} failed or timed out`);
+  }
+}
+
+// A container that could not be removed can also keep its volume in use.
+// Keep the original failure alongside any subsequent cleanup errors.
+export function withCleanup(action, cleanup) {
+  let failure;
+  try {
+    return action();
+  } catch (error) {
+    failure = error;
+    throw error;
+  } finally {
+    try {
+      cleanup();
+    } catch (error) {
+      if (failure)
+        throw new CleanupError(`${failure.message}\n${error.message}`);
+      throw error;
+    }
+  }
+}
+
 function inspect(id) {
-  requireThat(
-    typeof id === "string" && /^sha256:[0-9a-f]{64}$/.test(id),
-    "Expected a local image ID",
-  );
   const [image] = JSON.parse(docker("image", "inspect", id));
   requireThat(
     image.Id === id &&
@@ -83,11 +114,10 @@ function inspectContainer(id, format) {
 // Explicit create/start separates resource ownership from workload success.
 function container(options, command, action) {
   const id = docker("create", "--pull=never", ...options, ...command);
-  try {
-    return action(id);
-  } finally {
-    docker("rm", "-fv", id);
-  }
+  return withCleanup(
+    () => action(id),
+    () => remove("container", [id]),
+  );
 }
 
 function once(options, command) {
@@ -102,11 +132,31 @@ function once(options, command) {
   });
 }
 
-export function differences(expected, actual, checks) {
+export function parseProbe(raw) {
+  let actual;
+  try {
+    actual = JSON.parse(raw);
+  } catch {
+    throw new Error("Probe did not return JSON");
+  }
   requireThat(
     actual && typeof actual === "object" && !Array.isArray(actual),
     "Expected a JSON object",
   );
+  // A probe is flat. Count separators outside strings because JSON.parse
+  // silently replaces duplicate keys, including equivalent Unicode escapes.
+  let members = 0;
+  for (const [token] of raw.matchAll(/"(?:[^"\\]|\\.)*"|:/gu)) {
+    if (token === ":") members++;
+  }
+  requireThat(
+    members === Object.keys(actual).length,
+    "Expected a flat probe object with unique check names",
+  );
+  return actual;
+}
+
+export function differences(expected, actual, checks) {
   requireThat(
     Object.keys(actual).every((key) => checks.includes(key)),
     "Unexpected check",
@@ -188,12 +238,7 @@ function runDeployment(plan, run, expected, uid) {
   run.runtime = { ReadonlyRootfs, Privileged, CapAdd, CapDrop };
   run.before = observe(plan.probe, id);
   const raw = once(["--network", `container:${id}`], [plan.probe, phase]);
-  let actual;
-  try {
-    actual = JSON.parse(raw);
-  } catch {
-    throw new Error("Probe did not return JSON");
-  }
+  const actual = parseProbe(raw);
   run.failed = differences(expected, actual, plan.checks);
   run.after = observe(plan.probe, id);
   if (uid) {
@@ -217,35 +262,46 @@ function runDeployment(plan, run, expected, uid) {
   return actual;
 }
 
-function exercise(plan, result, reference, uid) {
+function exercise(plan, result, reference, uid, upgrade = false) {
   const volumes = [];
   const options = ["--network=none", ...plan.env.flatMap((e) => ["--env", e])];
   const observations = {};
-  try {
-    for (const path of plan.state) {
-      const volume = docker(
-        "volume",
-        "create",
-        `codex-security-${randomUUID()}`,
-      );
-      volumes.push(volume);
-      options.push("--mount", `type=volume,source=${volume},target=${path}`);
-    }
-    for (const phase of ["fresh", "replacement"]) {
-      observations[phase] = container(
-        options,
-        [result.id, ...plan.args],
-        (id) => {
-          const run = { phase, id };
-          result.deployments.push(run);
-          return runDeployment(plan, run, reference?.[phase], uid);
-        },
-      );
-    }
-    return observations;
-  } finally {
-    if (volumes.length) docker("volume", "rm", ...volumes);
-  }
+  return withCleanup(
+    () => {
+      for (const path of plan.state) {
+        const volume = docker(
+          "volume",
+          "create",
+          `codex-security-${randomUUID()}`,
+        );
+        volumes.push(volume);
+        options.push("--mount", `type=volume,source=${volume},target=${path}`);
+      }
+      for (const phase of ["fresh", "replacement"]) {
+        // Seed new volumes per candidate so one upgrade cannot affect the next.
+        const seed = upgrade && phase === "fresh";
+        const image = seed ? plan.source : result.id;
+        observations[phase] = container(
+          options,
+          [image, ...plan.args],
+          (id) => {
+            const run = { phase, id, image, upgrade };
+            result.deployments.push(run);
+            return runDeployment(
+              plan,
+              run,
+              reference?.[phase],
+              seed ? undefined : uid,
+            );
+          },
+        );
+      }
+      return observations;
+    },
+    () => {
+      if (volumes.length) remove("volume", volumes);
+    },
+  );
 }
 
 function checkVolumes(image, state) {
@@ -259,7 +315,7 @@ function describe({ Id, Size, Config }) {
   return { id: Id, bytes: Size, user: Config.User || "root", deployments: [] };
 }
 
-function validatePlan({ checks, candidates, args, env, state }) {
+function validatePlan({ source, probe, checks, candidates, args, env, state }) {
   const strings = (list) =>
     Array.isArray(list) && list.every((x) => typeof x === "string");
   requireThat(
@@ -275,6 +331,15 @@ function validatePlan({ checks, candidates, args, env, state }) {
       candidates.length <= 5,
     "Provide one to five candidates",
   );
+  for (const pair of candidates) {
+    requireThat(
+      pair &&
+        typeof pair === "object" &&
+        !Array.isArray(pair) &&
+        Object.keys(pair).every((key) => key === "app" || key === "dev"),
+      "Candidates accept only app and dev. Set shared runtime options on the plan.",
+    );
+  }
   requireThat(
     strings(args) && strings(env) && env.every((x) => /^[a-zA-Z_]\w*=/.test(x)),
     "Invalid runtime arguments or environment",
@@ -289,6 +354,21 @@ function validatePlan({ checks, candidates, args, env, state }) {
           !path.split("/").some((part) => part === "." || part === ".."),
       ),
     "Invalid volume path",
+  );
+  const images = candidates.flatMap(({ app, dev }) => [app, dev]);
+  for (const id of [source, probe, ...images]) {
+    requireThat(
+      typeof id === "string" && /^sha256:[0-9a-f]{64}$/.test(id),
+      "Expected a local image ID",
+    );
+  }
+}
+
+export function smallerPair(candidate, current) {
+  return (
+    !current ||
+    candidate.bytes < current.bytes ||
+    (candidate.bytes === current.bytes && candidate.devBytes < current.devBytes)
   );
 }
 
@@ -339,6 +419,7 @@ export function compare(input) {
       const dev = inspect(pair.dev);
       requireThat(app.Config.User === dev.Config.User, "Dev user differs");
       result.dev = dev.Id;
+      result.devBytes = dev.Size;
       const shell = once(
         ["--network=none", "--entrypoint=/bin/sh"],
         [
@@ -350,11 +431,16 @@ export function compare(input) {
       checkShell(shell, uid);
       result.devShell = true;
       exercise(plan, result, reference, uid);
+      if (plan.state.length && app.Id !== source.Id)
+        exercise(plan, result, reference, uid, true);
       result.savedBytes = source.Size - app.Size;
-      if (!report.selected || result.bytes < report.selected.bytes)
-        report.selected = result;
+      if (smallerPair(result, report.selected)) report.selected = result;
     } catch (error) {
       result.error = error.message;
+      if (error instanceof CleanupError) {
+        report.selected = null;
+        return report;
+      }
     }
   }
   return report;

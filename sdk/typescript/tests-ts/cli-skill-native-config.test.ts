@@ -361,6 +361,7 @@ test.each(["omitted", "explicit"] as const)(
               cli_daybreak: true,
               api_key_cyber_access_programs: true,
               api_key_model_discovery: true,
+              respect_system_proxy: false,
             },
             analytics: { enabled: false },
             otel: {
@@ -433,7 +434,7 @@ test.each(["omitted", "explicit"] as const)(
           "codex-security": { url: `${baseUrl}/mcp`, enabled: false },
         },
         cli_auth_credentials_store: "file",
-        features: { plugins: false },
+        features: { plugins: false, respect_system_proxy: true },
         analytics: { enabled: false },
         otel: { environment: "synthetic-shared", exporter: "none" },
       };
@@ -455,6 +456,7 @@ test.each(["omitted", "explicit"] as const)(
       });
       if (settings === "explicit")
         expect(baseline.daybreakFeatures).toEqual(workerRuntime["features"]);
+      else expect(baseline.daybreakFeatures.respect_system_proxy).toBe(true);
       expect(await worker("compare")).toMatchObject({
         ...baseline,
         tools: [],

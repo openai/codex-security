@@ -125,6 +125,7 @@ try {
             "cli_daybreak",
             "api_key_cyber_access_programs",
             "api_key_model_discovery",
+            "respect_system_proxy",
           ].map((key) => [key, config.features?.[key] ?? null]),
         ),
       }) + "\n",

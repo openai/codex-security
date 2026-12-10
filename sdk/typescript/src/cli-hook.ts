@@ -19,6 +19,7 @@ import { UNSUPPORTED_GIT_ENVIRONMENT } from "./targets.js";
 export async function installManagedHook(
   hook: string,
   command: string,
+  previousCommand: string,
   threshold: FailureSeverity,
 ): Promise<void> {
   const header = "#!/bin/sh\nset -eu\n";
@@ -39,10 +40,11 @@ export async function installManagedHook(
     );
   const templates = REPORTABLE_SEVERITIES.flatMap((level) => [
     header + unset + scan(command, level),
+    header + unset + scan(previousCommand, level),
     header +
       "unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE\n" +
-      scan(command, level),
-    header + scan(command, level),
+      scan(previousCommand, level),
+    header + scan(previousCommand, level),
     header + scan("npx --no-install codex-security", level),
   ]);
   const selected = await lstat(hook, { bigint: true });
