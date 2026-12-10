@@ -39,70 +39,41 @@ function declaration(source: string, name: string) {
   };
 }
 
-test("a fast branch can finish its shared child before the other branch returns", async () => {
-  const release = Promise.withResolvers<void>();
-  const calls = new Map<string, number>();
-  const result = await processTrace(
-    request,
-    async ({ path }) => {
-      calls.set(path!, (calls.get(path!) ?? 0) + 1);
-      if (path === "a") await release.promise;
-      if (path === "shared") {
-        release.resolve();
-        return finished();
-      }
-      return finished(file("shared"));
-    },
-    2,
-  );
-  assert.equal(result.complete, true);
-  assert.equal(calls.get("shared"), 1);
-  assert.deepEqual(
-    result.scopes.map(({ scope, hops }) => [scope.path, hops]),
-    [
-      ["a", 0],
-      ["b", 0],
-      ["shared", 1],
-    ],
-  );
-  assert.deepEqual(result.frontier, []);
-});
-
-test("a shorter path can reopen a hop-limited scope without rerunning the provider", async () => {
-  const release = Promise.withResolvers<void>();
-  const calls: string[] = [];
-  const result = await processTrace(
-    { ...request, max_hops: 2 },
-    async ({ path }) => {
-      calls.push(path!);
-      if (path === "a") return finished(file("middle"));
-      if (path === "middle") return finished(file("shared"));
-      if (path === "shared") {
-        // Deliver the shorter branch after the coordinator has processed this completion.
-        setImmediate(() => release.resolve());
-        return finished(file("leaf"));
-      }
-      if (path === "b") {
-        await release.promise;
-        return finished(file("shared"));
-      }
-      return finished();
-    },
-    2,
-  );
-  assert.equal(result.complete, true);
-  assert.equal(calls.filter((p) => p === "shared").length, 1);
-  assert.ok(calls.includes("leaf"));
-  assert.equal(
-    result.scopes.find(({ scope }) => scope.path === "shared")?.hops,
-    1,
-  );
-  assert.equal(
-    result.scopes.find(({ scope }) => scope.path === "leaf")?.hops,
-    2,
-  );
-  assert.deepEqual(result.frontier, []);
-});
+for (const detour of [false, true]) {
+  const route = detour ? "a shorter" : "an equal";
+  test(`a late branch reaches a completed scope by ${route} path without repeated lookups`, async () => {
+    const release = Promise.withResolvers<void>();
+    const calls: string[] = [];
+    const result = await processTrace(
+      { ...request, max_hops: 2 },
+      async ({ path }) => {
+        calls.push(path!);
+        if (path === "a") await release.promise;
+        if (path === "b" && detour) return finished(file("middle"));
+        if (path === "shared") {
+          // Let the coordinator process this completion before the late branch.
+          setImmediate(() => release.resolve());
+          return finished(file("leaf"));
+        }
+        return path === "leaf" ? finished() : finished(file("shared"));
+      },
+      2,
+    );
+    assert.equal(result.complete, true);
+    assert.deepEqual(result.frontier, []);
+    assert.equal(calls.filter((path) => path === "shared").length, 1);
+    assert.deepEqual(
+      result.scopes.map(({ scope, hops }) => [scope.path, hops]),
+      [
+        ["a", 0],
+        ["b", 0],
+        ...(detour ? [["middle", 1]] : []),
+        ["shared", 1],
+        ["leaf", 2],
+      ],
+    );
+  });
+}
 
 test("zero hops returns unresolved candidate scopes and deadline retains completed work", async () => {
   const zero = await processTrace(

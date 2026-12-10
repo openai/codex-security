@@ -61,7 +61,7 @@ export async function processTrace(
   stopped.addEventListener("abort", onStop, { once: true });
   const scopes: TraceResult["scopes"] = [];
   const scheduled = new Map<string, number>();
-  const children = new Map<number, TraceScope[]>();
+  const children: TraceScope[][] = [];
   const frontier = new Map<string, TraceScope>();
   const limits = new Set<string>();
 
@@ -90,7 +90,7 @@ export async function processTrace(
     const { scope, hops } = scopes[id];
     // Scanning a discovered file batch is part of the same search.
     const discovery = scope.kind === "search" && scope.source_terms;
-    for (const child of children.get(id) ?? [])
+    for (const child of children[id] ?? [])
       schedule(child, discovery ? hops : hops + 1);
   }
 
@@ -157,7 +157,7 @@ export async function processTrace(
       if (result.ruleExecution) node.ruleExecution = result.ruleExecution;
       if (result.textMatches?.length) node.textMatches = result.textMatches;
       if (result.omissions?.length) node.omissions = result.omissions;
-      children.set(id, result.next);
+      children[id] = result.next;
       expand(id);
     }
     signal?.throwIfAborted();
