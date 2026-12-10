@@ -132,6 +132,16 @@ describe("multiscan", () => {
     }
   });
 
+  test("rejects a linked manifest even before the first receipt", async () => {
+    const { paths } = await repositoryFixture("project");
+    await mkdir(paths.output);
+    await symlink(paths.input, join(paths.output, "manifest.json"));
+    await expect(
+      runMultiscan(options(paths, client(completeRun))),
+    ).rejects.toThrow("manifest.json must be a regular file");
+    await expectCleanup(paths.output);
+  });
+
   test("requires the original manifest when results remain", async () => {
     const { paths } = await repositoryFixture("first", "project");
     const { configured, ledger, run } = await sealed(paths);

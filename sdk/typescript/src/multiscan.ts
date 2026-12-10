@@ -348,10 +348,10 @@ async function runCampaign(
   const existing = await lstat(ledger, { bigint: true }).catch(
     undefinedIfMissingFile,
   );
-  if (
-    existing &&
-    !(await lstat(manifest).catch(undefinedIfMissingFile))?.isFile()
-  ) {
+  const saved = await lstat(manifest).catch(undefinedIfMissingFile);
+  if (saved && !saved.isFile())
+    throw new Error(`${manifest} must be a regular file.`);
+  if (existing && !saved) {
     throw new Error(
       "Existing results.jsonl requires its campaign manifest. Restore the original manifest.json or start a new campaign in a separate --output-dir.",
     );

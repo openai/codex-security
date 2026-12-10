@@ -1890,8 +1890,8 @@ receipt unchanged. If neither records a count, the number is unknown.
 
 Keep `manifest.json` and `results.jsonl` together. If only the results remain,
 restore the original manifest before rerunning, or choose a new `--output-dir`.
-Use a regular file with no other links for the results so that appends and
-interrupted-line repairs stay local to the campaign.
+Both files must be regular files. Keep the results free of other hard links
+so appends and interrupted-line repairs stay local to the campaign.
 
 Each nonempty committed line in `results.jsonl` must be valid JSON with a string
 task ID from the manifest and a positive safe integer attempt number. For an invalid line,
