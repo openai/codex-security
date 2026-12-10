@@ -630,7 +630,7 @@ test.each([
 ])(
   "changed bytes in %s cannot produce a completed hosted receipt",
   async (artifact) => {
-    let path = artifact;
+    let path: string = artifact;
     const original = CodexSecurity.prototype.run;
     using _swap = spyOn(CodexSecurity.prototype, "run").mockImplementation(
       async function (this: CodexSecurity, ...args) {
