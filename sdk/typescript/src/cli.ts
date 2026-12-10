@@ -25,6 +25,7 @@ import {
 } from "./provider-profile.js";
 import { startXaiAdapter } from "./responses-compat-proxy.js";
 import { isNonEmptyString, notify, parseJson } from "./value.js";
+import { contractHelper } from "./bundled-plugin.js";
 import { compareTimestamps } from "./timestamps.js";
 
 import {
@@ -78,7 +79,7 @@ import {
   promisify,
   stripVTControlCharacters,
 } from "node:util";
-import { Cli, Formatter, Mcp, z } from "incur";
+import { Cli, Errors, Formatter, Mcp, z } from "incur";
 import {
   cliOutputFormats,
   completeCli,
@@ -105,9 +106,10 @@ import {
   resolveArtifactFormat,
   artifactSourceProtectionRoots,
   resolveArtifactExportOutput,
-  resolveSavedArtifactDirectory,
+  resolveSavedArtifact,
   runArtifactExport,
   writeArtifactOutput as writeCliOutput,
+  writeOptionalDiagnostic,
   type ArtifactExportArguments,
 } from "./artifact-export.js";
 export { exportEnvironment } from "./artifact-export.js";
@@ -133,6 +135,7 @@ import {
 } from "./api.js";
 import {
   accountStatus,
+  isChatGPTLogin,
   nativeLogoutArgs,
   prepareLoginConfig,
   NO_CREDENTIALS_MESSAGE,
@@ -567,15 +570,13 @@ function runtimeOptions(value: typeof optionValue) {
       .describe(CODEX_OVERRIDE_DESCRIPTION),
   };
 }
-const SCAN_AUTH_OPTION = ScanSettingsSchema.shape.auth.describe(
-  "Select ChatGPT, OPENAI_API_KEY/CODEX_API_KEY, or automatic authentication (default: auto). OpenRouter and Fireworks use their provider key even with --auth chatgpt.",
-);
+const AUTH_HELP =
+  "Select ChatGPT, OPENAI_API_KEY/CODEX_API_KEY, or automatic authentication (default: auto). OpenRouter and Fireworks use their provider key even with --auth chatgpt.";
+const SCAN_AUTH_OPTION = ScanSettingsSchema.shape.auth.describe(AUTH_HELP);
 const SKILL_AUTH_OPTION = z
   .enum(SCAN_AUTH_MODES)
   .default("auto")
-  .describe(
-    "Select ChatGPT, OPENAI_API_KEY/CODEX_API_KEY, or automatic authentication. OpenRouter and Fireworks use their provider key even with --auth chatgpt.",
-  );
+  .describe(AUTH_HELP);
 const VERIFICATION_MODE_OPTION = VerificationModeSchema.optional().describe(
   "Use static source review or standard verification (default: standard).",
 );
@@ -1319,19 +1320,6 @@ interface ScanOutcome {
   error?: string;
 }
 
-const failedScanEnvelopeSchema = z
-  .looseObject({
-    ok: z.literal(false),
-    error: z.object({
-      code: z.literal("SCAN_FAILED"),
-      message: z.string(),
-      fieldErrors: z.array(z.unknown()).optional(),
-    }),
-    data: z.unknown().optional(),
-    meta: z.record(z.string(), z.unknown()),
-  })
-  .describe("Failed full-output JSON or JSONL with available scan results.");
-
 const jsonDocument = z.record(z.string(), z.unknown());
 const scanArtifactFields = {
   manifest: jsonDocument,
@@ -1412,6 +1400,8 @@ const scanPreflightOutput = z.looseObject({
   excludePaths: ScanSettingsSchema.shape.excludePaths,
   scanPromptFile: ScanSettingsSchema.shape.scanPromptFile,
   validationPromptFile: ScanSettingsSchema.shape.validationPromptFile,
+  postScanPromptFile: ScanSettingsSchema.shape.postScanPromptFile,
+  cyberAccessProgram: ScanSettingsSchema.shape.cyberAccessProgram,
   failOnSeverity: FailureSeveritySchema.optional(),
   projectConfig: jsonDocument.optional(),
   deepScanSources: jsonDocument.optional(),
@@ -1425,42 +1415,44 @@ function cliFailureSchema(...codes: [string, ...string[]]) {
   });
 }
 
-const scanCommandOutputSchema: z.ZodType<
-  Record<string, unknown> | number | string | undefined
-> = z
-  .union([
-    z
-      .number()
-      .int()
-      .nonnegative()
-      .describe("Token count for the rendered scan output."),
-    completedScanOutput,
-    scanPreflightOutput,
-    cliFailureSchema("SCAN_FAILED").loose(),
-    failedScanEnvelopeSchema,
-    z.looseObject({
-      ok: z.literal(true),
-      data: z.union([
-        completedScanOutput,
-        scanPreflightOutput,
-        z.string().describe("Text from a token-truncated result."),
-      ]),
-      meta: z.record(z.string(), z.unknown()),
-    }),
-    retainedScanOutput,
-    z.string().describe("Token-window excerpt from raw JSON output."),
-  ])
-  .optional();
-
 function scanOutputSchema(
   ...codes: [string, ...string[]]
-): z.ZodType<Record<string, unknown> | undefined> {
+): z.ZodType<Record<string, unknown> | number | string | undefined> {
+  const failure = cliFailureSchema(...codes);
+
   return z
     .union([
+      z
+        .number()
+        .int()
+        .nonnegative()
+        .describe("Token count for the rendered scan output."),
       completedScanOutput,
-      retainedScanOutput,
       scanPreflightOutput,
-      cliFailureSchema(...codes),
+      failure.loose(),
+      z
+        .looseObject({
+          ok: z.literal(false),
+          error: failure.omit({ status: true }).extend({
+            fieldErrors: z.array(z.unknown()).optional(),
+          }),
+          data: z.unknown().optional(),
+          meta: jsonDocument,
+        })
+        .describe(
+          "Failed full-output JSON or JSONL with available scan results.",
+        ),
+      z.looseObject({
+        ok: z.literal(true),
+        data: z.union([
+          completedScanOutput,
+          scanPreflightOutput,
+          z.string().describe("Text from a token-truncated result."),
+        ]),
+        meta: jsonDocument,
+      }),
+      retainedScanOutput,
+      z.string().describe("Token-window excerpt from raw JSON output."),
     ])
     .optional();
 }
@@ -1519,7 +1511,7 @@ interface SkillRunOptions {
   outputSchema?: string;
   externalSandbox?: boolean;
   readonly auth?: ScanAuthMode;
-  serviceTier?: JsonValue;
+  scanOverrides?: JsonObject;
   daybreakFeatures?: JsonObject;
   cyberAccessProgram?: ScanOptions["cyberAccessProgram"];
   safetyIdentifier?: string;
@@ -1699,7 +1691,7 @@ export async function hasStoredChatGPTSignIn(
       { ...storedEnvironment, CODEX_HOME: home },
       signal,
     );
-    if (dedicated.authenticated) return /\bchatgpt\b/iu.test(dedicated.details);
+    if (dedicated.authenticated) return isChatGPTLogin(dedicated);
     try {
       if (
         !(await codexSecurityCredentialAllowsAmbientImport(home)) ||
@@ -1713,7 +1705,7 @@ export async function hasStoredChatGPTSignIn(
     }
   }
   const ambient = await accountStatus(command, storedEnvironment, signal);
-  return ambient.authenticated && /\bchatgpt\b/iu.test(ambient.details);
+  return isChatGPTLogin(ambient);
 }
 
 const DEFAULT_DEPENDENCIES: CliDependencies = {
@@ -2629,26 +2621,6 @@ async function skillStartupConfigOverrides(
   return overrides;
 }
 
-function writeOptionalDiagnostic(stream: Writable, message: string): void {
-  try {
-    if (!(stream instanceof NodeWritable)) {
-      stream.write(message);
-    } else if (stream.writable) {
-      stream.write(message, (error) => {
-        // Node calls the write callback before emitting its error. A stalled
-        // write needs no listener, and other consumers still receive the event.
-        if (
-          error &&
-          !stream.closed &&
-          stream.errored === error &&
-          !stream.listenerCount("error")
-        )
-          stream.once("error", () => {});
-      });
-    }
-  } catch {}
-}
-
 function guardDisconnectedVerificationTerminal(stream: Writable): void {
   if (stream !== process.stderr || !stream.isTTY) return;
   const stderr = process.stderr;
@@ -2814,12 +2786,15 @@ export async function main(
     withTerminalErrorsHandled(errorOutput, () =>
       runScanImport(options, errorOutput, dependencies),
     );
-  function failCommand(error: unknown, status = 2, hint = ""): never {
-    exitCode = status;
+  function writeCommandError(error: unknown, hint = "") {
     writeOptionalDiagnostic(
       errorOutput,
       `codex-security: ${diagnosticLines(error)}\n${hint}`,
     );
+  }
+  function failCommand(error: unknown, status = 2, hint = ""): never {
+    exitCode = status;
+    writeCommandError(error, hint);
     throw error;
   }
   function unsupportedScanFormat(): never {
@@ -3469,6 +3444,10 @@ export async function main(
         let scanArguments: ScanArguments;
         try {
           let scanId = args.scanId;
+          if (scanId === "latest")
+            throw new CodexSecurityError(
+              "Omit latest to rerun the latest completed scan in this worktree. Use codex-security scans rerun.",
+            );
           let localScan: WorktreeScan | undefined;
           if (scanId === undefined) {
             localScan = await preferredScan(
@@ -3736,6 +3715,7 @@ export async function main(
       return await withTerminalErrorsHandled(errorOutput, async () => {
         const controller = new AbortController();
         let cloudRequestStarted = false;
+        let csvRetryHint = "";
         let singleCloudScanId: string | undefined;
         const cloudFetch = (
           url: string,
@@ -3749,7 +3729,7 @@ export async function main(
           cloudRequestStarted &&
           controller.signal.aborted &&
           error === controller.signal.reason
-            ? "Any upload already in flight may have been accepted. Check Cloud before retrying."
+            ? `Any upload already in flight may have been accepted. Check Cloud before retrying.${csvRetryHint}`
             : errorMessage(error);
         let presentation: PublicationProgressPresenter | undefined;
         let firstSignalAt = 0;
@@ -3900,6 +3880,9 @@ export async function main(
               dependencies.publishFindingsCsvToCloud ??
               publishFindingsCsvToCloud
             )(csvPath, {
+              onRetryHint: (hint) => {
+                csvRetryHint = hint;
+              },
               environment: dependencies.environment,
               dryRun: options.dryRun,
               signal: controller.signal,
@@ -5752,7 +5735,7 @@ export async function main(
               "--mock cannot be combined with --dry-run, --patch, or --validate.",
           },
         ),
-      output: scanCommandOutputSchema,
+      output: scanOutputSchema("SCAN_FAILED"),
       async run({ args, error: incurError, format, options }) {
         if (options.host)
           throw new CodexSecurityError("Use scan --host [--diff REF].");
@@ -5886,7 +5869,7 @@ export async function main(
         { args: { file: "findings.csv" } },
         { args: { file: "report" }, options: { inputFormat: "json" } },
       ],
-      hint: "Each input row is retained, including duplicates. Use FILE --json for JSON output. Legacy --csv FILE and --json FILE still select the input format.",
+      hint: "Finding IDs may repeat. Each occurrence ID must be unique within the file. Use FILE --json for JSON output. Legacy --csv FILE and --json FILE still select the input format.",
       output: z.record(z.string(), z.unknown()).optional(),
       async run({ args, options, format, error: incurError }) {
         const directory = dependencies.currentDirectory();
@@ -5990,13 +5973,17 @@ export async function main(
             { encoding: "utf8", env: git.environment },
           ).replace(/\r?\n$/u, "");
           const hook = join(hooksDirectory, "pre-commit");
-          const command = [
-            realpathSync(process.execPath),
-            realpathSync(fileURLToPath(import.meta.url)),
-          ]
-            .map((path) => `'${path.replaceAll("'", `'"'"'`)}'`)
-            .join(" ");
-          await installManagedHook(hook, command, options.failOnSeverity);
+          const cli = realpathSync(fileURLToPath(import.meta.url));
+          const command = (entry: string) =>
+            [realpathSync(process.execPath), entry]
+              .map((path) => `'${path.replaceAll("'", `'"'"'`)}'`)
+              .join(" ");
+          await installManagedHook(
+            hook,
+            command(join(dirname(cli), `cli-pre-commit${extname(cli)}`)),
+            command(cli),
+            options.failOnSeverity,
+          );
           return {
             hook,
             failOnSeverity: options.failOnSeverity,
@@ -7143,8 +7130,12 @@ export async function main(
             sourceRoot,
             currentDirectory,
           );
-          let scanDir = args.scanDir;
-          if (scanDir === undefined) {
+          let source;
+          if (args.scanDir !== undefined) {
+            source = {
+              scanDir: resolveInputPath(args.scanDir, currentDirectory),
+            };
+          } else {
             let scanId = options.scan;
             if (!scanId || scanId === "latest") {
               const scans = await latestScans(1, "complete", {
@@ -7154,7 +7145,7 @@ export async function main(
               scanId = scans?.[0]?.scanId;
             }
             if (scanId === undefined) return;
-            scanDir = await resolveSavedArtifactDirectory(
+            source = await resolveSavedArtifact(
               scanId,
               options.artifact,
               (args) =>
@@ -7174,7 +7165,7 @@ export async function main(
               : resolveCliPath(currentDirectory, destination);
           const prepared = await resolveArtifactExportOutput(
             {
-              scanDir: resolveInputPath(scanDir, currentDirectory),
+              ...source,
               artifact: options.artifact,
               format,
               output: outputPath,
@@ -7195,7 +7186,10 @@ export async function main(
               await writeCliOutput(output, Buffer.from(contents));
             }
           } else {
-            errorOutput.write(`${format.toUpperCase()}: ${outputPath}\n`);
+            writeOptionalDiagnostic(
+              errorOutput,
+              `${format.toUpperCase()}: ${outputPath}\n`,
+            );
           }
           exitCode = 0;
         } catch (error) {
@@ -8090,7 +8084,7 @@ export async function main(
           }
         },
       }).command("status", {
-        description: "Check effective scan authentication.",
+        description: "Check authentication in the default CLI environment.",
         hint: "Use codex-security login status --json for automation. With stored credentials, the first check can import an existing Codex sign-in.",
         output: z
           .object({
@@ -8740,7 +8734,7 @@ export async function main(
     code?: string,
     fieldErrors?: unknown[],
   ) => {
-    errorOutput.write(`codex-security: ${diagnosticLines(message)}\n`);
+    writeCommandError(message);
     if (jsonFormat && (envelopeFormat || (scanCommand && !inspection))) {
       const envelope = argumentEnvelope(message, code, fieldErrors);
       const failure = envelopeFormat
@@ -8760,7 +8754,7 @@ export async function main(
             : rendered,
         );
       } catch (error) {
-        errorOutput.write(`codex-security: ${diagnosticValue(error)}\n`);
+        writeCommandError(diagnosticValue(error));
       }
     }
     return 2;
@@ -8823,16 +8817,40 @@ export async function main(
     if (output === process.stdout) process.exit(exitCode);
     return exitCode;
   }
+  // Incur applies token controls to errors too. Keep the parser diagnostic
+  // before the formatter replaces it with a token count or an excerpt.
+  let scanDiagnostic: string | undefined;
+  if (scanCommand && !inspection && !jsonFormat) {
+    cli.use(async (_, next) => {
+      try {
+        await next();
+      } catch (error) {
+        if (error instanceof Errors.ParseError) scanDiagnostic = error.message;
+        if (error instanceof Errors.ValidationError) {
+          scanDiagnostic = error.fieldErrors
+            .map(({ path, message }) => {
+              const [name] = path.split(".");
+              if (!name) return message;
+              const label = name === "repository" ? name : cliOptionFlag(name);
+              return `${label}: ${message}`;
+            })
+            .join("\n");
+        }
+        throw error;
+      }
+    });
+  }
   const updateController = new AbortController();
   const pendingUpdate =
     errorOutput.isTTY === true &&
     argv.length > 0 &&
     command !== "completions" &&
+    command !== "init" &&
     command !== "update" &&
     !process.env["COMPLETE"] &&
-    !argv.some((argument) =>
-      [...INSPECTION_FLAGS, "--dry-run", "--mcp"].includes(argument),
-    ) &&
+    !inspection &&
+    !argv.includes("--mcp") &&
+    !argv.some((arg) => /^--dry(?:-run|Run)(?:=true)?$/u.test(arg)) &&
     updateNoticeEnabled(dependencies.environment)
       ? dependencies
           .checkForUpdate(updateController.signal)
@@ -8911,6 +8929,7 @@ export async function main(
   };
   if (deferredVerificationDiagnostic === undefined) writeUpdateNotice();
   if (frameworkExit !== undefined) {
+    if (scanDiagnostic !== undefined) return reportError(scanDiagnostic);
     // A canceled command can deliberately finish without a result.
     if (
       !structuredError &&
@@ -8963,8 +8982,7 @@ export async function main(
         );
       }
       // Handlers that set an exit code have already reported the execution error.
-      if (exitCode === 0)
-        errorOutput.write(`codex-security: ${diagnosticLines(message)}\n`);
+      if (exitCode === 0) writeCommandError(message);
       if (!structuredFailure) return 2;
       if (exitCode === 0) exitCode = 2;
       // Incur parses its built-in flags before selecting a format.
@@ -9062,7 +9080,7 @@ export async function main(
     await writeCliOutput(output, logOutput ?? response);
     return exitCode;
   } catch (error) {
-    errorOutput.write(`codex-security: ${diagnosticLines(error)}\n`);
+    writeCommandError(error);
     return 2;
   } finally {
     if (deferredVerificationDiagnostic !== undefined) {
@@ -10018,7 +10036,7 @@ async function readSavedFindings(
   workbench: CliDependencies["runWorkbench"],
   expectedManifestDigest?: string,
 ): Promise<readonly Finding[]> {
-  const directory = await resolveSavedArtifactDirectory(
+  const { scanDir: directory } = await resolveSavedArtifact(
     scanId,
     "findings",
     workbench,
@@ -10509,7 +10527,9 @@ function safePatchReport(value: string): string {
   return value.split(/\r?\n/gu).map(safePatchText).join("\n").trim();
 }
 
-function parsePatchRiskReport(report: string): PatchRiskAssessment {
+async function parsePatchRiskReport(
+  report: string,
+): Promise<PatchRiskAssessment> {
   const start = report.indexOf(PATCH_RISK_SUMMARY_START);
   const end = report.indexOf(
     PATCH_RISK_SUMMARY_END,
@@ -10528,10 +10548,21 @@ function parsePatchRiskReport(report: string): PatchRiskAssessment {
       "Patch risk assessment returned an empty marked summary.",
     );
   }
+  const receipt = report.slice(end + PATCH_RISK_SUMMARY_END.length).trim();
+  const fenced = /^```(?:json)?\s*\n([\s\S]*?)\n```$/iu.exec(receipt);
+  const helper = await contractHelper();
+  const errors = await helper.validatePatchRiskAssessment(
+    parseJson(() => fenced?.[1] ?? receipt),
+  );
+  if (errors.length) {
+    throw new CodexSecurityError(
+      `Invalid patch risk assessment: ${errors.join("\n")}`,
+    );
+  }
   const cleanReport = [
     report.slice(0, start).trim(),
     report.slice(start + PATCH_RISK_SUMMARY_START.length, end).trim(),
-    report.slice(end + PATCH_RISK_SUMMARY_END.length).trim(),
+    receipt,
   ]
     .filter(Boolean)
     .join("\n\n");
@@ -10551,7 +10582,7 @@ async function runPatchRiskAssessment(
   if (!result.report.trim()) {
     throw new CodexSecurityError("Patch risk assessment returned no report.");
   }
-  const assessment = parsePatchRiskReport(result.report);
+  const assessment = await parsePatchRiskReport(result.report);
   stderr.write(
     `Patch risk assessment:\n${safePatchReport(assessment.report)}\n`,
   );
@@ -10852,6 +10883,15 @@ async function runFindingPatches(
           );
         } else if (parsed.data.status === "verified" && !changed) {
           patch = failed("No patch was applied; 0 files changed.");
+        } else if (parsed.data.status === "no_change" && changed) {
+          patch = failed("The patch reported no change, but files changed.");
+        } else if (
+          parsed.data.status === "verified" &&
+          parsed.data.files.length === 0
+        ) {
+          patch = failed(
+            "The verified patch did not identify any changed files.",
+          );
         } else {
           patch = parsed.data;
         }
@@ -11309,8 +11349,7 @@ async function runSkill(
       "Skill commands only support model, model_reasoning_effort, model_provider, model_providers, daybreak, and analytics.enabled overrides.",
     );
   }
-  if (options.serviceTier !== undefined)
-    overrides["service_tier"] = options.serviceTier;
+  Object.assign(overrides, options.scanOverrides);
   const { model, reasoningEffort } = scanModelConfiguration(
     await mergedCodexConfig({ codexOverrides: overrides }),
   );
@@ -11486,8 +11525,8 @@ async function runSkill(
       const configure = (value: string) => args.push("--config", value);
       configure(`model=${quoteTomlString(model)}`);
       configure(`model_reasoning_effort=${quoteTomlString(reasoningEffort)}`);
-      if (overrides["service_tier"] !== undefined)
-        configure(`service_tier=${JSON.stringify(overrides["service_tier"])}`);
+      for (const [key, value] of Object.entries(options.scanOverrides ?? {}))
+        configure(`${key}=${inlineToml(value)}`);
       if (overrides["daybreak"] !== undefined)
         configure(`daybreak=${inlineToml(overrides["daybreak"])}`);
       for (const [key, value] of Object.entries(options.daybreakFeatures ?? {}))
@@ -12154,7 +12193,6 @@ async function incurErrorMessage(
   const error = asRecord(parsed?.["error"]) ?? parsed;
   let message =
     typeof error?.["message"] === "string" ? error["message"] : undefined;
-  let validation = error?.["code"] === "VALIDATION_ERROR";
   if (message === undefined) {
     message = output
       .split("\n")
@@ -12163,27 +12201,6 @@ async function incurErrorMessage(
     if (message === undefined) return output.trim();
     const parsed = parseJson(() => message!);
     if (typeof parsed === "string") message = parsed;
-    validation = /^code: VALIDATION_ERROR$/mu.test(output);
-  }
-  if (scanArguments && validation) {
-    const details = message.indexOf("\n\nDetails: ");
-    if (details >= 0) {
-      // Incur includes the Zod issues in its validation message in every format.
-      const issues = JSON.parse(
-        message.slice(details + "\n\nDetails: ".length),
-      ) as {
-        path: (string | number)[];
-        message: string;
-      }[];
-      return issues
-        .map(({ path, message }) => {
-          const name = path[0];
-          if (typeof name !== "string") return message;
-          const label = name === "repository" ? name : cliOptionFlag(name);
-          return `${label}: ${message}`;
-        })
-        .join("\n");
-    }
   }
   return message;
 }
@@ -12824,11 +12841,10 @@ async function executeScan(
           progress?.stage(
             `Authentication: API key from ${authentication.source}.`,
           );
-          progress?.stage(
-            providerEnvKey === undefined
-              ? "To use your ChatGPT sign-in, retry with --auth chatgpt."
-              : "To use your ChatGPT sign-in, select a provider configured for account authentication.",
-          );
+          if (providerEnvKey === undefined)
+            progress?.stage(
+              "To use your ChatGPT sign-in, retry with --auth chatgpt.",
+            );
         } else if (authentication.method === "aws_credentials") {
           progress?.stage(
             `Authentication: AWS credentials from ${authentication.source}.`,
@@ -13376,20 +13392,20 @@ async function executeScan(
               ? "Deep Scan stops discovery at the deadline. Merging completed results and writing the report can continue afterward."
               : "The Standard scan budget is advisory. Scans may finish early and should stop opening investigations at the deadline. Reporting can continue afterward.",
         }),
-        ...(arguments_.projectConfig === undefined
-          ? {}
-          : {
-              projectConfig: {
-                ...arguments_.projectConfig,
-                sources: configurationSources(
-                  arguments_.projectConfig.sources,
-                  preflight.deepScanSources,
-                ),
-              },
-              scanPromptFile: arguments_.scanPromptFile,
-              validationPromptFile: arguments_.validationPromptFile,
-              failOnSeverity: arguments_.failureSeverity,
-            }),
+        scanPromptFile: arguments_.scanPromptFile,
+        validationPromptFile: arguments_.validationPromptFile,
+        postScanPromptFile: arguments_.postScanPromptFile,
+        failOnSeverity: arguments_.failureSeverity,
+        cyberAccessProgram: arguments_.cyberAccessProgram,
+        ...(arguments_.projectConfig && {
+          projectConfig: {
+            ...arguments_.projectConfig,
+            sources: configurationSources(
+              arguments_.projectConfig.sources,
+              preflight.deepScanSources,
+            ),
+          },
+        }),
       },
     };
   }
@@ -13418,6 +13434,7 @@ async function executeScan(
     deepScanStop = (await readDeepScanStop(
       result,
       maxCostUsd,
+      latestMeasurement,
       dependencies.runWorkbench,
     ).catch(() => undefined)) ?? {
       reason: "Stop reason unavailable. See the report for details.",
@@ -13521,6 +13538,19 @@ async function executeScan(
 
   let patches: FindingPatch[] = [];
   if (patchThreshold !== undefined) {
+    const { service_tier, openai_base_url, chatgpt_base_url } =
+      resolvedConfiguration;
+    const scanOverrides: JsonObject = {
+      service_tier: service_tier ?? "default",
+    };
+    if (providerOptions.provider === "openai" && openai_base_url != null)
+      scanOverrides["openai_base_url"] = openai_base_url;
+    // A project API key must leave workspace routing to the saved login.
+    if (
+      selectedAuthentication?.method !== "api_key" &&
+      chatgpt_base_url != null
+    )
+      scanOverrides["chatgpt_base_url"] = chatgpt_base_url;
     const analytics = resolvedConfiguration["analytics"];
     const features = resolvedConfiguration["features"];
     const featureSettings = isJsonObject(features) ? features : {};
@@ -13562,7 +13592,7 @@ async function executeScan(
         dependencies,
         {
           ...providerOptions,
-          serviceTier: resolvedConfiguration["service_tier"] ?? "default",
+          scanOverrides,
           requestMetadata: codexSecurityRequestContext(resolvedConfiguration, {
             surface: "cli",
             command: "scan",
@@ -13721,7 +13751,7 @@ function scanFailureMessage(
   error: unknown,
   classification: ReturnType<typeof classifyScanFailure>,
   authentication: ScanAuthentication | null,
-  provider?: string,
+  provider = "openai",
 ): string {
   // A local failure keeps its own message. Classification matches bare words
   // such as "permission denied" anywhere in the text, so an EACCES from a
@@ -13848,13 +13878,11 @@ interface DeepScanStop {
 async function readDeepScanStop(
   result: ScanResult,
   maxCostUsd: number | undefined,
+  measurement: Readonly<ScanUsageMeasurement> | null,
   runWorkbench: CliDependencies["runWorkbench"],
 ): Promise<DeepScanStop | undefined> {
-  if (
-    maxCostUsd !== undefined &&
-    result.cost !== null &&
-    result.cost.estimatedUsd > maxCostUsd
-  ) {
+  const cost = result.cost ?? measurement?.cost;
+  if (maxCostUsd !== undefined && cost && cost.estimatedUsd > maxCostUsd) {
     return {
       reason: `Reached the ${formatUsd(maxCostUsd)} cost limit. More issues may remain.`,
       nextStep: "To scan further, rerun with a higher --max-cost.",
@@ -14520,12 +14548,15 @@ function requireExternalProviderModel(
   if (isExternalModelProvider(provider) || isBedrockProvider(provider)) {
     const selectedModel = scanModel(config);
     if (typeof selectedModel !== "string" || !selectedModel.trim()) {
+      const selection = PROVIDER_OPTION.safeParse(provider).success
+        ? `--provider ${provider}`
+        : `the ${provider} provider`;
       throw new CodexSecurityError(
         command === "info"
           ? `Set codex.model or the model in the selected profile to a nonempty string for provider ${provider}.`
           : selectedModel === undefined
-            ? `--model is required when using --provider ${provider}`
-            : `--model must be a nonempty string when using --provider ${provider}`,
+            ? `--model is required when using ${selection}`
+            : `--model must be a nonempty string when using ${selection}`,
       );
     }
   }

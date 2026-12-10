@@ -241,23 +241,33 @@ function loopbackEnvironment(
   };
 }
 
-export async function startXaiAdapter(
+const xaiUpstream = "https://api.x.ai/v1";
+
+/** @internal Identify the resolved provider that needs the HTTP adapter. */
+export function directXaiProvider(
   settings: JsonObject,
-  environment: NodeJS.ProcessEnv = process.env,
   selected: unknown = settings["model_provider"],
-) {
+): string | undefined {
   if (typeof selected !== "string") return;
   const definition = asRecord(settings["model_providers"])?.[selected];
   if (!isRecord(definition)) return;
   const { base_url, wire_api, supports_websockets } = definition;
-  const upstream = "https://api.x.ai/v1";
   if (
-    typeof base_url !== "string" ||
-    URL.parse(base_url)?.href.replace(/\/$/, "") !== upstream ||
-    (wire_api ?? "responses") !== "responses" ||
-    supports_websockets === true
+    typeof base_url === "string" &&
+    URL.parse(base_url)?.href.replace(/\/$/, "") === xaiUpstream &&
+    (wire_api ?? "responses") === "responses" &&
+    supports_websockets !== true
   )
-    return;
+    return selected;
+}
+
+export async function startXaiAdapter(
+  settings: JsonObject,
+  environment: NodeJS.ProcessEnv = process.env,
+  provider?: unknown,
+) {
+  const selected = directXaiProvider(settings, provider);
+  if (selected === undefined) return;
   // Codex expands literal keys as CLI overrides, above the private profile.
   // Reject conflicting routes before sending the selected provider's credentials.
   for (const [key, value] of Object.entries(settings)) {
@@ -277,7 +287,7 @@ export async function startXaiAdapter(
         "Use a nested model_providers table for the xAI endpoint and credentials.",
       );
   }
-  const proxy = await startResponsesCompatProxy(upstream, environment);
+  const proxy = await startResponsesCompatProxy(xaiUpstream, environment);
   return {
     config: {
       // Translation needs the complete tool catalog on each request.

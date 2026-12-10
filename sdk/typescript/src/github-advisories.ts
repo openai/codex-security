@@ -154,5 +154,7 @@ async function fetchAdvisory(
           "GET /repos/{owner}/{repo}/security-advisories/{ghsa_id}",
           { ...params, ghsa_id: ghsaId },
         );
+  if (response.data.ghsa_id?.toLowerCase() !== ghsaId.toLowerCase())
+    throw new CodexSecurityError("GitHub returned a different advisory ID.");
   return response.data;
 }
