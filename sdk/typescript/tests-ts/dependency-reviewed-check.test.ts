@@ -1213,6 +1213,14 @@ test("deployment and caller access must cover this workload and selected build",
     }),
     "pnpm-lock.yaml":
       "packages:\n  fixture-parser@4.0.0:\n  helper@1.0.0(fixture-parser@1.0.0):\n",
+    "packages.lock.json":
+      '{"Fixture-Parser":{"type":"Direct","requested":"[1.0.0, )","resolved":"4.0.5"},"helper":{"type":"Transitive","resolved":"1.0.0"}}',
+    "Pipfile.lock":
+      '{"default":{"fixture_parser":{"version":"==4.0.6"},"helper":{"version":"==1.0.0"}}}',
+    "Gemfile.lock":
+      "  specs:\n    fixture-parser (4.0.7)\n    helper (1.0.0)\n      fixture-parser (>= 1.0.0, < 5)\n",
+    "gradle.lockfile":
+      "test:fixture-parser:4.0.8=compileClasspath\ntest:helper:1.0.0=runtimeClasspath\n",
     "importer/pnpm-lock.yaml":
       "  fixture-parser:\n    specifier: ^4.0.0\n    version: 4.0.4(helper@1.0.0)\n  helper:\n    version: 1.0.0\n",
     "v6/pnpm-lock.yaml":
@@ -1251,14 +1259,19 @@ test("deployment and caller access must cover this workload and selected build",
       use: { ...positive, version, evidence, observations },
     });
   }
-  for (const [path, endLine, ecosystem, version] of [
+  for (const [path, endLine, ecosystem, version, name] of [
     ["pnpm-lock.yaml", 3, "npm", "4.0.0"],
     ["importer/pnpm-lock.yaml", 5, "npm", "4.0.4"],
     ["v6/pnpm-lock.yaml", 3, "npm", "4.0.1"],
     ["yarn.lock", 4, "npm", "4.0.2"],
     ["Cargo.lock", 6, "crates.io", "4.0.3"],
+    ["packages.lock.json", 1, "NuGet", "4.0.5"],
+    ["Pipfile.lock", 1, "PyPI", "4.0.6"],
+    ["Gemfile.lock", 4, "RubyGems", "4.0.7"],
+    ["gradle.lockfile", 2, "Maven", "4.0.8", "test:fixture-parser"],
   ] as const) {
     const scope = { ...f.scope, ecosystem };
+    if (name) scope.component = name;
     const evidence = [
       positive.evidence[0]!,
       { ...positive.evidence[1]!, path, endLine },
