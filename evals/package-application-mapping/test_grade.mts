@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { cases } from "./cases.mts";
-import { gradeMapping, graphReplies, repositoryAnalysis } from "./grade.mts";
+import { gradeMapping, mappingEvidence } from "./grade.mts";
 
 const shared = cases.find((c) => c.id === "shared-project")!;
 const empty = cases.find((c) => c.id === "runnable-package")!;
@@ -130,23 +130,22 @@ test("reads only the host graph's tool output from the reviewed report", () => {
   const skipped = { analyzer: "stacks", status: "skipped" };
   const issue = { status: "complete", analyses: [skipped, repository] };
   const report = { status: "complete", vulnerabilities: [issue] };
-  const replies = graphReplies(report);
+  const { replies, usage } = mappingEvidence(report);
   assert.deepEqual(replies, [good]);
   assert.equal(gradeMapping(shared, replies).pass, true);
-  assert.equal(repositoryAnalysis(report), repository);
-  assert.deepEqual(graphReplies({ ...report, status: "blocked" }), []);
-  assert.deepEqual(
-    graphReplies({ ...report, vulnerabilities: [issue, issue] }),
-    [],
-  );
-  for (const analyses of [
-    [skipped],
-    [{ ...repository, status: "blocked" }],
-    [{ ...repository, analyzer: "stacks" }],
-    [repository, repository],
+  assert.deepEqual(usage, repository.audit.usage);
+  const withAnalyses = (...analyses: unknown[]) => ({
+    ...report,
+    vulnerabilities: [{ ...issue, analyses }],
+  });
+  for (const invalid of [
+    { ...report, status: "blocked" },
+    { ...report, vulnerabilities: [issue, issue] },
+    { ...report, vulnerabilities: [{ ...issue, status: "blocked" }] },
+    withAnalyses(skipped),
+    withAnalyses({ ...repository, status: "blocked" }),
+    withAnalyses({ ...repository, analyzer: "stacks" }),
+    withAnalyses(repository, repository),
   ])
-    assert.deepEqual(
-      graphReplies({ ...report, vulnerabilities: [{ ...issue, analyses }] }),
-      [],
-    );
+    assert.deepEqual(mappingEvidence(invalid), { replies: [], usage: null });
 });

@@ -15,7 +15,7 @@ import {
   jsonFile,
 } from "../dependency-reachability/fixtures.mjs";
 import { cases, catalogServer, catalogTool } from "./cases.mts";
-import { gradeMapping, graphReplies, repositoryAnalysis } from "./grade.mts";
+import { gradeMapping, mappingEvidence } from "./grade.mts";
 
 const usage =
   "Usage: node --experimental-strip-types evals/package-application-mapping/run.mjs --cli PATH [--case ID] [--model MODEL] [--out NEW_DIR]";
@@ -117,13 +117,13 @@ async function run(c) {
       throw Error("CLI exited " + proc.code + " (see retained command output)");
     const report = JSON.parse(await readFile(reportFile, "utf8"));
     await jsonFile(join(dest, "report.json"), report);
-    const replies = graphReplies(report);
+    const { replies, usage } = mappingEvidence(report);
     const grade = gradeMapping(c, replies);
     return {
       id: c.id,
       sourceSha: sha,
       elapsedMs: Math.round(performance.now() - start),
-      usage: repositoryAnalysis(report)?.audit?.usage ?? null,
+      usage,
       grade,
     };
   } catch (error) {

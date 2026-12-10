@@ -134,7 +134,7 @@ export function gradeMapping(c: MappingCase, snapshots: readonly unknown[]) {
   return { pass: errors.length === 0, errors, applications };
 }
 
-export function repositoryAnalysis(report: unknown) {
+function repositoryAnalysis(report: unknown) {
   if (!isRecord(report) || report.status !== "complete") return;
   const issues = report.vulnerabilities;
   if (!Array.isArray(issues) || issues.length !== 1) return;
@@ -151,11 +151,12 @@ export function repositoryAnalysis(report: unknown) {
 
 // Only host-captured graph replies establish the identity and scope of an
 // application. The investigator's generated reasoning is not a graph record.
-export function graphReplies(report: unknown): unknown[] {
-  const evidence = repositoryAnalysis(report)?.evidence;
-  if (!isRecord(evidence) || !isRecord(evidence.receipts)) return [];
-  const replies = [];
-  for (const row of Object.values(evidence.receipts)) {
+export function mappingEvidence(report: unknown) {
+  const analysis = repositoryAnalysis(report);
+  const usage = asRecord(analysis?.audit)?.usage ?? null;
+  const receipts = asRecord(analysis?.evidence)?.receipts;
+  const replies: unknown[] = [];
+  for (const row of Object.values(asRecord(receipts) ?? {})) {
     if (
       !isRecord(row) ||
       row.server !== "dependency_investigation" ||
@@ -168,5 +169,5 @@ export function graphReplies(report: unknown): unknown[] {
     const data = row.result.structuredContent ?? row.result;
     if (isRecord(data)) replies.push(data);
   }
-  return replies;
+  return { replies, usage };
 }
