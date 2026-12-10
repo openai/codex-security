@@ -118,6 +118,19 @@ test("preserves each Linear URL spelling and selects the HTTPS issue link", () =
   ).toEqual([http, url, url + "/", title]);
 });
 
+test("checks the issue identity on Linear app links", () => {
+  const link = "https://app.linear.app/example/issue/SYNTH-501";
+  expect(resolvePublicationClaims({ identifier: id, url: link })).toMatchObject(
+    {
+      state: "resolved",
+      url: link,
+    },
+  );
+  expect(
+    resolvePublicationClaims({ identifier: "SYNTH-502", url: link }).state,
+  ).toBe("conflicting");
+});
+
 const other = "https://linear.app/another/issue/SYNTH-501";
 const anotherUuid = "11111111-2222-4333-8444-555555555555";
 test.each([

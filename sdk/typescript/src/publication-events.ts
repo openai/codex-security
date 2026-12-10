@@ -140,8 +140,10 @@ export function resolveClaims(
   )
     return conflicting;
   const canonicalUrls = new Set<string>();
+  let unrecognizedUrl = false;
   for (const value of urls) {
     const reference = linearIssueReferenceFromUrl(value);
+    if (!reference) unrecognizedUrl = true;
     if (reference && identifier && reference.id !== identifier)
       return conflicting;
     canonicalUrls.add(
@@ -153,11 +155,7 @@ export function resolveClaims(
   if (canonicalUrls.size > 1) return conflicting;
   // Keep unresolved claims in the ledger so they still participate in
   // cross-finding checks, but only a human issue key can confirm creation.
-  if (
-    !identifier ||
-    !isLinearIssueIdentifier(identifier) ||
-    urls.some((url) => !/^https?:\/\//iu.test(url) || !URL.canParse(url))
-  )
+  if (!identifier || !isLinearIssueIdentifier(identifier) || unrecognizedUrl)
     return { state: "absent", claims: retained };
   const url = urls.find((value) => /^https:\/\//iu.test(value)) ?? urls[0];
   return {
@@ -250,7 +248,12 @@ function linearIssueReferenceFromUrl(
   // Recognize every scheme linearIssueReference parses, so a plain HTTP URL
   // still resolves to the issue it names instead of an unrecognized claim.
   try {
-    const reference = linearIssueReference(value);
+    if (!/^https?:\/\//iu.test(value)) return undefined;
+    const url = new URL(value);
+    if (url.username || url.password) return undefined;
+    // The CLI also displays links from Linear app subdomains.
+    if (url.hostname.endsWith(".linear.app")) url.hostname = "linear.app";
+    const reference = linearIssueReference(url.href);
     return reference.workspace === undefined
       ? undefined
       : { id: reference.id, workspace: reference.workspace };
