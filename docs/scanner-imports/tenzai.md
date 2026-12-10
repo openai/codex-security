@@ -62,6 +62,10 @@ reserves `tenzai` for native reports. Avoid reusing an old custom source key
 for a native report because a matching ID updates the existing record.
 Previously stored custom records and uppercase IDs are not renamed automatically.
 
+Replaying a normalized preview from an earlier SDK preserves its original
+UUID storage keys. The SDK rejects duplicate UUIDs in the same preview even
+when they differ only by case.
+
 The reader maps `name`, reported severity, description, impact, code-fix
 remediation, CVE and Test ID. Informational findings stay informational; missing
 or unrecognized severity stays unknown. The complete native record is retained

@@ -79,6 +79,24 @@ test("Tenzai uses the canonical finding UUID and keeps the original record on re
   expect((await (await fixture.prepare()).import()).counts.updated).toBe(1);
 });
 
+test("Tenzai replays older uppercase UUIDs without changing stored keys", async () => {
+  await using fixture = await checkout();
+  const id = anotherId.toUpperCase();
+  const prior = await read({ ...finding, id });
+  prior.findings[0]!.source_finding_id = id;
+  const replay = () => fixture.prepareNormalized(prior);
+  expect((await (await replay()).import()).counts.created).toBe(1);
+  expect((await (await replay()).import()).counts.unchanged).toBe(1);
+  expect((await fixture.read())[0]!.sourceFindingId).toBe(id);
+
+  prior.read++;
+  prior.findings.push({
+    ...prior.findings[0]!,
+    source_finding_id: id.toLowerCase(),
+  });
+  await expect(replay()).rejects.toThrow(/duplicate source finding id/iu);
+});
+
 test("Tenzai keeps informational and unknown severities and does not substitute CVSS for severity", async () => {
   const { findings } = await read([
     {
