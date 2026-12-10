@@ -16,6 +16,7 @@ function finding(input_id: string, verdict: string, rank: number | null) {
     exploitability_stack_rank: {
       rank,
       rank_queue: rank === null ? null : verdict,
+      drivers: [],
     },
     affected_locations: [],
     reachable_path: [],
@@ -70,6 +71,25 @@ test("the benchmark label constrains the configured verdict even when the answer
     () => triageIo("no json", { vars }),
     /parseable triage-finding/,
   );
+});
+
+test("a not_actionable result requires an empty driver list", () => {
+  const fixed = finding("input", "not_actionable", null);
+  const vars = {
+    expected_ids: "input",
+    expected_source_types: "scanner_ticket",
+    expected_verdicts: "not_actionable",
+  };
+  for (const drivers of [null, undefined, "", 42, {}, ["priority"]]) {
+    const output = result({
+      ...fixed,
+      exploitability_stack_rank: {
+        ...fixed.exploitability_stack_rank,
+        drivers,
+      },
+    });
+    rejects(triageIo(output, { vars }), /drivers/);
+  }
 });
 
 test("rank order is independent of input order and contiguous within each verdict queue", () => {
