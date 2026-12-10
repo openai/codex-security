@@ -63,8 +63,8 @@ export function createZstdChecksum() {
       hash = u64(rotate(hash, 23n) * prime2 + prime3);
       offset += 4;
     }
-    for (; offset < tail.length; offset++) {
-      hash ^= BigInt(tail[offset]!) * prime5;
+    for (const byte of tail.subarray(offset)) {
+      hash ^= BigInt(byte) * prime5;
       hash = u64(rotate(hash, 11n) * prime1);
     }
     hash = u64((hash ^ (hash >> 33n)) * prime2);
