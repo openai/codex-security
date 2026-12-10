@@ -220,7 +220,7 @@ def _valid_measured_scan_usage(usage: object) -> bool:
     return True
 
 
-def parse_scan_cost(value: str | None, *, stored: bool = False) -> str | None:
+def parse_scan_cost(value: str | None) -> str | None:
     """Return compact JSON for valid measured usage or a legacy cost estimate.
 
     None means cost data was omitted. Invalid JSON, nonfinite numbers, or an
@@ -232,6 +232,11 @@ def parse_scan_cost(value: str | None, *, stored: bool = False) -> str | None:
         cost = json.loads(value, parse_constant=reject_nonstandard_json_number)
     except (TypeError, UnicodeError, ValueError) as exc:
         raise SystemExit("Scan cost must be a valid JSON object.") from exc
+    return encode_scan_cost(cost, stored=False)
+
+
+def encode_scan_cost(cost: Any, *, stored: bool = True) -> str:
+    """Validate and encode a receipt. Only stored receipts carry a separate price timestamp."""
     if isinstance(cost, dict) and "usage" in cost:
         allowed = {"usage", "cost"}
         if stored and "cost" in cost and usage_timestamp(cost.get("costObservedAt")) is not None:

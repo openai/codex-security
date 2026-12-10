@@ -768,6 +768,18 @@ def test_scan_usage_timestamp_handles_utc_boundaries(
     )
 
 
+def test_price_observation_is_private_to_storage(workbench_api):
+    receipt = {
+        "usage": {"coverage": "unavailable", "source": "codex_rollout", "threadCount": 0},
+        "cost": scan_cost("model", input_tokens=12, output_tokens=3, usd=0.01),
+        "costObservedAt": START.isoformat(),
+    }
+    stored = workbench_api["encode_scan_cost"](receipt)
+    assert json.loads(stored) == receipt
+    with pytest.raises(SystemExit, match="invalid measured token usage"):
+        workbench_api["parse_scan_cost"](stored)
+
+
 def test_scan_cost_preserves_diagnostics_for_overflowing_amount(workbench_api):
     parse = workbench_api["parse_scan_cost"]
     cost = scan_cost("model", input_tokens=12, output_tokens=3, usd=10**400)
