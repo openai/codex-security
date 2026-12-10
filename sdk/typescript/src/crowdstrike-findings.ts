@@ -23,6 +23,7 @@ import {
   localScannerRepository,
   validScannerRepositoryUrl,
 } from "./scanner-repository-url.js";
+import { abortable } from "./targets.js";
 
 export const crowdstrikeReportFormat = "crowdstrike-fcs-iac/v1";
 
@@ -110,6 +111,7 @@ export async function crowdstrikeCheckout(
   declared: string | undefined,
   references: readonly ExternalSourceRepository[],
   repository: string,
+  signal?: AbortSignal,
 ): Promise<ExternalSourceRepository | undefined> {
   if (input.report?.["format"] !== crowdstrikeReportFormat)
     throw new CodexSecurityError(
@@ -168,12 +170,16 @@ export async function crowdstrikeCheckout(
   // FCS follows file symlinks and records each file's SHA-256; another version gives stale lines.
   for (const [file, hashes] of files) {
     const path = join(repository, ...file.split("/"));
-    if (!(await stat(path).catch(() => null))?.isFile())
+    const metadata = await abortable(
+      () => stat(path).catch(() => null),
+      signal,
+    );
+    if (!metadata?.isFile())
       throw new CodexSecurityError(
         `${JSON.stringify(file)} is not in ${JSON.stringify(repository)}. Select the checkout that FCS scanned, and run the FCS CLI from its root.`,
       );
     const hash = createHash("sha256")
-      .update(await readFile(path))
+      .update(await abortable(() => readFile(path, { signal }), signal))
       .digest("hex");
     if ([...hashes].some((expected) => expected !== hash))
       throw new CodexSecurityError(
