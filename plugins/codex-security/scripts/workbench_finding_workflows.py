@@ -31,6 +31,11 @@ WORKFLOW_BINDINGS = {
     "destination": "destination",
 }
 WORKFLOW_STAGES = ("scan", "publish", "dedupe")
+_REVIEW = json.loads(
+    (Path(__file__).resolve().parents[1] / "shared/workbench-local-reviews.json").read_text(
+        encoding="utf-8"
+    )
+)
 
 
 def _usable_cost_range(value: Any) -> bool:
@@ -281,7 +286,7 @@ def finding_workflow(
         }
     if payload["action"] == "get-review":
         row = connection.execute(
-            "SELECT result_json FROM finding_workflow_reviews WHERE workflow_id = ? AND review_key = ?",
+            _REVIEW["get"],
             (workflow_id, payload["key"]),
         ).fetchone()
         return {"review": json.loads(row["result_json"]) if row is not None else None}
@@ -289,20 +294,9 @@ def finding_workflow(
         binding = payload["binding"]
         source = binding["source"]
         scope = binding["scope"]
-        on_conflict = (
-            "DO UPDATE SET result_json = excluded.result_json, created_at = excluded.created_at"
-            if payload.get("replace") is True and binding.get("stage") == "scan-validation"
-            else "DO NOTHING"
-        )
         with connection:
             connection.execute(
-                f"""INSERT INTO finding_workflow_reviews
-                (workflow_id, review_key, review_contract_version, codex_version,
-                 source_repository_path, source_revision, source_refs_digest, source_content_digest,
-                 scope_repository_id, scope_all_repositories, model, effort, settings_digest,
-                 prompt_digest, contract_digest, result_json, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(workflow_id, review_key) {on_conflict}""",
+                "\n".join(_REVIEW["save"]),
                 (
                     workflow_id,
                     payload["key"],
@@ -321,6 +315,8 @@ def finding_workflow(
                     binding["contractDigest"],
                     json.dumps(payload["result"], allow_nan=False),
                     timestamp,
+                    payload.get("replace") is True,
+                    binding.get("stage"),
                 ),
             )
         return {}

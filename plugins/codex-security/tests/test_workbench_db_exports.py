@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import sqlite3
+import subprocess
 import sys
 import uuid
 from contextlib import closing
@@ -48,6 +49,7 @@ from workbench_test_support import (
 
 sys.path.insert(0, str(SCRIPT.parent))
 import workbench_saved_results as results
+from finalize_scan_contract import write_sarif_projection
 
 
 def call_scan(state, scan_id, command, *args):
@@ -74,6 +76,29 @@ def export_csv(state_dir, scan_id):
     exported = scan_command(state_dir, "export-findings", scan_id, "--format", "csv")["export"]
     with Path(exported["path"]).open(encoding="utf-8", newline="") as stream:
         return list(csv.DictReader(stream))
+
+
+def test_export_counts_deferred_items_from_separate_coverage(tmp_path: Path, workbench_api) -> None:
+    state, target, scan_id, directory = empty_target_scan(tmp_path)
+    documents = write_completed_contract(directory, scan_id, target)
+    coverage = documents["coverage"]
+    coverage["deferred"] = [
+        {"id": "first", "reason": "Review the queue."},
+        {"id": "second", "reason": "Review the worker."},
+    ]
+    (directory / "coverage.json").write_text(json.dumps(coverage))
+    with workbench_transaction(state) as connection:
+        connection.row_factory = sqlite3.Row
+        scan = workbench_api["require_scan"](connection, scan_id)
+        binding = workbench_api["workbench_completion_binding"](scan, workbench_api["now"]())
+    workbench_api["finalize_scan"](directory, completion_binding=binding)
+    scan_command(state, "complete-scan", scan_id)
+    sealed = (directory / "scan-manifest.json").read_bytes()
+    assert "coverageRef" in json.loads(sealed)["scan"]
+
+    result = scan_command(state, "export-findings", scan_id, "--format", "json")
+    assert result["export"]["deferredCount"] == 2
+    assert (directory / "scan-manifest.json").read_bytes() == sealed
 
 
 @pytest.mark.parametrize("termination", ["fail-scan", "cancel-scan"])
@@ -516,6 +541,36 @@ def test_export_validation_checks_binding_without_writing_or_pinning_legacy_arti
 
 
 @pytest.mark.cross_platform
+@pytest.mark.parametrize("problem", ["blocked_exports", "non_text_path", "unreadable_report"])
+def test_inaccessible_artifacts_are_optional_in_get_scan(tmp_path, problem):
+    state, target, scan_id, directory = empty_target_scan(tmp_path)
+    write_completed_contract(directory, scan_id, target)
+    scan_command(state, "complete-scan", scan_id)
+    expected = get_scan(state, scan_id)["scan"]
+    kind = "sarifReport" if problem == "blocked_exports" else "markdownReport"
+    path = Path(expected["artifacts"].pop(kind))
+    if problem == "non_text_path":
+        with closing(sqlite3.connect(state / "workbench.sqlite3")) as db, db:
+            db.execute(
+                "UPDATE scan_artifacts SET path = ? WHERE scan_id = ? AND kind = ?",
+                (b"report.md", scan_id, kind),
+            )
+    elif problem == "blocked_exports":
+        shutil.rmtree(path.parent)
+        path.parent.touch()
+        csv = scan_command(state, "export-findings", scan_id, "--format", "csv", check=False)
+        assert csv["returncode"] and "expected a regular directory" in csv["stderr"]
+    elif os.name == "nt":
+        subprocess.run(["icacls.exe", str(path), "/deny", "*S-1-1-0:(RD)"], check=True)
+    elif os.geteuid() == 0:
+        pytest.skip("root can read files without permission bits")
+    else:
+        path.chmod(0)
+    expected["reportAvailable"] = "markdownReport" in expected["artifacts"]
+    assert get_scan(state, scan_id)["scan"] == expected
+
+
+@pytest.mark.cross_platform
 def test_completed_findings_export_inside_scan_directory(tmp_path: Path) -> None:
     state_dir, target = empty_target_paths(tmp_path)
     source = target / "src/extract.py"
@@ -546,6 +601,10 @@ def test_completed_findings_export_inside_scan_directory(tmp_path: Path) -> None
     assert sarif_exported["export"] == {"format": "sarif", "path": str(sarif_path)}
     assert sarif_path.read_bytes() == sealed_sarif
 
+    write_sarif_projection(scan_dir, source_root=target)
+    source_sarif = sarif_path.read_bytes()
+    assert b'"primaryLocationLineHash"' in source_sarif
+
     exported = scan_command(state_dir, "export-findings", scan_id, "--format", "csv")
     csv_path = scan_dir / "exports" / "findings.csv"
     assert exported["export"] == {"format": "csv", "path": str(csv_path)}
@@ -556,6 +615,8 @@ def test_completed_findings_export_inside_scan_directory(tmp_path: Path) -> None
         "format": "json",
         "path": str(scan_dir / "findings.json"),
     }
+
+    assert sarif_path.read_bytes() == source_sarif
 
     def reject_export(error):
         rejected = scan_command(
@@ -568,7 +629,7 @@ def test_completed_findings_export_inside_scan_directory(tmp_path: Path) -> None
         assert not retained["threatModelAvailable"]
         assert "threatModel" not in retained
         assert "threatModel" not in retained["artifacts"]
-        assert sarif_path.read_bytes() == sealed_sarif
+        assert sarif_path.read_bytes() == source_sarif
 
     sealed_manifest_bytes = manifest_path.read_bytes()
     mutated_manifest = json.loads(sealed_manifest_bytes)
@@ -577,7 +638,7 @@ def test_completed_findings_export_inside_scan_directory(tmp_path: Path) -> None
     manifest_path.write_text(json.dumps(mutated_manifest))
     repeated_completion = scan_command(state_dir, "complete-scan", scan_id, check=False)
     assert "sealed scan manifest changed after completion" in str(repeated_completion["stderr"])
-    assert sarif_path.read_bytes() == sealed_sarif
+    assert sarif_path.read_bytes() == source_sarif
     reject_export("sealed scan manifest changed after completion")
     manifest_path.write_bytes(sealed_manifest_bytes)
     findings_path = scan_dir / "findings.json"

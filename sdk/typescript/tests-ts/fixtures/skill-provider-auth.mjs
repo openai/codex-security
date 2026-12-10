@@ -17,6 +17,7 @@ const configPath = join(process.env.CODEX_HOME, "config.toml");
 record({
   args: process.argv.slice(2),
   home: process.env.CODEX_HOME,
+  searchPath: process.env.PATH,
   credentialNames: Object.keys(process.env).filter((name) =>
     /^(OPENAI|CODEX)_API_KEY$/iu.test(name),
   ),

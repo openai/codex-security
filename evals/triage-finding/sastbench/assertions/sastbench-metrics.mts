@@ -1,3 +1,4 @@
+import { ResultFailureReason } from "promptfoo";
 import type { PromptfooRow, PromptfooTest } from "../../types.ts";
 
 import { parseCaseOutcome } from "../scripts/sastbench-result.mts";
@@ -19,16 +20,28 @@ export function afterEach(context: {
   const caseId = String(row.vars.case_id || "");
   const expectedGroundTruth = String(context.test.metadata?.ground_truth || "");
   const output = row.response?.output;
+  // Promptfoo reports thrown JavaScript assertions as ASSERT. Another
+  // assertion can fail first, so the row error alone can hide the exception.
+  const graderFailure = row.gradingResult?.componentResults?.find(
+    (component) =>
+      !component.pass &&
+      component.assertion?.type === "javascript" &&
+      component.reason.startsWith("Custom function threw error:"),
+  );
   let status = "model_error";
   let verdict: string | null = null;
   let error: string | null = null;
-  if (typeof output !== "string" || output.trim().length === 0) {
+  if (row.response?.error || typeof output !== "string" || !output.trim()) {
     error = String(
       row.response?.error ||
         row.error ||
         row.failureReason ||
         "Model returned no output",
     );
+  } else if (graderFailure || row.failureReason === ResultFailureReason.ERROR) {
+    // Promptfoo also sets row.error for ordinary assertion failures.
+    status = "evaluation_error";
+    error = graderFailure?.reason ?? String(row.error || "Evaluation failed");
   } else {
     try {
       verdict = parseCaseOutcome(output, caseId).verdict;
@@ -81,6 +94,7 @@ export function afterEach(context: {
     remaining_analyst_work: !closed ? sampleWeight : 0,
     execution_or_parse_error: status !== "ok" ? sampleWeight : 0,
     model_error: status === "model_error" ? sampleWeight : 0,
+    evaluation_error: status === "evaluation_error" ? sampleWeight : 0,
     invalid_output: status === "invalid_output" ? sampleWeight : 0,
   };
   return {
