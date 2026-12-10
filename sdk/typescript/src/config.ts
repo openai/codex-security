@@ -398,9 +398,7 @@ function normalizeCyberSettings(layer: JsonObject): void {
       delete layer[key];
       continue;
     }
-    const provider = fields.length
-      ? providerField(fields.join("."), value)
-      : value;
+    const provider = fields.length ? providerField(fields, value) : value;
     if (!isObject(provider)) continue;
     const setting = { [id]: provider };
     validateOverrideKeys(setting);
@@ -416,7 +414,7 @@ function normalizeCyberSettings(layer: JsonObject): void {
     if (!isObject(provider)) continue;
     for (const [name, value] of Object.entries(provider)) {
       if (!name.includes(".")) continue;
-      const setting = providerField(name, value);
+      const setting = providerField(name.split("."), value);
       validateOverrideKeys(setting);
       deepMerge(provider, setting);
       delete provider[name];
@@ -424,12 +422,20 @@ function normalizeCyberSettings(layer: JsonObject): void {
   }
 }
 
-// Only split the provider field. Header and query parameter names may contain dots.
-function providerField(name: string, value: JsonValue): JsonObject {
-  const dot = name.indexOf(".");
-  return dot < 0
-    ? { [name]: value }
-    : { [name.slice(0, dot)]: { [name.slice(dot + 1)]: value } };
+function providerField(
+  [field, ...path]: string[],
+  value: JsonValue,
+): JsonObject {
+  // Header and query names are literal keys. Other dots denote nested settings.
+  if (
+    path.length &&
+    (field === "http_headers" ||
+      field === "env_http_headers" ||
+      field === "query_params")
+  )
+    return { [field]: { [path.join(".")]: value } };
+  for (const key of path.reverse()) value = { [key]: value };
+  return { [field!]: value };
 }
 
 export function resolveCodexProfile(config: JsonObject): JsonObject {

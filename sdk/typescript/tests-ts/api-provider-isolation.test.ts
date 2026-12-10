@@ -1034,6 +1034,11 @@ test.each([
         : {
             ...(probe && {
               model_catalog_json: catalogPath,
+              "model_providers.gateway": {
+                name: "Synthetic",
+                auth: { command: "synthetic-auth" },
+              },
+              "model_providers.gateway.auth.env.HELPER_MODE": "synthetic-mode",
               ...(selection === "root"
                 ? {
                     "model_providers.xai.http_headers": {
@@ -1123,9 +1128,11 @@ test.each([
               ];
               expect(JSON.stringify(flags)).not.toContain(workerHeader);
               expect(JSON.stringify(flags)).not.toContain(overridden);
+              expect(JSON.stringify(flags)).not.toContain("synthetic-mode");
               expect(profile).toMatchObject({
                 model_providers: {
                   xai: { http_headers: { "X-Synthetic": workerHeader } },
+                  gateway: { auth: { env: { HELPER_MODE: "synthetic-mode" } } },
                 },
               });
               expect(options.configOverrides).toContain(

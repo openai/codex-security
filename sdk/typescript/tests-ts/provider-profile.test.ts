@@ -250,6 +250,8 @@ test("provider routes stay private and respect table and profile precedence", ()
     "model_providers.gateway.base_url": "https://unused.example.test",
     "model_providers.gateway.env_key": "SYNTHETIC_KEY",
     "model_providers.gateway.query_params.api.version": "preview",
+    "model_providers.gateway.env_http_headers.X-Test.Id": "SYNTHETIC_HEADER",
+    "model_providers.gateway.auth.env.PRIVATE_TOKEN": "synthetic",
   };
   for (const settings of [
     { ...table, ...leaves },
@@ -265,6 +267,8 @@ test("provider routes stay private and respect table and profile precedence", ()
             ...gateway,
             env_key: "SYNTHETIC_KEY",
             query_params: { "api.version": "preview" },
+            env_http_headers: { "X-Test.Id": "SYNTHETIC_HEADER" },
+            auth: { env: { PRIVATE_TOKEN: "synthetic" } },
           },
         },
       },
@@ -281,6 +285,7 @@ test("provider header overrides merge into the private profile before launch", a
       wire_api: "responses",
       http_headers: { "X-Root": "keep", "X-Selected": "root" },
       "http_headers.X-Inner": "inner",
+      "auth.env.HELPER_MODE": "synthetic",
     },
     profile: "review",
     profiles: {
@@ -293,6 +298,7 @@ test("provider header overrides merge into the private profile before launch", a
       gateway: {
         name: "Synthetic",
         wire_api: "responses",
+        auth: { env: { HELPER_MODE: "synthetic" } },
         http_headers: {
           "X-Root": "keep",
           "X-Selected": "review",
