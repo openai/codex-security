@@ -33,7 +33,16 @@ DISPOSITION_LABELS = {
 WRITEUP_REPORT_PATH_RE = re.compile(r"^findings/([a-z0-9][a-z0-9._-]*)/\1\.md$")
 INLINE_CODE_RE = r"(?<!`)`[^`\n]+`(?!`)"
 ENTITY_AMP_RE = r"&(?=(?:#[0-9]+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]*);)"
-WWW_LINK_RE = r"(?<![^\s*_~(])(?i:www)\.[^\s<>]+"
+# Whole tokens with // or a dotted host and /, ? or #. A bare www link can also
+# start just inside Markdown punctuation.
+URL_TOKEN_RE = re.compile(
+    r"(?<![^\s<>])(?:[^\s<>]*//|[^./\s<>]*\.[^\s<>]*[/?#])[^\s<>]*"
+    r"|(?<![^\s*_~(])(?i:www)\.[^\s<>]+"
+)
+# Backslashes alter GFM link destinations. Intraword runs cannot delimit emphasis.
+URL_LITERAL_RE = re.compile(r"(?<=[^\W_])_+(?=[^\W_])|&")
+MARKDOWN_ESCAPE_RE = re.compile(rf"[\\`*_\[\]<>]|{ENTITY_AMP_RE}")
+MARKDOWN_SPAN_RE = re.compile(f"{INLINE_CODE_RE}|{MARKDOWN_ESCAPE_RE.pattern}")
 
 
 class ReportProjectionError(ValueError):
@@ -60,26 +69,19 @@ def markdown_threat_model_content(model: dict[str, Any]) -> str | None:
 
 
 def _escape_markdown(value: str) -> str:
-    # Locate whole URLs before matching code spans: a URL can contain backticks.
-    urls = [match.span() for match in re.finditer(WWW_LINK_RE, value)]
-    # Preserve protocol-relative and fuzzy links without a domain/TLD table.
-    for match in re.finditer(r"[^\s<>]+", value):
-        token = match[0]
-        dot = token.split("/", 1)[0].find(".")
-        if "//" in token or (dot >= 0 and re.search(r"[/?#]", token[dot + 1 :])):
-            urls.append(match.span())
-    punctuation = r"[\\`*_\[\]<>]|" + ENTITY_AMP_RE
-    pattern = f"(?P<code>{INLINE_CODE_RE})|{punctuation}"
+    if MARKDOWN_ESCAPE_RE.search(value) is None:
+        return value
+    literal = bytearray(len(value))
+    for url in URL_TOKEN_RE.finditer(value):
+        for match in URL_LITERAL_RE.finditer(value, *url.span()):
+            literal[match.start() : match.end()] = b"\x01" * len(match[0])
 
     def escape(match: re.Match[str]) -> str:
-        if match.lastgroup == "code":
+        if len(match[0]) > 1 or literal[match.start()]:
             return match[0]
-        # GFM autolinks retain backslashes literally, including in query strings.
-        if match[0] == "&" and any(start <= match.start() < end for start, end in urls):
-            return "&"
         return "\\" + match[0]
 
-    return re.sub(pattern, escape, value)
+    return MARKDOWN_SPAN_RE.sub(escape, value)
 
 
 def _text(value: Any, fallback: str) -> str:

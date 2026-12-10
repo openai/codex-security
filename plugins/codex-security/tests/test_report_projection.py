@@ -616,11 +616,11 @@ def test_projection_preserves_url_entities_in_prose_and_tables():
     assert f"| Confidence rationale | {links} |" in markdown
 
 
-def test_projection_preserves_inline_code_and_existing_url_escapes() -> None:
+def test_projection_preserves_inline_code_and_intraword_url_underscores() -> None:
     manifest, findings, coverage = canonical_documents()
     findings["findings"][0]["summary"] = (
         "Compare `&amp;` and `https://example.com/?a=1&b=2 &amp;` with "
-        "https://example.com/a_b?first=1&second=2 and &amp;. "
+        "https://example.com/a__b_café_été?first=1&second=2 and a__b_c &amp;. "
         "Keep https://example.com/`a _b_` as written."
     )
     coverage["includePaths"] = [
@@ -637,7 +637,7 @@ def test_projection_preserves_inline_code_and_existing_url_escapes() -> None:
     markdown = PROJECTION.build_report_markdown(manifest, findings, coverage)
 
     assert "Compare `&amp;` and `https://example.com/?a=1&b=2 &amp;`" in markdown
-    assert r"https://example.com/a\_b?first=1&second=2 and \&amp;." in markdown
+    assert r"https://example.com/a__b_café_été?first=1&second=2 and a\_\_b\_c \&amp;." in markdown
     assert "Keep https://example.com/`a _b_` as written." in markdown
     assert "- Included paths: `docs/www.example.com/&lt;tag&gt;.md`" in markdown
     assert "``docs/`&lt;tag&gt;`.md``" in markdown
