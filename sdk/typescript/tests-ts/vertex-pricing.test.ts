@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { estimateScanCost } from "../src/cost-model.js";
+import { estimateScanCost, formatScanCost } from "../src/cost-model.js";
 
 const usage = {
   input_tokens: 16_000,
@@ -28,7 +28,17 @@ test.each([
   },
 );
 
+test("a single Vertex price displays once across context lengths", () => {
+  const estimate = estimateScanCost("gpt-oss-20b-maas", usage, {
+    provider: "gcp",
+  });
+  expect(formatScanCost(estimate!)).toBe(
+    "$0.000866 (standard, context unknown)",
+  );
+});
+
 test.each([
+  undefined,
   "gpt-oss-20b",
   "gpt-oss-20b-maas:latest",
   "meta/gpt-oss-20b-maas",
