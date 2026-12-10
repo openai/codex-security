@@ -302,6 +302,9 @@
 - save scan threads through the bundled Node workbench helper ([#3068](https://github.com/openai/codex-security/pull/3068))
 - read supplemental artifacts through held Linux file descriptors ([#3050](https://github.com/openai/codex-security/pull/3050))
 - checkpoint finding reviews with the bundled Node workbench ([#3067](https://github.com/openai/codex-security/pull/3067))
+- prepare owner suggestion writes with the TypeScript directory reader ([#3048](https://github.com/openai/codex-security/pull/3048))
+- resolve completed threat model paths in TypeScript ([#3046](https://github.com/openai/codex-security/pull/3046))
+- verify saved files during coordinator recovery ([#3159](https://github.com/openai/codex-security/pull/3159))
 
 </details>
 

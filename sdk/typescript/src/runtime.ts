@@ -6,7 +6,11 @@ import {
 } from "./executable-path.js";
 import { retryWindowsRename } from "./retry-windows-rename.js";
 export { executablePathForSpawn } from "./executable-path.js";
-import { bundledPluginRoot, hasPluginManifest } from "./bundled-plugin.js";
+import {
+  contractHelper,
+  bundledPluginRoot,
+  hasPluginManifest,
+} from "./bundled-plugin.js";
 export {
   bundledPluginCandidates,
   bundledPluginRoot,
@@ -172,32 +176,25 @@ const PLUGIN_HELPER_SECRET_ENVIRONMENT_VARIABLES = new Set([
   "CHEAPER_INFERENCE_API_KEY",
   "HF_TOKEN",
 ]);
-const PREPARE_SCAN_ARTIFACT_RESTORER_PROGRAM = `
+const ARTIFACT_WRITER = `
 from pathlib import Path
 from runpy import run_path
 import json
 import sys
 
 module = run_path(sys.argv[1])
-canonical_path, root_identity = module["scan_root_identity"](Path(sys.argv[2]))
-print(json.dumps({
-    "canonicalPath": str(canonical_path),
-    "dev": str(root_identity[0]),
-    "ino": str(root_identity[1]),
-}, ensure_ascii=False))
-`.trim();
-const RESTORE_SCAN_ARTIFACT_PROGRAM = `
-from pathlib import Path
-from runpy import run_path
-import sys
+root = Path(sys.argv[2])
+if len(sys.argv) == 3:
+    path, (dev, ino) = module["scan_root_identity"](root)
+    print(json.dumps([str(path), str(dev), str(ino)], ensure_ascii=False))
+    sys.exit()
 
-module = run_path(sys.argv[1])
 try:
     module["write_scan_local_bytes"](
-        Path(sys.argv[2]),
-        sys.argv[3],
+        root,
+        sys.argv[5],
         sys.stdin.buffer.read(),
-        expected_root_identity=(int(sys.argv[4]), int(sys.argv[5])),
+        expected_root_identity=(int(sys.argv[3]), int(sys.argv[4])),
     )
 except (module["ContractError"], OSError) as error:
     raise SystemExit(str(error))
@@ -1459,55 +1456,54 @@ export async function validateDirectoryLinks(
 export async function prepareScanArtifactRestorer(
   options: WorkbenchCommandOptions,
   scanDirectory: string,
+  purpose: "rollback" | "publish" = "rollback",
 ): Promise<ScanArtifactRestorer> {
   let helperPath: string;
-  let canonicalPath: string;
-  let dev: string;
-  let ino: string;
-  try {
-    // Recovery uses the SDK-owned writer, even if the scan selected a custom plugin.
-    helperPath = join(
-      await bundledPluginRoot(),
-      "scripts",
-      "finalize_scan_contract.py",
-    );
+  let identity: [canonicalPath: string, dev: string, ino: string];
+  async function run(args: string[], contents?: Uint8Array) {
+    const setup = contents === undefined;
     const result = await runCodexCommand(
       { command: options.python },
-      [
-        "-I",
-        "-X",
-        "utf8",
-        "-B",
-        "-c",
-        PREPARE_SCAN_ARTIFACT_RESTORER_PROGRAM,
-        helperPath,
-        scanDirectory,
-      ],
+      ["-I", "-X", "utf8", "-B", "-c", ARTIFACT_WRITER, helperPath, ...args],
       pluginHelperEnvironment(options.environment),
-      undefined,
-      options.signal,
+      contents,
+      setup ? options.signal : undefined,
     );
     if (!result.success) {
       throw new Error(
         result.stderr.trim() ||
           result.stdout.trim() ||
-          `Artifact restoration setup exited with status ${result.exitCode}.`,
+          `Artifact restoration${setup ? " setup" : ""} exited with status ${result.exitCode}.`,
       );
     }
-    const prepared: unknown = JSON.parse(result.stdout);
+    return result.stdout;
+  }
+  try {
+    // Recovery uses the SDK-owned writer, even if the scan selected a custom plugin.
+    const root = await bundledPluginRoot();
+    helperPath = join(root, "scripts/finalize_scan_contract.py");
+    // Preflight the Python writer before a follow-up can change sealed files.
+    // Publishing a new artifact only needs to bind the destination directory.
+    const helper =
+      purpose === "publish"
+        ? await contractHelper(root).catch(() => null)
+        : null;
+    throwIfSignalAborted(options.signal);
+    const prepared: unknown =
+      helper?.scanRestorationIdentity(scanDirectory) ??
+      JSON.parse(await run([scanDirectory]));
+    const decimal = (part: unknown): part is string =>
+      typeof part === "string" && /^(?:0|[1-9]\d*)$/u.test(part);
     if (
-      !isRecord(prepared) ||
-      !isNonEmptyString(prepared["canonicalPath"]) ||
-      typeof prepared["dev"] !== "string" ||
-      !/^(?:0|[1-9]\d*)$/u.test(prepared["dev"]) ||
-      typeof prepared["ino"] !== "string" ||
-      !/^(?:0|[1-9]\d*)$/u.test(prepared["ino"])
+      !Array.isArray(prepared) ||
+      prepared.length !== 3 ||
+      !isNonEmptyString(prepared[0]) ||
+      !decimal(prepared[1]) ||
+      !decimal(prepared[2])
     ) {
       throw new Error("Artifact restoration setup returned invalid output.");
     }
-    canonicalPath = prepared["canonicalPath"];
-    dev = prepared["dev"];
-    ino = prepared["ino"];
+    identity = [prepared[0], prepared[1], prepared[2]];
   } catch (error) {
     if (options.signal?.aborted) throw error;
     throw new OutputDirectoryError(
@@ -1519,31 +1515,7 @@ export async function prepareScanArtifactRestorer(
   return {
     async restore(relativePath, contents) {
       try {
-        const result = await runCodexCommand(
-          { command: options.python },
-          [
-            "-I",
-            "-X",
-            "utf8",
-            "-B",
-            "-c",
-            RESTORE_SCAN_ARTIFACT_PROGRAM,
-            helperPath,
-            canonicalPath,
-            relativePath,
-            dev,
-            ino,
-          ],
-          pluginHelperEnvironment(options.environment),
-          contents,
-        );
-        if (!result.success) {
-          throw new Error(
-            result.stderr.trim() ||
-              result.stdout.trim() ||
-              `Artifact restoration exited with status ${result.exitCode}.`,
-          );
-        }
+        await run([...identity, relativePath], contents);
       } catch (error) {
         throw new OutputDirectoryError(
           "Could not safely restore a completed scan artifact.",

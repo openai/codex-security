@@ -1,3 +1,4 @@
+import { promisify } from "node:util";
 import {
   closeSync,
   constants,
@@ -5,11 +6,12 @@ import {
   fstatSync,
   lstatSync,
   openSync,
+  read,
   readSync,
   realpathSync,
   type BigIntStats,
 } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { fsPath } from "./helpers/helper-files.js";
 
 const linux = process.platform === "linux";
@@ -29,6 +31,8 @@ function verifyIdentity(before: BigIntStats, after: BigIntStats) {
     throw new Error("Scan path changed while opening");
 }
 
+const readChunk = promisify(read);
+
 function heldFile(descriptor: number) {
   let fd: number | undefined = descriptor;
   return {
@@ -36,6 +40,24 @@ function heldFile(descriptor: number) {
       if (fd === undefined) throw new Error("Scan file is closed");
       const size = buffer.length;
       return buffer.subarray(0, readSync(fd, buffer, 0, size, null));
+    },
+    async matchContents(contents: Uint8Array, signal?: AbortSignal) {
+      if (fd === undefined) throw new Error("Scan file is closed");
+      const before = identity(fd);
+      if (before.size !== BigInt(contents.length)) return null;
+      const buffer = Buffer.allocUnsafe(
+        Math.min(64 * 1024, contents.length + 1),
+      );
+      let offset = 0;
+      while (true) {
+        const length = Math.min(buffer.length, contents.length - offset + 1);
+        const { bytesRead } = await readChunk(fd, { buffer, length });
+        signal?.throwIfAborted();
+        if (!bytesRead) return offset === contents.length ? before : null;
+        const expected = contents.subarray(offset, offset + bytesRead);
+        if (!buffer.subarray(0, bytesRead).equals(expected)) return null;
+        offset += bytesRead;
+      }
     },
     close() {
       if (fd !== undefined) closeSync(fd);
@@ -151,9 +173,46 @@ export function openScanReadRoot(path: string, readable = false) {
       }
     },
     verify,
+    async matches(
+      relativePath: string,
+      contents: Uint8Array,
+      signal?: AbortSignal,
+    ) {
+      signal?.throwIfAborted();
+      const file = this.openFile(relativePath);
+      if (!file) return false;
+      try {
+        const before = await file.matchContents(contents, signal);
+        signal?.throwIfAborted();
+        if (!before) return false;
+        const after = withLeaf(relativePath.split("/"), [], metadata);
+        verifyIdentity(before, after);
+        verify();
+        return before.ctimeNs === after.ctimeNs;
+      } finally {
+        file.close();
+      }
+    },
     close() {
       if (!closed && rootFd !== undefined) closeSync(rootFd);
       closed = true;
     },
   };
+}
+
+export function scanRestorationIdentity(path: string) {
+  if (
+    (!linux && process.platform !== "darwin") ||
+    !path.isWellFormed() ||
+    resolve(path) !== path
+  )
+    return null;
+  const root = openScanReadRoot(path, true);
+  try {
+    const { dev, ino } = root.verify();
+    // Node's bigint stats can represent unsigned inode numbers as negative.
+    return [path, ...[dev, ino].map((id) => String(BigInt.asUintN(64, id)))];
+  } finally {
+    root.close();
+  }
 }

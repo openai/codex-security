@@ -1,7 +1,5 @@
 import { constants, type BigIntStats, type Stats } from "node:fs";
 import { lstat, open, type FileHandle } from "node:fs/promises";
-import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 import { ContractValidationError, abortReason } from "./errors.js";
 import type {
   CoverageDocument,
@@ -9,7 +7,7 @@ import type {
   ScanManifest,
 } from "./models.js";
 import type { NormalizedTarget, ScanMode } from "./targets.js";
-import { bundledPluginRoot } from "./runtime.js";
+import { contractHelper } from "./bundled-plugin.js";
 import { safeScopePath as sharedSafeScopePath } from "./contract-values.js";
 export {
   DEFERRED_PATH_LOCATION,
@@ -53,14 +51,6 @@ type LoadContractOptions = {
   workbenchValidated?: boolean;
   signal?: AbortSignal;
 };
-
-async function contractHelper() {
-  return (
-    await import(
-      pathToFileURL(join(await bundledPluginRoot(), "mcp/helpers.mjs")).href
-    )
-  ).default;
-}
 
 async function translateContractError<T>(
   signal: AbortSignal | undefined,
@@ -161,6 +151,23 @@ export function safeScopePath(value: string): string {
       { cause: error },
     );
   }
+}
+
+export async function readCompletedThreatModelPath(
+  directory: string,
+  manifest: ScanManifest,
+  signal?: AbortSignal,
+): Promise<string | null> {
+  // The saved-model reader applies the Python-compatible admission rules to the SDK's manifest.
+  const digest = validatedFileDigests.get(manifest)?.get("scan-manifest.json");
+  if (!digest) return null;
+  const helper = await contractHelper();
+  const { threatModelPath } = await helper.loadSealedContract(directory, {
+    profile: "threat-model",
+    expectedManifestDigest: `sha256:${digest}`,
+    signal,
+  });
+  return threatModelPath;
 }
 
 function validateExpectation(

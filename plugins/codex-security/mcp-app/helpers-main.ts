@@ -5,6 +5,7 @@ export {
   parseCanonicalScanDraft,
   parseCurrentFindings,
 } from "./src/artifact-scan-draft.js";
+export { scanRestorationIdentity } from "./src/scan-read-root.js";
 export {
   digestSealedScanFiles,
   loadSealedContract,
