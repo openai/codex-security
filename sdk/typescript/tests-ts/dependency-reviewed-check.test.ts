@@ -2848,3 +2848,48 @@ test("summarizes external lookups without publishing argument values in the sear
     });
   }
 });
+
+test("resource observations cite the text returned for the requested URI", async () => {
+  await using f = await fixture();
+  const { positive, records } = deploymentFor(f, "example");
+  const server = "deployments";
+  const tool = "read_mcp_resource";
+  const uri = "release://example";
+  const args = { server, uri };
+  const resource = { uri, text: positive.observations[0]!.quote };
+  const other = { ...resource, uri: "release://other" };
+  const verify = (result: Record<string, unknown>, imported = false) => {
+    const deployment = receipt({
+      server,
+      tool,
+      arguments: imported
+        ? { provenance: "caller_imported", arguments: args }
+        : args,
+      result,
+    });
+    return validateDraftFinding({
+      ...context(f.path, f.scope, [deployment, records[1]!]),
+      use: {
+        ...positive,
+        observations: [
+          { ...positive.observations[0]!, tool, sha256: deployment.sha256 },
+          positive.observations[1]!,
+        ],
+      },
+    });
+  };
+  const wrapped = (response: object) => ({
+    content: [{ type: "text", text: JSON.stringify(response) }],
+  });
+  await verify({ contents: [resource] });
+  await verify(wrapped({ server, uri, contents: [resource] }), true);
+  await expect(
+    verify({ contents: [{ uri, text: "No data." }, other] }),
+  ).rejects.toThrow(/requested resource/);
+  await expect(
+    verify(wrapped({ server, uri: other.uri, contents: [resource] }), true),
+  ).rejects.toThrow(/requested resource/);
+  await expect(
+    verify(wrapped({ server: "other", uri, contents: [resource] })),
+  ).rejects.toThrow(/requested resource/);
+});
