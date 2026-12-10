@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { buffer } from "node:stream/consumers";
+import { finished } from "node:stream/promises";
 import { test } from "node:test";
 import { importSource } from "./import-module.ts";
 
@@ -48,10 +49,32 @@ test("decodes concatenated frames split across compressed chunks", async () => {
   );
 });
 
-test("reports a truncated tail after a complete concatenated frame", async () => {
+function decode(...frames: Buffer[]) {
   const stream = createZstdDecompress();
-  stream.end(Buffer.concat([frame, frame.subarray(0, frame.length - 3)]));
-  await assert.rejects(buffer(stream), /unexpected EOF/);
+  stream.end(Buffer.concat(frames));
+  return buffer(stream);
+}
+
+test("preserves an invalid window error even when the final block is missing", async () => {
+  const header = Buffer.from("28b52ffd00a8", "hex");
+  const emptyBlock = Buffer.of(1, 0, 0);
+  await assert.rejects(decode(header, emptyBlock), RangeError);
+  await assert.rejects(decode(header), RangeError);
+});
+
+test("checking a truncated frame does not emit its buffered data", async () => {
+  // Two single-byte raw blocks, missing the checksum.
+  const stream = createZstdDecompress();
+  const result = finished(stream);
+  const chunks: Buffer[] = [];
+  stream.on("data", (chunk: Buffer) => chunks.push(chunk));
+  stream.end(Buffer.from("28b52ffd24020800006109000062", "hex"));
+  await assert.rejects(result, /unexpected EOF/);
+  assert.deepEqual(chunks, []);
+});
+
+test("reports a truncated tail after a complete concatenated frame", async () => {
+  await assert.rejects(decode(frame, frame.subarray(0, -3)), /unexpected EOF/);
 });
 
 test("cancellation during decoded output completes the current write", async () => {
@@ -70,4 +93,57 @@ test("cancellation during decoded output completes the current write", async () 
   await closed;
   assert.equal(emittedError, cancellation);
   assert.equal(writeCompleted, true);
+});
+
+// Zstandard frames produced with the content checksum flag enabled, including
+// a literal JSON record, an empty frame and a multi-block frame with RLE.
+const record = Buffer.from(
+  "KLUv/SQQgQAAeyJ0b2tlbnMiOjk4NzJ9CmayGYA=",
+  "base64",
+);
+const empty = Buffer.from("KLUv/SQAAQAAmenYUQ==", "base64");
+const multiBlock = Buffer.from(
+  "KLUv/aQNAAQAVAAAEGFhAQD7/znAAgIAEGFrAABhH0lKBQ==",
+  "base64",
+);
+
+test("verifies mixed frames across split headers, blocks and checksums", async () => {
+  const skippable = Buffer.from("502a4d1801000000ff", "hex");
+  const stream = createZstdDecompress();
+  const input = Buffer.concat([empty, record, skippable, multiBlock, frame]);
+  for (const byte of input) stream.write(Buffer.of(byte));
+  stream.end();
+  assert.deepEqual(
+    await buffer(stream),
+    Buffer.concat([
+      Buffer.from('{"tokens":9872}\n'),
+      Buffer.alloc(262157, "a"),
+      decodedFrame,
+    ]),
+  );
+});
+
+test("carries an incomplete checksum stripe across decoded blocks", async () => {
+  // Three raw blocks of 4, 28 and 4 bytes with one shared checksum.
+  const input = Buffer.from(
+    "KLUv/SQkIAAAMDEyM+AAADQ1Njc4OWFiY2RlZmdoaWprbG1ub3BxcnN0dXYhAAB3eHl6+b/wOg==",
+    "base64",
+  );
+  assert.equal(
+    (await decode(input)).toString(),
+    "0123456789abcdefghijklmnopqrstuvwxyz",
+  );
+});
+
+test("rejects decodable changes in a later checksummed frame", async () => {
+  const changed = Buffer.from(record);
+  changed[changed.indexOf("9872")] ^= 1;
+  await assert.rejects(decode(frame, changed, record), /checksum mismatch/);
+});
+
+test("rejects a damaged or incomplete checksum", async () => {
+  const changed = Buffer.from(multiBlock);
+  changed[changed.length - 1] ^= 1;
+  await assert.rejects(decode(changed), /checksum mismatch/);
+  await assert.rejects(decode(record.subarray(0, -1)), /unexpected EOF/);
 });
