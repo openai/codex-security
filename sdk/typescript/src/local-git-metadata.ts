@@ -7,6 +7,7 @@ import {
   abortable,
   gitMarkerRoot,
   gitProtectionRoots,
+  isGitHead,
   nullIfMissingPath,
   pathAncestors,
   readGitPointer,
@@ -27,11 +28,15 @@ async function bareMetadataRoots(
       readIfPresent(() => lstat(join(directory, name)), signal);
     // Git also discovers bare repositories and linked metadata without .git.
     const head = await entry("HEAD");
+    if (!head?.isFile() && !head?.isSymbolicLink()) continue;
+    const common = await entry("commondir");
     if (
-      (head?.isFile() || head?.isSymbolicLink()) &&
-      ((await entry("commondir")) ||
-        ((await entry("objects")) && (await entry("refs"))))
+      common &&
+      !common.isFile() &&
+      !(await isGitHead(directory, head, signal))
     )
+      continue;
+    if (common || ((await entry("objects")) && (await entry("refs"))))
       roots.push(directory);
   }
   return roots;

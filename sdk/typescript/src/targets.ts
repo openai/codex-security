@@ -368,6 +368,18 @@ export async function readGitPointer(
   });
 }
 
+/** @internal Git checks HEAD before consulting a common directory pointer. */
+export async function isGitHead(
+  directory: string,
+  head: Stats,
+  signal?: AbortSignal,
+) {
+  const path = join(directory, "HEAD");
+  if (head.isSymbolicLink()) return (await readlink(path)).startsWith("refs/");
+  const contents = await readGitPointer(path, signal);
+  return /^(?:ref:\s*refs\/|[a-fA-F0-9]{40})/u.test(contents);
+}
+
 export async function isGitMetadataDirectory(
   repository: string,
   signal?: AbortSignal,
@@ -429,15 +441,7 @@ export async function isGitMetadataDirectory(
   if (!head.isFile() && !head.isSymbolicLink()) return false;
   const common = await metadata("commondir");
   if (common && !common.isFile()) {
-    // Git checks for a symbolic ref or detached object ID before reading
-    // commondir. An unrelated source header needs no Git pointer checks.
-    const path = join(repository, "HEAD");
-    const gitHead = head.isSymbolicLink()
-      ? (await readlink(path)).startsWith("refs/")
-      : /^(?:ref:\s*refs\/|[a-fA-F0-9]{40})/u.test(
-          await readGitPointer(path, signal),
-        );
-    if (!gitHead) return false;
+    if (!(await isGitHead(repository, head, signal))) return false;
     requireGitPointer(join(repository, "commondir"), common);
   }
   try {

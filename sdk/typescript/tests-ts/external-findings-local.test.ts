@@ -802,12 +802,19 @@ describe("local normalized scanner findings", () => {
     },
   );
 
-  test("local import allows ordinary source files with Git-like names", async () => {
-    const { repository, prepare } = await fixture();
-    await writeFile(join(repository, "HEAD"), "application header");
-    await mkdir(join(repository, "commondir"));
-    expect((await prepare(input())).preview.repository).toBe(repository);
-  });
+  test.each(["directory", "link"])(
+    "local import allows ordinary source with a commondir %s",
+    async (kind) => {
+      const { repository, prepare, read } = await fixture();
+      const header = join(repository, "HEAD");
+      await writeFile(header, "ordinary source header");
+      const common = join(repository, "commondir");
+      if (kind === "directory") await mkdir(common);
+      else await symlink(header, common, "file");
+      expect((await prepare(input())).preview.repository).toBe(repository);
+      expect(await read()).toEqual([]);
+    },
+  );
 
   test("local import refuses a linked common directory pointer", async () => {
     const { environment, stateDirectory } = await fixture();
