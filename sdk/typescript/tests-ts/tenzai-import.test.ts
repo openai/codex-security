@@ -119,13 +119,14 @@ test("Tenzai verifies the declared checkout even for empty reports and normalize
   await expect(fixture.prepareNormalized(wrongTest)).rejects.toThrow(
     "Test and application",
   );
-  await expect(
-    prepareNormalizedLocalImport(
-      preview,
-      { ...source, provider: "custom", repository: fixture.repository },
-      { environment: fixture.environment },
-    ),
-  ).rejects.toThrow(/tenzai provider/u);
+  for (const provider of ["wiz", "custom"])
+    await expect(
+      prepareNormalizedLocalImport(
+        preview,
+        { ...source, provider, repository: fixture.repository },
+        { environment: fixture.environment },
+      ),
+    ).rejects.toThrow(/tenzai provider/u);
   for (const field of ["testId", "appId"]) {
     const other = structuredClone(preview);
     other.report![field] = "foreign";
@@ -152,11 +153,4 @@ test("Tenzai verifies the declared checkout even for empty reports and normalize
     updated: 0,
     unchanged: 0,
   });
-  await expect(
-    prepareNormalizedLocalImport(
-      preview,
-      { ...source, provider: "wiz", repository: fixture.repository },
-      { environment: fixture.environment },
-    ),
-  ).rejects.toThrow(/tenzai provider/u);
 });
