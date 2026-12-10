@@ -48,6 +48,7 @@ import {
   type JsonObject,
 } from "./config.js";
 import { CodexSecurityError, ConfigurationError } from "./errors.js";
+import { directXaiProvider } from "./responses-compat-proxy.js";
 import { codexSecurityRequestContext } from "./request-metadata.js";
 import {
   resolveScanCyberAccessProgram,
@@ -649,7 +650,10 @@ export async function withReadOnlyCodex<T>(
   );
   delete sdkConfig["responses_api_metadata"];
   delete sdkConfig["default_permissions"];
-  const providerSettings = commandAuth ? providerConfig : resolved;
+  const providerSettings =
+    commandAuth || directXaiProvider(providerConfig) !== undefined
+      ? providerConfig
+      : resolved;
   validateScanCyberAccessProgram(modelProvider, options.cyberAccessProgram);
   const effectiveFeatures = scanCyberAccessConfig(
     providerConfig,

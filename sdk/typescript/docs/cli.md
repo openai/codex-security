@@ -376,6 +376,8 @@ adapter on `127.0.0.1`. It exposes the collaboration and Codex Security MCP
 tools as functions and replays plaintext subagent messages with their sender
 and recipient. The adapter sets `features.incremental_tools=false` so each
 request includes the current tool catalog, including when a worker resumes.
+Read-only comparisons also use this adapter when your Codex configuration
+selects the direct xAI HTTP provider.
 xAI's search tool fetches live content. The adapter omits it
 when Codex requests cached-only access. [xAI Responses API](https://docs.x.ai/developers/rest-api-reference/inference/responses)
 
@@ -609,14 +611,17 @@ codex-security policy . --path services/api --headless \
 | `previous-SECURITY.md` | Original policy used for the diff.              |
 | `policy-draft.json`    | Target, hashes, stage status, and review notes. |
 
-Keep supporting documents private until reviewed for disclosure. If governing
-policies change during generation, the documents remain for inspection but no
-completed-draft manifest is written. A preview failure reports saved paths.
+Keep supporting documents private until reviewed for disclosure. If a policy
+used for guidance changes during generation, including a nested or reporting
+policy, the documents remain for inspection but no completed-draft manifest
+is written. A preview failure reports saved paths.
 
 `--max-cost` applies to the whole generation. Progress goes to stderr;
 `--json` includes status and estimated cost. `--full-output` reports failures
 with `ok: false`. If a stage cannot inspect required evidence, generation stops
-and keeps completed documents. Fix the problem and retry in a new directory.
+and keeps completed documents. If the final stage produces a partial draft,
+check the `blocked` status and review notes in `policy-draft.json` for the
+reason. Fix the problem and retry in a new directory.
 
 ### Source access and restrictions
 
@@ -1331,9 +1336,10 @@ findings. Each group keeps its first description, all reported locations, and
 the original observations. Later batches receive the titles and primary
 locations of retained findings so workers can investigate other reachable paths.
 `--stop-after-no-new` counts consecutive
-completed scans that added no findings. `--max-discovery-runs` caps the total
-number started, including failures. `--max-time` stops discovery and returns
-the findings from completed scans.
+completed scans that added no findings. `--max-discovery-runs` includes failed
+runs. On resume, a scan capped at three can start a fourth run to replace
+one interrupted by coordinator shutdown.
+`--max-time` stops discovery and returns the findings from completed scans.
 
 For TypeScript, see the [SDK Deep Scan example](sdk.md#configure-deep-scans).
 
@@ -1637,7 +1643,9 @@ by the runtime.
 Completed scan history also saves rollout observations under `usage`, alongside
 any `cost` estimate. `byRole` separates parent tokens from combined worker tokens.
 `window` bounds the counted events, `observedAt` records collection time, and
-`tokensUpdatedAt` records the newest token receipt. Partial coverage means some
+`tokensUpdatedAt` records the newest token receipt. When a later coverage check
+retains an earlier token subtotal, `tokensObservedAt` records when the collector
+observed that subtotal. Partial coverage means some
 work could not be measured, including in-flight turns or missing earlier attempts.
 The parent can continue after report completion, so final CLI tokens can exceed
 the saved measurement window. When a workflow reuses a completed scan, its
@@ -3298,6 +3306,10 @@ codex-security verify-fix finding.md --verification-mode static
 `--assess-patch-risk` runs an advisory assessment after patching. Human-readable
 output prints its report; saved-finding JSON includes `patchRisk.report`.
 With `--create-pr`, the draft description includes the concise Markdown summary.
+The CLI checks the returned JSON against the plugin's assessment schema and
+recommendation rules before displaying the report or creating a draft. If the
+assessment is missing or invalid, the command exits with code 2 and leaves
+the local edits available for review.
 The assessment does not change the patch or merge state.
 If a saved finding reports no change after editing files, or reports a verified
 patch without naming any files, the command exits with code 2 before assessment

@@ -201,6 +201,7 @@ async function readParentRollout(
       // Never apply an offset or a turn context to a replacement log.
       if (identity !== id || size < position) return;
       let incomplete = false;
+      let malformed: unknown;
       if (size > position)
         for await (const line of file.readLines({
           start: position,
@@ -213,7 +214,7 @@ async function readParentRollout(
             entry = record(JSON.parse(line));
             incomplete = false;
           } catch (error) {
-            if (initial && !context) throw error;
+            if (initial && !context) malformed ??= error;
             incomplete = true;
             continue;
           }
@@ -234,6 +235,8 @@ async function readParentRollout(
             return parentPolicyRefusal(payload.error);
           if (payload.type === "turn_aborted") return;
         }
+      // Older rows can be damaged while the exact initiating turn is intact.
+      if (malformed && !context) throw malformed;
       // Retry a partial tail, but keep inspecting records after a damaged line.
       if (!incomplete) position = size;
     } catch (error) {
@@ -782,23 +785,30 @@ function jsonRpcPreflightError(
       : undefined;
   const api = JSON.stringify(method);
   const prefix = executableFailurePrefix(options);
+  const message =
+    typeof error?.message === "string" ? error.message : undefined;
   const suffix =
     `${subject(options.context)} did not run.` +
-    (typeof error?.message === "string" ? "\n" + error.message : "");
+    (message === undefined ? "" : "\n" + message);
   if (code === -32601)
     return new DeepScanNonRetryableError(
       `${prefix} does not support the required ${api} API. Update the Codex installation at that path (the desktop app if it is bundled, otherwise the selected CLI) and retry. ${suffix}`,
     );
   const detail = code === undefined ? "" : ` (JSON-RPC code ${code})`;
-  const typeMismatch =
-    method === "config/read" &&
-    code === -32603 &&
-    typeof error?.message === "string" &&
-    error.message.startsWith("invalid configuration: invalid type: ");
+  const configError =
+    method === "config/read" && code === -32603 ? (message ?? "") : "";
+  const typeMismatch = configError.startsWith(
+    "invalid configuration: invalid type: ",
+  );
+  const duplicateKey =
+    /^failed to read configuration layers: .+:\d+:\d+: duplicate key$/u.test(
+      configError,
+    );
   const advice = typeMismatch
     ? "Check the setting's type against the selected Codex version. Update that installation if the setting requires a newer version."
     : "Check the Codex configuration and retry.";
-  const Failure = typeMismatch ? DeepScanNonRetryableError : Error;
+  const Failure =
+    typeMismatch || duplicateKey ? DeepScanNonRetryableError : Error;
   return new Failure(
     `${prefix} returned an error for ${api}${detail}. ${advice} ${suffix}`,
     { cause: value },

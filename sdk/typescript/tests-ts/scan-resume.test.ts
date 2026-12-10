@@ -273,7 +273,8 @@ async function interruptedScan({
   };
   let registration: JsonObject | undefined;
   if (registrationFiles) {
-    const stop = "Synthetic interruption after registration";
+    const stop = "Captured SDK registration";
+    let register: (() => Promise<JsonObject>) | undefined;
     const { codexOverrides, ...files } = registrationFiles;
     await using client = new TestClient(
       { pythonPath: python, ...(codexOverrides && { codexOverrides }) },
@@ -281,12 +282,11 @@ async function interruptedScan({
         environment,
         prepareRuntime: async () => preparedRuntime(codexHome),
         runWorkbench: async (options, args, input) => {
-          const result = await runWorkbench(options, args, input);
           if (args[0] === "register-cli-scan") {
-            registration = result;
+            register = () => command(args, input);
             throw new Error(stop);
           }
-          return result;
+          return runWorkbench(options, args, input);
         },
       },
     );
@@ -297,6 +297,9 @@ async function interruptedScan({
         ...files,
       }),
     ).rejects.toThrow(stop);
+    // Save the actual SDK request after cleanup so the fixture models a crash
+    // with a running scan. A rejected registration is recovered and failed.
+    registration = await register!();
   }
   registration ??= await command(
     [
@@ -869,7 +872,9 @@ test("Standard resume preserves checkpoints through another disconnect and compl
           );
           if (attempts === 1)
             return {
-              events: failedEvents("Connection failed: error sending request"),
+              events: failedEvents(
+                "stream disconnected before completion: stream closed before response.completed",
+              ),
             };
           await saveDraft(true);
           return { events: completedEvents(id) };

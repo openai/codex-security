@@ -480,8 +480,8 @@ def insert_running_scan(
             *scan_diff_identity(diff_target or None),
             target_summary,
             str(scan_dir),
-            optional_text(model, maximum=200),
-            optional_text(reasoning_effort, maximum=32),
+            optional_text(model, maximum=200) if native_scan else model,
+            reasoning_effort,
             "threat_model"
             if not hosted
             and launch_kind == "scan"

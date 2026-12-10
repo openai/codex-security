@@ -2171,8 +2171,6 @@ export class CodexSecurity {
         runtime.plugin.pluginRoot,
         session.scanEnvironment,
         signal,
-        inputs.policyPaths,
-        inputs.gitMetadataPaths,
       );
       await requireUnchangedSecurityPolicy(
         target,
@@ -3137,7 +3135,8 @@ export class CodexSecurity {
         pluginVersion: runtime.plugin.version,
         excludePaths: options.excludePaths,
       };
-      const { model } = scanModelConfiguration(effectiveConfig);
+      const { model, reasoningEffort } =
+        scanModelConfiguration(effectiveConfig);
       validateScanCostLimit(options.maxCostUsd, model, pricingContext);
       const modelPathOptions = this.#modelPathOptions(
         protectedRoot,
@@ -3506,6 +3505,8 @@ export class CodexSecurity {
                 ...(hosted && { hosted }),
                 surface: this.#surface,
                 packageVersion: VERSION,
+                model,
+                reasoningEffort,
                 userContext: options.scanPrompt,
                 workflowId: options.workflowId,
               }),
@@ -8014,7 +8015,7 @@ export function classifyConnectionFailure(
     return "forbidden";
   }
   if (
-    /\b(?:ENOTFOUND|ECONNRESET|ECONNREFUSED|EHOSTUNREACH|ETIMEDOUT)\b|\b(?:network|connection|TLS|DNS)\b|\berror sending request\b/iu.test(
+    /\b(?:ENOTFOUND|ECONNRESET|ECONNREFUSED|EHOSTUNREACH|ETIMEDOUT)\b|\b(?:network|connection|TLS|DNS)\b|\berror sending request\b|\bstream closed before response\.completed\b/iu.test(
       message,
     )
   ) {
