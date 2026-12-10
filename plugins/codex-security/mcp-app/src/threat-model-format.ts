@@ -10,37 +10,28 @@ function collapse(value: string): string {
   return value.replace(whitespace, " ").replace(/^ | $/gu, "");
 }
 
-/** Match report_projection._escape_markdown without changing URL ampersands. */
+// collapse() has reduced all whitespace to spaces. Match // or a dotted host
+// with /, ? or #, and bare www links inside Markdown punctuation.
+const urlTokens =
+  /(?<![^ <>])(?:[^ <>]*\/\/|[^./ <>]*\.[^ <>]*[/?#])[^ <>]*|(?<![^ *_~(])www\.[^ <>]+/giu;
+const urlLiteral = /(?<=[\p{L}\p{N}])_+(?=[\p{L}\p{N}])|&/gu;
+const markdown = new RegExp(
+  /(?<!`)`[^`\n]+`(?!`)|[\\`*_\[\]<>]/u.source + "|" + entityAmp.source,
+  "gu",
+);
+
+/** Match report_projection._escape_markdown, including URL literals. */
 function escapeMarkdown(value: string): string {
-  const urls = [
-    ...value.matchAll(
-      /(?<![^\p{White_Space}\u001c-\u001f*_~(])www\.[^\p{White_Space}\u001c-\u001f<>]+/giu,
-    ),
-  ].map((match) => ({
-    start: match.index,
-    end: match.index + match[0].length,
-  }));
-  // Preserve protocol-relative and fuzzy links without a domain/TLD table.
-  for (const match of value.matchAll(/[^\p{White_Space}\u001c-\u001f<>]+/gu)) {
-    const token = match[0];
-    const dot = token.split("/", 1)[0]!.indexOf(".");
-    if (
-      token.includes("//") ||
-      (dot >= 0 && /[/?#]/u.test(token.slice(dot + 1)))
-    ) {
-      urls.push({ start: match.index, end: match.index + token.length });
+  if (value.search(markdown) < 0) return value;
+  const literal = new Uint8Array(value.length);
+  for (const url of value.matchAll(urlTokens)) {
+    for (const match of url[0].matchAll(urlLiteral)) {
+      const start = url.index + match.index;
+      literal.fill(1, start, start + match[0].length);
     }
   }
-  const pattern = new RegExp(
-    /(?<!`)`[^`\n]+`(?!`)|[\\`*_\[\]<>]/u.source + "|" + entityAmp.source,
-    "gu",
-  );
-  return value.replace(pattern, (match, offset: number) =>
-    match.length > 1 ||
-    (match === "&" &&
-      urls.some(({ start, end }) => start <= offset && offset < end))
-      ? match
-      : "\\" + match,
+  return value.replace(markdown, (match, offset: number) =>
+    match.length > 1 || literal[offset] ? match : "\\" + match,
   );
 }
 
