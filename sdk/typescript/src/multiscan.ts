@@ -148,6 +148,7 @@ export interface MultiscanOptions extends ScanPromptSettings {
       Pick<ScanOptions, "onMeasurement" | "onTelemetry" | "onWarning"> & {
         maxTotalCostShareUsd?: number;
         onResume(maxCostUsd: number | undefined): void;
+        pluginRoot?: string;
         knowledgeBaseSnapshot?: KnowledgeBaseSnapshot;
         /** @internal Preserve correlation when the resumed SDK has no saved binding. */
         telemetryContext?: { operationId: string; parentAttemptId?: string };
@@ -708,6 +709,10 @@ async function runCampaign(
               result = await options.recoverScan(scanDir, {
                 ...options,
                 onResume: notifyStarted,
+                pluginRoot:
+                  options.config.pluginPath === undefined
+                    ? undefined
+                    : await resumePluginRoot(),
                 ...(options.maxTotalCostUsd === undefined
                   ? {}
                   : { maxTotalCostShareUsd: maxCostUsd }),
