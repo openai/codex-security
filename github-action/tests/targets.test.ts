@@ -33,6 +33,19 @@ async function fixture(t: TestContext) {
   const inputs = (values: Record<string,string>={scope:'diff'}) => parseInputs(key=>values[key]??'',path);
   return {path,run,base,change,event,inputs};
 }
+test('an ambiguous diff base requires an explicit ref or commit', async t => {
+  const f = await fixture(t);
+  f.run('branch', 'release');
+  const head = await f.change();
+  f.run('tag', 'release', head);
+  f.run('config', 'core.warnAmbiguousRefs', 'false');
+  const resolve = (base: string) => resolveTarget(f.inputs({scope: 'diff', 'diff-base': base}), f.event(head, 'push'));
+  await assert.rejects(resolve('release'), /ambiguous/);
+  assert.equal((await resolve('refs/heads/release')).diffBase, f.base);
+  assert.equal((await resolve('refs/tags/release')).emptyDiff, true);
+  assert.equal((await resolve(f.base)).emptyDiff, false);
+});
+
 test('Git children retain the runner process-tracking marker', async t => {
   preserveEnvironment(t);
   const f = await fixture(t);

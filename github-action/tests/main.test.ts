@@ -464,6 +464,29 @@ for (const missingReport of ['scan-manifest.json', 'findings.json', 'coverage.js
   });
 }
 
+for (const kind of ['git_revision', 'git_diff']) {
+  test(`PR scans reject a mismatched ${kind} target even with a matching head`, async (t) => {
+    const app = await harness(t, 'pr');
+    app.configure({scanResult: value => {
+      value.manifest.scan.target = {kind, revision: app.sha, headRevision: app.sha, baseRevision: app.sha};
+    }});
+    const result = await app.run();
+    assert.equal(result.exitCode, 1);
+    assert.equal(result.outputs['scan-status'], 'failed');
+    assert.equal(result.outputs['json-path'], '');
+    assert.equal(result.outputs['sarif-upload-ready'], 'false');
+  });
+}
+
+test('an incomplete cost range keeps the baseline estimate available', async t => {
+  const app = await harness(t);
+  app.configure({scanResult: value => { value.cost.estimatedUsdRange = {min: 0.125}; }});
+  const result = await app.run();
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.outputs['estimated-cost'], '0.125');
+  assert.match(result.summary, /0\.1250/);
+});
+
 test('wrong checkout fails before setup or scanner execution', async (t) => {
   const app = await harness(t); process.env.GITHUB_SHA = '0'.repeat(40); const result = await app.run();
   assert.equal(result.exitCode, 1); assert.equal(result.setups, 0); assert.equal(result.processes, 0);

@@ -80,8 +80,26 @@ test('a diff report must match the requested head even if its revision matches',
   assert.equal(result.sarifUploadReady, false);
   assert.match(result.errors.join('\n'), /revision does not match/);
 
-  value.manifest.scan.target = {kind: 'git_diff', headRevision: scannedSha};
-  assert.equal((await analyze()).scanStatus, 'completed');
+  const diffBase = 'c'.repeat(40);
+  value.manifest.scan.target = {kind: 'git_diff', headRevision: scannedSha, baseRevision: diffBase};
+  assert.equal((await analyze({diffBase})).scanStatus, 'completed');
+  assert.equal((await analyze()).scanStatus, 'failed');
+  assert.equal((await analyze({diffBase: 'd'.repeat(40)})).scanStatus, 'failed');
+});
+
+test('required reports must contain readable JSON even with valid stdout', async t => {
+  const {root, analyze} = await fixture(t);
+  for (const [name, contents] of [
+    ['findings.json', '{"findings":['],
+    ['coverage.json', Buffer.from([123,34,255,34,58,49,125])],
+    ['scan-manifest.json', '{}'],
+  ] as const) {
+    const file = join(root, name);
+    const original = await readFile(file);
+    await writeFile(file, contents);
+    await assert.rejects(collectReports(await analyze()), new RegExp(name));
+    await writeFile(file, original);
+  }
 });
 
 test('report collection preserves credential-shaped diagnostic bytes', async t => {

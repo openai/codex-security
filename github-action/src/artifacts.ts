@@ -12,6 +12,19 @@ export async function collectReports(result: ScanResults): Promise<Map<string, B
   ]) {
     if (!path) continue;
     const data = await readReportFile(result.paths.resultsDirectory, name);
+    if (name !== 'exports/results.sarif') {
+      // Check the bytes being collected, independently of the CLI stdout envelope.
+      let document;
+      try {
+        document = JSON.parse(new TextDecoder('utf-8', {fatal: true}).decode(data));
+      } catch (error) {
+        throw new Error(`Invalid required report: ${name}. ${error instanceof Error ? error.message : String(error)}`);
+      }
+      const valid = name === 'findings.json' ? Array.isArray(document?.findings)
+        : name === 'scan-manifest.json' ? !!document?.scan?.target
+        : document?.documentType === 'codex-security.coverage';
+      if (!valid) throw new Error(`Invalid required report: ${name}.`);
+    }
     reports.set(name, data);
   }
   return reports;

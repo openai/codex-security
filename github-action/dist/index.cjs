@@ -54572,6 +54572,8 @@ async function gitResult(repository, args, acceptedExitCodes = [0]) {
     "-c",
     "core.untrackedCache=false",
     "-c",
+    "core.warnAmbiguousRefs=true",
+    "-c",
     "credential.helper=",
     "-c",
     "core.askPass=/bin/false",
@@ -54585,7 +54587,10 @@ async function git(repository, args) {
   return (await gitResult(repository, args)).stdout;
 }
 async function commit(repository, value) {
-  const sha = (await git(repository, ["rev-parse", "--verify", "--end-of-options", `${value}^{commit}`])).trim();
+  const result = await gitResult(repository, ["rev-parse", "--verify", "--end-of-options", `${value}^{commit}`]);
+  if (/\bis ambiguous\b/.test(result.stderr))
+    throw new Error("Git revision is ambiguous. Use a full ref name or commit ID.");
+  const sha = result.stdout.trim();
   if (!SHA.test(sha)) throw new Error("Git revision did not resolve to a commit ID.");
   return sha;
 }
@@ -55074,9 +55079,9 @@ async function analyzeResults(options) {
     return result;
   }
   const target = value.manifest.scan.target;
-  const revision = target.kind === "git_diff" ? target.headRevision : target.kind === "git_revision" ? target.revision : void 0;
-  if (revision !== options.scannedSha) {
-    result.errors.push("CLI scan revision does not match the requested checkout commit.");
+  const matches = options.diffBase === void 0 ? target.kind === "git_revision" && target.revision === options.scannedSha : target.kind === "git_diff" && target.baseRevision === options.diffBase && target.headRevision === options.scannedSha;
+  if (!matches) {
+    result.errors.push("CLI scan revision does not match the requested checkout commit or diff range.");
     return result;
   }
   try {
@@ -55111,8 +55116,11 @@ async function analyzeResults(options) {
       result.usage = { input_tokens, cached_input_tokens, output_tokens };
     }
   }
-  result.estimatedCost = value.cost?.estimatedUsd;
-  result.estimatedCostRange = value.cost?.estimatedUsdRange;
+  const estimate = value.cost?.estimatedUsd;
+  const range2 = value.cost?.estimatedUsdRange;
+  if (Number.isFinite(estimate) && estimate >= 0) result.estimatedCost = estimate;
+  if (Number.isFinite(range2?.min) && range2.min >= 0 && (range2.max === null || Number.isFinite(range2.max) && range2.max >= range2.min))
+    result.estimatedCostRange = range2;
   result.paths = {
     resultsDirectory: options.resultsDirectory,
     manifestPath: (0, import_node_path5.join)(options.resultsDirectory, "scan-manifest.json"),
@@ -98143,6 +98151,16 @@ async function collectReports(result) {
   ]) {
     if (!path6) continue;
     const data = await readReportFile(result.paths.resultsDirectory, name);
+    if (name !== "exports/results.sarif") {
+      let document2;
+      try {
+        document2 = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(data));
+      } catch (error2) {
+        throw new Error(`Invalid required report: ${name}. ${error2 instanceof Error ? error2.message : String(error2)}`);
+      }
+      const valid = name === "findings.json" ? Array.isArray(document2?.findings) : name === "scan-manifest.json" ? !!document2?.scan?.target : document2?.documentType === "codex-security.coverage";
+      if (!valid) throw new Error(`Invalid required report: ${name}.`);
+    }
     reports.set(name, data);
   }
   return reports;
@@ -98409,6 +98427,7 @@ async function runAction(actionRoot, overrides = {}) {
           stdout: execution.stdout,
           resultsDirectory: runtime.resultsDirectory,
           scannedSha: target.scannedSha,
+          diffBase: target.diffBase,
           exitCode: execution.exitCode,
           executionFailed: interrupted || !!checkoutError,
           publishable: target.publishable

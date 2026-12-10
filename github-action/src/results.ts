@@ -19,6 +19,7 @@ export interface ResultOptions {
   stdout: string;
   resultsDirectory: string;
   scannedSha: string;
+  diffBase?: string;
   exitCode: number | null;
   executionFailed?: boolean;
   publishable: boolean;
@@ -143,9 +144,11 @@ export async function analyzeResults(options: ResultOptions): Promise<ScanResult
     return result;
   }
   const target = value.manifest.scan.target;
-  const revision = target.kind === 'git_diff' ? target.headRevision : target.kind === 'git_revision' ? target.revision : undefined;
-  if (revision !== options.scannedSha) {
-    result.errors.push('CLI scan revision does not match the requested checkout commit.');
+  const matches = options.diffBase === undefined
+    ? target.kind === 'git_revision' && target.revision === options.scannedSha
+    : target.kind === 'git_diff' && target.baseRevision === options.diffBase && target.headRevision === options.scannedSha;
+  if (!matches) {
+    result.errors.push('CLI scan revision does not match the requested checkout commit or diff range.');
     return result;
   }
   try {
@@ -176,8 +179,12 @@ export async function analyzeResults(options: ResultOptions): Promise<ScanResult
       result.usage = {input_tokens, cached_input_tokens, output_tokens};
     }
   }
-  result.estimatedCost = value.cost?.estimatedUsd;
-  result.estimatedCostRange = value.cost?.estimatedUsdRange;
+  const estimate = value.cost?.estimatedUsd;
+  const range = value.cost?.estimatedUsdRange;
+  if (Number.isFinite(estimate) && estimate >= 0) result.estimatedCost = estimate;
+  if (Number.isFinite(range?.min) && range.min >= 0 &&
+      (range.max === null || (Number.isFinite(range.max) && range.max >= range.min)))
+    result.estimatedCostRange = range;
   result.paths = {resultsDirectory: options.resultsDirectory, manifestPath: join(options.resultsDirectory, 'scan-manifest.json'),
     jsonPath: join(options.resultsDirectory, 'findings.json'), coveragePath: value.coverage ? join(options.resultsDirectory, 'coverage.json') : '', sarifPath: ''};
   const warnings: string[] = value.warnings ?? [];

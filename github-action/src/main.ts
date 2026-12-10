@@ -139,7 +139,7 @@ export async function runAction(actionRoot: string, overrides: Partial<Dependenc
           catch { checkoutError = 'The source checkout changed during scanning. Results cannot establish a completed scan of the requested revision.'; }
         }
         const result = await analyzeResults({stdout: execution.stdout, resultsDirectory: runtime.resultsDirectory, scannedSha: target.scannedSha,
-          exitCode: execution.exitCode, executionFailed: interrupted || !!checkoutError, publishable: target.publishable});
+          diffBase: target.diffBase, exitCode: execution.exitCode, executionFailed: interrupted || !!checkoutError, publishable: target.publishable});
         if (result.paths.jsonPath && !result.paths.sarifPath)
           core.warning('SARIF report is unavailable; scan results and other reports are still available.');
         if (checkoutError) result.errors.unshift(checkoutError);
