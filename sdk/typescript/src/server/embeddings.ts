@@ -130,7 +130,7 @@ export class OpenAiFindingEmbedder implements FindingEmbedder {
     if (chunks.length > 0) await this.embedChunks(chunks, vectors);
 
     return vectors.map((vector) => {
-      const norm = Math.hypot(...vector);
+      const norm = vector.reduce((length, x) => Math.hypot(length, x), 0);
       if (norm === 0 || !Number.isFinite(norm))
         throw invalidEmbeddingResponse();
       return {
@@ -182,6 +182,8 @@ export class OpenAiFindingEmbedder implements FindingEmbedder {
         throw new Error("Missing embedding credentials");
       response = await this.request(this.url, {
         method: "POST",
+        // Surface the original HTTP status so a redirect is not retried as a transport error.
+        redirect: "manual",
         ...(this.signal === undefined ? {} : { signal: this.signal }),
         headers: {
           ...(apiKey && { Authorization: `Bearer ${apiKey}` }),
@@ -263,7 +265,8 @@ export class OpenAiFindingEmbedder implements FindingEmbedder {
         !embedding.every(
           (value: unknown) =>
             typeof value === "number" && Number.isFinite(value),
-        )
+        ) ||
+        embedding.every((value) => value === 0)
       ) {
         throw invalidEmbeddingResponse();
       }

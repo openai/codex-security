@@ -49,3 +49,23 @@ const cited = grade(
 );
 assert.equal(cited.pass, true);
 assert.equal(grade("src/parser.tsx, then src/parser.ts.", context).score, 0.5);
+
+function response(citation: string) {
+  const result = {
+    schema_version: "triage-finding/v0",
+    findings: [{ evidence: [citation] }],
+  };
+  return "Checked src/Guard.ts\n```json\n" + JSON.stringify(result) + "\n```";
+}
+
+for (const citation of [
+  "src/parser.ts:42\ncheck();",
+  "src/parser.ts:42\tcheck();",
+  'See "src/parser.ts"',
+]) {
+  assert.equal(grade(response(citation), context).score, 1, citation);
+}
+
+for (const suffix of ["x", ".bak", "\\next"]) {
+  assert.equal(grade(response("src/parser.ts" + suffix), context).score, 0.5);
+}
