@@ -405,6 +405,11 @@ describe("CodexSecurity orchestration", () => {
       "error sending request for url (https://example.test) error=invalid.api.key",
       "unauthorized",
     ],
+    [
+      "stream disconnected before completion: stream closed before response.completed",
+      "network_error",
+    ],
+    ["stream disconnected before completion: HTTP 403", "forbidden"],
     ["token.expired: synthetic detail", "unauthorized"],
     ['{"error":{"message":"expired.token."}}', "unauthorized"],
     ["error: 'model.access'", "forbidden"],
