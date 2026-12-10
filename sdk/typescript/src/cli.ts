@@ -1554,6 +1554,7 @@ interface PatchRiskRequest {
   base: string;
   head?: string;
   files?: readonly string[];
+  observedFiles?: readonly string[];
   configuration: SkillConfiguration;
 }
 
@@ -7938,16 +7939,17 @@ export async function main(
             );
             let patchRisk: PatchRiskAssessment | undefined;
             if (options.assessPatchRisk && typeof patchBase === "string") {
-              const files = publication
+              const verified = publication
                 ? undefined
                 : verifiedPatchFiles(selected, patches);
-              if (publication ? publication.hasChanges : files?.length) {
+              if (publication ? publication.hasChanges : verified?.length) {
                 patchRisk = await runPatchRiskAssessment(
                   {
                     repository: selected.repository,
                     base: publication?.parent ?? patchBase,
                     head: publication?.tree,
-                    files,
+                    files: verified,
+                    observedFiles: files,
                     configuration: options,
                     auth: options.auth,
                   },
@@ -10775,7 +10777,15 @@ async function assessPatchRisk(
         `Patch risk assessment exited with status ${status}.`,
       );
     }
-    return { report: report.text().trim() };
+    const text = report.text().trim();
+    const assessed = new Set(changedFiles);
+    const omitted = request.observedFiles?.filter(
+      (file) => !assessed.has(file),
+    ).length;
+    if (!text || !omitted) return { report: text };
+    return {
+      report: `Review ${formatItemCount(omitted, "changed file")} outside this assessment separately.\n\n${text}`,
+    };
   } finally {
     await rm(root, { recursive: true, force: true });
   }
