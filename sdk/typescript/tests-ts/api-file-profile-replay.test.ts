@@ -88,6 +88,7 @@ test.each([
   ["canceled before launch", "available", false, "interrupted"],
   ["rejected endpoint", "available", false, /scan not found/i],
   ["lost reply", "available", true, lostReply],
+  ["lost reply", "empty", true, lostReply],
   ["lost reply", "unavailable", true, lostReply],
   ["canceled after commit", "available", true, "interrupted"],
   ["canceled after commit", "unavailable", true, "interrupted"],
@@ -149,8 +150,11 @@ test.each([
         prepareRuntime: async () => preparedRuntime(runtimeHome),
         prepareOutputDir: async () => scanDir,
         runWorkbench: async (options, args, input) => {
-          if (receiptLookup === "unavailable" && args[0] === "list-scans")
-            throw new Error("Synthetic unavailable registration receipt");
+          if (args[0] === "list-scans") {
+            if (receiptLookup === "empty") return { scans: [] };
+            if (receiptLookup === "unavailable")
+              throw new Error("Synthetic unavailable registration receipt");
+          }
           if (args[0] !== "register-cli-scan")
             return runWorkbench(options, args, input);
           submitted = JSON.parse(input!).recipe;
@@ -167,6 +171,12 @@ test.each([
               "00000000-0000-4000-8000-000000000001",
             ];
           if (boundary === "canceled before launch") controller.abort();
+          // Older workbenches assign their own IDs and require a history lookup.
+          if (receiptLookup === "unavailable")
+            input = JSON.stringify({
+              ...JSON.parse(input!),
+              scanId: undefined,
+            });
           const result = await runWorkbench(options, args, input);
           if (boundary === "lost reply") throw new Error(lostReply);
           if (boundary === "canceled after commit") {

@@ -3025,10 +3025,10 @@ export class CodexSecurity {
                 recoverScanRegistration(workbenchOptions, requestedScanId) ??
                 null;
               const profile = savedProviderProfile;
-              if (profile !== undefined) {
-                // Registration can commit before cancellation or an output error.
-                // Delete the snapshot only after confirming no saved recipe owns it.
-                savedProviderProfile = undefined;
+              savedProviderProfile = undefined;
+              // A recovered registration owns its snapshot. Fall back to history
+              // only when we could not confirm the submitted ID.
+              if (!activeScan && profile !== undefined) {
                 try {
                   const lookupOptions = {
                     ...workbenchOptions,
