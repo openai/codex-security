@@ -281,6 +281,11 @@
 - warn when saved scans have deferred review items ([#3326](https://github.com/openai/codex-security/pull/3326))
 - show deferred review counts when exporting findings ([#3350](https://github.com/openai/codex-security/pull/3350))
 - show known cache writes when some workers omit usage ([#3305](https://github.com/openai/codex-security/pull/3305))
+- skip preview copies for Git file lists ([#3352](https://github.com/openai/codex-security/pull/3352))
+- show skipped matching only for pending bulk scans ([#3290](https://github.com/openai/codex-security/pull/3290))
+- exclude thrown JavaScript graders from SastBench decisions ([#3236](https://github.com/openai/codex-security/pull/3236))
+- show deferred review counts in bulk scan progress ([#3268](https://github.com/openai/codex-security/pull/3268))
+- combine component matches in one pass per comparison ([#3299](https://github.com/openai/codex-security/pull/3299))
 
 </details>
 

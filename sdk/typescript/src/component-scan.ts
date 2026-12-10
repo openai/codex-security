@@ -585,12 +585,7 @@ async function matchComponents(
         matching.related ??= [];
         matching.related.push(...comparison.related);
       }
-      for (const match of comparison.matches) {
-        findings = mergeFindingGroups(
-          findings,
-          new Set([...match.beforeOccurrenceIds, ...match.afterOccurrenceIds]),
-        );
-      }
+      findings = mergeFindingGroups(findings, comparison.matches);
       previous.push(...current);
     }
   } catch (failure) {
@@ -624,19 +619,36 @@ async function matchComponents(
 
 function mergeFindingGroups(
   findings: CombinedFinding[],
-  occurrenceIds: Set<string>,
+  matches: ScanComparisonResult["matches"],
 ): CombinedFinding[] {
-  const selected = findings.filter(({ sources }) =>
-    sources.some(({ occurrenceId }) => occurrenceIds.has(occurrenceId)),
-  );
-  if (selected.length < 2) return findings;
-  const merged = {
-    finding: selected.map(({ finding }) => finding).reduce(strongerFinding),
-    sources: selected.flatMap(({ sources }) => sources),
-  };
-  return findings.flatMap((group) =>
-    group === selected[0] ? [merged] : selected.includes(group) ? [] : [group],
-  );
+  if (!matches.length) return findings;
+  // Reconciliation expands confirmed groups and validates that each
+  // occurrence belongs to at most one match. Any member identifies it.
+  const byOccurrence = new Map<string, { merged?: CombinedFinding }>();
+  for (const match of matches) {
+    const group = {};
+    for (const id of match.beforeOccurrenceIds) byOccurrence.set(id, group);
+    for (const id of match.afterOccurrenceIds) byOccurrence.set(id, group);
+  }
+  // Build fresh groups in input order so ties favor the first finding and
+  // callers can retry with the original saved document.
+  const result: CombinedFinding[] = [];
+  for (const entry of findings) {
+    const group = byOccurrence.get(entry.finding.occurrenceId);
+    if (!group) {
+      result.push(entry);
+    } else if (!group.merged) {
+      group.merged = { finding: entry.finding, sources: [...entry.sources] };
+      result.push(group.merged);
+    } else {
+      group.merged.finding = strongerFinding(
+        group.merged.finding,
+        entry.finding,
+      );
+      for (const source of entry.sources) group.merged.sources.push(source);
+    }
+  }
+  return result;
 }
 
 function strongerFinding(first: Finding, second: Finding): Finding {

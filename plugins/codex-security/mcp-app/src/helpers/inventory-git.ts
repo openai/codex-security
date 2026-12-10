@@ -1175,6 +1175,7 @@ export async function blobPreviews(
   const result: (BlobPreview | undefined)[] = [];
   let pending = Buffer.alloc(0),
     remaining: number | undefined,
+    previewBytes = 0,
     sampler = createSourceSampler();
   try {
     for await (const chunk of child.stdout) {
@@ -1190,7 +1191,8 @@ export async function blobPreviews(
             continue;
           }
           remaining = Number(header.at(-1));
-          sampler = createSourceSampler();
+          previewBytes = requests[result.length]?.previewBytes ?? 0;
+          sampler = createSourceSampler({ preview: previewBytes > 0 });
         }
         if (remaining > 0) {
           const length = Math.min(remaining, pending.length),
@@ -1204,7 +1206,6 @@ export async function blobPreviews(
         if (pending[0] !== 0x0a) throw new Error("Invalid Git blob framing");
         pending = pending.subarray(1);
         const [sample, binary] = sampler.finish();
-        const previewBytes = requests[result.length]?.previewBytes ?? 0;
         result.push({
           binary,
           preview:
