@@ -7,7 +7,6 @@ import {
   lstat,
   open,
   readdir,
-  readFile,
   readlink,
   realpath,
   rename,
@@ -47,6 +46,7 @@ import {
   normalizeRepository,
   normalizeTarget,
   pathAncestors,
+  readGitPointer,
   relativePathIsOutside,
 } from "./targets.js";
 import { isWithin } from "./trusted-executable.js";
@@ -517,12 +517,18 @@ async function securityPolicyPaths(
     }
     if (gitMetadata) {
       gitDirectories.add(directory);
-      const common = await readFile(join(directory, "commondir"), "utf8").catch(
-        nullIfMissingFile,
-      );
+      const common = await readGitPointer(
+        join(directory, "commondir"),
+        signal,
+      ).catch(nullIfMissingFile);
       if (common !== null)
         gitDirectories.add(
-          await realpath(resolve(directory, common.replace(/[\r\n]+$/u, ""))),
+          await realpath(
+            resolve(
+              directory,
+              common.toString("utf8").replace(/[\r\n]+$/u, ""),
+            ),
+          ),
         );
       continue;
     }

@@ -1,7 +1,7 @@
 import { isNonEmptyString } from "./value.js";
 import { isUtf8 } from "node:buffer";
 import { execFile as execFileCallback } from "node:child_process";
-import { realpathSync, type Stats } from "node:fs";
+import { constants, realpathSync, type Stats } from "node:fs";
 import {
   copyFile,
   lstat,
@@ -340,6 +340,29 @@ export function* pathAncestors(path: string) {
   }
 }
 
+function requireDirectGitEntry(path: string, entry: Stats) {
+  if (entry.isSymbolicLink())
+    throw new InvalidTargetError(
+      `Unexpected symbolic link in Git metadata: ${path}`,
+    );
+}
+
+async function gitMetadataEntry(path: string) {
+  const entry = await lstat(path);
+  requireDirectGitEntry(path, entry);
+  return entry;
+}
+
+/** @internal Git pointers may name relocated storage, but must be regular files. */
+export async function readGitPointer(path: string, signal?: AbortSignal) {
+  if (!(await gitMetadataEntry(path)).isFile())
+    throw new InvalidTargetError(`Git pointer must be a regular file: ${path}`);
+  return readFile(path, {
+    flag: constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0),
+    signal,
+  });
+}
+
 export async function isGitMetadataDirectory(
   repository: string,
   signal?: AbortSignal,
@@ -352,12 +375,14 @@ export async function isGitMetadataDirectory(
   if (head === null) {
     // A common directory can outlive its main worktree's HEAD. Require both
     // Git storage directories and its format declaration, not names alone.
-    if (!(await metadata("config", true))?.isFile()) return false;
+    const config = await metadata("config");
+    if (!config?.isFile() && !config?.isSymbolicLink()) return false;
     const [objects, refs] = await Promise.all([
       metadata("objects", true),
       metadata("refs", true),
     ]);
     if (!objects?.isDirectory() || !refs?.isDirectory()) return false;
+    requireDirectGitEntry(join(repository, "config"), config);
     try {
       const version = await gitOutput(
         repository,
@@ -389,6 +414,10 @@ export async function isGitMetadataDirectory(
     }
   }
   if (!head.isFile() && !head.isSymbolicLink()) return false;
+  // Git consults commondir itself when resolving a candidate directory.
+  await gitMetadataEntry(join(repository, "commondir")).catch(
+    nullIfMissingPath,
+  );
   try {
     // Resolve from outside the candidate so Git does not load its configuration.
     const directory = await gitOutput(
@@ -508,9 +537,13 @@ export async function gitObjectDirectories(
     if (directory === null || visited.has(directory)) continue;
     if (!(await stat(directory)).isDirectory()) continue;
     visited.add(directory);
-    const contents = await readFile(join(directory, "info", "alternates"), {
+    const info = join(directory, "info");
+    if (!(await gitMetadataEntry(info).catch(nullIfMissingPath))?.isDirectory())
+      continue;
+    const contents = await readGitPointer(
+      join(info, "alternates"),
       signal,
-    }).catch(nullIfMissingPath);
+    ).catch(nullIfMissingPath);
     if (contents === null) continue;
     for (const path of gitAlternatePaths(contents)) {
       throwIfAborted(signal);
@@ -558,10 +591,13 @@ async function requireGitWorktreeBinding(
       );
       if (relative(worktreesDirectory, dirname(directory)) === "") {
         const contents = await abortable(
-          () => readFile(join(directory, "gitdir"), "utf8"),
+          () => readGitPointer(join(directory, "gitdir"), signal),
           signal,
         );
-        const backlink = resolve(directory, contents.trimEnd());
+        const backlink = resolve(
+          directory,
+          contents.toString("utf8").trimEnd(),
+        );
         if (
           basename(backlink) === ".git" &&
           relative(

@@ -353,6 +353,26 @@ test("copied worktree metadata protects its common directory and alternate objec
   );
 });
 
+test.each(["commondir", "config", "objects/info/alternates", "objects/info"])(
+  "policy discovery refuses linked Git metadata at %s",
+  async (name) => {
+    const { repository } = await fixture();
+    init(repository);
+    const archived = join(repository, "archived");
+    init(repository, "--bare", archived);
+    await rm(join(archived, "HEAD"));
+    const pointer = join(archived, name);
+    const target = join(archived, "original");
+    if (name === "objects/info" || name === "config")
+      await rename(pointer, target);
+    else await writeFile(target, "objects\n");
+    await symlink(target, pointer, name === "objects/info" ? dirLink : "file");
+    await expect(inspect(repository)).rejects.toThrow(
+      "Unexpected symbolic link in Git metadata",
+    );
+  },
+);
+
 test("bare and headless metadata protect relocated primary and alternate stores", async () => {
   const f = await fixture();
   const bare = join(f.repository, "metadata");

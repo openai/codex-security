@@ -802,6 +802,19 @@ describe("local normalized scanner findings", () => {
     },
   );
 
+  test("local import refuses a linked common directory pointer", async () => {
+    const { environment, stateDirectory } = await fixture();
+    const { caller: selected } = await checkoutFixture("linked-metadata");
+    const pointer = join(selected, "commondir");
+    const original = join(selected, "original");
+    await fs.rename(pointer, original);
+    await symlink(original, pointer, "file");
+    await expect(prepareAt(selected, environment)).rejects.toThrow(
+      "Unexpected symbolic link in Git metadata",
+    );
+    expect(existsSync(stateDirectory)).toBe(false);
+  });
+
   test.each([
     ["gitdir", "spaces"],
     ["gitdir", "nul-suffix"],

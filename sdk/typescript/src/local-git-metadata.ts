@@ -1,4 +1,4 @@
-import { lstat, readFile, realpath, stat } from "node:fs/promises";
+import { lstat, realpath, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { environmentEntry } from "./auth.js";
 import { abortReason } from "./errors.js";
@@ -9,6 +9,7 @@ import {
   gitProtectionRoots,
   nullIfMissingPath,
   pathAncestors,
+  readGitPointer,
 } from "./targets.js";
 
 function readIfPresent<T>(read: () => Promise<T>, signal?: AbortSignal) {
@@ -42,9 +43,12 @@ async function metadataPointer(
   context: { directory: string; environment: NodeJS.ProcessEnv },
   signal?: AbortSignal,
 ): Promise<string | null> {
-  const metadata = await readIfPresent(() => stat(path), signal);
-  if (!metadata?.isFile()) return null;
-  const text = await abortable(() => readFile(path, "utf8"), signal);
+  const pointer = await readIfPresent(
+    () => readGitPointer(path, signal),
+    signal,
+  );
+  if (!pointer) return null;
+  const text = pointer.toString("utf8");
   if (!text.startsWith(prefix) || (prefix === "" && text.length === 0))
     return null;
   const payload = text.slice(prefix.length).replace(/[\r\n]+$/u, "");
