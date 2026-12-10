@@ -241,9 +241,8 @@ export function translateXaiRequest(request: Item) {
           frame["item"] = restore(item, done ? streamed : undefined);
           if (frame["item"] === undefined) return false;
           // Parallel calls can finish out of order. Compare their declared positions.
-          const index = frame["output_index"];
+          const index = done ? frame["output_index"] : undefined;
           if (
-            done &&
             items &&
             index !== undefined &&
             (typeof index !== "number" ||
