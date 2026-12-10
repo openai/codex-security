@@ -623,6 +623,45 @@ def test_requested_alias_keeps_its_own_legacy_scan_history(
         assert result["repository"] == str(targets[0])
 
 
+@pytest.mark.parametrize("caller_transaction", [False, True])
+def test_repository_filter_uses_one_snapshot_during_triage(
+    workbench_api, indexed_collections, tmp_path, monkeypatch, caller_transaction
+):
+    source, _ = indexed_collections
+    path = tmp_path / "history.sqlite"
+    indexes = workbench_api["native_indexes"]
+    read_findings = indexes._indexed_findings
+    with closing(sqlite3.connect(path)) as reader, closing(sqlite3.connect(path)) as writer:
+        source.backup(reader)
+        reader.row_factory = sqlite3.Row
+        reader.execute("PRAGMA journal_mode = WAL")
+
+        def close_after_first_repository(*args, **kwargs):
+            yield from read_findings(*args, **kwargs)
+            if not writer.total_changes:
+                with writer:
+                    writer.execute(
+                        "INSERT INTO finding_triage (occurrence_id,status,close_reason,updated_at) "
+                        "SELECT id,'closed','false_positive',? FROM finding_occurrences",
+                        (NOW,),
+                    )
+
+        args = query_args(status="open_findings", limit=2)
+        if caller_transaction:
+            reader.execute("BEGIN")
+        with monkeypatch.context() as patch:
+            patch.setattr(indexes, "_indexed_findings", close_after_first_repository)
+            page = indexes.list_repositories(reader, args)
+        assert page["total"] == 3
+        assert page["nextOffset"] == 2
+        assert [row["openFindingsCount"] for row in page["repositories"]] == [1, 1]
+        assert reader.in_transaction is caller_transaction
+        if caller_transaction:
+            assert indexes.list_repositories(reader, args)["total"] == 3
+            reader.rollback()
+        assert indexes.list_repositories(reader, args)["total"] == 0
+
+
 def test_unscanned_repositories_follow_scanned_rows_and_paginate(
     workbench_api, indexed_collections, tmp_path, monkeypatch
 ):
