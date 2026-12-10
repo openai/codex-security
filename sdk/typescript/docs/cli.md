@@ -716,8 +716,15 @@ scans committed changes from `REF` to `--head` (default: `HEAD`), and
 (default: `HEAD`). The two change selectors require Git. All three scope selectors
 are mutually exclusive.
 
-Working-tree snapshots include untracked nested Git repositories. Initialized
-submodules must be clean and at the commit recorded by the parent.
+Working-tree reviews read the current files on disk. They do not review an
+earlier staged version separately. For example, a staged addition removed
+from disk before the scan has no content to review. Reviews use the base for
+deleted files and skip files replaced by symbolic links or binary content.
+
+Working-tree snapshots and review inventories include untracked nested Git
+repositories. Each nested repository contributes its tracked files and any
+untracked files its ignore rules allow. Initialized submodules must be clean
+and at the commit recorded by the parent.
 
 Committed-diff scans require a clean, full checkout at the requested head
 revision, including when using `--validate`. A different checkout revision or

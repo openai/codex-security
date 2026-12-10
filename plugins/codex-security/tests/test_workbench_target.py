@@ -39,6 +39,21 @@ CASE_ALIAS = pytest.param("case", marks=pytest.mark.native_macos)
 
 
 @pytest.mark.cross_platform
+def test_local_diff_expands_untracked_repositories(tmp_path: Path) -> None:
+    target = tmp_path / "repository"
+    initialize_git_repository(target)
+    nested = target / "nested"
+    initialize_git_repository(nested)
+    (nested / ".git" / "info" / "exclude").write_text("*.md\n")
+    (nested / "ignored.md").write_text("ignored")
+    (nested / "new.py").write_text("pass\n")
+    assert workbench_target.git_changed_paths(target, "HEAD", "HEAD", "local-patch") == [
+        (nested / "README.md", "A"),
+        (nested / "new.py", "A"),
+    ]
+
+
+@pytest.mark.cross_platform
 @pytest.mark.parametrize(
     ("destination", "missing", "selected"),
     [
