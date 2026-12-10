@@ -1560,7 +1560,7 @@ describe("connected Linear publication", () => {
           const { handoffFile } = publicationData(input);
           other = join(dirname(handoffFile), "other.jsonl");
           if (change !== "dangling") await writeFile(other, "original");
-          await rename(handoffFile, handoffFile + ".saved");
+          await filesystem.unlink(handoffFile);
           if (change === "replaced") {
             await writeHandoff(input, [
               handoffRecord(publication, issue, { identifier: "SEC-2" }),

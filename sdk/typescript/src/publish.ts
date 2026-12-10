@@ -28,6 +28,7 @@ import {
 } from "node:fs/promises";
 import { basename, dirname, join, win32 } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { nullIfMissingFile } from "./targets.js";
 import { readRegularInputFile } from "./prompt-files.js";
 import { isRecord } from "./record.js";
 import type { LinearClient, Team, User } from "@linear/sdk";
@@ -382,15 +383,31 @@ async function publishScanAttempt(
   telemetry.counts.acknowledged = null;
   telemetry.counts.failed = null;
   telemetry.outcome = "indeterminate";
-  if (linearClient !== undefined) {
-    await publishLinearApiIssues(
-      handoff,
-      linearClient,
-      assigneeId,
-      progressObserver,
-      options.signal,
-    );
-  } else {
+  // Keep the inode allocated through reconciliation. On Windows an open
+  // reader can block the child from renaming the handoff.
+  const original =
+    !linearClient && process.platform !== "win32"
+      ? await open(handoff.file, "r")
+      : undefined;
+  let handoffEvidence: PublicationHandoffEvidence[];
+  try {
+    if (linearClient !== undefined) {
+      await publishLinearApiIssues(
+        handoff,
+        linearClient,
+        assigneeId,
+        progressObserver,
+        options.signal,
+      );
+    } else {
+      invocation = await invokeCodex();
+    }
+    handoffEvidence = await collectPublicationHandoffEvidence(handoff);
+  } finally {
+    await original?.close();
+  }
+
+  async function invokeCodex() {
     const requestContext = codexSecurityRequestContext(
       {},
       {
@@ -401,7 +418,7 @@ async function publishScanAttempt(
         providerResolved: false,
       },
     );
-    invocation = await (dependencies.runCodex ?? runPublicationCodex)(
+    return (dependencies.runCodex ?? runPublicationCodex)(
       command!,
       [
         "exec",
@@ -475,7 +492,6 @@ async function publishScanAttempt(
       eventLogNotice = `Could not preserve Linear connector-event evidence: ${errorMessage(error)}.`;
     }
   };
-  const handoffEvidence = await collectPublicationHandoffEvidence(handoff);
   const evidence = [...events, ...handoffEvidence];
   const handoffResults = reconcilePublicationEvidence(
     prepared,
@@ -986,9 +1002,12 @@ async function createPublicationHandoff(
   }
 }
 
-async function readPublicationHandoff(file: string): Promise<string> {
+async function readPublicationHandoff(
+  file: string,
+  identity?: PublicationHandoff["identity"],
+): Promise<string> {
   try {
-    return await readRegularInputFile(file, []);
+    return await readRegularInputFile(file, [], identity);
   } catch (error) {
     if (isRecord(error) && error["code"] === "ENOENT") return "";
     throw new CodexSecurityError(
@@ -1003,16 +1022,14 @@ async function collectPublicationHandoffEvidence(
 ): Promise<PublicationHandoffEvidence[]> {
   let content: string;
   try {
-    const current = await lstat(publication.file, { bigint: true }).catch(
-      (error: unknown) => {
-        if (isRecord(error) && error["code"] === "ENOENT") return undefined;
-        throw error;
-      },
+    const { file, identity } = publication;
+    const current = await lstat(file, { bigint: true }).catch(
+      nullIfMissingFile,
     );
     if (
       !current?.isFile() ||
-      current.dev !== publication.identity.dev ||
-      current.ino !== publication.identity.ino
+      current.dev !== identity.dev ||
+      current.ino !== identity.ino
     ) {
       // Preserve the connector's confirmed results separately from the replaced file.
       const recovery = join(
@@ -1025,7 +1042,7 @@ async function collectPublicationHandoffEvidence(
         "The original Linear publication handoff was replaced or removed.",
       );
     }
-    content = await readPublicationHandoff(publication.file);
+    content = await readPublicationHandoff(file, current);
   } catch (error) {
     return [
       {
