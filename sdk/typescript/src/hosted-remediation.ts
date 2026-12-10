@@ -138,6 +138,8 @@ export async function runHostedRemediation(
     prompt = [
       "Work in the supplied checkout and leave all patch edits uncommitted for the host to capture, even if repository or validation instructions ask you to commit or use a separate worktree.",
       `Keep HEAD at the pinned revision ${input.revision}. Before returning, check git rev-parse HEAD and git status --short to confirm the revision and the files you report.`,
+      'From the repository root, for each proposed file absent from `git --literal-pathspecs ls-tree -z HEAD -- "$file"`, run `git check-ignore --no-index -- "./$file"` even if staged.',
+      'If ignored, rework and recheck the fix using tracked or non-ignored files, or return blocked with "files": [] and a reason. Never force-add or silently omit a required file.',
       prompt,
     ].join("\n");
   }
