@@ -1782,8 +1782,16 @@ this invocation, including recovery. For example, a $12 limit with three pending
 repositories and `--max-attempts 2` reserves up to $2 per attempt. An earlier
 overrun reduces the remaining budget for queued attempts. In-flight work can
 exceed a limit. The total limit skips model-based matching and owner suggestions,
-including during recovery. Run post-scan prompts separately. A resumed scan also respects its saved
-limit and includes prior recorded usage in its cost estimate.
+including during recovery. The CLI shows this notice when the first attempt
+starts. Reusing completed results leaves saved matches intact.
+
+Each fresh bulk attempt creates an independent checkout. Two such scans
+cannot be matched later with `scans compare`, even if the source and revision
+are identical. That command requires two completed scans of the same repository
+target. Recreating a checkout at the same path does not restore its identity.
+
+Run post-scan prompts separately. A resumed scan also respects its saved limit
+and includes prior recorded usage in its cost estimate.
 
 Bulk scans use clean shallow checkouts and support repository/path scopes.
 Bulk checkout, scan, and recovery processes select host tools outside every local
@@ -1876,7 +1884,8 @@ failed or interrupted attempt:
 When a scan reports deferred review work, its `results.jsonl` receipt includes
 `deferredCount`, the number of review items left unfinished. A completed scan
 can have a positive count. Zero means no items were deferred. A missing count
-means the number is unknown.
+means the number is unknown. Progress on stderr shows positive counts,
+including when the command reuses a completed scan.
 
 Each nonempty committed line in `results.jsonl` must be valid JSON with a string
 task ID from the manifest and a positive safe integer attempt number. For an invalid line,
