@@ -42,7 +42,7 @@ from posix_scan_local_files import (
 )
 from posix_scan_local_files import managed_fd, stage_write
 from report_projection import _has_identity_text
-from review_state import checkpoint_review_state, review_state, review_summary
+from review_state import final_review_checkpoint, review_state, review_summary
 
 SCHEMA_VERSION = "1.0"
 PRODUCER_NAME = "codex-security-plugin"
@@ -2734,6 +2734,15 @@ def _validate_existing_seal(
 def _read_scan_artifacts(
     scan_dir: Path, scan: dict[str, Any]
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, bytes]]:
+    if "coverageRef" not in scan:
+        # Check the inputs used to reconstruct coverage, even for partial drafts.
+        for key in ("scope", "review", "reviewState"):
+            if key in scan:
+                _require_dict(scan, key, "manifest.scan")
+        if "mode" in scan:
+            _require_str(scan, "mode", "manifest.scan")
+        if "excludedPaths" in scan.get("review", {}):
+            _require_list(scan["review"], "excludedPaths", "manifest.scan.review")
     findings, findings_bytes = _read_scan_local_json_bytes(
         scan_dir, scan["findingsRef"], scan["findingsRef"]
     )
@@ -2780,7 +2789,11 @@ def _read_sealed_scan(
 
 
 def build_sarif_projection(
-    scan_dir: Path, source_root: Path | None = None, schema_dir: Path | None = None
+    scan_dir: Path,
+    source_root: Path | None = None,
+    schema_dir: Path | None = None,
+    *,
+    saved_count: int | None = None,
 ) -> dict[str, Any]:
     """Build SARIF for a sealed scan, using the optional source directory to resolve locations."""
     if source_root is not None:
@@ -2795,7 +2808,7 @@ def build_sarif_projection(
     sarif = build_sarif(manifest, findings, source_root, coverage_mode=coverage["mode"])
     execution_successful = manifest["scan"]["status"] == "completed"
     messages = [item["reason"] for item in coverage.get("deferred", [])]
-    if note := report_projection.deferred_review_note(manifest["scan"]):
+    if note := report_projection.deferred_review_note(manifest["scan"], saved_count=saved_count):
         messages.append(note)
     for warning in manifest["scan"].get("warnings", []):
         if warning not in messages:
@@ -2814,9 +2827,13 @@ def build_sarif_projection(
 
 
 def write_sarif_projection(
-    scan_dir: Path, source_root: Path | None = None, schema_dir: Path | None = None
+    scan_dir: Path,
+    source_root: Path | None = None,
+    schema_dir: Path | None = None,
+    *,
+    saved_count: int | None = None,
 ) -> None:
-    sarif = build_sarif_projection(scan_dir, source_root, schema_dir)
+    sarif = build_sarif_projection(scan_dir, source_root, schema_dir, saved_count=saved_count)
     relative_path = EXPORT_PATHS["sarif"]
     write_export_output(
         scan_dir, scan_dir / relative_path, "sarif", _contract_json_bytes(relative_path, sarif)
@@ -2919,6 +2936,8 @@ def build_findings_export(
     source_root: Path | None = None,
     schema_dir: Path | None = None,
     avit_template: Path | None = None,
+    *,
+    saved_count: int | None = None,
 ) -> bytes:
     """Return bytes for the requested export of a sealed scan.
 
@@ -2928,13 +2947,17 @@ def build_findings_export(
     if export_format not in EXPORT_PATHS:
         raise ContractError(f"unsupported export format: {export_format}")
     if export_format == "sarif":
-        return _json_bytes(build_sarif_projection(scan_dir, source_root, schema_dir))
+        return _json_bytes(
+            build_sarif_projection(scan_dir, source_root, schema_dir, saved_count=saved_count)
+        )
     if source_root is not None:
         raise ContractError("source-root is only supported for SARIF exports")
     manifest, findings, coverage, findings_bytes = _read_sealed_scan(
         scan_dir, schema_dir, f"{export_format.upper()} export"
     )
-    if note := report_projection.deferred_review_note(manifest["scan"], coverage):
+    if note := report_projection.deferred_review_note(
+        manifest["scan"], coverage, saved_count=saved_count
+    ):
         print(f"codex-security: warning: {note}", file=sys.stderr)
     if export_format == "json":
         return findings_bytes
@@ -3064,15 +3087,7 @@ def _write_sarif_projection_if_possible(
 def _final_review_checkpoint(
     scan: dict[str, Any], findings: dict[str, Any], coverage: dict[str, Any]
 ) -> tuple[str, bytes]:
-    checkpoint = {
-        "scanId": scan["id"],
-        "complete": scan["status"] == "completed",
-        "scope": scan["scope"],
-        "findings": findings["findings"],
-        "reviewState": checkpoint_review_state(coverage),
-        **({"threatModel": scan["threatModel"]} if "threatModel" in scan else {}),
-    }
-    contents = _json_bytes(checkpoint)
+    contents = _json_bytes(final_review_checkpoint(scan, findings, coverage))
     return "checkpoints/" + hashlib.sha256(contents).hexdigest() + ".json", contents
 
 
@@ -3201,6 +3216,7 @@ def _prepare_scan_finalization(
     if was_sealed:
         _validate_derived_finding_identities(manifest, findings)
     _validate_coverage(manifest, coverage, scan_dir)
+    validate_against_schema(coverage, schema_dir / "coverage.schema.json")
     provisional_manifest = copy.deepcopy(manifest)
     provisional_manifest["scan"]["artifacts"] = [
         {"path": "findings.json", "sha256": "0" * 64, "mediaType": "application/json"},
@@ -3216,7 +3232,6 @@ def _prepare_scan_finalization(
     validate_against_schema(provisional_manifest, schema_dir / "scan-manifest.schema.json")
     del provisional_manifest
     validate_against_schema(findings_for_validation, schema_dir / "findings.schema.json")
-    validate_against_schema(coverage, schema_dir / "coverage.schema.json")
     _require_hardening_portfolio_file(scan_dir, scan)
     requested_exclusions = (
         completion_binding.get("scope", {}).get("excludePaths", [])
@@ -3405,6 +3420,7 @@ def main() -> int:
     parser.add_argument("--export-format", choices=[*sorted(EXPORT_PATHS), "md"])
     parser.add_argument("--avit-template", type=Path)
     parser.add_argument("--export-output", type=Path)
+    parser.add_argument("--saved-deferred-count", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--no-clobber", action="store_true")
     parser.add_argument("--export-metadata", action="store_true")
     parser.add_argument("--describe-threat-model", action="store_true")
@@ -3460,6 +3476,7 @@ def main() -> int:
                     args.source_root,
                     args.schema_dir,
                     avit_template=args.avit_template,
+                    saved_count=args.saved_deferred_count,
                 )
             if args.export_output is None:
                 sys.stdout.buffer.write(contents)
