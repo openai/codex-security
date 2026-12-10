@@ -149,6 +149,7 @@ import { definedEnvironment } from "./codex-sdk-environment.js";
 import { loadContract, sha256Text } from "./contract.js";
 import type { DeepScanDiagnostic } from "./deep-scan.js";
 import {
+  formatComponentFailures,
   formatComponentSummary,
   formatDeepScanReviews,
   formatItemCount,
@@ -5520,7 +5521,6 @@ export async function main(
     description: "Find, review, and fix security issues in your code.",
     version: VERSION,
     mcp: {
-      command: "npx --yes @openai/codex-security --mcp",
       tools: { discovery: "direct", include: ["info"] },
       instructions:
         "Use info for read-only SDK metadata. Scans and other state-changing commands are CLI-only because the MCP transport cannot cancel active commands.",
@@ -6739,7 +6739,7 @@ export async function main(
                     ? ` (${formatUsd(component.maxCostUsd)} per component)`
                     : "";
                 errorOutput.write(
-                  `codex-security: ${diagnosticValue(component.name)} ${component.status}${budget}${component.error === undefined ? "" : `: ${diagnosticValue(component.error)}`}\n`,
+                  `codex-security: ${diagnosticValue(component.name)} ${component.notStarted ? "not started" : component.status}${budget}${component.error === undefined ? "" : `: ${diagnosticValue(component.error)}`}\n`,
                 );
               }
             },
@@ -6747,7 +6747,7 @@ export async function main(
               dashboard?.finishComponents(result);
               stopDashboard();
               errorOutput.write(
-                `Component scans: ${result.completed} complete, ${result.failed} failed.\n${formatComponentSummary(result)}.\nReport: ${errorMessage(result.reportPath)}\n`,
+                `Component scans: ${result.completed} complete, ${formatComponentFailures(result.failed, result.notStarted)}.\n${formatComponentSummary(result)}.\nReport: ${errorMessage(result.reportPath)}\n`,
               );
               if (result.retryPlanPath !== undefined)
                 errorOutput.write(
@@ -7938,7 +7938,7 @@ export async function main(
               selected.repository,
               patchBase,
               dependencies,
-              publication !== undefined,
+              publication ? ["--ignore-submodules=none"] : [],
             );
             patchResult = {
               scanId: selected.scanId,
@@ -10577,7 +10577,7 @@ async function changedPatchFiles(
   repository: string,
   base: string | Map<string, string>,
   dependencies: CliDependencies,
-  includeSubmodules = false,
+  diffOptions: readonly string[] = [],
 ): Promise<string[]> {
   if (base instanceof Map) {
     const head = await snapshotPatchDirectory(repository);
@@ -10591,7 +10591,7 @@ async function changedPatchFiles(
     [
       "--literal-pathspecs",
       "diff",
-      ...(includeSubmodules ? ["--ignore-submodules=none"] : []),
+      ...diffOptions,
       "--name-only",
       "-z",
       base,
@@ -10990,6 +10990,7 @@ async function runFindingPatches(
   stderr.write(
     `\nPatching ${formatItemCount(selected.findings.length, "confirmed finding")}...\n`,
   );
+  const { repository } = selected;
   const patches: FindingPatch[] = [];
   for (const finding of await remediationFindings(selected, dependencies)) {
     const response = captureOutput();
@@ -10997,7 +10998,7 @@ async function runFindingPatches(
     const progress = new FindingProgressPresenter(
       stderr,
       dependencies,
-      selected.repository,
+      repository,
       selected.findings.length,
       interactive,
     );
@@ -11009,11 +11010,9 @@ async function runFindingPatches(
       },
     });
     let status: number;
-    let changed: boolean;
-    let observedTree: string | undefined;
-    let base: string | Map<string, string>;
+    let changes: Set<string> | { before: string; after: string };
     try {
-      base = await snapshotPatchState(selected.repository, dependencies);
+      const base = await snapshotPatchState(repository, dependencies);
       status = await runSkill(
         "fix-finding",
         [],
@@ -11023,7 +11022,7 @@ async function runFindingPatches(
         dependencies,
         {
           ...options,
-          directory: selected.repository,
+          directory: repository,
           findings: [finding],
           findingInstructions: instruction?.trim()
             ? { [finding.occurrenceId]: instruction }
@@ -11035,20 +11034,26 @@ async function runFindingPatches(
         throw new CodexSecurityError("Patch operation was interrupted.");
       }
       if (publication && typeof base === "string") {
-        observedTree = await snapshotPatchTree(
-          selected.repository,
-          dependencies,
-        );
-        changed = base !== observedTree;
+        changes = {
+          before: base,
+          after: await snapshotPatchTree(repository, dependencies),
+        };
       } else {
-        changed =
-          (await changedPatchFiles(selected.repository, base, dependencies))
-            .length > 0;
+        // Compare against this turn only, including both sides of a rename.
+        const files = await changedPatchFiles(repository, base, dependencies, [
+          "--relative",
+          "--no-renames",
+        ]);
+        changes = new Set(files.map((file) => resolve(repository, file)));
       }
     } finally {
       progress.stop();
     }
 
+    const changed =
+      changes instanceof Set
+        ? changes.size > 0
+        : changes.before !== changes.after;
     const failed = (reason: string, files: string[] = []): FindingPatch => ({
       occurrenceId: finding.occurrenceId,
       status: "failed",
@@ -11104,18 +11109,24 @@ async function runFindingPatches(
       }
     }
 
-    if (
-      publication &&
-      typeof base === "string" &&
-      observedTree !== undefined &&
-      patch.status === "verified"
-    ) {
-      const reason = await publication.record(
-        verifiedPatchFiles(selected, [patch]),
-        base,
-        observedTree,
-      );
-      if (reason) patch = failed(reason);
+    if (patch.status === "verified") {
+      if (changes instanceof Set) {
+        if (
+          patch.files.some((file) => !changes.has(resolve(repository, file)))
+        ) {
+          patch = failed(
+            "The patch reported files that did not change for this finding.",
+            patch.files,
+          );
+        }
+      } else if (publication) {
+        const reason = await publication.record(
+          verifiedPatchFiles(selected, [patch]),
+          changes.before,
+          changes.after,
+        );
+        if (reason) patch = failed(reason);
+      }
     }
     const title = safePatchText(finding.title);
     stderr.write(

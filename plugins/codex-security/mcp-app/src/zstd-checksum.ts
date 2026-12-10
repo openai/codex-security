@@ -64,7 +64,7 @@ export function createZstdChecksum() {
       offset += 4;
     }
     for (; offset < tail.length; offset++) {
-      hash ^= BigInt(tail.readUInt8(offset)) * prime5;
+      hash ^= BigInt(tail[offset]!) * prime5;
       hash = u64(rotate(hash, 11n) * prime1);
     }
     hash = u64((hash ^ (hash >> 33n)) * prime2);

@@ -6,6 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { workbenchArgs } from "../src/workbench-arguments.ts";
+import { fakeComparison } from "./deep_scan_coordinator_fixture.ts";
 import { readJson } from "./support/json.ts";
 import { fixturePython } from "./support/python.ts";
 import { importModule } from "./import-module.ts";
@@ -282,7 +283,7 @@ export async function publishCoverageFixture(
       aggregate,
       accepted,
       run.scanDir,
-      compare,
+      fakeComparison(compare),
       (error) => {
         throw error;
       },
