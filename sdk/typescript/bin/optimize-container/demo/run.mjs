@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { compare, docker } from "../scripts/compare.mjs";
+import { compare, docker, remove, withCleanup } from "../scripts/compare.mjs";
 
 export async function demo() {
   const tags = [];
@@ -19,24 +19,41 @@ export async function demo() {
     tags.push(tag);
     return docker("image", "inspect", "-f", "{{.Id}}", tag);
   }
-  try {
-    const source = await build("original");
-    const probe = await build("probe");
-    const dev = await build("dev");
-    const candidates = [{ app: source, dev }];
-    for (const target of ["broken", "larger", "app"]) {
-      candidates.push({ app: await build(target), dev });
-    }
-    return await compare({
-      source,
-      probe,
-      state: ["/data"],
-      checks: ["order", "phase"],
-      candidates,
-    });
-  } finally {
-    if (tags.length) await docker("image", "rm", ...tags);
-  }
+  let report;
+  return withCleanup(
+    async () => {
+      const source = await build("original");
+      const probe = await build("probe");
+      const dev = await build("dev");
+      report = await compare({
+        source,
+        probe,
+        state: ["/data"],
+        checks: ["order", "phase"],
+        candidates: [
+          source,
+          await build("broken"),
+          await build("rewrite"),
+          await build("larger"),
+          await build("app"),
+        ].map((app) => ({
+          app,
+          dev,
+        })),
+      });
+      return report;
+    },
+    async () => {
+      if (!tags.length) return;
+      try {
+        await remove("image", tags);
+      } catch (error) {
+        if (!report) throw error;
+        report.error = error.message;
+        report.selected = null;
+      }
+    },
+  );
 }
 
 export async function runDemo() {
@@ -59,7 +76,7 @@ export async function runDemo() {
       for (const run of image.deployments) {
         const { uids, capEff, capBnd, noNewPrivs, seccomp } = run.after;
         console.error(
-          `${label} ${run.phase}: ${result.checks.length} checks passed; UID=${uids[1]} CapEff=${capEff} CapBnd=${capBnd} NoNewPrivs=${noNewPrivs} Seccomp=${seccomp} ReadonlyRootfs=${run.runtime.ReadonlyRootfs} Privileged=${run.runtime.Privileged}`,
+          `${label} ${run.upgrade ? "upgrade " : ""}${run.phase}: ${result.checks.length} checks passed; UID=${uids[1]} CapEff=${capEff} CapBnd=${capBnd} NoNewPrivs=${noNewPrivs} Seccomp=${seccomp} ReadonlyRootfs=${run.runtime.ReadonlyRootfs} Privileged=${run.runtime.Privileged}`,
         );
       }
     }

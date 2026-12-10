@@ -369,28 +369,35 @@ describe("patch outcomes", () => {
   });
 
   test.each([
-    [[], "0 files changed."],
-    [["app.ts"], "1 file changed."],
-    [["app.ts", "other.ts"], "2 files changed."],
-  ] as const)("reports saved patch failures for %j", async (paths, message) => {
+    ["verified", [], "0 files changed."],
+    ["failed", ["app.ts"], "1 file changed."],
+    ["failed", ["app.ts", "other.ts"], "2 files changed."],
+    ["verified", ["app.ts"], "1 file changed."],
+    ["no_change", ["app.ts"], "1 file changed."],
+  ] as const)("saved patch %s with %j", async (status, paths, message) => {
     await using fixture = await repositoryFixture();
     const result = resultWithFindings(["high"]);
     result.findings.findings[0]!.locations[0]!.path = "app.ts";
-    const outcome = await fixture.patch(["--scan", "scan-1"], {
+    let turns = 0;
+    const args = ["--scan", "scan-1", "--assess-patch-risk"];
+    const outcome = await fixture.patch(args, {
       result,
       onWorkbench: () => savedScan(result, "scan-1", fixture.directory),
       onCodex: async (_args, output) => {
-        if (paths.length) {
-          for (const path of paths) await fixture.write(path);
-          return 1;
-        }
-        completePatch(output);
+        turns++;
+        for (const path of paths) await fixture.write(path);
+        if (status === "failed") return 1;
+        completePatch(output, paths.length ? { status, files: [] } : {});
         return 0;
       },
     });
+    expect(turns).toBe(1);
+    expect(outcome.stderr).not.toContain("Patch applied.");
     expect(outcome.status).toBe(2);
     expect(outcome.result).toMatchObject({
       ok: false,
+      applied: paths.length > 0,
+      patches: [{ status: "failed" }],
       files: [...paths],
       filesChanged: paths.length,
       error: {

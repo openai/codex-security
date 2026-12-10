@@ -93,6 +93,41 @@ export async function docker(...args) {
   }
 }
 
+class CleanupError extends Error {}
+
+export async function remove(resource, names, execute = docker) {
+  const args =
+    resource === "container"
+      ? ["rm", "-fv", ...names]
+      : [resource, "rm", ...names];
+  try {
+    await execute(...args);
+  } catch {
+    // Only cleanup commands with generated resource names reach this path.
+    throw new CleanupError(`Docker ${args.join(" ")} failed or timed out`);
+  }
+}
+
+// A container that could not be removed can also keep its volume in use.
+// Keep the original failure alongside any subsequent cleanup errors.
+export async function withCleanup(action, cleanup) {
+  let failure;
+  try {
+    return await action();
+  } catch (error) {
+    failure = error;
+    throw error;
+  } finally {
+    try {
+      await cleanup();
+    } catch (error) {
+      if (failure)
+        throw new CleanupError(`${failure.message}\n${error.message}`);
+      throw error;
+    }
+  }
+}
+
 async function inspect(id) {
   const [image] = JSON.parse(await docker("image", "inspect", id));
   requireThat(
@@ -115,11 +150,10 @@ function inspectContainer(
 // Explicit create/start separates resource ownership from workload success.
 async function container(options, command, action) {
   const id = await docker("create", "--pull=never", ...options, ...command);
-  try {
-    return await action(id);
-  } finally {
-    await docker("rm", "-fv", id);
-  }
+  return withCleanup(
+    () => action(id),
+    () => remove("container", [id]),
+  );
 }
 
 function once(options, command) {
@@ -258,35 +292,46 @@ async function runDeployment(plan, run, expected, uid) {
   return actual;
 }
 
-async function exercise(plan, result, reference, uid) {
+async function exercise(plan, result, reference, uid, upgrade = false) {
   const volumes = [];
   const options = ["--network=none", ...plan.env.flatMap((e) => ["--env", e])];
   const observations = {};
-  try {
-    for (const path of plan.state) {
-      const volume = await docker(
-        "volume",
-        "create",
-        `codex-security-${randomUUID()}`,
-      );
-      volumes.push(volume);
-      options.push("--mount", `type=volume,source=${volume},target=${path}`);
-    }
-    for (const phase of ["fresh", "replacement"]) {
-      observations[phase] = await container(
-        options,
-        [result.id, ...plan.args],
-        (id) => {
-          const run = { phase, id };
-          result.deployments.push(run);
-          return runDeployment(plan, run, reference?.[phase], uid);
-        },
-      );
-    }
-    return observations;
-  } finally {
-    if (volumes.length) await docker("volume", "rm", ...volumes);
-  }
+  return withCleanup(
+    async () => {
+      for (const path of plan.state) {
+        const volume = await docker(
+          "volume",
+          "create",
+          `codex-security-${randomUUID()}`,
+        );
+        volumes.push(volume);
+        options.push("--mount", `type=volume,source=${volume},target=${path}`);
+      }
+      for (const phase of ["fresh", "replacement"]) {
+        // Seed new volumes per candidate so one upgrade cannot affect the next.
+        const seed = upgrade && phase === "fresh";
+        const image = seed ? plan.source : result.id;
+        observations[phase] = await container(
+          options,
+          [image, ...plan.args],
+          (id) => {
+            const run = { phase, id, image, upgrade };
+            result.deployments.push(run);
+            return runDeployment(
+              plan,
+              run,
+              reference?.[phase],
+              seed ? undefined : uid,
+            );
+          },
+        );
+      }
+      return observations;
+    },
+    async () => {
+      if (volumes.length) await remove("volume", volumes);
+    },
+  );
 }
 
 function checkVolumes(image, state) {
@@ -349,6 +394,14 @@ function validatePlan({ source, probe, checks, candidates, args, env, state }) {
   }
 }
 
+export function smallerPair(candidate, current) {
+  return (
+    !current ||
+    candidate.bytes < current.bytes ||
+    (candidate.bytes === current.bytes && candidate.devBytes < current.devBytes)
+  );
+}
+
 export function compare(input) {
   const plan = { args: [], env: [], state: [], ...input };
   requireThat(
@@ -401,6 +454,7 @@ async function compareImages(plan) {
       const dev = await inspect(pair.dev);
       requireThat(app.Config.User === dev.Config.User, "Dev user differs");
       result.dev = dev.Id;
+      result.devBytes = dev.Size;
       const shell = await once(
         ["--network=none", "--entrypoint=/bin/sh"],
         [
@@ -412,12 +466,17 @@ async function compareImages(plan) {
       checkShell(shell, uid);
       result.devShell = true;
       await exercise(plan, result, reference, uid);
+      if (plan.state.length && app.Id !== source.Id)
+        await exercise(plan, result, reference, uid, true);
       result.savedBytes = source.Size - app.Size;
-      if (!report.selected || result.bytes < report.selected.bytes)
-        report.selected = result;
+      if (smallerPair(result, report.selected)) report.selected = result;
     } catch (error) {
       if (dockerClient.getStore().signal.aborted) throw error;
       result.error = error.message;
+      if (error instanceof CleanupError) {
+        report.selected = null;
+        return report;
+      }
     }
   }
   return report;
