@@ -1597,7 +1597,7 @@ describe("connected Linear publication", () => {
     let publicationFile: string | undefined;
     let childStopped = false;
     let recorded: string[] = [];
-    let receipt: unknown;
+    let receipt: PublishScanResult | undefined;
 
     await expect(
       publish(
@@ -1659,6 +1659,8 @@ describe("connected Linear publication", () => {
     );
 
     expect(recorded).toEqual(["SEC-WRITTEN", "SEC-SALVAGED"]);
+    expect(receipt?.warnings?.join(" ")).toContain("SEC-WRITTEN");
+    expect(receipt?.warnings?.join(" ")).not.toContain("SEC-SALVAGED");
     expect(receipt).toMatchObject({
       scanId: publication.scanId,
       created: [

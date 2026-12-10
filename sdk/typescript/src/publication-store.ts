@@ -11,12 +11,16 @@ import {
   runWorkbench,
 } from "./runtime.js";
 
-type StoredIssue = PublishedScanIssue & { scanId: string };
+type StoredIssue = PublishedScanIssue & {
+  scanId: string;
+  handoffOnly?: boolean;
+};
 
 export async function inspectPublicationStore(
   publication: PreparedScanPublication,
   environment: NodeJS.ProcessEnv,
   signal?: AbortSignal,
+  handoffKeys?: Set<string>,
 ): Promise<PublishedScanIssue[]> {
   const receipts = await findingIssues(
     "inspect",
@@ -34,6 +38,7 @@ export async function inspectPublicationStore(
         issue.findingId === findingId &&
         issue.occurrenceId === occurrenceId,
     );
+    if (receipt?.handoffOnly) handoffKeys?.add(receipt.issueIdentifier);
     return receipt === undefined ? [] : [publishedIssue(receipt)];
   });
 }
@@ -49,12 +54,15 @@ export async function recordPublishedIssues(
   publication: PreparedScanPublication,
   issues: readonly PublishedScanIssue[],
   environment: NodeJS.ProcessEnv,
+  handoffKeys?: ReadonlySet<string>,
 ): Promise<PublishedScanIssue[]> {
   const receipts = await findingIssues(
     "record",
     publication,
     environment,
     issues,
+    undefined,
+    handoffKeys,
   );
   if (receipts.length !== issues.length) {
     throw invalidPublicationRecords();
@@ -88,6 +96,7 @@ async function findingIssues(
   environment: NodeJS.ProcessEnv,
   issues: readonly PublishedScanIssue[] = [],
   signal?: AbortSignal,
+  handoffKeys?: ReadonlySet<string>,
 ): Promise<StoredIssue[]> {
   signal?.throwIfAborted();
   const stateDirectory = codexSecurityStateDirectory(environment);
@@ -134,6 +143,7 @@ async function findingIssues(
             receipts: issues.map((issue) => ({
               ...issue,
               operation: "create",
+              handoffOnly: handoffKeys?.has(issue.issueIdentifier),
             })),
           }
         : {}),
@@ -191,6 +201,7 @@ function matchesPublication(
 const publicationRecordsSchema = z
   .object({
     scanId: z.string(),
+    handoffOnly: z.boolean().optional(),
     findingId: z.string(),
     occurrenceId: z.string(),
     issueIdentifier: z.string().refine((value) => Boolean(value.trim())),

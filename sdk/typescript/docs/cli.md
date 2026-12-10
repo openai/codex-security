@@ -2353,7 +2353,9 @@ state directory. Accepted writes remain recorded even if a later issue read fail
 When the connected app provides an issue key only through the publication
 handoff, the CLI warns you to verify the key in Linear. The publisher keeps
 these keys in local history so a retry with `--skip-existing` can avoid
-creating duplicate issues.
+creating duplicate issues. The warning also appears in partial receipts
+and when the CLI skips one of those keys on a later attempt. Older history
+does not distinguish handoff-only keys.
 
 By default, publishing the same scan again creates new issues. With
 `--skip-existing`, the CLI skips occurrences with a recorded success for the

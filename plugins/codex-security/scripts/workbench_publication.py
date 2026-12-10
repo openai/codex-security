@@ -109,6 +109,7 @@ def issue_receipt(row: sqlite3.Row) -> dict[str, Any]:
         "occurrenceId": row["occurrence_id"],
         "issueIdentifier": row["external_id"],
         "operation": row["operation"],
+        **({"handoffOnly": True} if "handoff_only" in row.keys() and row["handoff_only"] else {}),
         **({"url": row["external_url"]} if row["external_url"] is not None else {}),
         **({"readback": json.loads(row["readback_json"])} if row["readback_json"] else {}),
     }
@@ -268,12 +269,13 @@ def finding_issues(db: Any, payload: Any) -> dict[str, Any]:
                         """
                         INSERT INTO finding_issue_receipts (
                             scan_id, finding_id, occurrence_id, destination_key,
-                            external_id, external_url, operation, readback_json, created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            external_id, external_url, operation, readback_json, handoff_only, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT (occurrence_id, destination_key, external_id, operation)
                         DO UPDATE SET
                             external_url = COALESCE(external_url, excluded.external_url),
                             readback_json = COALESCE(excluded.readback_json, readback_json),
+                            handoff_only = MIN(handoff_only, excluded.handoff_only),
                             updated_at = excluded.updated_at
                         """,
                         (
@@ -285,6 +287,7 @@ def finding_issues(db: Any, payload: Any) -> dict[str, Any]:
                             receipt.get("url"),
                             receipt["operation"],
                             json.dumps(receipt["readback"]) if "readback" in receipt else None,
+                            receipt.get("handoffOnly") is True,
                             timestamp,
                             timestamp,
                         ),

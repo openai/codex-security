@@ -295,10 +295,18 @@ async function publishScanAttempt(
       failed: 0,
     },
   };
+  const handoffKeys = new Set<string>();
+  function warnAboutHandoff() {
+    if (handoffKeys.size) {
+      result.warnings = [
+        `Verify these issue keys in Linear before relying on local history. They came from the publication handoff without a matching connector result: ${[...handoffKeys].join(", ")}.`,
+      ];
+    }
+  }
   if (options.skipExisting) {
     result.skipped = await (
       dependencies.inspectPublicationStore ?? inspectPublicationStore
-    )(preparedScan, environment, options.signal);
+    )(preparedScan, environment, options.signal, handoffKeys);
     result.counts.skipped = result.skipped.length;
     telemetry.counts.reused = result.skipped.length;
     const recorded = new Set(result.skipped.map((issue) => issue.findingId));
@@ -326,10 +334,12 @@ async function publishScanAttempt(
       environment,
     );
   };
-  if (options.dryRun) {
-    return { ...result, dryRun: true, issues: prepared.issues };
+  if (options.dryRun || prepared.issues.length === 0) {
+    warnAboutHandoff();
+    return options.dryRun
+      ? { ...result, dryRun: true, issues: prepared.issues }
+      : result;
   }
-  if (prepared.issues.length === 0) return result;
 
   await (dependencies.preparePublicationStore ?? preparePublicationStore)(
     preparedScan,
@@ -480,7 +490,9 @@ async function publishScanAttempt(
     prepared,
     evidence,
     failureMessage,
+    linearClient === undefined ? handoffKeys : undefined,
   );
+  warnAboutHandoff();
   if (
     invocation?.terminatedBySignal === true &&
     options.signal?.aborted !== true
@@ -521,6 +533,7 @@ async function publishScanAttempt(
     result.indeterminate = true;
     result.warnings = [
       `The Linear publication outcome is indeterminate; local history may not include every created issue. ${recoveryMessage}`,
+      ...(result.warnings ?? []),
       ...evidence.flatMap((item) =>
         item.source === "handoff" &&
         item.status === "invalid" &&
@@ -545,7 +558,7 @@ async function publishScanAttempt(
       await preserveVerifiedHandoff(handoff, handoffResults.created);
       result.created = await (
         dependencies.recordPublishedIssues ?? recordPublishedIssues
-      )(preparedScan, handoffResults.created, environment);
+      )(preparedScan, handoffResults.created, environment, handoffKeys);
     } catch (cause) {
       persistenceFailure = { cause, detail: errorMessage(cause) };
     }
@@ -557,16 +570,11 @@ async function publishScanAttempt(
     handoffResults.indeterminate
   ) {
     await preserveConnectorEvents();
-    if (
-      eventLogNotice !== undefined &&
-      !result.warnings?.includes(eventLogNotice)
-    ) {
-      result.warnings = [
-        ...(result.warnings ?? [recoveryMessage]),
-        eventLogNotice,
-      ];
-    }
-    const recoveryDetails = result.warnings?.join(" ") ?? recoveryMessage;
+    const warnings = (result.warnings ??= []);
+    if (!result.indeterminate) warnings.unshift(recoveryMessage);
+    if (eventLogNotice !== undefined && !warnings.includes(eventLogNotice))
+      warnings.push(eventLogNotice);
+    const recoveryDetails = warnings.join(" ");
     const reason =
       persistenceFailure === undefined
         ? `Linear publication ${options.signal?.aborted ? "was interrupted" : "could not verify every completed mutation"}`
@@ -594,21 +602,6 @@ async function publishScanAttempt(
   await rm(handoff.directory, { recursive: true, force: true }).catch(
     () => undefined,
   );
-  if (linearClient === undefined && result.created.length) {
-    const corroborated = new Set(
-      events
-        .filter((event) => event.resolution.claims.length)
-        .map((event) => event.ownerFindingId),
-    );
-    const keys = result.created
-      .filter((issue) => !corroborated.has(issue.findingId))
-      .map((issue) => issue.issueIdentifier);
-    if (keys.length) {
-      result.warnings = [
-        `Verify these issue keys in Linear before relying on local history. They came from the publication handoff without a matching connector result: ${keys.join(", ")}.`,
-      ];
-    }
-  }
   try {
     await saveReceipt(result, environment);
   } catch (error) {
@@ -1156,6 +1149,7 @@ function reconcilePublicationEvidence(
   publication: PreparedScanPublication,
   evidence: readonly PublicationEvidence[],
   failureMessage: string,
+  handoffKeys?: Set<string>,
 ) {
   const byOwner = Map.groupBy(evidence, (item) => item.ownerFindingId);
   const claimLedger = new Map<
@@ -1216,6 +1210,8 @@ function reconcilePublicationEvidence(
       failed.push({ findingId, error: outcome });
       indeterminate ||= events.length > 1 || items.some(mayHaveCreatedIssue);
     } else {
+      if (!events[0]?.resolution.claims.length)
+        handoffKeys?.add(outcome.issueIdentifier);
       created.push({
         findingId,
         occurrenceId,
@@ -1224,7 +1220,7 @@ function reconcilePublicationEvidence(
       });
     }
   }
-  return { ...(indeterminate ? { indeterminate: true } : {}), created, failed };
+  return { indeterminate, created, failed };
 }
 
 function mayHaveCreatedIssue(item: PublicationEvidence): boolean {

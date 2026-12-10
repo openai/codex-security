@@ -610,7 +610,13 @@ describe("database-backed Linear publication integration", () => {
     expect(await Bun.file(receiptPath(completed)).exists()).toBe(false);
     completed.environment["CODEX_SECURITY_LINEAR_PROJECT"] =
       "  project-example  ";
-    expect(await run("--skip-existing")).toBe(0);
+    const retry = connectedCli(completed, {
+      runCodex: throwing("Unexpected retry"),
+    });
+    expect(await retry.run("--skip-existing")).toBe(0);
+    expect(JSON.parse(retry.stdout.text()).warnings).toEqual([
+      expect.stringContaining("SEC-801"),
+    ]);
     expect(calls).toBe(1);
   });
 
@@ -627,7 +633,12 @@ describe("database-backed Linear publication integration", () => {
       occurrenceId: first.occurrenceId,
       issueIdentifier: "SEC-500",
     };
-    await recordPublishedIssues(prepared, [existing], completed.environment);
+    await recordPublishedIssues(
+      prepared,
+      [existing],
+      completed.environment,
+      new Set([existing.issueIdentifier]),
+    );
     const before = storedPublications(completed);
     let handoffFile = "",
       handoffLine = "",
@@ -663,6 +674,7 @@ describe("database-backed Linear publication integration", () => {
       indeterminate: true,
       created: [],
       skipped: [existing],
+      warnings: expect.arrayContaining([expect.stringContaining("SEC-500")]),
       failed: [
         {
           findingId: pending.findingId,
