@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { normalizeArmorCodeFindings } from "../src/armorcode-findings.js";
 import { localReportFixture } from "./external-findings-local-helpers.js";
 
 const repositoryUrl = "https://github.com/example/project";
@@ -105,6 +106,18 @@ test("the API envelope binds generic findings to the same checkout as native SAS
   await expect(fixture.prepareNormalized(preview)).rejects.toThrow(
     /single source repository/iu,
   );
+});
+
+test("a blank scanner URL allows an optional ArmorCode link", () => {
+  const findingUrl = "https://armorcode.example/1";
+  const { findings, excluded } = normalizeArmorCodeFindings([
+    { id: 1, title: "Valid", url: " ", findingUrl },
+    { id: 2, title: "Bad host", url: "", findingUrl: "https://bad host" },
+    { id: 3, title: "Unsafe", url: "", findingUrl: "https://user@host" },
+    { id: 4, title: "Bad primary", findingUrl: "/relative" },
+  ]);
+  expect(findings.map((f) => f.evidence.url)).toEqual([findingUrl, null, null]);
+  expect(excluded.map((e) => e.position)).toEqual([4]);
 });
 
 test("numeric and text aliases for the same ArmorCode ID exclude both rows", async () => {

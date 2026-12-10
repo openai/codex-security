@@ -80,8 +80,12 @@ export function planEffortTrial(
       model,
     };
     const arms = [
-      { ...conditions, arm: "baseline", reasoningEffort: control },
-      { ...conditions, arm: "candidate", reasoningEffort: candidateEffort },
+      { ...conditions, arm: "baseline" as const, reasoningEffort: control },
+      {
+        ...conditions,
+        arm: "candidate" as const,
+        reasoningEffort: candidateEffort,
+      },
     ];
     return candidateFirst() ? arms.reverse() : arms;
   });
@@ -90,3 +94,5 @@ export function planEffortTrial(
     final: schedule.filter(([first]) => holdout.has(first.repository)).flat(),
   };
 }
+
+export type ScheduledArm = ReturnType<typeof planEffortTrial>["pilot"][number];
