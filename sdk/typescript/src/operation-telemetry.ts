@@ -424,7 +424,10 @@ export function summarizeOperationTelemetry(
   for (const tokens of tokensByScope.values()) tokenSum += tokens;
   const observedTokens = Number.isSafeInteger(tokenSum) ? tokenSum : null;
   const newAttempts = attempts.size - reusedAttempts;
-  const complete = newAttempts > 0 && usageCoverage.complete === newAttempts;
+  const complete =
+    newAttempts > 0 &&
+    usageCoverage.complete === newAttempts &&
+    measuredAttempts === newAttempts;
   for (const cost of costsByScope.values()) observedCostUsd += cost;
   return {
     operations: operations.size,
@@ -434,8 +437,7 @@ export function summarizeOperationTelemetry(
     usageCoverage,
     durationMs,
     observedTokens,
-    totalTokens:
-      complete && measuredAttempts === newAttempts ? observedTokens : null,
+    totalTokens: complete ? observedTokens : null,
     observedCostUsd,
     totalEstimatedCostUsd:
       complete && pricedAttempts === newAttempts ? observedCostUsd : null,
