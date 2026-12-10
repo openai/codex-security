@@ -214,7 +214,10 @@ const scanManifest = z.looseObject({
       discovery: z
         .object({
           mode: z.literal("leads"),
-          catalogSha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+          catalogSha256: z
+            .string()
+            .regex(/^[a-f0-9]{64}$/)
+            .optional(),
         })
         .optional(),
       review: z
