@@ -674,7 +674,9 @@ test.skipIf(process.platform !== "linux").each(["directory", "file"])(
     if (kind === "directory") await mkdir(raw);
     else await writeFile(raw, "context");
     try {
-      await expect(readKnowledgeBaseSnapshot([root])).rejects.toThrow("UTF-8");
+      await expect(readKnowledgeBaseSnapshot([root])).rejects.toThrow(
+        `Invalid UTF-8 entry under ${join(root, "nested")}`,
+      );
     } finally {
       await filesystem.rm(raw, { recursive: true });
     }
@@ -704,6 +706,7 @@ test.skipIf(process.platform !== "linux")(
   "an external alias cannot hide a checkout link behind a malformed target",
   async () => {
     const repository = await temporaryDirectory();
+    await mkdir(join(repository, ".git"));
     const outside = await temporaryDirectory();
     await source(outside, "docs/private.md", "external sentinel");
     const prefix = join(repository, "link-");

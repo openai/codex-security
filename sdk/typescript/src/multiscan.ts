@@ -230,6 +230,8 @@ export async function runMultiscan(
   const localSources = [
     ...new Set(tasks.map((task) => task.repository).filter(isAbsolute)),
   ];
+  // All rows share tool lookup, so even a skipped row's enclosing checkout
+  // must be protected before the first row can start.
   const worktrees = await Promise.all(
     localSources.map((source) => gitProtectionRoots(source, options.signal)),
   );

@@ -7,6 +7,7 @@ import {
   lstat,
   mkdtemp,
   readFile,
+  readdir,
   readlink,
   realpath,
   rm,
@@ -229,15 +230,32 @@ export function resolveTargetPath(
 export function requireUtf8Path(
   label: "Repository path" | "Path target" | "Document path",
   value: string,
-  resolved: string | Buffer = value,
+  resolved?: Buffer,
 ): void {
-  if (
-    typeof resolved === "string" ? !resolved.isWellFormed() : !isUtf8(resolved)
-  ) {
+  if (resolved === undefined ? !value.isWellFormed() : !isUtf8(resolved)) {
     throw new InvalidTargetError(
       `${label} cannot be represented as UTF-8: ${value}`,
     );
   }
+}
+
+/** Preserve entry names until callers have filtered by file type. */
+export function readDirectoryEntries(directory: string) {
+  // Bun drops Dirent metadata with buffer encoding. Latin-1 preserves POSIX bytes.
+  return process.versions["bun"]
+    ? readdir(directory, {
+        withFileTypes: true,
+        encoding: process.platform === "win32" ? "utf8" : "latin1",
+      })
+    : readdir(directory, { withFileTypes: true, encoding: "buffer" });
+}
+
+export function utf8EntryName(name: string | Buffer): string | null {
+  if (typeof name === "string") {
+    if (process.platform === "win32") return name.isWellFormed() ? name : null;
+    name = Buffer.from(name, "latin1");
+  }
+  return isUtf8(name) ? name.toString() : null;
 }
 
 /** Check canonical bytes before a string lookup can select a different sibling. */

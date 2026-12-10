@@ -1895,8 +1895,14 @@ and includes prior recorded usage in its cost estimate.
 
 Bulk scans use clean shallow checkouts and support repository/path scopes.
 Bulk checkout, scan, and recovery processes select host tools outside every local
-source and campaign checkout. Inventory uses an external ripgrep executable or
-the copy shipped with the selected Codex installation.
+source and campaign checkout. Because all rows share these tool restrictions,
+each local repository path must resolve to a valid UTF-8 path, including through
+directory links. A malformed path stops the campaign before any row starts,
+even without a prompt file or knowledge base. Rename the affected directory
+or remove its row from the inventory before retrying.
+
+Inventory uses an external ripgrep executable or the copy shipped with the
+selected Codex installation.
 
 On POSIX, campaign processes and script-based inventory tools search readable
 tool directories. Launchers must be readable so their shebang interpreters can

@@ -1,5 +1,4 @@
 import { workbenchArgs } from "./workbench-arguments.js";
-import { isUtf8 } from "node:buffer";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { sha256Text as digest } from "./contract.js";
@@ -7,7 +6,6 @@ import { constants } from "node:fs";
 import {
   lstat,
   open,
-  readdir,
   readlink,
   realpath,
   rename,
@@ -47,8 +45,10 @@ import {
   normalizeRepository,
   normalizeTarget,
   pathAncestors,
+  readDirectoryEntries,
   readGitPointer,
   relativePathIsOutside,
+  utf8EntryName,
 } from "./targets.js";
 import { isWithin } from "./trusted-executable.js";
 
@@ -481,14 +481,7 @@ async function securityPolicyPaths(
     signal?.throwIfAborted();
     const directory = directories.pop()!;
     if (isGitData(directory)) continue;
-    // Bun drops Dirent metadata with buffer encoding. Latin-1 preserves the
-    // original POSIX bytes until we have checked the names used for descent.
-    const entries = process.versions["bun"]
-      ? await readdir(directory, {
-          withFileTypes: true,
-          encoding: process.platform === "win32" ? "utf8" : "latin1",
-        })
-      : await readdir(directory, { withFileTypes: true, encoding: "buffer" });
+    const entries = await readDirectoryEntries(directory);
     // Ignored trees can still point to Git storage outside the tree. Walk
     // their directories, but use the listing to avoid probing absent files.
     // Fall back to filesystem lookup for DOS aliases and Unicode folding.
@@ -555,15 +548,11 @@ async function securityPolicyPaths(
     // Match the plugin inventory: do not follow directory links or Git data.
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
-      const bytes =
-        typeof entry.name === "string" && process.platform !== "win32"
-          ? Buffer.from(entry.name, "latin1")
-          : entry.name;
-      if (typeof bytes !== "string" && !isUtf8(bytes))
+      const name = utf8EntryName(entry.name);
+      if (name === null)
         throw new InvalidTargetError(
           `Security-policy discovery requires valid UTF-8 directory names under ${directory}.`,
         );
-      const name = bytes.toString();
       if (name === ".git") continue;
       if (name.toLowerCase() === ".git") {
         const metadata = await realpath(join(directory, ".git")).catch(

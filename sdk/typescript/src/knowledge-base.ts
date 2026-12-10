@@ -4,7 +4,6 @@ import {
   mkdtemp,
   open,
   readFile,
-  readdir,
   realpath,
   rm,
   stat,
@@ -22,8 +21,10 @@ import {
   gitMarkerRoot,
   isGitMetadataDirectory,
   nullIfMissingFile,
+  readDirectoryEntries,
   realpathUtf8,
   requireUtf8Path,
+  utf8EntryName,
 } from "./targets.js";
 
 const DOCUMENT_EXTENSIONS = new Set([
@@ -198,23 +199,14 @@ async function discover(
 ): Promise<string[]> {
   signal?.throwIfAborted();
   const documents: string[] = [];
-  // Bun drops Dirent metadata with buffer encoding. Latin-1 preserves POSIX bytes.
-  const entries = process.versions["bun"]
-    ? await readdir(directory, {
-        withFileTypes: true,
-        encoding: process.platform === "win32" ? "utf8" : "latin1",
-      })
-    : await readdir(directory, { withFileTypes: true, encoding: "buffer" });
+  const entries = await readDirectoryEntries(directory);
   signal?.throwIfAborted();
   for (const entry of entries) {
     signal?.throwIfAborted();
     if (!entry.isDirectory() && !entry.isFile()) continue;
-    const bytes =
-      typeof entry.name === "string" && process.platform !== "win32"
-        ? Buffer.from(entry.name, "latin1")
-        : entry.name;
-    requireUtf8Path("Document path", directory, bytes);
-    const name = bytes.toString();
+    const name = utf8EntryName(entry.name);
+    if (name === null)
+      throw new Error(`Invalid UTF-8 entry under ${directory}.`);
     if ((process.platform === "win32" ? name.toLowerCase() : name) === ".git")
       continue;
     const path = join(directory, name);
