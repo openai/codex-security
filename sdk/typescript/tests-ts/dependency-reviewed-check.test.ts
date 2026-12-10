@@ -185,6 +185,65 @@ async function fixture(extraFiles: Record<string, string> = {}) {
   };
 }
 
+test("a rejected correction cannot hide the approved caller from a later disposition", async () => {
+  await using f = await fixture();
+  let replacement;
+  const batch = await f.check(
+    { vulnDescription: "Parser issue" },
+    {
+      async runAgent(req) {
+        if (!req.coordinator) {
+          const { claims } = agentInput(req.prompt);
+          const [claim] = claims;
+          if (claim.revision === 2) {
+            const decision = approval(claim, "Caller not established.");
+            decision.approved = false;
+            return JSON.stringify({ decisions: [decision] });
+          }
+          if (claim.payload.kind === "disposition")
+            replacement = claim.previousUse;
+          return approvedReview(claims);
+        }
+        const { call } = await req.investigationTools!();
+        const record = (expectedRevision: number, change: object) =>
+          call("record-assessments", {
+            assessments: [{ id: "handler", expectedRevision, ...change }],
+          });
+        const review = () =>
+          call("query-claims", { ids: ["assessment:handler"], wait: true });
+        await record(0, { use: f.use });
+        expect(await review()).toMatchObject([{ state: "approved" }]);
+        await record(1, { use: { ...f.use, location: "another handler" } });
+        expect(await review()).toMatchObject([{ state: "rejected" }]);
+        const dismiss = (path: string) =>
+          record(2, {
+            disposition: {
+              kind: "dismissed",
+              scope: f.use.scope,
+              locations: [{ path, line: 2 }],
+              reason: "Only called in a test fixture.",
+              evidence: [
+                { path, startLine: 1, endLine: 2, supports: ["context"] },
+              ],
+              observations: [],
+            },
+          });
+        await expect(dismiss("secondary.js")).rejects.toThrow(
+          "same scope and caller",
+        );
+        await dismiss("app.js");
+        return proposalJson();
+      },
+    },
+  );
+  expect(batch.status).toBe("complete");
+  expect(replacement).toMatchObject({
+    id: "assessment:handler",
+    revision: 1,
+    payload: { kind: "use", use: { proof: f.use.proof } },
+  });
+});
+
 test("a large coverage review keeps every approved caller and can page the original source", async () => {
   const app =
     'import parse from "fixture-parser";\nparse(request.body); // ' +
@@ -728,6 +787,67 @@ test("an empty sink list fails before advisory lookup, while an empty source lis
     status: "blocked",
     reason: expect.stringContaining("explicitly empty source boundary"),
   });
+});
+
+test("review gets the requested endpoints, resolved alias and opposing verdicts together", async () => {
+  await using f = await fixture({
+    "app.js":
+      'import { decode as parse } from "fixture-parser";\nexport const handler = request => parse(request.body);\n',
+    "secondary.js":
+      'import { inspect as parse } from "fixture-parser";\nexport const handler = request => parse(request.body);\n',
+  });
+  const sources = [{ function: "handler" }];
+  const sinks = [{ function: "decode" }];
+  const exclusion = structuredClone(f.use);
+  exclusion.verdict = "ruled_out";
+  exclusion.reason = "The caller cannot supply input.";
+  exclusion.evidence[0]!.supports.push("exclusion");
+  exclusion.proof.conditions[0]!.status = "ruled_out";
+  exclusion.proof.conditions[0]!.explanation = exclusion.reason;
+  exclusion.remainingQuestions = [];
+  const unrelated = structuredClone(f.use);
+  unrelated.location = "secondary";
+  unrelated.evidence[0]!.path = "secondary.js";
+  unrelated.proof.sink!.callSite.path = "secondary.js";
+  unrelated.proof.conditions[0]!.citations[0]!.path = "secondary.js";
+
+  let reviews = 0;
+  const reason =
+    "Reconcile the handler verdicts and exclude the unrelated inspect call.";
+  const result = await f.check(
+    { vulnDescription: "Incorrect length validation.", sources, sinks },
+    {
+      runAgent: async ({ prompt }) => {
+        const { claims, feedback, ...input } = agentInput(prompt);
+        if (feedback) {
+          expect(feedback.reason).toContain(reason);
+          return proposalJson(f.use);
+        }
+        expect(input).toMatchObject({ sources, sinks });
+        if (!claims) return proposalJson(f.use, exclusion, unrelated);
+        if (++reviews === 2) return approvedReview(claims);
+        const [positive, negative, other] = claims;
+        expect(positive.payload.use.proof.sink.function).toBe("parse");
+        expect(positive.payload.use.evidence[0].excerpt).toContain(
+          "decode as parse",
+        );
+        expect(negative.payload.use.verdict).toBe("ruled_out");
+        expect(other.payload.use.evidence[0].excerpt).toContain(
+          "inspect as parse",
+        );
+        return JSON.stringify({
+          decisions: claims.map((claim: ReviewClaim) => ({
+            ...approval(claim, reason),
+            approved: false,
+          })),
+        });
+      },
+    },
+  );
+  expect(reviews).toBe(2);
+  expect(firstIssue(result).findings.map((use) => use.verdict)).toEqual([
+    "potentially_exploitable",
+  ]);
 });
 
 test("Git repositories and an npm package sharing a name keep distinct package scopes", async () => {
