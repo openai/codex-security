@@ -261,6 +261,52 @@ describe("semantic scan comparison", () => {
     },
   );
 
+  test("comparisons adapt a direct xAI provider selected in the Codex home", async () => {
+    const home = await temporaryDirectory();
+    const settings = selection(
+      {
+        ...provider,
+        base_url: "https://api.x.ai/v1",
+        env_key: "GATEWAY_KEY",
+      },
+      "gateway",
+    );
+    await writeFile(join(home, "config.toml"), stringify(settings));
+    const model = captureModel(home);
+    const options = comparisonOptions(
+      home,
+      {},
+      {
+        GATEWAY_KEY: "synthetic-key",
+        HTTPS_PROXY: "http://127.0.0.1:1",
+      },
+    );
+    await matchScanFindings(pair, options);
+    const turn = JSON.parse(await readFile(model.records[0]!, "utf8"));
+    expect(parse(turn.contents)).toMatchObject({
+      model_providers: {
+        gateway: {
+          base_url: expect.stringMatching(/^http:\/\/127\.0\.0\.1:\d+\//u),
+          env_key: "GATEWAY_KEY",
+        },
+      },
+    });
+    expect(overrides(turn.args)).toContain("features.incremental_tools=false");
+    expect(turn.env["GATEWAY_KEY"]).toBe("synthetic-key");
+    expect(turn.args.join(" ")).not.toContain("synthetic-key");
+    expect(existsSync(turn.profile)).toBe(false);
+
+    await expect(
+      matchScanFindings(pair, {
+        ...options,
+        config: {
+          codexOverrides: { features: { respect_system_proxy: true } },
+        },
+      }),
+    ).rejects.toThrow("features.respect_system_proxy");
+    expect(model.records).toHaveLength(1);
+  });
+
   test.each(["compare", "scan-components"] as const)(
     "%s preserves literal request metadata and sends the selected header to the model child",
     async (command) => {
