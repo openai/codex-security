@@ -119,6 +119,58 @@ async function fixture(root: string) {
   return { repo, run, state: join(root, "run.sqlite") };
 }
 
+test("trace coverage keeps exact manifest paths and identifies changes in scope", async () => {
+  await using dir = await scopedTemporaryDirectory("hosted-trace-");
+  const { run, repo } = await fixture(dir.path);
+  const manifest = (name: string) =>
+    JSON.stringify({ dependencies: { [name]: "1.0.0" } });
+  for (const name of [" app", "app", "worker"]) {
+    await mkdir(join(repo, name));
+    await writeFile(
+      join(repo, name, "package.json"),
+      manifest(name === "app" ? "other" : "sample-codec"),
+    );
+  }
+  git(repo, "add", ".");
+  git(repo, "-c", "commit.gpgSign=false", "commit", "-qm", "Add manifests");
+  await run(["init", ...hypothesis, "--repo", repo]);
+  await writeFile(join(repo, "worker", "package.json"), manifest("other"));
+  const trace = (file: string) =>
+    run(["trace-code"], {
+      package: "sample-codec",
+      files: [file],
+      source_only: true,
+      max_hops: 0,
+      time_budget_ms: 30000,
+    });
+  expect(await trace(" app/package.json")).toMatchObject({
+    trace: [{ from: { name: " app/package.json" } }],
+    coverage: { complete: true },
+  });
+  expect(await trace("app/package.json")).toMatchObject({
+    trace: [],
+    coverage: { complete: true },
+  });
+  expect(await trace("worker/package.json")).toMatchObject({
+    trace: [],
+    coverage: {
+      complete: false,
+      limits: [expect.stringContaining("pinned revision")],
+    },
+  });
+  await run(["record-assessments"], {
+    items: [{ id: "request", use: handler }],
+  });
+  const { report } = await run(["draft"]);
+  expect(report.vulnerabilities[0].analyses[0].coverage.searches).toMatchObject(
+    [
+      { result: "matches", completeness: "complete" },
+      { result: "no_match", completeness: "complete" },
+      { result: "unknown", completeness: "partial" },
+    ],
+  );
+});
+
 test("the hosted skill includes self-review but omits repository-only roles", () => {
   const skill = investigationSkill();
   expect(skill).toContain(investigationSkill("Review"));
@@ -277,7 +329,9 @@ test("hosted assessments cite their own observations even when submitted in reve
     labels: { caller: name },
     frames: [
       { name: "decode" },
-      { name, location: path, line: i + 2, sourceRevision },
+      i === 0
+        ? { name, location: "./" + path, line: 2, sourceRevision }
+        : { name, location: path + ":3", sourceRevision },
     ],
   }));
   await writeFile(
@@ -384,7 +438,10 @@ test("hosted assessments cite their own observations even when submitted in reve
   await expect(submit([assess(handler, [1])])).rejects.toThrow(
     /Frame 1: .*proof\.sink\.function.*handler/i,
   );
-  await submit([assess(handler, [1, 0])]);
+  const dotted = structuredClone(handler);
+  dotted.evidence[0]!.path = "./" + path;
+  dotted.proof.sink.callSite.path = "./" + path;
+  await submit([assess(dotted, [1, 0])]);
   const { report } = await run(["finalize", "--json"]);
   const detail = await run(["query-graph"], {
     witness: sample.id,

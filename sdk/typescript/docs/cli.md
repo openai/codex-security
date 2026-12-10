@@ -757,10 +757,16 @@ scans committed changes from `REF` to `--head` (default: `HEAD`), and
 (default: `HEAD`). The two change selectors require Git. All three scope selectors
 are mutually exclusive.
 
-Working-tree scans read the files on disk. If a staged file has further
-unstaged edits or is missing from disk, the scan may miss the staged version.
-Working-tree snapshots include untracked nested Git repositories. Initialized
-submodules must be clean and at the commit recorded by the parent.
+Working-tree scans read the files on disk. If you edit a file after staging
+it, the scan reviews the latest contents and skips the earlier staged version.
+A staged addition removed from disk has no content to review. Scans use the
+base for deleted files and skip files replaced by symbolic links or binary
+content.
+
+Working-tree snapshots and review inventories include untracked nested Git
+repositories. Each nested repository contributes its tracked files and any
+untracked files its ignore rules allow. Initialized submodules must be clean
+and at the commit recorded by the parent.
 
 Committed-diff scans require a clean, full checkout at the requested head
 revision, including when using `--validate`. A different checkout revision or
@@ -1248,6 +1254,12 @@ failed matching return `2`; severity-policy violations return `1`. Retry with
 `--components-file retry-components.json` and a new empty output directory.
 The retry report covers only those components. Each registered component keeps its
 scan ID in the summary, including when the scan fails.
+
+If the budget runs out or you cancel while components are queued, the report
+shows which components never started. The retry plan includes them. In JSON,
+`failed` still counts all unfinished components. The optional `notStarted`
+count is the subset never dispatched, marked `notStarted: true` in
+`summary.json`. A retry splits its total budget across the new plan.
 
 `--max-cost` applies per component, excluding planning and matching.
 Use `--max-total-cost USD` with explicit components to split one estimated
