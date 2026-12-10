@@ -1503,7 +1503,11 @@ test.each(["complete", "partial", "missing"] as const)(
             },
     });
     expect(t.frame()).toContain("Not started");
-    expect(t.frame()).toMatch(/COST\s+(?:at least )?\$/);
-    expect(t.frame().includes("(partial)")).toBe(coverage !== "complete");
+    const cost = t
+      .frame()
+      .split("\n")
+      .find((line) => line.includes("COST"));
+    expect(cost).toMatch(/COST\s+(?:at least )?\$/);
+    expect(cost?.includes("(partial)")).toBe(coverage !== "complete");
   },
 );
