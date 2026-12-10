@@ -655,17 +655,22 @@ def test_reset_excludes_the_snapshot_before_scan_start(measure, order):
     assert not usage.warnings
 
 
-@pytest.mark.parametrize(
-    ("snapshot", "thread_input", "resume_at_end"),
-    [(True, 110, False), (True, 60, False), (False, 110, False), (False, 110, True)],
-)
-def test_two_resumes_keep_the_full_receipt_baseline(measure, snapshot, thread_input, resume_at_end):
+@pytest.mark.parametrize("reset_on_second", [False, True])
+@pytest.mark.parametrize("reset_on_third", [False, True])
+@pytest.mark.parametrize("snapshot", [False, True])
+@pytest.mark.parametrize("resume_at_end", [False, True])
+def test_two_resumes_keep_the_full_receipt_baseline(
+    measure, reset_on_second, reset_on_third, snapshot, resume_at_end
+):
+    # Turn totals span both resumes. The thread counter can restart at either one.
+    second_input = 30 if reset_on_second else 50
+    third_input = 60 if reset_on_third else second_input + 60
     second = _response_event(START, "scan-parent", "r2", 30, 3, turn_id="first", turn_usage=(50, 5))
+    second["payload"]["thread_token_usage"] = _tokens(second_input, second_input // 10)
     third = _response_event(
         START, "scan-parent", "r3", 60, 6, turn_id="first", turn_usage=(110, 11)
     )
-    # The thread may extend the delayed snapshot or start fresh with the third receipt.
-    third["payload"]["thread_token_usage"] = _tokens(thread_input, thread_input // 10)
+    third["payload"]["thread_token_usage"] = _tokens(third_input, third_input // 10)
     usage = measure(
         _token_event(START - timedelta(seconds=1), 100, 10),
         _task(START, "task_started", "first"),
@@ -674,12 +679,12 @@ def test_two_resumes_keep_the_full_receipt_baseline(measure, snapshot, thread_in
         second,
         _task(START, "task_started", "first"),
         second,
-        *([_token_event(START, 50, 5)] if snapshot else []),
+        *([_token_event(START, second_input, second_input // 10)] if snapshot else []),
         third,
         *([_task(START, "task_started", "first")] if resume_at_end else []),
         _task(START, "task_complete", "first"),
         _task(START, "task_started", "second"),
-        _token_event(START, thread_input + 10, thread_input // 10 + 1),
+        _token_event(START, third_input + 10, third_input // 10 + 1),
         _task(START, "task_complete", "second"),
     )
     assert usage.tokens == _counts(120, 0, 12)

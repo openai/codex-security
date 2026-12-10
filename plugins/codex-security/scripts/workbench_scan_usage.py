@@ -1209,17 +1209,28 @@ def _read_rollout_usage(
                     continue
                 response_ids.add(response_id)
                 thread_usage = _usage_counts(payload.get("thread_token_usage"))
-                if (
-                    last_thread_usage is not None
-                    and thread_usage is not None
-                    and thread_usage["totalTokens"] < last_thread_usage["totalTokens"]
+                first_after_resume = (
+                    receipt_turn_id == current_turn_id
+                    and response_usage["totalTokens"] == 0
+                    and period_receipts["totalTokens"] > 0
+                )
+                covers_thread = (
+                    thread_usage is not None
+                    and thread_usage["inputTokens"] == usage["inputTokens"]
+                    and thread_usage["outputTokens"] == usage["outputTokens"]
+                )
+                # A resumed response can exceed the old counter even when
+                # the thread restarted. Both counters must match the receipt.
+                if thread_usage is not None and (
+                    (first_after_resume and covers_thread)
+                    or (
+                        last_thread_usage is not None
+                        and thread_usage["totalTokens"] < last_thread_usage["totalTokens"]
+                    )
                 ):
                     # When the response covers the reset period, fill only
                     # omitted counters. An explicit zero is authoritative.
-                    if (
-                        thread_usage["inputTokens"] == usage["inputTokens"]
-                        and thread_usage["outputTokens"] == usage["outputTokens"]
-                    ):
+                    if covers_thread:
                         counters = payload["thread_token_usage"]
                         if "cached_input_tokens" not in counters:
                             thread_usage["cachedInputTokens"] = usage["cachedInputTokens"]
@@ -1245,8 +1256,7 @@ def _read_rollout_usage(
                     # receipts billed before this segment if the thread extends them.
                     restore = (
                         native_baseline["totalTokens"] == 0
-                        and response_usage["totalTokens"] == 0
-                        and period_receipts["totalTokens"] > 0
+                        and first_after_resume
                         and thread_usage is not None
                         and all(
                             period_receipts[key] == previous[key]
