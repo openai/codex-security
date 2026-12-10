@@ -388,16 +388,7 @@ async function* issueArtifacts(
   const items = Array.isArray(listed["items"])
     ? listed["items"].map(object)
     : [];
-  items.sort((a, b) => {
-    const left = createdAt(a);
-    const right = createdAt(b);
-    if (!left) return right ? 1 : 0;
-    if (!right) return -1;
-    return compareTimestamps(right, left);
-  });
-  for (const [index, candidate] of items.entries()) {
-    const id = text(candidate["artifactId"]);
-    if (!id) continue;
+  async function readArtifact(id: string) {
     const artifact = await request("get-code-issue-artifact", [
       ...issueArgs,
       "--artifact-id",
@@ -405,9 +396,32 @@ async function* issueArtifacts(
     ]);
     if (artifact["artifactId"] !== id || artifact["artifactType"] !== kind)
       throw new Error("Continuum returned a different artifact while polling.");
-    const next = items[index + 1];
-    const tied =
-      next && compareTimestamps(createdAt(next), createdAt(candidate)) === 0;
+    return artifact;
+  }
+  // An undated summary can describe the newest run. Resolve its timestamp
+  // before ordering, while keeping dated entries lazy.
+  const candidates = [];
+  for (const item of items) {
+    const id = text(item["artifactId"]);
+    if (!id) continue;
+    const time = createdAt(item);
+    const artifact = time ? undefined : await readArtifact(id);
+    candidates.push({
+      id,
+      artifact,
+      time: artifact ? createdAt(artifact) : time,
+    });
+  }
+  function newestFirst(left: string, right: string) {
+    if (!left) return right ? 1 : 0;
+    if (!right) return -1;
+    return compareTimestamps(right, left);
+  }
+  candidates.sort((a, b) => newestFirst(a.time, b.time));
+  for (const [index, candidate] of candidates.entries()) {
+    const artifact = candidate.artifact ?? (await readArtifact(candidate.id));
+    const next = candidates[index + 1];
+    const tied = next && newestFirst(candidate.time, next.time) === 0;
     yield { artifact, tied };
   }
 }

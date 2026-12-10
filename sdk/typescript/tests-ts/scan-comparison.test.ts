@@ -261,6 +261,46 @@ describe("semantic scan comparison", () => {
     },
   );
 
+  test("comparisons adapt a direct xAI provider selected in the Codex home", async () => {
+    const home = await temporaryDirectory();
+    const settings = selection({
+      ...provider,
+      base_url: "https://api.x.ai/v1",
+      env_key: "GATEWAY_KEY",
+    });
+    await writeFile(join(home, "config.toml"), stringify(settings));
+    const model = captureModel(home);
+    const env = {
+      GATEWAY_KEY: "synthetic-key",
+      HTTPS_PROXY: "http://127.0.0.1:1",
+    };
+    const options = comparisonOptions(home, {}, env);
+    await matchScanFindings(pair, options);
+    const turn = JSON.parse(await readFile(model.records[0]!, "utf8"));
+    expect(parse(turn.contents)).toMatchObject({
+      model_providers: {
+        [settings.model_provider]: {
+          base_url: expect.stringMatching(/^http:\/\/127\.0\.0\.1:\d+\//u),
+          env_key: "GATEWAY_KEY",
+        },
+      },
+    });
+    expect(overrides(turn.args)).toContain("features.incremental_tools=false");
+    expect(turn.env["GATEWAY_KEY"]).toBe(env.GATEWAY_KEY);
+    expect(turn.args.join(" ")).not.toContain(env.GATEWAY_KEY);
+    expect(existsSync(turn.profile)).toBe(false);
+
+    await expect(
+      matchScanFindings(pair, {
+        ...options,
+        config: {
+          codexOverrides: { features: { respect_system_proxy: true } },
+        },
+      }),
+    ).rejects.toThrow("features.respect_system_proxy");
+    expect(model.records).toHaveLength(1);
+  });
+
   test.each(["compare", "scan-components"] as const)(
     "%s preserves literal request metadata and sends the selected header to the model child",
     async (command) => {
@@ -586,6 +626,41 @@ describe("semantic scan comparison", () => {
     expect(config["features"]).not.toHaveProperty("api_key_model_discovery");
   });
 
+  test("component planning and matching use the scan provider over an ambient selection", async () => {
+    const home = await temporaryDirectory();
+    const repo = await temporaryDirectory();
+    await writeFile(join(repo, "source.ts"), "export {};\n");
+    await writeFile(
+      join(home, "config.toml"),
+      stringify(selection({ ...provider, requires_openai_auth: true })),
+    );
+    const project = "http://127.0.0.1:1/project";
+    const options = {
+      ...comparisonOptions(
+        home,
+        { openai_base_url: project },
+        { OPENAI_API_KEY: "key" },
+      ),
+      auth: "api-key" as const,
+      cyberAccessProgram: "standard" as const,
+    };
+    const model = captureModel(home, sourcePlan, noMatches);
+    await planComponents(repo, options);
+    await matchScanFindingsInternal(
+      pair,
+      { ...options, componentRepository: repo },
+      { surface: "cli" },
+    );
+    for (const index of [0, 1]) {
+      const turn = await model.turn(index);
+      expect(turn.config).toMatchObject({
+        model_provider: "openai",
+        openai_base_url: project,
+      });
+      expect(turn.env["CODEX_API_KEY"]).toBe("key");
+    }
+  });
+
   test.each(["home", "profile", "toggle only"])(
     "component planning respects disabled Cyber gates from %s",
     async (source) => {
@@ -596,6 +671,9 @@ describe("semantic scan comparison", () => {
         cli_daybreak: false,
         api_key_cyber_access_programs: false,
         api_key_model_discovery: false,
+        respect_system_proxy: true,
+        system_proxy_fallback: false,
+        psp: false,
         shell_tool: true,
       };
       const settings = { daybreak: true, features };

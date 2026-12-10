@@ -1,6 +1,7 @@
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, test } from "bun:test";
+import JSON5 from "json5";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { workflow } from "./support/workflow.js";
 import {
@@ -10,6 +11,19 @@ import {
   featuresToCheck,
   publicationTime,
 } from "../scripts/check-devcontainer-cooldown.mts";
+
+test("Ona uses the default devcontainer image, features, and lockfile", async () => {
+  async function toolchain(directory: string) {
+    const root = new URL(`../../../${directory}/`, import.meta.url);
+    const { image, features } = JSON5.parse(
+      await Bun.file(new URL("devcontainer.json", root)).text(),
+    );
+    const lock = await Bun.file(new URL("devcontainer-lock.json", root)).json();
+    return { image, features, lock };
+  }
+
+  expect(await toolchain(".ona")).toEqual(await toolchain(".devcontainer"));
+});
 
 const digest = `sha256:${"a".repeat(64)}`;
 const oldDigest = `sha256:${"b".repeat(64)}`;

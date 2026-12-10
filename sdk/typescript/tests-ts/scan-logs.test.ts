@@ -343,17 +343,54 @@ describe("saved scan logs", () => {
     ).toEqual({ completedAt: null, logCompletedAt: null });
   });
 
+  test("omits messages outside the scan when turn starts are missing", async () => {
+    const home = await temporaryHome();
+    const scan = [
+      taskEvent("task_started", "scan", during),
+      commandEvent("scan", "in-scope", during),
+      { ...legacyMessage("final report"), timestamp: later },
+      taskEvent("task_complete", "scan", later),
+    ];
+    await writeSession(home, "parent", [
+      commandEvent("earlier", "previous", before),
+      taskEvent("task_complete", "previous", before),
+      ...scan,
+      { ...legacyMessage("follow-up"), timestamp: later },
+      taskEvent("task_complete", "next", later),
+    ]);
+    const logs = await readSavedScanLogs(
+      {
+        ...parentScan(),
+        lifecycle: { startedAt: start },
+        progress: completion,
+        logCompletedAt: finish,
+      },
+      home,
+    );
+    expect(logs.events.slice(1).map(({ event }) => event)).toEqual(scan);
+  });
+
   test("a persisted boundary keeps the launching and finishing turns and excludes other work", async () => {
     const home = await temporaryHome();
     const cwd = join(home, "artifacts");
     const earlier = [
-      taskEvent("task_started", "earlier", before),
+      taskEvent("task_started", "undated"),
+      legacyMessage("unrelated prompt"),
+      taskEvent("task_started", "previous", before),
+      taskEvent("task_complete", "previous", before),
+      taskEvent("task_started", "earlier"),
+      legacyMessage("finished before the scan"),
       taskEvent("task_complete", "earlier", before),
+      taskEvent("task_started", "aborted", "invalid"),
+      taskEvent("turn_aborted", "aborted", before),
       taskEvent("task_started", "interrupted", before),
       legacyMessage("previous prompt"),
+      taskEvent("task_started", "another"),
+      legacyMessage("undated interruption"),
     ];
     const finishing = [
-      taskEvent("task_started", "launching", before),
+      taskEvent("task_started", "launching"),
+      { ...legacyMessage("scan prompt"), timestamp: before },
       taskEvent("task_complete", "launching", during),
       taskEvent("task_started", "missing"),
       taskEvent("task_started", "invalid", "invalid"),
@@ -420,6 +457,36 @@ describe("saved scan logs", () => {
     );
     expect(parentEvents(invalid)).toEqual(history);
   });
+
+  test.each([start, during])(
+    "drops an interrupted prior turn when the scan turn starts at %s",
+    async (launch) => {
+      const home = await temporaryHome();
+      const scanTurn = [
+        taskEvent("task_started", "scan", launch),
+        legacyMessage("scan prompt"),
+      ];
+      await writeSession(home, "parent", [
+        taskEvent("task_started", "earlier", before),
+        legacyMessage("earlier prompt"),
+        ...scanTurn,
+      ]);
+      for (const status of ["running", "complete"]) {
+        const logs = await readSavedScanLogs(
+          {
+            ...parentScan(),
+            lifecycle: { startedAt: start },
+            progress: { status },
+            logCompletedAt: finish,
+          },
+          home,
+        );
+        expect(logs.events.slice(1).map((row) => row["event"])).toEqual(
+          scanTurn,
+        );
+      }
+    },
+  );
 
   test("honors sub-millisecond scan boundaries for turns and inferred sessions", async () => {
     const home = await temporaryHome();
