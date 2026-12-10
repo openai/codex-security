@@ -8831,11 +8831,9 @@ export async function main(
     command !== "init" &&
     command !== "update" &&
     !process.env["COMPLETE"] &&
-    !argv.some(
-      (argument) =>
-        [...INSPECTION_FLAGS, "--mcp"].includes(argument) ||
-        /^--dry(?:-run|Run)(?:=true)?$/u.test(argument),
-    ) &&
+    !inspection &&
+    !argv.includes("--mcp") &&
+    !argv.some((arg) => /^--dry(?:-run|Run)(?:=true)?$/u.test(arg)) &&
     updateNoticeEnabled(dependencies.environment)
       ? dependencies
           .checkForUpdate(updateController.signal)
