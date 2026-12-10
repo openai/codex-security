@@ -192,6 +192,79 @@ test("a conflicting review queue earns no decision or abstention credit", () => 
   }
 });
 
+test("blank text in a required field or a supplied list item earns no credit", () => {
+  const result = JSON.parse(json);
+  const item = result.findings[0];
+  item.affected_locations.push({ ...item.affected_locations[0] });
+  const groups = [
+    [result.repository, ["path"]],
+    [
+      item,
+      [
+        "triage_item_id",
+        "input_id",
+        "title",
+        "recommended_next_step",
+        "evidence",
+        "counterevidence",
+        "proof_gaps",
+        "reachable_path",
+      ],
+    ],
+    [
+      item.normalized_input,
+      [
+        "vulnerable_component",
+        "claimed_source",
+        "claimed_sink",
+        "claimed_control",
+        "affected_version_or_path",
+        "impact",
+        "preconditions",
+        "references",
+      ],
+    ],
+    [item.affected_locations[1], ["label", "path", "lines", "detail"]],
+  ] as const;
+  const test = {
+    metadata: { ground_truth: "true_positive", sample_weight: 2.5 },
+  };
+  for (const [target, fields] of groups) {
+    for (const field of fields) {
+      const original = target[field];
+      for (const blank of ["", " \t\n", "\u00a0"]) {
+        target[field] = Array.isArray(original) ? ["Example", blank] : blank;
+        const output = JSON.stringify(result);
+        const vars = { case_id: item.input_id };
+        assert.match(
+          grade(output, { vars, test }).reason,
+          /Invalid triage result/,
+          field,
+        );
+        const { namedScores } = afterEach({
+          test,
+          result: { vars, response: { output } },
+        }).result;
+        assert.partialDeepStrictEqual(
+          namedScores,
+          {
+            invalid_output: 2.5,
+            strict_fn: 2.5,
+            decided_cases: 0,
+            confirmed_total: 0,
+          },
+          field,
+        );
+      }
+      target[field] = original;
+    }
+  }
+  item.normalized_input.claimed_source = "unknown";
+  item.affected_locations = [];
+  item.evidence = [];
+  assert.equal(verdict(JSON.stringify(result)), "confirmed");
+});
+
 test("a truncated answer records a weighted parse error and preserves the original result", () => {
   const result = {
     vars: { case_id: id },
