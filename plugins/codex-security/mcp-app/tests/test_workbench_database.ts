@@ -74,21 +74,65 @@ function assertMigrationNames(database: DatabaseSync, ...versions: number[]) {
     );
 }
 
-function insertScan(database: DatabaseSync, target = "/synthetic/repository") {
+function insertScan(
+  database: DatabaseSync,
+  target = "/synthetic/repository",
+  id = "scan",
+  workspace = "workspace",
+) {
   database
     .prepare(
-      "INSERT INTO workspaces (id, target_path, created_at, updated_at) VALUES ('workspace', ?, 'created', 'updated')",
+      "INSERT INTO workspaces (id, target_path, created_at, updated_at) VALUES (?, ?, 'created', 'updated')",
     )
-    .run(target);
+    .run(workspace, target);
   database
     .prepare(
       `INSERT INTO scans (id, workspace_id, target_path, target_revision,
     scope, mode, scan_dir, status, phase, started_at, created_at, updated_at)
-    VALUES ('scan', 'workspace', ?, 'revision', '.', 'deep', '/synthetic/scan',
+    VALUES (?, ?, ?, 'revision', '.', 'deep', '/synthetic/' || ?,
       'running', 'discovery', 'started', 'created', 'updated')`,
     )
-    .run(target);
+    .run(id, workspace, target, id);
 }
+
+test("thread binding resolves full scan IDs and unambiguous prefixes", async (t) => {
+  const { bindScanThread } = (await importSource(
+    "src/workbench/scan-thread.ts",
+  )) as typeof import("../src/workbench/scan-thread.ts");
+  const database = memory(t);
+  applyMigrations(database, migrations);
+  const id = "abcdef01-2345-4678-9abc-0123456789ab";
+  insertScan(database, "/synthetic/repository", id);
+  const bind = (scanId: string, threadId: string) =>
+    bindScanThread(database, { scanId, threadId });
+
+  for (const value of [
+    id,
+    id.toUpperCase(),
+    id.replaceAll("-", ""),
+    "urn:uuid:" + id,
+    "{" + id + "}",
+    "ABCDEF01",
+  ]) {
+    assert.deepEqual(bind(value, "first"), { scanId: id, threadId: "first" });
+  }
+  assert.throws(() => bind("abcdef0", "second"), /at least eight/);
+  assert.throws(() => bind("ffffffff", "second"), /not found/);
+  insertScan(
+    database,
+    "/synthetic/repository",
+    "abcdef01-6789-4678-9abc-0123456789ab",
+    "another",
+  );
+  assert.throws(() => bind("ABCDEF01", "second"), /multiple scans/);
+  assert.deepEqual(
+    database
+      .prepare("SELECT continuation_thread_id FROM scans ORDER BY id")
+      .all()
+      .map((row) => row.continuation_thread_id),
+    ["first", null],
+  );
+});
 
 test("retains SQLite open errors and recovery guidance", async () => {
   const directory = await temporary.create("workbench-database-error-");
