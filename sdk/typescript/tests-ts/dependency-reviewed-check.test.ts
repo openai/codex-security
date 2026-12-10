@@ -1566,12 +1566,17 @@ test("deployment quotes come from reply content, excluding protocol metadata", a
       },
     });
   };
-  await expect(
-    verify({
+  for (const result of [
+    {
       _meta: { prompt: text },
       content: [{ type: "text", text: "No deployments." }],
-    }),
-  ).rejects.toThrow(/quote from the recorded reply/);
+    },
+    { isError: true, content: [{ type: "text", text }] },
+    { is_error: true, structuredContent: { text } },
+  ])
+    await expect(verify(result)).rejects.toThrow(
+      /quote from the recorded reply/,
+    );
   const resource = { uri: "example://deployment", text };
   const wrapped = (value: unknown) => ({
     content: [{ type: "text", text: JSON.stringify(value) }],
