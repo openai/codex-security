@@ -2973,3 +2973,28 @@ def test_saved_partial_writes_only_break_ties_within_the_latest_breakdown(scan_u
     assert merge({"usage": earlier}, {"usage": later})["usage"] == earlier
     corrected = {**later, "cachedInputTokens": 140}
     assert merge({"usage": earlier}, {"usage": corrected})["usage"] == corrected
+
+
+@pytest.mark.parametrize("saved", [False, True])
+def test_delayed_reading_cannot_replace_a_newer_breakdown_with_carried_writes(scan_usage, saved):
+    def receipt(second, reads, writes):
+        return {
+            "usage": {
+                **_counts(100, reads, 0, cache_write_input_tokens=writes),
+                "cacheWriteInputTokensReported": False,
+                "coverage": "complete",
+                "observedAt": (START + timedelta(seconds=second)).isoformat(),
+            }
+        }
+
+    first = receipt(1, 10, 8)
+    delayed = receipt(2, 20, 1)
+    latest = receipt(3, 10, 2)
+    merge = scan_usage.merge_scan_usage_fields
+    batch = merge(first, delayed, latest)
+    assert batch["usage"]["cachedInputTokens"] == 10
+    assert batch["usage"]["cacheWriteInputTokens"] == 8
+    if saved:
+        # A prior coverage refresh kept an explicit timestamp for the old counts.
+        first["usage"]["tokensObservedAt"] = START.isoformat()
+    assert merge(merge(first, latest), delayed) == batch

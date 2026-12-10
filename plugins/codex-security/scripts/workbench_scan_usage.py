@@ -148,11 +148,13 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
         latest_coverage = (
             usage if latest_coverage is None else _merge_usage_coverage(latest_coverage, usage)
         )
-    usage, _ = _best_usage(readings) if readings else (None, None)
+    usage, breakdown = _best_usage(readings) if readings else (None, None)
     if usage is not None and latest_coverage is not None and latest_coverage is not usage:
         # A later coverage check can measure fewer tokens.
-        token_time = usage.get("observedAt")
+        # The strongest partial write count can predate the chosen breakdown.
+        token_time = breakdown.get("observedAt")
         usage = {**usage}
+        usage.pop("tokensObservedAt", None)
         if token_time is not None and token_time != latest_coverage.get("observedAt"):
             usage["tokensObservedAt"] = token_time
         for field in (
