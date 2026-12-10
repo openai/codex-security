@@ -72,6 +72,20 @@ test("a benchmark row requires exactly one matching scanner finding and a suppor
 test("the assertion and counters require the selected verdict to match the schema", () => {
   for (const output of [
     answer({ ...finding, verdict: undefined }),
+    answer({
+      ...finding,
+      exploitability_stack_rank: {
+        ...finding.exploitability_stack_rank,
+        rationale: " \t\n",
+      },
+    }),
+    answer({
+      ...finding,
+      exploitability_stack_rank: {
+        ...finding.exploitability_stack_rank,
+        drivers: ["Required privileges", " "],
+      },
+    }),
     answer({ ...finding, evidence: undefined }),
     answer({ ...finding, evidence: [42] }),
     answer({ ...finding, boundary_assessment: {} }),
