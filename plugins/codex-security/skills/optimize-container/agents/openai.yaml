@@ -1,0 +1,6 @@
+interface:
+  display_name: "Optimize Container Image"
+  short_description: "Rebuild and test a smaller non-root image"
+  default_prompt: "Use $optimize-container to shrink this application's image and verify production and dev after replacement."
+policy:
+  allow_implicit_invocation: false
