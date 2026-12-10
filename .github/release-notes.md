@@ -300,6 +300,8 @@
 - defer GitHub and Linear client loading ([#3032](https://github.com/openai/codex-security/pull/3032))
 - resolve common scan storage roots in TypeScript ([#3039](https://github.com/openai/codex-security/pull/3039))
 - save scan threads through the bundled Node workbench helper ([#3068](https://github.com/openai/codex-security/pull/3068))
+- read supplemental artifacts through held Linux file descriptors ([#3050](https://github.com/openai/codex-security/pull/3050))
+- checkpoint finding reviews with the bundled Node workbench ([#3067](https://github.com/openai/codex-security/pull/3067))
 
 </details>
 

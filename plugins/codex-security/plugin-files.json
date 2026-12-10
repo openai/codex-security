@@ -109,6 +109,7 @@
     "scripts/workbench_validation.py",
     "shared/workbench-bind-scan-thread.json",
     "shared/workbench-history-repairs.json",
+    "shared/workbench-local-reviews.json",
     "shared/workbench-migrations.json",
     "skills/assess-patch-risk/SKILL.md",
     "skills/assess-patch-risk/agents/openai.yaml",
