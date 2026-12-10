@@ -61,6 +61,38 @@ def indexed_collections(workbench_db, tmp_path):
     return db, targets
 
 
+def test_repository_summary_uses_completion_time_without_sequence(
+    workbench_api, indexed_collections
+):
+    db, targets = indexed_collections
+    db.execute("ALTER TABLE scans RENAME COLUMN completion_sequence TO unused_sequence")
+    target_id = stable_target_id(targets[0])
+    db.execute("UPDATE scans SET target_id = ?", (target_id,))
+    db.execute(
+        "UPDATE scans SET completed_at = '2030-01-01T00:00:00Z' WHERE id = ?", (SCAN_IDS[0],)
+    )
+    indexes = workbench_api["native_indexes"]
+    (repository,) = indexes.list_repositories(db, query_args(target_id=target_id))["repositories"]
+    assert repository["latestScan"]["scanId"] == SCAN_IDS[0]
+
+
+def test_history_summaries_only_fetch_recipe_availability(workbench_api, indexed_collections):
+    db, _ = indexed_collections
+    db.execute("UPDATE scans SET recipe_json = '{}' WHERE id = ?", (SCAN_IDS[1],))
+    indexes = workbench_api["native_indexes"]
+    history = indexes.scan_history
+    row = db.execute(history.SCAN_SUMMARY_QUERY).fetchone()
+    assert "recipe_json" not in row.keys()
+    assert "user_context" not in row.keys()
+
+    scans = history.list_scans(db)["scans"]
+    repositories = indexes.list_repositories(db)["repositories"]
+    for summaries in (scans, [repo["latestScan"] for repo in repositories]):
+        assert len(summaries) == 3
+        for scan in summaries:
+            assert scan["recipeAvailable"] is (scan["scanId"] == SCAN_IDS[1])
+
+
 @pytest.mark.cross_platform
 def test_global_finding_filters_apply_before_pagination(workbench_api, indexed_collections):
     connection, targets = indexed_collections
@@ -219,6 +251,53 @@ def test_global_finding_pages_follow_completion_order(
         timestamps[index] for index in order
     ]
     assert [page["nextOffset"] for page in pages] == [1, 2, None]
+
+
+@pytest.mark.parametrize("in_transaction", [False, True])
+def test_saved_scan_detail_keeps_findings_and_counts_together(
+    workbench_api, indexed_collections, tmp_path, monkeypatch, in_transaction
+):
+    source, _ = indexed_collections
+    path = tmp_path / "history.sqlite3"
+    scan_id = SCAN_IDS[0]
+    with closing(sqlite3.connect(path)) as reader, closing(sqlite3.connect(path)) as writer:
+        source.backup(reader)
+        reader.row_factory = sqlite3.Row
+        reader.execute("PRAGMA journal_mode = WAL")
+        with writer:
+            writer.execute("UPDATE scans SET status = 'failed' WHERE id = ?", (scan_id,))
+
+        history = workbench_api["scan_history"]
+        read_rows = history.finding_occurrence_rows
+
+        def recover_after_read(*args, **kwargs):
+            rows = read_rows(*args, **kwargs)
+            with writer:
+                add_occurrence(writer, scan_id, "recovered", severity="critical")
+                writer.execute(
+                    "UPDATE scans SET completion_warnings_json = ? WHERE id = ?",
+                    ('["Recovered partial results"]', scan_id),
+                )
+            return rows
+
+        scan_result = workbench_api["scan_result"]
+        scan = workbench_api["require_scan"](reader, scan_id)
+        if in_transaction:
+            reader.execute("BEGIN")
+        with monkeypatch.context() as patch:
+            patch.setattr(history, "finding_occurrence_rows", recover_after_read)
+            before = scan_result(reader, scan)
+        assert before["findingCount"] == len(before["findings"]) == 1
+        assert not before["findingsTruncated"]
+        assert before["severityCounts"] == {"high": 1}
+        assert before["warnings"] == []
+        assert reader.in_transaction == in_transaction
+        if in_transaction:
+            reader.rollback()
+        after = scan_result(reader, scan)
+        assert after["findingCount"] == len(after["findings"]) == 2
+        assert after["severityCounts"] == {"high": 1, "critical": 1}
+        assert after["warnings"] == ["Recovered partial results"]
 
 
 def test_scan_findings_support_search_severity_and_triage_filters(
@@ -860,3 +939,26 @@ def test_repository_pages_sort_by_activity_instant(
             for i in range(3)
         ]
         assert [page["repositories"][0]["targetId"] for page in pages] == expected
+
+
+def test_repository_history_stops_reading_rows_at_invalid_summary(
+    workbench_api, indexed_collections
+):
+    connection, _ = indexed_collections
+    connection.execute("UPDATE scans SET cost_json = '{'")
+    factory = connection.row_factory
+    rows = []
+
+    def track_rows(cursor, values):
+        row = factory(cursor, values)
+        if "repository_id" in row.keys():
+            rows.append(row["id"])
+        return row
+
+    connection.row_factory = track_rows
+    try:
+        with pytest.raises(ValueError, match="Expecting property name"):
+            workbench_api["native_indexes"].list_repositories(connection)
+    finally:
+        connection.row_factory = factory
+    assert len(rows) == 1

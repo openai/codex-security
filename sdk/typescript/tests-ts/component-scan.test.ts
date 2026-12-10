@@ -34,6 +34,7 @@ import {
   type ComponentPlanningOptions,
 } from "../src/component-plan.js";
 import {
+  resumeComponentMatching,
   runComponentScans,
   type ComponentScanEvent,
   type ComponentScanOptions,
@@ -457,6 +458,96 @@ test.each([
   },
 );
 
+test("resumes skipped matching from saved findings without repeating scans", async () => {
+  const paths = await fixture();
+  const run = mock(completed);
+  const summary = await scan(paths, {
+    maxTotalCostUsd: 9,
+    createSecurity: client(run),
+    matchFindings: rejecting("unmetered call"),
+  });
+  const saved = await json(summary.findingsPath!);
+  const { repository } = paths;
+  const retry = () =>
+    resumeComponentMatching(saved, {
+      repository,
+      matchFindings: rejecting("unavailable"),
+    });
+  await expect(retry()).rejects.toThrow("unavailable");
+  const result = await resumeComponentMatching(saved, {
+    repository,
+    matchFindings: matcher(({ after }, options) => {
+      expect(options.componentRepository).toBe(repository);
+      return after[0]!.occurrenceId === "apps/web"
+        ? { matches: [match(["apps/api"], ["apps/web"])], uncertain: [] }
+        : { matches: [], uncertain: [uncertain("apps/web", "shared")] };
+    }),
+  });
+  expect(groups(result)).toEqual([["apps/api", "apps/web"], ["shared"]]);
+  expect(result.uncertain).toEqual([
+    uncertain("apps/api", "shared"),
+    uncertain("apps/web", "shared"),
+  ]);
+  expect(run).toHaveBeenCalledTimes(3);
+  expect(saved).toEqual(await json(summary.findingsPath!));
+});
+
+test("resumed matches keep input order and severity ties without changing the saved groups", async () => {
+  const paths = await fixture();
+  const batches = [
+    [finding("a"), finding("unmatched"), finding("b")],
+    [finding("c", "critical"), finding("d")],
+    [finding("e", "critical"), finding("f")],
+  ];
+  let batch = 0;
+  const summary = await scan(paths, {
+    maxTotalCostUsd: 9,
+    createSecurity: client(async (repository, options) =>
+      completed(repository, options, batches[batch++]),
+    ),
+  });
+  const saved = await json(summary.findingsPath!);
+  const result = await resumeComponentMatching(saved, {
+    repository: paths.repository,
+    matchFindings: matcher(({ after }) => ({
+      matches:
+        after[0]!.occurrenceId === "c"
+          ? [match(["b"], ["c"]), match(["a"], ["d"])]
+          : [match(["c"], ["e"]), match(["d"], ["f"])],
+      uncertain: [],
+    })),
+  });
+  expect(groups(result)).toEqual([
+    ["a", "d", "f"],
+    ["unmatched"],
+    ["b", "c", "e"],
+  ]);
+  expect(result.findings.map(({ finding }) => finding.occurrenceId)).toEqual([
+    "a",
+    "unmatched",
+    "c",
+  ]);
+  expect(saved).toEqual(await json(summary.findingsPath!));
+});
+
+test("rejects already matched or inconsistent component results before matching", async () => {
+  const paths = await fixture();
+  const summary = await scan(paths, { maxTotalCostUsd: 9 });
+  const saved = await json(summary.findingsPath!);
+  const matchFindings = mock(rejecting("unexpected model call"));
+  const resume = () =>
+    resumeComponentMatching(saved, {
+      repository: paths.repository,
+      matchFindings,
+    });
+  saved.findings.push(saved.findings[0]);
+  await expect(resume()).rejects.toThrow("distinct source");
+  saved.findings.pop();
+  saved.deduplication.status = "completed";
+  await expect(resume()).rejects.toThrow("skipped matching");
+  expect(matchFindings).not.toHaveBeenCalled();
+});
+
 test("rejects unmetered planning and post-scan prompts under a total limit", async () => {
   const paths = await fixture();
   const planComponents = mock(rejecting("unexpected planner call"));
@@ -554,6 +645,27 @@ test("bounds standard scans, continues after failure, and preserves partial resu
   expect(await readFile(summary.reportPath!, "utf8")).toContain(
     "./component-2/report.md",
   );
+});
+
+test("preserves zero, nonzero and unknown deferred review counts per component", async () => {
+  const paths = await fixture();
+  const summary = await scan(paths, {
+    createSecurity: client(async (repository, options) => {
+      const result = await completed(repository, options, []);
+      const path = scope(repository, options);
+      if (path === "shared") delete result.review["deferredCount"];
+      else result.review["deferredCount"] = path === "apps/api" ? 0 : 1;
+      return result;
+    }),
+  });
+  const saved = await json(summary.summaryPath!);
+  expect(saved.components[0].deferredCount).toBe(0);
+  expect(saved.components[1].deferredCount).toBe(1);
+  expect(saved.components[2]).not.toHaveProperty("deferredCount");
+  const report = await readFile(summary.reportPath!, "utf8");
+  expect(report).toMatch(/"API".*0 deferred review items/);
+  expect(report).toMatch(/"Web".*1 deferred review item\b/);
+  expect(report).not.toMatch(/"Shared".*0 deferred/);
 });
 
 test("records the same scan ID before and after the registered client aborts", async () => {
@@ -968,7 +1080,7 @@ test("merges confirmed root causes with complete evidence and the highest severi
             uncertain: [uncertain("u1", "u2")],
           }
         : {
-            matches: [match(["a1", "b1"], ["c1"]), match(["u1", "u2"], ["c2"])],
+            matches: [match(["b2"], ["c1"]), match(["u1", "u2"], ["c2"])],
             uncertain: [],
           };
     }),
@@ -992,6 +1104,12 @@ test("merges confirmed root causes with complete evidence and the highest severi
     ["a1", "a2", "b1", "b2", "c1"],
     ["u1", "u2", "c2"],
   ]);
+  expect(saved.deduplication.matches[1].beforeOccurrenceIds).toEqual([
+    "a1",
+    "a2",
+    "b1",
+    "b2",
+  ]);
   expect(saved.findings[0].finding).toMatchObject({
     occurrenceId: "b2",
     severity: { level: "critical" },
@@ -1003,6 +1121,30 @@ test("merges confirmed root causes with complete evidence and the highest severi
     (await json(join(paths.outputDir, "component-1", "findings.json")))
       .findings,
   ).toEqual(batches[0]);
+});
+
+test("rejects separate matches against two members of one confirmed group", async () => {
+  const paths = await fixture();
+  const batches = [
+    [finding("a")],
+    [finding("b")],
+    [finding("c"), finding("d")],
+  ];
+  const summary = await scan(paths, {
+    createSecurity: client(async (repository, options) =>
+      completed(repository, options, batches.shift()),
+    ),
+    matchFindings: matcher(({ after }) => ({
+      matches:
+        after.length === 1
+          ? [match(["a"], ["b"])]
+          : [match(["a"], ["c"]), match(["b"], ["d"])],
+      uncertain: [],
+    })),
+  });
+  const saved = await json(summary.findingsPath!);
+  expect(groups(saved)).toEqual([["a", "b"], ["c"], ["d"]]);
+  expect(summary.deduplication?.status).toBe("failed");
 });
 
 test("keeps related and uncertain findings separate even when fingerprints agree", async () => {
