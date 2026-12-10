@@ -574,7 +574,7 @@ describe("CodexSecurity orchestration", () => {
   test("rejects invalid settings during preflight", async () => {
     const { repository } = await repositoryDirectories();
     const invalid: [JsonObject, ScanOptions, string | RegExp][] = [
-      [{ model: "unpriced" }, { maxCostUsd: 1 }, "cost limit is not available"],
+      [{ model: "unpriced" }, { maxCostUsd: 1 }, /unpriced.*token prices/],
       [{ model: "" }, {}, /model/i],
       [{ model_reasoning_effort: false }, {}, /reasoning effort/i],
       [
@@ -945,14 +945,15 @@ describe("CodexSecurity orchestration", () => {
   });
 
   test.each([
-    ["missing", {}],
+    ["missing", {}, /openai\.gpt-5\.6-cyber\. Set the Bedrock billing region/],
     [
       "unsupported",
       { AWS_REGION: "us-gov-west-1", AWS_DEFAULT_REGION: "us-gov-east-1" },
+      /openai\.gpt-5\.6-cyber in us-gov-west-1.*token prices/,
     ],
   ] as const)(
     "rejects Bedrock budgets when the billing region is %s",
-    async (_reason, environment) => {
+    async (_reason, environment, message) => {
       const { repository } = await repositoryDirectories();
       const fixture = localClient(
         {
@@ -966,7 +967,7 @@ describe("CodexSecurity orchestration", () => {
       await using client = fixture.client;
       await expect(
         client.preflight(repository, { maxCostUsd: 1 }),
-      ).rejects.toThrow("cost limit is not available for the configured model");
+      ).rejects.toThrow(message);
       await expect(client.preflight(repository)).resolves.toMatchObject({
         model: "openai.gpt-5.6-cyber",
       });
@@ -3017,16 +3018,24 @@ if __name__ == "__main__":
     expect(commands).not.toContain("complete-scan");
   });
 
-  test.each([true, false])(
-    "records a native failure only when its terminal event preceded cancellation (failure first: %p)",
-    async (failureFirst) => {
+  const refusal = "This content was flagged for possible biological risk.";
+  test.each([
+    ["turn.failed", true],
+    ["turn.failed", false],
+    ["error", true],
+    ["error", false],
+  ] as const)(
+    "records a native failure only when %s preceded cancellation (failure first: %p)",
+    async (type, failureFirst) => {
       const { root, repository, codexHome, scanDir } = await scanDirectories();
       const controller = new AbortController();
-      const message = "Synthetic native turn failure";
+      const message =
+        type === "error" ? refusal : "Synthetic native turn failure";
       async function* events(): AsyncGenerator<ThreadEvent> {
         if (!failureFirst) controller.abort();
         try {
-          yield { type: "turn.failed", error: { message } };
+          if (type === "error") yield { type, message };
+          else yield { type, error: { message } };
         } finally {
           // The reader closes a failed stream after observing its terminal event.
           if (failureFirst) controller.abort();
@@ -3126,23 +3135,19 @@ if __name__ == "__main__":
         createCodex: completedCodex(root),
       });
 
-      const result = await client.run(repository, {
+      const scan = await client.run(repository, {
         ...(enforceCostLimit ? { maxCostUsd: 1 } : {}),
         onActivity: () => {},
         onTelemetry: (event) => telemetry.push(event),
         onWarning: (warning) => warnings.push(warning),
       });
-      expect(result.threadId).toBe("thread-1");
-      expect(result.findings.findings).toHaveLength(1);
+      expect(scan.threadId).toBe("thread-1");
+      expect(scan.findings.findings).toHaveLength(1);
       if (enforceCostLimit) {
-        expect(result.cost).toMatchObject({ inputTokens: 10, outputTokens: 3 });
+        expect(scan.cost).toMatchObject({ inputTokens: 10, outputTokens: 3 });
       } else {
-        expect(result.cost).toBeNull();
-        expect(result.turnResult.usage).toBeNull();
-        expect(telemetry.at(-1)?.measurement).toMatchObject({
-          coverage: "partial",
-          usage: { input_tokens: 10, output_tokens: 3 },
-        });
+        expect(scan.turnResult.usage).toBeNull();
+        expect(scan.cost).toBeNull();
       }
       expect(warnings).toContainEqual(
         expect.stringContaining("Could not track scan activity:"),
@@ -3153,7 +3158,15 @@ if __name__ == "__main__":
       expect(
         telemetry.filter((event) => event.type === "attempt_finished"),
       ).toMatchObject([
-        { outcome: "completed", findingCount: 1, artifactComplete: true },
+        {
+          outcome: "completed",
+          findingCount: 1,
+          artifactComplete: true,
+          measurement: {
+            coverage: enforceCostLimit ? "complete" : "partial",
+            usage: { input_tokens: 10, output_tokens: 3, total_tokens: 13 },
+          },
+        },
       ]);
     },
   );
@@ -6877,6 +6890,11 @@ if __name__ == "__main__":
 
   const prices = [
     {
+      model: "gpt-6.2-sol",
+      provider: "openai",
+      range: { min: 0.0000462, max: 0.0000854 },
+    },
+    {
       model: "gpt-6-cyber",
       provider: "openai",
       range: { min: 0.000464, max: 0.000858 },
@@ -6967,7 +6985,7 @@ if __name__ == "__main__":
     },
   );
 
-  test("warns and keeps the completed scan when restoration setup fails before the follow-up", async () => {
+  test("warns and keeps the completed scan when the rollback writer cannot start before the follow-up", async () => {
     const { root, repository, codexHome, scanDir } = await scanDirectories();
     const turn = mock(async () => {
       await copyCompletedScan(root);
@@ -6976,7 +6994,8 @@ if __name__ == "__main__":
     const warnings: string[] = [];
     await using client = TestClient.withDependencies({
       ...scanRuntimeDependencies(codexHome, scanDir),
-      prepareScanArtifactRestorer: rejecting("restoration setup failed"),
+      resolvePluginPython: async () => join(root, "unavailable-python"),
+      prepareScanArtifactRestorer: runtime.prepareScanArtifactRestorer,
       createCodex: codexFactory(turn, "thread-1"),
     });
     const result = await client.run(repository, {
@@ -6986,7 +7005,9 @@ if __name__ == "__main__":
     expect(result.scanDir).toBe(scanDir);
     expect(turn).toHaveBeenCalledTimes(1);
     expect(warnings).toEqual([
-      expect.stringContaining("restoration setup failed"),
+      expect.stringContaining(
+        "Could not securely prepare completed scan artifact restoration",
+      ),
     ]);
   });
 
@@ -7086,29 +7107,40 @@ if __name__ == "__main__":
     expect(runStreamed).not.toHaveBeenCalled();
   });
 
-  test("keeps the scan failure when its requested follow-up fails too", async () => {
-    const { repository, codexHome, scanDir } = await scanDirectories();
-    const warnings: string[] = [];
-    const followUp = "Summarize the failure.";
-    await using client = TestClient.withDependencies({
-      ...scanRuntimeDependencies(codexHome, scanDir),
-      createCodex: codexFactory(
-        async (prompt: string) => ({
-          events: failedEvents(
-            prompt === followUp ? "Summary failed" : "Scan failed",
-          ),
+  test.each([
+    ["turn.failed", "Scan failed", 2],
+    ["error", "This request has been flagged for possible biological risk.", 1],
+    ["turn.failed", refusal, 1],
+    ["error", `Error running remote compact task: ${refusal}`, 1],
+    ["error", `Command failed: ${refusal}`, 2],
+  ] as const)(
+    "keeps the primary %s (%s) when a follow-up is requested",
+    async (type, message, turns) => {
+      const { repository, codexHome, scanDir } = await scanDirectories();
+      const followUp = "Summarize the failure.";
+      const warnings: string[] = [];
+      async function* events(prompt: string): AsyncGenerator<ThreadEvent> {
+        if (prompt === followUp) yield* failedEvents("Summary failed");
+        else if (type === "error") yield { type, message };
+        else yield* failedEvents(message);
+      }
+      const run = mock(async (prompt: string) => ({ events: events(prompt) }));
+      await using client = TestClient.withDependencies({
+        ...scanRuntimeDependencies(codexHome, scanDir),
+        createCodex: codexFactory(run, "thread-1"),
+      });
+      await expect(
+        client.run(repository, {
+          postScanPrompt: followUp,
+          onWarning: (warning) => warnings.push(warning),
         }),
-        "thread-1",
-      ),
-    });
-    await expect(
-      client.run(repository, {
-        postScanPrompt: followUp,
-        onWarning: (warning) => warnings.push(warning),
-      }),
-    ).rejects.toThrow("Scan failed");
-    expect(warnings).toEqual([expect.stringContaining("Summary failed")]);
-  });
+      ).rejects.toThrow(message);
+      expect(run).toHaveBeenCalledTimes(turns);
+      expect(warnings).toEqual(
+        turns === 2 ? [expect.stringContaining("Summary failed")] : [],
+      );
+    },
+  );
 
   test("runs a follow-up for legacy partial coverage and observes workers only for the scan", async () => {
     const { root, repository, codexHome, scanDir } = await scanDirectories();
@@ -7204,6 +7236,41 @@ if __name__ == "__main__":
         [Symbol.dispose]: () => starting.mockRestore(),
       };
     }
+
+    test.each([
+      { coverage: "partial", input: 2000 },
+      { coverage: "partial", input: 1000 },
+      { coverage: "unavailable", input: 2000 },
+      { coverage: "complete", input: 2000 },
+    ])(
+      "reports $coverage coverage at budget stop with $input final input tokens",
+      async ({ coverage, input }) => {
+        using f = await budgetFixture();
+        const { createCodex } = captureCodexTurn(async function* (signal) {
+          yield thread;
+          await f.spend({
+            ...measuredScanUsage(2000, 0, 0),
+            coverage: coverage === "complete" ? "partial" : "complete",
+          });
+          await f.spend({ ...measuredScanUsage(input, 0, 0), coverage });
+          signal.throwIfAborted();
+        });
+        await using client = TestClient.withDependencies({
+          ...f.dependencies,
+          createCodex,
+        });
+        await expect(
+          client.run(f.repository, { maxCostUsd }),
+        ).rejects.toMatchObject({
+          name: ScanCostLimitExceededError.name,
+          cost: { estimatedUsd: 0.01 },
+          message:
+            coverage === "complete"
+              ? expect.not.stringContaining("partial")
+              : expect.stringContaining("partial, total unknown"),
+        });
+      },
+    );
 
     test("shares one cleanup failure across closes reentered from the budget abort listener", async () => {
       using f = await budgetFixture();
@@ -8886,14 +8953,17 @@ if __name__ == "__main__":
   });
 
   test.each(["ChatGPT", "an API key", "a personal access token"])(
-    "accepts keyring login with %s and does not cache its account type",
+    "accepts keyring login with %s despite a startup warning and does not cache its account type",
     async (credential) => {
       const f = await scanDirectories();
       const login = join(f.root, "active-login");
       await writeFile(login, credential);
+      const warning =
+        "WARNING: could not create PATH aliases in unauthenticated-home";
       const status = mock(() =>
         nativeScript(`
       if (process.argv.slice(1).join(" ") !== "login status" || process.env.CODEX_HOME !== ${JSON.stringify(f.codexHome)}) process.exit(1);
+      console.error(${JSON.stringify(warning)});
       console.log("Logged in using " + require("node:fs").readFileSync(${JSON.stringify(login)},"utf8"));
     `),
       );
@@ -8916,7 +8986,7 @@ if __name__ == "__main__":
         await writeFile(login, "an API key");
         expect(await start.client.account()).toEqual({
           authenticated: true,
-          details: "Logged in using an API key",
+          details: `Logged in using an API key\n${warning}`,
         });
       }
       // Keyring status establishes availability. The next scan has no fresh account type.

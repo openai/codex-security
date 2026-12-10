@@ -140,6 +140,7 @@ async function persistedStatus({ env, drained }) {
     },
     ["get-scan", "--scan-id", env.CODEX_SECURITY_SCAN_ID],
   );
+  assert.equal(scan.continuationThreadId, "behavior-thread");
   return scan.progress.status;
 }
 
@@ -214,7 +215,7 @@ try {
   await assert.rejects(stat(join(result.scanDir, "coverage.json")), {
     code: "ENOENT",
   });
-  assert.deepEqual(result.review, { excludedPaths: [] });
+  assert.deepEqual(result.review, { excludedPaths: [], deferredCount: 0 });
   const { scan } = result.manifest;
   assert.equal(scan.coverageRef, undefined);
   assert.equal(scan.reviewState, undefined);
