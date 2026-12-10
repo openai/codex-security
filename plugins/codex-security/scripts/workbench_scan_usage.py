@@ -1199,8 +1199,11 @@ def _read_rollout_usage(
                         thread_usage["inputTokens"] == usage["inputTokens"]
                         and thread_usage["outputTokens"] == usage["outputTokens"]
                     ):
-                        if "cached_input_tokens" not in payload["thread_token_usage"]:
+                        counters = payload["thread_token_usage"]
+                        if "cached_input_tokens" not in counters:
                             thread_usage["cachedInputTokens"] = usage["cachedInputTokens"]
+                        if "reasoning_output_tokens" not in counters:
+                            thread_usage["reasoningOutputTokens"] = usage["reasoningOutputTokens"]
                         if (
                             thread_usage.get("cacheWriteInputTokensReported") is False
                             and usage.get("cacheWriteInputTokensReported") is not False
@@ -1266,15 +1269,14 @@ def _read_rollout_usage(
                 continue
             reset = snapshot["totalTokens"] < previous["totalTokens"]
             if reset:
-                # An unmatched receipt may predate the reset. Only seed the new
-                # baseline if the reset's own receipt has already arrived.
-                if last_thread_usage is not None:
+                # A pre-resume receipt can match the reset by coincidence.
+                # Require a new receipt since the last snapshot or resume.
+                received = native_baseline["totalTokens"] > previous["totalTokens"]
+                if received and last_thread_usage is not None:
                     received = all(
                         last_thread_usage[key] == snapshot[key]
                         for key in ("inputTokens", "outputTokens")
                     )
-                else:
-                    received = native_baseline["totalTokens"] > previous["totalTokens"]
                 native_baseline = snapshot.copy() if received else _empty_token_usage()
                 prefix_unclassified = 0
             missing_cache = _missing_cache_fields(payload)

@@ -226,7 +226,7 @@ def _event(timestamp: datetime, event_type: str, payload: dict[str, Any]) -> dic
     }
 
 
-def _tokens(input_tokens, output_tokens=0, *, cached_input_tokens=0, writes=0):
+def _tokens(input_tokens, output_tokens=0, *, cached_input_tokens=0, writes=0, reasoning=None):
     tokens = {
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
@@ -236,6 +236,8 @@ def _tokens(input_tokens, output_tokens=0, *, cached_input_tokens=0, writes=0):
         tokens["cached_input_tokens"] = cached_input_tokens
     if writes is not None:
         tokens["cache_write_input_tokens"] = writes
+    if reasoning is not None:
+        tokens["reasoning_output_tokens"] = reasoning
     return tokens
 
 
@@ -710,15 +712,16 @@ def test_snapshot_reset_during_native_turn_starts_a_new_baseline(
 def test_reset_fills_missing_cache_counts_from_response(
     measure, snapshot_first, reads, thread_reads, thread_writes, resume
 ):
+    reasoning = 1 if resume else 0
     receipt = _response_event(
         START, "scan-parent", "r2", 30, 3, turn_id="first", turn_usage=(90, 9)
     )
     receipt["payload"].update(
-        usage=_tokens(30, 3, cached_input_tokens=reads, writes=5),
-        turn_token_usage=_tokens(90, 9, cached_input_tokens=reads, writes=5),
+        usage=_tokens(30, 3, cached_input_tokens=reads, writes=5, reasoning=reasoning),
+        turn_token_usage=_tokens(90, 9, cached_input_tokens=reads, writes=5, reasoning=reasoning),
         thread_token_usage=_tokens(30, 3, cached_input_tokens=thread_reads, writes=thread_writes),
     )
-    snapshot = _token_event(START, 30, 3, cached_input_tokens=reads, writes=5)
+    snapshot = _token_event(START, 30, 3, cached_input_tokens=reads, writes=5, reasoning=reasoning)
     usage = measure(
         _task(START, "task_started", "first"),
         _response_event(START, "scan-parent", "r1", 60, 6, turn_id="first"),
@@ -727,10 +730,13 @@ def test_reset_fills_missing_cache_counts_from_response(
         *([snapshot, receipt] if snapshot_first else [receipt, snapshot]),
         _task(START, "task_complete", "first"),
         _task(START, "task_started", "second"),
-        _token_event(START, 40, 4, cached_input_tokens=reads, writes=5),
+        _token_event(START, 40, 4, cached_input_tokens=reads, writes=5, reasoning=reasoning),
         _task(START, "task_complete", "second"),
     )
-    assert usage.tokens == _counts(100, reads, 10, cache_write_input_tokens=5)
+    assert usage.tokens == {
+        **_counts(100, reads, 10, cache_write_input_tokens=5),
+        "reasoningOutputTokens": reasoning,
+    }
     assert not usage.warnings
 
 
@@ -753,6 +759,34 @@ def test_worker_baseline_includes_inherited_counts_and_only_new_receipts(scan_us
         scan_usage, worker, START, START, thread_id="scan-worker", parent_id="scan-parent"
     )
     assert usage.tokens == _counts(60, 0, 6)
+    assert not usage.warnings
+
+
+@pytest.mark.parametrize("snapshot_first", [False, True])
+def test_resumed_worker_reset_matches_the_previous_receipt(scan_usage, tmp_path, snapshot_first):
+    receipt = _response_event(START, "scan-worker", "two", 20, 2, turn_usage=(40, 4))
+    receipt["payload"]["thread_token_usage"] = _tokens(20, 2)
+    snapshot = _token_event(START, 20, 2)
+    worker = _rollout(
+        tmp_path,
+        "scan-worker",
+        [
+            _response_event(START, "scan-worker", "one", 20, 2),
+            _token_event(START, 1020, 102),
+            _task(START, "task_started", "turn-scan-worker"),
+            *([snapshot, receipt] if snapshot_first else [receipt, snapshot]),
+            _task(START, "task_complete", "turn-scan-worker"),
+            _task(START, "task_started", "legacy"),
+            _token_event(START, 30, 3),
+            _task(START, "task_complete", "legacy"),
+        ],
+        parent_thread_id="scan-parent",
+        copied_events=[_token_event(START, 1000, 100)],
+    )
+    usage = _measure_rollout(
+        scan_usage, worker, START, START, thread_id="scan-worker", parent_id="scan-parent"
+    )
+    assert usage.tokens == _counts(50, 0, 5)
     assert not usage.warnings
 
 
