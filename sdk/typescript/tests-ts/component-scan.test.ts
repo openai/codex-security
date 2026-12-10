@@ -492,6 +492,44 @@ test("resumes skipped matching from saved findings without repeating scans", asy
   expect(saved).toEqual(await json(summary.findingsPath!));
 });
 
+test("resumed matches keep input order and severity ties without changing the saved groups", async () => {
+  const paths = await fixture();
+  const batches = [
+    [finding("a"), finding("unmatched"), finding("b")],
+    [finding("c", "critical"), finding("d")],
+    [finding("e", "critical"), finding("f")],
+  ];
+  let batch = 0;
+  const summary = await scan(paths, {
+    maxTotalCostUsd: 9,
+    createSecurity: client(async (repository, options) =>
+      completed(repository, options, batches[batch++]),
+    ),
+  });
+  const saved = await json(summary.findingsPath!);
+  const result = await resumeComponentMatching(saved, {
+    repository: paths.repository,
+    matchFindings: matcher(({ after }) => ({
+      matches:
+        after[0]!.occurrenceId === "c"
+          ? [match(["b"], ["c"]), match(["a"], ["d"])]
+          : [match(["c"], ["e"]), match(["d"], ["f"])],
+      uncertain: [],
+    })),
+  });
+  expect(groups(result)).toEqual([
+    ["a", "d", "f"],
+    ["unmatched"],
+    ["b", "c", "e"],
+  ]);
+  expect(result.findings.map(({ finding }) => finding.occurrenceId)).toEqual([
+    "a",
+    "unmatched",
+    "c",
+  ]);
+  expect(saved).toEqual(await json(summary.findingsPath!));
+});
+
 test("rejects already matched or inconsistent component results before matching", async () => {
   const paths = await fixture();
   const summary = await scan(paths, { maxTotalCostUsd: 9 });
