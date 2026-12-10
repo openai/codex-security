@@ -16,7 +16,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import workbench_saved_results as saved_results
 from deep_scan_config import MAX_TIME_HOURS, resolve_deep_scan_setup
-from finalize_scan_contract import ContractError, open_scan_local_file_descriptor
+from finalize_scan_contract import _read_scan_local_json, open_scan_local_file_descriptor
 from workbench.handoff import require_current_continuation, require_tokenless_scan_owner
 from workbench.storage import (
     archived_deep_path,
@@ -232,7 +232,7 @@ def deep_scan_output_path(scan: sqlite3.Row, value: str, label: str) -> str:
     supplied = Path(value).expanduser()
     if not supplied.is_absolute():
         raise SystemExit(f"{label} must be an absolute path inside the scan directory.")
-    if supplied.exists():
+    if os.path.lexists(supplied):
         return deep_scan_path(scan, str(supplied), label, kind="file")
     parent = Path(deep_scan_path(scan, str(supplied.parent), label, kind="directory"))
     output = parent / supplied.name
@@ -283,14 +283,11 @@ def publication_matches_snapshot(publication: Path, snapshot: Path) -> bool:
         if publication.stat().st_size != snapshot.stat().st_size:
             return False
         with publication.open("rb") as published, snapshot.open("rb") as source:
-            while True:
-                published_chunk = published.read(1024 * 1024)
-                source_chunk = source.read(1024 * 1024)
-                if published_chunk != source_chunk:
+            while chunk := published.read(1024 * 1024):
+                if chunk != source.read(len(chunk)):
                     return False
-                if not published_chunk:
-                    return True
-    except OSError:
+            return not source.read(1)
+    except FileNotFoundError:
         return False
 
 
@@ -329,7 +326,7 @@ def budget_exhausted_candidates(scan: sqlite3.Row, scan_dir: Path) -> list[dict[
                 for line in source
                 if line.strip()
             ]
-    except (ContractError, OSError, UnicodeError, ValueError) as exc:
+    except (OSError, ValueError) as exc:
         raise SystemExit(f"Canonical Deep Scan candidate ledger is invalid: {exc}") from exc
 
     candidate_ids: set[str] = set()
@@ -1139,7 +1136,8 @@ def coordinator_lease_is_live(
     timestamp: str,
 ) -> bool:
     """Check coordinator freshness using the lease generation and its applicable activity timestamps."""
-    if run["coordinator_generation"] == 1:
+    generation = run["coordinator_generation"]
+    if generation == 1:
         active_worker = connection.execute(
             """
             SELECT 1 FROM deep_scan_workers
@@ -1154,15 +1152,12 @@ def coordinator_lease_is_live(
             seconds=DEEP_SCAN_LEGACY_COORDINATOR_GRACE_SECONDS
         )
     heartbeat_time = _parse_timestamp(str(run["updated_at"]))
-    heartbeat_path = (
-        Path(scan["scan_dir"])
-        / "artifacts"
-        / "deep_discovery"
-        / f"coordinator-heartbeat-{run['coordinator_generation']}.json"
-    )
+    heartbeat_path = f"artifacts/deep_discovery/coordinator-heartbeat-{generation}.json"
     try:
-        heartbeat = json.loads(heartbeat_path.read_text(encoding="utf-8"))
-        if heartbeat["coordinatorGeneration"] == run["coordinator_generation"]:
+        heartbeat = _read_scan_local_json(
+            Path(scan["scan_dir"]), heartbeat_path, "Coordinator heartbeat"
+        )
+        if heartbeat["coordinatorGeneration"] == generation:
             heartbeat_time = max(heartbeat_time, _parse_timestamp(heartbeat["updatedAt"]))
     except (OSError, KeyError, TypeError, ValueError):
         # Missing or invalid heartbeat files leave the persisted lease timestamp in effect.
@@ -1312,17 +1307,32 @@ def recover_expired_coordinator(
     )
 
 
+def publication_file_exists(scan: sqlite3.Row, path: Path, label: str) -> bool:
+    """Allow a missing publication file only under a canonical scan-local directory."""
+    for entry in (path, *path.parents):
+        try:
+            entry.lstat()
+        except FileNotFoundError:
+            continue
+        kind = "file" if entry == path else "directory"
+        deep_scan_path(scan, str(entry), label, kind=kind)
+        return entry == path
+    return False
+
+
 def recover_candidate_ledger_publication(connection: sqlite3.Connection, scan_id: str) -> None:
     """Reconcile ledger backups with reducer snapshots after an interrupted publication."""
     scan = dependencies().require_scan(connection, scan_id)
     ledger = Path(scan["scan_dir"]) / "artifacts" / "02_discovery" / "candidate_ledger.jsonl"
-    backups = sorted(
-        ledger.parent.glob(f".{ledger.name}.*.backup"),
-        key=lambda backup: backup.stat().st_mtime_ns,
-        reverse=True,
-    )
-    if not ledger.exists() and not backups:
+    installed = publication_file_exists(scan, ledger, "Candidate ledger")
+    if not ledger.parent.exists():
         return
+    backups = [path for path in ledger.parent.iterdir() if path.match(f".{ledger.name}.*.backup")]
+    if not installed and not backups:
+        return
+    for backup in backups:
+        deep_scan_path(scan, str(backup), "Candidate ledger backup", kind="file")
+    backups.sort(key=lambda backup: backup.stat().st_mtime_ns, reverse=True)
     reducers = connection.execute(
         """
         SELECT status, artifact_dir
@@ -1335,11 +1345,12 @@ def recover_candidate_ledger_publication(connection: sqlite3.Connection, scan_id
     )
     for reducer in reducers:
         snapshot = Path(reducer["artifact_dir"]) / "canonical" / ledger.name
-        if not snapshot.exists():
+        if not publication_file_exists(scan, snapshot, "Candidate ledger snapshot"):
             continue
-        published = publication_matches_snapshot(ledger, snapshot)
         interrupted = reducer["status"] != "succeeded"
-        if not published and not (interrupted and backups and not ledger.exists()):
+        if installed and not publication_matches_snapshot(ledger, snapshot):
+            continue
+        if not installed and not interrupted:
             continue
         if interrupted:
             if backups:

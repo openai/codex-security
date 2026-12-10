@@ -942,6 +942,16 @@ class _MatchingHistory:
         return self.groups
 
 
+def _reverse_comparison_hash(
+    connection: sqlite3.Connection, before_id: str, after_id: str
+) -> str | None:
+    row = connection.execute(
+        "SELECT result_json FROM scan_comparisons WHERE before_scan_id = ? AND after_scan_id = ?",
+        (after_id, before_id),
+    ).fetchone()
+    return hashlib.sha256(row["result_json"].encode()).hexdigest() if row else None
+
+
 def compare_scans(
     connection: sqlite3.Connection,
     args: argparse.Namespace,
@@ -965,12 +975,11 @@ def compare_scans(
         "SELECT result_json FROM scan_comparisons WHERE before_scan_id = ? AND after_scan_id = ?",
         (before["id"], after["id"]),
     ).fetchone()
+    reverse_hash = None
+    if cached is None and (require_matches or include_matching_inputs):
+        reverse_hash = _reverse_comparison_hash(connection, before["id"], after["id"])
     if cached is None and require_matches:
-        reversed_comparison = connection.execute(
-            "SELECT 1 FROM scan_comparisons WHERE before_scan_id = ? AND after_scan_id = ?",
-            (after["id"], before["id"]),
-        ).fetchone()
-        if reversed_comparison is not None:
+        if reverse_hash is not None:
             raise SystemExit(
                 "These scans are in the wrong order. Run "
                 f"'codex-security scans compare {after['id']} {before['id']}'."
@@ -1085,6 +1094,11 @@ def compare_scans(
         "repository": before["target_path"],
         "summary": summary,
     }
+    if include_matching_inputs and cached is None:
+        if reverse_hash is None:
+            result["saveIfMissing"] = True
+        else:
+            result["expectedReverseHash"] = reverse_hash
     if matches is not None and matches.get("related"):
         related = _separate_finding_pairs(matches["related"], occurrences, aliases)
         if related:
@@ -1107,8 +1121,12 @@ def compare_scans(
                 """
                 SELECT * FROM scans
                 WHERE status = 'complete' AND (
-                    EXISTS (SELECT 1 FROM scan_comparisons WHERE before_scan_id = scans.id)
-                    OR EXISTS (SELECT 1 FROM scan_comparisons WHERE after_scan_id = scans.id)
+                    EXISTS (SELECT 1 FROM scan_comparison_matches WHERE before_scan_id = scans.id)
+                    OR EXISTS (
+                        SELECT 1 FROM scan_comparisons AS saved
+                        JOIN scan_comparison_matches USING (before_scan_id, after_scan_id)
+                        WHERE saved.after_scan_id = scans.id
+                    )
                 )
                 """
             )
@@ -1189,6 +1207,7 @@ def save_scan_comparison(
                 comparison,
                 timestamp,
                 save_if_missing=getattr(args, "save_if_missing", False),
+                expected_reverse_hash=getattr(args, "expected_reverse_hash", None),
             )
     if batch:
         return {"saved": len(comparisons)}
@@ -1269,6 +1288,7 @@ def _save_comparison(
     timestamp: str,
     *,
     save_if_missing: bool,
+    expected_reverse_hash: str | None,
 ) -> None:
     pair = (
         "FROM scan_comparisons "
@@ -1280,6 +1300,10 @@ def _save_comparison(
         if connection.execute("SELECT 1 " + pair, ids).fetchone():
             raise SystemExit("A comparison was already saved. Rerun matching to refresh the plan.")
     else:
+        if expected_reverse_hash is not None and expected_reverse_hash != _reverse_comparison_hash(
+            connection, before["id"], after["id"]
+        ):
+            raise SystemExit("The saved comparison changed. Rerun matching to refresh the plan.")
         connection.execute("DELETE " + pair, ids)
     connection.execute(
         """

@@ -437,6 +437,41 @@ await withInstalledConsumer(installArgs, async (consumer, npm) => {
     });
   }
 
+  // Exercise both installed actions with only an untrusted checkout shim.
+  const checkout = join(consumer, "docker-fixture");
+  const subdir = join(checkout, "app");
+  await mkdir(join(checkout, ".git"), { recursive: true });
+  await mkdir(subdir);
+  const dockerShim = join(
+    checkout,
+    process.platform === "win32" ? "docker.exe" : "docker",
+  );
+  await writeFile(dockerShim, "#!/bin/sh\necho unexpected > executed\n", {
+    mode: 0o755,
+  });
+  await writeFile(
+    join(subdir, "plan.json"),
+    JSON.stringify({
+      source: "sha256:" + "0".repeat(64),
+      checks: ["ok"],
+      candidates: [{}],
+    }),
+  );
+  for (const action of [["--demo"], ["--plan", "plan.json"]]) {
+    const denied = spawnSync(
+      process.execPath,
+      [launcher, "optimize-container", "--experimental", ...action],
+      {
+        cwd: subdir,
+        env: { ...process.env, PATH: checkout },
+        encoding: "utf8",
+      },
+    );
+    assert.equal(denied.status, 2);
+    assert.match(denied.stderr, /Docker is unavailable on a trusted PATH/);
+    await assert.rejects(stat(join(subdir, "executed")), { code: "ENOENT" });
+  }
+
   const policyHelp = runLauncher(["policy", "--help"]);
   assert.match(policyHelp, /SECURITY\.md/u);
   const policyTarget = join(consumer, "policy-target");

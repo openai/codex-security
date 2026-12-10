@@ -1358,6 +1358,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         signal: restorationSignal.signal,
       },
       scanDir,
+      "publish",
     );
     await writeFile(join(scanDir, artifact), Buffer.from([9, 0, 8]));
     restorationSignal.abort();

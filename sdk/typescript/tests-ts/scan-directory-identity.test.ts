@@ -1,4 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
+import { Hash } from "node:crypto";
 import fs, {
   chmodSync,
   linkSync,
@@ -8,7 +9,12 @@ import fs, {
 } from "node:fs";
 import { cp, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { loadContract, readScanFile } from "../src/contract.js";
+import { setImmediate } from "node:timers/promises";
+import {
+  digestScanFiles,
+  loadContract,
+  readScanFile,
+} from "../src/contract.js";
 import { ContractValidationError } from "../src/errors.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { observeFile, renameOpenPath } from "./support/observe-file.js";
@@ -19,6 +25,53 @@ const { temporaryDirectory, cleanup } = createApiTestFixtures(
   "codex-security-directory-identity-",
 );
 afterEach(cleanup);
+
+const emptyRead = "closes an empty scan file before yielding the event loop";
+test(emptyRead, async () => {
+  if (runTestInSubprocess(import.meta.path, emptyRead)) return;
+  const scan = await temporaryDirectory();
+  await writeFile(join(scan, "empty.txt"), "");
+  let closedAtYield = false;
+  const file = observeFile("empty.txt", {
+    opened() {
+      void setImmediate().then(() => {
+        closedAtYield = file.closed;
+      });
+    },
+  });
+  try {
+    await digestScanFiles(scan, ["empty.txt"], new Map());
+    expect(closedAtYield).toBe(true);
+  } finally {
+    file.restore();
+  }
+});
+
+const digestFailure =
+  "hashes only the first receipt chunk and closes the artifact when the next read fails";
+test(digestFailure, async () => {
+  if (runTestInSubprocess(import.meta.path, digestFailure)) return;
+  const scan = await temporaryDirectory();
+  await writeFile(join(scan, "evidence.bin"), Buffer.alloc(128 * 1024));
+  using update = spyOn(Hash.prototype, "update");
+  const error = new Error("Synthetic read failure");
+  let reads = 0;
+  const evidence = observeFile("evidence.bin", {
+    reading() {
+      if (++reads === 2) throw error;
+      update.mockClear();
+    },
+  });
+  try {
+    await expect(
+      digestScanFiles(scan, ["evidence.bin", "later.bin"], new Map()),
+    ).rejects.toThrow(error.message);
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(evidence.closed).toBe(true);
+  } finally {
+    evidence.restore();
+  }
+});
 
 const restoredRoot =
   "keeps a read inside the original scan when another directory takes its place during leaf lookups";
