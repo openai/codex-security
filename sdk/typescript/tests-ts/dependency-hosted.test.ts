@@ -579,6 +579,35 @@ test("pasted documents and stored receipts append once, preserving existing IDs 
   await expect(run(["draft"])).rejects.toThrow(/missing observations/i);
 });
 
+test("a finalized investigation from another report version gives recovery instructions", async () => {
+  await using dir = await scopedTemporaryDirectory("hosted-version-");
+  const { repo, run, state } = await fixture(dir.path);
+  await run(["init", ...hypothesis, "--repo", repo]);
+  const prior = { report: { schemaVersion: 3, status: "complete" } };
+  const store = new DependencyAttemptStore(state, { create: false });
+  try {
+    store.set("investigation", "final", prior);
+  } finally {
+    store.close();
+  }
+  for (const args of [
+    ["next"],
+    ["finalize", "--json"],
+    ["finalize", "--format", "md", "--report-file", "review.md"],
+    ["finalize", "--format", "html", "--report-file", "review.html"],
+  ]) {
+    await expect(run(args)).rejects.toThrow(
+      /schema version 3.*original.*new --state/u,
+    );
+  }
+  const reopened = new DependencyAttemptStore(state, { create: false });
+  try {
+    expect(reopened.get("investigation", "final")).toEqual(prior);
+  } finally {
+    reopened.close();
+  }
+});
+
 test("draft exports stay editable and finalization seals the reviewed revision", async () => {
   await using dir = await scopedTemporaryDirectory("hosted-draft-");
   const { repo, run, state } = await fixture(dir.path);
