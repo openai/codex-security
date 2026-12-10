@@ -4,11 +4,11 @@
   "sections": {
     "highlights": {
       "generatedHash": "e9fe3b99368dc90a719df41aa7696fbdad504bf2481d3d85c6fdcbc2e757134f",
-      "humanOwned": false
+      "humanOwned": true
     },
     "upgrades": {
       "generatedHash": "f0b592f27bf7485b266a6fa78b32276fce2347b8b8de7e4de0358f24caed05ff",
-      "humanOwned": false
+      "humanOwned": true
     }
   }
 }
