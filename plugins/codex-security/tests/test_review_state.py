@@ -191,3 +191,49 @@ def test_older_inline_reports_do_not_imply_zero_deferred_items(tmp_path: Path) -
         manifest_path.write_text(json.dumps(manifest))
         with pytest.raises(validator.FINALIZER.ContractError, match="deferredCount"):
             validator.validate_contract(scan_dir)
+
+
+def test_inline_scan_accepts_integral_decimal_counts_and_line_numbers(tmp_path: Path) -> None:
+    example = Path(__file__).resolve().parents[1] / "examples" / "completed-scan"
+    scan_dir = shutil.copytree(example, tmp_path / "scan")
+    manifest_path = scan_dir / "scan-manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["scan"]["review"]["deferredCount"] = 1.0
+    findings_path = scan_dir / "findings.json"
+    findings = json.loads(findings_path.read_text())
+    finding = findings["findings"][0]
+    location = finding["locations"][0]
+    for field in ("startLine", "endLine"):
+        location[field] = float(location[field])
+    finding["codeEvidence"] = [
+        {
+            "id": "example",
+            "label": "Example",
+            "path": location["path"],
+            "startLine": 41.0,
+            "code": "read()",
+            "explanation": "Read the input.",
+        }
+    ]
+    finding["extensions"]["startLine"] = 1.0
+    raw = json.dumps(findings).encode()
+    findings_path.write_bytes(raw)
+    manifest["scan"]["artifacts"][0]["sha256"] = hashlib.sha256(raw).hexdigest()
+    manifest_path.write_text(json.dumps(manifest))
+
+    validated = validator.validate_contract(scan_dir)
+    assert type(validated["review"]["deferredCount"]) is int
+    finding = validated["findings"]["findings"][0]
+    assert type(finding["locations"][0]["startLine"]) is int
+    assert type(finding["locations"][0]["endLine"]) is int
+    assert type(finding["codeEvidence"][0]["startLine"]) is int
+    assert type(finding["extensions"]["startLine"]) is float
+    finalizer.finalize_scan(scan_dir)
+    assert finalizer.build_findings_export(scan_dir, "json") == raw
+
+
+def test_saved_worker_attempt_preserves_its_json_type(tmp_path: Path) -> None:
+    review = {"workerId": "worker", "attempt": 1.0}
+    (tmp_path / "coverage.json").write_text(json.dumps({"reviews": [review]}))
+    coverage = finalizer._read_scan_local_json(tmp_path, "coverage.json", "coverage")
+    assert type(coverage["reviews"][0]["attempt"]) is float

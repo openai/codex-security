@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from collections.abc import Callable
 from functools import partial
@@ -14,6 +15,9 @@ from typing import Any
 # Keep sibling helpers importable when Python starts in isolated mode.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import report_projection as report
+
+# Earlier footers left only intraword underscores literal, or escaped them all.
+EARLIER_URL_LITERALS = (re.compile(r"(?<=[^\W_])_+(?=[^\W_])|&"), re.compile("&"))
 
 
 def _is_structured_model(model: dict[str, Any]) -> bool:
@@ -29,7 +33,7 @@ def _is_structured_model(model: dict[str, Any]) -> bool:
     )
 
 
-def threat_model_body(model: dict[str, Any]) -> str:
+def threat_model_body(model: dict[str, Any], *, legacy_markers: bool = False) -> str:
     """Return the authored Markdown body verbatim or render a legacy summary and its sections.
 
     Raises:
@@ -69,8 +73,14 @@ def threat_model_body(model: dict[str, Any]) -> str:
         if model.get("format") == "markdown":
             raise ValueError("threatModel.content: expected non-empty Markdown")
         raise ValueError("threatModel.summary: expected a non-empty string")
+
+    def escape_marker(value: str) -> str:
+        return value if legacy_markers else report._escape_block_marker(value)
+
     sections = [
-        summary if summary.strip() else "No explicit canonical threat-model summary was recorded."
+        escape_marker(summary)
+        if summary.strip()
+        else "No explicit canonical threat-model summary was recorded."
     ]
     for heading, key in report.THREAT_MODEL_SECTIONS:
         values = model.get(key, [])
@@ -82,7 +92,9 @@ def threat_model_body(model: dict[str, Any]) -> str:
             if not isinstance(value, str) or not value:
                 raise ValueError(f"threatModel.{key}[{index}]: expected a non-empty string")
         sections.append(f"## {heading}")
-        sections.append("\n".join("- " + value.replace("\n", "\n  ") for value in values))
+        sections.append(
+            "\n".join("- " + escape_marker(value).replace("\n", "\n  ") for value in values)
+        )
     return "\n\n".join(sections)
 
 
@@ -107,19 +119,21 @@ def render_threat_model(
     model: dict[str, Any],
     provenance: dict[str, Any] | None = None,
     *,
-    legacy_url_underscores: bool = False,
+    url_pattern: re.Pattern[str] = report.URL_LITERAL_RE,
+    legacy_markers: bool = False,
 ) -> bytes:
     """Return the saved threat model as UTF-8 Markdown, including its provenance footer.
 
     Args:
         model (dict): Authored Markdown or a legacy structured model from a scan.
         provenance (dict | None): Optional saved scan identifiers, scope, and provisional status.
-        legacy_url_underscores: Reproduce the escaped URLs in older saved footers.
+        url_pattern: Select the literal URL characters for a saved footer.
+        legacy_markers: Reproduce unescaped markers in older structured models.
     """
-    body = threat_model_body(model)
+    body = threat_model_body(model, legacy_markers=legacy_markers)
     if report.markdown_threat_model_content(model) is None:
         body = "# Threat Model\n\n" + body
-    text = partial(report._text, legacy_url_underscores=legacy_url_underscores)
+    text = partial(report._text, url_pattern=url_pattern)
     provenance = provenance or {}
     footer = ["---", "", "## Saved Model Context", ""]
     for key, label in (
@@ -155,23 +169,34 @@ def matches_saved_projection(
     """Compare full documents, including older footer and diff revision formats."""
 
     def matches_projection(context: dict[str, Any], current: bytes) -> bool:
-        return saved == current or (
-            b"\\_" in saved
-            and saved == render_threat_model(model, context, legacy_url_underscores=True)
+        if saved == current:
+            return True
+        # Earlier renderers left block markers unescaped and used different URL rules.
+        # Compare whole documents so unrelated changes never count as a match.
+        markers = b"\\" in current
+        if markers and saved == render_threat_model(model, context, legacy_markers=True):
+            return True
+        if b"_" not in current:
+            return False
+        return any(
+            saved == render_threat_model(model, context, url_pattern=pattern, legacy_markers=legacy)
+            for pattern in EARLIER_URL_LITERALS
+            for legacy in ((False, True) if markers else (False,))
         )
 
-    matches = matches_projection(provenance, contents)
-    if not matches and "baseRevision" in provenance:
-        # Older diff documents omitted the base and preferred revision over headRevision.
-        legacy = provenance.copy()
-        del legacy["baseRevision"]
-        legacy["revision"] = scan["target"].get("revision") or provenance["revision"]
-        try:
-            legacy_contents = render_threat_model(model, legacy)
-        except (ValueError, TypeError):
-            return False
-        return matches_projection(legacy, legacy_contents)
-    return matches
+    if matches_projection(provenance, contents):
+        return True
+    if "baseRevision" not in provenance:
+        return False
+    # Older diff documents omitted the base and preferred revision over headRevision.
+    legacy = provenance.copy()
+    del legacy["baseRevision"]
+    legacy["revision"] = scan["target"].get("revision") or provenance["revision"]
+    try:
+        legacy_contents = render_threat_model(model, legacy)
+    except (ValueError, TypeError):
+        return False
+    return matches_projection(legacy, legacy_contents)
 
 
 def main() -> int:
