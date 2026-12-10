@@ -198,18 +198,25 @@ function location(uri: string) {
   return {physicalLocation: {artifactLocation: {uri}}};
 }
 
-test('SARIF publication requires unambiguous UTF-8 and a report envelope', async t => {
+test('invalid SARIF is omitted without changing a completed scan', async t => {
   const {value, analyze} = await fixture(t);
   const sarif = JSON.parse(await readFile(value.sarifPath, 'utf8'));
-  delete sarif.runs[0].automationDetails;
+  const [run] = sarif.runs;
+  delete run.automationDetails;
   const current = JSON.stringify(sarif);
   const invalid = Buffer.from(current);
   invalid[invalid.indexOf('src/extract.py')] = 0xff;
+  const withRun = (fields: object) => JSON.stringify({...sarif, runs: [{...run, ...fields}]});
   for (const report of [
     'null', '{}', '{"version":"2.1.0","runs":[]}', '{"version":"2.1.0","runs":[null]}',
     '{"version":"2.1.0","runs":[{}]}', invalid,
+    JSON.stringify({...sarif, version: '1.0.0'}), withRun({tool: {driver: {name: ''}}}),
     current.replace('"uri":', '"uri":"first.py","uri":'),
     current.replace('"uri":', String.raw`"u\u0072i":"first.py","uri":`),
+    withRun({externalPropertyFileReferences: {}}),
+    withRun({results: [{relatedLocations: [location('%2e%2e/secret')]}]}),
+    ...['https://example.invalid/source', 'file:/etc/passwd', 'C%3A/source.ts'].map(uri =>
+      withRun({results: [{locations: [location(uri)]}]})),
   ]) {
     await writeFile(value.sarifPath, report);
     const result = await analyze();
@@ -218,25 +225,6 @@ test('SARIF publication requires unambiguous UTF-8 and a report envelope', async
     assert.equal(result.paths.sarifPath, '');
     assert.equal(result.sarifUploadReady, false);
     assert.equal((await collectReports(result)).has('exports/results.sarif'), false);
-  }
-});
-
-test('SARIF publication rejects external references and encoded traversal paths', async t => {
-  const {value, analyze} = await fixture(t);
-  const sarif = JSON.parse(await readFile(value.sarifPath, 'utf8'));
-  for (const run of [
-    {results: [{relatedLocations: [location('%2e%2e/secret')]}]},
-    {results: [{locations: [location('https://example.invalid/source')]}]},
-    {results: [{locations: [location('file:/etc/passwd')]}]},
-    {results: [{locations: [location('C%3A/source.ts')]}]},
-    {externalPropertyFileReferences: {}},
-  ]) {
-    await writeFile(value.sarifPath, JSON.stringify({...sarif, runs: [{...sarif.runs[0], ...run}]}));
-    const result = await analyze();
-    assert.equal(result.scanStatus, 'completed');
-    assert.equal(result.reportStatus, 'partial');
-    assert.equal(result.paths.sarifPath, '');
-    assert.equal(result.sarifUploadReady, false);
   }
 });
 

@@ -54967,9 +54967,13 @@ function memberCount(source) {
   }
   return count;
 }
-function assertSafeSarif(value, source) {
-  if (!isRecord(value) || value.version !== "2.1.0" || !Array.isArray(value.runs) || !value.runs.length || !value.runs.every((run) => isRecord(run) && isRecord(run.tool) && isRecord(run.tool.driver) && typeof run.tool.driver.name === "string" && run.tool.driver.name.length > 0))
-    throw new Error("Invalid SARIF report.");
+function isSarifReport(value) {
+  return isRecord(value) && value.version === "2.1.0" && Array.isArray(value.runs) && value.runs.length > 0 && value.runs.every((run) => isRecord(run) && isRecord(run.tool) && isRecord(run.tool.driver) && typeof run.tool.driver.name === "string" && run.tool.driver.name.length > 0);
+}
+function parseSarif(bytes) {
+  const source = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  const value = JSON.parse(source);
+  if (!isSarifReport(value)) throw new Error("Invalid SARIF report.");
   let members = 0;
   const pending = [value];
   while (pending.length) {
@@ -54989,6 +54993,7 @@ function assertSafeSarif(value, source) {
     }
   }
   if (members !== memberCount(source)) throw new Error("Duplicate SARIF object member.");
+  return value;
 }
 
 // src/results.ts
@@ -55043,9 +55048,7 @@ async function readReportFile(root, name) {
 }
 async function prepareSarif(root) {
   await processReportFile(root, "exports/results.sarif", (bytes) => {
-    const source = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
-    const sarif = JSON.parse(source);
-    assertSafeSarif(sarif, source);
+    const sarif = parseSarif(bytes);
     let changed = false;
     for (const run of sarif.runs) {
       if (run.automationDetails === void 0) continue;

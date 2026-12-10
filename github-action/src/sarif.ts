@@ -22,12 +22,17 @@ function memberCount(source: string): number {
   return count;
 }
 
+function isSarifReport(value: unknown): value is {runs: Record<string, unknown>[]} {
+  return isRecord(value) && value.version === '2.1.0' && Array.isArray(value.runs) && value.runs.length > 0 &&
+    value.runs.every(run => isRecord(run) && isRecord(run.tool) && isRecord(run.tool.driver) &&
+      typeof run.tool.driver.name === 'string' && run.tool.driver.name.length > 0);
+}
+
 /** Check the upload envelope and references without duplicating the CLI's SARIF contract. */
-export function assertSafeSarif(value: unknown, source: string): asserts value is {runs: Record<string, unknown>[]} {
-  if (!isRecord(value) || value.version !== '2.1.0' || !Array.isArray(value.runs) || !value.runs.length ||
-      !value.runs.every(run => isRecord(run) && isRecord(run.tool) && isRecord(run.tool.driver) &&
-        typeof run.tool.driver.name === 'string' && run.tool.driver.name.length > 0))
-    throw new Error('Invalid SARIF report.');
+export function parseSarif(bytes: Buffer) {
+  const source = new TextDecoder('utf-8', {fatal: true, ignoreBOM: true}).decode(bytes);
+  const value: unknown = JSON.parse(source);
+  if (!isSarifReport(value)) throw new Error('Invalid SARIF report.');
 
   let members = 0;
   const pending: unknown[] = [value];
@@ -49,4 +54,5 @@ export function assertSafeSarif(value: unknown, source: string): asserts value i
     }
   }
   if (members !== memberCount(source)) throw new Error('Duplicate SARIF object member.');
+  return value;
 }

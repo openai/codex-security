@@ -1,7 +1,7 @@
 import { constants } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { isRecord, safeSourcePath, assertSafeSarif } from './sarif.ts';
+import { isRecord, safeSourcePath, parseSarif } from './sarif.ts';
 
 export type Severity = 'critical' | 'high' | 'medium' | 'low' | 'informational';
 export type ScanStatus = 'completed' | 'failed' | 'skipped';
@@ -100,9 +100,7 @@ export async function readReportFile(root: string, name: string): Promise<Buffer
 
 async function prepareSarif(root: string): Promise<void> {
   await processReportFile(root, 'exports/results.sarif', (bytes) => {
-    const source = new TextDecoder('utf-8', {fatal: true, ignoreBOM: true}).decode(bytes);
-    const sarif: unknown = JSON.parse(source);
-    assertSafeSarif(sarif, source);
+    const sarif = parseSarif(bytes);
     // Migrate older CLI scan IDs so upload-sarif can assign the workflow category.
     let changed = false;
     for (const run of sarif.runs) {
