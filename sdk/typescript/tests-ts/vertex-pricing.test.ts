@@ -15,6 +15,9 @@ test.each([
   "estimates Vertex Standard usage for %s",
   (model, input, cacheRead, output, cost) => {
     const estimate = estimateScanCost(model, usage, { provider: "gcp" });
+    expect(formatScanCost(estimate!)).toBe(
+      `$${cost} (standard, context unknown)`,
+    );
     expect(estimate).toMatchObject({
       model,
       estimatedUsd: cost,
@@ -27,15 +30,6 @@ test.each([
     });
   },
 );
-
-test("a single Vertex price displays once across context lengths", () => {
-  const estimate = estimateScanCost("gpt-oss-20b-maas", usage, {
-    provider: "gcp",
-  });
-  expect(formatScanCost(estimate!)).toBe(
-    "$0.000866 (standard, context unknown)",
-  );
-});
 
 test.each([
   undefined,
