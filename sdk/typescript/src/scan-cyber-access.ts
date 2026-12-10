@@ -57,11 +57,8 @@ const networkFeatures = [
   "system_proxy_fallback",
   "psp",
 ];
-const catalogFeatures = [
-  ...DAYBREAK_FEATURES,
-  "secret_auth_storage",
-  ...networkFeatures,
-];
+const routingFeatures = [...DAYBREAK_FEATURES, ...networkFeatures];
+const catalogFeatures = [...routingFeatures, "secret_auth_storage"];
 const endpoints = ["chatgpt_base_url", "openai_base_url"];
 const catalogSettings = [
   ...CODEX_AUTH_CONFIG_KEYS,
@@ -85,6 +82,11 @@ function pickSettings(
       ([key, value]) => value != null && keys.includes(key),
     ),
   );
+}
+
+/** @internal Forward only the scan's access and proxy settings to read-only helpers. */
+export function scanRoutingFeatures(features: JsonValue | undefined) {
+  return pickSettings(features, routingFeatures);
 }
 
 // Keep the original order of literal dotted flags and tables. A native profile
