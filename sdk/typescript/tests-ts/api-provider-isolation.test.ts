@@ -909,11 +909,11 @@ test("standard scans do not require Deep Scan plugin capabilities", async () => 
   }
 });
 
-test("fresh and resumed discovery use native provider auth without OpenAI credentials", async () => {
+test("fresh and resumed discovery use native provider headers without OpenAI account auth", async () => {
   if (
     runTestInSubprocess(
       import.meta.path,
-      "fresh and resumed discovery use native provider auth without OpenAI credentials",
+      "fresh and resumed discovery use native provider headers without OpenAI account auth",
     )
   )
     return;
@@ -931,7 +931,7 @@ test("fresh and resumed discovery use native provider auth without OpenAI creden
     }),
     { mode: 0o600 },
   );
-  const inference: boolean[] = [];
+  const inference: (string | null)[] = [];
   const accountRequests: string[] = [];
   using server = Bun.serve({
     hostname: "127.0.0.1",
@@ -943,7 +943,7 @@ test("fresh and resumed discovery use native provider auth without OpenAI creden
         request.headers.has("chatgpt-account-id");
       if (hasAccount) accountRequests.push(path);
       if (path !== "/v1/responses") return Response.json({});
-      inference.push(hasAccount);
+      inference.push(request.headers.get("x-api-key"));
       return new Response(
         'data: {"type":"response.completed","response":{"id":"synthetic","output":[]}}\n\n',
         { headers: { "content-type": "text/event-stream" } },
@@ -979,7 +979,12 @@ test("fresh and resumed discovery use native provider auth without OpenAI creden
             base_url: new URL("/v1", server.url).href,
             wire_api: "responses",
             requires_openai_auth: false,
+            env_http_headers: { "X-Api-Key": "CODEX_API_KEY" },
             supports_websockets: false,
+          },
+          unused: {
+            name: "Unused",
+            env_http_headers: { "X-Other": "OPENAI_API_KEY" },
           },
         },
       },
@@ -996,7 +1001,6 @@ test("fresh and resumed discovery use native provider auth without OpenAI creden
       createCodex: async (options) => {
         expect(options.apiKey).toBeUndefined();
         expect(options.env).not.toHaveProperty("OPENAI_API_KEY");
-        expect(options.env).not.toHaveProperty("CODEX_API_KEY");
         expect(options.config).not.toHaveProperty("chatgpt_base_url");
         const login = join(options.env!["CODEX_HOME"]!, "auth.json");
         expect(existsSync(login)).toBe(false);
@@ -1009,6 +1013,9 @@ test("fresh and resumed discovery use native provider auth without OpenAI creden
         Object.assign(process.env, options.env, {
           CODEX_CLI_PATH: resolveCodexCommand({}).command,
         });
+        // Workers must restore the provider header from their scan snapshot.
+        for (const [name, value] of Object.entries(options.env!))
+          if (value === "synthetic-codex") delete process.env[name];
         const worker = new CodexSdkWorkerExecutor({
           model: "gpt-test",
           parentSandbox: { filesystemDenies: [] },
@@ -1025,7 +1032,9 @@ test("fresh and resumed discovery use native provider auth without OpenAI creden
         const first = await run();
         expect(first.threadId).toBeTruthy();
         expect((await run(first.threadId)).threadId).toBe(first.threadId);
-        expect(inference).toEqual([false, false]);
+        expect(inference).toEqual(["synthetic-codex", "synthetic-codex"]);
+        expect(options.env).not.toHaveProperty("CODEX_API_KEY");
+        expect(Object.values(options.env!)).not.toContain("synthetic-openai");
         expect(accountRequests.length).toBeGreaterThan(0);
         for (const path of accountRequests)
           expect(path).toStartWith("/workspace/");

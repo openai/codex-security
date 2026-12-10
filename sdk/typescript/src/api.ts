@@ -5372,7 +5372,13 @@ export class CodexSecurity {
         runtime.providerProfile = await createProviderProfile(
           runtimeHome,
           effectiveConfig,
-          { environment: runtime.environment },
+          {
+            environment: runtime.environment,
+            headerEnvironment:
+              authentication.method === "host"
+                ? this.#dependencies.environment
+                : undefined,
+          },
         );
       } else {
         delete runtime.providerProfile;
