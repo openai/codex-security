@@ -76,6 +76,7 @@ async function metadataStorage(
   if (!head || (!head.isFile() && !head.isSymbolicLink())) return null;
   const commonMarker = join(directory, "commondir");
   const hasCommon = await readIfPresent(() => lstat(commonMarker), signal);
+  if (hasCommon?.isDirectory()) return null;
   const storage = hasCommon
     ? await metadataPointer(commonMarker, "", context, signal)
     : directory;
