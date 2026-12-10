@@ -1101,11 +1101,11 @@ def _read_rollout_usage(
                         "cacheWriteInputTokensReported", True
                     )
                 native_baseline = previous.copy()
-                last_thread_usage = None
                 ambiguous_legacy_cache = False
                 legacy_usage = _empty_token_usage()
                 response_usage = None
                 if payload.get("turn_id") != current_turn_id:
+                    last_thread_usage = None
                     observed_response_usage = _empty_token_usage()
                 current_turn_id = payload.get("turn_id")
                 if not isinstance(current_turn_id, str) or not current_turn_id or timestamp is None:
@@ -1193,8 +1193,17 @@ def _read_rollout_usage(
                     and thread_usage is not None
                     and thread_usage["totalTokens"] < last_thread_usage["totalTokens"]
                 ):
-                    # A missing snapshot can hide a reset. Rebase the counters for
-                    # later comparisons while billing every unique response below.
+                    # A response covering the whole reset period can supply
+                    # writes omitted from the cumulative thread count.
+                    if (
+                        thread_usage.get("cacheWriteInputTokensReported") is False
+                        and usage.get("cacheWriteInputTokensReported") is not False
+                        and thread_usage["inputTokens"] == usage["inputTokens"]
+                        and thread_usage["outputTokens"] == usage["outputTokens"]
+                    ):
+                        thread_usage["cacheWriteInputTokens"] = usage["cacheWriteInputTokens"]
+                        thread_usage.pop("cacheWriteInputTokensReported")
+                    # Reset the comparison counters while billing each response below.
                     previous = thread_usage
                     previous_cache_writes_reported = previous.get(
                         "cacheWriteInputTokensReported", True
