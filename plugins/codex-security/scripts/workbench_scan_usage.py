@@ -1218,6 +1218,19 @@ def _read_rollout_usage(
                     prefix_unclassified = 0
                     native_baseline = thread_usage.copy()
                 else:
+                    # A delayed reset snapshot may describe a receipt from before
+                    # the resume. Only carry it forward when the thread confirms
+                    # that the new response extends those counters.
+                    if (
+                        native_baseline["totalTokens"] == 0
+                        and previous["totalTokens"] > 0
+                        and thread_usage is not None
+                        and all(
+                            thread_usage[key] == previous[key] + usage[key]
+                            for key in ("inputTokens", "outputTokens")
+                        )
+                    ):
+                        native_baseline = previous.copy()
                     _add_token_usage(native_baseline, usage)
                 last_thread_usage = thread_usage
                 _add_token_usage(observed_response_usage, usage)

@@ -633,14 +633,18 @@ def test_native_receipt_baselines_a_later_snapshot_or_reset(
     assert not usage.warnings
 
 
-@pytest.mark.parametrize("snapshot_first", [False, True])
-def test_reset_excludes_the_snapshot_before_scan_start(measure, snapshot_first):
+@pytest.mark.parametrize("order", ["snapshot_first", "receipt_first", "replay_after_resume"])
+def test_reset_excludes_the_snapshot_before_scan_start(measure, order):
     receipt = _response_event(START, "scan-parent", "r1", 20, 2, turn_id="first")
     reset = _token_event(START, 20, 2)
+    if order == "replay_after_resume":
+        events = [receipt, _task(START, "task_started", "first"), receipt, reset]
+    else:
+        events = [reset, receipt] if order == "snapshot_first" else [receipt, reset]
     usage = measure(
         _token_event(START - timedelta(seconds=1), 100, 10),
         _task(START, "task_started", "first"),
-        *([reset, receipt] if snapshot_first else [receipt, reset]),
+        *events,
         _response_event(START, "scan-parent", "r2", 30, 3, turn_id="first", turn_usage=(50, 5)),
         _task(START, "task_complete", "first"),
         _task(START, "task_started", "second"),
