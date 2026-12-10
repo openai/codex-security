@@ -45,7 +45,7 @@ export function parentPolicyRefusal(error: unknown): string | undefined {
     code === "bio_policy" ||
     code === "misalignment_policy_violation"
   )
-    return message;
+    return message || code;
   if (code != null && code !== "invalid_prompt" && code !== "other") return;
   if (isPolicyRefusal(message)) return message;
 }
