@@ -128,9 +128,9 @@ test('Missing or mismatched SARIF is omitted without changing the scan or policy
     const input = other && JSON.stringify({...sarif, runs: [run, other]});
     if (input) await writeFile(value.sarifPath, input);
     else await rm(value.sarifPath);
-    const result = await analyze({exitCode: 1});
+    const result = await analyze({exitCode: input ? 1 : 0});
     assert.equal(result.scanStatus, 'completed');
-    assert.equal(result.policyStatus, 'failed');
+    assert.equal(result.policyStatus, input ? 'failed' : 'passed');
     assert.equal(result.reportStatus, 'partial');
     assert.equal(result.sarifUploadReady, false);
     assert.equal(result.paths.sarifPath, '');
