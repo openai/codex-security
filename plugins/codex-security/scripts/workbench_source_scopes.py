@@ -18,6 +18,7 @@ from unicodedata import normalize
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from workbench_target import (
     clean_worktree_content_digest,
+    git_changed_paths,
     git_command,
     git_worktree_context,
 )
@@ -248,7 +249,7 @@ def capture_source_scopes(
     target_identity: tuple[str, str | None, int | str, int | str],
     paths: list[str],
     *,
-    diff_target_kind: str | None = None,
+    diff_target: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Bind requested paths to the local Git objects that may supply excerpts later.
 
@@ -258,9 +259,19 @@ def capture_source_scopes(
     """
     revision, snapshot = target_identity[:2]
     result: dict[str, Any] = {"version": 1, "revision": revision, "scopes": []}
-    # HEAD cannot represent the uncommitted bytes reviewed by a working-tree scan.
-    if diff_target_kind == "working_tree":
-        return result
+    if diff_target is not None:
+        # Freeze the inventory before review. Recovery must not use a later checkout.
+        local = diff_target["kind"] == "working_tree"
+        changes = git_changed_paths(
+            target,
+            diff_target["baseRevision"],
+            diff_target["headRevision"],
+            "local-patch" if local else "revisions",
+        )
+        result["diffPaths"] = [path.relative_to(target).as_posix() for path, _ in changes]
+        if local:
+            # HEAD cannot represent the uncommitted bytes reviewed by a working-tree scan.
+            return result
     if revision == "unversioned" or (
         snapshot is not None and snapshot != clean_worktree_content_digest()
     ):

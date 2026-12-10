@@ -733,7 +733,7 @@ def preserve_scan_results_locked(
             completion_binding=binding,
             recover_unsealed=True,
             draft_documents=documents,
-            finding_scope=db.requested_finding_scope(scan) if scan["mode"] == "deep" else None,
+            finding_scope=db.requested_finding_scope(scan),
         )
 
     def selection_values(encoded_sources: str, heads: dict[str, Any]) -> tuple[str, str, str]:
@@ -760,7 +760,7 @@ def preserve_scan_results_locked(
             warnings,
             stopped=True,
             scan_mode=scan["mode"],
-            finding_scope=db.requested_finding_scope(scan) if scan["mode"] == "deep" else None,
+            finding_scope=db.requested_finding_scope(scan),
             reason=(
                 f"Scan {outcome}; saved findings and pending review were preserved. "
                 f"{scan['failure_message'] or ''}"

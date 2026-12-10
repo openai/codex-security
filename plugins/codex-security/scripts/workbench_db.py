@@ -352,6 +352,10 @@ def requested_scan_file_paths(scan: sqlite3.Row) -> list[str]:
 
 def requested_finding_scope(scan: sqlite3.Row) -> list[tuple[str, bool]]:
     """Return requested paths paired with whether the stored recipe identified each one as a file."""
+    if scan["mode"] == "diff" and scan["source_scopes_json"]:
+        saved = json.loads(scan["source_scopes_json"])
+        if "diffPaths" in saved:
+            return [(name, True) for name in saved["diffPaths"]]
     files = {PurePosixPath(path) for path in requested_scan_file_paths(scan)}
     return [(path, PurePosixPath(path) in files) for path in requested_scan_paths(scan)]
 
@@ -784,7 +788,7 @@ def start_scan(connection: sqlite3.Connection, args: argparse.Namespace) -> dict
             target,
             target_identity,
             [scope],
-            diff_target_kind=diff_target["kind"] if diff_target is not None else None,
+            diff_target=diff_target,
         )
         target_root = scan_target_root(args.scan_root, target)
         require_working_tree_unchanged(target, diff_target)
@@ -895,7 +899,7 @@ def _start_prompt_driven_scan(
         target,
         target_identity,
         [scope],
-        diff_target_kind=diff_target["kind"] if diff_target is not None else None,
+        diff_target=diff_target,
     )
     target_root = scan_target_root(args.scan_root, target)
 
@@ -1349,7 +1353,7 @@ def complete_scan_locked(
                 recover_unsealed=scan["mode"] != "deep",
                 allow_missing_writeups=True,
                 draft_documents=draft_documents,
-                finding_scope=requested_finding_scope(scan) if scan["mode"] == "deep" else None,
+                finding_scope=requested_finding_scope(scan),
             )
         warnings.extend(warning for warning in prepared.warnings if warning not in warnings)
         add_warning()
@@ -1621,7 +1625,7 @@ def register_cli_scan(
         repository,
         target_identity,
         paths or ["."],
-        diff_target_kind=diff_target["kind"] if diff_target is not None else None,
+        diff_target=diff_target,
     )
     require_working_tree_unchanged(repository, diff_target)
     parent_scan_id = (

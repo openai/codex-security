@@ -3209,9 +3209,8 @@ def _prepare_scan_finalization(
             in_scope = finding_within_scope(finding, finding_scope, requested_exclusions)
             (scoped_findings if in_scope else excluded_findings).append(finding)
         if was_sealed and len(scoped_findings) != len(findings["findings"]):
-            label = "Deep scan" if finding_scope is not None else "scan"
             raise ContractError(
-                f"The sealed {label} contains findings outside its requested scope; "
+                "The sealed scan contains findings outside its requested scope; "
                 "start a new scan to produce scoped results."
             )
         if not was_sealed:
