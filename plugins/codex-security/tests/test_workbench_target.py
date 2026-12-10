@@ -51,6 +51,12 @@ def test_local_diff_expands_untracked_repositories(tmp_path: Path) -> None:
     changed = workbench_target.git_changed_paths(target, "HEAD", "HEAD", "local-patch")
     assert changed == sorted(expected)
 
+    diff = workbench_db.require_diff_target(target, "working_tree", None, None, None)
+    identity = workbench_db.scan_target_identity(target, diff)
+    saved = workbench_db.capture_source_scopes(target, identity, ["."], diff_target=diff)
+    assert sorted(saved["diffPaths"]) == ["nested/README.md", "nested/new.py"]
+    assert saved["scopes"] == []
+
 
 @pytest.mark.cross_platform
 @pytest.mark.parametrize(
