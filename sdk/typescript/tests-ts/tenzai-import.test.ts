@@ -114,6 +114,18 @@ test("Tenzai verifies the declared checkout even for empty reports and normalize
   const wrongId = structuredClone(preview);
   wrongId.findings[0]!.source_finding_id = "different-id";
   await expect(fixture.prepareNormalized(wrongId)).rejects.toThrow(/identity/u);
+  const wrongTest = structuredClone(preview);
+  wrongTest.findings[0]!.evidence.source_scan_id = "another-test";
+  await expect(fixture.prepareNormalized(wrongTest)).rejects.toThrow(
+    "Test and application",
+  );
+  await expect(
+    prepareNormalizedLocalImport(
+      preview,
+      { ...source, provider: "custom", repository: fixture.repository },
+      { environment: fixture.environment },
+    ),
+  ).rejects.toThrow(/tenzai provider/u);
   for (const field of ["testId", "appId"]) {
     const other = structuredClone(preview);
     other.report![field] = "foreign";

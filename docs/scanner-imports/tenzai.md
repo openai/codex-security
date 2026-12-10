@@ -64,3 +64,6 @@ source prefixes. They remain in the native evidence; the reader does not strip
 prefixes or claim checkout-relative locations or a single code revision.
 It also does not label runtime findings as SAST. Tenzai status and evidence do
 not set a Codex verdict: new local assessments start as `not_assessed`.
+
+When replaying normalized evidence through the SDK, keep the `tenzai` provider.
+If set, `evidence.source_scan_id` must match the native finding’s `testId`.

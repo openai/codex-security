@@ -236,6 +236,17 @@ function requireIdentity(
     throw new CodexSecurityError(`${field} must contain valid Unicode.`);
 }
 
+function checkLocalProvider(current: ExternalFindings, selected: string) {
+  const formats = new Set([current.report?.["format"]]);
+  for (const finding of current.findings)
+    formats.add(finding.evidence?.source_data?.["format"]);
+  for (const { provider, name, format } of localOnlyReaders)
+    if (selected !== provider && formats.has(format))
+      throw new CodexSecurityError(
+        `Retained ${name} evidence requires the ${provider} provider.`,
+      );
+}
+
 function validateFindingIds(current: ExternalFindings) {
   const identities = new Set<string>();
   for (const finding of current.findings) {
@@ -832,6 +843,7 @@ export async function prepareNormalizedLocalImport(
   requireIdentity(settings.provider, "Provider");
   requireIdentity(settings.sourceKey, "Source key");
   const current = snapshotNormalizedFindings(input, checkStoredNumber);
+  checkLocalProvider(current, settings.provider);
   validateFindingIds(current);
   if (current.report !== undefined && !isRecord(current.report))
     throw new CodexSecurityError("Report metadata must be an object.");
@@ -956,14 +968,7 @@ export async function prepareLocalImport(
     "local",
     options.provider,
   );
-  const formats = new Set([current.report?.["format"]]);
-  for (const finding of current.findings)
-    formats.add(finding.evidence?.source_data?.["format"]);
-  for (const { provider, name, format } of localOnlyReaders)
-    if (options.provider !== provider && formats.has(format))
-      throw new CodexSecurityError(
-        `Retained ${name} evidence requires the ${provider} provider.`,
-      );
+  checkLocalProvider(current, options.provider);
   checkTrivyReportProvider(options.provider, current.report);
   let dependabotSource: string | undefined;
   validateFindingIds(current);
