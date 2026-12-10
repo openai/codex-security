@@ -970,6 +970,7 @@ def _read_rollout_usage(
     warnings = result.warnings
     previous = _empty_token_usage()
     native_baseline = previous.copy()
+    last_thread_usage = None
     previous_cache_writes_reported = True
     prefix_unclassified = 0
     prefix_missing_cache: set[str] = set()
@@ -1100,6 +1101,7 @@ def _read_rollout_usage(
                         "cacheWriteInputTokensReported", True
                     )
                 native_baseline = previous.copy()
+                last_thread_usage = None
                 ambiguous_legacy_cache = False
                 legacy_usage = _empty_token_usage()
                 response_usage = None
@@ -1185,6 +1187,7 @@ def _read_rollout_usage(
                 if response_id in response_ids:
                     continue
                 response_ids.add(response_id)
+                last_thread_usage = _usage_counts(payload.get("thread_token_usage"))
                 _add_token_usage(native_baseline, usage)
                 _add_token_usage(observed_response_usage, usage)
                 turn_usage = _usage_counts(payload.get("turn_token_usage"))
@@ -1209,9 +1212,8 @@ def _read_rollout_usage(
                     and (open_turns - {current_turn_id} or failed_turns)
                 ):
                     # Matching thread totals account for turns left open or failed before resume.
-                    cumulative = _usage_counts(payload.get("thread_token_usage"))
-                    if cumulative is not None and all(
-                        cumulative[key] == total[key] + response_usage[key]
+                    if last_thread_usage is not None and all(
+                        last_thread_usage[key] == total[key] + response_usage[key]
                         for key in TOKEN_FIELDS.values()
                     ):
                         open_turns.intersection_update({current_turn_id})
@@ -1236,12 +1238,16 @@ def _read_rollout_usage(
                 continue
             reset = snapshot["totalTokens"] < previous["totalTokens"]
             if reset:
-                # Only receipts from the new counter period belong in the baseline.
-                native_baseline = (
-                    snapshot.copy()
-                    if native_baseline["totalTokens"] > previous["totalTokens"]
-                    else _empty_token_usage()
-                )
+                # An unmatched receipt may predate the reset. Only seed the new
+                # baseline if the reset's own receipt has already arrived.
+                if last_thread_usage is not None:
+                    received = all(
+                        last_thread_usage[key] == snapshot[key]
+                        for key in ("inputTokens", "outputTokens")
+                    )
+                else:
+                    received = native_baseline["totalTokens"] > previous["totalTokens"]
+                native_baseline = snapshot.copy() if received else _empty_token_usage()
                 prefix_unclassified = 0
             missing_cache = _missing_cache_fields(payload)
             cache_writes_reported = "cacheWriteInputTokens" not in missing_cache

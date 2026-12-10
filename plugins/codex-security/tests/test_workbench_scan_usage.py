@@ -652,11 +652,22 @@ def test_reset_excludes_the_snapshot_before_scan_start(measure, snapshot_first):
 @pytest.mark.parametrize("snapshot_first", [False, True])
 @pytest.mark.parametrize("next_input", [40, 100])
 @pytest.mark.parametrize("explicit_zero", [False, True])
+@pytest.mark.parametrize("missing_snapshot", [False, True])
 def test_snapshot_reset_during_native_turn_starts_a_new_baseline(
-    measure, snapshot_first, next_input, explicit_zero
+    measure, snapshot_first, next_input, explicit_zero, missing_snapshot
 ):
+    before_reset = 80 if missing_snapshot else 60
+    intermediate = _response_event(
+        START, "scan-parent", "r2", 20, 2, turn_id="first", turn_usage=(80, 8)
+    )
     receipt = _response_event(
-        START, "scan-parent", "r2", 30, 3, turn_id="first", turn_usage=(90, 9)
+        START,
+        "scan-parent",
+        "r3",
+        30,
+        3,
+        turn_id="first",
+        turn_usage=(before_reset + 30, before_reset // 10 + 3),
     )
     receipt["payload"]["thread_token_usage"] = _tokens(30, 3)
     reset = _token_event(START, 30, 3)
@@ -664,6 +675,7 @@ def test_snapshot_reset_during_native_turn_starts_a_new_baseline(
         _task(START, "task_started", "first"),
         _response_event(START, "scan-parent", "r1", 60, 6, turn_id="first"),
         _token_event(START, 60, 6),
+        *([intermediate] if missing_snapshot else []),
         *([_token_event(START, 0)] if explicit_zero else []),
         *([reset, receipt] if snapshot_first else [receipt, reset]),
         _task(START, "task_complete", "first"),
@@ -671,7 +683,8 @@ def test_snapshot_reset_during_native_turn_starts_a_new_baseline(
         _token_event(START, next_input, next_input // 10),
         _task(START, "task_complete", "second"),
     )
-    assert usage.tokens == _counts(60 + next_input, 0, 6 + next_input // 10)
+    expected = before_reset + next_input
+    assert usage.tokens == _counts(expected, 0, expected // 10)
     assert not usage.warnings
 
 
