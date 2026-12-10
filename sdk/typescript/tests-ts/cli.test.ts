@@ -1,9 +1,13 @@
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { resolving } from "./support/promises.js";
-import { parseJsonLines } from "./support/json.js";
+import { parseJsonLines, readJson, writeJson } from "./support/json.js";
+import { PLUGIN_ROOT } from "./plugin-root.js";
+import { reseal } from "./support/sealed-scan.js";
+import type { FindingsDocument, ScanManifest } from "../src/models.js";
 import { writeFileSync } from "node:fs";
 import {
   chmod,
+  cp,
   link,
   mkdir,
   readFile,
@@ -40,6 +44,7 @@ import {
   ScanCostLimitExceededError,
   ScanInterruptedError,
   ScanResult,
+  loadContract,
   VERSION,
 } from "../src/index.js";
 import { main, parseCodexOverrides, Progress } from "../src/cli.js";
@@ -539,7 +544,7 @@ describe("CLI", () => {
     expect(completions.text()).toContain('export COMPLETE="bash"');
     for (const name of ["codex-security", "cs"]) {
       expect(completions.text()).toMatch(
-        new RegExp(`^complete .+ ${name}$`, "mu"),
+        new RegExp(`^ *complete .+ ${name}$`, "mu"),
       );
     }
   });
@@ -1184,6 +1189,8 @@ CodexSecurity.prototype.run = async (repository, options) => {
       [join(import.meta.dir, "../src/cli.ts"), "--mcp"],
       {
         env: { ...process.env, COMPLETE: "0" },
+        // Closing stdin disconnects the MCP client and cancels active requests.
+        responseLines: 4,
         input: [
           '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"codex-security-test","version":"1.0.0"}}}',
           '{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}',
@@ -1253,14 +1260,17 @@ CodexSecurity.prototype.run = async (repository, options) => {
       handoffStatus: "delivered",
       recipeAvailable: true,
     };
-    const scans = [
-      { ...running, scanId: "failed", progress: { status: "failed" } },
+    const inactive = [
       { ...running, scanId: deepId },
       { ...running, scanId: standardId, mode: "standard" },
       { ...running, scanId: "diff", mode: "diff" },
       { ...running, scanId: "no-recipe", recipeAvailable: false },
       { ...running, scanId: "pending", handoffStatus: "pending" },
       { ...running, scanId: "no-thread", continuationThreadId: "" },
+    ];
+    const scans = [
+      { ...running, scanId: "failed", progress: { status: "failed" } },
+      ...inactive,
       { ...running, scanId: "recent", updatedAt: "2026-07-23T12:00:00.001Z" },
       {
         ...running,
@@ -1278,28 +1288,20 @@ CodexSecurity.prototype.run = async (repository, options) => {
     const stdout = await historyOutput(["list", "/demo/local"], deps);
     expect(stdout).toContain("CODEX SECURITY");
     expect(stdout).toContain("SCAN HISTORY");
-    expect(stdout).toMatch(/recent .*RUNNING/);
-    expect(stdout).toContain("completed");
+    expect(stdout).toMatch(/recent\n.*local.*RUNNING/);
+    expect(stdout).toMatch(/completed\n.*sibling.*COMPLETE/);
     expect(stdout).toContain("local  ·  9 scans  ·  latest: 8 findings");
-    expect(stdout).toMatch(/SCAN +DATE +MODE +FINDINGS +STATUS/);
-    expect(stdout).toMatch(/failed .*FAILED/);
-    for (const id of [
-      deepId,
-      standardId,
-      "diff",
-      "no-recipe",
-      "pending",
-      "no-thread",
-    ])
+    expect(stdout).toMatch(/failed\n.*local.*FAILED/);
+    for (const { scanId } of inactive)
       expect(stdout).toMatch(
-        new RegExp(id + " .*RUNNING\\n +Last activity: " + cutoff),
+        new RegExp(scanId + "\n.*RUNNING\n +Last activity: " + cutoff),
       );
-    expect(stdout.match(/Last activity:/g)).toHaveLength(6);
+    expect(stdout.match(/Last activity:/g)).toHaveLength(inactive.length);
     expect(stdout.match(/codex-security scans resume.*/g)).toEqual([
       `codex-security scans resume ${deepId}`,
       `codex-security scans resume ${standardId}`,
     ]);
-    expect(stdout).not.toMatch(/sibling|internal-id|private\/results|\x1b/);
+    expect(stdout).not.toMatch(/internal-id|private\/results|\x1b/);
   });
 
   test.each([
@@ -3275,6 +3277,8 @@ command="synthetic-auth"`,
     const { stdout, stderr, runCli } = createCliTest(main);
 
     const result = fakeResult(["high"], "complete", sampleUsage());
+    // Older inline reviews did not report a deferred count.
+    delete result.review["deferredCount"];
     result.manifest.scan.id = "12345678-abcd-4567-abcd-1234567890ab";
     result.manifest.scan.completedAt = "2026-01-01T00:06:37Z";
 
@@ -3297,6 +3301,46 @@ command="synthetic-auth"`,
     expect(stderr.text()).not.toContain("codex-security:");
     expect(stderr.text()).not.toContain("Next:");
   });
+
+  test.each([
+    [0, "0 review items"],
+    [1, "1 review item"],
+    [3, "3 review items"],
+  ] as const)(
+    "shows a deferred review count of %i separately from findings",
+    async (count, expected) => {
+      const { stdout, stderr, runCli } = createCliTest(main);
+      await using root = await scopedTemporaryDirectory("cli-review-");
+      const scanDir = join(root.path, "scan");
+      await cp(join(PLUGIN_ROOT, "examples/completed-scan"), scanDir, {
+        recursive: true,
+      });
+      await chmod(scanDir, 0o700);
+      const manifest = await readJson<ScanManifest>(
+        join(scanDir, "scan-manifest.json"),
+      );
+      manifest.scan.review!.deferredCount = count;
+      const findingsPath = join(scanDir, "findings.json");
+      const findings = await readJson<FindingsDocument>(findingsPath);
+      findings.findings = [];
+      await writeJson(findingsPath, findings);
+      await reseal(scanDir, manifest);
+      const loaded = await loadContract(scanDir, { pluginRoot: PLUGIN_ROOT });
+      const result = new ScanResult({
+        ...loaded,
+        scanDir,
+        threadId: "test",
+        turnResult: {},
+      });
+
+      expect(await runCli(["scan", "--json"], dependencies({ result }))).toBe(
+        0,
+      );
+      expect(JSON.parse(stdout.text())).toEqual(result.toJSON());
+      expect(stderr.text()).toContain("FINDINGS  0\n");
+      expect(stderr.text()).toContain(`DEFERRED  ${expected}\n`);
+    },
+  );
 
   test("styles terminal scan summaries and respects color settings", async () => {
     for (const [environment, color] of [
@@ -3808,22 +3852,34 @@ command="synthetic-auth"`,
     expect(stderr.text()).toContain("FINDINGS  0\n");
   });
 
-  test("validates a dry run without starting a scan", async () => {
+  const previews: [ScanPreflight["mode"], string[], boolean][] = [
+    ["standard", [], true],
+    ["standard", ["--mode=standard"], true],
+    ["standard", ["--format=toon"], false],
+    ["deep", ["--mode=deep"], false],
+  ];
+  test.each(previews)("dry run (%s %j)", async (mode, flags, expectNote) => {
     const { stdout, stderr, runCli } = createCliTest(main);
 
     const onRun = mock();
     expect(
       await runCli(
-        ["scan", "repo", "--dry-run"],
+        ["scan", "repo", "--dry-run", ...flags],
         dependencies({
           onRun,
+          preflight: { ...fakePreflight("repo"), mode },
         }),
       ),
     ).toBe(0);
     expect(onRun).not.toHaveBeenCalled();
+    if (expectNote)
+      expect(stdout.text()).toMatch(
+        /checkpointNote: .*first incomplete draft.*usable threat model.*zero validated findings/u,
+      );
+    else expect(stdout.text()).not.toContain("checkpointNote");
     expect(stdout.text()).toContain("dryRun: true");
     expect(stdout.text()).toContain("repository: repo");
-    expect(stdout.text()).toContain("mode: standard");
+    expect(stdout.text()).toContain(`mode: ${mode}`);
     expect(stderr.text()).toContain("Validating scan inputs");
     expect(stderr.text()).toContain("Preflight complete");
     expect(stderr.text()).not.toContain("Running scan");
@@ -3840,6 +3896,7 @@ command="synthetic-auth"`,
     ).toBe(0);
     const plan = JSON.parse(stdout.text());
     expect(plan.maxCostUsd).toBe(5);
+    expect(plan.checkpointNote).toBeUndefined();
     expect(plan.costLimitNote).toContain("short-context API prices");
     expect(plan.costLimitNote).toContain("In-flight requests");
     expect(plan.costLimitNote).toContain("ChatGPT allowance");

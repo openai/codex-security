@@ -17,10 +17,12 @@ import type {
 import type { DependencyAgentRequest } from "./exploitability/cli.js";
 import { investigationSkill } from "./exploitability/instructions.js";
 import {
+  preflightConfigOverrides,
   providerPreflightCommand,
   restoreProviderProfile,
   withCodexPreflightLock,
 } from "./provider-profile.js";
+import { startXaiAdapter } from "./responses-compat-proxy.js";
 import { isNonEmptyString, notify, parseJson } from "./value.js";
 import { compareTimestamps } from "./timestamps.js";
 
@@ -138,6 +140,7 @@ import {
   readCodexHomeConfig,
   withoutOpenAiApiKeys,
 } from "./auth.js";
+import { definedEnvironment } from "./codex-sdk-environment.js";
 import { loadContract, sha256Text } from "./contract.js";
 import type { DeepScanDiagnostic } from "./deep-scan.js";
 import {
@@ -217,6 +220,7 @@ import {
   classifyScanDirectorySeverityInternal,
 } from "./classify-scan-severity.js";
 import {
+  latestCompletedScanId,
   resolveCompletedScan,
   resolveWorkflowScan,
   type SavedScan,
@@ -263,7 +267,7 @@ import {
   type JsonObject,
   type JsonValue,
 } from "./config.js";
-import { formatUsd, type ScanCost } from "./cost.js";
+import { formatUsd, type ScanCost, type ScanUsageMeasurement } from "./cost.js";
 import { batchScanBudget } from "./batch-cost.js";
 import {
   formatScanCost,
@@ -342,7 +346,7 @@ import {
   type PublishScanProgress,
   type PublishScanResult,
 } from "./publish.js";
-import type { ScanResult } from "./result.js";
+import { deferredReviewCount, type ScanResult } from "./result.js";
 import { importScan, type ImportScanOptions } from "./import-scan.js";
 import {
   bundledPluginRoot,
@@ -434,7 +438,7 @@ import { commandGitProtectionRoots } from "./local-git-metadata.js";
 import type { PatchSelection } from "./patch-tui.js";
 import {
   scanPhaseLabel as scanPhase,
-  scanProgressCount,
+  formatScanProgressCount,
   type ScanProgress,
   type ScanWorkerStatus,
 } from "./worker-progress.js";
@@ -580,7 +584,9 @@ const PROJECT_CONFIG_OPTION = optionalValue("--config").describe(
 const VALIDATION_PROMPT_OPTION = optionalValue("--validation-prompt-file");
 const POST_SCAN_PROMPT_OPTION = optionalValue(
   "--post-scan-prompt-file",
-).describe("Run FILE after each scan, including failures.");
+).describe(
+  "Send FILE as model instructions after scanning (best effort). Skips setup failures, cancellation, cost exhaustion, and recognized local Standard policy refusals.",
+);
 const EXPORT_DEFAULT_OUTPUTS = ARTIFACT_EXPORT_FILENAMES;
 const PROVIDER_OPTION = z
   .enum(["openai", "openrouter", "fireworks", "amazon-bedrock"])
@@ -1300,6 +1306,7 @@ interface ScanArguments extends ResolvedScanSettings {
   showCost?: boolean;
   headless?: boolean;
   dryRun: boolean;
+  defaultPreview?: boolean;
   parentScanId?: string;
   expectedPluginVersion?: string;
 }
@@ -1400,6 +1407,7 @@ const scanPreflightOutput = z.looseObject({
   maxTimeMinutes: ScanSettingsSchema.shape.maxTimeMinutes,
   maxCostUsd: ScanSettingsSchema.shape.maxCostUsd,
   costLimitNote: z.string().optional(),
+  timeLimitNote: z.string().optional(),
   knowledgeBasePaths: ScanSettingsSchema.shape.knowledgeBasePaths,
   excludePaths: ScanSettingsSchema.shape.excludePaths,
   scanPromptFile: ScanSettingsSchema.shape.scanPromptFile,
@@ -1894,7 +1902,7 @@ export async function runCodexSkillCommand(
       args,
       output,
       command,
-      processEnvironment,
+      definedEnvironment(processEnvironment),
       input,
     );
     const canceled =
@@ -1937,6 +1945,7 @@ async function runCodexSkillProcess(
 ): Promise<number> {
   let releaseCredentialHome: (() => Promise<void>) | undefined;
   let stackHome: string | undefined;
+  let adapter: Awaited<ReturnType<typeof startXaiAdapter>>;
   try {
     let apiKey: string | undefined;
     let authentication: ScanAuthentication | null = null;
@@ -2139,6 +2148,20 @@ async function runCodexSkillProcess(
       }
       if (output.appServer === undefined && !output.stackTarget)
         await releaseCredentialHome?.();
+      adapter = await startXaiAdapter(resolved.config, selected, provider);
+      if (adapter) {
+        const routed = mergeCodexOverrides(resolved.overrides, adapter.config);
+        const overrides = await preflightConfigOverrides({
+          features: adapter.config.features,
+        });
+        args = [
+          ...args,
+          ...overrides
+            .concat(modelProviderConfigOverride(routed))
+            .flatMap((value) => ["--config", value]),
+        ];
+        selected = { ...selected, ...adapter.environment };
+      }
       processEnvironment = selected;
     }
     const configuredHome =
@@ -2407,8 +2430,12 @@ async function runCodexSkillProcess(
       }
     }
   } finally {
-    await releaseCredentialHome?.();
-    if (stackHome) await rm(stackHome, { recursive: true, force: true });
+    try {
+      await adapter?.close();
+    } finally {
+      await releaseCredentialHome?.();
+      if (stackHome) await rm(stackHome, { recursive: true, force: true });
+    }
   }
 }
 
@@ -2786,11 +2813,11 @@ export async function main(
     withTerminalErrorsHandled(errorOutput, () =>
       runScanImport(options, errorOutput, dependencies),
     );
-  function failCommand(error: unknown, status = 2): never {
+  function failCommand(error: unknown, status = 2, hint = ""): never {
     exitCode = status;
     writeOptionalDiagnostic(
       errorOutput,
-      `codex-security: ${diagnosticLines(error)}\n`,
+      `codex-security: ${diagnosticLines(error)}\n${hint}`,
     );
     throw error;
   }
@@ -2838,6 +2865,7 @@ export async function main(
         repository: dependencies.currentDirectory(),
         preferWorktree: options.preferWorktree,
         status: status === "complete" ? "complete" : undefined,
+        sort: status === "any" ? "started_desc" : undefined,
         limit: String(count),
       }),
       (value) => {
@@ -2871,6 +2899,8 @@ export async function main(
     );
     return (result["scans"] as WorktreeScan[])[0];
   };
+  const historySelectionHint =
+    "Without an ID, show selects the latest completed scan and logs selects the most recently started scan of any status. Pass the same ID to inspect one run.";
   const resolveHistoryId = async (id: string, status: "complete" | "any") =>
     id === "latest"
       ? (await latestScans(1, status, { preferWorktree: true }))?.[0]?.scanId
@@ -2934,12 +2964,13 @@ export async function main(
           workbenchArgs("compare-scans", {
             beforeScanId: beforeId,
             afterScanId: afterId,
-            includeMatchingInputs: true,
+            includeMatchingInputs: selection.force ? true : "if-missing",
           }),
           undefined,
           options.signal,
         );
       if (matchingCached && !selection.force) return comparison;
+      const { saveIfMissing, expectedReverseHash } = comparison;
       const input = matchingInputs as JsonObject & ScanComparisonInput;
       const matching = await dependencies.matchFindings(input, options);
       options.signal?.throwIfAborted();
@@ -2948,6 +2979,11 @@ export async function main(
           beforeScanId: beforeId,
           afterScanId: afterId,
           matchesJsonStdin: true,
+          saveIfMissing: saveIfMissing === true && !selection.force,
+          expectedReverseHash:
+            !selection.force && typeof expectedReverseHash === "string"
+              ? expectedReverseHash
+              : undefined,
         }),
         JSON.stringify(matching),
         options.signal,
@@ -3218,7 +3254,7 @@ export async function main(
     })
     .command("show", {
       description: "Show the results and saved configuration for a scan.",
-      hint: "Without an ID, show selects the latest completed scan; logs selects the latest scan of any status. Pass the same ID to inspect one run.",
+      hint: historySelectionHint,
       args: z.object({
         scanId: optionalArgument.describe(
           "Scan ID, unique prefix, or latest (default: latest completed).",
@@ -3276,7 +3312,7 @@ export async function main(
     })
     .command("logs", {
       description: "Show saved activity for a scan and its workers.",
-      hint: "Without an ID, logs selects the latest scan, including failed and active runs; show selects the latest completed scan. Pass the same ID to inspect one run.",
+      hint: historySelectionHint,
       args: z.object({
         scanId: optionalArgument.describe(
           "Scan ID, unique prefix, or latest (default: latest, any status).",
@@ -3301,7 +3337,7 @@ export async function main(
               scan,
               format,
               requestedId === "latest"
-                ? "latest scan, including failed and active runs"
+                ? "most recently started scan, including failed and active runs"
                 : undefined,
             );
             const logs = await readSavedScanLogs(
@@ -3699,6 +3735,7 @@ export async function main(
       return await withTerminalErrorsHandled(errorOutput, async () => {
         const controller = new AbortController();
         let cloudRequestStarted = false;
+        let singleCloudScanId: string | undefined;
         const cloudFetch = (
           url: string,
           options: RequestInit,
@@ -3884,17 +3921,13 @@ export async function main(
               ),
             ),
           );
-          const selectedScans: { scanDir: string; scanId?: string }[] =
+          let selectedScans: { scanDir: string; scanId?: string }[] =
             directories.map((scanDir) => ({ scanDir }));
           for (const requestedId of new Set(options.scan)) {
             controller.signal.throwIfAborted();
-            const scan = await resolveCompletedScan(
-              requestedId,
-              scanDependencies,
+            selectedScans.push(
+              await resolveCompletedScan(requestedId, scanDependencies),
             );
-            if (!selectedScans.some(({ scanId }) => scanId === scan.scanId)) {
-              selectedScans.push(scan);
-            }
           }
           if (options.workflowId !== undefined && selectedScans.length === 0) {
             selectedScans.push(
@@ -4081,24 +4114,22 @@ export async function main(
           }
 
           if (options.to === "cloud") {
-            const seenDirectories = new Set<string>();
-            for (let index = 0; index < selectedScans.length;) {
-              const selected = selectedScans[index]!;
+            const unique = new Map<string, (typeof selectedScans)[number]>();
+            for (const selected of selectedScans) {
               const canonical = await realpath(selected.scanDir).catch(
                 () => selected.scanDir,
               );
+              // A stale history entry can point at another scan's directory.
+              // Validate each distinct saved ID against the sealed artifacts.
               const identity =
-                process.platform === "win32"
+                selected.scanId ??
+                (process.platform === "win32"
                   ? canonical.toLowerCase()
-                  : canonical;
-              if (seenDirectories.has(identity)) {
-                selectedScans.splice(index, 1);
-                continue;
-              }
-              seenDirectories.add(identity);
-              selected.scanDir = canonical;
-              index++;
+                  : canonical);
+              if (!unique.has(identity))
+                unique.set(identity, { ...selected, scanDir: canonical });
             }
+            selectedScans = [...unique.values()];
             scanDir = selectedScans[0]!.scanDir;
             controller.signal.throwIfAborted();
             if (selectedScans.length > 1) {
@@ -4109,6 +4140,7 @@ export async function main(
                   ({ scanId, scanDir }) => scanId ?? scanDir,
                 ),
               };
+              const attemptedPayloads = new Set<string>();
               // Keep each scan's provenance and acceptance receipt separate. Never
               // retry a failed POST: a lost response may still have been accepted.
               for (const { scanDir: directory, scanId } of selectedScans) {
@@ -4122,6 +4154,7 @@ export async function main(
                   const result = await (
                     dependencies.publishScanToCloud ?? publishScanToCloud
                   )(directory, {
+                    attemptedPayloads,
                     environment: dependencies.environment,
                     dryRun: options.dryRun,
                     signal: controller.signal,
@@ -4147,6 +4180,7 @@ export async function main(
               }
               return cloudBatch;
             }
+            singleCloudScanId = selectedScans[0]?.scanId;
             const result = await (
               dependencies.publishScanToCloud ?? publishScanToCloud
             )(resolveCliPath(currentDirectory, scanDir), {
@@ -4154,9 +4188,9 @@ export async function main(
               dryRun: options.dryRun,
               signal: controller.signal,
               fetch: cloudFetch,
-              ...(selectedScans[0]?.scanId === undefined
+              ...(singleCloudScanId === undefined
                 ? {}
-                : { expectedScanId: selectedScans[0].scanId }),
+                : { expectedScanId: singleCloudScanId }),
             });
             return { ...result };
           }
@@ -4236,6 +4270,14 @@ export async function main(
           }
           return { ...result };
         } catch (error) {
+          // A retry of "latest" could resolve to a different scan.
+          if (singleCloudScanId !== undefined && cloudRequestStarted) {
+            notify(() =>
+              errorOutput.write(
+                `codex-security: Selected scan: ${diagnosticValue(singleCloudScanId)}\n`,
+              ),
+            );
+          }
           if (!finishCancellation(error)) {
             notify(() =>
               errorOutput.write(`codex-security: ${diagnosticValue(error)}\n`),
@@ -5617,9 +5659,7 @@ export async function main(
           validationPromptFile: VALIDATION_PROMPT_OPTION.describe(
             "Replace final validation with model instructions from FILE; standard mode only.",
           ),
-          postScanPromptFile: POST_SCAN_PROMPT_OPTION.describe(
-            "Send FILE as model instructions after scanning (best effort); skips setup failures, cancellation, and cost exhaustion.",
-          ),
+          postScanPromptFile: POST_SCAN_PROMPT_OPTION,
           diff: optionalValue("--diff").describe(
             "Scan committed changes from this ref to --head; requires a clean, nonsparse checkout, including no untracked files.",
           ),
@@ -5801,6 +5841,7 @@ export async function main(
             showCost: options.showCost,
             headless: options.headless,
             dryRun: options.dryRun,
+            defaultPreview: useDefaultOutput(format),
             mock: options.mock,
           });
         } catch (error) {
@@ -6153,7 +6194,7 @@ export async function main(
         { suffix: "--records" },
       ],
       examples: [{ options: { scan: "latest" } }],
-      hint: "Service-backed deduplication can save duplicate groups to the selected findings service. Use --records alone for host-provided reviews over JSON-RPC.",
+      hint: "Set CODEX_SECURITY_EMBEDDINGS_MODEL and CODEX_SECURITY_EMBEDDINGS_DIMENSIONS together. Only text-embedding-3-small and text-embedding-3-large default to OpenAI. Other models require CODEX_SECURITY_EMBEDDINGS_URL. Use CODEX_SECURITY_EMBEDDINGS_API_KEY for a separate token. A URL-only override can forward OPENAI_API_KEY or CODEX_API_KEY. Even with local embeddings, Codex may review findings remotely. Service-backed deduplication can save duplicate groups to the selected findings service. Use --records alone for host-provided reviews over JSON-RPC.",
       destructive: true,
       options: z.object({
         concurrency: positiveInteger
@@ -6420,6 +6461,7 @@ export async function main(
         const controller = new AbortController();
         let dashboard: ScanDashboard | null = null;
         const componentNames = new Map<string, string>();
+        const measuredComponents = new Set<string>();
         const stopDashboard = (): void => {
           try {
             dashboard?.stop();
@@ -6546,6 +6588,14 @@ export async function main(
             onScanEvent:
               dashboard === null
                 ? (event) => {
+                    // Measurements precede legacy totals, which omit incomplete readings.
+                    if (event.type === "measurement")
+                      measuredComponents.add(event.componentId);
+                    else if (
+                      (event.type === "usage" || event.type === "cost") &&
+                      measuredComponents.has(event.componentId)
+                    )
+                      return;
                     const componentName = diagnosticValue(
                       componentNames.get(event.componentId) ??
                         event.componentId,
@@ -6799,10 +6849,7 @@ export async function main(
                     ).options,
                   ]),
                 );
-          if (options.maxTotalCost !== undefined)
-            errorOutput.write(
-              `codex-security: ${formatUsd(options.maxTotalCost)} total limit for this invocation. Model-based finding matching and owner suggestions are skipped.\n`,
-            );
+          let matchingNoticePending = options.maxTotalCost !== undefined;
           const result = await runMultiscan({
             inputPath,
             outputDir,
@@ -6854,6 +6901,7 @@ export async function main(
                       return {
                         alreadyCompleted: true,
                         manifest: contract.manifest,
+                        review: contract.review,
                         findings: contract.findings,
                         cost:
                           (scan["cost"] as unknown as ScanCost | undefined) ??
@@ -6904,16 +6952,19 @@ export async function main(
                       codexOverrides: recipe.codexOverrides,
                     });
                     try {
+                      const budget = batchScanBudget(
+                        prompts.maxTotalCostShareUsd,
+                        recipe,
+                      );
+                      prompts.onResume(budget.maxCostUsd);
                       return await security.run(recipe.repository!, {
                         ...pickScanSettings(recipe),
-                        ...batchScanBudget(
-                          prompts.maxTotalCostShareUsd,
-                          recipe,
-                        ),
+                        ...budget,
                         knowledgeBaseSnapshot: prompts.knowledgeBaseSnapshot,
                         telemetryContext: prompts.telemetryContext,
                         onTelemetry: prompts.onTelemetry,
                         onMeasurement: prompts.onMeasurement,
+                        onWarning: prompts.onWarning,
                         resumeScanId: scan.scanId,
                         outputDir: scanDir,
                         safetyIdentifier: recipe.safetyIdentifier,
@@ -6928,27 +6979,55 @@ export async function main(
                 }
               : {}),
             signal: controller.signal,
+            onBudget: ({ repositories, attempts, shareUsd }) => {
+              if (options.maxTotalCost === undefined) return;
+              errorOutput.write(
+                `codex-security: ${formatUsd(options.maxTotalCost)} total limit for this invocation. Pending repositories: ${repositories}. Budget per attempt: ${formatUsd(shareUsd)} across ${formatItemCount(attempts, "slot")} before per-scan limits and overruns.\n`,
+              );
+            },
             onProgress: ({
               repository,
               status,
               attempt,
               maxCostUsd,
+              deferredCount,
               error,
               warning,
             }) => {
+              if (matchingNoticePending && status === "started") {
+                matchingNoticePending = false;
+                errorOutput.write(
+                  "Model-based finding matching and owner suggestions are skipped for new and resumed scans. Independent bulk checkouts cannot be matched later by scan ID.\n",
+                );
+              }
               const detail = error ?? warning;
+              const deferred = deferredCount
+                ? `, ${formatItemCount(deferredCount, "review item")} deferred`
+                : "";
               const budget =
                 maxCostUsd === undefined
                   ? ""
                   : `, ${formatUsd(maxCostUsd)} per repository attempt`;
               errorOutput.write(
-                `codex-security: ${repository} ${status} (attempt ${attempt}${budget})${detail === undefined ? "" : `: ${diagnosticValue(detail)}`}\n`,
+                `codex-security: ${repository} ${status} (attempt ${attempt}${budget}${deferred})${detail === undefined ? "" : `: ${diagnosticValue(detail)}`}\n`,
               );
             },
           });
+          if (result.deferred)
+            errorOutput.write(
+              `codex-security: The budget ran out before ${result.deferred} pending ${result.deferred === 1 ? "row" : "rows"} could start in this invocation. Use --recover to retry failed or interrupted scans. Run without --recover to include unstarted rows.\n`,
+            );
+          if (result.unstarted)
+            errorOutput.write(
+              `codex-security: Repositories skipped because they never started: ${result.unstarted}. Run again without --recover to include them.\n`,
+            );
           exitCode =
             interruptedExitCode(controller.signal) ??
-            (result.failed > 0 ? 2 : result.policyFailed ? 1 : 0);
+            (result.failed > 0 || result.deferred
+              ? 2
+              : result.policyFailed
+                ? 1
+                : 0);
           return { ...result };
         } catch (error) {
           exitCode =
@@ -7134,16 +7213,17 @@ export async function main(
         { suffix: "--scan ID -c FILE [FINDING_ID...]" },
         { suffix: "--records" },
       ],
-      examples: [{ args: { "findings...": "findings.json" } }],
+      examples: [{ args: { findings: ["findings.json"] } }],
       hint: "With --scan, submit all open findings or pass IDs to narrow the selection. Review full findings locally with codex-security export --scan ID --export-format json --output -. With include_local_validation enabled, Continuum receives the complete validation method and summary, including any secrets. Use --records alone for host-provided reviews over JSON-RPC.",
       output: jsonDocument.optional(),
       description:
         "Assess candidate security findings using source evidence, or submit sealed findings to a validation provider.",
       destructive: false,
       args: z.object({
-        "findings...": z
+        findings: z
           .string()
           .min(1, "A finding must not be empty.")
+          .array()
           .optional()
           .describe(
             "Finding text, a local file path or file URL. Use text:VALUE to pass path-shaped prose. With --scan, pass saved finding identifiers.",
@@ -7349,9 +7429,10 @@ export async function main(
         "Verify existing security fixes without changing the repository.",
       destructive: false,
       args: z.object({
-        "findings...": z
+        findings: z
           .string()
           .min(1, "A finding must not be empty.")
+          .array()
           .optional()
           .describe(
             "Finding text, a local file path or URL, or a saved finding identifier. Use text:VALUE to pass path-shaped prose.",
@@ -7373,7 +7454,7 @@ export async function main(
           description: "Verify fixes for the latest completed scan.",
         },
         {
-          args: { "findings...": "finding.md" },
+          args: { findings: ["finding.md"] },
           description: "Verify a fix described in a file.",
         },
       ],
@@ -7596,9 +7677,10 @@ export async function main(
       description: "Patch one or more security issues.",
       destructive: true,
       args: z.object({
-        "issues...": z
+        issues: z
           .string()
           .min(1, "An issue must not be empty.")
+          .array()
           .optional()
           .describe(
             "Issue text, a local file path or URL, or a saved finding identifier. Use text:VALUE to pass path-shaped prose.",
@@ -7632,7 +7714,7 @@ export async function main(
             "Patch high and critical findings from the latest completed scan.",
         },
         {
-          args: { "issues...": "finding.md" },
+          args: { issues: ["finding.md"] },
           description: "Patch a finding described in a file.",
         },
       ],
@@ -8107,29 +8189,26 @@ export async function main(
       }),
       output: z.object({ path: z.string() }).optional(),
       async run({ args, format }) {
-        let preview: string | undefined;
+        let preview = "";
         try {
           const directory = dependencies.currentDirectory();
           const path = await resolveConfigParent(
             resolveInputPath(args.file ?? "codex-security.yaml", directory),
           );
-          preview = `${PREVIEW_LABEL}: ${projectPreviewCommand(directory, path)}`;
+          preview = `${PREVIEW_LABEL}: ${projectPreviewCommand(directory, path)}\n`;
           await writeFile(path, projectConfigStarter(path, directory), {
             flag: "wx",
             mode: 0o600,
           });
           if (useDefaultOutput(format)) {
             if (output.isTTY)
-              renderedOutput = `Created ${escapeTerminalText(path)}\n${preview}\n`;
-            else errorOutput.write(`${preview}\n`);
+              renderedOutput = `Created ${escapeTerminalText(path)}\n${preview}`;
+            else writeOptionalDiagnostic(errorOutput, preview);
           }
           return { path };
         } catch (error) {
-          exitCode = 2;
-          errorOutput.write(`codex-security: ${diagnosticLines(error)}\n`);
-          if ((error as NodeJS.ErrnoException).code === "EEXIST" && preview)
-            errorOutput.write(`${preview}\n`);
-          throw error;
+          const exists = (error as NodeJS.ErrnoException).code === "EEXIST";
+          failCommand(error, 2, exists ? preview : "");
         }
       },
     })
@@ -8593,6 +8672,8 @@ export async function main(
       }
       index += 1;
     }
+    const variadic =
+      command === "validate" || command === "verify-fix" || command === "patch";
     const beforeDelimiter = positionals.length;
     positionals.push(...literalArgs);
     if (command === "login" && !subcommand && positionals.length)
@@ -8605,14 +8686,14 @@ export async function main(
       for (const [index, key] of Object.keys(selected.args.shape).entries()) {
         const literal = literalArgs[index - beforeDelimiter];
         if (literal !== undefined)
-          shape[key] = selected.args.shape[key].prefault(literal);
+          shape[key] = selected.args.shape[key].prefault(
+            variadic ? literalArgs : literal,
+          );
       }
       selected.args = selected.args.extend(shape);
     }
     if (
-      command !== "validate" &&
-      command !== "verify-fix" &&
-      command !== "patch" &&
+      !variadic &&
       positionals.length >
         (selected && "args" in selected && selected.args
           ? Object.keys(selected.args.shape).length
@@ -8827,10 +8908,8 @@ export async function main(
   if (escapeFrameworkOutput)
     frameworkOutput = escapeTerminalText(frameworkOutput, true);
   const writeUpdateNotice = () => {
-    if (notice === undefined || batchedVerification) return;
-    try {
-      errorOutput.write(formatUpdateNotice(notice));
-    } catch {}
+    if (notice !== undefined && !batchedVerification)
+      writeOptionalDiagnostic(errorOutput, formatUpdateNotice(notice));
   };
   if (deferredVerificationDiagnostic === undefined) writeUpdateNotice();
   if (frameworkExit !== undefined) {
@@ -9746,7 +9825,7 @@ async function saveForRemediation(
 
 async function selectSavedFindings(
   identifiers: readonly string[],
-  requestedScanId: string | undefined,
+  scanId: string | undefined,
   severity: FailureSeverity | undefined,
   dependencies: CliDependencies,
   purpose?: "validation",
@@ -9757,21 +9836,11 @@ async function selectSavedFindings(
     );
   }
 
-  let scanId = requestedScanId;
-  if (scanId === "latest") {
-    const repository = resolve(dependencies.currentDirectory());
-    const history = await dependencies.runWorkbench(
-      workbenchArgs("list-scans", { repository, status: "complete" }),
+  if (scanId === "latest")
+    scanId = await latestCompletedScanId(
+      dependencies,
+      "No saved scan was found for this repository.",
     );
-    const latest = (history["scans"] as { scanId?: string }[] | undefined)?.[0]
-      ?.scanId;
-    if (typeof latest !== "string") {
-      throw new CodexSecurityError(
-        "No saved scan was found for this repository.",
-      );
-    }
-    scanId = latest;
-  }
 
   if (scanId === undefined) {
     const remaining = new Set(identifiers);
@@ -9834,11 +9903,31 @@ async function selectSavedFindings(
   let findings = scan.findings ?? [];
   if (scan.findingsTruncated) {
     findings = [];
+    // Triage can move open findings across offsets. Page the fixed scan
+    // order and apply the same status filter as for an inline result.
     for await (const finding of workbenchFindings(
-      ["list-findings", "--scan-id", scan.scanId, "--status", "open"],
+      ["list-findings", "--scan-id", scan.scanId],
       dependencies,
     )) {
       findings.push(finding);
+    }
+    // Recovery can replace a failed scan between pages. An empty selection
+    // skips the artifact digest check below, so verify the seal before filtering.
+    if (scan.progress?.status === "failed") {
+      const latest = await dependencies.runWorkbench([
+        "get-scan",
+        "--scan-id",
+        scan.scanId,
+      ]);
+      const current = latest["scan"] as typeof scan | undefined;
+      if (
+        current?.scanId !== scan.scanId ||
+        current.sealManifestDigest !== scan.sealManifestDigest
+      ) {
+        throw new CodexSecurityError(
+          "Saved scan results changed while reading findings. Retry the command after recovery finishes.",
+        );
+      }
     }
   }
 
@@ -12229,7 +12318,7 @@ async function executeScan(
   let costUpdateCount = 0;
   let usageUpdateCount = 0;
   let runningUsage: Readonly<ScanTokenUsage> | null = null;
-  let runningCoverage: "complete" | "partial" | "unavailable" | null = null;
+  let latestMeasurement: Readonly<ScanUsageMeasurement> | null = null;
   let usageFreshness: string | null = null;
   let accountLimits: string | null = null;
   let maxCostUsd = arguments_.maxCostUsd;
@@ -12489,6 +12578,7 @@ async function executeScan(
         runningCost !== null
           ? formatScanCostTokens(runningCost)
           : formatTokenUsage(runningUsage);
+      const runningCoverage = latestMeasurement?.coverage;
       const coverageNote = runningCoverage === "partial" ? " (partial)" : "";
       if (tokens !== null) details.push(`Tokens: ${tokens}${coverageNote}`);
       else if (runningCoverage === "unavailable")
@@ -12567,8 +12657,8 @@ async function executeScan(
           usage_coverage: event.measurement?.coverage,
         }),
       onMeasurement: async (measurement) => {
-        const previous = runningCoverage;
-        runningCoverage = measurement.coverage;
+        const previous = latestMeasurement?.coverage ?? null;
+        latestMeasurement = measurement;
         runningUsage = measurement.usage;
         runningCost = measurement.cost;
         diagnostic("usage.observed", {
@@ -12634,6 +12724,8 @@ async function executeScan(
           input_tokens: cost.inputTokens,
           cached_input_tokens: cost.cachedInputTokens,
           cache_write_input_tokens: cost.cacheWriteInputTokens,
+          cache_write_input_tokens_reported:
+            cost.cacheWriteInputTokensReported !== false,
           output_tokens: cost.outputTokens,
           max_cost_usd: maxCostUsd,
         });
@@ -13268,12 +13360,23 @@ async function executeScan(
       data: {
         dryRun: true,
         ...effectivePreflight,
+        ...(arguments_.defaultPreview &&
+          effectivePreflight.mode === "standard" && {
+            checkpointNote:
+              "Standard scans can save the first incomplete draft with a usable threat model and zero validated findings.",
+          }),
         ...(effectivePreflight.maxCostUsd === undefined
           ? {}
           : {
               costLimitNote:
                 "The limit uses reported token usage at short-context API prices. In-flight requests can push the estimate above the limit. Actual charges and ChatGPT allowance depend on your account.",
             }),
+        ...(effectivePreflight.maxTimeMinutes !== undefined && {
+          timeLimitNote:
+            effectivePreflight.mode === "deep"
+              ? "Deep Scan stops discovery at the deadline. Merging completed results and writing the report can continue afterward."
+              : "The Standard scan budget is advisory. Scans may finish early and should stop opening investigations at the deadline. Reporting can continue afterward.",
+        }),
         ...(arguments_.projectConfig === undefined
           ? {}
           : {
@@ -13332,6 +13435,7 @@ async function executeScan(
       dependencies.environment["NO_COLOR"] === undefined &&
       dependencies.environment["TERM"] !== "dumb",
     showCost,
+    latestMeasurement,
     deepScanStop,
   );
   const finishResult = (exitCode: number, error?: string): ScanOutcome => {
@@ -13879,6 +13983,7 @@ function printScanSummary(
   errorOutput: Writable,
   color: boolean,
   showCost: boolean,
+  measurement: Readonly<ScanUsageMeasurement> | null,
   deepScanStop?: DeepScanStop,
 ): void {
   const paint = (value: string, code: number | string): string =>
@@ -13923,6 +14028,7 @@ function printScanSummary(
         : severities.has("medium")
           ? 33
           : 36;
+  const deferred = deferredReviewCount(result.review);
   const threatModelPath = result.threatModelPath;
   errorOutput.write(
     `\n  ${paint("REPORT", "1;36")}    ${paint(errorMessage(result.reportPath), 4)}\n` +
@@ -13931,21 +14037,39 @@ function printScanSummary(
         : `  ${paint("THREAT MODEL", "1;36")}  ${paint(errorMessage(threatModelPath), 4)}\n`) +
       `\n  ${paint("FINDINGS", 1)}  ${paint(`${findingCount}${findingSummary === "" ? "" : ` (${findingSummary})`}`, findingColor)}\n` +
       `  ${paint("SCOPE", 1)}     ${formatCoverageScope({ mode: result.mode, ...result.manifest.scan.scope, explicitExclusions: result.review.excludedPaths.map((pattern) => ({ pattern, reason: "Excluded from review" })) })}\n` +
+      (deferred !== undefined
+        ? `  ${paint("DEFERRED", 1)}  ${formatItemCount(deferred, "review item")}\n`
+        : "") +
       (deepScanStop === undefined
         ? ""
         : `  ${paint("STOPPED", 1)}   ${deepScanStop.reason}\n`) +
       `  ${paint("ELAPSED", 1)}   ${duration}\n`,
   );
 
-  const tokenSummary = formatTokenUsage(result.turnResult.usage);
+  // ScanResult only carries complete totals. Keep the last observed subtotal
+  // visible without putting it in the machine-readable totals.
+  const partial =
+    result.turnResult.usage == null &&
+    result.cost === null &&
+    measurement?.coverage === "partial"
+      ? measurement
+      : null;
+  const qualifier = partial ? " (partial, total unknown)" : "";
+  const tokenSummary = formatTokenUsage(
+    partial?.usage ?? result.turnResult.usage,
+    partial ? "subtotal" : "total",
+  );
   if (tokenSummary !== null) {
-    errorOutput.write(`  ${paint("TOKENS", 1)}    ${tokenSummary}\n`);
+    errorOutput.write(
+      `  ${paint("TOKENS", 1)}    ${tokenSummary}${qualifier}\n`,
+    );
   }
   if (showCost) {
+    const cost = partial?.cost ?? result.cost;
     const costSummary =
-      result.cost === null
+      cost === null
         ? "unavailable (model pricing or usage missing)"
-        : formatScanCost(result.cost);
+        : formatScanCost(cost) + qualifier;
     errorOutput.write(`  ${paint("COST", 1)}      ${costSummary}\n`);
   }
   errorOutput.write(
@@ -13963,23 +14087,6 @@ function printScanSummary(
   if (deepScanStop?.nextStep !== undefined) {
     errorOutput.write(`\n  ${deepScanStop.nextStep}\n`);
   }
-}
-
-function formatScanProgressCount(
-  progress: ScanProgress,
-  style: "phase" | "status",
-): string {
-  const { label, completed, total } = scanProgressCount(progress);
-  const totalText = total.toLocaleString("en-US");
-  if (label === "files" && completed === 0) {
-    return style === "phase"
-      ? `${totalText} ${total === 1 ? "file" : "files"} inventoried`
-      : `File inventory: ${totalText}`;
-  }
-  const ratio = `${completed.toLocaleString("en-US")}/${totalText}`;
-  return style === "phase"
-    ? `${ratio} ${label}`
-    : `${label === "reviews" ? "Reviews" : "Files"}: ${ratio}`;
 }
 
 function componentScanEventLine(
@@ -14005,6 +14112,18 @@ function componentScanEventLine(
       ? "consolidating results"
       : "discovery";
     return `codex-security: ${componentName} ${phase} | ${formatDeepScanReviews(event.value)}\n`;
+  }
+  if (event.type === "measurement") {
+    const { usage, cost, coverage } = event.value;
+    const partial = coverage === "partial" ? " (partial)" : "";
+    const tokens = formatTokenUsage(usage);
+    const prefix = `codex-security: ${componentName} | `;
+    return (
+      `${prefix}Tokens: ${tokens === null ? "unavailable" : tokens + partial}\n` +
+      (showCost
+        ? `${prefix}Cost: ${cost === null ? "unavailable" : formatScanCost(cost) + partial}\n`
+        : "")
+    );
   }
   if (event.type === "usage") {
     const tokens = formatTokenUsage(event.value);
