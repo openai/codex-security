@@ -649,14 +649,23 @@ def test_reset_excludes_the_snapshot_before_scan_start(measure, snapshot_first):
     assert not usage.warnings
 
 
-@pytest.mark.parametrize("snapshot_first", [False, True])
-@pytest.mark.parametrize("next_input", [40, 100])
+@pytest.mark.parametrize("snapshot_order", ["before", "after", "missing"])
 @pytest.mark.parametrize("explicit_zero", [False, True])
-@pytest.mark.parametrize("missing_snapshot", [False, True])
+@pytest.mark.parametrize(
+    ("before_reset", "reset_input", "next_input"),
+    [
+        (60, 30, 40),
+        (60, 30, 100),
+        (80, 30, 40),
+        (80, 30, 100),
+        # Only the native thread total drops. The last snapshot was 60.
+        (80, 70, 100),
+    ],
+)
 def test_snapshot_reset_during_native_turn_starts_a_new_baseline(
-    measure, snapshot_first, next_input, explicit_zero, missing_snapshot
+    measure, snapshot_order, explicit_zero, before_reset, reset_input, next_input
 ):
-    before_reset = 80 if missing_snapshot else 60
+    turn_input = before_reset + reset_input
     intermediate = _response_event(
         START, "scan-parent", "r2", 20, 2, turn_id="first", turn_usage=(80, 8)
     )
@@ -664,20 +673,22 @@ def test_snapshot_reset_during_native_turn_starts_a_new_baseline(
         START,
         "scan-parent",
         "r3",
-        30,
-        3,
+        reset_input,
+        reset_input // 10,
         turn_id="first",
-        turn_usage=(before_reset + 30, before_reset // 10 + 3),
+        turn_usage=(turn_input, turn_input // 10),
     )
-    receipt["payload"]["thread_token_usage"] = _tokens(30, 3)
-    reset = _token_event(START, 30, 3)
+    receipt["payload"]["thread_token_usage"] = _tokens(reset_input, reset_input // 10)
+    reset = _token_event(START, reset_input, reset_input // 10)
     usage = measure(
         _task(START, "task_started", "first"),
         _response_event(START, "scan-parent", "r1", 60, 6, turn_id="first"),
         _token_event(START, 60, 6),
-        *([intermediate] if missing_snapshot else []),
+        *([intermediate] if before_reset == 80 else []),
         *([_token_event(START, 0)] if explicit_zero else []),
-        *([reset, receipt] if snapshot_first else [receipt, reset]),
+        *([reset] if snapshot_order == "before" else []),
+        receipt,
+        *([reset] if snapshot_order == "after" else []),
         _task(START, "task_complete", "first"),
         _task(START, "task_started", "second"),
         _token_event(START, next_input, next_input // 10),

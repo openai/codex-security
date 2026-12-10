@@ -1187,8 +1187,23 @@ def _read_rollout_usage(
                 if response_id in response_ids:
                     continue
                 response_ids.add(response_id)
-                last_thread_usage = _usage_counts(payload.get("thread_token_usage"))
-                _add_token_usage(native_baseline, usage)
+                thread_usage = _usage_counts(payload.get("thread_token_usage"))
+                if (
+                    last_thread_usage is not None
+                    and thread_usage is not None
+                    and thread_usage["totalTokens"] < last_thread_usage["totalTokens"]
+                ):
+                    # A missing snapshot can hide a reset. Rebase the counters for
+                    # later comparisons while billing every unique response below.
+                    previous = thread_usage
+                    previous_cache_writes_reported = previous.get(
+                        "cacheWriteInputTokensReported", True
+                    )
+                    prefix_unclassified = 0
+                    native_baseline = thread_usage.copy()
+                else:
+                    _add_token_usage(native_baseline, usage)
+                last_thread_usage = thread_usage
                 _add_token_usage(observed_response_usage, usage)
                 turn_usage = _usage_counts(payload.get("turn_token_usage"))
                 if isinstance(receipt_turn_id, str):
