@@ -13,7 +13,9 @@ codex-security info --json
 ```
 
 `--help` lists commands by task; `<command> --help` lists its options.
-`info --json` reports package, plugin, runtime, and model details.
+`info --json` reports package, plugin, runtime, and model details. Record the
+[package and plugin versions](sdk.md#package-and-plugin-versions) together when
+comparing scans across installations.
 `scans` and `findings` default to their `list` subcommands. Global output options
 can appear around a subcommand, for example `cs scans --json show`. Use `--`
 after the command to pass the remaining words as literal positional arguments,
@@ -191,6 +193,8 @@ reports that error, sign out and sign back in there.
 
 Use `codex-security login status --json` in automation. Its stdout reports `authenticated`, the effective authentication `method`, and the environment variable name when an API key takes precedence. When an API key takes precedence, stderr names the variable that configures it. This offline status check also labels the separate stored sign-in diagnostic. The command keeps the exit status of the human-readable status check.
 
+`login status` checks the default credentials in the current CLI environment. To inspect the authentication method planned for a specific scan, run `codex-security scan --dry-run --json` with the same target, provider, authentication options, and project configuration.
+
 For other refresh errors, check `codex-security login status`. Retry if the
 sign-in recently changed. Otherwise run `codex-security logout`, then
 `codex-security login`.
@@ -275,8 +279,10 @@ an API default of Blue. Supply a local `model_catalog_json` or choose a program
 explicitly to avoid that fallback.
 
 For `scan` and `scan-components`, pass `--cyber-access-program` with `standard`,
-`daybreak_blue`, or `daybreak_red`. CLI and SDK choices override
-`scan.cyber_access_program` in project files, including for bulk scans.
+`daybreak_blue`, or `daybreak_red`. An explicit CLI or SDK choice overrides
+`scan.cyber_access_program` in the project file. For `bulk-scan`, set
+`scan.cyber_access_program` in the project file. The bulk command does
+not accept `--cyber-access-program`.
 An explicit program overrides the native `daybreak` toggle. Custom launchers
 keep their native defaults, which can include Red.
 
@@ -698,7 +704,7 @@ Human-readable output quotes ambiguous paths, while JSON retains their original 
 
 A dry run reports `stateDirectory`, the root for saved scan state. It checks the
 storage location without creating a scan directory. Deep dry runs report on
-stderr that the [worker sandbox](../../../docs/project-configuration.md#deep-scan-sandbox-qualification)
+stderr that the [worker sandbox](https://github.com/openai/codex-security/blob/main/docs/project-configuration.md#deep-scan-sandbox-qualification)
 is untested because no workers start.
 
 Pass boolean scan options as bare flags or use lowercase `=true` or `=false`.
@@ -954,7 +960,7 @@ When Continuum defers an assessment, `scan --validate --format json` reports
 `--fail-on-severity`. Continuum verifies that its only code source matches
 a Git remote of the scanned repository root. Evidence freshness describes its age and
 leaves the deployed revision unverified.
-See [validation providers](../../../docs/validation-providers.md)
+See [validation providers](https://github.com/openai/codex-security/blob/main/docs/validation-providers.md)
 for configuration, permissions and limits.
 
 ### Understand scan scope and follow-up work
@@ -1887,6 +1893,11 @@ can have a positive count. Zero means no items were deferred. Progress on
 stderr shows positive counts. When reusing a completed scan whose receipt
 lacks a count, the CLI checks the validated report for one and leaves the
 receipt unchanged. If neither records a count, the number is unknown.
+
+Keep `manifest.json` and `results.jsonl` together. If only the results remain,
+restore the original manifest before rerunning, or choose a new `--output-dir`.
+Both files must be regular files. Keep the results free of other hard links
+so appends and interrupted-line repairs stay local to the campaign.
 
 Each nonempty committed line in `results.jsonl` must be valid JSON with a string
 task ID from the manifest and a positive safe integer attempt number. For an invalid line,

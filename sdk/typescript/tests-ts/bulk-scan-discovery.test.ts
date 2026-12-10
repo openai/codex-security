@@ -274,20 +274,23 @@ describe("bulk scan repository discovery", () => {
     },
   );
 
-  test("rejects an existing scan without replacing its inventory", async () => {
-    const root = await temporaryDirectory();
-    const output = join(root, "existing-results");
-    const inventory = join(output, "repositories.csv");
-    await mkdir(output);
-    await writeFile(inventory, "do not overwrite\n");
-    const { dependencies, prompt } = wizard(root);
-    prompt.input = async () => "./existing-results";
+  test.each(["repositories.csv", "manifest.json", "results.jsonl"])(
+    "rejects an existing scan containing %s",
+    async (name) => {
+      const root = await temporaryDirectory();
+      const output = join(root, "existing-results");
+      const inventory = join(output, name);
+      await mkdir(output);
+      await writeFile(inventory, "do not overwrite\n");
+      const { dependencies, prompt } = wizard(root);
+      prompt.input = async () => "./existing-results";
 
-    await expect(runBulkScanWizard(dependencies)).rejects.toThrow(
-      "already contains a repository list or scan",
-    );
-    expect(await readFile(inventory, "utf8")).toBe("do not overwrite\n");
-  });
+      await expect(runBulkScanWizard(dependencies)).rejects.toThrow(
+        "already contains a repository list or scan",
+      );
+      expect(await readFile(inventory, "utf8")).toBe("do not overwrite\n");
+    },
+  );
 
   test("requires an interactive terminal and honors cancellation", async () => {
     const root = await temporaryDirectory();

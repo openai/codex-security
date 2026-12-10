@@ -83,18 +83,20 @@ function reconcileDispute(
   )
     siblingOnly = true;
   if (siblingOnly && !update.siblingOnly) return;
-  const scoreConflict =
-    "Continuum has not returned a newer score to resolve the earlier conflict. Retry validation.";
+  const { scoredAt } = tied.freshness;
+  const scoreDelay = scoredAt
+    ? "Continuum has not returned a newer score to resolve the earlier conflict. Retry validation."
+    : "Continuum did not return the pending validation. Retry to refresh its score.";
   if (
     tied.scoringPending &&
     current.validationArtifactId === tied.validationArtifactId
   ) {
-    const scoredAt = tied.freshness.scoredAt!;
+    if (!scoredAt) return;
     if (compareTimestamps(current.freshness.scoredAt ?? "", scoredAt) > 0)
       return;
     if (current.scoringPending) current.freshness.scoredAt = scoredAt;
     else if (current.scoringArtifactId)
-      deferAssessment(update, tied, scoreConflict);
+      deferAssessment(update, tied, scoreDelay);
     return;
   }
 
@@ -118,7 +120,7 @@ function reconcileDispute(
     linkedValidation &&
     linkedValidation === tied.validationArtifactId
   ) {
-    deferAssessment(update, tied, scoreConflict);
+    deferAssessment(update, tied, scoreDelay);
     return;
   }
 
@@ -176,7 +178,7 @@ function reconcileRetry(
   const current = update.record;
   const issue = current?.issueArn;
   if (issue && !current.issueUnlinked) {
-    const dispute = disputes[issue];
+    let dispute = disputes[issue];
     const now = performance.timeOrigin + performance.now();
     const moved =
       update.issueChanged ||
@@ -185,6 +187,16 @@ function reconcileRetry(
     if (moved) {
       poll.changedAt = now;
       delete poll.requestedAt;
+    } else if (
+      !dispute &&
+      prior?.issueArn === issue &&
+      prior.scoringPending &&
+      prior.validationArtifactId &&
+      evidenceTime(prior)
+    ) {
+      // A score timeout leaves a confirmed verdict. A partial listing on
+      // retry cannot replace it with an older, tied, or sibling-only run.
+      dispute = { record: prior, siblingOnly: saved?.siblingOnly };
     }
     // Earlier retries stored the return time on the dispute.
     poll.changedAt ??= dispute?.reconfirmAfter;
@@ -285,6 +297,7 @@ export async function assessPluginFindings(
             (!current.issueArn || prior.issueArn === current.issueArn)))
       ) {
         update.record = { ...prior, unavailable: update.unavailable };
+        update.siblingOnly = saved?.siblingOnly;
         if (prior.scoringPending) update.report = validationSummary([update]);
       } else if (!current?.findingArn) {
         const itemId = String(finding["occurrenceId"]);
