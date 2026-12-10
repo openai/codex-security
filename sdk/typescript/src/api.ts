@@ -283,7 +283,11 @@ import {
   VERSION,
 } from "./version.js";
 import { SCAN_MODES } from "./scan-modes.js";
-import { readSavedScanLifecycle } from "./saved-scan-bootstrap.js";
+import {
+  readSavedScanLifecycle,
+  recoverScanRegistration,
+  type RegisteredScan,
+} from "./saved-scan-bootstrap.js";
 import {
   bundledCodexSdkEnvironment,
   definedEnvironment,
@@ -2330,10 +2334,7 @@ export class CodexSecurity {
     let preparedTargetWarnings: string[] = [];
     let runPostScan: (() => ReturnType<CodexThreadLike["runStreamed"]>) | null =
       null;
-    let activeScan: {
-      id: string;
-      options: WorkbenchCommandOptions;
-    } | null = null;
+    let activeScan: RegisteredScan | null = null;
     let stopHeadDriftMonitor: (() => void) | undefined;
     const prepareArtifactRestorer =
       this.#dependencies.prepareScanArtifactRestorer ??
@@ -2998,6 +2999,7 @@ export class CodexSecurity {
       if (runtime.configPath !== undefined)
         await writeCodexConfig(runtime.configPath, preflightConfig);
       checkOpen();
+      const requestedScanId = randomUUID();
       const registration =
         resumeRegistration !== undefined
           ? resumeRegistration
@@ -3011,6 +3013,7 @@ export class CodexSecurity {
                 parentScanId: options.parentScanId,
               }),
               JSON.stringify({
+                scanId: requestedScanId,
                 recipe,
                 ...(hosted && { hosted }),
                 surface: this.#surface,
@@ -3019,11 +3022,14 @@ export class CodexSecurity {
                 workflowId: options.workflowId,
               }),
             ).catch(async (error: unknown) => {
+              activeScan =
+                recoverScanRegistration(workbenchOptions, requestedScanId) ??
+                null;
               const profile = savedProviderProfile;
-              if (profile !== undefined) {
-                // Registration can commit before cancellation or an output error.
-                // Delete the snapshot only after confirming no saved recipe owns it.
-                savedProviderProfile = undefined;
+              savedProviderProfile = undefined;
+              // A recovered registration owns its snapshot. Fall back to history
+              // only when we could not confirm the submitted ID.
+              if (!activeScan && profile !== undefined) {
                 try {
                   const lookupOptions = {
                     ...workbenchOptions,
@@ -5639,8 +5645,7 @@ export class CodexSecurity {
       join(temporaryRoot, "codex-security-mock-"),
     );
     const workbench = this.#dependencies.runWorkbench ?? runWorkbench;
-    let activeScan:
-      { id: string; options: WorkbenchCommandOptions } | undefined;
+    let activeScan: RegisteredScan | undefined;
     let scanDir = "";
     try {
       const pluginRoot = await resolvePluginPath(
@@ -5710,6 +5715,7 @@ export class CodexSecurity {
         failureMessage: "Could not save the mock scan",
       };
       throwIfAborted(signal, scanDir);
+      const requestedScanId = randomUUID();
       const registration = await workbench(
         workbenchOptions,
         workbenchArgs("register-cli-scan", {
@@ -5720,6 +5726,7 @@ export class CodexSecurity {
           parentScanId: options.parentScanId,
         }),
         JSON.stringify({
+          scanId: requestedScanId,
           recipe: {
             ...scanRecipe({
               repository: local.repository,
@@ -5738,7 +5745,10 @@ export class CodexSecurity {
           userContext: options.scanPrompt,
           workflowId: options.workflowId,
         }),
-      );
+      ).catch((error: unknown) => {
+        activeScan = recoverScanRegistration(workbenchOptions, requestedScanId);
+        throw error;
+      });
       const scanId = registration["scanId"];
       const targetId = registration["targetId"];
       if (
@@ -7202,7 +7212,7 @@ function notifyScanLifecycle(
 
 async function stopRegisteredScan(
   workbench: typeof runWorkbench,
-  activeScan: { id: string; options: WorkbenchCommandOptions },
+  activeScan: RegisteredScan,
   options: ScanOptions,
   canceled: boolean,
   error: unknown,
@@ -7245,8 +7255,7 @@ async function stopRegisteredScan(
 
 function observeSettledScan(
   options: ScanOptions,
-  activeScan:
-    { id: string; options: WorkbenchCommandOptions } | null | undefined,
+  activeScan: RegisteredScan | null | undefined,
 ): void {
   if (!activeScan || !options.onLifecycle) return;
   // An interrupted workbench command can commit before its caller receives the result.
