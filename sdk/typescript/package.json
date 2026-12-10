@@ -50,6 +50,7 @@
     "LICENSE",
     "README.md",
     "docs/cli.md",
+    "docs/lead-scans.md",
     "docs/dependency-exploitability.md",
     "docs/dependency-exploitability/SKILL.md",
     "docs/dependency-repository/SKILL.md",

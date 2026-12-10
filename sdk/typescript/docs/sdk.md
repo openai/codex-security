@@ -214,13 +214,21 @@ is no exclusions. Requested exclusions are recorded in `result.manifest.scan.sco
 The exported `ScanOptions` type describes all options and callbacks. For full
 CLI behavior, see [scan options and output](cli.md#scan-options-and-output).
 
-Use `{ mode: "leads", leadsFile: "./catalog.json" }` to investigate code
-alongside supplied leads, OSV records and versioned dependency sources.
+Use [Leads mode](lead-scans.md#choose-a-workflow) to investigate a specific
+behavior across the application. Inspect the selected input before inference.
+
+```ts
+const options = { mode: "leads" as const, leadsFile: "/path/to/catalog.json" };
+const plan = await security.preflight("/path/to/repository", options);
+console.log(plan.leadsFile, plan.leadCatalog);
+const result = await security.run("/path/to/repository", options);
+```
+
 The exported `LeadCatalog` type describes the
-[catalog format](cli.md#prepare-a-lead-catalog). If you omit `leadsFile`,
-Leads checks for [a local OSV database](cli.md#match-dependency-advisories)
+[JSON format](lead-scans.md#prepare-a-lead-catalog). If you omit `leadsFile`,
+Leads checks for [a local OSV database](lead-scans.md#match-dependency-advisories)
 in the state directory. Without one it uses the checkout alone.
-`preflight()` reports the catalog digest and counts before inference.
+An empty match list cannot establish that dependencies are safe.
 
 Set `ownerSuggestions: true` or run `codex-security scan --owner-suggestions`
 to write `owner-suggestions.json` beside a completed committed Git scan. Project

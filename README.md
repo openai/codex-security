@@ -67,7 +67,18 @@ For a headless machine, see [device or SSH login](sdk/typescript/docs/cli.md#aut
 
 ### Scan options
 
-Choose a scope and scan mode:
+**Start with Standard** (`cs scan .`) for a general review, a first scan
+of an unfamiliar project, or a Git diff.
+
+- Choose experimental [Leads mode](sdk/typescript/docs/lead-scans.md)
+  when a dependency advisory, a library implementation, or a previous
+  finding suggests a specific path to check. Supply a local advisory
+  database or a catalog to match dependency versions.
+- Choose [Deep mode](sdk/typescript/docs/cli.md#configure-deep-scans)
+  for repeated discovery across the same scope.
+
+See the [benchmark results and trade-offs](evals/lead-scan/RESULTS.md)
+and [try a paired example](evals/lead-scan/README.md).
 
 ```bash
 # Scan selected paths.
@@ -78,6 +89,9 @@ cs scan . --exclude-path examples/
 
 # Scan committed changes from a base revision to HEAD.
 cs scan . --diff origin/main
+
+# Check what Leads would use without starting a model scan.
+cs scan . --mode leads --dry-run --json
 
 # Run a deep scan of the repository.
 cs scan . --mode deep
@@ -231,6 +245,7 @@ for examples.
 - [Online documentation](https://learn.chatgpt.com/docs/security/cli)
 - [Agent workflows and recovery](docs/agent-workflows.md)
 - [CLI reference](sdk/typescript/docs/cli.md)
+- [Leads mode](sdk/typescript/docs/lead-scans.md)
 - [Dependency exploitability](sdk/typescript/docs/dependency-exploitability.md)
 - [Imported finding identity and evidence](docs/scanner-imports/schema-guide.md)
 - [Project configuration](docs/project-configuration.md)

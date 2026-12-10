@@ -44,173 +44,6 @@ including file names that begin with a dash.
 - [Use a hosted executor](#hosted-standard-scan) or
   [run bulk scans in containers](#containerized-bulk-scans).
 
-## Experimental lead-driven scans
-
-Use `--mode leads` to investigate possible vulnerabilities in a local
-repository or selected paths. Codex reviews the checkout first. It can
-then trace leads from prior reviews, advisories, and dependency source
-back to callers in scope. A package version match alone is insufficient
-for a finding.
-
-```sh
-cs scan . --mode leads
-cs scan . --mode leads --leads-file ../inputs/catalog.json --dry-run --json
-cs scan . --mode leads --leads-file ../inputs/catalog.json --path src
-```
-
-Leads checks for a local advisory database. Without one or an explicit
-catalog, it uses the checkout, including vendored code. It does not
-download advisories, send a package list to a lookup service, install
-dependencies, or run the target.
-Leads supports the [advisory time budget](#set-investigation-time).
-Diff, hosted, mock, bulk, and component scans and custom validation
-prompts do not support Leads.
-
-### Match dependency advisories
-
-Put one complete [OSV record](https://ossf.github.io/osv-schema/) per
-line in `advisories.jsonl` in the Codex Security state directory.
-The default is `~/.codex/state/plugins/codex-security`. If you set
-`CODEX_HOME`, the directory is `$CODEX_HOME/state/plugins/codex-security`.
-`CODEX_SECURITY_STATE_DIR` overrides both. You can also select a
-`.jsonl` file with `--leads-file` or `scan.leads_file`. An explicit
-file takes precedence. Other scan modes ignore the default database.
-
-For example, use `jq` to prepare a file from a local copy of the
-[GitHub Advisory Database](https://github.com/github/advisory-database).
-Refresh it when the published records change.
-
-```sh
-find ../advisory-database/advisories/github-reviewed -name '*.json' \
-  -exec jq -c . {} + > ../advisories.jsonl
-cs scan . --mode leads --leads-file ../advisories.jsonl --dry-run --json
-```
-
-The SDK compares in-scope versions with the advisory's affected releases
-and supported intervals. It keeps High and Critical records by
-`database_specific.severity`. It also keeps unrated records with
-structured affected functions. It does not score CVSS vectors. These
-ratings guide investigation. Finding severity depends on the caller's
-actual exposure and impact.
-
-- Supported inputs include npm lockfiles with a `packages` table,
-  pnpm package keys of the form `name@version`, `uv.lock`, exact pins
-  in `requirements.txt`, `go.mod`, `Cargo.lock`, `gradle.lockfile`
-  and versions or local properties in `pom.xml`.
-- For a path scan, include the manifest in scope. Exclusions also apply
-  to manifests. Git inventories omit ignored, untracked files. A pin
-  may describe a test, optional feature, private build or dependency
-  override. Selection does not resolve the build.
-- Range matching supports SemVer, PyPI and numeric Maven releases
-  (including numbered `-alpha`, `-beta`, `-M` and `-rc` prereleases).
-  For other schemes, an explicit affected version can still match.
-  An unsupported range or missing pin can leave a gap.
-
-In `--dry-run --json`, `leadCatalog.dependencies` counts manifests,
-distinct package versions, unparsed manifests and unresolved comparisons
-between eligible advisory entries and versions. A zero count of leads
-does not establish that the dependencies are safe.
-
-### Prepare a lead catalog
-
-Keep the catalog outside the checkout so the independent review stays
-separate. Use a UTF-8 JSON object with `version: 1` and any combination
-of `leads`, `osv`, and `sources`.
-
-Explicit JSON catalogs accept all ratings by default. Add
-`"matchDependencies": true` to apply the automatic OSV selection.
-This also skips package hints for absent packages and keeps dependency
-source only when a supplied version exactly matches the spelling of
-a pin, including any `v` prefix. Other supplied
-releases of that package remain available for comparison. Hints
-without a package always remain available.
-
-```json
-{
-  "version": 1,
-  "leads": [
-    {
-      "id": "review-17",
-      "origin": "security review",
-      "summary": "Check whether compressed request bodies have a size limit after expansion.",
-      "paths": ["src/import.ts"],
-      "symbols": ["expand"],
-      "package": "npm:example-decoder",
-      "affected": "<2.0.0"
-    }
-  ],
-  "sources": [
-    {
-      "package": "npm:example-decoder",
-      "version": "1.4.0",
-      "path": "src/decode.js",
-      "content": "export function expand(data) { return inflateSync(data) }\n"
-    }
-  ]
-}
-```
-
-- Each lead needs an `id`, `origin`, and `summary`. Omit `package` for
-  application leads. `paths` are relative to the checkout. `symbols` and
-  `affected` are hints to investigate.
-- `osv` accepts [OSV records](https://ossf.github.io/osv-schema/).
-  Withdrawn records and affected entries without a package are skipped.
-  To combine local records, use
-  `jq -s '{version: 1, osv: .}' advisories/*.json > catalog.json`.
-- In `sources`, supply the same `ecosystem:name` as the lead, the exact
-  release version, the relative path in that release, and the full text.
-  The scanner rejects conflicting copies of a file for the same release.
-
-Use the lockfile or a software bill of materials to select releases.
-Verify the source and include relevant wrappers and guards. With `jq`
-you can pair a local OSV record with the corresponding file.
-
-```sh
-jq -n --slurpfile records advisory.json --rawfile code upstream/src/decode.js \
-  '{version: 1, osv: $records, sources: [{
-    package: "npm:example-decoder", version: "1.4.0",
-    path: "src/decode.js", content: $code
-  }]}' > catalog.json
-```
-
-Extract full records from an OSV-Scanner report. An ID alone cannot
-identify the affected package.
-
-```sh
-jq '{version: 1, osv: [.results[].packages[].vulnerabilities[]?]}' \
-  osv-report.json > catalog.json
-```
-
-To search for variants of previous findings, convert a reviewed
-`findings.json` from the same project into leads.
-
-```sh
-jq '{version: 1, leads: [.findings[] | {
-  id: .findingId, origin: "previous review",
-  summary: (.title + ". " + .summary), paths: ([.locations[].path] | unique)
-}]}' findings.json > previous.json
-```
-
-`--dry-run --json` reports the catalog SHA-256 and counts of indexed
-packages, leads, and files under `leadCatalog`. One advisory can yield
-a lead for each affected package.
-
-The SDK gives Codex read-only access to a temporary index. Codex can
-search for callers by symbol and compare copies of the same file across
-releases. Indirect calls and missing source files can limit those checks.
-Catalog entries cannot expand the scan scope or authorize access to a
-path or URL. Text Codex reads can enter model context and appear in the
-report. Verify any IDs and origins in `provenance.suppliedLeads` against
-the original records.
-
-The sealed manifest records the mode and optional digest in
-`scan.discovery`. `cs scans show` also shows the local catalog path.
-Keep the original file to [resume](#resuming-an-interrupted-scan).
-A rerun reads the file again and warns if its contents changed.
-
-See the [SDK options](sdk.md#scan-options-and-output) and
-[project settings](../../../docs/project-configuration.md#settings).
-
 ## Experimental dependency investigations
 
 Use `cs exploitability check` to investigate whether a CVE or suspected vulnerability applies to a dependency used by your checkout. Enable the experimental command with `CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1`.
@@ -877,8 +710,10 @@ codex-security scan . --output-dir /path/outside/repository/results --dry-run
 
 Standard mode runs discovery and validation for the selected scope. Once it
 has a usable threat model, it can save a first draft before validating any
-findings. Deep mode uses repeated discovery workers, then combines and
-validates their findings. Deep scans support repository and path targets.
+findings. [Leads mode](#experimental-lead-driven-scans) adds focused questions
+from the code and optional local evidence. Deep mode uses repeated discovery
+workers, then combines and validates their findings. Leads and Deep scans
+support repository and path targets.
 
 `--path` selects files or directories. A finding must have at least one location
 in the selected scope. For a diff, include a location in a changed file, even
@@ -1512,6 +1347,27 @@ Each launched scan or rerun gets its own allowance after setup, and reconnects
 do not reset it. [Resumed Standard and Leads scans](#resuming-an-interrupted-scan) keep the original deadline. For batch and
 component scans, the project setting applies separately to each scan attempt,
 not to planning, result matching, or the total campaign.
+
+### Experimental lead-driven scans
+
+Use Leads for a local repository or selected paths when you have a
+specific behavior to trace, such as a library defect or a pattern from
+a previous finding. Start with Standard for general discovery or a diff.
+
+```sh
+cs scan . --mode leads --dry-run --json
+cs scan . --mode leads --leads-file ../catalog.json
+```
+
+The dry run shows whether Leads found advisory data and how many leads
+and source files are available. An explicit file overrides the project
+setting and the default local database. With neither a file nor a
+database, Leads uses code in the checkout alone.
+
+See the [Leads guide](lead-scans.md) to
+[choose a mode](lead-scans.md#choose-a-workflow),
+[set up a local advisory database](lead-scans.md#match-dependency-advisories),
+or [supply previous findings and library source](lead-scans.md#prepare-a-lead-catalog).
 
 ### Configure deep scans
 

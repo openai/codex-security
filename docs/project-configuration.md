@@ -206,7 +206,7 @@ The project catalog is read only when the effective mode is `leads`.
 An explicit `--leads-file` takes precedence and requires Leads mode.
 If neither option is set, Leads looks for `advisories.jsonl` in the
 Codex Security state directory.
-See [lead-driven scans](../sdk/typescript/docs/cli.md#experimental-lead-driven-scans)
+See [lead-driven scans](../sdk/typescript/docs/lead-scans.md)
 for the catalog format and supported targets.
 
 Patching, PR creation, publication, post-scan prompt files, and machine-specific
