@@ -1861,6 +1861,39 @@ def test_allowance_recency_compares_instants_across_timestamp_formats(scan_usage
         assert usage["accountRateLimits"] == after["usage"]["accountRateLimits"]
 
 
+@pytest.mark.parametrize("cached", [0, 12])
+def test_receipt_replay_preserves_submicrosecond_corrections(scan_usage, cached):
+    def receipt(timestamp, cached_tokens, price, percent):
+        snapshot = {
+            "limitId": "codex",
+            "primary": {"usedPercent": percent, "windowMinutes": 60, "resetsAt": None},
+            "secondary": None,
+            "observedAt": timestamp,
+        }
+        return {
+            "usage": {
+                "coverage": "complete",
+                "source": "codex_runtime",
+                "threadCount": 1,
+                "observedAt": timestamp,
+                "tokensUpdatedAt": timestamp,
+                "accountRateLimits": [snapshot],
+                **_counts(40, cached_tokens, 5),
+            },
+            "cost": scan_cost(
+                "fixture-model", input_tokens=40, cached=cached_tokens, output_tokens=5, usd=price
+            ),
+        }
+
+    earlier = receipt("2026-01-01T11:00:00.123456001+01:00", 0, 0.01, 10)
+    later = receipt("2026-01-01T10:00:00.123456999Z", cached, 0.009, 20)
+    merge = scan_usage.merge_scan_usage_fields
+    assert merge(earlier, later, earlier) == later
+    # A new observation of the earlier event cannot undo a newer cache breakdown.
+    earlier["usage"]["observedAt"] = "2026-01-01T10:00:01Z"
+    assert merge(later, earlier)["usage"]["cachedInputTokens"] == cached
+
+
 def test_replayed_estimate_keeps_the_price_for_the_corrected_cache_breakdown(scan) -> None:
     def receipt(second: int, cached: int, usd: float) -> str:
         usage = {

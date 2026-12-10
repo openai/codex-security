@@ -21,6 +21,7 @@ from typing import Any, Mapping
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from snapshot_sqlite import readonly_sqlite_uri
 from workbench.storage import archive_source_directory, worker_usage_directory
+from workbench_target_state import _timestamp_ns
 
 TOKEN_FIELDS = {
     "input_tokens": "inputTokens",
@@ -109,7 +110,7 @@ def _retain_rate_limit(limits: dict[str, dict[str, Any]], snapshot: dict[str, An
     if not snapshot or not (snapshot.get("primary") or snapshot.get("secondary")):
         return
     key = snapshot["limitId"]
-    if key not in limits or _timestamp(snapshot["observedAt"]) >= _timestamp(
+    if key not in limits or _timestamp_ns(snapshot["observedAt"]) >= _timestamp_ns(
         limits[key]["observedAt"]
     ):
         limits[key] = snapshot
@@ -126,7 +127,7 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     for observation in observations:
         usage = observation.get("usage")
         if isinstance(observation.get("cost"), dict):
-            observed = _timestamp(usage.get("observedAt")) if isinstance(usage, dict) else None
+            observed = _timestamp_ns(usage.get("observedAt")) if isinstance(usage, dict) else None
             estimates.append((observation["cost"], observed))
         if not isinstance(usage, dict):
             continue
@@ -230,8 +231,8 @@ def _cost_matches_usage(cost: Mapping[str, Any], usage: Mapping[str, Any]) -> bo
 def _merge_usage_coverage(previous: dict[str, Any], observed: dict[str, Any]) -> dict[str, Any]:
     if previous == observed:
         return observed
-    previous_at = _timestamp(previous.get("observedAt"))
-    observed_at = _timestamp(observed.get("observedAt"))
+    previous_at = _timestamp_ns(previous.get("observedAt"))
+    observed_at = _timestamp_ns(observed.get("observedAt"))
     if previous_at is not None and observed_at is not None and previous_at > observed_at:
         previous, observed = observed, previous
     previous_scope = previous.get("coverageScope")
@@ -284,25 +285,26 @@ def _best_usage(readings: list[dict[str, Any]]) -> dict[str, Any]:
     # A fresh read of an old rollout can undo a newer token correction.
     # Eliminate stale events before comparing observation times. Runtime
     # readings without event timestamps still compete by observation time.
-    updates = [_timestamp(item.get("tokensUpdatedAt")) for item in tied]
+    updates = [_timestamp_ns(item.get("tokensUpdatedAt")) for item in tied]
     latest = max((update for update in updates if update is not None), default=None)
     tied = [
         item
         for item, update in zip(tied, updates, strict=True)
         if update is None or update == latest
     ]
-    return max(tied, key=_usage_quality)
+
+    # Persisted receipts can distinguish instants within the same microsecond.
+    def observation_order(reading):
+        observed = _timestamp_ns(reading.get("observedAt"))
+        return observed is not None, observed
+
+    return max(tied, key=observation_order)
 
 
 def _usage_quality(
-    usage: Mapping[str, Any], *, observed_at: datetime | None = None
+    usage: Mapping[str, Any], *, observed_at: datetime | None
 ) -> tuple[int, bool, datetime]:
-    return (
-        *_token_quality(usage),
-        observed_at
-        or _timestamp(usage.get("observedAt"))
-        or datetime.min.replace(tzinfo=timezone.utc),
-    )
+    return (*_token_quality(usage), observed_at or datetime.min.replace(tzinfo=timezone.utc))
 
 
 def collect_scan_usage_safely(
