@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { configuredCodexHome, readCodexHomeConfig } from "./auth.js";
+import { definedEnvironment } from "./codex-sdk-environment.js";
 import { CodexSecurityError } from "./errors.js";
 import {
   codexSecurityCredentialHome,
@@ -82,7 +83,7 @@ export async function sendFeedback(
       ["app-server", "--stdio"],
       {
         cwd: options.workingDirectory,
-        env: { ...environment, CODEX_HOME: codexHome },
+        env: definedEnvironment({ ...environment, CODEX_HOME: codexHome }),
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
         signal: options.signal,
