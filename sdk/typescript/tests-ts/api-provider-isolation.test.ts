@@ -1151,6 +1151,9 @@ test.each([
     expect(JSON.parse(stdout.text()).message).toContain(
       "worker snapshot ready",
     );
+    expect(environment.CODEX_SECURITY_EMBEDDINGS_API_KEY).toBe(
+      "synthetic-embedding-key",
+    );
   },
 );
 
