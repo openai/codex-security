@@ -498,20 +498,24 @@ test("captured uses stay within the selected labels, query window and workload",
   const window = { start: "2026-01-01T00:00:00Z", end: "2026-01-02T00:00:00Z" };
   const labels = { service: "api" };
   const staging = { ...labels, environment: "staging" };
+  const api = { workload: staging.service, environment: staging.environment };
   const query = { selectors: { labels }, window };
   const frames = [{ name: "decode" }, { name: "handler" }];
   const stacks = [
-    { frames, labels: { service: "worker" }, observedAt: window.start },
-    { frames, labels, observedAt: "2026-01-02T00:00:00.000001Z" },
+    {
+      frames,
+      labels: { ...staging, service: "worker" },
+      observedAt: window.start,
+    },
+    { frames, labels: staging, observedAt: "2026-01-02T00:00:00.000001Z" },
     { frames, labels: staging, observedAt: window.end },
-    { frames, observedAt: window.start },
+    { frames, labels: api, observedAt: window.start },
   ];
   await run(["record-observations"], {
     format: "codex-security.stacks/v2",
-    captures: [{ query, stacks }],
+    captures: [{ query, stacks }, { stacks: [{ frames }, { frames, labels }] }],
   });
   const { observations } = await run(["next"]);
-  const api = { workload: staging.service, environment: staging.environment };
   const worker = { ...api, workload: "worker" };
   function submit(i: number, place = api, verdict = "ruled_out") {
     const { id, receiptId } = observations[i];
@@ -533,10 +537,11 @@ test("captured uses stay within the selected labels, query window and workload",
     submit(2, { ...api, environment: "production" }),
   ).rejects.toThrow(/environment/i);
   await expect(submit(3)).rejects.toThrow(/label service/i);
+  await expect(submit(4)).rejects.toThrow(/workload/i);
+  await expect(submit(5)).rejects.toThrow(/environment/i);
   await submit(0, worker, "unknown");
-  await submit(1, api, "unknown");
+  for (const index of [1, 3, 4, 5]) await submit(index, api, "unknown");
   await submit(2);
-  await submit(3, api, "unknown");
   expect(
     (await run(["finalize"])).report.vulnerabilities[0].result.verdict,
   ).toBe("unknown");
