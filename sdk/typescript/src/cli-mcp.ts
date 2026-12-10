@@ -8,8 +8,9 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { homedir } from "node:os";
-import { dirname, extname, join } from "node:path";
+import { dirname, join } from "node:path";
 import { splitCommand } from "./command-words.js";
 import { isRecord } from "./record.js";
 import { isWithin } from "./trusted-executable.js";
@@ -50,10 +51,7 @@ function mcpServerConfig(options: Launcher): McpServerConfig {
   if (arg.length) throw new Error("Use --arg with --exec or --package.");
   if (command === undefined) {
     // The client can start in a different directory from the installer.
-    const cli = join(
-      import.meta.dirname,
-      `cli${extname(import.meta.filename)}`,
-    );
+    const cli = createRequire(import.meta.url).resolve("./cli.js");
     return { command: process.execPath, args: [cli, "--mcp"] };
   }
   const value = command.trim();
