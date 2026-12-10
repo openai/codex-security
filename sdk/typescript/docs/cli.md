@@ -1334,9 +1334,10 @@ findings. Each group keeps its first description, all reported locations, and
 the original observations. Later batches receive the titles and primary
 locations of retained findings so workers can investigate other reachable paths.
 `--stop-after-no-new` counts consecutive
-completed scans that added no findings. `--max-discovery-runs` caps the total
-number started, including failures. `--max-time` stops discovery and returns
-the findings from completed scans.
+completed scans that added no findings. `--max-discovery-runs` includes failed
+runs. On resume, a scan capped at three can start a fourth run to replace
+one interrupted by coordinator shutdown.
+`--max-time` stops discovery and returns the findings from completed scans.
 
 For TypeScript, see the [SDK Deep Scan example](sdk.md#configure-deep-scans).
 
