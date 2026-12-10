@@ -442,7 +442,7 @@ async function runCampaign(
         pending.push(task);
         continue;
       }
-      if (deferredCount === undefined) deferredCount = review["deferredCount"];
+      deferredCount = review["deferredCount"] ?? receipt.deferredCount;
     }
     if (artifactsPresent) {
       if (receipt.status === "completed") {
