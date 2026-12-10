@@ -2795,12 +2795,15 @@ export async function main(
     withTerminalErrorsHandled(errorOutput, () =>
       runScanImport(options, errorOutput, dependencies),
     );
-  function failCommand(error: unknown, status = 2, hint = ""): never {
-    exitCode = status;
+  function writeCommandError(error: unknown, hint = "") {
     writeOptionalDiagnostic(
       errorOutput,
       `codex-security: ${diagnosticLines(error)}\n${hint}`,
     );
+  }
+  function failCommand(error: unknown, status = 2, hint = ""): never {
+    exitCode = status;
+    writeCommandError(error, hint);
     throw error;
   }
   function unsupportedScanFormat(): never {
@@ -8736,7 +8739,7 @@ export async function main(
     code?: string,
     fieldErrors?: unknown[],
   ) => {
-    errorOutput.write(`codex-security: ${diagnosticLines(message)}\n`);
+    writeCommandError(message);
     if (jsonFormat && (envelopeFormat || (scanCommand && !inspection))) {
       const envelope = argumentEnvelope(message, code, fieldErrors);
       const failure = envelopeFormat
@@ -8756,7 +8759,7 @@ export async function main(
             : rendered,
         );
       } catch (error) {
-        errorOutput.write(`codex-security: ${diagnosticValue(error)}\n`);
+        writeCommandError(diagnosticValue(error));
       }
     }
     return 2;
@@ -8959,8 +8962,7 @@ export async function main(
         );
       }
       // Handlers that set an exit code have already reported the execution error.
-      if (exitCode === 0)
-        errorOutput.write(`codex-security: ${diagnosticLines(message)}\n`);
+      if (exitCode === 0) writeCommandError(message);
       if (!structuredFailure) return 2;
       if (exitCode === 0) exitCode = 2;
       // Incur parses its built-in flags before selecting a format.
@@ -9058,7 +9060,7 @@ export async function main(
     await writeCliOutput(output, logOutput ?? response);
     return exitCode;
   } catch (error) {
-    errorOutput.write(`codex-security: ${diagnosticLines(error)}\n`);
+    writeCommandError(error);
     return 2;
   } finally {
     if (deferredVerificationDiagnostic !== undefined) {
