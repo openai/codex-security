@@ -346,6 +346,12 @@ repository and revision first, then give those averages equal weight.
 `changeFraction` is the difference between the two means divided by the
 baseline mean. For example, −0.2 means the candidate cost 20% less.
 
+Compare `baselinePerConfirmedUsd` and `candidatePerConfirmedUsd` with the
+pooled cost per confirmation. For each arm, divide the sum of mean costs
+across revisions by the sum of mean confirmed issue counts by the deadline.
+A revision with no confirmations still contributes its costs. The result is
+null if any cost is unknown or the arm has no timely confirmations.
+
 Each entry in `omissions` shows the number of pairs removed and the change
 after leaving out that revision. Check for a reversal in sign. An unknown
 attempt cost makes that arm's mean unknown in comparisons that include it.
