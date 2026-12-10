@@ -307,6 +307,7 @@
 - verify saved files during coordinator recovery ([#3159](https://github.com/openai/codex-security/pull/3159))
 - use native login status for stored credentials ([#3055](https://github.com/openai/codex-security/pull/3055))
 - honor cancellation during checkout verification and test upload recovery ([#3117](https://github.com/openai/codex-security/pull/3117))
+- require integer attempt for retained coverage ownership ([#2867](https://github.com/openai/codex-security/pull/2867))
 
 </details>
 
