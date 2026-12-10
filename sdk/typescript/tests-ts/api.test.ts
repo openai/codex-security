@@ -775,7 +775,7 @@ describe("CodexSecurity orchestration", () => {
         method: "api_key",
         source: key,
         verified: false,
-      };
+      } as const;
       const preview = await start.client.preflight(f.repository, {
         mode: "deep",
       });
