@@ -116,11 +116,7 @@ test("trace coverage keeps exact manifest paths and identifies changes in scope"
   }
   git(repo, "add", ".");
   git(repo, "-c", "commit.gpgSign=false", "commit", "-qm", "Add manifests");
-  using lookup = spyOn(globalThis, "fetch").mockResolvedValue(
-    Response.json(advisory),
-  );
-  await run(["init", cve, "--repo", repo]);
-  expect(lookup).toHaveBeenCalledTimes(1);
+  await run(["init", ...hypothesis, "--repo", repo]);
   await writeFile(join(repo, "worker", "package.json"), manifest("other"));
   const trace = (file: string) =>
     run(["trace-code"], {
