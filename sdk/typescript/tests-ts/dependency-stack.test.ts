@@ -34,20 +34,21 @@ const condition = "Caller controls the decoder input.";
 
 test("pinned callers resolve only the main Bazel runfiles tree at the selected revision", () => {
   const sourceRevision = "a".repeat(40);
-  const frame = { name: "request", line: 2, sourceRevision };
-  const caller = (location: string, revision = sourceRevision) =>
+  const frame = { name: "request", sourceRevision };
+  const caller = (location: string, line?: number, revision = sourceRevision) =>
     firstPinnedCaller(
-      { frames: [{ name: "decode" }, { ...frame, location }] },
+      { frames: [{ name: "decode" }, { ...frame, location, line }] },
       0,
       revision,
     );
   const main = "/build/app.runfiles/_main/src/app.js";
   const expected = { path: "src/app.js", line: 2 };
-  expect(caller(main)).toEqual(expected);
-  expect(caller("C:" + main.replaceAll("/", "\\"))).toEqual(expected);
-  expect(caller(main, "b".repeat(40))).toBeUndefined();
-  expect(caller("/build/app.runfiles/other/src/app.js")).toBeUndefined();
-  expect(caller("/build/src/app.js")).toBeUndefined();
+  expect(caller(main, 2)).toEqual(expected);
+  expect(caller(main + ":2")).toEqual(expected);
+  expect(caller("C:" + main.replaceAll("/", "\\") + ":2")).toEqual(expected);
+  expect(caller(main, 2, "b".repeat(40))).toBeUndefined();
+  expect(caller("/build/app.runfiles/other/src/app.js:2")).toBeUndefined();
+  expect(caller("/build/src/app.js", 2)).toBeUndefined();
 });
 
 async function sample(root: string, bindSource: boolean) {

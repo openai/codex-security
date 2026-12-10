@@ -314,6 +314,8 @@ test("reviewed trace and service citations keep their revision through publicati
     }),
   ).rejects.toThrow(/trace/u);
   site.path = "app.js";
+  f.use.proof.sink!.callSite.path = "./app.js";
+  f.use.proof.conditions[0]!.citations[0]!.path = "./app.js";
   const evidence = [
     { kind: "source" as const, path: "app.js", startLine: 2, endLine: 2 },
   ];
@@ -343,7 +345,11 @@ test("reviewed trace and service citations keep their revision through publicati
     site: { commit: f.revision },
     argument: "request.body",
   });
-  expect(saved.proof?.sink?.callSite.commit).toBe(f.revision);
+  expect(saved.proof?.sink?.callSite).toMatchObject({
+    path: "app.js",
+    commit: f.revision,
+  });
+  expect(saved.proof?.conditions[0]?.citations[0]?.path).toBe("app.js");
   const expected = { ...evidence[0]!, commit: f.revision };
   expect(saved.services?.[0]?.evidence[0]).toEqual(expected);
   for (const render of [
