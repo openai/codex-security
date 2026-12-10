@@ -13,6 +13,7 @@ import {
   fakePreflight,
   fakeResult,
   installStaleSkill,
+  savedRecipe,
 } from "./cli-fixtures.js";
 import { createCliTest } from "./support/cli-run.js";
 import { throwing } from "./support/errors.js";
@@ -52,6 +53,45 @@ async function scanJson(
 }
 
 describe("scan output schema", () => {
+  test.each(["rerun", "resume"])(
+    "validates transformed scans %s output and errors",
+    async (verb) => {
+      const command = ["scans", verb];
+      const schema = await run([...command, "--schema", "--json"]);
+      const accepts = new Ajv2020({ strict: false }).compile(
+        JSON.parse(schema.stdout).output,
+      );
+      const saved = () => ({
+        ...savedRecipe(),
+        scanDir: join(tmpdir(), "saved-scan"),
+      });
+      const fail = throwing("Synthetic replay failure");
+      for (const [options, status] of [
+        [{ onWorkbench: saved }, 0],
+        [{ onWorkbench: saved, onRun: fail }, 2],
+        [{ onWorkbench: fail }, 2],
+      ] as const) {
+        for (const flags of [
+          [],
+          ["--full-output"],
+          ["--token-count"],
+          ["--token-limit=2"],
+          ["--full-output", "--token-limit=2"],
+        ]) {
+          const { stdout } = await run(
+            [...command, "scan-original", "--json", ...flags],
+            options,
+            status,
+          );
+          expect(
+            accepts(JSON.parse(stdout)),
+            JSON.stringify(accepts.errors),
+          ).toBe(true);
+        }
+      }
+    },
+  );
+
   test("accepts caller options and rejects a nonnumeric cost limit", () => {
     expect(validateOptions({ dryRun: true })).toBe(true);
     expect(validateOptions({ maxCost: "not a number" })).toBe(false);
