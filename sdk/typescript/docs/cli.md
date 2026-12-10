@@ -3348,6 +3348,8 @@ the next page when more tokens are available. `--token-count` returns the
 estimated size instead. A failed full-output JSON or JSONL response always
 retains its error code and message. If the failure carries result data,
 `--token-count` reports its size in `meta.tokenCount`.
+For invalid `scan` arguments, stderr still explains the error in full even
+when you request only a token count or a short excerpt.
 
 `skills add` syncs generated CLI command guidance; it does not install the full
 Codex Security plugin. `mcp add` registers the CLI as an MCP server, exposing

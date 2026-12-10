@@ -78,7 +78,7 @@ import {
   promisify,
   stripVTControlCharacters,
 } from "node:util";
-import { Cli, Formatter, Mcp, z } from "incur";
+import { Cli, Errors, Formatter, Mcp, z } from "incur";
 import {
   cliOutputFormats,
   completeCli,
@@ -8824,6 +8824,29 @@ export async function main(
     if (output === process.stdout) process.exit(exitCode);
     return exitCode;
   }
+  // Incur applies token controls to errors too. Keep the parser diagnostic
+  // before the formatter replaces it with a token count or an excerpt.
+  let scanDiagnostic: string | undefined;
+  if (scanCommand && !inspection && !jsonFormat) {
+    cli.use(async (_, next) => {
+      try {
+        await next();
+      } catch (error) {
+        if (error instanceof Errors.ParseError) scanDiagnostic = error.message;
+        if (error instanceof Errors.ValidationError) {
+          scanDiagnostic = error.fieldErrors
+            .map(({ path, message }) => {
+              const [name] = path.split(".");
+              if (!name) return message;
+              const label = name === "repository" ? name : cliOptionFlag(name);
+              return `${label}: ${message}`;
+            })
+            .join("\n");
+        }
+        throw error;
+      }
+    });
+  }
   const updateController = new AbortController();
   const pendingUpdate =
     errorOutput.isTTY === true &&
@@ -8912,6 +8935,7 @@ export async function main(
   };
   if (deferredVerificationDiagnostic === undefined) writeUpdateNotice();
   if (frameworkExit !== undefined) {
+    if (scanDiagnostic !== undefined) return reportError(scanDiagnostic);
     // A canceled command can deliberately finish without a result.
     if (
       !structuredError &&
@@ -12155,7 +12179,6 @@ async function incurErrorMessage(
   const error = asRecord(parsed?.["error"]) ?? parsed;
   let message =
     typeof error?.["message"] === "string" ? error["message"] : undefined;
-  let validation = error?.["code"] === "VALIDATION_ERROR";
   if (message === undefined) {
     message = output
       .split("\n")
@@ -12164,27 +12187,6 @@ async function incurErrorMessage(
     if (message === undefined) return output.trim();
     const parsed = parseJson(() => message!);
     if (typeof parsed === "string") message = parsed;
-    validation = /^code: VALIDATION_ERROR$/mu.test(output);
-  }
-  if (scanArguments && validation) {
-    const details = message.indexOf("\n\nDetails: ");
-    if (details >= 0) {
-      // Incur includes the Zod issues in its validation message in every format.
-      const issues = JSON.parse(
-        message.slice(details + "\n\nDetails: ".length),
-      ) as {
-        path: (string | number)[];
-        message: string;
-      }[];
-      return issues
-        .map(({ path, message }) => {
-          const name = path[0];
-          if (typeof name !== "string") return message;
-          const label = name === "repository" ? name : cliOptionFlag(name);
-          return `${label}: ${message}`;
-        })
-        .join("\n");
-    }
   }
   return message;
 }

@@ -295,6 +295,28 @@ describe("scan argument errors", () => {
   });
 });
 
+test.each([
+  { flags: ["--token-count"] },
+  { flags: ["--format=yaml", "--token-limit", "2"] },
+  { flags: ["--format=toon", "--full-output", "--token-offset=300"] },
+])(
+  "token controls keep scan errors readable with $flags",
+  async ({ flags }) => {
+    for (const [args, detail] of [
+      [["--mode", "bogus"], "--mode"],
+      [["--unknown-option"], "--unknown-option"],
+      [["--patch"], "--patch cannot be combined with --dry-run"],
+    ] as const) {
+      const command = ["scan", "--dry-run", ...args];
+      const plain = await runInvalid(command);
+      const result = await runInvalid([...command, ...flags]);
+      expect(result.stdout).toBe("");
+      expect(result.stderr).toContain(detail);
+      expect(result.stderr).toEqual(plain.stderr);
+    }
+  },
+);
+
 test("token controls preserve scan argument diagnostics", async () => {
   const count = await runInvalid([
     "scan",
