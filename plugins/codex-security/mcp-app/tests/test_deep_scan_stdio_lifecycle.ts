@@ -175,6 +175,49 @@ for (const restart of [false, true])
   );
 
 lifecycle(
+  "a resuming native turn is checked when the deadline prevents another worker",
+  async (fixture) => {
+    await fixture.workerMode("wait");
+    const first = await fixture.connect();
+    const { scanId } = await first.start({ targetPath: fixture.targetPath });
+    await fixture.workers(1);
+    await first.rpc.stop();
+    await expireCoordinator(fixture, scanId);
+    fixture.query(
+      "UPDATE deep_scan_runs SET created_at='2000-01-01T00:00:00Z' WHERE scan_id=?",
+      scanId,
+    );
+
+    const refusal = "The input was rejected by the content policy.";
+    await writeFile(
+      path.join(fixture.codexHome, threadId + ".jsonl"),
+      jsonLines([
+        { type: "turn_context", payload: { turn_id: "resume" } },
+        {
+          type: "event_msg",
+          payload: {
+            type: "task_complete",
+            turn_id: "resume",
+            error: { message: refusal, codex_error_info: "invalid_prompt" },
+          },
+        },
+      ]),
+    );
+    const next = await fixture.connect();
+    const answer = await next.call(
+      startTool,
+      { scanId },
+      { [turnMetadata]: { thread_id: threadId, turn_id: "resume" } },
+    );
+    assert.ok(toolError(answer).includes(refusal));
+    const state = await fixture.deep(scanId);
+    assert.equal(state.status, "failed");
+    assert.equal(state.error, refusal);
+    assert.equal((await fixture.starts()).length, 1);
+  },
+);
+
+lifecycle(
   "an expired deadline produces a report before discovery starts",
   async (fixture) => {
     const server = await fixture.connect();
