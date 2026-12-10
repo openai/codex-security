@@ -485,6 +485,60 @@ function document(name: string) {
   };
 }
 
+test("captured uses stay within the selected labels, query window and workload", async () => {
+  await using dir = await scopedTemporaryDirectory("hosted-scope-");
+  const { repo, run } = await fixture(dir.path);
+  const otherVersion = structuredClone(advisory);
+  otherVersion.affected[0]!.versions = ["2.0.0"];
+  using lookup = spyOn(globalThis, "fetch").mockResolvedValue(
+    Response.json(otherVersion),
+  );
+  await run(["init", cve, "--repo", repo]);
+  const window = { start: "2026-01-01T00:00:00Z", end: "2026-01-02T00:00:00Z" };
+  const sample = (service: string, observedAt: string) => ({
+    labels: { service },
+    observedAt,
+    frames: [{ name: "decode" }, { name: "handler" }],
+  });
+  await run(["record-observations"], {
+    format: "codex-security.stacks/v2",
+    captures: [
+      {
+        query: { selectors: { labels: { service: "api" } }, window },
+        stacks: [
+          sample("worker", window.start),
+          sample("api", "2026-01-02T00:00:00.000001Z"),
+          sample("api", window.end),
+        ],
+      },
+    ],
+  });
+  const { observations } = await run(["next"]);
+  function submit(i: number, workload: string, verdict = "ruled_out") {
+    const { id, receiptId } = observations[i];
+    const use = {
+      ...handler,
+      verdict,
+      place: { workload },
+      evidence: [{ path, startLine: 1, endLine: 2, supports: ["exclusion"] }],
+      receiptSelections: selectFrames(receiptId),
+    };
+    return run(["record-assessments"], {
+      items: [{ id: "call-" + i, observationId: id, use }],
+    });
+  }
+  await expect(submit(0, "worker")).rejects.toThrow(/label service/i);
+  await expect(submit(1, "api")).rejects.toThrow(/query window/i);
+  await expect(submit(2, "worker")).rejects.toThrow(/workload/i);
+  await submit(0, "worker", "unknown");
+  await submit(1, "api", "unknown");
+  await submit(2, "api");
+  expect(
+    (await run(["finalize"])).report.vulnerabilities[0].result.verdict,
+  ).toBe("unknown");
+  expect(lookup).toHaveBeenCalledTimes(1);
+});
+
 test("init requires exactly one subject and accepts an initial capture for a package hypothesis", async () => {
   await using dir = await scopedTemporaryDirectory("hosted-hypothesis-");
   const { repo, run } = await fixture(dir.path);
