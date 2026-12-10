@@ -375,6 +375,7 @@ test.each([
   ["request wording", failedRequest(policyText), policyText],
   ["turn code", failedTurn(blocked, "cyberPolicy"), blocked],
   ["turn wording", failedTurn(flagged, "other"), flagged],
+  ["bare policy code", failedTurn("cyber_policy", "other"), "cyber_policy"],
   ["biological policy code", failedTurn(blocked, "bioPolicy"), blocked],
   ["legacy biological policy", failedTurn(bioMessage, "other"), bioMessage],
   ["content policy", failedTurn(contentMessage, "other"), contentMessage],
@@ -417,6 +418,19 @@ test.each([
     modelReason,
     flagged,
   ],
+  ...[
+    "Request refused: cyber policy service unavailable",
+    "Connection refused while fetching cyber-policy.ts",
+  ].map(
+    (message) =>
+      [
+        message,
+        failedTurn(message, "other"),
+        "model",
+        modelReason,
+        message,
+      ] as const,
+  ),
   [
     "unknown model error",
     failedTurn("Unknown failure", "other"),
