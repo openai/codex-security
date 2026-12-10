@@ -1078,11 +1078,13 @@ to request JSON output. Existing scripts using `--csv FILE` or `--json FILE`
 can continue to select the input that way. The input must be a
 regular file with no symlinks or directory junctions in its path.
 
-Each import creates a completed scan in local history, retains the input under
-`artifacts/import/`, and preserves each occurrence. Multiple rows can share a
-finding ID. Each occurrence ID (`occurrence_id` in CSV, `occurrenceId` in JSON)
-must be unique within the file. Original identifiers live in `extensions.import`.
-Referenced writeup paths are metadata only.
+Input rows may share a finding ID. Each occurrence ID (`occurrence_id` in CSV,
+`occurrenceId` in JSON) must be unique within the file.
+
+Import creates a completed scan in local history and retains the file under
+`artifacts/import/`. Each saved row gets its own finding and occurrence IDs.
+The original IDs remain in `extensions.import`. Referenced writeup paths are
+metadata only.
 
 Import runs no security analysis and needs no model calls or authentication.
 `--dry-run` validates without saving. `--output-dir` and `--archive-existing`
