@@ -42,7 +42,7 @@ const credentialsSchema = z.object({
 
 const receiptSchema = z.object({
   status: z.literal("accepted"),
-  finding_ids: z.array(z.string().min(1)),
+  finding_ids: z.array(z.string().regex(/\S/u)),
   finding_count: z.number().int().positive(),
 });
 
