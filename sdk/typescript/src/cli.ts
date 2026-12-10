@@ -1320,19 +1320,6 @@ interface ScanOutcome {
   error?: string;
 }
 
-const failedScanEnvelopeSchema = z
-  .looseObject({
-    ok: z.literal(false),
-    error: z.object({
-      code: z.literal("SCAN_FAILED"),
-      message: z.string(),
-      fieldErrors: z.array(z.unknown()).optional(),
-    }),
-    data: z.unknown().optional(),
-    meta: z.record(z.string(), z.unknown()),
-  })
-  .describe("Failed full-output JSON or JSONL with available scan results.");
-
 const jsonDocument = z.record(z.string(), z.unknown());
 const scanArtifactFields = {
   manifest: jsonDocument,
@@ -1426,42 +1413,44 @@ function cliFailureSchema(...codes: [string, ...string[]]) {
   });
 }
 
-const scanCommandOutputSchema: z.ZodType<
-  Record<string, unknown> | number | string | undefined
-> = z
-  .union([
-    z
-      .number()
-      .int()
-      .nonnegative()
-      .describe("Token count for the rendered scan output."),
-    completedScanOutput,
-    scanPreflightOutput,
-    cliFailureSchema("SCAN_FAILED").loose(),
-    failedScanEnvelopeSchema,
-    z.looseObject({
-      ok: z.literal(true),
-      data: z.union([
-        completedScanOutput,
-        scanPreflightOutput,
-        z.string().describe("Text from a token-truncated result."),
-      ]),
-      meta: z.record(z.string(), z.unknown()),
-    }),
-    retainedScanOutput,
-    z.string().describe("Token-window excerpt from raw JSON output."),
-  ])
-  .optional();
-
 function scanOutputSchema(
   ...codes: [string, ...string[]]
-): z.ZodType<Record<string, unknown> | undefined> {
+): z.ZodType<Record<string, unknown> | number | string | undefined> {
+  const failure = cliFailureSchema(...codes);
+
   return z
     .union([
+      z
+        .number()
+        .int()
+        .nonnegative()
+        .describe("Token count for the rendered scan output."),
       completedScanOutput,
-      retainedScanOutput,
       scanPreflightOutput,
-      cliFailureSchema(...codes),
+      failure.loose(),
+      z
+        .looseObject({
+          ok: z.literal(false),
+          error: failure.omit({ status: true }).extend({
+            fieldErrors: z.array(z.unknown()).optional(),
+          }),
+          data: z.unknown().optional(),
+          meta: jsonDocument,
+        })
+        .describe(
+          "Failed full-output JSON or JSONL with available scan results.",
+        ),
+      z.looseObject({
+        ok: z.literal(true),
+        data: z.union([
+          completedScanOutput,
+          scanPreflightOutput,
+          z.string().describe("Text from a token-truncated result."),
+        ]),
+        meta: jsonDocument,
+      }),
+      retainedScanOutput,
+      z.string().describe("Token-window excerpt from raw JSON output."),
     ])
     .optional();
 }
@@ -5744,7 +5733,7 @@ export async function main(
               "--mock cannot be combined with --dry-run, --patch, or --validate.",
           },
         ),
-      output: scanCommandOutputSchema,
+      output: scanOutputSchema("SCAN_FAILED"),
       async run({ args, error: incurError, format, options }) {
         if (options.host)
           throw new CodexSecurityError("Use scan --host [--diff REF].");
