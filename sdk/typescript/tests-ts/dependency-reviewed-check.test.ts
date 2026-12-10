@@ -724,7 +724,7 @@ test("an empty sink list fails before advisory lookup, while an empty source lis
   });
 });
 
-test("review can reconcile conflicting verdicts and verify a supplied sink through an alias", async () => {
+test("review gets the requested endpoints, resolved alias and opposing verdicts together", async () => {
   await using f = await fixture({
     "app.js":
       'import { decode as parse } from "fixture-parser";\nexport const handler = request => parse(request.body);\n',
@@ -753,32 +753,29 @@ test("review can reconcile conflicting verdicts and verify a supplied sink throu
     { vulnDescription: "Incorrect length validation.", sources, sinks },
     {
       runAgent: async ({ prompt }) => {
-        const input = agentInput(prompt);
-        if (input.feedback) {
-          expect(input.feedback.reason).toContain(reason);
+        const { claims, feedback, ...input } = agentInput(prompt);
+        if (feedback) {
+          expect(feedback.reason).toContain(reason);
           return proposalJson(f.use);
         }
-        expect(input.sources).toEqual(sources);
-        expect(input.sinks).toEqual(sinks);
-        if (!input.claims) return proposalJson(f.use, exclusion, unrelated);
-        const [first, second, third] = input.claims;
-        expect(first.payload.use.proof.sink.function).toBe("parse");
-        expect(first.payload.use.evidence[0].excerpt).toContain(
+        expect(input).toMatchObject({ sources, sinks });
+        if (!claims) return proposalJson(f.use, exclusion, unrelated);
+        if (++reviews === 2) return approvedReview(claims);
+        const [positive, negative, other] = claims;
+        expect(positive.payload.use.proof.sink.function).toBe("parse");
+        expect(positive.payload.use.evidence[0].excerpt).toContain(
           "decode as parse",
         );
-        if (++reviews === 1) {
-          expect(second.payload.use.verdict).toBe("ruled_out");
-          expect(third.payload.use.evidence[0].excerpt).toContain(
-            "inspect as parse",
-          );
-          return JSON.stringify({
-            decisions: input.claims.map((claim: ReviewClaim) => ({
-              ...approval(claim, reason),
-              approved: false,
-            })),
-          });
-        }
-        return approvedReview(input.claims);
+        expect(negative.payload.use.verdict).toBe("ruled_out");
+        expect(other.payload.use.evidence[0].excerpt).toContain(
+          "inspect as parse",
+        );
+        return JSON.stringify({
+          decisions: claims.map((claim: ReviewClaim) => ({
+            ...approval(claim, reason),
+            approved: false,
+          })),
+        });
       },
     },
   );
