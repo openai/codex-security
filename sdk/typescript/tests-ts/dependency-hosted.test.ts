@@ -479,6 +479,16 @@ const hypothesis = [
   "--vuln-description",
   "Does the decoder consume external bytes?",
 ];
+const window = { start: "2026-01-01T00:00:00Z", end: "2026-01-02T00:00:00Z" };
+const decodeSink = {
+  id: "decode",
+  function: "decode",
+  package: "sample-codec",
+  versionScheme: "semver",
+  affectedVersions: ["<2.0.0"],
+  preconditions: [],
+};
+
 function document(name: string) {
   return {
     format: "codex-security.stacks/v2",
@@ -489,27 +499,20 @@ function document(name: string) {
 test("captured uses stay within the selected labels, query window and workload", async () => {
   await using dir = await scopedTemporaryDirectory("hosted-scope-");
   const { repo, run } = await fixture(dir.path);
-  const otherVersion = structuredClone(advisory);
-  otherVersion.affected[0]!.versions = ["2.0.0"];
-  using lookup = spyOn(globalThis, "fetch").mockResolvedValue(
-    Response.json(otherVersion),
-  );
-  await run(["init", cve, "--repo", repo]);
-  const window = { start: "2026-01-01T00:00:00Z", end: "2026-01-02T00:00:00Z" };
+  await run(["init", ...hypothesis, "--repo", repo], {
+    sinks: [{ ...decodeSink, affectedVersions: ["2.0.0"] }],
+  });
   const labels = { service: "api" };
   const staging = { ...labels, environment: "staging" };
   const api = { workload: staging.service, environment: staging.environment };
   const query = { selectors: { labels }, window };
   const frames = [{ name: "decode" }, { name: "handler" }];
+  const sample = { frames, labels: staging, observedAt: window.start };
   const stacks = [
-    {
-      frames,
-      labels: { ...staging, service: "worker" },
-      observedAt: window.start,
-    },
-    { frames, labels: staging, observedAt: "2026-01-02T00:00:00.000001Z" },
-    { frames, labels: staging, observedAt: window.end },
-    { frames, labels: api, observedAt: window.start },
+    { ...sample, labels: { ...staging, service: "worker" } },
+    { ...sample, observedAt: "2026-01-02T00:00:00.000001Z" },
+    { ...sample, observedAt: window.end },
+    { ...sample, labels: api },
   ];
   await run(["record-observations"], {
     format: "codex-security.stacks/v2",
@@ -539,13 +542,13 @@ test("captured uses stay within the selected labels, query window and workload",
   await expect(submit(3)).rejects.toThrow(/label service/i);
   await expect(submit(4)).rejects.toThrow(/workload/i);
   await expect(submit(5)).rejects.toThrow(/environment/i);
+  await expect(submit(0, api, "unknown")).rejects.toThrow(/workload/i);
   await submit(0, worker, "unknown");
   for (const index of [1, 3, 4, 5]) await submit(index, api, "unknown");
   await submit(2);
   expect(
     (await run(["finalize"])).report.vulnerabilities[0].result.verdict,
   ).toBe("unknown");
-  expect(lookup).toHaveBeenCalledTimes(1);
 });
 
 test("init requires exactly one subject and accepts an initial capture for a package hypothesis", async () => {
@@ -745,16 +748,7 @@ test("draft exports stay editable and finalization seals the reviewed revision",
 test("profiler receipts preserve page coverage and convert root-first frames once", async () => {
   await using dir = await scopedTemporaryDirectory("hosted-profiler-");
   const { repo, run } = await fixture(dir.path);
-  const window = { start: "2026-01-01T00:00:00Z", end: "2026-01-02T00:00:00Z" };
-  const sink = {
-    id: "decode",
-    function: "decode",
-    package: "sample-codec",
-    versionScheme: "semver",
-    affectedVersions: ["<2.0.0"],
-    preconditions: [],
-  };
-  await run(["init", ...hypothesis, "--repo", repo], { sinks: [sink] });
+  await run(["init", ...hypothesis, "--repo", repo], { sinks: [decodeSink] });
   const recordQuery = (result: unknown) =>
     run(["record-evidence"], {
       server: "profiler",
