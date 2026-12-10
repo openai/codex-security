@@ -1,9 +1,8 @@
 import assert from "node:assert/strict";
-import childProcess from "node:child_process";
-import { mkdir, writeFile } from "node:fs/promises";
-import { syncBuiltinESMExports } from "node:module";
+import { mkdir, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { stringify } from "smol-toml";
+import { mockWorkerSpawn } from "./deep_scan_cancellation_cases.ts";
 import { readJson } from "./support/json.ts";
 import { assertConfigOverrides, assertFlagPair } from "./assertions.ts";
 import { trustedParentSandbox } from "./support/fake-codex-fixture.ts";
@@ -11,7 +10,6 @@ import { replaceEnvironment } from "./support/fake-codex-source.ts";
 import {
   CodexSdkWorkerExecutor,
   assertWorkerSubagentPolicy,
-  captureWorkerLaunches,
   fakeCodexFixture,
   workerRequest,
 } from "./deep_scan_executor_fixture.ts";
@@ -63,26 +61,21 @@ export async function testWorkerSelectedProfileFiles() {
     }),
   );
   const restore = replaceEnvironment({
-    CODEX_CLI_PATH: process.execPath,
     CODEX_HOME: root,
     CODEX_SECURITY_SCAN_DIR: scan,
     CODEX_SECURITY_CONFIG_PATH: configPath,
     CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: deepPath,
   });
-  const original = childProcess.spawn;
-  const launches = captureWorkerLaunches(original, fixture);
+  const restoreSpawn = mockWorkerSpawn(fixture.executablePath);
   try {
     const executor = new CodexSdkWorkerExecutor({
       parentSandbox: trustedParentSandbox,
     });
     for (const resumeThreadId of [undefined, "running"]) {
-      const start = launches.length;
       await executor.run(workerRequest(prompt, worker, { resumeThreadId }));
-      const calls = launches.slice(start);
-      const launch = calls.find(({ args }) => args[0] === "exec");
-      const preflight = calls.find(({ args }) => args.includes("app-server"));
-      assert.ok(launch && preflight);
-      const child = await readJson(launch.markerPath);
+      const child = await readJson(fixture.markerPath);
+      const preflight = await readJson(fixture.preflightMarkerPath);
+      await unlink(fixture.preflightMarkerPath);
       assert.equal(child.argv.includes("resume"), Boolean(resumeThreadId));
       assertFlagPair(child.argv, "--cd", worker);
       assertConfigOverrides(child.argv, {
@@ -95,13 +88,12 @@ export async function testWorkerSelectedProfileFiles() {
         "features.unified_exec": false,
       });
       assertWorkerSubagentPolicy(child.argv, 0, codeMode);
-      assertWorkerSubagentPolicy(preflight.args, 0, codeMode);
+      assertWorkerSubagentPolicy(preflight.argv, 0, codeMode);
       assert.equal(child.codexConfig, homeConfig);
       assert.equal(child.deepConfigPath, deepPath);
     }
   } finally {
-    childProcess.spawn = original;
-    syncBuiltinESMExports();
+    restoreSpawn();
     restore();
   }
 }
