@@ -1,6 +1,6 @@
 import { available, nativeRules } from "./support/native-trace-rules.ts";
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
@@ -94,6 +94,28 @@ test("trace scopes stay inside the checkout and avoid large files", async (t) =>
     /symlink/,
   );
   await assert.rejects(provider.run(file, AbortSignal.abort()));
+});
+
+function rawPath(dir: string, name: string) {
+  return Buffer.concat([Buffer.from(dir + "/"), Buffer.from(name, "latin1")]);
+}
+
+test("a checkout alias cannot resolve to another directory through UTF-8 replacement", async (t) => {
+  if (process.platform !== "linux") return t.skip("requires raw POSIX names");
+  const root = await traceDirectories(t).create("trace-raw-root-");
+  const raw = rawPath(root, "\xff");
+  const alias = join(root, "checkout");
+  await mkdir(raw);
+  await symlink(raw, alias);
+  await writeSources(root, {
+    "\uFFFD/package.json": '{"dependencies":{"codec":"1"}}',
+  });
+  const result = await localProvider(alias).run(
+    { kind: "file", package: "codec", path: "package.json" },
+    signal,
+  );
+  assert.equal(result.complete, false);
+  assert.match(result.reason ?? "", /UTF-8/iu);
 });
 
 test("literal discovery recurses in scope and observes dirty and added files", async (t) => {
@@ -507,6 +529,41 @@ test("Git discovery includes the worktree copy of force-tracked ignored files", 
     "vendor/catalog-info.yaml",
     "vendor/package.json",
   ]);
+});
+
+test("discovery preserves valid matches when Git lists a non-UTF-8 path", async (t) => {
+  if (process.platform === "win32" || !rg || !(await available("git")))
+    return t.skip("requires POSIX Git and ripgrep");
+  const root = await traceDirectories(t).create("trace-non-utf8-");
+  const git = (...args: string[]) => execFileSync("git", ["-C", root, ...args]);
+  git("init", "-q");
+  await writeSources(root, {
+    ".gitignore": "vendor/\n",
+    "vendor/keep.js": "image_lib",
+    "vendor/\uFFFD.js": "image_lib",
+    "visible.js": "image_lib",
+  });
+  git("add", "-f", "vendor/keep.js");
+  // Git can store this name in its index even on macOS, where the
+  // filesystem cannot represent it. Its UTF-8 replacement is untracked.
+  const oid = git("rev-parse", ":vendor/keep.js").toString().trim();
+  const invalidName = "\xff.js";
+  execFileSync("git", ["-C", root, "update-index", "-z", "--index-info"], {
+    input: Buffer.from(`100644 ${oid}\tvendor/${invalidName}\0`, "latin1"),
+  });
+  if (process.platform !== "darwin")
+    for (const dir of [root, join(root, "vendor")])
+      await writeFile(rawPath(dir, invalidName), "image_lib");
+  const result = await localProvider(root).run(
+    { kind: "search", package: "image_lib", path: "." },
+    signal,
+  );
+  assert.deepEqual(result.textMatches?.map(({ source }) => source).sort(), [
+    "vendor/keep.js",
+    "visible.js",
+  ]);
+  assert.equal(result.complete, false);
+  assert.match(result.reason ?? "", /UTF-8/u);
 });
 
 test("scoped traces return a nearby declared Backstage component and system", async (t) => {

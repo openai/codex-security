@@ -47,6 +47,7 @@ from finalize_scan_contract import (
     ContractError,
     RecoverableContractError,
     _prepare_scan_finalization,
+    _require_scan_directory,
     _write_prepared_scan_finalization,
     finalize_scan,
     manifest_is_sealed,
@@ -688,6 +689,8 @@ def scan_target_root(scan_root: str | None, target: Path) -> Path:
     target_root = root / safe_segment(target.name)
     if os.name != "nt":
         target_root = target_root.resolve()
+        if root.resolve() not in target_root.parents:
+            raise SystemExit("The scan artifact directory must stay within the scan root.")
     if target_root == target or target in target_root.parents:
         raise SystemExit("The scan artifact directory must be outside the selected target.")
     return target_root
@@ -1572,8 +1575,10 @@ def register_cli_scan(
     hosted = False
     surface = None
     package_version = None
+    requested_scan_id = None
     if args.registration_json_stdin:
         registration = json.load(sys.stdin)
+        requested_scan_id = registration.get("scanId")
         recipe_json = json.dumps(registration["recipe"], ensure_ascii=False, separators=(",", ":"))
         hosted = registration.get("hosted") is True
         user_context = registration.get("userContext")
@@ -1583,6 +1588,7 @@ def register_cli_scan(
         if isinstance(registration.get("packageVersion"), str):
             package_version = registration["packageVersion"] or None
     else:
+        registration = {}
         recipe_json = sys.stdin.read() if args.recipe_json_stdin else args.recipe_json
     recipe = parse_scan_recipe(recipe_json, repository)
     launch_kind = "scan"
@@ -1590,6 +1596,10 @@ def register_cli_scan(
         launch_kind = "import"
     elif recipe.get("mock") is True:
         launch_kind = "mock"
+    config = recipe["config"] if launch_kind == "scan" else {}
+    # File profiles can resolve settings omitted from the replay recipe.
+    model = registration.get("model", config.get("model"))
+    effort = registration.get("reasoningEffort", config.get("model_reasoning_effort"))
     requested_target = recipe["target"]
     paths = requested_target["paths"]
     recipe.pop("_codexSecurityFileScopes", None)
@@ -1630,7 +1640,11 @@ def register_cli_scan(
         else None
     )
     timestamp = now()
-    scan_id = str(uuid.uuid4())
+    scan_id = (
+        require_uuid(requested_scan_id, "scan-id")
+        if requested_scan_id is not None
+        else str(uuid.uuid4())
+    )
     workspace_id = str(uuid.uuid4())
 
     connection.execute("BEGIN IMMEDIATE")
@@ -1717,6 +1731,8 @@ def register_cli_scan(
                 timestamp=timestamp,
                 handoff_status="delivered",
                 scan_dir=scan_dir,
+                model=model if isinstance(model, str) else None,
+                reasoning_effort=effort if isinstance(effort, str) else None,
                 surface=surface,
                 package_version=package_version,
                 launch_kind=launch_kind,
@@ -1923,25 +1939,22 @@ def request_finding_remediation(
             return scan_context(connection, occurrence["scan_id"])
         latest = remediation_state.latest_attempt(connection, occurrence["id"])
         if latest is not None:
-            active_operation = latest["pending_action"] is not None or latest["state"] in {
-                "requested",
-                "verifying",
-            }
-            if active_operation and (
-                latest["state"] != "failed" or remediation_state.remediation_claim_is_active(latest)
-            ):
+            state = latest["state"]
+            if state == "failed" and not remediation_state.remediation_claim_is_active(latest):
+                # Cancellation reveals the failed attempt again. Keep its retry action.
+                if token := latest["pending_action_claim_token"]:
+                    remediation_state.release_claim(
+                        connection, latest["request_id"], occurrence, token, timestamp
+                    )
+            elif latest["pending_action"] is not None or state in {"requested", "verifying"}:
                 raise SystemExit(
                     "Finish or retry the active remediation operation before regenerating."
                 )
-            if latest["pending_action"] is not None or latest["state"] in {"generated", "applied"}:
+            elif state in {"generated", "applied"}:
                 connection.execute(
                     """
                     UPDATE finding_remediation_attempts
-                    SET state = CASE WHEN state = 'failed' THEN state ELSE 'superseded' END,
-                        version = CASE WHEN state = 'failed' THEN version ELSE version + 1 END,
-                        pending_action = NULL, pending_action_claimed_at = NULL,
-                        pending_action_claim_token = NULL,
-                        pending_action_delivered_at = NULL, updated_at = ?
+                    SET state = 'superseded', version = version + 1, updated_at = ?
                     WHERE request_id = ?
                     """,
                     (timestamp, latest["request_id"]),
@@ -2038,7 +2051,9 @@ def claim_finding_remediation_resend(
         timestamp = now()
         occurrence = require_occurrence(connection, args.occurrence_id)
         require_finding_open(connection, occurrence["id"])
-        current = remediation_state.require_request(connection, request_id, occurrence)
+        current = remediation_state.latest_attempt(connection, occurrence["id"])
+        if current is None or current["request_id"] != request_id:
+            raise SystemExit("Only the latest remediation attempt can be retried.")
         if current["pending_action"] is None:
             raise SystemExit("This remediation attempt does not have a pending host request.")
         previous_token = current["pending_action_claim_token"]
@@ -2729,7 +2744,25 @@ def scan_result(
     to a different scan raises SystemExit.
     """
     backfill_legacy_finding_details(connection, scan)
-    scan = scan_history.scan_with_progress(connection, scan["id"])
+    # Recovery can replace findings and warnings together. Read them from one
+    # snapshot after legacy backfill, preserving any transaction the caller owns.
+    owns_snapshot = not connection.in_transaction
+    if owns_snapshot:
+        connection.execute("BEGIN")
+    try:
+        return _scan_result(connection, scan["id"], occurrence_id, model_thread_id)
+    finally:
+        if owns_snapshot:
+            connection.rollback()
+
+
+def _scan_result(
+    connection: sqlite3.Connection,
+    scan_id: str,
+    occurrence_id: str | None,
+    model_thread_id: str | None,
+) -> dict[str, Any]:
+    scan = scan_history.scan_with_progress(connection, scan_id)
     handoff.require_tokenless_scan_owner(connection, scan, model_thread_id)
     artifact_rows = connection.execute(
         "SELECT kind, path FROM scan_artifacts WHERE scan_id = ? AND typeof(path) = 'text'",
@@ -3033,8 +3066,9 @@ def finding_artifact_paths(scan_dir: Path, details: dict[str, Any]) -> list[str]
     while visited < len(directories):
         directory = directories[visited]
         visited += 1
-        root = scan_dir / directory
-        if os.path.islink(root):
+        try:
+            root = _require_scan_directory(scan_dir / directory)
+        except (ContractError, RuntimeError):
             continue
         _, children, files = next(os.walk(root), (None, [], []))
         for name in sorted(files):

@@ -18,7 +18,7 @@ from workbench_constants import (
     PRIMARY_FINDING_LOCATION_SQL,
 )
 from workbench_native_indexes import _indexed_findings, _legacy_generations
-from workbench_scan_history import timestamp_collation
+from workbench_scan_history import scan_start_order
 from workbench_target_state import RepositoryIdentityCache
 from workbench_validation import bounded_output_text
 
@@ -60,7 +60,7 @@ def get_scan_feedback(connection: sqlite3.Connection, scan: sqlite3.Row) -> dict
     decision_values = (
         (legacy_generation, legacy_generation) if legacy_generation is not None else ()
     )
-    connection.create_collation("latest_first", timestamp_collation(descending=True))
+    connection.create_collation("latest_first", scan_start_order())
     rows = connection.execute(
         f"""
         WITH ranked_decisions AS (

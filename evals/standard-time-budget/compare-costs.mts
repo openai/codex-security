@@ -1,10 +1,17 @@
 import { readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
+import { normalizeTokenUsage } from "../../sdk/typescript/src/token-usage.ts";
 import type { RunRecord, Variant } from "./experiment.mts";
 
 type Attempt = Pick<RunRecord, "pair" | "variant" | "status" | "usage">;
 interface Prices {
-  usdPerMillion: { input: number; cachedInput: number; output: number };
+  usdPerMillion: {
+    input: number;
+    cachedInput: number;
+    cacheWrite?: number;
+    output: number;
+  };
+  chargesWithoutResultUsd?: Record<string, number>;
   chargedUsd?: Record<string, number | null>;
 }
 
@@ -15,51 +22,60 @@ function dollars(value: number) {
   return value;
 }
 
-function token(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-}
-
-function fixedPrice(usage: unknown, rates: Prices["usdPerMillion"]) {
-  if (!usage || typeof usage !== "object") return null;
+function observedPrice(usage: unknown, rates: Prices["usdPerMillion"]) {
+  const missing = { usd: null, incomplete: true };
+  if (!usage || typeof usage !== "object") return missing;
+  const sample = usage as Record<string, unknown>;
+  const partial =
+    sample.coverage === "partial" || sample.coverage === "unavailable";
+  const raw = partial ? sample.knownUsage : sample;
+  if (!raw || typeof raw !== "object") return missing;
+  const counters = raw as Record<string, unknown>;
+  const { input_tokens, cached_input_tokens, output_tokens } = counters;
+  const missingReads = cached_input_tokens == null;
+  const writeRate = rates.cacheWrite ?? rates.input;
+  const needWrites = missingReads || writeRate !== rates.input;
+  // Ignore unrelated counters when the write count cannot affect the price.
+  const counts = normalizeTokenUsage(
+    needWrites
+      ? counters
+      : { input_tokens, cached_input_tokens, output_tokens },
+  );
+  if (!counts) return missing;
   const {
     input_tokens: input,
     cached_input_tokens: cached,
+    cache_write_input_tokens: writes,
     output_tokens: output,
-  } = usage as Record<string, unknown>;
-  if (!token(input) || !token(cached) || !token(output) || cached > input) {
-    return null;
-  }
-  // The reference rate treats cache writes like any other non-read input.
-  return dollars(
-    ((input - cached) * rates.input +
-      cached * rates.cachedInput +
-      output * rates.output) /
-      1_000_000,
-  );
-}
-
-function observedPrice(usage: unknown, rates: Prices["usdPerMillion"]) {
-  if (
-    usage &&
-    typeof usage === "object" &&
-    "coverage" in usage &&
-    (usage.coverage === "partial" || usage.coverage === "unavailable")
-  ) {
-    return {
-      usd: fixedPrice("knownUsage" in usage ? usage.knownUsage : null, rates),
-      incomplete: true,
-    };
-  }
-  const usd = fixedPrice(usage, rates);
-  return { usd, incomplete: usd === null };
+  } = counts;
+  const remaining = input - cached - writes;
+  // Price unclassified tokens at the cheapest rate still possible.
+  const missingWrites =
+    needWrites &&
+    counts.cache_write_input_tokens_reported === false &&
+    remaining > 0;
+  let inputRate = rates.input;
+  if (missingWrites) inputRate = Math.min(inputRate, writeRate);
+  if (missingReads) inputRate = Math.min(inputRate, rates.cachedInput);
+  return {
+    usd: dollars(
+      (remaining * inputRate +
+        writes * writeRate +
+        cached * rates.cachedInput +
+        output * rates.output) /
+        1_000_000,
+    ),
+    incomplete: partial || missingReads || missingWrites,
+  };
 }
 
 function summarize(
   amounts: { usd: number | null; incomplete: boolean }[],
   missingResults: number,
+  extraCharges: number[] = [],
 ) {
   const values = amounts.map(({ usd }) => usd);
-  const known = values.filter((value) => value !== null);
+  const known = values.filter((value) => value !== null).concat(extraCharges);
   const knownUsd = known.length
     ? dollars(known.reduce((sum, value) => sum + value, 0))
     : null;
@@ -70,7 +86,7 @@ function summarize(
 
 export function compareCosts(
   attempts: Attempt[],
-  { usdPerMillion, chargedUsd = {} }: Prices,
+  { usdPerMillion, chargedUsd = {}, chargesWithoutResultUsd = {} }: Prices,
   experiment?: { pairs: number },
 ) {
   if (
@@ -82,6 +98,9 @@ export function compareCosts(
   const rates = {
     input: dollars(usdPerMillion.input),
     cachedInput: dollars(usdPerMillion.cachedInput),
+    ...(usdPerMillion.cacheWrite === undefined
+      ? {}
+      : { cacheWrite: dollars(usdPerMillion.cacheWrite) }),
     output: dollars(usdPerMillion.output),
   };
   const keys = new Set<string>();
@@ -101,6 +120,21 @@ export function compareCosts(
   }
   for (const key of Object.keys(chargedUsd)) {
     if (!keys.has(key)) throw new Error(`Unmatched charge: ${key}`);
+  }
+  // A charge can outlive an interrupted run. Keep it in the subtotal,
+  // but leave the missing result in the count of incomplete attempts.
+  const extra: Record<Variant, number[]> = { baseline: [], "time-aware": [] };
+  for (const [key, value] of Object.entries(chargesWithoutResultUsd)) {
+    const match = /^pair-([1-9]\d*)-(baseline|time-aware)$/.exec(key);
+    if (
+      !experiment ||
+      !match ||
+      Number(match[1]) > experiment.pairs ||
+      keys.has(key)
+    ) {
+      throw new Error(`Unmatched charge: ${key}`);
+    }
+    extra[match[2] as Variant].push(dollars(value));
   }
   function arm(variant: Variant) {
     const runs = attempts.filter((record) => record.variant === variant);
@@ -124,6 +158,7 @@ export function compareCosts(
           };
         }),
         missingResults ?? 0,
+        extra[variant],
       ),
     };
   }

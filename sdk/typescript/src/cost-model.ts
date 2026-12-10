@@ -227,28 +227,24 @@ export function formatTokenUsage(
 ): string | null {
   const usage = tokenUsage(value);
   if (usage === null) return null;
-  const writes =
-    usage.cache_write_input_tokens_reported === false
-      ? null
-      : usage.cache_write_input_tokens;
-  const uncached =
-    writes === null
-      ? null
-      : usage.input_tokens - usage.cached_input_tokens - writes;
-  return (
-    [
-      [uncached, "uncached input"],
-      [usage.cached_input_tokens, "cache reads"],
-      [writes, "cache writes"],
-      [usage.output_tokens, "output"],
-      [usage.total_tokens, totalLabel],
-    ] as const
-  )
-    .map(
-      ([count, label]) =>
-        `${count === null ? "unavailable" : count.toLocaleString("en-US")} ${label}`,
-    )
-    .join(", ");
+  const writes = usage.cache_write_input_tokens;
+  const partialWrites = usage.cache_write_input_tokens_reported === false;
+  const format = (count: number) => count.toLocaleString("en-US");
+  const uncached = partialWrites
+    ? "unavailable"
+    : format(usage.input_tokens - usage.cached_input_tokens - writes);
+  const writeCount = partialWrites
+    ? writes > 0
+      ? `at least ${format(writes)}`
+      : "unavailable"
+    : format(writes);
+  return [
+    `${uncached} uncached input`,
+    `${format(usage.cached_input_tokens)} cache reads`,
+    `${writeCount} cache writes`,
+    `${format(usage.output_tokens)} output`,
+    `${format(usage.total_tokens)} ${totalLabel}`,
+  ].join(", ");
 }
 
 export function formatScanCostTokens(cost: Readonly<ScanCost>): string {
@@ -265,6 +261,17 @@ export function formatScanCost(cost: Readonly<ScanCost>): string {
   return formatScanCosts([cost]);
 }
 
+export function sumScanCostRanges(costs: readonly Readonly<ScanCost>[]) {
+  let min = 0;
+  let max: number | null = 0;
+  for (const cost of costs) {
+    const range = cost.estimatedUsdRange;
+    min += range?.min ?? cost.estimatedUsd;
+    max = max === null || range?.max == null ? null : max + range.max;
+  }
+  return { context: "unknown" as const, min, max };
+}
+
 export function formatScanCosts(costs: readonly Readonly<ScanCost>[]): string {
   const cacheWrites = costs.some(
     (cost) => cost.cacheWriteInputTokensReported === false,
@@ -278,13 +285,7 @@ export function formatScanCosts(costs: readonly Readonly<ScanCost>[]): string {
       : "legacy estimate, context unknown";
     return `${formatUsd(baseline)} (${label}${cacheWrites})`;
   }
-  const minimum = costs.reduce(
-    (sum, cost) => sum + cost.estimatedUsdRange!.min,
-    0,
-  );
-  const maximum = costs.some((cost) => cost.estimatedUsdRange!.max === null)
-    ? null
-    : costs.reduce((sum, cost) => sum + cost.estimatedUsdRange!.max!, 0);
+  const { min: minimum, max: maximum } = sumScanCostRanges(costs);
   if (maximum === null) {
     return `at least ${formatUsd(minimum)} (standard, upper estimate unavailable${cacheWrites})`;
   }

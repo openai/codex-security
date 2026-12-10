@@ -241,6 +241,19 @@ def cli_scan_resume(
     return result
 
 
+def finalized_review(scan: sqlite3.Row) -> dict[str, Any] | None:
+    """Return only the workbench review bound to the recorded seal."""
+    if scan["seal_manifest_digest"] is None:
+        return None
+    try:
+        review = json.loads(scan["finalized_review_json"] or "null")
+    except (ValueError, RecursionError):
+        return None
+    if isinstance(review, dict) and review.get("manifestDigest") == scan["seal_manifest_digest"]:
+        return review
+    return None
+
+
 def coverage_summary_for_history(
     wb: Any,
     scan: sqlite3.Row,
@@ -311,16 +324,7 @@ def coverage_summary_for_history(
             state = coverage
         elif scan["seal_manifest_digest"] is not None:
             # A preserved checkpoint is a finalization input, even if its digest is sealed.
-            state = saved_scan.get("reviewState")
-            try:
-                finalized = json.loads(scan["finalized_review_json"] or "null")
-            except (ValueError, RecursionError):
-                finalized = None
-            if (
-                isinstance(finalized, dict)
-                and finalized.get("manifestDigest") == scan["seal_manifest_digest"]
-            ):
-                state = finalized
+            state = finalized_review(scan) or saved_scan.get("reviewState")
         deferred = state.get("deferred") if isinstance(state, dict) else None
         if isinstance(deferred, list) and all(
             isinstance(row, dict)
@@ -448,24 +452,24 @@ def scan_with_progress(connection: sqlite3.Connection, scan_id: str) -> sqlite3.
     ).fetchone()
 
 
-def activity_timestamp_key(value: str) -> tuple[bool, int | Fraction | None, str]:
-    instant = _timestamp_ns(value)
-    return instant is not None, instant, value
-
-
-def timestamp_collation(*, descending: bool) -> Callable[[str, str], int]:
-    # SQLite's julianday rounds to milliseconds and rejects some RFC 3339 offsets.
+def scan_start_order(*, ascending: bool = False) -> Callable[[str, str], int]:
+    """Compare scan starts at full precision with missing timestamps last."""
     instant = cache(_timestamp_ns)
 
     def compare(left: str, right: str) -> int:
         a, b = instant(left), instant(right)
         if a is None or b is None:
             return (a is None) - (b is None)
-        if descending:
+        if not ascending:
             a, b = b, a
         return (a > b) - (a < b)
 
     return compare
+
+
+def activity_timestamp_key(value: str) -> tuple[bool, int | Fraction | None, str]:
+    instant = _timestamp_ns(value)
+    return instant is not None, instant, value
 
 
 def scan_summary_metadata(row: sqlite3.Row) -> dict[str, Any]:
@@ -561,7 +565,7 @@ def list_scans(
         values.extend((scan_root, len(prefix), prefix))
     if getattr(args, "scan_id", None):
         clauses.append("scans.id = ?")
-        values.append(args.scan_id)
+        values.append(args.scan_id.lower())
     if args is not None and args.target_id:
         clauses.append("scans.target_id = ?")
         values.append(args.target_id)
@@ -597,9 +601,9 @@ def list_scans(
         julianday(upper(scans.started_at)) DESC
     """
     if sort:
-        connection.create_collation(
-            "scan_start", timestamp_collation(descending=sort != "started_asc")
-        )
+        # SQLite's julianday rounds to milliseconds and rejects some RFC 3339 offsets.
+        compare_starts = scan_start_order(ascending=sort == "started_asc")
+        connection.create_collation("scan_start", compare_starts)
         if sort.startswith("name_"):
             direction = "ASC" if sort.endswith("_asc") else "DESC"
             connection.create_function("basename", 1, os.path.basename, deterministic=True)
@@ -934,6 +938,16 @@ class _MatchingHistory:
         return self.groups
 
 
+def _reverse_comparison_hash(
+    connection: sqlite3.Connection, before_id: str, after_id: str
+) -> str | None:
+    row = connection.execute(
+        "SELECT result_json FROM scan_comparisons WHERE before_scan_id = ? AND after_scan_id = ?",
+        (after_id, before_id),
+    ).fetchone()
+    return hashlib.sha256(row["result_json"].encode()).hexdigest() if row else None
+
+
 def compare_scans(
     connection: sqlite3.Connection,
     args: argparse.Namespace,
@@ -957,12 +971,11 @@ def compare_scans(
         "SELECT result_json FROM scan_comparisons WHERE before_scan_id = ? AND after_scan_id = ?",
         (before["id"], after["id"]),
     ).fetchone()
+    reverse_hash = None
+    if cached is None and (require_matches or include_matching_inputs):
+        reverse_hash = _reverse_comparison_hash(connection, before["id"], after["id"])
     if cached is None and require_matches:
-        reversed_comparison = connection.execute(
-            "SELECT 1 FROM scan_comparisons WHERE before_scan_id = ? AND after_scan_id = ?",
-            (after["id"], before["id"]),
-        ).fetchone()
-        if reversed_comparison is not None:
+        if reverse_hash is not None:
             raise SystemExit(
                 "These scans are in the wrong order. Run "
                 f"'codex-security scans compare {after['id']} {before['id']}'."
@@ -1077,6 +1090,11 @@ def compare_scans(
         "repository": before["target_path"],
         "summary": summary,
     }
+    if include_matching_inputs and cached is None:
+        if reverse_hash is None:
+            result["saveIfMissing"] = True
+        else:
+            result["expectedReverseHash"] = reverse_hash
     if matches is not None and matches.get("related"):
         related = _separate_finding_pairs(matches["related"], occurrences, aliases)
         if related:
@@ -1099,8 +1117,12 @@ def compare_scans(
                 """
                 SELECT * FROM scans
                 WHERE status = 'complete' AND (
-                    EXISTS (SELECT 1 FROM scan_comparisons WHERE before_scan_id = scans.id)
-                    OR EXISTS (SELECT 1 FROM scan_comparisons WHERE after_scan_id = scans.id)
+                    EXISTS (SELECT 1 FROM scan_comparison_matches WHERE before_scan_id = scans.id)
+                    OR EXISTS (
+                        SELECT 1 FROM scan_comparisons AS saved
+                        JOIN scan_comparison_matches USING (before_scan_id, after_scan_id)
+                        WHERE saved.after_scan_id = scans.id
+                    )
                 )
                 """
             )
@@ -1181,6 +1203,7 @@ def save_scan_comparison(
                 comparison,
                 timestamp,
                 save_if_missing=getattr(args, "save_if_missing", False),
+                expected_reverse_hash=getattr(args, "expected_reverse_hash", None),
             )
     if batch:
         return {"saved": len(comparisons)}
@@ -1261,6 +1284,7 @@ def _save_comparison(
     timestamp: str,
     *,
     save_if_missing: bool,
+    expected_reverse_hash: str | None,
 ) -> None:
     pair = (
         "FROM scan_comparisons "
@@ -1272,6 +1296,10 @@ def _save_comparison(
         if connection.execute("SELECT 1 " + pair, ids).fetchone():
             raise SystemExit("A comparison was already saved. Rerun matching to refresh the plan.")
     else:
+        if expected_reverse_hash is not None and expected_reverse_hash != _reverse_comparison_hash(
+            connection, before["id"], after["id"]
+        ):
+            raise SystemExit("The saved comparison changed. Rerun matching to refresh the plan.")
         connection.execute("DELETE " + pair, ids)
     connection.execute(
         """
@@ -1729,7 +1757,7 @@ def scan_covers_path(
     excluded = coverage.get("excludePaths")
     if not isinstance(excluded, list):
         return False
-    if any(isinstance(scope, str) and _path_matches(path, scope) for scope in excluded):
+    if any(isinstance(scope, str) and _path_within(path, scope) for scope in excluded):
         return False
     exclusions = coverage.get("explicitExclusions")
     if not isinstance(exclusions, list):

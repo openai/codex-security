@@ -119,16 +119,22 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     merged: dict[str, Any] = {}
     latest_coverage: dict[str, Any] | None = None
     rate_limits: dict[str, dict[str, Any]] = {}
+    estimates = []
     readings = []
     for observation in observations:
         if isinstance(observation.get("cost"), dict):
-            merged["cost"] = observation["cost"]
+            estimates.append(observation["cost"])
         usage = observation.get("usage")
         if not isinstance(usage, dict):
             continue
         for snapshot in usage.get("accountRateLimits", []):
             _retain_rate_limit(rate_limits, snapshot)
-        readings.append(usage)
+        # Rank the token counts by their own observation time, separately from coverage.
+        readings.append(
+            {**usage, "observedAt": usage["tokensObservedAt"]}
+            if "tokensObservedAt" in usage
+            else usage
+        )
         if usage.get("coverage") not in ("complete", "partial"):
             continue
         latest_coverage = (
@@ -137,9 +143,17 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     usage = _best_usage(readings) if readings else None
     if usage is not None:
         merged["usage"] = usage
-    cost = merged.get("cost")
+    # Prefer the fullest estimate, then the one matching the retained token breakdown.
+    # Read newest first so an equally applicable price correction wins the tie.
+    cost = max(reversed(estimates), key=lambda item: _cost_quality(item, usage), default=None)
+    if cost is not None:
+        merged["cost"] = cost
     if usage is not None and latest_coverage is not None and latest_coverage is not usage:
+        # A later coverage check can measure fewer tokens.
+        token_time = usage.get("observedAt")
         usage = {**usage}
+        if token_time is not None and token_time != latest_coverage.get("observedAt"):
+            usage["tokensObservedAt"] = token_time
         for field in (
             "coverage",
             "coverageScope",
@@ -170,7 +184,11 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     ):
         warnings = set(usage.get("warnings", []))
         warnings.discard(cost_warning)
-        if usage["totalTokens"] > cost["inputTokens"] + cost["outputTokens"]:
+        priced_tokens = cost["inputTokens"] + cost["outputTokens"]
+        # A late cache breakdown can change the price without adding tokens.
+        if usage["totalTokens"] > priced_tokens or (
+            usage["totalTokens"] == priced_tokens and not _cost_matches_usage(cost, usage)
+        ):
             warnings.add(cost_warning)
         if warnings != set(usage.get("warnings", [])):
             updated = {**usage}
@@ -190,6 +208,15 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
             "accountRateLimits": list(rate_limits.values()),
         }
     return merged
+
+
+def _cost_matches_usage(cost: Mapping[str, Any], usage: Mapping[str, Any]) -> bool:
+    fields = ["inputTokens", "outputTokens", "cachedInputTokens"]
+    if usage.get("cacheWriteInputTokensReported") is not False:
+        fields.append("cacheWriteInputTokens")
+    elif cost["cacheWriteInputTokens"] < usage["cacheWriteInputTokens"]:
+        return False
+    return all(usage.get(field) == cost[field] for field in fields)
 
 
 def _merge_usage_coverage(previous: dict[str, Any], observed: dict[str, Any]) -> dict[str, Any]:
@@ -232,6 +259,11 @@ def _merge_usage_coverage(previous: dict[str, Any], observed: dict[str, Any]) ->
         # collector has resolved. Retain that uncertainty across future merges.
         merged.pop("coverageScope", None)
     return merged
+
+
+def _cost_quality(cost: Mapping[str, Any], usage: Mapping[str, Any] | None) -> tuple[int, bool]:
+    matches = usage is not None and _cost_matches_usage(cost, usage)
+    return cost["inputTokens"] + cost["outputTokens"], matches
 
 
 def _token_quality(usage: Mapping[str, Any]) -> tuple[int, bool]:
@@ -951,6 +983,7 @@ def _read_rollout_usage(
     prefix_missing_cache: set[str] = set()
     ambiguous_legacy_cache = False
     boundary_reached = False
+    first_replay_counter = True
     legacy_usage = _empty_token_usage()
     completed_legacy_usage = _empty_token_usage()
     response_usage: dict[str, int] | None = None
@@ -1032,9 +1065,18 @@ def _read_rollout_usage(
                         warnings.add("thread_outside_scan_window")
                         return result
                     boundary_reached = True
+                elif event.get("type") == "session_meta":
+                    first_replay_counter = True
                 elif event.get("type") == "event_msg" and payload.get("type") == "token_count":
                     inherited_usage = _token_snapshot(payload)
                     if inherited_usage is not None:
+                        # Copied snapshots may arrive out of order. A different
+                        # replay can start from a smaller parent total.
+                        if first_replay_counter:
+                            previous = _empty_token_usage()
+                            first_replay_counter = False
+                        elif inherited_usage["totalTokens"] < previous["totalTokens"]:
+                            continue
                         missing_cache = _missing_cache_fields(payload)
                         baseline = _retain_cache_baseline(previous, inherited_usage, missing_cache)
                         if baseline is None:

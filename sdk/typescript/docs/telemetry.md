@@ -72,6 +72,8 @@ native evidence; terminal snapshots are not backfilled.
 The outcome is `completed`, `failed`, `canceled`, or `unresolved`. A hosted
 submission with unknown acceptance is unresolved. A start without a terminal
 receipt, including process loss, also remains unresolved when summarized.
+If a spending limit ends a scan with an error, the outcome is `failed` and
+the failure category is `budget`, including when the scan was resumed.
 Completion describes operation execution; finding counts do not measure accuracy.
 A terminal `reusedResult: true` identifies a cached workflow return. The summary
 counts these as `reusedAttempts`; exclude them from new-work, finding-yield, and
@@ -189,7 +191,10 @@ These identities belong in local records, not metric labels.
 Saved success, failure, and cancellation records retain numerical usage even
 without a model price. Repeated terminal updates reconcile late observations
 without changing the saved outcome or summing overlapping receipts. Component
-and bulk receipts also keep failed/canceled usage. Legacy receipt status values
+and bulk receipts also keep failed/canceled usage. When a bulk attempt fails
+with partial usage, `measurement.cost` retains the observed estimate and the
+receipt omits top-level `cost`. Observed overruns still count against the
+invocation budget. Legacy receipt status values
 are preserved; their additive `outcome` distinguishes cancellation.
 When component usage is partial, read the observed subtotal from
 `measurement.cost` in `summary.json`. The component omits its top-level `cost`
