@@ -2043,8 +2043,6 @@ export class CodexSecurity {
         runtime.plugin.pluginRoot,
         session.scanEnvironment,
         signal,
-        inputs.policyPaths,
-        inputs.gitMetadataPaths,
       );
       await requireUnchangedSecurityPolicy(
         target,
