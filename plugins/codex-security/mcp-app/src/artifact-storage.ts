@@ -1,4 +1,5 @@
 import { normalizePath } from "./helpers/helper-files.js";
+import { decodeUtf8 } from "./helpers/utf8.js";
 import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { tmpdir } from "node:os";
@@ -125,7 +126,7 @@ async function storageContext(
     .update(context.scanId ?? context.root)
     .digest("hex");
   const root = join(
-    await fs.realpath(tmpdir()),
+    decodeUtf8(await fs.realpath(tmpdir(), "buffer")),
     `codex-security-artifacts-${identity}`,
   );
   if (isWithin(context.repoRoot, root))

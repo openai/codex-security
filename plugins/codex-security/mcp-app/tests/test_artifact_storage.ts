@@ -222,7 +222,7 @@ test("supplemental writes respect reserved files and a sealed scan awaiting acce
   assert.equal((await tools.call(read, proof)).content, content);
 });
 test(
-  "scan setup rejects a root alias that is not representable as UTF-8",
+  "scan and temporary roots must resolve to UTF-8 paths",
   { skip: windows },
   async (t) => {
     const { root, repo, connect } = await artifactFixture(t, sourceServer);
@@ -237,9 +237,13 @@ test(
     const error = /scan artifact root.*UTF-8/i;
     await tools.reject(start, { targetPath: repo }, error);
     assert.deepEqual(await readdir(directory), []);
-    await assert.rejects(stat(path.join(root, "scans-\ufffd")), {
-      code: "ENOENT",
-    });
+    const sibling = directory.toString();
+    await assert.rejects(stat(sibling), { code: "ENOENT" });
+
+    await mkdir(sibling);
+    const temp = await connect({ TMPDIR: alias });
+    await temp.reject(save, { targetPath: repo, ...temporary }, /utf-8/i);
+    assert.deepEqual(await readdir(sibling), []);
   },
 );
 

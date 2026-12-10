@@ -17,7 +17,7 @@ Identify the owner with exactly one of:
 - `scanId` and the current `handoffClaimToken` when required, for a running scan;
 - `targetPath`, for a standalone phase or a derived document requested after a scan completes. Use the authorized repository or input-document directory. This creates a target-bound artifact collection without starting a scan. Never invent a scan ID.
 
-Choose `persistent` for documents and evidence that must survive the scan. Choose `temporary` for disposable staging and execution output. Use a temporary directory outside the target repository. Keep temporary paths out of canonical findings and coverage.
+Choose `persistent` for documents and evidence that must survive the scan. Choose `temporary` for disposable staging and execution output. The temporary directory must resolve to a valid UTF-8 path outside the target repository. Keep temporary paths out of canonical findings and coverage.
 
 Relative storage overrides resolve from the plugin directory, matching the workbench, regardless of the MCP launch directory. On POSIX, `CODEX_SECURITY_SCAN_ROOT` preserves trailing whitespace. A value with leading padding is trimmed. Use an absolute path or a `./` prefix for a relative directory name that begins with whitespace.
 
