@@ -1207,7 +1207,7 @@ test("deployment and caller access must cover this workload and selected build",
   const { positive } = deploymentFor(f, "example");
   const running = positive.observations[0]!.quote;
   const access = positive.observations[1]!.quote;
-  function verify(build: string, caller: string) {
+  function verify(build: string, caller: string, scope = f.scope) {
     const records = [
       returnedEvidence("running", build),
       returnedEvidence("access", caller),
@@ -1218,12 +1218,23 @@ test("deployment and caller access must cover this workload and selected build",
       sha256: records[i]!.sha256,
     }));
     return validateDraftFinding({
-      ...context(f.path, f.scope, records),
+      ...context(f.path, scope, records),
       use: { ...positive, observations },
     });
   }
   await verify(running, access);
-  await verify(`Deployed example at ${f.revision}.`, access);
+  const deployed = `Deployed example at ${f.revision}`;
+  await verify(deployed, access);
+  await verify(`${deployed} with fixture-parser.`, access);
+  await verify(deployed, `${deployed} accepts unauthenticated calls.`);
+  await verify(running, access, {
+    ...f.scope,
+    ecosystem: "PyPI",
+    component: "Fixture_Parser",
+  });
+  await expect(
+    verify(running, access, { ...f.scope, component: "fixture_parser" }),
+  ).rejects.toThrow("version");
   await expect(verify("Healthy", "Healthy")).rejects.toThrow(
     "running workload",
   );
@@ -1233,9 +1244,15 @@ test("deployment and caller access must cover this workload and selected build",
   await expect(
     verify(running.replace("example", "example-worker"), access),
   ).rejects.toThrow("workload");
-  await expect(
-    verify(running.replace("1.0.0", "1.0.0-rc1"), access),
-  ).rejects.toThrow("version");
+  for (const copy of [
+    "fixture-parser@1.0.0-rc1",
+    "fixture-parser 2.0.0",
+    "fixture-parser version 2.0.0",
+    '{"package":"fixture-parser","version":"2.0.0"}',
+  ])
+    await expect(verify(`${deployed} with ${copy}`, access)).rejects.toThrow(
+      "version",
+    );
   await expect(verify(running, running)).rejects.toThrow("separate");
   await expect(
     verify(running, access.replace("example", "other")),
