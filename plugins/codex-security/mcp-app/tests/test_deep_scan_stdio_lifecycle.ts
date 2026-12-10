@@ -521,6 +521,7 @@ lifecycle(
     await first.success("submit_codex_security_setup", { sessionId, ...setup });
     const started = await first.success("start_codex_security_scan", {
       sessionId,
+      reasoningEffort: "future_reasoning_effort_exampleAB",
     });
     const { scanId, scanDir } = started.workspace.results;
     assert.ok(scanDir.startsWith(fixture.scanRoot + path.sep));
@@ -534,7 +535,10 @@ lifecycle(
     });
     const resume = { scanId, handoffClaimToken };
     const before = { model: "gpt-5.6-sol", reasoning_effort: "high" };
-    const after = { model: "gpt-6.1-sol", reasoning_effort: "max" };
+    const after = {
+      model: "gpt-6.1-sol",
+      reasoning_effort: "future_reasoning_effort_exampleAB-resumed",
+    };
     await fixture.workerMode("complete-first");
     await first.start(resume, {
       [turnMetadata]: before,

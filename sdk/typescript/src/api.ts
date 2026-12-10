@@ -2676,7 +2676,8 @@ export class CodexSecurity {
         pluginVersion: runtime.plugin.version,
         excludePaths: options.excludePaths,
       };
-      const { model } = scanModelConfiguration(effectiveConfig);
+      const { model, reasoningEffort } =
+        scanModelConfiguration(effectiveConfig);
       validateScanCostLimit(options.maxCostUsd, model, pricingContext);
       const modelPathOptions = this.#modelPathOptions(
         protectedRoot,
@@ -3014,6 +3015,8 @@ export class CodexSecurity {
                 ...(hosted && { hosted }),
                 surface: this.#surface,
                 packageVersion: VERSION,
+                model,
+                reasoningEffort,
                 userContext: options.scanPrompt,
                 workflowId: options.workflowId,
               }),

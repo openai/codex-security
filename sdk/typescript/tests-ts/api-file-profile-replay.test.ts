@@ -304,6 +304,7 @@ test.each([
     );
     const runtime = preparedRuntime(runtimeHome);
     runtime.plugin.installedRoot = join(alias, "plugin");
+    const registrations: JsonObject[] = [];
     async function start(overrides: JsonObject, output: string) {
       let recipe: JsonObject | undefined;
       await using client = new TestClient(
@@ -313,8 +314,11 @@ test.each([
           ...scanRuntimeDependencies(runtimeHome, output),
           prepareRuntime: async () => runtime,
           runWorkbench: async (_runtime, args, input) => {
-            if (args[0] === "register-cli-scan")
-              recipe = JSON.parse(input!).recipe;
+            if (args[0] === "register-cli-scan") {
+              const registration = JSON.parse(input!);
+              registrations.push(registration);
+              recipe = registration.recipe;
+            }
             return mockWorkbench(args, input);
           },
           createCodex: codexFactory(rejecting(stopped)),
@@ -342,6 +346,10 @@ test.each([
     const secondDir = join(root, "second-scan");
     await mkdir(secondDir, { mode: 0o700 });
     await start(overrides, secondDir);
+    expect(registrations).toMatchObject([
+      { model: "initial-model", reasoningEffort: "low" },
+      { model: "updated-model", reasoningEffort: "high" },
+    ]);
     const restored = parse(await readFile(runtime.deepScanConfigPath!, "utf8"))[
       "worker_runtime"
     ] as JsonObject;

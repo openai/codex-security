@@ -577,6 +577,10 @@ def test_cli_scan_lifecycle_persists_recipes_lineage_and_filtered_history(tmp_pa
     assert detail["continuationThreadId"] == "thread-1"
     assert detail["threadIds"] == detail["executionThreadIds"] == ["thread-1"]
     fail_scan(state_dir, failed["scanId"], "interrupted")
+    stopped = get_scan(state_dir, failed["scanId"])["scan"]
+    for scan in (initial, stopped):
+        assert scan["model"] == "gpt-5.6-sol"
+        assert scan["reasoningEffort"] == "high"
 
     assert str(uuid.UUID(first["scanId"])) == first["scanId"]
     assert first["targetId"] == stable_target_id(repository)

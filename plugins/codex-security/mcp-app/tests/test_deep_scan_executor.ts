@@ -1320,7 +1320,9 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
   const libs = path.join(dir, "libraries");
   const version = explicit ? "9.9.1" : "9.9.0";
   const model = explicit ? 'scan-"future"\\模型' : undefined;
-  const reasoningEffort = explicit ? 'future-"effort"\\強度\u007f' : undefined;
+  const reasoningEffort = explicit
+    ? 'future-provider-specific-"effort"\\強度\u007f'
+    : undefined;
   const workerUsageDirectory = path.join(
     explicit ? dir : home,
     "worker-usage",

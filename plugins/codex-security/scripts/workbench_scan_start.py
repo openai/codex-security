@@ -481,7 +481,7 @@ def insert_running_scan(
             target_summary,
             str(scan_dir),
             optional_text(model, maximum=200),
-            optional_text(reasoning_effort, maximum=32),
+            reasoning_effort,
             "threat_model"
             if not hosted
             and launch_kind == "scan"

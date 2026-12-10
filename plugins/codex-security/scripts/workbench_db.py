@@ -1590,6 +1590,11 @@ def register_cli_scan(
         launch_kind = "import"
     elif recipe.get("mock") is True:
         launch_kind = "mock"
+    config = recipe["config"] if launch_kind == "scan" else {}
+    # File profiles can resolve settings omitted from the replay recipe.
+    settings = registration if args.registration_json_stdin else {}
+    model = settings.get("model", config.get("model"))
+    effort = settings.get("reasoningEffort", config.get("model_reasoning_effort"))
     requested_target = recipe["target"]
     paths = requested_target["paths"]
     recipe.pop("_codexSecurityFileScopes", None)
@@ -1725,11 +1730,14 @@ def register_cli_scan(
             if hosted and mode == "standard" and launch_kind == "scan":
                 recipe["_codexSecurityHostedScanId"] = scan_id
             connection.execute(
-                "UPDATE scans SET recipe_json = ?, parent_scan_id = ?, user_context = ? WHERE id = ?",
+                "UPDATE scans SET recipe_json = ?, parent_scan_id = ?, user_context = ?, "
+                "model = ?, reasoning_effort = ? WHERE id = ?",
                 (
                     json.dumps(recipe, allow_nan=False, separators=(",", ":"), sort_keys=True),
                     parent_scan_id,
                     user_context,
+                    model if isinstance(model, str) else None,
+                    effort if isinstance(effort, str) else None,
                     scan_id,
                 ),
             )
