@@ -185,7 +185,7 @@ async function fixture(extraFiles: Record<string, string> = {}) {
   };
 }
 
-test("a disposition can revise an approved use only for the reviewed caller", async () => {
+test("a rejected correction cannot hide the approved caller from a later disposition", async () => {
   await using f = await fixture();
   let replacement;
   const batch = await f.check(
@@ -194,8 +194,14 @@ test("a disposition can revise an approved use only for the reviewed caller", as
       async runAgent(req) {
         if (!req.coordinator) {
           const { claims } = agentInput(req.prompt);
-          if (claims[0].payload.kind === "disposition")
-            replacement = claims[0].previousUse;
+          const [claim] = claims;
+          if (claim.revision === 2) {
+            const decision = approval(claim, "Caller not established.");
+            decision.approved = false;
+            return JSON.stringify({ decisions: [decision] });
+          }
+          if (claim.payload.kind === "disposition")
+            replacement = claim.previousUse;
           return approvedReview(claims);
         }
         const { call } = await req.investigationTools!();
@@ -203,10 +209,14 @@ test("a disposition can revise an approved use only for the reviewed caller", as
           call("record-assessments", {
             assessments: [{ id: "handler", expectedRevision, ...change }],
           });
+        const review = () =>
+          call("query-claims", { ids: ["assessment:handler"], wait: true });
         await record(0, { use: f.use });
-        await call("query-claims", { ids: ["assessment:handler"], wait: true });
+        expect(await review()).toMatchObject([{ state: "approved" }]);
+        await record(1, { use: { ...f.use, location: "another handler" } });
+        expect(await review()).toMatchObject([{ state: "rejected" }]);
         const dismiss = (path: string) =>
-          record(1, {
+          record(2, {
             disposition: {
               kind: "dismissed",
               scope: f.use.scope,
