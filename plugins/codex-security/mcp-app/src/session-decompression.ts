@@ -1,6 +1,6 @@
 import { Transform, type TransformCallback } from "node:stream";
 import { Decompress } from "fzstd";
-import { ZstdChecksum } from "./zstd-checksum.ts";
+import { createZstdChecksum } from "./zstd-checksum.ts";
 
 /** Streaming decoder for concatenated Zstandard rollouts on supported Node versions. */
 export function createZstdDecompress() {
@@ -47,7 +47,7 @@ function decodeFrames(emit: (data: Uint8Array) => void) {
   let remaining = 0;
   let partial = Buffer.alloc(0);
   let decoder: Decompress | undefined;
-  let checksum: ZstdChecksum | undefined;
+  let checksum: ReturnType<typeof createZstdChecksum> | undefined;
   let lastBlock: Uint8Array | undefined;
 
   function decoded(data: Uint8Array) {
@@ -87,7 +87,7 @@ function decodeFrames(emit: (data: Uint8Array) => void) {
         const dictionaryBytes = [0, 1, 2, 4][descriptor & 3];
         // Only multi-segment frames include a window descriptor.
         remaining = (singleSegment ? 5 : 6) + dictionaryBytes + sizeBytes;
-        checksum = descriptor & 4 ? new ZstdChecksum() : undefined;
+        checksum = descriptor & 4 ? createZstdChecksum() : undefined;
         decoder = new Decompress(decoded);
         next = "block";
       } else if (next === "block") {

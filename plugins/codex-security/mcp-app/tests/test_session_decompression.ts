@@ -48,10 +48,14 @@ test("decodes concatenated frames split across compressed chunks", async () => {
   );
 });
 
-test("reports a truncated tail after a complete concatenated frame", async () => {
+function decode(...frames: Buffer[]) {
   const stream = createZstdDecompress();
-  stream.end(Buffer.concat([frame, frame.subarray(0, frame.length - 3)]));
-  await assert.rejects(buffer(stream), /unexpected EOF/);
+  stream.end(Buffer.concat(frames));
+  return buffer(stream);
+}
+
+test("reports a truncated tail after a complete concatenated frame", async () => {
+  await assert.rejects(decode(frame, frame.subarray(0, -3)), /unexpected EOF/);
 });
 
 test("cancellation during decoded output completes the current write", async () => {
@@ -102,15 +106,12 @@ test("verifies mixed frames across split headers, blocks and checksums", async (
 
 test("carries an incomplete checksum stripe across decoded blocks", async () => {
   // Three raw blocks of 4, 28 and 4 bytes with one shared checksum.
-  const stream = createZstdDecompress();
-  stream.end(
-    Buffer.from(
-      "KLUv/SQkIAAAMDEyM+AAADQ1Njc4OWFiY2RlZmdoaWprbG1ub3BxcnN0dXYhAAB3eHl6+b/wOg==",
-      "base64",
-    ),
+  const input = Buffer.from(
+    "KLUv/SQkIAAAMDEyM+AAADQ1Njc4OWFiY2RlZmdoaWprbG1ub3BxcnN0dXYhAAB3eHl6+b/wOg==",
+    "base64",
   );
   assert.equal(
-    (await buffer(stream)).toString(),
+    (await decode(input)).toString(),
     "0123456789abcdefghijklmnopqrstuvwxyz",
   );
 });
@@ -118,18 +119,12 @@ test("carries an incomplete checksum stripe across decoded blocks", async () => 
 test("rejects decodable changes in a later checksummed frame", async () => {
   const changed = Buffer.from(record);
   changed[changed.indexOf("9872")] ^= 1;
-  const stream = createZstdDecompress();
-  stream.end(Buffer.concat([frame, changed, record]));
-  await assert.rejects(buffer(stream), /checksum mismatch/);
+  await assert.rejects(decode(frame, changed, record), /checksum mismatch/);
 });
 
 test("rejects a damaged or incomplete checksum", async () => {
   const changed = Buffer.from(multiBlock);
   changed[changed.length - 1] ^= 1;
-  const stream = createZstdDecompress();
-  stream.end(changed);
-  await assert.rejects(buffer(stream), /checksum mismatch/);
-  const truncated = createZstdDecompress();
-  truncated.end(record.subarray(0, -1));
-  await assert.rejects(buffer(truncated), /unexpected EOF/);
+  await assert.rejects(decode(changed), /checksum mismatch/);
+  await assert.rejects(decode(record.subarray(0, -1)), /unexpected EOF/);
 });
