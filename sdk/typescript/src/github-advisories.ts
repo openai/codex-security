@@ -84,9 +84,17 @@ export async function importGitHubAdvisories(
     if (ids.length > 0) {
       for (const id of ids) {
         options.signal?.throwIfAborted();
-        advisories.push(
-          await fetchAdvisory(github, requestParams(), source, id),
+        const advisory = await fetchAdvisory(
+          github,
+          requestParams(),
+          source,
+          id,
         );
+        if (advisory.ghsa_id?.toLowerCase() !== id.toLowerCase())
+          throw new CodexSecurityError(
+            "GitHub returned a different advisory ID.",
+          );
+        advisories.push(advisory);
       }
     } else {
       let after: string | undefined;

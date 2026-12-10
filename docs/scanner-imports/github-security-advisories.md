@@ -25,7 +25,8 @@ Choose [repository disclosures](#repository-disclosures) for advisories issued
 by this repository or [global advisories](#global-advisories) to investigate
 specified GHSA IDs in the checkout. Use a private temporary directory outside
 the checkout. Omit output filters, token limits and `--full-output` to keep
-the collector's complete array.
+the collector's complete array. For exact selections, the collector stops
+if GitHub returns a different GHSA ID.
 
 #### Repository disclosures
 

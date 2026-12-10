@@ -109,6 +109,29 @@ test.each([
   expect(requests[0]!.searchParams.has("ref")).toBe(false);
 });
 
+test("an exact alert must match the returned detail", async () => {
+  await expect(
+    collect(() => Response.json(alert(9)), { alertNumbers: [7] }),
+  ).rejects.toThrow("alert number");
+});
+
+test("a selected ref requires a matching listed instance and accepts short branch names", async () => {
+  const list = (ref: string, instance?: { ref: string }) =>
+    collect(
+      (url) =>
+        url.pathname === path
+          ? Response.json([{ number: 7, most_recent_instance: instance }])
+          : Response.json(alert(7)),
+      { ref, alertNumbers: [7] },
+    );
+  await expect(list(review, { ref: "refs/heads/main" })).rejects.toThrow(
+    "requested reference",
+  );
+  await expect(list(review)).rejects.toThrow("requested reference");
+  const rows = await list("review", { ref: review });
+  expect(rows[0]!.alert.most_recent_instance?.ref).toBe(review);
+});
+
 test("a selected number missing on the requested ref cannot fall back to the default branch", async () => {
   await expect(
     collect(() => Response.json([]), { alertNumbers: [7], ref: "missing" }),
