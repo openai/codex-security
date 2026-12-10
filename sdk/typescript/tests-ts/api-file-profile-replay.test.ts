@@ -304,9 +304,8 @@ test.each([
     );
     const runtime = preparedRuntime(runtimeHome);
     runtime.plugin.installedRoot = join(alias, "plugin");
-    const registrations: JsonObject[] = [];
     async function start(overrides: JsonObject, output: string) {
-      let recipe: JsonObject | undefined;
+      let registration: { recipe: JsonObject } | undefined;
       await using client = new TestClient(
         { pluginPath: PLUGIN_ROOT, codexOverrides: overrides },
         {
@@ -314,11 +313,8 @@ test.each([
           ...scanRuntimeDependencies(runtimeHome, output),
           prepareRuntime: async () => runtime,
           runWorkbench: async (_runtime, args, input) => {
-            if (args[0] === "register-cli-scan") {
-              const registration = JSON.parse(input!);
-              registrations.push(registration);
-              recipe = registration.recipe;
-            }
+            if (args[0] === "register-cli-scan")
+              registration = JSON.parse(input!);
             return mockWorkbench(args, input);
           },
           createCodex: codexFactory(rejecting(stopped)),
@@ -327,11 +323,12 @@ test.each([
       await expect(client.run(repository, { mode: "deep" })).rejects.toThrow(
         stopped,
       );
-      expect(recipe).toBeDefined();
-      return recipe!;
+      expect(registration?.recipe).toBeDefined();
+      return registration!;
     }
 
-    const recipe = await start(explicit, scanDir);
+    const first = await start(explicit, scanDir);
+    const { recipe } = first;
     await writeFile(profilePath, stringify(fileProfile("reloaded")));
     const overrides = await replayOverrides(
       command,
@@ -345,8 +342,8 @@ test.each([
     );
     const secondDir = join(root, "second-scan");
     await mkdir(secondDir, { mode: 0o700 });
-    await start(overrides, secondDir);
-    expect(registrations).toMatchObject([
+    const second = await start(overrides, secondDir);
+    expect([first, second]).toMatchObject([
       { model: "initial-model", reasoningEffort: "low" },
       { model: "updated-model", reasoningEffort: "high" },
     ]);
