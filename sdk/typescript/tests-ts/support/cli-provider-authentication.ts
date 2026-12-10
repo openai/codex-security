@@ -30,7 +30,7 @@ export async function runProviderSkill(
   const repository = join(stateDirectory, "repository");
   const ambientHome = join(stateDirectory, "ambient");
   const log = join(stateDirectory, "provider.jsonl");
-  await mkdir(repository);
+  await mkdir(repository, { recursive: true });
   await mkdir(ambientHome);
   if (ambientConfig !== undefined) {
     await writeFile(join(ambientHome, "config.toml"), ambientConfig);

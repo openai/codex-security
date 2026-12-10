@@ -1980,7 +1980,8 @@ async function runCodexSkillProcess(
         output.command === "validate" &&
         typeof provider === "string" &&
         providerConfiguration !== undefined &&
-        asRecord(ambientConfig["model_providers"])?.[provider] !== undefined
+        (authentication.method === "command" ||
+          asRecord(ambientConfig["model_providers"])?.[provider] !== undefined)
           ? {
               model_provider: provider,
               model_providers: { [provider]: providerConfiguration },
@@ -2132,6 +2133,34 @@ async function runCodexSkillProcess(
             output.signal,
           )),
         ];
+        if (validationProvider) {
+          const auth = asRecord(providerConfiguration?.["auth"]);
+          const helper = auth?.["command"];
+          if (auth && typeof helper === "string") {
+            const home = configuredCodexHome(processEnvironment);
+            const cwd = auth["cwd"];
+            const directory =
+              typeof cwd === "string"
+                ? resolve(home, expandHome(cwd, processEnvironment))
+                : home;
+            const candidate =
+              !isAbsolute(helper) && /[\\/]/u.test(helper)
+                ? `${directory}${sep}${helper}`
+                : helper;
+            const trusted = await resolveTrustedExecutable(
+              candidate,
+              selected,
+              protectedRoots,
+            );
+            if (!trusted)
+              throw new ConfigurationError(
+                "The provider auth command is not available on a trusted PATH.",
+              );
+            // Pin the helper and keep its own PATH lookups outside the target.
+            auth["command"] = trusted.executable;
+            selected = trusted.environment;
+          }
+        }
         isolatedHome = await createIsolatedHome(undefined, (path) =>
           requireOutputOutsideRepositories(protectedRoots, path, "runtime"),
         );

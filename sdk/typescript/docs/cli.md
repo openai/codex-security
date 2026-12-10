@@ -1443,7 +1443,10 @@ validation, patching, and verification use the provider selected in Codex
 configuration unless you override it for the command. Standalone validation
 loads the selected provider without enabling checkout-specific configuration.
 Codex Security manages its private credential home. Store custom provider
-settings in your regular Codex home.
+settings in your regular Codex home. For command authentication, install the
+helper outside the checkout and any enclosing Git worktree. Validation
+resolves the helper using a search path that excludes those directories.
+
 With `auto` or `api-key`, the provider's `env_key` takes precedence over OpenAI
 account authentication. Explicit `--auth chatgpt` selects stored account auth,
 omits the provider key, and clears any configured experimental bearer token for

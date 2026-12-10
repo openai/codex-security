@@ -19,7 +19,7 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test, mock } from "bun:test";
 import { parse as parseToml } from "smol-toml";
 import {
@@ -1235,6 +1235,59 @@ describe("skill authentication", () => {
             : "Bearer synthetic-key",
         },
       ]);
+    },
+  );
+
+  test.each(["bare", "absolute", "relative", "explicit", "missing"] as const)(
+    "validation selects an auth helper outside the checkout (%s)",
+    async (lookup) => {
+      const repository = join(stateDirectory, "repository");
+      const filename = process.platform === "win32" ? "helper.exe" : "helper";
+      await mkdir(repository);
+      // The launch fixture records the provider settings without running the helper.
+      await writeFile(join(repository, filename), "", { mode: 0o700 });
+      const host = join(stateDirectory, filename);
+      if (lookup !== "missing") await writeFile(host, "", { mode: 0o700 });
+      const command =
+        lookup === "relative"
+          ? `./${filename}`
+          : lookup === "absolute"
+            ? host
+            : "helper";
+      const result = await runProviderSkill(stateDirectory, {
+        command: "validate",
+        auth: "auto",
+        overrides:
+          lookup === "explicit"
+            ? [
+                'model_provider="gateway"',
+                'model_providers.gateway.name="Gateway"',
+                'model_providers.gateway.auth.command="helper"',
+              ]
+            : [],
+        ambientConfig:
+          lookup === "explicit"
+            ? undefined
+            : [
+                'model_provider="gateway"',
+                ...GATEWAY_TABLE,
+                "[model_providers.gateway.auth]",
+                `command=${JSON.stringify(command)}`,
+                'cwd=".."',
+              ].join("\n"),
+        environment: { PATH: [repository, stateDirectory].join(delimiter) },
+      });
+      if (lookup === "missing") {
+        expect(result.status).toBe(2);
+        expect(result.launch).toBeUndefined();
+        expect(result.stderr).toContain("trusted PATH");
+        return;
+      }
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.launch.searchPath).toBe(stateDirectory);
+      expect(parseToml(result.launch.config)).toMatchObject({
+        model_providers: { gateway: { auth: { command: host } } },
+      });
     },
   );
 
