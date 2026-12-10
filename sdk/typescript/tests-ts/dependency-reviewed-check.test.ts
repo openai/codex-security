@@ -724,6 +724,70 @@ test("an empty sink list fails before advisory lookup, while an empty source lis
   });
 });
 
+test("review can reconcile conflicting verdicts and verify a supplied sink through an alias", async () => {
+  await using f = await fixture({
+    "app.js":
+      'import { decode as parse } from "fixture-parser";\nexport const handler = request => parse(request.body);\n',
+    "secondary.js":
+      'import { inspect as parse } from "fixture-parser";\nexport const handler = request => parse(request.body);\n',
+  });
+  const sources = [{ function: "handler" }];
+  const sinks = [{ function: "decode" }];
+  const exclusion = structuredClone(f.use);
+  exclusion.verdict = "ruled_out";
+  exclusion.reason = "The caller cannot supply input.";
+  exclusion.evidence[0]!.supports.push("exclusion");
+  exclusion.proof.conditions[0]!.status = "ruled_out";
+  exclusion.proof.conditions[0]!.explanation = exclusion.reason;
+  exclusion.remainingQuestions = [];
+  const unrelated = structuredClone(f.use);
+  unrelated.location = "secondary";
+  unrelated.evidence[0]!.path = "secondary.js";
+  unrelated.proof.sink!.callSite.path = "secondary.js";
+  unrelated.proof.conditions[0]!.citations[0]!.path = "secondary.js";
+
+  let reviews = 0;
+  const reason =
+    "Reconcile the handler verdicts and exclude the unrelated inspect call.";
+  const result = await f.check(
+    { vulnDescription: "Incorrect length validation.", sources, sinks },
+    {
+      runAgent: async ({ prompt }) => {
+        const input = agentInput(prompt);
+        if (input.feedback) {
+          expect(input.feedback.reason).toContain(reason);
+          return proposalJson(f.use);
+        }
+        expect(input.sources).toEqual(sources);
+        expect(input.sinks).toEqual(sinks);
+        if (!input.claims) return proposalJson(f.use, exclusion, unrelated);
+        const [first, second, third] = input.claims;
+        expect(first.payload.use.proof.sink.function).toBe("parse");
+        expect(first.payload.use.evidence[0].excerpt).toContain(
+          "decode as parse",
+        );
+        if (++reviews === 1) {
+          expect(second.payload.use.verdict).toBe("ruled_out");
+          expect(third.payload.use.evidence[0].excerpt).toContain(
+            "inspect as parse",
+          );
+          return JSON.stringify({
+            decisions: input.claims.map((claim: ReviewClaim) => ({
+              ...approval(claim, reason),
+              approved: false,
+            })),
+          });
+        }
+        return approvedReview(input.claims);
+      },
+    },
+  );
+  expect(reviews).toBe(2);
+  expect(firstIssue(result).findings.map((use) => use.verdict)).toEqual([
+    "potentially_exploitable",
+  ]);
+});
+
 test("Git repositories and an npm package sharing a name keep distinct package scopes", async () => {
   await using f = await fixture();
   const cve = "CVE-2099-0001";
