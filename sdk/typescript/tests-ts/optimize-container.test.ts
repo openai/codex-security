@@ -3,10 +3,14 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { test } from "bun:test";
 import {
+  parseProbe,
   checkIdentity,
   checkShutdown,
   compare,
   differences,
+  remove,
+  smallerPair,
+  withCleanup,
 } from "../bin/optimize-container/scripts/compare.mjs";
 
 test("semantic changes, missing checks and failed references cannot pass", () => {
@@ -39,12 +43,43 @@ test("semantic changes, missing checks and failed references cannot pass", () =>
 test("rejects ignored options, duplicate state and excessive volume creation", () => {
   const plan = { checks: ["ok"], candidates: [{}] };
   assert.throws(() => compare({ ...plan, privileged: true }), /Unrecognized/);
+  for (const key of ["args", "env", "state"]) {
+    assert.throws(
+      () =>
+        compare({ ...plan, candidates: [{ app: "a", dev: "d", [key]: [] }] }),
+      /only app and dev/,
+    );
+  }
   for (const state of [
     ["/a", "/a"],
     Array.from({ length: 33 }, (_, i) => `/v${i}`),
   ]) {
     assert.throws(() => compare({ ...plan, state }), /volume path/);
   }
+});
+
+test("rank passing pairs by app size and then dev size, keeping exact ties stable", () => {
+  const small = { bytes: 700, devBytes: 800 };
+  const big = { bytes: 700, devBytes: 1800 };
+  assert.ok(smallerPair(big, null));
+  assert.ok(smallerPair(small, big));
+  assert.ok(!smallerPair(big, small));
+  assert.ok(!smallerPair(small, small));
+  assert.ok(smallerPair({ ...big, bytes: 699 }, small));
+});
+
+test("cleanup failures identify the operation and generated resources", () => {
+  const unavailable = () => {
+    throw new Error("unavailable");
+  };
+  assert.throws(
+    () =>
+      withCleanup(
+        () => remove("container", ["example"], unavailable),
+        () => remove("volume", ["one", "two"], unavailable),
+      ),
+    /Docker rm -fv example failed.*\nDocker volume rm one two failed/,
+  );
 });
 
 test("rejects crashes, forced shutdown and OOM kills", () => {
@@ -117,8 +152,42 @@ test.skipIf(process.env["CODEX_SECURITY_DOCKER_TEST"] !== "1")(
     const { candidates, selected } = JSON.parse(result.stdout);
     assert.match(candidates[0].error, /USER/);
     assert.deepEqual(candidates[1].deployments[1].failed, ["phase"]);
-    assert.deepEqual(selected, candidates[3]);
+    // The rewrite image handles its own volumes but cannot update original orders.
+    assert.ok(candidates[2].error);
+    assert.equal(candidates[2].deployments.length, 4);
+    assert.deepEqual(selected, candidates[4]);
+    assert.deepEqual(
+      selected.deployments.map((run: { image: string }) => run.image),
+      [selected.id, selected.id, candidates[0].id, selected.id],
+    );
     assert.ok(selected.devShell && selected.savedBytes > 0);
   },
   180000,
 );
+
+test("validates every image before starting the reference", () => {
+  const id = "sha256:" + "1".repeat(64);
+  const pair = { app: id, dev: id };
+  const plan = { source: id, probe: id, checks: ["ok"] };
+  const comparePair = (candidate: unknown) => () =>
+    compare({ ...plan, candidates: [pair, candidate] });
+  for (const invalid of [{}, { app: id }, { ...pair, dev: "demo:latest" }])
+    assert.throws(comparePair(invalid), /image ID/);
+  const extra = ["checks", "env", "state"].map((key) => ({
+    ...pair,
+    [key]: [],
+  }));
+  for (const invalid of [null, [], ...extra])
+    assert.throws(comparePair(invalid), /only app and dev/);
+});
+
+test("probe check names must be unique after decoding JSON escapes", () => {
+  for (const raw of [
+    '{"order":false,"order":true}',
+    '{"order":false,"\\u006frder":true}',
+  ]) {
+    assert.throws(() => parseProbe(raw), /unique check names/);
+  }
+  const valid = { order: true, phase: 'value: "order": false' };
+  assert.deepEqual(parseProbe(JSON.stringify(valid)), valid);
+});
