@@ -34,18 +34,19 @@ function stringValues(value: unknown): string[] {
 }
 
 /** Recover the source repository independently of the finding's scan type. */
-export function armorCodeRepositoryUrl(
+export function armorCodeRepositoryUrls(
   finding: ArmorCodeFinding | null | undefined,
   target: ExternalImportTarget,
-): string | undefined {
+): string[] {
   const repository = finding?.["repository"];
-  const url =
-    text(finding?.["sourceRepositoryUrl"]) ??
-    text(finding?.["repositoryUrl"]) ??
-    text(isRecord(repository) ? repository["url"] : repository);
-  return url
-    ? declaredScannerRepositoryUrl(url, "ArmorCode", target)
-    : undefined;
+  return [
+    finding?.["sourceRepositoryUrl"],
+    finding?.["repositoryUrl"],
+    isRecord(repository) ? repository["url"] : repository,
+  ].flatMap((value) => {
+    const url = text(value);
+    return url ? [declaredScannerRepositoryUrl(url, "ArmorCode", target)] : [];
+  });
 }
 
 /** Normalize stable finding records while retaining the original ArmorCode row. */
@@ -105,12 +106,21 @@ export function normalizeArmorCodeFindings(
         ...stringValues(finding["cwesStrings"]),
       ];
       const repositoryUrl =
-        armorCodeRepositoryUrl(finding, target) ?? declaredUrl;
+        armorCodeRepositoryUrls(finding, target)[0] ?? declaredUrl;
       if (isSast && !repositoryUrl)
         throw new Error(
           "ArmorCode SAST evidence requires its source repository. For a single-repository report, supply its verified --source-repository-url.",
         );
       const { url, findingUrl } = finding;
+      const primary = text(url ?? findingUrl);
+      // The shared evidence validator handles bracketed hosts, including
+      // scoped IPv6 and IPvFuture addresses that URL.canParse rejects.
+      if (
+        primary &&
+        !URL.canParse(primary) &&
+        !/^https?:\/\/\[/iu.test(primary.trimStart())
+      )
+        throw new Error("Invalid ArmorCode finding URL.");
       const evidence = {
         title: requiredText(
           finding["title"] ?? finding["name"] ?? finding["findingName"],
@@ -122,7 +132,7 @@ export function normalizeArmorCodeFindings(
           : description && mitigation
             ? `${description}\n\nMitigation: ${mitigation}`
             : (description ?? mitigation),
-        url: text(url ?? findingUrl),
+        url: primary,
         ...(Array.isArray(finding["cve"]) && {
           advisory_ids: finding["cve"].filter(
             (value): value is string => typeof value === "string",
@@ -166,7 +176,9 @@ export function normalizeArmorCodeFindings(
       return validateEnrichedExternalEvidence(
         evidence,
         target,
-        fallback && URL.canParse(fallback) ? { url: fallback } : undefined,
+        fallback && !/\p{Cc}/u.test(fallback) && URL.canParse(fallback)
+          ? { url: fallback }
+          : undefined,
       );
     },
     (finding) =>

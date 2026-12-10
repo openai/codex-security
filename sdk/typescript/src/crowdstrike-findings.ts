@@ -1,18 +1,14 @@
 import { createHash } from "node:crypto";
-import { readFile, stat } from "node:fs/promises";
+import { readFile, realpath, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { CodexSecurityError } from "./errors.js";
 import type {
   ExternalFindings,
   ExternalSourceRepository,
 } from "./external-findings.js";
-import {
-  repositoryUrlKey,
-  validateExternalEvidence,
-} from "./external-import-contract.js";
+import { validateExternalEvidence } from "./external-import-contract.js";
 import {
   array,
-  locationLine,
   normalizeRecords,
   readScannerJson,
   record,
@@ -24,9 +20,11 @@ import {
 } from "./scanner-import.js";
 import {
   declaredScannerRepositoryUrl,
-  hostedSourceRepository,
+  localScannerRepository,
   validScannerRepositoryUrl,
 } from "./scanner-repository-url.js";
+import { isWithin } from "./trusted-executable.js";
+import { abortable } from "./targets.js";
 
 export const crowdstrikeReportFormat = "crowdstrike-fcs-iac/v1";
 
@@ -39,6 +37,12 @@ interface Entry {
 
 function joined(...values: (string | null)[]): string | null {
   return values.filter((value) => value !== null).join("\n\n") || null;
+}
+
+function positive(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0
+    ? value
+    : null;
 }
 
 // A git:: scan path without its ?ref= query. When the scanned URL has a user
@@ -81,7 +85,7 @@ function detectionPath(detection: NativeRecord, scan: string | undefined) {
 // is inside the module. FCS states the call line only in module_remediation.
 // FCS writes the file, module source and calling file in one form, so compare them as written.
 function detectionLine(detection: NativeRecord): number | null {
-  const line = locationLine(detection["line"]);
+  const line = positive(detection["line"]);
   const file = text(detection["file"]);
   const source = text(detection["module_source"]);
   if (
@@ -99,7 +103,7 @@ function detectionLine(detection: NativeRecord): number | null {
     start === -1
       ? null
       : /^\d+\b/u.exec(remediation.slice(start + marker.length));
-  return call ? locationLine(Number(call[0])) : null;
+  return call ? positive(Number(call[0])) : null;
 }
 
 /** Check repository claims, and that each finding's file is the scanned version in the selected checkout. */
@@ -108,6 +112,7 @@ export async function crowdstrikeCheckout(
   declared: string | undefined,
   references: readonly ExternalSourceRepository[],
   repository: string,
+  signal?: AbortSignal,
 ): Promise<ExternalSourceRepository | undefined> {
   if (input.report?.["format"] !== crowdstrikeReportFormat)
     throw new CodexSecurityError(
@@ -118,7 +123,7 @@ export async function crowdstrikeCheckout(
   const declarations: unknown[] = [
     declared,
     input.report["repositoryUrl"],
-    ...references.map(({ url }) => url),
+    references[0]?.url,
   ];
   const reportScan = gitScan(input.report["git_scan"]);
   const claims = [...declarations, reportScan && gitScanRepository(reportScan)];
@@ -154,35 +159,43 @@ export async function crowdstrikeCheckout(
       (files.get(file) ?? new Set()).add(detection["file_sha256"]),
     );
   }
-  const urls = claims
-    .filter((claim) => claim != null)
-    .map((claim) =>
-      declaredScannerRepositoryUrl(claim, "CrowdStrike", "local"),
-    );
-  if (new Set(urls.map((url) => repositoryUrlKey(url))).size > 1)
-    throw new CodexSecurityError(
-      "CrowdStrike findings name a different repository than --source-repository-url.",
-    );
+  const [first, ...rest] = claims.filter((claim) => claim != null);
+  const binding =
+    first != null
+      ? localScannerRepository(first, references, "CrowdStrike")
+      : undefined;
+  if (binding) {
+    for (const claim of rest) binding.check(claim);
+  }
   // Paths are relative to where FCS ran, so a missing file means a different root or checkout.
-  // FCS follows file symlinks and records each file's SHA-256; another version gives stale lines.
+  // FCS follows symlinks. Only verify targets inside the selected checkout.
   for (const [file, hashes] of files) {
-    const path = join(repository, ...file.split("/"));
-    if (!(await stat(path).catch(() => null))?.isFile())
+    const path = await abortable(
+      () => realpath(join(repository, file)).catch(() => null),
+      signal,
+    );
+    if (path !== null && !isWithin(repository, path))
+      throw new CodexSecurityError(
+        `${JSON.stringify(file)} resolves outside the checkout.`,
+      );
+    if (
+      path === null ||
+      !(await abortable(() => stat(path).catch(() => null), signal))?.isFile()
+    )
       throw new CodexSecurityError(
         `${JSON.stringify(file)} is not in ${JSON.stringify(repository)}. Select the checkout that FCS scanned, and run the FCS CLI from its root.`,
       );
     const hash = createHash("sha256")
-      .update(await readFile(path))
+      .update(await abortable(() => readFile(path, { signal }), signal))
       .digest("hex");
     if ([...hashes].some((expected) => expected !== hash))
       throw new CodexSecurityError(
         `${JSON.stringify(file)} changed after the FCS scan. Select a checkout of the scanned commit, or scan again.`,
       );
   }
-  const url = urls[0];
-  if (url === undefined || declarations.every((claim) => claim == null))
-    return undefined;
-  return hostedSourceRepository(url);
+  return declarations.every((claim) => claim == null)
+    ? undefined
+    : binding?.source;
 }
 
 /** Read a saved FCS CLI 4.x IaC JSON report. */
@@ -275,7 +288,7 @@ export async function readCrowdStrikeFindings(
       stableId("crowdstrike", [
         requiredText(rule["rule_uuid"], "CrowdStrike rule_uuid"),
         detectionPath(detection, scan),
-        locationLine(detection["line"]),
+        positive(detection["line"]),
         detection["resource_type"] ?? null,
         detection["resource_name"] ?? null,
         detection["reason"] ?? null,

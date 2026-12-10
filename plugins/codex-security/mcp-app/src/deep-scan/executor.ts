@@ -48,7 +48,8 @@ import {
   DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID,
   deepScanPermissionProfileFallbackError,
   preflightDeepScanWorkerPermissionProfile,
-  readDeepScanParentCyberAccessProgram,
+  readDeepScanParentTurn,
+  workerTurnWasRefused,
   type DeepScanParentTurn,
 } from "./permission-profile-preflight.js";
 import type { DeepWorkerParentSandbox } from "./parent-sandbox.js";
@@ -96,6 +97,7 @@ interface CodexSdkWorkerRuntimeSettings {
   preflightProviderOverrides?: string[];
   nativeProfile?: string;
   profileMcpServerNames?: string[];
+  completeToolCatalog?: boolean;
   cyberAccessProgram?: CyberAccessProgram;
 }
 
@@ -106,12 +108,69 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
     signal: AbortSignal;
     promise: Promise<BoundCodexExecutable>;
   };
-  private parentCyberAccessProgram?: Promise<CyberAccessProgram | undefined>;
+  private parentTurn?: ReturnType<typeof readDeepScanParentTurn>;
+  private watchRefusal = false;
+  readParentRefusal?: () => Promise<string | undefined>;
   private pluginVersion?: Promise<string | undefined>;
 
   constructor(
     private readonly modelSettings: CodexSdkWorkerModelSettings = {},
   ) {}
+
+  watchParentTurn(threadId: string): void {
+    this.watchRefusal = this.modelSettings.parentTurn?.threadId === threadId;
+  }
+
+  private async workerEnvironment(parentSandbox: DeepWorkerParentSandbox) {
+    const childEnv = await snapshotWorkerEnvironment();
+    // Snapshot the SDK's per-scan config once for this coordinator, including resumes.
+    const runtimeSettings = await (this.runtimeSettings ??=
+      workerRuntimeSettings(childEnv).catch((error: unknown) => {
+        // A failed read produced no snapshot. Let the next worker retry it.
+        this.runtimeSettings = undefined;
+        throw error;
+      }));
+    for (const [name, value] of Object.entries(
+      runtimeSettings.environment ?? {},
+    )) {
+      if (process.platform === "win32") {
+        for (const key of Object.keys(childEnv)) {
+          if (key.toUpperCase() === name.toUpperCase()) delete childEnv[key];
+        }
+      }
+      childEnv[name] = value;
+    }
+    if (parentSandbox.pluginReadRoot !== undefined)
+      childEnv.CODEX_SECURITY_PLUGIN_ROOT = parentSandbox.pluginReadRoot;
+    return { childEnv, runtimeSettings };
+  }
+
+  async prepareParentTurn(cwd: string, signal: AbortSignal): Promise<void> {
+    const { parentTurn, parentSandbox } = this.modelSettings;
+    if (!this.watchRefusal || !parentTurn || !parentSandbox || this.parentTurn)
+      return;
+    signal.throwIfAborted();
+    const { childEnv, runtimeSettings } =
+      await this.workerEnvironment(parentSandbox);
+    const executable = await this.getCodexExecutable(
+      childEnv,
+      process.cwd(),
+      signal,
+    );
+    await verifyBoundCodexExecutable(executable, signal);
+    // This client only reads the initiating thread. It never starts a turn.
+    const parent = await readDeepScanParentTurn({
+      codexPath: executable.path,
+      cwd,
+      configOverrides: profileConfigOverrides(runtimeSettings.config),
+      providerConfigOverrides: runtimeSettings.preflightProviderOverrides,
+      env: childEnv,
+      signal,
+      parentTurn,
+      watchRefusal: true,
+    });
+    this.readParentRefusal = parent?.readRefusal;
+  }
 
   async run(request: CodexWorkerRequest): Promise<CodexWorkerResult> {
     const { threadId, turnId, usage, diagnostics } =
@@ -214,26 +273,8 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         request.workerUsageDirectory,
       );
       const originalCwd = process.cwd();
-      const childEnv = await snapshotWorkerEnvironment();
-      // Snapshot the SDK's per-scan config once for this coordinator, including resumes.
-      const runtimeSettings = await (this.runtimeSettings ??=
-        workerRuntimeSettings(childEnv).catch((error: unknown) => {
-          // A failed read produced no snapshot. Let the next worker retry it.
-          this.runtimeSettings = undefined;
-          throw error;
-        }));
-      for (const [name, value] of Object.entries(
-        runtimeSettings.environment ?? {},
-      )) {
-        if (process.platform === "win32") {
-          for (const key of Object.keys(childEnv)) {
-            if (key.toUpperCase() === name.toUpperCase()) delete childEnv[key];
-          }
-        }
-        childEnv[name] = value;
-      }
-      if (parentSandbox.pluginReadRoot !== undefined)
-        childEnv.CODEX_SECURITY_PLUGIN_ROOT = parentSandbox.pluginReadRoot;
+      const { childEnv, runtimeSettings } =
+        await this.workerEnvironment(parentSandbox);
       if (deepConfigFile !== undefined) {
         const config = this.modelSettings.deepScanConfig!;
         // The saved run owns these limits, including after a coordinator restart.
@@ -376,6 +417,8 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         [`permissions.${DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID}`]:
           workerProfile,
       });
+      if (runtimeSettings.completeToolCatalog)
+        configOverrides.push("features.incremental_tools=false");
       const openAiApiKey = environmentVariable(
         childEnv,
         "OPENAI_API_KEY",
@@ -400,16 +443,18 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         env: childEnv,
         signal: request.signal,
       };
-      const parentProgram = this.modelSettings.parentTurn
-        ? await (this.parentCyberAccessProgram ??=
-            readDeepScanParentCyberAccessProgram({
-              ...preflightOptions,
-              parentTurn: this.modelSettings.parentTurn,
-            }).catch((error: unknown) => {
-              this.parentCyberAccessProgram = undefined;
-              throw error;
-            }))
+      const parent = this.modelSettings.parentTurn
+        ? await (this.parentTurn ??= readDeepScanParentTurn({
+            ...preflightOptions,
+            parentTurn: this.modelSettings.parentTurn,
+            watchRefusal: this.watchRefusal,
+          }).catch((error: unknown) => {
+            this.parentTurn = undefined;
+            throw error;
+          }))
         : undefined;
+      const parentProgram = parent?.cyberAccessProgram;
+      this.readParentRefusal = parent?.readRefusal;
       const workerFeatures = runtimeSettings.config.features;
       if (
         parentProgram !== undefined &&
@@ -497,8 +542,11 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
       }
 
       try {
+        const refusal = await this.readParentRefusal?.();
+        if (refusal) throw new DeepScanNonRetryableError(refusal);
         // Detect updates during preflight before starting a fresh or resumed worker.
         await verifyBoundCodexExecutable(executable, controller.signal);
+        const startedAt = Math.floor(Date.now() / 1000);
         const { events } = await thread.runStreamed(input, {
           signal: controller.signal,
           ...(request.kind === "compare" && { outputSchema: request.schema }),
@@ -543,7 +591,18 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
             } else if (event.type === "turn.completed") {
               request.signal.removeEventListener("abort", forwardAbort);
             } else if (event.type === "turn.failed") {
-              const error = codexWorkerTurnError(event.error.message);
+              const { message } = event.error;
+              let error = codexWorkerTurnError(message);
+              if (!(error instanceof DeepScanNonRetryableError) && thread.id) {
+                await verifyBoundCodexExecutable(executable, controller.signal);
+                const refused = await workerTurnWasRefused(
+                  preflightOptions,
+                  thread.id,
+                  { turnId, startedAt, message },
+                ).catch(() => false);
+                controller.signal.throwIfAborted();
+                if (refused) error = new DeepScanNonRetryableError(message);
+              }
               if (error instanceof DeepScanNonRetryableError)
                 discovery?.onNonRetryableError?.(error);
               throw error;
@@ -636,23 +695,18 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
 
 function workerSubagentConfig(subagents: number, inheritedFeatures: unknown) {
   return {
-    // V1 counts children; V2 counts the root plus its children. Keeping its
-    // feature disabled lets the model choose either runtime without rejecting
-    // inherited agents.max_threads configuration.
-    ...(subagents > 0 ? { "agents.max_threads": subagents } : {}),
+    // V1 counts children and rejects a zero thread limit. Disable agent
+    // tools explicitly at zero, including when the model selects V1.
+    ...(subagents > 0
+      ? { "agents.max_threads": subagents }
+      : { "agents.enabled": false }),
     features: {
       ...(isRecord(inheritedFeatures) ? inheritedFeatures : {}),
       multi_agent_v2: {
         enabled: false,
         max_concurrent_threads_per_session: subagents + 1,
       },
-      ...(subagents === 0
-        ? {
-            // V1 rejects max_threads=0. Worker prompts request no children;
-            // preserve host tool exclusions instead of weakening them.
-            enable_fanout: false,
-          }
-        : {}),
+      ...(subagents === 0 ? { enable_fanout: false } : {}),
     },
   };
 }
@@ -1036,6 +1090,9 @@ export async function workerRuntimeSettings(
         "utf8",
       ),
     );
+    settings.completeToolCatalog =
+      isRecord(nativeProfileConfig.features) &&
+      nativeProfileConfig.features.incremental_tools === false;
     if (isRecord(nativeProfileConfig.mcp_servers)) {
       settings.profileMcpServerNames = Object.keys(
         nativeProfileConfig.mcp_servers,

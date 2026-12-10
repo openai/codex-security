@@ -11,10 +11,7 @@ import {
   repositoryFilePath,
   scannerSeverity,
 } from "./scanner-import.js";
-import {
-  localRepositoryBinding,
-  hostedSourceRepository,
-} from "./scanner-repository-url.js";
+import { localScannerRepository } from "./scanner-repository-url.js";
 
 export const tenableReportFormat = "tenable-one-code-repository/v1";
 
@@ -65,7 +62,6 @@ export function tenableSourceRepository(
   declared: string | undefined,
   references: readonly ExternalSourceRepository[],
 ): ExternalSourceRepository {
-  const binding = localRepositoryBinding(declared, "Tenable");
   const asset = asRecord(input.report?.["asset"]);
   if (
     input.report?.["format"] !== tenableReportFormat ||
@@ -75,8 +71,14 @@ export function tenableSourceRepository(
     throw new CodexSecurityError(
       "Tenable imports require a report for one code repository asset.",
     );
-  binding.validateReport(input, references);
+  const { source, check } = localScannerRepository(
+    declared,
+    references,
+    "Tenable",
+  );
+  check(input.report["repositoryUrl"]);
   for (const { source_finding_id, evidence } of input.findings) {
+    validateExternalEvidence(evidence, "local");
     const data = evidence.source_data;
     const rowAsset = asRecord(data?.["asset"]);
     const finding = asRecord(data?.["finding"]);
@@ -90,22 +92,29 @@ export function tenableSourceRepository(
       throw new CodexSecurityError(
         "Tenable findings must retain their native finding ID and one code repository asset.",
       );
-    binding.check(data["repository_url"]);
+    check(data["repository_url"]);
+    if (evidence.details?.repository?.url !== undefined)
+      check(evidence.details.repository.url);
   }
-  return hostedSourceRepository(binding.url);
+  return source;
 }
 
 export async function readTenableFindings(
   path: string,
   sourceRepositoryUrl: string,
+  references: readonly ExternalSourceRepository[] = [],
 ): Promise<ExternalFindings> {
-  const binding = localRepositoryBinding(sourceRepositoryUrl, "Tenable");
+  const { check } = localScannerRepository(
+    sourceRepositoryUrl,
+    references,
+    "Tenable",
+  );
   const {
     asset,
     repository_url,
     findings: rows,
   } = selection.parse(await readScannerJson(path));
-  const repository = binding.check(repository_url);
+  const repository = check(repository_url);
   const ids = new Set<string>();
   const findings = rows.map((finding) => {
     if (finding.asset_id !== asset.asset_id)

@@ -1,15 +1,14 @@
 import { CodexSecurityError } from "./errors.js";
 import { isGitHubCloudHost } from "./git-remote.js";
+import { hostedRepositoryMatches } from "./hosted-git-repository.js";
 import type { Provider } from "./external-import-models.js";
 import {
   type ExternalImportTarget,
-  validateExternalEvidence,
   cloudRepositoryUrlKey,
   repositoryUrlKey,
 } from "./external-import-contract.js";
 import type {
   ExternalFinding,
-  ExternalFindings,
   ExternalSourceRepository,
 } from "./external-findings.js";
 import { requiredText } from "./scanner-import.js";
@@ -70,47 +69,36 @@ export function declaredScannerRepositoryUrl(
   return source;
 }
 
-export function localRepositoryBinding(declared: unknown, scanner: string) {
-  const url = declaredScannerRepositoryUrl(declared, scanner, "local");
-  const expected = repositoryUrlKey(url);
-  function check(claim: unknown) {
-    if (claim === url) return url;
-    const actual = declaredScannerRepositoryUrl(claim, scanner, "local");
-    if (repositoryUrlKey(actual) !== expected)
-      throw new CodexSecurityError(
-        `${scanner} repository URL does not match --source-repository-url.`,
-      );
-    return actual;
-  }
-
-  return {
-    url,
-    check,
-    validateReport(
-      input: ExternalFindings,
-      references: readonly ExternalSourceRepository[],
-    ) {
-      check(input.report?.["repositoryUrl"]);
-      for (const ref of references) check(ref.url);
-      for (const { evidence } of input.findings) {
-        validateExternalEvidence(evidence, "local");
-        const claim = evidence.details?.repository?.url;
-        if (claim !== undefined) check(claim);
-      }
-    },
-  };
-}
-
-export function hostedSourceRepository(url: string): ExternalSourceRepository {
+/** Compare the source and retained URLs with the same SCM rules as the checkout. */
+export function localScannerRepository(
+  declared: unknown,
+  references: readonly ExternalSourceRepository[],
+  provider: string,
+) {
+  const url = declaredScannerRepositoryUrl(declared, provider, "local");
   const { hostname } = new URL(url);
-  return {
-    url,
-    platform: isGitHubCloudHost(hostname)
-      ? "github"
-      : hostname === "gitlab.com"
-        ? "gitlab"
-        : undefined,
-  };
+  const platform = isGitHubCloudHost(hostname)
+    ? "github"
+    : hostname === "gitlab.com"
+      ? "gitlab"
+      : references.find((ref) => ref.platform)?.platform;
+  const source: ExternalSourceRepository = { url, platform };
+  function check(claim: unknown) {
+    const retained = declaredScannerRepositoryUrl(claim, provider, "local");
+    if (!hostedRepositoryMatches(source, retained))
+      throw new CodexSecurityError(
+        `${provider} findings name a different repository than --source-repository-url.`,
+      );
+    return retained;
+  }
+  for (const ref of references) {
+    if (ref.platform && ref.platform !== platform)
+      throw new CodexSecurityError(
+        `${provider} findings declare conflicting repository platforms.`,
+      );
+    check(ref.url);
+  }
+  return { source, check };
 }
 
 /** Check the repository declared for each retained native scope. */
