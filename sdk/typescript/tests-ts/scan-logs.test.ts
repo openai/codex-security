@@ -72,11 +72,11 @@ function commandEvent(command: string, id: string, timestamp?: string) {
   };
 }
 
-function taskStarted(turnId: string, timestamp?: string) {
+function taskEvent(type: string, turnId: string, timestamp?: string) {
   return {
     type: "event_msg",
     ...(timestamp === undefined ? {} : { timestamp }),
-    payload: { type: "task_started", turn_id: turnId },
+    payload: { type, turn_id: turnId },
   };
 }
 
@@ -343,22 +343,29 @@ describe("saved scan logs", () => {
     ).toEqual({ completedAt: null, logCompletedAt: null });
   });
 
-  test("a persisted boundary keeps the finishing turn through its reply, then excludes new turns and workers", async () => {
+  test("a persisted boundary keeps the launching and finishing turns and excludes other work", async () => {
     const home = await temporaryHome();
     const cwd = join(home, "artifacts");
+    const earlier = [
+      taskEvent("task_started", "earlier", before),
+      taskEvent("task_complete", "earlier", before),
+      taskEvent("task_started", "interrupted", before),
+      legacyMessage("previous prompt"),
+    ];
     const finishing = [
-      taskStarted("missing"),
-      taskStarted("invalid", "invalid"),
-      taskStarted("resumed", during),
+      taskEvent("task_started", "launching", before),
+      taskEvent("task_complete", "launching", during),
+      taskEvent("task_started", "missing"),
+      taskEvent("task_started", "invalid", "invalid"),
+      taskEvent("task_started", "resumed", during),
       { ...legacyMessage("report ready"), timestamp: later },
     ];
     const followup = [
-      taskStarted("followup", finish),
+      taskEvent("task_started", "followup", finish),
       legacyMessage("private followup"),
     ];
-    await writeSession(home, "parent", [...finishing, ...followup], {
-      timestamp: before,
-    });
+    const history = [...earlier, ...finishing, ...followup];
+    await writeSession(home, "parent", history, { timestamp: before });
     await writeSession(home, "resumed", [], { timestamp: during, cwd });
     await writeSession(home, "replacement", [], { timestamp: finish, cwd });
     await writeSession(home, "recorded", [], { timestamp: later, cwd });
@@ -372,6 +379,7 @@ describe("saved scan logs", () => {
     });
     const scan = {
       ...parentScan(),
+      lifecycle: { startedAt: start },
       executionThreadIds: ["parent", "recorded"],
       mode: "deep",
       scanDir: home,
@@ -404,13 +412,57 @@ describe("saved scan logs", () => {
         "recorded",
         "resume-child",
       ]);
-      expect(parentEvents(legacy)).toEqual([...finishing, ...followup]);
+      expect(parentEvents(legacy)).toEqual(history);
     }
     const invalid = await readSavedScanLogs(
       { ...scan, logCompletedAt: "invalid" },
       home,
     );
-    expect(parentEvents(invalid)).toEqual([...finishing, ...followup]);
+    expect(parentEvents(invalid)).toEqual(history);
+  });
+
+  test("honors sub-millisecond scan boundaries for turns and inferred sessions", async () => {
+    const home = await temporaryHome();
+    const cwd = join(home, "artifacts");
+    const startedAt = "2026-08-11T12:00:00.900500Z";
+    const earlier = "2026-08-11T12:00:00.900400Z";
+    const finalWorkerStart = "2026-08-11T12:03:00.123700Z";
+    const scanTurn = [
+      taskEvent("task_started", "scan", startedAt),
+      taskEvent("task_complete", "scan", during),
+    ];
+    await writeSession(home, "parent", [
+      taskEvent("task_started", "earlier", before),
+      taskEvent("task_complete", "earlier", earlier),
+      ...scanTurn,
+    ]);
+    await writeSession(home, "earlier", [], { cwd, timestamp: earlier });
+    await writeSession(home, "first", [], { cwd, timestamp: startedAt });
+    await writeSession(home, "last", [], { cwd, timestamp: finalWorkerStart });
+    await writeSession(home, "later", [], { cwd, timestamp: finish });
+    const scan = {
+      ...parentScan(),
+      lifecycle: { startedAt },
+      mode: "deep",
+      scanDir: home,
+      progress: { status: "complete", updatedAt: finish },
+    };
+    const sealed = await readSavedScanLogs(
+      { ...scan, logCompletedAt: finish },
+      home,
+    );
+    expect(
+      sealed.events
+        .filter((item) => item["threadId"] === "parent")
+        .slice(1)
+        .map((item) => item["event"]),
+    ).toEqual(scanTurn);
+    expect(ids(sealed)).toEqual(["first", "last", "parent"]);
+    expect(ids(await readSavedScanLogs(scan, home))).toEqual([
+      "first",
+      "last",
+      "parent",
+    ]);
   });
 
   test("excludes inherited turns until the worker reaches its own starting second", async () => {
@@ -496,6 +548,10 @@ describe("saved scan logs", () => {
     const read = () => readSavedScanLogs(desktop, home, allowMissingRoot);
     const complete = await read();
     const frame = zstdCompressSync(await readFile(owner));
+    // The window descriptor makes the portable decoder throw an uncoded RangeError.
+    await writeFile(owner + ".zst", Buffer.from("28b52ffd00a8", "hex"));
+    expect(await read()).toEqual(complete);
+    await expect(findScanSession(home, "missing")).rejects.toThrow(RangeError);
     await writeFile(owner + ".zst", frame.subarray(0, 6));
     expect(await read()).toEqual(complete);
     expect((await findScanSession(home, "worker"))?.threadId).toBe("worker");

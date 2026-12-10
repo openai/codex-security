@@ -333,6 +333,10 @@ test("copied worktree metadata protects its common directory and alternate objec
   const f = await fixture();
   const linked = createPolicyWorktree(f.repository, f.root);
   const archived = join(f.repository, "archived-admin");
+  await writeFile(
+    join(f.repository, ".gitignore"),
+    "/archived-admin/\n/shared-data/\n",
+  );
   const common = join(f.repository, "shared-data");
   const store = join(f.repository, "cache");
   await cp(join(f.repository, ".git"), common, { recursive: true });
@@ -497,7 +501,9 @@ test("leaves Git-ignored dependencies out of the policy inventory", async () => 
   await writeFile(join(f.repository, "SECURITY.md"), POLICY);
   for (const directory of [
     "node_modules/dependency",
+    "node_modules/dependency/nested",
     "node_modules/tracked",
+    "node_modules/tracked/nested",
     ".venv/src/dependency",
     "services/api",
   ]) {
@@ -512,6 +518,7 @@ test("leaves Git-ignored dependencies out of the policy inventory", async () => 
   expect(inventory.policyPaths).toEqual([
     "SECURITY.md",
     "node_modules/tracked/SECURITY.md",
+    "node_modules/tracked/nested/SECURITY.md",
     "services/api/SECURITY.md",
   ]);
   const selectedDependency = await inspectSecurityPolicySources(

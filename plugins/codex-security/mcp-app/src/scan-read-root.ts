@@ -2,6 +2,7 @@ import { promisify } from "node:util";
 import {
   closeSync,
   constants,
+  createReadStream,
   fstatSync,
   lstatSync,
   openSync,
@@ -35,9 +36,9 @@ const readChunk = promisify(read);
 function heldFile(descriptor: number) {
   let fd: number | undefined = descriptor;
   return {
-    read(size: number) {
+    read(buffer: Buffer) {
       if (fd === undefined) throw new Error("Scan file is closed");
-      const buffer = Buffer.allocUnsafe(size);
+      const size = buffer.length;
       return buffer.subarray(0, readSync(fd, buffer, 0, size, null));
     },
     async matchContents(contents: Uint8Array, signal?: AbortSignal) {
@@ -61,6 +62,14 @@ function heldFile(descriptor: number) {
     close() {
       if (fd !== undefined) closeSync(fd);
       fd = undefined;
+    },
+    async readAndClose() {
+      if (fd === undefined) throw new Error("Scan file is closed");
+      const stream = createReadStream("", { fd });
+      fd = undefined; // The stream owns the descriptor until EOF or failure.
+      const chunks: Buffer[] = [];
+      for await (const chunk of stream) chunks.push(chunk);
+      return Buffer.concat(chunks);
     },
   };
 }
@@ -131,7 +140,8 @@ export function openScanReadRoot(path: string, readable = false) {
       return [dev, ino].map((id) => String(BigInt.asUintN(64, id)));
     },
     // The caller validates the portable relative path before opening it.
-    openFile(relativePath: string) {
+    openFile(relativePath: string, binding: "path" | "parent" = "path") {
+      if (binding === "parent" && (!linux || !readable)) return null;
       const parents = [verify()];
       const parts = relativePath.split("/");
       let fd: number | undefined;
@@ -146,6 +156,8 @@ export function openScanReadRoot(path: string, readable = false) {
         const opened = identity(fd!);
         if (!opened.isFile())
           throw new Error("Expected a regular non-symlink scan file");
+        // A supplemental read follows its held parent across a rename.
+        if (binding === "parent") return heldFile(fd!);
         // Windows reports different volume serial widths through lstat and fstat.
         // Compare full path identities again below on every platform.
         if (leaf.ino !== opened.ino || (!windows && leaf.dev !== opened.dev))
@@ -157,7 +169,10 @@ export function openScanReadRoot(path: string, readable = false) {
         return heldFile(fd!);
       } catch (error) {
         if (fd !== undefined) closeSync(fd);
-        else if ((error as NodeJS.ErrnoException).code === "ENOENT")
+        else if (
+          binding === "parent" ||
+          (error as NodeJS.ErrnoException).code === "ENOENT"
+        )
           return null;
         throw error;
       }

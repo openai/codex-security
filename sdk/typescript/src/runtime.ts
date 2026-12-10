@@ -29,6 +29,7 @@ import {
   resolveTargetPath,
 } from "./targets.js";
 import type { AbsolutePath } from "./config-path.js";
+import { workbenchArgs } from "./workbench-arguments.js";
 import { isNonEmptyString, notify } from "./value.js";
 import {
   execFile as execFileCallback,
@@ -36,6 +37,7 @@ import {
   type ChildProcessWithoutNullStreams,
   type SpawnOptionsWithoutStdio,
 } from "node:child_process";
+import { isUtf8 } from "node:buffer";
 import { createHash, randomUUID, type Hash } from "node:crypto";
 import { shortArchivePrefix } from "./scan-archive-path.js";
 import {
@@ -167,6 +169,7 @@ const SANDBOX_PROBE_TIMEOUT_MILLISECONDS = 10_000;
 const PLUGIN_HELPER_SECRET_ENVIRONMENT_VARIABLES = new Set([
   "OPENAI_API_KEY",
   "CODEX_API_KEY",
+  "CODEX_SECURITY_EMBEDDINGS_API_KEY",
   "OPENROUTER_API_KEY",
   "FIREWORKS_API_KEY",
   // Existing installations may still export the retired provider's key.
@@ -708,16 +711,18 @@ async function hasSeparateAmbientLink(
   }
 }
 
-/** Native Codex defaults to file storage when the managed home has no setting. */
-async function credentialStore(home: string): Promise<unknown> {
+async function credentialHomeConfig(home: string): Promise<JsonObject> {
   const contents = await readFile(join(home, "config.toml"), "utf8").catch(
     nullIfMissingFileError,
   );
-  return contents === null
-    ? "file"
-    : (parse(contents, { integersAsBigInt: "asNeeded" })[
-        "cli_auth_credentials_store"
-      ] ?? "file");
+  return parse(contents ?? "", { integersAsBigInt: "asNeeded" }) as JsonObject;
+}
+
+/** Native Codex defaults to file storage when the managed home has no setting. */
+async function credentialStore(home: string): Promise<unknown> {
+  return (
+    (await credentialHomeConfig(home))["cli_auth_credentials_store"] ?? "file"
+  );
 }
 
 async function hasCredentialFile(home: string): Promise<boolean> {
@@ -929,25 +934,27 @@ export function requirePrivateCredentialFile(
   }
 }
 
-export async function preserveCodexSecurityPluginRegistration(
+export async function preserveCredentialHomeSettings(
   codexHome: string,
   config: JsonObject,
 ): Promise<JsonObject> {
-  let existing: unknown;
+  let existing: JsonObject;
   try {
-    existing = parse(await readFile(join(codexHome, "config.toml"), "utf8"));
+    existing = await credentialHomeConfig(codexHome);
   } catch (error) {
-    if (nodeErrorCode(error) === "ENOENT") return config;
     throw new PluginBootstrapError(
-      "Unable to read the existing Codex Security plugin registration.",
+      "Unable to read the existing Codex Security credential home configuration.",
       { cause: error },
     );
   }
 
-  const marketplaces = isRecord(existing)
-    ? existing["marketplaces"]
-    : undefined;
-  const plugins = isRecord(existing) ? existing["plugins"] : undefined;
+  // Workspace policy follows the login in this home. A scan's endpoint
+  // overrides belong to that scan and must stay out of the shared file.
+  const workspaceUrl = existing["chatgpt_base_url"];
+  if (workspaceUrl !== undefined)
+    config = { ...config, chatgpt_base_url: workspaceUrl };
+
+  const { marketplaces, plugins } = existing;
   const marketplace = isRecord(marketplaces)
     ? marketplaces[MARKETPLACE_NAME]
     : undefined;
@@ -1069,6 +1076,23 @@ export async function preparePersistentOutputRoot(
   return root;
 }
 
+async function bundledWorkbenchStateDirectory(
+  options: Omit<WorkbenchCommandOptions, "python">,
+  mode: "existing" | "create",
+): Promise<string | undefined> {
+  if (!(await sameFile(options.pluginRoot, await bundledPluginRoot()))) return;
+  const state =
+    options.stateDirectory ?? codexSecurityStateDirectory(options.environment);
+  const lookup = realpath(state, { encoding: "buffer" });
+  const path =
+    mode === "existing"
+      ? await lookup
+      : await lookup.catch(nullIfMissingFileError);
+  // Python can open state directories whose resolved POSIX names contain raw bytes.
+  if (path && !isUtf8(path)) return;
+  return path?.toString() ?? state;
+}
+
 const WORKBENCH_ARGUMENTS_PROGRAM = String.raw`
 import json, sys
 sys.argv[2:] = json.loads(sys.stdin.buffer.readline())
@@ -1127,9 +1151,13 @@ export async function runWorkbench(
         "store-dedupe-groups",
         "list-dedupe-groups",
         "dashboard",
+        "finding-workflow-review",
         "severity-classification",
         "read-severity-classification",
-      ].includes(arguments_[0] ?? "");
+      ].includes(arguments_[0] ?? "") ||
+      (arguments_[0] === "set-scan-thread" &&
+        arguments_.length === 1 &&
+        input !== undefined);
     const node =
       native && process.versions["bun"]
         ? await resolveTrustedExecutable("node", options.environment, [
@@ -1155,8 +1183,6 @@ export async function runWorkbench(
       ? (options.stateDirectory ??
         codexSecurityStateDirectory(options.environment))
       : undefined;
-    // Validate one JSON document before framing its unchanged source as payload.
-    if (nativeLocalDedupe && input !== undefined) JSON.parse(input);
     const result = await runCodexCommand(
       { command },
       native
@@ -1189,7 +1215,7 @@ export async function runWorkbench(
           : {}),
       }),
       // The SDK owns configuration normalization; the helper receives its resolved location.
-      nativeLocalDedupe
+      preserveJson
         ? `{"stateDirectory":${JSON.stringify(stateDirectory)},"payload":${input ?? "null"}}`
         : native
           ? JSON.stringify(
@@ -1220,8 +1246,27 @@ export async function runWorkbench(
     }
     return result.stdout;
   };
+  let preserveJson = nativeLocalDedupe || args[0] === "finding-workflow-review";
   let stdout: string;
   try {
+    // Validate one JSON document before framing its unchanged source as payload.
+    if (preserveJson && input !== undefined) JSON.parse(input);
+    if (
+      args[0] === "finding-workflow" &&
+      !process.versions["bun"] &&
+      input !== undefined &&
+      ["get-review", "save-review"].includes(JSON.parse(input)?.action)
+    ) {
+      const stateDirectory = await bundledWorkbenchStateDirectory(
+        options,
+        "create",
+      );
+      if (stateDirectory !== undefined) {
+        options = { ...options, stateDirectory };
+        args = ["finding-workflow-review"];
+        preserveJson = true;
+      }
+    }
     const registrationHandshake =
       signal !== undefined &&
       args[0] === "register-cli-scan" &&
@@ -1267,6 +1312,28 @@ export async function runWorkbench(
     );
   }
   return result as JsonObject;
+}
+
+export async function setScanThread(
+  workbench: typeof runWorkbench,
+  options: Parameters<typeof runWorkbench>[0],
+  binding: {
+    scanId: string;
+    threadId: string;
+    timeBudgetStartedAt?: string | undefined;
+  },
+): Promise<JsonObject> {
+  const command = "set-scan-thread";
+  const stateDirectory = process.versions["bun"]
+    ? undefined
+    : await bundledWorkbenchStateDirectory(options, "create");
+  return stateDirectory === undefined
+    ? workbench(options, workbenchArgs(command, binding))
+    : workbench(
+        { ...options, stateDirectory },
+        [command],
+        JSON.stringify(binding),
+      );
 }
 
 export async function resolveScanOutputPath(
@@ -1800,9 +1867,37 @@ export async function createIsolatedHome(
   }
 }
 
-export async function importAmbientAuth(
+async function importWorkspaceRoute(source: string, destination: string) {
+  const [ambient, managed] = await Promise.all([
+    credentialHomeConfig(source),
+    credentialHomeConfig(destination),
+  ]);
+  const url = ambient["chatgpt_base_url"];
+  if (managed["chatgpt_base_url"] === url) return;
+  if (url === undefined) delete managed["chatgpt_base_url"];
+  else managed["chatgpt_base_url"] = url;
+  await writeCodexConfig(join(destination, "config.toml"), managed);
+}
+
+export function importAmbientAuth(
   ambientHome: string,
   isolatedHome: string,
+): Promise<boolean> {
+  return copyAmbientAuth(ambientHome, isolatedHome);
+}
+
+/** @internal Call under the credential-home lock to publish the route and login together. */
+export function importManagedAmbientAuth(
+  ambientHome: string,
+  managedHome: string,
+): Promise<boolean> {
+  return copyAmbientAuth(ambientHome, managedHome, importWorkspaceRoute);
+}
+
+async function copyAmbientAuth(
+  ambientHome: string,
+  isolatedHome: string,
+  beforePublish?: typeof importWorkspaceRoute,
 ): Promise<boolean> {
   const source = join(expandHome(ambientHome), "auth.json");
   let metadata;
@@ -1830,6 +1925,7 @@ export async function importAmbientAuth(
   try {
     await copyFile(source, temporary, constants.COPYFILE_EXCL);
     await chmod(temporary, 0o600);
+    await beforePublish?.(dirname(source), isolatedHome);
     try {
       try {
         await link(temporary, destination);
