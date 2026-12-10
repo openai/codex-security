@@ -120,7 +120,11 @@ function isPathList(value: unknown): value is string[] {
   );
 }
 
-function scopeLines(scope: unknown, label: string): string[] {
+function scopeLines(
+  scope: unknown,
+  label: string,
+  field: (value: unknown) => string,
+): string[] {
   if (!isRecord(scope) || !isPathList(scope.includePaths))
     return [`- ${label}: not recorded`];
   const { includePaths, excludePaths } = scope;
@@ -129,13 +133,16 @@ function scopeLines(scope: unknown, label: string): string[] {
   if (isPathList(excludePaths) && excludePaths.length)
     lines.push(`- ${label} exclusions: ${paths(excludePaths)}`);
   if (typeof scope.summary === "string" && scope.summary)
-    lines.push(
-      `- ${label} description: ${text(scope.summary, "not recorded")}`,
-    );
+    lines.push(`- ${label} description: ${field(scope.summary)}`);
   return lines;
 }
 
-export function renderThreatModel(input: ThreatModelRenderInput): string {
+export function renderThreatModel(
+  input: ThreatModelRenderInput,
+  { legacyUrlUnderscores = false } = {},
+): string {
+  const field = (value: unknown) =>
+    text(value, "not recorded", legacyUrlUnderscores);
   const model = input.threatModel;
   if (!isRecord(model)) throw new Error("threatModel: expected an object");
   const provenance = input.provenance ?? {};
@@ -143,12 +150,12 @@ export function renderThreatModel(input: ThreatModelRenderInput): string {
   const footer = ["---", "", "## Saved Model Context", ""];
   for (const [key, label] of fields) {
     const value = provenance[key];
-    if (value) footer.push(`- ${label}: ${text(value, "not recorded")}`);
+    if (value) footer.push(`- ${label}: ${field(value)}`);
   }
-  footer.push(`- Model origin: ${text(model.origin, "not recorded")}`);
-  footer.push(...scopeLines(model.scope, "Model scope"));
+  footer.push(`- Model origin: ${field(model.origin)}`);
+  footer.push(...scopeLines(model.scope, "Model scope", field));
   if (isRecord(provenance.scanScope))
-    footer.push(...scopeLines(provenance.scanScope, "Scan scope"));
+    footer.push(...scopeLines(provenance.scanScope, "Scan scope", field));
   if (provenance.provisional)
     footer.push(
       "",

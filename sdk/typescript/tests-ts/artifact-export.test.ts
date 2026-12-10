@@ -27,7 +27,8 @@ import {
   runArtifactHelper,
   writeThreatModel,
 } from "../src/artifact-export.js";
-import { PLUGIN_ROOT } from "./plugin-root.js";
+import { copyCompletedScan, PLUGIN_ROOT } from "./plugin-root.js";
+import { loadContract } from "../src/contract.js";
 import { withProtectedExecutableRoots } from "../src/trusted-executable.js";
 import { PYTHON } from "./support/security-policy.js";
 
@@ -452,6 +453,41 @@ describe("offline artifact export", () => {
         )
       ).output,
     ).toBe(join(await realpath(reports), "results.sarif"));
+  });
+
+  test("recognizes exact current and earlier diff model footers", async () => {
+    const root = await fixtures.temporaryDirectory();
+    const directory = await copyCompletedScan(root);
+    const path = join(directory, "scan-manifest.json");
+    const draft = JSON.parse(await readFile(path, "utf8"));
+    Object.assign(draft.scan.target, {
+      kind: "git_diff",
+      baseRevision: "base",
+      headRevision: "head",
+      revision: "older",
+      displayName: "example.com/repo_name",
+    });
+    draft.scan.threatModel = { summary: "Service boundaries." };
+    await writeFile(path, JSON.stringify(draft));
+    const options = { pluginRoot: PLUGIN_ROOT, pythonPath: PYTHON };
+    await writeThreatModel(directory, options);
+    const { manifest } = await loadContract(directory, options);
+    const lookup = () =>
+      readThreatModelPath(directory, { ...options, manifest, bundled: true });
+    const modelPath = join(directory, "threatmodel.md");
+    const current = await readFile(modelPath, "utf8");
+    expect(current).toContain("- Diff base: base\n- Revision: head");
+    expect(await lookup()).toBe(modelPath);
+    const earlier = current
+      .replace("- Diff base: base\n- Revision: head", "- Revision: older")
+      .replace("repo_name", "repo\\_name");
+    await writeFile(modelPath, earlier);
+    expect(await lookup()).toBe(modelPath);
+    await writeFile(
+      modelPath,
+      earlier.replace("Service boundaries.", "Stale model."),
+    );
+    expect(await lookup()).toBeNull();
   });
 
   test("only exposes a document matching the current canonical model", async () => {
