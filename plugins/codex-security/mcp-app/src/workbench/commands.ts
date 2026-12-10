@@ -11,6 +11,7 @@ import {
   listDedupeGroups,
   storeDedupeGroups,
 } from "./duplicates";
+import { workflowReview, type ReviewRequest } from "./workflow-review";
 import {
   listExternalFindings,
   listExternalImports,
@@ -89,6 +90,8 @@ export async function workbenchCommand(
     workbenchDatabasePath(stateDirectory),
     {
       deferred:
+        (command !== "finding-workflow-review" ||
+          (payload as ReviewRequest)?.action !== "save-review") &&
         command !== "local-dedupe" &&
         command !== "store-findings" &&
         command !== "store-external-findings" &&
@@ -111,6 +114,8 @@ export async function workbenchCommand(
         payload as ExternalFindingsImport,
         new Date().toISOString(),
       );
+    if (command === "finding-workflow-review")
+      return workflowReview(database, payload as ReviewRequest);
     if (command === "read-external-findings")
       return listExternalFindings(
         database,
