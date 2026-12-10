@@ -1,11 +1,12 @@
 import { expect, test } from "bun:test";
-import { readFile, readdir, stat, symlink } from "node:fs/promises";
+import { readFile, readdir, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   runPreparedAnalyzers,
   withDependencyCheckOutput,
   writeDependencyReportFile,
 } from "../src/exploitability/check-output.js";
+import { exploitabilityReportSchema } from "../src/exploitability/report/schema.js";
 import { synthesizeVulnerabilityResult } from "../src/exploitability/report/synthesis.js";
 import { renderDependencyReport } from "../src/exploitability/report/renderer.js";
 import {
@@ -338,6 +339,28 @@ test("report and progress aliases are rejected before investigation", async () =
     ).rejects.toThrow(/different paths/u);
     expect(await readdir(dir.path)).toEqual(["alias"]);
   }
+});
+
+test("an unavailable progress log and warning stream do not prevent a retry", async () => {
+  await using dir = await scopedTemporaryDirectory("report-retry-");
+  const progressEvents = join(dir.path, "progress.jsonl");
+  const reportFile = join(dir.path, "output.json");
+  await writeFile(progressEvents, "previous run\n");
+  const data = exploitabilityReportSchema.parse(repositoryReport(report([])));
+  const warnings: string[] = [];
+  const warn = (message: string) => {
+    warnings.push(message);
+    throw new Error("Closed warning stream");
+  };
+  await withDependencyCheckOutput(
+    { subject: "npm:sample", signal, reportFile, progressEvents, warn },
+    async () => data,
+  );
+  expect(warnings).toEqual([
+    expect.stringContaining("Could not write dependency progress"),
+  ]);
+  expect(await readFile(progressEvents, "utf8")).toBe("previous run\n");
+  expect(JSON.parse(await readFile(reportFile, "utf8"))).toEqual(data);
 });
 
 test("canceling a report save before publication leaves the name available", async () => {
