@@ -6,12 +6,13 @@ import { writeHostArchive } from "../scripts/host-archive.mjs";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
 test.skipIf(process.platform !== "linux")(
-  "host bundle replacement preserves previous files on failure and keeps their modes on success",
+  "host bundle replacement preserves previous files on failure and writes checksums with the final name",
   async () => {
     await using source = await scopedTemporaryDirectory("host-source-");
     await using destination = await scopedTemporaryDirectory("host-output-");
     const output = join(destination.path, "host.tar.gz");
-    const build = () => writeHostArchive(source.path, output, { version: 1 });
+    const build = (path = output) =>
+      writeHostArchive(source.path, path, { version: 1 });
     await fs.mkdir(join(source.path, "bin"));
     await fs.writeFile(output, "old archive");
     await fs.chmod(output, 0o640);
@@ -34,23 +35,12 @@ test.skipIf(process.platform !== "linux")(
     );
     expect((await fs.stat(output)).mode & 0o777).toBe(0o640);
     expect(await fs.readdir(destination.path)).toHaveLength(3);
-  },
-);
 
-test.skipIf(process.platform !== "linux")(
-  "host bundle checksums encode escaped filenames in GNU format",
-  async () => {
-    await using source = await scopedTemporaryDirectory("host-source-");
-    await using destination = await scopedTemporaryDirectory("host-output-");
-    await fs.mkdir(join(source.path, "bin"));
-    await fs.mkdir(join(source.path, "cli"));
-    const filename = "host \\n\n\r.tar.gz";
-    const output = join(destination.path, filename);
-    await writeHostArchive(source.path, output, { version: 1 });
-    const digest = hash("sha256", await fs.readFile(output));
+    const special = join(destination.path, "host \\n\n\r.tar.gz");
+    const checksum = await build(special);
     const escaped = String.raw`host \\n\n\r.tar.gz`;
-    expect(await fs.readFile(output + ".sha256", "utf8")).toBe(
-      `\\${digest}  ${escaped}\n`,
+    expect(await fs.readFile(special + ".sha256", "utf8")).toBe(
+      `\\${checksum}  ${escaped}\n`,
     );
   },
 );
