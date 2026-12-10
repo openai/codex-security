@@ -1211,8 +1211,11 @@ test("deployment and caller access must cover this workload and selected build",
         "node_modules/fixture-parser": { version: "1.0.0" },
       },
     }),
-    "pnpm-lock.yaml":
-      "packages:\n  fixture-parser@4.0.0:\n    resolution: {}\n",
+    "pnpm-lock.yaml": "packages:\n  fixture-parser@4.0.0:\n",
+    "yarn.lock":
+      'fixture-parser@^4.0.0:\n  version "4.0.2"\nhelper@^1:\n  version "1.0.0"\n',
+    "Cargo.lock":
+      '[[package]]\nname = "fixture-parser"\nversion = "4.0.3"\n[[package]]\nname = "helper"\nversion = "1.0.0"\n',
   });
   const { positive } = deploymentFor(f, "example");
   const running = positive.observations[0]!.quote;
@@ -1243,18 +1246,21 @@ test("deployment and caller access must cover this workload and selected build",
       use: { ...positive, version, evidence, observations },
     });
   }
-  await verify(deployed, {
-    version: "4.0.0",
-    evidence: [
+  for (const [path, endLine, ecosystem, version] of [
+    ["pnpm-lock.yaml", 2, "npm", "4.0.0"],
+    ["yarn.lock", 4, "npm", "4.0.2"],
+    ["Cargo.lock", 6, "crates.io", "4.0.3"],
+  ] as const) {
+    const scope = { ...f.scope, ecosystem };
+    const evidence = [
       positive.evidence[0]!,
-      {
-        path: "pnpm-lock.yaml",
-        startLine: 2,
-        endLine: 2,
-        supports: ["affected_copy"],
-      },
-    ],
-  });
+      { ...positive.evidence[1]!, path, endLine },
+    ];
+    await verify(deployed, { scope, version, evidence });
+    await expect(verify(deployed, { scope, evidence })).rejects.toThrow(
+      "version",
+    );
+  }
   await verify(deployed, {
     caller: `${deployed} accepts unauthenticated calls.`,
   });
