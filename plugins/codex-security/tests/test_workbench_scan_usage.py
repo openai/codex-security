@@ -571,6 +571,28 @@ def test_native_usage_respects_scan_window_and_preserves_cache_details(
     assert usage.warnings == set()
 
 
+@pytest.mark.parametrize(("new_replay", "worker_tokens"), [(False, 110), (True, 660)])
+def test_worker_excludes_largest_parent_counter_within_one_replay(scan, new_replay, worker_tokens):
+    at = scan.started_at
+    parent = _token_event(at, 1_000, 100)
+    scan.write_parent_rollout([parent])
+    copied = [_event(at, "session_meta", {"id": "scan-parent"}), parent]
+    if new_replay:
+        copied.append(_event(at, "session_meta", {"id": "other"}))
+    copied.append(_token_event(at, 500, 50))
+    scan.write_rollout(
+        "worker",
+        [_token_event(at, 1_100, 110)],
+        parent="scan-parent",
+        copied_events=copied,
+    )
+
+    usage = scan.read_usage()
+    assert usage["coverage"] == "complete"
+    assert usage["byRole"]["workers"]["totalTokens"] == worker_tokens
+    assert usage["totalTokens"] == 1_100 + worker_tokens
+
+
 def test_native_worker_usage_excludes_inherited_totals_and_survives_resume(
     scan_usage, tmp_path: Path
 ) -> None:

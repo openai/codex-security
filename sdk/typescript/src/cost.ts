@@ -374,6 +374,7 @@ interface SessionUsage {
   usage: ScanTokenUsage | null;
   tokensUpdatedAt: string | null;
   accountRateLimits: Map<string, ScanAccountRateLimit> | null;
+  untaggedReceipt?: ScanTokenUsage;
   counterUsage: ScanTokenUsage | null;
   model: string | null;
   modelUsage: Map<string | null, ScanTokenUsage>;
@@ -4046,10 +4047,7 @@ function readSessionEvent(
       if (
         usage !== null &&
         (session.firstReplayCounter ||
-          session.inheritedUsage === null ||
-          usage.total_tokens > session.inheritedUsage.total_tokens ||
-          (usage.total_tokens === session.inheritedUsage.total_tokens &&
-            !losesCacheWriteDetail(session.inheritedUsage, usage)))
+          shouldReplaceUsage(session.inheritedUsage, usage))
       ) {
         session.inheritedUsage = usage;
         session.firstReplayCounter = false;
@@ -4215,12 +4213,15 @@ function readSessionEvent(
       measured =
         cumulative !== null &&
         payload["thread_id"] === session.threadId &&
-        cumulative.total_tokens >= responses.total_tokens &&
-        !losesCacheWriteDetail(responses, cumulative)
+        shouldReplaceUsage(responses, cumulative)
           ? cumulative
           : responses;
-      if (session.usage && session.usage.total_tokens > measured.total_tokens)
+      if (shouldReplaceUsage(session.untaggedReceipt ?? null, measured))
+        session.untaggedReceipt = measured;
+      if (session.usage && !shouldReplaceUsage(session.usage, measured))
         measured = session.usage;
+      if (session.counterUsage?.total_tokens === measured.total_tokens)
+        session.counterUsage = measured;
       session.modelUsage.set(model, measured);
     } else if (reconcile) measured = reconcileTurnUsage(session);
     else {
@@ -4525,6 +4526,23 @@ function readSessionEvent(
             session.counterUsage.total_tokens >= counterTotal.total_tokens
           ? session.counterUsage
           : counterTotal;
+    // A matching legacy snapshot can fill in missing writes, but cannot
+    // override an explicit native zero or add tokens to the same total.
+    const receipt = session.untaggedReceipt;
+    if (
+      receipt &&
+      turnId === null &&
+      session.turnUsage.size === 1 &&
+      session.usage?.total_tokens === receipt.total_tokens &&
+      counterTotal.total_tokens === receipt.total_tokens
+    ) {
+      if (losesCacheWriteDetail(counterTotal, receipt)) {
+        observeUsageEvent(session, event["timestamp"], counterTotal);
+        session.usage = counterTotal;
+        session.modelUsage.set(null, counterTotal);
+      }
+      session.counterUsage = session.usage;
+    }
     if (!responseUsageObserved) {
       observeUsageEvent(session, event["timestamp"], session.counterUsage);
       session.usage = session.counterUsage;
@@ -4620,7 +4638,17 @@ function reconcileReceiptCounters(session: SessionUsage): void {
   session.excludedResponseTokens = excluded;
 }
 
-// Native thread totals and legacy replays can omit cache writes for the same usage.
+function shouldReplaceUsage(
+  previous: ScanTokenUsage | null,
+  next: ScanTokenUsage,
+): boolean {
+  if (previous === null) return true;
+  if (next.total_tokens !== previous.total_tokens)
+    return next.total_tokens > previous.total_tokens;
+  // Either source can omit cache writes for the same usage.
+  return !losesCacheWriteDetail(previous, next);
+}
+
 function losesCacheWriteDetail(
   previous: ScanTokenUsage,
   next: ScanTokenUsage,

@@ -61,6 +61,7 @@ import {
   parentMetadata,
   writeRollout,
   writeSession,
+  writeSessionEvents,
   ownershipRollout,
   readPythonRolloutUsage,
   scanThreadId,
@@ -890,6 +891,37 @@ describe("live scan cost tracking", () => {
       expect(
         snapshot.measurement.usage?.cache_write_input_tokens_reported !== false,
       ).toBe(reported);
+    },
+  );
+
+  test.each([
+    [basicUsage(100, 10), [12], 12],
+    [basicUsage(100, 10), [12, 0], 0],
+    [basicUsage(100, 10), [0, 12], 12],
+    [{ ...basicUsage(100, 10), cache_write_input_tokens: 0 }, [12], 0],
+    [basicUsage(99, 11), [12], undefined],
+  ] as const)(
+    "reconciles native usage %p with legacy cache writes %p in either order",
+    async (usage, snapshots, writes) => {
+      const native = nativeUsageRecord(scanThreadId, "response", usage);
+      const legacy = snapshots.map((cache_write_input_tokens) =>
+        legacyUsageRecord({ ...basicUsage(100, 10), cache_write_input_tokens }),
+      );
+      for (const records of [
+        [native, ...legacy],
+        [...legacy, native],
+      ]) {
+        const home = await codexHome();
+        await writeSessionEvents(home, scanThreadId, records);
+        const tracker = costTracker(home);
+        tracker.start(scanThreadId);
+        expect((await tracker.stop()).cost).toEqual(
+          estimateScanCost("gpt-5.6-sol", {
+            ...usage,
+            cache_write_input_tokens: writes,
+          }),
+        );
+      }
     },
   );
 

@@ -351,7 +351,7 @@ test.each(["omitted", "explicit"] as const)(
       await storedApiKey(temp.path);
     await writeCodexConfig(join(ambientHome, "config.toml"), {});
     const scanConfig = join(root, "scan.toml");
-    const workerConfig = join(root, "workers.toml");
+    const workerConfigPath = join(root, "workers.toml");
     const workerRuntime: JsonObject =
       settings !== "explicit"
         ? {}
@@ -371,7 +371,6 @@ test.each(["omitted", "explicit"] as const)(
             responses_api_metadata: { "synthetic.tag": "worker" },
           };
     await writeCodexConfig(scanConfig, {});
-    await writeCodexConfig(workerConfig, { worker_runtime: workerRuntime });
     const prompt = join(root, "prompt.md");
     await writeFile(prompt, "Synthetic worker request.");
     const executor = new URL(
@@ -395,7 +394,7 @@ test.each(["omitted", "explicit"] as const)(
           CODEX_CLI_PATH: environment["SYNTHETIC_NATIVE_CODEX"],
           CODEX_API_KEY: "SYNTHETIC_KEY",
           CODEX_SECURITY_CONFIG_PATH: scanConfig,
-          CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: workerConfig,
+          CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: workerConfigPath,
         },
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
@@ -422,6 +421,11 @@ test.each(["omitted", "explicit"] as const)(
     };
     try {
       const { baseUrl } = await response();
+      if (settings === "explicit")
+        workerRuntime["openai_base_url"] = new URL("/worker/v1", baseUrl).href;
+      await writeCodexConfig(workerConfigPath, {
+        worker_runtime: workerRuntime,
+      });
       const workerConfig = {
         model_catalog_json: modelCatalog,
         openai_base_url: baseUrl,
@@ -438,6 +442,9 @@ test.each(["omitted", "explicit"] as const)(
       const { threadId, resumed, ...baseline } = await worker("discovery");
       expect(threadId).toBeString();
       expect(resumed).toBe(false);
+      expect(baseline.requestPath).toBe(
+        settings === "explicit" ? "/worker/v1/responses" : "/v1/responses",
+      );
       expect(baseline.program).toBe("standard");
       expect(baseline.daybreak).toBe(settings === "explicit" ? false : null);
       expect(baseline.telemetry).toEqual({

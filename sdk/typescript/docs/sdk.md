@@ -248,7 +248,7 @@ for (const finding of result.findings.findings) {
 
 `validate()` returns the assessment; it does not save supplemental report files.
 The CLI and plugin completion workflows save those files automatically. See
-[validation providers](../../../docs/validation-providers.md) for selection,
+[validation providers](https://github.com/openai/codex-security/blob/main/docs/validation-providers.md) for selection,
 outputs, and requirements. Omit the provider to keep source-only validation.
 
 Public types are `ValidationProviderSettings`, `ValidationProvider`,
@@ -370,7 +370,7 @@ It does not verify credentials, model access, Python, or the plugin. The CLI
 equivalent is `scan --dry-run`.
 Neither preflight starts a Deep Scan worker or executes a command under its
 generated permissions, so neither qualifies the worker sandbox. See [Deep Scan
-sandbox qualification](../../../docs/project-configuration.md#deep-scan-sandbox-qualification)
+sandbox qualification](https://github.com/openai/codex-security/blob/main/docs/project-configuration.md#deep-scan-sandbox-qualification)
 for the boundary and the limits of what these checks establish.
 
 ### Set investigation time
@@ -966,6 +966,10 @@ that produced it. For a local SDK installation, run
 `npx @openai/codex-security info --json` in that project. Include `cliVersion`,
 `sdkVersion`, `bundledPluginVersion`, `codexVersion` and `codexSdkVersion`. If
 you supplied a separate plugin or Codex executable, include its version too.
+
+Different SDK releases can bundle different plugin files under the same
+`bundledPluginVersion`. Keep the CLI or SDK version with the plugin version
+when identifying a build. For a source checkout, also record `git rev-parse HEAD`.
 
 For package provenance, compare the registry's `gitHead` and `dist.integrity`
 with the release tag and tarball. If a package omits `gitHead`, use the commit

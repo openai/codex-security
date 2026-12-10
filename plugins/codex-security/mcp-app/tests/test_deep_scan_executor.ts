@@ -1165,6 +1165,9 @@ env_key = "CODEX_API_KEY"
         ? [undefined, "fixture-resume"]
         : [undefined]) {
         if (resumeThreadId) {
+          runtimeEnvironment.PATH +=
+            path.delimiter + path.join(fixture.root, "resumed");
+          process.env.PATH = runtimeEnvironment.PATH;
           runtimeEnvironment.RUNNER_TRACKING_ID = "synthetic-resumed-job";
           process.env.RUNNER_TRACKING_ID =
             runtimeEnvironment.RUNNER_TRACKING_ID;
