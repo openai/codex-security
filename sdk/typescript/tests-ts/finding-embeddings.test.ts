@@ -261,6 +261,23 @@ test("custom models receive complete text in batches bounded by UTF-8 size", asy
   expect(await embed(Array(64).fill(finding))).toHaveLength(64);
 });
 
+test("custom vectors can exceed the argument count of a single call", async () => {
+  const dimensions = 1_048_576;
+  const embedding = Array<number>(dimensions).fill(0);
+  embedding[0] = 3e200;
+  embedding[dimensions - 1] = 4e200;
+  const model = "custom";
+  const { embed } = provider({
+    endpoint: { url: "https://embeddings.example.com", model, dimensions },
+    request: async () =>
+      Response.json({ model, data: [{ index: 0, embedding }] }),
+  });
+  const [result] = await embed();
+  expect(result!.vector).toHaveLength(dimensions);
+  expect(result!.vector[0]).toBeCloseTo(0.6, 12);
+  expect(result!.vector.at(-1)).toBeCloseTo(0.8, 12);
+});
+
 test("splits bulk requests at the provider input count limit", async () => {
   const { embed, observations } = provider({
     request: async (_, init) => {
