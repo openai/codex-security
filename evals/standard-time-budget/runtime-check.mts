@@ -1,4 +1,4 @@
-import type { ScheduledArm } from "./effort-plan.mts";
+import { scheduledWorkload, type ScheduledArm } from "./effort-plan.mts";
 import type { RunRecord } from "./experiment.mts";
 
 type Plan = Pick<ScheduledArm, "runtimeVersion" | "model" | "reasoningEffort">;
@@ -54,34 +54,8 @@ export function checkTrialAttempts(
   plan: ScheduledArm,
   attempts: (Attempt & { workload?: Observation })[],
 ) {
-  const labels = [
-    "pairId",
-    "arm",
-    "repository",
-    "revision",
-    "scope",
-    "cache",
-  ] as const;
-  for (const field of labels) {
-    if (typeof plan[field] !== "string" || !plan[field].trim()) {
-      throw new Error(`Missing planned ${field}.`);
-    }
-  }
-  if (!Number.isSafeInteger(plan.concurrency) || plan.concurrency < 1) {
-    throw new Error("Invalid planned concurrency.");
-  }
-  if (!Number.isFinite(plan.arrivalsPerHour) || plan.arrivalsPerHour <= 0) {
-    throw new Error("Invalid planned arrival rate.");
-  }
-  if (!Number.isFinite(plan.budgetMinutes) || plan.budgetMinutes <= 0) {
-    throw new Error("Invalid planned time allowance.");
-  }
-  const fields = [
-    ...labels,
-    "concurrency",
-    "arrivalsPerHour",
-    "budgetMinutes",
-  ] as const;
+  const planned: Workload = scheduledWorkload(plan);
+  const fields = Object.keys(planned) as (keyof Workload)[];
   return checkRuntime(plan, attempts).map((runtime, index) => {
     const { workload } = attempts[index];
     const missing: string[] = [];
@@ -91,7 +65,7 @@ export function checkTrialAttempts(
       observed: string | number;
     }[] = [];
     for (const field of fields) {
-      const expected = plan[field];
+      const expected = planned[field];
       const observed = workload?.[field];
       if (
         observed == null ||

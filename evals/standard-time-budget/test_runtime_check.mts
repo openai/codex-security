@@ -78,6 +78,28 @@ const [scheduled] = planEffortTrial(
   () => true,
 ).pilot;
 
+test("a matching observation cannot make a padded revision valid", () => {
+  const revision = "a1 ";
+  assert.throws(
+    () =>
+      checkTrialAttempts({ ...scheduled, revision }, [
+        { sessions: [main], workload: { ...workload, revision } },
+      ]),
+    /revision/,
+  );
+  const [attempt] = checkTrialAttempts(scheduled, [
+    { sessions: [main], workload: { ...workload, revision } },
+  ]);
+  assert.deepEqual(attempt.workload.differences, [
+    { field: "revision", expected: "a1", observed: revision },
+  ]);
+});
+
+test("a saved schedule must name a known trial arm", () => {
+  const saved = JSON.parse(JSON.stringify({ ...scheduled, arm: "other" }));
+  assert.throws(() => checkTrialAttempts(saved, [{}]), /arm/);
+});
+
 test("matching settings and a successful retry do not hide workload drift", () => {
   const attempts = [
     {

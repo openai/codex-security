@@ -422,30 +422,19 @@ behavior or establish that the workload and cache conditions matched.
 
 ### Check workload differences across retries
 
-For an effort trial, call `checkTrialAttempts(plan, attempts)` from the same
-module with one scheduled arm. Include the runtime fields above and the
-following fields on the plan. Attach independently observed values to each
-attempt under `workload`, including failed attempts. Read the allowance from
-the SDK configuration used for the attempt. Copying it from the schedule
-would hide a change in the time limit.
+Pass a saved row from the [effort trial](#plan-a-separate-reasoning-effort-trial)
+to `checkTrialAttempts` with every attempt in order, including failures.
+Read the workload from the scheduler and the time allowance from the SDK
+configuration used for that attempt. Copying the schedule into the observations
+would hide changes.
+
+Add this example after creating `schedule` in the planning example above.
 
 ```js
-import { checkTrialAttempts } from "./runtime-check.mts";
-const scheduled = {
-  runtimeVersion: "1",
-  model: "example",
-  reasoningEffort: "high",
-  pairId: "p1",
-  arm: "candidate",
-  repository: "alpha",
-  revision: "a1",
-  scope: "src",
-  cache: "cold",
-  concurrency: 2,
-  arrivalsPerHour: 4,
-  budgetMinutes: 1.25,
-};
-const executed = { maxTimeMinutes: 30 };
+import { checkTrialAttempts } from "./evals/standard-time-budget/runtime-check.mts";
+
+const scheduled = schedule.pilot.find((row) => row.arm === "candidate");
+const executed = { maxTimeMinutes: 1.25 };
 const workload = {
   pairId: "p1",
   arm: "candidate",
@@ -453,22 +442,19 @@ const workload = {
   revision: "a1",
   scope: "src",
   cache: "warm",
-  concurrency: 2,
+  concurrency: 1,
   arrivalsPerHour: 6,
   budgetMinutes: executed.maxTimeMinutes,
 };
-const turns = [{ model: "example", reasoningEffort: "high" }];
-const sessions = [{ delegated: false, cliVersion: "1", turns }];
-console.log(
-  JSON.stringify(checkTrialAttempts(scheduled, [{ sessions, workload }])),
-);
+const [attempt] = checkTrialAttempts(scheduled, [{ workload }]);
+console.log(JSON.stringify(attempt.workload));
 ```
 
-The workload diagnostic flags the warm cache, higher arrival rate and
-30-minute allowance even when the runtime matches. Use the same scope and
-cache identifiers and rate window for both arms. Comparisons are exact. Leave unavailable observations
-absent so they appear as missing. The runner does not collect scheduler data.
-Keep both diagnostics private until adjudication.
+The workload check flags the warm cache, six arrivals per hour and 1.25-minute
+limit. Supply `sessions` alongside `workload` to check runtime settings too.
+The checker rejects invalid schedules and compares observations exactly.
+Leave unavailable observations absent so they appear as missing. The runner
+does not collect scheduler data. Keep both diagnostics private until adjudication.
 
 ## Interpretation and checks
 
