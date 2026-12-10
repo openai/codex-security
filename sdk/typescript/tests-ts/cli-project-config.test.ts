@@ -20,7 +20,7 @@ import { readProjectConfig } from "../src/project-config.js";
 import { git } from "./git-fixture.js";
 import { dependencies, fakeResult, fakeSecurity } from "./cli-fixtures.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
-import { copyCompletedScanFixture } from "./plugin-root.js";
+import { completeRun } from "./support/multiscan.js";
 import { rejecting, throwing } from "./support/errors.js";
 import {
   createCliTest,
@@ -641,16 +641,9 @@ test("bulk scans apply config and linked operator prompts, preserve CSV scope ov
   const deps = dependencies({ currentDirectory: input.root });
   deps.createSecurity = (native) => {
     expect(native.codexOverrides?.["model"]).toBe("gpt-5.6-terra");
-    return fakeSecurity(async (_repository, options = {}) => {
+    return fakeSecurity(async (repository, options = {}) => {
       selected.push(options);
-      const result = fakeResult(["high"]);
-      await mkdir(options.outputDir!, { recursive: true, mode: 0o700 });
-      await copyCompletedScanFixture(options.outputDir!);
-      await writeFile(
-        join(options.outputDir!, "report.md"),
-        "Synthetic report.",
-      );
-      return result;
+      return completeRun(repository, options);
     });
   };
   const args = [
