@@ -16,6 +16,25 @@ const truncated =
   '\x60\x60\x60json\n{"schema_version":"triage-finding/v0","findings":[{"evidence":["' +
   '\\"x'.repeat(32_000);
 
+test("the boundary assessment accepts explicit unknowns for unresolved cases", () => {
+  const output = answer({
+    ...finding,
+    verdict: "needs_review",
+    boundary_assessment: {
+      ...finding.boundary_assessment,
+      product_surface: "unknown",
+      policy_basis: "unknown",
+      boundary_crossed: null,
+    },
+    exploitability_stack_rank: {
+      ...finding.exploitability_stack_rank,
+      rank_queue: "needs_review",
+    },
+    fix_finding_handoff: null,
+  });
+  assert.equal(verdict(output), "needs_review");
+});
+
 test("SastBench accepts plain JSON or complete line-delimited blocks after malformed blocks", () => {
   for (const output of [
     json,
@@ -56,6 +75,20 @@ test("the assertion and counters require the selected verdict to match the schem
     answer({ ...finding, evidence: undefined }),
     answer({ ...finding, evidence: [42] }),
     answer({ ...finding, boundary_assessment: {} }),
+    answer({
+      ...finding,
+      boundary_assessment: {
+        ...finding.boundary_assessment,
+        policy_basis: " ",
+      },
+    }),
+    answer({
+      ...finding,
+      boundary_assessment: {
+        ...finding.boundary_assessment,
+        product_surface: "\t\n",
+      },
+    }),
     answer({ ...finding, proof_gaps: undefined }),
     "```json\n" + answer({ ...finding, evidence: null }) + "\n```\n" + fenced,
   ]) {
