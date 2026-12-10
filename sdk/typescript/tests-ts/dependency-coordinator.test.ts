@@ -290,6 +290,9 @@ test.each([true, false])(
     }
     // At most seven of the eight writes could precede this update.
     update(15, 4, 8);
+    // Replaying the same totals after reconnecting must keep the measured writes.
+    session.close();
+    session = connect();
     update(15, 4);
     update(15, 4, 5);
     update(16, 5, 8);
