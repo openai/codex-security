@@ -49,6 +49,7 @@ from workbench_test_support import (
 
 sys.path.insert(0, str(SCRIPT.parent))
 import workbench_saved_results as results
+from finalize_scan_contract import write_sarif_projection
 
 
 def call_scan(state, scan_id, command, *args):
@@ -569,24 +570,6 @@ def test_inaccessible_artifacts_are_optional_in_get_scan(tmp_path, problem):
     assert get_scan(state, scan_id)["scan"] == expected
 
 
-def test_data_exports_preserve_source_aware_sarif(tmp_path: Path) -> None:
-    from finalize_scan_contract import write_sarif_projection
-
-    state, target, scan_id, directory = empty_target_scan(tmp_path)
-    source = target / "src/extract.py"
-    source.parent.mkdir()
-    source.write_text("example line\n" * 45)
-    write_completed_contract(directory, scan_id, target)
-    scan_command(state, "complete-scan", scan_id)
-    write_sarif_projection(directory, source_root=target)
-    path = directory / "exports/results.sarif"
-    original = path.read_bytes()
-    assert b"primaryLocationLineHash" in original
-    for export_format in ("json", "csv"):
-        scan_command(state, "export-findings", scan_id, "--format", export_format)
-        assert path.read_bytes() == original
-
-
 @pytest.mark.cross_platform
 def test_completed_findings_export_inside_scan_directory(tmp_path: Path) -> None:
     state_dir, target = empty_target_paths(tmp_path)
@@ -618,6 +601,10 @@ def test_completed_findings_export_inside_scan_directory(tmp_path: Path) -> None
     assert sarif_exported["export"] == {"format": "sarif", "path": str(sarif_path)}
     assert sarif_path.read_bytes() == sealed_sarif
 
+    write_sarif_projection(scan_dir, source_root=target)
+    source_sarif = sarif_path.read_bytes()
+    assert b'"primaryLocationLineHash"' in source_sarif
+
     exported = scan_command(state_dir, "export-findings", scan_id, "--format", "csv")
     csv_path = scan_dir / "exports" / "findings.csv"
     assert exported["export"] == {"format": "csv", "path": str(csv_path)}
@@ -628,6 +615,8 @@ def test_completed_findings_export_inside_scan_directory(tmp_path: Path) -> None
         "format": "json",
         "path": str(scan_dir / "findings.json"),
     }
+
+    assert sarif_path.read_bytes() == source_sarif
 
     def reject_export(error):
         rejected = scan_command(
@@ -640,7 +629,7 @@ def test_completed_findings_export_inside_scan_directory(tmp_path: Path) -> None
         assert not retained["threatModelAvailable"]
         assert "threatModel" not in retained
         assert "threatModel" not in retained["artifacts"]
-        assert sarif_path.read_bytes() == sealed_sarif
+        assert sarif_path.read_bytes() == source_sarif
 
     sealed_manifest_bytes = manifest_path.read_bytes()
     mutated_manifest = json.loads(sealed_manifest_bytes)
@@ -649,7 +638,7 @@ def test_completed_findings_export_inside_scan_directory(tmp_path: Path) -> None
     manifest_path.write_text(json.dumps(mutated_manifest))
     repeated_completion = scan_command(state_dir, "complete-scan", scan_id, check=False)
     assert "sealed scan manifest changed after completion" in str(repeated_completion["stderr"])
-    assert sarif_path.read_bytes() == sealed_sarif
+    assert sarif_path.read_bytes() == source_sarif
     reject_export("sealed scan manifest changed after completion")
     manifest_path.write_bytes(sealed_manifest_bytes)
     findings_path = scan_dir / "findings.json"
