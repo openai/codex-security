@@ -94,6 +94,34 @@ def test_scan_start_creates_private_default_output_parents_under_permissive_umas
     assert workbench_api["require_canonical_scan_directory"](scan_dir) == scan_dir
 
 
+@pytest.mark.parametrize("inside_target", [False, True])
+def test_scan_output_stays_under_selected_root(tmp_path: Path, inside_target: bool) -> None:
+    state_dir, target = empty_target_paths(tmp_path)
+    root = (target if inside_target else tmp_path) / "scans"
+    root.mkdir()
+    other = tmp_path / "other"
+    other.mkdir()
+    (root / target.name).symlink_to(os.path.relpath(other, root), target_is_directory=True)
+
+    result = run_workbench(
+        state_dir,
+        "start-headless-standard-scan",
+        "--thread-id",
+        "test",
+        "--target-path",
+        str(target),
+        "--scope",
+        ".",
+        "--scan-root",
+        str(root),
+        check=False,
+    )
+
+    assert result["returncode"] != 0
+    assert "scan root" in str(result["stderr"])
+    assert not list(other.iterdir())
+
+
 @pytest.mark.parametrize("existing_mode", [0o755, 0o775, 0o757, 0o1777])
 def test_scan_start_preserves_existing_output_permissions_and_validation(
     tmp_path: Path, existing_mode: int, workbench_api

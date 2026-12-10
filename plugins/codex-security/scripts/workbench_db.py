@@ -688,6 +688,8 @@ def scan_target_root(scan_root: str | None, target: Path) -> Path:
     target_root = root / safe_segment(target.name)
     if os.name != "nt":
         target_root = target_root.resolve()
+        if root.resolve() not in target_root.parents:
+            raise SystemExit("The scan artifact directory must stay within the scan root.")
     if target_root == target or target in target_root.parents:
         raise SystemExit("The scan artifact directory must be outside the selected target.")
     return target_root
