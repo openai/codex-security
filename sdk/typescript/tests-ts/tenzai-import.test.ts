@@ -12,6 +12,7 @@ const source = {
   sourceRepositoryUrl: repositoryUrl,
 } as const;
 const finding = exampleFindings[0]!;
+const anotherId = "a0000000-0000-4000-8000-000000000002";
 
 function checkout() {
   return localReportFixture("tenzai.json", source, { remote: repositoryUrl });
@@ -27,6 +28,8 @@ test("Tenzai accepts a complete items page and rejects missing or inconsistent p
     await expect(read(incomplete)).rejects.toThrow("--paginate");
     await expect(read({ ...page, [field]: 2 })).rejects.toThrow("--paginate");
   }
+  await expect(read({ ...page, pages: 0 })).rejects.toThrow("--paginate");
+  expect((await read({ ...page, pages: 0, items: [], total: 0 })).read).toBe(0);
   await expect(read({ items: [finding] })).rejects.toThrow("--paginate");
   await expect(read({ error: "HTTP 403" })).rejects.toThrow(
     "Expected Tenzai Test findings",
@@ -39,17 +42,41 @@ test("Tenzai requires one Test and application, and excludes ambiguous finding i
     { ...finding, appId: "another-application" },
     { ...finding, testId: undefined, state: "OPEN" },
   ]) {
-    await expect(
-      read([finding, { ...other, id: "another-finding" }]),
-    ).rejects.toThrow(/Test|application/u);
+    await expect(read([finding, { ...other, id: anotherId }])).rejects.toThrow(
+      /Test|application/u,
+    );
   }
   const result = await read([
     finding,
     finding,
-    { ...finding, id: "unique", name: "" },
+    { ...finding, id: anotherId, name: "" },
   ]);
   expect(result.findings).toEqual([]);
   expect(result.excluded.map(({ position }) => position)).toEqual([1, 2, 3]);
+});
+
+test("Tenzai uses the canonical finding UUID and keeps the original record on replay", async () => {
+  const upper = { ...finding, id: anotherId.toUpperCase() };
+  const lower = { ...finding, id: anotherId };
+  const ambiguous = await read([upper, lower, { ...finding, id: "FIND-1" }]);
+  expect(ambiguous.findings).toEqual([]);
+  expect(ambiguous.excluded.map((row) => row.source_finding_id)).toEqual([
+    anotherId,
+    anotherId,
+    null,
+  ]);
+  expect(ambiguous.excluded[2]!.reason).toContain("UUID");
+
+  await using fixture = await checkout();
+  await fixture.writeJson(upper);
+  const { preview } = await fixture.prepare();
+  expect(preview.findings[0]!.source_finding_id).toBe(anotherId);
+  expect(preview.findings[0]!.evidence.source_data!["finding"]).toEqual(upper);
+  expect(
+    (await (await fixture.prepareNormalized(preview)).import()).counts.created,
+  ).toBe(1);
+  await fixture.writeJson(lower);
+  expect((await (await fixture.prepare()).import()).counts.updated).toBe(1);
 });
 
 test("Tenzai keeps informational and unknown severities and does not substitute CVSS for severity", async () => {
@@ -60,7 +87,7 @@ test("Tenzai keeps informational and unknown severities and does not substitute 
       status: "FIXED",
       cve: "CVE-2026-12345",
     },
-    { ...finding, id: "unknown", severity: "UNRATED", cvss: { score: 9.8 } },
+    { ...finding, id: anotherId, severity: "UNRATED", cvss: { score: 9.8 } },
   ]);
   expect(findings[0]!.evidence).toMatchObject({
     severity: "informational",
