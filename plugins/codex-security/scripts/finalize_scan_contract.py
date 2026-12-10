@@ -2733,6 +2733,15 @@ def _validate_existing_seal(
 def _read_scan_artifacts(
     scan_dir: Path, scan: dict[str, Any]
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, bytes]]:
+    if "coverageRef" not in scan:
+        # Check the inputs used to reconstruct coverage, even for partial drafts.
+        for key in ("scope", "review", "reviewState"):
+            if key in scan:
+                _require_dict(scan, key, "manifest.scan")
+        if "mode" in scan:
+            _require_str(scan, "mode", "manifest.scan")
+        if "excludedPaths" in scan.get("review", {}):
+            _require_list(scan["review"], "excludedPaths", "manifest.scan.review")
     findings, findings_bytes = _read_scan_local_json_bytes(
         scan_dir, scan["findingsRef"], scan["findingsRef"]
     )
@@ -2762,15 +2771,16 @@ def _read_sealed_scan(
     schema_dir = schema_dir or Path(__file__).resolve().parent.parent / "schemas"
     manifest = _read_scan_local_json(scan_dir, "scan-manifest.json", "scan-manifest.json")
     scan = _require_dict(manifest, "scan", "manifest")
+    _validate_contract_refs(scan)
     if not manifest_is_sealed(scan):
         raise ContractError(f"manifest.scan: {required_for} requires a sealed scan")
-    _validate_manifest(manifest)
-    validate_against_schema(manifest, schema_dir / "scan-manifest.schema.json")
     findings, coverage, findings_bytes = _read_sealed_artifacts(scan_dir, scan)
+    _validate_manifest(manifest)
     findings_for_validation = _legacy_sealed_findings_for_validation(findings)
     _validate_findings(manifest, findings_for_validation)
     _validate_coverage(manifest, coverage, scan_dir)
     _validate_sealed_coverage_receipts(scan, coverage)
+    validate_against_schema(manifest, schema_dir / "scan-manifest.schema.json")
     validate_against_schema(findings_for_validation, schema_dir / "findings.schema.json")
     validate_against_schema(coverage, schema_dir / "coverage.schema.json")
     _validate_derived_finding_identities(manifest, findings)
@@ -3114,10 +3124,7 @@ def _prepare_scan_finalization(
         # Fresh publication drops obsolete metadata copied from an older input.
         scan.pop("sealedAt", None)
         _populate_unsealed_manifest_envelope(manifest, scan, completion_binding)
-        _validate_contract_refs(scan)
-    else:
-        _validate_manifest(manifest)
-        validate_against_schema(manifest, schema_dir / "scan-manifest.schema.json")
+    _validate_contract_refs(scan)
     if draft_documents is None:
         findings, coverage, contents = _read_scan_artifacts(scan_dir, scan)
     else:
@@ -3180,6 +3187,7 @@ def _prepare_scan_finalization(
     if was_sealed:
         _validate_derived_finding_identities(manifest, findings)
     _validate_coverage(manifest, coverage, scan_dir)
+    validate_against_schema(coverage, schema_dir / "coverage.schema.json")
     provisional_manifest = copy.deepcopy(manifest)
     provisional_manifest["scan"]["artifacts"] = [
         {"path": "findings.json", "sha256": "0" * 64, "mediaType": "application/json"},
@@ -3195,7 +3203,6 @@ def _prepare_scan_finalization(
     validate_against_schema(provisional_manifest, schema_dir / "scan-manifest.schema.json")
     del provisional_manifest
     validate_against_schema(findings_for_validation, schema_dir / "findings.schema.json")
-    validate_against_schema(coverage, schema_dir / "coverage.schema.json")
     _require_hardening_portfolio_file(scan_dir, scan)
     requested_exclusions = (
         completion_binding.get("scope", {}).get("excludePaths", [])
@@ -3234,6 +3241,8 @@ def _prepare_scan_finalization(
     )
     if was_sealed:
         _validate_sealed_coverage_receipts(scan, coverage)
+        _validate_manifest(manifest)
+        validate_against_schema(manifest, schema_dir / "scan-manifest.schema.json")
         report_markdown_bytes = _generate_report_projection(manifest, findings, coverage)
         _validate_scan_local_output_path(scan_dir, scan_dir / "report.md", "report.md")
     else:

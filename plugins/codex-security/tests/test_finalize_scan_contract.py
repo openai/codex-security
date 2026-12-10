@@ -108,17 +108,22 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn("manifest.scan.status", result.stderr)
 
-    def test_sealed_inline_review_is_checked_before_projection(self) -> None:
+    def test_inline_review_is_checked_before_projection(self) -> None:
         shutil.copytree(EXAMPLE_DIR.parent / "completed-scan", self.scan_dir, dirs_exist_ok=True)
         manifest = self.read_json("scan-manifest.json")
-        manifest["scan"]["review"] = []
-        self.write_json("scan-manifest.json", manifest)
-        for args in ((), ("--export-format", "sarif")):
-            with self.subTest(args=args):
+        scan = manifest["scan"]
+        for fields, args, error in (
+            ({"review": []}, ("--export-format", "sarif"), "manifest.scan.review"),
+            ({"reviewState": None}, (), "manifest.scan.reviewState"),
+            ({"reviewState": {"explicitExclusions": [{}]}}, (), "explicitExclusions[0].pattern"),
+            ({"artifacts": [], "review": {"excludedPaths": 1}}, (), "review.excludedPaths"),
+        ):
+            with self.subTest(fields=fields):
+                manifest["scan"] = scan | fields
+                self.write_json("scan-manifest.json", manifest)
                 result = self.run_finalizer(*args)
                 self.assertEqual(result.returncode, 2, result.stderr)
-                self.assertIn("scan-manifest.schema.scan.review", result.stderr)
-                self.assertNotIn("Traceback", result.stderr)
+                self.assertIn(error, result.stderr)
                 self.assertEqual(result.stdout, "")
 
     def test_cli_resolves_noncanonical_scan_directory_arguments(self) -> None:
