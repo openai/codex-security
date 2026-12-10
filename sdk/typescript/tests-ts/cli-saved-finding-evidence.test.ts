@@ -272,7 +272,7 @@ test("saved patch and verification tasks receive complete sealed evidence and li
             join(fixture.repository, "src", "extract.py"),
             "fixed",
           );
-          received.push(completePatch(output));
+          received.push(completePatch(output, { files: ["src/extract.py"] }));
         } else {
           received.push(
             ...JSON.parse(output!.appServer!.prompt.split("\n").at(-1)!),
@@ -366,7 +366,7 @@ test("patch rechecks files against the workbench's identity and digest before st
   const current = dependencies({
     onWorkbench: () => ({ scan }),
     onCodex: (_args, output) => {
-      completePatch(output, { status: "no_change", files: [] });
+      completePatch(output);
       return 0;
     },
   });
@@ -392,7 +392,15 @@ test("patch rechecks files against the workbench's identity and digest before st
   await reject("findings.json");
 });
 
-test("patch finds a saved ID when another finding closes between pages", async () => {
+test("patch limits the global lookup to the requested finding", async () => {
+  await patchAfterClose(false);
+});
+
+test("patch reads both pages before rechecking which findings are still open", async () => {
+  await patchAfterClose(true);
+});
+
+async function patchAfterClose(requestBoth: boolean) {
   const fixture = await savedEvidence();
   const { workbench } = fixture;
   await workbench([
@@ -404,14 +412,17 @@ test("patch finds a saved ID when another finding closes between pages", async (
   ]);
   const page = await workbench(["list-global-findings", "--status", "open"]);
   const [first, second] = page["findings"] as { occurrenceId: string }[];
+  const requested = requestBoth ? [first!, second!] : [second!];
+  let globalCalls = 0;
   const cli = createCliTest(main);
   const received: string[] = [];
   const current = dependencies({
     environment: { CODEX_SECURITY_STATE_DIR: join(fixture.root, "state") },
     onWorkbench: async (args, input) => {
       if (args[0] !== "list-global-findings") return workbench(args, input);
+      globalCalls++;
       const result = await workbench([...args, "--limit", "1"], input);
-      expect(result["findings"]).toEqual([second!]);
+      expect(result["findings"]).toEqual(requested);
       if (!args.includes("--offset")) {
         await workbench([
           "set-finding-triage",
@@ -430,33 +441,37 @@ test("patch finds a saved ID when another finding closes between pages", async (
     onRepositoryCommand: runRepositoryCommand,
     onCodex: async (_args, output) => {
       await writeFile(join(fixture.repository, "src", "extract.py"), "fixed");
-      received.push(completePatch(output).occurrenceId);
+      received.push(
+        completePatch(output, { files: ["src/extract.py"] }).occurrenceId,
+      );
       return 0;
     },
   });
   delete current.readSavedFindings;
   expect(
-    await cli.runCli(["patch", second!.occurrenceId, "--json"], current),
+    await cli.runCli(
+      ["patch", ...requested.map((finding) => finding.occurrenceId), "--json"],
+      current,
+    ),
     cli.stderr.text(),
   ).toBe(0);
+  expect(globalCalls).toBe(1);
   expect(received).toEqual([second!.occurrenceId]);
-});
+}
 
 test("global ID lookup keeps closed findings out of mixed selections", async () => {
   const { workbench, canonical } = await savedEvidence();
   const [open, closed] = canonical.findings;
-  const result = await workbench(
-    [
-      "list-global-findings",
-      "--status",
-      "open",
-      "--identifier",
-      open!.findingId,
-      "--identifier",
-      closed!.occurrenceId,
-    ],
-    "finding-pages",
-  );
+  const result = await workbench([
+    "list-global-findings",
+    "--all-pages",
+    "--status",
+    "open",
+    "--identifier",
+    open!.findingId,
+    "--identifier",
+    closed!.occurrenceId,
+  ]);
   expect(result["findings"]).toEqual([
     expect.objectContaining({ occurrenceId: open!.occurrenceId }),
   ]);
