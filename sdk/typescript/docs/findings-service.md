@@ -320,6 +320,7 @@ Configure [the review provider](#reviews-concurrency-and-failures) separately.
 | `CODEX_SECURITY_EMBEDDINGS_DIMENSIONS` | Positive vector length. Requested from the direct OpenAI v3 API and checked on every response.               |
 | `CODEX_SECURITY_EMBEDDINGS_API_KEY`    | Dedicated bearer token. Keep it out of the URL. An explicitly empty token fails when new vectors are needed. |
 
+Use the final POST URL. The adapter reports redirects as HTTP errors.
 Unset both model and dimensions to restore the default. Empty values for either
 setting, or an empty URL with a model override, fail before a request is sent.
 

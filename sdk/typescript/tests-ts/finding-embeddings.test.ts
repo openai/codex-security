@@ -237,6 +237,37 @@ test("direct OpenAI v3 models support shorter vectors and chunk long findings", 
   expect(await embed([longFinding])).toEqual([{ model, vector: [0.8, 0.6] }]);
 });
 
+test.each([307, 308])(
+  "reports HTTP %i at the configured embedding endpoint",
+  async (status) => {
+    const paths: string[] = [];
+    using server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        const path = new URL(request.url).pathname;
+        paths.push(path);
+        if (path === "/embeddings")
+          return new Response(null, { status, headers: { Location: "/next" } });
+        return Response.json({
+          model: "local",
+          data: [{ index: 0, embedding: [1] }],
+        });
+      },
+    });
+    const { embed } = provider({
+      endpoint: {
+        url: new URL("/embeddings", server.url).href,
+        model: "local",
+        dimensions: 1,
+      },
+      request: fetch,
+    });
+    await expect(embed()).rejects.toThrow(`HTTP ${status}`);
+    expect(paths).toEqual(["/embeddings"]);
+  },
+);
+
 test("custom models receive complete text in batches bounded by UTF-8 size", async () => {
   const finding = { ...example, title: "🦋a".repeat(1130) };
   const text = JSON.stringify(finding);
