@@ -4,6 +4,7 @@ import { Database } from "bun:sqlite";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
 import {
+  appendFile,
   chmod,
   mkdir,
   realpath,
@@ -1306,6 +1307,34 @@ posix(
       }),
     ).toBe(id);
     expect(existsSync(marker)).toBe(false);
+  },
+);
+
+test.skipIf(process.platform === "win32")(
+  "latest does not match fetch URLs decoded with replacement characters",
+  async () => {
+    const f = await workspace(true);
+    const other = join(f.root, "other");
+    git(f.root, "init", "--quiet", other);
+    async function setOrigin(path: string, byte: number) {
+      await appendFile(
+        join(path, ".git", "config"),
+        Buffer.concat([
+          Buffer.from(
+            '\n[remote "origin"]\nurl = https://example.test/team/repo-',
+          ),
+          Buffer.from([byte]),
+          Buffer.from(".git\n"),
+        ]),
+      );
+    }
+    await setOrigin(f.repository, 0xfe);
+    await setOrigin(other, 0xff);
+    const id = await f.scan();
+    expect(await f.select("latest")).toBe(id);
+    await expect(f.select("latest", other)).rejects.toThrow(
+      "No completed saved scan",
+    );
   },
 );
 
