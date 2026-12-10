@@ -2226,6 +2226,7 @@ describe("connected Linear publication", () => {
         'const fs = require("node:fs");',
         'const prompt = fs.readFileSync(0, "utf8");',
         'if (!prompt.includes("BEGIN UNTRUSTED PUBLICATION DATA")) process.exit(2);',
+        'if ("CODEX_SECURITY_EMBEDDINGS_API_KEY" in process.env) process.exit(3);',
         "const lines = JSON.parse(process.env.CODEX_PUBLICATION_TEST_EVENTS);",
         'fs.writeSync(1, "not-json\\n");',
         "const first = JSON.stringify(lines[0]);",
@@ -2267,6 +2268,7 @@ describe("connected Linear publication", () => {
         ...process.env,
         CODEX_SECURITY_STATE_DIR: join(directory, "state"),
         NODE_OPTIONS: `--require=${JSON.stringify(preload)}`,
+        CODEX_SECURITY_EMBEDDINGS_API_KEY: "synthetic-embedding-key",
         CODEX_PUBLICATION_TEST_EVENTS: JSON.stringify([
           reasoning,
           ...issues,

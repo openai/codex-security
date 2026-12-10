@@ -10,6 +10,7 @@ import {
 } from "./publication-telemetry.js";
 import type { CodexSecuritySurface } from "./api.js";
 import { codexSecurityRequestContext } from "./request-metadata.js";
+import { definedEnvironment } from "./codex-sdk-environment.js";
 import {
   spawn,
   spawnSync,
@@ -420,7 +421,7 @@ async function publishScanAttempt(
         "-",
       ],
       publicationPrompt(handoff),
-      environment,
+      definedEnvironment(environment),
       progressObserver === undefined
         ? undefined
         : (event) => {
