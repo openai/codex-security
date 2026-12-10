@@ -64,7 +64,10 @@ function summarizeArm(records: RunRecord[]) {
     completed.length
       ? completed.reduce((total, record) => total + getValue(record.report), 0)
       : null;
-  const foundCount = qualityCount((report) => report.foundCount);
+  const delivered = records.reduce(
+    (total, record) => total + (record.report?.foundCount ?? 0),
+    0,
+  );
   const expected = records.reduce(
     (total, record) =>
       total +
@@ -76,11 +79,10 @@ function summarizeArm(records: RunRecord[]) {
   const tokens = sumKnown(records.map(totalTokens));
   return {
     delivery: {
-      foundCount: foundCount ?? 0,
+      foundCount: delivered,
       expectedCount: expected,
-      recall: expected ? (foundCount ?? 0) / expected : null,
-      tokensPerFound:
-        foundCount && tokens !== null ? tokens / foundCount : null,
+      recall: expected ? delivered / expected : null,
+      tokensPerFound: delivered && tokens !== null ? tokens / delivered : null,
     },
     attempted: records.length,
     completed: completed.length,
@@ -91,7 +93,7 @@ function summarizeArm(records: RunRecord[]) {
     successRate: records.length ? completed.length / records.length : null,
     meanElapsedMs: mean(records.map((record) => record.elapsedMs)),
     meanRecall: mean(completed.map((record) => record.report.recall)),
-    foundCount,
+    foundCount: qualityCount((report) => report.foundCount),
     expectedCount: qualityCount((report) => report.expectedCount),
     safeControlFindings: qualityCount((report) => report.safeControlFindings),
     unmatchedFindings: qualityCount(
