@@ -491,9 +491,8 @@ allowance. Use `cost.estimatedUsdRange` for reporting. `maxCostUsd` uses the
 short-context estimate; in-flight requests can exceed it. Post-scan prompts run
 outside that limit. Matching earlier findings can also make model calls.
 
-With a cost limit, the SDK checks recorded usage for the scan and its workers.
-A provider can omit usage for one response without leaving a detectable gap
-in the session total. In that case, `maxCostUsd` applies to the reported subtotal.
+`maxCostUsd` checks recorded usage for the scan and its workers. A provider
+that omits usage for some responses can leave an undetectable shortfall.
 See [progress and cost](cli.md#progress-and-cost) for accounting and budget callbacks.
 
 ### Validate an existing finding

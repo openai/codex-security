@@ -1659,10 +1659,8 @@ is recorded by `cacheWriteInputTokensReported: false`.
 limit; in-flight requests can finish above it. Bulk limits apply per repository
 attempt. No cost limit is set unless selected by flag or configuration.
 
-A single Codex turn can involve multiple model requests. If a custom provider
-omits usage for one response, the remaining usage can still look complete in
-the session records. In that case, `--max-cost` checks only the reported
-subtotal. For a hard spending limit, use a provider-side cap where available.
+If a provider omits usage for one response, `--max-cost` may see only the
+reported subtotal. Use a provider-side cap for a hard spending limit.
 
 Post-scan prompts run after cost tracking. Run follow-up patching or validation
 separately when a scan has a budget.

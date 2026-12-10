@@ -168,10 +168,9 @@ recorded during the scan. Automatic owner reports validate that evidence without
 additional model calls. Standalone owner suggestions, finding comparisons, and
 severity-review helpers do not contribute usage to these scan/component subtotals.
 
-A measurement can show `coverage: "complete"` even when the provider omits
-usage for one response. For example, if three of four requests in one turn
-report usage, the recorded thread total can match those three receipts. The
-local records may give no indication that a fourth receipt is missing.
+A turn with usage for three of four requests can still show
+`coverage: "complete"` if the recorded thread total matches those three
+receipts. Session records alone cannot reveal the missing response.
 
 If the final session read fails during a scan without a cost limit, the scan
 can still complete. `ScanResult.cost` and `turnResult.usage` are null because
