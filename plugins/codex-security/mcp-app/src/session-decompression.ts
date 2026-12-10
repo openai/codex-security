@@ -109,8 +109,15 @@ function decodeFrames(emit: (data: Uint8Array) => void) {
         next = "frame";
       }
     }
-    if (final && (input.length || remaining || next !== "frame"))
+    if (final && (input.length || remaining || next !== "frame")) {
+      // fzstd can still have a malformed header buffered. Preserve that error
+      // without publishing any buffered data from the incomplete frame.
+      if (decoder) {
+        decoder.ondata = () => {};
+        decoder.push(input, true);
+      }
       throw new Error("unexpected EOF");
+    }
     partial = Buffer.from(input);
   };
 }

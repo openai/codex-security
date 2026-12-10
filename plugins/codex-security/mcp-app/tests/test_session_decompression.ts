@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { buffer } from "node:stream/consumers";
+import { finished } from "node:stream/promises";
 import { test } from "node:test";
 import { importSource } from "./import-module.ts";
 
@@ -53,6 +54,24 @@ function decode(...frames: Buffer[]) {
   stream.end(Buffer.concat(frames));
   return buffer(stream);
 }
+
+test("preserves an invalid window error even when the final block is missing", async () => {
+  const header = Buffer.from("28b52ffd00a8", "hex");
+  const emptyBlock = Buffer.of(1, 0, 0);
+  await assert.rejects(decode(header, emptyBlock), RangeError);
+  await assert.rejects(decode(header), RangeError);
+});
+
+test("checking a truncated frame does not emit its buffered data", async () => {
+  // Two single-byte raw blocks, missing the checksum.
+  const stream = createZstdDecompress();
+  const result = finished(stream);
+  const chunks: Buffer[] = [];
+  stream.on("data", (chunk: Buffer) => chunks.push(chunk));
+  stream.end(Buffer.from("28b52ffd24020800006109000062", "hex"));
+  await assert.rejects(result, /unexpected EOF/);
+  assert.deepEqual(chunks, []);
+});
 
 test("reports a truncated tail after a complete concatenated frame", async () => {
   await assert.rejects(decode(frame, frame.subarray(0, -3)), /unexpected EOF/);
