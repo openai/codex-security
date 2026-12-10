@@ -157,6 +157,10 @@ configuration. Model requests need no OpenAI key or saved sign-in. Codex
 can still use the saved workspace login and its endpoint for workspace policy.
 The SDK reports this as `authentication.method = "host"`.
 
+Automatic component planning and finding comparison follow the same provider
+selection. With `auto`, they use the selected provider's `env_key` or its native
+authentication settings, including `env_http_headers` mappings.
+
 Stored OpenAI credentials live in
 `$CODEX_SECURITY_STATE_DIR/codex-home`, or
 `$CODEX_HOME/state/plugins/codex-security/codex-home`. Keep the state and
@@ -1412,6 +1416,11 @@ Matching and severity classification default to Codex's configured model and
 `medium` effort. `dedupe` has separate default screening and review models;
 the host's Codex model and effort settings override those defaults for both
 stages.
+
+The built-in CLI and SDK helpers for component planning, finding matching,
+severity classification, and owner suggestions work from text. They disable
+`view_image` for those turns. Fresh and resumed Deep Scan discovery workers
+keep the scan's own tool settings.
 
 `codex-security dedupe --scan SCAN_ID --json` prepares embeddings and deduplicates
 directly in local SQLite. An optional `--findings-url URL` selects an existing
@@ -3356,7 +3365,9 @@ the local edits available for review.
 The assessment does not change the patch or merge state.
 If a saved finding reports no change after editing files, or reports a verified
 patch without naming any files, the command exits with code 2 before assessment
-or publication. Inspect the local edits before retrying.
+or publication. For local patches, every file listed in a verified result must
+have changed during that finding's patch turn. A mismatch also exits with code 2
+and leaves the finding unresolved. Inspect the local edits before retrying.
 
 Patching first checks that its sandbox can start. Failure reports
 `SANDBOX_UNAVAILABLE`; no file changes from the task reports `NO_PATCH_APPLIED`.
@@ -3506,8 +3517,17 @@ every compatible client with `--all`. For example, `mcp add --scope project
 detection and registration use `CODEX_HOME` when set. Amp supports user
 registration only.
 
-The default launcher runs `npx --yes @openai/codex-security --mcp`. To register
-an installed executable, use its name or path with `--exec` and repeat
+By default, `mcp add` stores absolute paths to the current runtime and CLI
+with the argument `--mcp`. Clients use that installation regardless of their
+working directory. Use a persistent installation for long-lived registrations.
+A temporary installation such as an `npx` cache may be removed.
+
+To update an earlier registration, run `mcp add` again with the same scope and
+client selection. Repeat this if the runtime or CLI moves. Review any custom
+settings on that server entry before replacing it. Project configurations
+with absolute paths are specific to the machine where you created them.
+
+To register a different executable, use its name or path with `--exec` and repeat
 `--arg=VALUE` for each argument. Each value is stored literally, including
 spaces, empty arguments, and leading dashes. To run an npm package, select
 `--package NAME`. The existing `--command` accepts a command line or HTTP(S)

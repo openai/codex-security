@@ -408,6 +408,47 @@ describe("patch outcomes", () => {
     expect(started).toBe(false);
   });
 
+  test.each(["committed", "directory"] as const)(
+    "saved patch excludes pre-existing edits in a %s checkout",
+    async (kind) => {
+      await using fixture = await repositoryFixture(kind);
+      const result = resultWithFindings(["high"]);
+      await fixture.write("app.ts", "local edit");
+      const outcome = await fixture.patch(["--scan", "scan-1"], {
+        result,
+        onWorkbench: () => savedScan(result, "scan-1", fixture.directory),
+        onCodex: async (_args, output) => {
+          await fixture.write("other.ts");
+          completePatch(output, { files: ["app.ts"] });
+          return 0;
+        },
+      });
+      expect(outcome.status, outcome.stderr).toBe(2);
+      expect(outcome.result).toMatchObject({
+        files: ["other.ts"],
+        patches: [{ status: "failed" }],
+        error: { code: "PATCH_FAILED" },
+      });
+      expect(await readFile(fixture.path("app.ts"), "utf8")).toBe("local edit");
+    },
+  );
+
+  test("a saved patch can report both sides of a rename", async () => {
+    await using fixture = await repositoryFixture();
+    const result = resultWithFindings(["high"]);
+    const outcome = await fixture.patch(["--scan", "scan-1"], {
+      result,
+      onWorkbench: () => savedScan(result, "scan-1", fixture.directory),
+      onCodex: async (_args, output) => {
+        fixture.git("mv", "app.ts", "renamed.ts");
+        completePatch(output, { files: ["app.ts", "renamed.ts"] });
+        return 0;
+      },
+    });
+    expect(outcome.status, outcome.stderr).toBe(0);
+    expect(outcome.result.patches[0].status).toBe("verified");
+  });
+
   test.each([
     ["verified", [], "0 files changed."],
     ["failed", ["app.ts"], "1 file changed."],
