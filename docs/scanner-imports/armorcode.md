@@ -37,7 +37,9 @@ A conflicting repository in the report causes the import to fail.
 The import preserves the complete source record as evidence. It maps severity,
 description, mitigation, finding URLs, CVE identifiers, file path and line
 number, and the last-updated timestamp when present. The evidence URL uses the
-source scanner's `url` when present. For an empty or whitespace-only `url`,
+source scanner's `url` when present. If that field is missing or null,
+`findingUrl` serves as the primary link. A malformed primary link excludes the
+row. For an empty or whitespace-only `url`,
 the import uses a valid ArmorCode `findingUrl` or keeps the finding without a link.
 Findings whose `scanType` contains `SAST` also expose
 their source status, scanner origin and verdict, rule IDs, CWE IDs, and

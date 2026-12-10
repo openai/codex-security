@@ -108,6 +108,27 @@ test("the API envelope binds generic findings to the same checkout as native SAS
   );
 });
 
+test.each(["local", "cloud"] as const)(
+  "checks the primary ArmorCode link when the scanner URL is missing in %s imports",
+  (target) => {
+    const findingUrl = "https://armorcode.example/1";
+    const { findings, excluded } = normalizeArmorCodeFindings(
+      [
+        { id: 1, title: "Valid", findingUrl },
+        { id: 2, title: "Bad host", findingUrl: "https://bad host" },
+        { id: 3, title: "Bad port", url: null, findingUrl: "https://host:bad" },
+        { id: 4, title: "No link" },
+      ],
+      target,
+    );
+    expect(findings.map(({ evidence }) => evidence.url)).toEqual([
+      findingUrl,
+      null,
+    ]);
+    expect(excluded.map(({ position }) => position)).toEqual([2, 3]);
+  },
+);
+
 test("a blank scanner URL allows an optional ArmorCode link", () => {
   const findingUrl = "https://armorcode.example/1";
   const { findings, excluded } = normalizeArmorCodeFindings([
