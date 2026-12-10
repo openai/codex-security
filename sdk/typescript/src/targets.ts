@@ -386,6 +386,14 @@ export async function isGitMetadataDirectory(
       metadata("refs", true),
     ]);
     if (!objects?.isDirectory() || !refs?.isDirectory()) return false;
+    // A linked config cannot establish the Git format. Look for storage
+    // initialized by Git before rejecting the link, without opening it.
+    if (
+      config.isSymbolicLink() &&
+      !(await metadata("refs/heads")) &&
+      !(await metadata("objects/pack"))?.isDirectory()
+    )
+      return false;
     requireDirectGitEntry(join(repository, "config"), config);
     try {
       const version = await gitOutput(

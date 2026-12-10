@@ -304,17 +304,21 @@ test("detached or malformed Git directories remain protected beside ordinary sou
   for (const [file, contents] of [
     ["HEAD", "application header"],
     ["config", "[app]\nname = example\n"],
+    ["app.config", "[app]\nname = example\n"],
   ] as const) {
     const dir = join(f.repository, "source-" + file);
     await mkdir(join(dir, "objects"), { recursive: true });
     await mkdir(join(dir, "refs"));
     await writeFile(join(dir, file), contents);
     if (file === "HEAD") await mkdir(join(dir, "commondir"));
+    if (file === "app.config")
+      await symlink(join(dir, file), join(dir, "config"), "file");
     await policy(join(dir, "objects"));
   }
   const inventory = await inspect(f.repository);
   expect(inventory.policyPaths).toEqual([
     "source-HEAD/objects/SECURITY.md",
+    "source-app.config/objects/SECURITY.md",
     "source-config/objects/SECURITY.md",
   ]);
   expect(inventory.gitMetadataPaths).toEqual(expect.arrayContaining(metadata));
