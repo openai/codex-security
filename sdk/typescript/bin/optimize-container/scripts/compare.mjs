@@ -60,13 +60,6 @@ export function docker(...args) {
   }
 }
 
-function validateImageId(id) {
-  requireThat(
-    typeof id === "string" && /^sha256:[0-9a-f]{64}$/.test(id),
-    "Expected a local image ID",
-  );
-}
-
 function inspect(id) {
   const [image] = JSON.parse(docker("image", "inspect", id));
   requireThat(
@@ -293,6 +286,15 @@ function validatePlan({ source, probe, checks, candidates, args, env, state }) {
       candidates.length <= 5,
     "Provide one to five candidates",
   );
+  for (const pair of candidates) {
+    requireThat(
+      pair &&
+        typeof pair === "object" &&
+        !Array.isArray(pair) &&
+        Object.keys(pair).every((key) => key === "app" || key === "dev"),
+      "Candidates accept only app and dev. Set shared runtime options on the plan.",
+    );
+  }
   requireThat(
     strings(args) && strings(env) && env.every((x) => /^[a-zA-Z_]\w*=/.test(x)),
     "Invalid runtime arguments or environment",
@@ -308,19 +310,12 @@ function validatePlan({ source, probe, checks, candidates, args, env, state }) {
       ),
     "Invalid volume path",
   );
-  validateImageId(source);
-  validateImageId(probe);
-  for (const pair of candidates) {
+  const images = candidates.flatMap(({ app, dev }) => [app, dev]);
+  for (const id of [source, probe, ...images]) {
     requireThat(
-      pair && typeof pair === "object" && !Array.isArray(pair),
-      "Expected a candidate with app and dev image IDs",
+      typeof id === "string" && /^sha256:[0-9a-f]{64}$/.test(id),
+      "Expected a local image ID",
     );
-    requireThat(
-      Object.keys(pair).every((key) => key === "app" || key === "dev"),
-      "Unrecognized candidate option",
-    );
-    validateImageId(pair.app);
-    validateImageId(pair.dev);
   }
 }
 
