@@ -316,6 +316,7 @@ import {
 } from "./snyk-rest-findings.js";
 import type { HostedScannerHttpOptions } from "./hosted-scanner-http.js";
 import { semgrepPlatformFormat } from "./semgrep-platform-findings.js";
+import { collectTenzaiFindings } from "./tenzai-findings.js";
 import {
   collectSemgrepPlatformFindings,
   SEMGREP_PLATFORM_PRODUCTS,
@@ -4720,7 +4721,7 @@ export async function main(
     });
   const imports = Cli.create("import", {
     description:
-      "Collect findings from Continuum, GitHub, Semgrep, Snyk or Sonar.",
+      "Collect findings from Continuum, GitHub, Semgrep, Snyk, Sonar or Tenzai.",
   }).command("github", {
     examples: [{ args: { repository: "owner/repo" } }],
     description: "Read GitHub code scanning alerts without changing GitHub.",
@@ -4806,7 +4807,7 @@ export async function main(
     },
   });
   async function collectHostedFindings<T>(
-    provider: "Continuum" | "GitHub advisory" | "Semgrep" | "Snyk",
+    provider: "Continuum" | "GitHub advisory" | "Semgrep" | "Snyk" | "Tenzai",
     fail: (error: { code: string; message: string; exitCode: number }) => never,
     run: (signal: AbortSignal) => Promise<T>,
   ) {
@@ -5158,6 +5159,27 @@ export async function main(
               sourceRepositoryUrl: options.sourceRepositoryUrl,
               signal,
             },
+            hostedScannerDependencies,
+          ),
+        );
+      },
+    })
+    .command("tenzai", {
+      description: "Collect all findings from an existing Tenzai Test.",
+      hint: "Set TENZAI_SERVICE_ACCOUNT_TOKEN with read access to the application and TENZAI_ORG_ID for a multi-organization tenant. Save the --format json output for local import. For a Test covering multiple repositories, use the SDK's collectTenzaiFindings to select findings verified for the checkout.",
+      destructive: false,
+      args: z.object({
+        testId: z
+          .string()
+          .min(1)
+          .describe("Tenzai Test UUID or console link ID."),
+      }),
+      output: z.array(z.record(z.string(), z.unknown())).optional(),
+      run: ({ args, error, format }) => {
+        setTerminalOutputFormat(format);
+        return collectHostedFindings("Tenzai", error, (signal) =>
+          collectTenzaiFindings(
+            { testId: args.testId, signal },
             hostedScannerDependencies,
           ),
         );

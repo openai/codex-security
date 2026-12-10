@@ -9,7 +9,24 @@ Incomplete pages are rejected; export all pages before selecting findings.
 Application-level finding summaries, PDF reports and DOCX reports are not inputs
 to this reader.
 
-## Export and preview
+## Collect a Test with Codex Security
+
+Collect all pages by Test UUID or 22-character console ID. Use a token with
+read access to the application. For regional deployments, set `TENZAI_API_URL`
+to the trusted HTTPS origin (default `https://api.tenzai.io`). Multi-organization
+tenants must also set `TENZAI_ORG_ID` to the application's organization UUID.
+
+```sh
+report_dir=$(mktemp -d "${TMPDIR:-/tmp}/tenzai.XXXXXX")
+TENZAI_SERVICE_ACCOUNT_TOKEN="$read_token" codex-security import tenzai "$TENZAI_TEST_ID" \
+  --format json > "$report_dir/tenzai-findings.json"
+```
+
+To select verified UUIDs or display IDs in order, save the array returned by
+`await collectTenzaiFindings({ testId, token, findingIds: ["FIND-123", "FIND-456"] })`.
+Missing or ambiguous IDs fail collection. Continue with [local preview](#preview-and-save).
+
+## Export with the Tenzai CLI
 
 Install the Tenzai CLI from your Tenzai workspace and sign in with
 `tenzai auth login`. Select the application's Test in Tenzai and set
@@ -25,10 +42,13 @@ tenzai --output json --no-ui-links finding list \
   > "$report_dir/tenzai-findings.json"
 ```
 
+## Preview and save
+
+For the source key, use the application and Test UUIDs even if you collected by console ID.
 Verify in Tenzai that every selected finding belongs to this source repository.
 A Test can cover multiple sources. Select only the findings for the checkout
 you intend to assess. Set `SOURCE_REPOSITORY_URL` to its verified HTTP(S) clone
-URL; it must match a configured Git fetch remote of the selected checkout.
+URL. It must match a configured Git fetch remote of the selected checkout.
 The native export does not independently identify that repository.
 
 ```sh
@@ -38,8 +58,8 @@ codex-security publish findings "$report_dir/tenzai-findings.json" \
   --source-key "$TENZAI_APP_ID/$TENZAI_TEST_ID" --dry-run --format json
 ```
 
-Review the repository, source key, findings and exclusions. Remove `--dry-run`
-to save, then run `codex-security findings imported . --format json` to read
+Review the repository, source key, findings and exclusions. Replace `--dry-run`
+with `--yes` to save, then run `codex-security findings imported . --format json` to read
 back the stored evidence. No Tenzai credentials are needed to import a saved
 file. See the [synthetic export](../../examples/tenzai/findings.json) for an
 example of the accepted JSON.

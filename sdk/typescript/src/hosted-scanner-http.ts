@@ -225,6 +225,7 @@ async function scannerHttpError(
 export function hostedScannerHttp(
   dependencies: HostedScannerHttpOptions,
   callerSignal?: AbortSignal,
+  parse = parseHostedScannerJson,
 ) {
   const { signal: transportSignal } = dependencies;
   const signal =
@@ -256,7 +257,7 @@ export function hostedScannerHttp(
       response = await get();
     }
     if (!response.ok) throw await scannerHttpError(url, response, signal);
-    return parseHostedScannerJson(
+    return parse(
       new TextDecoder("utf-8", { fatal: true }).decode(
         await response.arrayBuffer(),
       ),

@@ -868,6 +868,8 @@ Semgrep Web API responses. See the [Semgrep SDK example](https://github.com/open
 Use `selectSemgrepPlatformFindings` to [save a selection for the local CLI](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/semgrep.md#existing-platform-findings).
 Use `collectSemgrepPlatformFindings` to [collect one project at an explicit ref](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/semgrep.md#collect-a-platform-project-and-branch) for a single product (default `sast`).
 
+Call `collectTenzaiFindings({ testId, findingIds, token, signal })` to collect native findings in selection order. Only `testId` is required when the collector environment supplies `TENZAI_SERVICE_ACCOUNT_TOKEN`. Omit `findingIds` for all findings, or pass an array of display IDs or UUIDs. Save the returned JSON array for `readTenzaiFindings`. [Tenzai collection and local import](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/tenzai.md)
+
 Use `collectSnykIssues` to [collect existing Open Source or Code issues](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/snyk.md#existing-issues-from-snyk) for local import or Cloud publication.
 For a private repository with a verified SCM, pass its URL and `platform: "gitlab"` or `"github"` in `sourceRepositories` to match standard SSH clone URLs.
 
