@@ -224,7 +224,10 @@ test.each([false, true])(
   },
 );
 
-function workspacePolicyEndpoints(workspaceDisablesDaybreak: boolean) {
+function workspacePolicyEndpoints(
+  workspaceDisablesDaybreak: boolean,
+  disabledFeature = "cli_daybreak",
+) {
   const account = "synthetic-workspace";
   const claims = Buffer.from(
     JSON.stringify({
@@ -253,7 +256,7 @@ function workspacePolicyEndpoints(workspaceDisablesDaybreak: boolean) {
   const policy = {
     id: "managed",
     name: "Disabled Daybreak",
-    contents: "[features]\ncli_daybreak=false\n",
+    contents: `[features]\n${disabledFeature}=false\n`,
   };
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -293,6 +296,18 @@ function workspacePolicyEndpoints(workspaceDisablesDaybreak: boolean) {
     bundle,
     projectBundle,
     login,
+    async saveLogin(environment: NodeJS.ProcessEnv) {
+      const managed =
+        await runtime.prepareCodexSecurityCredentialHome(environment);
+      const saved = JSON.stringify(login);
+      await writeFile(
+        join(managed, "config.toml"),
+        `chatgpt_base_url="${origin}/backend-api"\n`,
+        { mode: 0o600 },
+      );
+      await writeFile(join(managed, "auth.json"), saved, { mode: 0o600 });
+      return { managed, saved };
+    },
     checkAuthorization() {
       for (const { path, headers } of requests) {
         if (path === bundle) {
@@ -310,7 +325,43 @@ function workspacePolicyEndpoints(workspaceDisablesDaybreak: boolean) {
   };
 }
 
-test("catalog reads and component planning use the saved login for workspace policy", async () => {
+test.each(["cli_daybreak", "api_key_cyber_access_programs"])(
+  "component planning honors the dedicated workspace's disabled %s",
+  async (feature) => {
+    const endpoints = workspacePolicyEndpoints(true, feature);
+    const { projectRoutes, requests, programs, bundle } = endpoints;
+    using _server = endpoints.server;
+    const repository = await temporaryDirectory();
+    execFileSync("git", ["init", "-q", repository]);
+    await writeFile(join(repository, "source.ts"), "export {};\n");
+    const environment = keyEnvironment();
+    const { managed, saved } = await endpoints.saveLogin(environment);
+    const disabled = feature === "api_key_cyber_access_programs";
+    if (disabled) await unlink(homeFile("auth.json"));
+    const plan = planComponents(repository, {
+      auth: disabled ? "api-key" : "auto",
+      config: {
+        codexOverrides: {
+          ...projectRoutes,
+          model: "gpt-test",
+          model_catalog_json: catalog,
+        },
+      },
+      environment,
+    });
+    await expect(plan).rejects.toThrow(
+      disabled
+        ? "features.api_key_cyber_access_programs"
+        : "synthetic inference",
+    );
+    expect(requests.map(({ path }) => path)).toContain(bundle);
+    expect(programs).toEqual(disabled ? [] : ["standard"]);
+    expect(await Bun.file(join(managed, "auth.json")).text()).toBe(saved);
+    endpoints.checkAuthorization();
+  },
+);
+
+test("component planning keeps an ambient catalog login separate from the scan workspace", async () => {
   const endpoints = workspacePolicyEndpoints(true);
   const { projectRoutes, requests, programs, bundle, login } = endpoints;
   using server = endpoints.server;
@@ -331,6 +382,7 @@ test("catalog reads and component planning use the saved login for workspace pol
       ({ path }) => path.startsWith("/project") || path.includes("/plugins/"),
     ),
   ).toBe(false);
+  requests.length = 0;
   const repository = await temporaryDirectory();
   execFileSync("git", ["init", "-q", repository]);
   await writeFile(join(repository, "source.ts"), "export {};\n");
@@ -340,6 +392,7 @@ test("catalog reads and component planning use the saved login for workspace pol
       config: {
         codexOverrides: {
           model: "gpt-test",
+          model_catalog_json: catalog,
           ...projectRoutes,
           model_providers: {
             extra: { name: "Synthetic", wire_api: "responses" },
@@ -349,7 +402,8 @@ test("catalog reads and component planning use the saved login for workspace pol
       environment: keyEnvironment(),
     }),
   ).rejects.toThrow("synthetic inference");
-  expect(programs).toEqual(["standard"]);
+  expect(requests.map(({ path }) => path)).not.toContain(bundle);
+  expect(programs).toEqual(["daybreak_blue"]);
   endpoints.checkAuthorization();
   expect(await Bun.file(homeFile("auth.json")).text()).toBe(saved);
 });
@@ -363,7 +417,6 @@ test.each(["standard", "daybreak_blue"] as const)(
     using server = endpoints.server;
     const { origin } = server.url;
     const repository = await temporaryDirectory();
-    const saved = JSON.stringify(login);
     await writeFile(
       homeFile("config.toml"),
       `chatgpt_base_url="${origin}/ambient"\n`,
@@ -378,14 +431,7 @@ test.each(["standard", "daybreak_blue"] as const)(
       HTTPS_PROXY: endpoint,
       NO_PROXY: "127.0.0.1",
     };
-    const managed =
-      await runtime.prepareCodexSecurityCredentialHome(environment);
-    await writeFile(
-      join(managed, "config.toml"),
-      `chatgpt_base_url="${origin}/backend-api"\n`,
-      { mode: 0o600 },
-    );
-    await writeFile(join(managed, "auth.json"), saved, { mode: 0o600 });
+    const { managed, saved } = await endpoints.saveLogin(environment);
     const policyCache = join(managed, "cloud-config-bundle-cache.json");
     let beforeTurn = requests.length;
     await using client = new TestClient(

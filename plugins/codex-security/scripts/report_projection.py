@@ -39,8 +39,14 @@ URL_TOKEN_RE = re.compile(
     r"(?<![^\s<>])(?:[^\s<>]*//|[^./\s<>]*\.[^\s<>]*[/?#])[^\s<>]*"
     r"|(?<![^\s*_~(])(?i:www)\.[^\s<>]+"
 )
-# Backslashes alter GFM link destinations. Intraword runs cannot delimit emphasis.
-URL_LITERAL_RE = re.compile(r"(?<=[^\W_])_+(?=[^\W_])|&")
+# GFM keeps backslashes in bare web links. For ambiguous tokens such as
+# relative file paths, use ASCII word boundaries so escaping does not depend
+# on the Unicode versions shipped by Python and Node.
+URL_LITERAL_RE = re.compile(
+    r"(?<![a-z0-9])(?:https?://[^./?#\s<>]+\.|www\.)[^\s<>]+"
+    r"|(?<=[a-z0-9])_+(?=[a-z0-9])|&",
+    re.ASCII | re.IGNORECASE,
+)
 MARKDOWN_ESCAPE_RE = re.compile(rf"[\\`*_\[\]<>]|{ENTITY_AMP_RE}")
 MARKDOWN_SPAN_RE = re.compile(f"{INLINE_CODE_RE}|{MARKDOWN_ESCAPE_RE.pattern}")
 
@@ -68,34 +74,35 @@ def markdown_threat_model_content(model: dict[str, Any]) -> str | None:
     return None
 
 
-def _escape_markdown(value: str) -> str:
+def _escape_markdown(value: str, *, url_pattern: re.Pattern[str] = URL_LITERAL_RE) -> str:
     if MARKDOWN_ESCAPE_RE.search(value) is None:
         return value
     literal = bytearray(len(value))
     for url in URL_TOKEN_RE.finditer(value):
-        for match in URL_LITERAL_RE.finditer(value, *url.span()):
+        for match in url_pattern.finditer(value, *url.span()):
             literal[match.start() : match.end()] = b"\x01" * len(match[0])
 
     def escape(match: re.Match[str]) -> str:
-        if len(match[0]) > 1 or literal[match.start()]:
+        if len(match[0]) > 1 or (match[0] in "_&" and literal[match.start()]):
             return match[0]
         return "\\" + match[0]
 
     return MARKDOWN_SPAN_RE.sub(escape, value)
 
 
-def _text(value: Any, fallback: str) -> str:
+def _text(value: Any, fallback: str, *, url_pattern: re.Pattern[str] = URL_LITERAL_RE) -> str:
     candidate = value if isinstance(value, str) and value.strip() else fallback
     normalized = " ".join(candidate.split())
     if re.match(r"^(?:#{1,6}\s|[-*+]\s|>\s|```|~~~|\d+[.)]\s|\|)", normalized):
         normalized = f"Text: {normalized}"
-    return _escape_markdown(normalized)
+    return _escape_markdown(normalized, url_pattern=url_pattern)
 
 
 def _escape_block_marker(text: str) -> str:
-    if re.fullmatch(r"#{1,6}|\+|-(?: ?-)*", text):
-        return "\\" + text
-    return re.sub(r"^([0-9]{1,9})([.)])$", r"\1\\\2", text)
+    marker = r"#{1,6}|\+|>|-(?: ?-)*|\*(?: ?\*)*|_(?: ?_){2,}|~{3,}|`{3,}|[0-9]{1,9}[.)]"
+    if re.fullmatch(marker, text.strip(" \t\r\n")):
+        return re.sub(r"[^0-9 \t\r\n]", r"\\\g<0>", text, count=1)
+    return text
 
 
 def _block_text(value: Any, fallback: str) -> str:
@@ -305,6 +312,12 @@ def code_evidence_rows(*catalogs: Any) -> Iterator[dict[str, Any]]:
             )
 
 
+def code_evidence_coordinates(item: dict[str, Any]) -> dict[str, Any]:
+    """Prefer a nested location with its own path. Never mix fields from two sources."""
+    nested = item.get("location")
+    return nested if isinstance(nested, dict) and nested.get("path") else item
+
+
 def embedded_code_evidence(section: dict[str, Any]) -> Iterator[dict[str, Any]]:
     """Collect code evidence from both supported field spellings."""
     return code_evidence_rows(section.get("codeEvidence"), section.get("code_evidence"))
@@ -451,11 +464,9 @@ def _root_cause_code_evidence(
 
 
 def _code_evidence_location(item: dict[str, Any]) -> str:
-    location = item.get("location")
-    if isinstance(location, str):
+    if isinstance(location := item.get("location"), str):
         return " ".join(location.split())
-    if isinstance(location, dict):
-        item = location
+    item = code_evidence_coordinates(item)
     path = item.get("path")
     start = item.get("startLine")
     end = item.get("endLine")
@@ -819,10 +830,13 @@ def _has_distinct_model(reviews: object, canonical: dict[str, Any]) -> bool:
 
 
 def deferred_review_note(
-    scan: dict[str, Any], coverage: dict[str, Any] | None = None
+    scan: dict[str, Any],
+    coverage: dict[str, Any] | None = None,
+    *,
+    saved_count: int | None = None,
 ) -> str | None:
     """Pass coverage only for exports that do not list individual legacy items."""
-    count = deferred_review_count(scan, coverage or {})
+    count = deferred_review_count(scan, coverage or {}, saved_count)
     return f"Deferred review items: {count}" if count else None
 
 
