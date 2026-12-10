@@ -259,17 +259,20 @@ def _read_saved_threat_model(
                     saved = handle.read()
 
                 def matches_projection(context: dict[str, Any], current: bytes) -> bool:
-                    # Compare complete renderings, including non-ASCII URLs that
-                    # used to have fewer escapes than their current projection.
-                    return saved == current or (
-                        b"_" in current
-                        and any(
-                            saved
-                            == threat_model_projection.render_threat_model(
-                                model, context, url_pattern=pattern
-                            )
-                            for pattern in threat_model_projection.EARLIER_URL_LITERALS
-                        )
+                    if saved == current:
+                        return True
+                    # Earlier structured bodies left block markers unescaped.
+                    # Only accept an exact rendering with the same metadata.
+                    render = threat_model_projection.render_threat_model
+                    markers = b"\\" in current
+                    if markers and saved == render(model, context, legacy_markers=True):
+                        return True
+                    if b"_" not in current:
+                        return False
+                    return any(
+                        saved == render(model, context, url_pattern=pattern, legacy_markers=legacy)
+                        for pattern in threat_model_projection.EARLIER_URL_LITERALS
+                        for legacy in ([False, True] if markers else [False])
                     )
 
                 matches = matches_projection(provenance, contents)
