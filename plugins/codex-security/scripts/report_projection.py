@@ -12,6 +12,7 @@ from itertools import chain
 from typing import Any
 
 from review_state import deferred_review_count
+from scan_schema_values import ECMASCRIPT_WHITESPACE
 
 SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "informational": 4}
 CONFIDENCE_ORDER = {"high": 0, "medium": 1, "low": 2}
@@ -56,20 +57,17 @@ class ReportProjectionError(ValueError):
 
 
 def _has_identity_text(value: Any) -> bool:
-    # Match JavaScript String.trim when selecting optional identity metadata.
-    return isinstance(value, str) and bool(
-        value.strip(
-            "\u0009\u000a\u000b\u000c\u000d\u0020\u00a0\u1680"
-            "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
-            "\u2028\u2029\u202f\u205f\u3000\ufeff"
-        )
-    )
+    return isinstance(value, str) and bool(value.strip(ECMASCRIPT_WHITESPACE))
 
 
 def markdown_threat_model_content(model: dict[str, Any]) -> str | None:
     """Return nonblank authored content for a Markdown model, otherwise None."""
     content = model.get("content")
-    if model.get("format") == "markdown" and isinstance(content, str) and content.strip():
+    if (
+        model.get("format") == "markdown"
+        and isinstance(content, str)
+        and content.strip(ECMASCRIPT_WHITESPACE)
+    ):
         return content
     return None
 
@@ -99,9 +97,10 @@ def _text(value: Any, fallback: str, *, url_pattern: re.Pattern[str] = URL_LITER
 
 
 def _escape_block_marker(text: str) -> str:
-    if re.fullmatch(r"#{1,6}|\+|-(?: ?-)*", text):
-        return "\\" + text
-    return re.sub(r"^([0-9]{1,9})([.)])$", r"\1\\\2", text)
+    marker = r"#{1,6}|\+|>|-(?: ?-)*|\*(?: ?\*)*|_(?: ?_){2,}|~{3,}|`{3,}|[0-9]{1,9}[.)]"
+    if re.fullmatch(marker, text.strip(" \t\r\n")):
+        return re.sub(r"[^0-9 \t\r\n]", r"\\\g<0>", text, count=1)
+    return text
 
 
 def _block_text(value: Any, fallback: str) -> str:

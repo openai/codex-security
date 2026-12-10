@@ -114,6 +114,7 @@ try {
           tools: requests.at(-1).body.tools ?? [],
         }),
         program: requests.at(-1).body.access_programs?.cyber,
+        workspaceUrl: config.chatgpt_base_url,
         daybreak: config.daybreak ?? null,
         telemetry: {
           analyticsEnabled: config.analytics?.enabled ?? null,

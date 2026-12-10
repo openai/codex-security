@@ -47,6 +47,12 @@ equivalent("all structured sections and multiline bodies", {
   securityObjectives: ["Keep [records] private"],
   assumptions: ["Authenticated callers"],
 });
+equivalent("marker-only structured fields alongside authored Markdown", {
+  summary: "---\r\n",
+  assumptions: ["#", "1.", "---", "+", "999999999)", "***", "```"],
+  assets: [" # ", "1.\n", "*", "_ _ _", ">", "~~~", "**Records**", "A\n- B"],
+});
+equivalent("authored Markdown rule", { format: "markdown", content: "---" });
 equivalent("whitespace-only structured strings", {
   summary: " \n\t",
   assets: [" \n\t"],
@@ -216,8 +222,13 @@ for (const value of ["\ufeff", "\u0085", "\u001c", "\u00a0"]) {
     { target: `a${value}b` },
   );
 }
-equivalent("a BOM is authored Markdown", {
+equivalent("a next-line character is authored Markdown", {
   ...markdownModel,
+  content: "\u0085",
+});
+equivalent("BOM-only Markdown falls back to the structured model", {
+  ...markdownModel,
+  summary: "Saved summary",
   content: "\ufeff",
 });
 
@@ -240,7 +251,7 @@ const invalidCases: [unknown, string][] = [
   [{ summary: "" }, "summary"],
   [{ summary: "Model", assets: false }, "assets"],
   [{ summary: "Model", assets: [""] }, "assets"],
-  [{ ...markdownModel, content: "\u0085" }, "content"],
+  [{ ...markdownModel, content: "\ufeff" }, "content"],
   [{ ...markdownModel, origin: false }, "origin"],
   [{ ...markdownModel, scope: [] }, "scope"],
   [{ ...markdownModel, scope: {} }, "scope"],
