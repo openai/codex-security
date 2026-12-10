@@ -94,6 +94,7 @@ test("Black Duck keeps package occurrences unassessed across replay, mitigation,
     assessment: { state: "not_assessed" },
   });
   const mixed = structuredClone(first.preview);
+  mixed.read = 2;
   mixed.findings.push(
     ...normalizeBlackDuckFindings(
       [blackDuckBomRow(undefined, "release-b")],

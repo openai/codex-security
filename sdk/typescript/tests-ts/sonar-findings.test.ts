@@ -291,7 +291,7 @@ test("normalized local imports verify both report and issue bindings against the
   native["project"] = "another-project";
   native["issue"] = { key: "other-key", project: "another-project" };
   await expect(
-    prepare({ ...rows, report, findings: [finding, alternate] }),
+    prepare({ ...rows, report, read: 2, findings: [finding, alternate] }),
   ).rejects.toThrow("conflicting project");
   finding.evidence.details = { kind: "sast", repository: { url: foreign } };
   await expect(prepare(rows)).rejects.toThrow("retained Sonar repository");
