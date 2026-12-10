@@ -5,7 +5,10 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import re
+import stat
+import sys
 from itertools import pairwise
 from pathlib import Path
 
@@ -505,6 +508,38 @@ def connector_warnings(model):
                 yield f"{edge['id']}: enters node {node['id']}. Route outside its box."
 
 
+def check_file(path: Path, *, output=False):
+    """Check parents before using them, including when creating a new output tree."""
+    for parent in reversed(path.parents):
+        try:
+            info = parent.lstat()
+        except FileNotFoundError:
+            if not output:
+                raise
+            parent.mkdir()
+            continue
+        # macOS exposes its temporary directories through these system aliases.
+        if (
+            sys.platform == "darwin"
+            and parent in (Path("/tmp"), Path("/var"))
+            and parent.resolve() == Path("/private", parent.name)
+        ):
+            continue
+        junction = os.name == "nt" and info.st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+        require(
+            stat.S_ISDIR(info.st_mode) and not junction, f"Expected unlinked directory: {parent}"
+        )
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        if output:
+            return
+        raise
+    require(stat.S_ISREG(info.st_mode), f"Expected regular file without symbolic links: {path}")
+    if output:
+        require(info.st_nlink == 1, f"Output must not have hard links: {path}")
+
+
 def main():
     """Validate the assessment and model, write a self-contained HTML file, and print layout warnings."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -513,15 +548,18 @@ def main():
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
     try:
+        check_file(args.model)
+        check_file(args.assessment)
         model = json.loads(args.model.read_text(encoding="utf-8-sig"))
         assessment_bytes = args.assessment.read_bytes()
         assessment = assessment_bytes.decode("utf-8")
+        validate(model, assessment_bytes)
+        check_file(args.output, output=True)
         if args.output.exists():
             require(
                 not any(args.output.samefile(path) for path in (args.model, args.assessment)),
                 "output must not overwrite the model or assessment input",
             )
-        validate(model, assessment_bytes)
         assets = Path(__file__).resolve().parents[1] / "assets"
         template = (assets / "explorer.html").read_text(encoding="utf-8")
         replacements = {
@@ -543,7 +581,6 @@ def main():
             lambda match: replacements[match.group()],
             template,
         )
-        args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(result, encoding="utf-8")
         print(
             f"Built {args.output} ({len(model['nodes'])} nodes, {len(model['scenarios'])} scenarios)"
