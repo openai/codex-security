@@ -1354,24 +1354,6 @@ describe("connected Linear publication", () => {
       missing,
     ],
     [
-      "non-web handoff URL",
-      [{ ...handoff, url: "file:///example" }],
-      [],
-      missing,
-    ],
-    [
-      "unrelated web handoff URL",
-      [{ ...handoff, url: "https://example.invalid/issue/SEC-22" }],
-      [],
-      missing,
-    ],
-    [
-      "handoff URL with user information",
-      [{ ...handoff, url: "https://example@linear.app/example/issue/SEC-1" }],
-      [],
-      missing,
-    ],
-    [
       "malformed connector key",
       [],
       [issueEventWithResult(issue, { identifier: "not a key" })],

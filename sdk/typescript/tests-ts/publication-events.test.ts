@@ -44,6 +44,7 @@ function event(
 const id = "SYNTH-501";
 const uuid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 const url = "https://linear.app/example/issue/SYNTH-501";
+const app = "https://app.linear.app/example/issue/SYNTH-501";
 const http = "http://linear.app/example/issue/SYNTH-501";
 const identifier = { kind: "identifier", value: id } as const;
 const entity = { kind: "entityId", value: uuid } as const;
@@ -108,27 +109,29 @@ test("preserves each Linear URL spelling and selects the HTTPS issue link", () =
     structured_content: { url: url + "/" },
     structuredContent: { url },
     issue: { url: title },
+    ...text({ url: app }),
   });
-  expect(result).toMatchObject({ state: "resolved", issueIdentifier: id, url });
+  expect(result).toMatchObject({
+    state: "resolved",
+    issueIdentifier: id,
+    url: app,
+  });
   expect(
     result.claims
       .filter((c) => c.kind === "url")
       .map((c) => c.value)
       .sort(),
-  ).toEqual([http, url, url + "/", title]);
+  ).toEqual([http, app, url, url + "/", title]);
 });
 
-test("checks the issue identity on Linear app links", () => {
-  const link = "https://app.linear.app/example/issue/SYNTH-501";
-  expect(resolvePublicationClaims({ identifier: id, url: link })).toMatchObject(
-    {
-      state: "resolved",
-      url: link,
-    },
+test.each([
+  "file:///example",
+  "https://example.invalid/issue/SYNTH-501",
+  "https://example@linear.app/example/issue/SYNTH-501",
+])("an unusable issue link cannot confirm creation: %s", (url) => {
+  expect(resolvePublicationClaims({ identifier: id, url }).state).toBe(
+    "absent",
   );
-  expect(
-    resolvePublicationClaims({ identifier: "SYNTH-502", url: link }).state,
-  ).toBe("conflicting");
 });
 
 const other = "https://linear.app/another/issue/SYNTH-501";
@@ -139,6 +142,7 @@ test.each([
     [id, id.toLowerCase()],
   ],
   [{ identifier: id, url, issue: { url: other } }, [id, url, other]],
+  [{ issueIdentifier: "SYNTH-502", url: app }, [app, "SYNTH-502"]],
   [{ issueIdentifier: "SYNTH-502", url }, ["SYNTH-502", url]],
   [{ issueIdentifier: "SYNTH-502", url: http }, ["SYNTH-502", http]],
   [{ id: "opaque", issueIdentifier: "opaque" }, ["opaque", "opaque"]],

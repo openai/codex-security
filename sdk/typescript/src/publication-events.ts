@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { parseJson } from "./value.js";
-import { isLinearIssueIdentifier, linearIssueReference } from "./linear.js";
+import { isLinearIssueIdentifier, linearIssuePath } from "./linear.js";
 import { isRecord } from "./record.js";
 import type { PlannedLinearIssue } from "./publication.js";
 
@@ -139,24 +139,19 @@ export function resolveClaims(
     (identifier !== undefined && identifier === entityIds[0])
   )
     return conflicting;
-  const canonicalUrls = new Set<string>();
-  let unrecognizedUrl = false;
+  const absent = { state: "absent" as const, claims: retained };
+  let first: ReturnType<typeof linearIssuePath>;
   for (const value of urls) {
     const reference = linearIssueReferenceFromUrl(value);
-    if (!reference) unrecognizedUrl = true;
-    if (reference && identifier && reference.id !== identifier)
+    if (!reference) return urls.length > 1 ? conflicting : absent;
+    if (
+      (identifier && reference.id !== identifier) ||
+      (first && !isDeepStrictEqual(first, reference))
+    )
       return conflicting;
-    canonicalUrls.add(
-      reference === undefined
-        ? `raw:\0${value}`
-        : `linear:\0${reference.workspace}\0${reference.id}`,
-    );
+    first ??= reference;
   }
-  if (canonicalUrls.size > 1) return conflicting;
-  // Keep unresolved claims in the ledger so they still participate in
-  // cross-finding checks, but only a human issue key can confirm creation.
-  if (!identifier || !isLinearIssueIdentifier(identifier) || unrecognizedUrl)
-    return { state: "absent", claims: retained };
+  if (!identifier || !isLinearIssueIdentifier(identifier)) return absent;
   const url = urls.find((value) => /^https:\/\//iu.test(value)) ?? urls[0];
   return {
     state: "resolved",
@@ -242,24 +237,14 @@ function isCanonicalUuid(value: string): boolean {
   );
 }
 
-function linearIssueReferenceFromUrl(
-  value: string,
-): { id: string; workspace: string } | undefined {
-  // Recognize every scheme linearIssueReference parses, so a plain HTTP URL
-  // still resolves to the issue it names instead of an unrecognized claim.
-  try {
-    if (!/^https?:\/\//iu.test(value)) return undefined;
-    const url = new URL(value);
-    if (url.username || url.password) return undefined;
-    // The CLI also displays links from Linear app subdomains.
-    if (url.hostname.endsWith(".linear.app")) url.hostname = "linear.app";
-    const reference = linearIssueReference(url.href);
-    return reference.workspace === undefined
-      ? undefined
-      : { id: reference.id, workspace: reference.workspace };
-  } catch {
+function linearIssueReferenceFromUrl(value: string) {
+  if (!/^https?:\/\//iu.test(value)) return undefined;
+  const url = URL.parse(value);
+  if (!url || url.username || url.password) return undefined;
+  // Publication also accepts app subdomains displayed by the CLI.
+  if (url.hostname !== "linear.app" && !url.hostname.endsWith(".linear.app"))
     return undefined;
-  }
+  return linearIssuePath(url);
 }
 
 export function publicationClaimAliases(
