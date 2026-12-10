@@ -1717,6 +1717,10 @@ is recorded by `cacheWriteInputTokensReported: false`.
 `--max-cost USD` stops the scan and workers after estimated cost exceeds the
 limit; in-flight requests can finish above it. Bulk limits apply per repository
 attempt. No cost limit is set unless selected by flag or configuration.
+
+If a provider omits usage for one response, `--max-cost` may see only the
+reported subtotal. Use a provider-side cap for a hard spending limit.
+
 Post-scan prompts run after cost tracking. Run follow-up patching or validation
 separately when a scan has a budget.
 Automatic history matching gets at most one extra call with a limit; if more
