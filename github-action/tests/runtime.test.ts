@@ -74,12 +74,10 @@ NODE
 `, {mode:0o755});
   process.env.RUNNER_ENVIRONMENT = 'self-hosted';
   const binAlias = join(root, 'alias');
-  const otherTools = join(root, 'other-tools');
   await symlink(repository, binAlias);
-  await mkdir(otherTools);
   await writeFile(join(repository, 'tool'), '#!/bin/sh\nexit 18\n', {mode:0o755});
-  await symlink(join(repository, 'tool'), join(otherTools, 'python3'));
-  process.env.PATH = [repository, binAlias, otherTools, relative(process.cwd(), bin), ''].join(':');
+  await symlink(join(repository, 'tool'), join(root, 'python3'));
+  process.env.PATH = [repository, binAlias, root, relative(process.cwd(), bin), ''].join(':');
   process.env.RUNNER_TRACKING_ID = 'synthetic-first-job';
   const libraryPath = (process.env.LD_LIBRARY_PATH === undefined ? '' : process.env.LD_LIBRARY_PATH + ':') + '/synthetic-first-library';
   process.env.LD_LIBRARY_PATH = libraryPath;
