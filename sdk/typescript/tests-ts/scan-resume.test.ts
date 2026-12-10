@@ -2364,6 +2364,7 @@ test.skipIf(process.platform === "win32").each([
   ["bulk", "config", "absolute"],
   ["single", "legacy prompt", "named"],
   ["bulk", "legacy prompt", "ambient"],
+  ["single", "legacy prompt", "trusted absolute"],
   ["single", "legacy native profile", "named"],
   ["single", "legacy native profile", "trusted absolute"],
   ["bulk", "legacy native profile", "ambient"],
@@ -2378,7 +2379,7 @@ test.skipIf(process.platform === "win32").each([
       python,
     } = await modelInputCheckout(source === "skill" ? "SKILL.md" : undefined);
     const bulk = command === "bulk";
-    const legacyProfile = source === "legacy native profile";
+    const legacy = source.startsWith("legacy ");
     const recipes = {
       "legacy prompt": { pythonDiscoveryRoots: undefined },
       "legacy native profile": legacyNativeProfileRecipe(),
@@ -2393,6 +2394,8 @@ test.skipIf(process.platform === "win32").each([
     };
     const f = await interruptedScan({ bulk, settings: recipes[source] });
     await sealWithOriginalPlugin(f);
+    if (source === "legacy prompt")
+      await rm(join(checkout, ".git"), { recursive: true });
     if (bulk) await rm(join(f.root, "results.jsonl"));
     else await rm(f.repository, { recursive: true });
     const args = bulk
@@ -2410,10 +2413,6 @@ test.skipIf(process.platform === "win32").each([
             "checkout symlink": join(alias, "python3"),
           }[selection];
     const cli = join(import.meta.dirname, "../src/cli.ts");
-    const fallback =
-      source === "legacy prompt"
-        ? [dirname(await trustedRecoveryPython(f.python))]
-        : [];
     const result = Bun.spawnSync([process.execPath, cli, ...args, "--json"], {
       cwd: f.root,
       env: {
@@ -2421,15 +2420,14 @@ test.skipIf(process.platform === "win32").each([
         HOME: f.root,
         TMPDIR: f.root,
         XDG_CACHE_HOME: join(f.root, "cache"),
-        PATH: [bin, ...fallback, f.environment["PATH"]].join(delimiter),
+        PATH: [bin, f.environment["PATH"]].join(delimiter),
         PYTHON: configuredPython,
         CODEX_CLI_PATH: join(f.root, "absent-codex"),
       },
     });
     await expectUnprobed(python);
     const refused =
-      selection === "absolute" ||
-      (legacyProfile && selection !== "trusted absolute");
+      selection === "absolute" || (legacy && selection !== "trusted absolute");
     expect(result.exitCode, result.stderr.toString()).toBe(refused ? 2 : 0);
     expect(
       (await f.command(["get-scan", "--scan-id", f.scanId]))["scan"],

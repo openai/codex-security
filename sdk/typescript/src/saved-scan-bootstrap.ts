@@ -331,6 +331,7 @@ function loadRecipeSources(
   const knowledge = paths("knowledgeBasePaths");
   const knowledgeRoots = paths("knowledgeBaseProtectedRoots");
   // Older Deep Scan recipes kept document contents without their source paths.
+  // Skip PATH even if the original checkout no longer has a Git marker.
   if (recipe["mode"] === "deep" && recipe["pythonDiscoveryRoots"] === undefined)
     target.excludeCheckoutPython = "discovery";
   // Older recipes recorded some file inputs only in the selected configuration.

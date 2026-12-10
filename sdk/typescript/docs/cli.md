@@ -2823,11 +2823,11 @@ skills, agent settings, and knowledge sources. Recovery uses these exclusions
 even if the scan starts and resumes in different directories or the original
 target is removed.
 
-For Deep scans that predate these records, automatic Python discovery skips interpreters
-in Git checkouts and continues searching `PATH`. To select a trusted interpreter
-in a checkout explicitly, set `PYTHON` to its absolute path. If a saved profile or
-file input lacks its original checkout boundaries, recovery skips `PATH`. Use
-the managed runtime or set `PYTHON` to a trusted absolute path outside Git checkouts.
+When a Deep Scan predates these records, recovery skips `PATH` because the
+original checkout may have lost its Git marker. Use the managed runtime or
+set `PYTHON` to the absolute path of a trusted interpreter. If a saved profile
+or file input lacks its original checkout boundaries, choose an interpreter
+outside Git checkouts.
 
 Running scans omit turns that ended before registration. After completion,
 saved logs keep the full launching and finishing turns, including the final

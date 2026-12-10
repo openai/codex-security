@@ -3111,7 +3111,7 @@ export async function resolvePluginPython(
     );
   }
   const allowPathLookup =
-    options.allowPathLookup !== false && options.excludeCheckoutPython !== true;
+    options.allowPathLookup !== false && !options.excludeCheckoutPython;
   const missingBoundaryMessage =
     "Could not establish the saved checkout boundary for Python discovery. Set PYTHON to an absolute trusted interpreter.";
   if (options.configuredPath !== undefined) {
@@ -3635,21 +3635,19 @@ async function usablePython(
     ? expandHomeForLookup(candidate, environment)
     : candidate;
   const exclude = options.excludeCheckoutPython;
-  if (exclude === true && !isAbsolute(path)) return null;
-  const roots = [...protectedRoot];
-  let command = await resolveTrustedExecutable(path, environment, roots);
-  if (exclude && !(exclude === "discovery" && configured && isAbsolute(path))) {
-    // Exclude each launcher's checkout before probing, so a later trusted
-    // interpreter with the same name remains eligible on PATH.
-    while (command) {
-      const checkouts = await gitProtectionRoots(command.executable, signal);
-      if (checkouts.length === 0) break;
-      if (checkouts.every((root) => roots.includes(root))) return null;
-      roots.push(...checkouts);
-      command = await resolveTrustedExecutable(path, environment, roots);
-    }
-  }
+  if (exclude && !isAbsolute(path)) return null;
+  const command = await resolveTrustedExecutable(
+    path,
+    environment,
+    protectedRoot,
+  );
   if (command === null) return null;
+  if (
+    exclude &&
+    !(exclude === "discovery" && configured) &&
+    (await gitProtectionRoots(command.executable, signal)).length
+  )
+    return null;
   try {
     const { stdout } = await execFile(
       command.executable,
