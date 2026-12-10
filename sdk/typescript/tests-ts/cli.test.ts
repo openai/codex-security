@@ -3368,7 +3368,7 @@ command="synthetic-auth"`,
         0,
       );
       expect(JSON.parse(stdout.text())).toEqual(result.toJSON());
-      expect(stderr.text()).toContain("FINDINGS  0\n");
+      expect(stderr.text()).toContain("FINDINGS  0 confirmed\n");
       expect(stderr.text()).toContain(`DEFERRED  ${expected}\n`);
     },
   );
