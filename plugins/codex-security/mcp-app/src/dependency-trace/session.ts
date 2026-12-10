@@ -25,6 +25,9 @@ type GraphChange =
   | { answer: ServiceResolution }
   | { observations: Parameters<EvidenceGraph["recordObservations"]> };
 
+const traceHistory =
+  "The graph retains earlier trace matches even when files change.";
+
 const dependencyGraphTools = {
   "trace-code": {
     description:
@@ -39,10 +42,12 @@ const dependencyGraphTools = {
     search: () => ({ source: "Service catalog resolution" }),
   },
   "query-graph": {
-    description:
-      "Read the graph and service lookup status. The graph retains earlier trace matches even when files change. Search names or give a node ID for static paths and citations. Sampled stacks are separate witnesses: select a witness to inspect ordered frames, or node plus witness for its adjacent observed calls. Calls from different witnesses do not form an observed path; missing sampled calls do not prove absence.",
+    description: `Read the graph and service lookup status. ${traceHistory} Search names or give a node ID for static paths and citations. Sampled stacks are separate witnesses: select a witness to inspect ordered frames, or node plus witness for its adjacent observed calls. Calls from different witnesses do not form an observed path; missing sampled calls do not prove absence.`,
     schema: graphQuerySchema,
-    search: () => ({ source: "Dependency evidence graph" }),
+    search: () => ({
+      source: "Dependency evidence graph",
+      details: [traceHistory],
+    }),
   },
 };
 

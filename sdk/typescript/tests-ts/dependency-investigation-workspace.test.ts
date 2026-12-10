@@ -65,6 +65,7 @@ test(sharedWorkspace, async () => {
     });
     return {
       ...workspace,
+      store,
       async [Symbol.asyncDispose]() {
         await workspace.close();
         store.close();
@@ -159,4 +160,10 @@ test(sharedWorkspace, async () => {
     trace: [],
   });
   expect(await read(query, { search: "example-codec" })).toEqual(facts);
+  const includes = (text: string) =>
+    expect.arrayContaining([expect.stringContaining(text)]);
+  expect(b.store.values("search").slice(-2)).toMatchObject([
+    { tool: "trace-code", details: includes("working tree") },
+    { tool: query, details: includes("earlier") },
+  ]);
 });

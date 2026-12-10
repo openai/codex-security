@@ -213,11 +213,7 @@ export function traceSearch(
       "Service and runtime checks were skipped in this source-only trace.",
     );
   details.push(
-    "The working tree at search time yielded " +
-      trace.length +
-      " structural trace entries and " +
-      textMatches.length +
-      " text match groups.",
+    `The working tree at search time yielded ${trace.length} structural trace entries and ${textMatches.length} text match groups.`,
   );
   return {
     source: "Checkout trace graph",
