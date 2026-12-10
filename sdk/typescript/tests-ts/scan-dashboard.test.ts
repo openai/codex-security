@@ -140,7 +140,11 @@ function fits(frame: string, columns: number, rows: number) {
 }
 
 test("partial and unavailable usage supersede complete totals", () => {
-  using t = terminal({ showCost: true });
+  using t = terminal({
+    showCost: true,
+    model: { model: "gpt-5.6-sol", reasoningEffort: "high" },
+  });
+  expect(t.frame()).toMatch(/COST\s+waiting for usage/);
   const usage = {
     input_tokens: 100,
     cached_input_tokens: 0,
@@ -182,6 +186,15 @@ test("partial and unavailable usage supersede complete totals", () => {
   });
   expect(t.frame()).toContain("usage unavailable");
   expect(t.frame()).not.toContain("105");
+  expect(t.frame()).toMatch(/COST\s+unavailable/);
+  expect(t.frame()).not.toContain("waiting for usage");
+
+  t.dashboard.setMeasurement({ ...sample, coverage: "complete", cost: null });
+  expect(t.frame()).toMatch(/105\s+total/);
+  expect(t.frame()).toMatch(/COST\s+unavailable/);
+
+  t.dashboard.setMeasurement({ ...sample, coverage: "complete" });
+  expect(t.frame()).toMatch(/COST\s+\$/);
 });
 
 test("backpressure retains events and still allows the terminal to close", () => {

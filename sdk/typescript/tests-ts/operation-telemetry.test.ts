@@ -779,7 +779,12 @@ async function checkAttemptSummary(deferred: boolean) {
       summarizeOperationTelemetry([
         { ...terminal, measurement: { ...measurement(3), usage } },
       ]),
-    ).toMatchObject({ observedTokens: 0, totalTokens: null });
+    ).toMatchObject({
+      observedTokens: 0,
+      totalTokens: null,
+      observedCostUsd: 3,
+      totalEstimatedCostUsd: null,
+    });
   }
   for (const receipts of [events, [...events].reverse()]) {
     expect(summarizeOperationTelemetry(receipts.concat(events))).toMatchObject({

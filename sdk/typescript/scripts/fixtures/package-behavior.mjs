@@ -140,6 +140,7 @@ async function persistedStatus({ env, drained }) {
     },
     ["get-scan", "--scan-id", env.CODEX_SECURITY_SCAN_ID],
   );
+  assert.equal(scan.continuationThreadId, "behavior-thread");
   return scan.progress.status;
 }
 
