@@ -31,19 +31,52 @@ test('truncation drops only the first half of a split surrogate pair', () => {
   assert.equal(plain(unpaired + 'x', 200), unpaired);
 });
 
-test('summary keeps complete UTF-8 characters at its byte limit', () => {
+test('an exact byte fit keeps the whole scope note, and a larger one is counted as omitted', () => {
   const limitations = Array<string>(14).fill('x'.repeat(4000));
   const render = (last: string) => summarize({scopeLimitations: [...limitations, last]});
-  const prefix = render('boundary').split('boundary')[0]!;
-  const fill = 'x'.repeat(58_000 - Buffer.byteLength(prefix) - 3);
-  assert.equal(render(fill + '�tail'), prefix + fill + '�');
-  assert.equal(render(fill + '😀tail'), prefix + fill);
+  const fill = 'x'.repeat(58_000 - Buffer.byteLength(render('😀')));
+  const exact = render(fill + '😀');
+  assert.equal(Buffer.byteLength(exact), 58_000);
+  assert.ok(exact.includes(fill + '😀'));
+  assert.doesNotMatch(exact, /Omitted from this summary/);
+  const larger = render(fill + '😀x');
+  assert.ok(Buffer.byteLength(larger) <= 58_000);
+  assert.doesNotMatch(larger, /😀/);
+  assert.match(larger, /Omitted from this summary:.*scope limitations: 1/);
+  assert.ok(larger.includes('Use the action outputs'));
+  const crowded = summarize({scopeLimitations: [...limitations, fill + '😀', 'one more']});
+  assert.match(crowded, /Omitted from this summary:.*scope limitations: 2/);
+  assert.ok(Buffer.byteLength(crowded) <= 58_000);
 });
 
-test('the summary counts findings past its display limit', () => {
+test('long multibyte findings keep complete blocks and count every omission', () => {
+  const finding = {severity:'high', title:'Finding', summary:'&😀'.repeat(360)} as const;
+  const summary = summarize({findings:Array(31).fill(finding), deferredCount:2});
+  const shown = summary.split('<h3>').length - 1;
+  assert.ok(shown > 0 && shown < 30);
+  assert.equal(summary.split('</pre>').length - 1, shown);
+  assert.ok(summary.includes('**Deferred review items:** 2'));
+  assert.ok(summary.includes(`Omitted from this summary:** findings: ${31 - shown}`));
+  assert.ok(summary.includes('Use the action outputs'));
+  assert.ok(Buffer.byteLength(summary) <= 58_000);
+});
+
+test('crowded summaries retain scope limitations before diagnostics and findings', () => {
+  const note = 'n'.repeat(4000);
+  const finding = {severity:'high', title:'Finding', summary:'x'.repeat(1200)} as const;
+  const summary = summarize({
+    scopeLimitations:Array(13).fill(note), errors:['Diagnostic'], findings:Array(30).fill(finding),
+  });
+  assert.equal(summary.split(note).length - 1, 13);
+  assert.match(summary, /Deferred review items.*Scope limitations.*<pre>Diagnostic<\/pre>.*<h3>HIGH: Finding/s);
+  assert.match(summary, /Omitted from this summary:\*\* findings: [1-9]/);
+  assert.ok(Buffer.byteLength(summary) <= 58_000);
+});
+
+test('the summary counts findings and diagnostics past their display limits', () => {
   const finding = {severity:'low', title:'Finding', summary:'Summary'} as const;
-  assert.match(summarize({findings:Array(31).fill(finding)}), /1 additional finding is/);
-  assert.match(summarize({findings:Array(32).fill(finding)}), /2 additional findings are/);
+  const summary = summarize({findings:Array(32).fill(finding), errors:Array(11).fill('Warning')});
+  assert.match(summary, /Omitted from this summary:.*diagnostics: 1.*findings: 2/);
 });
 
 test('HTML and multiline Markdown stay literal in each report field', () => {

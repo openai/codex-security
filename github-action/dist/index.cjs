@@ -98212,26 +98212,45 @@ function resultSummary(result, inputs, target, artifactUrl) {
     ...inputs.maxCost !== void 0 ? [`**Stop threshold:** $${inputs.maxCost} (estimated; in-flight requests can exceed it)`] : [],
     "Applicable root and nested SECURITY.md policy is discovered by the scanner."
   ];
-  if (result.scopeLimitations?.length) {
-    parts.push("**Scope limitations**\n\n" + result.scopeLimitations.map((note) => `- ${esc(note)}`).join("\n"));
+  const notices = [];
+  if (result.reportStatus === "partial") notices.push("SARIF report is unavailable; scan results and other reports are still available.");
+  if (result.scanStatus !== "completed") notices.push("**Scan execution failed. Retained findings are shown below; absence of findings is inconclusive.**");
+  const footer = "Use the action outputs for full JSON and SARIF. Upload SARIF only when sarif-upload-ready is true. Reports can contain source code and vulnerability details.";
+  const notes = result.scopeLimitations ?? [];
+  const omitted = { metadata: parts.length + notices.length, diagnostics: result.errors.length, findings: result.findings.length, "scope limitations": notes.length };
+  const blocks2 = [];
+  let remaining = 58e3 - Buffer.byteLength(footer);
+  function append(kind, text) {
+    const bytes = Buffer.byteLength(text) + 2;
+    if (bytes > remaining) return false;
+    remaining -= bytes;
+    blocks2.push({ kind, text });
+    omitted[kind]--;
+    return true;
   }
-  if (result.reportStatus === "partial") parts.push("SARIF report is unavailable; scan results and other reports are still available.");
-  if (result.scanStatus !== "completed") parts.push("**Scan execution failed. Retained findings are shown below; absence of findings is inconclusive.**");
-  for (const error2 of result.errors.slice(0, 10)) parts.push(`<pre>${esc(error2)}</pre>`);
-  const shown = result.findings.slice(0, 30);
-  for (const finding of shown) {
-    parts.push(`<h3>${finding.severity.toUpperCase()}: ${esc(finding.title, 200)}</h3>
+  for (const part of parts) append("metadata", part);
+  for (const [index, note] of notes.entries()) {
+    if (!append("scope limitations", (index ? "" : "**Scope limitations**\n\n") + `- ${esc(note)}`)) break;
+  }
+  for (const notice2 of notices) append("metadata", notice2);
+  for (const error2 of result.errors.slice(0, 10)) append("diagnostics", `<pre>${esc(error2)}</pre>`);
+  for (const finding of result.findings.slice(0, 30)) {
+    append("findings", `<h3>${finding.severity.toUpperCase()}: ${esc(finding.title, 200)}</h3>
 
 <code>${esc(finding.path ?? "No source location")}:${finding.startLine ?? "?"}</code>
 
 <pre>${esc(finding.summary, 1200)}</pre>`);
   }
-  const additional = result.findings.length - shown.length;
-  if (additional > 0) parts.push(`${additional} additional ${additional === 1 ? "finding is" : "findings are"} available in the JSON/SARIF reports.`);
-  parts.push("Use the action outputs for full JSON and SARIF. Upload SARIF only when sarif-upload-ready is true. Reports can contain source code and vulnerability details.");
-  const buffer2 = Buffer.alloc(58e3);
-  const length = buffer2.write(parts.join("\n\n"));
-  return buffer2.toString("utf8", 0, length);
+  for (; ; ) {
+    const counts2 = Object.entries(omitted).filter(([, count]) => count > 0).map(([kind, count]) => `${kind}: ${count}`);
+    const notice2 = counts2.length ? `**Omitted from this summary:** ${counts2.join(" \xB7 ")}
+
+` : "";
+    if (Buffer.byteLength(notice2) <= remaining) return [...blocks2.map((block) => block.text), notice2 + footer].join("\n\n");
+    const last = blocks2.pop();
+    remaining += Buffer.byteLength(last.text) + 2;
+    omitted[last.kind]++;
+  }
 }
 function emitAnnotations(result) {
   for (const finding of result.findings.slice(0, 50)) {
