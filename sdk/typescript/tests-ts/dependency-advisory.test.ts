@@ -296,6 +296,7 @@ test("package lookup keeps distinct advisories and unifies aliases across pages"
 });
 
 test("frozen advisories match Python distribution aliases only in their ecosystem", () => {
+  const pkg = { ecosystem: "PyPI", name: "sample-codec" };
   const advisories = [
     {
       id,
@@ -305,6 +306,8 @@ test("frozen advisories match Python distribution aliases only in their ecosyste
           package: { ecosystem: "PyPI", name: "Sample.._Codec" },
           versions: ["1.0"],
         },
+        { package: pkg, versions: ["1.1"] },
+        { package: { ecosystem: "npm", name: "sample.codec" } },
         {
           package: { ecosystem: "npm", name: "sample-codec" },
           versions: ["2.0"],
@@ -312,8 +315,13 @@ test("frozen advisories match Python distribution aliases only in their ecosyste
       ],
     },
   ];
-  const pkg = { ecosystem: "PyPI", name: "sample-codec" };
+  expect(issueScopes(advisories, "a".repeat(40))).toMatchObject([
+    { id: "1.1", ecosystem: "PyPI", component: "Sample.._Codec" },
+    { id: "2.1", ecosystem: "npm", component: "sample.codec" },
+    { id: "3.1", ecosystem: "npm", component: "sample-codec" },
+  ]);
   expect(affectedByFrozenVersion(pkg, "1.0+cpu", advisories)).toBe(true);
+  expect(affectedByFrozenVersion(pkg, "1.1", advisories)).toBe(true);
   expect(affectedByFrozenVersion(pkg, "2.0", advisories)).toBe(false);
   expect(
     affectedByFrozenVersion(
@@ -322,30 +330,6 @@ test("frozen advisories match Python distribution aliases only in their ecosyste
       advisories,
     ),
   ).toBeUndefined();
-});
-
-test("one scope covers PyPI distribution aliases while retaining each affected version", () => {
-  const first = { ecosystem: "PyPI", name: "Sample_Codec" };
-  const alias = { ecosystem: "PyPI", name: "sample-codec" };
-  const advisories = [
-    {
-      id,
-      url: "https://example.invalid/advisory",
-      affected: [
-        { package: first, versions: ["1.0"] },
-        { package: alias, versions: ["1.1"] },
-        { package: { ecosystem: "npm", name: "sample_codec" } },
-        { package: { ecosystem: "npm", name: "sample-codec" } },
-      ],
-    },
-  ];
-  expect(issueScopes(advisories, "a".repeat(40))).toMatchObject([
-    { id: "1.1", ecosystem: "PyPI", component: "Sample_Codec" },
-    { id: "2.1", ecosystem: "npm", component: "sample_codec" },
-    { id: "3.1", ecosystem: "npm", component: "sample-codec" },
-  ]);
-  expect(affectedByFrozenVersion(first, "1.1", advisories)).toBe(true);
-  expect(affectedByFrozenVersion(alias, "1.0", advisories)).toBe(true);
 });
 
 test("a frozen PyPI version list only excludes releases it can compare", () => {
