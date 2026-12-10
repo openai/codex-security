@@ -736,30 +736,6 @@ export async function resolveSecurityPolicyGuidance(
   return stdout;
 }
 
-async function additionalPolicyGuidance(
-  target: SecurityPolicyTarget,
-  policyPaths: readonly string[],
-  gitMetadataPaths: readonly string[],
-  signal: AbortSignal,
-): Promise<string[]> {
-  const sections: string[] = [];
-  for (const path of policyPaths) {
-    const absolute = join(target.repository, path);
-    if (absolute === target.targetPath) continue;
-    const content = await readPolicyEvidence(
-      absolute,
-      target,
-      signal,
-      gitMetadataPaths,
-    );
-    if (content?.trim())
-      sections.push(
-        `## SECURITY.md source: ${JSON.stringify(path)}\n\n${content}`,
-      );
-  }
-  return sections;
-}
-
 export async function runSecurityPolicyStages(options: {
   target: SecurityPolicyTarget;
   snapshot: SecurityPolicySnapshot;
@@ -788,13 +764,24 @@ export async function runSecurityPolicyStages(options: {
 }): Promise<SecurityPolicyDraft> {
   const { target, outputDir, signal } = options;
   const { previousContent, inheritedPolicySha256 } = options.snapshot;
-  const readGuidance = () =>
-    additionalPolicyGuidance(
-      target,
-      options.policyPaths,
-      options.gitMetadataPaths,
-      signal,
-    );
+  const readGuidance = async () => {
+    const sections = [options.guidance];
+    for (const path of options.policyPaths) {
+      const absolute = join(target.repository, path);
+      if (absolute === target.targetPath) continue;
+      const content = await readPolicyEvidence(
+        absolute,
+        target,
+        signal,
+        options.gitMetadataPaths,
+      );
+      if (content?.trim())
+        sections.push(
+          `## SECURITY.md source: ${JSON.stringify(path)}\n\n${content}`,
+        );
+    }
+    return sections;
+  };
   const sections = await readGuidance();
   await writePolicyArtifact(
     join(outputDir, ORIGINAL_NAME),
@@ -818,7 +805,7 @@ export async function runSecurityPolicyStages(options: {
     "The output schema is only a serialization envelope. Put the complete requested Markdown in markdown, material unanswered owner questions in questions, and policy decisions requiring review in reviewNotes.",
     "If you cannot inspect the selected source, required guidance, or previous-stage documents, explain the blocker in blockedReason. Do not substitute a generic document for missing evidence. Use null after the source review succeeds. An inspected empty repository, missing deployment configuration, or unanswered owner decision is not a tool failure; record those unknowns in questions and reviewNotes.",
     "Applicable SECURITY.md guidance follows as JSON-encoded evidence:",
-    jsonForPrompt([options.guidance, ...sections].join("\n\n")),
+    jsonForPrompt(sections.join("\n\n")),
     `The host checked these repository policy paths (JSON data): ${jsonForPrompt(options.policyPaths)} and included their resolved guidance above. Do not run the policy resolver or follow policy links yourself; their destinations may be outside the readable component. Do not follow unlisted policy paths or directory links.`,
     ...(options.knowledgeBasePath === undefined
       ? []
@@ -1001,10 +988,7 @@ export async function runSecurityPolicyStages(options: {
     ...new Set([
       ...policy.reviewNotes,
       ...policy.questions,
-      ...architecture.reviewNotes,
-      ...architecture.questions,
-      ...threatModel.reviewNotes,
-      ...threatModel.questions,
+      ...manifest.reviewNotes,
     ]),
   ];
   await requireUnchangedSecurityPolicy(
