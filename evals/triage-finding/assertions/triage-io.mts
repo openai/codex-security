@@ -4,6 +4,7 @@ import {
   gradeFailures,
   extractTriageResult,
   parseExpected,
+  rankError,
 } from "./output.mts";
 
 export function binaryVerdict(label: unknown) {
@@ -41,10 +42,7 @@ export default (output: unknown, context: AssertionContext) => {
   }
 
   const findings = Array.isArray(result.findings) ? result.findings : [];
-  const ranksByQueue = new Map<
-    string | null | undefined,
-    { label: string; rank: number }[]
-  >();
+  const ranksByQueue = new Map<string, { label: string; rank: number }[]>();
   findings.forEach((finding, index) => {
     const label = expectedIds[index] || `index ${index}`;
 
@@ -60,26 +58,13 @@ export default (output: unknown, context: AssertionContext) => {
       }
     }
 
-    const rank = finding.exploitability_stack_rank?.rank;
-    const rankQueue = finding.exploitability_stack_rank?.rank_queue;
-    if (finding.verdict === "not_actionable") {
-      if (rank !== null || rankQueue !== null) {
-        failures.push(
-          `${label}: not_actionable finding must use null rank and rank_queue`,
-        );
-      }
-    } else if (rankQueue !== finding.verdict) {
-      failures.push(
-        `${label}: rank_queue must match verdict ${finding.verdict}`,
-      );
-    } else if (!Number.isInteger(rank) || rank! < 1) {
-      failures.push(
-        `${label}: actionable or unresolved finding must use a positive integer rank`,
-      );
-    } else {
-      const ranks = ranksByQueue.get(rankQueue) || [];
-      ranks.push({ label, rank: rank! });
-      ranksByQueue.set(rankQueue, ranks);
+    const error = rankError(finding);
+    if (error) {
+      failures.push(`${label}: ${error}`);
+    } else if (finding.verdict !== "not_actionable") {
+      const ranks = ranksByQueue.get(finding.verdict) || [];
+      ranks.push({ label, rank: finding.exploitability_stack_rank!.rank! });
+      ranksByQueue.set(finding.verdict, ranks);
     }
 
     for (const field of [
@@ -94,8 +79,8 @@ export default (output: unknown, context: AssertionContext) => {
       }
     }
 
-    const error = fixHandoffError(finding);
-    if (error) failures.push(`${label}: ${error}`);
+    const handoff = fixHandoffError(finding);
+    if (handoff) failures.push(`${label}: ${handoff}`);
   });
 
   for (const [rankQueue, ranks] of ranksByQueue) {
