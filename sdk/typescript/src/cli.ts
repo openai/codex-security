@@ -6888,7 +6888,7 @@ export async function main(
                         options.python,
                         undefined,
                         undefined,
-                        options.pluginPath,
+                        prompts.pluginRoot,
                       );
                     const history = await readHistory(
                       workbenchArgs("list-scans", { scanRoot: scanDir }),
@@ -6900,7 +6900,8 @@ export async function main(
                     const status = (scan["progress"] as JsonObject)["status"];
                     if (status === "complete") {
                       const contract = await loadContract(scanDir, {
-                        pluginRoot: await prompts.resumePluginRoot(),
+                        pluginRoot:
+                          prompts.pluginRoot ?? (await bundledPluginRoot()),
                         expectedScanId: scan.scanId,
                         signal: controller.signal,
                       });
