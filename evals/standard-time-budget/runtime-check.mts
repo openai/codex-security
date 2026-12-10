@@ -1,16 +1,8 @@
-interface Plan {
-  runtimeVersion: string;
-  model: string;
-  reasoningEffort: string;
-}
+import type { ScheduledArm } from "./effort-plan.mts";
+import type { RunRecord } from "./experiment.mts";
 
-interface Attempt {
-  sessions?: {
-    delegated: boolean;
-    cliVersion: string | null;
-    turns: { model: string | null; reasoningEffort: string | null }[];
-  }[];
-}
+type Plan = Pick<ScheduledArm, "runtimeVersion" | "model" | "reasoningEffort">;
+type Attempt = Pick<RunRecord, "sessions">;
 
 /** Compare every attempt for one scheduled arm, including retries and failures. */
 export function checkRuntime(plan: Plan, attempts: Attempt[]) {
