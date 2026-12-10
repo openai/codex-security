@@ -748,6 +748,44 @@ describe("CodexSecurity orchestration", () => {
       ).toEqual([]);
   });
 
+  test("auto starts a custom native provider without an OpenAI login", async () => {
+    const f = await scanDirectories();
+    await using start = captureScanStart(
+      f,
+      {
+        codexOverrides: {
+          model_provider: "gateway",
+          model_providers: {
+            gateway: {
+              name: "Gateway",
+              base_url: "https://gateway.example.test/v1",
+              requires_openai_auth: false,
+            },
+          },
+        },
+      },
+      {
+        prepareRuntime: unauthenticatedRuntime(f.codexHome),
+        resolveCodexCommand: throwing("Unexpected native login"),
+      },
+    );
+    const authentication = { method: "host", verified: false } as const;
+    expect((await start.client.preflight(f.repository)).authentication).toEqual(
+      authentication,
+    );
+    await expect(
+      start.client.preflight(f.repository, { auth: "api-key" }),
+    ).rejects.toBeInstanceOf(AuthenticationRequiredError);
+    expect(
+      (await start.client.preflight(f.repository, { auth: "chatgpt" }))
+        .authentication.method,
+    ).toBe("stored_credentials");
+    const onAuthentication = mock();
+    const { codex } = await start.run({ onAuthentication });
+    expect(onAuthentication).toHaveBeenCalledWith(authentication);
+    expect(codex.apiKey).toBeUndefined();
+  });
+
   test.each(EXTERNAL_PROVIDER_CASES)(
     "requires its own %s key at startup despite competing credentials",
     async (name, provider, key, model, providerConfig) => {
@@ -825,13 +863,15 @@ describe("CodexSecurity orchestration", () => {
       sources.map((name) => [name, "private"]),
     );
     for (const source of [...sources, "default_credential_chain"] as const) {
-      expect(scanAuthentication(environment, "auto", "amazon-bedrock")).toEqual(
-        {
-          method: "aws_credentials",
-          source,
-          verified: false,
-        },
-      );
+      expect(
+        scanAuthentication(environment, "auto", {
+          modelProvider: "amazon-bedrock",
+        }),
+      ).toEqual({
+        method: "aws_credentials",
+        source,
+        verified: false,
+      });
       delete environment[source];
     }
   });
@@ -7603,15 +7643,41 @@ if __name__ == "__main__":
     };
     const postScanPrompt = "Summarize the failure.";
 
+    test("a final usage refresh can stop a retry after a turn failure", async () => {
+      using f = await budgetFixture();
+      let input = 0;
+      const { createCodex } = captureCodexTurn(async function* () {
+        yield thread;
+        input = 2000;
+        throw new Error("Turn failed");
+      });
+      await using client = TestClient.withDependencies({
+        ...f.dependencies,
+        createCodex,
+        runWorkbench: recordingWorkbench(f.commands, () =>
+          measuredScanUsage(input, 0, 0),
+        ),
+      });
+      await expect(
+        client.run(f.repository, { maxCostUsd }),
+      ).rejects.toBeInstanceOf(ScanCostLimitExceededError);
+    });
+
     test("records the overrun with the measured cost and skips the requested follow-up", async () => {
       using f = await overrun();
       const onCost = mock();
-      await using client = TestClient.withDependencies(f.dependencies);
+      const onTelemetry = mock();
+      await using client = TestClient.withDependencies({
+        ...f.dependencies,
+        createOperationTelemetry: (options) =>
+          new OperationTelemetry({ ...options, directory: f.root }),
+      });
       const scan = client.run(f.repository, {
         maxCostUsd,
         maxTimeMinutes: 5,
         postScanPrompt,
         onCost,
+        onTelemetry,
       });
       await expect(scan).rejects.toMatchObject({
         name: ScanCostLimitExceededError.name,
@@ -7621,6 +7687,10 @@ if __name__ == "__main__":
       });
       expect(f.events).toHaveBeenCalledTimes(1);
       expect(onCost.mock.lastCall?.[0]).toMatchObject(cost);
+      expect(onTelemetry.mock.lastCall?.[0]).toMatchObject({
+        outcome: "failed",
+        failureCategory: "budget",
+      });
       expect(costReceipt(f.commands, "fail-scan")).toMatchObject({
         cost,
         usage,
