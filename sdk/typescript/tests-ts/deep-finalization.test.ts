@@ -1085,6 +1085,8 @@ for (const {
               reportAvailable: true,
             });
             if (budgetCompletionFault === "lost-and-canceled") {
+              expect(commands).not.toContain("cancel-scan");
+              expect(commands).not.toContain("fail-scan");
               expect(
                 await Promise.all(
                   ["report.md", "scan-manifest.json"].map((name) =>

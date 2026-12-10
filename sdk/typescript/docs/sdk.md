@@ -412,8 +412,11 @@ Deep discovery retains its enforced deadline, with a default and maximum of
 
 When a Deep scan has a saved accepted aggregate, recovering an interrupted
 publication reuses that aggregate and its original stop reason without another
-model turn. Explicit cancellation and cost stops retain their
-stopped or partial-result behavior.
+model turn. If the spending limit stops model work, Deep Scan can still
+publish the selected result locally. Aborting `signal` during that publication
+marks the saved scan `canceled` and retains the partial report. The SDK still
+throws `ScanCostLimitExceededError` for the operation that hit the limit.
+Cancellation after completion leaves the saved result intact.
 Scans created by earlier versions keep their original workflow when resumed.
 
 ### Progress and cost

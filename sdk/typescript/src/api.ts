@@ -4423,14 +4423,18 @@ export class CodexSecurity {
         : undefined;
       let failure =
         aborted && callerCancellation === undefined ? signal.reason : error;
-      // Closing a client during local publication preserves the selected
-      // partial report. Only an explicit caller cancellation discards it.
+      // Closing the client during local publication fails the pending scan.
+      // The caller can separately cancel publication of the partial report.
       const failureStatus =
         priorTurnFailure !== undefined ||
         (selectedDeepFinalization && this.#closed && !options.signal?.aborted)
           ? "failed"
           : hostedScanFailureStatus(failure, callerCancellation);
       this.#activeOperation!.failureStatus = failureStatus;
+      let callerCanceledDeepScan =
+        activeScan?.mode === "deep" &&
+        failureStatus === "canceled" &&
+        options.signal?.aborted;
       // Hosted terminal failures can carry the only receipt for consumed tokens.
       const measuredExecution =
         error instanceof ScanExecutionError && error.receiptMatchesRequest
@@ -4514,6 +4518,10 @@ export class CodexSecurity {
               pluginRoot: budgetRecovery.pluginRoot,
               signal: callerSignal,
               runWorkbench: (args) => workbench(completionOptions, args),
+            }).finally(() => {
+              // Capture cancellation while publication is live, before a late
+              // signal during receipt recovery can obscure a committed result.
+              callerCanceledDeepScan = explicitlyCanceled(options.signal);
             });
           }
           const completion = await workbench(completionOptions, [
@@ -4644,10 +4652,6 @@ export class CodexSecurity {
           runPostScan = null;
         }
       }
-      const callerCanceledDeepScan =
-        activeScan?.mode === "deep" &&
-        failureStatus === "canceled" &&
-        options.signal?.aborted;
       if (activeScan !== null && callerCanceledDeepScan) {
         const workbenchOptions = { ...activeScan.options, signal: undefined };
         // The workbench owns the running-state check and repeated cancellation.
