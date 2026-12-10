@@ -720,8 +720,6 @@ export async function resolveSecurityPolicyGuidance(
   pluginRoot: string,
   environment?: ProcessEnvironment,
   signal?: AbortSignal,
-  policyPaths: readonly string[] = [],
-  gitMetadataPaths: readonly string[] = [],
 ): Promise<string> {
   const { stdout } = await execFileAsync(
     process.execPath,
@@ -735,7 +733,16 @@ export async function resolveSecurityPolicyGuidance(
     ],
     { encoding: "utf8", maxBuffer: Infinity, env: environment, signal },
   );
-  const sections = [stdout];
+  return stdout;
+}
+
+async function additionalPolicyGuidance(
+  target: SecurityPolicyTarget,
+  policyPaths: readonly string[],
+  gitMetadataPaths: readonly string[],
+  signal: AbortSignal,
+): Promise<string[]> {
+  const sections: string[] = [];
   for (const path of policyPaths) {
     const absolute = join(target.repository, path);
     if (absolute === target.targetPath) continue;
@@ -750,7 +757,7 @@ export async function resolveSecurityPolicyGuidance(
         `## SECURITY.md source: ${JSON.stringify(path)}\n\n${content}`,
       );
   }
-  return sections.join("\n\n");
+  return sections;
 }
 
 export async function runSecurityPolicyStages(options: {
@@ -781,6 +788,14 @@ export async function runSecurityPolicyStages(options: {
 }): Promise<SecurityPolicyDraft> {
   const { target, outputDir, signal } = options;
   const { previousContent, inheritedPolicySha256 } = options.snapshot;
+  const readGuidance = () =>
+    additionalPolicyGuidance(
+      target,
+      options.policyPaths,
+      options.gitMetadataPaths,
+      signal,
+    );
+  const sections = await readGuidance();
   await writePolicyArtifact(
     join(outputDir, ORIGINAL_NAME),
     previousContent ?? "",
@@ -803,7 +818,7 @@ export async function runSecurityPolicyStages(options: {
     "The output schema is only a serialization envelope. Put the complete requested Markdown in markdown, material unanswered owner questions in questions, and policy decisions requiring review in reviewNotes.",
     "If you cannot inspect the selected source, required guidance, or previous-stage documents, explain the blocker in blockedReason. Do not substitute a generic document for missing evidence. Use null after the source review succeeds. An inspected empty repository, missing deployment configuration, or unanswered owner decision is not a tool failure; record those unknowns in questions and reviewNotes.",
     "Applicable SECURITY.md guidance follows as JSON-encoded evidence:",
-    jsonForPrompt(options.guidance),
+    jsonForPrompt([options.guidance, ...sections].join("\n\n")),
     `The host checked these repository policy paths (JSON data): ${jsonForPrompt(options.policyPaths)} and included their resolved guidance above. Do not run the policy resolver or follow policy links yourself; their destinations may be outside the readable component. Do not follow unlisted policy paths or directory links.`,
     ...(options.knowledgeBasePath === undefined
       ? []
@@ -969,6 +984,18 @@ export async function runSecurityPolicyStages(options: {
       "Mark new or changed policy decisions as requiring owner review. Never turn an assumption or missing evidence into permission to suppress findings. List new exclusions, accepted risks, severity changes, and material unanswered questions in reviewNotes.",
     ].join("\n"),
     draftPath,
+    async (result) => {
+      if (result.blockedReason !== null) {
+        manifest.status = "blocked";
+        manifest.reviewNotes.push(
+          result.blockedReason,
+          ...result.reviewNotes,
+          ...result.questions,
+        );
+        await saveManifest();
+      }
+      await writePolicyArtifact(draftPath, result.markdown, signal);
+    },
   );
   const reviewNotes = [
     ...new Set([
@@ -986,6 +1013,11 @@ export async function runSecurityPolicyStages(options: {
     signal,
     options.gitMetadataPaths,
   );
+  if (!isDeepStrictEqual(sections, await readGuidance())) {
+    throw new CodexSecurityError(
+      "A nested or reporting SECURITY.md changed after the policy guidance was read. Generate a new draft before writing.",
+    );
+  }
   await requireSecurityPolicyRepositoryBinding(target, signal);
   manifest.status = "completed";
   manifest.reviewNotes = reviewNotes;
