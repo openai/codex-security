@@ -1865,6 +1865,28 @@ def test_corrected_usage_prefers_its_price_over_a_larger_legacy_estimate(scan) -
     assert scan.fail("--cost-json", json.dumps(legacy))["scan"]["cost"] == corrected
 
 
+@pytest.mark.parametrize("missing", [True, False])
+def test_price_selection_uses_reconciled_worker_coverage(scan_usage, missing):
+    larger = scan_cost("fixture-model", input_tokens=80, output_tokens=10, usd=0.02)
+    matching = scan_cost("fixture-model", input_tokens=40, output_tokens=5, usd=0.01)
+
+    def reading(tokens, gap):
+        return {
+            "coverage": "partial" if gap else "complete",
+            "coverageScope": ["thread:parent", "thread:worker"],
+            "missingThreadCount": int(gap),
+            **_counts(tokens, 0, 5),
+        }
+
+    merged = scan_usage.merge_scan_usage_fields(
+        {"usage": reading(40, not missing), "cost": larger},
+        {"cost": matching},
+        {"usage": reading(24, missing)},
+    )
+    assert merged["usage"]["totalTokens"] == 45
+    assert merged["cost"] == (larger if missing else matching)
+
+
 def test_price_refresh_sees_cache_updates_in_the_same_retry(scan) -> None:
     path = scan.write_parent_rollout([_token_event(scan.started_at, 40, 5, cached_input_tokens=0)])
     original = scan_cost("fixture-model", input_tokens=40, output_tokens=5, usd=0.01)

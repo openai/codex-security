@@ -136,13 +136,6 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
             usage if latest_coverage is None else _merge_usage_coverage(latest_coverage, usage)
         )
     usage = _best_usage(readings) if readings else None
-    if usage is not None:
-        merged["usage"] = usage
-    # Match complete usage first. For partial readings keep the fullest estimate.
-    # Read newest first so an equally applicable price correction wins the tie.
-    cost = max(reversed(estimates), key=lambda item: _cost_quality(item, usage), default=None)
-    if cost is not None:
-        merged["cost"] = cost
     if usage is not None and latest_coverage is not None and latest_coverage is not usage:
         usage = {**usage}
         for field in (
@@ -165,7 +158,13 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
             usage.get(field) != latest_coverage.get(field) for field in TOKEN_FIELDS.values()
         ):
             usage.pop("byRole")
+    if usage is not None:
         merged["usage"] = usage
+    # Match complete usage first. For partial readings keep the fullest estimate.
+    # Read newest first so an equally applicable price correction wins the tie.
+    cost = max(reversed(estimates), key=lambda item: _cost_quality(item, usage), default=None)
+    if cost is not None:
+        merged["cost"] = cost
     cost_warning = "cost_estimate_covers_earlier_usage"
     if (
         cost is not None
