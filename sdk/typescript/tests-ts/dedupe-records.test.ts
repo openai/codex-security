@@ -201,6 +201,24 @@ test("only imported members of a review may omit scanner fields and locations", 
   expect(result.groups[0]!.observationIds.sort()).toEqual(["a", "b", "native"]);
 });
 
+test("distinct JSON observation IDs retain their own groups across UTF-8 replacement", async () => {
+  const ids = ["\ud800", "\ud801", "\ufffd"];
+  const result = await deduplicate(
+    {
+      version: 1,
+      observations: ids.map((id) => record(id, "shared")),
+      candidateRelationships: ids.map((id) => relationship(id)),
+    },
+    rejecting("Unexpected review"),
+  );
+  expect(result.groups).toEqual(
+    ids.map((id) => ({
+      representativeObservationId: id,
+      observationIds: [id],
+    })),
+  );
+});
+
 test("an empty anchor list ignores unselected observations", async () => {
   const result = await deduplicate(
     { ...pair(), candidateRelationships: [] },
