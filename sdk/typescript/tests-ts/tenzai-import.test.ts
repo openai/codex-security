@@ -87,7 +87,20 @@ test("Tenzai replays older uppercase UUIDs without changing stored keys", async 
   const replay = () => fixture.prepareNormalized(prior);
   expect((await (await replay()).import()).counts.created).toBe(1);
   expect((await (await replay()).import()).counts.unchanged).toBe(1);
-  expect((await fixture.read())[0]!.sourceFindingId).toBe(id);
+  const [stored] = await fixture.read();
+  expect(stored!.sourceFindingId).toBe(id);
+  await fixture.writeJson({ ...finding, id });
+  expect((await (await fixture.prepare()).import()).counts.unchanged).toBe(1);
+  await fixture.writeJson({ ...finding, id: anotherId, name: "Revised" });
+  expect((await (await fixture.prepare()).import()).counts.updated).toBe(1);
+  expect(await fixture.read()).toMatchObject([
+    {
+      id: stored!.id,
+      sourceFindingId: id,
+      version: 2,
+      evidence: { title: "Revised" },
+    },
+  ]);
 
   prior.read++;
   prior.findings.push({

@@ -46,7 +46,7 @@ example of the accepted JSON.
 
 ## Identity and evidence
 
-Each record uses the lowercase form of its native finding `id` UUID within the
+New native imports use the lowercase form of the finding `id` UUID within the
 source key. The original spelling stays in the evidence. Missing or malformed
 UUIDs are excluded. If a UUID appears more than once, including with different
 letter cases, the reader excludes every occurrence. Display IDs such as
@@ -62,9 +62,11 @@ reserves `tenzai` for native reports. Avoid reusing an old custom source key
 for a native report because a matching ID updates the existing record.
 Previously stored custom records and uppercase IDs are not renamed automatically.
 
-Replaying a normalized preview from an earlier SDK preserves its original
-UUID storage keys. The SDK rejects duplicate UUIDs in the same preview even
-when they differ only by case.
+Replaying an earlier normalized preview can create a record with its original
+UUID spelling. Both native and normalized imports reuse a matching stored key
+regardless of case. If multiple stored keys match the same UUID in this source,
+the import stops without writing. The SDK also rejects duplicate UUIDs in one
+preview even when they differ only by case.
 
 The reader maps `name`, reported severity, description, impact, code-fix
 remediation, CVE and Test ID. Informational findings stay informational; missing
