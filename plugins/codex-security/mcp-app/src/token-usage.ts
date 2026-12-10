@@ -19,6 +19,7 @@ export type TokenCounters = Omit<ScanTokenUsage, "total_tokens">;
 
 export function parseTokenCounters(
   value: unknown,
+  cacheWritesMayBeDefaulted = false,
 ): TokenCounters | "overflow" | null {
   if (!isRecord(value)) return null;
   const input = value["input_tokens"];
@@ -52,20 +53,24 @@ export function parseTokenCounters(
     return null;
   }
   // Some legacy rollouts store zero as a placeholder alongside the write count.
-  const hasPlaceholderZero =
-    canonicalCacheWrite === 0 &&
+  const hasLegacyCount =
     isSafeNonNegativeInteger(legacyCacheWrite) &&
-    legacyCacheWrite > 0 &&
     cached + legacyCacheWrite <= input;
+  // The SDK defaults missing writes to zero. Legacy counters still count as evidence.
+  const reported = value["cache_write_input_tokens_reported"];
+  const missingWrites =
+    !hasLegacyCount &&
+    (canonicalCacheWrite == null ||
+      (cacheWritesMayBeDefaulted && reported == null && cacheWrite === 0));
   return {
     input_tokens: input,
     cached_input_tokens: cached,
-    cache_write_input_tokens: hasPlaceholderZero
-      ? legacyCacheWrite
-      : cacheWrite,
-    ...(value["cache_write_input_tokens_reported"] === false ||
-    (canonicalCacheWrite == null && legacyCacheWrite == null)
-      ? { cache_write_input_tokens_reported: false }
+    cache_write_input_tokens:
+      canonicalCacheWrite === 0 && hasLegacyCount
+        ? legacyCacheWrite
+        : cacheWrite,
+    ...(input !== cached && (reported === false || missingWrites)
+      ? { cache_write_input_tokens_reported: false as const }
       : {}),
     output_tokens: output,
     reasoning_output_tokens: reasoning,

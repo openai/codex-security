@@ -57,11 +57,9 @@ export function workerUsageFields(
   value: unknown,
   cacheWritesMayBeDefaulted = false,
 ): WorkerUsageFields {
-  const parsed = parseTokenCounters(value);
+  const parsed = parseTokenCounters(value, cacheWritesMayBeDefaulted);
   if (parsed === "overflow") return { usage: null, usageOverflow: true };
   if (parsed === null) return { usage: null };
-  if (cacheWritesMayBeDefaulted && parsed.cache_write_input_tokens === 0)
-    parsed.cache_write_input_tokens_reported = false;
   // Keep individually exact counters for reconciliation by the readers.
   return {
     usage: {

@@ -68,7 +68,12 @@ export async function readScanBudgetUsage(
     reported.every((item): item is string => typeof item === "string")
       ? [...reported]
       : [];
-  const usage = parseTokenUsage(counts);
+  const usage = parseTokenUsage({
+    ...counts,
+    // Older workbenches sum writes without tracking omitted counters.
+    cache_write_input_tokens_reported:
+      result["cacheWriteInputTokensReported"] === true,
+  });
   if (usage === "overflow" && !warnings.includes("token_usage_overflow"))
     warnings.push("token_usage_overflow");
   const ownership = {
@@ -102,11 +107,7 @@ export async function readScanBudgetUsage(
     workers["threadCount"] > 0;
   return {
     ...ownership,
-    // Older workbenches sum cache writes without tracking omitted counters.
-    usage:
-      result["cacheWriteInputTokensReported"] === true
-        ? usage
-        : { ...usage, cache_write_input_tokens_reported: false },
+    usage,
     complete: coverage === "complete" && (!requireWorkerUsage || hasWorkers),
     ...(requireWorkerUsage && !hasWorkers
       ? { missingThreadCount: Math.max(1, ownership.missingThreadCount ?? 0) }
@@ -408,6 +409,8 @@ function createSessionUsage(observeUsage: boolean) {
     inheritedUsage: null as ReturnType<typeof parseTokenCounters>,
     legacyCoverage: null as "missing" | "complete" | null,
     replaying: false,
+    ownedTurnStarted: false,
+    interrupted: false,
     firstReplayCounter: false,
     usage: null as ScanTokenUsage | null,
     nativeUsage: null as ScanTokenUsage | null,
@@ -2581,6 +2584,7 @@ export class ScanCostTracker {
     // Native rollouts also establish descendant coverage.
     const incomplete = new Set(workerReceipts.usages.keys());
     const legacyCoverage = new Map<string, SessionUsage>();
+    let interrupted = false;
     for (const [path, tracked] of this.#sessions) {
       const threadId = tracked.threadId;
       if (threadId === null || !usages.has(threadId)) continue;
@@ -2651,6 +2655,7 @@ export class ScanCostTracker {
         )
           legacyCoverage.set(threadId, session);
       }
+      interrupted ||= session.interrupted;
       const receipt = usages.get(threadId);
       if (
         session.usage !== null &&
@@ -2661,11 +2666,8 @@ export class ScanCostTracker {
       if (
         session.usage !== null &&
         (session.usage.total_tokens > (receipt?.total_tokens ?? -1) ||
-          // Worker receipts retain field presence; the SDK may default to zero.
           (session.usage.total_tokens === receipt?.total_tokens &&
-            (receipt.cache_write_input_tokens_reported === false ||
-              (receipt === this.#receipts.get(threadId) &&
-                receipt.cache_write_input_tokens === 0))))
+            receipt.cache_write_input_tokens_reported === false))
       ) {
         usages.set(threadId, session.usage);
       }
@@ -2808,6 +2810,7 @@ export class ScanCostTracker {
       sum.add(value);
     }
     const usage = sum.usage;
+    if (interrupted) warnings.add("turn_interrupted");
     if (
       sum.overflowed ||
       this.#overflowedThreads.size ||
@@ -2816,7 +2819,7 @@ export class ScanCostTracker {
       warnings.add("token_usage_overflow");
     if (collectionErrors.length > 0)
       missingThreadCount = Math.max(1, missingThreadCount);
-    const complete = missingThreadCount === 0 && usage !== null;
+    const complete = missingThreadCount === 0 && usage !== null && !interrupted;
     if (observeUsage) this.#reportUsageObservation(usages, complete);
     if (this.#options.readBudgetUsage === undefined)
       this.#updateCost(
@@ -3449,6 +3452,14 @@ function readSessionEvent(
     session.events?.push(sessionObservation(session, event));
     return;
   }
+  if (
+    event["type"] === "event_msg" &&
+    payload["type"] === "task_started" &&
+    sessionOwnsTurn(session, payload, event["timestamp"])
+  ) {
+    session.ownedTurnStarted = true;
+    session.replaying = false;
+  }
   if (session.replaying) {
     if (event["type"] !== "event_msg") return;
     if (payload["type"] === "token_count" && isRecord(payload["info"])) {
@@ -3466,13 +3477,6 @@ function readSessionEvent(
         session.inheritedUsage = next;
         session.firstReplayCounter = false;
       }
-    }
-    if (
-      payload["type"] === "task_started" &&
-      sessionOwnsTurn(session, payload)
-    ) {
-      session.replaying = false;
-      session.events?.push(sessionObservation(session, event));
     }
     return;
   }
@@ -3586,6 +3590,12 @@ function readSessionEvent(
     return;
   }
   if (event["type"] !== "event_msg") return;
+  // A worker can inherit aborts even without a second session_meta record.
+  if (
+    payload["type"] === "turn_aborted" &&
+    (session.parentThreadId === null || session.ownedTurnStarted)
+  )
+    session.interrupted = true;
   if (
     session.threadId === progressThread &&
     payload["type"] === "item_completed"

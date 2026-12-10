@@ -41,6 +41,7 @@ import {
   nativeCommand,
   completedCommand,
   childUuid7Thread,
+  higherUuid7Turn,
   lowerUuid7Turn,
   ownedPythonUsage,
   ownedSdkUsage,
@@ -880,6 +881,24 @@ test.each([
   },
 );
 
+test("interrupted scans keep measured usage when another thread overflows", async () => {
+  const home = await codexHome();
+  const parent = await writeSession(home, scanThreadId, basicUsage(100, 10));
+  await appendRecord(parent, {
+    type: "event_msg",
+    payload: { type: "turn_aborted" },
+  });
+  const tracker = costTracker(home);
+  tracker.start(scanThreadId);
+  tracker.recordUsage(inexact, "worker");
+  expect((await tracker.stop()).measurement).toMatchObject({
+    usage: { total_tokens: 110 },
+    coverage: "partial",
+    missingThreadCount: 1,
+    warnings: ["turn_interrupted", "token_usage_overflow"],
+  });
+});
+
 test("an overflowed thread sum stays unavailable with later workers", async () => {
   const home = await codexHome();
   await writeSession(home, scanThreadId, maximum);
@@ -1170,7 +1189,11 @@ describe("live scan cost tracking", () => {
     ]);
     const tracker = costTracker(home);
     tracker.start(scanThreadId);
-    expect((await tracker.stop(ownedSdkUsage)).cost).toMatchObject({
+    const snapshot = await tracker.stop({
+      ...ownedSdkUsage,
+      cache_write_input_tokens_reported: false,
+    });
+    expect(snapshot.cost).toMatchObject({
       inputTokens: 100,
       cachedInputTokens: 20,
       cacheWriteInputTokens: 12,
@@ -1411,7 +1434,10 @@ describe("live scan cost tracking", () => {
     const parent = await writeSession(home, scanThreadId, inherited);
     await appendRecord(parent, receipt);
     const rollout = ownershipRollout([lowerUuid7Turn]);
-    rollout.splice(3, 0, receipt);
+    rollout.splice(3, 0, receipt, {
+      type: "event_msg",
+      payload: { type: "turn_aborted", turn_id: lowerUuid7Turn },
+    });
     rollout.push(
       nativeUsageRecord(childUuid7Thread, "first", ownedSdkUsage),
       nativeUsageRecord(scanThreadId, "foreign", inherited),
@@ -1454,10 +1480,82 @@ describe("live scan cost tracking", () => {
     );
   });
 
+  test.each([childUuid7Thread, "legacy-worker"])(
+    "only an owned worker interruption persists after a successful turn (%s)",
+    async (workerId) => {
+      const home = await codexHome();
+      const usage = basicUsage(100, 10);
+      await writeSession(home, scanThreadId, usage);
+      const worker = await writeSessionEvents(
+        home,
+        workerId,
+        [
+          {
+            type: "event_msg",
+            timestamp: "2026-07-26T12:02:00.100Z",
+            payload: {
+              type: "task_started",
+              turn_id: lowerUuid7Turn,
+              started_at: 1_785_067_320,
+            },
+          },
+          {
+            type: "event_msg",
+            payload: { type: "turn_aborted", turn_id: lowerUuid7Turn },
+          },
+          {
+            type: "event_msg",
+            timestamp: "2026-07-26T12:02:00.250Z",
+            payload: { type: "task_started", turn_id: lowerUuid7Turn },
+          },
+          {
+            type: "event_msg",
+            payload: { type: "turn_aborted", turn_id: lowerUuid7Turn },
+          },
+          {
+            type: "event_msg",
+            timestamp: "2026-07-26T12:02:00.300Z",
+            payload: {
+              type: "task_started",
+              turn_id: higherUuid7Turn,
+              started_at: 1_785_067_320,
+            },
+          },
+          legacyUsageRecord(usage),
+        ],
+        { parent: scanThreadId, timestamp: "2026-07-26T12:02:00.200Z" },
+      );
+      const tracker = costTracker(home);
+      tracker.start(scanThreadId);
+      expect((await tracker.refresh()).usage).toMatchObject({
+        total_tokens: 220,
+      });
+      await appendRecord(worker, {
+        type: "event_msg",
+        payload: { type: "turn_aborted" },
+      });
+      expect((await tracker.refresh()).measurement).toMatchObject({
+        coverage: "partial",
+        usage: { total_tokens: 220 },
+      });
+      await appendRecords(worker, [
+        { type: "event_msg", payload: { type: "task_started" } },
+        legacyUsageRecord(basicUsage(200, 20)),
+        { type: "event_msg", payload: { type: "task_complete" } },
+      ]);
+      expect((await tracker.stop()).measurement).toMatchObject({
+        coverage: "partial",
+        warnings: ["turn_interrupted"],
+        usage: { total_tokens: 330 },
+      });
+    },
+  );
+
   test.each([
-    [undefined, 0, "unavailable"],
-    [0, 0, "0"],
-    [12, 0, "12"],
+    [undefined, undefined, "unavailable"],
+    [0, undefined, "0"],
+    [12, undefined, "12"],
+    [12, 0, "0"],
     [undefined, 12, "12"],
   ] as const)(
     "merges cache writes from a session log (%p) and SDK receipt (%p)",
@@ -1477,10 +1575,10 @@ describe("live scan cost tracking", () => {
       );
       const tracker = costTracker(home);
       tracker.start("scan-thread");
-      // Codex SDK turn receipts supply a zero when the field is missing.
       const snapshot = await tracker.stop({
         ...usage,
-        cache_write_input_tokens: received,
+        cache_write_input_tokens: received ?? 0,
+        cache_write_input_tokens_reported: received !== undefined,
       });
       expect(formatTokenUsage(snapshot.usage)).toContain(
         expected + " cache writes",
@@ -3607,6 +3705,12 @@ describe("live scan cost tracking", () => {
 
   test.each([
     ["reported zero", { cache_write_input_tokens: 0 }, {}, 0],
+    [
+      "reported zero and conflicting rollout",
+      { cache_write_input_tokens: 0 },
+      { cache_write_input_tokens: 12 },
+      0,
+    ],
     ["missing writes", {}, { cache_write_input_tokens: 12 }, 12],
     [
       "defaulted zero",
