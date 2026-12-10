@@ -12,10 +12,7 @@ export function assessment() {
     recommendation: "merge",
     workflowLabel: "human_review_required",
     impact: { rating: "moderate", rationale: "A bounded caller can fail." },
-    regressionLikelihood: {
-      rating: "low",
-      rationale: "The changed path and its caller are covered.",
-    },
+    regressionLikelihood: { rating: "low", rationale: "Caller is covered." },
     regressionProtection: {
       rating: "strong",
       rationale: "Focused and integration checks passed at the exact head.",
@@ -23,21 +20,14 @@ export function assessment() {
     },
     recoverability: { rating: "easy", rationale: "A revert is isolated." },
     confidence: { rating: "high", rationale: "Runtime callers are known." },
-    applicability: {
-      status: "confirmed",
-      rationale: "The path is deployed.",
-    },
-    statusQuoRisk: {
-      rating: "moderate",
-      rationale: "The defect remains.",
-    },
+    applicability: { status: "confirmed", rationale: "The path is deployed." },
+    statusQuoRisk: { rating: "moderate", rationale: "The defect remains." },
     autoMergeExclusions: [] as string[],
     affectedRuntimeRoots: ["service.request"],
     materialBoundaries: [
       {
         id: "request-contract",
-        invariant:
-          "Supported requests retain their existing response contract.",
+        invariant: "Supported requests retain their response contract.",
         runtimeRoot: "service.request",
         counterexample: "A supported request takes the changed branch.",
         legitimateControl: "A supported request takes the unchanged branch.",

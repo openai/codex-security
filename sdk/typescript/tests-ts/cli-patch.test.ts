@@ -48,9 +48,9 @@ const STATE_DIRECTORY = resolve("/tmp/codex-security-state");
 
 const summary = "### Recommendation: human review required\n\n/close";
 const receipt = "\n\n```json\n" + JSON.stringify(riskReceipt()) + "\n```";
-function patchRiskAssessment(text = summary) {
+function patchRiskAssessment(text = summary, suffix = receipt) {
   return {
-    report: `<!-- codex-security:patch-risk-summary:start -->\n${text}\n<!-- codex-security:patch-risk-summary:end -->${receipt}`,
+    report: `<!-- codex-security:patch-risk-summary:start -->\n${text}\n<!-- codex-security:patch-risk-summary:end -->${suffix}`,
   };
 }
 
@@ -704,31 +704,20 @@ describe("scan and patch workflow", () => {
     expect(outcome.stderr).toContain("Patch risk assessment:");
   });
 
-  test.each([
-    ["missing JSON", ""],
-    [
-      "unsupported schema",
-      JSON.stringify({ ...riskReceipt(), schemaVersion: 999 }),
-    ],
-    [
-      "inconsistent recommendation",
-      JSON.stringify({ ...riskReceipt(), recommendation: "block" }),
-    ],
-  ])(
-    "rejects a marked patch-risk summary with %s before publication",
-    async (_label, response) => {
+  test.each([null, { schemaVersion: 999 }, { recommendation: "block" }])(
+    "rejects invalid patch-risk data (%p) before publication",
+    async (fields) => {
       const fixtures = await publicationFixtures(initialPatchFiles);
+      const suffix = fields
+        ? "\n" + JSON.stringify({ ...riskReceipt(), ...fields })
+        : "";
       const outcome = await runWorkflow(
         [...savedPatch, "--assess-patch-risk", "--create-pr"],
         { ...fixtures, onRepositoryCommand: runGitRepositoryCommand },
         {
-          configure: (deps) => {
-            deps.assessPatchRisk = async () => ({
-              report: patchRiskAssessment().report.replace(
-                receipt,
-                "\n" + response,
-              ),
-            });
+          configure(deps) {
+            deps.assessPatchRisk = async () =>
+              patchRiskAssessment(summary, suffix);
           },
         },
       );
