@@ -306,8 +306,12 @@ document.addEventListener('click', event => {
     document.querySelector('.detail-panel').scrollTop = 0; render();
   } else if (t.hasAttribute('data-step')) { state.step = Number(t.dataset.step); render(); }
   else if (t.hasAttribute('data-panel')) { state.tab = t.dataset.panel; render(t); }
-  else if (t.hasAttribute('data-control-inspect')) { state.control = t.dataset.controlInspect; state.tab = 'controls'; document.querySelector('.detail-panel').scrollTop = 0; render(); }
-  else if (t.hasAttribute('data-control')) {
+  else if (t.hasAttribute('data-control-inspect')) {
+    state.control = t.dataset.controlInspect; state.tab = 'controls';
+    document.querySelector('.detail-panel').scrollTop = 0;
+    render(null);
+    $('panel-controls').querySelector('[data-control="' + CSS.escape(t.dataset.controlInspect) + '"]')?.focus();
+  } else if (t.hasAttribute('data-control')) {
     const c = currentView().applicable.find(c => c.id === t.dataset.control);
     if (!c) return;
     if (c.kind === 'proposed') {
