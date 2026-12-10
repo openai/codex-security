@@ -6845,10 +6845,7 @@ export async function main(
                     ).options,
                   ]),
                 );
-          if (options.maxTotalCost !== undefined)
-            errorOutput.write(
-              `codex-security: ${formatUsd(options.maxTotalCost)} total limit for this invocation. Model-based finding matching and owner suggestions are skipped.\n`,
-            );
+          let matchingNoticePending = options.maxTotalCost !== undefined;
           const result = await runMultiscan({
             inputPath,
             outputDir,
@@ -6979,8 +6976,9 @@ export async function main(
               : {}),
             signal: controller.signal,
             onBudget: ({ repositories, attempts, shareUsd }) => {
+              if (options.maxTotalCost === undefined) return;
               errorOutput.write(
-                `codex-security: Pending repositories: ${repositories}. Budget per attempt: ${formatUsd(shareUsd)} across ${attempts} slots before per-scan limits and overruns.\n`,
+                `codex-security: ${formatUsd(options.maxTotalCost)} total limit for this invocation. Pending repositories: ${repositories}. Budget per attempt: ${formatUsd(shareUsd)} across ${formatItemCount(attempts, "slot")} before per-scan limits and overruns.\n`,
               );
             },
             onProgress: ({
@@ -6991,6 +6989,12 @@ export async function main(
               error,
               warning,
             }) => {
+              if (matchingNoticePending && status === "started") {
+                matchingNoticePending = false;
+                errorOutput.write(
+                  "Model-based finding matching and owner suggestions are skipped for new and resumed scans. Independent bulk checkouts cannot be matched later by scan ID.\n",
+                );
+              }
               const detail = error ?? warning;
               const budget =
                 maxCostUsd === undefined
