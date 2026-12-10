@@ -791,6 +791,9 @@ describe("CodexSecurity orchestration", () => {
       await expect(start.client.run(f.repository)).rejects.toThrow(missing);
       expect(prepareRuntime).not.toHaveBeenCalled();
       environment[key] = "synthetic-selected";
+      expect(
+        await start.client.preflight(f.repository, { auth: "chatgpt" }),
+      ).toMatchObject({ authentication });
       const onAuthentication = mock();
       const { codex } = await start.run({ onAuthentication });
       expect(onAuthentication).toHaveBeenCalledWith(authentication);

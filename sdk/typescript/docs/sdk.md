@@ -81,8 +81,11 @@ printenv OPENAI_API_KEY | cs login --with-api-key
 
 SDK calls accept `auth: "auto" | "chatgpt" | "api-key"`. The default, `"auto"`,
 prefers `OPENAI_API_KEY`, then `CODEX_API_KEY`, then stored credentials.
-Use `"chatgpt"` to ignore environment API keys. The CLI uses the same `--auth`
-values and prompts in an interactive terminal when both credential types are available.
+With the OpenAI provider, use `"chatgpt"` to ignore environment API keys.
+The `openrouter` and `fireworks` presets use their provider key even with
+`auth: "chatgpt"`, including when you override their endpoint or `env_key`.
+The CLI uses the same `--auth` values and prompts in an interactive terminal
+when both OpenAI credential types are available.
 
 Some cybersecurity requests and protected findings require
 [Trusted Access for Cyber](https://chatgpt.com/cyber) approval. See the
