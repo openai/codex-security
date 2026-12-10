@@ -642,7 +642,7 @@ describe("CLI authentication", () => {
         await writeFile(
           join(dedicatedHome, "auth.json"),
           source === "dedicated API key"
-            ? '{"OPENAI_API_KEY":"synthetic-stored-key"}'
+            ? '{"OPENAI_API_KEY":"chatgpt-synthetic-stored-key"}'
             : "{",
           { mode: 0o600 },
         );
@@ -1026,6 +1026,38 @@ describe("CLI authentication", () => {
       expect(JSON.parse(stdout.text())).toEqual(fakeResult().toJSON());
     },
   );
+
+  test.each([
+    ["openrouter", "401 invalid API key"],
+    ["fireworks", "403 model access denied"],
+  ])("scan avoids ChatGPT retry advice for %s", async (provider, failure) => {
+    const stderr = captureCli(main, "stderr", false);
+    const deps = dependencies({ environment: { OPENAI_API_KEY: "synthetic" } });
+    deps.createSecurity = () =>
+      fakeSecurity(async (_, options) => {
+        options?.onAuthentication?.({
+          method: "api_key",
+          source: "OPENAI_API_KEY",
+          verified: false,
+        });
+        throw new CodexSecurityError(failure);
+      });
+    const args = [
+      "scan",
+      "--auth",
+      "chatgpt",
+      "--model",
+      "synthetic",
+      "--codex",
+      `model_provider="${provider}"`,
+      "--codex",
+      `model_providers.${provider}.env_key="OPENAI_API_KEY"`,
+    ];
+    expect(await stderr.run(args, deps)).toBe(2);
+    expect(stderr.text()).toContain("OPENAI_API_KEY");
+    expect(stderr.text()).toContain(failure);
+    expect(stderr.text()).not.toContain("--auth chatgpt");
+  });
 
   test("scan rejects an explicit ChatGPT login with a required native provider key", async () => {
     const home = await createCredentialHome();

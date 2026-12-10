@@ -405,6 +405,11 @@ describe("CodexSecurity orchestration", () => {
       "error sending request for url (https://example.test) error=invalid.api.key",
       "unauthorized",
     ],
+    [
+      "stream disconnected before completion: stream closed before response.completed",
+      "network_error",
+    ],
+    ["stream disconnected before completion: HTTP 403", "forbidden"],
     ["token.expired: synthetic detail", "unauthorized"],
     ['{"error":{"message":"expired.token."}}', "unauthorized"],
     ["error: 'model.access'", "forbidden"],
@@ -791,6 +796,9 @@ describe("CodexSecurity orchestration", () => {
       await expect(start.client.run(f.repository)).rejects.toThrow(missing);
       expect(prepareRuntime).not.toHaveBeenCalled();
       environment[key] = "synthetic-selected";
+      expect(
+        await start.client.preflight(f.repository, { auth: "chatgpt" }),
+      ).toMatchObject({ authentication });
       const onAuthentication = mock();
       const { codex } = await start.run({ onAuthentication });
       expect(onAuthentication).toHaveBeenCalledWith(authentication);
@@ -1524,6 +1532,54 @@ describe("CodexSecurity orchestration", () => {
     },
   );
 
+  test.each(["standard", "deep", "mock"] as const)(
+    "cancels a committed %s scan even when the registration reply is lost",
+    async (mode) => {
+      const { root, repository, codexHome, scanDir } = await scanDirectories();
+      const environment = { CODEX_SECURITY_STATE_DIR: join(root, "state") };
+      const python = pythonExecutable()!;
+      const controller = new AbortController();
+      let registeredId: string | undefined;
+      await using client = new TestClient(
+        {},
+        {
+          environment,
+          prepareRuntime:
+            mode === "mock"
+              ? rejecting("Mock scan initialized Codex")
+              : async () => preparedRuntime(codexHome),
+          resolvePluginPython: async () => python,
+          repositoryRevision: async () => null,
+          runWorkbench: async (options, args, input) => {
+            const result = await runWorkbench(options, args, input);
+            if (args[0] === "register-cli-scan") {
+              registeredId = result["scanId"] as string;
+              controller.abort();
+              throw new DOMException("Lost reply", "AbortError");
+            }
+            return result;
+          },
+          createCodex: codexMustNotStart,
+        },
+      );
+      await expect(
+        client.run(repository, {
+          ...(mode === "mock" ? { mock: true } : { mode, outputDir: scanDir }),
+          signal: controller.signal,
+        }),
+      ).rejects.toThrow(ScanInterruptedError);
+      expect(registeredId).toEqual(expect.any(String));
+      const { scan } = await runWorkbench(
+        { environment, python, pluginRoot: PLUGIN_ROOT },
+        ["get-scan", "--scan-id", registeredId!],
+      );
+      expect(scan).toMatchObject({
+        scanId: registeredId,
+        lifecycle: { status: "canceled" },
+      });
+    },
+  );
+
   test.each([false, true])(
     "archives accepted output before starting, cancellation=%p",
     async (cancelRegistration) => {
@@ -2015,7 +2071,7 @@ if __name__ == "__main__":
     expect(fixture.prepareRuntime).not.toHaveBeenCalled();
   });
 
-  test("rejects output inside normal and linked Git worktrees before runtime initialization", async () => {
+  test("rejects state and output inside enclosing normal and linked worktrees, including nested repositories", async () => {
     const root = await temporaryDirectory();
     const normal = join(root, "normal");
     const linked = join(root, "linked");
@@ -2028,7 +2084,8 @@ if __name__ == "__main__":
       const repository = join(worktree, "packages", "service");
       const output = join(worktree, "scan");
       await mkdir(repository, { recursive: true });
-      const fixture = localClient();
+      const state = join(worktree, "state");
+      const fixture = localClient({}, { CODEX_SECURITY_STATE_DIR: state });
       await using client = fixture.client;
 
       await expect(
@@ -2039,6 +2096,22 @@ if __name__ == "__main__":
         protectedRoot: worktree,
         pathKind: "output",
       });
+      initGit(repository);
+      for (const operation of ["preflight", "run"] as const) {
+        for (const [pathKind, outputDir] of [
+          ["state", join(root, "outside")],
+          ["output", output],
+        ] as const) {
+          await expect(
+            client[operation](repository, { outputDir }),
+          ).rejects.toMatchObject({
+            name: OutputInsideProtectedRootError.name,
+            protectedRoot: worktree,
+            pathKind,
+          });
+        }
+      }
+      expect(existsSync(state)).toBe(false);
       expect(fixture.prepareRuntime).not.toHaveBeenCalled();
       await expect(stat(output)).rejects.toThrow();
     }
@@ -7241,6 +7314,7 @@ if __name__ == "__main__":
       { coverage: "partial", input: 2000 },
       { coverage: "partial", input: 1000 },
       { coverage: "unavailable", input: 2000 },
+      { coverage: "complete", input: 1000 },
       { coverage: "complete", input: 2000 },
     ])(
       "reports $coverage coverage at budget stop with $input final input tokens",
@@ -7255,19 +7329,32 @@ if __name__ == "__main__":
           await f.spend({ ...measuredScanUsage(input, 0, 0), coverage });
           signal.throwIfAborted();
         });
+        const telemetry: Readonly<OperationTelemetryEvent>[] = [];
         await using client = TestClient.withDependencies({
           ...f.dependencies,
           createCodex,
+          environment: { CODEX_SECURITY_STATE_DIR: join(f.root, "journal") },
+          createOperationTelemetry: (options) =>
+            new OperationTelemetry(options),
         });
+        const costComplete = coverage === "complete" && input === 2000;
         await expect(
-          client.run(f.repository, { maxCostUsd }),
+          client.run(f.repository, {
+            maxCostUsd,
+            onTelemetry: (event) => telemetry.push(event),
+          }),
         ).rejects.toMatchObject({
           name: ScanCostLimitExceededError.name,
           cost: { estimatedUsd: 0.01 },
-          message:
-            coverage === "complete"
-              ? expect.not.stringContaining("partial")
-              : expect.stringContaining("partial, total unknown"),
+          costComplete,
+          message: costComplete
+            ? expect.not.stringContaining("partial")
+            : expect.stringContaining("partial, total unknown"),
+        });
+        expect(telemetry.at(-1)).toMatchObject({
+          type: "attempt_finished",
+          outcome: "failed",
+          failureCategory: "budget",
         });
       },
     );
@@ -8953,14 +9040,17 @@ if __name__ == "__main__":
   });
 
   test.each(["ChatGPT", "an API key", "a personal access token"])(
-    "accepts keyring login with %s and does not cache its account type",
+    "accepts keyring login with %s despite a startup warning and does not cache its account type",
     async (credential) => {
       const f = await scanDirectories();
       const login = join(f.root, "active-login");
       await writeFile(login, credential);
+      const warning =
+        "WARNING: could not create PATH aliases in unauthenticated-home";
       const status = mock(() =>
         nativeScript(`
       if (process.argv.slice(1).join(" ") !== "login status" || process.env.CODEX_HOME !== ${JSON.stringify(f.codexHome)}) process.exit(1);
+      console.error(${JSON.stringify(warning)});
       console.log("Logged in using " + require("node:fs").readFileSync(${JSON.stringify(login)},"utf8"));
     `),
       );
@@ -8983,7 +9073,7 @@ if __name__ == "__main__":
         await writeFile(login, "an API key");
         expect(await start.client.account()).toEqual({
           authenticated: true,
-          details: "Logged in using an API key",
+          details: `Logged in using an API key\n${warning}`,
         });
       }
       // Keyring status establishes availability. The next scan has no fresh account type.
