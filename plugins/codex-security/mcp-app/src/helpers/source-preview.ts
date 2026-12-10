@@ -104,17 +104,19 @@ export function previewForBytes(
 }
 
 /** Share bounded preview and binary classification across file and Git reads. */
-export function createSourceSampler() {
+export function createSourceSampler({ preview = true } = {}) {
+  // Binary checks only need the first two bytes to recognize a UTF-16 BOM.
+  const sampleLimit = preview ? PREVIEW_READ_BYTES : 2;
   let sample = Buffer.alloc(0),
     binary = false,
     tail: number | undefined;
   return {
     consume(data: Buffer): boolean {
       if (!data.length) return !binary;
-      if (sample.length < PREVIEW_READ_BYTES)
+      if (sample.length < sampleLimit)
         sample = Buffer.concat([
           sample,
-          data.subarray(0, PREVIEW_READ_BYTES - sample.length),
+          data.subarray(0, sampleLimit - sample.length),
         ]);
       // Keep the first byte until a split BOM can be identified.
       if (sample.length === 1) tail = sample[0];
