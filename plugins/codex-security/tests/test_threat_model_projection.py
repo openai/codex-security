@@ -205,7 +205,14 @@ class ThreatModelProjectionTest(ScanFixtureTestCase):
 
     def test_diff_export_recognizes_only_current_and_exact_legacy_documents(self) -> None:
         scan = self.manifest["scan"]
-        scan["threatModel"] = {"summary": "Service boundaries."}
+        scan["target"]["displayName"] = "org.example/repo_name"
+        scan["threatModel"] = {
+            "summary": "See https://example.com/body_link.",
+            "scope": {
+                "includePaths": ["src/"],
+                "summary": "See https://example.com/policy_v1?q=&amp; and `code_sample`.",
+            },
+        }
         target = scan["target"]
         target.pop("revision")
         target.update(kind="git_diff", baseRevision="base", headRevision="head")
@@ -217,48 +224,29 @@ class ThreatModelProjectionTest(ScanFixtureTestCase):
             document = path.read_bytes()
             self.assertIn(revisions, document)
             self.assertEqual(FINALIZER.describe_threat_model(self.scan_dir)["path"], str(path))
-            legacy = document.replace(revisions, f"- Revision: {old_revision}\n".encode())
-            path.write_bytes(legacy)
-            description = FINALIZER.describe_threat_model(self.scan_dir)
-            self.assertEqual(description["path"], str(path))
+            old_header = f"- Revision: {old_revision}\n".encode()
+            legacy = document.replace(revisions, old_header)
+            self.assertIn(b"policy_v1?q=&amp;", document)
+            escaped = document.replace(b"repo_name", rb"repo\_name").replace(
+                b"policy_v1", rb"policy\_v1"
+            )
+            for stored in (legacy, escaped, escaped.replace(revisions, old_header)):
+                path.write_bytes(stored)
+                description = FINALIZER.describe_threat_model(self.scan_dir)
+                self.assertEqual(description["path"], str(path))
             self.assertEqual(description["provenance"]["baseRevision"], "base")
             self.assertEqual(description["provenance"]["revision"], "head")
             self.assertEqual(FINALIZER.build_threat_model_export(self.scan_dir), document)
             for stale in (
                 document.replace(b"Diff base: base", b"Diff base: other"),
                 document.replace(revisions, b"- Revision: wrong\n"),
-                legacy.replace(b"Service boundaries.", b"Stale model."),
+                legacy.replace(b"body_link", b"stale"),
+                escaped.replace(b"body_link", rb"body\_link"),
+                escaped.replace(b"code_sample", rb"code\_sample"),
+                escaped.replace(rb"policy\_v1", rb"policy\_v2"),
             ):
                 path.write_bytes(stale)
                 self.assertIsNone(FINALIZER.describe_threat_model(self.scan_dir)["path"])
-
-    def test_recognizes_only_exact_legacy_url_escapes_in_saved_model_footer(self) -> None:
-        scan = self.manifest["scan"]
-        scan["target"]["displayName"] = "org.example/repo_name"
-        scan["threatModel"] = {
-            "summary": "See https://example.com/body_link.",
-            "scope": {
-                "includePaths": ["src/"],
-                "summary": "See https://example.com/policy_v1?q=&amp; and `code_sample`.",
-            },
-        }
-        self.write_sealed_scan()
-        path = self.scan_dir / "threatmodel.md"
-        document = path.read_bytes()
-        self.assertIn(b"policy_v1?q=&amp;", document)
-        legacy = document.replace(b"repo_name", rb"repo\_name").replace(
-            b"policy_v1", rb"policy\_v1"
-        )
-        path.write_bytes(legacy)
-        self.assertEqual(FINALIZER.describe_threat_model(self.scan_dir)["path"], str(path))
-        self.assertEqual(FINALIZER.build_threat_model_export(self.scan_dir), document)
-        for stale in (
-            legacy.replace(b"body_link", rb"body\_link"),
-            legacy.replace(b"code_sample", rb"code\_sample"),
-            legacy.replace(rb"policy\_v1", rb"policy\_v2"),
-        ):
-            path.write_bytes(stale)
-            self.assertIsNone(FINALIZER.describe_threat_model(self.scan_dir)["path"])
 
     def test_missing_threat_model_does_not_create_placeholder(self) -> None:
         self.write_sealed_scan()

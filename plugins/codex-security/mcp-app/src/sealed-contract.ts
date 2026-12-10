@@ -7,10 +7,7 @@ import { setImmediate } from "node:timers/promises";
 import Ajv2020, { type ErrorObject } from "ajv/dist/2020.js";
 import { regexes } from "zod";
 import { normalizePersistedFindingDetails } from "./finding-normalization.js";
-import {
-  renderThreatModel,
-  type ThreatModelRenderInput,
-} from "./threat-model-render.js";
+import { renderThreatModel } from "./threat-model-render.js";
 import { isRecord } from "./record.js";
 import {
   adaptTrackingSchema,
@@ -67,45 +64,35 @@ async function readThreatModelPath(
   signal?: AbortSignal,
 ): Promise<string | null> {
   const name = "threatmodel.md";
+  const matches = (text: string) =>
+    root.reader.matches(name, Buffer.from(text), signal);
   const { target, threatModel } = scan;
-  const baseRevision =
-    target.kind === "git_diff" ? target.baseRevision : undefined;
-  const provenance = {
-    source: "scan",
-    scanId: scan.id,
-    target: target.displayName,
-    baseRevision,
-    revision: baseRevision
-      ? target.headRevision || target.revision
-      : target.revision || target.headRevision,
-    snapshotDigest: target.snapshotDigest,
-    scanScope: scan.scope,
-    status: scan.status,
-  };
-
-  async function matches(input: ThreatModelRenderInput) {
-    const markdown = renderThreatModel(input);
-    if (await root.reader.matches(name, Buffer.from(markdown), signal))
-      return true;
-    if (!markdown.includes("_")) return false;
+  const base = target.kind === "git_diff" && target.baseRevision;
+  // Earlier diff documents omitted the base and preferred revision over headRevision.
+  for (const baseRevision of base ? [base, undefined] : [undefined]) {
+    const input = {
+      threatModel,
+      provenance: {
+        source: "scan",
+        scanId: scan.id,
+        target: target.displayName,
+        baseRevision,
+        revision: baseRevision
+          ? target.headRevision || target.revision
+          : target.revision || target.headRevision,
+        snapshotDigest: target.snapshotDigest,
+        scanScope: scan.scope,
+        status: scan.status,
+      },
+    };
+    const current = renderThreatModel(input);
+    if (await matches(current)) return join(root.path, name);
+    if (!current.includes("_")) continue;
     const legacy = renderThreatModel(input, { legacyUrlUnderscores: true });
-    return (
-      legacy !== markdown &&
-      root.reader.matches(name, Buffer.from(legacy), signal)
-    );
+    if (legacy !== current && (await matches(legacy)))
+      return join(root.path, name);
   }
-
-  if (await matches({ threatModel, provenance })) return join(root.path, name);
-  if (!baseRevision) return null;
-  // Older diff documents omitted the base and preferred revision over headRevision.
-  const legacy = {
-    ...provenance,
-    baseRevision: undefined,
-    revision: target.revision || target.headRevision,
-  };
-  return (await matches({ threatModel, provenance: legacy }))
-    ? join(root.path, name)
-    : null;
+  return null;
 }
 
 export async function loadSealedContract(
