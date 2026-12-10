@@ -6,6 +6,7 @@ import {
   lookupDependencyAdvisory,
   lookupPackageAdvisories,
 } from "../src/exploitability/advisory.js";
+import { issueScopes } from "../src/exploitability/analyzers/repository/scopes.js";
 import {
   affectedSinkVersion,
   effectiveSinks,
@@ -309,6 +310,7 @@ test("package lookup keeps distinct advisories and unifies aliases across pages"
 });
 
 test("frozen advisories match Python distribution aliases only in their ecosystem", () => {
+  const pkg = { ecosystem: "PyPI", name: "sample-codec" };
   const advisories = [
     {
       id,
@@ -318,6 +320,8 @@ test("frozen advisories match Python distribution aliases only in their ecosyste
           package: { ecosystem: "PyPI", name: "Sample.._Codec" },
           versions: ["1.0"],
         },
+        { package: pkg, versions: ["1.1"] },
+        { package: { ecosystem: "npm", name: "sample.codec" } },
         {
           package: { ecosystem: "npm", name: "sample-codec" },
           versions: ["2.0"],
@@ -325,8 +329,13 @@ test("frozen advisories match Python distribution aliases only in their ecosyste
       ],
     },
   ];
-  const pkg = { ecosystem: "PyPI", name: "sample-codec" };
+  expect(issueScopes(advisories, "a".repeat(40))).toMatchObject([
+    { id: "1.1", ecosystem: "PyPI", component: "Sample.._Codec" },
+    { id: "2.1", ecosystem: "npm", component: "sample.codec" },
+    { id: "3.1", ecosystem: "npm", component: "sample-codec" },
+  ]);
   expect(affectedByFrozenVersion(pkg, "1.0+cpu", advisories)).toBe(true);
+  expect(affectedByFrozenVersion(pkg, "1.1", advisories)).toBe(true);
   expect(affectedByFrozenVersion(pkg, "2.0", advisories)).toBe(false);
   expect(
     affectedByFrozenVersion(
