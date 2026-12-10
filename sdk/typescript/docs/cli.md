@@ -703,6 +703,11 @@ storage location without creating a scan directory. Deep dry runs report on
 stderr that the [worker sandbox](../../../docs/project-configuration.md#deep-scan-sandbox-qualification)
 is untested because no workers start.
 
+With or without a project file, `scan --dry-run --json` shows the selected
+`failOnSeverity`, `scanPromptFile`, `validationPromptFile`, and `postScanPromptFile`
+when set. It reports `cyberAccessProgram` only for an explicit choice. Dry runs
+do not check program availability or discover an automatic selection.
+
 Pass boolean scan options as bare flags or use lowercase `=true` or `=false`.
 
 When a cost limit is configured, `scan --dry-run` shows the resolved

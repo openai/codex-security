@@ -1413,6 +1413,8 @@ const scanPreflightOutput = z.looseObject({
   excludePaths: ScanSettingsSchema.shape.excludePaths,
   scanPromptFile: ScanSettingsSchema.shape.scanPromptFile,
   validationPromptFile: ScanSettingsSchema.shape.validationPromptFile,
+  postScanPromptFile: ScanSettingsSchema.shape.postScanPromptFile,
+  cyberAccessProgram: ScanSettingsSchema.shape.cyberAccessProgram,
   failOnSeverity: FailureSeveritySchema.optional(),
   projectConfig: jsonDocument.optional(),
   deepScanSources: jsonDocument.optional(),
@@ -13375,6 +13377,11 @@ async function executeScan(
               ? "Deep Scan stops discovery at the deadline. Merging completed results and writing the report can continue afterward."
               : "The Standard scan budget is advisory. Scans may finish early and should stop opening investigations at the deadline. Reporting can continue afterward.",
         }),
+        scanPromptFile: arguments_.scanPromptFile,
+        validationPromptFile: arguments_.validationPromptFile,
+        postScanPromptFile: arguments_.postScanPromptFile,
+        failOnSeverity: arguments_.failureSeverity,
+        cyberAccessProgram: arguments_.cyberAccessProgram,
         ...(arguments_.projectConfig === undefined
           ? {}
           : {
@@ -13385,9 +13392,6 @@ async function executeScan(
                   preflight.deepScanSources,
                 ),
               },
-              scanPromptFile: arguments_.scanPromptFile,
-              validationPromptFile: arguments_.validationPromptFile,
-              failOnSeverity: arguments_.failureSeverity,
             }),
       },
     };

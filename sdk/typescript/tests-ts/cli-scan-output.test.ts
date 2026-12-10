@@ -106,6 +106,40 @@ describe("scan output schema", () => {
     expect(validate(-1)).toBe(false);
   });
 
+  test("reports explicit dry-run settings without a project file", async () => {
+    await using temp = await scopedTemporaryDirectory("scan-preview-");
+    const scan = join(temp.path, "scan.md");
+    const validation = join(temp.path, "validation.md");
+    const post = join(temp.path, "post.md");
+    for (const file of [scan, validation, post]) {
+      await Bun.write(file, "Synthetic instruction");
+    }
+    const output = await scanJson([
+      temp.path,
+      "--dry-run",
+      "--json",
+      "--fail-on-severity",
+      "critical",
+      "--scan-prompt-file",
+      scan,
+      "--validation-prompt-file",
+      validation,
+      "--post-scan-prompt-file",
+      post,
+      "--cyber-access-program",
+      "standard",
+    ]);
+    expect(output).toMatchObject({
+      failOnSeverity: "critical",
+      scanPromptFile: scan,
+      validationPromptFile: validation,
+      postScanPromptFile: post,
+      cyberAccessProgram: "standard",
+    });
+    expect(validate({ ...output, postScanPromptFile: 1 })).toBe(false);
+    expect(validate({ ...output, cyberAccessProgram: false })).toBe(false);
+  });
+
   test("accepts an optional positive time budget in a dry-run", async () => {
     const output = await scanJson(["--dry-run", "--json"], {
       preflight: { ...fakePreflight(), maxTimeMinutes: 2.5 },
