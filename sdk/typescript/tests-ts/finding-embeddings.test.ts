@@ -49,7 +49,8 @@ function provider(options: {
   );
   return {
     observations,
-    embed: (findings = [example]) => embedder.embed(findings),
+    embed: (findings: readonly Finding[] = [example]) =>
+      embedder.embed(findings),
   };
 }
 
@@ -237,23 +238,6 @@ test("direct OpenAI v3 models support shorter vectors and chunk long findings", 
   expect(await embed([longFinding])).toEqual([{ model, vector: [0.8, 0.6] }]);
 });
 
-test("rejects a zero chunk before pooling it with a valid vector", async () => {
-  const { embed, observations } = provider({
-    request: async () =>
-      Response.json({
-        model: EMBEDDING_MODEL,
-        data: [
-          { index: 1, embedding: vector() },
-          { index: 0, embedding: vector().fill(0) },
-        ],
-      }),
-  });
-  await expect(embed([longFinding])).rejects.toMatchObject({
-    code: "embedding_failed",
-  });
-  expect(observations).toEqual([batch("failed", null, 2)]);
-});
-
 test("custom models receive complete text in batches bounded by UTF-8 size", async () => {
   const finding = { ...example, title: "🦋a".repeat(1130) };
   const text = JSON.stringify(finding);
@@ -417,22 +401,24 @@ test.each(["no body", "rejected cleanup", "pending cleanup"])(
   },
 );
 
-test("invalid dimensions, positions and zero vectors cannot be assigned to findings", async () => {
+test.each([
+  { input: "separate findings", findings: [example, example] },
+  { input: "a chunked finding", findings: [longFinding] },
+])("rejects invalid vectors for $input", async ({ findings }) => {
   const item = (index: number, embedding = vector()) => ({ index, embedding });
-  const cases = [
+  for (const data of [
     [item(0), item(1), item(0)],
     [item(0, [1]), item(1)],
     [item(0), item(0)],
     [item(0), item(2)],
-    [item(0), item(1, vector().fill(0))],
-  ];
-  let payload: unknown;
-  const { embed } = provider({
-    request: async () =>
-      Response.json({ model: EMBEDDING_MODEL, data: payload }),
-  });
-  for (payload of cases)
-    await expect(embed([example, example])).rejects.toMatchObject({
+    [item(1), item(0, vector().fill(0))],
+  ]) {
+    const { embed, observations } = provider({
+      request: async () => Response.json({ model: EMBEDDING_MODEL, data }),
+    });
+    await expect(embed(findings)).rejects.toMatchObject({
       code: "embedding_failed",
     });
+    expect(observations).toEqual([batch("failed", null, 2)]);
+  }
 });
