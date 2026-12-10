@@ -187,30 +187,22 @@ export class TokenUsageSum {
     return null;
   }
 
-  readDifference(usage: TokenCounters, baseline: TokenCounters) {
+  readDifference(
+    usage: TokenCounters,
+    baseline: TokenCounters,
+    // Only writes above the previous upper bound are known to be new.
+    parentWrites = baseline.cache_write_input_tokens_reported === false
+      ? baseline.input_tokens - baseline.cached_input_tokens
+      : baseline.cache_write_input_tokens,
+  ) {
     const delta = combineTokenCounters(usage, baseline, (a, b) => a - b);
     if (delta.cache_write_input_tokens_reported === false) {
-      // A fork can only claim writes beyond the parent's maximum possible count.
-      const parentWrites =
-        baseline.cache_write_input_tokens_reported === false
-          ? baseline.input_tokens - baseline.cached_input_tokens
-          : baseline.cache_write_input_tokens;
       delta.cache_write_input_tokens = Math.max(
         0,
         usage.cache_write_input_tokens - parentWrites,
       );
     }
     return this.read(delta);
-  }
-
-  addCumulativeDelta(current: ScanTokenUsage, previous?: ScanTokenUsage) {
-    let delta: ScanTokenUsage | null = current;
-    if (previous) {
-      // A cumulative update supplies its own cache-write reporting status.
-      const { cache_write_input_tokens_reported: _, ...baseline } = previous;
-      delta = this.readDifference(current, baseline);
-    }
-    if (delta && delta.total_tokens > 0) this.add(delta);
   }
 
   add(value: unknown) {
