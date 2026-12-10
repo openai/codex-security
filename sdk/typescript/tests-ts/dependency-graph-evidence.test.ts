@@ -57,17 +57,17 @@ test("only a cited declaration can settle a catalog lookup; observed rows surviv
       },
     ],
   };
-  const lookup = (data: object, complete?: boolean, page = {}, envelope = {}) =>
+  const lookup = (data: object, page = {}, envelope = {}) =>
     tools([
       {
         ...make(data),
-        result: {
-          ...envelope,
-          structuredContent: { data, coverage: { complete }, ...page },
-        },
+        result: { ...envelope, structuredContent: { data, ...page } },
       },
     ])[resolve]!(input);
-  expect(await lookup({ services: [] }, true)).toMatchObject({
+  const complete = { coverage: { complete: true } };
+  const empty = { services: [] };
+  const match = { services: [row] };
+  expect(await lookup(empty, complete)).toMatchObject({
     complete: true,
     services: [],
     receiptSelections: [
@@ -75,39 +75,36 @@ test("only a cited declaration can settle a catalog lookup; observed rows surviv
       { record: ["coverage", "complete"] },
     ],
   });
-  expect(await lookup({ services: [row] }, false)).toMatchObject({
-    complete: false,
-    services: [
-      {
-        scope: "service-registry:93",
-        name: "mailer",
-        receiptSelections: [{ record: ["data", "services", 0] }],
-      },
-    ],
-  });
-  expect(await lookup({ services: [] }, false)).toMatchObject({
-    complete: false,
-  });
-  expect(await lookup({ services: [] })).toMatchObject({ complete: false });
-  for (const page of [
-    { coverage: { complete: true, truncated: true } },
-    { truncated: true },
-    { hasMore: true },
-    { nextCursor: "page-2" },
+  for await (const result of [
+    lookup(match, { coverage: { complete: false } }),
+    lookup({ ...match, hasMore: true }, complete),
+    lookup(match, complete, { nextCursor: "page-2" }),
   ]) {
-    expect(await lookup({ services: [] }, true, page)).toMatchObject({
+    expect(result).toMatchObject({
+      complete: false,
+      services: [
+        {
+          scope: "service-registry:93",
+          name: "mailer",
+          receiptSelections: [{ record: ["data", "services", 0] }],
+        },
+      ],
+    });
+  }
+  for (const page of [
+    {},
+    { coverage: { complete: false } },
+    { coverage: { complete: true, truncated: true } },
+    { ...complete, truncated: true },
+    { ...complete, hasMore: true },
+    { ...complete, nextCursor: "page-2" },
+  ])
+    expect(await lookup(empty, page)).toMatchObject({
       complete: false,
       services: [],
     });
-  }
   expect(
-    await lookup({ services: [row] }, true, {}, { nextCursor: "page-2" }),
-  ).toMatchObject({
-    complete: false,
-    services: [{ name: "mailer" }],
-  });
-  expect(
-    await lookup({ services: [] }, true, { nextCursor: null, hasMore: false }),
+    await lookup(empty, { ...complete, nextCursor: null, hasMore: false }),
   ).toMatchObject({ complete: true });
   const linked = {
     ...make({ services: [], everyPageRead: true }),
