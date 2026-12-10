@@ -101,6 +101,8 @@ export class ScanInterruptedError extends CodexSecurityError {
 export class ScanCostLimitExceededError extends ScanInterruptedError {
   public readonly maxCostUsd: number;
   public readonly cost: Readonly<ScanCost>;
+  /** @internal Whether the final usage confirms this estimate. */
+  public readonly costComplete: boolean;
 
   public constructor(
     maxCostUsd: number,
@@ -114,5 +116,6 @@ export class ScanCostLimitExceededError extends ScanInterruptedError {
     );
     this.maxCostUsd = maxCostUsd;
     this.cost = cost;
+    this.costComplete = complete;
   }
 }

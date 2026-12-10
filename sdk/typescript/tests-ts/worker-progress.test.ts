@@ -1,8 +1,55 @@
 import { expect, test } from "bun:test";
 import {
+  formatScanProgressCount,
+  scanPhaseLabel,
+  scanPhaseSchema,
+  type ScanProgress,
   scanProgressUpdatesFromEvent,
   workerStatusFromEvent,
 } from "../src/worker-progress.js";
+
+test("each scan and worker phase has a visible progress label", () => {
+  for (const phase of [
+    ...scanPhaseSchema.options,
+    "ranking",
+    "file_review",
+  ] as const) {
+    expect(scanPhaseLabel(phase)).toMatch(/\S/u);
+  }
+});
+
+test("file counts stay visible until there are review items", () => {
+  const progress: ScanProgress = {
+    phase: "discovery",
+    filesCompleted: 0,
+    filesTotal: 1_234,
+  };
+  expect(formatScanProgressCount(progress, "phase")).toBe(
+    "1,234 files inventoried",
+  );
+  progress.reviewItems = { completed: 0, total: 0 };
+  progress.filesTotal = 0;
+  expect(formatScanProgressCount(progress, "component")).toBe("0 files");
+  progress.filesTotal = 1;
+  expect(formatScanProgressCount(progress, "phase")).toBe("1 file inventoried");
+  expect(formatScanProgressCount(progress, "status")).toBe("File inventory: 1");
+  expect(formatScanProgressCount(progress, "component")).toBe("—/1 files");
+  progress.filesCompleted = 1;
+  expect(formatScanProgressCount(progress, "status")).toBe("Files: 1/1");
+});
+
+test("pending reviews take precedence over completed files", () => {
+  const progress = {
+    phase: "validation" as const,
+    filesCompleted: 10,
+    filesTotal: 10,
+    reviewItems: { completed: 0, total: 3 },
+  };
+  expect(formatScanProgressCount(progress, "status")).toBe("Reviews: 0/3");
+  expect(formatScanProgressCount(progress, "phase")).toBe("0/3 reviews");
+  progress.reviewItems.completed = 2;
+  expect(formatScanProgressCount(progress, "component")).toBe("2/3 reviews");
+});
 
 function message(text: string) {
   return { type: "item.completed", item: { type: "agent_message", text } };
