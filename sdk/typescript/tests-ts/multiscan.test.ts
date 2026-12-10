@@ -708,7 +708,11 @@ second,${source.path},${source.revision}
     ]);
   });
 
-  async function scanWithReview(outputDir: string, deferredCount?: number) {
+  async function scanWithReview(
+    outputDir: string,
+    deferredCount?: number,
+    receiptCount?: number,
+  ) {
     const result = await completedScan(outputDir);
     const path = join(outputDir, "scan-manifest.json");
     const manifest = JSON.parse(await readFile(path, "utf8"));
@@ -719,6 +723,7 @@ second,${source.path},${source.revision}
     manifest.scan.mode = "repository";
     manifest.scan.review = { excludedPaths: [], deferredCount };
     await writeFile(path, JSON.stringify(manifest));
+    result.review["deferredCount"] = receiptCount;
     return result;
   }
 
@@ -726,17 +731,15 @@ second,${source.path},${source.revision}
     [undefined, 3],
     [0, 3],
     [5, 3],
+    [5, 0],
     [3, undefined],
   ] as const)(
     "replays deferred work with receipt count %s and report count %s",
     async (count, reportCount) => {
       const { paths } = await repositoryFixture("older");
-      const run = mock<SecurityClient["run"]>(async (_, scan = {}) => {
-        const result = await scanWithReview(scan.outputDir!, reportCount);
-        if (count === undefined) delete result.review["deferredCount"];
-        else result.review["deferredCount"] = count;
-        return result;
-      });
+      const run = mock<SecurityClient["run"]>((_, scan = {}) =>
+        scanWithReview(scan.outputDir!, reportCount, count),
+      );
       const config = options(paths, client(run));
       const first = await runMultiscan(config);
       const ledger = await readFile(first.resultsPath, "utf8");
@@ -744,9 +747,11 @@ second,${source.path},${source.revision}
       const onProgress = mock(() => {});
       const reused = await runMultiscan({ ...config, onProgress });
       expect(reused).toMatchObject({ completed: 1, skipped: 1 });
-      expect(onProgress).toHaveBeenCalledWith(
-        expect.objectContaining({ status: "completed", deferredCount: 3 }),
-      );
+      if (reportCount === 0) expect(onProgress).not.toHaveBeenCalled();
+      else
+        expect(onProgress).toHaveBeenCalledWith(
+          expect.objectContaining({ status: "completed", deferredCount: 3 }),
+        );
       expect(run).toHaveBeenCalledTimes(1);
       expect(await readFile(first.resultsPath, "utf8")).toBe(ledger);
     },
@@ -756,9 +761,7 @@ second,${source.path},${source.revision}
     const paths = await twoModes();
     const run = mock<SecurityClient["run"]>(async (_, scan = {}) => {
       const count = scan.mode === "deep" ? 2 : 0;
-      const result = await scanWithReview(scan.outputDir!, count);
-      result.review["deferredCount"] = count;
-      return result;
+      return scanWithReview(scan.outputDir!, count, count);
     });
     const deps = dependencies({ currentDirectory: paths.root });
     const args = [
