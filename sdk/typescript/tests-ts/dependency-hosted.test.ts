@@ -546,6 +546,9 @@ test("pasted documents and stored receipts append once, preserving existing IDs 
   };
   const { receiptId } = await run(["record-evidence"], request);
   expect(await run(["record-evidence"], request)).toMatchObject({ receiptId });
+  expect(
+    await run(["record-evidence"], { ...request, kind: "runtime" }),
+  ).toMatchObject({ receiptId });
   const saved = await append({ receiptId });
   expect(saved).toEqual({ observationIds: ["captures/1/stacks/0"] });
   expect(await append({ receiptId })).toEqual(saved);
@@ -838,6 +841,9 @@ test("a file receipt must match the supplied digest and cannot impersonate a hos
     resource: { path, sha256: hash("sha256", bytes) },
   };
   const { receiptId } = await run(["record-evidence"], request);
+  expect(
+    await run(["record-evidence"], { ...request, kind: "runtime" }),
+  ).toMatchObject({ receiptId });
   await run(["record-observations"], { receiptId });
   expect((await run(["next"])).observations).toHaveLength(1);
   await writeFile(path, "changed");
