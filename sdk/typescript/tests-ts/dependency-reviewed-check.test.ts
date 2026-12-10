@@ -1549,6 +1549,46 @@ test("an embedded component has its own selected version, deployment and decidin
   ]);
 });
 
+test("deployment quotes come from reply content, excluding protocol metadata", async () => {
+  await using f = await fixture();
+  const { positive, records } = deploymentFor(f, "example");
+  const text = positive.observations[0]!.quote;
+  const verify = (result: Record<string, unknown>, tool = "running") => {
+    const deployment = receipt({
+      server: "deployments",
+      tool,
+      arguments: {},
+      result,
+    });
+    return validateDraftFinding({
+      ...context(f.path, f.scope, [deployment, records[1]!]),
+      use: {
+        ...positive,
+        observations: [
+          { ...positive.observations[0]!, tool, sha256: deployment.sha256 },
+          positive.observations[1]!,
+        ],
+      },
+    });
+  };
+  await expect(
+    verify({
+      _meta: { prompt: text },
+      content: [{ type: "text", text: "No deployments." }],
+    }),
+  ).rejects.toThrow(/quote from the recorded reply/);
+  const resource = { uri: "example://deployment", text };
+  const wrapped = (value: unknown) => ({
+    content: [{ type: "text", text: JSON.stringify(value) }],
+  });
+  await expect(
+    verify(wrapped({ uri: text, contents: [] }), "read_mcp_resource"),
+  ).rejects.toThrow(/quote from the recorded reply/);
+  await verify({ content: [{ type: "resource", resource }] });
+  await verify({ contents: [resource] }, "read_mcp_resource");
+  await verify(wrapped({ contents: [resource] }), "read_mcp_resource");
+});
+
 test("an investigator tool cannot substitute for a running deployment and provenance selects an actual returned record", async () => {
   await using f = await fixture();
   const scope = f.scope;
