@@ -1215,6 +1215,7 @@ test("deployment and caller access must cover this workload and selected build",
       "packages:\n  fixture-parser@4.0.0:\n  helper@1.0.0(fixture-parser@1.0.0):\n",
     "packages.lock.json":
       '{"Fixture-Parser":{"type":"Direct","requested":"[1.0.0, )","resolved":"4.0.5"},"helper":{"type":"Transitive","resolved":"1.0.0"}}',
+    "requirements.txt": "fixture-parser[fast]==4.0.9\nhelper[io]==1.0.0\n",
     "Pipfile.lock":
       '{"default":{"fixture_parser":{"version":"==4.0.6"},"helper":{"version":"==1.0.0"}}}',
     "Gemfile.lock":
@@ -1267,6 +1268,7 @@ test("deployment and caller access must cover this workload and selected build",
     ["Cargo.lock", 6, "crates.io", "4.0.3"],
     ["packages.lock.json", 1, "NuGet", "4.0.5"],
     ["Pipfile.lock", 1, "PyPI", "4.0.6"],
+    ["requirements.txt", 2, "PyPI", "4.0.9"],
     ["Gemfile.lock", 4, "RubyGems", "4.0.7"],
     ["gradle.lockfile", 2, "Maven", "4.0.8", "test:fixture-parser"],
   ] as const) {
