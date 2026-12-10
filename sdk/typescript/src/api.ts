@@ -285,6 +285,7 @@ import { SCAN_MODES } from "./scan-modes.js";
 import {
   readSavedScanLifecycle,
   recoverScanRegistration,
+  type RegisteredScan,
 } from "./saved-scan-bootstrap.js";
 import {
   bundledCodexSdkEnvironment,
@@ -2332,10 +2333,7 @@ export class CodexSecurity {
     let preparedTargetWarnings: string[] = [];
     let runPostScan: (() => ReturnType<CodexThreadLike["runStreamed"]>) | null =
       null;
-    let activeScan: {
-      id: string;
-      options: WorkbenchCommandOptions;
-    } | null = null;
+    let activeScan: RegisteredScan | null = null;
     let stopHeadDriftMonitor: (() => void) | undefined;
     const prepareArtifactRestorer =
       this.#dependencies.prepareScanArtifactRestorer ??
@@ -5646,8 +5644,7 @@ export class CodexSecurity {
       join(temporaryRoot, "codex-security-mock-"),
     );
     const workbench = this.#dependencies.runWorkbench ?? runWorkbench;
-    let activeScan:
-      { id: string; options: WorkbenchCommandOptions } | undefined;
+    let activeScan: RegisteredScan | undefined;
     let scanDir = "";
     try {
       const pluginRoot = await resolvePluginPath(
@@ -7214,7 +7211,7 @@ function notifyScanLifecycle(
 
 async function stopRegisteredScan(
   workbench: typeof runWorkbench,
-  activeScan: { id: string; options: WorkbenchCommandOptions },
+  activeScan: RegisteredScan,
   options: ScanOptions,
   canceled: boolean,
   error: unknown,
@@ -7257,8 +7254,7 @@ async function stopRegisteredScan(
 
 function observeSettledScan(
   options: ScanOptions,
-  activeScan:
-    { id: string; options: WorkbenchCommandOptions } | null | undefined,
+  activeScan: RegisteredScan | null | undefined,
 ): void {
   if (!activeScan || !options.onLifecycle) return;
   // An interrupted workbench command can commit before its caller receives the result.

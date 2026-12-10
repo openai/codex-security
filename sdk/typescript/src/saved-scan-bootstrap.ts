@@ -301,12 +301,14 @@ export async function savedDiscoveryRoots(
   return [...new Set([...targets, ...currentRoots.flat()])];
 }
 
+export type RegisteredScan = { id: string; options: WorkbenchCommandOptions };
+
 // Registration can commit before its reply reaches the SDK. The output path
 // may already belong to another scan, so only recover the UUID we submitted.
 export function recoverScanRegistration(
   options: WorkbenchCommandOptions,
   id: string,
-): { id: string; options: WorkbenchCommandOptions } | undefined {
+): RegisteredScan | undefined {
   try {
     const lifecycle = readSavedScanLifecycle(options.environment, id);
     if (isRecord(lifecycle) && lifecycle["status"] === "running")

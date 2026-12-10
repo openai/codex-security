@@ -1,6 +1,5 @@
 import { workbenchArgs } from "./workbench-arguments.js";
 import { createHash, randomUUID } from "node:crypto";
-import { recoverScanRegistration } from "./saved-scan-bootstrap.js";
 import { constants } from "node:fs";
 import {
   lstat,
@@ -27,6 +26,10 @@ import {
 } from "./findings-import.js";
 import { pathAncestors } from "./targets.js";
 import { ScanResult } from "./result.js";
+import {
+  recoverScanRegistration,
+  type RegisteredScan,
+} from "./saved-scan-bootstrap.js";
 import {
   bundledPluginRoot,
   cleanupSdkDirectory,
@@ -133,7 +136,7 @@ export async function importScan(
     join(await realpath(tmpdir()), "codex-security-import-"),
   );
   const workbench = dependencies.runWorkbench ?? runWorkbench;
-  let activeScan: { id: string; options: WorkbenchCommandOptions } | undefined;
+  let activeScan: RegisteredScan | undefined;
   let scanDir = "";
   try {
     const pluginRoot = await resolvePluginPath(
