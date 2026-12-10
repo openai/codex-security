@@ -1,6 +1,7 @@
 import { constants, type BigIntStats, type Stats } from "node:fs";
 import { lstat, open, type FileHandle } from "node:fs/promises";
 import { ContractValidationError, abortReason } from "./errors.js";
+import { isRecord } from "./record.js";
 import type {
   CoverageDocument,
   FindingsDocument,
@@ -81,6 +82,22 @@ export async function digestScanFiles(
   return translateContractError(undefined, (helper) =>
     helper.digestSealedScanFiles(scanDirectory, paths, expected),
   );
+}
+
+export async function snapshotHostedSources(
+  scanDirectory: string,
+  manifest: ScanManifest,
+): Promise<void> {
+  const sources = manifest.scan["preservedSources"];
+  if (!isRecord(sources)) return;
+  // Checkpoint seals describe parsed content. Hash the bytes on disk at
+  // validation so receipt collection can detect later changes.
+  const expected = new Map(validatedFileDigests.get(manifest));
+  const paths = Object.keys(sources).filter((path) => !expected.has(path));
+  if (!paths.length) return;
+  const files = await digestScanFiles(scanDirectory, paths, expected);
+  for (const { path, sha256 } of files) expected.set(path, sha256);
+  validatedFileDigests.set(manifest, expected);
 }
 
 export async function loadContract(

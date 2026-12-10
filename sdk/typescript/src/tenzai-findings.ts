@@ -161,6 +161,8 @@ export function tenzaiSourceRepository(
       data?.["format"] !== tenzaiReportFormat ||
       findingId(finding) !== source_finding_id.toLowerCase() ||
       finding["testId"] !== input.report!["testId"] ||
+      (evidence.source_scan_id != null &&
+        evidence.source_scan_id !== finding["testId"]) ||
       (finding["appId"] != null && finding["appId"] !== input.report!["appId"])
     )
       throw new CodexSecurityError(
