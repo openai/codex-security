@@ -1,5 +1,4 @@
 import { fileURLToPath } from "node:url";
-import { fakeComparison } from "./deep_scan_coordinator_fixture.ts";
 import { importSource } from "./import-module.ts";
 import { scanId as fixtureScanId } from "./scan-draft-fixture.ts";
 
@@ -40,13 +39,15 @@ export async function mergeWorkerFiles(
     aggregate,
     accepted,
     scanDir,
-    fakeComparison(async (prompt) => {
+    async <T>(prompt: string, _schema: unknown, read: (reply: string) => T) => {
       const reports = JSON.parse(prompt.split("\n").at(-1)!);
-      return JSON.stringify({
-        defects: [],
-        uncertain: reports.map(({ id }: { id: number }) => id),
-      });
-    }),
+      return read(
+        JSON.stringify({
+          defects: [],
+          uncertain: reports.map(({ id }: { id: number }) => id),
+        }),
+      );
+    },
     (error: unknown) => {
       throw error;
     },
