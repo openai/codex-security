@@ -594,6 +594,21 @@ async function publishScanAttempt(
   await rm(handoff.directory, { recursive: true, force: true }).catch(
     () => undefined,
   );
+  if (linearClient === undefined && result.created.length) {
+    const corroborated = new Set(
+      events
+        .filter((event) => event.resolution.claims.length)
+        .map((event) => event.ownerFindingId),
+    );
+    const keys = result.created
+      .filter((issue) => !corroborated.has(issue.findingId))
+      .map((issue) => issue.issueIdentifier);
+    if (keys.length) {
+      result.warnings = [
+        `Verify these issue keys in Linear before relying on local history. They came from the publication handoff without a matching connector result: ${keys.join(", ")}.`,
+      ];
+    }
+  }
   try {
     await saveReceipt(result, environment);
   } catch (error) {

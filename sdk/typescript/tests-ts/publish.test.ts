@@ -1256,6 +1256,9 @@ describe("connected Linear publication", () => {
           url: `https://linear.app/example/database/${issue.issueIdentifier}`,
         })),
     });
+    expect(result.warnings).toEqual([
+      expect.stringContaining("SEC-701, SEC-702, SEC-703"),
+    ]);
     expect(result.created).toEqual(
       publication.issues.map(({ findingId, occurrenceId }, index) => ({
         findingId,
@@ -1297,6 +1300,8 @@ describe("connected Linear publication", () => {
         ],
       ),
     });
+    expect(result.warnings).toEqual([expect.stringContaining("SEC-4.")]);
+    expect(result.warnings?.join(" ")).not.toContain("SEC-1");
     expect(result.created.map((i) => i.issueIdentifier)).toEqual([
       "SEC-1",
       "SEC-2",
