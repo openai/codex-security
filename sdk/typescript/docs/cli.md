@@ -157,6 +157,10 @@ configuration. Model requests need no OpenAI key or saved sign-in. Codex
 can still use the saved workspace login and its endpoint for workspace policy.
 The SDK reports this as `authentication.method = "host"`.
 
+Automatic component planning and finding comparison follow the same provider
+selection. With `auto`, they use the selected provider's `env_key` or its native
+authentication settings, including `env_http_headers` mappings.
+
 Stored OpenAI credentials live in
 `$CODEX_SECURITY_STATE_DIR/codex-home`, or
 `$CODEX_HOME/state/plugins/codex-security/codex-home`. Keep the state and
