@@ -62,11 +62,16 @@ export async function createDependencyGraphSession(
   catalogConfigured: boolean,
   {
     fullTraceReply = false,
+    traceScopeChanged,
     excludedSourcePaths,
     productionDiscovery = false,
     journal,
   }: {
     fullTraceReply?: boolean;
+    traceScopeChanged?: (
+      paths: string[],
+      signal?: AbortSignal,
+    ) => Promise<boolean>;
     excludedSourcePaths?: readonly string[];
     productionDiscovery?: boolean;
     journal?: <T>(
@@ -147,6 +152,15 @@ export async function createDependencyGraphSession(
             { ...request, paths, files },
             signal,
           );
+          if (result.complete && traceScopeChanged) {
+            const targets = [...(paths ?? []), ...(files ?? [])];
+            if (await traceScopeChanged(targets, signal)) {
+              result.complete = false;
+              result.limits.push(
+                "The traced worktree differs from the pinned revision. Repeat the search in a clean checkout.",
+              );
+            }
+          }
           update({
             trace: [result, catalogConfigured && !request.source_only],
             files,
