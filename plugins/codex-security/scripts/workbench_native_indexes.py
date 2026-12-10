@@ -28,13 +28,8 @@ def history_snapshot(query):
 
     @wraps(query)
     def read(connection, *args, **kwargs):
-        if connection.in_transaction:
+        with scan_history.read_snapshot(connection):
             return query(connection, *args, **kwargs)
-        connection.execute("BEGIN")
-        try:
-            return query(connection, *args, **kwargs)
-        finally:
-            connection.execute("ROLLBACK")
 
     return read
 
@@ -305,12 +300,19 @@ def _finding_preview(group, latest_scan_id):
     }
 
 
-@history_snapshot
 def list_repositories(
     connection: sqlite3.Connection,
     args: argparse.Namespace | None = None,
 ) -> dict[str, Any]:
     """Return tracked targets with scan summaries, finding counts, and current checkout availability."""
+    # Keep scan summaries and all per-repository counts on the same snapshot.
+    with scan_history.read_snapshot(connection):
+        return _repository_page(connection, args)
+
+
+def _repository_page(
+    connection: sqlite3.Connection, args: argparse.Namespace | None
+) -> dict[str, Any]:
     by_target: dict[str, dict[str, Any]] = {}
     latest_rows: dict[str, sqlite3.Row] = {}
     sort = getattr(args, "sort", None)
