@@ -136,7 +136,7 @@
     "js-tiktoken": "1.0.21",
     "json-schema-to-typescript": "16.0.0",
     "json5": "2.2.3",
-    "prettier": "3.10.1",
+    "prettier": "3.10.2",
     "typescript": "7.0.2"
   }
 }

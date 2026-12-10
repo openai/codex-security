@@ -7,6 +7,7 @@ import { setImmediate } from "node:timers/promises";
 import Ajv2020, { type ErrorObject } from "ajv/dist/2020.js";
 import { regexes } from "zod";
 import { normalizePersistedFindingDetails } from "./finding-normalization.js";
+import { earlierUrlLiterals } from "./threat-model-format.js";
 import { renderThreatModel } from "./threat-model-render.js";
 import { isRecord } from "./record.js";
 import {
@@ -87,10 +88,20 @@ async function readThreatModelPath(
     };
     const current = renderThreatModel(input);
     if (await matches(current)) return join(root.path, name);
-    if (!current.includes("_")) continue;
-    const legacy = renderThreatModel(input, { legacyUrlUnderscores: true });
-    if (legacy !== current && (await matches(legacy)))
-      return join(root.path, name);
+    // Compare complete documents. Older structured bodies left block markers
+    // unescaped, independently of the URL spelling in the generated footer.
+    const patterns = current.includes("_")
+      ? [undefined, ...earlierUrlLiterals]
+      : [undefined];
+    for (const pattern of patterns) {
+      const rendered = pattern ? renderThreatModel(input, pattern) : current;
+      if (pattern && rendered === current) continue;
+      if (pattern && (await matches(rendered))) return join(root.path, name);
+      if (!rendered.includes("\\")) continue;
+      const earlier = renderThreatModel(input, pattern, true);
+      if (earlier !== rendered && (await matches(earlier)))
+        return join(root.path, name);
+    }
   }
   return null;
 }

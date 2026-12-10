@@ -7314,6 +7314,7 @@ if __name__ == "__main__":
       { coverage: "partial", input: 2000 },
       { coverage: "partial", input: 1000 },
       { coverage: "unavailable", input: 2000 },
+      { coverage: "complete", input: 1000 },
       { coverage: "complete", input: 2000 },
     ])(
       "reports $coverage coverage at budget stop with $input final input tokens",
@@ -7336,6 +7337,7 @@ if __name__ == "__main__":
           createOperationTelemetry: (options) =>
             new OperationTelemetry(options),
         });
+        const costComplete = coverage === "complete" && input === 2000;
         await expect(
           client.run(f.repository, {
             maxCostUsd,
@@ -7344,10 +7346,10 @@ if __name__ == "__main__":
         ).rejects.toMatchObject({
           name: ScanCostLimitExceededError.name,
           cost: { estimatedUsd: 0.01 },
-          message:
-            coverage === "complete"
-              ? expect.not.stringContaining("partial")
-              : expect.stringContaining("partial, total unknown"),
+          costComplete,
+          message: costComplete
+            ? expect.not.stringContaining("partial")
+            : expect.stringContaining("partial, total unknown"),
         });
         expect(telemetry.at(-1)).toMatchObject({
           type: "attempt_finished",

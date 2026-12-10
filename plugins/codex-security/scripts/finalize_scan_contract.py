@@ -259,13 +259,20 @@ def _read_saved_threat_model(
                     saved = handle.read()
 
                 def matches_projection(context: dict[str, Any], current: bytes) -> bool:
-                    # Compare full documents. Only generated metadata changed its URL escaping.
-                    return saved == current or (
-                        b"\\_" in saved
-                        and saved
-                        == threat_model_projection.render_threat_model(
-                            model, context, legacy_url_underscores=True
-                        )
+                    if saved == current:
+                        return True
+                    # Earlier structured bodies left block markers unescaped.
+                    # Only accept an exact rendering with the same metadata.
+                    render = threat_model_projection.render_threat_model
+                    markers = b"\\" in current
+                    if markers and saved == render(model, context, legacy_markers=True):
+                        return True
+                    if b"_" not in current:
+                        return False
+                    return any(
+                        saved == render(model, context, url_pattern=pattern, legacy_markers=legacy)
+                        for pattern in threat_model_projection.EARLIER_URL_LITERALS
+                        for legacy in ([False, True] if markers else [False])
                     )
 
                 matches = matches_projection(provenance, contents)
@@ -1781,9 +1788,13 @@ def path_within_scope(path: str, scope: str) -> bool:
     return candidate.is_relative_to(requested)
 
 
+# Diff inventories contain only exact file paths and may be large.
+FindingScope = Sequence[tuple[str, bool]] | frozenset[str]
+
+
 def finding_within_scope(
     finding: dict[str, Any],
-    scope: Sequence[tuple[str, bool]] | None,
+    scope: FindingScope | None,
     exclusions: Sequence[str] = (),
 ) -> bool:
     locations = finding.get("locations")
@@ -1794,7 +1805,10 @@ def finding_within_scope(
             continue
         if any(path_within_scope(name, path) for path in exclusions):
             continue
-        if scope is None or any(
+        if isinstance(scope, frozenset):
+            if PurePosixPath(name).as_posix() in scope:
+                return True
+        elif scope is None or any(
             PurePosixPath(name) == PurePosixPath(path) if is_file else path_within_scope(name, path)
             for path, is_file in scope
         ):
@@ -3120,7 +3134,7 @@ def _prepare_scan_finalization(
     recover_unsealed: bool = False,
     allow_missing_writeups: bool = False,
     draft_documents: tuple[dict[str, Any], dict[str, Any], dict[str, Any]] | None = None,
-    finding_scope: list[tuple[str, bool]] | None = None,
+    finding_scope: FindingScope | None = None,
 ) -> PreparedScanFinalization:
     """Prepare validated documents and warnings without writing any output files."""
 
@@ -3242,9 +3256,8 @@ def _prepare_scan_finalization(
             in_scope = finding_within_scope(finding, finding_scope, requested_exclusions)
             (scoped_findings if in_scope else excluded_findings).append(finding)
         if was_sealed and len(scoped_findings) != len(findings["findings"]):
-            label = "Deep scan" if finding_scope is not None else "scan"
             raise ContractError(
-                f"The sealed {label} contains findings outside its requested scope; "
+                "The sealed scan contains findings outside its requested scope; "
                 "start a new scan to produce scoped results."
             )
         if not was_sealed:
