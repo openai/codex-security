@@ -1572,8 +1572,10 @@ def register_cli_scan(
     hosted = False
     surface = None
     package_version = None
+    requested_scan_id = None
     if args.registration_json_stdin:
         registration = json.load(sys.stdin)
+        requested_scan_id = registration.get("scanId")
         recipe_json = json.dumps(registration["recipe"], ensure_ascii=False, separators=(",", ":"))
         hosted = registration.get("hosted") is True
         user_context = registration.get("userContext")
@@ -1630,7 +1632,11 @@ def register_cli_scan(
         else None
     )
     timestamp = now()
-    scan_id = str(uuid.uuid4())
+    scan_id = (
+        require_uuid(requested_scan_id, "scan-id")
+        if requested_scan_id is not None
+        else str(uuid.uuid4())
+    )
     workspace_id = str(uuid.uuid4())
 
     connection.execute("BEGIN IMMEDIATE")

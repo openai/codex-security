@@ -182,6 +182,8 @@ export class OpenAiFindingEmbedder implements FindingEmbedder {
         throw new Error("Missing embedding credentials");
       response = await this.request(this.url, {
         method: "POST",
+        // Surface the original HTTP status so a redirect is not retried as a transport error.
+        redirect: "manual",
         ...(this.signal === undefined ? {} : { signal: this.signal }),
         headers: {
           ...(apiKey && { Authorization: `Bearer ${apiKey}` }),

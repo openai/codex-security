@@ -71,6 +71,9 @@ export async function standaloneArtifactContext(
   scanRoot: string,
   storage: ArtifactLocation["storage"],
 ): Promise<ArtifactContext> {
+  // The workbench can preserve raw POSIX bytes that Node string paths cannot.
+  if (!scanRoot.isWellFormed())
+    throw new Error("Standalone artifact storage requires a UTF-8 scan root.");
   const repoRoot = await standaloneTarget(targetPath, runWorkbench);
   const name =
     basename(repoRoot).replace(/[^a-zA-Z0-9._-]+/g, "-") || "repository";
