@@ -105,10 +105,16 @@ test("captures a pinned public source or advisory once and binds only actual lin
         : new Response(source),
   });
   const retry = { ...request, path: "partial" };
-  await expect(partial.fetch(retry)).rejects.toThrow("HTTP 206");
+  const fail = () =>
+    partial.fetch(retry).catch((error: Error) => error.message);
+  for (const message of await Promise.all([fail(), fail()]))
+    expect(message).toContain("HTTP 206");
   expect(await partial.fetch(retry)).toMatchObject({ sha256: first["sha256"] });
   const { store } = options;
-  store.set("source-request", dependencyRecordHash(retry), sourceId);
+  const requestId = dependencyRecordHash(retry);
+  store.set("source-request", requestId, "0".repeat(64));
+  await expect(partial.fetch(retry)).rejects.toThrow("Unknown source evidence");
+  store.set("source-request", requestId, sourceId);
   await expect(partial.fetch(retry)).rejects.toThrow("does not match");
   store.set("source-artifact", sourceId, {
     ...store.get<JsonObject>("source-artifact", sourceId),
