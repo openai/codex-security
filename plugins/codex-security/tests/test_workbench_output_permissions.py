@@ -8,7 +8,13 @@ import uuid
 from pathlib import Path
 
 import pytest
-from workbench_test_support import create_saved_workspace, empty_target_paths, run_workbench
+from workbench_test_support import (
+    create_saved_workspace,
+    empty_target_paths,
+    reject,
+    run_workbench,
+    start_scan_command,
+)
 
 pytestmark = pytest.mark.skipif(os.name == "nt", reason="POSIX directory permissions")
 
@@ -103,22 +109,8 @@ def test_scan_output_stays_under_selected_root(tmp_path: Path, inside_target: bo
     other.mkdir()
     (root / target.name).symlink_to(os.path.relpath(other, root), target_is_directory=True)
 
-    result = run_workbench(
-        state_dir,
-        "start-headless-standard-scan",
-        "--thread-id",
-        "test",
-        "--target-path",
-        str(target),
-        "--scope",
-        ".",
-        "--scan-root",
-        str(root),
-        check=False,
-    )
-
-    assert result["returncode"] != 0
-    assert "scan root" in str(result["stderr"])
+    workspace = create_saved_workspace(state_dir, target)
+    reject("scan root", start_scan_command, state_dir, workspace["id"], "--scan-root", str(root))
     assert not list(other.iterdir())
 
 

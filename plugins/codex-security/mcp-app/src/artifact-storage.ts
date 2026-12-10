@@ -2,15 +2,7 @@ import { normalizePath } from "./helpers/helper-files.js";
 import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { tmpdir } from "node:os";
-import {
-  basename,
-  dirname,
-  isAbsolute,
-  join,
-  relative,
-  resolve,
-  sep,
-} from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import * as z from "zod/v4";
 import reservedArtifactPaths from "../../scripts/reserved_artifact_paths.json";
 import { requireArtifactRoot, type ArtifactContext } from "./artifact-io.js";
@@ -216,19 +208,15 @@ export async function saveCodexSecurityArtifact(
     if (input.storage !== "persistent")
       throw new Error("Import retained files into persistent storage.");
     const scratch = await storageContext(context, "temporary", false);
-    const source = relative(scratch.root, resolve(input.sourcePath));
-    if (
-      isAbsolute(source) ||
-      source === ".." ||
-      source.startsWith(".." + sep)
-    ) {
+    const source = resolve(input.sourcePath);
+    if (!isWithin(scratch.root, source)) {
       throw new Error(
         "Import source must be inside this artifact context's temporary directory.",
       );
     }
     bytes = await readArtifactBytes(
       scratch,
-      components(source.split(sep).join("/")),
+      components(relative(scratch.root, source).split(sep).join("/")),
       runWorkbench,
     );
   } else {
