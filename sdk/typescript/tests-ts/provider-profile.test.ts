@@ -208,6 +208,40 @@ test("saved provider reads preserve JSON parse and permission failures", async (
   }
 });
 
+test("provider header overrides merge into the private profile before launch", async () => {
+  const home = await temporaryDirectory();
+  const settings = {
+    model_provider: "gateway",
+    "model_providers.gateway": {
+      name: "Synthetic",
+      wire_api: "responses",
+      http_headers: { "X-Root": "keep", "X-Selected": "root" },
+    },
+    profile: "review",
+    profiles: {
+      review: { "model_providers.gateway.http_headers.X-Selected": "review" },
+    },
+  };
+  const native = await createProviderProfile(home, settings);
+  expect(parse(await readFile(native.path, "utf8"))).toEqual({
+    model_providers: {
+      gateway: {
+        name: "Synthetic",
+        wire_api: "responses",
+        http_headers: { "X-Root": "keep", "X-Selected": "review" },
+      },
+    },
+  });
+  expect(structuredCodexConfig(settings)).toEqual({
+    model_provider: "gateway",
+  });
+  const command = await providerPreflightCommand(
+    resolveCodexCommand({}),
+    settings,
+  );
+  expect(command.args?.join(" ")).not.toContain("http_headers");
+});
+
 test("native startup selects a dotted profile with only its public provider metadata in argv", async () => {
   const prefix = ["-c", "features.plugins=false"];
   const command = await providerPreflightCommand(

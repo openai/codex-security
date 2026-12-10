@@ -971,6 +971,9 @@ async function xaiDiscoveryProbe(
     expect(new Headers(options.headers).get("authorization")).toBe(
       "Bearer synthetic-xai-key",
     );
+    expect(new Headers(options.headers).get("x-synthetic")).toBe(
+      "synthetic-worker-header",
+    );
     const { tools } = JSON.parse(options.body);
     const hasTool = (name: string) =>
       tools.some(
@@ -1024,6 +1027,16 @@ test.each([
         : {
             ...(probe && {
               model_catalog_json: catalogPath,
+              ...(selection === "root"
+                ? {
+                    "model_providers.xai.http_headers": {
+                      "X-Synthetic": "synthetic-worker-header",
+                    },
+                  }
+                : {
+                    "model_providers.xai.http_headers.X-Synthetic":
+                      "synthetic-worker-header",
+                  }),
               "features.incremental_tools": true,
               features: { incremental_tools: true },
               "features ": { incremental_tools: true },
@@ -1102,6 +1115,20 @@ test.each([
               );
             }
             if (probe) {
+              expect(profile).toMatchObject({
+                model_providers: {
+                  xai: {
+                    http_headers: { "X-Synthetic": "synthetic-worker-header" },
+                  },
+                },
+              });
+              expect(
+                JSON.stringify([
+                  worker.config,
+                  options.config,
+                  options.configOverrides,
+                ]),
+              ).not.toContain("synthetic-worker-header");
               expect(options.configOverrides).toContain(
                 "features.incremental_tools=false",
               );

@@ -384,26 +384,36 @@ function normalizeCyberSettings(layer: JsonObject): void {
     layer["features"] = features;
     delete layer[key];
   }
-  // Keep literal OpenAI catalog overrides in the private provider table,
-  // including on replay. The SDK would otherwise emit their URLs as flags.
-  const leaf = layer["model_providers.openai.model_catalog_url"];
-  const table = layer["model_providers.openai"];
-  if (
-    typeof leaf === "string" ||
-    (isObject(table) && typeof table["model_catalog_url"] === "string")
-  ) {
-    const providers = isObject(layer["model_providers"])
-      ? layer["model_providers"]
-      : {};
-    const provider = providers["openai"];
-    providers["openai"] = {
-      ...(isObject(provider) ? provider : {}),
-      ...(typeof leaf === "string" && { model_catalog_url: leaf }),
-      ...(isObject(table) && table),
-    };
-    layer["model_providers"] = providers;
-    delete layer["model_providers.openai"];
-    delete layer["model_providers.openai.model_catalog_url"];
+  // Resolve private provider settings in the same layer as their nested
+  // equivalents, before separating the profile from SDK flags.
+  for (const [key, value] of Object.entries(layer)) {
+    const [table, id, field, ...rest] = key
+      .replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "")
+      .split(".");
+    if (table !== "model_providers" || !id) continue;
+    let provider: JsonObject;
+    if (field === "http_headers") {
+      provider = {
+        http_headers: rest.length ? { [rest.join(".")]: value } : value,
+      };
+    } else if (
+      id === "openai" &&
+      field === "model_catalog_url" &&
+      !rest.length
+    ) {
+      provider = { model_catalog_url: value };
+    } else if (
+      field === undefined &&
+      isObject(value) &&
+      ("http_headers" in value ||
+        (id === "openai" && "model_catalog_url" in value))
+    ) {
+      provider = value;
+    } else continue;
+    const setting = { model_providers: { [id]: provider } };
+    validateOverrideKeys(setting);
+    deepMerge(layer, setting);
+    delete layer[key];
   }
 }
 
