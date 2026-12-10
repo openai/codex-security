@@ -45,8 +45,9 @@ test("Docker diagnostics survive and interrupted comparisons remove owned resour
     "--plan",
     "plan.json",
   ];
-  const run = () =>
-    spawnSync("node", args, {
+  async function run(inspect: string) {
+    await fixture("image", inspect);
+    const result = spawnSync("node", args, {
       cwd: root,
       encoding: "utf8",
       timeout: 15000,
@@ -54,44 +55,31 @@ test("Docker diagnostics survive and interrupted comparisons remove owned resour
       env: { PATH: process.env["PATH"] },
     });
 
-  await fixture(
-    "image",
+    assert.equal(result.status, 2, result.stderr);
+    assert.equal(result.stdout, "");
+    return result.stderr;
+  }
+  const denied = await run(
     'console.error("test context unavailable"); process.exitCode = 1;',
   );
-  const denied = run();
-  assert.equal(denied.status, 2, denied.stderr);
-  assert.equal(denied.stdout, "");
-  assert.match(
-    denied.stderr,
-    /Docker image failed \(1\).*test context unavailable/,
-  );
+  assert.match(denied, /Docker image failed \(1\).*test context unavailable/);
 
   // Windows process termination doesn't deliver a catchable SIGTERM.
   if (process.platform === "win32") return;
-  await fixture(
-    "image",
-    'console.log(JSON.stringify([{Id: process.argv[3], Os: "linux", Size: 1, Config: {}}]));',
-  );
-  await fixture(
-    "volume",
-    `import { appendFileSync } from "node:fs";
-     if (process.argv[2] === "create") console.log("data-volume");
-     else appendFileSync("removed", process.argv[3] + "\\n");`,
-  );
+  const remove = `import { appendFileSync } from "node:fs";
+    if (process.argv[2] === "create") console.log("data-volume");
+    else appendFileSync("removed", process.argv[3] + "\\n");`;
+  await fixture("rm", remove);
+  await fixture("volume", remove);
   await fixture("create", 'console.log("service-id");');
   await fixture(
     "start",
     `const cli = Number(process.env.CLI_PID); if (process.ppid === cli) process.kill(cli, "SIGTERM");`,
   );
-  await fixture(
-    "rm",
-    `import { appendFileSync } from "node:fs";
-    appendFileSync("removed", process.argv[3] + "\\n");`,
+  const stopped = await run(
+    'console.log(JSON.stringify([{Id: process.argv[3], Os: "linux", Size: 1, Config: {}}]));',
   );
-  const stopped = run();
-  assert.equal(stopped.status, 2, stopped.stderr);
-  assert.equal(stopped.stdout, "");
-  assert.match(stopped.stderr, /interrupted/);
+  assert.match(stopped, /interrupted/);
   assert.equal(
     await readFile(join(root, "removed"), "utf8"),
     "service-id\ndata-volume\n",

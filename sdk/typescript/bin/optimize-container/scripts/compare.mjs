@@ -42,16 +42,14 @@ export async function withDocker(planPath, action) {
   requireThat(client, "Docker is unavailable on a trusted PATH");
   client.executable = realpathSync(client.executable);
   const controller = new AbortController();
+  client.signal = controller.signal;
   const interrupt = () =>
     controller.abort(new Error("Container comparison interrupted"));
   process.on("SIGINT", interrupt);
   process.on("SIGTERM", interrupt);
   try {
-    const result = await dockerClient.run(
-      { ...client, signal: controller.signal },
-      action,
-    );
-    controller.signal.throwIfAborted();
+    const result = await dockerClient.run(client, action);
+    client.signal.throwIfAborted();
     return result;
   } finally {
     process.off("SIGINT", interrupt);
@@ -63,11 +61,12 @@ const execute = promisify(execFile);
 
 export async function docker(...args) {
   const { executable, environment, signal } = dockerClient.getStore();
-  const removing = args[0] === "rm" || args[1] === "rm";
+  const operation =
+    args[0] === "volume" || args[0] === "image" ? args[1] : args[0];
+  const removing = operation === "rm";
   if (!removing) signal.throwIfAborted();
   // Finish in-flight creation so we can remove the returned resource.
-  const creating =
-    args[0] === "create" || args[1] === "create" || args[0] === "build";
+  const creating = operation === "create" || operation === "build";
   try {
     const command = execute(executable, args, {
       env: environment,
@@ -106,7 +105,10 @@ async function inspect(id) {
   return image;
 }
 
-function inspectContainer(id, format) {
+function inspectContainer(
+  id,
+  format = "{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}",
+) {
   return docker("container", "inspect", "-f", format, id);
 }
 
@@ -124,10 +126,7 @@ function once(options, command) {
   return container(options, command, async (id) => {
     const output = await docker("start", "-a", id);
     requireThat(
-      (await inspectContainer(
-        id,
-        "{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}",
-      )) === "exited 0 false",
+      (await inspectContainer(id)) === "exited 0 false",
       "Probe or shell did not exit successfully",
     );
     return output;
@@ -255,12 +254,7 @@ async function runDeployment(plan, run, expected, uid) {
     "Service exited",
   );
   await docker("stop", "-t", "20", id);
-  checkShutdown(
-    await inspectContainer(
-      id,
-      "{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}",
-    ),
-  );
+  checkShutdown(await inspectContainer(id));
   return actual;
 }
 

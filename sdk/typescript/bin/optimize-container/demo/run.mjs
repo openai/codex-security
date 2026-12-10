@@ -23,20 +23,16 @@ export async function demo() {
     const source = await build("original");
     const probe = await build("probe");
     const dev = await build("dev");
+    const candidates = [{ app: source, dev }];
+    for (const target of ["broken", "larger", "app"]) {
+      candidates.push({ app: await build(target), dev });
+    }
     return await compare({
       source,
       probe,
       state: ["/data"],
       checks: ["order", "phase"],
-      candidates: [
-        source,
-        await build("broken"),
-        await build("larger"),
-        await build("app"),
-      ].map((app) => ({
-        app,
-        dev,
-      })),
+      candidates,
     });
   } finally {
     if (tags.length) await docker("image", "rm", ...tags);
