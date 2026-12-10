@@ -572,6 +572,9 @@ test("rejects already matched or inconsistent component results before matching"
   saved.findings.push(saved.findings[0]);
   await expect(resume()).rejects.toThrow("distinct source");
   saved.findings.pop();
+  saved.deduplication.status = "completed";
+  await expect(resume()).rejects.toThrow("skipped matching");
+  saved.deduplication.status = "skipped";
   const originalFinding = saved.findings[0].finding;
   for (const invalid of [
     { findingId: undefined },
@@ -582,9 +585,6 @@ test("rejects already matched or inconsistent component results before matching"
     saved.findings[0].finding = { ...originalFinding, ...invalid };
     await expect(resume()).rejects.toThrow("finding ID and a known severity");
   }
-  saved.findings[0].finding = originalFinding;
-  saved.deduplication.status = "completed";
-  await expect(resume()).rejects.toThrow("skipped matching");
   expect(matchFindings).not.toHaveBeenCalled();
 });
 
