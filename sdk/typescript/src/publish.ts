@@ -21,13 +21,13 @@ import {
   mkdir,
   mkdtemp,
   open,
-  readFile,
   rename,
   rm,
   writeFile,
 } from "node:fs/promises";
-import { join, win32 } from "node:path";
+import { basename, dirname, join, win32 } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { readRegularInputFile } from "./prompt-files.js";
 import { isRecord } from "./record.js";
 import type { LinearClient, Team, User } from "@linear/sdk";
 import {
@@ -986,7 +986,7 @@ async function createPublicationHandoff(
 
 async function readPublicationHandoff(file: string): Promise<string> {
   try {
-    return await readFile(file, "utf8");
+    return await readRegularInputFile(file, []);
   } catch (error) {
     if (isRecord(error) && error["code"] === "ENOENT") return "";
     throw new CodexSecurityError(
@@ -1315,10 +1315,10 @@ async function preserveVerifiedHandoff(
   });
   if (records.length === 0) return;
   const prefix = current.length === 0 || current.endsWith("\n") ? "" : "\n";
-  await appendFile(file, `${prefix}${records.join("\n")}\n`, {
-    encoding: "utf8",
-    mode: 0o600,
-  });
+  await replacePublicationFile(
+    file,
+    `${current}${prefix}${records.join("\n")}\n`,
+  );
 }
 
 function codexFailureMessage(stderr: string, exitCode: number): string {
@@ -1561,12 +1561,19 @@ async function writePublicationReceipt(
     flag: "wx",
     mode: 0o600,
   });
-  const temporary = join(directory, `.${name}-${randomUUID()}.json.tmp`);
+  await replacePublicationFile(join(directory, `${name}.json`), contents);
+}
+
+async function replacePublicationFile(file: string, contents: string) {
+  const temporary = join(
+    dirname(file),
+    `.${randomUUID()}-${basename(file)}.tmp`,
+  );
   const handle = await open(temporary, "wx", 0o600);
   try {
     await handle.writeFile(contents, "utf8");
     await handle.close();
-    await rename(temporary, join(directory, `${name}.json`));
+    await rename(temporary, file);
   } catch (error) {
     await handle.close().catch(() => undefined);
     await rm(temporary, { force: true }).catch(() => undefined);

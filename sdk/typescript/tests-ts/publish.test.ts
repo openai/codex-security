@@ -208,12 +208,14 @@ test("preserves unreadable handoff diagnostics when every connector outcome fail
     },
   });
   await expect(publishScanInternal("scan", OPTIONS, injected)).rejects.toThrow(
-    "EISDIR",
+    "Input files must be regular files.",
   );
   expect(receipts.length).toBeGreaterThan(0);
   for (const receipt of receipts) {
     expect(receipt.indeterminate).toBe(true);
-    expect(receipt.warnings?.join(" ")).toContain("EISDIR");
+    expect(receipt.warnings?.join(" ")).toContain(
+      "Input files must be regular files.",
+    );
     expect(receipt.failed[0]?.error).toBe("Synthetic connector failure");
   }
 });
@@ -1546,6 +1548,30 @@ describe("connected Linear publication", () => {
     },
   );
 
+  test("installs a complete recovery snapshot while earlier readers retain the original", async () => {
+    const publication = preparedPublication();
+    let file = "";
+    let reader: filesystem.FileHandle | undefined;
+    try {
+      await expect(
+        publish(publication, OPTIONS, {
+          runCodex: async (_command, _args, input) => {
+            file = publicationData(input).handoffFile;
+            reader = await filesystem.open(file, "r");
+            return successfulCodexResult(issueEvent(publication.issues[0]!));
+          },
+          recordPublishedIssues: rejecting("History unavailable"),
+        }),
+      ).rejects.toThrow("History unavailable");
+      expect(await readJsonLines(file)).toMatchObject([
+        { findingId: "finding-1", issueIdentifier: "SEC-1" },
+      ]);
+      expect(await reader!.readFile("utf8")).toBe("");
+    } finally {
+      await reader?.close();
+    }
+  });
+
   test("retains verified issue mappings after model-authored failures if the publication database fails", async () => {
     const publication = preparedPublication(2);
     let handoffFile: string | undefined;
@@ -1930,7 +1956,7 @@ describe("connected Linear publication", () => {
       const publication = preparedPublication();
       const persisted = mock(copyPublishedIssues);
       const writeReceipt = mock(async (_receipt: PublishScanResult) => {});
-      const originalReadFile = filesystem.readFile;
+      const originalOpen = filesystem.open;
       const code = failedRead === 1 ? "EACCES" : "EIO";
       const failure = Object.assign(
         new Error(`${code}: could not read synthetic handoff`),
@@ -1955,12 +1981,12 @@ describe("connected Linear publication", () => {
                 }),
               ]);
             }
-            const read = spyOn(filesystem, "readFile").mockImplementation(
-              (async (...args: Parameters<typeof originalReadFile>) => {
+            const read = spyOn(filesystem, "open").mockImplementation(
+              async (...args) => {
                 if (args[0] === handoffFile && ++reads === failedRead)
                   throw failure;
-                return originalReadFile(...args);
-              }) as typeof originalReadFile,
+                return originalOpen(...args);
+              },
             );
             restore = () => {
               read.mockRestore();
