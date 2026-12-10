@@ -448,6 +448,21 @@ def scan_with_progress(connection: sqlite3.Connection, scan_id: str) -> sqlite3.
     ).fetchone()
 
 
+def scan_start_order(*, ascending: bool = False) -> Callable[[str, str], int]:
+    """Compare scan starts at full precision with missing timestamps last."""
+    instant = cache(_timestamp_ns)
+
+    def compare(left: str, right: str) -> int:
+        a, b = instant(left), instant(right)
+        if a is None or b is None:
+            return (a is None) - (b is None)
+        if not ascending:
+            a, b = b, a
+        return (a > b) - (a < b)
+
+    return compare
+
+
 def activity_timestamp_key(value: str) -> tuple[bool, int | Fraction | None, str]:
     instant = _timestamp_ns(value)
     return instant is not None, instant, value
@@ -546,7 +561,7 @@ def list_scans(
         values.extend((scan_root, len(prefix), prefix))
     if getattr(args, "scan_id", None):
         clauses.append("scans.id = ?")
-        values.append(args.scan_id)
+        values.append(args.scan_id.lower())
     if args is not None and args.target_id:
         clauses.append("scans.target_id = ?")
         values.append(args.target_id)
@@ -583,16 +598,7 @@ def list_scans(
     """
     if sort:
         # SQLite's julianday rounds to milliseconds and rejects some RFC 3339 offsets.
-        instant = cache(_timestamp_ns)
-
-        def compare_starts(left: str, right: str) -> int:
-            a, b = instant(left), instant(right)
-            if a is None or b is None:
-                return (a is None) - (b is None)
-            if sort != "started_asc":
-                a, b = b, a
-            return (a > b) - (a < b)
-
+        compare_starts = scan_start_order(ascending=sort == "started_asc")
         connection.create_collation("scan_start", compare_starts)
         if sort.startswith("name_"):
             direction = "ASC" if sort.endswith("_asc") else "DESC"

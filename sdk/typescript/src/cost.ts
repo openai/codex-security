@@ -410,6 +410,7 @@ function createSessionUsage(observeUsage: boolean) {
     replaying: false,
     firstReplayCounter: false,
     usage: null as ScanTokenUsage | null,
+    nativeUsage: null as ScanTokenUsage | null,
     tokensUpdatedAt: null as string | null,
     accountRateLimits: observeUsage
       ? new Map<string, ScanAccountRateLimit>()
@@ -3493,15 +3494,12 @@ function readSessionEvent(
     // Native thread totals include compaction and any earlier turns. They are
     // scoped to thread_id, unlike inherited legacy token_count snapshots.
     const recorded =
-      total !== null &&
-      total.total_tokens >= responses.total_tokens &&
-      !losesCacheWriteDetail(responses, total)
+      total !== null && shouldReplaceUsage(responses, total)
         ? total
         : responses;
-    if (
-      session.usage === null ||
-      recorded.total_tokens >= session.usage.total_tokens
-    ) {
+    if (shouldReplaceUsage(session.nativeUsage, recorded))
+      session.nativeUsage = recorded;
+    if (shouldReplaceUsage(session.usage, recorded)) {
       if (recorded === total) session.legacyCoverage = "complete";
       observeUsageEvent(session, event["timestamp"], recorded);
       session.usage = recorded;
@@ -3672,15 +3670,12 @@ function readSessionEvent(
     ? payload["info"]["total_token_usage"]
     : null;
   const ownUsage = readLegacyUsage(session, snapshot);
-  // Older runtimes only emit token_count. In newer rollouts these snapshots can
-  // lag compaction receipts, so do not replace a more complete native total.
+  // A later legacy snapshot can correct earlier writes only if the native
+  // record for those counters omitted them.
   const measured =
     ownUsage !== null &&
-    (session.usage === null ||
-      ownUsage.total_tokens > session.usage.total_tokens ||
-      (session.responses.usage === null &&
-        ownUsage.total_tokens === session.usage.total_tokens &&
-        !losesCacheWriteDetail(session.usage, ownUsage)));
+    shouldReplaceUsage(session.usage, ownUsage) &&
+    shouldReplaceUsage(session.nativeUsage, ownUsage, true);
   observeUsageEvent(
     session,
     event["timestamp"],
@@ -3702,7 +3697,20 @@ function newerCounter(previous: TokenCounters, next: TokenCounters) {
   );
 }
 
-// Native thread totals and legacy replays can omit cache writes for the same usage.
+function shouldReplaceUsage(
+  previous: ScanTokenUsage | null,
+  next: ScanTokenUsage,
+  preferPreviousOnTie = false,
+): boolean {
+  if (previous === null) return true;
+  if (next.total_tokens !== previous.total_tokens)
+    return next.total_tokens > previous.total_tokens;
+  // Either source can omit cache writes for the same usage.
+  return preferPreviousOnTie
+    ? losesCacheWriteDetail(next, previous)
+    : !losesCacheWriteDetail(previous, next);
+}
+
 function losesCacheWriteDetail(
   previous: TokenCounters,
   next: TokenCounters,
