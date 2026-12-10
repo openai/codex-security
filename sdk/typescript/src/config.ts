@@ -387,32 +387,39 @@ function normalizeCyberSettings(layer: JsonObject): void {
   // Literal SDK overrides and nested provider tables must share the same
   // private profile. Merge provider tables last so they win over sibling fields.
   const providerFields: JsonObject = {};
-  const providerTables: JsonObject = {};
+  const nested = [layer["model_providers"]];
+  const providerTables: JsonObject[] = [];
   for (const [key, value] of Object.entries(layer)) {
     const [table, id, ...fields] = key
       .replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "")
       .split(".");
     if (table !== "model_providers" || key === table) continue;
     if (id === undefined) {
-      deepMerge(layer, { model_providers: value });
-      delete layer[key];
-      continue;
-    }
-    const provider = fields.length ? { [fields.join(".")]: value } : value;
-    if (!isObject(provider)) continue;
-    const setting = { [id]: provider };
-    validateOverrideKeys(setting);
-    deepMerge(fields.length ? providerFields : providerTables, setting);
+      if (!isObject(value)) nested.length = 0;
+      nested.push(value);
+      layer["model_providers"] = value;
+    } else if (fields.length) {
+      const field = { [id]: { [fields.join(".")]: value } };
+      validateOverrideKeys(field);
+      deepMerge(providerFields, field);
+    } else if (isObject(value)) {
+      providerTables.push({ [id]: value });
+    } else continue;
     delete layer[key];
   }
-  const nested = layer["model_providers"];
-  if (isObject(nested)) deepMerge(providerFields, nested);
-  const providers = deepMerge(providerFields, providerTables);
-  if (!Object.keys(providers).length) return;
-  layer["model_providers"] = providers;
-  for (const [id, provider] of Object.entries(providers)) {
-    if (isObject(provider)) providers[id] = expandProviderSettings(provider);
+  // Expand each source first so a dotted override can replace a nested value.
+  const providers: JsonObject = {};
+  for (const source of [providerFields, ...nested, ...providerTables]) {
+    if (!isObject(source)) continue;
+    validateOverrideKeys(source);
+    for (const [id, provider] of Object.entries(source)) {
+      const settings = isObject(provider)
+        ? expandProviderSettings(provider)
+        : provider;
+      deepMerge(providers, { [id]: settings });
+    }
   }
+  if (Object.keys(providers).length) layer["model_providers"] = providers;
 }
 
 // Dotted paths can start inside a table too. Expand each level before merging
@@ -422,18 +429,24 @@ function expandProviderSettings(settings: JsonObject): JsonObject {
   const direct: JsonObject = {};
   for (const [key, value] of Object.entries(settings)) {
     const dot = key.indexOf(".");
-    const name = dot < 0 ? key : key.slice(0, dot);
-    let child = dot < 0 ? value : { [key.slice(dot + 1)]: value };
-    if (
-      isObject(child) &&
-      name !== "http_headers" &&
-      name !== "env_http_headers" &&
-      name !== "query_params"
-    )
-      child = expandProviderSettings(child);
-    const field = { [name]: child };
+    if (dot < 0) {
+      direct[key] = value;
+      continue;
+    }
+    const field = { [key.slice(0, dot)]: { [key.slice(dot + 1)]: value } };
     validateOverrideKeys(field);
-    deepMerge(dot < 0 ? direct : dotted, field);
+    deepMerge(dotted, field);
+  }
+  for (const source of [dotted, direct]) {
+    for (const [name, value] of Object.entries(source)) {
+      if (
+        isObject(value) &&
+        name !== "http_headers" &&
+        name !== "env_http_headers" &&
+        name !== "query_params"
+      )
+        source[name] = expandProviderSettings(value);
+    }
   }
   return deepMerge(dotted, direct);
 }

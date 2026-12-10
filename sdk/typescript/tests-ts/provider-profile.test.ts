@@ -282,6 +282,17 @@ test("provider auth settings expand at each level in private profiles", () => {
     { "model_providers.gateway.auth": auth },
     { "model_providers.gateway": { auth } },
     { model_providers: { gateway: { auth } } },
+    {
+      "model_providers.gateway.auth.env.PRIVATE_TOKEN": "unused",
+      model_providers: { gateway: { auth } },
+    },
+    {
+      "model_providers.gateway": {
+        "auth.env": { PRIVATE_TOKEN: "synthetic" },
+        "auth.env.PRIVATE_TOKEN": "unused",
+        "auth.command": auth.command,
+      },
+    },
   ];
   const gateway = {
     auth: { command: auth.command, env: { PRIVATE_TOKEN: "synthetic" } },
@@ -298,6 +309,7 @@ test("provider header overrides merge into the private profile before launch", a
   const home = await temporaryDirectory();
   const settings = {
     model_provider: "gateway",
+    model_providers: { gateway: { http_headers: { "X-Inner": "root" } } },
     "model_providers.gateway": {
       name: "Synthetic",
       wire_api: "responses",
@@ -342,6 +354,12 @@ test("equivalent SDK header spellings use the same private provider table", () =
   const spellings: JsonObject[] = [
     { model_providers: { gateway } },
     { "model_providers ": { gateway } },
+    {
+      model_providers: {
+        gateway: { http_headers: { "X-Synthetic": "unused" } },
+      },
+      "model_providers ": { gateway: dotted },
+    },
     { model_providers: { gateway: dotted } },
     { "model_providers.gateway": gateway },
     { "model_providers.gateway": dotted },

@@ -1023,6 +1023,10 @@ test.each([
         : OPENROUTER_CODEX_PROVIDER),
       base_url: endpoint,
       query_params: { version: "preview" },
+      ...(probe &&
+        selection === "profile" && {
+          "http_headers.X-Synthetic": workerHeader,
+        }),
     };
     const overridden = "https://unused-provider.example.test/v1";
     const routing: JsonObject =
@@ -1050,8 +1054,9 @@ test.each([
                     "model_providers.gateway.auth": {
                       "env.HELPER_MODE": "synthetic-mode",
                     },
-                    "model_providers.xai.http_headers.X-Synthetic":
-                      workerHeader,
+                    model_providers: {
+                      xai: { http_headers: { "X-Synthetic": "unused" } },
+                    },
                   }),
               "features.incremental_tools": true,
               features: { incremental_tools: true },
