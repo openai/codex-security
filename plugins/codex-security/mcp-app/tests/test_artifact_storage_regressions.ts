@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { promises as fs } from "node:fs";
+import syncFs, { promises as fs } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 
@@ -25,6 +25,38 @@ const {
 } = await importStorage();
 
 const noWorkbench = () => assert.fail("unexpected workbench invocation");
+
+test(
+  "a bundled read propagates an I/O failure after opening a document whose name is reused",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const dirs = createTemporaryDirectories(true);
+    t.after(() => dirs.cleanup());
+    const root = await dirs.create("saved-document-");
+    const input = {
+      storage: "persistent",
+      path: "threatmodel.md",
+      encoding: "utf8",
+    };
+    const name = path.join(root, input.path);
+    await fs.writeFile(name, "original");
+    await fs.writeFile(name + ".next", "replacement");
+    const failure = new Error("read failed");
+    const mock = t.mock.method(
+      syncFs,
+      "read",
+      (...args: Parameters<typeof syncFs.read>) => {
+        syncFs.renameSync(name + ".next", name);
+        const done = args.at(-1) as (error: Error) => void;
+        setImmediate(() => done(failure));
+      },
+    );
+    await assert.rejects(read({ root }, input, noWorkbench), failure);
+    mock.mock.restore();
+    const result = await read({ root }, input, noWorkbench);
+    assert.equal(result.content, "replacement");
+  },
+);
 
 test("scan writes reject unsafe names and host-owned documents before dispatch", async () => {
   const context = { scanId: "scan" };
@@ -168,6 +200,8 @@ test(
   },
 );
 
+// Exercise the external workbench's own file operations in the swap tests.
+const externalStorage = await importStorage(applicationRoot);
 const replaceOnOpen = `
 import os, runpy, sys
 from pathlib import Path
@@ -206,6 +240,10 @@ for (const [operation, storage, replacement] of [
     async (t) => {
       const dirs = createTemporaryDirectories(true);
       t.after(() => dirs.cleanup());
+      const {
+        readCodexSecurityArtifact: read,
+        saveCodexSecurityArtifact: save,
+      } = externalStorage;
       const root = await dirs.create("storage-swap-");
       const context = { root };
       const artifact = { storage, path: "artifacts/nested/proof.bin" };

@@ -15,6 +15,8 @@ import * as z from "zod/v4";
 import reservedArtifactPaths from "../../scripts/reserved_artifact_paths.json";
 import { requireArtifactRoot, type ArtifactContext } from "./artifact-io.js";
 import type { RunArtifactWorkbench } from "./artifact-context.js";
+import { openScanReadRoot } from "./scan-read-root.js";
+import { trackingPortableRelativePath } from "./tracking-contract-compat.js";
 import { handoffClaimTokenSchema } from "./server/handoff-tools.js";
 import { usesLoadedWorkbench } from "./workbench/loaded-plugin.js";
 import { workbenchArgs } from "./workbench-arguments.js";
@@ -288,13 +290,39 @@ async function readArtifactBytes(
   parts: string[],
   runWorkbench: RunArtifactWorkbench,
 ): Promise<Buffer> {
+  const artifactPath = parts.join("/");
+  const bytes = await tryReadSupplementalFile(context.root, artifactPath);
+  if (bytes) return bytes;
   const result = await runWorkbench(
     workbenchArgs("read-artifact", {
       artifactRoot: context.root,
-      artifactPath: parts.join("/"),
+      artifactPath,
     }),
   );
   if (typeof result.content !== "string")
     throw new Error("Missing artifact content.");
   return Buffer.from(result.content, "base64");
+}
+
+async function tryReadSupplementalFile(
+  directory: string,
+  relativePath: string,
+) {
+  if (process.platform !== "linux" || !usesLoadedWorkbench()) return;
+  let reader;
+  try {
+    relativePath = trackingPortableRelativePath(
+      relativePath.toWellFormed(),
+      "Saved artifact",
+    );
+    reader = openScanReadRoot(directory, true);
+  } catch {
+    return;
+  }
+  try {
+    const file = reader.openFile(relativePath, "parent");
+    if (file) return await file.readAndClose();
+  } finally {
+    reader.close();
+  }
 }
