@@ -1,3 +1,4 @@
+import { progressEvents } from "./support/dependency-cli-fixture.js";
 import { approvedReview } from "./support/dependency-review-fixture.js";
 import { expect, spyOn, test } from "bun:test";
 import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
@@ -453,6 +454,7 @@ for (const mode of [
       }),
     );
     const destination = join(dir.path, "report.json");
+    const progress = join(dir.path, "events.jsonl");
     const advisory = {
       id: cve,
       details: condition,
@@ -521,6 +523,10 @@ for (const mode of [
             await readFile(session.reportFile, "utf8"),
           );
           const [issue] = report.vulnerabilities;
+          if (mode === "hypothesis")
+            expect(
+              await child("query-graph", { search: "decode" }),
+            ).toMatchObject({ matches_found: expect.any(Number) });
           expect(issue.findings).toHaveLength(2);
           expect(issue.findings[0].conclusionClaim.revision).toBe(reviews + 1);
           expect(issue.findings[1].conclusionClaim.revision).toBe(1);
@@ -533,12 +539,12 @@ for (const mode of [
           const decisions = session.assessmentIds.map(
             (assessmentId: string, i: number) => ({
               assessmentId: mode === "duplicate" ? "sample-0" : assessmentId,
-              reason: "Reviewed the cited source and captured frames.",
+              reason: `Reviewed ${assessmentId}.`,
               followUp:
                 !i && challenge ? "Check the decoder guard again." : null,
             }),
           );
-          out.stdout.write(JSON.stringify({ decisions }));
+          out.stdout.write(JSON.stringify({ decisions: decisions.reverse() }));
           return 0;
         }
         investigations++;
@@ -646,6 +652,8 @@ for (const mode of [
       configPath,
       "--report-file",
       destination,
+      "--progress-events",
+      progress,
       "--json",
     ];
     if (mode === "combined")
@@ -686,6 +694,13 @@ for (const mode of [
         issue.analyses.map((a: { analyzer: string }) => a.analyzer),
       ).toEqual(mode === "combined" ? ["repository", "stacks"] : ["stacks"]);
       expect(issue.analyses.at(-1).audit.reviews).toHaveLength(2);
+      const reviewed = (await progressEvents(progress)).filter(
+        (event) => event.type === "reviewed" && event.analyzer === "stacks",
+      );
+      expect(reviewed.map((event) => event.reason)).toEqual([
+        "Reviewed sample-0.",
+        "Reviewed sample-1.",
+      ]);
       if (mode === "hypothesis") expect(lookup).not.toHaveBeenCalled();
       else expect(lookup).toHaveBeenCalled();
     }
