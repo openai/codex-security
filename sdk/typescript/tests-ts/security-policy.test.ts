@@ -309,6 +309,7 @@ test("detached or malformed Git directories remain protected beside ordinary sou
     await mkdir(join(dir, "objects"), { recursive: true });
     await mkdir(join(dir, "refs"));
     await writeFile(join(dir, file), contents);
+    if (file === "HEAD") await mkdir(join(dir, "commondir"));
     await policy(join(dir, "objects"));
   }
   const inventory = await inspect(f.repository);
@@ -360,16 +361,19 @@ test.each(["commondir", "config", "objects/info/alternates", "objects/info"])(
     init(repository);
     const archived = join(repository, "archived");
     init(repository, "--bare", archived);
-    await rm(join(archived, "HEAD"));
     const pointer = join(archived, name);
     const target = join(archived, "original");
     if (name === "objects/info" || name === "config")
       await rename(pointer, target);
     else await writeFile(target, "objects\n");
     await symlink(target, pointer, name === "objects/info" ? dirLink : "file");
-    await expect(inspect(repository)).rejects.toThrow(
-      "Unexpected symbolic link in Git metadata",
-    );
+    const check = () =>
+      expect(inspect(repository)).rejects.toThrow(
+        "Unexpected symbolic link in Git metadata",
+      );
+    if (name === "commondir") await check();
+    await rm(join(archived, "HEAD"));
+    await check();
   },
 );
 

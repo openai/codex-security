@@ -347,8 +347,7 @@ function requireDirectGitEntry(path: string, entry: Stats) {
     );
 }
 
-async function checkGitPointer(path: string) {
-  const entry = await lstat(path);
+function requireGitPointer(path: string, entry: Stats) {
   requireDirectGitEntry(path, entry);
   if (!entry.isFile())
     throw new InvalidTargetError(`Git pointer must be a regular file: ${path}`);
@@ -360,7 +359,7 @@ export async function readGitPointer(
   signal?: AbortSignal,
   encoding: "utf8" | "latin1" = "utf8",
 ) {
-  await checkGitPointer(path);
+  requireGitPointer(path, await lstat(path));
   return readFile(path, {
     encoding,
     flag: constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0),
@@ -419,8 +418,16 @@ export async function isGitMetadataDirectory(
     }
   }
   if (!head.isFile() && !head.isSymbolicLink()) return false;
-  // Git consults commondir itself when resolving a candidate directory.
-  await checkGitPointer(join(repository, "commondir")).catch(nullIfMissingPath);
+  const common = await metadata("commondir");
+  if (common && !common.isFile()) {
+    // Git checks for a symbolic ref or detached object ID before reading
+    // commondir. An unrelated source header needs no Git pointer checks.
+    if (head.isFile()) {
+      const header = await readGitPointer(join(repository, "HEAD"), signal);
+      if (!/^(?:ref:\s*refs\/|[a-fA-F0-9]{40})/u.test(header)) return false;
+    }
+    requireGitPointer(join(repository, "commondir"), common);
+  }
   try {
     // Resolve from outside the candidate so Git does not load its configuration.
     const directory = await gitOutput(
