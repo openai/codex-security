@@ -1,13 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
-import {
-  appendFile,
-  mkdir,
-  readFile,
-  readdir,
-  writeFile,
-} from "node:fs/promises";
+import { appendFile, mkdir, readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import type { ScanUsageMeasurement } from "./cost.js";
+import { writeAtomicJson } from "./publication-state.js";
 import {
   canonicalConfigPath,
   requireOutputOutsideRepositories,
@@ -201,16 +196,11 @@ export class OperationTelemetry {
   async bindScan(scanId: string): Promise<void> {
     if (!this.#ready) return;
     try {
-      await writeFile(
-        this.#bindingPath(scanId),
-        JSON.stringify({
-          ...this.context,
-          usageScopeId: this.#usageScopeId,
-        }),
-        {
-          mode: 0o600,
-        },
-      );
+      // A concurrent resume must never read a truncated cumulative usage scope.
+      await writeAtomicJson(this.#bindingPath(scanId), {
+        ...this.context,
+        usageScopeId: this.#usageScopeId,
+      });
     } catch (error) {
       this.#error(error);
     }
@@ -473,7 +463,10 @@ export function summarizeOperationTelemetry(
   for (const tokens of tokensByScope.values()) tokenSum += tokens;
   const observedTokens = Number.isSafeInteger(tokenSum) ? tokenSum : null;
   const newAttempts = attempts.size - reusedAttempts;
-  const complete = newAttempts > 0 && usageCoverage.complete === newAttempts;
+  const complete =
+    newAttempts > 0 &&
+    usageCoverage.complete === newAttempts &&
+    measuredAttempts === newAttempts;
   for (const cost of costsByScope.values()) observedCostUsd += cost;
   return {
     operations: operations.size,
@@ -483,8 +476,7 @@ export function summarizeOperationTelemetry(
     usageCoverage,
     durationMs,
     observedTokens,
-    totalTokens:
-      complete && measuredAttempts === newAttempts ? observedTokens : null,
+    totalTokens: complete ? observedTokens : null,
     observedCostUsd,
     totalEstimatedCostUsd:
       complete &&

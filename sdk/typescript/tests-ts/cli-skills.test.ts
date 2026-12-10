@@ -128,7 +128,7 @@ describe("CLI skill commands", () => {
           { command: process.execPath },
           {
             CODEX_SECURITY_STATE_DIR: state,
-            CODEX_HOME: join(directory, "credentials"),
+            CODEX_HOME: await skillState.temporaryDirectory(),
             OPENAI_API_KEY: "synthetic-validation-key",
           },
         ),
@@ -1372,7 +1372,7 @@ process.stdout.write(JSON.stringify({
       await runCli(
         ["validate", "Synthetic finding"],
         dependencies({
-          currentDirectory: directory,
+          currentDirectory: await skillState.temporaryDirectory(),
           environment: {
             PATH: process.env["PATH"],
             CODEX_HOME: join(directory, "home"),

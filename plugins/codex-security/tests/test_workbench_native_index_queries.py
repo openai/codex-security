@@ -7,7 +7,7 @@ import ntpath
 import sqlite3
 import sys
 from argparse import Namespace
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -17,6 +17,16 @@ from test_workbench_scan_history_queries import NOW, add_occurrence, add_scan, l
 from workbench_test_support import stable_target_id
 
 SCAN_IDS = [f"00000000-0000-4000-8000-{index:012d}" for index in range(3)]
+
+
+@contextmanager
+def wal_history(source, tmp_path):
+    path = tmp_path / "history.sqlite"
+    with closing(sqlite3.connect(path)) as reader, closing(sqlite3.connect(path)) as writer:
+        source.backup(reader)
+        reader.row_factory = sqlite3.Row
+        reader.execute("PRAGMA journal_mode = WAL")
+        yield reader, writer
 
 
 def query_args(**values):
@@ -51,6 +61,38 @@ def indexed_collections(workbench_db, tmp_path):
     return db, targets
 
 
+def test_repository_summary_uses_completion_time_without_sequence(
+    workbench_api, indexed_collections
+):
+    db, targets = indexed_collections
+    db.execute("ALTER TABLE scans RENAME COLUMN completion_sequence TO unused_sequence")
+    target_id = stable_target_id(targets[0])
+    db.execute("UPDATE scans SET target_id = ?", (target_id,))
+    db.execute(
+        "UPDATE scans SET completed_at = '2030-01-01T00:00:00Z' WHERE id = ?", (SCAN_IDS[0],)
+    )
+    indexes = workbench_api["native_indexes"]
+    (repository,) = indexes.list_repositories(db, query_args(target_id=target_id))["repositories"]
+    assert repository["latestScan"]["scanId"] == SCAN_IDS[0]
+
+
+def test_history_summaries_only_fetch_recipe_availability(workbench_api, indexed_collections):
+    db, _ = indexed_collections
+    db.execute("UPDATE scans SET recipe_json = '{}' WHERE id = ?", (SCAN_IDS[1],))
+    indexes = workbench_api["native_indexes"]
+    history = indexes.scan_history
+    row = db.execute(history.SCAN_SUMMARY_QUERY).fetchone()
+    assert "recipe_json" not in row.keys()
+    assert "user_context" not in row.keys()
+
+    scans = history.list_scans(db)["scans"]
+    repositories = indexes.list_repositories(db)["repositories"]
+    for summaries in (scans, [repo["latestScan"] for repo in repositories]):
+        assert len(summaries) == 3
+        for scan in summaries:
+            assert scan["recipeAvailable"] is (scan["scanId"] == SCAN_IDS[1])
+
+
 @pytest.mark.cross_platform
 def test_global_finding_filters_apply_before_pagination(workbench_api, indexed_collections):
     connection, targets = indexed_collections
@@ -80,6 +122,29 @@ def test_global_finding_filters_apply_before_pagination(workbench_api, indexed_c
         SCAN_IDS[0],
         SCAN_IDS[1],
     ]
+
+
+@pytest.mark.cross_platform
+@pytest.mark.parametrize("scoped", [False, True])
+def test_history_orders_each_completed_scan_once(
+    workbench_api, indexed_collections, monkeypatch, scoped
+):
+    db, targets = indexed_collections
+    index = workbench_api["native_indexes"]
+    target = stable_target_id(targets[0])
+    db.execute("UPDATE scans SET target_id = ? WHERE id = ?", (target, SCAN_IDS[1]))
+    for i in range(10):
+        add_occurrence(db, SCAN_IDS[0], f"extra-{i}")
+    order = Mock(wraps=index.scan_history._scan_completion_order)
+    monkeypatch.setattr(index.scan_history, "_scan_completion_order", order)
+    args = query_args(target_id=target if scoped else None)
+    rows = index.list_global_findings(db, args)["findings"]
+    assert len(rows) == (12 if scoped else 13)
+    # Equal completion times break ties by scan ID within each repository.
+    assert {row["scanId"] for row in rows if row["confirmedInLatestScan"]} == (
+        {SCAN_IDS[1]} if scoped else set(SCAN_IDS[1:])
+    )
+    assert order.call_count == (2 if scoped else 3)
 
 
 @pytest.mark.parametrize("matched", [False, True])
@@ -175,7 +240,39 @@ def test_global_findings_compare_decisions_and_return_original_update_text(
     )["findings"]
     assert finding["status"] == status
     assert finding["updatedAt"] == updated
+    (repository,) = workbench_api["native_indexes"].list_repositories(
+        connection, query_args(target_id=stable_target_id(targets[0]))
+    )["repositories"]
+    assert repository["openFindingsCount"] == int(status == "open")
     assert connection.execute("SELECT id, updated_at FROM scans ORDER BY id").fetchall() == before
+
+
+@pytest.mark.cross_platform
+def test_repository_counts_skip_finding_details(workbench_api, indexed_collections):
+    db, targets = indexed_collections
+    target = stable_target_id(targets[0])
+    db.execute("UPDATE scans SET target_id = ? WHERE id = ?", (target, SCAN_IDS[1]))
+    link(db, "occurrence-0", "occurrence-1")
+    add_occurrence(db, SCAN_IDS[0], "separate", path="source.py")
+
+    def deny_details(action, table, column, database, trigger):
+        if action == sqlite3.SQLITE_READ and (
+            table == "finding_locations"
+            or (table == "finding_occurrences" and column in {"title", "summary"})
+        ):
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    statements = []
+    db.set_trace_callback(statements.append)
+    db.set_authorizer(deny_details)
+    (repository,) = workbench_api["native_indexes"].list_repositories(
+        db, query_args(target_id=target, status="open_findings")
+    )["repositories"]
+    assert repository["openFindingsCount"] == 2
+    # Keep the repository summary but skip the separate latest completed scan lookup.
+    assert any("LEFT JOIN scans" in sql for sql in statements)
+    assert not any("FROM scans" in sql and "scans.status = 'complete'" in sql for sql in statements)
 
 
 ORDER_CASES = [
@@ -209,6 +306,53 @@ def test_global_finding_pages_follow_completion_order(
         timestamps[index] for index in order
     ]
     assert [page["nextOffset"] for page in pages] == [1, 2, None]
+
+
+@pytest.mark.parametrize("in_transaction", [False, True])
+def test_saved_scan_detail_keeps_findings_and_counts_together(
+    workbench_api, indexed_collections, tmp_path, monkeypatch, in_transaction
+):
+    source, _ = indexed_collections
+    path = tmp_path / "history.sqlite3"
+    scan_id = SCAN_IDS[0]
+    with closing(sqlite3.connect(path)) as reader, closing(sqlite3.connect(path)) as writer:
+        source.backup(reader)
+        reader.row_factory = sqlite3.Row
+        reader.execute("PRAGMA journal_mode = WAL")
+        with writer:
+            writer.execute("UPDATE scans SET status = 'failed' WHERE id = ?", (scan_id,))
+
+        history = workbench_api["scan_history"]
+        read_rows = history.finding_occurrence_rows
+
+        def recover_after_read(*args, **kwargs):
+            rows = read_rows(*args, **kwargs)
+            with writer:
+                add_occurrence(writer, scan_id, "recovered", severity="critical")
+                writer.execute(
+                    "UPDATE scans SET completion_warnings_json = ? WHERE id = ?",
+                    ('["Recovered partial results"]', scan_id),
+                )
+            return rows
+
+        scan_result = workbench_api["scan_result"]
+        scan = workbench_api["require_scan"](reader, scan_id)
+        if in_transaction:
+            reader.execute("BEGIN")
+        with monkeypatch.context() as patch:
+            patch.setattr(history, "finding_occurrence_rows", recover_after_read)
+            before = scan_result(reader, scan)
+        assert before["findingCount"] == len(before["findings"]) == 1
+        assert not before["findingsTruncated"]
+        assert before["severityCounts"] == {"high": 1}
+        assert before["warnings"] == []
+        assert reader.in_transaction == in_transaction
+        if in_transaction:
+            reader.rollback()
+        after = scan_result(reader, scan)
+        assert after["findingCount"] == len(after["findings"]) == 2
+        assert after["severityCounts"] == {"high": 1, "critical": 1}
+        assert after["warnings"] == ["Recovered partial results"]
 
 
 def test_scan_findings_support_search_severity_and_triage_filters(
@@ -297,6 +441,36 @@ def test_scan_list_returns_lightweight_running_first_summaries(workbench_api, in
 
 
 @pytest.mark.cross_platform
+@pytest.mark.parametrize("legacy", [False, True])
+def test_latest_completed_scans_ignore_later_activity(workbench_api, indexed_collections, legacy):
+    db, targets = indexed_collections
+    db.execute("UPDATE scans SET target_id = ?", (stable_target_id(targets[0]),))
+    db.executemany(
+        "UPDATE scans SET completion_sequence = ?, completed_at = ? WHERE id = ?",
+        [
+            (1, "2026-01-02T00:00:00Z", SCAN_IDS[0]),
+            (2, "2026-01-02T02:00:00.000000002+02:00", SCAN_IDS[1]),
+            (3, "2026-01-02T00:00:00.000000001Z", SCAN_IDS[2]),
+        ],
+    )
+    # Starting remediation on the oldest scan changes its activity.
+    db.execute("UPDATE scans SET updated_at = '2026-01-03T00:00:00Z' WHERE id = ?", (SCAN_IDS[0],))
+    if legacy:
+        db.execute("ALTER TABLE scans RENAME COLUMN completion_sequence TO unused_sequence")
+
+    def latest(**options):
+        args = query_args(repository=str(targets[0]), status="complete", limit=2, **options)
+        scans = workbench_api["scan_history"].list_scans(db, args)["scans"]
+        return [scan["scanId"] for scan in scans]
+
+    # The sequence takes precedence even when the clock moves backwards.
+    expected = [SCAN_IDS[1], SCAN_IDS[2]] if legacy else [SCAN_IDS[2], SCAN_IDS[1]]
+    assert latest() == expected
+    assert latest(prefer_worktree=True) == [SCAN_IDS[0], expected[0]]
+    assert latest(sort="name_asc") == SCAN_IDS[:2]
+
+
+@pytest.mark.cross_platform
 def test_worktree_preference_respects_scan_sort_before_paging(workbench_api, indexed_collections):
     db, targets = indexed_collections
     db.execute("UPDATE scans SET target_id = ?", (stable_target_id(targets[2]),))
@@ -354,19 +528,13 @@ def test_scan_list_probes_requested_repository_once(
 
     connection, targets = indexed_collections
     history = workbench_api["scan_history"]
-    probes = []
-    git_command = target_module.git_command
-
-    def record_git_command(target, *arguments, **kwargs):
-        probes.append((target, arguments))
-        return git_command(target, *arguments, **kwargs)
-
-    monkeypatch.setattr(target_module, "git_command", record_git_command)
+    probe = Mock(wraps=target_module.git_command)
+    monkeypatch.setattr(target_module, "git_command", probe)
     result = history.list_scans(connection, query_args(repository=str(targets[0]), limit=1))
 
     assert [scan["scanId"] for scan in result["scans"]] == [SCAN_IDS[0]]
-    assert len(probes) <= 2
-    assert all(target == targets[0] for target, _ in probes)
+    probe.assert_called_once()
+    assert probe.call_args.args[0] == targets[0]
 
 
 @pytest.mark.parametrize(
@@ -479,6 +647,45 @@ def test_unscanned_repositories_follow_scanned_rows_and_paginate(
         assert page["nextOffset"] == (1 if offset == 0 else None)
         probe.assert_called_once_with(page["repositories"][0]["targetPath"])
         probe.reset_mock()
+
+
+def test_scan_page_and_total_share_a_snapshot_during_rename(
+    workbench_api, indexed_collections, tmp_path
+):
+    source, _ = indexed_collections
+    history = workbench_api["scan_history"]
+    args = query_args(query="new scan title", limit=1)
+    with wal_history(source, tmp_path) as (reader, writer):
+
+        def rename_before_page(sql):
+            if "ORDER BY" in sql:
+                with writer:
+                    writer.execute(
+                        "UPDATE scans SET name = 'new scan title' WHERE id = ?", (SCAN_IDS[0],)
+                    )
+
+        reader.set_trace_callback(rename_before_page)
+        page = history.list_scans(reader, args)
+        reader.set_trace_callback(None)
+        assert page["total"] == 0
+        assert page["scans"] == []
+        assert not reader.in_transaction
+        refreshed = history.list_scans(reader, args)
+        assert refreshed["total"] == 1
+        assert [scan["scanId"] for scan in refreshed["scans"]] == [SCAN_IDS[0]]
+
+
+def test_scan_page_preserves_the_callers_transaction(workbench_api, indexed_collections):
+    connection, _ = indexed_collections
+    connection.execute("UPDATE scans SET name = 'local edit'")
+    page = workbench_api["scan_history"].list_scans(connection, query_args(limit=1))
+    assert page["total"] == 3
+    assert connection.in_transaction
+    connection.rollback()
+    assert (
+        connection.execute("SELECT COUNT(*) FROM scans WHERE name = 'local edit'").fetchone()[0]
+        == 0
+    )
 
 
 @pytest.mark.parametrize(("timestamps", "order"), ORDER_CASES)
@@ -594,11 +801,7 @@ def test_repository_index_keeps_one_scan_cohort(
     query = workbench_api["native_indexes"].list_repositories
     with source:
         source.execute("DELETE FROM scans WHERE id = ?", (SCAN_IDS[1],))
-    database = tmp_path / "history.sqlite"
-    with closing(sqlite3.connect(database)) as reader, closing(sqlite3.connect(database)) as writer:
-        source.backup(reader)
-        reader.row_factory = sqlite3.Row
-        reader.execute("PRAGMA journal_mode=WAL")
+    with wal_history(source, tmp_path) as (reader, writer):
         before = query(reader)
         if in_transaction:
             reader.execute("BEGIN")
@@ -643,6 +846,24 @@ def test_repository_index_keeps_one_scan_cohort(
         assert (first["scanCount"], first["openFindingsCount"]) == (1, 1)
 
 
+def test_repository_summary_skips_projection_of_older_scans(
+    workbench_api, indexed_collections, monkeypatch
+):
+    connection, targets = indexed_collections
+    connection.execute("UPDATE scans SET target_id = ?", (stable_target_id(targets[0]),))
+    indexes = workbench_api["native_indexes"]
+    summarize = Mock(wraps=indexes.scan_history.scan_summary)
+    monkeypatch.setattr(indexes.scan_history, "scan_summary", summarize)
+
+    (repository,) = indexes.list_repositories(connection, query_args(status="scanned"))[
+        "repositories"
+    ]
+
+    assert repository["scanCount"] == 3
+    assert repository["latestScan"]["scanId"] == SCAN_IDS[2]
+    summarize.assert_called_once()
+
+
 def test_repository_latest_keeps_sqlite_millisecond_ties(workbench_api, indexed_collections):
     connection, targets = indexed_collections
     target_id = stable_target_id(targets[0])
@@ -680,6 +901,66 @@ def test_repository_summary_excludes_scans_without_progress(workbench_api, index
     assert unscanned["latestScan"] is None
 
 
+def test_exact_scan_lookup_accepts_uppercase_uuid(workbench_api, indexed_collections):
+    db, targets = indexed_collections
+    scan_id = "a0000000-0000-4000-8000-00000000abcd"
+    add_scan(db, scan_id, targets[0], target_id=stable_target_id(targets[0]))
+    db.execute("INSERT INTO scan_progress (scan_id,updated_at) VALUES (?,?)", (scan_id, NOW))
+    read = workbench_api["scan_history"].list_scans
+    result = read(db, query_args(scan_id=scan_id.upper()))
+    assert [row["scanId"] for row in result["scans"]] == [scan_id]
+    assert read(db, query_args(scan_id=scan_id[:8]))["total"] == 0
+
+
+def test_repository_activity_uses_all_scans_without_replacing_latest_scan(
+    workbench_api, indexed_collections
+):
+    db, targets = indexed_collections
+    target = stable_target_id(targets[0])
+    db.execute(
+        "UPDATE scans SET target_id = ?, status = 'running', started_at = ? WHERE id = ?",
+        (target, "2030-01-01T01:00:00Z", SCAN_IDS[1]),
+    )
+    db.execute(
+        "UPDATE scan_progress SET updated_at = '2030-01-01T03:00:00Z' WHERE scan_id = ?",
+        (SCAN_IDS[0],),
+    )
+    db.execute("UPDATE scans SET updated_at = '2030-01-01T02:00:00Z' WHERE id = ?", (SCAN_IDS[2],))
+    read = workbench_api["native_indexes"].list_repositories
+    for sort, offset in (("updated_desc", 0), ("updated_asc", 1)):
+        page = read(db, query_args(sort=sort, status="scanned", limit=1, offset=offset))
+        (repository,) = page["repositories"]
+        assert repository["targetId"] == target
+        assert repository["latestScan"]["scanId"] == SCAN_IDS[1]
+
+
+def test_running_repository_scan_uses_full_timestamp_precision(workbench_api, indexed_collections):
+    db, targets = indexed_collections
+    target = stable_target_id(targets[0])
+    for scan_id, fraction in zip(SCAN_IDS[:2], ("123200", "123100")):
+        db.execute(
+            "UPDATE scans SET target_id = ?, status = 'running', started_at = ? WHERE id = ?",
+            (target, f"2026-10-08T01:00:00.{fraction}Z", scan_id),
+        )
+    read = workbench_api["native_indexes"].list_repositories
+    (row,) = read(db, query_args(sort="updated_desc", target_id=target))["repositories"]
+    assert row["latestScan"]["scanId"] == SCAN_IDS[0]
+
+
+def test_repository_duplicate_name_includes_unscanned_targets(workbench_api, indexed_collections):
+    db, targets = indexed_collections
+    db.execute("DELETE FROM scan_progress WHERE scan_id = ?", (SCAN_IDS[1],))
+    db.execute(
+        "UPDATE security_targets SET current_path = ? WHERE id = ?",
+        (str(targets[1] / targets[0].name), stable_target_id(targets[1])),
+    )
+    read = workbench_api["native_indexes"].list_repositories
+    for target in targets:
+        args = query_args(sort="name_asc", target_id=stable_target_id(target))
+        (row,) = read(db, args)["repositories"]
+        assert row["duplicateName"] is (target != targets[2])
+
+
 def test_sorted_index_pages_and_exact_scan_lookup(workbench_api, indexed_collections):
     db, targets = indexed_collections
     scans = workbench_api["scan_history"].list_scans
@@ -699,11 +980,7 @@ def test_finding_page_and_total_share_triage_snapshot(
     workbench_api, indexed_collections, tmp_path, monkeypatch
 ):
     source, _ = indexed_collections
-    path = tmp_path / "history.sqlite3"
-    with closing(sqlite3.connect(path)) as reader, closing(sqlite3.connect(path)) as writer:
-        source.backup(reader)
-        reader.row_factory = sqlite3.Row
-        reader.execute("PRAGMA journal_mode = WAL")
+    with wal_history(source, tmp_path) as (reader, writer):
         with writer:
             writer.execute(
                 "INSERT INTO finding_triage (occurrence_id,status,close_reason,updated_at) "
@@ -801,3 +1078,26 @@ def test_repository_pages_sort_by_activity_instant(
             for i in range(3)
         ]
         assert [page["repositories"][0]["targetId"] for page in pages] == expected
+
+
+def test_repository_history_stops_reading_rows_at_invalid_summary(
+    workbench_api, indexed_collections
+):
+    connection, _ = indexed_collections
+    connection.execute("UPDATE scans SET cost_json = '{'")
+    factory = connection.row_factory
+    rows = []
+
+    def track_rows(cursor, values):
+        row = factory(cursor, values)
+        if "repository_id" in row.keys():
+            rows.append(row["id"])
+        return row
+
+    connection.row_factory = track_rows
+    try:
+        with pytest.raises(ValueError, match="Expecting property name"):
+            workbench_api["native_indexes"].list_repositories(connection)
+    finally:
+        connection.row_factory = factory
+    assert len(rows) == 1
