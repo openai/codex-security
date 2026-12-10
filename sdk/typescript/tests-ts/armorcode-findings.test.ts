@@ -108,6 +108,35 @@ test("the API envelope binds generic findings to the same checkout as native SAS
   );
 });
 
+test("checks all repository fields on one ArmorCode finding before binding the checkout", async () => {
+  await using fixture = await checkout();
+  const row = {
+    id: 1,
+    title: "Unchecked index",
+    sourceRepositoryUrl: repositoryUrl,
+    repositoryUrl: repositoryUrl + ".git",
+    repository: { url: repositoryUrl + "/" },
+  };
+  await fixture.writeJson([row]);
+  const { preview } = await fixture.prepare();
+  expect(preview.findings[0]?.evidence.source_data).toEqual(row);
+  for (const conflict of [
+    { repositoryUrl: other },
+    { repository: other },
+    { repository: { url: other } },
+  ]) {
+    const changed = { ...row, ...conflict };
+    await fixture.writeJson([changed]);
+    await expect(fixture.prepare()).rejects.toThrow(
+      /single source repository/iu,
+    );
+    preview.findings[0]!.evidence.source_data = changed;
+    await expect(fixture.prepareNormalized(preview)).rejects.toThrow(
+      /single source repository/iu,
+    );
+  }
+});
+
 test("a blank scanner URL allows an optional ArmorCode link", () => {
   const findingUrl = "https://armorcode.example/1";
   const { findings, excluded } = normalizeArmorCodeFindings([
