@@ -10,12 +10,11 @@ const binding = z.object({
 
 function resolveScanId(database: DatabaseSync, requested: string) {
   // Match the workbench's full UUID spellings before looking for a prefix.
-  const compact = requested
-    .replaceAll("urn:", "")
-    .replaceAll("uuid:", "")
-    .replace(/^\{|\}$/g, "")
-    .replaceAll("-", "");
-  if (/^[0-9a-f]{32}$/i.test(compact))
+  const value = requested.replaceAll("urn:", "").replaceAll("uuid:", "");
+  const compact = /^[{}]*([0-9a-f-]+)[{}]*$/i
+    .exec(value)?.[1]
+    ?.replaceAll("-", "");
+  if (compact?.length === 32)
     return compact
       .toLowerCase()
       .replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, "$1-$2-$3-$4-$5");
@@ -33,12 +32,8 @@ function resolveScanId(database: DatabaseSync, requested: string) {
 }
 
 export function bindScanThread(database: DatabaseSync, payload: unknown) {
-  const {
-    scanId: requested,
-    threadId,
-    timeBudgetStartedAt,
-  } = binding.parse(payload);
-  const scanId = resolveScanId(database, requested);
+  const { scanId: id, threadId, timeBudgetStartedAt } = binding.parse(payload);
+  const scanId = resolveScanId(database, id);
   // JSON quoting preserves embedded NULs when reading SQLite text on Node 22.
   const row = database
     .prepare(
