@@ -320,6 +320,7 @@ export async function generateInventory(
     const requested = isAbsolute(expandHome(scope, home))
       ? inside(repo, absolute)
       : scope;
+    const requestedRoot = resolve(repo, requested);
     const result = await runRipgrep(
       [
         "--files",
@@ -368,6 +369,17 @@ export async function generateInventory(
     }
     for (const path of decodePosixBytes(bytes).split("\0").filter(Boolean)) {
       if (excluded(path, exclusions)) continue;
+      if (exclusions.length && requested !== ".") {
+        // Ripgrep preserves the requested spelling. Compare both the normalized
+        // name and the resolved scope without changing inventory output.
+        const file = resolve(repo, path);
+        if (excluded(relative(repo, file).split(sep).join("/"), exclusions))
+          continue;
+        if (requestedRoot !== absolute) {
+          const resolved = resolve(absolute, relative(requestedRoot, file));
+          if (excluded(inside(repo, resolved), exclusions)) continue;
+        }
+      }
       if (path.split("/").some((part) => sourceMetadata.has(part))) continue;
       if (/[\r\n]/u.test(path))
         throw new Error(
