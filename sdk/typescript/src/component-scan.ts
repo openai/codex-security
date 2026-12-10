@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { notify } from "./value.js";
+import { isNonEmptyString, notify } from "./value.js";
 import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join, relative, resolve, sep } from "node:path";
@@ -481,17 +481,21 @@ export async function resumeComponentMatching(
       "Expected findings.json from a component scan that skipped matching.",
     );
   const seen = new Set<string>();
-  for (const { finding, sources } of saved.findings) {
-    const source = sources[0];
+  for (const entry of saved.findings) {
+    const source = entry?.sources?.[0];
+    const occurrenceId = entry?.finding?.occurrenceId;
     if (
-      sources.length !== 1 ||
-      !source?.componentId ||
-      !finding.occurrenceId ||
-      source.occurrenceId !== finding.occurrenceId ||
-      seen.has(source.occurrenceId)
+      !Array.isArray(entry?.sources) ||
+      entry.sources.length !== 1 ||
+      !isNonEmptyString(source?.componentId) ||
+      !isNonEmptyString(source?.scanId) ||
+      !isNonEmptyString(source?.scanDir) ||
+      !isNonEmptyString(occurrenceId) ||
+      source?.occurrenceId !== occurrenceId ||
+      seen.has(occurrenceId)
     )
       throw new Error("Expected one distinct source per unmatched finding.");
-    seen.add(source.occurrenceId);
+    seen.add(occurrenceId);
   }
   const repository = await normalizeRepository(
     options.repository,
