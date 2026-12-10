@@ -1270,8 +1270,8 @@ describe("connected Linear publication", () => {
   });
 
   const entityId = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
-  test("a matching URL, key or UUID corroborates the other source’s human issue identifier", async () => {
-    const publication = preparedPublication(5);
+  test("a connector entity ID alone cannot verify the human issue key in the handoff", async () => {
+    const publication = preparedPublication(6);
     const issues = publication.issues;
     const record = (i: number) => handoffRecord(publication, issues[i]!);
     const event = (i: number, fields: object) =>
@@ -1290,6 +1290,7 @@ describe("connected Linear publication", () => {
           handoffRecord(publication, issues[4]!, {
             error: "Model failed to copy the result",
           }),
+          { ...record(5), id: "opaque-id" },
         ],
         [
           event(0, { url: url + "/title/" }),
@@ -1297,10 +1298,11 @@ describe("connected Linear publication", () => {
           issueEvent(issues[2]!),
           event(3, { nested_connector_response: "unknown" }),
           issueEvent(issues[4]!),
+          event(5, { id: "opaque-id" }),
         ],
       ),
     });
-    expect(result.warnings).toEqual([expect.stringContaining("SEC-4.")]);
+    expect(result.warnings).toEqual([expect.stringContaining("SEC-4, SEC-6.")]);
     expect(result.warnings?.join(" ")).not.toContain("SEC-1");
     expect(result.created.map((i) => i.issueIdentifier)).toEqual([
       "SEC-1",
@@ -1308,6 +1310,7 @@ describe("connected Linear publication", () => {
       "SEC-3",
       "SEC-4",
       "SEC-5",
+      "SEC-6",
     ]);
   });
 

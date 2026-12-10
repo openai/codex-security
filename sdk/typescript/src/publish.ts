@@ -1157,9 +1157,12 @@ function reconcilePublicationEvidence(
     { kind: PublicationClaim["kind"]; owner: string | undefined }
   >();
   const collidingOwners = new Set<string>();
+  const connectorKeys = new Set<string>();
   for (const item of evidence) {
     for (const claim of item.resolution.claims) {
       for (const alias of publicationClaimAliases(claim)) {
+        if (item.source === "event" && alias.kind === "identifier")
+          connectorKeys.add(alias.value);
         const reservation = claimLedger.get(alias.value);
         const owner = item.ownerFindingId;
         if (reservation === undefined) {
@@ -1210,7 +1213,7 @@ function reconcilePublicationEvidence(
       failed.push({ findingId, error: outcome });
       indeterminate ||= events.length > 1 || items.some(mayHaveCreatedIssue);
     } else {
-      if (!events[0]?.resolution.claims.length)
+      if (!connectorKeys.has(outcome.issueIdentifier))
         handoffKeys?.add(outcome.issueIdentifier);
       created.push({
         findingId,
