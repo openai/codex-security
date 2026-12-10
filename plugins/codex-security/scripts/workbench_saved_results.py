@@ -1345,12 +1345,12 @@ def record_stopped_scan_usage(
     try:
         scan = db.require_scan(connection, scan_id)
         fields = db.scan_usage.merge_scan_usage_fields(
-            db.scan_usage.stored_scan_cost_fields(scan["cost_json"]),
+            db.scan_usage.stored_scan_cost_fields(scan["cost_json"], for_merge=True),
             db.scan_usage.stored_scan_cost_fields(cost_json),
             {"usage": db.scan_usage.collect_scan_usage_safely(connection, scan)},
         )
         if fields:
-            encoded = db.parse_scan_cost(json.dumps(fields))
+            encoded = db.parse_scan_cost(json.dumps(fields), stored=True)
             with connection:
                 connection.execute(
                     "UPDATE scans SET cost_json = ? WHERE id = ? AND status = 'failed'",

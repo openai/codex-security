@@ -1144,7 +1144,7 @@ def finalize_scan_usage(connection: sqlite3.Connection, args: argparse.Namespace
     scan_id = require_uuid(args.scan_id, "scan-id")
     with scan_completion_lock(scan_id):
         scan = require_scan(connection, scan_id)
-        stored = json.loads(scan["cost_json"]) if scan["cost_json"] is not None else {}
+        stored = scan_usage.stored_scan_cost_fields(scan["cost_json"], for_merge=True)
         usage = stored.get("usage", {})
         completion = usage.get("completion")
         if scan["status"] != "complete" or not completion:
@@ -1173,7 +1173,7 @@ def finalize_scan_usage(connection: sqlite3.Connection, args: argparse.Namespace
                 usage["completion"] = {**completion, "finalized": True}
             fields = scan_usage.merge_scan_usage_fields(stored, {"usage": usage})
             fields["usage"]["completion"] = usage["completion"]
-            cost_json = parse_scan_cost(json.dumps(fields))
+            cost_json = parse_scan_cost(json.dumps(fields), stored=True)
             with connection:
                 connection.execute(
                     "UPDATE scans SET cost_json = ? WHERE id = ?", (cost_json, scan_id)
@@ -1456,7 +1456,7 @@ def complete_scan_locked(
         measured_usage["warnings"] = sorted(
             {*measured_usage.get("warnings", []), "turn_in_progress"}
         )
-    cost_json = parse_scan_cost(json.dumps(cost_fields))
+    cost_json = parse_scan_cost(json.dumps(cost_fields), stored=True)
     connection.execute("BEGIN IMMEDIATE")
     with connection:
         timestamp = manifest["scan"]["completedAt"]

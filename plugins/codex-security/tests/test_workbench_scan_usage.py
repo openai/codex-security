@@ -1826,7 +1826,11 @@ def test_retry_keeps_newer_rollout_even_with_a_delayed_runtime_receipt(scan):
     assert retry["cost"] == corrected
 
 
-def test_replayed_receipt_keeps_newer_price_for_identical_counts(scan):
+@pytest.mark.parametrize("native", [False, True])
+def test_replayed_receipt_keeps_newer_price_for_identical_counts(scan, native):
+    if native:
+        scan.write_parent_rollout([_token_event(scan.started_at, 40, 5)])
+
     def receipt(second, price):
         usage = {
             "coverage": "complete",
@@ -1840,7 +1844,14 @@ def test_replayed_receipt_keeps_newer_price_for_identical_counts(scan):
 
     original = receipt(1, 0.01)
     scan.fail("--cost-json", original)
-    scan.fail("--cost-json", receipt(2, 0.009))
+    corrected = scan.fail("--cost-json", receipt(2, 0.009))["scan"]
+    assert corrected["cost"]["estimatedUsd"] == 0.009
+    assert "costObservedAt" not in corrected
+    if native:
+        # A newer observation of the same rollout must not age the price correction.
+        assert datetime.fromisoformat(corrected["usage"]["observedAt"]) > START + timedelta(
+            seconds=2
+        )
     assert scan.fail("--cost-json", original)["scan"]["cost"]["estimatedUsd"] == 0.009
 
 

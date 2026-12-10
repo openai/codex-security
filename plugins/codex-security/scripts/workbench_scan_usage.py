@@ -53,7 +53,7 @@ class RolloutUsage:
     rate_limits: dict[str, dict[str, Any]]
 
 
-def stored_scan_cost_fields(value: str | None) -> dict[str, Any]:
+def stored_scan_cost_fields(value: str | None, *, for_merge: bool = False) -> dict[str, Any]:
     """Project measured usage without changing the existing legacy cost contract."""
 
     if value is None:
@@ -63,10 +63,13 @@ def stored_scan_cost_fields(value: str | None) -> dict[str, Any]:
         return {}
     if "usage" not in stored:
         return {"cost": stored}
-    return {
-        "usage": stored["usage"],
-        **({"cost": stored["cost"]} if isinstance(stored.get("cost"), dict) else {}),
-    }
+    fields = {"usage": stored["usage"]}
+    if isinstance(stored.get("cost"), dict):
+        fields["cost"] = stored["cost"]
+        if for_merge:
+            # Older records lack a price timestamp. Their usage can be newer than the price.
+            fields["costObservedAt"] = stored.get("costObservedAt")
+    return fields
 
 
 def reconcile_completed_scan_cost(
@@ -76,7 +79,7 @@ def reconcile_completed_scan_cost(
 ) -> None:
     """Persist authoritative SDK cost without discarding measured worker usage."""
 
-    stored = stored_scan_cost_fields(scan["cost_json"])
+    stored = stored_scan_cost_fields(scan["cost_json"], for_merge=True)
     completion = stored.get("usage", {}).get("completion")
     native = collect_scan_usage_safely(
         connection,
@@ -126,8 +129,11 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     for observation in observations:
         usage = observation.get("usage")
         if isinstance(observation.get("cost"), dict):
-            observed = _timestamp(usage.get("observedAt")) if isinstance(usage, dict) else None
-            estimates.append((observation["cost"], observed))
+            # Only a fresh receipt derives the price time from its own usage.
+            observed = usage.get("observedAt") if isinstance(usage, dict) else None
+            estimates.append(
+                (observation["cost"], _timestamp(observation.get("costObservedAt", observed)))
+            )
         if not isinstance(usage, dict):
             continue
         for snapshot in usage.get("accountRateLimits", []):
@@ -160,6 +166,8 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
         cost, cost_time = estimate, observed
     if cost is not None:
         merged["cost"] = cost
+        if cost_time is not None:
+            merged["costObservedAt"] = cost_time.isoformat()
     if usage is not None and latest_coverage is not None and latest_coverage is not usage:
         usage = {**usage}
         for field in (
@@ -285,12 +293,12 @@ def _best_usage(readings: list[dict[str, Any]]) -> dict[str, Any]:
     # Eliminate stale events before comparing observation times. Runtime
     # readings without event timestamps still compete by observation time.
     updates = [_timestamp(item.get("tokensUpdatedAt")) for item in tied]
-    latest = max((update for update in updates if update is not None), default=None)
-    tied = [
-        item
-        for item, update in zip(tied, updates, strict=True)
-        if update is None or update == latest
-    ]
+    known = [update for update in updates if update is not None]
+    if known:
+        latest = max(known)
+        # Untimed readings stay tied with the latest event for the observation-time comparison.
+        updates = [update or latest for update in updates]
+        tied = [item for item, update in zip(tied, updates, strict=True) if update == latest]
     return max(tied, key=_usage_quality)
 
 
