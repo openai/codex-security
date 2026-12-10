@@ -101,6 +101,30 @@ test("two processes replacing the same claim revision leave one winner and prese
   }
 });
 
+test("earlier investigation files keep their original source notes intact", async () => {
+  await using directory = await scopedTemporaryDirectory("prior-state-");
+  const file = join(directory.path, "attempt.sqlite");
+  const store = new DependencyAttemptStore(file);
+  store.set("source-note", "sample", {
+    investigator_assertion: {
+      question: "Which parser?",
+      scope: "api",
+      claim: "decode",
+    },
+  });
+  store.close();
+  const db = new Database(file);
+  db.exec("PRAGMA user_version = 1");
+  db.close();
+  const before = await readFile(file);
+  for (const create of [false, true]) {
+    expect(() => new DependencyAttemptStore(file, { create })).toThrow(
+      /original CLI.*new --state/,
+    );
+    expect(await readFile(file)).toEqual(before);
+  }
+});
+
 test("opening an unrelated SQLite database leaves it intact", async () => {
   await using directory = await scopedTemporaryDirectory("unrelated-state-");
   const file = join(directory.path, "existing.sqlite");
