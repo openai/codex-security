@@ -159,7 +159,7 @@ export function tenzaiSourceRepository(
     const finding = record(data?.["finding"], "Tenzai retained finding");
     if (
       data?.["format"] !== tenzaiReportFormat ||
-      findingId(finding) !== source_finding_id ||
+      findingId(finding) !== source_finding_id.toLowerCase() ||
       finding["testId"] !== input.report!["testId"] ||
       (finding["appId"] != null && finding["appId"] !== input.report!["appId"])
     )
@@ -168,6 +168,12 @@ export function tenzaiSourceRepository(
       );
     return finding;
   });
+  // Older previews used the original UUID spelling as their storage key.
+  const ids = input.findings.map((row) => row.source_finding_id.toLowerCase());
+  if (new Set(ids).size !== rows.length)
+    throw new CodexSecurityError(
+      "Duplicate source finding ID in Tenzai import.",
+    );
   testScope(rows);
   return { url };
 }
