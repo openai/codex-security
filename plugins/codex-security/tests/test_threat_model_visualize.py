@@ -305,13 +305,16 @@ def alternatives(scenario, path):
 
 
 def test_control_ids_are_unique_nonempty_strings(model, scenario, control):
+    scenario["controls"] = [None]
+    reject(model, "controls must be a list of objects")
+    scenario["controls"] = [control]
     for invalid in (None, "", 7, []):
         control["id"] = invalid
-        reject(model, "control IDs must be unique nonempty strings")
+        reject(model, "controls: nonempty string IDs")
     control["id"] = "7"
     validate(model)
     scenario["controls"].append(control.copy())
-    reject(model, "control IDs must be unique nonempty strings")
+    reject(model, "controls: duplicate IDs")
 
 
 def test_control_must_apply_to_at_least_one_route(model, alternatives, control):
