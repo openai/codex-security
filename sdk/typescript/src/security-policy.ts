@@ -1,4 +1,5 @@
 import { workbenchArgs } from "./workbench-arguments.js";
+import { isUtf8 } from "node:buffer";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { sha256Text as digest } from "./contract.js";
@@ -480,7 +481,14 @@ async function securityPolicyPaths(
     signal?.throwIfAborted();
     const directory = directories.pop()!;
     if (isGitData(directory)) continue;
-    const entries = await readdir(directory, { withFileTypes: true });
+    // Bun drops Dirent metadata with buffer encoding. Latin-1 preserves the
+    // original POSIX bytes until we have checked the names used for descent.
+    const entries = process.versions["bun"]
+      ? await readdir(directory, {
+          withFileTypes: true,
+          encoding: process.platform === "win32" ? "utf8" : "latin1",
+        })
+      : await readdir(directory, { withFileTypes: true, encoding: "buffer" });
     // Ignored trees can still point to Git storage outside the tree. Walk
     // their directories, but use the listing to avoid probing absent files.
     // Fall back to filesystem lookup for DOS aliases and Unicode folding.
@@ -488,11 +496,12 @@ async function securityPolicyPaths(
     let mayHaveGitMetadata = false;
     let mayHavePolicy = false;
     for (const entry of entries) {
-      const name = entry.name.toLowerCase();
+      const original = entry.name.toString();
+      const name = original.toLowerCase();
       hasGitEntry ||= name === ".git";
       if (entry.isDirectory()) continue;
       const mayBeAlias =
-        process.platform === "win32" || /[^\x00-\x7f]/u.test(entry.name);
+        process.platform === "win32" || /[^\x00-\x7f]/u.test(original);
       mayHaveGitMetadata ||= mayBeAlias || name === "head" || name === "config";
       mayHavePolicy ||= mayBeAlias || name === "security.md";
     }
@@ -509,7 +518,7 @@ async function securityPolicyPaths(
         entries.every(
           (entry) =>
             entry.isFile() &&
-            !/^(?:\.git|HEAD|SECURITY\.md)$/iu.test(entry.name),
+            !/^(?:\.git|HEAD|SECURITY\.md)$/iu.test(entry.name.toString()),
         )
       )
         continue;
@@ -544,18 +553,28 @@ async function securityPolicyPaths(
       policies.push(path);
     // Match the plugin inventory: do not follow directory links or Git data.
     for (const entry of entries) {
-      if (!entry.isDirectory() || entry.name === ".git") continue;
-      if (entry.name.toLowerCase() === ".git") {
+      if (!entry.isDirectory()) continue;
+      const bytes =
+        typeof entry.name === "string" && process.platform !== "win32"
+          ? Buffer.from(entry.name, "latin1")
+          : entry.name;
+      if (typeof bytes !== "string" && !isUtf8(bytes))
+        throw new InvalidTargetError(
+          `Security-policy discovery requires valid UTF-8 directory names under ${directory}.`,
+        );
+      const name = bytes.toString();
+      if (name === ".git") continue;
+      if (name.toLowerCase() === ".git") {
         const metadata = await realpath(join(directory, ".git")).catch(
           nullIfMissingFile,
         );
         if (
           metadata !== null &&
-          relative(metadata, join(directory, entry.name)) === ""
+          relative(metadata, join(directory, name)) === ""
         )
           continue;
       }
-      directories.push(join(directory, entry.name));
+      directories.push(join(directory, name));
     }
   }
   for (const path of await gitObjectDirectories([...gitDirectories], signal))

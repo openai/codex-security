@@ -491,6 +491,24 @@ test.skipIf(process.platform !== "linux")(
   },
 );
 
+test.skipIf(process.platform !== "linux")(
+  "reports a non-UTF-8 directory name during policy discovery",
+  async () => {
+    const f = await fixture();
+    init(f.repository);
+    const raw = Buffer.concat([
+      Buffer.from(join(f.repository, "dependency-")),
+      Buffer.from([0xff]),
+    ]);
+    await mkdir(raw);
+    try {
+      await expect(inspect(f.repository)).rejects.toThrow("valid UTF-8");
+    } finally {
+      await rm(raw, { recursive: true });
+    }
+  },
+);
+
 test("leaves Git-ignored dependencies out of the policy inventory", async () => {
   const f = await fixture();
   policyGit(f.repository, "init", "--quiet");
