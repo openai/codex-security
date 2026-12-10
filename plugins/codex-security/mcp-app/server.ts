@@ -1752,11 +1752,14 @@ export function createCodexSecurityServer(): McpServer {
         claimToken: handoffClaimToken,
       });
       const scan = asRecord(failed.scan);
-      if (asRecord(scan?.progress)?.status === "failed")
+      const status = asRecord(scan?.progress)?.status;
+      if (status === "failed")
         deepScanCoordinators.get(scanId)?.failExternallyPersisted(message);
       return scanActionResult(
         modelScanContext(failed),
-        "Recorded the Codex Security scan failure.",
+        status === "canceled"
+          ? "The Codex Security scan was already canceled."
+          : "Recorded the Codex Security scan failure.",
         scan?.scanId,
       );
     },
