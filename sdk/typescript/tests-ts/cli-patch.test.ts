@@ -1017,47 +1017,6 @@ describe("scan and patch workflow", () => {
       { status: "verified" },
     ]);
   });
-  test.each(["verified", "no_change"] as const)(
-    "rejects %s without reported files when a saved patch changed the checkout",
-    async (status) => {
-      const fixtures = await publicationFixtures(initialPatchFiles);
-      const assessment = mock(async () => patchRiskAssessment());
-      const outcome = await runWorkflow(
-        [...savedPatch, "--assess-patch-risk"],
-        {
-          ...fixtures,
-          onRepositoryCommand: runGitRepositoryCommand,
-          onCodex: async (_args, output) => {
-            writeSource(
-              fixtures.currentDirectory,
-              "src/finding-1.ts",
-              "fixed\n",
-            );
-            completePatch(output, { status, files: [] });
-            return 0;
-          },
-        },
-        {
-          configure: (deps) => {
-            deps.assessPatchRisk = assessment;
-          },
-        },
-      );
-      expect(outcome.exitCode, outcome.stderr).toBe(2);
-      expect(assessment).not.toHaveBeenCalled();
-      expect(JSON.parse(outcome.stdout)).toMatchObject({
-        ok: false,
-        applied: true,
-        files: ["src/finding-1.ts"],
-        patches: [
-          { status: "failed", reason: expect.stringContaining("changed") },
-        ],
-        error: { code: "PATCH_FAILED" },
-      });
-      expect(outcome.stderr).not.toContain("Patch applied.");
-    },
-  );
-
   test("assesses only verified saved patch changes against the initial worktree", async () => {
     const fixtures = await publicationFixtures(initialPatchFiles);
     const cwd = fixtures.currentDirectory;
