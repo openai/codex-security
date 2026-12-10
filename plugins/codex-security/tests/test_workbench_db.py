@@ -1795,28 +1795,18 @@ def commit_source_fixture(target: Path, source: bytes) -> str:
         ),
         ("first\r\r\n", "1  first\n2  ", 2),
         ("\r\n", "1  ", 1),
+        ("\ufeffone\r\n二😀".encode("utf-16-le"), "1  one\n2  二😀", 2),
+        ("\ufeffone\r\n二😀".encode("utf-16-be"), "1  one\n2  二😀", 2),
         pytest.param("é" * 8_000 + "\nnearby\ncited", "2  nearby\n3  cited", 3, id="large-context"),
     ],
 )
 def test_source_excerpt_at_last_source_line(tmp_path, workbench_api, source, expected, last):
     target = tmp_path / "target"
-    revision = commit_source_fixture(target, source.encode())
+    revision = commit_source_fixture(target, source.encode() if isinstance(source, str) else source)
     scan = {"target_revision": revision, "target_snapshot_digest": None, "diff_target_kind": None}
     excerpt = partial(workbench_api["finding_source_excerpt"], scan, target, scopes=["."])
     assert excerpt([{"path": "README.md", "startLine": last}]) == expected
     assert excerpt([{"path": "README.md", "startLine": last + 1}]) is None
-
-
-@pytest.mark.parametrize("encoding", ["utf-16-le", "utf-16-be"])
-def test_source_excerpt_decodes_bom_marked_utf16(tmp_path, workbench_api, encoding):
-    target = tmp_path / "target"
-    revision = commit_source_fixture(target, "\ufeffone\r\n二😀".encode(encoding))
-    scan = {"target_revision": revision, "target_snapshot_digest": None, "diff_target_kind": None}
-    location = {"path": "README.md", "startLine": 2}
-    assert (
-        workbench_api["finding_source_excerpt"](scan, target, [location], ["."])
-        == "1  one\n2  二😀"
-    )
 
 
 def test_workbench_preserves_dirty_git_scan_after_worktree_changes(tmp_path: Path) -> None:
