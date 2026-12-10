@@ -55121,6 +55121,7 @@ async function analyzeResults(options) {
   if (Number.isFinite(estimate) && estimate >= 0) result.estimatedCost = estimate;
   if (Number.isFinite(range2?.min) && range2.min >= 0 && (range2.max === null || Number.isFinite(range2.max) && range2.max >= range2.min))
     result.estimatedCostRange = range2;
+  result.reportIdentity = { id: value.manifest.scan.id, target };
   result.paths = {
     resultsDirectory: options.resultsDirectory,
     manifestPath: (0, import_node_path5.join)(options.resultsDirectory, "scan-manifest.json"),
@@ -98141,8 +98142,10 @@ var client = new DefaultArtifactClient();
 // src/artifacts.ts
 var import_promises9 = require("node:fs/promises");
 var import_node_path6 = require("node:path");
+var import_node_util4 = require("node:util");
 async function collectReports(result) {
   const reports = /* @__PURE__ */ new Map();
+  const expected = result.reportIdentity;
   for (const [name, path6] of [
     ["scan-manifest.json", result.paths.manifestPath],
     ["findings.json", result.paths.jsonPath],
@@ -98158,8 +98161,10 @@ async function collectReports(result) {
       } catch (error2) {
         throw new Error(`Invalid required report: ${name}. ${error2 instanceof Error ? error2.message : String(error2)}`);
       }
-      const valid = name === "findings.json" ? Array.isArray(document2?.findings) : name === "scan-manifest.json" ? !!document2?.scan?.target : document2?.documentType === "codex-security.coverage";
-      if (!valid) throw new Error(`Invalid required report: ${name}.`);
+      const scanId = name === "scan-manifest.json" ? document2?.scan?.id : document2?.scanId;
+      const valid = name === "findings.json" ? Array.isArray(document2?.findings) : name === "scan-manifest.json" ? (0, import_node_util4.isDeepStrictEqual)(document2?.scan?.target, expected?.target) : document2?.documentType === "codex-security.coverage";
+      if (!valid || !expected || scanId !== expected.id)
+        throw new Error(`Required report is invalid or belongs to a different scan: ${name}.`);
     }
     reports.set(name, data);
   }

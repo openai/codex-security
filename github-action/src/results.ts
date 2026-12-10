@@ -32,6 +32,7 @@ export interface ResultPaths {
   sarifPath: string;
 }
 export interface ScanResults {
+  reportIdentity?: {id: string; target: unknown};
   scanStatus: ScanStatus;
   policyStatus: PolicyStatus;
   reportStatus: ReportStatus;
@@ -185,6 +186,7 @@ export async function analyzeResults(options: ResultOptions): Promise<ScanResult
   if (Number.isFinite(range?.min) && range.min >= 0 &&
       (range.max === null || (Number.isFinite(range.max) && range.max >= range.min)))
     result.estimatedCostRange = range;
+  result.reportIdentity = {id: value.manifest.scan.id, target};
   result.paths = {resultsDirectory: options.resultsDirectory, manifestPath: join(options.resultsDirectory, 'scan-manifest.json'),
     jsonPath: join(options.resultsDirectory, 'findings.json'), coveragePath: value.coverage ? join(options.resultsDirectory, 'coverage.json') : '', sarifPath: ''};
   const warnings: string[] = value.warnings ?? [];

@@ -251,15 +251,17 @@ test('scheduled complete report-only scan succeeds', async (t) => {
 
 for (const [max, expected] of [
   [0.125001, '$0.1250'],
+  [undefined, '$0.1250'],
   [0.25, '$0.1250–$0.2500'],
   [null, '$0.1250 (upper estimate unavailable)'],
 ] as const) {
-  test(`scan log and summary agree on estimated cost: ${expected}`, async (t) => {
+  test(`scan log and summary agree on estimated cost with max ${max}`, async (t) => {
     const app = await harness(t);
     app.configure({scanResult: value => {
       value.cost.estimatedUsdRange = {min: 0.125, max};
     }});
     const result = await app.run();
+    assert.equal(result.exitCode, 0);
     assert.ok(result.summary.includes(`**Estimated cost:** ${expected}`));
     assert.ok(result.logs.includes(`Estimated cost: ${expected}.`));
     assert.equal(result.outputs['estimated-cost'], '0.125');
@@ -477,15 +479,6 @@ for (const kind of ['git_revision', 'git_diff']) {
     assert.equal(result.outputs['sarif-upload-ready'], 'false');
   });
 }
-
-test('an incomplete cost range keeps the baseline estimate available', async t => {
-  const app = await harness(t);
-  app.configure({scanResult: value => { value.cost.estimatedUsdRange = {min: 0.125}; }});
-  const result = await app.run();
-  assert.equal(result.exitCode, 0);
-  assert.equal(result.outputs['estimated-cost'], '0.125');
-  assert.match(result.summary, /0\.1250/);
-});
 
 test('wrong checkout fails before setup or scanner execution', async (t) => {
   const app = await harness(t); process.env.GITHUB_SHA = '0'.repeat(40); const result = await app.run();

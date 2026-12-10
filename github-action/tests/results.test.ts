@@ -88,9 +88,13 @@ test('a diff report must match the requested head even if its revision matches',
 });
 
 test('required reports must contain readable JSON even with valid stdout', async t => {
-  const {root, analyze} = await fixture(t);
+  const {root, value, analyze} = await fixture(t);
+  const {scan} = value.manifest;
   for (const [name, contents] of [
     ['findings.json', '{"findings":['],
+    ['findings.json', JSON.stringify({...value.findings, scanId: 'different'})],
+    ['coverage.json', JSON.stringify({...value.coverage, scanId: 'different'})],
+    ['scan-manifest.json', JSON.stringify({scan: {...scan, target: {...scan.target, revision: 'different'}}})],
     ['coverage.json', Buffer.from([123,34,255,34,58,49,125])],
     ['scan-manifest.json', '{}'],
   ] as const) {
