@@ -81,8 +81,11 @@ printenv OPENAI_API_KEY | cs login --with-api-key
 
 SDK calls accept `auth: "auto" | "chatgpt" | "api-key"`. The default, `"auto"`,
 prefers `OPENAI_API_KEY`, then `CODEX_API_KEY`, then stored credentials.
-Use `"chatgpt"` to ignore environment API keys. The CLI uses the same `--auth`
-values and prompts in an interactive terminal when both credential types are available.
+With the OpenAI provider, use `"chatgpt"` to ignore environment API keys.
+The `openrouter` and `fireworks` presets use their provider key even with
+`auth: "chatgpt"`, including when you override their endpoint or `env_key`.
+The CLI uses the same `--auth` values and prompts in an interactive terminal
+when both OpenAI credential types are available.
 
 Some cybersecurity requests and protected findings require
 [Trusted Access for Cyber](https://chatgpt.com/cyber) approval. See the
@@ -248,7 +251,7 @@ for (const finding of result.findings.findings) {
 
 `validate()` returns the assessment; it does not save supplemental report files.
 The CLI and plugin completion workflows save those files automatically. See
-[validation providers](../../../docs/validation-providers.md) for selection,
+[validation providers](https://github.com/openai/codex-security/blob/main/docs/validation-providers.md) for selection,
 outputs, and requirements. Omit the provider to keep source-only validation.
 
 Public types are `ValidationProviderSettings`, `ValidationProvider`,
@@ -370,7 +373,7 @@ It does not verify credentials, model access, Python, or the plugin. The CLI
 equivalent is `scan --dry-run`.
 Neither preflight starts a Deep Scan worker or executes a command under its
 generated permissions, so neither qualifies the worker sandbox. See [Deep Scan
-sandbox qualification](../../../docs/project-configuration.md#deep-scan-sandbox-qualification)
+sandbox qualification](https://github.com/openai/codex-security/blob/main/docs/project-configuration.md#deep-scan-sandbox-qualification)
 for the boundary and the limits of what these checks establish.
 
 ### Set investigation time
@@ -510,8 +513,12 @@ completes, fails, or is canceled.
 Costs estimate API-equivalent model usage, not your bill or ChatGPT subscription
 allowance. Use `cost.estimatedUsdRange` for reporting. `maxCostUsd` uses the
 short-context estimate; in-flight requests can exceed it. Post-scan prompts run
-outside that limit. With a cost limit, completing the scan requires verifiable
-usage for the scan and its workers. Matching earlier findings can also make model calls.
+outside that limit. Verifying that the scan stayed within the limit requires
+complete usage for the scan and its workers. After successful Deep discovery,
+an observed subtotal above the limit can still yield a completed report.
+If usage is partial, `cost` and `turnResult.usage` are null. Use `onMeasurement`
+for the subtotal and `onWarning` for the cost stop.
+Matching earlier findings can also make model calls.
 See [progress and cost](cli.md#progress-and-cost) for accounting and budget callbacks.
 
 ### Validate an existing finding
@@ -973,6 +980,10 @@ that produced it. For a local SDK installation, run
 `npx @openai/codex-security info --json` in that project. Include `cliVersion`,
 `sdkVersion`, `bundledPluginVersion`, `codexVersion` and `codexSdkVersion`. If
 you supplied a separate plugin or Codex executable, include its version too.
+
+Different SDK releases can bundle different plugin files under the same
+`bundledPluginVersion`. Keep the CLI or SDK version with the plugin version
+when identifying a build. For a source checkout, also record `git rev-parse HEAD`.
 
 For package provenance, compare the registry's `gitHead` and `dist.integrity`
 with the release tag and tarball. If a package omits `gitHead`, use the commit

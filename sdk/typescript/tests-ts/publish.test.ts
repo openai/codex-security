@@ -208,12 +208,14 @@ test("preserves unreadable handoff diagnostics when every connector outcome fail
     },
   });
   await expect(publishScanInternal("scan", OPTIONS, injected)).rejects.toThrow(
-    "EISDIR",
+    "Input files must be regular files.",
   );
   expect(receipts.length).toBeGreaterThan(0);
   for (const receipt of receipts) {
     expect(receipt.indeterminate).toBe(true);
-    expect(receipt.warnings?.join(" ")).toContain("EISDIR");
+    expect(receipt.warnings?.join(" ")).toContain(
+      "Input files must be regular files.",
+    );
     expect(receipt.failed[0]?.error).toBe("Synthetic connector failure");
   }
 });
@@ -1256,6 +1258,9 @@ describe("connected Linear publication", () => {
           url: `https://linear.app/example/database/${issue.issueIdentifier}`,
         })),
     });
+    expect(result.warnings).toEqual([
+      expect.stringContaining("SEC-701, SEC-702, SEC-703"),
+    ]);
     expect(result.created).toEqual(
       publication.issues.map(({ findingId, occurrenceId }, index) => ({
         findingId,
@@ -1267,8 +1272,8 @@ describe("connected Linear publication", () => {
   });
 
   const entityId = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
-  test("a matching URL, key or UUID corroborates the other source’s human issue identifier", async () => {
-    const publication = preparedPublication(5);
+  test("a connector entity ID alone cannot verify the human issue key in the handoff", async () => {
+    const publication = preparedPublication(6);
     const issues = publication.issues;
     const record = (i: number) => handoffRecord(publication, issues[i]!);
     const event = (i: number, fields: object) =>
@@ -1287,6 +1292,7 @@ describe("connected Linear publication", () => {
           handoffRecord(publication, issues[4]!, {
             error: "Model failed to copy the result",
           }),
+          { ...record(5), id: "opaque-id" },
         ],
         [
           event(0, { url: url + "/title/" }),
@@ -1294,15 +1300,19 @@ describe("connected Linear publication", () => {
           issueEvent(issues[2]!),
           event(3, { nested_connector_response: "unknown" }),
           issueEvent(issues[4]!),
+          event(5, { id: "opaque-id" }),
         ],
       ),
     });
+    expect(result.warnings).toEqual([expect.stringContaining("SEC-4, SEC-6.")]);
+    expect(result.warnings?.join(" ")).not.toContain("SEC-1");
     expect(result.created.map((i) => i.issueIdentifier)).toEqual([
       "SEC-1",
       "SEC-2",
       "SEC-3",
       "SEC-4",
       "SEC-5",
+      "SEC-6",
     ]);
   });
 
@@ -1546,6 +1556,26 @@ describe("connected Linear publication", () => {
     },
   );
 
+  test("installs a complete recovery snapshot while earlier readers retain the original", async () => {
+    const publication = preparedPublication();
+    let file = "";
+    await expect(
+      publish(publication, OPTIONS, {
+        runCodex: async (_command, _args, input) => {
+          file = publicationData(input).handoffFile;
+          // Keep the original available without holding a Windows file lock.
+          await filesystem.link(file, `${file}.previous`);
+          return successfulCodexResult(issueEvent(publication.issues[0]!));
+        },
+        recordPublishedIssues: rejecting("History unavailable"),
+      }),
+    ).rejects.toThrow("History unavailable");
+    expect(await readJsonLines(file)).toMatchObject([
+      { findingId: "finding-1", issueIdentifier: "SEC-1" },
+    ]);
+    expect(await readFile(`${file}.previous`, "utf8")).toBe("");
+  });
+
   test("retains verified issue mappings after model-authored failures if the publication database fails", async () => {
     const publication = preparedPublication(2);
     let handoffFile: string | undefined;
@@ -1592,7 +1622,7 @@ describe("connected Linear publication", () => {
     let publicationFile: string | undefined;
     let childStopped = false;
     let recorded: string[] = [];
-    let receipt: unknown;
+    let receipt: PublishScanResult | undefined;
 
     await expect(
       publish(
@@ -1668,6 +1698,8 @@ describe("connected Linear publication", () => {
         counts: { created: 2, acknowledged: 2, failed: null },
       },
     });
+    expect(receipt?.warnings?.join(" ")).toContain(recorded[0]!);
+    expect(receipt?.warnings?.join(" ")).not.toContain(recorded[1]!);
     expect(observations).toMatchObject([
       {
         outcome: "indeterminate",
@@ -1930,7 +1962,7 @@ describe("connected Linear publication", () => {
       const publication = preparedPublication();
       const persisted = mock(copyPublishedIssues);
       const writeReceipt = mock(async (_receipt: PublishScanResult) => {});
-      const originalReadFile = filesystem.readFile;
+      const originalOpen = filesystem.open;
       const code = failedRead === 1 ? "EACCES" : "EIO";
       const failure = Object.assign(
         new Error(`${code}: could not read synthetic handoff`),
@@ -1955,12 +1987,12 @@ describe("connected Linear publication", () => {
                 }),
               ]);
             }
-            const read = spyOn(filesystem, "readFile").mockImplementation(
-              (async (...args: Parameters<typeof originalReadFile>) => {
+            const read = spyOn(filesystem, "open").mockImplementation(
+              async (...args) => {
                 if (args[0] === handoffFile && ++reads === failedRead)
                   throw failure;
-                return originalReadFile(...args);
-              }) as typeof originalReadFile,
+                return originalOpen(...args);
+              },
             );
             restore = () => {
               read.mockRestore();

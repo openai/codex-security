@@ -301,20 +301,26 @@ test("detached or malformed Git directories remain protected beside ordinary sou
     await policy(path);
     metadata.push(path);
   }
-  for (const [file, contents] of [
+  for (const [file, contents, alias] of [
     ["HEAD", "application header"],
+    ["header", "linked application header", "HEAD"],
     ["config", "[app]\nname = example\n"],
+    ["app.config", "[app]\nname = example\n", "config"],
   ] as const) {
     const dir = join(f.repository, "source-" + file);
     await mkdir(join(dir, "objects"), { recursive: true });
     await mkdir(join(dir, "refs"));
     await writeFile(join(dir, file), contents);
+    if (alias) await symlink(join(dir, file), join(dir, alias), "file");
+    if ((alias ?? file) === "HEAD") await mkdir(join(dir, "commondir"));
     await policy(join(dir, "objects"));
   }
   const inventory = await inspect(f.repository);
   expect(inventory.policyPaths).toEqual([
     "source-HEAD/objects/SECURITY.md",
+    "source-app.config/objects/SECURITY.md",
     "source-config/objects/SECURITY.md",
+    "source-header/objects/SECURITY.md",
   ]);
   expect(inventory.gitMetadataPaths).toEqual(expect.arrayContaining(metadata));
   expect(await readFile(join(f.repository, "malformed/config"), "utf8")).toBe(
@@ -352,6 +358,29 @@ test("copied worktree metadata protects its common directory and alternate objec
     expect.arrayContaining([archived, common, store]),
   );
 });
+
+test.each(["commondir", "config", "objects/info/alternates", "objects/info"])(
+  "policy discovery refuses linked Git metadata at %s",
+  async (name) => {
+    const { repository } = await fixture();
+    init(repository);
+    const archived = join(repository, "archived");
+    init(repository, "--bare", archived);
+    const pointer = join(archived, name);
+    const target = join(archived, "original");
+    if (name === "objects/info" || name === "config")
+      await rename(pointer, target);
+    else await writeFile(target, "objects\n");
+    await symlink(target, pointer, name === "objects/info" ? dirLink : "file");
+    const check = () =>
+      expect(inspect(repository)).rejects.toThrow(
+        "Unexpected symbolic link in Git metadata",
+      );
+    if (name === "commondir") await check();
+    await rm(join(archived, "HEAD"));
+    await check();
+  },
+);
 
 test("bare and headless metadata protect relocated primary and alternate stores", async () => {
   const f = await fixture();

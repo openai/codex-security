@@ -47,6 +47,7 @@ from finalize_scan_contract import (
     ContractError,
     RecoverableContractError,
     _prepare_scan_finalization,
+    _require_scan_directory,
     _write_prepared_scan_finalization,
     finalize_scan,
     manifest_is_sealed,
@@ -1574,8 +1575,10 @@ def register_cli_scan(
     hosted = False
     surface = None
     package_version = None
+    requested_scan_id = None
     if args.registration_json_stdin:
         registration = json.load(sys.stdin)
+        requested_scan_id = registration.get("scanId")
         recipe_json = json.dumps(registration["recipe"], ensure_ascii=False, separators=(",", ":"))
         hosted = registration.get("hosted") is True
         user_context = registration.get("userContext")
@@ -1632,7 +1635,11 @@ def register_cli_scan(
         else None
     )
     timestamp = now()
-    scan_id = str(uuid.uuid4())
+    scan_id = (
+        require_uuid(requested_scan_id, "scan-id")
+        if requested_scan_id is not None
+        else str(uuid.uuid4())
+    )
     workspace_id = str(uuid.uuid4())
 
     connection.execute("BEGIN IMMEDIATE")
@@ -1925,25 +1932,22 @@ def request_finding_remediation(
             return scan_context(connection, occurrence["scan_id"])
         latest = remediation_state.latest_attempt(connection, occurrence["id"])
         if latest is not None:
-            active_operation = latest["pending_action"] is not None or latest["state"] in {
-                "requested",
-                "verifying",
-            }
-            if active_operation and (
-                latest["state"] != "failed" or remediation_state.remediation_claim_is_active(latest)
-            ):
+            state = latest["state"]
+            if state == "failed" and not remediation_state.remediation_claim_is_active(latest):
+                # Cancellation reveals the failed attempt again. Keep its retry action.
+                if token := latest["pending_action_claim_token"]:
+                    remediation_state.release_claim(
+                        connection, latest["request_id"], occurrence, token, timestamp
+                    )
+            elif latest["pending_action"] is not None or state in {"requested", "verifying"}:
                 raise SystemExit(
                     "Finish or retry the active remediation operation before regenerating."
                 )
-            if latest["pending_action"] is not None or latest["state"] in {"generated", "applied"}:
+            elif state in {"generated", "applied"}:
                 connection.execute(
                     """
                     UPDATE finding_remediation_attempts
-                    SET state = CASE WHEN state = 'failed' THEN state ELSE 'superseded' END,
-                        version = CASE WHEN state = 'failed' THEN version ELSE version + 1 END,
-                        pending_action = NULL, pending_action_claimed_at = NULL,
-                        pending_action_claim_token = NULL,
-                        pending_action_delivered_at = NULL, updated_at = ?
+                    SET state = 'superseded', version = version + 1, updated_at = ?
                     WHERE request_id = ?
                     """,
                     (timestamp, latest["request_id"]),
@@ -2040,7 +2044,9 @@ def claim_finding_remediation_resend(
         timestamp = now()
         occurrence = require_occurrence(connection, args.occurrence_id)
         require_finding_open(connection, occurrence["id"])
-        current = remediation_state.require_request(connection, request_id, occurrence)
+        current = remediation_state.latest_attempt(connection, occurrence["id"])
+        if current is None or current["request_id"] != request_id:
+            raise SystemExit("Only the latest remediation attempt can be retried.")
         if current["pending_action"] is None:
             raise SystemExit("This remediation attempt does not have a pending host request.")
         previous_token = current["pending_action_claim_token"]
@@ -3053,8 +3059,9 @@ def finding_artifact_paths(scan_dir: Path, details: dict[str, Any]) -> list[str]
     while visited < len(directories):
         directory = directories[visited]
         visited += 1
-        root = scan_dir / directory
-        if os.path.islink(root):
+        try:
+            root = _require_scan_directory(scan_dir / directory)
+        except (ContractError, RuntimeError):
             continue
         _, children, files = next(os.walk(root), (None, [], []))
         for name in sorted(files):

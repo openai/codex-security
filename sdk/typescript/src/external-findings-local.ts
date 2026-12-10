@@ -81,7 +81,7 @@ import { continuumReportRepositories } from "./continuum-findings.js";
 import { veracodeReportRepositories } from "./veracode-findings.js";
 import { inspectorReportRepository } from "./inspector-findings.js";
 import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
-import { armorCodeRepositoryUrl } from "./armorcode-findings.js";
+import { armorCodeRepositoryUrls } from "./armorcode-findings.js";
 import { sonarRepositoryUrls } from "./sonar-findings.js";
 import { isRecord } from "./record.js";
 import { dependabotRepository } from "./github-dependabot-findings.js";
@@ -1166,8 +1166,8 @@ export async function prepareLocalImport(
     }
     const { evidence } = finding;
     if (provider === "armorcode") {
-      const nativeUrl = armorCodeRepositoryUrl(evidence.source_data, "local");
-      if (nativeUrl) sources.set(nativeUrl, { url: nativeUrl });
+      for (const url of armorCodeRepositoryUrls(evidence.source_data, "local"))
+        sources.set(url, { url });
     }
     if (provider === "github") {
       const source = retainedGitHubRepository(

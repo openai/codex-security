@@ -284,7 +284,11 @@ import {
   VERSION,
 } from "./version.js";
 import { SCAN_MODES } from "./scan-modes.js";
-import { readSavedScanLifecycle } from "./saved-scan-bootstrap.js";
+import {
+  readSavedScanLifecycle,
+  recoverScanRegistration,
+  type RegisteredScan,
+} from "./saved-scan-bootstrap.js";
 import {
   bundledCodexSdkEnvironment,
   definedEnvironment,
@@ -347,7 +351,6 @@ import {
   validateOutputDir,
 } from "./runtime.js";
 import {
-  enclosingGitWorktreeRoot,
   pathAncestors,
   normalizeRepository,
   normalizeTarget,
@@ -386,11 +389,6 @@ interface ScanEvent {
 interface CodexClientLike {
   startThread(options: ThreadOptions): CodexThreadLike;
   resumeThread?(threadId: string, options: ThreadOptions): CodexThreadLike;
-}
-
-interface RegisteredScan {
-  id: string;
-  options: WorkbenchCommandOptions;
 }
 
 interface PreparedRuntime {
@@ -1130,7 +1128,7 @@ export class CodexSecurity {
             repository,
           ));
         protectedRoots = [
-          (await enclosingGitWorktreeRoot(repository, signal)) ?? repository,
+          (await gitMarkerRoot(repository, signal, "outermost")) ?? repository,
           ...(await knowledgeBaseProtectedRoots(snapshot, signal)),
         ];
       }
@@ -3006,6 +3004,7 @@ export class CodexSecurity {
       if (runtime.configPath !== undefined)
         await writeCodexConfig(runtime.configPath, preflightConfig);
       checkOpen();
+      const requestedScanId = randomUUID();
       const registration =
         resumeRegistration !== undefined
           ? resumeRegistration
@@ -3019,6 +3018,7 @@ export class CodexSecurity {
                 parentScanId: options.parentScanId,
               }),
               JSON.stringify({
+                scanId: requestedScanId,
                 recipe,
                 ...(hosted && { hosted }),
                 surface: this.#surface,
@@ -3027,11 +3027,14 @@ export class CodexSecurity {
                 workflowId: options.workflowId,
               }),
             ).catch(async (error: unknown) => {
+              activeScan =
+                recoverScanRegistration(workbenchOptions, requestedScanId) ??
+                null;
               const profile = savedProviderProfile;
-              if (profile !== undefined) {
-                // Registration can commit before cancellation or an output error.
-                // Delete the snapshot only after confirming no saved recipe owns it.
-                savedProviderProfile = undefined;
+              savedProviderProfile = undefined;
+              // A recovered registration owns its snapshot. Fall back to history
+              // only when we could not confirm the submitted ID.
+              if (!activeScan && profile !== undefined) {
                 try {
                   const lookupOptions = {
                     ...workbenchOptions,
@@ -3625,7 +3628,7 @@ export class CodexSecurity {
           "& {",
           "  $PSNativeCommandArgumentPassing = 'Legacy'",
           "  $PSNativeCommandUseErrorActionPreference = $false",
-          String.raw`  cmd.exe /d /v:off /s /c '""%CODEX_SECURITY_PLUGIN_ROOT%\scripts\launch_codex_security_mcp.cmd" --helper resolve-security-md --repo "%CODEX_SECURITY_REPOSITORY%\." --scope "%scopePolicyPath%" --out -"'`,
+          String.raw`  cmd.exe /d /v:off /s /c '""%CODEX_SECURITY_PLUGIN_ROOT%\scripts\launch_codex_security_mcp.cmd" --helper resolve-security-md --repo "%CODEX_SECURITY_REPOSITORY%\." --scope="%scopePolicyPath%" --out -"'`,
           "}",
           "if ($null -eq $global:LASTEXITCODE) { throw 'PowerShell did not return a cmd.exe exit code. Check PATH and PATHEXT.' }",
           "if ($global:LASTEXITCODE -ne 0) { exit $global:LASTEXITCODE }",
@@ -5730,6 +5733,7 @@ export class CodexSecurity {
         failureMessage: "Could not save the mock scan",
       };
       throwIfAborted(signal, scanDir);
+      const requestedScanId = randomUUID();
       const registration = await workbench(
         workbenchOptions,
         workbenchArgs("register-cli-scan", {
@@ -5740,6 +5744,7 @@ export class CodexSecurity {
           parentScanId: options.parentScanId,
         }),
         JSON.stringify({
+          scanId: requestedScanId,
           recipe: {
             ...scanRecipe({
               repository: local.repository,
@@ -5758,7 +5763,10 @@ export class CodexSecurity {
           userContext: options.scanPrompt,
           workflowId: options.workflowId,
         }),
-      );
+      ).catch((error: unknown) => {
+        activeScan = recoverScanRegistration(workbenchOptions, requestedScanId);
+        throw error;
+      });
       const scanId = registration["scanId"];
       const targetId = registration["targetId"];
       if (
@@ -5976,7 +5984,7 @@ export class CodexSecurity {
     throwIfAborted(signal);
     const protectedRoot =
       protectedRoots?.[0] ??
-      (await enclosingGitWorktreeRoot(repo, signal)) ??
+      (await gitMarkerRoot(repo, signal, "outermost")) ??
       repo;
     protectedRoots ??= [protectedRoot];
     const requestedOutput = await prepareScanOutputDir(
