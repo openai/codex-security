@@ -508,6 +508,13 @@ keep their names.
 The source map includes all wrapper settings, including unset values attributed
 to `default`; resolving preflight sources does not mutate previously returned maps.
 
+For the project’s Cyber access program, check
+`configuration.settings.cyberAccessProgram` in `info -c FILE --json`.
+In `scan . -c FILE --dry-run --json`, `cyberAccessProgram` shows the explicit
+choice, with `--cyber-access-program` taking precedence. Check
+`projectConfig.sources["scan.cyber_access_program"]` for `cli`, `project`, or
+`default`. Neither command verifies access or discovers programs.
+
 Help, version, and command schema output do not load project files. Missing,
 malformed, or invalid selected files exit `2`. Scan exit codes remain `0` for
 completion without a policy failure, `1` for the finding threshold, and `2` for
