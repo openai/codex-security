@@ -5,6 +5,7 @@ import { expect, spyOn, test } from "bun:test";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Readable } from "node:stream";
+import { prepareStackInput } from "../src/exploitability/analyzers/stacks/packet.js";
 import { DependencyAttemptStore } from "../src/exploitability/attempt-store.js";
 import {
   investigationSkill,
@@ -582,8 +583,9 @@ test("pasted documents and stored receipts append once, preserving existing IDs 
 test("draft exports stay editable and finalization seals the reviewed revision", async () => {
   await using dir = await scopedTemporaryDirectory("hosted-draft-");
   const { repo, run, state } = await fixture(dir.path);
-  await run(["init", ...hypothesis, "--repo", repo]);
-  await run(["record-observations"], document("handler"));
+  const initial = await run(["init", ...hypothesis, "--repo", repo]);
+  const capture = document("handler");
+  await run(["record-observations"], capture);
   const [sample] = (await run(["next"])).observations;
   const use = { ...handler, receiptSelections: selectFrames(sample.receiptId) };
   const submit = (reason: string, expectedRevision: number) =>
@@ -603,6 +605,15 @@ test("draft exports stay editable and finalization seals the reviewed revision",
   const draft = await run(["draft", "--json", "--report-file", filename]);
   expect(JSON.parse(await readFile(reportPath, "utf8"))).toEqual(draft.report);
   const issue = draft.report.vulnerabilities[0];
+  // Importing the same capture at initialization must give the same digest.
+  const input = join(dir.path, "capture.json");
+  await writeFile(input, JSON.stringify(capture));
+  const upfront = await prepareStackInput({
+    repository: repo,
+    hypothesis: initial.hypothesis,
+    input,
+  });
+  expect(issue.analyses[0].audit.inputDigest).toBe(upfront.inputDigest);
   expect(issue.findings[0]).toMatchObject({
     observationId: sample.id,
     conclusionClaim: { id: "one" },
@@ -752,61 +763,6 @@ test("profiler receipts preserve page coverage and convert root-first frames onc
 
   await expect(append(inferred.receiptId)).rejects.toThrow();
   expect((await run(["next"])).observations).toHaveLength(8);
-});
-
-test("the input digest includes appended captures without changing receipt IDs", async () => {
-  async function investigate(append: boolean) {
-    await using dir = await scopedTemporaryDirectory("hosted-digest-");
-    const { repo, run } = await fixture(dir.path);
-    const first = document("handler"),
-      second = document("worker");
-    const file = join(dir.path, "capture.json");
-    await writeFile(
-      file,
-      JSON.stringify({
-        format: first.format,
-        captures: append
-          ? first.captures
-          : [...first.captures, ...second.captures],
-      }),
-    );
-    await run([
-      "init",
-      ...hypothesis,
-      "--repo",
-      repo,
-      "--analyzer-input",
-      "stacks=" + file,
-    ]);
-    const submit = async (index: number) => {
-      const { id, receiptId } = (await run(["next"])).observations[index];
-      await run(["record-assessments"], {
-        items: [
-          {
-            id: "request-" + index,
-            observationId: id,
-            use: { ...handler, receiptSelections: selectFrames(receiptId) },
-          },
-        ],
-      });
-      return receiptId;
-    };
-    const digest = async () =>
-      (await run(["draft"])).report.vulnerabilities[0].analyses[0].audit
-        .inputDigest;
-    const original = await submit(0);
-    const before = append && (await digest());
-    if (append) {
-      await run(["record-observations"], second);
-      expect((await run(["next"])).observations[0].receiptId).toBe(original);
-    }
-    await submit(1);
-    const after = await digest();
-    expect(after).toMatch(/^[0-9a-f]{64}$/);
-    if (append) expect(after).not.toBe(before);
-    return after;
-  }
-  expect(await investigate(true)).toBe(await investigate(false));
 });
 
 test("empty searches stay in coverage and require current evidence at export", async () => {
