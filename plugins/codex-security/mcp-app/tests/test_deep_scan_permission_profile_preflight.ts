@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import { jsonLineInputSource } from "./support/json-line-input-source.ts";
-import { readJson, readJsonLines } from "./support/json.ts";
+import { jsonLines, readJson, readJsonLines } from "./support/json.ts";
 import type { ChildProcess, SpawnOptions } from "node:child_process";
 interface PreflightFixture {
   codexPath: string;
@@ -872,6 +872,23 @@ test(async function testParentTurnCyberAccessProgram() {
       assert.equal(await check(), undefined);
     },
   );
+  await withFakeCodex({}, async (fixture) => {
+    const file = fixture.callsPath + ".parent.jsonl";
+    await writeFile(
+      file,
+      jsonLines([context("older", "other_program")]) + "{broken\n",
+    );
+    // Without the current turn the initial read must still report damaged input.
+    await assert.rejects(load(fixture, true), SyntaxError);
+    await appendFile(
+      file,
+      jsonLines([context(parentTurn.turnId, "future_program"), refusal]),
+    );
+    const parent = await load(fixture, true);
+    assert.equal(parent?.cyberAccessProgram, "future_program");
+    assert.equal(await parent?.readRefusal?.(), "Refused");
+    assert.equal(await read(fixture), "future_program");
+  });
   for (const program of ["future_program", null]) {
     await withFakeCodex(
       {
