@@ -298,9 +298,11 @@ a subset of input tokens, and no dollar cost is inferred.
 ## Check observed settings against a trial plan
 
 For a trial that expects the same CLI version, model and effort across workers,
-use [checkRuntime](runtime-check.mts) offline. Pass one planned arm and all its
-attempt reports in order, including failures and retries. For example, from
-this directory with Node 22:
+use [checkRuntime](runtime-check.mts) offline. Pass a row from the planner’s
+`pilot` or `final` list and the corresponding run records in attempt order,
+including failures and retries. The checker reads the planned CLI version,
+model and effort from the row and the observed settings from each record’s
+`sessions`. Try this minimal example from this directory with Node 22:
 
 ```sh
 node --experimental-strip-types --input-type=module <<'JS'
