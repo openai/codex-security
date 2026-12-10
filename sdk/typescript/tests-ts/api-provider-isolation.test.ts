@@ -1183,6 +1183,7 @@ test.each([
       CODEX_SECURITY_STATE_DIR: join(root, "state"),
       OPENAI_API_KEY: "synthetic-openai-key",
       CODEX_SECURITY_EMBEDDINGS_API_KEY: "synthetic-embedding-key",
+      Codex_Security_Embeddings_Api_Key: "mixed-case-key",
       OPENROUTER_API_KEY: "synthetic-openrouter-key",
       XAI_API_KEY: "synthetic-xai-key",
       NO_PROXY: "example.invalid",
@@ -1216,10 +1217,10 @@ test.each([
           repositoryRevision: async () => "deadbeef",
           createCodex: async (options) => {
             const worker = await workerRuntimeSettings(options.env!);
-            for (const env of [options.env, worker.environment])
-              expect(
-                env?.["CODEX_SECURITY_EMBEDDINGS_API_KEY"],
-              ).toBeUndefined();
+            const keys = Object.keys({ ...options.env, ...worker.environment });
+            expect(keys.map((key) => key.toUpperCase())).not.toContain(
+              "CODEX_SECURITY_EMBEDDINGS_API_KEY",
+            );
             const profile = worker.nativeProfile
               ? await readProviderProfile(
                   options.env!["CODEX_HOME"]!,
@@ -1289,6 +1290,9 @@ test.each([
     expect(status, stderr.text()).toBe(2);
     expect(JSON.parse(stdout.text()).message).toContain(
       "worker snapshot ready",
+    );
+    expect(environment.CODEX_SECURITY_EMBEDDINGS_API_KEY).toBe(
+      "synthetic-embedding-key",
     );
   },
 );
