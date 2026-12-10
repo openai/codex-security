@@ -305,6 +305,8 @@
 - prepare owner suggestion writes with the TypeScript directory reader ([#3048](https://github.com/openai/codex-security/pull/3048))
 - resolve completed threat model paths in TypeScript ([#3046](https://github.com/openai/codex-security/pull/3046))
 - verify saved files during coordinator recovery ([#3159](https://github.com/openai/codex-security/pull/3159))
+- use native login status for stored credentials ([#3055](https://github.com/openai/codex-security/pull/3055))
+- honor cancellation during checkout verification and test upload recovery ([#3117](https://github.com/openai/codex-security/pull/3117))
 
 </details>
 
