@@ -14,23 +14,18 @@ async function checkStagedChanges(): Promise<void> {
     "--untracked-files=all",
     "-z",
   ]);
-  const entries = status.split("\0");
-  const untracked = new Set(
-    entries
-      .filter((entry) => entry.startsWith("?? "))
-      .map((entry) => entry.slice(3)),
-  );
-  // Disabling renames makes each entry a single XY status and path. A
-  // recreated staged deletion appears as separate deleted and untracked rows.
-  const mismatch = entries.find(
-    (entry) =>
+  // Disabling renames gives one XY status and path per entry. Git reports
+  // a recreated staged deletion as separate deleted and untracked rows.
+  const entries = new Set(status.split("\0"));
+  for (const entry of entries) {
+    const path = entry.slice(3);
+    if (
       /^[AMT][MDT] /u.test(entry) ||
-      (entry.startsWith("D  ") && untracked.has(entry.slice(3))),
-  );
-  if (mismatch) {
-    throw new Error(
-      `The working-tree scan cannot verify the staged version of ${mismatch.slice(3)}. Stage or stash the remaining changes to this path before committing.`,
-    );
+      (entry.startsWith("D  ") && entries.has(`?? ${path}`))
+    )
+      throw new Error(
+        `The working-tree scan cannot verify the staged version of ${path}. Stage or stash the remaining changes to this path before committing.`,
+      );
   }
 }
 
