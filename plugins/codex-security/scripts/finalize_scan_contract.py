@@ -257,13 +257,24 @@ def _read_saved_threat_model(
                 )
                 with os.fdopen(descriptor, "rb") as handle:
                     saved = handle.read()
-                matches = saved == contents
+
+                def matches_projection(context: dict[str, Any], current: bytes) -> bool:
+                    # Compare full documents. Only generated metadata changed its URL escaping.
+                    return saved == current or (
+                        b"\\_" in saved
+                        and saved
+                        == threat_model_projection.render_threat_model(
+                            model, context, legacy_url_underscores=True
+                        )
+                    )
+
+                matches = matches_projection(provenance, contents)
                 if not matches and "baseRevision" in provenance:
                     # Older diff documents omitted the base and preferred revision over headRevision.
                     legacy = provenance.copy()
                     del legacy["baseRevision"]
                     legacy["revision"] = scan["target"].get("revision") or provenance["revision"]
-                    matches = saved == _render_threat_model(model, legacy)
+                    matches = matches_projection(legacy, _render_threat_model(model, legacy))
                 if matches:
                     current_path = str(scan_dir / "threatmodel.md")
             except (ContractError, OSError):
@@ -3371,6 +3382,7 @@ def finalize_scan(
     expected_coverage_mode: str | None = None,
     completion_binding: dict[str, Any] | None = None,
     projection_warnings: list[str] | None = None,
+    refresh_projections: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     prepared = _prepare_scan_finalization(
         scan_dir,
@@ -3378,6 +3390,10 @@ def finalize_scan(
         expected_coverage_mode=expected_coverage_mode,
         completion_binding=completion_binding,
     )
+    if prepared.was_sealed and not refresh_projections:
+        # Export validation must preserve other projections, including SARIF
+        # previously generated with an explicit source root.
+        return prepared.manifest, prepared.findings, prepared.coverage
     return _write_prepared_scan_finalization(
         prepared, source_root, projection_warnings=projection_warnings
     )

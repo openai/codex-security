@@ -7390,6 +7390,7 @@ if __name__ == "__main__":
       { coverage: "partial", input: 2000 },
       { coverage: "partial", input: 1000 },
       { coverage: "unavailable", input: 2000 },
+      { coverage: "complete", input: 1000 },
       { coverage: "complete", input: 2000 },
     ])(
       "reports $coverage coverage at budget stop with $input final input tokens",
@@ -7404,19 +7405,32 @@ if __name__ == "__main__":
           await f.spend({ ...measuredScanUsage(input, 0, 0), coverage });
           signal.throwIfAborted();
         });
+        const telemetry: Readonly<OperationTelemetryEvent>[] = [];
         await using client = TestClient.withDependencies({
           ...f.dependencies,
           createCodex,
+          environment: { CODEX_SECURITY_STATE_DIR: join(f.root, "journal") },
+          createOperationTelemetry: (options) =>
+            new OperationTelemetry(options),
         });
+        const costComplete = coverage === "complete" && input === 2000;
         await expect(
-          client.run(f.repository, { maxCostUsd }),
+          client.run(f.repository, {
+            maxCostUsd,
+            onTelemetry: (event) => telemetry.push(event),
+          }),
         ).rejects.toMatchObject({
           name: ScanCostLimitExceededError.name,
           cost: { estimatedUsd: 0.01 },
-          message:
-            coverage === "complete"
-              ? expect.not.stringContaining("partial")
-              : expect.stringContaining("partial, total unknown"),
+          costComplete,
+          message: costComplete
+            ? expect.not.stringContaining("partial")
+            : expect.stringContaining("partial, total unknown"),
+        });
+        expect(telemetry.at(-1)).toMatchObject({
+          type: "attempt_finished",
+          outcome: "failed",
+          failureCategory: "budget",
         });
       },
     );

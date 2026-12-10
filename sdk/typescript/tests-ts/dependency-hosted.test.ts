@@ -5,6 +5,7 @@ import { expect, spyOn, test } from "bun:test";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Readable } from "node:stream";
+import { prepareStackInput } from "../src/exploitability/analyzers/stacks/packet.js";
 import { DependencyAttemptStore } from "../src/exploitability/attempt-store.js";
 import {
   investigationSkill,
@@ -608,8 +609,9 @@ test("a finalized investigation from another report version gives recovery instr
 test("draft exports stay editable and finalization seals the reviewed revision", async () => {
   await using dir = await scopedTemporaryDirectory("hosted-draft-");
   const { repo, run, state } = await fixture(dir.path);
-  await run(["init", ...hypothesis, "--repo", repo]);
-  await run(["record-observations"], document("handler"));
+  const initial = await run(["init", ...hypothesis, "--repo", repo]);
+  const capture = document("handler");
+  await run(["record-observations"], capture);
   const [sample] = (await run(["next"])).observations;
   const use = { ...handler, receiptSelections: selectFrames(sample.receiptId) };
   const submit = (reason: string, expectedRevision: number) =>
@@ -629,6 +631,15 @@ test("draft exports stay editable and finalization seals the reviewed revision",
   const draft = await run(["draft", "--json", "--report-file", filename]);
   expect(JSON.parse(await readFile(reportPath, "utf8"))).toEqual(draft.report);
   const issue = draft.report.vulnerabilities[0];
+  // Importing the same capture at initialization must give the same digest.
+  const input = join(dir.path, "capture.json");
+  await writeFile(input, JSON.stringify(capture));
+  const upfront = await prepareStackInput({
+    repository: repo,
+    hypothesis: initial.hypothesis,
+    input,
+  });
+  expect(issue.analyses[0].audit.inputDigest).toBe(upfront.inputDigest);
   expect(issue.findings[0]).toMatchObject({
     observationId: sample.id,
     conclusionClaim: { id: "one" },

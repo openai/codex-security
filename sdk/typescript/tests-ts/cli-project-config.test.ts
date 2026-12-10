@@ -26,7 +26,7 @@ import { readProjectConfig } from "../src/project-config.js";
 import { git } from "./git-fixture.js";
 import { dependencies, fakeResult, fakeSecurity } from "./cli-fixtures.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
-import { copyCompletedScanFixture } from "./plugin-root.js";
+import { completeRun } from "./support/multiscan.js";
 import { rejecting, throwing } from "./support/errors.js";
 import {
   createCliTest,
@@ -683,16 +683,9 @@ test("bulk scans apply config and linked operator prompts, preserve CSV scope ov
   const prompt = await realpath(join(promptDirectory, "instructions.md"));
   deps.createSecurity = (native) => {
     expect(native.codexOverrides?.["model"]).toBe("gpt-5.6-terra");
-    return fakeSecurity(async (_repository, options = {}) => {
+    return fakeSecurity(async (repository, options = {}) => {
       selected.push(options);
-      const result = fakeResult(["high"]);
-      await mkdir(options.outputDir!, { recursive: true, mode: 0o700 });
-      await copyCompletedScanFixture(options.outputDir!);
-      await writeFile(
-        join(options.outputDir!, "report.md"),
-        "Synthetic report.",
-      );
-      return result;
+      return completeRun(repository, options);
     });
   };
   const args = [
@@ -1346,6 +1339,7 @@ test("dry-run uses the real SDK without initializing its runtime and reports pro
   const input = await fixture({
     scan: {
       mode: "deep",
+      cyber_access_program: "daybreak_blue",
       scope: { paths: ["src"] },
       deep: { workers: 8, stop_after_consecutive_errors: 2 },
     },
@@ -1410,6 +1404,7 @@ test("dry-run uses the real SDK without initializing its runtime and reports pro
       },
     },
     failOnSeverity: "high",
+    cyberAccessProgram: "daybreak_blue",
   });
 });
 
@@ -1418,6 +1413,7 @@ test("reports a fractional standard time limit only when provided", async () => 
   const plan = await dryRun(input);
   expect(plan).not.toHaveProperty("maxTimeMinutes");
   expect(plan).not.toHaveProperty("timeLimitNote");
+  expect(plan).not.toHaveProperty("cyberAccessProgram");
   expect(await dryRun(input, ["--max-time", "2.5"])).toMatchObject({
     mode: "standard",
     maxTimeMinutes: 2.5,
