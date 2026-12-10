@@ -34,11 +34,12 @@ import {
   OutputDirectoryNotEmptyError,
   ScanCostLimitExceededError,
 } from "./errors.js";
+import { findingIdentity } from "./finding-catalogue.js";
 import type { Finding } from "./models.js";
 import { deferredReviewCount, type ScanResult } from "./result.js";
 import type { ScanActivity } from "./scan-activity.js";
 import { formatItemCount, type DeepScanProgress } from "./scan-progress.js";
-import type { ScanSettings } from "./scan-settings.js";
+import { SCAN_SEVERITIES, type ScanSettings } from "./scan-settings.js";
 import {
   BATCH_COST_EXHAUSTED,
   BatchCostPool,
@@ -497,6 +498,14 @@ export async function resumeComponentMatching(
       throw new Error("Expected one distinct source per unmatched finding.");
     seen.add(occurrenceId);
   }
+  if (
+    saved.findings.some(
+      ({ finding }) =>
+        !findingIdentity(finding) ||
+        !SCAN_SEVERITIES.includes(finding.severity?.level),
+    )
+  )
+    throw new Error("Expected a finding ID and a known severity level.");
   const repository = await normalizeRepository(
     options.repository,
     options.signal,
@@ -545,14 +554,15 @@ async function matchComponents(
   if (capped && components.size > 1)
     return { ...matching, findings, skipped: true };
   const [first, ...remaining] = components.values();
-  const ids = new Map<string, string>();
+  // Only confirmed matches link components. Occurrence IDs are unique across
+  // the document, even when finding IDs repeat or contain separators.
   const componentFindings = (group: CombinedFinding[]): Finding[] =>
-    group.map(({ finding, sources }) => {
-      const findingId = `${sources[0]!.componentId}:${finding.findingId}`;
-      ids.set(finding.occurrenceId, findingId);
-      return { ...finding, findingId };
-    });
+    group.map(({ finding }) => ({
+      ...finding,
+      findingId: finding.occurrenceId,
+    }));
   const previous = first === undefined ? [] : componentFindings(first);
+  const groups = new Map<string, string[]>();
   let error: string | undefined;
   try {
     options.signal?.throwIfAborted();
@@ -561,11 +571,7 @@ async function matchComponents(
       const current = componentFindings(component);
       // Present each confirmed group as one catalogue entry while keeping
       // every occurrence available for evidence requests.
-      const knownFindingGroups = findings
-        .filter(({ sources }) => sources.length > 1)
-        .map(({ sources }) =>
-          sources.map(({ occurrenceId }) => ids.get(occurrenceId)!),
-        );
+      const knownFindingGroups = [...new Set(groups.values())];
       const comparison = await (
         options.matchFindings ?? matchScanFindingsInternal
       )(
@@ -589,7 +595,14 @@ async function matchComponents(
         matching.related ??= [];
         matching.related.push(...comparison.related);
       }
-      findings = mergeFindingGroups(findings, comparison.matches);
+      // Reconciliation expands prior groups, so all members get the same list.
+      for (const match of comparison.matches) {
+        const occurrences = [
+          ...match.beforeOccurrenceIds,
+          ...match.afterOccurrenceIds,
+        ];
+        for (const id of occurrences) groups.set(id, occurrences);
+      }
       previous.push(...current);
     }
   } catch (failure) {
@@ -597,70 +610,43 @@ async function matchComponents(
       ? "Cross-component matching was canceled."
       : errorMessage(failure);
   }
-  if (matching.uncertain.length || matching.related?.length) {
-    // Later matches can connect earlier pairs transitively. Only merged
-    // groups can contain both sides of a comparison.
-    const merged = new Map<string, CombinedFinding>();
-    for (const group of findings) {
-      if (group.sources.length < 2) continue;
-      for (const { occurrenceId } of group.sources)
-        merged.set(occurrenceId, group);
-    }
-    const remainSeparate = ({
-      beforeOccurrenceId,
-      afterOccurrenceId,
-    }: ScanComparisonResult["uncertain"][number]): boolean => {
-      const group = merged.get(beforeOccurrenceId);
-      return group === undefined || group !== merged.get(afterOccurrenceId);
-    };
-    matching.uncertain = matching.uncertain.filter(remainSeparate);
-    if (matching.related !== undefined) {
-      matching.related = matching.related.filter(remainSeparate);
-    }
-  }
-  return { findings, ...matching, ...(error === undefined ? {} : { error }) };
+  // A later comparison can join an earlier pair transitively.
+  const remainSeparate = ({
+    beforeOccurrenceId,
+    afterOccurrenceId,
+  }: ScanComparisonResult["uncertain"][number]): boolean => {
+    const group = groups.get(beforeOccurrenceId);
+    return group === undefined || group !== groups.get(afterOccurrenceId);
+  };
+  matching.uncertain = matching.uncertain.filter(remainSeparate);
+  if (matching.related)
+    matching.related = matching.related.filter(remainSeparate);
+  return {
+    findings: mergeFindingGroups(findings, groups),
+    ...matching,
+    ...(error === undefined ? {} : { error }),
+  };
 }
 
 function mergeFindingGroups(
   findings: CombinedFinding[],
-  matches: ScanComparisonResult["matches"],
+  groups: ReadonlyMap<string, string[]>,
 ): CombinedFinding[] {
-  if (!matches.length) return findings;
-  // Reconciliation expands confirmed groups and validates that each
-  // occurrence belongs to at most one match. Any member identifies it.
-  const byOccurrence = new Map<string, { merged?: CombinedFinding }>();
-  for (const match of matches) {
-    const group = {};
-    for (const id of match.beforeOccurrenceIds) byOccurrence.set(id, group);
-    for (const id of match.afterOccurrenceIds) byOccurrence.set(id, group);
-  }
-  // Build fresh groups in input order so ties favor the first finding and
-  // callers can retry with the original saved document.
-  const result: CombinedFinding[] = [];
-  for (const entry of findings) {
-    const group = byOccurrence.get(entry.finding.occurrenceId);
-    if (!group) {
-      result.push(entry);
-    } else if (!group.merged) {
-      group.merged = { finding: entry.finding, sources: [...entry.sources] };
-      result.push(group.merged);
-    } else {
-      group.merged.finding = strongerFinding(
-        group.merged.finding,
-        entry.finding,
-      );
-      for (const source of entry.sources) group.merged.sources.push(source);
-    }
-  }
-  return result;
-}
-
-function strongerFinding(first: Finding, second: Finding): Finding {
-  const levels = ["critical", "high", "medium", "low", "informational"];
-  return levels.indexOf(second.severity.level) <
-    levels.indexOf(first.severity.level)
-    ? second
-    : first;
+  if (!groups.size) return findings;
+  // Only materialize groups once, preserving input order for sources and ties.
+  const members = Map.groupBy(
+    findings,
+    (entry) => groups.get(entry.finding.occurrenceId) ?? entry,
+  );
+  return Array.from(members.values(), (group) => ({
+    finding: group.reduce((first, next) =>
+      SCAN_SEVERITIES.indexOf(next.finding.severity.level) <
+      SCAN_SEVERITIES.indexOf(first.finding.severity.level)
+        ? next
+        : first,
+    ).finding,
+    sources: group.flatMap(({ sources }) => sources),
+  }));
 }
 
 function renderReport(

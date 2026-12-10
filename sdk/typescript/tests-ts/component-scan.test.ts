@@ -530,6 +530,51 @@ test("resumed matches keep input order and severity ties without changing the sa
   expect(saved).toEqual(await json(summary.findingsPath!));
 });
 
+test("resumed component and finding IDs cannot alias across separators", async () => {
+  const paths = await fixture();
+  const summary = await scan(paths, { components: pair, maxTotalCostUsd: 9 });
+  const saved = await json(summary.findingsPath!);
+  const [first, second] = saved.findings;
+  first.sources[0].componentId = "app";
+  first.finding.findingId = "api:issue";
+  second.sources[0].componentId = "app:api";
+  second.finding.findingId = "issue";
+  const result = await resumeComponentMatching(saved, {
+    repository: paths.repository,
+    matchFindings: matcher(() => noMatches),
+  });
+  expect(groups(result)).toEqual([["apps/api"], ["apps/web"]]);
+});
+
+test("a transitive join keeps the earliest finding tied for highest severity", async () => {
+  const paths = await fixture();
+  const batches = [
+    [finding("a"), finding("b", "critical")],
+    [finding("c", "critical")],
+    [finding("d")],
+  ];
+  const summary = await scan(paths, {
+    maxTotalCostUsd: 9,
+    createSecurity: client(async (repository, options) =>
+      completed(repository, options, batches.shift()),
+    ),
+  });
+  const saved = await json(summary.findingsPath!);
+  const result = await resumeComponentMatching(saved, {
+    repository: paths.repository,
+    matchFindings: matcher(({ after }) => ({
+      matches: [
+        after[0]!.occurrenceId === "c"
+          ? match(["a"], ["c"])
+          : match(["b", "c"], ["d"]),
+      ],
+      uncertain: [],
+    })),
+  });
+  expect(groups(result)).toEqual([["a", "b", "c", "d"]]);
+  expect(result.findings[0]!.finding.occurrenceId).toBe("b");
+});
+
 test("rejects already matched or inconsistent component results before matching", async () => {
   const paths = await fixture();
   const summary = await scan(paths, { maxTotalCostUsd: 9 });
@@ -559,6 +604,17 @@ test("rejects already matched or inconsistent component results before matching"
   }
   saved.deduplication.status = "completed";
   await expect(resume()).rejects.toThrow("skipped matching");
+  saved.deduplication.status = "skipped";
+  const originalFinding = saved.findings[0].finding;
+  for (const invalid of [
+    { findingId: undefined },
+    { findingId: " " },
+    { severity: { level: "unknown" } },
+    { severity: undefined },
+  ]) {
+    saved.findings[0].finding = { ...originalFinding, ...invalid };
+    await expect(resume()).rejects.toThrow("finding ID and a known severity");
+  }
   expect(matchFindings).not.toHaveBeenCalled();
 });
 

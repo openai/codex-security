@@ -1247,9 +1247,12 @@ console.log(
 );
 ```
 
-Each group retains its sources and the highest severity. Uncertain pairs
-stay separate. The SDK returns results in memory and leaves the original
-files unchanged. If matching fails, retry with the original document.
+Each group retains its sources in input order. The first finding with the
+highest severity represents the group, even when later comparisons join
+earlier groups. The SDK rejects missing finding IDs and unknown severity
+levels before requesting comparisons. Uncertain pairs stay separate. The SDK
+returns results in memory and leaves the original files unchanged. If matching
+fails, retry with the original document.
 A retry repeats matching calls and can incur additional charges.
 
 ### Choose a severity rubric
