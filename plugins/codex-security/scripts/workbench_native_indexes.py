@@ -364,6 +364,7 @@ def list_repositories(
     for row in connection.execute(
         f"""
         SELECT targets.id AS repository_id, targets.display_name, targets.current_path,
+               {_completion_column(connection)} AS completion_sequence,
                {scan_history.SCAN_SUMMARY_COLUMNS}
         FROM security_targets AS targets
         LEFT JOIN scans ON scans.target_id = targets.id
@@ -372,7 +373,7 @@ def list_repositories(
         LEFT JOIN scan_lifecycles AS lifecycle ON lifecycle.scan_id = scans.id
         ORDER BY julianday(upper(scans.started_at)) DESC, scans.id DESC, targets.id
         """
-    ).fetchall():
+    ):
         target_id = row["repository_id"]
         if target_id not in by_target:
             by_target[target_id] = {
@@ -386,7 +387,6 @@ def list_repositories(
         if row["id"] is None:
             continue
         repository = by_target[target_id]
-        scan = scan_history.scan_summary(row)
         repository["scanCount"] += 1
         previous = latest_rows.get(target_id)
         if previous is None or (
@@ -395,7 +395,10 @@ def list_repositories(
             > scan_history._scan_completion_order(previous)
         ):
             latest_rows[target_id] = row
-            repository["latestScan"] = scan
+            repository["latestScan"] = scan_history.scan_summary(row)
+        else:
+            # Surface invalid stored data even when a newer scan supplies the summary.
+            scan_history.scan_summary_metadata(row)
 
     identities = RepositoryIdentityCache(connection)
     legacy_generations = _legacy_generations(connection, identities)
@@ -478,6 +481,16 @@ def list_repositories(
         except (OSError, RecursionError):
             repository["checkoutAvailable"] = False
     return {"repositories": repositories, **pagination}
+
+
+def _completion_column(connection: sqlite3.Connection) -> str:
+    # Older histories use completion timestamps. Inspect the schema without fetching any rows.
+    columns = connection.execute("SELECT * FROM scans LIMIT 0").description
+    return (
+        "scans.completion_sequence"
+        if any(col[0] == "completion_sequence" for col in columns)
+        else "NULL"
+    )
 
 
 if __name__ == "__main__":

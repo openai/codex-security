@@ -19,19 +19,14 @@ const fields = [
   ["source", "Source"],
   ["scanId", "Scan"],
   ["target", "Target"],
+  ["baseRevision", "Diff base"],
   ["revision", "Revision"],
   ["snapshotDigest", "Snapshot"],
   ["status", "Result status"],
 ] as const;
 export interface ThreatModelRenderInput {
   threatModel: unknown;
-  provenance?: {
-    source?: string;
-    scanId?: string;
-    target?: string;
-    revision?: string;
-    snapshotDigest?: string;
-    status?: string;
+  provenance?: Partial<Record<(typeof fields)[number][0], string>> & {
     provisional?: boolean;
     scanScope?: {
       includePaths: readonly string[];
