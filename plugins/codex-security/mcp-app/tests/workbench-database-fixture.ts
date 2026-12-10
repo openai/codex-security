@@ -1,11 +1,8 @@
 import { DatabaseSync } from "node:sqlite";
 import type { TestContext } from "node:test";
-import { importSource } from "./import-module.ts";
-import type * as Migrations from "../src/workbench/migrations.ts";
+import { applyMigrations, migrations } from "../src/workbench/migrations.ts";
 
-export const { applyMigrations, migrations } = (await importSource(
-  "src/workbench/migrations.ts",
-)) as typeof Migrations;
+export { applyMigrations, migrations };
 
 export function migrationsThrough(version: number) {
   return migrations.filter((item) => item.version <= version);

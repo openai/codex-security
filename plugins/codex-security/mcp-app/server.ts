@@ -190,7 +190,7 @@ const startScanSchema = {
   confirmedConcurrentScanIds: confirmedConcurrentScanIdsSchema,
   ...sessionSchema,
   model: requiredText.max(200).optional(),
-  reasoningEffort: requiredText.max(32).optional(),
+  reasoningEffort: z.string().min(1).optional(),
 };
 const selectedProjectConfigSchema = pathSchema
   .optional()
@@ -527,6 +527,11 @@ const targetCollectionFiltersSchema = {
   targetId: requiredText.max(256).optional(),
 };
 const findingsPageSchema = {
+  occurrenceHash: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .optional(),
+  sort: z.enum(["severity_asc", "severity_desc"]).optional(),
   ...collectionPageSchema,
   ...findingCollectionFiltersSchema,
   scanId: z.string().uuid(),
@@ -538,12 +543,19 @@ const globalFindingsPageSchema = {
   targetId: requiredText.max(256).optional(),
 };
 const scanListSchema = {
+  scanId: z.string().uuid().optional(),
+  sort: z
+    .enum(["started_desc", "started_asc", "name_desc", "name_asc"])
+    .optional(),
   ...collectionPageSchema,
   ...targetCollectionFiltersSchema,
   mode: z.enum(["diff", "standard", "deep"]).optional(),
   status: z.enum(["running", "complete", "failed", "canceled"]).optional(),
 };
 const repositoryListSchema = {
+  sort: z
+    .enum(["updated_desc", "updated_asc", "name_desc", "name_asc"])
+    .optional(),
   ...collectionPageSchema,
   ...targetCollectionFiltersSchema,
   status: z.enum(["scanned", "not_scanned", "open_findings"]).optional(),
@@ -1428,7 +1440,7 @@ export function createCodexSecurityServer(tenzaiToken?: string): McpServer {
     {
       title: "List Codex Security Scans",
       description:
-        "App-only. Read persisted plugin-owned scan summaries for native Security navigation.",
+        "App-only. Search saved scans by full or partial ID or select an exact scanId. Sort by start time or folder name before paging. Bounded pages include the matching total.",
       inputSchema: scanListSchema,
       annotations: readingAnnotations,
       _meta: appMeta,
@@ -1457,7 +1469,7 @@ export function createCodexSecurityServer(tenzaiToken?: string): McpServer {
     {
       title: "List Codex Security Repositories",
       description:
-        "App-only. Read plugin-owned repository summaries and their latest scan state.",
+        "App-only. Read saved repository summaries. Sort by folder name or latest update before paging. Sorted results flag duplicate folder names and unavailable finding counts.",
       inputSchema: repositoryListSchema,
       annotations: readingAnnotations,
       _meta: appMeta,
@@ -1743,11 +1755,14 @@ export function createCodexSecurityServer(tenzaiToken?: string): McpServer {
         claimToken: handoffClaimToken,
       });
       const scan = asRecord(failed.scan);
-      if (asRecord(scan?.progress)?.status === "failed")
+      const status = asRecord(scan?.progress)?.status;
+      if (status === "failed")
         deepScanCoordinators.get(scanId)?.failExternallyPersisted(message);
       return scanActionResult(
         modelScanContext(failed),
-        "Recorded the Codex Security scan failure.",
+        status === "canceled"
+          ? "The Codex Security scan was already canceled."
+          : "Recorded the Codex Security scan failure.",
         scan?.scanId,
       );
     },
@@ -1887,13 +1902,24 @@ export function createCodexSecurityServer(tenzaiToken?: string): McpServer {
       annotations: writingAnnotations,
       _meta: appMeta,
     },
-    async ({ scanId, artifact, format }) =>
-      scanActionResult(
-        await workbench("export-findings", { scanId, artifact, format }),
+    async ({ scanId, artifact, format }) => {
+      const result = await workbench("export-findings", {
+        scanId,
+        artifact,
+        format,
+      });
+      const count = asRecord(result.export)?.deferredCount;
+      const summary =
         artifact === "threat-model"
           ? "Exported the saved Codex Security threat model as Markdown."
-          : `Exported Codex Security findings as ${(format ?? "csv").toUpperCase()}.`,
-      ),
+          : `Exported Codex Security findings as ${(format ?? "csv").toUpperCase()}.`;
+      return scanActionResult(
+        result,
+        typeof count === "number" && count > 0
+          ? `${summary} Deferred review items: ${count}`
+          : summary,
+      );
+    },
   );
 
   server.registerTool(
@@ -1901,7 +1927,7 @@ export function createCodexSecurityServer(tenzaiToken?: string): McpServer {
     {
       title: "List Codex Security Findings",
       description:
-        "App-only. Load one bounded page of indexed findings for a completed local scan, migrating validated legacy finding details when needed.",
+        "App-only. Load one bounded page of indexed findings for a completed local scan, migrating validated legacy finding details when needed. Sort by severity or select one occurrence by the SHA-256 hex digest of its occurrence ID.",
       inputSchema: findingsPageSchema,
       annotations: writingAnnotations,
       _meta: appMeta,
@@ -2065,7 +2091,10 @@ function wholeTargetScope(
   targetPath: string | undefined,
 ): boolean {
   if (scope === undefined || scope === ".") return true;
-  return Boolean(targetPath && resolve(scope) === resolve(targetPath));
+  // A relative scope is inside the target, as in the workbench.
+  return Boolean(
+    targetPath && resolve(targetPath, scope) === resolve(targetPath),
+  );
 }
 
 function openWorkspaceResult(workspace: WorkspaceState) {
@@ -2515,7 +2544,7 @@ function codexModelSettingsFromExtra(extra: unknown): {
   const effort = turnMetadata?.reasoning_effort;
   return {
     ...(isNonEmptyString(model) ? { model: model.trim() } : {}),
-    ...(isNonEmptyString(effort) ? { reasoningEffort: effort.trim() } : {}),
+    ...(isNonEmptyString(effort) ? { reasoningEffort: effort } : {}),
   };
 }
 

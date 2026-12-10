@@ -159,6 +159,11 @@ scan ID uses that snapshot even if the selected file or global defaults change.
 The time limit bounds discovery; scans may stop sooner after novelty or review
 limits, and aggregation and reporting can continue afterward.
 
+Once worker setup finds a readable local session, Deep Scan monitors the turn
+that started or explicitly resumed the scan. A confirmed policy refusal stops
+workers and preserves the diagnostic and accepted work. Joining or detaching
+an MCP caller leaves the scan running.
+
 ### Worker speed
 
 At scan creation, Deep Scan saves the launching turn’s speed if the host
@@ -429,6 +434,8 @@ still require deep mode. Deep diff scans and custom validation remain unsupporte
 Counts retain their existing bounds; zero subagents is valid, and discovery time
 cannot exceed 96 hours. `stop_after_no_new` counts consecutive discovery runs
 without new findings and resets when new findings appear.
+`max_discovery_runs` includes failures. On resume, runs interrupted by
+coordinator shutdown no longer count toward the limit.
 
 `scan.max_time_minutes` accepts positive fractional minutes: an optional advisory
 allowance in Standard, or the enforced discovery limit in Deep (default and
