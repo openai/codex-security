@@ -334,6 +334,29 @@ test("only complete and consistent tool batches may dispatch", async () => {
   }
 });
 
+test("indexed tool calls must match final positions independently of stream order", async () => {
+  const adapter = translateXaiRequest(request);
+  const other = { type: "message" };
+  const read = (output: unknown[]) =>
+    Array.fromAsync(
+      adapter.events(
+        Readable.from([
+          { ...done(flat[1]), output_index: 2 },
+          { ...done(flat[0]), output_index: 1 },
+          complete(output),
+        ]),
+      ),
+    );
+  expect(await read([other, ...flat])).toEqual([
+    null,
+    null,
+    { ...done(edit), output_index: 2 },
+    { ...done(call), output_index: 1 },
+    complete([other, call, edit]),
+  ]);
+  await expect(read([other, flat[1], flat[0]])).rejects.toThrow(/Conflicting/);
+});
+
 test("rejects invalid routes, redirects and conflicting completions before dispatch", async () => {
   const replies = [
     new Response("retry later", {

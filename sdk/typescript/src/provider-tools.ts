@@ -230,17 +230,29 @@ export function translateXaiRequest(request: Item) {
           (response["status"] != null && response["status"] !== "completed")
         )
           throw new Error("Invalid xAI completion status.");
+        const items = response["output"];
+        if (items !== undefined && !Array.isArray(items))
+          throw new Error("Invalid xAI output.");
         const streamed = new Map<string, Item>();
         const validated = pending.filter((frame) => {
           const item = frame["item"];
           if (!isCall(item)) return true;
           const done = frame["type"] === "response.output_item.done";
           frame["item"] = restore(item, done ? streamed : undefined);
-          return frame["item"] !== undefined;
+          if (frame["item"] === undefined) return false;
+          // Parallel calls can finish out of order. Compare their declared positions.
+          const index = frame["output_index"];
+          if (
+            done &&
+            items &&
+            index !== undefined &&
+            (typeof index !== "number" ||
+              asRecord(items[index])?.["call_id"] !== item["call_id"])
+          )
+            throw new Error("Conflicting xAI tool call output index.");
+          return true;
         });
-        const items = response["output"];
         if (items !== undefined) {
-          if (!Array.isArray(items)) throw new Error("Invalid xAI output.");
           const final = new Map<string, Item>();
           response["output"] = items.flatMap((item: unknown) =>
             isCall(item) ? (restore(item, final) ?? []) : [item],
