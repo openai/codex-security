@@ -66,6 +66,19 @@ test("carries only the next cursor onto the authenticated repository route", asy
   );
 });
 
+test.each(["repository", "global"] as const)(
+  "an exact %s advisory must match the returned GHSA ID",
+  async (source) => {
+    const other = {
+      ...defaultAdvisory.advisory,
+      ghsa_id: "GHSA-2222-3333-4444",
+    };
+    await expect(
+      collect(() => Response.json(other), { source, advisoryIds: [id] }),
+    ).rejects.toThrow("advisory ID");
+  },
+);
+
 test("an explicit repository ID can retrieve a private draft", async () => {
   const draft = { ...defaultAdvisory.advisory, state: "draft" as const };
   const rows = await collect(
