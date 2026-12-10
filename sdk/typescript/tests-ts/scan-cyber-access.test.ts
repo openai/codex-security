@@ -435,6 +435,7 @@ test("explicit opt-outs request Standard even for a Red-only model", async () =>
     { "features.cli_daybreak": false },
     { "features.cli_daybreak ": false },
     { features: { "cli_daybreak ": false } },
+    { " features": { cli_daybreak: false } },
     scanPreflightCodexConfig({ "features.cli_daybreak": false }),
   ] as JsonObject[]) {
     for (const credentials of [stored, {}])
@@ -562,9 +563,13 @@ async function checkDirectWorkers(program: "daybreak_blue" | "standard") {
       codexOverrides: {
         model: "gpt-test",
         model_catalog_json: catalog,
-        "features.api_key_model_discovery": false,
         "chatgpt_base_url ": endpoint,
-        ...(program === "standard" && { "daybreak ": false }),
+        ...(program === "standard"
+          ? {
+              "daybreak ": false,
+              " features": { api_key_model_discovery: false },
+            }
+          : { "features.api_key_model_discovery": false }),
         model_provider: null,
       },
     },
