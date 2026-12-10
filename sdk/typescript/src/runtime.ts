@@ -25,6 +25,7 @@ import {
   resolveTargetPath,
 } from "./targets.js";
 import type { AbsolutePath } from "./config-path.js";
+import { workbenchArgs } from "./workbench-arguments.js";
 import { isNonEmptyString, notify } from "./value.js";
 import {
   execFile as execFileCallback,
@@ -32,6 +33,7 @@ import {
   type ChildProcessWithoutNullStreams,
   type SpawnOptionsWithoutStdio,
 } from "node:child_process";
+import { isUtf8 } from "node:buffer";
 import { createHash, randomUUID, type Hash } from "node:crypto";
 import { shortArchivePrefix } from "./scan-archive-path.js";
 import {
@@ -1077,6 +1079,23 @@ export async function preparePersistentOutputRoot(
   return root;
 }
 
+async function bundledWorkbenchStateDirectory(
+  options: Omit<WorkbenchCommandOptions, "python">,
+  mode: "existing" | "create",
+): Promise<string | undefined> {
+  if (!(await sameFile(options.pluginRoot, await bundledPluginRoot()))) return;
+  const state =
+    options.stateDirectory ?? codexSecurityStateDirectory(options.environment);
+  const lookup = realpath(state, { encoding: "buffer" });
+  const path =
+    mode === "existing"
+      ? await lookup
+      : await lookup.catch(nullIfMissingFileError);
+  // Python can open state directories whose resolved POSIX names contain raw bytes.
+  if (path && !isUtf8(path)) return;
+  return path?.toString() ?? state;
+}
+
 const WORKBENCH_ARGUMENTS_PROGRAM = String.raw`
 import json, sys
 sys.argv[2:] = json.loads(sys.stdin.buffer.readline())
@@ -1137,7 +1156,10 @@ export async function runWorkbench(
         "dashboard",
         "severity-classification",
         "read-severity-classification",
-      ].includes(arguments_[0] ?? "");
+      ].includes(arguments_[0] ?? "") ||
+      (arguments_[0] === "set-scan-thread" &&
+        arguments_.length === 1 &&
+        input !== undefined);
     const node =
       native && process.versions["bun"]
         ? await resolveTrustedExecutable("node", options.environment, [
@@ -1275,6 +1297,28 @@ export async function runWorkbench(
     );
   }
   return result as JsonObject;
+}
+
+export async function setScanThread(
+  workbench: typeof runWorkbench,
+  options: Parameters<typeof runWorkbench>[0],
+  binding: {
+    scanId: string;
+    threadId: string;
+    timeBudgetStartedAt?: string | undefined;
+  },
+): Promise<JsonObject> {
+  const command = "set-scan-thread";
+  const stateDirectory = process.versions["bun"]
+    ? undefined
+    : await bundledWorkbenchStateDirectory(options, "create");
+  return stateDirectory === undefined
+    ? workbench(options, workbenchArgs(command, binding))
+    : workbench(
+        { ...options, stateDirectory },
+        [command],
+        JSON.stringify(binding),
+      );
 }
 
 export async function resolveScanOutputPath(

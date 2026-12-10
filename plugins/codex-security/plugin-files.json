@@ -107,6 +107,7 @@
     "scripts/workbench_target.py",
     "scripts/workbench_target_state.py",
     "scripts/workbench_validation.py",
+    "shared/workbench-bind-scan-thread.json",
     "shared/workbench-history-repairs.json",
     "shared/workbench-migrations.json",
     "skills/assess-patch-risk/SKILL.md",
