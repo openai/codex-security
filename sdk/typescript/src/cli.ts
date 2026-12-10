@@ -6979,10 +6979,18 @@ export async function main(
             ...(options.recover
               ? {
                   recoverScan: async (scanDir, prompts) => {
-                    const history = await dependencies.runWorkbench(
+                    const readHistory = (args: string[]) =>
+                      dependencies.runWorkbench(
+                        args,
+                        undefined,
+                        controller.signal,
+                        options.python,
+                        undefined,
+                        undefined,
+                        prompts.pluginRoot,
+                      );
+                    const history = await readHistory(
                       workbenchArgs("list-scans", { scanRoot: scanDir }),
-                      undefined,
-                      controller.signal,
                     );
                     const scan = (history["scans"] as SavedScan[]).find(
                       (scan) => resolve(scan.scanDir) === scanDir,
@@ -6991,7 +6999,8 @@ export async function main(
                     const status = (scan["progress"] as JsonObject)["status"];
                     if (status === "complete") {
                       const contract = await loadContract(scanDir, {
-                        pluginRoot: await bundledPluginRoot(),
+                        pluginRoot:
+                          prompts.pluginRoot ?? (await bundledPluginRoot()),
                         expectedScanId: scan.scanId,
                         signal: controller.signal,
                       });
@@ -7008,13 +7017,11 @@ export async function main(
                     }
                     if (status !== "running" || scan["mode"] !== "deep")
                       return undefined;
-                    const saved = await dependencies.runWorkbench(
+                    const saved = await readHistory(
                       workbenchArgs("get-cli-scan-resume", {
                         scanId: scan.scanId,
                         allowUnavailable: true,
                       }),
-                      undefined,
-                      controller.signal,
                     );
                     if (typeof saved["unavailable"] === "string") {
                       errorOutput.write(
@@ -12420,18 +12427,16 @@ async function chooseInteractiveAuthentication(
 ): Promise<ScanAuthMode | undefined> {
   const { auth, config, signal } = options;
   if (errorOutput.isTTY !== true) return auth;
-  const { modelProvider, commandAuth, providerEnvKey } =
-    scanProviderAuth(config);
+  const provider = scanProviderAuth(config);
   if (
-    commandAuth ||
-    providerEnvKey !== undefined ||
+    provider.providerEnvKey !== undefined ||
     (auth !== undefined && auth !== "auto")
   )
     return auth;
   const authentication = scanAuthentication(
     dependencies.environment,
     auth,
-    modelProvider,
+    provider,
   );
   if (authentication.method !== "api_key") return auth;
   const prompt =
@@ -12645,11 +12650,11 @@ async function executeScan(
         : { ...DEFAULT_CODEX_CONFIG, ...config.codexOverrides };
     effectiveModel = scanModelConfiguration(effectiveConfiguration);
     resolvedConfiguration = resolveCodexProfile(effectiveConfiguration);
-    const {
-      modelProvider: provider,
-      commandAuth,
-      providerEnvKey,
-    } = scanProviderAuth(effectiveConfiguration, resolvedConfiguration);
+    const providerAuth = scanProviderAuth(
+      effectiveConfiguration,
+      resolvedConfiguration,
+    );
+    const { modelProvider: provider } = providerAuth;
     const otel = resolvedConfiguration["otel"];
     if (isJsonObject(otel)) patchOtel = otel;
     auth =
@@ -12685,10 +12690,8 @@ async function executeScan(
       : scanAuthentication(
           dependencies.environment,
           auth,
-          provider,
-          commandAuth,
+          providerAuth,
           arguments_.dryRun,
-          providerEnvKey,
         );
     diagnostic("scan.configuration", {
       cli_version: VERSION,
@@ -13003,7 +13006,9 @@ async function executeScan(
                 ? `Using AWS credentials from ${authentication.source}`
                 : authentication.method === "command"
                   ? "Using native Codex command authentication"
-                  : "Using stored Codex credentials",
+                  : authentication.method === "host"
+                    ? "Using native provider configuration"
+                    : "Using stored Codex credentials",
           );
           if (bedrock) {
             dashboard.note(
@@ -13017,7 +13022,7 @@ async function executeScan(
           progress?.stage(
             `Authentication: API key from ${authentication.source}.`,
           );
-          if (providerEnvKey === undefined)
+          if (providerAuth.providerEnvKey === undefined)
             progress?.stage(
               "To use your ChatGPT sign-in, retry with --auth chatgpt.",
             );
@@ -13027,6 +13032,8 @@ async function executeScan(
           );
         } else if (authentication.method === "command") {
           progress?.stage("Authentication: native Codex command.");
+        } else if (authentication.method === "host") {
+          progress?.stage("Authentication: native provider configuration.");
         } else {
           progress?.stage("Authentication: stored Codex credentials.");
         }

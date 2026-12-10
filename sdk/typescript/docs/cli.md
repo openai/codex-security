@@ -151,6 +151,12 @@ starting the scan. To use `--auth chatgpt`, select a provider configured for
 account authentication. A custom provider that requires its own key cannot
 honor that combination.
 
+If a custom provider sets `requires_openai_auth = false` and declares neither
+an `env_key` nor an authentication command, `auto` uses the native provider
+configuration. Model requests need no OpenAI key or saved sign-in. Codex
+can still use the saved workspace login and its endpoint for workspace policy.
+The SDK reports this as `authentication.method = "host"`.
+
 Stored OpenAI credentials live in
 `$CODEX_SECURITY_STATE_DIR/codex-home`, or
 `$CODEX_HOME/state/plugins/codex-security/codex-home`. Keep the state and
@@ -1945,6 +1951,10 @@ attempt. A failed attempt still counts as `failed` if its retry cannot start.
 Recovery reports never-started rows as `unstarted` within `skipped`. Run again
 without `--recover` to include them.
 
+Recovery uses the campaign’s `--python` and `--plugin-path` selections when
+looking up saved scans and retrieving Deep Scan sessions. The selected plugin
+also validates sealed scans whose receipts have yet to be recorded.
+
 Recovery requires a matching campaign manifest. It skips completed results
 (including saved results with legacy coverage notes) and repositories never started. For each latest
 failed or interrupted attempt:
@@ -3611,5 +3621,7 @@ for deployment and source-build instructions.
 Run `codex-security optimize-container --experimental --skill` to print a workflow for Codex to prepare a Dockerfile, tests and comparison plan. The CLI validates built images. It does not edit your application, deploy to production or scan for vulnerabilities.
 
 To try the synthetic orders example on a disposable Linux Docker daemon, run `codex-security optimize-container --experimental --demo`. Docker may download the pinned base image. To compare trusted images, run `codex-security optimize-container --experimental --plan plan.json`. Both commands use your active Docker context and return a JSON report on stdout. Review the context, images, probes and plan before running. The opt-in is per invocation and provides no access control.
+
+The service and dev shell must run with matching non-root numeric user and primary group IDs.
 
 Docker must be installed outside the current checkout and plan directory. Both actions use the CLI’s trusted executable resolver and filter repository-controlled PATH entries before starting Docker.
