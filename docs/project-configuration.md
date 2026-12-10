@@ -511,8 +511,8 @@ Its `configuration.settings.cyberAccessProgram` shows the project value when set
 If you pass `--cyber-access-program` to `scan`, that argument takes precedence.
 With `-c FILE --dry-run --json`, check
 `projectConfig.sources["scan.cyber_access_program"]` for `cli`, `project`, or
-`default`. The dry run shows the source only. Neither command verifies access or
-performs automatic program discovery.
+`default`. Neither command verifies access or performs automatic program
+discovery.
 
 Help, version, and command schema output do not load project files. Missing,
 malformed, or invalid selected files exit `2`. Scan exit codes remain `0` for
