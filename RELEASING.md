@@ -483,18 +483,23 @@ Do not retarget a release tag or publish a second package under the same
 version. The workflows are designed to recover from partial publication while
 keeping the original tag and package identity.
 
-When the package is already published, `node-release` requests **npm** approval
-for **Verify existing npm release**. This job verifies the original archive
-and its signed provenance. Container publication uses the approval from the
+For an already published package, `node-release` can recover only the highest
+stable version on npm. If a newer stable version exists, the eligibility check
+stops before requesting approval. For an eligible retry, `node-release` requests
+**npm** approval for **Verify existing npm release**. This job verifies the
+original archive and its signed provenance.
+
+Container publication uses the approval from the
 run attempt that signed the package. If that attempt has no record of a
 combined approval, the coordinator requests **container** approval before
 publishing missing images.
 
-To retry GitHub publication, run `node-github-release` from `main` with the
-existing `npm-vX.Y.Z` tag. Supply the successful `node-release` run ID when
-automatic lookup is not enough. The workflow verifies the npm artifact and
-provenance again before it creates or updates the release, repeats the
-exact-version installation checks, and completes applicable Action publication.
+To retry GitHub publication, including a backfill for an older version, run
+`node-github-release` from `main` with the existing `npm-vX.Y.Z` tag. If
+automatic lookup fails, set `run_id` to the ID of the successful `node-release`
+run for that tag. The workflow verifies the npm artifact and provenance again
+before it creates or updates the release. It repeats the exact-version
+installation checks and completes applicable Action publication.
 If `action-vX.Y.Z` already exists, recovery checks its package manifests and
 lockfiles against the reviewed source and CLI release identity before installing
 dependencies or running package scripts. It then reuses that distribution commit.
