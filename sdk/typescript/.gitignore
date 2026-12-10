@@ -1,6 +1,7 @@
 /dist/
 /_bundled_plugin/
 /.plugin-build-*/
+/.proxy-request-*/
 /node_modules
 /coverage/
 /reports/
