@@ -8828,10 +8828,13 @@ export async function main(
     errorOutput.isTTY === true &&
     argv.length > 0 &&
     command !== "completions" &&
+    command !== "init" &&
     command !== "update" &&
     !process.env["COMPLETE"] &&
-    !argv.some((argument) =>
-      [...INSPECTION_FLAGS, "--dry-run", "--mcp"].includes(argument),
+    !argv.some(
+      (argument) =>
+        [...INSPECTION_FLAGS, "--mcp"].includes(argument) ||
+        /^--dry(?:-run|Run)(?:=true)?$/u.test(argument),
     ) &&
     updateNoticeEnabled(dependencies.environment)
       ? dependencies
