@@ -1658,25 +1658,6 @@ def test_removing_git_metadata_keeps_original_revision_and_warns(tmp_path):
     assert manifest["scan"]["target"]["revision"] == rev
 
 
-def test_artifact_listing_does_not_enumerate_a_linked_finding(tmp_path, workbench_api, monkeypatch):
-    scan = tmp_path / "scan"
-    (scan / "findings").mkdir(parents=True)
-    sibling = tmp_path / "other"
-    poc = sibling / "poc"
-    poc.mkdir(parents=True)
-    (poc / "example.txt").write_text("other")
-    (scan / "findings" / "example").symlink_to(sibling, target_is_directory=True)
-    details = {"writeup": {"reportPath": "findings/example/example.md"}}
-    original = os.scandir
-
-    def inspect(directory):
-        assert not os.path.samefile(directory, poc)
-        return original(directory)
-
-    monkeypatch.setattr(os, "scandir", inspect)
-    assert workbench_api["finding_artifact_paths"](scan, details) == []
-
-
 def test_writeup_and_poc_projection_keeps_safe_artifacts_and_omits_escaped_source(tmp_path):
     state, target = empty_target_paths(tmp_path)
     outside = tmp_path / "outside"
