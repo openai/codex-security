@@ -120,6 +120,34 @@ test("a blank scanner URL allows an optional ArmorCode link", () => {
   expect(excluded.map((e) => e.position)).toEqual([4]);
 });
 
+test.each(["local", "cloud"] as const)(
+  "malformed ArmorCode links stay in the source record for %s imports",
+  (target) => {
+    const links = [
+      "https://\\/user@example.test/1",
+      "https://exa\nmple.test/2",
+      "https://example.test/3\u001b[2J",
+    ];
+    const rows = links.map((findingUrl, id) => ({
+      id: id + 1,
+      title: "Example",
+      url: " ",
+      findingUrl,
+    }));
+    const { findings, excluded } = normalizeArmorCodeFindings(
+      [...rows, { id: 4, title: "Bad primary", url: links[0] }],
+      target,
+    );
+    expect(findings.map(({ evidence }) => evidence.url)).toEqual([
+      null,
+      null,
+      null,
+    ]);
+    expect(findings.map(({ evidence }) => evidence.source_data)).toEqual(rows);
+    expect(excluded.map(({ position }) => position)).toEqual([4]);
+  },
+);
+
 test("numeric and text aliases for the same ArmorCode ID exclude both rows", async () => {
   await using fixture = await checkout();
   await fixture.writeJson([

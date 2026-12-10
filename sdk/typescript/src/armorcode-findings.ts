@@ -181,7 +181,9 @@ export function normalizeArmorCodeFindings(
       return validateEnrichedExternalEvidence(
         evidence,
         target,
-        fallback && URL.canParse(fallback) ? { url: fallback } : undefined,
+        fallback && !/\p{Cc}/u.test(fallback) && URL.canParse(fallback)
+          ? { url: fallback }
+          : undefined,
       );
     },
     (finding) =>
