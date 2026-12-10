@@ -60,6 +60,22 @@ const handler = {
   remainingQuestions: ["Can an external caller reach the handler?"],
 };
 
+const decodeSink = {
+  id: "decode",
+  function: "decode",
+  package: "sample-codec",
+  versionScheme: "semver",
+  affectedVersions: ["<2.0.0"],
+  preconditions: [],
+};
+
+function document(name: string) {
+  return {
+    format: "codex-security.stacks/v2",
+    captures: [{ stacks: [{ frames: [{ name: "decode" }, { name }] }] }],
+  };
+}
+
 function selectFrames(receiptId: string, indices = [0]) {
   return indices.map((index) => ({
     receiptId,
@@ -173,11 +189,7 @@ test("hosted init freezes raw captures, catalog selectors and scope for resume",
   await mkdir(raw);
   const write = (name: string, data: unknown) =>
     writeFile(join(raw, name + ".json"), JSON.stringify(data));
-  const capture = (name: string) =>
-    write("stacks", {
-      format: "codex-security.stacks/v2",
-      captures: [{ stacks: [{ frames: [{ name: "decode" }, { name }] }] }],
-    });
+  const capture = (name: string) => write("stacks", document(name));
   await capture("handler");
   await write("sources", {
     format: "codex-security.sources/v2",
@@ -189,16 +201,7 @@ test("hosted init freezes raw captures, catalog selectors and scope for resume",
   await write("sinks", {
     format: "codex-security.sinks/v2",
     cve,
-    sinks: [
-      {
-        id: "decoder",
-        function: "decode",
-        package: "sample-codec",
-        versionScheme: "semver",
-        affectedVersions: ["1.0.0"],
-        preconditions: [],
-      },
-    ],
+    sinks: [{ ...decodeSink, id: "decoder", affectedVersions: ["1.0.0"] }],
   });
   using lookup = spyOn(globalThis, "fetch").mockResolvedValue(
     Response.json(advisory),
@@ -486,12 +489,62 @@ const hypothesis = [
   "--vuln-description",
   "Does the decoder consume external bytes?",
 ];
-function document(name: string) {
-  return {
+const window = { start: "2026-01-01T00:00:00Z", end: "2026-01-02T00:00:00Z" };
+
+test("captured uses stay within the selected labels, query window and workload", async () => {
+  await using dir = await scopedTemporaryDirectory("hosted-scope-");
+  const { repo, run } = await fixture(dir.path);
+  await run(["init", ...hypothesis, "--repo", repo], {
+    sinks: [{ ...decodeSink, affectedVersions: ["2.0.0"] }],
+  });
+  const labels = { service: "api" };
+  const staging = { ...labels, environment: "staging" };
+  const api = { workload: staging.service, environment: staging.environment };
+  const query = { selectors: { labels }, window };
+  const frames = [{ name: "decode" }, { name: "handler" }];
+  const sample = { frames, labels: staging, observedAt: window.start };
+  const stacks = [
+    { ...sample, labels: { ...staging, service: "worker" } },
+    { ...sample, observedAt: "2026-01-02T00:00:00.000001Z" },
+    { ...sample, observedAt: window.end },
+    { ...sample, labels: api },
+  ];
+  await run(["record-observations"], {
     format: "codex-security.stacks/v2",
-    captures: [{ stacks: [{ frames: [{ name: "decode" }, { name }] }] }],
-  };
-}
+    captures: [{ query, stacks }, { stacks: [{ frames }, { frames, labels }] }],
+  });
+  const { observations } = await run(["next"]);
+  const worker = { ...api, workload: "worker" };
+  function submit(i: number, place = api, verdict = "ruled_out") {
+    const { id, receiptId } = observations[i];
+    const use = {
+      ...handler,
+      verdict,
+      place,
+      evidence: [{ path, startLine: 1, endLine: 2, supports: ["exclusion"] }],
+      receiptSelections: selectFrames(receiptId),
+    };
+    return run(["record-assessments"], {
+      items: [{ id: "call-" + i, observationId: id, use }],
+    });
+  }
+  await expect(submit(0, worker)).rejects.toThrow(/label service/i);
+  await expect(submit(1)).rejects.toThrow(/query window/i);
+  await expect(submit(2, worker)).rejects.toThrow(/workload/i);
+  await expect(
+    submit(2, { ...api, environment: "production" }),
+  ).rejects.toThrow(/environment/i);
+  await expect(submit(3)).rejects.toThrow(/label service/i);
+  await expect(submit(4)).rejects.toThrow(/workload/i);
+  await expect(submit(5)).rejects.toThrow(/environment/i);
+  await expect(submit(0, api, "unknown")).rejects.toThrow(/workload/i);
+  await submit(0, worker, "unknown");
+  for (const index of [1, 3, 4, 5]) await submit(index, api, "unknown");
+  await submit(2);
+  expect(
+    (await run(["finalize"])).report.vulnerabilities[0].result.verdict,
+  ).toBe("unknown");
+});
 
 test.skipIf(process.platform !== "linux")(
   "init rejects a non-UTF-8 resolved path before binding a sibling checkout",
@@ -717,16 +770,7 @@ test("draft exports stay editable and finalization seals the reviewed revision",
 test("profiler receipts preserve page coverage and convert root-first frames once", async () => {
   await using dir = await scopedTemporaryDirectory("hosted-profiler-");
   const { repo, run } = await fixture(dir.path);
-  const window = { start: "2026-01-01T00:00:00Z", end: "2026-01-02T00:00:00Z" };
-  const sink = {
-    id: "decode",
-    function: "decode",
-    package: "sample-codec",
-    versionScheme: "semver",
-    affectedVersions: ["<2.0.0"],
-    preconditions: [],
-  };
-  await run(["init", ...hypothesis, "--repo", repo], { sinks: [sink] });
+  await run(["init", ...hypothesis, "--repo", repo], { sinks: [decodeSink] });
   const recordQuery = (result: unknown) =>
     run(["record-evidence"], {
       server: "profiler",
@@ -742,8 +786,7 @@ test("profiler receipts preserve page coverage and convert root-first frames onc
       clickhouse_query_id: "query-id",
       scope: {
         service: "sample",
-        start: window.start,
-        end: window.end,
+        ...window,
         query: {
           kind: "pair",
           requestTag: "profiler-request-tag",
