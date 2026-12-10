@@ -32,18 +32,19 @@ function stringValues(value: unknown): string[] {
 }
 
 /** Recover the source repository independently of the finding's scan type. */
-export function armorCodeRepositoryUrl(
+export function armorCodeRepositoryUrls(
   finding: ArmorCodeFinding | null | undefined,
   target: ExternalImportTarget,
-): string | undefined {
+): string[] {
   const repository = finding?.["repository"];
-  const url =
-    text(finding?.["sourceRepositoryUrl"]) ??
-    text(finding?.["repositoryUrl"]) ??
-    text(isRecord(repository) ? repository["url"] : repository);
-  return url
-    ? declaredScannerRepositoryUrl(url, "ArmorCode", target)
-    : undefined;
+  return [
+    finding?.["sourceRepositoryUrl"],
+    finding?.["repositoryUrl"],
+    isRecord(repository) ? repository["url"] : repository,
+  ].flatMap((value) => {
+    const url = text(value);
+    return url ? [declaredScannerRepositoryUrl(url, "ArmorCode", target)] : [];
+  });
 }
 
 /** Normalize stable finding records while retaining the original ArmorCode row. */
@@ -104,7 +105,7 @@ export function normalizeArmorCodeFindings(
         ...stringValues(finding["cwesStrings"]),
       ];
       const repositoryUrl =
-        armorCodeRepositoryUrl(finding, target) ?? declaredUrl;
+        armorCodeRepositoryUrls(finding, target)[0] ?? declaredUrl;
       if (isSast && !repositoryUrl)
         throw new Error(
           "ArmorCode SAST evidence requires its source repository. For a single-repository report, supply its verified --source-repository-url.",
@@ -181,7 +182,9 @@ export function normalizeArmorCodeFindings(
       return validateEnrichedExternalEvidence(
         evidence,
         target,
-        fallback && URL.canParse(fallback) ? { url: fallback } : undefined,
+        fallback && !/\p{Cc}/u.test(fallback) && URL.canParse(fallback)
+          ? { url: fallback }
+          : undefined,
       );
     },
     (finding) =>

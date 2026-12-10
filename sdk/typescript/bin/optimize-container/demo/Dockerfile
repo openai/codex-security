@@ -25,6 +25,10 @@ CMD ["sh", "/serve.sh", "/data"]
 FROM runtime AS broken
 CMD ["sh", "/serve.sh", "/tmp"]
 
+FROM runtime AS rewrite
+# Writes to existing orders work only on volumes created by this image.
+CMD ["sh", "-ec", "if [ -f /data/order ]; then touch /data/order; fi; exec sh /serve.sh /data"]
+
 FROM runtime AS larger
 COPY --from=build /build-cache /unused
 

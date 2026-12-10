@@ -1,7 +1,7 @@
 import { isSafeNonNegativeInteger, notify } from "./value.js";
 import { execFile as execFileCallback } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { realpathSync } from "node:fs";
+import { type BigIntStats, constants, realpathSync } from "node:fs";
 import {
   lstat,
   mkdir,
@@ -13,7 +13,7 @@ import {
   rename,
   rm,
   rmdir,
-  truncate,
+  type FileHandle,
   utimes,
   writeFile,
 } from "node:fs/promises";
@@ -62,6 +62,7 @@ import {
   canonicalConfigPath,
   requireSecureOutputAncestry,
   resolvePluginPath,
+  resolveScanOutputPath,
   validateOutputDir,
 } from "./runtime.js";
 import {
@@ -251,7 +252,7 @@ export async function runMultiscan(
   let pendingRoots: Promise<DocumentRoots> | undefined;
   const documentRoots = () =>
     (pendingRoots ??= bulkDocumentRoots(tasks, options.signal));
-  const requestedOutput = resolve(options.outputDir);
+  const requestedOutput = await resolveScanOutputPath(options.outputDir);
   const localSources = [
     ...new Set(tasks.map((task) => task.repository).filter(isAbsolute)),
   ];
@@ -272,6 +273,7 @@ export async function runMultiscan(
   );
   const resolvedOptions: MultiscanOptions = {
     ...options,
+    outputDir: requestedOutput,
     ...prompts,
     ...(options.scanOptionsByMode === undefined
       ? {}
@@ -384,6 +386,18 @@ async function runCampaign(
 ): Promise<MultiscanResult> {
   const environment = options.environment ?? process.env;
   const ledger = join(output, "results.jsonl");
+  const manifest = join(output, "manifest.json");
+  const existing = await lstat(ledger, { bigint: true }).catch(
+    undefinedIfMissingFile,
+  );
+  const saved = await lstat(manifest).catch(undefinedIfMissingFile);
+  if (saved && !saved.isFile())
+    throw new Error(`${manifest} must be a regular file.`);
+  if (existing && !saved) {
+    throw new Error(
+      "Existing results.jsonl requires its campaign manifest. Restore the original manifest.json or start a new campaign in a separate --output-dir.",
+    );
+  }
   const checkoutRoot = await ensureOutputDirectory(join(output, "checkouts"));
   await ensureOutputDirectory(join(output, "artifacts"));
   const knowledgeByMode: MultiscanKnowledge = {};
@@ -409,6 +423,7 @@ async function runCampaign(
   }
   const receipts = await openCampaignLedger(
     ledger,
+    existing,
     tasks,
     options,
     knowledgeByMode,
@@ -481,7 +496,7 @@ async function runCampaign(
     const attemptName = `attempt-${receipt.attempt}`;
     const artifactOutput = join(artifactRoot, attemptName);
     const selectedArtifactOutput = join(
-      resolve(options.outputDir),
+      options.outputDir,
       "artifacts",
       task.id,
       attemptName,
@@ -552,9 +567,7 @@ async function runCampaign(
             options.scanOptionsByMode?.[task.mode]?.failureSeverity,
           ) === true;
         const deferredCount =
-          receipt.deferredCount === undefined
-            ? resumed.review["deferredCount"]
-            : receipt.deferredCount;
+          resumed.review["deferredCount"] ?? receipt.deferredCount;
         if (isSafeNonNegativeInteger(deferredCount) && deferredCount > 0) {
           notifyProgress(options, {
             repository: task.id,
@@ -936,8 +949,10 @@ async function runCampaign(
           if (options.signal?.aborted && options.recoverScan !== undefined)
             options.signal.throwIfAborted();
           if (error instanceof ScanCostLimitExceededError) {
-            cost = error.cost;
-            reservation?.record(cost);
+            // The last measurement may cover every session but price less usage
+            // than the estimate that stopped the scan.
+            reservation?.record(error.cost);
+            cost = error.costComplete ? error.cost : null;
             exhaustedBudget = true;
           }
           if (error instanceof OutputDirectoryNotEmptyError) {
@@ -1010,7 +1025,14 @@ async function runCampaign(
           receipt.cost = cost;
         const receiptLine = `${JSON.stringify(receipt)}\n`;
         receiptTail = receiptTail.then(() =>
-          appendReceipt(ledger, receiptLine),
+          withLedger(
+            ledger,
+            constants.O_WRONLY | constants.O_APPEND,
+            async (file) => {
+              await file.writeFile(receiptLine, "utf8");
+              await file.sync();
+            },
+          ),
         );
         await receiptTail;
         options.signal?.throwIfAborted();
@@ -1146,11 +1168,31 @@ async function ensureOutputDirectory(path: string): Promise<string> {
   return canonical;
 }
 
-async function appendReceipt(path: string, receipt: string): Promise<void> {
-  const file = await open(path, "a", 0o600);
+async function withLedger<T>(
+  path: string,
+  flags: number,
+  use: (file: FileHandle) => Promise<T>,
+  selected?: BigIntStats,
+): Promise<T> {
+  selected ??= await lstat(path, { bigint: true }).catch(
+    undefinedIfMissingFile,
+  );
+  const invalid = () =>
+    new Error(`${path} must be a regular file with a single link.`);
+  if (selected && (!selected.isFile() || selected.nlink !== 1n))
+    throw invalid();
+  const file = selected
+    ? await open(path, flags | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    : await open(path, "ax", 0o600);
   try {
-    await file.writeFile(receipt, "utf8");
-    await file.sync();
+    const opened = await file.stat({ bigint: true });
+    if (
+      !opened.isFile() ||
+      opened.nlink !== 1n ||
+      (selected && (opened.dev !== selected.dev || opened.ino !== selected.ino))
+    )
+      throw invalid();
+    return await use(file);
   } finally {
     await file.close();
   }
@@ -1540,6 +1582,7 @@ function recordReceipt(
 
 async function openCampaignLedger(
   path: string,
+  selected: BigIntStats | undefined,
   tasks: MultiscanTask[],
   options: MultiscanOptions,
   knowledgeByMode: MultiscanKnowledge,
@@ -1551,8 +1594,14 @@ async function openCampaignLedger(
     knowledgeByMode,
   );
   const campaignIds = new Map(tasks.map(({ id }) => [id.toLowerCase(), id]));
-  const contents =
-    (await readFile(path).catch(undefinedIfMissingFile)) ?? Buffer.alloc(0);
+  const contents = selected
+    ? await withLedger(
+        path,
+        constants.O_RDONLY,
+        (file) => file.readFile(),
+        selected,
+      )
+    : Buffer.alloc(0);
   const end = contents.lastIndexOf(10) + 1;
   const lines = contents.subarray(0, end).toString("utf8").split("\n");
   const receipts = new Map<string, MultiscanHistory>();
@@ -1578,7 +1627,12 @@ async function openCampaignLedger(
         mode: 0o600,
       });
     }
-    await truncate(path, end);
+    await withLedger(
+      path,
+      constants.O_WRONLY,
+      (file) => file.truncate(end),
+      selected,
+    );
   }
   return receipts;
 }

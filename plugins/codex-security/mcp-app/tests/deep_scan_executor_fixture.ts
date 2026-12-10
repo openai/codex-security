@@ -139,6 +139,7 @@ export function assertWorkerSubagentPolicy(
   assertConfigOverrides(args, {
     "features.multi_agent_v2.enabled": false,
     "features.multi_agent_v2.max_concurrent_threads_per_session": subagents + 1,
+    "agents.enabled": subagents === 0 ? false : undefined,
     "features.multi_agent": undefined,
     "features.code_mode.excluded_tool_namespaces":
       codeMode?.excluded_tool_namespaces,
