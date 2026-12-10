@@ -347,6 +347,10 @@ describe("saved scan logs", () => {
     const home = await temporaryHome();
     const cwd = join(home, "artifacts");
     const earlier = [
+      taskEvent("task_started", "undated"),
+      legacyMessage("unrelated prompt"),
+      taskEvent("task_started", "previous", before),
+      taskEvent("task_complete", "previous", before),
       taskEvent("task_started", "earlier"),
       legacyMessage("finished before the scan"),
       taskEvent("task_complete", "earlier", before),
@@ -354,9 +358,12 @@ describe("saved scan logs", () => {
       taskEvent("turn_aborted", "aborted", before),
       taskEvent("task_started", "interrupted", before),
       legacyMessage("previous prompt"),
+      taskEvent("task_started", "another"),
+      legacyMessage("undated interruption"),
     ];
     const finishing = [
-      taskEvent("task_started", "launching", before),
+      taskEvent("task_started", "launching"),
+      { ...legacyMessage("scan prompt"), timestamp: before },
       taskEvent("task_complete", "launching", during),
       taskEvent("task_started", "missing"),
       taskEvent("task_started", "invalid", "invalid"),
