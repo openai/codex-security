@@ -601,7 +601,7 @@ describe("interrupted workbench registration", () => {
     expect(saved?.status).toEqual(expect.any(String));
   });
 
-  test.todo("marks that saved scan canceled when its reply was lost", () => {
+  test("marks that saved scan canceled when its reply was lost", () => {
     expect(saved?.status).toBe("canceled");
   });
 });

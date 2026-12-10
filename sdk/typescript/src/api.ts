@@ -282,7 +282,10 @@ import {
   VERSION,
 } from "./version.js";
 import { SCAN_MODES } from "./scan-modes.js";
-import { readSavedScanLifecycle } from "./saved-scan-bootstrap.js";
+import {
+  readSavedScanLifecycle,
+  recoverScanRegistration,
+} from "./saved-scan-bootstrap.js";
 import {
   bundledCodexSdkEnvironment,
   definedEnvironment,
@@ -2997,6 +3000,7 @@ export class CodexSecurity {
       if (runtime.configPath !== undefined)
         await writeCodexConfig(runtime.configPath, preflightConfig);
       checkOpen();
+      const requestedScanId = randomUUID();
       const registration =
         resumeRegistration !== undefined
           ? resumeRegistration
@@ -3010,6 +3014,7 @@ export class CodexSecurity {
                 parentScanId: options.parentScanId,
               }),
               JSON.stringify({
+                scanId: requestedScanId,
                 recipe,
                 ...(hosted && { hosted }),
                 surface: this.#surface,
@@ -3018,6 +3023,9 @@ export class CodexSecurity {
                 workflowId: options.workflowId,
               }),
             ).catch(async (error: unknown) => {
+              activeScan =
+                recoverScanRegistration(workbenchOptions, requestedScanId) ??
+                null;
               const profile = savedProviderProfile;
               if (profile !== undefined) {
                 // Registration can commit before cancellation or an output error.
@@ -5709,6 +5717,7 @@ export class CodexSecurity {
         failureMessage: "Could not save the mock scan",
       };
       throwIfAborted(signal, scanDir);
+      const requestedScanId = randomUUID();
       const registration = await workbench(
         workbenchOptions,
         workbenchArgs("register-cli-scan", {
@@ -5719,6 +5728,7 @@ export class CodexSecurity {
           parentScanId: options.parentScanId,
         }),
         JSON.stringify({
+          scanId: requestedScanId,
           recipe: {
             ...scanRecipe({
               repository: local.repository,
@@ -5737,7 +5747,10 @@ export class CodexSecurity {
           userContext: options.scanPrompt,
           workflowId: options.workflowId,
         }),
-      );
+      ).catch((error: unknown) => {
+        activeScan = recoverScanRegistration(workbenchOptions, requestedScanId);
+        throw error;
+      });
       const scanId = registration["scanId"];
       const targetId = registration["targetId"];
       if (

@@ -649,7 +649,9 @@ test("registration rejects a missing parent and active scan without moving the p
   }
   await expect(context.run(options)).rejects.toThrow("running scan");
   expect(await readFile(first.manifestPath, "utf8")).toBe(manifest);
-  expect(storedScans(context)).toMatchObject([{ scan_dir: first.scanDir }]);
+  expect(storedScans(context)).toMatchObject([
+    { scan_dir: first.scanDir, status: "running" },
+  ]);
 });
 
 test.each([false, true])(
@@ -681,6 +683,11 @@ test.each([false, true])(
     const scans = storedScans(context);
     expect(scans).toHaveLength(2);
     const archived = scans.find((s) => s.id === first.manifest.scan.id)!;
+    expect(archived.status).toBe("complete");
+    if (lost)
+      expect(scans.find((s) => s.scan_dir === outputDir)?.status).toBe(
+        "failed",
+      );
     expect(archived.scan_dir).not.toBe(first.scanDir);
     expect(archived.occurrence_count).toBe(2);
     expect(

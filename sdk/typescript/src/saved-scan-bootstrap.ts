@@ -20,6 +20,7 @@ import {
   type ProcessEnvironment,
   sqliteDatabaseOpener,
   type RuntimeDatabase,
+  type WorkbenchCommandOptions,
 } from "./runtime.js";
 
 type TargetRelation = "same-target" | "clone" | "shared-ancestor" | "unrelated";
@@ -298,6 +299,21 @@ export async function savedDiscoveryRoots(
     targets.map((path) => gitProtectionRoots(path, signal)),
   );
   return [...new Set([...targets, ...currentRoots.flat()])];
+}
+
+// Registration can commit before its reply reaches the SDK. The output path
+// may already belong to another scan, so only recover the UUID we submitted.
+export function recoverScanRegistration(
+  options: WorkbenchCommandOptions,
+  id: string,
+): { id: string; options: WorkbenchCommandOptions } | undefined {
+  try {
+    const lifecycle = readSavedScanLifecycle(options.environment, id);
+    if (isRecord(lifecycle) && lifecycle["status"] === "running")
+      return { id, options };
+  } catch {
+    // Keep the registration error if the transaction cannot be confirmed.
+  }
 }
 
 export function readSavedScanLifecycle(
