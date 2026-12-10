@@ -825,9 +825,7 @@ def deferred_review_note(
     saved_count: int | None = None,
 ) -> str | None:
     """Pass coverage only for exports that do not list individual legacy items."""
-    count = deferred_review_count(scan, coverage or {})
-    if count is None:
-        count = saved_count
+    count = deferred_review_count(scan, coverage or {}, saved_count)
     return f"Deferred review items: {count}" if count else None
 
 

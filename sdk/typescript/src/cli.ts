@@ -7143,9 +7143,12 @@ export async function main(
             sourceRoot,
             currentDirectory,
           );
-          let scanDir = args.scanDir;
-          let savedDeferredCount: number | undefined;
-          if (scanDir === undefined) {
+          let source;
+          if (args.scanDir !== undefined) {
+            source = {
+              scanDir: resolveInputPath(args.scanDir, currentDirectory),
+            };
+          } else {
             let scanId = options.scan;
             if (!scanId || scanId === "latest") {
               const scans = await latestScans(1, "complete", {
@@ -7155,7 +7158,7 @@ export async function main(
               scanId = scans?.[0]?.scanId;
             }
             if (scanId === undefined) return;
-            ({ scanDir, savedDeferredCount } = await resolveSavedArtifact(
+            source = await resolveSavedArtifact(
               scanId,
               options.artifact,
               (args) =>
@@ -7166,7 +7169,7 @@ export async function main(
                   options.python,
                   protectedRoot,
                 ),
-            ));
+            );
           }
           const destination = options.output ?? EXPORT_DEFAULT_OUTPUTS[format];
           const outputPath =
@@ -7175,8 +7178,7 @@ export async function main(
               : resolveCliPath(currentDirectory, destination);
           const prepared = await resolveArtifactExportOutput(
             {
-              scanDir: resolveInputPath(scanDir, currentDirectory),
-              savedDeferredCount,
+              ...source,
               artifact: options.artifact,
               format,
               output: outputPath,

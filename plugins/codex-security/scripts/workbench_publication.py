@@ -375,9 +375,7 @@ def export_findings(
     del findings_document
     if path is None:
         raise SystemExit(f"Could not export Codex Security findings as {args.format.upper()}.")
-    deferred_count = deferred_review_count(manifest["scan"], coverage)
-    if deferred_count is None:
-        deferred_count = saved_count
+    deferred_count = deferred_review_count(manifest["scan"], coverage, saved_count)
     export = {"format": args.format, "path": str(path)}
     if deferred_count:
         export["deferredCount"] = deferred_count

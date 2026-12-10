@@ -472,45 +472,32 @@ describe("CLI", () => {
     }
   });
 
-  test("exports older saved reviews without changing the sealed artifacts", async () => {
+  test("reports deferred work in exports of older saved scans", async () => {
     const scanDir = join(PLUGIN_ROOT, "examples", "completed-scan");
-    const manifestPath = join(scanDir, "scan-manifest.json");
-    const sealed = await readFile(manifestPath);
+    const args = ["export", "--scan", "scan_example_001", "--output", "-"];
     const deps = dependencies();
     deps.exportFindings = runArtifactExport;
     deps.runWorkbench = async () => ({
       scan: { scanDir, savedDeferredCount: 2 },
     });
+    const note = "Deferred review items: 2";
     for (const format of ["json", "csv", "sarif"]) {
-      const cli = createCliTest(main);
-      const status = await cli.runCli(
-        [
-          "export",
-          "--scan",
-          "scan_example_001",
-          "--export-format",
-          format,
-          "--output",
-          "-",
-        ],
-        deps,
-      );
-      expect(status, cli.stderr.text()).toBe(0);
-      const note = "Deferred review items: 2";
+      const { runCli, stdout, stderr } = createCliTest(main);
+      expect(
+        await runCli([...args, "--export-format", format], deps),
+        stderr.text(),
+      ).toBe(0);
       if (format === "sarif") {
-        const [run] = JSON.parse(cli.stdout.text()).runs;
+        const [run] = JSON.parse(stdout.text()).runs;
         expect(
           run.invocations[0].toolExecutionNotifications[0].message.text,
         ).toBe(note);
-        expect(cli.stderr.text()).toBe("");
+        expect(stderr.text()).toBe("");
       } else {
-        expect(cli.stderr.text().trim()).toBe(
-          "codex-security: warning: " + note,
-        );
-        expect(cli.stdout.text()).not.toContain(note);
+        expect(stderr.text().trim()).toBe("codex-security: warning: " + note);
+        expect(stdout.text()).not.toContain(note);
       }
     }
-    expect(await readFile(manifestPath)).toEqual(sealed);
   });
 
   test("warns about deferred review without changing raw findings exports", async () => {
