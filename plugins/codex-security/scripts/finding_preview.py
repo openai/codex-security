@@ -179,6 +179,17 @@ def bounded_finding_details(value: Any) -> dict[str, Any]:
         reserved = json_size(fixed) - 1 if fixed else 0
         budget = FINDING_DETAILS_PREVIEW_BYTES - reserved
         projected_core = bounded_json_value(core, budget, max_depth=5) or {}
+        rows = core.get(evidence_key)
+        if isinstance(rows, list) and rows and projected_core.get(evidence_key) != rows:
+            # Budget after diagnostics. Only drop metadata on rows that overflow their share.
+            remaining = budget - json_size({**projected_core, evidence_key: []})
+            share = remaining // len(rows) - 1
+            compact = [_compact_snippet(row, share) for row in rows]
+            if selected_guidance is complete_guidance and any("code" not in row for row in compact):
+                continue
+            projected_core = (
+                bounded_json_value({**core, evidence_key: compact}, budget, max_depth=5) or {}
+            )
         if projected_core.keys() == core.keys() and projected_core.get("writeup") == core.get(
             "writeup"
         ):
@@ -194,11 +205,20 @@ def bounded_finding_details(value: Any) -> dict[str, Any]:
     if isinstance(selected, list) and len(selected) == FINDING_CODE_EVIDENCE_RESERVED_ROWS:
         remaining = FINDING_DETAILS_PREVIEW_BYTES - json_size(preview)
         for row in more:
-            if bounded_json_value(row, remaining - 1, max_depth=3) != row:
+            if remaining <= 1:
                 break
+            if bounded_json_value(row, remaining - 1, max_depth=3) != row:
+                continue
             selected.append(row)
             remaining -= json_size(row) + 1
     return preview
+
+
+def _compact_snippet(row: dict[str, Any], budget: int) -> dict[str, Any]:
+    """Keep ID and code first, spending spare bytes on complete metadata fields."""
+    snippet = {"id": row["id"], "code": row["code"]}
+    bounded = bounded_json_value({**snippet, **row}, budget, max_depth=3) or {}
+    return {key: value for key, value in bounded.items() if key in snippet or value == row[key]}
 
 
 def bounded_finding_section(
