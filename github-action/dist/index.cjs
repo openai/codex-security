@@ -54778,8 +54778,17 @@ async function regularFile(path6) {
   if (!info2.isFile()) throw new Error("Runtime prerequisite must be a regular file.");
   return target;
 }
-function captureRunnerPath(value = process.env.PATH ?? "/usr/bin:/bin", cwd = process.cwd()) {
-  return value.split(import_node_path4.delimiter).map((entry) => (0, import_node_path4.resolve)(cwd, entry)).join(import_node_path4.delimiter);
+function captureRunnerPath(value = process.env.PATH ?? "/usr/bin:/bin", cwd = process.cwd(), repository) {
+  const directories = value.split(import_node_path4.delimiter).map((entry) => (0, import_node_path4.resolve)(cwd, entry));
+  if (!repository) return directories.join(import_node_path4.delimiter);
+  const prefix2 = (0, import_node_path4.join)(repository, import_node_path4.sep);
+  const inCheckout = (path6) => path6 === repository || path6.startsWith(prefix2);
+  const runner = directories.filter((directory) => {
+    if (inCheckout(directory)) return false;
+    return ![directory, (0, import_node_path4.join)(directory, "npm"), (0, import_node_path4.join)(directory, "python3")].some((path6) => import_node_fs.default.existsSync(path6) && inCheckout(import_node_fs.default.realpathSync.native(path6)));
+  });
+  if (!runner.length) throw new Error("Runner PATH must include tools outside the repository.");
+  return runner.join(import_node_path4.delimiter);
 }
 async function resolveTool(name, runnerPath = captureRunnerPath()) {
   for (const directory of runnerPath.split(import_node_path4.delimiter)) {
@@ -54885,7 +54894,7 @@ async function setupRuntime(options) {
   if (process.platform !== "linux" || process.arch !== "x64") throw new Error("Codex Security Action currently supports Linux x64 runners only.");
   if (Number(process.versions.node.split(".")[0]) !== 24) throw new Error("Codex Security Action requires the Node 24 GitHub Actions runtime.");
   if (!(0, import_node_path4.isAbsolute)(options.actionRoot) || !(0, import_node_path4.isAbsolute)(options.tempRoot)) throw new Error("Action and temporary roots must be absolute.");
-  const runnerPath = captureRunnerPath();
+  const runnerPath = captureRunnerPath(process.env.PATH, process.cwd(), options.repository);
   const runnerTrackingId = process.env.RUNNER_TRACKING_ID;
   const runnerLibraryPath = process.env.LD_LIBRARY_PATH;
   const tempRoot = await (0, import_promises3.realpath)(options.tempRoot);
