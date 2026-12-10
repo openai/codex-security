@@ -840,6 +840,14 @@ reports carry this platform in their repository inventory. If you export only th
 normalized finding rows to JSONL, supply that metadata separately; the original
 finding evidence does not include the surrounding inventory.
 
+For local Tenable, Tenzai and CrowdStrike imports, keep the exact clone path
+when mapping a report to a custom Git server. If the hosting service is unknown,
+`/team/project` and `/team/project.git` can identify different repositories.
+For a known GitHub or GitLab host, include `platform` in `sourceRepositories`
+when preparing a file or normalized report. This lets the reader and checkout
+use the same rules for SSH remotes and the `.git` suffix. The standalone
+`readTenableFindings()` reader accepts this list as its third argument.
+
 #### Collect and normalize scanner evidence
 
 To collect selected Sonar issues, pass their keys to `collectSonarIssues` in `options.issueKeys`.

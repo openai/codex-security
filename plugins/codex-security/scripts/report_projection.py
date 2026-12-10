@@ -39,8 +39,14 @@ URL_TOKEN_RE = re.compile(
     r"(?<![^\s<>])(?:[^\s<>]*//|[^./\s<>]*\.[^\s<>]*[/?#])[^\s<>]*"
     r"|(?<![^\s*_~(])(?i:www)\.[^\s<>]+"
 )
-# Backslashes alter GFM link destinations. Intraword runs cannot delimit emphasis.
-URL_LITERAL_RE = re.compile(r"(?<=[^\W_])_+(?=[^\W_])|&")
+# GFM keeps backslashes in bare web links. For ambiguous tokens such as
+# relative file paths, use ASCII word boundaries so escaping does not depend
+# on the Unicode versions shipped by Python and Node.
+URL_LITERAL_RE = re.compile(
+    r"(?<![a-z0-9])(?:https?://[^./?#\s<>]+\.|www\.)[^\s<>]+"
+    r"|(?<=[a-z0-9])_+(?=[a-z0-9])|&",
+    re.ASCII | re.IGNORECASE,
+)
 MARKDOWN_ESCAPE_RE = re.compile(rf"[\\`*_\[\]<>]|{ENTITY_AMP_RE}")
 MARKDOWN_SPAN_RE = re.compile(f"{INLINE_CODE_RE}|{MARKDOWN_ESCAPE_RE.pattern}")
 
@@ -68,29 +74,28 @@ def markdown_threat_model_content(model: dict[str, Any]) -> str | None:
     return None
 
 
-def _escape_markdown(value: str, *, legacy_url_underscores: bool = False) -> str:
+def _escape_markdown(value: str, *, url_pattern: re.Pattern[str] = URL_LITERAL_RE) -> str:
     if MARKDOWN_ESCAPE_RE.search(value) is None:
         return value
     literal = bytearray(len(value))
-    pattern = re.compile("&") if legacy_url_underscores else URL_LITERAL_RE
     for url in URL_TOKEN_RE.finditer(value):
-        for match in pattern.finditer(value, *url.span()):
+        for match in url_pattern.finditer(value, *url.span()):
             literal[match.start() : match.end()] = b"\x01" * len(match[0])
 
     def escape(match: re.Match[str]) -> str:
-        if len(match[0]) > 1 or literal[match.start()]:
+        if len(match[0]) > 1 or (match[0] in "_&" and literal[match.start()]):
             return match[0]
         return "\\" + match[0]
 
     return MARKDOWN_SPAN_RE.sub(escape, value)
 
 
-def _text(value: Any, fallback: str, *, legacy_url_underscores: bool = False) -> str:
+def _text(value: Any, fallback: str, *, url_pattern: re.Pattern[str] = URL_LITERAL_RE) -> str:
     candidate = value if isinstance(value, str) and value.strip() else fallback
     normalized = " ".join(candidate.split())
     if re.match(r"^(?:#{1,6}\s|[-*+]\s|>\s|```|~~~|\d+[.)]\s|\|)", normalized):
         normalized = f"Text: {normalized}"
-    return _escape_markdown(normalized, legacy_url_underscores=legacy_url_underscores)
+    return _escape_markdown(normalized, url_pattern=url_pattern)
 
 
 def _escape_block_marker(text: str) -> str:

@@ -7,6 +7,7 @@ import { setImmediate } from "node:timers/promises";
 import Ajv2020, { type ErrorObject } from "ajv/dist/2020.js";
 import { regexes } from "zod";
 import { normalizePersistedFindingDetails } from "./finding-normalization.js";
+import { earlierUrlLiterals } from "./threat-model-format.js";
 import { renderThreatModel } from "./threat-model-render.js";
 import { isRecord } from "./record.js";
 import {
@@ -88,9 +89,11 @@ async function readThreatModelPath(
     const current = renderThreatModel(input);
     if (await matches(current)) return join(root.path, name);
     if (!current.includes("_")) continue;
-    const legacy = renderThreatModel(input, { legacyUrlUnderscores: true });
-    if (legacy !== current && (await matches(legacy)))
-      return join(root.path, name);
+    for (const pattern of earlierUrlLiterals) {
+      const legacy = renderThreatModel(input, pattern);
+      if (legacy !== current && (await matches(legacy)))
+        return join(root.path, name);
+    }
   }
   return null;
 }
