@@ -1552,14 +1552,9 @@ test("an embedded component has its own selected version, deployment and decidin
 test("deployment quotes come from reply content, excluding protocol metadata", async () => {
   await using f = await fixture();
   const { positive, records } = deploymentFor(f, "example");
-  const text = positive.observations[0]!.quote;
+  const { server, quote: text } = positive.observations[0]!;
   const verify = (result: Record<string, unknown>, tool = "running") => {
-    const deployment = receipt({
-      server: "deployments",
-      tool,
-      arguments: {},
-      result,
-    });
+    const deployment = receipt({ server, tool, arguments: {}, result });
     return validateDraftFinding({
       ...context(f.path, f.scope, [deployment, records[1]!]),
       use: {
