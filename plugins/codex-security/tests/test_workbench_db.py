@@ -1658,6 +1658,21 @@ def test_removing_git_metadata_keeps_original_revision_and_warns(tmp_path):
     assert manifest["scan"]["target"]["revision"] == rev
 
 
+def test_artifact_history_skips_linked_finding_directories(tmp_path, monkeypatch, workbench_api):
+    scan = tmp_path / "scan"
+    (scan / "findings").mkdir(parents=True)
+    outside = tmp_path / "other"
+    (outside / "poc").mkdir(parents=True)
+    (scan / "findings" / "example").symlink_to(outside, target_is_directory=True)
+    details = {"writeup": {"reportPath": "findings/example/example.md"}}
+
+    def unexpected_walk(root):
+        pytest.fail(f"Unexpected directory enumeration: {root}")
+
+    monkeypatch.setattr(os, "walk", unexpected_walk)
+    assert workbench_api["finding_artifact_paths"](scan, details) == []
+
+
 def test_writeup_and_poc_projection_keeps_safe_artifacts_and_omits_escaped_source(tmp_path):
     state, target = empty_target_paths(tmp_path)
     outside = tmp_path / "outside"

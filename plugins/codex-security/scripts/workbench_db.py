@@ -47,6 +47,7 @@ from finalize_scan_contract import (
     ContractError,
     RecoverableContractError,
     _prepare_scan_finalization,
+    _require_scan_directory,
     _write_prepared_scan_finalization,
     finalize_scan,
     manifest_is_sealed,
@@ -3051,8 +3052,9 @@ def finding_artifact_paths(scan_dir: Path, details: dict[str, Any]) -> list[str]
     while visited < len(directories):
         directory = directories[visited]
         visited += 1
-        root = scan_dir / directory
-        if os.path.islink(root):
+        try:
+            root = _require_scan_directory(scan_dir / directory)
+        except (ContractError, RuntimeError):
             continue
         _, children, files = next(os.walk(root), (None, [], []))
         for name in sorted(files):
