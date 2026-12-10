@@ -398,7 +398,7 @@ function normalizeCyberSettings(layer: JsonObject): void {
       delete layer[key];
       continue;
     }
-    const provider = fields.length ? providerField(fields, value) : value;
+    const provider = fields.length ? { [fields.join(".")]: value } : value;
     if (!isObject(provider)) continue;
     const setting = { [id]: provider };
     validateOverrideKeys(setting);
@@ -410,32 +410,32 @@ function normalizeCyberSettings(layer: JsonObject): void {
   const providers = deepMerge(providerFields, providerTables);
   if (!Object.keys(providers).length) return;
   layer["model_providers"] = providers;
-  for (const provider of Object.values(providers)) {
-    if (!isObject(provider)) continue;
-    for (const [name, value] of Object.entries(provider)) {
-      if (!name.includes(".")) continue;
-      const setting = providerField(name.split("."), value);
-      validateOverrideKeys(setting);
-      deepMerge(provider, setting);
-      delete provider[name];
-    }
+  for (const [id, provider] of Object.entries(providers)) {
+    if (isObject(provider)) providers[id] = expandProviderSettings(provider);
   }
 }
 
-function providerField(
-  [field, ...path]: string[],
-  value: JsonValue,
-): JsonObject {
-  // Header and query names are literal keys. Other dots denote nested settings.
-  if (
-    path.length &&
-    (field === "http_headers" ||
-      field === "env_http_headers" ||
-      field === "query_params")
-  )
-    return { [field]: { [path.join(".")]: value } };
-  for (const key of path.reverse()) value = { [key]: value };
-  return { [field!]: value };
+// Dotted paths can start inside a table too. Expand each level before merging
+// its explicit tables, without splitting literal header and query names.
+function expandProviderSettings(settings: JsonObject): JsonObject {
+  const dotted: JsonObject = {};
+  const direct: JsonObject = {};
+  for (const [key, value] of Object.entries(settings)) {
+    const dot = key.indexOf(".");
+    const name = dot < 0 ? key : key.slice(0, dot);
+    let child = dot < 0 ? value : { [key.slice(dot + 1)]: value };
+    if (
+      isObject(child) &&
+      name !== "http_headers" &&
+      name !== "env_http_headers" &&
+      name !== "query_params"
+    )
+      child = expandProviderSettings(child);
+    const field = { [name]: child };
+    validateOverrideKeys(field);
+    deepMerge(dot < 0 ? direct : dotted, field);
+  }
+  return deepMerge(dotted, direct);
 }
 
 export function resolveCodexProfile(config: JsonObject): JsonObject {

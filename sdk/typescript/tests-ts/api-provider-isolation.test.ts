@@ -1038,14 +1038,18 @@ test.each([
                 name: "Synthetic",
                 auth: { command: "synthetic-auth" },
               },
-              "model_providers.gateway.auth.env.HELPER_MODE": "synthetic-mode",
               ...(selection === "root"
                 ? {
+                    "model_providers.gateway.auth.env.HELPER_MODE":
+                      "synthetic-mode",
                     "model_providers.xai.http_headers": {
                       "X-Synthetic": workerHeader,
                     },
                   }
                 : {
+                    "model_providers.gateway.auth": {
+                      "env.HELPER_MODE": "synthetic-mode",
+                    },
                     "model_providers.xai.http_headers.X-Synthetic":
                       workerHeader,
                   }),

@@ -276,6 +276,24 @@ test("provider routes stay private and respect table and profile precedence", ()
   }
 });
 
+test("provider auth settings expand at each level in private profiles", () => {
+  const auth = { command: "synthetic-auth", "env.PRIVATE_TOKEN": "synthetic" };
+  const spellings: JsonObject[] = [
+    { "model_providers.gateway.auth": auth },
+    { "model_providers.gateway": { auth } },
+    { model_providers: { gateway: { auth } } },
+  ];
+  const gateway = {
+    auth: { command: auth.command, env: { PRIVATE_TOKEN: "synthetic" } },
+  };
+  for (const settings of spellings) {
+    expect(splitCodexConfig(settings)).toEqual({
+      structured: {},
+      resolved: { model_providers: { gateway } },
+    });
+  }
+});
+
 test("provider header overrides merge into the private profile before launch", async () => {
   const home = await temporaryDirectory();
   const settings = {
