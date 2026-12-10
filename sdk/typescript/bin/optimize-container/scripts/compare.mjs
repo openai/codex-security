@@ -60,11 +60,14 @@ export function docker(...args) {
   }
 }
 
-function inspect(id) {
+function validateImageId(id) {
   requireThat(
     typeof id === "string" && /^sha256:[0-9a-f]{64}$/.test(id),
     "Expected a local image ID",
   );
+}
+
+function inspect(id) {
   const [image] = JSON.parse(docker("image", "inspect", id));
   requireThat(
     image.Id === id &&
@@ -102,11 +105,31 @@ function once(options, command) {
   });
 }
 
-export function differences(expected, actual, checks) {
+export function parseProbe(raw) {
+  let actual;
+  try {
+    actual = JSON.parse(raw);
+  } catch {
+    throw new Error("Probe did not return JSON");
+  }
   requireThat(
     actual && typeof actual === "object" && !Array.isArray(actual),
     "Expected a JSON object",
   );
+  // A probe is flat. Count separators outside strings because JSON.parse
+  // silently replaces duplicate keys, including equivalent Unicode escapes.
+  let members = 0;
+  for (const [token] of raw.matchAll(/"(?:[^"\\]|\\.)*"|:/gu)) {
+    if (token === ":") members++;
+  }
+  requireThat(
+    members === Object.keys(actual).length,
+    "Expected a flat probe object with unique check names",
+  );
+  return actual;
+}
+
+export function differences(expected, actual, checks) {
   requireThat(
     Object.keys(actual).every((key) => checks.includes(key)),
     "Unexpected check",
@@ -188,12 +211,7 @@ function runDeployment(plan, run, expected, uid) {
   run.runtime = { ReadonlyRootfs, Privileged, CapAdd, CapDrop };
   run.before = observe(plan.probe, id);
   const raw = once(["--network", `container:${id}`], [plan.probe, phase]);
-  let actual;
-  try {
-    actual = JSON.parse(raw);
-  } catch {
-    throw new Error("Probe did not return JSON");
-  }
+  const actual = parseProbe(raw);
   run.failed = differences(expected, actual, plan.checks);
   run.after = observe(plan.probe, id);
   if (uid) {
@@ -259,7 +277,7 @@ function describe({ Id, Size, Config }) {
   return { id: Id, bytes: Size, user: Config.User || "root", deployments: [] };
 }
 
-function validatePlan({ checks, candidates, args, env, state }) {
+function validatePlan({ source, probe, checks, candidates, args, env, state }) {
   const strings = (list) =>
     Array.isArray(list) && list.every((x) => typeof x === "string");
   requireThat(
@@ -290,6 +308,20 @@ function validatePlan({ checks, candidates, args, env, state }) {
       ),
     "Invalid volume path",
   );
+  validateImageId(source);
+  validateImageId(probe);
+  for (const pair of candidates) {
+    requireThat(
+      pair && typeof pair === "object" && !Array.isArray(pair),
+      "Expected a candidate with app and dev image IDs",
+    );
+    requireThat(
+      Object.keys(pair).every((key) => key === "app" || key === "dev"),
+      "Unrecognized candidate option",
+    );
+    validateImageId(pair.app);
+    validateImageId(pair.dev);
+  }
 }
 
 export function compare(input) {
