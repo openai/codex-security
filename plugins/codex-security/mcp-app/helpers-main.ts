@@ -6,6 +6,7 @@ export {
   parseCurrentFindings,
 } from "./src/artifact-scan-draft.js";
 export {
+  digestSealedScanFiles,
   loadSealedContract,
   readSealedScanFile,
   requireSealedScanFile,
