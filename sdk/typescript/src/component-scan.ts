@@ -550,13 +550,13 @@ async function matchComponents(
   if (capped && components.size > 1)
     return { ...matching, findings, skipped: true };
   const [first, ...remaining] = components.values();
-  const ids = new Map<string, string>();
+  // Only confirmed matches link components. Occurrence IDs are unique across
+  // the document, even when finding IDs repeat or contain separators.
   const componentFindings = (group: CombinedFinding[]): Finding[] =>
-    group.map(({ finding, sources }) => {
-      const findingId = `${sources[0]!.componentId}:${finding.findingId}`;
-      ids.set(finding.occurrenceId, findingId);
-      return { ...finding, findingId };
-    });
+    group.map(({ finding }) => ({
+      ...finding,
+      findingId: finding.occurrenceId,
+    }));
   const previous = first === undefined ? [] : componentFindings(first);
   const groups = new Map<string, string[]>();
   let error: string | undefined;
@@ -591,15 +591,13 @@ async function matchComponents(
         matching.related ??= [];
         matching.related.push(...comparison.related);
       }
-      // Reconciliation expands prior groups. All members now point at the
-      // same list of finding IDs for the next comparison.
+      // Reconciliation expands prior groups, so all members get the same list.
       for (const match of comparison.matches) {
         const occurrences = [
           ...match.beforeOccurrenceIds,
           ...match.afterOccurrenceIds,
         ];
-        const group = occurrences.map((id) => ids.get(id)!);
-        for (const id of occurrences) groups.set(id, group);
+        for (const id of occurrences) groups.set(id, occurrences);
       }
       previous.push(...current);
     }
