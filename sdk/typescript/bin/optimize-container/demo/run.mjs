@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { compare, docker } from "../scripts/compare.mjs";
+import { compare, docker, remove, withCleanup } from "../scripts/compare.mjs";
 
 export function demo() {
   const tags = [];
@@ -19,25 +19,41 @@ export function demo() {
     tags.push(tag);
     return docker("image", "inspect", "-f", "{{.Id}}", tag);
   }
-  try {
-    const source = build("original");
-    const probe = build("probe");
-    const dev = build("dev");
-    return compare({
-      source,
-      probe,
-      state: ["/data"],
-      checks: ["order", "phase"],
-      candidates: [source, build("broken"), build("larger"), build("app")].map(
-        (app) => ({
+  let report;
+  return withCleanup(
+    () => {
+      const source = build("original");
+      const probe = build("probe");
+      const dev = build("dev");
+      report = compare({
+        source,
+        probe,
+        state: ["/data"],
+        checks: ["order", "phase"],
+        candidates: [
+          source,
+          build("broken"),
+          build("rewrite"),
+          build("larger"),
+          build("app"),
+        ].map((app) => ({
           app,
           dev,
-        }),
-      ),
-    });
-  } finally {
-    if (tags.length) docker("image", "rm", ...tags);
-  }
+        })),
+      });
+      return report;
+    },
+    () => {
+      if (!tags.length) return;
+      try {
+        remove("image", tags);
+      } catch (error) {
+        if (!report) throw error;
+        report.error = error.message;
+        report.selected = null;
+      }
+    },
+  );
 }
 
 export function runDemo() {
@@ -60,7 +76,7 @@ export function runDemo() {
       for (const run of image.deployments) {
         const { uids, capEff, capBnd, noNewPrivs, seccomp } = run.after;
         console.error(
-          `${label} ${run.phase}: ${result.checks.length} checks passed; UID=${uids[1]} CapEff=${capEff} CapBnd=${capBnd} NoNewPrivs=${noNewPrivs} Seccomp=${seccomp} ReadonlyRootfs=${run.runtime.ReadonlyRootfs} Privileged=${run.runtime.Privileged}`,
+          `${label} ${run.upgrade ? "upgrade " : ""}${run.phase}: ${result.checks.length} checks passed; UID=${uids[1]} CapEff=${capEff} CapBnd=${capBnd} NoNewPrivs=${noNewPrivs} Seccomp=${seccomp} ReadonlyRootfs=${run.runtime.ReadonlyRootfs} Privileged=${run.runtime.Privileged}`,
         );
       }
     }
