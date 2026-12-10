@@ -747,15 +747,6 @@ test.each(["gateway", "openrouter"])(
     const requests: ProviderRequest[] = [];
     using server = captureRequests(requests);
     const header = id === "gateway";
-    const provider = {
-      name: "Synthetic provider",
-      base_url: new URL("/gateway", server.url).href,
-      wire_api: "responses",
-      requires_openai_auth: false,
-      ...(header
-        ? { env_http_headers: { "X-Synthetic-Token": "CODEX_API_KEY" } }
-        : { env_key: "CODEX_API_KEY" }),
-    };
     const environment: NodeJS.ProcessEnv = {
       PATH: process.env["PATH"],
       SystemRoot: process.env["SystemRoot"],
@@ -764,46 +755,46 @@ test.each(["gateway", "openrouter"])(
       OPENAI_API_KEY: "synthetic-account",
       CODEX_API_KEY: "synthetic-provider",
     };
+    const codexOverrides = {
+      model: "gpt-test",
+      model_catalog_json: modelCatalog,
+      model_provider: id,
+      [`model_providers.${id}`]: {
+        name: "Synthetic provider",
+        base_url: new URL("/gateway", server.url).href,
+        wire_api: "responses",
+        requires_openai_auth: false,
+        ...(header
+          ? { env_http_headers: { "X-Synthetic-Token": "CODEX_API_KEY" } }
+          : { env_key: "CODEX_API_KEY" }),
+      },
+    };
     const options = {
       environment,
-      config: {
-        codexOverrides: {
-          model: "gpt-test",
-          model_catalog_json: modelCatalog,
-          model_provider: id,
-          [`model_providers.${id}`]: provider,
-        },
-      },
+      config: { codexOverrides },
       workingDirectory: home,
     };
-    const match = () =>
-      matchScanFindings(
-        {
-          before: [{ occurrenceId: "before" }],
-          after: [{ occurrenceId: "after" }],
-        },
-        options,
-      );
+    const pair = {
+      before: [{ occurrenceId: "before" }],
+      after: [{ occurrenceId: "after" }],
+    };
+    const match = () => matchScanFindings(pair, options);
     const expected = {
       path: "/gateway/responses",
       authorization: header ? null : "Bearer synthetic-provider",
       token: header ? "synthetic-provider" : null,
     };
-    await expect(planComponents(repository, options)).rejects.toThrow(
-      "Captured provider request",
-    );
-    await expect(match()).rejects.toThrow("Captured provider request");
+    const captured = "Captured provider request";
+    await expect(planComponents(repository, options)).rejects.toThrow(captured);
+    await expect(match()).rejects.toThrow(captured);
     expect(requests).toEqual([expected, expected]);
 
     requests.length = 0;
     delete environment["CODEX_API_KEY"];
-    if (header) {
-      await expect(match()).rejects.toThrow("Captured provider request");
-      expect(requests).toEqual([{ ...expected, token: null }]);
-    } else {
-      await expect(match()).rejects.toThrow("Set CODEX_API_KEY");
-      expect(requests).toEqual([]);
-    }
+    await expect(match()).rejects.toThrow(
+      header ? captured : "Set CODEX_API_KEY",
+    );
+    expect(requests).toEqual(header ? [{ ...expected, token: null }] : []);
   },
 );
 
