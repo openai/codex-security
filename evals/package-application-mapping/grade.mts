@@ -1,4 +1,4 @@
-import { isRecord } from "../../sdk/typescript/src/record.ts";
+import { asRecord, isRecord } from "../../sdk/typescript/src/record.ts";
 import { catalogServer, catalogTool, type MappingCase } from "./cases.mts";
 
 const catalogCitation = `${catalogServer}/${catalogTool}`;
@@ -135,24 +135,17 @@ export function gradeMapping(c: MappingCase, snapshots: readonly unknown[]) {
 }
 
 export function repositoryAnalysis(report: unknown) {
-  if (
-    !isRecord(report) ||
-    !Array.isArray(report.vulnerabilities) ||
-    report.vulnerabilities.length !== 1
-  )
-    return;
-  const issue = report.vulnerabilities[0];
-  if (!isRecord(issue) || !Array.isArray(issue.analyses)) return;
+  if (!isRecord(report) || report.status !== "complete") return;
+  const issues = report.vulnerabilities;
+  if (!Array.isArray(issues) || issues.length !== 1) return;
+  const issue = asRecord(issues[0]);
+  if (issue?.status !== "complete" || !Array.isArray(issue.analyses)) return;
   const active = issue.analyses.filter(
-    (a) => isRecord(a) && a.status !== "skipped",
+    (a) => asRecord(a)?.status !== "skipped",
   );
-  const analysis = active[0];
-  if (
-    active.length === 1 &&
-    isRecord(analysis) &&
-    analysis.analyzer === "repository" &&
-    analysis.status === "complete"
-  )
+  if (active.length !== 1) return;
+  const analysis = asRecord(active[0]);
+  if (analysis?.analyzer === "repository" && analysis.status === "complete")
     return analysis;
 }
 

@@ -128,24 +128,25 @@ test("reads only the host graph's tool output from the reviewed report", () => {
     audit: { usage: { inputTokens: 10 } },
   };
   const skipped = { analyzer: "stacks", status: "skipped" };
-  const report = {
-    schemaVersion: 4,
-    vulnerabilities: [{ analyses: [skipped, repository] }],
-  };
-  assert.deepEqual(graphReplies(report), [good]);
-  assert.equal(gradeMapping(shared, graphReplies(report)).pass, true);
+  const issue = { status: "complete", analyses: [skipped, repository] };
+  const report = { status: "complete", vulnerabilities: [issue] };
+  const replies = graphReplies(report);
+  assert.deepEqual(replies, [good]);
+  assert.equal(gradeMapping(shared, replies).pass, true);
   assert.equal(repositoryAnalysis(report), repository);
+  assert.deepEqual(graphReplies({ ...report, status: "blocked" }), []);
+  assert.deepEqual(
+    graphReplies({ ...report, vulnerabilities: [issue, issue] }),
+    [],
+  );
   for (const analyses of [
     [skipped],
     [{ ...repository, status: "blocked" }],
     [{ ...repository, analyzer: "stacks" }],
     [repository, repository],
   ])
-    assert.deepEqual(graphReplies({ vulnerabilities: [{ analyses }] }), []);
-  assert.deepEqual(
-    graphReplies({
-      vulnerabilities: [...report.vulnerabilities, ...report.vulnerabilities],
-    }),
-    [],
-  );
+    assert.deepEqual(
+      graphReplies({ ...report, vulnerabilities: [{ ...issue, analyses }] }),
+      [],
+    );
 });
