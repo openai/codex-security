@@ -2879,7 +2879,10 @@ test("resource observations cite the text returned for the requested URI", async
     });
   };
   const wrapped = (response: object) => ({
-    content: [{ type: "text", text: JSON.stringify(response) }],
+    content: [
+      { type: "text", text: "Loading" },
+      { type: "text", text: JSON.stringify(response) },
+    ],
   });
   await verify({ contents: [resource] });
   await verify(wrapped({ server, uri, contents: [resource] }), true);
