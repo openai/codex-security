@@ -5,10 +5,7 @@ import { join } from "node:path";
 import { Readable } from "node:stream";
 import { main, runCodexSkillCommand } from "../src/cli.js";
 import { parse as parseToml } from "smol-toml";
-import {
-  DependencyAttemptStore,
-  dependencyRecordHash,
-} from "../src/exploitability/attempt-store.js";
+import { DependencyAttemptStore } from "../src/exploitability/attempt-store.js";
 import {
   validateTriggerAnalysis,
   lookupDependencyAdvisory,
@@ -315,35 +312,6 @@ test("invalid captures and catalogs fail before either analyzer starts", async (
   }
   expect(calls).toBe(0);
   expect(lookup).not.toHaveBeenCalled();
-});
-
-test("v2 catalogs replay frozen advisories and verify legacy digests before normalization", async () => {
-  await using dir = await scopedTemporaryDirectory("stack-frozen-");
-  const { repo, sinksPath } = await sample(dir.path, true);
-  const catalog = JSON.parse(await readFile(sinksPath, "utf8"));
-  const advisory = { id: cve, url: catalog.advisory.url, affected: [] };
-  const load = async (detail: unknown) => {
-    await writeFile(
-      sinksPath,
-      JSON.stringify({ ...catalog, advisoryDetails: [detail] }),
-    );
-    const packet = await prepareStackInput({
-      repository: repo,
-      input: dir.path,
-      cve,
-    });
-    return packet.sinks.advisoryDetails;
-  };
-  expect(await load(advisory)).toEqual([advisory]);
-  const legacy = { ...advisory, vulnerableFunctions: ["decode"] };
-  for (const record of [advisory, legacy]) {
-    const sha256 = dependencyRecordHash(record);
-    expect(await load({ ...record, sha256 })).toEqual([advisory]);
-  }
-  await expect(
-    load({ ...legacy, sha256: dependencyRecordHash(advisory) }),
-  ).rejects.toThrow(/SHA-256 mismatch/);
-  await expect(load(legacy)).rejects.toThrow();
 });
 
 test("capture parsing preserves input positions, empty searches, and opaque catalog metadata", async () => {

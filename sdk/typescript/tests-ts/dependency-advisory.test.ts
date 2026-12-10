@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import {
   affectedByFrozenVersion,
+  sinkCatalogSchema,
   frozenDependencyAdvisorySchema,
   lookupDependencyAdvisory,
   lookupPackageAdvisories,
@@ -14,6 +15,7 @@ import {
   matchesPackage,
   parseDependencyPackage,
 } from "../src/exploitability/package.js";
+import { dependencyRecordHash } from "../src/exploitability/attempt-store.js";
 import { versionTools } from "../src/exploitability/version-tools.js";
 
 const cve = "CVE-2099-0001";
@@ -71,13 +73,25 @@ test("CVE aliases freeze the original advisory text and disjoint version events"
     affected: record.affected,
   });
   expect(advisories[0]).not.toHaveProperty("vulnerableFunctions");
-  expect(
-    effectiveSinks({
+  const catalog = (detail: unknown) =>
+    sinkCatalogSchema.parse({
       format: "codex-security.sinks/v2",
       cve,
-      advisoryDetails: advisories,
-    }),
-  ).toEqual([]);
+      advisoryDetails: [detail],
+    });
+  const current = advisories[0]!;
+  expect(effectiveSinks(catalog(current))).toEqual([]);
+
+  // Earlier v2 catalogs hashed the advisory including any function hints.
+  const legacy = { ...current, vulnerableFunctions: ["decode"] };
+  for (const detail of [current, legacy]) {
+    const sha256 = dependencyRecordHash(detail);
+    expect(catalog({ ...detail, sha256 }).advisoryDetails).toEqual(advisories);
+  }
+  expect(() => catalog(legacy)).toThrow();
+  expect(() =>
+    catalog({ ...legacy, sha256: dependencyRecordHash(current) }),
+  ).toThrow(/SHA-256 mismatch/);
 });
 
 test("blocked OSV falls back to published GitHub records for this CVE and keeps their ranges", async () => {
