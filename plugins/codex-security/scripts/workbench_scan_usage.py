@@ -21,6 +21,7 @@ from typing import Any, Mapping
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from snapshot_sqlite import readonly_sqlite_uri
 from workbench.storage import archive_source_directory, worker_usage_directory
+from workbench_target_state import _timestamp_ns
 
 TOKEN_FIELDS = {
     "input_tokens": "inputTokens",
@@ -112,7 +113,7 @@ def _retain_rate_limit(limits: dict[str, dict[str, Any]], snapshot: dict[str, An
     if not snapshot or not (snapshot.get("primary") or snapshot.get("secondary")):
         return
     key = snapshot["limitId"]
-    if key not in limits or _timestamp(snapshot["observedAt"]) >= _timestamp(
+    if key not in limits or _timestamp_ns(snapshot["observedAt"]) >= _timestamp_ns(
         limits[key]["observedAt"]
     ):
         limits[key] = snapshot
@@ -131,9 +132,7 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
         if isinstance(observation.get("cost"), dict):
             # Only a fresh receipt derives the price time from its own usage.
             observed = usage.get("observedAt") if isinstance(usage, dict) else None
-            estimates.append(
-                (observation["cost"], _timestamp(observation.get("costObservedAt", observed)))
-            )
+            estimates.append((observation["cost"], observation.get("costObservedAt", observed)))
         if not isinstance(usage, dict):
             continue
         for snapshot in usage.get("accountRateLimits", []):
@@ -147,26 +146,27 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     usage = _best_usage(readings) if readings else None
     if usage is not None:
         merged["usage"] = usage
-    # Prefer the fullest estimate, then the one matching the retained token breakdown.
-    # Read newest first so an equally applicable price correction wins the tie.
-    # Only a later observation can supersede a matching price that arrived last.
+    # Compare equally applicable prices by observation time. For legacy
+    # corrections missing a timestamp, prefer the last receipt.
     cost = None
+    quality = None
     cost_time = None
-    for estimate, observed in reversed(estimates):
-        if cost is not None:
-            current = _cost_quality(cost, usage)
-            candidate = _cost_quality(estimate, usage)
-            if candidate < current:
-                continue
-            if candidate == current and (
-                observed is None or cost_time is None or observed <= cost_time
-            ):
-                continue
-        cost, cost_time = estimate, observed
+    cost_observed_at = None
+    for estimate, timestamp in reversed(estimates):
+        candidate = _cost_quality(estimate, usage)
+        observed = _timestamp_ns(timestamp)
+        if quality is not None and candidate < quality:
+            continue
+        if candidate == quality and (
+            observed is None or cost_time is None or observed <= cost_time
+        ):
+            continue
+        cost, quality, cost_time = estimate, candidate, observed
+        cost_observed_at = timestamp
     if cost is not None:
         merged["cost"] = cost
         if cost_time is not None:
-            merged["costObservedAt"] = cost_time.isoformat()
+            merged["costObservedAt"] = cost_observed_at
     if usage is not None and latest_coverage is not None and latest_coverage is not usage:
         usage = {**usage}
         for field in (
@@ -237,8 +237,8 @@ def _cost_matches_usage(cost: Mapping[str, Any], usage: Mapping[str, Any]) -> bo
 def _merge_usage_coverage(previous: dict[str, Any], observed: dict[str, Any]) -> dict[str, Any]:
     if previous == observed:
         return observed
-    previous_at = _timestamp(previous.get("observedAt"))
-    observed_at = _timestamp(observed.get("observedAt"))
+    previous_at = _timestamp_ns(previous.get("observedAt"))
+    observed_at = _timestamp_ns(observed.get("observedAt"))
     if previous_at is not None and observed_at is not None and previous_at > observed_at:
         previous, observed = observed, previous
     previous_scope = previous.get("coverageScope")
@@ -291,25 +291,22 @@ def _best_usage(readings: list[dict[str, Any]]) -> dict[str, Any]:
     # A fresh read of an old rollout can undo a newer token correction.
     # Eliminate stale events before comparing observation times. Runtime
     # readings without event timestamps still compete by observation time.
-    updates = [_timestamp(item.get("tokensUpdatedAt")) for item in tied]
-    known = [update for update in updates if update is not None]
-    if known:
-        latest = max(known)
-        # Untimed readings stay tied with the latest event for the observation-time comparison.
-        updates = [update or latest for update in updates]
-        tied = [item for item, update in zip(tied, updates, strict=True) if update == latest]
-    return max(tied, key=_usage_quality)
+    updates = [_timestamp_ns(item.get("tokensUpdatedAt")) for item in tied]
+    latest = max((update for update in updates if update is not None), default=None)
+    tied = [item for item, update in zip(tied, updates, strict=True) if update in (None, latest)]
+
+    # Persisted receipts can distinguish instants within the same microsecond.
+    def observation_order(reading):
+        observed = _timestamp_ns(reading.get("observedAt"))
+        return observed is not None, observed
+
+    return max(tied, key=observation_order)
 
 
 def _usage_quality(
-    usage: Mapping[str, Any], *, observed_at: datetime | None = None
+    usage: Mapping[str, Any], *, observed_at: datetime | None
 ) -> tuple[int, bool, datetime]:
-    return (
-        *_token_quality(usage),
-        observed_at
-        or _timestamp(usage.get("observedAt"))
-        or datetime.min.replace(tzinfo=timezone.utc),
-    )
+    return (*_token_quality(usage), observed_at or datetime.min.replace(tzinfo=timezone.utc))
 
 
 def collect_scan_usage_safely(
