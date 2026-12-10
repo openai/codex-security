@@ -406,7 +406,7 @@ function createSessionUsage(observeUsage: boolean) {
     workingDirectory: null as string | null,
     startedAt: null as number | null,
     inheritedUsage: null as ReturnType<typeof parseTokenCounters>,
-    legacyCoverage: null as "missing" | "native" | null,
+    legacyCoverage: null as "missing" | "complete" | null,
     replaying: false,
     firstReplayCounter: false,
     usage: null as ScanTokenUsage | null,
@@ -2790,7 +2790,7 @@ export class ScanCostTracker {
     for (const [threadId, session] of legacyCoverage) {
       if (session.legacyCoverage === "missing") {
         incomplete.add(threadId);
-        // A native total can resolve a missing delta in a fork's legacy counters.
+        // An exact cumulative total can resolve a missing fork delta.
         warnings.add("token_record_incomplete");
       }
     }
@@ -3502,7 +3502,7 @@ function readSessionEvent(
       session.usage === null ||
       recorded.total_tokens >= session.usage.total_tokens
     ) {
-      if (recorded === total) session.legacyCoverage = "native";
+      if (recorded === total) session.legacyCoverage = "complete";
       observeUsageEvent(session, event["timestamp"], recorded);
       session.usage = recorded;
     }
@@ -3687,7 +3687,10 @@ function readSessionEvent(
     measured ? ownUsage : null,
     payload["rate_limits"],
   );
-  if (measured) session.usage = ownUsage;
+  if (measured) {
+    session.usage = ownUsage;
+    if (session.inheritedUsage !== null) session.legacyCoverage = "complete";
+  }
 }
 
 function newerCounter(previous: TokenCounters, next: TokenCounters) {

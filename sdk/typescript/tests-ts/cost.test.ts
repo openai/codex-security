@@ -822,6 +822,26 @@ test.each([maximum, inexact])(
   },
 );
 
+test("an exact cumulative legacy delta restores coverage across archived fork copies", async () => {
+  const { tracker, path, home } = await forkCostTracker(
+    basicUsage(Number.MAX_SAFE_INTEGER, 2),
+    legacyUsageRecord(basicUsage(40, 3)),
+  );
+  await filesystem.copyFile(path, await archivePath(home));
+  expect((await tracker.refresh()).measurement.warnings).toContain(
+    "token_record_incomplete",
+  );
+  await appendRecord(
+    path,
+    legacyUsageRecord(basicUsage(Number.MAX_SAFE_INTEGER, 6)),
+  );
+  expect((await tracker.stop()).measurement).toMatchObject({
+    coverage: "complete",
+    usage: basicUsage(0, 4),
+    missingThreadCount: 0,
+  });
+});
+
 test.each([
   ["a smaller legacy snapshot", inexact, ownedSdkUsage],
   [
