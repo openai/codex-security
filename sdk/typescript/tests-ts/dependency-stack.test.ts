@@ -350,7 +350,7 @@ test("capture parsing preserves input positions, empty searches, and opaque cata
 });
 
 test.skipIf(process.platform !== "linux")(
-  "directory and glob inputs reject capture names that alias after UTF-8 decoding",
+  "directory and glob inputs catch invalid UTF-8 in capture names and subdirectories",
   async () => {
     await using dir = await scopedTemporaryDirectory("stack-filenames-");
     const { repo, stacksPath } = await sample(dir.path, false);
@@ -364,12 +364,27 @@ test.skipIf(process.platform !== "linux")(
     for (const input of inputs)
       expect((await load(input)).stacks.captures).toHaveLength(1);
 
-    const raw = Buffer.concat([
-      Buffer.from(folder + "/"),
-      Buffer.from([0xff]),
-      Buffer.from(".json"),
-    ]);
-    await writeFile(raw, document);
+    const raw = (parent: string, suffix = "") =>
+      Buffer.concat([
+        Buffer.from(parent + "/"),
+        Buffer.from([0xff]),
+        Buffer.from(suffix),
+      ]);
+    const recursive = join(folder, "**/*.json");
+    await writeFile(raw(folder, ".txt"), "ignored");
+    expect((await load(recursive)).stacks.captures).toHaveLength(1);
+    await mkdir(raw(folder));
+    await writeFile(raw(folder, "/nested.json"), document);
+    await expect(load(recursive)).rejects.toThrow(/UTF-8/u);
+
+    const part = join(folder, "part");
+    await mkdir(part);
+    await writeFile(raw(part), "ignored");
+    await writeFile(join(part, "valid.json"), document);
+    const subset = await load(join(folder, "part*/**/*.json"));
+    expect(subset.stacks.captures).toHaveLength(1);
+
+    await writeFile(raw(folder, ".json"), document);
     for (const input of inputs)
       await expect(load(input)).rejects.toThrow(/UTF-8/u);
   },
