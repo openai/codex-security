@@ -5,7 +5,7 @@ security vulnerabilities in your code. The package includes the Codex runtime,
 security plugin, and TypeScript declarations. It uses ES modules.
 
 - Scan repositories, selected paths, or Git changes. For repositories and
-  selected paths, Leads can use supplied hints and dependency source.
+  selected paths, Leads can investigate alerts from a SARIF report.
   Deep repeats Standard scans and merges their findings after each batch.
 - Validate findings, generate patches, and verify existing fixes.
 - Draft security policies and retain threat models.
@@ -195,41 +195,42 @@ const result = await security.run("/path/to/repository", {
 excludes all descendants, and exclusions take precedence over `target`. The default
 is no exclusions. Requested exclusions are recorded in `result.manifest.scan.scope.excludePaths`.
 
-| Option                                      | Use                                                                            |
-| ------------------------------------------- | ------------------------------------------------------------------------------ |
-| `target`                                    | Whole repository (default), repository-relative paths, or a `DiffTarget`.      |
-| `mode`                                      | `"standard"` (default), `"deep"` or `"leads"`. Diffs require Standard mode.    |
-| `leadsFile`                                 | Optional local catalog of leads and sources (JSON) or an OSV database (JSONL). |
-| `knowledgeBasePaths`                        | Supporting text, PDF, DOCX files, or directories.                              |
-| `scanPrompt` / `scanPromptFile`             | Additional scan instructions. Inline text takes precedence.                    |
-| `validationPrompt` / `validationPromptFile` | Custom validation instructions for standard scans.                             |
-| `validationProvider`                        | Host-side provider configuration; pass it to `validate()` after `run()`.       |
-| `postScanPrompt` / `postScanPromptFile`     | Follow-up instructions. Skipped on a known primary local Standard refusal.     |
-| `ownerSuggestions`                          | Write optional owner suggestions after a committed scan (default: `false`).    |
-| `outputDir`                                 | Results directory; omit to use the state directory.                            |
-| `archiveExisting`                           | Move previous results aside before reusing `outputDir`.                        |
-| `maxCostUsd`                                | Stop at an estimated model cost; see [cost limits](#progress-and-cost).        |
-| `signal`                                    | An `AbortSignal` to cancel the scan.                                           |
+| Option                                      | Use                                                                         |
+| ------------------------------------------- | --------------------------------------------------------------------------- |
+| `target`                                    | Whole repository (default), repository-relative paths, or a `DiffTarget`.   |
+| `mode`                                      | `"standard"` (default), `"deep"` or `"leads"`. Diffs require Standard mode. |
+| `leadsFile`                                 | Path to a self-contained SARIF 2.1.0 report for Leads mode.                 |
+| `knowledgeBasePaths`                        | Supporting text, PDF, DOCX files, or directories.                           |
+| `scanPrompt` / `scanPromptFile`             | Additional scan instructions. Inline text takes precedence.                 |
+| `validationPrompt` / `validationPromptFile` | Custom validation instructions for standard scans.                          |
+| `validationProvider`                        | Host-side provider configuration; pass it to `validate()` after `run()`.    |
+| `postScanPrompt` / `postScanPromptFile`     | Follow-up instructions. Skipped on a known primary local Standard refusal.  |
+| `ownerSuggestions`                          | Write optional owner suggestions after a committed scan (default: `false`). |
+| `outputDir`                                 | Results directory; omit to use the state directory.                         |
+| `archiveExisting`                           | Move previous results aside before reusing `outputDir`.                     |
+| `maxCostUsd`                                | Stop at an estimated model cost; see [cost limits](#progress-and-cost).     |
+| `signal`                                    | An `AbortSignal` to cancel the scan.                                        |
 
 The exported `ScanOptions` type describes all options and callbacks. For full
 CLI behavior, see [scan options and output](cli.md#scan-options-and-output).
 
-Use [Leads mode](lead-scans.md#choose-a-workflow) to investigate a specific
-behavior across the application. Inspect the selected input before inference.
+Use [Leads mode](lead-scans.md#review-a-sarif-report) to trace alerts
+from OSV-Scanner or another tool through your application. `preflight()`
+checks the report without calling the model.
 
 ```ts
-const options = { mode: "leads" as const, leadsFile: "/path/to/catalog.json" };
+const options = { mode: "leads" as const, leadsFile: "/path/to/results.sarif" };
 const plan = await security.preflight("/path/to/repository", options);
 console.log(plan.leadsFile, plan.leadCatalog);
 const result = await security.run("/path/to/repository", options);
 ```
 
-The exported `LeadCatalog` type describes the
-[JSON format](lead-scans.md#prepare-a-lead-catalog). If you omit `leadsFile`,
-Leads checks for [a local OSV database](lead-scans.md#match-dependency-advisories)
-in the state directory. With no input or no selected leads or source
-files, Leads uses Standard discovery. An empty match list cannot
-establish that dependencies are safe.
+For SARIF, `plan.leadsFile` is the resolved path. `plan.leadCatalog`
+reports the file digest (`sha256`), active alerts (`leads`), and
+referenced text artifacts (`sources`). `packages` is always zero for SARIF.
+Omit `leadsFile` to [match dependencies](lead-scans.md#match-dependency-advisories)
+against the local advisory cache when available. With no leads, the
+scan uses Standard discovery.
 
 Set `ownerSuggestions: true` or run `codex-security scan --owner-suggestions`
 to write `owner-suggestions.json` beside a completed committed Git scan. Project

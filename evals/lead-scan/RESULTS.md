@@ -1,12 +1,11 @@
-# When does Leads help?
+# Historical Leads benchmarks
 
-**Leads can turn up issues that a Standard scan misses, and the reverse
-also happens.** Start with Standard for a general audit. Choose Leads
-when you have a question about a particular library operation, a
-security check or a pattern from a previous report.
+**All results on this page predate SARIF support in Leads.** These tests
+used an advisory database, an earlier experimental catalog or the checkout
+alone. They include the synthetic pair below. See the [current benchmark](README.md)
+to run a new comparison with SARIF.
 
 [Choose a workflow](../../sdk/typescript/docs/lead-scans.md#choose-a-workflow) ·
-[Run the synthetic benchmark](README.md) ·
 [See the test conditions](#how-to-read-the-numbers)
 
 ## Five-repository benchmark
@@ -19,9 +18,9 @@ through a vulnerable dependency?
 ### Did the modes find different issues?
 
 We gave both modes **the same file** with advisories and library source.
-Standard could search it as reference text through `--knowledge-base`.
-Leads used `--leads-file` to select and index evidence for dependency
-versions in scope. Each mode scanned each repository twice.
+Standard could search it as reference text. The experimental Leads importer
+selected and indexed evidence for dependency versions in scope. Each mode
+scanned each repository twice.
 
 We grouped reports by application and primary defect, counting a
 defect once per mode even if it appeared in both runs. The same
@@ -124,14 +123,13 @@ public on an earlier date.
 | Standard, checkout only                |                        11/21 |   $35.44 |
 | Original Leads, checkout only          |                         9/21 |   $25.19 |
 | Original Leads, advisories             |                         9/21 |   $26.53 |
-| Leads, early advisory review (current) |                         7/21 |   $26.73 |
+| Leads, concurrent review of advisories |                         7/21 |   $26.73 |
 | Leads, application review first        |                         7/21 |   $39.92 |
 
-The last three rows use the same advisory files. The current
-workflow starts investigating the advisories alongside the general
-audit. Assigning the general work first cost more and recovered the
-same number of known bugs. We retried one incomplete scan in the
-last row.
+The last three rows used the same advisory files. In the fourth row,
+Leads investigated the advisories alongside the general audit. Assigning
+the general work first cost more and recovered the same number of known
+bugs. We retried one incomplete scan in the last row.
 
 Each configuration ran once. The 21 targets are known application bugs.
 An advisory match earns no credit by itself. We reused these snapshots
@@ -139,8 +137,8 @@ to improve the workflow, so this comparison is exploratory.
 
 ## Checkout-only scans
 
-If the scan selects no hints or source files, Leads uses Standard
-discovery. We compared the instructions sent to the model in all
+The later draft used Standard discovery when the scan selected no hints
+or source files. We compared the instructions sent to the model in all
 19 repositories below. They matched Standard after replacing
 run identifiers, local paths and timestamps.
 
@@ -148,7 +146,7 @@ run identifiers, local paths and timestamps.
 | ------------------------------------ | ---------------: | -------: | ----------: |
 | Standard                             |           57/137 |   $47.58 |       $0.83 |
 | Earlier draft of Leads without input |           54/137 |   $42.54 |       $0.79 |
-| Current Leads without input          |           73/137 |   $73.59 |       $1.01 |
+| Later draft of Leads without input   |           73/137 |   $73.59 |       $1.01 |
 
 We ran the first two rows together, then reused the Standard scores
 for the third row. **There were no leads in this comparison.** The
@@ -174,10 +172,11 @@ changed by −2.0 percentage points, with a descriptive 95% interval of
 
 ## Can the scanner distinguish an exposed caller from a protected one?
 
-[Run the synthetic example](README.md). The two applications have
-identical lockfiles. One can share a pending request for a private page
-across accounts. The other creates a separate renderer for each account.
-An offline test verifies the disclosure and the guard.
+These runs used the earlier experimental input format. The
+[SARIF example](README.md) uses the same two applications with identical lockfiles.
+One can share a pending request for a private page across accounts. The other
+creates a separate renderer for each account. An offline test verifies the
+disclosure and the guard.
 
 | Mode and input                   | Disclosure in A | False claim in B | USD for both |
 | -------------------------------- | --------------- | ---------------- | -----------: |
@@ -215,5 +214,4 @@ show that the scanner checked a guard.
   bugs. These tests do not establish overall precision, the number of
   novel bugs or the reliability of proposed fixes.
 
-The historical results are local observations reported only in
-aggregate. This repository includes the synthetic pair for reproduction.
+The historical results are local observations reported only in aggregate.

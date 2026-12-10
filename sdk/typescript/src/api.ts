@@ -1868,7 +1868,7 @@ export class CodexSecurity {
         : {}),
       mode: inputs.mode,
       ...(inputs.leads && {
-        leadsFile: inputs.leads.path,
+        leadsFile: inputs.leads.leadsFile,
         leadCatalog: inputs.leads.summary,
       }),
       ...inputs.deepScanConfiguration?.settings,
@@ -2418,10 +2418,7 @@ export class CodexSecurity {
         prompts,
       } = inputs;
       // Keep the requested mode and digest for history and resume even when nothing matched.
-      const catalog =
-        inputs.leads?.summary.leads || inputs.leads?.summary.sources
-          ? inputs.leads
-          : undefined;
+      const catalog = inputs.leads?.summary.leads ? inputs.leads : undefined;
       const discoveryMode = mode === "leads" && !catalog ? "standard" : mode;
       options = { ...options, ...prompts, excludePaths: inputs.excludePaths };
       checkOpen();
@@ -2961,7 +2958,8 @@ export class CodexSecurity {
         scanKnowledge,
       );
       if (inputs.leads) {
-        recipe["leadsFile"] = inputs.leads.path;
+        if (inputs.leads.leadsFile !== undefined)
+          recipe["leadsFile"] = inputs.leads.leadsFile;
         recipe["leadsSha256"] = inputs.leads.summary.sha256;
       }
       if (options.safetyIdentifier !== undefined)
@@ -3163,7 +3161,7 @@ export class CodexSecurity {
           savedRecipe["leadsSha256"] !== recipe["leadsSha256"]
         ) {
           throw new CodexSecurityError(
-            "Restore the original discovery mode and lead catalog to resume this scan, or start a new scan.",
+            "Restore the original discovery mode and lead input to resume this scan, or start a new scan.",
           );
         }
         severityRubric = severityRubricSchema
@@ -6045,19 +6043,18 @@ export class CodexSecurity {
       canonicalStateDirectory,
       "state",
     );
-    let leadsFile: string | undefined = options.leadsFile;
-    if (mode === "leads" && leadsFile === undefined) {
+    let leads: LocalScanInputs["leads"];
+    if (options.leadsFile !== undefined) {
+      leads = await readScanLeads({ sarif: options.leadsFile }, repo);
+    } else if (mode === "leads") {
       const database = join(canonicalStateDirectory, "advisories.jsonl");
-      if (await lstat(database).catch(nullIfMissingFile)) leadsFile = database;
+      if (await lstat(database).catch(nullIfMissingFile))
+        leads = await readScanLeads({ database }, repo, {
+          paths: normalized.paths,
+          excludePaths,
+          signal,
+        });
     }
-    const leads =
-      leadsFile === undefined
-        ? undefined
-        : await readScanLeads(leadsFile, repo, {
-            paths: normalized.paths,
-            excludePaths,
-            signal,
-          });
     return {
       repository: repo,
       target: normalized,

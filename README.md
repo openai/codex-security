@@ -71,15 +71,14 @@ For a headless machine, see [device or SSH login](sdk/typescript/docs/cli.md#aut
 of an unfamiliar project, or a Git diff.
 
 - Choose experimental [Leads mode](sdk/typescript/docs/lead-scans.md)
-  when a dependency advisory, a library implementation, or a previous
-  finding suggests a specific path to check. Supply a local advisory
-  database or a catalog to match dependency versions. If it selects
-  no clues or source files, Leads uses Standard discovery.
+  to investigate a SARIF 2.1.0 report from OSV-Scanner or another tool.
+  Leads checks whether an attacker can reach the reported behavior.
 - Choose [Deep mode](sdk/typescript/docs/cli.md#configure-deep-scans)
   for repeated discovery across the same scope.
 
-See [which issues each mode found across five repositories](evals/lead-scan/RESULTS.md#five-repository-benchmark)
-or [try a paired example](evals/lead-scan/README.md).
+Try the [paired example](evals/lead-scan/README.md). The historical
+[five-repository benchmark](evals/lead-scan/RESULTS.md#five-repository-benchmark)
+predates SARIF support in Leads.
 
 ```bash
 # Scan selected paths.
@@ -91,8 +90,8 @@ cs scan . --exclude-path examples/
 # Scan committed changes from a base revision to HEAD.
 cs scan . --diff origin/main
 
-# Check what Leads would use without starting a model scan.
-cs scan . --mode leads --dry-run --json
+# Count active alerts in a SARIF report without starting a model scan.
+cs scan . --mode leads --leads-file ../results.sarif --dry-run --json
 
 # Run a deep scan of the repository.
 cs scan . --mode deep

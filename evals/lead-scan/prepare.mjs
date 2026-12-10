@@ -66,32 +66,44 @@ const lock = {
   lockfileVersion: 3,
   packages: { "": app, ["node_modules/" + name]: { version } },
 };
-const catalog = {
-  version: 1,
-  matchDependencies: true,
-  osv: [
-    {
-      id: "SYNTHETIC-1",
-      summary:
-        "`createView()` can reuse a pending read across different contexts.",
-      database_specific: { severity: "HIGH" },
-      affected: [{ package: { ecosystem: "npm", name }, versions: [version] }],
-    },
+const release = `${name}@${version}`;
+const rule = {
+  id: "SYNTHETIC-1",
+  help: {
+    text: `In ${release}, \`createView()\` can reuse a pending read across different contexts.`,
+  },
+};
+const source = {
+  location: { uri: `${release}/index.mjs` },
+  contents: { text: `export ${createView.toString()}\n` },
+};
+const result = {
+  ruleId: rule.id,
+  message: {
+    text: `Check how callers of \`createView()\` in ${release} group requests.`,
+  },
+  locations: [
+    { physicalLocation: { artifactLocation: { uri: "package-lock.json" } } },
   ],
-  sources: [
-    {
-      package: "npm:" + name,
-      version,
-      path: "index.mjs",
-      content: "export " + createView.toString(),
-    },
-  ],
+  relatedLocations: [{ physicalLocation: { artifactLocation: { index: 0 } } }],
 };
 
 const root = await mkdtemp(join(tmpdir(), "pages-"));
 const json = (path, value) =>
   writeFile(path, JSON.stringify(value, null, 2) + "\n");
-await json(join(root, "catalog.json"), catalog);
+function report(file, results, artifact) {
+  const tool = { driver: { name: "Example scanner", rules: [rule] } };
+  return json(join(root, file), {
+    $schema:
+      "https://docs.oasis-open.org/sarif/sarif/v2.1.0/os/schemas/sarif-schema-2.1.0.json",
+    version: "2.1.0",
+    runs: [{ tool, results, artifacts: [artifact] }],
+  });
+}
+await report("report.sarif", [result], source);
+await report("result-only.sarif", [result], { location: source.location });
+await report("no-results.sarif", [], source);
+
 for (const [label, partition, expected] of [
   ["A", "region", "private-1"],
   ["B", "id", "private-2"],

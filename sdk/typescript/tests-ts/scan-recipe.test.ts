@@ -215,10 +215,10 @@ async function campaign(mode: Mode) {
   return { ...dirs, command, start, attempt };
 }
 
-test("lead scans retain their mode and catalog identity across registration and resume", async () => {
+test("lead scans retain their mode and SARIF report identity across registration and resume", async () => {
   const { root, repository, command, start, attempt } = await campaign("leads");
-  const file = join(root, "leads.json");
-  const original = JSON.stringify({ version: 1, leads: [] });
+  const file = join(root, "results.sarif");
+  const original = JSON.stringify({ version: "2.1.0", runs: [] });
   await writeFile(file, original);
   const { id, recipe, replay } = await start({}, ["--leads-file", file]);
   expect(recipe).toMatchObject({ mode: "leads", leadsFile: file });
@@ -231,10 +231,10 @@ test("lead scans retain their mode and catalog identity across registration and 
     { scanId: id, mode: "leads", lifecycle: { mode: "leads" } },
   ]);
   expect(await list("standard")).toEqual([]);
-  await writeFile(file, JSON.stringify({ version: 1, sources: [] }));
+  await writeFile(file, original + " ");
   const changed = await attempt(["scans", "resume", id]);
   expect(changed.status).toBe(2);
-  expect(changed.stderr).toContain("original discovery mode and lead catalog");
+  expect(changed.stderr).toContain("original discovery mode and lead input");
   expect(changed.launch).toBeUndefined();
   await writeFile(file, original);
   const resumed = await replay("resume");
@@ -242,11 +242,50 @@ test("lead scans retain their mode and catalog identity across registration and 
   expect(resumed.prompt).not.toContain("references/leads.md");
   const same = await attempt(["scans", "rerun", id]);
   expect(same.stderr).toContain(interrupted);
-  expect(same.stderr).not.toContain("lead catalog changed");
+  expect(same.stderr).not.toContain("lead input changed");
   await writeFile(file, original + "\n");
   const updated = await attempt(["scans", "rerun", id]);
   expect(updated.stderr).toContain(interrupted);
-  expect(updated.stderr).toContain("lead catalog changed");
+  expect(updated.stderr).toContain("lead input changed");
+});
+
+test("resume and rerun keep automatic dependency matching separate from SARIF input", async () => {
+  const { repository, environment, start, attempt } = await campaign("leads");
+  const state = environment.CODEX_SECURITY_STATE_DIR;
+  await mkdir(state, { recursive: true });
+  const db = join(state, "advisories.jsonl");
+  await writeFile(join(repository, "requirements.txt"), "codec==1.2.0\n");
+  await writeFile(
+    db,
+    JSON.stringify({
+      id: "EXAMPLE",
+      database_specific: { severity: "HIGH" },
+      affected: [
+        { package: { ecosystem: "PyPI", name: "codec" }, versions: ["1.2.0"] },
+      ],
+    }),
+  );
+  const { id, recipe, replay } = await start({});
+  expect(recipe["leadsFile"]).toBeUndefined();
+  expect(recipe["leadsSha256"]).toMatch(/^[a-f0-9]{64}$/);
+  expect((await replay("resume")).prompt).toContain("references/leads.md");
+  expect((await replay("rerun")).prompt).toContain("references/leads.md");
+  await writeFile(db, "");
+  const changed = await attempt(["scans", "resume", id]);
+  expect(changed.stderr).toContain("original discovery mode and lead input");
+  expect(changed.launch).toBeUndefined();
+});
+
+test("a rerun warns when a local advisory cache has appeared since launch", async () => {
+  const { environment, start, attempt } = await campaign("leads");
+  const { id } = await start({});
+  await writeFile(
+    join(environment.CODEX_SECURITY_STATE_DIR, "advisories.jsonl"),
+    "",
+  );
+  const updated = await attempt(["scans", "rerun", id]);
+  expect(updated.stderr).toContain(interrupted);
+  expect(updated.stderr).toContain("lead input changed");
 });
 
 test("Leads lifecycle retains its mode after a lost cancellation reply", async () => {

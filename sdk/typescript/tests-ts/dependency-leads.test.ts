@@ -29,7 +29,7 @@ function advisory(ecosystem: string, name: string, versions = ["1.2.0"]) {
   };
 }
 
-test("only Leads selects the local OSV database by default, and an explicit catalog wins", async () => {
+test("only Leads uses the local advisory cache, and an explicit SARIF report wins", async () => {
   const { repo, state, db } = await fixture({
     "requirements.txt": "test-dep==1.2.0\n",
   });
@@ -42,7 +42,10 @@ test("only Leads selects the local OSV database by default, and an explicit cata
   ).toBeUndefined();
   await writeFile(db, JSON.stringify(record));
   const result = await client.preflight(repo, { mode: "leads" });
-  expect(result.leadsFile).toBe(db);
+  expect(result.leadsFile).toBeUndefined();
+  await expect(
+    client.preflight(repo, { mode: "leads", leadsFile: db }),
+  ).rejects.toThrow("Invalid SARIF 2.1.0");
   expect(result.leadCatalog).toMatchObject({
     leads: 1,
     dependencies: { versions: 1 },
@@ -52,12 +55,17 @@ test("only Leads selects the local OSV database by default, and an explicit cata
   await expect(client.preflight(repo, { mode: "leads" })).rejects.toThrow(
     "line 1",
   );
-  const curated = join(state, "review.json");
+  const curated = join(state, "review.sarif");
   await writeFile(
     curated,
     JSON.stringify({
-      version: 1,
-      osv: [{ ...record, database_specific: { severity: "LOW" } }],
+      version: "2.1.0",
+      runs: [
+        {
+          tool: { driver: { name: "Example" } },
+          results: [{ message: { text: "Check upload." } }],
+        },
+      ],
     }),
   );
   expect(
@@ -66,8 +74,8 @@ test("only Leads selects the local OSV database by default, and an explicit cata
   ).toBe(1);
 });
 
-test("selects affected operations and their available release comparisons", async () => {
-  const { repo, state, root } = await fixture({
+test("selects affected operations and skips withdrawn, lower severity and replaced dependencies", async () => {
+  const { repo, db, root } = await fixture({
     "go.mod":
       "require (\n example.org/codec v1.2.0\n example.org/other v1.2.0\n)\nreplace example.org/other => ../fork\n",
     "api/go.mod": "require example.org/codec v2.0.0\n",
@@ -86,6 +94,7 @@ test("selects affected operations and their available release comparisons", asyn
   };
   const selected = {
     id: "EXAMPLE",
+    aliases: ["CVE-2099-1234"],
     details: "The input must cross a frame boundary.",
     affected: [
       entry,
@@ -98,40 +107,32 @@ test("selects affected operations and their available release comparisons", asyn
       },
     ],
   };
-  const source = {
-    package: "Go:" + pkg.name,
-    version: "v1.2.0",
-    path: "test.go",
-    content: "old",
-  };
-  const file = join(state, "releases.json");
   await writeFile(
-    file,
-    JSON.stringify({
-      version: 1,
-      matchDependencies: true,
-      osv: [
-        selected,
-        { ...selected, withdrawn: "2024-01-01" },
-        { ...selected, id: "low", database_specific: { severity: "MODERATE" } },
-        advisory("Go", "example.org/other", ["v1.2.0"]),
-      ],
-      sources: [
-        source,
-        { ...source, version: "v3.0.0", content: "new" },
-        { ...source, package: "Go:example.org/other" },
-      ],
-    }),
+    db,
+    [
+      selected,
+      { ...selected, id: "withdrawn", withdrawn: "2024-01-01" },
+      { ...selected, id: "low", database_specific: { severity: "MODERATE" } },
+      advisory("Go", "example.org/other", ["v1.2.0"]),
+    ]
+      .map((r) => JSON.stringify(r))
+      .join("\n"),
   );
-  const data = await readScanLeads(file, repo);
+  const data = await readScanLeads({ database: db }, repo);
   expect(data.summary).toMatchObject({
     leads: 1,
-    sources: 2,
+    sources: 0,
     dependencies: { versions: 2, unresolved: 0 },
   });
   await data.stage(root, new AbortController().signal);
   const row = JSON.parse(await readFile(join(root, "index.jsonl"), "utf8"));
   const lead = JSON.parse(await readFile(join(root, row.leads), "utf8"));
+  expect(lead).toMatchObject({
+    id: selected.id,
+    origin: "OSV",
+    aliases: selected.aliases,
+    symbols: ["Server.Decode"],
+  });
   expect(lead.selected).toEqual([
     {
       severity: "UNRATED",
@@ -181,7 +182,7 @@ test("reads supported manifests only in scope, ignoring links and skipping unpar
     advisory("PyPI", "outside"),
   ];
   await writeFile(db, records.map((r) => JSON.stringify(r)).join("\n"));
-  const index = await readScanLeads(db, repo, {
+  const index = await readScanLeads({ database: db }, repo, {
     paths: ["api"],
     excludePaths: ["api/skip"],
   });

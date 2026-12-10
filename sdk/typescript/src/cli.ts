@@ -9354,7 +9354,7 @@ async function prepareScanArgumentsFromRecipe(
     invalidRecipe("contains an invalid target");
   }
   const mode = read("mode", "an invalid mode");
-  const leadsFile = read("leadsFile", "an invalid lead catalog path");
+  const leadsFile = read("leadsFile", "an invalid SARIF report path");
   const config = recipe["config"];
   if (config === undefined || !isJsonObject(config)) {
     invalidRecipe("contains invalid configuration");
@@ -12977,13 +12977,12 @@ async function executeScan(
         registeredScan = scan;
         scanDir = scan.scanDir;
         if (
-          arguments_.rerunLeadsSha256 !== undefined &&
-          scan.leadsSha256 !== undefined &&
+          arguments_.rerunInputIdentity !== undefined &&
           arguments_.rerunLeadsSha256 !== scan.leadsSha256
         ) {
           writeAboveProgress(() =>
             errorOutput.write(
-              "codex-security: The lead catalog changed since the original scan.\n",
+              "codex-security: The lead input changed since the original scan.\n",
             ),
           );
         }

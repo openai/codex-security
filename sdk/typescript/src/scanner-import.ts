@@ -37,16 +37,23 @@ function sarifReferences<T>(
     if (typeof entry["guid"] === "string")
       refs.set("guid:" + entry["guid"].toLowerCase(), item);
     if (typeof entry["id"] === "string") refs.set("id:" + entry["id"], item);
+    if (first === -1 && typeof entry["name"] === "string")
+      refs.set("name:" + entry["name"], item);
   });
   return (ref: unknown) => {
-    const { index, guid, id } = asRecord(ref) ?? {};
+    const { index, guid, id, name } = asRecord(ref) ?? {};
     if (typeof index === "number" && index >= 0) return refs.get(index);
     if (typeof guid === "string") return refs.get("guid:" + guid.toLowerCase());
+    if (first === -1 && typeof name === "string")
+      return refs.get("name:" + name);
     return typeof id === "string" ? refs.get("id:" + id) : refs.get(-1);
   };
 }
 
-function notificationDescriptors(value: unknown) {
+export function sarifDescriptors(
+  value: unknown,
+  kind: "notifications" | "rules",
+) {
   const tool = asRecord(value);
   // The driver is the default component (-1); extension indexes start at 0.
   const component = sarifReferences(
@@ -54,14 +61,24 @@ function notificationDescriptors(value: unknown) {
       tool?.["driver"],
       ...optionalArray(tool?.["extensions"], "SARIF tool extensions"),
     ],
-    (owner) =>
-      sarifReferences(
-        optionalArray(owner["notifications"], "SARIF notification descriptors"),
+    (owner) => ({
+      owner,
+      lookup: sarifReferences(
+        optionalArray(owner[kind], "SARIF " + kind),
         (entry) => entry,
       ),
+    }),
     -1,
   );
-  return (ref: unknown) => component(asRecord(ref)?.["toolComponent"])?.(ref);
+  return (ref: unknown) => {
+    const selected = component(asRecord(ref)?.["toolComponent"]);
+    return { owner: selected?.owner, descriptor: selected?.lookup(ref) };
+  };
+}
+
+export function acceptedSarifSuppression(value: unknown) {
+  const status = record(value, "Suppression")["status"];
+  return status === undefined || status === "accepted";
 }
 
 export function validateSarifRun(
@@ -75,10 +92,11 @@ export function validateSarifRun(
     tool: unknown,
     strictExecution: boolean,
   ) {
-    let descriptors: ReturnType<typeof notificationDescriptors> | undefined;
+    let descriptors: ReturnType<typeof sarifDescriptors> | undefined;
     const resolve = (ref: unknown) =>
       isRecord(ref)
-        ? (descriptors ??= notificationDescriptors(tool))(ref)
+        ? (descriptors ??= sarifDescriptors(tool, "notifications"))(ref)
+            .descriptor
         : undefined;
     for (const value of values) {
       const invocation = record(value, `${producer} invocation`);
@@ -390,20 +408,32 @@ const sarifArtifactLocationFields = new Set([
   "displayBase",
 ]);
 
-function sarifArtifactReferences(evidence: unknown) {
+export function sarifArtifactReferences(evidence: unknown) {
   const locations: Record<string, unknown>[] = [];
+  const flowIndexes = new Set<number>();
   let hasArtifactLink = false;
-  function visit(value: unknown): void {
+  function visit(value: unknown, parent?: string): void {
     if (typeof value === "string") {
       // SARIF message links can refer to an artifact without an artifactLocation.
       if (/sarif:/iu.test(value)) hasArtifactLink = true;
-    } else if (Array.isArray(value)) value.forEach(visit);
+    } else if (Array.isArray(value))
+      value.forEach((entry) => visit(entry, parent));
     else if (isRecord(value))
       for (const [key, child] of Object.entries(value)) {
         if (key === "properties") continue;
         if (sarifArtifactLocationFields.has(key) && isRecord(child))
           locations.push(child);
+        // A thread flow indexes run.threadFlowLocations, not run.artifacts.
         if (
+          parent === "threadFlows" &&
+          key === "locations" &&
+          Array.isArray(child)
+        ) {
+          for (const entry of child) {
+            const index = asRecord(entry)?.["index"];
+            if (typeof index === "number" && index >= 0) flowIndexes.add(index);
+          }
+        } else if (
           ["locations", "responseFiles", "analysisToolLogFiles"].includes(
             key,
           ) &&
@@ -412,11 +442,11 @@ function sarifArtifactReferences(evidence: unknown) {
           locations.push(...child.filter(isRecord));
         if (key === "originalUriBaseIds" && isRecord(child))
           locations.push(...Object.values(child).filter(isRecord));
-        visit(child);
+        visit(child, key);
       }
   }
   visit(evidence);
-  return { locations, hasArtifactLink };
+  return { locations, hasArtifactLink, flowIndexes };
 }
 
 const unresolvedUri = /[%:\\]|(?:^|\/)\.\.?(?:\/|$)/u;

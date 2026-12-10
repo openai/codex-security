@@ -27,7 +27,7 @@ including file names that begin with a dash.
 - [Scan a repository or selected paths](#scan-options-and-output),
   [configure a Deep Scan](#configure-deep-scans), or
   [save project settings](#project-files).
-- [Investigate leads from source, advisories, and prior reviews](#experimental-lead-driven-scans).
+- [Investigate alerts from a SARIF report](#experimental-lead-driven-scans).
 - [Review one system across repositories](#review-one-system-across-repositories)
   or [run independent bulk scans](#bulk-scans).
 - [Choose an import command](#import-vendor-findings-locally) to save a scan,
@@ -1350,24 +1350,20 @@ not to planning, result matching, or the total campaign.
 
 ### Experimental lead-driven scans
 
-Use Leads for a local repository or selected paths when you have a
-specific behavior to trace, such as a library defect or a pattern from
-a previous finding. Start with Standard for general discovery or a diff.
+Use Leads to check whether alerts from [OSV-Scanner or another tool](lead-scans.md#review-a-sarif-report)
+apply to a local repository or selected paths. Pass a self-contained
+SARIF 2.1.0 report and preview the input before scanning.
 
 ```sh
-cs scan . --mode leads --dry-run --json
-cs scan . --mode leads --leads-file ../catalog.json
+cs scan . --mode leads --leads-file ../results.sarif --dry-run --json
+cs scan . --mode leads --leads-file ../results.sarif
 ```
 
-The dry run shows whether Leads found advisory data and how many leads
-and source files are available. An explicit file overrides the project
-setting and the default local database. With no input or no selected
-leads or source files, Leads uses Standard discovery.
-
-See the [Leads guide](lead-scans.md) to
-[choose a mode](lead-scans.md#choose-a-workflow),
-[set up a local advisory database](lead-scans.md#match-dependency-advisories),
-or [supply previous findings and library source](lead-scans.md#prepare-a-lead-catalog).
+The dry run shows the resolved report path in `leadsFile` and the number
+of active alerts in `leadCatalog.leads`. `--leads-file` overrides
+`scan.leads_file` in the project file. With neither set, Leads checks
+the [local advisory cache](lead-scans.md#match-dependency-advisories).
+With no leads, the scan uses Standard discovery.
 
 ### Configure deep scans
 
@@ -2887,7 +2883,7 @@ can run it at a time. If the connection fails after the session is saved, the CL
 prints the resume command. Work since the last checkpoint may need to be repeated.
 Use `scans rerun` for canceled or failed scans, including authentication failures.
 For custom validation, rerun with the original validation instructions.
-If you supplied a lead catalog, restore the original file before resuming.
+For Leads scans, restore the original SARIF report or advisory cache before resuming.
 
 Knowledge-bearing scans save their extracted documents in
 the private `.scan-knowledge.json` continuation file beside the scan artifacts.

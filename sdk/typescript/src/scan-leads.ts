@@ -10,45 +10,19 @@ import {
 import { ConfigurationError, errorMessage } from "./errors.js";
 import { osvLeadRecord } from "./exploitability/advisory.js";
 import { readRegularInputFileBytes } from "./prompt-files.js";
+import { asRecord } from "./record.js";
 import { resolveInputPath } from "./runtime.js";
-
-const text = z.string().trim().min(1);
-const relativePath = z
-  .string()
-  .refine(
-    (path) =>
-      !/[\\\0]/u.test(path) &&
-      !/^[a-z]:/iu.test(path) &&
-      path.split("/").every((part) => part && part !== "." && part !== ".."),
-    "Use a relative path with forward slashes.",
-  );
-
-// Catalog strings are data. No field is a host path, command or URL to fetch.
-const leadSchema = z.strictObject({
-  id: text,
-  origin: text,
-  summary: text,
-  paths: z.array(relativePath).optional(),
-  symbols: z.array(text).optional(),
-  package: text.optional(),
-  affected: text.optional(),
-});
-
-const sourceSchema = z.strictObject({
-  package: text,
-  version: text,
-  path: relativePath,
-  content: z.string(),
-});
-
-const catalogSchema = z.strictObject({
-  version: z.literal(1),
-  matchDependencies: z.boolean().optional(),
-  leads: z.array(leadSchema).optional(),
-  osv: z.array(osvLeadRecord).optional(),
-  sources: z.array(sourceSchema).optional(),
-});
-export type LeadCatalog = z.input<typeof catalogSchema>;
+import {
+  acceptedSarifSuppression,
+  array,
+  optionalArray,
+  record,
+  requiredText,
+  sarifArtifactReferences,
+  sarifDescriptors,
+  text,
+  validateSarifRun,
+} from "./scanner-import.js";
 
 export const leadCatalogSummary = z.object({
   sha256: z.string(),
@@ -70,7 +44,7 @@ export type LeadCatalogSummary = z.infer<typeof leadCatalogSummary>;
 function addSearchTerms(
   terms: Set<string>,
   symbols: readonly string[],
-  ...descriptions: (string | undefined)[]
+  ...descriptions: (string | null | undefined)[]
 ) {
   function add(symbol: string) {
     const leaf = symbol
@@ -91,35 +65,168 @@ function addSearchTerms(
   }
 }
 
-type SourceFiles = Map<string, Map<string, string>>;
-interface PackageIndex {
+type Store = (content: string) => string;
+interface LeadGroup {
+  package?: string;
   via?: { manifest: string; importer: string };
+  run?: number;
   leads: Set<string>;
   terms: Set<string>;
-  sources: SourceFiles;
+  artifacts?: string[];
+  threadFlowLocations?: string;
+  sources?: number;
 }
 
-// A missing path in a partial source tree doesn't imply a deleted file.
-function changedFiles(sources: SourceFiles) {
-  if (sources.size < 2) return [];
-  const byPath = new Map<string, Map<string, string[]>>();
-  for (const [version, files] of sources) {
-    for (const [path, blob] of files) {
-      let copies = byPath.get(path);
-      if (!copies) byPath.set(path, (copies = new Map()));
-      let versions = copies.get(blob);
-      if (!versions) copies.set(blob, (versions = []));
-      versions.push(version);
+// Preserve SARIF indexes and URI labels without ever opening a reported path.
+function referencedArtifacts(
+  run: Record<string, unknown>,
+  results: unknown[],
+  store: Store,
+) {
+  const artifacts = optionalArray(run["artifacts"], "SARIF artifacts");
+  const cached = optionalArray(
+    run["threadFlowLocations"],
+    "SARIF thread flow locations",
+  );
+  if (!artifacts.length && !cached.length) return;
+  const { locations, flowIndexes } = sarifArtifactReferences(results);
+  let threadFlowLocations: string | undefined;
+  if (flowIndexes.size) {
+    const selected = new Map<number, unknown>();
+    for (const index of flowIndexes) {
+      const flow = record(cached[index], "SARIF thread flow location");
+      selected.set(index, flow);
+      for (const ref of sarifArtifactReferences(flow).locations)
+        locations.push(ref);
     }
+    threadFlowLocations = store(JSON.stringify(Object.fromEntries(selected)));
   }
-  return Array.from(byPath)
-    .filter(([, copies]) => copies.size > 1)
-    .map(([path, copies]) =>
-      JSON.stringify({
-        path,
-        copies: Array.from(copies, ([blob, versions]) => ({ blob, versions })),
-      }),
-    );
+  const indexes = new Set<number>();
+  const uris = new Set<string>();
+  const key = (location: Record<string, unknown>) =>
+    JSON.stringify([location["uriBaseId"], location["uri"]]);
+  for (const location of locations) {
+    if (typeof location["index"] === "number" && location["index"] >= 0)
+      indexes.add(location["index"]);
+    else if (text(location["uri"])) uris.add(key(location));
+  }
+  let sources = 0;
+  const lines: string[] = [];
+  for (const [index, value] of artifacts.entries()) {
+    const artifact = record(value, "SARIF artifact");
+    const location = asRecord(artifact["location"]);
+    if (!indexes.has(index) && !(location && uris.has(key(location)))) continue;
+    const content = asRecord(artifact["contents"])?.["text"];
+    const blob = typeof content === "string" ? store(content) : undefined;
+    if (blob) sources++;
+    lines.push(JSON.stringify({ index, location, blob }));
+  }
+  return { artifacts: lines, sources, threadFlowLocations };
+}
+
+function activeResult(result: Record<string, unknown>) {
+  const kind = result["kind"] ?? "fail";
+  return (
+    (kind === "fail" || kind === "review") &&
+    result["baselineState"] !== "absent" &&
+    !optionalArray(result["suppressions"], "SARIF suppressions").some(
+      acceptedSarifSuppression,
+    )
+  );
+}
+
+function messageText(value: unknown) {
+  const message = asRecord(value);
+  return text(message?.["text"]) ?? text(message?.["markdown"]);
+}
+
+function sarifGroups(input: unknown, store: Store) {
+  const document = record(input, "SARIF report");
+  if (document["version"] !== "2.1.0")
+    throw new Error("Expected version 2.1.0.");
+  const groups: LeadGroup[] = [];
+  for (const [runIndex, value] of array(
+    document["runs"],
+    "SARIF runs",
+  ).entries()) {
+    const run = record(value, "SARIF run");
+    const tool = record(run["tool"], "SARIF tool");
+    const driver = record(tool["driver"], "SARIF driver");
+    const origin = requiredText(driver["name"], "SARIF driver name");
+    validateSarifRun(run, origin);
+
+    const resolveRule = sarifDescriptors(tool, "rules");
+    const ruleFiles = new Map<Record<string, unknown>, string>();
+    const terms = new Set<string>();
+    const leads = new Set<string>();
+    const active = [];
+    for (const [index, entry] of optionalArray(
+      run["results"],
+      "SARIF results",
+    ).entries()) {
+      const result = record(entry, "SARIF result");
+      if (!activeResult(result)) continue;
+      const ref = asRecord(result["rule"]);
+      const id = text(result["ruleId"]) ?? text(ref?.["id"]);
+      const { descriptor: rule, owner } = resolveRule({
+        ...ref,
+        id,
+        index: result["ruleIndex"] ?? ref?.["index"],
+      });
+      if (rule && id && id !== rule["id"])
+        throw new Error("SARIF ruleIndex and ruleId disagree.");
+      if (rule && !ruleFiles.has(rule)) {
+        ruleFiles.set(rule, store(JSON.stringify(rule)));
+        addSearchTerms(
+          terms,
+          [],
+          messageText(rule["shortDescription"]),
+          messageText(rule["fullDescription"]),
+          messageText(rule["help"]),
+        );
+      }
+      const ruleId = id ?? text(rule?.["id"]);
+      const message = record(result["message"], "SARIF message");
+      const summary = messageText(message);
+      let template: string | undefined;
+      if (summary) addSearchTerms(terms, [], summary);
+      else {
+        // Shared templates can be large. Keep their arguments in the original result.
+        const key = requiredText(message["id"], "SARIF message id");
+        const value =
+          asRecord(rule?.["messageStrings"])?.[key] ??
+          asRecord(owner?.["globalMessageStrings"])?.[key];
+        template = store(
+          requiredText(messageText(value), "SARIF message template"),
+        );
+      }
+      const first = optionalArray(result["locations"], "SARIF locations")[0];
+      const physical = asRecord(asRecord(first)?.["physicalLocation"]);
+      active.push(result);
+      leads.add(
+        JSON.stringify({
+          id: `${ruleId ?? "result"}@${runIndex}:${index}`,
+          origin,
+          ruleId,
+          level: result["level"],
+          summary: summary ?? undefined,
+          template,
+          artifactLocation: physical?.["artifactLocation"],
+          startLine: asRecord(physical?.["region"])?.["startLine"],
+          rule: rule && ruleFiles.get(rule),
+          detail: store(JSON.stringify(result)),
+        }),
+      );
+    }
+    if (leads.size)
+      groups.push({
+        run: runIndex,
+        leads,
+        terms,
+        ...referencedArtifacts(run, active, store),
+      });
+  }
+  return groups;
 }
 
 // Validate one raw OSV record at a time. Unmatched records need no staged files.
@@ -145,81 +252,37 @@ function* advisoryLines(bytes: Buffer) {
   }
 }
 
-export async function readScanLeads(
-  file: string,
+async function dependencyGroups(
+  bytes: Buffer,
   repository: string,
-  scope: DependencyScope = { paths: [], excludePaths: [] },
+  scope: DependencyScope,
+  store: Store,
 ) {
-  const path = resolveInputPath(file, process.cwd());
-  const bytes = await readRegularInputFileBytes(path, repository);
-  const raw = path.endsWith(".jsonl");
-  let catalog: z.output<typeof catalogSchema>;
-  try {
-    catalog = raw
-      ? { version: 1, matchDependencies: true }
-      : catalogSchema.parse(
-          JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)),
-        );
-  } catch (cause) {
-    throw new ConfigurationError(
-      `Invalid lead catalog: ${errorMessage(cause)}`,
-      { cause },
-    );
-  }
-
-  const sha256 = createHash("sha256").update(bytes).digest("hex");
-  const inventory = catalog.matchDependencies
-    ? await dependencyInventory(repository, scope)
-    : undefined;
-  const groups = new Map<string | null, PackageIndex>();
-  const group = (name: string | null) => {
-    if (name !== null) name = packageKey(name);
-    let value = groups.get(name);
-    if (value === undefined) {
-      value = {
-        via: name === null ? undefined : inventory?.via.get(name),
-        leads: new Set(),
-        terms: new Set(),
-        sources: new Map(),
-      };
-      groups.set(name, value);
-    }
-    return value;
-  };
-  for (const lead of catalog.leads ?? []) {
-    if (
-      inventory &&
-      lead.package &&
-      !inventory.releases.has(packageKey(lead.package))
-    )
-      continue;
-    const item = group(lead.package ?? null);
-    item.leads.add(JSON.stringify(lead));
-    addSearchTerms(item.terms, lead.symbols ?? [], lead.summary);
-  }
-  // Store each distinct file or advisory body once, under a generated name.
-  const blobs = new Map<string, string>();
-  const store = (content: string) => {
-    let blob = blobs.get(content);
-    if (blob === undefined) {
-      blob = `text/${blobs.size}`;
-      blobs.set(content, blob);
-    }
-    return blob;
-  };
-  for (const record of raw ? advisoryLines(bytes) : (catalog.osv ?? [])) {
+  const inventory = await dependencyInventory(repository, scope);
+  const groups = new Map<string, LeadGroup>();
+  for (const record of advisoryLines(bytes)) {
     if (record.withdrawn) continue;
     const byPackage = Map.groupBy(
       (record.affected ?? []).flatMap((affected) => {
-        const selected = inventory?.match(record, affected);
-        if (inventory && !selected) return [];
+        const selected = inventory.match(record, affected);
+        if (!selected) return [];
         return [{ ...affected, selected }];
       }),
       ({ entry: { package: pkg } }) => pkg && `${pkg.ecosystem}:${pkg.name}`,
     );
     for (const [name, affected] of byPackage) {
       if (!name) continue;
-      const item = group(name);
+      const key = packageKey(name);
+      let item = groups.get(key);
+      if (!item) {
+        item = {
+          package: key,
+          via: inventory.via.get(key),
+          leads: new Set(),
+          terms: new Set(),
+        };
+        groups.set(key, item);
+      }
       const symbols = [...new Set(affected.flatMap((entry) => entry.symbols))];
       addSearchTerms(item.terms, symbols, record.summary, record.details);
       item.leads.add(
@@ -230,7 +293,7 @@ export async function readScanLeads(
           summary: record.summary,
           symbols,
           // Positions correspond to the affected entries in the detail file.
-          selected: inventory && affected.map((item) => item.selected),
+          selected: affected.map((item) => item.selected),
           detail: store(
             JSON.stringify({
               affected: affected.map((item) => item.entry),
@@ -242,52 +305,67 @@ export async function readScanLeads(
       );
     }
   }
-  // Keep other copies for comparison only when the inventory names a supplied release.
-  const selectedSources = new Set<string>();
-  if (inventory) {
-    for (const source of catalog.sources ?? []) {
-      const name = packageKey(source.package);
-      if (inventory.releases.get(name)?.has(source.version))
-        selectedSources.add(name);
+  // Prioritize direct dependencies and framework callees.
+  const rank = ({ via }: LeadGroup) =>
+    !via ? 3 : via.manifest.includes("/") ? 2 : 1;
+  return {
+    groups: [...groups.values()].sort((a, b) => rank(a) - rank(b)),
+    dependencies: inventory.summary,
+  };
+}
+
+export async function readScanLeads(
+  input: { sarif: string } | { database: string },
+  repository: string,
+  scope: DependencyScope = { paths: [], excludePaths: [] },
+) {
+  const path =
+    "sarif" in input
+      ? resolveInputPath(input.sarif, process.cwd())
+      : input.database;
+  const bytes = await readRegularInputFileBytes(path, repository);
+  // Store each distinct file or advisory body once, under a generated name.
+  const blobs = new Map<string, string>();
+  const store = (content: string) => {
+    let blob = blobs.get(content);
+    if (blob === undefined) {
+      blob = `text/${blobs.size}`;
+      blobs.set(content, blob);
     }
-  }
-  for (const source of catalog.sources ?? []) {
-    const { package: name, version, path, content } = source;
-    if (inventory && !selectedSources.has(packageKey(name))) continue;
-    const blob = store(content);
-    const sources = group(name).sources;
-    let paths = sources.get(version);
-    if (paths === undefined) sources.set(version, (paths = new Map()));
-    if (paths.has(path) && paths.get(path) !== blob) {
-      throw new ConfigurationError(
-        `Conflicting source for ${name} ${version} ${path} in lead catalog.`,
-      );
-    }
-    paths.set(path, blob);
-  }
+    return blob;
+  };
   const summary: LeadCatalogSummary = {
-    sha256,
+    sha256: createHash("sha256").update(bytes).digest("hex"),
     packages: 0,
     leads: 0,
     sources: 0,
   };
-  if (inventory) summary.dependencies = inventory.summary;
-  for (const [name, { leads, sources }] of groups) {
-    if (name !== null) summary.packages++;
-    summary.leads += leads.size;
-    for (const files of sources.values()) summary.sources += files.size;
+  let groups: LeadGroup[];
+  if ("sarif" in input) {
+    try {
+      const json = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      groups = sarifGroups(JSON.parse(json), store);
+    } catch (cause) {
+      throw new ConfigurationError(
+        `Invalid SARIF 2.1.0 leads file: ${errorMessage(cause)}`,
+        { cause },
+      );
+    }
+  } else {
+    const database = await dependencyGroups(bytes, repository, scope, store);
+    groups = database.groups;
+    summary.dependencies = database.dependencies;
+    summary.packages = groups.length;
   }
-  // Surface direct dependencies and their framework callees without hiding
-  // packages for which the lockfile supplies no importer.
-  const rank = ([name, { via }]: [string | null, PackageIndex]) =>
-    name === null ? 0 : !via ? 3 : via.manifest.includes("/") ? 2 : 1;
-  const rows = [...groups];
-  if (inventory) rows.sort((a, b) => rank(a) - rank(b));
+  for (const group of groups) {
+    summary.leads += group.leads.size;
+    summary.sources += group.sources ?? 0;
+  }
   return {
-    path,
+    leadsFile: "sarif" in input ? path : undefined,
     summary,
     stage: (directory: string, signal: AbortSignal) =>
-      stageIndex(directory, signal, rows, blobs),
+      stageIndex(directory, signal, groups, blobs),
   };
 }
 
@@ -295,7 +373,7 @@ export async function readScanLeads(
 async function stageIndex(
   directory: string,
   signal: AbortSignal,
-  rows: [string | null, PackageIndex][],
+  groups: LeadGroup[],
   blobs: Map<string, string>,
 ) {
   signal.throwIfAborted();
@@ -314,25 +392,16 @@ async function stageIndex(
   if (blobs.size) await mkdir(join(directory, "text"), { mode: 0o700 });
   for (const [contents, blob] of blobs) await write(blob, contents);
   const index: string[] = [];
-  for (const [name, { via, leads, terms, sources }] of rows) {
-    const i = index.length;
-    const versions: { version: string; manifest: string }[] = [];
-    for (const [version, files] of sources) {
-      const manifest = `sources-${i}-${versions.length}.jsonl`;
-      await listing(
-        manifest,
-        Array.from(files, ([path, blob]) => JSON.stringify({ path, blob })),
-      );
-      versions.push({ version, manifest });
-    }
+  for (const [i, group] of groups.entries()) {
     index.push(
       JSON.stringify({
-        package: name,
-        via,
-        leads: await listing(`leads-${i}.jsonl`, [...leads]),
-        terms: await listing(`terms-${i}.txt`, [...terms].sort()),
-        changes: await listing(`changes-${i}.jsonl`, changedFiles(sources)),
-        sources: versions,
+        package: group.package,
+        via: group.via,
+        run: group.run,
+        leads: await listing(`leads-${i}.jsonl`, [...group.leads]),
+        terms: await listing(`terms-${i}.txt`, [...group.terms].sort()),
+        artifacts: await listing(`artifacts-${i}.jsonl`, group.artifacts ?? []),
+        threadFlowLocations: group.threadFlowLocations,
       }),
     );
   }

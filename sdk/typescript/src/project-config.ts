@@ -228,7 +228,7 @@ export function projectConfigStarter(
     "#     paths: [src] # Relative to each selected repository.",
     "#   exclude_paths: [examples] # Relative to each selected repository.",
     "#   knowledge_base: [] # Paths relative to this file.",
-    "#   leads_file: catalog.json # Only used in leads mode. Relative to this file.",
+    "#   leads_file: results.sarif # SARIF 2.1.0, relative to this file. Leads mode only.",
     "#   instructions_file: instructions.md",
     "#   validation_file: validation.md # Standard mode only.",
     "#   max_time_minutes: 15 # Advisory in Standard and Leads. Enforced in Deep discovery.",

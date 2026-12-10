@@ -107,7 +107,7 @@ export const ScanSettingsSchema = DeepScanSettingsSchema.extend({
   leadsFile: inputPath
     .optional()
     .describe(
-      "Local lead catalog (JSON) or OSV database (JSONL). Leads mode only. Defaults to advisories.jsonl in the state directory when present.",
+      "Local SARIF 2.1.0 report for Leads mode. Omit to match dependencies against the local advisory cache when available.",
     ),
   maxTimeMinutes: z
     .number()

@@ -240,20 +240,25 @@ test.each(["yaml", "json"])(
   },
 );
 
-test("Leads preflights the selected catalog and ignores it in other modes", async () => {
+test("Leads preflights the selected SARIF report and ignores it in other modes", async () => {
   const input = await fixture(
-    "scan:\n  mode: leads\n  leads_file: catalog.json\n",
+    "scan:\n  mode: leads\n  leads_file: results.sarif\n",
   );
-  const projectFile = join(input.configDirectory, "catalog.json");
-  const callerFile = join(input.repository, "catalog.json");
+  const projectFile = join(input.configDirectory, "results.sarif");
+  const callerFile = join(input.repository, "results.sarif");
   await writeFile(
     projectFile,
     JSON.stringify({
-      version: 1,
-      leads: [{ id: "upload", origin: "review", summary: "Check ownership." }],
+      version: "2.1.0",
+      runs: [
+        {
+          tool: { driver: { name: "Example" } },
+          results: [{ message: { text: "Check ownership." } }],
+        },
+      ],
     }),
   );
-  await writeFile(callerFile, JSON.stringify({ version: 1 }));
+  await writeFile(callerFile, JSON.stringify({ version: "2.1.0", runs: [] }));
   const configured = await dryRun(input);
   expect(configured).toMatchObject({
     mode: "leads",
@@ -261,7 +266,7 @@ test("Leads preflights the selected catalog and ignores it in other modes", asyn
     leadCatalog: { leads: 1 },
   });
   expect(JSON.stringify(configured)).not.toContain("Check ownership.");
-  const selected = await dryRun(input, ["--leads-file", "catalog.json"]);
+  const selected = await dryRun(input, ["--leads-file", "results.sarif"]);
   expect(selected).toMatchObject({
     leadsFile: callerFile,
     leadCatalog: { leads: 0 },

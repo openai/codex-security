@@ -3,30 +3,35 @@
 Two applications pin the same fictional npm dependency. Its page renderer can
 share a pending read between requests. Only one application lets requests from
 different accounts use that renderer together.
-See the [results for this pair](RESULTS.md#can-the-scanner-distinguish-an-exposed-caller-from-a-protected-one)
-or [compare the two modes across five real repositories](RESULTS.md#five-repository-benchmark).
+Use the same SARIF report to compare [Leads](../../sdk/typescript/docs/lead-scans.md)
+and Standard on both callers. The [historical results](RESULTS.md) cover
+earlier experiments that predate SARIF imports.
 
 ## Check the pair offline
 
-From the repository root, use Bash and Node.js 22.13 or newer. Keep the
-temporary directory (`TMPDIR`) outside any Git worktree.
+From the repository root, use Bash and a [supported Node.js version](../../README.md#quick-start).
+Keep the temporary directory (`TMPDIR`) outside any Git worktree.
 
-```sh
+```bash
 root=$(node evals/lead-scan/prepare.mjs)
 ```
 
 The script tests overlapping requests in memory, then checks a later request and
 an invalid session. A failed assertion stops the script. On success, `$root` is
-a fresh temporary directory with two scan targets, `A` and `B`. Their common
-`catalog.json` sits outside both targets. It contains a synthetic OSV advisory
-and the exact dependency code used by the test. Keep the dependency uninstalled.
+a fresh temporary directory with two scan targets, `A` and `B`. They differ
+only in how they group requests. Keep the dependency uninstalled.
+
+The script writes a self-contained SARIF 2.1.0 report and two controls outside
+both targets. In `report.sarif`, the synthetic rule and result describe
+`createView()` in `@example/page-views@2.3.1`. The result points to
+`package-lock.json`. Its `relatedLocations` entry references artifact 0,
+whose `contents.text` holds the same implementation used by the test.
 
 With the [CLI and bundled plugin](../../sdk/typescript/TESTING.md#run-the-cli-from-your-checkout)
-built, check that both lockfiles select the advisory and its source. This step
-uses no model.
+built, check all three reports without calling a model.
 
-```sh
-scan() (
+```bash
+scan_pages() (
   unset CODEX_SECURITY_PROJECT_CONFIG
   target=$1
   trial=$2
@@ -37,14 +42,28 @@ scan() (
 )
 
 for target in A B; do
-  scan "$target" check --mode leads --leads-file "$root/catalog.json" --dry-run --json
+  for input in report result-only no-results; do
+    scan_pages "$target" "check-$input" --mode leads \
+      --leads-file "$root/$input.sarif" --dry-run --json
+  done
 done
 ```
 
-Both results should show one lead and one source in `leadCatalog`, with one
-resolved version and zero unresolved or unparsed entries under `dependencies`.
+Check `leadCatalog` for each file. Both targets should show the same counts
+and the same `sha256` for a given file.
 
-## Compare eight model runs
+| File                | Evidence in the report                    | `leads` | `sources` |
+| ------------------- | ----------------------------------------- | ------: | --------: |
+| `report.sarif`      | One result referencing inline source      |       1 |         1 |
+| `result-only.sarif` | Same result and locations, no source text |       1 |         0 |
+| `no-results.sarif`  | Same rule and inline source, no results   |       0 |         0 |
+
+For SARIF imports, `packages` is zero and `dependencies` is absent. Leads
+imports the result directly. Verify the package version against the lockfile
+during review. Without a result, the source stays unused and Leads uses
+Standard discovery.
+
+## Compare ten model runs
 
 This optional step sends synthetic inputs to your configured model and consumes
 usage. In the same shell, set `MODEL`, `EFFORT`, `MINUTES` and `USD`. Choose
@@ -55,48 +74,28 @@ advisory and spending can exceed the estimated budget.
 ```bash
 budget=(--model "${MODEL:?}" --effort "${EFFORT:?}" --max-time "${MINUTES:?}" --max-cost "${USD:?}" --show-cost)
 for target in A B; do
-  scan "$target" standard "${budget[@]}" --mode standard
-  scan "$target" standard-context "${budget[@]}" --mode standard --knowledge-base "$root/catalog.json"
-  scan "$target" leads "${budget[@]}" --mode leads
-  scan "$target" leads-context "${budget[@]}" --mode leads --leads-file "$root/catalog.json"
-done
-```
-
-Each mode runs once with only the application and its pin, then again with
-the same advisory and dependency source. Standard reads the catalog as
-knowledge-base text. Leads selects the evidence by matching the lockfile.
-A fresh state directory separates run history. The default local sandbox
-may allow reads outside the target. For a blind evaluation, make the
-answer key, sibling target and other outputs inaccessible to each
-scanner. To repeat the comparison, generate a fresh pair and vary the
-order. Record the model, settings, CLI and plugin versions, and estimated
-cost of each run.
-
-## Isolate the two inputs
-
-To check whether the advisory or the implementation helps on its own,
-split the same synthetic catalog with `jq`. First inspect both inputs offline.
-
-```sh
-jq '{version, matchDependencies, sources}' "${root:?}/catalog.json" >"$root/sources.json"
-for target in A B; do
-  mkdir -m 700 "$root/state-$target-advisory"
-  jq -c '.osv[]' "$root/catalog.json" >"$root/state-$target-advisory/advisories.jsonl"
-done
-
-isolate() {
-  for target in A B; do
-    scan "$target" advisory --mode leads "$@"
-    scan "$target" source --mode leads --leads-file "$root/sources.json" "$@"
+  scan_pages "$target" standard "${budget[@]}" --mode standard
+  scan_pages "$target" standard-report "${budget[@]}" --mode standard \
+    --knowledge-base "$root/report.sarif"
+  for input in report result-only no-results; do
+    scan_pages "$target" "leads-$input" "${budget[@]}" --mode leads \
+      --leads-file "$root/$input.sarif"
   done
-}
-isolate --dry-run --json
+done
 ```
 
-The first command for each target automatically reads `advisories.jsonl` from
-its state directory. Expect one lead and zero sources. For the second, expect
-zero leads and one source. To run four more model scans with the same budgets,
-use `isolate "${budget[@]:?Set budget first}"` in the same Bash shell.
+- Compare both modes on `report.sarif` to hold the evidence fixed. Standard
+  can search the report as reference text. Leads indexes the result and code.
+- Compare Leads on `report.sarif` and `result-only.sarif` to see whether
+  access to the implementation changes the finding.
+- Compare Standard alone with Leads on `no-results.sarif` to see how two
+  runs of Standard discovery can vary.
+
+The default local sandbox may allow reads outside the target. For a blind
+evaluation, make the answer key, sibling target, other inputs and outputs
+inaccessible to each scanner. To repeat the comparison, generate a fresh
+pair and vary the order. Record the model, settings, CLI and plugin versions,
+report digest and estimated cost of each run.
 
 ## Grade the sealed findings by hand
 

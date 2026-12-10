@@ -2327,7 +2327,7 @@ test("component scans reject lead inputs before automatic planning", async () =>
   const plan = mock(rejecting("Unexpected planning call"));
   for (const scanOptions of [
     { mode: "leads" } as const,
-    { leadsFile: "catalog.json" },
+    { leadsFile: "results.sarif" },
   ]) {
     await expect(
       runComponentScans({

@@ -459,12 +459,15 @@ export function renderScanHistory(
         `  ${strong("KNOWLEDGE BASE")}  ${knowledgeBase.map((path) => dim(clean(path))).join(", ")}`,
       );
     }
-    if (typeof recipe?.["leadsFile"] === "string") {
+    if (typeof recipe?.["leadsSha256"] === "string") {
+      const source =
+        typeof recipe["leadsFile"] === "string"
+          ? clean(recipe["leadsFile"])
+          : "Local advisory cache";
       lines.push(
-        `  ${strong("LEAD CATALOG")}  ${dim(clean(recipe["leadsFile"]))}`,
+        `  ${strong("LEADS")}  ${dim(source)}`,
+        `    sha256:${clean(recipe["leadsSha256"])}`,
       );
-      if (typeof recipe["leadsSha256"] === "string")
-        lines.push(`    sha256:${clean(recipe["leadsSha256"])}`);
     }
     const inputs = recipe?.["scanInputs"] as JsonObject | undefined;
     if (inputs) {

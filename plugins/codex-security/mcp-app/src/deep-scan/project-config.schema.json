@@ -22,7 +22,7 @@
           "enum": ["standard", "deep", "leads"]
         },
         "leads_file": {
-          "description": "Local lead catalog (JSON) or OSV database (JSONL). Leads mode only. Defaults to advisories.jsonl in the state directory when present.",
+          "description": "Local SARIF 2.1.0 report for Leads mode. Omit to match dependencies against the local advisory cache when available.",
           "type": "string",
           "minLength": 1
         },
