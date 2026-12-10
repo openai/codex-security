@@ -787,8 +787,10 @@ async function runCampaign(
           if (options.signal?.aborted && options.recoverScan !== undefined)
             options.signal.throwIfAborted();
           if (error instanceof ScanCostLimitExceededError) {
-            cost = error.cost;
-            reservation?.record(cost);
+            // The last measurement may cover every session but price less usage
+            // than the estimate that stopped the scan.
+            reservation?.record(error.cost);
+            cost = error.costComplete ? error.cost : null;
             exhaustedBudget = true;
           }
           requiresRecovery = error instanceof OutputDirectoryNotEmptyError;
