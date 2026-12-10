@@ -1757,7 +1757,7 @@ def scan_covers_path(
     excluded = coverage.get("excludePaths")
     if not isinstance(excluded, list):
         return False
-    if any(isinstance(scope, str) and _path_matches(path, scope) for scope in excluded):
+    if any(isinstance(scope, str) and _path_within(path, scope) for scope in excluded):
         return False
     exclusions = coverage.get("explicitExclusions")
     if not isinstance(exclusions, list):
