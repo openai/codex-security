@@ -104,17 +104,13 @@ test("two processes replacing the same claim revision leave one winner and prese
 test("earlier investigation files keep their original source notes intact", async () => {
   await using directory = await scopedTemporaryDirectory("prior-state-");
   const file = join(directory.path, "attempt.sqlite");
-  const store = new DependencyAttemptStore(file);
-  store.set("source-note", "sample", {
-    investigator_assertion: {
-      question: "Which parser?",
-      scope: "api",
-      claim: "decode",
-    },
-  });
-  store.close();
   const db = new Database(file);
-  db.exec("PRAGMA user_version = 1");
+  db.exec(`
+    PRAGMA application_id = 0x43534941;
+    PRAGMA user_version = 1;
+    CREATE TABLE records (kind TEXT, id TEXT, value TEXT, PRIMARY KEY (kind, id));
+    INSERT INTO records VALUES ('source-note', 'sample', '{"investigator_assertion":{"claim":"decode"}}');
+  `);
   db.close();
   const before = await readFile(file);
   for (const create of [false, true]) {
