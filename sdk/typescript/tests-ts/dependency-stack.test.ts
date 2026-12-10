@@ -409,6 +409,7 @@ for (const mode of [
       }),
     );
     const destination = join(dir.path, "report.json");
+    const progress = join(dir.path, "events.jsonl");
     const advisory = {
       id: cve,
       details: condition,
@@ -477,6 +478,10 @@ for (const mode of [
             await readFile(session.reportFile, "utf8"),
           );
           const [issue] = report.vulnerabilities;
+          if (mode === "hypothesis")
+            expect(
+              await child("query-graph", { search: "decode" }),
+            ).toMatchObject({ matches_found: expect.any(Number) });
           expect(issue.findings).toHaveLength(2);
           expect(issue.findings[0].conclusionClaim.revision).toBe(reviews + 1);
           expect(issue.findings[1].conclusionClaim.revision).toBe(1);
@@ -489,7 +494,8 @@ for (const mode of [
           const decisions = session.assessmentIds.map(
             (assessmentId: string, i: number) => ({
               assessmentId: mode === "duplicate" ? "sample-0" : assessmentId,
-              reason: "Reviewed the cited source and captured frames.",
+              reason:
+                "Checked " + assessmentId + " against the original frame.",
               followUp:
                 !i && challenge ? "Check the decoder guard again." : null,
             }),
@@ -602,6 +608,8 @@ for (const mode of [
       configPath,
       "--report-file",
       destination,
+      "--progress-events",
+      progress,
       "--json",
     ];
     if (mode === "combined")
@@ -642,6 +650,17 @@ for (const mode of [
         issue.analyses.map((a: { analyzer: string }) => a.analyzer),
       ).toEqual(mode === "combined" ? ["repository", "stacks"] : ["stacks"]);
       expect(issue.analyses.at(-1).audit.reviews).toHaveLength(2);
+      const reviewed = (await readFile(progress, "utf8"))
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line))
+        .filter(
+          (event) => event.type === "reviewed" && event.analyzer === "stacks",
+        );
+      expect(reviewed.map((event) => event.reason)).toEqual([
+        "Checked sample-0 against the original frame.",
+        "Checked sample-1 against the original frame.",
+      ]);
       if (mode === "hypothesis") expect(lookup).not.toHaveBeenCalled();
       else expect(lookup).toHaveBeenCalled();
     }
