@@ -1638,6 +1638,7 @@ interface CliDependencies {
     repository: string,
     options?: {
       trim?: boolean;
+      encoding?: BufferEncoding;
       environment?: NodeJS.ProcessEnv;
       input?: string;
     },
@@ -1678,6 +1679,7 @@ export const runRepositoryCommand: CliDependencies["runRepositoryCommand"] =
     }
     const result = execFile(executable.executable, [...args], {
       cwd: repository,
+      encoding: options?.encoding ?? "utf8",
       env: { ...executable.environment, ...options?.environment },
       windowsHide: true,
       maxBuffer: Infinity,
@@ -10206,6 +10208,10 @@ function patchPullRequestBodyKey(branch: string): string {
   return `branch.${branch}.codexSecurityPatchPullRequestBody`;
 }
 
+function patchPushUrlDigestKey(branch: string): string {
+  return `branch.${branch}.codexSecurityPatchPushUrlDigest`;
+}
+
 function directPatchIdentifier(
   positionals: readonly string[],
   imports: readonly ImportedIssue[],
@@ -10235,10 +10241,51 @@ async function publishPatchBranch(
 ): Promise<{ branch: string; url: string }> {
   const run = (command: "git" | "gh" | "glab", args: readonly string[]) =>
     dependencies.runRepositoryCommand(command, args, repository);
+  const pushUrl = async () => {
+    const output = await dependencies.runRepositoryCommand(
+      "git",
+      ["remote", "get-url", "--push", "--all", "origin"],
+      repository,
+      // Retain every byte for binding: UTF-8 decoding can merge distinct URLs.
+      { trim: false, encoding: "latin1" },
+    );
+    // Git appends LF; a preceding CR or space belongs to the destination.
+    const urls = output.replace(/\n$/u, "").split("\n");
+    if (urls.length !== 1 || !urls[0]) {
+      throw new CodexSecurityError(
+        "Patch publication requires exactly one origin push URL.",
+      );
+    }
+    return urls[0];
+  };
   try {
-    const remote = await run("git", ["remote", "get-url", "--push", "origin"]);
+    const remote = await pushUrl();
+    const remoteDigest = createHash("sha256")
+      .update(remote, "latin1")
+      .digest("hex");
+    const savedRemoteDigest = await run("git", [
+      "config",
+      "--local",
+      "--get",
+      "--default",
+      "",
+      patchPushUrlDigestKey(branch),
+    ]);
+    const changedDestination = () =>
+      new CodexSecurityError(
+        "The origin push URL has changed since publication was prepared. Review it before publishing.",
+      );
+    if (savedRemoteDigest && savedRemoteDigest !== remoteDigest)
+      throw changedDestination();
+    if (!savedRemoteDigest)
+      await run("git", [
+        "config",
+        "--local",
+        patchPushUrlDigestKey(branch),
+        remoteDigest,
+      ]);
     const publisher = resolvePatchReviewPublisher(
-      remote,
+      Buffer.from(remote, "latin1").toString("utf8"),
       dependencies.environment,
       run,
     );
@@ -10248,6 +10295,9 @@ async function publishPatchBranch(
       body,
       publisher,
       pushBranch: async (branch) => {
+        if ((await pushUrl()) !== remote) throw changedDestination();
+        // Keep Git's named-remote semantics: passing the expanded URL back to
+        // Git can apply insteadOf/pushInsteadOf rewrites a second time.
         await run("git", ["push", "origin", `${commit}:refs/heads/${branch}`]);
         // A SHA refspec cannot set upstream implicitly.
         await run("git", [

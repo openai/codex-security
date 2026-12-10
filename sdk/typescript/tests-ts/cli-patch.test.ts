@@ -1130,6 +1130,272 @@ describe("scan and patch workflow", () => {
   });
 
   describe("saved-finding Git publication", () => {
+    test.each(["pushurl", "url"])(
+      "rejects multiple origin %s destinations on creation and resume before publication",
+      async (setting) => {
+        const checkout = await publicationFixtures(initialPatchFiles);
+        const { git, remote } = checkout;
+        const secondary = join(await temporaryDirectory(), "secondary.git");
+        git("init", "-q", "--bare", secondary);
+        if (setting === "pushurl")
+          git("config", "--add", "remote.origin.pushurl", remote);
+        git("config", "--add", `remote.origin.${setting}`, secondary);
+        const publication = mock(async () => "");
+        const fixtures: Parameters<typeof dependencies>[0] = {
+          ...checkout,
+          onRepositoryCommand: async (cmd, args, cwd, options) => {
+            if (cmd !== "git" || args[0] === "push") return publication();
+            return runGitRepositoryCommand(cmd, args, cwd, options);
+          },
+        };
+        const created = await runWorkflow(
+          [...savedPatch, "--create-pr"],
+          fixtures,
+        );
+        expect(created.exitCode).toBe(2);
+        expect(created.stderr).toContain("exactly one origin push URL");
+        expect(created.stderr).toContain(`patch --resume-pr ${branch}`);
+        const resumed = await runWorkflow(resume, fixtures);
+        expect(resumed.exitCode).toBe(2);
+        expect(resumed.stderr).toContain("exactly one origin push URL");
+        expect(publication).not.toHaveBeenCalled();
+        for (const destination of [remote, secondary])
+          expect(repositoryGit(destination)("for-each-ref")).toBe("");
+      },
+    );
+
+    test.each([
+      ["lookup", "replace"],
+      ["lookup", "fan-out"],
+      ["resume", "replace"],
+      ["lookup", "trailing CR"],
+      ["resume", "trailing CR"],
+    ])(
+      "refuses a destination changed during %s by %s before transfer",
+      async (when, change) => {
+        const checkout = await publicationFixtures(initialPatchFiles);
+        const { git, remote } = checkout;
+        // Windows paths cannot contain CR; Git still accepts it in remote metadata.
+        const secondary =
+          change === "trailing CR"
+            ? remote + "\r"
+            : join(await temporaryDirectory(), "secondary.git");
+        const validPath =
+          change !== "trailing CR" || process.platform !== "win32";
+        if (validPath) git("init", "-q", "--bare", secondary);
+        const changeRemote = () => {
+          if (change === "fan-out")
+            git("config", "--add", "remote.origin.pushurl", remote);
+          git("config", "--add", "remote.origin.pushurl", secondary);
+        };
+        const model = mock(checkout.onCodex);
+        const pushes = mock(() => {});
+        const reviews = mock(async () => "");
+        let lookupFails = when === "resume";
+        const fixtures: Parameters<typeof dependencies>[0] = {
+          ...checkout,
+          onCodex: model,
+          onRepositoryCommand: async (cmd, args, cwd, options) => {
+            if (cmd === "git") {
+              if (args[0] === "push") pushes();
+              // Keep real transport so a missed check can transfer objects.
+              return runGitRepositoryCommand(cmd, args, cwd, options);
+            }
+            await reviews();
+            if (lookupFails) throw new Error("Synthetic lookup failure");
+            if (args[1] === "list" && when === "lookup") changeRemote();
+            return args[1] === "create"
+              ? "https://reviews.example.test/review/42"
+              : "";
+          },
+        };
+        const first = await runWorkflow(
+          [...savedPatch, "--create-pr"],
+          fixtures,
+        );
+        expect(first.exitCode).toBe(2);
+        const destinationKey = `branch.${branch}.codexSecurityPatchPushUrlDigest`;
+        expect(git("config", destinationKey)).toBe(hash("sha256", remote));
+        let rejected = first;
+        if (when === "resume") {
+          changeRemote();
+          lookupFails = false;
+          rejected = await runWorkflow(resume, fixtures);
+          expect(rejected.exitCode).toBe(2);
+        }
+        expect(rejected.stderr).toContain(
+          change === "fan-out"
+            ? "exactly one origin push URL"
+            : "push URL has changed",
+        );
+        expect(git("config", destinationKey)).toBe(hash("sha256", remote));
+        expect(reviews).toHaveBeenCalledTimes(1);
+        expect(pushes).not.toHaveBeenCalled();
+        expect(model).toHaveBeenCalledTimes(1);
+        expect(repositoryGit(remote)("for-each-ref")).toBe("");
+        if (validPath)
+          expect(repositoryGit(secondary)("for-each-ref")).toBe("");
+      },
+    );
+
+    test.skipIf(process.platform === "win32")(
+      "preserves a single destination ending in CR rather than trimming it",
+      async () => {
+        const checkout = await publicationFixtures(initialPatchFiles);
+        const { git, remote } = checkout;
+        const destination = remote + "\r";
+        git("init", "-q", "--bare", destination);
+        git("remote", "set-url", "--push", "origin", destination);
+        const url = "https://reviews.example.test/review/42";
+        const outcome = await runWorkflow([...savedPatch, "--create-pr"], {
+          ...checkout,
+          onRepositoryCommand: (cmd, args, cwd, options) => {
+            if (cmd !== "git") return args[1] === "create" ? url : "";
+            return runGitRepositoryCommand(cmd, args, cwd, options);
+          },
+        });
+        expect(outcome.exitCode, outcome.stderr).toBe(0);
+        expect(
+          git("config", `branch.${branch}.codexSecurityPatchPushUrlDigest`),
+        ).toBe(hash("sha256", destination));
+        expect(repositoryGit(destination)("rev-parse", branch)).toBe(
+          git("rev-parse", "HEAD"),
+        );
+        expect(repositoryGit(remote)("for-each-ref")).toBe("");
+      },
+    );
+
+    test.each(["lookup", "resume"])(
+      "distinguishes remote bytes merged by UTF-8 decoding during %s",
+      async (when) => {
+        const checkout = await publicationFixtures(initialPatchFiles);
+        const { git, remote, currentDirectory: repository } = checkout;
+        const destination = remote + "-\ufffd";
+        git("remote", "set-url", "--push", "origin", destination);
+        const config = join(repository, ".git", "config");
+        const changeRemote = async () => {
+          const contents = await readFile(config);
+          const offset = contents.indexOf(Buffer.from("\ufffd"));
+          expect(offset).toBeGreaterThanOrEqual(0);
+          await writeFile(
+            config,
+            Buffer.concat([
+              contents.subarray(0, offset),
+              Buffer.from([0xff]),
+              contents.subarray(offset + Buffer.byteLength("\ufffd")),
+            ]),
+          );
+        };
+        let lookupFails = when === "resume";
+        const pushes = mock(() => {});
+        const fixtures: Parameters<typeof dependencies>[0] = {
+          ...checkout,
+          onRepositoryCommand: async (cmd, args, cwd, options) => {
+            if (cmd === "git") {
+              if (args[0] === "push") pushes();
+              return runGitRepositoryCommand(cmd, args, cwd, options);
+            }
+            if (lookupFails) throw new Error("Synthetic lookup failure");
+            if (when === "lookup" && args[1] === "list") await changeRemote();
+            return "";
+          },
+        };
+        const first = await runWorkflow(
+          [...savedPatch, "--create-pr"],
+          fixtures,
+        );
+        expect(first.exitCode).toBe(2);
+        expect(
+          git("config", `branch.${branch}.codexSecurityPatchPushUrlDigest`),
+        ).toBe(hash("sha256", destination));
+        let rejected = first;
+        if (when === "resume") {
+          await changeRemote();
+          lookupFails = false;
+          rejected = await runWorkflow(resume, fixtures);
+          expect(rejected.exitCode).toBe(2);
+        }
+        // Both old and new metadata decode to the same UTF-8 string.
+        expect(
+          await runGitRepositoryCommand(
+            "git",
+            ["remote", "get-url", "--push", "origin"],
+            repository,
+          ),
+        ).toBe(destination);
+        expect(rejected.stderr).toContain("push URL has changed");
+        expect(pushes).not.toHaveBeenCalled();
+      },
+    );
+
+    test("resumes with one explicit push URL over multiple fetch URLs after changing its alias", async () => {
+      const checkout = await publicationFixtures(initialPatchFiles);
+      const { git, remote } = checkout;
+      const secondary = join(await temporaryDirectory(), "secondary.git");
+      const destination = remote + "-é";
+      git("init", "-q", "--bare", secondary);
+      git("init", "-q", "--bare", destination);
+      git("config", "--add", "remote.origin.url", secondary);
+      git("config", "remote.origin.pushurl", destination);
+      const url = "https://reviews.example.test/review/42";
+      const model = mock(checkout.onCodex);
+      let lookupFails = true;
+      const fixtures: Parameters<typeof dependencies>[0] = {
+        ...checkout,
+        onCodex: model,
+        onRepositoryCommand: (cmd, args, cwd, options) => {
+          if (cmd === "git")
+            return runGitRepositoryCommand(cmd, args, cwd, options);
+          if (lookupFails) throw new Error("Synthetic lookup failure");
+          return args[1] === "create" ? url : "";
+        },
+      };
+      const first = await runWorkflow([...savedPatch, "--create-pr"], fixtures);
+      expect(first.exitCode).toBe(2);
+      expect(first.stderr).toContain("Synthetic lookup failure");
+      git("config", "remote.origin.pushurl", "fixture:project");
+      git("config", `url.${destination}.insteadOf`, "fixture:project");
+      lookupFails = false;
+      const retried = await runWorkflow(resume, fixtures);
+      expect(retried.exitCode, retried.stderr).toBe(0);
+      expect(repositoryGit(destination)("rev-parse", branch)).toBe(
+        git("rev-parse", "HEAD"),
+      );
+      expect(repositoryGit(secondary)("for-each-ref")).toBe("");
+      expect(repositoryGit(remote)("for-each-ref")).toBe("");
+      expect(model).toHaveBeenCalledTimes(1);
+    });
+
+    test.each(["insteadOf", "pushInsteadOf"])(
+      "publishes to a single %s destination without rewriting its resolved URL again",
+      async (rewrite) => {
+        const checkout = await publicationFixtures(initialPatchFiles);
+        const { git, remote } = checkout;
+        const secondary = join(await temporaryDirectory(), "secondary.git");
+        git("init", "-q", "--bare", secondary);
+        git("remote", "set-url", "origin", "fixture:project");
+        git("config", `url.${remote}.${rewrite}`, "fixture:project");
+        git("config", `url.${secondary}.insteadOf`, remote);
+        const url = "https://github.example.test/example/repository/pull/15";
+        const outcome = await runWorkflow([...savedPatch, "--create-pr"], {
+          ...checkout,
+          onRepositoryCommand: (cmd, args, cwd, options) => {
+            if (cmd === "gh") return args[1] === "create" ? url : "";
+            return runGitRepositoryCommand(cmd, args, cwd, options);
+          },
+        });
+        expect(outcome.exitCode, outcome.stderr).toBe(0);
+        expect(repositoryGit(remote)("rev-parse", branch)).toBe(
+          git("rev-parse", "HEAD"),
+        );
+        expect(repositoryGit(secondary)("for-each-ref")).toBe("");
+        expect(JSON.parse(outcome.stdout).pullRequest).toEqual({ branch, url });
+        expect(git("rev-parse", "--abbrev-ref", "@{upstream}")).toBe(
+          `origin/${branch}`,
+        );
+      },
+    );
+
     test("publishes only verified patch files and preserves unrelated staged changes", async () => {
       const fixtures = await publicationFixtures(
         initialPatchFiles,
@@ -1497,6 +1763,12 @@ describe("scan and patch workflow", () => {
           resumedBody = ">>>>\n" + oldBody;
         } else if (failure === "missing client") {
           git("config", "--unset", savedBodyKey);
+          // Older saved branches have no destination binding.
+          git(
+            "config",
+            "--unset",
+            `branch.${branch}.codexSecurityPatchPushUrlDigest`,
+          );
           resumedBody =
             ">>>\nApplies verified security fixes from a completed scan.";
         }
