@@ -8,4 +8,7 @@ versions, and install script as the default Dev Container.
 
 From the Ona task list, select **Install dependencies**, then **Build**. These tasks also run during prebuilds.
 
-When updating the toolchain, keep the shared and Ona feature definitions and lockfiles aligned.
+When Dependabot updates `.devcontainer`, mirror any image or feature changes
+in `.ona/devcontainer.json` and run `cp .devcontainer/devcontainer-lock.json .ona/`
+from the repository root. Keep Ona's name and network settings. CI checks
+that the image, features and locks match and enforces the feature cooldown.
