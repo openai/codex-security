@@ -3504,8 +3504,17 @@ every compatible client with `--all`. For example, `mcp add --scope project
 detection and registration use `CODEX_HOME` when set. Amp supports user
 registration only.
 
-The default launcher runs `npx --yes @openai/codex-security --mcp`. To register
-an installed executable, use its name or path with `--exec` and repeat
+By default, `mcp add` stores absolute paths to the current runtime and CLI
+with the argument `--mcp`. Clients use that installation regardless of their
+working directory. Use a persistent installation for long-lived registrations.
+A temporary installation such as an `npx` cache may be removed.
+
+To update an earlier registration, run `mcp add` again with the same scope and
+client selection. Repeat this if the runtime or CLI moves. Review any custom
+settings on that server entry before replacing it. Project configurations
+with absolute paths are specific to the machine where you created them.
+
+To register a different executable, use its name or path with `--exec` and repeat
 `--arg=VALUE` for each argument. Each value is stored literally, including
 spaces, empty arguments, and leading dashes. To run an npm package, select
 `--package NAME`. The existing `--command` accepts a command line or HTTP(S)
