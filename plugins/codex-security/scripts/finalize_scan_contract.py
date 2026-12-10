@@ -2733,6 +2733,15 @@ def _validate_existing_seal(
 def _read_scan_artifacts(
     scan_dir: Path, scan: dict[str, Any]
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, bytes]]:
+    if "coverageRef" not in scan:
+        # Check the inputs used to reconstruct coverage, even for partial drafts.
+        for key in ("scope", "review", "reviewState"):
+            if key in scan:
+                _require_dict(scan, key, "manifest.scan")
+        if "mode" in scan:
+            _require_str(scan, "mode", "manifest.scan")
+        if "excludedPaths" in scan.get("review", {}):
+            _require_list(scan["review"], "excludedPaths", "manifest.scan.review")
     findings, findings_bytes = _read_scan_local_json_bytes(
         scan_dir, scan["findingsRef"], scan["findingsRef"]
     )
@@ -3192,6 +3201,7 @@ def _prepare_scan_finalization(
     if was_sealed:
         _validate_derived_finding_identities(manifest, findings)
     _validate_coverage(manifest, coverage, scan_dir)
+    validate_against_schema(coverage, schema_dir / "coverage.schema.json")
     provisional_manifest = copy.deepcopy(manifest)
     provisional_manifest["scan"]["artifacts"] = [
         {"path": "findings.json", "sha256": "0" * 64, "mediaType": "application/json"},
@@ -3207,7 +3217,6 @@ def _prepare_scan_finalization(
     validate_against_schema(provisional_manifest, schema_dir / "scan-manifest.schema.json")
     del provisional_manifest
     validate_against_schema(findings_for_validation, schema_dir / "findings.schema.json")
-    validate_against_schema(coverage, schema_dir / "coverage.schema.json")
     _require_hardening_portfolio_file(scan_dir, scan)
     requested_exclusions = (
         completion_binding.get("scope", {}).get("excludePaths", [])
