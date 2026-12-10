@@ -69,10 +69,11 @@ describe("multiscan", () => {
       const { resultsPath } = await runMultiscan(config);
       const expected = join(paths.root, "dir", "campaign", "results.jsonl");
       expect(resultsPath).toBe(expected);
-      expect(await runMultiscan(config)).toMatchObject({
-        completed: 1,
-        skipped: 1,
+      const replay = await runMultiscan({
+        ...config,
+        outputDir: `${paths.root}/alias/missing/../../campaign`,
       });
+      expect(replay).toMatchObject({ completed: 1, skipped: 1 });
       expect(run).toHaveBeenCalledTimes(1);
       await expect(access(join(paths.root, "campaign"))).rejects.toHaveProperty(
         "code",
