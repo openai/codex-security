@@ -331,18 +331,29 @@ describe("scan argument errors", () => {
     },
   );
 
-  test("prints concise flag names and accepted values for validation errors", async () => {
-    for (const [args, flag, detail] of [
-      [["--mode", "bogus"], "--mode", "standard"],
-      [["--max-cost", "0"], "--max-cost", ">0"],
-    ] as const) {
-      const { stdout, stderr } = await runInvalid(["scan", ...args]);
-      expect(stdout).toBe("");
-      expect(stderr).toContain(flag);
-      expect(stderr).toContain(detail);
-      expect(stderr).not.toContain("Details:");
-    }
-  });
+  test.each([
+    { args: ["--mode", "bogus"], detail: "standard" },
+    { args: ["--max-cost", "0"], detail: ">0" },
+    { args: ["--unknown-option"], detail: "Unknown flag" },
+    { args: ["--patch"], detail: "cannot be combined with --dry-run" },
+  ])(
+    "keeps $args errors readable with token controls",
+    async ({ args, detail }) => {
+      const command = ["scan", "--dry-run", ...args];
+      const plain = await runInvalid(command);
+      expect(plain.stdout).toBe("");
+      expect(plain.stderr).toContain(args[0]!);
+      expect(plain.stderr).toContain(detail);
+      expect(plain.stderr).not.toContain("Details:");
+      for (const flags of [
+        ["--token-count"],
+        ["--format=yaml", "--token-limit", "2"],
+        ["--format=toon", "--full-output", "--token-offset=300"],
+      ]) {
+        expect(await runInvalid([...command, ...flags])).toEqual(plain);
+      }
+    },
+  );
 
   test("uses the last output format and does not confuse import input with output", async () => {
     for (const args of [
