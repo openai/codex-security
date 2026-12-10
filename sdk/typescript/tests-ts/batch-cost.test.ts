@@ -12,10 +12,13 @@ function cost(estimatedUsd: number) {
   };
 }
 
-test("exact decimal shares remain intact through the last attempt", () => {
+test("each share fits through the last attempt without funding an extra one", () => {
   for (const [total, slots, share] of [
     [1, 5, 0.2],
     [0.21, 3, 0.07],
+    [1, 3, 1 / 3],
+    // 1 / 11 rounds up, so eleven copies exceed the decimal budget.
+    [1, 11, 0.0909090909090909],
   ] as const) {
     const pool = new BatchCostPool(total, slots);
     for (let index = 0; index < slots; index++) {
@@ -25,12 +28,6 @@ test("exact decimal shares remain intact through the last attempt", () => {
     }
     expect(pool.tryReserve()).toBeUndefined();
   }
-});
-
-test("a repeating share cannot fund another attempt", () => {
-  const pool = new BatchCostPool(1, 3);
-  for (let i = 0; i < 3; i++) expect(pool.tryReserve()).toBeDefined();
-  expect(pool.tryReserve()).toBeUndefined();
 });
 
 test("a rounding remainder after an overrun cannot fund another attempt", () => {
