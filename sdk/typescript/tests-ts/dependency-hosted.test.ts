@@ -273,7 +273,9 @@ test("hosted assessments cite their own observations even when submitted in reve
     labels: { caller: name },
     frames: [
       { name: "decode" },
-      { name, location: path, line: i + 2, sourceRevision },
+      i === 0
+        ? { name, location: "./" + path, line: 2, sourceRevision }
+        : { name, location: path + ":3", sourceRevision },
     ],
   }));
   await writeFile(
