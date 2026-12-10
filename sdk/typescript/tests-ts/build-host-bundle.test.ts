@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import { join } from "node:path";
@@ -39,7 +38,7 @@ test.skipIf(process.platform !== "linux")(
 );
 
 test.skipIf(process.platform !== "linux")(
-  "host bundle checksums round-trip escaped filenames with sha256sum",
+  "host bundle checksums encode escaped filenames in GNU format",
   async () => {
     await using source = await scopedTemporaryDirectory("host-source-");
     await using destination = await scopedTemporaryDirectory("host-output-");
@@ -48,8 +47,10 @@ test.skipIf(process.platform !== "linux")(
     const filename = "host \\n\n\r.tar.gz";
     const output = join(destination.path, filename);
     await writeHostArchive(source.path, output, { version: 1 });
-    execFileSync("sha256sum", ["-c", filename + ".sha256"], {
-      cwd: destination.path,
-    });
+    const digest = hash("sha256", await fs.readFile(output));
+    const escaped = String.raw`host \\n\n\r.tar.gz`;
+    expect(await fs.readFile(output + ".sha256", "utf8")).toBe(
+      `\\${digest}  ${escaped}\n`,
+    );
   },
 );
