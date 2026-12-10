@@ -1200,6 +1200,48 @@ function deploymentFor(
   return { records, positive };
 }
 
+test("deployment and caller access must cover this workload and selected build", async () => {
+  await using f = await fixture({
+    "package-lock.json": '{"name":"fixture-parser","version":"1.0.0"}\n',
+  });
+  const { positive } = deploymentFor(f, "example");
+  const running = positive.observations[0]!.quote;
+  const access = positive.observations[1]!.quote;
+  function verify(build: string, caller: string) {
+    const records = [
+      returnedEvidence("running", build),
+      returnedEvidence("access", caller),
+    ];
+    const observations = positive.observations.map((ref, i) => ({
+      ...ref,
+      quote: i ? caller : build,
+      sha256: records[i]!.sha256,
+    }));
+    return validateDraftFinding({
+      ...context(f.path, f.scope, records),
+      use: { ...positive, observations },
+    });
+  }
+  await verify(running, access);
+  await verify(`Deployed example at ${f.revision}.`, access);
+  await expect(verify("Healthy", "Healthy")).rejects.toThrow(
+    "running workload",
+  );
+  await expect(
+    verify(running.replace(f.revision, "0".repeat(40)), access),
+  ).rejects.toThrow("revision");
+  await expect(
+    verify(running.replace("example", "example-worker"), access),
+  ).rejects.toThrow("workload");
+  await expect(
+    verify(running.replace("1.0.0", "1.0.0-rc1"), access),
+  ).rejects.toThrow("version");
+  await expect(verify(running, running)).rejects.toThrow("separate");
+  await expect(
+    verify(running, access.replace("example", "other")),
+  ).rejects.toThrow("access");
+});
+
 test("the reviewer corrects an omitted direct access citation without repeating the investigation", async () => {
   await using f = await fixture();
   const { records, positive } = deploymentFor(f, "example");
