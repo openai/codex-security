@@ -105,7 +105,7 @@ import {
   resolveArtifactFormat,
   artifactSourceProtectionRoots,
   resolveArtifactExportOutput,
-  resolveSavedArtifactDirectory,
+  resolveSavedArtifact,
   runArtifactExport,
   writeArtifactOutput as writeCliOutput,
   writeOptionalDiagnostic,
@@ -7125,8 +7125,12 @@ export async function main(
             sourceRoot,
             currentDirectory,
           );
-          let scanDir = args.scanDir;
-          if (scanDir === undefined) {
+          let source;
+          if (args.scanDir !== undefined) {
+            source = {
+              scanDir: resolveInputPath(args.scanDir, currentDirectory),
+            };
+          } else {
             let scanId = options.scan;
             if (!scanId || scanId === "latest") {
               const scans = await latestScans(1, "complete", {
@@ -7136,7 +7140,7 @@ export async function main(
               scanId = scans?.[0]?.scanId;
             }
             if (scanId === undefined) return;
-            scanDir = await resolveSavedArtifactDirectory(
+            source = await resolveSavedArtifact(
               scanId,
               options.artifact,
               (args) =>
@@ -7156,7 +7160,7 @@ export async function main(
               : resolveCliPath(currentDirectory, destination);
           const prepared = await resolveArtifactExportOutput(
             {
-              scanDir: resolveInputPath(scanDir, currentDirectory),
+              ...source,
               artifact: options.artifact,
               format,
               output: outputPath,
@@ -10003,7 +10007,7 @@ async function readSavedFindings(
   workbench: CliDependencies["runWorkbench"],
   expectedManifestDigest?: string,
 ): Promise<readonly Finding[]> {
-  const directory = await resolveSavedArtifactDirectory(
+  const { scanDir: directory } = await resolveSavedArtifact(
     scanId,
     "findings",
     workbench,

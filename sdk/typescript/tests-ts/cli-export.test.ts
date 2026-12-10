@@ -473,6 +473,34 @@ describe("CLI", () => {
     }
   });
 
+  test("reports deferred work in exports of older saved scans", async () => {
+    const scanDir = join(PLUGIN_ROOT, "examples", "completed-scan");
+    const args = ["export", "--scan", "scan_example_001", "--output", "-"];
+    const deps = dependencies();
+    deps.exportFindings = runArtifactExport;
+    deps.runWorkbench = async () => ({
+      scan: { scanDir, savedDeferredCount: 2 },
+    });
+    const note = "Deferred review items: 2";
+    for (const format of ["json", "csv", "sarif"]) {
+      const { runCli, stdout, stderr } = createCliTest(main);
+      expect(
+        await runCli([...args, "--export-format", format], deps),
+        stderr.text(),
+      ).toBe(0);
+      if (format === "sarif") {
+        const [run] = JSON.parse(stdout.text()).runs;
+        expect(
+          run.invocations[0].toolExecutionNotifications[0].message.text,
+        ).toBe(note);
+        expect(stderr.text()).toBe("");
+      } else {
+        expect(stderr.text().trim()).toBe("codex-security: warning: " + note);
+        expect(stdout.text()).not.toContain(note);
+      }
+    }
+  });
+
   test("warns about deferred review without changing raw findings exports", async () => {
     const scan = await copyCompletedScan(await temporaryDirectory());
     const path = join(scan, "coverage.json");

@@ -46,6 +46,7 @@ export type ExportArtifactKind = "findings" | "threat-model";
 
 export interface ArtifactExportArguments {
   scanDir: string;
+  savedDeferredCount?: number;
   artifact?: ExportArtifactKind;
   format: ExportFormat;
   output: string;
@@ -281,6 +282,9 @@ export async function runArtifactExport(
       ...(artifact === "findings" ? [] : ["--export-artifact", artifact]),
       "--export-format",
       arguments_.format,
+      ...(arguments_.savedDeferredCount
+        ? ["--saved-deferred-count", String(arguments_.savedDeferredCount)]
+        : []),
       ...(arguments_.avitTemplate === undefined
         ? []
         : ["--avit-template", arguments_.avitTemplate]),
@@ -402,11 +406,11 @@ export async function resolveArtifactExportOutput(
 }
 
 /** Resolve saved artifacts after the workbench validates their recorded identity. */
-export async function resolveSavedArtifactDirectory(
+export async function resolveSavedArtifact(
   scanId: string,
   artifact: ExportArtifactKind,
   workbench: (args: readonly string[]) => Promise<JsonObject>,
-): Promise<string> {
+): Promise<{ scanDir: string; savedDeferredCount?: number }> {
   // Reuse the workbench's recorded digest and scan binding checks without
   // requiring a writable saved-scan directory for stdout or external exports.
   const context = await workbench(
@@ -421,7 +425,11 @@ export async function resolveSavedArtifactDirectory(
     throw new CodexSecurityError(
       `Artifacts for scan ${scanId} are unavailable.`,
     );
-  return resolve(expandHome(scan["scanDir"]));
+  const savedDeferredCount = scan["savedDeferredCount"];
+  return {
+    scanDir: resolve(expandHome(scan["scanDir"])),
+    ...(typeof savedDeferredCount === "number" ? { savedDeferredCount } : {}),
+  };
 }
 
 /** Export saved artifacts without authenticating or starting Codex. */
@@ -442,9 +450,9 @@ export async function exportArtifact(
     ...exportEnvironment(),
     CODEX_SECURITY_STATE_DIR: codexSecurityStateDirectory(),
   };
-  let directory: string;
+  let source;
   if (options.source.directory !== undefined) {
-    directory = resolveInputPath(options.source.directory);
+    source = { scanDir: resolveInputPath(options.source.directory) };
   } else {
     const python = await resolvePluginPython({
       configuredPath: options.pythonPath,
@@ -453,7 +461,7 @@ export async function exportArtifact(
       signal: options.signal,
     });
     const pluginRoot = await bundledPluginRoot();
-    directory = await resolveSavedArtifactDirectory(
+    source = await resolveSavedArtifact(
       options.source.scanId,
       artifact,
       (args) =>
@@ -471,7 +479,7 @@ export async function exportArtifact(
   }
   const arguments_ = await resolveArtifactExportOutput(
     {
-      scanDir: directory,
+      ...source,
       artifact,
       format,
       output:

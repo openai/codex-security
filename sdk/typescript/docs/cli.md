@@ -2891,6 +2891,8 @@ scan.
 When a scan records deferred review items, JSON, CSV, and ServiceNow AVIT
 exports print the count to stderr. The exported data stays unchanged.
 SARIF includes deferred review warnings in the report.
+For older results, select the saved scan by ID so the exporter can use the
+review stored in local history. A copied results directory may lack the count.
 
 JSON preserves the saved findings. CSV marks them open, omits local triage state,
 and retains distinct occurrence IDs. It escapes spreadsheet-formula prefixes and
