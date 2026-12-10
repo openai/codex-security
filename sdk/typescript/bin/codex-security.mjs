@@ -1,25 +1,21 @@
 #!/usr/bin/env node
 async function launch() {
-  const [{ realpathSync }, { dirname, join }, { pathToFileURL }] =
-    await Promise.all([
-      import("node:fs"),
-      import("node:path"),
-      import("node:url"),
-    ]);
+  const { realpathSync } = await import("node:fs");
+  const { pathToFileURL } = await import("node:url");
   const entrypoint = process.argv[1];
   if (entrypoint === undefined) {
     throw new Error("Cannot resolve CLI entrypoint.");
   }
-  const bin = dirname(realpathSync(entrypoint));
+  const launcher = pathToFileURL(realpathSync(entrypoint));
   // Keep local Docker execution out of scan routing, completions and MCP.
   if (process.argv[2] === "optimize-container" && !process.env.COMPLETE) {
-    const container = join(bin, "optimize-container", "run.mjs");
-    const { run } = await import(pathToFileURL(container).href);
+    const { run } = await import(
+      new URL("./optimize-container/run.mjs", launcher)
+    );
     return run(process.argv.slice(3));
   }
-  const cli = join(bin, "..", "dist", "cli.js");
-  const { runCli } = await import(pathToFileURL(cli).href);
-  return await runCli();
+  const { runCli } = await import(new URL("../dist/cli.js", launcher));
+  return runCli();
 }
 
 void launch().then(
