@@ -26,6 +26,7 @@ import {
   expandHome,
 } from "./runtime.js";
 import { canonicalJson } from "./record.js";
+import { notify } from "./value.js";
 import { VERSION } from "./version.js";
 import { cloudPublishUrl } from "./cloud-endpoint.js";
 const CHATGPT_LOGIN_REQUIRED =
@@ -83,7 +84,9 @@ export async function publishScanToCloud(
 
 export async function publishFindingsCsvToCloud(
   csvPath: string,
-  dependencies: CloudPublicationDependencies = {},
+  dependencies: CloudPublicationDependencies & {
+    onRetryHint?: (hint: string) => void;
+  } = {},
 ): Promise<CloudPublicationResult> {
   dependencies.signal?.throwIfAborted();
   let source: string;
@@ -154,12 +157,9 @@ export async function publishFindingsCsvToCloud(
       },
     ],
   };
-  return publishCloudPayload(
-    scan,
-    findings,
-    dependencies,
-    ` CSV scan ${scanId}. To keep the same scan ID on retry, use the unchanged CSV and Codex Security ${VERSION}.`,
-  );
+  const retryHint = ` CSV scan ${scanId}. To keep the same scan ID on retry, use the unchanged CSV and Codex Security ${VERSION}.`;
+  notify(() => dependencies.onRetryHint?.(retryHint));
+  return publishCloudPayload(scan, findings, dependencies, retryHint);
 }
 
 async function publishCloudPayload(

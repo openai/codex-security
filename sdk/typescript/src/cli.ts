@@ -3718,6 +3718,7 @@ export async function main(
       return await withTerminalErrorsHandled(errorOutput, async () => {
         const controller = new AbortController();
         let cloudRequestStarted = false;
+        let csvRetryHint = "";
         let singleCloudScanId: string | undefined;
         const cloudFetch = (
           url: string,
@@ -3731,7 +3732,7 @@ export async function main(
           cloudRequestStarted &&
           controller.signal.aborted &&
           error === controller.signal.reason
-            ? "Any upload already in flight may have been accepted. Check Cloud before retrying."
+            ? `Any upload already in flight may have been accepted. Check Cloud before retrying.${csvRetryHint}`
             : errorMessage(error);
         let presentation: PublicationProgressPresenter | undefined;
         let firstSignalAt = 0;
@@ -3882,6 +3883,9 @@ export async function main(
               dependencies.publishFindingsCsvToCloud ??
               publishFindingsCsvToCloud
             )(csvPath, {
+              onRetryHint: (hint) => {
+                csvRetryHint = hint;
+              },
               environment: dependencies.environment,
               dryRun: options.dryRun,
               signal: controller.signal,
