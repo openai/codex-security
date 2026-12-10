@@ -79,7 +79,7 @@ import {
   promisify,
   stripVTControlCharacters,
 } from "node:util";
-import { Cli, Formatter, Mcp, z } from "incur";
+import { Cli, Errors, Formatter, Mcp, z } from "incur";
 import {
   cliOutputFormats,
   completeCli,
@@ -1320,19 +1320,6 @@ interface ScanOutcome {
   error?: string;
 }
 
-const failedScanEnvelopeSchema = z
-  .looseObject({
-    ok: z.literal(false),
-    error: z.object({
-      code: z.literal("SCAN_FAILED"),
-      message: z.string(),
-      fieldErrors: z.array(z.unknown()).optional(),
-    }),
-    data: z.unknown().optional(),
-    meta: z.record(z.string(), z.unknown()),
-  })
-  .describe("Failed full-output JSON or JSONL with available scan results.");
-
 const jsonDocument = z.record(z.string(), z.unknown());
 const scanArtifactFields = {
   manifest: jsonDocument,
@@ -1413,6 +1400,8 @@ const scanPreflightOutput = z.looseObject({
   excludePaths: ScanSettingsSchema.shape.excludePaths,
   scanPromptFile: ScanSettingsSchema.shape.scanPromptFile,
   validationPromptFile: ScanSettingsSchema.shape.validationPromptFile,
+  postScanPromptFile: ScanSettingsSchema.shape.postScanPromptFile,
+  cyberAccessProgram: ScanSettingsSchema.shape.cyberAccessProgram,
   failOnSeverity: FailureSeveritySchema.optional(),
   projectConfig: jsonDocument.optional(),
   deepScanSources: jsonDocument.optional(),
@@ -1426,42 +1415,44 @@ function cliFailureSchema(...codes: [string, ...string[]]) {
   });
 }
 
-const scanCommandOutputSchema: z.ZodType<
-  Record<string, unknown> | number | string | undefined
-> = z
-  .union([
-    z
-      .number()
-      .int()
-      .nonnegative()
-      .describe("Token count for the rendered scan output."),
-    completedScanOutput,
-    scanPreflightOutput,
-    cliFailureSchema("SCAN_FAILED").loose(),
-    failedScanEnvelopeSchema,
-    z.looseObject({
-      ok: z.literal(true),
-      data: z.union([
-        completedScanOutput,
-        scanPreflightOutput,
-        z.string().describe("Text from a token-truncated result."),
-      ]),
-      meta: z.record(z.string(), z.unknown()),
-    }),
-    retainedScanOutput,
-    z.string().describe("Token-window excerpt from raw JSON output."),
-  ])
-  .optional();
-
 function scanOutputSchema(
   ...codes: [string, ...string[]]
-): z.ZodType<Record<string, unknown> | undefined> {
+): z.ZodType<Record<string, unknown> | number | string | undefined> {
+  const failure = cliFailureSchema(...codes);
+
   return z
     .union([
+      z
+        .number()
+        .int()
+        .nonnegative()
+        .describe("Token count for the rendered scan output."),
       completedScanOutput,
-      retainedScanOutput,
       scanPreflightOutput,
-      cliFailureSchema(...codes),
+      failure.loose(),
+      z
+        .looseObject({
+          ok: z.literal(false),
+          error: failure.omit({ status: true }).extend({
+            fieldErrors: z.array(z.unknown()).optional(),
+          }),
+          data: z.unknown().optional(),
+          meta: jsonDocument,
+        })
+        .describe(
+          "Failed full-output JSON or JSONL with available scan results.",
+        ),
+      z.looseObject({
+        ok: z.literal(true),
+        data: z.union([
+          completedScanOutput,
+          scanPreflightOutput,
+          z.string().describe("Text from a token-truncated result."),
+        ]),
+        meta: jsonDocument,
+      }),
+      retainedScanOutput,
+      z.string().describe("Token-window excerpt from raw JSON output."),
     ])
     .optional();
 }
@@ -5754,7 +5745,7 @@ export async function main(
               "--mock cannot be combined with --dry-run, --patch, or --validate.",
           },
         ),
-      output: scanCommandOutputSchema,
+      output: scanOutputSchema("SCAN_FAILED"),
       async run({ args, error: incurError, format, options }) {
         if (options.host)
           throw new CodexSecurityError("Use scan --host [--diff REF].");
@@ -8842,16 +8833,40 @@ export async function main(
     if (output === process.stdout) process.exit(exitCode);
     return exitCode;
   }
+  // Incur applies token controls to errors too. Keep the parser diagnostic
+  // before the formatter replaces it with a token count or an excerpt.
+  let scanDiagnostic: string | undefined;
+  if (scanCommand && !inspection && !jsonFormat) {
+    cli.use(async (_, next) => {
+      try {
+        await next();
+      } catch (error) {
+        if (error instanceof Errors.ParseError) scanDiagnostic = error.message;
+        if (error instanceof Errors.ValidationError) {
+          scanDiagnostic = error.fieldErrors
+            .map(({ path, message }) => {
+              const [name] = path.split(".");
+              if (!name) return message;
+              const label = name === "repository" ? name : cliOptionFlag(name);
+              return `${label}: ${message}`;
+            })
+            .join("\n");
+        }
+        throw error;
+      }
+    });
+  }
   const updateController = new AbortController();
   const pendingUpdate =
     errorOutput.isTTY === true &&
     argv.length > 0 &&
     command !== "completions" &&
+    command !== "init" &&
     command !== "update" &&
     !process.env["COMPLETE"] &&
-    !argv.some((argument) =>
-      [...INSPECTION_FLAGS, "--dry-run", "--mcp"].includes(argument),
-    ) &&
+    !inspection &&
+    !argv.includes("--mcp") &&
+    !argv.some((arg) => /^--dry(?:-run|Run)(?:=true)?$/u.test(arg)) &&
     updateNoticeEnabled(dependencies.environment)
       ? dependencies
           .checkForUpdate(updateController.signal)
@@ -8930,6 +8945,7 @@ export async function main(
   };
   if (deferredVerificationDiagnostic === undefined) writeUpdateNotice();
   if (frameworkExit !== undefined) {
+    if (scanDiagnostic !== undefined) return reportError(scanDiagnostic);
     // A canceled command can deliberately finish without a result.
     if (
       !structuredError &&
@@ -12193,7 +12209,6 @@ async function incurErrorMessage(
   const error = asRecord(parsed?.["error"]) ?? parsed;
   let message =
     typeof error?.["message"] === "string" ? error["message"] : undefined;
-  let validation = error?.["code"] === "VALIDATION_ERROR";
   if (message === undefined) {
     message = output
       .split("\n")
@@ -12202,27 +12217,6 @@ async function incurErrorMessage(
     if (message === undefined) return output.trim();
     const parsed = parseJson(() => message!);
     if (typeof parsed === "string") message = parsed;
-    validation = /^code: VALIDATION_ERROR$/mu.test(output);
-  }
-  if (scanArguments && validation) {
-    const details = message.indexOf("\n\nDetails: ");
-    if (details >= 0) {
-      // Incur includes the Zod issues in its validation message in every format.
-      const issues = JSON.parse(
-        message.slice(details + "\n\nDetails: ".length),
-      ) as {
-        path: (string | number)[];
-        message: string;
-      }[];
-      return issues
-        .map(({ path, message }) => {
-          const name = path[0];
-          if (typeof name !== "string") return message;
-          const label = name === "repository" ? name : cliOptionFlag(name);
-          return `${label}: ${message}`;
-        })
-        .join("\n");
-    }
   }
   return message;
 }
@@ -13414,20 +13408,20 @@ async function executeScan(
               ? "Deep Scan stops discovery at the deadline. Merging completed results and writing the report can continue afterward."
               : "The Standard scan budget is advisory. Scans may finish early and should stop opening investigations at the deadline. Reporting can continue afterward.",
         }),
-        ...(arguments_.projectConfig === undefined
-          ? {}
-          : {
-              projectConfig: {
-                ...arguments_.projectConfig,
-                sources: configurationSources(
-                  arguments_.projectConfig.sources,
-                  preflight.deepScanSources,
-                ),
-              },
-              scanPromptFile: arguments_.scanPromptFile,
-              validationPromptFile: arguments_.validationPromptFile,
-              failOnSeverity: arguments_.failureSeverity,
-            }),
+        scanPromptFile: arguments_.scanPromptFile,
+        validationPromptFile: arguments_.validationPromptFile,
+        postScanPromptFile: arguments_.postScanPromptFile,
+        failOnSeverity: arguments_.failureSeverity,
+        cyberAccessProgram: arguments_.cyberAccessProgram,
+        ...(arguments_.projectConfig && {
+          projectConfig: {
+            ...arguments_.projectConfig,
+            sources: configurationSources(
+              arguments_.projectConfig.sources,
+              preflight.deepScanSources,
+            ),
+          },
+        }),
       },
     };
   }

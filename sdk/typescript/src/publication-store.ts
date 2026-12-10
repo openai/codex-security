@@ -3,6 +3,7 @@ import { stat } from "node:fs/promises";
 import { join } from "node:path";
 import { isRecord } from "./record.js";
 import { CodexSecurityError } from "./errors.js";
+import { isLinearIssueIdentifier, linearIssueReference } from "./linear.js";
 import type { PreparedScanPublication } from "./publication.js";
 import type { PublishedScanIssue } from "./publish.js";
 import {
@@ -169,7 +170,24 @@ async function findingIssues(
   return receipts.data;
 }
 
+function validIssueIdentity({ issueIdentifier, url }: StoredIssue): boolean {
+  if (!isLinearIssueIdentifier(issueIdentifier)) return false;
+  if (url === undefined) return true;
+  const link = URL.parse(url);
+  if (!link || link.username || link.password || !/^https?:\/\//iu.test(url))
+    return false;
+  // The CLI accepts app subdomains. Parse the issue path with the same
+  // rules as a direct Linear link without changing the stored URL.
+  if (link.hostname.endsWith(".linear.app")) link.hostname = "linear.app";
+  try {
+    return linearIssueReference(link.href).id === issueIdentifier;
+  } catch {
+    return false;
+  }
+}
+
 function publishedIssue(issue: StoredIssue): PublishedScanIssue {
+  if (!validIssueIdentity(issue)) throw invalidPublicationRecords();
   return {
     findingId: issue.findingId,
     occurrenceId: issue.occurrenceId,

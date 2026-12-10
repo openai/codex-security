@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import {
   estimateScanCost,
   estimateScanCostLowerBound,
+  formatScanCost,
 } from "../src/cost-model.js";
 
 const usage = {
@@ -18,6 +19,9 @@ test.each([
   "estimates Vertex Standard usage for %s",
   (model, input, cacheRead, output, cost) => {
     const estimate = estimateScanCost(model, usage, { provider: "gcp" });
+    expect(formatScanCost(estimate!)).toBe(
+      `$${cost} (standard, context unknown)`,
+    );
     expect(estimate).toMatchObject({
       model,
       estimatedUsd: cost,
@@ -32,6 +36,7 @@ test.each([
 );
 
 test.each([
+  undefined,
   "gpt-oss-20b",
   "gpt-oss-20b-maas:latest",
   "meta/gpt-oss-20b-maas",

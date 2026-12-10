@@ -288,6 +288,7 @@ export async function readScanLogs(options: ScanLogOptions) {
       ? options.startedAt
       : undefined;
   for (const session of sessions) {
+    let inTurn = false;
     let firstTurn: number | undefined;
     for await (const event of selectedEvents(session)) {
       const message =
@@ -296,6 +297,23 @@ export async function readScanLogs(options: ScanLogOptions) {
       if (taskStarted) firstTurn ??= events.length;
       // A later start also ends an interrupted turn. Retain the session preamble.
       const timestamp = event["timestamp"];
+      // Bound orphaned messages by their own time.
+      inTurn ||= taskStarted;
+      if (
+        !attribution &&
+        !inTurn &&
+        (message || event["type"] === "response_item") &&
+        typeof timestamp === "string" &&
+        (startsAfterCompletion(timestamp) ||
+          (logStart !== undefined &&
+            compareTimestamps(timestamp, logStart) < 0))
+      )
+        continue;
+      if (
+        message?.["type"] === "task_complete" ||
+        message?.["type"] === "turn_aborted"
+      )
+        inTurn = false;
       if (
         logStart !== undefined &&
         typeof timestamp === "string" &&

@@ -373,7 +373,7 @@ describe("explicitly fake outcome variations", () => {
       [score, "2026-11-06T10:42:53.583051-05:00"],
     ]) {
       addArtifact(fake, {
-        ...artifact,
+        ...structuredClone(artifact),
         artifactId: "older-" + artifact.artifactId,
         createdAt,
       });
@@ -384,12 +384,30 @@ describe("explicitly fake outcome variations", () => {
       });
       fake.artifactLists[artifact.artifactType].items.reverse();
     }
-    const result = await validate(fake);
-    expect(result.record).toMatchObject({
-      validationArtifactId: proofId,
-      scoringArtifactId: scoreId,
-      freshness: { evidenceCreatedAt: "2026-11-06T15:40:18.536990+00:00" },
-    });
+    const older = fake.artifacts["older-" + proofId];
+    older.body.validationEvidence.perFindingResults[0].exploitable =
+      "NOT_EXPLOITABLE";
+    const assertLatest = async () => {
+      const result = await validate(fake);
+      expect(result.disposition).toBe("reportable");
+      expect(result.record).toMatchObject({
+        validationArtifactId: proofId,
+        scoringArtifactId: scoreId,
+        verdict: "EXPLOITABLE",
+        freshness: { evidenceCreatedAt: "2026-11-06T15:40:18.536990+00:00" },
+      });
+    };
+    await assertLatest();
+    // Only the list summaries lose dates. Details still identify the latest run.
+    const lists = [proof, score].map(
+      ({ artifactType }) => fake.artifactLists[artifactType].items,
+    );
+    for (const time of [undefined, "invalid"]) {
+      for (const item of lists.flat()) item.createdAt = time;
+      await assertLatest();
+      for (const items of lists) items.reverse();
+      await assertLatest();
+    }
   });
 
   test.each([true, false])(
