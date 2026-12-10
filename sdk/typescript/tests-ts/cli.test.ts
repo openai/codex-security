@@ -1,9 +1,13 @@
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { resolving } from "./support/promises.js";
-import { parseJsonLines } from "./support/json.js";
+import { parseJsonLines, readJson, writeJson } from "./support/json.js";
+import { PLUGIN_ROOT } from "./plugin-root.js";
+import { reseal } from "./support/sealed-scan.js";
+import type { FindingsDocument, ScanManifest } from "../src/models.js";
 import { writeFileSync } from "node:fs";
 import {
   chmod,
+  cp,
   link,
   mkdir,
   readFile,
@@ -40,6 +44,7 @@ import {
   ScanCostLimitExceededError,
   ScanInterruptedError,
   ScanResult,
+  loadContract,
   VERSION,
 } from "../src/index.js";
 import { main, parseCodexOverrides, Progress } from "../src/cli.js";
@@ -3273,6 +3278,8 @@ command="synthetic-auth"`,
     const { stdout, stderr, runCli } = createCliTest(main);
 
     const result = fakeResult(["high"], "complete", sampleUsage());
+    // Older inline reviews did not report a deferred count.
+    delete result.review["deferredCount"];
     result.manifest.scan.id = "12345678-abcd-4567-abcd-1234567890ab";
     result.manifest.scan.completedAt = "2026-01-01T00:06:37Z";
 
@@ -3295,6 +3302,46 @@ command="synthetic-auth"`,
     expect(stderr.text()).not.toContain("codex-security:");
     expect(stderr.text()).not.toContain("Next:");
   });
+
+  test.each([
+    [0, "0 review items"],
+    [1, "1 review item"],
+    [3, "3 review items"],
+  ] as const)(
+    "shows a deferred review count of %i separately from findings",
+    async (count, expected) => {
+      const { stdout, stderr, runCli } = createCliTest(main);
+      await using root = await scopedTemporaryDirectory("cli-review-");
+      const scanDir = join(root.path, "scan");
+      await cp(join(PLUGIN_ROOT, "examples/completed-scan"), scanDir, {
+        recursive: true,
+      });
+      await chmod(scanDir, 0o700);
+      const manifest = await readJson<ScanManifest>(
+        join(scanDir, "scan-manifest.json"),
+      );
+      manifest.scan.review!.deferredCount = count;
+      const findingsPath = join(scanDir, "findings.json");
+      const findings = await readJson<FindingsDocument>(findingsPath);
+      findings.findings = [];
+      await writeJson(findingsPath, findings);
+      await reseal(scanDir, manifest);
+      const loaded = await loadContract(scanDir, { pluginRoot: PLUGIN_ROOT });
+      const result = new ScanResult({
+        ...loaded,
+        scanDir,
+        threadId: "test",
+        turnResult: {},
+      });
+
+      expect(await runCli(["scan", "--json"], dependencies({ result }))).toBe(
+        0,
+      );
+      expect(JSON.parse(stdout.text())).toEqual(result.toJSON());
+      expect(stderr.text()).toContain("FINDINGS  0\n");
+      expect(stderr.text()).toContain(`DEFERRED  ${expected}\n`);
+    },
+  );
 
   test("styles terminal scan summaries and respects color settings", async () => {
     for (const [environment, color] of [

@@ -621,6 +621,24 @@ def _list_repositories(
     identities = RepositoryIdentityCache(connection)
     by_target: dict[str, dict[str, Any]] = {}
     scans_by_target: dict[str, list[sqlite3.Row]] = {}
+    latest_rows: dict[str, sqlite3.Row] = {}
+
+    def include_scan(row: sqlite3.Row) -> None:
+        target_id = row["repository_id"]
+        repository = by_target[target_id]
+        repository["scanCount"] += 1
+        latest = latest_rows.get(target_id)
+        if latest is None or (
+            latest["status"] == row["status"] == "complete"
+            and scan_history._scan_completion_order(row)
+            > scan_history._scan_completion_order(latest)
+        ):
+            latest_rows[target_id] = row
+            repository["latestScan"] = scan_history.scan_summary(row)
+        else:
+            # Surface malformed metadata without projecting a discarded summary.
+            scan_history.scan_summary_metadata(row)
+
     optional = ("completion_sequence", "repository_generation", "target_device", "target_inode")
     history_columns = "".join(
         f", scans.{name}" for name in optional if name in identities.scan_columns
@@ -635,8 +653,8 @@ def _list_repositories(
         LEFT JOIN scan_progress AS progress ON progress.scan_id = scans.id
         LEFT JOIN scan_lifecycles AS lifecycle ON lifecycle.scan_id = scans.id
         ORDER BY julianday(upper(scans.started_at)) DESC, scans.id DESC, targets.id
-        """,
-    ).fetchall():
+        """
+    ):
         target_id = row["repository_id"]
         if target_id not in by_target:
             by_target[target_id] = {
@@ -647,8 +665,13 @@ def _list_repositories(
                 "targetId": target_id,
                 "targetPath": row["current_path"],
             }
-        if row["id"] is not None:
+        if row["id"] is None:
+            continue
+        if args is not None:
+            # Filtered and paged lists only need summaries for selected targets.
             scans_by_target.setdefault(target_id, []).append(row)
+        elif scan_history.scan_has_current_owner(connection, row, identities):
+            include_scan(row)
 
     @cache
     def owned_scans(target_id: str) -> list[sqlite3.Row]:
@@ -660,20 +683,8 @@ def _list_repositories(
 
     @cache
     def populate_scan_summary(target_id: str) -> None:
-        repository = by_target[target_id]
-        latest = None
         for row in owned_scans(target_id):
-            repository["scanCount"] += 1
-            if latest is None or (
-                latest["status"] == row["status"] == "complete"
-                and scan_history._scan_completion_order(row)
-                > scan_history._scan_completion_order(latest)
-            ):
-                latest = row
-                repository["latestScan"] = scan_history.scan_summary(row)
-            else:
-                # Surface malformed metadata without projecting a discarded summary.
-                scan_history.scan_summary_metadata(row)
+            include_scan(row)
 
     legacy_generations = _legacy_generations(connection, identities)
 

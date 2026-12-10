@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { chmod, mkdir, readFile, stat, symlink } from "node:fs/promises";
@@ -13,6 +12,10 @@ import {
   migrationsThrough,
   openRaw,
 } from "./workbench-database-fixture.ts";
+import {
+  pythonMigrations,
+  runWorkbenchPython,
+} from "./support/python-migrations.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 import workbenchMigrations from "../../shared/workbench-migrations.json" with { type: "json" };
 import type * as Database from "../src/workbench/database.ts";
@@ -985,6 +988,23 @@ test("recorded additive migrations restore missing columns and configured error 
   );
 });
 
+const reviewBinding = {
+  version: 1,
+  codexVersion: "1.0.0",
+  source: {
+    repository: "/synthetic/repository",
+    revision: "revision",
+    refsDigest: "refs",
+    content: "content",
+  },
+  scope: { repositoryId: "repository", allRepositories: false },
+  model: "synthetic-model",
+  effort: "high",
+  settingsDigest: "settings",
+  promptDigest: "prompt",
+  contractDigest: "contract",
+};
+
 test("workflow and review checkpoints upgrade atomically with their preserved result data", (t) => {
   const database = memory(t, 37);
   const state = {
@@ -1000,22 +1020,6 @@ test("workflow and review checkpoints upgrade atomically with their preserved re
       publish: { status: "failed", error: "diagnostic\0retained tail" },
       dedupe: { status: "running", pendingWrite: { digest: "pending" } },
     },
-  };
-  const binding = {
-    version: 1,
-    codexVersion: "1.0.0",
-    source: {
-      repository: "/synthetic/repository",
-      revision: "revision",
-      refsDigest: "refs",
-      content: "content",
-    },
-    scope: { repositoryId: "repository", allRepositories: false },
-    model: "synthetic-model",
-    effort: "high",
-    settingsDigest: "settings",
-    promptDigest: "prompt",
-    contractDigest: "contract",
   };
   const workflowIds = ["workflow", "workflow\0one"];
   const reviewKeys = ["review", "review\0one"];
@@ -1049,7 +1053,7 @@ test("workflow and review checkpoints upgrade atomically with their preserved re
         id,
         key,
         JSON.stringify({
-          ...binding,
+          ...reviewBinding,
           promptDigest: `prompt-${index}-${keyIndex}`,
         }),
         JSON.stringify({ retained: `${index}-${keyIndex}` }),
@@ -1152,17 +1156,40 @@ test("a storage failure preserves its error and the original migration state", (
   );
 });
 
-test("an up-to-date database-info reader does not wait for a writer", async () => {
-  const directory = await temporary.create("workbench-reader-");
-  const first = await databaseInfo(directory);
-  const writer = new DatabaseSync(first.databasePath);
-  try {
-    writer.exec("BEGIN IMMEDIATE; UPDATE workspaces SET updated_at = 'writer'");
-    assert.deepEqual(await databaseInfo(directory), first);
-  } finally {
-    writer.exec("ROLLBACK");
-    writer.close();
+test("database info and workflow reviews read during a WAL write, and review saves retry", async (t) => {
+  const { workbenchCommand } = (await importSource(
+    "src/workbench/commands.ts",
+    { define: bundledMcpDefine("server") },
+  )) as typeof import("../src/workbench/commands.ts");
+  const stateDirectory = await temporary.create("workbench-review-");
+  const info = await databaseInfo(stateDirectory);
+  const writer = openRaw(t, info.databasePath);
+  writer.exec(`
+    BEGIN IMMEDIATE;
+    INSERT INTO finding_workflows (id, results_json, created_at, updated_at)
+    VALUES ('workflow', '{}', 'created', 'updated');
+  `);
+  // Surface contention immediately so the retry can yield to this writer.
+  const exec = DatabaseSync.prototype.exec;
+  function noWait(this: DatabaseSync, sql: string) {
+    exec.call(this, sql);
+    exec.call(this, "PRAGMA busy_timeout = 0");
   }
+  t.mock.method(DatabaseSync.prototype, "exec", noWait);
+  function request(action: string, fields = {}) {
+    const payload = { id: "workflow", key: "key", action, ...fields };
+    return workbenchCommand(
+      "finding-workflow-review",
+      JSON.stringify({ stateDirectory, payload }),
+    );
+  }
+  assert.deepEqual(await databaseInfo(stateDirectory), info);
+  assert.deepEqual(await request("get-review"), { review: null });
+  const result = { outcome: "distinct" };
+  const saving = request("save-review", { binding: reviewBinding, result });
+  queueMicrotask(() => writer.exec("COMMIT"));
+  await saving;
+  assert.deepEqual(await request("get-review"), { review: result });
 });
 
 test("retries a blocked schema upgrade after the active WAL writer commits", async () => {
@@ -1190,32 +1217,6 @@ test("retries a blocked schema upgrade after the active WAL writer commits", asy
     writer.close();
   }
 });
-
-function pythonMigrations(paths: string[]) {
-  const result = spawnSync(
-    process.env.PYTHON?.trim() || "python3",
-    [
-      "-I",
-      "-B",
-      "-c",
-      `
-import sqlite3, sys
-sys.path.insert(0,sys.argv[1])
-import workbench_db
-for path in sys.argv[2:]:
-    with sqlite3.connect(path) as database:
-        database.row_factory=sqlite3.Row
-        database.execute("PRAGMA foreign_keys = ON")
-        workbench_db.apply_migrations(database)
-    database.close()
-`,
-      fileURLToPath(new URL("../../scripts", import.meta.url)),
-      ...paths,
-    ],
-    { encoding: "utf8" },
-  );
-  assert.equal(result.status, 0, result.stderr || String(result.error));
-}
 
 test("Node initialization leaves repository migration semantics to the Python consumer", async (t) => {
   const checks: { path: string; check: () => void }[] = [];
@@ -1439,31 +1440,24 @@ test("Node database-info preserves a linked repository's stored43 history for Py
     "INSERT INTO scan_progress (scan_id,updated_at) VALUES ('scan','updated')",
   );
   database.close();
-  const scripts = fileURLToPath(new URL("../../scripts", import.meta.url));
-  const seeded = spawnSync(
-    process.env.PYTHON?.trim() || "python3",
-    [
-      "-I",
-      "-B",
-      "-c",
-      `
+  runWorkbenchPython(
+    `
 import json, pathlib, sqlite3, subprocess, sys
 from datetime import datetime, timezone
-sys.path.insert(0, sys.argv[1])
 import workbench_db as workbench, workbench_schema as schema, workbench_target_state as state
-repository, linked = map(pathlib.Path, sys.argv[3:5])
+repository, linked = map(pathlib.Path, sys.argv[2:4])
 subprocess.run(['git', 'init', '-q', str(repository)], check=True)
 subprocess.run(['git', '-C', str(repository), '-c', 'user.name=Fixture', '-c',
     'user.email=fixture@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'fixture'], check=True)
 subprocess.run(['git', '-C', str(repository), 'worktree', 'add', '-q', '--detach', str(linked)], check=True)
-with sqlite3.connect(sys.argv[2]) as connection:
+with sqlite3.connect(sys.argv[1]) as connection:
     connection.row_factory = sqlite3.Row
     timestamp = datetime.now(timezone.utc).isoformat()
     connection.execute('UPDATE scans SET started_at=?, created_at=?, updated_at=?', (timestamp, timestamp, timestamp))
     connection.execute('UPDATE scan_progress SET updated_at=?', (timestamp,))
     metadata = repository.stat()
     connection.execute('UPDATE scans SET target_device=?, target_inode=?', (str(metadata.st_dev), str(metadata.st_ino)))
-    migration = json.loads(pathlib.Path(sys.argv[5]).read_text())[0]
+    migration = json.loads(pathlib.Path(sys.argv[4]).read_text())[0]
     assert migration['version'] == 43 and migration['name'] == 'persist repository identities'
     for statement in migration['statements']:
         connection.execute(statement)
@@ -1475,7 +1469,7 @@ with sqlite3.connect(sys.argv[2]) as connection:
     connection.execute('UPDATE security_targets SET repository_identity=?', (generation,))
     connection.execute('UPDATE scans SET repository_generation=?', (generation,))
 `,
-      scripts,
+    [
       databasePath,
       repository,
       linked,
@@ -1486,9 +1480,7 @@ with sqlite3.connect(sys.argv[2]) as connection:
         ),
       ),
     ],
-    { encoding: "utf8" },
   );
-  assert.equal(seeded.status, 0, seeded.stderr || String(seeded.error));
   const before = new DatabaseSync(databasePath);
   const generation = storedValue(before, "scans", "repository_generation");
   assert.equal(typeof generation, "string");
@@ -1517,32 +1509,20 @@ with sqlite3.connect(sys.argv[2]) as connection:
     undefined,
   );
   initialized.close();
-  const queried = spawnSync(
-    process.env.PYTHON?.trim() || "python3",
-    [
-      "-I",
-      "-B",
-      "-c",
-      `
+  runWorkbenchPython(
+    `
 import argparse, sqlite3, sys
-sys.path.insert(0, sys.argv[1])
 import workbench_db as workbench, workbench_scan_history as history
-with sqlite3.connect(sys.argv[2]) as connection:
+with sqlite3.connect(sys.argv[1]) as connection:
     connection.row_factory = sqlite3.Row
     workbench.apply_migrations(connection)
-    for repository in sys.argv[3:5]:
+    for repository in sys.argv[2:4]:
         args = argparse.Namespace(repository=repository, scan_root=None, target_id=None,
             mode=None, status=None, query=None, limit=None, offset=0)
         scans = history.list_scans(connection, args)['scans']
         assert [scan['scanId'] for scan in scans] == ['scan'], (repository, scans)
     assert connection.execute('SELECT MAX(version) FROM schema_migrations').fetchone()[0] == workbench.MIGRATIONS[-1][0]
 `,
-      scripts,
-      databasePath,
-      repository,
-      linked,
-    ],
-    { encoding: "utf8" },
+    [databasePath, repository, linked],
   );
-  assert.equal(queried.status, 0, queried.stderr || String(queried.error));
 });

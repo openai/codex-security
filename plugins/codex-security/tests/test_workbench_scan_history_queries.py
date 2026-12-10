@@ -106,6 +106,8 @@ def test_legacy_matching_inputs_only_include_prior_links_from_the_selected_check
         ("foreign-a", other),
         ("foreign-b", other),
         ("uncompared", other),
+        ("empty-a", other),
+        ("empty-b", other),
         ("selected-one", selected),
         ("selected-two", selected),
         ("selected-three", selected),
@@ -129,6 +131,7 @@ def test_legacy_matching_inputs_only_include_prior_links_from_the_selected_check
         ("selected-three", "selected-four"),
     ]:
         link(db, before, after)
+    cache_comparison(db, "empty-a", "empty-b")
     history = workbench_api["scan_history"]
     checked = []
     same_repository = history._same_registered_repository
@@ -147,6 +150,7 @@ def test_legacy_matching_inputs_only_include_prior_links_from_the_selected_check
         include_matching_inputs="always",
     )
     assert "uncompared" not in checked
+    assert {"empty-a", "empty-b"}.isdisjoint(checked)
     assert {"foreign-a", "foreign-b"} <= set(checked)
     inputs = result["matchingInputs"]
     assert inputs["knownFindingGroups"] == [["selected-one", "selected-two"]]
