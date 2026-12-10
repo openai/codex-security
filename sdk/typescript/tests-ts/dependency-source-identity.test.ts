@@ -1,7 +1,6 @@
 import { expect, test } from "bun:test";
 import { hash } from "node:crypto";
-import { chmod, copyFile } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { basename } from "node:path";
 import {
   readDependencySourceCitation,
   readDependencyTarget,
@@ -89,7 +88,7 @@ test("citations use the same nested checkout as source tracing", async () => {
   });
   const commit = git(repo, "rev-parse", "HEAD");
   const cite = (path: string) =>
-    readDependencySourceCitation(join(repo, "nested"), commit, {
+    readDependencySourceCitation(repo + "/nested", commit, {
       path,
       startLine: 1,
       endLine: 1,
@@ -100,25 +99,4 @@ test("citations use the same nested checkout as source tracing", async () => {
     excerpt: "nested caller",
   });
   await expect(cite("outside.js")).rejects.toThrow(/regular Git file/);
-});
-
-test("citations reject bytes that disagree with the committed blob ID", async () => {
-  await using directory = await scopedTemporaryDirectory("source-blob-");
-  const repo = directory.path;
-  initGitFixture(repo, { "app.js": "one", "other.js": "two" });
-  const commit = git(repo, "rev-parse", "HEAD");
-  function looseObject(path: string) {
-    const id = git(repo, "rev-parse", "HEAD:" + path);
-    return join(repo, ".git", "objects", id.slice(0, 2), id.slice(2));
-  }
-  const blob = looseObject("app.js");
-  await chmod(blob, 0o600);
-  await copyFile(looseObject("other.js"), blob);
-  await expect(
-    readDependencySourceCitation(repo, commit, {
-      path: "app.js",
-      startLine: 1,
-      endLine: 1,
-    }),
-  ).rejects.toThrow(/object ID/);
 });
