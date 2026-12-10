@@ -111,23 +111,28 @@ test("the API envelope binds generic findings to the same checkout as native SAS
 test.each(["local", "cloud"] as const)(
   "ArmorCode validates primary links and drops invalid optional links in %s imports",
   (target) => {
-    const findingUrl = "https://armorcode.example/1";
+    const link = "https://armorcode.example/1";
+    const scoped = "https://[fe80::1%25eth0]/finding/1";
+    const future = "https://[vF.example]:service/finding/2";
     const { findings, excluded } = normalizeArmorCodeFindings(
       [
-        { id: 1, title: "Primary", findingUrl },
-        { id: 2, title: "Optional", url: " ", findingUrl },
+        { id: 1, title: "Primary", findingUrl: link },
+        { id: 2, title: "Optional", url: " ", findingUrl: link },
         { id: 3, title: "Bad host", url: "", findingUrl: "https://bad host" },
         { id: 4, title: "Unsafe", url: "", findingUrl: "https://user@host" },
         { id: 5, title: "No link" },
         { id: 6, title: "Bad host", findingUrl: "https://bad host" },
         { id: 7, title: "Bad port", url: null, findingUrl: "https://host:bad" },
         { id: 8, title: "Relative", findingUrl: "/relative" },
+        { id: 9, title: "Scoped IPv6", findingUrl: scoped },
+        { id: 10, title: "IPvFuture", url: future },
+        { id: 11, title: "Bad host", url: "https://[example.test]/1" },
       ],
       target,
     );
     const urls = findings.map((f) => f.evidence.url);
-    expect(urls).toEqual([findingUrl, findingUrl, null, null, null]);
-    expect(excluded.map((e) => e.position)).toEqual([6, 7, 8]);
+    expect(urls).toEqual([link, link, null, null, null, scoped, future]);
+    expect(excluded.map((e) => e.position)).toEqual([6, 7, 8, 11]);
   },
 );
 
