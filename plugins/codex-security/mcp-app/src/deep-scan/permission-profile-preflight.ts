@@ -201,6 +201,7 @@ async function readParentRollout(
       // Never apply an offset or a turn context to a replacement log.
       if (identity !== id || size < position) return;
       let incomplete = false;
+      let malformed: unknown;
       if (size > position)
         for await (const line of file.readLines({
           start: position,
@@ -213,7 +214,7 @@ async function readParentRollout(
             entry = record(JSON.parse(line));
             incomplete = false;
           } catch (error) {
-            if (initial && !context) throw error;
+            if (initial && !context) malformed ??= error;
             incomplete = true;
             continue;
           }
@@ -234,6 +235,8 @@ async function readParentRollout(
             return parentPolicyRefusal(payload.error);
           if (payload.type === "turn_aborted") return;
         }
+      // Older rows can be damaged while the exact initiating turn is intact.
+      if (malformed && !context) throw malformed;
       // Retry a partial tail, but keep inspecting records after a damaged line.
       if (!incomplete) position = size;
     } catch (error) {

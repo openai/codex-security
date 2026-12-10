@@ -859,6 +859,26 @@ test(async function testParentTurnCyberAccessProgram() {
       assert.equal(await check(), undefined);
     },
   );
+  await withFakeCodex({}, async (fixture) => {
+    const file = fixture.callsPath + ".parent.jsonl";
+    await writeFile(
+      file,
+      JSON.stringify(context("older", "other_program")) + "\n{broken\n",
+    );
+    // Without the current turn the initial read must still report damaged input.
+    await assert.rejects(load(fixture, true), SyntaxError);
+    await appendFile(
+      file,
+      JSON.stringify(context(parentTurn.turnId, "future_program")) +
+        "\n" +
+        JSON.stringify(refusal) +
+        "\n",
+    );
+    const parent = await load(fixture, true);
+    assert.equal(parent?.cyberAccessProgram, "future_program");
+    assert.equal(await parent?.readRefusal?.(), "Refused");
+    assert.equal(await read(fixture), "future_program");
+  });
   for (const program of ["future_program", null]) {
     await withFakeCodex(
       {
