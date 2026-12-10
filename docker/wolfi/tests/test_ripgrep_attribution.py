@@ -1,5 +1,6 @@
 """Check the staged source and notice provenance for bundled native releases."""
 
+import hashlib
 import json
 import runpy
 import tempfile
@@ -10,6 +11,8 @@ from pathlib import Path
 payload = Path(__file__).resolve().parents[1] / "payload"
 stage = runpy.run_path(str(payload / "stage.py"))
 verifier = runpy.run_path(str(payload.parent / "verify-public.py"))
+verify = verifier["check_native_inventory"]
+CANVAS = "node_modules/@napi-rs/canvas-linux-x64-gnu/skia.linux-x64-gnu.node"
 
 
 class NativeAttributionTest(unittest.TestCase):
@@ -33,20 +36,23 @@ class NativeAttributionTest(unittest.TestCase):
             package = app / path
             package.mkdir(parents=True)
             (package / "package.json").write_text(json.dumps(record | {"repository": repo}))
-        for path in (
+        paths = [
             stage["VENDOR"] + "/bin/codex", stage["VENDOR"] + "/bin/codex-code-mode-host",
             stage["VENDOR"] + "/codex-resources/bwrap", stage["VENDOR"] + "/codex-path/rg",
-            "node_modules/@napi-rs/canvas-linux-x64-gnu/skia.linux-x64-gnu.node",
-        ):
+            CANVAS,
+        ]
+        if legacy:
+            paths.append(stage["LEGACY_PLUGIN_ADDON"])
+        native = {}
+        for path in paths:
             target = app / path
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(b"fixture")
-        if legacy:
-            addon = app / stage["LEGACY_PLUGIN_ADDON"]
-            addon.parent.mkdir(parents=True)
-            addon.write_bytes(b"legacy")
+            target.write_bytes(path.encode())
+            native[verifier["APP"] + path] = hashlib.sha256(path.encode()).hexdigest()
         stage["write_attributions"](root, app, wanted)
-        return license_dir
+        records = json.loads((license_dir / "SOURCES.json").read_text())["native_executables_and_addons"]
+        verify(native, records)
+        return license_dir, records, native
 
     def test_preserves_pinned_payload_and_attributes_new_ripgrep(self):
         for version, source in (
@@ -55,10 +61,8 @@ class NativeAttributionTest(unittest.TestCase):
             ("0.175.0-linux-x64", "669cb4c755db20b26c3af3d923c042ae224c7496"),
         ):
             with self.subTest(version=version):
-                licenses = self.stage_attributions(version)
-                manifest = json.loads((licenses / "SOURCES.json").read_text())
-                rg = next(item for item in manifest["native_executables_and_addons"]
-                          if item["path"].endswith("/codex-path/rg"))
+                licenses, records, _ = self.stage_attributions(version, legacy=version == "0.164.0-linux-x64")
+                rg = next(item for item in records if item["path"].endswith("/codex-path/rg"))
                 self.assertEqual(rg["source"], f"https://github.com/BurntSushi/ripgrep/tree/{source}")
                 notice_file = licenses / "NOTICE-SOURCES.json"
                 notices = json.loads(notice_file.read_text())
@@ -68,35 +72,21 @@ class NativeAttributionTest(unittest.TestCase):
                     self.assertEqual(notice_file.read_bytes(), (payload / "notices/sources.json").read_bytes())
 
     def test_attributes_canvas_addon_to_its_release(self):
-        licenses = self.stage_attributions("0.175.0-linux-x64", "1.2.1")
-        manifest = json.loads((licenses / "SOURCES.json").read_text())
-        canvas = next(item for item in manifest["native_executables_and_addons"]
-                      if item["path"].endswith("/skia.linux-x64-gnu.node"))
+        licenses, records, _ = self.stage_attributions("0.175.0-linux-x64", "1.2.1")
+        canvas = next(item for item in records if item["path"] == CANVAS)
         self.assertEqual(canvas["source"],
                          "https://github.com/Brooooooklyn/canvas/tree/040880ce4d72e7353319657d816536878fd478f8")
         self.assertEqual((licenses / "ICU4X-LICENSE").read_bytes(),
                          (payload / "notices/ICU4X-LICENSE").read_bytes())
 
-    def test_verifies_current_and_legacy_native_inventories(self):
-        for codex, canvas, legacy in (
-            ("0.175.0-linux-x64", "1.2.1", False),
-            ("0.164.0-linux-x64", "1.0.13", True),
-        ):
-            with self.subTest(legacy=legacy):
-                licenses = self.stage_attributions(codex, canvas, legacy=legacy)
-                manifest = json.loads((licenses / "SOURCES.json").read_text())
-                records = manifest["native_executables_and_addons"]
-                native = {verifier["APP"] + p["path"]: p["sha256"] for p in records}
-                verify = verifier["check_native_inventory"]
-                verify(native, records)
-                with self.assertRaisesRegex(SystemExit, "Native files differ"):
-                    verify(native, [records[0] | {"sha256": "0" * 64}, *records[1:]])
-                # Losing Canvas must still fail even if the source list omits it too.
-                canvas_record = next(p for p in records if p["path"].endswith("/skia.linux-x64-gnu.node"))
-                del native[verifier["APP"] + canvas_record["path"]]
-                records.remove(canvas_record)
-                with self.assertRaisesRegex(SystemExit, "Unknown native"):
-                    verify(native, records)
+    def test_rejects_changed_or_missing_native_files(self):
+        _, records, native = self.stage_attributions("0.175.0-linux-x64", "1.2.1")
+        with self.assertRaisesRegex(SystemExit, "Native files differ"):
+            verify(native | {verifier["APP"] + CANVAS: "0" * 64}, records)
+        # A missing file must fail even if the manifest omits it too.
+        del native[verifier["APP"] + CANVAS]
+        with self.assertRaisesRegex(SystemExit, "Unknown native"):
+            verify(native, [item for item in records if item["path"] != CANVAS])
 
     def test_requires_review_for_an_unknown_canvas_archive(self):
         with self.assertRaisesRegex(ValueError, "Review the native source and notices for @napi-rs/canvas"):

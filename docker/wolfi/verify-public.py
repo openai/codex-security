@@ -152,12 +152,10 @@ def check_native_inventory(native, records):
         APP + "node_modules/@napi-rs/canvas-linux-x64-gnu/skia.linux-x64-gnu.node",
     }
     legacy = APP + SCANNER + "/_bundled_plugin/mcp/native/linux-x64-gnu/unix.node"
-    if legacy in native:
-        required.add(legacy)
-    check(native.keys() == required and len(records) == len(required) and
-          all(p["source"].startswith("https://github.com/") for p in records),
-          "Unknown native runtime source")
-    check({APP + p["path"]: p["sha256"] for p in records} == native, "Native files differ from source inventory")
+    check(native.keys() - {legacy} == required, "Unknown native runtime layout")
+    check(all(p["source"].startswith("https://github.com/") for p in records), "Unknown native runtime source")
+    declared = {APP + p["path"]: p["sha256"] for p in records}
+    check(len(records) == len(declared) and declared == native, "Native files differ from source inventory")
 
 
 def inventory_tokenizer(manifests, bom):
