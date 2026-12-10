@@ -655,6 +655,47 @@ def test_reset_excludes_the_snapshot_before_scan_start(measure, order):
     assert not usage.warnings
 
 
+def test_uncounted_snapshot_is_not_a_receipt_from_before_resume(measure):
+    receipt = _response_event(START, "scan-parent", "only", 30, 3, turn_id="second")
+    receipt["payload"]["thread_token_usage"] = _tokens(50, 5)
+    usage = measure(
+        _task(START, "task_started", "first"),
+        _token_event(START, 0, 0),
+        _task(START, "task_complete", "first"),
+        _task(START, "task_started", "second"),
+        _token_event(START, 20, 2),
+        receipt,
+        _task(START, "task_complete", "second"),
+        _task(START, "task_started", "third"),
+        _token_event(START, 60, 6),
+        _task(START, "task_complete", "third"),
+    )
+    assert usage.tokens == _counts(60, 0, 6)
+    assert not usage.warnings
+
+
+def test_delayed_snapshot_preserves_explicit_zero_thread_writes(measure, scan_usage):
+    receipt = _response_event(START, "scan-parent", "r1", 20, 2, turn_id="first")
+    usage = measure(
+        _token_event(START - timedelta(seconds=1), 100, 10),
+        _task(START, "task_started", "first"),
+        receipt,
+        _task(START, "task_started", "first"),
+        receipt,
+        _token_event(START, 20, 2, writes=None),
+        _response_event(START, "scan-parent", "r2", 30, 3, turn_id="first", turn_usage=(50, 5)),
+        _task(START, "task_complete", "first"),
+        _task(START, "task_started", "second"),
+        _token_event(START, 10, 1),
+        _task(START, "task_complete", "second"),
+    )
+    assert not scan_usage._cost_matches_usage(
+        _counts(60, 0, 6, cache_write_input_tokens=5), usage.tokens
+    )
+    assert usage.tokens == _counts(60, 0, 6)
+    assert not usage.warnings
+
+
 @pytest.mark.parametrize("resume", [False, True])
 @pytest.mark.parametrize("snapshot_order", ["before", "after", "missing"])
 @pytest.mark.parametrize("explicit_zero", [False, True])

@@ -979,6 +979,7 @@ def _read_rollout_usage(
     legacy_usage = _empty_token_usage()
     completed_legacy_usage = _empty_token_usage()
     response_usage: dict[str, int] | None = None
+    counted_before_resume: dict[str, int] | None = None
     observed_response_usage = _empty_token_usage()
     response_ids: set[str] = set()
     current_turn_id: str | None = None
@@ -1103,10 +1104,13 @@ def _read_rollout_usage(
                 native_baseline = previous.copy()
                 ambiguous_legacy_cache = False
                 legacy_usage = _empty_token_usage()
-                response_usage = None
                 if payload.get("turn_id") != current_turn_id:
                     last_thread_usage = None
                     observed_response_usage = _empty_token_usage()
+                    counted_before_resume = None
+                elif response_usage is not None and response_usage["totalTokens"] > 0:
+                    counted_before_resume = response_usage
+                response_usage = None
                 current_turn_id = payload.get("turn_id")
                 if not isinstance(current_turn_id, str) or not current_turn_id or timestamp is None:
                     warnings.add("turn_record_invalid")
@@ -1218,20 +1222,27 @@ def _read_rollout_usage(
                     prefix_unclassified = 0
                     native_baseline = thread_usage.copy()
                 else:
-                    # A delayed reset snapshot may describe a receipt from before
-                    # the resume. Only carry it forward when the thread confirms
-                    # that the new response extends those counters.
-                    if (
+                    # A delayed snapshot can cover receipts already billed before
+                    # a resume. An empty baseline alone cannot establish that.
+                    restore = (
                         native_baseline["totalTokens"] == 0
-                        and previous["totalTokens"] > 0
+                        and counted_before_resume is not None
                         and thread_usage is not None
                         and all(
-                            thread_usage[key] == previous[key] + usage[key]
+                            counted_before_resume[key] == previous[key]
+                            and thread_usage[key] == previous[key] + usage[key]
                             for key in ("inputTokens", "outputTokens")
                         )
-                    ):
+                    )
+                    if restore:
                         native_baseline = previous.copy()
                     _add_token_usage(native_baseline, usage)
+                    if restore and thread_usage.get("cacheWriteInputTokensReported") is not False:
+                        native_baseline["cacheWriteInputTokens"] = thread_usage[
+                            "cacheWriteInputTokens"
+                        ]
+                        native_baseline.pop("cacheWriteInputTokensReported", None)
+                counted_before_resume = None
                 last_thread_usage = thread_usage
                 _add_token_usage(observed_response_usage, usage)
                 turn_usage = _usage_counts(payload.get("turn_token_usage"))
