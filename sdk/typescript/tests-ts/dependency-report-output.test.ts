@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { readFile, readdir, stat } from "node:fs/promises";
+import { readFile, readdir, stat, symlink } from "node:fs/promises";
 import { join } from "node:path";
 import {
   runPreparedAnalyzers,
@@ -318,6 +318,47 @@ test("synthesis cannot discard an exploitable finding or publish a rejected resu
     ).rejects.toThrow(reason);
     expect(responses.length).toBe(verdict === "ruled_out" ? 1 : 0);
   }
+});
+
+test("report and progress aliases are rejected before investigation", async () => {
+  await using dir = await scopedTemporaryDirectory("report-progress-");
+  const reportFile = join(dir.path, "output.json");
+  const alias = join(dir.path, "alias");
+  await symlink(
+    dir.path,
+    alias,
+    process.platform === "win32" ? "junction" : "dir",
+  );
+  for (const progressEvents of [reportFile, join(alias, "output.json")]) {
+    await expect(
+      withDependencyCheckOutput(
+        {
+          subject: "npm:sample",
+          reportFile,
+          progressEvents,
+          signal,
+          warn: () => {},
+        },
+        async () => {
+          throw new Error("Unexpected investigation");
+        },
+      ),
+    ).rejects.toThrow(/different paths/u);
+    expect(await readdir(dir.path)).toEqual(["alias"]);
+  }
+});
+
+test("canceling a report save before publication leaves the name available", async () => {
+  await using dir = await scopedTemporaryDirectory("report-cancel-");
+  const path = join(dir.path, "output.json");
+  const controller = new AbortController();
+  const data = repositoryReport(report([]));
+  const save = writeDependencyReportFile(path, data, controller.signal);
+  controller.abort(new Error("Save canceled"));
+  await expect(save).rejects.toThrow("Save canceled");
+  expect(await readdir(dir.path)).toEqual([]);
+  await writeDependencyReportFile(path, data, signal);
+  expect(JSON.parse(await readFile(path, "utf8"))).toEqual(data);
 });
 
 test("failed rendering and concurrent saves do not replace another report", async () => {
