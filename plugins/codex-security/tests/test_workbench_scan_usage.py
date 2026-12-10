@@ -2390,7 +2390,11 @@ def test_native_receipt_supersedes_equal_cumulative_sdk_measurement(deep):
 
 
 @pytest.mark.parametrize("attempts", list(permutations([1, 2, 3])))
-def test_worker_receipts_use_observation_order_for_partial_writes(deep, attempts):
+@pytest.mark.parametrize("save_before_retry", [False, True])
+def test_worker_receipts_use_observation_order_for_partial_writes(
+    deep, attempts, save_before_retry
+):
+    deep.write_parent_rollout([_token_event(deep.started_at, 0)])
     for delay, (attempt, (reads, writes)) in enumerate(
         zip(attempts, [(0, 12), (140, 0), (0, 0)], strict=True)
     ):
@@ -2401,7 +2405,10 @@ def test_worker_receipts_use_observation_order_for_partial_writes(deep, attempts
             attempt=attempt,
             delay=delay,
         )
-    deep.write_parent_rollout([_token_event(deep.started_at, 0)])
+        if save_before_retry and delay == 1:
+            saved = deep.fail()["scan"]["usage"]
+            assert saved["cachedInputTokens"] == 140
+            assert saved["cacheWriteInputTokens"] == 0
     usage = deep.fail()["scan"]["usage"]
     assert usage["totalTokens"] == 150
     assert usage["cachedInputTokens"] == 0

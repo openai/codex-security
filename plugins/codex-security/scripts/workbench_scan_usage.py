@@ -148,7 +148,7 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
         latest_coverage = (
             usage if latest_coverage is None else _merge_usage_coverage(latest_coverage, usage)
         )
-    usage = _best_usage(readings) if readings else None
+    usage, _ = _best_usage(readings) if readings else (None, None)
     if usage is not None and latest_coverage is not None and latest_coverage is not usage:
         # A later coverage check can measure fewer tokens.
         token_time = usage.get("observedAt")
@@ -296,7 +296,8 @@ def _token_quality(usage: Mapping[str, Any]) -> tuple[int, bool]:
     return usage.get("totalTokens", -1), usage.get("cacheWriteInputTokensReported") is not False
 
 
-def _best_usage(readings: list[dict[str, Any]]) -> dict[str, Any]:
+def _best_usage(readings: list[dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Return the strongest compatible counts and the observation that chose the breakdown."""
     quality = max(map(_token_quality, readings))
     tied = [item for item in reversed(readings) if _token_quality(item) == quality]
     # A fresh read of an old rollout can undo a newer token correction.
@@ -312,11 +313,12 @@ def _best_usage(readings: list[dict[str, Any]]) -> dict[str, Any]:
         return observed is not None, observed
 
     # Let recency choose the breakdown before comparing partial write counts.
-    best = max(tied, key=observation_order)
+    latest_reading = max(tied, key=observation_order)
+    best = latest_reading
     for reading in tied:
         if _prefer_usage(reading, best):
             best = reading
-    return best
+    return best, latest_reading
 
 
 def _prefer_usage(candidate: Mapping[str, Any], previous: Mapping[str, Any]) -> bool:
@@ -615,8 +617,10 @@ def _worker_usage_receipts(
                 pass
     receipts = {}
     for thread_id, candidates in readings.items():
-        best = _best_usage(candidates)
-        observed = _timestamp(best.pop("observedAt"))
+        best, latest = _best_usage(candidates)
+        # Reusing an older subtotal must not backdate the worker's latest correction.
+        observed = _timestamp(latest["observedAt"])
+        best.pop("observedAt")
         receipts[thread_id] = RolloutUsage(best, set(), observed, {})
     return receipts, missing, scope
 
