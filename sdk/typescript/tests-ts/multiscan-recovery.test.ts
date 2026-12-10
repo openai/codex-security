@@ -21,7 +21,7 @@ import { writeThreatModel } from "../src/artifact-export.js";
 import { PYTHON } from "./support/security-policy.js";
 import { runMultiscan } from "../src/multiscan.js";
 import * as runtime from "../src/runtime.js";
-import { dependencies, fakeResult } from "./cli-fixtures.js";
+import { dependencies } from "./cli-fixtures.js";
 import { rejecting, throwing } from "./support/errors.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import {
@@ -857,8 +857,7 @@ describe("multiscan", () => {
         ...configured,
         recoverScan: async (scanDir, prompts) => {
           expect(prompts.scanPrompt).toBe("Shared scan instructions.");
-          await completedScan(scanDir);
-          const recovered = fakeResult(["high"]);
+          const recovered = await completedScan(scanDir);
           recovered.manifest.scan.review = {
             excludedPaths: [],
             deferredCount: 3,
@@ -1231,6 +1230,83 @@ describe("multiscan", () => {
       });
     },
   );
+
+  test.each([
+    ["scan ID", "", "", false],
+    ["repository scope", "", "src", true],
+    ["path scope", "src", "src/app.ts", true],
+    ["coverage mode", "", "", true],
+  ] as const)(
+    "preserves a different completed scan and retries only the mismatched %s",
+    async (mismatch, first, second, legacy) => {
+      const { paths, source } = await repositoryFixture("project");
+      await writeFile(
+        paths.input,
+        [
+          "id,repository,revision,scope,mode",
+          `first,${source.path},${source.revision},${first},standard`,
+          `second,${source.path},${source.revision},${second},${mismatch === "coverage mode" ? "deep" : "standard"}`,
+        ].join("\n"),
+      );
+      const run = mock(completeRun);
+      const configured = options(paths, client(run));
+      const { resultsPath } = await runMultiscan(configured);
+      const receipts = await results(resultsPath);
+      if (legacy) {
+        for (const row of receipts) {
+          delete row["scanId"];
+          delete row["resolvedPaths"];
+        }
+        await writeFile(
+          resultsPath,
+          receipts.map((r) => JSON.stringify(r) + "\n").join(""),
+        );
+      }
+      expect(await runMultiscan(configured)).toMatchObject({
+        completed: 2,
+        skipped: 2,
+      });
+      const destination = receipts[0]!["outputDir"] as string;
+      const donor = receipts[1]!["outputDir"] as string;
+      await rename(destination, join(paths.root, "original"));
+      await cp(donor, destination, { recursive: true });
+      const recoverScan = mock(
+        rejecting("Rejected bundles must not be resumed"),
+      );
+      expect(await runMultiscan({ ...configured, recoverScan })).toMatchObject({
+        completed: 2,
+        skipped: 1,
+        failed: 0,
+      });
+      expect(run).toHaveBeenCalledTimes(3);
+      expect(recoverScan).not.toHaveBeenCalled();
+      expect(await artifactBytes(destination)).toEqual(
+        await artifactBytes(donor),
+      );
+      expect((await results(resultsPath)).at(-1)).toMatchObject({
+        id: "first",
+        attempt: 2,
+      });
+    },
+  );
+
+  test("reuses configured paths after the checkout has been removed", async () => {
+    const { paths } = await repositoryFixture("configured");
+    const { configured, run } = await sealed(paths, {
+      scanOptionsByMode: {
+        standard: {
+          target: ["src", "./src/", "src/../src/app.ts"],
+          excludePaths: ["./generated", "generated"],
+        },
+      },
+    });
+    expect(await readdir(join(paths.output, "checkouts"))).toEqual([]);
+    expect(await runMultiscan(configured)).toMatchObject({
+      completed: 1,
+      skipped: 1,
+    });
+    expect(run).toHaveBeenCalledTimes(1);
+  });
 
   test("recovers a newer sealed attempt at the last safe number after rejecting unsealed output", async () => {
     const { paths } = await repositoryFixture("repo");

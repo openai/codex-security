@@ -25,10 +25,12 @@ import type { CodexSecurity, ScanOptions } from "./api.js";
 import type { CodexSecurityConfig, JsonObject } from "./config.js";
 import {
   ContractSchemaError,
+  expectedCoverageMode,
   type LoadedContract,
   loadContract,
   readScanFile,
 } from "./contract.js";
+import { normalizedScanRelativePath } from "./contract-values.js";
 import type { ScanCost, ScanUsageMeasurement } from "./cost.js";
 import {
   BATCH_COST_EXHAUSTED,
@@ -56,6 +58,7 @@ import {
   DiffTarget,
   gitOutput,
   gitProtectionRoots,
+  normalizeExcludedPaths,
   nullIfMissingPath,
   UNSUPPORTED_GIT_ENVIRONMENT,
   resolveTargetPath,
@@ -89,6 +92,8 @@ interface MultiscanReceipt extends MultiscanTask {
   status: "completed" | "failed";
   attempt: number;
   operationId?: string;
+  scanId?: string;
+  resolvedPaths?: readonly string[];
   outputDir: string;
   threatModelPath?: string;
   cost?: ScanCost;
@@ -441,7 +446,9 @@ async function runCampaign(
       saved = await completedContract(
         artifactOutput,
         await resumePluginRoot(),
-        options.signal,
+        task,
+        receipt,
+        options,
       );
       const review = saved?.review;
       if (
@@ -607,6 +614,8 @@ async function runCampaign(
         let cost: Readonly<ScanCost> | null = null;
         let measurement: Readonly<ScanUsageMeasurement> | null = null;
         let savedUsage: JsonObject | undefined;
+        let scanId: string | undefined;
+        let resolvedPaths: readonly string[] | undefined;
         let deferredCount: number | undefined;
         const observers: Pick<ScanOptions, "onMeasurement" | "onTelemetry"> = {
           onMeasurement: (value) => {
@@ -799,6 +808,11 @@ async function runCampaign(
           );
           if (result.manifest.scan.status !== "completed")
             throw new Error(`Multiscan scan ${result.manifest.scan.status}.`);
+          scanId = result.manifest.scan.id;
+          // The SDK validated these paths against the checkout, which is
+          // removed after completion and cannot resolve aliases on replay.
+          if (task.scope !== undefined || Array.isArray(scanSettings?.target))
+            resolvedPaths = result.manifest.scan.scope.includePaths;
         } catch (error) {
           if (error instanceof AttemptNumberExhaustedError) throw error;
           // Recovery retains its resumable attempt and checkout; SDK telemetry records cancellation.
@@ -838,6 +852,8 @@ async function runCampaign(
           ...task,
           status,
           attempt,
+          scanId,
+          resolvedPaths,
           ...(operationId === undefined ? {} : { operationId }),
           outputDir: scanDir,
           ...(threatModelPath === null ? {} : { threatModelPath }),
@@ -1401,12 +1417,43 @@ async function hasArtifacts(path: string): Promise<boolean> {
 async function completedContract(
   path: string,
   pluginRoot: string,
-  signal?: AbortSignal,
+  task: MultiscanTask,
+  receipt: MultiscanReceipt,
+  options: MultiscanOptions,
 ) {
+  const { signal } = options;
   try {
     signal?.throwIfAborted();
-    const contract = await loadContract(path, { pluginRoot, signal });
-    return contract.manifest.scan.status === "completed" ? contract : undefined;
+    const contract = await loadContract(path, {
+      pluginRoot,
+      signal,
+      expectedScanId: receipt.scanId,
+    });
+    const { scan } = contract.manifest;
+    const settings = options.scanOptionsByMode?.[task.mode];
+    const target = task.scope === undefined ? settings?.target : [task.scope];
+    const scoped = Array.isArray(target);
+    const paths = scoped ? (receipt.resolvedPaths ?? target) : ["."];
+    const expected = new Set(
+      paths.map((p) => normalizedScanRelativePath(p, true)),
+    );
+    const { includePaths, excludePaths } = scan.scope;
+    if (
+      scan.status !== "completed" ||
+      (scan.target.kind !== "git_revision" &&
+        scan.target.kind !== "git_worktree") ||
+      contract.mode !==
+        expectedCoverageMode(
+          { kind: scoped ? "paths" : "repository", paths },
+          task.mode,
+        ) ||
+      includePaths.length !== expected.size ||
+      !expected.isSubsetOf(new Set(includePaths)) ||
+      JSON.stringify(excludePaths) !==
+        JSON.stringify(normalizeExcludedPaths(settings?.excludePaths))
+    )
+      return;
+    return contract;
   } catch (error) {
     signal?.throwIfAborted();
     if (error instanceof ContractSchemaError) throw error;
