@@ -1,4 +1,5 @@
-import { stat } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   severityClassificationSchema,
@@ -6,6 +7,7 @@ import {
   type SeverityClassificationBinding,
   type SeverityClassificationCheckpoint,
 } from "./classify-severity.js";
+import type { ScanSeverityClassification } from "./classify-scan-severity.js";
 import type { JsonObject } from "./config.js";
 import { gitProtectionRoots } from "./targets.js";
 import { CodexSecurityError } from "./errors.js";
@@ -21,6 +23,7 @@ import {
 
 /** @internal */
 export class SeverityStore {
+  private readonly reviewId = randomUUID();
   private options?: Promise<Omit<WorkbenchCommandOptions, "python">>;
 
   constructor(
@@ -46,6 +49,7 @@ export class SeverityStore {
           classificationRuns: result.classificationRuns,
           rubricSha256: result.rubricCheckpointSha256,
           rubric: {
+            reviewId: this.reviewId,
             sha256: result.rubricSha256,
             revision: result.rubricRevision,
           },
@@ -66,6 +70,7 @@ export class SeverityStore {
       save: async (finding, assessment, result) => {
         await this.run("severity-classification", {
           action: "save",
+          reviewId: this.reviewId,
           scanId,
           finding,
           previousInputSha256: previousInputs.get(finding.findingId) ?? null,
@@ -78,6 +83,29 @@ export class SeverityStore {
         });
       },
     };
+  }
+
+  async finish(result: ScanSeverityClassification): Promise<void> {
+    const temporary = join(
+      this.scanDirectory,
+      `.severity-classification-${randomUUID()}.json`,
+    );
+    try {
+      await writeFile(temporary, `${JSON.stringify(result, null, 2)}\n`, {
+        flag: "wx",
+        mode: 0o600,
+        signal: this.signal,
+      });
+      this.signal?.throwIfAborted();
+      await this.run("severity-classification", {
+        action: "finish",
+        scanId: result.scanId,
+        reviewId: this.reviewId,
+        temporary,
+      });
+    } finally {
+      await rm(temporary, { force: true });
+    }
   }
 
   async read(scanId: string): Promise<SeverityClassification | undefined> {

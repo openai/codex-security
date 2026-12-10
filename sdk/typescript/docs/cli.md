@@ -2466,9 +2466,11 @@ The result and checkpoint record `classificationRuns`; changing the count, or
 reusing an older checkpoint with no recorded count, triggers fresh classification.
 Older results remain readable; publication does not silently run a model.
 Use `--reprocess` to replace assessments, including when changing only model
-or effort. A successful
-run also writes `severity-classification.json`, but publication reads the database. Original findings and sealed artifacts remain
-unchanged.
+or effort. If classifications overlap for the same scan, the last one to begin
+checkpointing owns the selection. An earlier review cannot save further votes or
+replace the JSON export and returns an error if it tries. A successful run
+writes `severity-classification.json`. Publication reads the database.
+Original findings and sealed artifacts remain unchanged.
 
 Repeat `--finding-id ID` for a subset from the selected scan. Dedupe returns
 `scanRepresentativeFindingIds` for this selection, in the same order as its
