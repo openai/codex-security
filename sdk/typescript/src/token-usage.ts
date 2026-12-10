@@ -1,5 +1,5 @@
 /* Generated from plugin token-usage.ts. Run `pnpm generate:models`. */
-import { isRecord } from "./record.js";
+import { isRecord } from "./record.ts";
 
 export interface ScanTokenUsage {
   input_tokens: number;
@@ -71,4 +71,17 @@ export function parseTokenCounters(
     output_tokens: output,
     reasoning_output_tokens: reasoning,
   };
+}
+
+export function parseTokenUsage(
+  value: unknown,
+): ScanTokenUsage | "overflow" | null {
+  return checkedTotal(parseTokenCounters(value));
+}
+
+export function checkedTotal(counters: ReturnType<typeof parseTokenCounters>) {
+  if (counters === null || counters === "overflow") return counters;
+  const total = counters.input_tokens + counters.output_tokens;
+  if (!Number.isSafeInteger(total)) return "overflow";
+  return { ...counters, total_tokens: total };
 }

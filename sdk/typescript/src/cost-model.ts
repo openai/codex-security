@@ -1,11 +1,13 @@
 import { vertexModelPricing } from "./vertex-pricing.js";
 import { bedrockModelPricing } from "./bedrock-pricing.js";
 import {
+  checkedTotal,
   parseTokenCounters,
+  parseTokenUsage,
   type ScanTokenUsage,
   type TokenCounters,
 } from "./token-usage.js";
-export { parseTokenCounters } from "./token-usage.js";
+export { parseTokenCounters, parseTokenUsage } from "./token-usage.js";
 export type { ScanTokenUsage } from "./token-usage.js";
 
 export type ScanPricingContext =
@@ -144,19 +146,6 @@ export function nativeTokenCounters(counts: Record<string, unknown>) {
 export function tokenUsage(value: unknown): ScanTokenUsage | null {
   const usage = parseTokenUsage(value);
   return usage === "overflow" ? null : usage;
-}
-
-export function parseTokenUsage(
-  value: unknown,
-): ScanTokenUsage | "overflow" | null {
-  return checkedTotal(parseTokenCounters(value));
-}
-
-function checkedTotal(counters: ReturnType<typeof parseTokenCounters>) {
-  if (counters === null || counters === "overflow") return counters;
-  const total = counters.input_tokens + counters.output_tokens;
-  if (!Number.isSafeInteger(total)) return "overflow";
-  return { ...counters, total_tokens: total };
 }
 
 function combineTokenCounters(

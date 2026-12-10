@@ -120,6 +120,23 @@ test("known writes cannot be priced as reads when the read count is missing", ()
   );
 });
 
+test("overflowing usage leaves the reference price incomplete", () => {
+  for (const input_tokens of [
+    Number.MAX_SAFE_INTEGER,
+    Number.MAX_SAFE_INTEGER + 1,
+  ]) {
+    const usage = { ...attempt.usage, input_tokens };
+    const { fixedPrice } = compareCosts([{ ...attempt, usage }], {
+      usdPerMillion,
+    }).baseline;
+    assert.deepEqual(fixedPrice, {
+      knownUsd: null,
+      missing: 1,
+      totalUsd: null,
+    });
+  }
+});
+
 test("avoid double counting attempts and dropping unmatched charges", () => {
   assert.throws(
     () => compareCosts([attempt, attempt], { usdPerMillion }),

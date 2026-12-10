@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
-import { normalizeTokenUsage } from "../../sdk/typescript/src/token-usage.ts";
+import { parseTokenUsage } from "../../sdk/typescript/src/token-usage.ts";
 import type { RunRecord, Variant } from "./experiment.mts";
 
 type Attempt = Pick<RunRecord, "pair" | "variant" | "status" | "usage">;
@@ -36,12 +36,12 @@ function observedPrice(usage: unknown, rates: Prices["usdPerMillion"]) {
   const writeRate = rates.cacheWrite ?? rates.input;
   const needWrites = missingReads || writeRate !== rates.input;
   // Ignore unrelated counters when the write count cannot affect the price.
-  const counts = normalizeTokenUsage(
+  const counts = parseTokenUsage(
     needWrites
       ? counters
       : { input_tokens, cached_input_tokens, output_tokens },
   );
-  if (!counts) return missing;
+  if (counts === null || counts === "overflow") return missing;
   const {
     input_tokens: input,
     cached_input_tokens: cached,
