@@ -1043,7 +1043,12 @@ describe("scan and patch workflow", () => {
     expect(outcome.exitCode, outcome.stderr).toBe(0);
     expect(risk?.files).toEqual(["src/finding-1.ts"]);
     expect(risk?.patch).toContain("-user edit\n+fixed\n");
-    expect(JSON.parse(outcome.stdout).patchRisk.report).toContain(summary);
+    expect(risk?.patch).not.toContain("concurrent edit");
+    const report = JSON.parse(outcome.stdout).patchRisk.report;
+    expect(report).toContain(summary);
+    const warning = "1 changed file was outside this assessment.";
+    expect(report).toContain(warning);
+    expect(outcome.stderr).toContain(warning);
   });
 
   describe("saved-finding Git publication", () => {

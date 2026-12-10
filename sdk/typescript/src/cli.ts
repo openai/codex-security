@@ -1559,6 +1559,7 @@ interface PatchRiskRequest {
   base: string;
   head?: string;
   files?: readonly string[];
+  observedFiles?: readonly string[];
   configuration: SkillConfiguration;
 }
 
@@ -7834,16 +7835,17 @@ export async function main(
             );
             let patchRisk: PatchRiskAssessment | undefined;
             if (options.assessPatchRisk && typeof patchBase === "string") {
-              const files = publication
+              const verified = publication
                 ? undefined
                 : verifiedPatchFiles(selected, patches);
-              if (publication ? publication.hasChanges : files?.length) {
+              if (publication ? publication.hasChanges : verified?.length) {
                 patchRisk = await runPatchRiskAssessment(
                   {
                     repository: selected.repository,
                     base: publication?.parent ?? patchBase,
                     head: publication?.tree,
-                    files,
+                    files: verified,
+                    observedFiles: files,
                     configuration: options,
                     auth: options.auth,
                   },
@@ -10634,7 +10636,21 @@ async function assessPatchRisk(
         `Patch risk assessment exited with status ${status}.`,
       );
     }
-    return { report: report.text().trim() };
+    let text = report.text().trim();
+    if (text && request.observedFiles) {
+      const assessed = new Set(changedFiles);
+      const omitted = request.observedFiles.filter(
+        (file) => !assessed.has(file),
+      ).length;
+      if (omitted > 0) {
+        const note =
+          omitted === 1
+            ? "1 changed file was outside this assessment."
+            : `${omitted} changed files were outside this assessment.`;
+        text = `${note} Review those local changes separately.\n\n${text}`;
+      }
+    }
+    return { report: text };
   } finally {
     await rm(root, { recursive: true, force: true });
   }
