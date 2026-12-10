@@ -411,6 +411,7 @@ test("patch finds a saved ID when another finding closes between pages", async (
     onWorkbench: async (args, input) => {
       if (args[0] !== "list-global-findings") return workbench(args, input);
       const result = await workbench([...args, "--limit", "1"], input);
+      expect(result["findings"]).toEqual([second!]);
       if (!args.includes("--offset")) {
         await workbench([
           "set-finding-triage",
@@ -439,4 +440,24 @@ test("patch finds a saved ID when another finding closes between pages", async (
     cli.stderr.text(),
   ).toBe(0);
   expect(received).toEqual([second!.occurrenceId]);
+});
+
+test("global ID lookup keeps closed findings out of mixed selections", async () => {
+  const { workbench, canonical } = await savedEvidence();
+  const [open, closed] = canonical.findings;
+  const result = await workbench(
+    [
+      "list-global-findings",
+      "--status",
+      "open",
+      "--identifier",
+      open!.findingId,
+      "--identifier",
+      closed!.occurrenceId,
+    ],
+    "finding-pages",
+  );
+  expect(result["findings"]).toEqual([
+    expect.objectContaining({ occurrenceId: open!.occurrenceId }),
+  ]);
 });

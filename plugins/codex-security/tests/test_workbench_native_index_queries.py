@@ -82,6 +82,29 @@ def test_global_finding_filters_apply_before_pagination(workbench_api, indexed_c
     ]
 
 
+@pytest.mark.cross_platform
+def test_saved_id_inherits_closure_from_earlier_occurrence(workbench_api, indexed_collections):
+    db, targets = indexed_collections
+    db.execute(
+        "UPDATE scans SET target_id = ? WHERE id = ?", (stable_target_id(targets[0]), SCAN_IDS[1])
+    )
+    db.execute(
+        "UPDATE finding_occurrences SET created_at = '2025-12-31T00:00:00Z' WHERE id = 'occurrence-0'"
+    )
+    link(db, "occurrence-0", "occurrence-1")
+    db.execute(
+        "INSERT INTO finding_triage (occurrence_id, status, close_reason, note, updated_at) "
+        "VALUES ('occurrence-0', 'closed', 'false_positive', 'Reviewed', ?)",
+        (NOW,),
+    )
+
+    query = workbench_api["native_indexes"].list_global_findings
+    assert query(db, query_args(identifier=["finding-1"], status="open"))["findings"] == []
+    (finding,) = query(db, query_args(identifier=["finding-1"], status="closed"))["findings"]
+    assert finding["occurrenceId"] == "occurrence-1"
+    assert finding["knownScanIds"] == SCAN_IDS[:2]
+
+
 @pytest.mark.parametrize("matched", [False, True])
 def test_latest_scan_confirmation_uses_group_membership(
     workbench_api, indexed_collections, matched

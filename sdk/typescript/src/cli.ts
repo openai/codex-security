@@ -9779,7 +9779,10 @@ async function selectSavedFindings(
     const remaining = new Set(identifiers);
     const scanIds = new Set<string | undefined>();
     for await (const finding of workbenchFindings(
-      ["list-global-findings", "--status", "open"],
+      workbenchArgs("list-global-findings", {
+        status: "open",
+        identifier: identifiers,
+      }),
       dependencies,
     )) {
       for (const identifier of [finding.occurrenceId, finding.findingId]) {
