@@ -8,6 +8,8 @@ for a native per-Test finding UUID (containing `testId`).
 Incomplete pages are rejected; export all pages before selecting findings.
 Application-level finding summaries, PDF reports and DOCX reports are not inputs
 to this reader.
+To have Tenzai test Codex's own findings, see
+[Tenzai validation](../tenzai-validation.md).
 
 ## Collect a Test with Codex Security
 
