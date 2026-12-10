@@ -13382,17 +13382,15 @@ async function executeScan(
         postScanPromptFile: arguments_.postScanPromptFile,
         failOnSeverity: arguments_.failureSeverity,
         cyberAccessProgram: arguments_.cyberAccessProgram,
-        ...(arguments_.projectConfig === undefined
-          ? {}
-          : {
-              projectConfig: {
-                ...arguments_.projectConfig,
-                sources: configurationSources(
-                  arguments_.projectConfig.sources,
-                  preflight.deepScanSources,
-                ),
-              },
-            }),
+        ...(arguments_.projectConfig && {
+          projectConfig: {
+            ...arguments_.projectConfig,
+            sources: configurationSources(
+              arguments_.projectConfig.sources,
+              preflight.deepScanSources,
+            ),
+          },
+        }),
       },
     };
   }
