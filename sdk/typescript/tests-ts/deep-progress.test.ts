@@ -43,7 +43,11 @@ describe("Deep Scan progress", () => {
     const progress: DeepScanProgress[] = [];
     const tracker = new ScanProgressTracker({
       read: async () => workbenchResult(stored),
-      onDeepProgress: (update) => progress.push(update),
+      onDeepProgress: (update) => {
+        progress.push({ ...update });
+        // Consumer edits must leave the next poll's comparison intact.
+        update.completed++;
+      },
     });
     await tracker.refresh();
     for (const update of updates) {
@@ -57,19 +61,17 @@ describe("Deep Scan progress", () => {
 
   test("does not queue or await stalled polls during stop", async () => {
     const onDeepProgress = mock(() => {});
-    const started = Promise.withResolvers<void>();
     const read = mock(async (signal: AbortSignal) => {
-      started.resolve();
       await once(signal, "abort");
       return workbenchResult({ completed: 1, active: 0, maximum: 40 });
     });
     const tracker = new ScanProgressTracker({ read, onDeepProgress });
 
     const first = tracker.refresh();
-    await started.promise;
-    const second = tracker.refresh();
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(tracker.refresh()).toBe(first);
     tracker.stop();
-    await Promise.all([first, second]);
+    await first;
 
     await tracker.refresh();
     expect(read).toHaveBeenCalledTimes(1);
