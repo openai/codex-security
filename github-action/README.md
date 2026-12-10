@@ -603,6 +603,12 @@ and artifact uploads retain their existing controls.
 
 - **Checkout or history errors:** use the triggering revision, `fetch-depth: 0`
   for PRs, and `persist-credentials: false`.
+- **CLI installation errors** can occur even when `npm ci` works in another
+  step. By default, the installer uses isolated npm configuration and ignores
+  the runner’s `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` and `NODE_EXTRA_CA_CERTS`.
+  Even for dry runs, check that the runner or job container can reach
+  `registry.npmjs.org` directly over HTTPS and that Node trusts its certificate
+  chain.
 - **Authentication errors:** for OpenAI, check the repository secret and model access.
   For Bedrock, check the AWS identity, session expiry, region, and permission to
   invoke the exact model ID.
