@@ -50,7 +50,8 @@ function provider(options: {
   );
   return {
     observations,
-    embed: (findings = [example]) => embedder.embed(findings),
+    embed: (findings: readonly Finding[] = [example]) =>
+      embedder.embed(findings),
   };
 }
 
@@ -420,22 +421,24 @@ test.each(["no body", "rejected cleanup", "pending cleanup"])(
   },
 );
 
-test("invalid dimensions, positions and zero vectors cannot be assigned to findings", async () => {
+test.each([
+  { input: "separate findings", findings: [example, example] },
+  { input: "a chunked finding", findings: [longFinding] },
+])("rejects invalid vectors for $input", async ({ findings }) => {
   const item = (index: number, embedding = vector()) => ({ index, embedding });
-  const cases = [
+  for (const data of [
     [item(0), item(1), item(0)],
     [item(0, [1]), item(1)],
     [item(0), item(0)],
     [item(0), item(2)],
-    [item(0), item(1, vector().fill(0))],
-  ];
-  let payload: unknown;
-  const { embed } = provider({
-    request: async () =>
-      Response.json({ model: EMBEDDING_MODEL, data: payload }),
-  });
-  for (payload of cases)
-    await expect(embed([example, example])).rejects.toMatchObject({
+    [item(1), item(0, vector().fill(0))],
+  ]) {
+    const { embed, observations } = provider({
+      request: async () => Response.json({ model: EMBEDDING_MODEL, data }),
+    });
+    await expect(embed(findings)).rejects.toMatchObject({
       code: "embedding_failed",
     });
+    expect(observations).toEqual([batch("failed", null, 2)]);
+  }
 });
