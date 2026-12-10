@@ -1118,6 +1118,7 @@ env_key = "CODEX_API_KEY"
             argv: readonly string[];
             runnerTrackingId: string | undefined;
             libraryPath: string | undefined;
+            gitEnvironment: { PATH: string | undefined };
           }
         | undefined;
       childProcess.spawn = ((
@@ -1139,6 +1140,7 @@ env_key = "CODEX_API_KEY"
             codexHome: options.env?.CODEX_HOME,
             runnerTrackingId: options.env?.RUNNER_TRACKING_ID,
             libraryPath: options.env?.LD_LIBRARY_PATH,
+            gitEnvironment: { PATH: options.env?.PATH },
             argv: args,
           };
           return originalSpawn(command, [nativeLauncher, ...args], options);
@@ -1189,6 +1191,7 @@ env_key = "CODEX_API_KEY"
           runtimeEnvironment.RUNNER_TRACKING_ID,
         );
         assert.equal(preflight.libraryPath, runtimeEnvironment.LD_LIBRARY_PATH);
+        assert.equal(preflight.gitEnvironment.PATH, runtimeEnvironment.PATH);
         assert.equal(invocation.codexHome, codexHome);
         assertFlagPair(invocation.argv, "--model", "gpt-6.1-sol");
         assert.deepEqual(invocation.runtimeEnvironment, runtimeEnvironment);

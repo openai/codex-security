@@ -573,7 +573,9 @@ Bubblewrap from `PATH`; see [Ubuntu sandbox setup](#ubuntu-sandbox-setup) for VM
 setup and requirements for self-hosted runners and job containers.
 
 npm and Python are found on the runner's `PATH`; `actions/setup-node` and `actions/setup-python` can select installations.
-Python helpers preserve the selected virtual environment and library settings.
+Install runner tools and virtual environments outside the checkout. The Action
+skips search directories inside the checkout and those that link npm or Python
+back into it. Python helpers preserve the selected virtual environment and library settings.
 The runner's process tracking marker is retained by the scan coordinator and Deep Scan workers.
 See [inference providers](#inference-providers) for the environment variables
 to pass to the scan step.
