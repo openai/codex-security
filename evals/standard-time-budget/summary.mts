@@ -19,7 +19,7 @@ function mean(values: number[]) {
     : null;
 }
 
-function usageValue(record: RunRecord, field: UsageField) {
+function usageValue(record: Pick<RunRecord, "usage">, field: UsageField) {
   const usage = record.usage as Partial<Record<UsageField, number>> | undefined;
   const value = usage?.[field];
   return typeof value === "number" && Number.isFinite(value) ? value : null;
@@ -29,6 +29,24 @@ function totalTokens(record: RunRecord) {
   const input = usageValue(record, "input_tokens");
   const output = usageValue(record, "output_tokens");
   return input === null || output === null ? null : input + output;
+}
+
+function knownTokens(records: RunRecord[]) {
+  let subtotal: number | null = null;
+  for (const { usage } of records) {
+    const measured =
+      usage && typeof usage === "object" && "knownUsage" in usage
+        ? usage.knownUsage
+        : usage;
+    // Cached input is already included in input_tokens.
+    for (const field of ["input_tokens", "output_tokens"] as const) {
+      const value = usageValue({ usage: measured }, field);
+      if (value !== null) {
+        subtotal = (subtotal ?? 0) + value;
+      }
+    }
+  }
+  return subtotal;
 }
 
 function sumKnown(values: (number | null)[]) {
@@ -46,10 +64,32 @@ function summarizeArm(records: RunRecord[]) {
     completed.length
       ? completed.reduce((total, record) => total + getValue(record.report), 0)
       : null;
+  const delivered = records.reduce(
+    (total, record) => total + (record.report?.foundCount ?? 0),
+    0,
+  );
+  const expected = records.reduce(
+    (total, record) =>
+      total +
+      (record.status === "completed"
+        ? record.report.expectedCount
+        : record.expectedCount),
+    0,
+  );
+  const tokens = sumKnown(records.map(totalTokens));
   return {
+    delivery: {
+      foundCount: delivered,
+      expectedCount: expected,
+      recall: expected ? delivered / expected : null,
+      tokensPerFound: delivered && tokens !== null ? tokens / delivered : null,
+    },
     attempted: records.length,
     completed: completed.length,
     failed: records.length - completed.length,
+    pairsNeedingAdjudication: records.flatMap(({ pair, report }) =>
+      report?.needsAdjudication ? [pair] : [],
+    ),
     successRate: records.length ? completed.length / records.length : null,
     meanElapsedMs: mean(records.map((record) => record.elapsedMs)),
     meanRecall: mean(completed.map((record) => record.report.recall)),
@@ -67,10 +107,11 @@ function summarizeArm(records: RunRecord[]) {
           sumKnown(records.map((record) => usageValue(record, field))),
         ]),
       ) as Record<UsageField, number | null>),
-      total_tokens: sumKnown(records.map(totalTokens)),
+      total_tokens: tokens,
       missingUsageRuns: records.filter((record) =>
         usageFields.some((field) => usageValue(record, field) === null),
       ).length,
+      known_tokens: knownTokens(records),
     },
   };
 }
@@ -139,5 +180,22 @@ export function summarizeRuns(records: RunRecord[]) {
         total_tokens: meanDelta(totalTokens),
       },
     },
+  };
+}
+
+export function summarizeExperiment(
+  records: RunRecord[],
+  plannedPairs: number,
+) {
+  const summary = summarizeRuns(records);
+  return {
+    progress: {
+      plannedPairs,
+      missingResults: {
+        baseline: plannedPairs - summary.arms.baseline.attempted,
+        "time-aware": plannedPairs - summary.arms["time-aware"].attempted,
+      },
+    },
+    ...summary,
   };
 }

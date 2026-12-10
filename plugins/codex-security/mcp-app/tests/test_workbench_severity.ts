@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFile, stat } from "node:fs/promises";
+import { readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { importSource } from "./import-module.ts";
@@ -48,7 +48,7 @@ function save(
 function begin(
   scanId: string,
   findingIds: string[],
-): Severity.SeverityCheckpoint {
+): Extract<Severity.SeverityCheckpoint, { action: "begin" }> {
   return {
     action: "begin",
     scanId,
@@ -200,4 +200,68 @@ test("old database reads use legacy assessments without migrating or changing th
   const missing = join(directory, "missing.sqlite3");
   assert.throws(() => readSeverityClassification(missing, "scan"));
   await assert.rejects(stat(missing), { code: "ENOENT" });
+});
+
+test("a late severity vote cannot replace a newer classification with different settings", (t) => {
+  const database = open(t);
+  const start = begin("scan", ["finding"]);
+  const earlier = save("finding");
+  earlier.assessment.classificationRuns = 1;
+  severityCheckpoint(database, { ...start, classificationRuns: 1 }, "first");
+
+  const current = save("finding");
+  current.assessment.classificationRuns = 3;
+  current.assessment.level = "critical";
+  const settings = { ...start, classificationRuns: 3 };
+  severityCheckpoint(database, settings, "second");
+  severityCheckpoint(database, current, "completed");
+
+  assert.throws(
+    () => severityCheckpoint(database, earlier, "late"),
+    /Severity classification settings changed/,
+  );
+  for (const field of ["rubricSha256", "knowledgeBaseSha256"] as const) {
+    const stale = save("finding");
+    stale.assessment.classificationRuns = 3;
+    stale.assessment[field] = "different";
+    assert.throws(
+      () => severityCheckpoint(database, stale, "late"),
+      /Severity classification settings changed/,
+    );
+  }
+  const expected = [{ ...current.assessment, assessedAt: "completed" }];
+  assert.deepEqual(assessments(database, ["finding"]), expected);
+  assert.deepEqual(severityCheckpoint(database, settings, "resume"), {
+    assessments: expected,
+  });
+});
+
+test("a superseded review cannot publish its cached export", async (t) => {
+  const database = open(t);
+  const directory = await temporary.create("severity-export-");
+  const output = join(directory, "severity-classification.json");
+  const start = begin("scan", []);
+  for (const reviewId of ["first", "second"]) {
+    severityCheckpoint(
+      database,
+      { ...start, rubric: { sha256: null, reviewId } },
+      "started",
+    );
+  }
+  const finish = (reviewId: string) =>
+    severityCheckpoint(
+      database,
+      {
+        action: "finish",
+        scanId: "scan",
+        reviewId,
+        temporary: join(directory, reviewId),
+      },
+      "completed",
+    );
+  await writeFile(join(directory, "first"), "earlier");
+  await writeFile(join(directory, "second"), "current");
+  finish("second");
+  assert.throws(() => finish("first"), /superseded/);
+  assert.equal(await readFile(output, "utf8"), "current");
 });

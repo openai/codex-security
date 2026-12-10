@@ -224,6 +224,11 @@ test("draft schema preserves a legacy summary and rejects empty authored Markdow
     draftApi.scanDraftInputSchema.parse({ ...draft(), threatModel })
       .threatModel;
   assert.deepEqual(parse(legacy), legacy);
-  for (const content of ["", " \n\t"])
+  assert.deepEqual(parse(model), model);
+  for (const content of ["\u0085", "\u001c", "\ufeff# Authored"]) {
+    const authored = { ...model, content };
+    assert.deepEqual(parse(authored), authored);
+  }
+  for (const content of ["", " \n\t", "\ufeff"])
     assert.throws(() => parse({ format: "markdown", content }));
 });
