@@ -293,6 +293,9 @@
 - avoid conflating checkout names during discovery ([#3158](https://github.com/openai/codex-security/pull/3158))
 - stream artifact hashes for hosted scan receipts ([#3023](https://github.com/openai/codex-security/pull/3023))
 - honor exact scan start and completion times ([#3394](https://github.com/openai/codex-security/pull/3394))
+- keep Markdown block markers visible in scan reports ([#2448](https://github.com/openai/codex-security/pull/2448))
+- preserve intraword underscores in URLs and skip unnecessary Markdown escaping ([#2709](https://github.com/openai/codex-security/pull/2709))
+- preserve relative Windows launcher paths with spaces ([#2938](https://github.com/openai/codex-security/pull/2938))
 
 </details>
 
