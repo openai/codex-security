@@ -21,10 +21,11 @@ import { afterEach, describe, expect, spyOn, test, mock } from "bun:test";
 import { main } from "../src/cli.js";
 import { ScanCostLimitExceededError } from "../src/errors.js";
 import { runMultiscan } from "../src/multiscan.js";
+import { measurementFromUsage } from "../src/scan-measurement.js";
 import { captureCodexTurn } from "./support/codex.js";
 import { TestClient, mockWorkbench } from "./support/api-client.js";
 import { preparedRuntime } from "./support/api-events.js";
-import { dependencies } from "./cli-fixtures.js";
+import { dependencies, fakeResult } from "./cli-fixtures.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { rejecting } from "./support/errors.js";
 import {
@@ -141,10 +142,41 @@ second,${source.path},${source.revision}
       ),
     );
     expect(limits).toEqual([2, 1]);
-    expect(summary).toMatchObject({ failed: 3 });
-    expect((await results(summary.resultsPath)).at(-1)?.["error"]).toContain(
-      "invocation cost limit is exhausted",
+    expect(summary).toMatchObject({ failed: 2, deferred: 1 });
+    expect(
+      (await results(summary.resultsPath)).map((row) => row["id"]),
+    ).toEqual(["first", "second"]);
+
+    const plans: unknown[] = [];
+    const recovered = await runMultiscan(
+      options(
+        paths,
+        client(async (_repo, scan = {}) => {
+          limits.push(scan.maxCostUsd!);
+          return completedScan(scan.outputDir!);
+        }),
+        {
+          maxAttempts: 1,
+          maxTotalCostUsd: 6,
+          recoverScan: async () => undefined,
+          onBudget: (plan) => plans.push(plan),
+        },
+      ),
     );
+    expect(plans).toEqual([{ repositories: 2, attempts: 2, shareUsd: 3 }]);
+    expect(limits).toEqual([2, 1, 3, 3]);
+    expect(recovered).toMatchObject({
+      completed: 2,
+      skipped: 1,
+      unstarted: 1,
+      failed: 0,
+    });
+    const resumed = await runMultiscan(options(paths, client(completeRun)));
+    expect(resumed).toMatchObject({ completed: 3, skipped: 2 });
+    expect((await results(summary.resultsPath)).at(-1)).toMatchObject({
+      id: "third",
+      attempt: 1,
+    });
   });
 
   test("recovers a task denied its first scan by an exhausted recovery budget", async () => {
@@ -171,15 +203,30 @@ second,${source.path},${source.revision}
     expect(initial.failed).toBe(2);
     const recover = () =>
       runMultiscan({ ...configured, recoverScan: async () => undefined });
-    expect(await recover()).toMatchObject({ completed: 1, failed: 1 });
+    expect(await recover()).toMatchObject({
+      completed: 1,
+      failed: 0,
+      deferred: 1,
+    });
     const receipts = await results(initial.resultsPath);
-    const denied = receipts.at(-1)!;
-    expect(denied["error"]).toContain("invocation cost limit is exhausted");
-    expect(denied["attempt"]).toBe(2);
+    expect(receipts.map((row) => row["id"])).toEqual([
+      "standard",
+      "deep",
+      "standard",
+    ]);
 
-    // Earlier recovery preflights recorded this failure as attempt zero.
-    denied["attempt"] = 0;
-    denied["outputDir"] = join(paths.output, "artifacts", "deep", "attempt-0");
+    // Older recovery preflights appended a denial at attempt zero.
+    receipts.push({
+      id: "deep",
+      repository: paths.source.path,
+      revision: paths.source.revision,
+      mode: "deep",
+      status: "failed",
+      error:
+        "The invocation cost limit is exhausted. No further scan attempts can start.",
+      attempt: 0,
+      outputDir: join(paths.output, "artifacts", "deep", "attempt-0"),
+    });
     await writeFile(
       initial.resultsPath,
       receipts.map((row) => JSON.stringify(row) + "\n").join(""),
@@ -191,6 +238,106 @@ second,${source.path},${source.revision}
       attempt: 2,
     });
   });
+
+  test("preserves old budget denials without recovering unstarted rows", async () => {
+    const { paths, source } = await repositoryFixture("queued");
+    const configured = options(paths, client(completeRun));
+    const { resultsPath } = await runMultiscan(configured);
+    const legacy = {
+      id: "queued",
+      repository: source.path,
+      revision: source.revision,
+      mode: "standard",
+      outputDir: join(paths.output, "artifacts", "queued", "attempt-1"),
+      attempt: 1,
+      status: "failed",
+      error:
+        "The invocation cost limit is exhausted. No further scan attempts can start.",
+    };
+    await writeFile(resultsPath, JSON.stringify(legacy) + "\n");
+    const artifactRoot = join(paths.output, "artifacts", "queued");
+    await rm(artifactRoot, { recursive: true });
+    expect(
+      await runMultiscan({ ...configured, recoverScan: async () => undefined }),
+    ).toMatchObject({
+      unstarted: 1,
+      skipped: 1,
+      completed: 0,
+    });
+    await expect(access(artifactRoot)).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+    await runMultiscan(configured);
+    expect(await results(resultsPath)).toMatchObject([
+      legacy,
+      { id: "queued", attempt: 2, status: "completed" },
+    ]);
+  });
+
+  test.each([false, true])(
+    "reports budget deferrals without replacing earlier receipts (recover=%p)",
+    async (recover) => {
+      const paths = await twoModes();
+      const args = [
+        "bulk-scan",
+        "repositories.csv",
+        "--output-dir",
+        "results",
+        "--workers",
+        "1",
+        "--max-total-cost",
+        "6",
+        "--json",
+      ];
+      if (recover) {
+        const initial = createCliTest(main);
+        expect(
+          await initial.runCli(
+            args,
+            dependencies({
+              currentDirectory: paths.root,
+              onTurn: () => {
+                throw new Error("Initial failure");
+              },
+            }),
+          ),
+        ).toBe(2);
+        expect(JSON.parse(initial.stdout.text())).toMatchObject({ failed: 2 });
+      }
+      const { runCli, stderr, stdout } = createCliTest(main);
+      const code = await runCli(
+        recover ? [...args, "--recover"] : args,
+        dependencies({
+          currentDirectory: paths.root,
+          result: Object.assign(fakeResult(), {
+            cost: {
+              model: "gpt-5.6-sol",
+              inputTokens: 10,
+              cachedInputTokens: 0,
+              cacheWriteInputTokens: 0,
+              outputTokens: 10,
+              estimatedUsd: 6,
+            },
+          }),
+        }),
+      );
+      expect(code).toBe(2);
+      expect(JSON.parse(stdout.text())).toMatchObject({
+        completed: 1,
+        failed: 0,
+        deferred: 1,
+      });
+      expect(stderr.text()).toContain("$3.00");
+      expect(stderr.text()).toContain("Model-based finding matching");
+      expect(stderr.text()).toContain("cannot be matched later by scan ID");
+      expect(stderr.text()).toContain("Use --recover");
+      expect(stderr.text()).toContain("without --recover");
+      const receipts = await results(join(paths.output, "results.jsonl"));
+      expect(receipts.filter((row) => row["id"] === "deep")).toHaveLength(
+        recover ? 1 : 0,
+      );
+    },
+  );
 
   test("prepares shared prompt files once while missing sources remain row failures", async () => {
     const paths = await fixture();
@@ -552,46 +699,61 @@ second,${source.path},${source.revision}
     });
   });
 
-  test.each([false, true])(
-    "retains usage for failed or canceled bulk attempts: canceled=%p",
-    async (cancel) => {
-      const { paths } = await repositoryFixture("synthetic-usage");
+  test.each([
+    ["unpriced failure", "failed", "synthetic-unpriced-model"],
+    ["cancellation", "canceled", "synthetic-unpriced-model"],
+    ["partial failure", "failed", "gpt-5.6-sol"],
+    ["budget stop", "failed", "gpt-5.6-sol"],
+    ["complete failure", "failed", "gpt-5.6-sol"],
+    ["partial success", "completed", "gpt-5.6-sol"],
+  ] as const)(
+    "keeps measured usage separate from bulk attempt totals: %s",
+    async (scenario, outcome, model) => {
+      const { paths } = await repositoryFixture("bulk-usage");
       const controller = new AbortController();
-      const measurement = {
-        coverage: "partial" as const,
-        cost: null,
-        observedAt: "2026-10-01T00:00:00.000Z",
-        threadCount: 1,
-        missingThreadCount: 1,
-        usage: {
-          input_tokens: 100,
-          cached_input_tokens: 0,
-          cache_write_input_tokens: 0,
-          output_tokens: 5,
-          reasoning_output_tokens: 0,
-          total_tokens: 105,
-        },
-      };
+      const measurement = measurementFromUsage(
+        { input_tokens: 100, output_tokens: 5, cache_write_input_tokens: 0 },
+        model,
+      );
+      const complete = scenario === "complete failure";
+      if (!complete) {
+        measurement.coverage = "partial";
+        measurement.missingThreadCount = 1;
+      }
       const run = runMultiscan(
         options(
           paths,
-          client(async (_repository, scanOptions = {}) => {
-            scanOptions.onMeasurement?.(measurement);
-            if (cancel) controller.abort(new Error("Synthetic cancellation"));
+          client(async (_repository, scan = {}) => {
+            scan.onMeasurement?.(measurement);
+            if (outcome === "completed")
+              return Object.assign(await completedScan(scan.outputDir!), {
+                cost: measurement.cost,
+              });
+            if (outcome === "canceled")
+              controller.abort(new Error("Synthetic cancellation"));
+            if (scenario === "budget stop")
+              throw new ScanCostLimitExceededError(
+                0.00001,
+                measurement.cost!,
+                scan.outputDir!,
+              );
             throw new Error("Synthetic execution failure");
           }),
           { maxAttempts: 1, signal: controller.signal },
         ),
       );
-      if (cancel) await expect(run).rejects.toThrow("Synthetic cancellation");
-      else expect(await run).toMatchObject({ completed: 0, failed: 1 });
-      expect(await results(join(paths.output, "results.jsonl"))).toMatchObject([
-        {
-          status: "failed",
-          outcome: cancel ? "canceled" : "failed",
-          measurement,
-        },
-      ]);
+      if (outcome === "canceled")
+        await expect(run).rejects.toThrow("Synthetic cancellation");
+      else await run;
+      const [receipt] = await results(join(paths.output, "results.jsonl"));
+      expect(receipt).toMatchObject({
+        status: outcome === "completed" ? "completed" : "failed",
+        outcome,
+      });
+      expect(receipt?.["measurement"]).toEqual(measurement);
+      expect(receipt?.["cost"]).toEqual(
+        complete ? measurement.cost : undefined,
+      );
     },
   );
 
@@ -620,6 +782,82 @@ second,${source.path},${source.revision}
     expect(await results(summary.resultsPath)).toMatchObject([
       { id: "over-budget", status: "failed", attempt: 1, cost },
     ]);
+  });
+
+  test("replays sealed deferred work when an older receipt lacks the count", async () => {
+    const { paths } = await repositoryFixture("older");
+    const run = mock<SecurityClient["run"]>(async (_, scan = {}) => {
+      const result = await completedScan(scan.outputDir!);
+      const path = join(scan.outputDir!, "scan-manifest.json");
+      const manifest = JSON.parse(await readFile(path, "utf8"));
+      delete manifest.scan.coverageRef;
+      manifest.scan.artifacts = manifest.scan.artifacts.filter(
+        (artifact: { path: string }) => artifact.path !== "coverage.json",
+      );
+      manifest.scan.mode = "repository";
+      manifest.scan.review = { excludedPaths: [], deferredCount: 3 };
+      await writeFile(path, JSON.stringify(manifest));
+      delete result.review["deferredCount"];
+      return result;
+    });
+    const config = options(paths, client(run));
+    const first = await runMultiscan(config);
+    const ledger = await readFile(first.resultsPath, "utf8");
+    expect(JSON.parse(ledger)).not.toHaveProperty("deferredCount");
+    const onProgress = mock(() => {});
+    const reused = await runMultiscan({ ...config, onProgress });
+    expect(reused).toMatchObject({ completed: 1, skipped: 1 });
+    expect(onProgress).toHaveBeenCalledWith(
+      expect.objectContaining({ status: "completed", deferredCount: 3 }),
+    );
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(await readFile(first.resultsPath, "utf8")).toBe(ledger);
+  });
+
+  test("shows deferred review work on completed and reused bulk scans", async () => {
+    const paths = await twoModes();
+    const run = mock<SecurityClient["run"]>(async (_, scan = {}) => {
+      const result = await completedScan(scan.outputDir!);
+      result.review["deferredCount"] = scan.mode === "deep" ? 2 : 0;
+      return result;
+    });
+    const setup = options(paths, client(run));
+    const deps = dependencies({
+      currentDirectory: paths.root,
+      environment: setup.environment,
+    });
+    const args = [
+      "bulk-scan",
+      "repositories.csv",
+      "--output-dir",
+      "results",
+      "--workers",
+      "1",
+      "--json",
+    ];
+    for (const skipped of [0, 2]) {
+      const { runCli, stdout, stderr } = createCliTest(main);
+      expect(
+        await runCli(args, {
+          ...deps,
+          createSecurity: (config) => ({
+            ...deps.createSecurity(config),
+            run: setup.createSecurity(config).run,
+          }),
+        }),
+      ).toBe(0);
+      const summary = JSON.parse(stdout.text());
+      expect(summary).toMatchObject({ completed: 2, failed: 0, skipped });
+      expect(await results(summary.resultsPath)).toMatchObject([
+        { id: "standard", deferredCount: 0 },
+        { id: "deep", deferredCount: 2 },
+      ]);
+      expect(stderr.text()).toContain(
+        "deep completed (attempt 1, 2 review items deferred)",
+      );
+      expect(stderr.text()).not.toContain("0 review items deferred");
+      expect(run).toHaveBeenCalledTimes(2);
+    }
   });
 
   test("forwards a bulk CLI cost limit and rejects zero", async () => {

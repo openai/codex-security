@@ -1761,9 +1761,12 @@ describe("multiscan", () => {
     },
   );
 
-  test.each(["high", "critical"] as const)(
+  test.each([
+    ["high", 3],
+    ["critical", 0],
+  ] as const)(
     "recovery applies the %s threshold to a sealed high finding despite missing or stale receipt flags",
-    async (failureSeverity) => {
+    async (failureSeverity, expectedCount) => {
       const { paths } = await repositoryFixture("policy-recovery", "repo");
       const configured = options(paths, client(rejecting("Interrupted scan")), {
         maxAttempts: 1,
@@ -1778,7 +1781,21 @@ describe("multiscan", () => {
         ...configured,
         recoverScan: async (scanDir, prompts) => {
           expect(prompts.scanPrompt).toBe("Shared scan instructions.");
-          await completedScan(scanDir);
+          const { manifest } = await completedScan(scanDir);
+          // The sealed coverage summary (including zero) supersedes inline review counts.
+          manifest.scan.review = { excludedPaths: [], deferredCount: 3 };
+          if (expectedCount === 3) {
+            delete manifest.scan.coverageRef;
+            manifest.scan.mode = "repository";
+            manifest.scan.artifacts = manifest.scan.artifacts.filter(
+              (artifact) => artifact.path !== "coverage.json",
+            );
+          }
+          await writeFile(
+            join(scanDir, "scan-manifest.json"),
+            JSON.stringify(manifest),
+          );
+          await reseal(scanDir);
           const contract = await loadContract(scanDir, {
             pluginRoot: PLUGIN_ROOT,
           });
@@ -1791,8 +1808,15 @@ describe("multiscan", () => {
         policyFailed: failureSeverity === "high",
       });
       const records = await results(result.resultsPath);
+      expect(records[0]).not.toHaveProperty("deferredCount");
       expect(records.at(-1)).toMatchObject({
         attempt: 1,
+        deferredCount: expectedCount,
+        policyFailed: failureSeverity === "high",
+      });
+      expect(await runMultiscan(configured)).toMatchObject({
+        completed: 1,
+        skipped: 1,
         policyFailed: failureSeverity === "high",
       });
       for (const flag of [undefined, failureSeverity !== "high"]) {
