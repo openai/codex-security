@@ -672,7 +672,7 @@ test("a prepared group survives failures recording, sending and completing the w
   f.expectWrites(3);
 });
 
-test("older workflow databases store and resume typed screening and pair decisions", async () => {
+test("the Node workbench stores and resumes typed screening and pair decisions on older workflow databases", async () => {
   const { environment, repository, document } = await fixture();
   const workflow = new FindingWorkflow("all-decisions", environment);
   await workflow.bind({});
@@ -694,8 +694,16 @@ test("older workflow databases store and resume typed screening and pair decisio
     args,
     input,
   ) => {
-    const result = await runWorkbench(options, args, input);
     const payload = input ? JSON.parse(input) : {};
+    const review =
+      payload.action === "get-review" || payload.action === "save-review";
+    const result = await runWorkbench(
+      review
+        ? { ...options, python: join(repository, "unavailable-python") }
+        : options,
+      review ? ["finding-workflow-review"] : args,
+      input,
+    );
     if (payload.action === "save-review") checkpoints.push(payload);
     return result;
   };

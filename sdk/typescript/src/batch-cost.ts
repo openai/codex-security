@@ -2,6 +2,9 @@ import { ConfigurationError } from "./errors.js";
 import type { ScanCost } from "./cost.js";
 import type { ScanSettings } from "./scan-settings.js";
 
+export const BATCH_COST_EXHAUSTED =
+  "The invocation cost limit is exhausted. No further scan attempts can start.";
+
 export function batchScanBudget(
   share: number | undefined,
   settings: Pick<
@@ -56,12 +59,9 @@ export class BatchCostPool {
     this.#remaining = next <= this.#roundoff ? 0 : next;
   }
 
-  reserve(share = this.share) {
+  tryReserve(share = this.share) {
     const maxCostUsd = Math.min(share, this.#remaining);
-    if (maxCostUsd <= 0)
-      throw new ConfigurationError(
-        "The invocation cost limit is exhausted. No further scan attempts can start.",
-      );
+    if (maxCostUsd <= 0) return undefined;
     this.#charge(maxCostUsd);
     let charged = maxCostUsd;
     return {

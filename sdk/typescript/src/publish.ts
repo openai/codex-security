@@ -1,3 +1,7 @@
+import {
+  loadLinearSdk,
+  preloadIntegrationClients,
+} from "./integration-clients.js";
 import { findingEntry, notify } from "./value.js";
 import {
   PublicationTelemetryRecorder,
@@ -25,14 +29,7 @@ import {
 import { join, win32 } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { isRecord } from "./record.js";
-import {
-  InternalLinearError,
-  NetworkLinearError,
-  UnknownLinearError,
-  type LinearClient,
-  type Team,
-  type User,
-} from "@linear/sdk";
+import type { LinearClient, Team, User } from "@linear/sdk";
 import {
   CodexSecurityError,
   ConfigurationError,
@@ -346,7 +343,7 @@ async function publishScanAttempt(
   let linearClient =
     linearApiKey === undefined
       ? undefined
-      : createLinearClient(
+      : await createLinearClient(
           {
             apiKey: linearApiKey,
             ...(usesAbortableLinearClient ? { signal: options.signal } : {}),
@@ -359,7 +356,7 @@ async function publishScanAttempt(
       : await resolvePublicationAssignee(linearClient, options.assigneeId);
   if (linearApiKey !== undefined && usesAbortableLinearClient) {
     options.signal?.throwIfAborted();
-    linearClient = createLinearClient(
+    linearClient = await createLinearClient(
       { apiKey: linearApiKey },
       dependencies.linearClient,
     );
@@ -368,6 +365,7 @@ async function publishScanAttempt(
     linearClient === undefined
       ? (dependencies.resolveCodex ?? resolveCodexCommand)(environment)
       : undefined;
+  if (command !== undefined) await preloadIntegrationClients();
   options.signal?.throwIfAborted();
   const handoff = await createPublicationHandoff(prepared, environment);
   const progressObserver = options.onProgress;
@@ -660,7 +658,7 @@ export async function checkScanPublicationInternal(
   };
   if (linearApiKey === undefined) return result;
 
-  const client = createLinearClient(
+  const client = await createLinearClient(
     {
       apiKey: linearApiKey,
       ...(options.signal === undefined ? {} : { signal: options.signal }),
@@ -796,6 +794,8 @@ async function publishLinearApiIssues(
   observer: PublishScanOptions["onProgress"],
   signal?: AbortSignal,
 ): Promise<void> {
+  const { InternalLinearError, NetworkLinearError, UnknownLinearError } =
+    await loadLinearSdk();
   let handoffWrites = Promise.resolve("");
   let recorded = 0;
   const appendHandoff = async (

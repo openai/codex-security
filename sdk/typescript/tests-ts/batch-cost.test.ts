@@ -14,31 +14,31 @@ function cost(estimatedUsd: number) {
 
 test("a rounding remainder after an overrun cannot fund another attempt", () => {
   const pool = new BatchCostPool(1, 100);
-  const first = pool.reserve();
+  const first = pool.tryReserve()!;
   first.record(cost(0.99));
-  expect(pool.reserve().maxCostUsd).toBeCloseTo(0.01, 12);
-  expect(() => pool.reserve()).toThrow("cost limit is exhausted");
+  expect(pool.tryReserve()!.maxCostUsd).toBeCloseTo(0.01, 12);
+  expect(pool.tryReserve()).toBeUndefined();
 });
 
 test("repeated reservations exhaust the pool even with fractional shares", () => {
   const pool = new BatchCostPool(1, 10_000);
-  for (let i = 0; i < 9_999; i++) pool.reserve();
-  expect(pool.reserve().maxCostUsd).toBeCloseTo(0.0001, 12);
-  expect(() => pool.reserve()).toThrow("cost limit is exhausted");
+  for (let i = 0; i < 9_999; i++) pool.tryReserve();
+  expect(pool.tryReserve()!.maxCostUsd).toBeCloseTo(0.0001, 12);
+  expect(pool.tryReserve()).toBeUndefined();
 });
 
 test("a real partial share survives repeated measurements and small budgets", () => {
   const pool = new BatchCostPool(1e-12, 10);
-  const first = pool.reserve();
+  const first = pool.tryReserve()!;
   first.record(cost(9.5e-13));
   first.record(cost(9.5e-13));
-  expect(pool.reserve().maxCostUsd).toBeCloseTo(5e-14, 26);
-  expect(() => pool.reserve()).toThrow("cost limit is exhausted");
+  expect(pool.tryReserve()!.maxCostUsd).toBeCloseTo(5e-14, 26);
+  expect(pool.tryReserve()).toBeUndefined();
 });
 
 test("two measured overruns can exhaust a fractional budget", () => {
   const pool = new BatchCostPool(0.4, 43);
-  pool.reserve().record(cost(0.29));
-  pool.reserve().record(cost(0.11));
-  expect(() => pool.reserve()).toThrow("cost limit is exhausted");
+  pool.tryReserve()!.record(cost(0.29));
+  pool.tryReserve()!.record(cost(0.11));
+  expect(pool.tryReserve()).toBeUndefined();
 });

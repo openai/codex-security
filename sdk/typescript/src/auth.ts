@@ -294,11 +294,13 @@ export async function accountStatus(
   const details = [result.stdout.trim(), result.stderr.trim()]
     .filter(Boolean)
     .join("\n");
-  return {
-    authenticated:
-      result.exitCode === 0 && !/not logged in|unauthenticated/i.test(details),
-    details,
-  };
+  return { authenticated: result.success, details };
+}
+
+export function isChatGPTLogin(status: AccountStatus): boolean {
+  return (
+    status.authenticated && /^Logged in using ChatGPT$/im.test(status.details)
+  );
 }
 
 export function nativeLogoutArgs(store?: string): string[] {
