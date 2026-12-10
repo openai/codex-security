@@ -19,6 +19,7 @@ from workbench_constants import (
     PRIMARY_FINDING_LOCATION_SQL,
 )
 from workbench_native_indexes import finding_states, history_snapshot
+from workbench_scan_history import scan_start_order
 from workbench_target_state import RepositoryIdentityCache
 from workbench_validation import bounded_output_text
 
@@ -53,6 +54,7 @@ def get_scan_feedback(connection: sqlite3.Connection, scan: sqlite3.Row) -> dict
     generation = identities.generation_sql("source_scans")
     # A scan scope admits legacy rows from only its own target.
     legacy = identities.legacy_generations.get(scope.target_id)
+    connection.create_collation("latest_first", scan_start_order())
     rows = connection.execute(
         f"""
         WITH ranked_decisions AS (
@@ -67,8 +69,8 @@ def get_scan_feedback(connection: sqlite3.Connection, scan: sqlite3.Row) -> dict
                 ROW_NUMBER() OVER (
                     PARTITION BY findings.id, COALESCE({generation}, ?)
                     ORDER BY
-                        julianday(upper(COALESCE(triage.updated_at, source_scans.completed_at))) DESC,
-                        julianday(upper(source_scans.completed_at)) DESC,
+                        COALESCE(triage.updated_at, source_scans.completed_at, '') COLLATE latest_first,
+                        COALESCE(source_scans.completed_at, '') COLLATE latest_first,
                         source_scans.id DESC, occurrences.id DESC
                 ) AS decision_rank
             FROM finding_occurrences AS occurrences
@@ -90,8 +92,8 @@ def get_scan_feedback(connection: sqlite3.Connection, scan: sqlite3.Row) -> dict
             AND close_reason = 'false_positive'
             AND note IS NOT NULL
             AND trim(note) != ''
-        ORDER BY julianday(upper(updated_at)) DESC,
-            julianday(upper(source_completed_at)) DESC,
+        ORDER BY COALESCE(updated_at, '') COLLATE latest_first,
+            COALESCE(source_completed_at, '') COLLATE latest_first,
             source_scan_id DESC, finding_id DESC
         """,
         (legacy, *source_values, json.dumps(list(finding_ids)), scan["id"]),

@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { ScanUnion } from "../src/deep-scan/artifact-validation.js";
-import { standardScanDraft } from "./deep_scan_coordinator_fixture.ts";
+import {
+  fakeComparison,
+  standardScanDraft,
+} from "./deep_scan_coordinator_fixture.ts";
 import { importSource } from "./import-module.ts";
 
 const { mergeBatch } = await importSource("src/deep-scan/iteration.ts");
@@ -43,7 +46,7 @@ test("pairwise grades must agree on every member before forming a repair group",
     result,
     [worker("first", ["A", "B", "C"])],
     "/tmp",
-    async (prompt: string) => {
+    fakeComparison(async (prompt) => {
       const rows: Row[] = JSON.parse(prompt.split("\n").at(-1)!);
       if (rows.length > 2)
         throw Object.assign(new Error("Input too large"), {
@@ -54,7 +57,7 @@ test("pairwise grades must agree on every member before forming a repair group",
           rows.some(({ title }) => title === "A") ? "common" : row.title,
         ),
       );
-    },
+    }),
     () => {},
   );
   assert.deepEqual(
@@ -93,7 +96,7 @@ for (const assignment of [
       result,
       [{ ...observation, result: { ...observation.result, findings } }],
       "/tmp",
-      async (prompt: string, schema: { properties: object }) => {
+      fakeComparison(async (prompt, schema) => {
         const input = JSON.parse(prompt.split("\n").at(-1)!);
         if ("reviews" in schema.properties) {
           assert.deepEqual(input.pairs, [{ id: 0, left: 0, right: 1 }]);
@@ -126,7 +129,7 @@ for (const assignment of [
             reports: [{ id: 0, evidence: 0 }],
           });
         return JSON.stringify(answer);
-      },
+      }),
       () => {},
     );
     assert.equal(reviewed, 1);
@@ -162,7 +165,7 @@ for (const failingPass of ["reviews", "sources"]) {
         [2, [1]],
       ]),
       new Map(titles.map((title, id) => [id, [{ title }]])),
-      async (prompt: string, schema: { properties: object }) => {
+      fakeComparison(async (prompt, schema) => {
         const rows = JSON.parse(prompt.split("\n").at(-1)!);
         if ("reviews" in schema.properties) {
           const pairs = rows.pairs as { id: number; left: number }[];
@@ -190,7 +193,7 @@ for (const failingPass of ["reviews", "sources"]) {
             survivingPaths: [],
           })),
         });
-      },
+      }),
       (error: Error) => errors.push(error),
     );
     assert.deepEqual(matches.get(2), new Set([1]));
