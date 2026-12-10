@@ -1,3 +1,4 @@
+import { progressEvents } from "./support/dependency-cli-fixture.js";
 import { approvedReview } from "./support/dependency-review-fixture.js";
 import { expect, spyOn, test } from "bun:test";
 import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
@@ -494,13 +495,12 @@ for (const mode of [
           const decisions = session.assessmentIds.map(
             (assessmentId: string, i: number) => ({
               assessmentId: mode === "duplicate" ? "sample-0" : assessmentId,
-              reason:
-                "Checked " + assessmentId + " against the original frame.",
+              reason: `Reviewed ${assessmentId}.`,
               followUp:
                 !i && challenge ? "Check the decoder guard again." : null,
             }),
           );
-          out.stdout.write(JSON.stringify({ decisions }));
+          out.stdout.write(JSON.stringify({ decisions: decisions.reverse() }));
           return 0;
         }
         investigations++;
@@ -650,16 +650,12 @@ for (const mode of [
         issue.analyses.map((a: { analyzer: string }) => a.analyzer),
       ).toEqual(mode === "combined" ? ["repository", "stacks"] : ["stacks"]);
       expect(issue.analyses.at(-1).audit.reviews).toHaveLength(2);
-      const reviewed = (await readFile(progress, "utf8"))
-        .trim()
-        .split("\n")
-        .map((line) => JSON.parse(line))
-        .filter(
-          (event) => event.type === "reviewed" && event.analyzer === "stacks",
-        );
+      const reviewed = (await progressEvents(progress)).filter(
+        (event) => event.type === "reviewed" && event.analyzer === "stacks",
+      );
       expect(reviewed.map((event) => event.reason)).toEqual([
-        "Checked sample-0 against the original frame.",
-        "Checked sample-1 against the original frame.",
+        "Reviewed sample-0.",
+        "Reviewed sample-1.",
       ]);
       if (mode === "hypothesis") expect(lookup).not.toHaveBeenCalled();
       else expect(lookup).toHaveBeenCalled();
