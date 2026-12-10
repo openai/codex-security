@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -28,6 +29,11 @@ describe.skipIf(process.platform === "win32")("verification output", () => {
     ["a hung-up terminal", "resize", []],
     ["--json and a hung-up terminal", "resize", ["--json"]],
     ["a broken pipe", "pipe", []],
+    ["--json and a broken pipe", "pipe", ["--json"]],
+    ["an undrained pipe", "full-pipe", []],
+    ...(existsSync("/dev/full")
+      ? [["a full device", "device", []] as const]
+      : []),
   ] as const)(
     "delivers verdicts with %s on stderr",
     async (_, mode, flags) => {

@@ -14,8 +14,14 @@ def interrupt(signum, _frame):
 
 
 signal.signal(signal.SIGTERM, interrupt)
-reader, writer = os.pipe() if mode == "pipe" else os.openpty()
-if mode == "full":
+if mode == "device":
+    reader = None
+    writer = os.open("/dev/full", os.O_WRONLY)
+elif mode in ("pipe", "full-pipe"):
+    reader, writer = os.pipe()
+else:
+    reader, writer = os.openpty()
+if mode in ("full", "full-pipe"):
     os.set_blocking(writer, False)
     with suppress(BlockingIOError):
         while True:
@@ -26,14 +32,17 @@ with subprocess.Popen(
     ["node", "--import", module, "--eval", "", mode, *flags],
     stdin=subprocess.PIPE,
     stderr=writer,
-    pass_fds=(reader,),
+    pass_fds=(reader,) if reader is not None else (),
     start_new_session=True,
 ) as process:
     try:
         os.close(writer)
-        os.close(reader)
-        # Send the descriptor number once Node owns the only reader.
-        process.communicate(str(reader).encode(), timeout=30)
+        descriptor = b""
+        if reader is not None:
+            os.close(reader)
+            # Send the descriptor number once Node owns the only reader.
+            descriptor = str(reader).encode()
+        process.communicate(descriptor, timeout=30)
         sys.exit(process.returncode)
     finally:
         with suppress(ProcessLookupError):
