@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 from pathlib import Path
@@ -116,3 +117,25 @@ def test_older_inline_reports_do_not_imply_zero_deferred_items(tmp_path: Path) -
         manifest_path.write_text(json.dumps(manifest))
         with pytest.raises(validator.FINALIZER.ContractError, match="deferredCount"):
             validator.validate_contract(scan_dir)
+
+
+def test_inline_scan_accepts_integral_decimal_counts_and_line_numbers(tmp_path: Path) -> None:
+    example = Path(__file__).resolve().parents[1] / "examples" / "completed-scan"
+    scan_dir = shutil.copytree(example, tmp_path / "scan")
+    manifest_path = scan_dir / "scan-manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["scan"]["review"]["deferredCount"] = 1.0
+    findings_path = scan_dir / "findings.json"
+    findings = json.loads(findings_path.read_text())
+    location = findings["findings"][0]["locations"][0]
+    location["startLine"] = float(location["startLine"])
+    raw = json.dumps(findings).encode()
+    findings_path.write_bytes(raw)
+    manifest["scan"]["artifacts"][0]["sha256"] = hashlib.sha256(raw).hexdigest()
+    manifest_path.write_text(json.dumps(manifest))
+
+    validated = validator.validate_contract(scan_dir)
+    assert type(validated["review"]["deferredCount"]) is int
+    assert type(validated["findings"]["findings"][0]["locations"][0]["startLine"]) is int
+    finalizer.finalize_scan(scan_dir)
+    assert finalizer.build_findings_export(scan_dir, "json") == raw

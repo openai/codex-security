@@ -39,3 +39,15 @@ def test_schema_pattern_preserves_literals_and_partial_matches() -> None:
 def test_schema_pattern_line_terminators(pattern: str, value: str) -> None:
     with pytest.raises(FINALIZER.ContractError, match="schema pattern"):
         FINALIZER._validate_schema_node(value, {"pattern": pattern}, "value")
+
+
+@pytest.mark.parametrize("space", ["\ufeff", "\ufeff\r\n", "\u2028", "\u3000"])
+def test_schema_requires_content_beyond_ecmascript_whitespace(space):
+    schema = {"pattern": r"^[\s\S]*\S[\s\S]*$"}
+    with pytest.raises(FINALIZER.ContractError, match="schema pattern"):
+        FINALIZER._validate_schema_node(space, schema, "content")
+    content = FINALIZER.report_projection.markdown_threat_model_content
+    assert content({"format": "markdown", "content": space}) is None
+    for extra in ("text", "\u0085", "\u001c"):
+        FINALIZER._validate_schema_node(space + extra, schema, "content")
+        assert content({"format": "markdown", "content": space + extra}) == space + extra

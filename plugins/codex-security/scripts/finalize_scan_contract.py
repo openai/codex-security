@@ -141,8 +141,15 @@ def _reject_non_finite_json(value: str) -> None:
     raise ValueError(f"non-finite JSON number {value!r} is not supported")
 
 
+def _parse_decimal(value: str) -> int | float:
+    # JSON Schema treats 1, 1.0 and 1e0 as integers. Keep the original bytes
+    # for digest verification and exports, but use integer counts and lines.
+    number = float(value)
+    return int(number) if number.is_integer() else number
+
+
 def _loads_json(value: str | bytes) -> Any:
-    return json.loads(value, parse_constant=_reject_non_finite_json)
+    return json.loads(value, parse_constant=_reject_non_finite_json, parse_float=_parse_decimal)
 
 
 def _read_json(path: Path) -> dict[str, Any]:
@@ -2106,7 +2113,14 @@ def _resolve_schema_reference(
 def _schema_pattern(pattern: str) -> re.Pattern[str]:
     # Match ECMAScript line terminators and end anchors outside escapes and character classes.
     tokens = r"\\.|\[(?:\\.|[^\]\\])*\]|[.$]"
-    replacements = {".": r"[^\r\n\u2028\u2029]", "$": r"\Z"}
+    # ECMAScript includes the BOM and excludes Python's extra control separators.
+    spaces = re.escape(report_projection.ECMASCRIPT_WHITESPACE)
+    replacements = {
+        ".": r"[^\r\n\u2028\u2029]",
+        "$": r"\Z",
+        r"\s": f"[{spaces}]",
+        r"\S": f"[^{spaces}]",
+    }
     return re.compile(re.sub(tokens, lambda match: replacements.get(match[0], match[0]), pattern))
 
 
