@@ -148,19 +148,18 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     if usage is not None:
         merged["usage"] = usage
     # Prefer the fullest estimate, then the one matching the retained token breakdown.
-    # Compare equally applicable receipts by observation time. Legacy price-only
-    # corrections have no timestamp, so keep their arrival order.
+    # Read newest first so an equally applicable price correction wins the tie.
+    # Only a later observation can supersede a matching price that arrived last.
     cost = None
     cost_time = None
-    for estimate, observed in estimates:
+    for estimate, observed in reversed(estimates):
         if cost is not None:
             current = _cost_quality(cost, usage)
             candidate = _cost_quality(estimate, usage)
-            if candidate < current or (
-                candidate == current
-                and observed is not None
-                and cost_time is not None
-                and observed < cost_time
+            if candidate < current:
+                continue
+            if candidate == current and (
+                observed is None or cost_time is None or observed <= cost_time
             ):
                 continue
         cost, cost_time = estimate, observed
