@@ -185,6 +185,65 @@ async function fixture(extraFiles: Record<string, string> = {}) {
   };
 }
 
+test("a rejected correction cannot hide the approved caller from a later disposition", async () => {
+  await using f = await fixture();
+  let replacement;
+  const batch = await f.check(
+    { vulnDescription: "Parser issue" },
+    {
+      async runAgent(req) {
+        if (!req.coordinator) {
+          const { claims } = agentInput(req.prompt);
+          const [claim] = claims;
+          if (claim.revision === 2) {
+            const decision = approval(claim, "Caller not established.");
+            decision.approved = false;
+            return JSON.stringify({ decisions: [decision] });
+          }
+          if (claim.payload.kind === "disposition")
+            replacement = claim.previousUse;
+          return approvedReview(claims);
+        }
+        const { call } = await req.investigationTools!();
+        const record = (expectedRevision: number, change: object) =>
+          call("record-assessments", {
+            assessments: [{ id: "handler", expectedRevision, ...change }],
+          });
+        const review = () =>
+          call("query-claims", { ids: ["assessment:handler"], wait: true });
+        await record(0, { use: f.use });
+        expect(await review()).toMatchObject([{ state: "approved" }]);
+        await record(1, { use: { ...f.use, location: "another handler" } });
+        expect(await review()).toMatchObject([{ state: "rejected" }]);
+        const dismiss = (path: string) =>
+          record(2, {
+            disposition: {
+              kind: "dismissed",
+              scope: f.use.scope,
+              locations: [{ path, line: 2 }],
+              reason: "Only called in a test fixture.",
+              evidence: [
+                { path, startLine: 1, endLine: 2, supports: ["context"] },
+              ],
+              observations: [],
+            },
+          });
+        await expect(dismiss("secondary.js")).rejects.toThrow(
+          "same scope and caller",
+        );
+        await dismiss("app.js");
+        return proposalJson();
+      },
+    },
+  );
+  expect(batch.status).toBe("complete");
+  expect(replacement).toMatchObject({
+    id: "assessment:handler",
+    revision: 1,
+    payload: { kind: "use", use: { proof: f.use.proof } },
+  });
+});
+
 test("a large coverage review keeps every approved caller and can page the original source", async () => {
   const app =
     'import parse from "fixture-parser";\nparse(request.body); // ' +
@@ -314,6 +373,8 @@ test("reviewed trace and service citations keep their revision through publicati
     }),
   ).rejects.toThrow(/trace/u);
   site.path = "app.js";
+  f.use.proof.sink!.callSite.path = "./app.js";
+  f.use.proof.conditions[0]!.citations[0]!.path = "./app.js";
   const evidence = [
     { kind: "source" as const, path: "app.js", startLine: 2, endLine: 2 },
   ];
@@ -343,7 +404,11 @@ test("reviewed trace and service citations keep their revision through publicati
     site: { commit: f.revision },
     argument: "request.body",
   });
-  expect(saved.proof?.sink?.callSite.commit).toBe(f.revision);
+  expect(saved.proof?.sink?.callSite).toMatchObject({
+    path: "app.js",
+    commit: f.revision,
+  });
+  expect(saved.proof?.conditions[0]?.citations[0]?.path).toBe("app.js");
   const expected = { ...evidence[0]!, commit: f.revision };
   expect(saved.services?.[0]?.evidence[0]).toEqual(expected);
   for (const render of [
@@ -363,7 +428,11 @@ test("reviewed trace and service citations keep their revision through publicati
 
 test("repository investigators share pinned source notes without promoting assertions to reviewed claims", async () => {
   const captured = 'export const selectedMode = "archive";';
-  await using f = await fixture({ "modes.js": captured + "\n" });
+  const path = " modes.js";
+  await using f = await fixture({
+    [path]: captured + "\n",
+    "modes.js": 'export const selectedMode = "live";\n',
+  });
   f.git("remote", "add", "origin", "git@example.invalid:team/parser.git");
   const tool = "update-graph";
   const graph = "query-graph";
@@ -372,7 +441,7 @@ test("repository investigators share pinned source notes without promoting asser
     scope: "parser",
     claim: "The checkout selects an archive mode.",
   };
-  const range = { path: "modes.js", startLine: 1, endLine: 1 };
+  const range = { path, startLine: 1, endLine: 1 };
   const input = { ...assertion, evidence: [range] };
   let noteId = "";
   let reviewerRead = false;
@@ -408,7 +477,7 @@ test("repository investigators share pinned source notes without promoting asser
         const other = await req.investigationTools!();
         const query = (note: unknown) => other.call(graph, { note });
         await writeFile(
-          join(f.path, "modes.js"),
+          join(f.path, path),
           "export const selectedMode = null;\n",
         );
         const written = (await tools.call(tool, { note: input })) as {
@@ -718,6 +787,67 @@ test("an empty sink list fails before advisory lookup, while an empty source lis
     status: "blocked",
     reason: expect.stringContaining("explicitly empty source boundary"),
   });
+});
+
+test("review gets the requested endpoints, resolved alias and opposing verdicts together", async () => {
+  await using f = await fixture({
+    "app.js":
+      'import { decode as parse } from "fixture-parser";\nexport const handler = request => parse(request.body);\n',
+    "secondary.js":
+      'import { inspect as parse } from "fixture-parser";\nexport const handler = request => parse(request.body);\n',
+  });
+  const sources = [{ function: "handler" }];
+  const sinks = [{ function: "decode" }];
+  const exclusion = structuredClone(f.use);
+  exclusion.verdict = "ruled_out";
+  exclusion.reason = "The caller cannot supply input.";
+  exclusion.evidence[0]!.supports.push("exclusion");
+  exclusion.proof.conditions[0]!.status = "ruled_out";
+  exclusion.proof.conditions[0]!.explanation = exclusion.reason;
+  exclusion.remainingQuestions = [];
+  const unrelated = structuredClone(f.use);
+  unrelated.location = "secondary";
+  unrelated.evidence[0]!.path = "secondary.js";
+  unrelated.proof.sink!.callSite.path = "secondary.js";
+  unrelated.proof.conditions[0]!.citations[0]!.path = "secondary.js";
+
+  let reviews = 0;
+  const reason =
+    "Reconcile the handler verdicts and exclude the unrelated inspect call.";
+  const result = await f.check(
+    { vulnDescription: "Incorrect length validation.", sources, sinks },
+    {
+      runAgent: async ({ prompt }) => {
+        const { claims, feedback, ...input } = agentInput(prompt);
+        if (feedback) {
+          expect(feedback.reason).toContain(reason);
+          return proposalJson(f.use);
+        }
+        expect(input).toMatchObject({ sources, sinks });
+        if (!claims) return proposalJson(f.use, exclusion, unrelated);
+        if (++reviews === 2) return approvedReview(claims);
+        const [positive, negative, other] = claims;
+        expect(positive.payload.use.proof.sink.function).toBe("parse");
+        expect(positive.payload.use.evidence[0].excerpt).toContain(
+          "decode as parse",
+        );
+        expect(negative.payload.use.verdict).toBe("ruled_out");
+        expect(other.payload.use.evidence[0].excerpt).toContain(
+          "inspect as parse",
+        );
+        return JSON.stringify({
+          decisions: claims.map((claim: ReviewClaim) => ({
+            ...approval(claim, reason),
+            approved: false,
+          })),
+        });
+      },
+    },
+  );
+  expect(reviews).toBe(2);
+  expect(firstIssue(result).findings.map((use) => use.verdict)).toEqual([
+    "potentially_exploitable",
+  ]);
 });
 
 test("Git repositories and an npm package sharing a name keep distinct package scopes", async () => {
@@ -1543,6 +1673,46 @@ test("an embedded component has its own selected version, deployment and decidin
       endLine: 1,
     },
   ]);
+});
+
+test("deployment quotes come from reply content, excluding protocol metadata", async () => {
+  await using f = await fixture();
+  const { positive, records } = deploymentFor(f, "example");
+  const { server, quote: text } = positive.observations[0]!;
+  const verify = (result: Record<string, unknown>, tool = "running") => {
+    const deployment = receipt({ server, tool, arguments: {}, result });
+    return validateDraftFinding({
+      ...context(f.path, f.scope, [deployment, records[1]!]),
+      use: {
+        ...positive,
+        observations: [
+          { ...positive.observations[0]!, tool, sha256: deployment.sha256 },
+          positive.observations[1]!,
+        ],
+      },
+    });
+  };
+  for (const result of [
+    {
+      _meta: { prompt: text },
+      content: [{ type: "text", text: "No deployments." }],
+    },
+    { isError: true, content: [{ type: "text", text }] },
+    { is_error: true, structuredContent: { text } },
+  ])
+    await expect(verify(result)).rejects.toThrow(
+      /quote from the recorded reply/,
+    );
+  const resource = { uri: "example://deployment", text };
+  const wrapped = (value: unknown) => ({
+    content: [{ type: "text", text: JSON.stringify(value) }],
+  });
+  await expect(
+    verify(wrapped({ uri: text, contents: [] }), "read_mcp_resource"),
+  ).rejects.toThrow(/quote from the recorded reply/);
+  await verify({ content: [{ type: "resource", resource }] });
+  await verify({ contents: [resource] }, "read_mcp_resource");
+  await verify(wrapped({ contents: [resource] }), "read_mcp_resource");
 });
 
 test("an investigator tool cannot substitute for a running deployment and provenance selects an actual returned record", async () => {
@@ -2843,4 +3013,52 @@ test("summarizes external lookups without publishing argument values in the sear
       sha256: dependencyRecordHash(original),
     });
   }
+});
+
+test("resource observations cite the text returned for the requested URI", async () => {
+  await using f = await fixture();
+  const { positive, records } = deploymentFor(f, "example");
+  const server = "deployments";
+  const tool = "read_mcp_resource";
+  const uri = "release://example";
+  const args = { server, uri };
+  const resource = { uri, text: positive.observations[0]!.quote };
+  const other = { ...resource, uri: "release://other" };
+  const verify = (result: Record<string, unknown>, imported = false) => {
+    const deployment = receipt({
+      server,
+      tool,
+      arguments: imported
+        ? { provenance: "caller_imported", arguments: args }
+        : args,
+      result,
+    });
+    return validateDraftFinding({
+      ...context(f.path, f.scope, [deployment, records[1]!]),
+      use: {
+        ...positive,
+        observations: [
+          { ...positive.observations[0]!, tool, sha256: deployment.sha256 },
+          positive.observations[1]!,
+        ],
+      },
+    });
+  };
+  const wrapped = (response: object) => ({
+    content: [
+      { type: "text", text: "Loading" },
+      { type: "text", text: JSON.stringify(response) },
+    ],
+  });
+  await verify({ contents: [resource] });
+  await verify(wrapped({ server, uri, contents: [resource] }), true);
+  await expect(
+    verify({ contents: [{ uri, text: "No data." }, other] }),
+  ).rejects.toThrow(/requested resource/);
+  await expect(
+    verify(wrapped({ server, uri: other.uri, contents: [resource] }), true),
+  ).rejects.toThrow(/requested resource/);
+  await expect(
+    verify(wrapped({ server: "other", uri, contents: [resource] })),
+  ).rejects.toThrow(/requested resource/);
 });

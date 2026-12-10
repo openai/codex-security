@@ -16,6 +16,8 @@ import {
   completePatch,
 } from "./cli-fixtures.js";
 import { runProviderSkill } from "./support/cli-provider-authentication.js";
+import { prepareCodexSecurityCredentialHome } from "../src/runtime.js";
+import { chatGptTokens } from "./support/chatgpt-credentials.js";
 import { createCliTest } from "./support/cli-run.js";
 import {
   nativeSkillArgs,
@@ -30,6 +32,7 @@ async function patchSettings(
     standalone?: boolean;
     candidate?: Record<string, unknown> | "error";
     model?: string | null;
+    auth?: "api-key" | "chatgpt";
     flags?: string[];
     scanProgram?: ReturnType<
       typeof resultWithFindings
@@ -50,6 +53,14 @@ async function patchSettings(
     SYNTHETIC_PROVIDER_HEADER: "SYNTHETIC_HEADER_VALUE",
     SYNTHETIC_PATCH_CANDIDATE: JSON.stringify(options.candidate),
   };
+  if (options.auth === "chatgpt") {
+    const home = await prepareCodexSecurityCredentialHome(environment);
+    await writeFile(
+      join(home, "auth.json"),
+      JSON.stringify({ auth_mode: "chatgpt", tokens: chatGptTokens }),
+      { mode: 0o600 },
+    );
+  }
   const configPath = join(environment.CODEX_HOME, "config.toml");
   await writeCodexConfig(configPath, options.home ?? {});
   const homeBefore = await readFile(configPath, "utf8");
@@ -67,7 +78,7 @@ async function patchSettings(
         ? ["patch", "Synthetic finding"]
         : ["scan", repository, "--patch"]),
       "--auth",
-      "api-key",
+      options.auth ?? "api-key",
       ...(options.model === null
         ? []
         : ["--model", options.model ?? "gpt-test"]),
@@ -82,6 +93,7 @@ async function patchSettings(
     ],
     dependencies({
       onValidate: options.onValidate,
+      onRepositoryCommand: options.standalone ? undefined : () => "",
       currentDirectory: repository,
       environment,
       result,
@@ -345,6 +357,35 @@ test("inline patch uses the scan's selected profile over root and native default
     daybreakEnabled: true,
     thread: { approvalPolicy: "never", sandbox: "workspace-write" },
   });
+});
+
+test("inline patches use each scan's inference endpoint and retain workspace routing with an API key", async () => {
+  const root = "http://127.0.0.1:9/root/v1";
+  const selected = "http://127.0.0.1:9/selected/v1";
+  const home = { chatgpt_base_url: "http://127.0.0.1:9/workspace" };
+  const routing = {
+    openai_base_url: root,
+    chatgpt_base_url: "http://127.0.0.1:9/other",
+    "profiles.selected.openai_base_url": selected,
+  };
+  const [standard, deep] = await Promise.all([
+    patchSettings(routing, { home }),
+    patchSettings(
+      { ...routing, profile: "selected" },
+      { home, flags: ["--mode", "deep"] },
+    ),
+  ]);
+  expect(standard.config).toMatchObject({ ...home, openai_base_url: root });
+  expect(deep.config).toMatchObject({ ...home, openai_base_url: selected });
+});
+
+test("inline patch keeps the selected ChatGPT endpoint for account authentication", async () => {
+  const endpoint = "http://127.0.0.1:9/account";
+  const child = await patchSettings(
+    { chatgpt_base_url: endpoint },
+    { auth: "chatgpt" },
+  );
+  expect(child.config.chatgpt_base_url).toBe(endpoint);
 });
 
 test("inline patch takes scan defaults when the home enables fast Daybreak", async () => {

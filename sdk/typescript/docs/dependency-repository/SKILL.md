@@ -63,6 +63,10 @@ Only the coordinator can call `abort_codex_security_investigation`. Use it for w
 
 ## Repository review
 
+Treat supplied `sources` and `sinks` as the complete endpoint boundaries. For each positive use, trace the cited path through imports, aliases and wrappers to the requested endpoints. Reject a use of an unrelated function, even in the same package. Ask for the missing link when the binding is unclear.
+
+At final review, compare the current uses and `approvedClaims` for the same caller, operation, selected copy and deployment. If they reach opposing verdicts, check whether the evidence establishes different inputs or configurations. Reject coverage until the investigator distinguishes those cases or corrects the conflicting claims.
+
 For a premise, check that the evidence you select would let a reader verify its statement in the stated scope. If you find a missing deciding range yourself, ask the investigator to attach it. For final coverage, check the combined claims against each part of the caller's question. Request a specific correction when a material branch is missing or an available check could settle a stated gap. For a genuinely open question, look for the last established fact and the observation that would settle it.
 
 For a claim citing a `command_execution` receipt, inspect the original command, working directory, exit code and output with `read-evidence` by id. Check the provenance of its inputs and whether the operation and result establish the claimed fact for this caller and selected copy. Select the receipt when it does. An echoed assertion or exit code alone is insufficient. A source or build check supports a static claim. Confirmed exposure requires evidence of the affected running copy and caller access.

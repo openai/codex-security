@@ -72,18 +72,28 @@ native evidence; terminal snapshots are not backfilled.
 The outcome is `completed`, `failed`, `canceled`, or `unresolved`. A hosted
 submission with unknown acceptance is unresolved. A start without a terminal
 receipt, including process loss, also remains unresolved when summarized.
+If a spending limit ends a scan with an error, the outcome is `failed` and
+the failure category is `budget`, including when the scan was resumed.
 Completion describes operation execution; finding counts do not measure accuracy.
 A terminal `reusedResult: true` identifies a cached workflow return. The summary
 counts these as `reusedAttempts`; exclude them from new-work, finding-yield, and
 usage-coverage denominators. Older receipts without the field have unrecorded
 reuse status. Completed scans report the finding count and whether the scan
-manifest records completion. Older receipts can also contain model-reported
-reviewed surface and deferred counts.
+manifest records completion. When the scan reports how many review items it
+deferred, the terminal receipt includes `deferredCount`, including zero. A
+missing count means the number is unknown. Older receipts can also contain
+model-reported reviewed surface and deferred counts.
 
 Resuming a saved scan keeps its operation ID but creates a new attempt ID.
 `usageScopeId` identifies cumulative accounting across those attempts. Do not sum
 resumed cumulative receipts. The supplied summary takes the maximum observed cost
 per usage scope. Separate retry scans have separate scopes.
+
+`observedTokens` sums the largest valid input plus output token count in
+each usage scope, including partial measurements. Cached input and reasoning
+tokens are already included. `totalTokens` is `null` if there is no new work
+or any new attempt lacks complete token counts. Missing prices do not hide
+known usage. Both fields are `null` if the sum exceeds the safe integer range.
 
 Use `totalEstimatedCostUsd` for the estimated total. It is `null` if there is no
 new work or any non-reused attempt lacks complete usage or a price. A failed or
@@ -160,6 +170,15 @@ recorded during the scan. Automatic owner reports validate that evidence without
 additional model calls. Standalone owner suggestions, finding comparisons, and
 severity-review helpers do not contribute usage to these scan/component subtotals.
 
+A turn with usage for three of four requests can still show
+`coverage: "complete"` if the recorded thread total matches those three
+receipts. Session records alone cannot reveal the missing response.
+
+If the final session read fails during a scan without a cost limit, the scan
+can still complete. `ScanResult.cost` and `turnResult.usage` are null because
+the parent thread alone cannot establish the total. Check `onMeasurement`
+for any observed subtotal.
+
 When available, `coverageScope` identifies every discovered thread and worker
 attempt, including missing measurements. Saved reconciliation clears a known gap
 only when newer complete evidence covers that entire scope. A newer observation
@@ -176,7 +195,10 @@ These identities belong in local records, not metric labels.
 Saved success, failure, and cancellation records retain numerical usage even
 without a model price. Repeated terminal updates reconcile late observations
 without changing the saved outcome or summing overlapping receipts. Component
-and bulk receipts also keep failed/canceled usage. Legacy receipt status values
+and bulk receipts also keep failed/canceled usage. When a bulk attempt fails
+with partial usage, `measurement.cost` retains the observed estimate and the
+receipt omits top-level `cost`. Observed overruns still count against the
+invocation budget. Legacy receipt status values
 are preserved; their additive `outcome` distinguishes cancellation.
 When component usage is partial, read the observed subtotal from
 `measurement.cost` in `summary.json`. The component omits its top-level `cost`
@@ -193,7 +215,11 @@ with the scan and worker permission profiles protecting the host-managed store.
 Collectors bind receipts to the selected scan and attempt; model-authored scan
 artifacts cannot introduce usage totals or authorize reading another session.
 Worker receipts remain local runtime state, subject to the host's retention and
-deletion policy. The pinned native CLI reports cumulative thread usage at
+deletion policy. A comparison succeeds when its response reader accepts the
+output. An uncertain decision can be valid. Rejected responses retain their
+usage, and discovery can continue with separate findings and a limitation.
+Older workers could report success before the comparison reader ran.
+The pinned native CLI reports cumulative thread usage at
 turn completion. Receipts mark this as `usageScope: "thread_cumulative"`:
 resumed attempts on the same thread are reconciled by maximum, then compared
 with the native thread total by maximum, preserving whole cumulative snapshots.
