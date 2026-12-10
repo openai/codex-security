@@ -5,6 +5,7 @@ import { expect, spyOn, test } from "bun:test";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Readable } from "node:stream";
+import { prepareStackInput } from "../src/exploitability/analyzers/stacks/packet.js";
 import { DependencyAttemptStore } from "../src/exploitability/attempt-store.js";
 import {
   investigationSkill,
@@ -598,6 +599,9 @@ test("pasted documents and stored receipts append once, preserving existing IDs 
   };
   const { receiptId } = await run(["record-evidence"], request);
   expect(await run(["record-evidence"], request)).toMatchObject({ receiptId });
+  expect(
+    await run(["record-evidence"], { ...request, kind: "runtime" }),
+  ).toMatchObject({ receiptId });
   const saved = await append({ receiptId });
   expect(saved).toEqual({ observationIds: ["captures/1/stacks/0"] });
   expect(await append({ receiptId })).toEqual(saved);
@@ -631,11 +635,35 @@ test("pasted documents and stored receipts append once, preserving existing IDs 
   await expect(run(["draft"])).rejects.toThrow(/missing observations/i);
 });
 
+test("a finalized investigation from another report version gives recovery instructions", async () => {
+  await using dir = await scopedTemporaryDirectory("hosted-version-");
+  const { repo, run, state } = await fixture(dir.path);
+  await run(["init", ...hypothesis, "--repo", repo]);
+  const prior = { report: { schemaVersion: 3, status: "complete" } };
+  const store = new DependencyAttemptStore(state, { create: false });
+  try {
+    store.set("investigation", "final", prior);
+    for (const args of [
+      ["next"],
+      ["finalize", "--json"],
+      ["finalize", "--format", "md", "--report-file", "review.md"],
+      ["finalize", "--format", "html", "--report-file", "review.html"],
+    ])
+      await expect(run(args)).rejects.toThrow(
+        /schema version 3.*original.*new --state/u,
+      );
+    expect(store.get("investigation", "final")).toEqual(prior);
+  } finally {
+    store.close();
+  }
+});
+
 test("draft exports stay editable and finalization seals the reviewed revision", async () => {
   await using dir = await scopedTemporaryDirectory("hosted-draft-");
   const { repo, run, state } = await fixture(dir.path);
-  await run(["init", ...hypothesis, "--repo", repo]);
-  await run(["record-observations"], document("handler"));
+  const initial = await run(["init", ...hypothesis, "--repo", repo]);
+  const capture = document("handler");
+  await run(["record-observations"], capture);
   const [sample] = (await run(["next"])).observations;
   const use = { ...handler, receiptSelections: selectFrames(sample.receiptId) };
   const submit = (reason: string, expectedRevision: number) =>
@@ -655,6 +683,15 @@ test("draft exports stay editable and finalization seals the reviewed revision",
   const draft = await run(["draft", "--json", "--report-file", filename]);
   expect(JSON.parse(await readFile(reportPath, "utf8"))).toEqual(draft.report);
   const issue = draft.report.vulnerabilities[0];
+  // Importing the same capture at initialization must give the same digest.
+  const input = join(dir.path, "capture.json");
+  await writeFile(input, JSON.stringify(capture));
+  const upfront = await prepareStackInput({
+    repository: repo,
+    hypothesis: initial.hypothesis,
+    input,
+  });
+  expect(issue.analyses[0].audit.inputDigest).toBe(upfront.inputDigest);
   expect(issue.findings[0]).toMatchObject({
     observationId: sample.id,
     conclusionClaim: { id: "one" },
@@ -727,6 +764,7 @@ test("profiler receipts preserve page coverage and convert root-first frames onc
         end: window.end,
         query: {
           kind: "pair",
+          requestTag: "profiler-request-tag",
           sources: [{ name: "request" }],
           sinks: [{ name: "decode" }],
         },
@@ -764,6 +802,25 @@ test("profiler receipts preserve page coverage and convert root-first frames onc
   expect(evidence.result.structuredContent.stack.labels).toEqual({
     service: "sample",
   });
+  expect(evidence.result.structuredContent.query.selectors.query).toEqual(
+    graph.metadata.scope.query,
+  );
+  const use = {
+    ...handler,
+    verdict: "unknown",
+    receiptSelections: selectFrames(sample.receiptId),
+  };
+  await run(["record-assessments"], {
+    items: [{ id: "sample", observationId: sample.id, use }],
+  });
+  const { report } = await run(["draft"]);
+  const receipts = report.vulnerabilities[0].analyses[0].evidence.receipts;
+  expect(receipts[sample.receiptId].query).toEqual({
+    coverage: "partial",
+    window,
+    selectors: { labels: { service: "sample" } },
+  });
+  expect(JSON.stringify(report)).not.toContain("profiler-request-tag");
   const empty = {
     ...graph,
     metadata: {
@@ -890,6 +947,9 @@ test("a file receipt must match the supplied digest and cannot impersonate a hos
     resource: { path, sha256: hash("sha256", bytes) },
   };
   const { receiptId } = await run(["record-evidence"], request);
+  expect(
+    await run(["record-evidence"], { ...request, kind: "runtime" }),
+  ).toMatchObject({ receiptId });
   await run(["record-observations"], { receiptId });
   expect((await run(["next"])).observations).toHaveLength(1);
   await writeFile(path, "changed");
