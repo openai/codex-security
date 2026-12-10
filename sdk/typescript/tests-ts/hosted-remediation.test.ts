@@ -287,10 +287,10 @@ test("patch --host leaves the reported changes in the supplied checkout", async 
         expect(request.prompt).toContain("supplied checkout");
         expect(request.prompt).toContain("uncommitted");
         expect(request.prompt).toContain(input.revision);
-        expect(request.prompt).toContain(
-          "git --literal-pathspecs ls-tree -z HEAD",
-        );
-        expect(request.prompt).toContain("git check-ignore --no-index");
+        const [plan, finish] = request.prompt.split("git rev-parse HEAD");
+        expect(plan).toContain("git --literal-pathspecs ls-tree -z HEAD");
+        expect(plan).toContain("git check-ignore --no-index");
+        expect(finish).toContain("git status --short");
         writeSource(
           request.repository,
           "guard.ts",
