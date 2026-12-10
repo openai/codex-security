@@ -38,6 +38,18 @@ test.each([
   },
 );
 
+test("a Bedrock context preserves regional pricing and unknown-region ambiguity", () => {
+  const usage = { input_tokens: 1_000_000, output_tokens: 0 };
+  const model = "openai.gpt-5.4";
+  const price = (region: string | null) =>
+    estimateScanCost(model, usage, { provider: "amazon-bedrock", region });
+  expect(price("us-gov-west-1")).toEqual(
+    estimateScanCost(model, usage, "us-gov-west-1"),
+  );
+  expect(price(null)).toBeNull();
+  expect(estimateScanCost(model, usage)?.estimatedUsd).toBe(2.75);
+});
+
 test("keeps unverified Bedrock IDs, regions, and long-context rates unpriced", () => {
   const usage = { input_tokens: 1_000_000, output_tokens: 0 };
   for (const [model, region] of [

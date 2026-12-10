@@ -1,7 +1,7 @@
 import { isSafeNonNegativeInteger, notify } from "./value.js";
 import { execFile as execFileCallback } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { realpathSync } from "node:fs";
+import { type BigIntStats, constants, realpathSync } from "node:fs";
 import {
   lstat,
   mkdir,
@@ -13,7 +13,7 @@ import {
   rename,
   rm,
   rmdir,
-  truncate,
+  type FileHandle,
   utimes,
   writeFile,
 } from "node:fs/promises";
@@ -23,7 +23,14 @@ import { promisify } from "node:util";
 import Papa from "papaparse";
 import type { CodexSecurity, ScanOptions } from "./api.js";
 import type { CodexSecurityConfig, JsonObject } from "./config.js";
-import { ContractSchemaError, loadContract, readScanFile } from "./contract.js";
+import {
+  ContractSchemaError,
+  expectedCoverageMode,
+  type LoadedContract,
+  loadContract,
+  readScanFile,
+} from "./contract.js";
+import { normalizedScanRelativePath } from "./contract-values.js";
 import type { ScanCost, ScanUsageMeasurement } from "./cost.js";
 import {
   BATCH_COST_EXHAUSTED,
@@ -45,12 +52,14 @@ import { type DocumentRoots, resolveScanPrompts } from "./prompt-files.js";
 import {
   requireSecureOutputAncestry,
   resolvePluginPath,
+  resolveScanOutputPath,
   validateOutputDir,
 } from "./runtime.js";
 import {
   DiffTarget,
   gitOutput,
   gitProtectionRoots,
+  normalizeExcludedPaths,
   nullIfMissingPath,
   UNSUPPORTED_GIT_ENVIRONMENT,
   resolveTargetPath,
@@ -84,6 +93,8 @@ interface MultiscanReceipt extends MultiscanTask {
   status: "completed" | "failed";
   attempt: number;
   operationId?: string;
+  scanId?: string;
+  resolvedPaths?: readonly string[];
   outputDir: string;
   threatModelPath?: string;
   cost?: ScanCost;
@@ -213,7 +224,7 @@ export async function runMultiscan(
   let pendingRoots: Promise<DocumentRoots> | undefined;
   const documentRoots = () =>
     (pendingRoots ??= bulkDocumentRoots(tasks, options.signal));
-  const requestedOutput = resolve(options.outputDir);
+  const requestedOutput = await resolveScanOutputPath(options.outputDir);
   const localSources = [
     ...new Set(tasks.map((task) => task.repository).filter(isAbsolute)),
   ];
@@ -234,6 +245,7 @@ export async function runMultiscan(
   );
   const resolvedOptions: MultiscanOptions = {
     ...options,
+    outputDir: requestedOutput,
     ...prompts,
     ...(options.scanOptionsByMode === undefined
       ? {}
@@ -345,6 +357,18 @@ async function runCampaign(
   documentRoots: () => Promise<DocumentRoots>,
 ): Promise<MultiscanResult> {
   const ledger = join(output, "results.jsonl");
+  const manifest = join(output, "manifest.json");
+  const existing = await lstat(ledger, { bigint: true }).catch(
+    undefinedIfMissingFile,
+  );
+  const saved = await lstat(manifest).catch(undefinedIfMissingFile);
+  if (saved && !saved.isFile())
+    throw new Error(`${manifest} must be a regular file.`);
+  if (existing && !saved) {
+    throw new Error(
+      "Existing results.jsonl requires its campaign manifest. Restore the original manifest.json or start a new campaign in a separate --output-dir.",
+    );
+  }
   await ensureOutputDirectory(join(output, "checkouts"));
   await ensureOutputDirectory(join(output, "artifacts"));
   const knowledgeByMode: MultiscanKnowledge = {};
@@ -368,17 +392,15 @@ async function runCampaign(
       knowledgeByMode[mode] = { failure: { error } };
     }
   }
-  await ensureManifest(
-    join(output, "manifest.json"),
-    tasks,
-    options,
-    knowledgeByMode,
-  );
-  const receipts = await readReceipts(
-    ledger,
-    new Set(tasks.map((task) => task.id.toLowerCase())),
-    options.recoverScan !== undefined,
-  );
+  await ensureManifest(manifest, tasks, options, knowledgeByMode);
+  const receipts = existing
+    ? await readReceipts(
+        ledger,
+        existing,
+        new Set(tasks.map((task) => task.id.toLowerCase())),
+        options.recoverScan !== undefined,
+      )
+    : new Map<string, MultiscanHistory>();
   const pending: MultiscanTask[] = [];
   const rejectedCompleted = new Set<string>();
   let completed = 0;
@@ -417,7 +439,7 @@ async function runCampaign(
     );
     const artifactOutput = join(artifactRoot, `attempt-${receipt.attempt}`);
     const selectedArtifactOutput = join(
-      resolve(options.outputDir),
+      options.outputDir,
       "artifacts",
       task.id,
       `attempt-${receipt.attempt}`,
@@ -432,18 +454,31 @@ async function runCampaign(
     const artifactsPresent =
       selectedOutputMatches && (await hasArtifacts(artifactOutput));
     let deferredCount: unknown = receipt.deferredCount;
+    let saved: LoadedContract | undefined;
     if (completedReceipt && selectedOutputMatches) {
-      const review = await completedReview(
+      saved = await completedContract(
         artifactOutput,
         await resumePluginRoot(),
-        options.signal,
+        task,
+        receipt,
+        options,
       );
-      if (!review || !artifactsPresent) {
+      const review = saved?.review;
+      if (
+        !review ||
+        !artifactsPresent ||
+        receipt.repository !== task.repository ||
+        receipt.revision !== task.revision ||
+        receipt.mode !== task.mode ||
+        receipt.scope !== task.scope ||
+        receipt.prompt !== task.prompt ||
+        saved?.manifest.scan.target.revision !== task.revision
+      ) {
         rejectedCompleted.add(artifactOutput);
         pending.push(task);
         continue;
       }
-      if (deferredCount === undefined) deferredCount = review["deferredCount"];
+      deferredCount = review["deferredCount"] ?? receipt.deferredCount;
     }
     if (artifactsPresent) {
       if (receipt.status === "completed") {
@@ -480,7 +515,12 @@ async function runCampaign(
           });
         }
       }
-      if (completedReceipt) {
+      if (saved) {
+        policyFailed ||=
+          failsSeverityPolicy(
+            saved.findings,
+            options.scanOptionsByMode?.[task.mode]?.failureSeverity,
+          ) === true;
         if (isSafeNonNegativeInteger(deferredCount) && deferredCount > 0) {
           notifyProgress(options, {
             repository: task.id,
@@ -489,7 +529,6 @@ async function runCampaign(
             deferredCount,
           });
         }
-        policyFailed ||= receipt.policyFailed === true;
         completed += 1;
         continue;
       }
@@ -588,6 +627,8 @@ async function runCampaign(
         let cost: Readonly<ScanCost> | null = null;
         let measurement: Readonly<ScanUsageMeasurement> | null = null;
         let savedUsage: JsonObject | undefined;
+        let scanId: string | undefined;
+        let resolvedPaths: readonly string[] | undefined;
         let deferredCount: number | undefined;
         const observers: Pick<ScanOptions, "onMeasurement" | "onTelemetry"> = {
           onMeasurement: (value) => {
@@ -778,22 +819,27 @@ async function runCampaign(
             result.review?.deferredCount ??
             result.manifest.scan.review?.deferredCount;
           if (isSafeNonNegativeInteger(count)) deferredCount = count;
-          const failureSeverity = scanSettings?.failureSeverity;
-          if (failureSeverity !== undefined) {
-            attemptPolicyFailed = result.findings.findings.some((finding) =>
-              meetsSeverity(finding, failureSeverity),
-            );
-          }
+          attemptPolicyFailed = failsSeverityPolicy(
+            result.findings,
+            scanSettings?.failureSeverity,
+          );
           if (result.manifest.scan.status !== "completed")
             throw new Error(`Multiscan scan ${result.manifest.scan.status}.`);
+          scanId = result.manifest.scan.id;
+          // The SDK validated these paths against the checkout, which is
+          // removed after completion and cannot resolve aliases on replay.
+          if (task.scope !== undefined || Array.isArray(scanSettings?.target))
+            resolvedPaths = result.manifest.scan.scope.includePaths;
         } catch (error) {
           if (error instanceof AttemptNumberExhaustedError) throw error;
           // Recovery retains its resumable attempt and checkout; SDK telemetry records cancellation.
           if (options.signal?.aborted && options.recoverScan !== undefined)
             options.signal.throwIfAborted();
           if (error instanceof ScanCostLimitExceededError) {
-            cost = error.cost;
-            reservation?.record(cost);
+            // The last measurement may cover every session but price less usage
+            // than the estimate that stopped the scan.
+            reservation?.record(error.cost);
+            cost = error.costComplete ? error.cost : null;
             exhaustedBudget = true;
           }
           requiresRecovery = error instanceof OutputDirectoryNotEmptyError;
@@ -825,6 +871,8 @@ async function runCampaign(
           ...task,
           status,
           attempt,
+          scanId,
+          resolvedPaths,
           ...(operationId === undefined ? {} : { operationId }),
           outputDir: scanDir,
           ...(threatModelPath === null ? {} : { threatModelPath }),
@@ -851,7 +899,14 @@ async function runCampaign(
           receipt.cost = cost;
         const receiptLine = `${JSON.stringify(receipt)}\n`;
         receiptTail = receiptTail.then(() =>
-          appendReceipt(ledger, receiptLine),
+          withLedger(
+            ledger,
+            constants.O_WRONLY | constants.O_APPEND,
+            async (file) => {
+              await file.writeFile(receiptLine, "utf8");
+              await file.sync();
+            },
+          ),
         );
         await receiptTail;
         options.signal?.throwIfAborted();
@@ -991,11 +1046,31 @@ async function ensureOutputDirectory(path: string): Promise<string> {
   return canonical;
 }
 
-async function appendReceipt(path: string, receipt: string): Promise<void> {
-  const file = await open(path, "a", 0o600);
+async function withLedger<T>(
+  path: string,
+  flags: number,
+  use: (file: FileHandle) => Promise<T>,
+  selected?: BigIntStats,
+): Promise<T> {
+  selected ??= await lstat(path, { bigint: true }).catch(
+    undefinedIfMissingFile,
+  );
+  const invalid = () =>
+    new Error(`${path} must be a regular file with a single link.`);
+  if (selected && (!selected.isFile() || selected.nlink !== 1n))
+    throw invalid();
+  const file = selected
+    ? await open(path, flags | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    : await open(path, "ax", 0o600);
   try {
-    await file.writeFile(receipt, "utf8");
-    await file.sync();
+    const opened = await file.stat({ bigint: true });
+    if (
+      !opened.isFile() ||
+      opened.nlink !== 1n ||
+      (selected && (opened.dev !== selected.dev || opened.ino !== selected.ino))
+    )
+      throw invalid();
+    return await use(file);
   } finally {
     await file.close();
   }
@@ -1280,18 +1355,37 @@ async function ensureManifest(
   }
 }
 
+// Older versions wrote failed receipts when the budget denied dispatch.
+function budgetDenied(receipt: MultiscanReceipt, previous?: MultiscanHistory) {
+  return (
+    receipt.status === "failed" &&
+    receipt.error === BATCH_COST_EXHAUSTED &&
+    receipt.operationId === previous?.scan?.operationId &&
+    !receipt.cost &&
+    !receipt.measurement
+  );
+}
+
+function failsSeverityPolicy(
+  findings: ScanResult["findings"],
+  threshold: ScanSettings["failureSeverity"],
+) {
+  if (threshold === undefined) return undefined;
+  return findings.findings.some((finding) => meetsSeverity(finding, threshold));
+}
+
 async function readReceipts(
   path: string,
+  selected: BigIntStats,
   campaignIds: ReadonlySet<string>,
-  preserveInterrupted = false,
+  preserveInterrupted: boolean,
 ): Promise<Map<string, MultiscanHistory>> {
-  let contents: Buffer;
-  try {
-    contents = await readFile(path);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return new Map();
-    throw error;
-  }
+  const contents = await withLedger(
+    path,
+    constants.O_RDONLY,
+    (file) => file.readFile(),
+    selected,
+  );
   const end = contents.lastIndexOf(10) + 1;
   const lines = contents.subarray(0, end).toString("utf8").split("\n");
   const receipts = new Map<string, MultiscanHistory>();
@@ -1304,6 +1398,12 @@ async function readReceipts(
         throw new Error("Expected a receipt with a string id");
       if (!campaignIds.has(saved.id.toLowerCase()))
         throw new Error("Receipt task id is absent from the campaign manifest");
+      // Old budget denials after a pre-scan failure used zero because no scan ran.
+      if (saved.attempt === 0) {
+        const previous = receipts.get(saved.id.toLowerCase());
+        if (previous && !previous.scan && budgetDenied(saved, previous))
+          continue;
+      }
       if (!Number.isSafeInteger(saved.attempt) || saved.attempt < 1)
         throw new Error("Expected a positive integer receipt attempt");
     } catch (cause) {
@@ -1324,13 +1424,7 @@ async function readReceipts(
     const receipt = saved as MultiscanReceipt;
     const id = receipt.id.toLowerCase();
     const previous = receipts.get(id);
-    // Older versions wrote failed receipts when the budget denied dispatch.
-    const denied =
-      receipt.status === "failed" &&
-      receipt.error === BATCH_COST_EXHAUSTED &&
-      receipt.operationId === previous?.scan?.operationId &&
-      !receipt.cost &&
-      !receipt.measurement;
+    const denied = budgetDenied(receipt, previous);
     receipts.set(id, {
       maxAttempt: Math.max(previous?.maxAttempt ?? 0, receipt.attempt),
       onlyBudgetDenials: denied && (!previous || previous.onlyBudgetDenials),
@@ -1341,7 +1435,7 @@ async function readReceipts(
           : receipt,
     });
   }
-  if (contents.at(-1) !== 10) {
+  if (end < contents.length) {
     const partial = contents.subarray(end);
     if (preserveInterrupted) {
       await writeFile(`${path}.interrupted-${randomUUID()}`, partial, {
@@ -1349,7 +1443,12 @@ async function readReceipts(
         mode: 0o600,
       });
     }
-    await truncate(path, end);
+    await withLedger(
+      path,
+      constants.O_WRONLY,
+      (file) => file.truncate(end),
+      selected,
+    );
   }
   return receipts;
 }
@@ -1366,17 +1465,46 @@ async function hasArtifacts(path: string): Promise<boolean> {
   }
 }
 
-async function completedReview(
+async function completedContract(
   path: string,
   pluginRoot: string,
-  signal?: AbortSignal,
+  task: MultiscanTask,
+  receipt: MultiscanReceipt,
+  options: MultiscanOptions,
 ) {
+  const { signal } = options;
   try {
     signal?.throwIfAborted();
-    const contract = await loadContract(path, { pluginRoot, signal });
-    return contract.manifest.scan.status === "completed"
-      ? contract.review
-      : undefined;
+    const contract = await loadContract(path, {
+      pluginRoot,
+      signal,
+      expectedScanId: receipt.scanId,
+    });
+    const { scan } = contract.manifest;
+    const settings = options.scanOptionsByMode?.[task.mode];
+    const target = task.scope === undefined ? settings?.target : [task.scope];
+    const scoped = Array.isArray(target);
+    const paths = scoped ? (receipt.resolvedPaths ?? target) : ["."];
+    const expected = new Set(
+      paths.map((p) => normalizedScanRelativePath(p, true)),
+    );
+    const { includePaths, excludePaths } = scan.scope;
+    if (
+      scan.status !== "completed" ||
+      (scan.target.kind !== "git_revision" &&
+        scan.target.kind !== "git_worktree") ||
+      contract.mode !==
+        expectedCoverageMode(
+          { kind: scoped ? "paths" : "repository", paths },
+          task.mode,
+        ) ||
+      includePaths.length !== expected.size ||
+      !expected.isSubsetOf(new Set(includePaths)) ||
+      JSON.stringify(excludePaths) !==
+        JSON.stringify(normalizeExcludedPaths(settings?.excludePaths))
+    )
+      return;
+    return contract;
   } catch (error) {
     signal?.throwIfAborted();
     if (error instanceof ContractSchemaError) throw error;
