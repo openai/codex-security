@@ -472,7 +472,7 @@ export async function resumeComponentMatching(
 ): Promise<ScanComparisonResult & { findings: CombinedFinding[] }> {
   options.signal?.throwIfAborted();
   if (
-    saved.documentType !== "codex-security.component-findings" ||
+    saved?.documentType !== "codex-security.component-findings" ||
     saved.schemaVersion !== "1.0" ||
     saved.deduplication?.status !== "skipped" ||
     !Array.isArray(saved.findings)
@@ -482,11 +482,11 @@ export async function resumeComponentMatching(
     );
   const seen = new Set<string>();
   for (const entry of saved.findings) {
-    const source = entry?.sources?.[0];
+    const sources = entry?.sources;
+    const source =
+      Array.isArray(sources) && sources.length === 1 ? sources[0] : undefined;
     const occurrenceId = entry?.finding?.occurrenceId;
     if (
-      !Array.isArray(entry?.sources) ||
-      entry.sources.length !== 1 ||
       !isNonEmptyString(source?.componentId) ||
       !isNonEmptyString(source?.scanId) ||
       !isNonEmptyString(source?.scanDir) ||
