@@ -112,6 +112,26 @@ test("inspection reads uncheckpointed receipts from native paths without tempora
   }
 });
 
+test("inspection rejects unusable issue identities from earlier publications", async () => {
+  const f = await fixture();
+  const issue = f.issue(0);
+  await f.record([issue]);
+  for (const [identifier, url] of [
+    ["not-an-issue", null],
+    [issue.issueIdentifier, "invalid:untrusted"],
+    [issue.issueIdentifier, "https://linear.app/example/issue/EXAMPLE-2"],
+  ] as const) {
+    f.sql(
+      "UPDATE finding_issue_receipts SET external_id = ?, external_url = ?",
+      identifier,
+      url,
+    );
+    await expect(f.inspect()).rejects.toThrow(
+      "invalid persisted Linear publication records",
+    );
+  }
+});
+
 test("resealing a finding cannot replace the manifest recorded at scan completion", async () => {
   const f = await fixture();
   const digest =

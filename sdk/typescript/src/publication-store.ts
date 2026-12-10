@@ -3,7 +3,9 @@ import { stat } from "node:fs/promises";
 import { join } from "node:path";
 import { isRecord } from "./record.js";
 import { CodexSecurityError } from "./errors.js";
+import { isLinearIssueIdentifier } from "./linear.js";
 import type { PreparedScanPublication } from "./publication.js";
+import { resolvePublicationClaims } from "./publication-events.js";
 import type { PublishedScanIssue } from "./publish.js";
 import {
   codexSecurityStateDirectory,
@@ -166,6 +168,15 @@ async function findingIssues(
 }
 
 function publishedIssue(issue: StoredIssue): PublishedScanIssue {
+  if (
+    !isLinearIssueIdentifier(issue.issueIdentifier) ||
+    (issue.url !== undefined &&
+      (!/^https?:\/\//iu.test(issue.url) ||
+        !URL.canParse(issue.url) ||
+        resolvePublicationClaims(issue).state !== "resolved"))
+  ) {
+    throw invalidPublicationRecords();
+  }
   return {
     findingId: issue.findingId,
     occurrenceId: issue.occurrenceId,
