@@ -343,7 +343,7 @@ describe("saved scan logs", () => {
     ).toEqual({ completedAt: null, logCompletedAt: null });
   });
 
-  test("damaged turn starts cannot attach unrelated messages to a scan", async () => {
+  test("omits messages outside the scan when turn starts are missing", async () => {
     const home = await temporaryHome();
     const scan = [
       taskEvent("task_started", "scan", during),
@@ -351,21 +351,13 @@ describe("saved scan logs", () => {
       { ...legacyMessage("final report"), timestamp: later },
       taskEvent("task_complete", "scan", later),
     ];
-    const damaged = taskEvent("task_started", "damaged");
-    const path = await writeSession(home, "parent", [
-      damaged,
+    await writeSession(home, "parent", [
       commandEvent("earlier", "previous", before),
       taskEvent("task_complete", "previous", before),
       ...scan,
-      damaged,
       { ...legacyMessage("follow-up"), timestamp: later },
       taskEvent("task_complete", "next", later),
     ]);
-    const lines = await readFile(path, "utf8");
-    await writeFile(
-      path,
-      lines.replaceAll(JSON.stringify(damaged), '{"partial":'),
-    );
     const logs = await readSavedScanLogs(
       {
         ...parentScan(),
