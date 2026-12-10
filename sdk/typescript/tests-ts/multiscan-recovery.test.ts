@@ -120,6 +120,18 @@ async function expectCleanup(output: string) {
 }
 
 describe("multiscan", () => {
+  test("reuses a complete ledger without write access", async () => {
+    const { paths } = await repositoryFixture("project");
+    const { configured, ledger, run } = await sealed(paths);
+    await filesystem.chmod(ledger, 0o400);
+    try {
+      expect((await runMultiscan(configured)).skipped).toBe(1);
+      expect(run).toHaveBeenCalledTimes(1);
+    } finally {
+      await filesystem.chmod(ledger, 0o600);
+    }
+  });
+
   test("requires the original manifest when results remain", async () => {
     const { paths } = await repositoryFixture("first", "project");
     const { configured, ledger, run } = await sealed(paths);
