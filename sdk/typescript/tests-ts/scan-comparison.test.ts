@@ -586,6 +586,47 @@ describe("semantic scan comparison", () => {
     expect(config["features"]).not.toHaveProperty("api_key_model_discovery");
   });
 
+  test("component planning and matching use the scan provider over an ambient selection", async () => {
+    const home = await temporaryDirectory();
+    const repo = await temporaryDirectory();
+    await writeFile(join(repo, "source.ts"), "export {};\n");
+    await writeFile(
+      join(home, "config.toml"),
+      stringify(
+        selection({
+          ...provider,
+          base_url: "http://127.0.0.1:1/ambient",
+          requires_openai_auth: true,
+        }),
+      ),
+    );
+    const project = "http://127.0.0.1:1/project";
+    const options = {
+      ...comparisonOptions(
+        home,
+        { openai_base_url: project },
+        { OPENAI_API_KEY: "key" },
+      ),
+      auth: "api-key" as const,
+      cyberAccessProgram: "standard" as const,
+    };
+    const model = captureModel(home, sourcePlan, noMatches);
+    await planComponents(repo, options);
+    await matchScanFindingsInternal(
+      pair,
+      { ...options, componentRepository: repo },
+      { surface: "cli" },
+    );
+    for (const index of [0, 1]) {
+      const turn = await model.turn(index);
+      expect(turn.config).toMatchObject({
+        model_provider: "openai",
+        openai_base_url: project,
+      });
+      expect(turn.env["CODEX_API_KEY"]).toBe("key");
+    }
+  });
+
   test.each(["home", "profile", "toggle only"])(
     "component planning respects disabled Cyber gates from %s",
     async (source) => {
@@ -596,6 +637,7 @@ describe("semantic scan comparison", () => {
         cli_daybreak: false,
         api_key_cyber_access_programs: false,
         api_key_model_discovery: false,
+        respect_system_proxy: true,
         shell_tool: true,
       };
       const settings = { daybreak: true, features };

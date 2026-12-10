@@ -118,6 +118,7 @@ try {
           environment: config.otel?.environment ?? null,
           metadataTag: config.responses_api_metadata?.["synthetic.tag"] ?? null,
         },
+        respectSystemProxy: config.features?.respect_system_proxy ?? null,
         daybreakFeatures: Object.fromEntries(
           [
             "cli_daybreak",

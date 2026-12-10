@@ -1158,6 +1158,10 @@ codex-security scan-components . \
   --output-dir /path/outside/project/results
 ```
 
+Automatic planning and finding matching use the scan's provider and proxy
+settings. With an OpenAI API key, they check the dedicated Codex Security
+home for workspace policy, including on the first run.
+
 `--plan-only` with `--component` or `--components-file` validates local paths
 without signing in. The CLI prints a command to scan the saved plan into a fresh
 `results` directory inside the plan directory. Running that command starts scans.
