@@ -208,8 +208,13 @@ for (const value of ["\ufeff", "\u0085", "\u001c", "\u00a0"]) {
     { target: `a${value}b` },
   );
 }
-equivalent("a BOM is authored Markdown", {
+equivalent("a next-line character is authored Markdown", {
   ...markdownModel,
+  content: "\u0085",
+});
+equivalent("BOM-only Markdown falls back to the structured model", {
+  ...markdownModel,
+  summary: "Saved summary",
   content: "\ufeff",
 });
 
@@ -232,7 +237,7 @@ const invalidCases: [unknown, string][] = [
   [{ summary: "" }, "summary"],
   [{ summary: "Model", assets: false }, "assets"],
   [{ summary: "Model", assets: [""] }, "assets"],
-  [{ ...markdownModel, content: "\u0085" }, "content"],
+  [{ ...markdownModel, content: "\ufeff" }, "content"],
   [{ ...markdownModel, origin: false }, "origin"],
   [{ ...markdownModel, scope: [] }, "scope"],
   [{ ...markdownModel, scope: {} }, "scope"],

@@ -12,7 +12,7 @@ const sections = [
 ] as const;
 const shapes = threatModelSchemas(
   z.array(z.string().min(1)),
-  z.string().refine(nonblank),
+  z.string().regex(/\S/u),
 );
 
 const fields = [
@@ -37,10 +37,8 @@ export interface ThreatModelRenderInput {
 }
 
 function markdownContent(model: Record<string, unknown>): string | undefined {
-  return model.format === "markdown" &&
-    typeof model.content === "string" &&
-    nonblank(model.content)
-    ? model.content
+  return model.format === "markdown"
+    ? shapes.markdown.shape.content.safeParse(model.content).data
     : undefined;
 }
 
