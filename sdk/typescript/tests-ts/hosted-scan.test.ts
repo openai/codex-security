@@ -778,6 +778,35 @@ test.each([false, true])(
   },
 );
 
+test("a changed checkpoint cannot produce a completed hosted receipt", async () => {
+  const original = CodexSecurity.prototype.run;
+  let checkpoint = "";
+  using _swap = spyOn(CodexSecurity.prototype, "run").mockImplementation(
+    async function (this: CodexSecurity, ...args) {
+      const validated = await original.apply(this, args);
+      checkpoint = Object.keys(
+        validated.manifest.scan["preservedSources"] ?? {},
+      ).find((path) => path.startsWith("checkpoints/"))!;
+      const file = join(validated.scanDir, checkpoint);
+      const draft = await readJson<Record<string, unknown>>(file);
+      await writeJson(file, {
+        ...draft,
+        scanId: "22222222-2222-4222-8222-222222222222",
+      });
+      return validated;
+    },
+  );
+  const result = await runHostedScan(await fixture(), {
+    executor: draftExecutor(),
+  });
+  expect(result.status).toBe("failed");
+  expect(result.artifacts).toEqual([]);
+  expect(result).toHaveProperty(
+    "error",
+    `The sealed file ${checkpoint} changed before the hosted receipt was created.`,
+  );
+});
+
 test("hosted receipts hash MCP checkpoints as written", async () => {
   const { saveScanDraftCheckpoint } = await import(
     new URL(
