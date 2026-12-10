@@ -1906,9 +1906,10 @@ failed or interrupted attempt:
 When a scan reports deferred review work, its `results.jsonl` receipt includes
 `deferredCount`, the number of review items left unfinished. A completed scan
 can have a positive count. Zero means no items were deferred. Progress on
-stderr shows positive counts. When reusing a completed scan whose receipt
-lacks a count, the CLI checks the validated report for one and leaves the
-receipt unchanged. If neither records a count, the number is unknown.
+stderr shows positive counts. When reusing a completed scan, the CLI uses
+the count from the validated report and falls back to the receipt if the
+report omits it. The receipt stays unchanged. If neither records a count,
+the number is unknown.
 
 Keep `manifest.json` and `results.jsonl` together. If only the results remain,
 restore the original manifest before rerunning, or choose a new `--output-dir`.

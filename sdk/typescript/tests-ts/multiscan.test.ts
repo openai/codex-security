@@ -766,42 +766,60 @@ second,${source.path},${source.revision}
     ]);
   });
 
-  test("replays sealed deferred work when an older receipt lacks the count", async () => {
-    const { paths } = await repositoryFixture("older");
-    const run = mock<SecurityClient["run"]>(async (_, scan = {}) => {
-      const result = await completedScan(scan.outputDir!);
-      const path = join(scan.outputDir!, "scan-manifest.json");
-      const manifest = JSON.parse(await readFile(path, "utf8"));
-      delete manifest.scan.coverageRef;
-      manifest.scan.artifacts = manifest.scan.artifacts.filter(
-        (artifact: { path: string }) => artifact.path !== "coverage.json",
-      );
-      manifest.scan.mode = "repository";
-      manifest.scan.review = { excludedPaths: [], deferredCount: 3 };
-      await writeFile(path, JSON.stringify(manifest));
-      delete result.review["deferredCount"];
-      return result;
-    });
-    const config = options(paths, client(run));
-    const first = await runMultiscan(config);
-    const ledger = await readFile(first.resultsPath, "utf8");
-    expect(JSON.parse(ledger)).not.toHaveProperty("deferredCount");
-    const onProgress = mock(() => {});
-    const reused = await runMultiscan({ ...config, onProgress });
-    expect(reused).toMatchObject({ completed: 1, skipped: 1 });
-    expect(onProgress).toHaveBeenCalledWith(
-      expect.objectContaining({ status: "completed", deferredCount: 3 }),
+  async function scanWithReview(
+    outputDir: string,
+    deferredCount?: number,
+    receiptCount?: number,
+  ) {
+    const result = await completedScan(outputDir);
+    const path = join(outputDir, "scan-manifest.json");
+    const manifest = JSON.parse(await readFile(path, "utf8"));
+    delete manifest.scan.coverageRef;
+    manifest.scan.artifacts = manifest.scan.artifacts.filter(
+      (artifact: { path: string }) => artifact.path !== "coverage.json",
     );
-    expect(run).toHaveBeenCalledTimes(1);
-    expect(await readFile(first.resultsPath, "utf8")).toBe(ledger);
-  });
+    manifest.scan.mode = "repository";
+    manifest.scan.review = { excludedPaths: [], deferredCount };
+    await writeFile(path, JSON.stringify(manifest));
+    result.review["deferredCount"] = receiptCount;
+    return result;
+  }
+
+  test.each([
+    [undefined, 3],
+    [0, 3],
+    [5, 3],
+    [5, 0],
+    [3, undefined],
+  ] as const)(
+    "replays deferred work with receipt count %s and report count %s",
+    async (count, reportCount) => {
+      const { paths } = await repositoryFixture("older");
+      const run = mock<SecurityClient["run"]>((_, scan = {}) =>
+        scanWithReview(scan.outputDir!, reportCount, count),
+      );
+      const config = options(paths, client(run));
+      const first = await runMultiscan(config);
+      const ledger = await readFile(first.resultsPath, "utf8");
+      expect(JSON.parse(ledger).deferredCount).toBe(count);
+      const onProgress = mock(() => {});
+      const reused = await runMultiscan({ ...config, onProgress });
+      expect(reused).toMatchObject({ completed: 1, skipped: 1 });
+      if (reportCount === 0) expect(onProgress).not.toHaveBeenCalled();
+      else
+        expect(onProgress).toHaveBeenCalledWith(
+          expect.objectContaining({ status: "completed", deferredCount: 3 }),
+        );
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(await readFile(first.resultsPath, "utf8")).toBe(ledger);
+    },
+  );
 
   test("shows deferred review work on completed and reused bulk scans", async () => {
     const paths = await twoModes();
     const run = mock<SecurityClient["run"]>(async (_, scan = {}) => {
-      const result = await completedScan(scan.outputDir!);
-      result.review["deferredCount"] = scan.mode === "deep" ? 2 : 0;
-      return result;
+      const count = scan.mode === "deep" ? 2 : 0;
+      return scanWithReview(scan.outputDir!, count, count);
     });
     const deps = dependencies({ currentDirectory: paths.root });
     const args = [
