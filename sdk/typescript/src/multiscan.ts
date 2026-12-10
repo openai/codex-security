@@ -1,7 +1,7 @@
 import { isSafeNonNegativeInteger, notify } from "./value.js";
 import { execFile as execFileCallback } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { realpathSync } from "node:fs";
+import { type BigIntStats, constants, realpathSync } from "node:fs";
 import {
   lstat,
   mkdir,
@@ -13,7 +13,6 @@ import {
   rename,
   rm,
   rmdir,
-  truncate,
   utimes,
   writeFile,
 } from "node:fs/promises";
@@ -986,8 +985,44 @@ async function ensureOutputDirectory(path: string): Promise<string> {
   return canonical;
 }
 
+async function openExistingLedger(
+  path: string,
+  entry: BigIntStats,
+  flags: number,
+) {
+  if (!entry.isFile() || entry.nlink !== 1n) {
+    throw new Error(
+      `Multiscan ledger must be a regular file without links: ${path}`,
+    );
+  }
+  const file = await open(path, flags | (constants.O_NOFOLLOW ?? 0));
+  try {
+    const opened = await file.stat({ bigint: true });
+    if (
+      opened.dev !== entry.dev ||
+      opened.ino !== entry.ino ||
+      opened.nlink !== 1n
+    ) {
+      throw new Error(`Multiscan ledger changed while opening it: ${path}`);
+    }
+    return file;
+  } catch (error) {
+    await file.close();
+    throw error;
+  }
+}
+
 async function appendReceipt(path: string, receipt: string): Promise<void> {
-  const file = await open(path, "a", 0o600);
+  const entry = await lstat(path, { bigint: true }).catch(
+    undefinedIfMissingFile,
+  );
+  const file = entry
+    ? await openExistingLedger(
+        path,
+        entry,
+        constants.O_WRONLY | constants.O_APPEND,
+      )
+    : await open(path, "ax", 0o600);
   try {
     await file.writeFile(receipt, "utf8");
     await file.sync();
@@ -1280,12 +1315,16 @@ async function readReceipts(
   campaignIds: ReadonlySet<string>,
   preserveInterrupted = false,
 ): Promise<Map<string, MultiscanHistory>> {
+  const entry = await lstat(path, { bigint: true }).catch(
+    undefinedIfMissingFile,
+  );
+  if (!entry) return new Map();
+  const file = await openExistingLedger(path, entry, constants.O_RDONLY);
   let contents: Buffer;
   try {
-    contents = await readFile(path);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return new Map();
-    throw error;
+    contents = await file.readFile();
+  } finally {
+    await file.close();
   }
   const end = contents.lastIndexOf(10) + 1;
   const lines = contents.subarray(0, end).toString("utf8").split("\n");
@@ -1336,7 +1375,7 @@ async function readReceipts(
           : receipt,
     });
   }
-  if (contents.at(-1) !== 10) {
+  if (end < contents.length) {
     const partial = contents.subarray(end);
     if (preserveInterrupted) {
       await writeFile(`${path}.interrupted-${randomUUID()}`, partial, {
@@ -1344,7 +1383,12 @@ async function readReceipts(
         mode: 0o600,
       });
     }
-    await truncate(path, end);
+    const repair = await openExistingLedger(path, entry, constants.O_WRONLY);
+    try {
+      await repair.truncate(end);
+    } finally {
+      await repair.close();
+    }
   }
   return receipts;
 }

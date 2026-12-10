@@ -3,12 +3,14 @@ import { resolving } from "./support/promises.js";
 import {
   appendFile,
   cp,
+  link,
   lstat,
   mkdir,
   readFile,
   readdir,
   rename,
   rm,
+  symlink,
   writeFile,
 } from "node:fs/promises";
 import commonJsFilesystem, * as filesystem from "node:fs/promises";
@@ -449,6 +451,39 @@ describe("multiscan", () => {
     ]);
   });
 
+  test.each(["symbolic", "hard"] as const)(
+    "leaves a %s link in place of the ledger untouched during recovery",
+    async (kind) => {
+      const { paths } = await repositoryFixture("repo");
+      const { ledger, run, configured } = await sealed(paths);
+      const sibling = join(paths.root, "other.jsonl");
+      await rm(ledger);
+      await writeFile(sibling, '{"unfinished":');
+      if (kind === "symbolic") await symlink(sibling, ledger);
+      else await link(sibling, ledger);
+      await expect(
+        runMultiscan({ ...configured, recoverScan: async () => undefined }),
+      ).rejects.toThrow("Multiscan ledger");
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(await readFile(sibling, "utf8")).toBe('{"unfinished":');
+      expect(await backupFiles(ledger)).toEqual([]);
+    },
+  );
+
+  test("checks the ledger again when appending the first receipt", async () => {
+    const { paths } = await repositoryFixture("repo");
+    const sibling = join(paths.root, "other.jsonl");
+    await writeFile(sibling, "unchanged");
+    const security = client(async (checkout, scan) => {
+      await link(sibling, join(paths.output, "results.jsonl"));
+      return completeRun(checkout, scan);
+    });
+    await expect(runMultiscan(options(paths, security))).rejects.toThrow(
+      "Multiscan ledger",
+    );
+    expect(await readFile(sibling, "utf8")).toBe("unchanged");
+  });
+
   test("pinpoints invalid committed receipts before scanning or backing up a torn tail", async () => {
     const { paths } = await repositoryFixture("repo");
     const run = mock(completeRun);
@@ -578,8 +613,16 @@ describe("multiscan", () => {
           return write(...args);
         },
       );
-      using truncation = spyOn(filesystem, "truncate").mockRejectedValue(
-        failure,
+      const truncation = mock(async () => {
+        throw failure;
+      });
+      const open = filesystem.open;
+      using _open = spyOn(filesystem, "open").mockImplementation(
+        async (...args: Parameters<typeof open>) => {
+          const file = await open(...args);
+          if (args[0] === ledger) file.truncate = truncation;
+          return file;
+        },
       );
       await expect(
         runMultiscan({ ...configured, recoverScan: async () => undefined }),
