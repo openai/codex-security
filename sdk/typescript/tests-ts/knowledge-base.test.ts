@@ -652,9 +652,9 @@ test("preserves Unicode names in directories and explicit external files", async
     [`0-${name}.txt`]: "guide",
     "1-guide-\uFFFD.md.txt": "external",
   });
-  await expect(documents(external.replace("\uFFFD", "\uD800"))).rejects.toThrow(
-    "UTF-8",
-  );
+  // Bun's path.join converts a lone surrogate to the replacement character.
+  const malformed = `${dirname(external)}${sep}guide-\uD800.md`;
+  await expect(documents(malformed)).rejects.toThrow("UTF-8");
 });
 
 function malformedPath(prefix: string): Buffer {
