@@ -1,11 +1,7 @@
+import { loadLinearSdk } from "./integration-clients.js";
 import { parseJson } from "./value.js";
 import type { webcrypto } from "node:crypto";
-import {
-  AuthenticationLinearError,
-  ForbiddenLinearError,
-  LinearClient,
-  RatelimitedLinearError,
-} from "@linear/sdk";
+import type { LinearClient } from "@linear/sdk";
 import type { JsonObject } from "./config.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 
@@ -36,12 +32,14 @@ export function resolveLinearApiKey(
   );
 }
 
-export function createLinearClient<Method extends keyof LinearClient>(
+export async function createLinearClient<Method extends keyof LinearClient>(
   options: ConstructorParameters<typeof LinearClient>[0],
   factory?: LinearClientFactory<Method>,
-): Pick<LinearClient, Method> {
+): Promise<Pick<LinearClient, Method>> {
   const configuration = { ...options, redirect: "error" as const };
-  return factory ? factory(configuration) : new LinearClient(configuration);
+  if (factory) return factory(configuration);
+  const { LinearClient: Client } = await loadLinearSdk();
+  return new Client(configuration);
 }
 
 export interface ImportedIssue {
@@ -70,7 +68,7 @@ export async function importLinearIssues(options: {
     );
   }
 
-  const client = createLinearClient(
+  const client = await createLinearClient(
     apiKey ? { apiKey } : { accessToken },
     options.linearClient,
   );
@@ -144,13 +142,14 @@ export async function importLinearIssues(options: {
     return imports;
   } catch (error) {
     if (error instanceof CodexSecurityError) throw error;
+    const linear = await loadLinearSdk();
     if (
-      error instanceof AuthenticationLinearError ||
-      error instanceof ForbiddenLinearError
+      error instanceof linear.AuthenticationLinearError ||
+      error instanceof linear.ForbiddenLinearError
     ) {
       throw new CodexSecurityError("Linear authentication failed.");
     }
-    if (error instanceof RatelimitedLinearError) {
+    if (error instanceof linear.RatelimitedLinearError) {
       throw new CodexSecurityError(
         "Linear request was rate limited. Wait and retry.",
       );

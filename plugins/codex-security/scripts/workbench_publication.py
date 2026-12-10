@@ -26,6 +26,7 @@ from finalize_scan_contract import (
     write_sarif_projection,
 )
 from report_projection import csv_cell, finding_csv_columns
+from review_state import deferred_review_count
 from snapshot_sqlite import readonly_sqlite_uri
 from validate_scan_contract import validate_contract
 from windows_scan_local_files import _extended_path
@@ -341,7 +342,7 @@ def export_findings(
             "workspace": db.workspace_state(connection, scan["workspace_id"]),
         }
     try:
-        manifest, findings_document, _ = finalize_scan(
+        manifest, findings_document, coverage = finalize_scan(
             scan_dir,
             expected_coverage_mode=db.expected_coverage_mode(scan),
         )
@@ -363,8 +364,12 @@ def export_findings(
     del findings_document
     if path is None:
         raise SystemExit(f"Could not export Codex Security findings as {args.format.upper()}.")
+    deferred_count = deferred_review_count(manifest["scan"], coverage)
+    export = {"format": args.format, "path": str(path)}
+    if deferred_count:
+        export["deferredCount"] = deferred_count
     return {
-        "export": {"format": args.format, "path": str(path)},
+        "export": export,
         "scan": db.scan_result(connection, scan),
         "workspace": db.workspace_state(connection, scan["workspace_id"]),
     }

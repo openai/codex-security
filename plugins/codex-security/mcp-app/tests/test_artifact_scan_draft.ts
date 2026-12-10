@@ -1202,7 +1202,7 @@ for (const [kind, mode, digest] of [
   });
 }
 
-test("completed scan reads use matching sealed documents and project legacy exclusions", async (t) => {
+test("completed scan reads use matching sealed documents and project legacy review counts and exclusions", async (t) => {
   const f = await fixture(t, "standard");
   const read = () =>
     getCodexSecurityCompletedScan(f.context, {
@@ -1224,6 +1224,7 @@ test("completed scan reads use matching sealed documents and project legacy excl
   const coverage = {
     ...(await readJson(example, "coverage.json")),
     scanId,
+    deferred: [{ id: "follow-up", reason: "Review the remaining files" }],
     explicitExclusions: [{ pattern: "vendor", reason: "Third-party files" }],
   };
   coverage.surfaces[0].disposition = "no_issue_found";
@@ -1243,7 +1244,7 @@ test("completed scan reads use matching sealed documents and project legacy excl
     scanId,
     manifest,
     findings,
-    review: { excludedPaths: ["vendor"] },
+    review: { excludedPaths: ["vendor"], deferredCount: 1 },
   });
   await writeJson(f.findingsPath, { ...findings, scanId: elsewhere });
   await assert.rejects(read(), /scan IDs do not match/);

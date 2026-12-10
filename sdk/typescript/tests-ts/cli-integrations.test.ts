@@ -8,7 +8,7 @@ import {
   unlink,
   writeFile,
 } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join, resolve, sep } from "node:path";
 import { homedir } from "node:os";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { runCommand } from "./support/shell.js";
@@ -299,8 +299,9 @@ describe("integration command dispatch", () => {
     const home = homedir();
     const { expectCliExit } = await import("./support/cli-expect.js");
     const executable = String.raw`C:\Program Files\tool's "server".exe`;
-    const existingExecutable = join(temp.path, "server with spaces");
-    await writeFile(existingExecutable, "", { mode: 0o700 });
+    const filename = "server with spaces.exe";
+    await mkdir("server");
+    await writeFile(filename, "", { mode: 0o700 });
     const args = ["--mcp", "", "two words", "--json", "one=two"];
     const httpUrl = "HTTP://mcp.example.invalid/MCP?mode=ReadOnly";
     const nonAsciiScheme = "httpſ://mcp.example.invalid";
@@ -326,9 +327,16 @@ describe("integration command dispatch", () => {
           args: [String.raw`C:\tools\server.js`, "--label=two words", "--mcp"],
         },
       ],
+      ...[
+        resolve(filename),
+        "." + sep + filename,
+        join("..", basename(process.cwd()), filename),
+      ].map(
+        (command) => [[`--command=${command}`], { command, args: [] }] as const,
+      ),
       [
-        [`--command=${existingExecutable}`],
-        { command: existingExecutable, args: [] },
+        [`--command=.\\"${filename}" --mcp`],
+        { command: `.\\${filename}`, args: ["--mcp"] },
       ],
       [
         ['--command=/usr/bin/node "server entry.js" --mcp'],

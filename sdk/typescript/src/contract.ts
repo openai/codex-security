@@ -1,7 +1,5 @@
 import { constants, type BigIntStats, type Stats } from "node:fs";
 import { lstat, open, type FileHandle } from "node:fs/promises";
-import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 import { ContractValidationError, abortReason } from "./errors.js";
 import type {
   CoverageDocument,
@@ -10,7 +8,7 @@ import type {
 } from "./models.js";
 import type { NormalizedTarget, ScanMode } from "./targets.js";
 import { unresolvedCandidateRows } from "./candidates.js";
-import { bundledPluginRoot } from "./runtime.js";
+import { contractHelper } from "./bundled-plugin.js";
 import { safeScopePath as sharedSafeScopePath } from "./contract-values.js";
 export {
   DEFERRED_PATH_LOCATION,
@@ -55,20 +53,12 @@ type LoadContractOptions = {
   signal?: AbortSignal;
 };
 
-async function contractHelper() {
-  return (
-    await import(
-      pathToFileURL(join(await bundledPluginRoot(), "mcp/helpers.mjs")).href
-    )
-  ).default;
-}
-
 async function translateContractError<T>(
-  operation: () => Promise<T>,
-  signal?: AbortSignal,
+  signal: AbortSignal | undefined,
+  operation: (helper: Awaited<ReturnType<typeof contractHelper>>) => Promise<T>,
 ): Promise<T> {
   try {
-    return await operation();
+    return await operation(await contractHelper());
   } catch (error) {
     if (signal?.aborted) throw abortReason(signal);
     if (error instanceof ContractValidationError) throw error;
@@ -84,6 +74,16 @@ async function translateContractError<T>(
   }
 }
 
+export async function digestScanFiles(
+  scanDirectory: string,
+  paths: readonly string[],
+  expected: ReadonlyMap<string, string>,
+): Promise<{ path: string; sha256: string; bytes: number }[]> {
+  return translateContractError(undefined, (helper) =>
+    helper.digestSealedScanFiles(scanDirectory, paths, expected),
+  );
+}
+
 export async function loadContract(
   scanDirectory: string,
   options: LoadContractOptions,
@@ -95,8 +95,7 @@ export async function loadContractWithScanDirectory(
   scanDirectory: string,
   options: LoadContractOptions,
 ): Promise<{ contract: LoadedContract; scanDirectory: string }> {
-  return translateContractError(async () => {
-    const helper = await contractHelper();
+  return translateContractError(options.signal, async (helper) => {
     const result = (await helper.loadSealedContract(scanDirectory, {
       pluginRoot: options.pluginRoot,
       expectedScanId: options.expectedScanId,
@@ -129,7 +128,7 @@ export async function loadContractWithScanDirectory(
       contract: result.contract,
       scanDirectory: result.scanDirectory,
     };
-  }, options.signal);
+  });
 }
 
 export async function requireScanFile(
@@ -138,15 +137,8 @@ export async function requireScanFile(
   context: string,
   signal?: AbortSignal,
 ): Promise<string> {
-  return translateContractError(
-    async () =>
-      (await contractHelper()).requireSealedScanFile(
-        scanDirectory,
-        relativePath,
-        context,
-        signal,
-      ),
-    signal,
+  return translateContractError(signal, (helper) =>
+    helper.requireSealedScanFile(scanDirectory, relativePath, context, signal),
   );
 }
 
@@ -156,15 +148,8 @@ export async function readScanFile(
   context: string,
   signal?: AbortSignal,
 ): Promise<Buffer> {
-  return translateContractError(
-    async () =>
-      (await contractHelper()).readSealedScanFile(
-        scanDirectory,
-        relativePath,
-        context,
-        signal,
-      ),
-    signal,
+  return translateContractError(signal, (helper) =>
+    helper.readSealedScanFile(scanDirectory, relativePath, context, signal),
   );
 }
 
@@ -177,6 +162,23 @@ export function safeScopePath(value: string): string {
       { cause: error },
     );
   }
+}
+
+export async function readCompletedThreatModelPath(
+  directory: string,
+  manifest: ScanManifest,
+  signal?: AbortSignal,
+): Promise<string | null> {
+  // The saved-model reader applies the Python-compatible admission rules to the SDK's manifest.
+  const digest = validatedFileDigests.get(manifest)?.get("scan-manifest.json");
+  if (!digest) return null;
+  const helper = await contractHelper();
+  const { threatModelPath } = await helper.loadSealedContract(directory, {
+    profile: "threat-model",
+    expectedManifestDigest: `sha256:${digest}`,
+    signal,
+  });
+  return threatModelPath;
 }
 
 function validateExpectation(
