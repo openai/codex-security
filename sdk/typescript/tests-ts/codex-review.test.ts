@@ -396,6 +396,10 @@ test.each([
   },
 );
 
+function modelFailure(text: string) {
+  return [text, failedTurn(text, "other"), "model", modelReason, text] as const;
+}
+
 test.each([
   [
     "unauthorized request",
@@ -418,26 +422,9 @@ test.each([
     modelReason,
     flagged,
   ],
-  ...[
-    "Request refused: cyber policy service unavailable",
-    "Connection refused while fetching cyber-policy.ts",
-  ].map(
-    (message) =>
-      [
-        message,
-        failedTurn(message, "other"),
-        "model",
-        modelReason,
-        message,
-      ] as const,
-  ),
-  [
-    "unknown model error",
-    failedTurn("Unknown failure", "other"),
-    "model",
-    modelReason,
-    "Unknown failure",
-  ],
+  modelFailure("Request refused: cyber policy service unavailable"),
+  modelFailure("Connection refused while fetching cyber-policy.ts"),
+  modelFailure("Unknown failure"),
 ] as const)(
   "reports %s once despite provider wording or a pending decision",
   async (_case, script, category, reason, display) => {
@@ -1000,6 +987,8 @@ test.each([
   "Request blocked by a safety policy violation.",
   "Safety policy violation",
   "Content policy refusal",
+  "Cyber_policy_violation",
+  "Request was rejected by cyber policy because the request is prohibited.",
   "Error running remote compact task: Content policy violation",
   "The review has been blocked under the safety policy.",
   "This request was refused under the safety policy",
@@ -1047,6 +1036,9 @@ test.each([
   "Artifact upload failed due to content policy violation",
   "Artifact upload failed due to safety policy violation",
   "Content policy refusal report upload failed",
+  "Cyber policy refusal report upload failed",
+  "Artifact upload failed due to cyber policy violation",
+  "Request rejected by the cyber policy service after a timeout",
   "Artifact publication was refused due to the content policy.",
   "Artifact publication refusal due to the content policy.",
   "The review failed because the content policy requires refusal of unsupported media",
