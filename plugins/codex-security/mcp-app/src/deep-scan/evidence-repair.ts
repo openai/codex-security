@@ -37,10 +37,11 @@ function withSummary(current: unknown, summary: string) {
 export async function repairAcceptedEvidence(
   findings: ScanUnion["findings"],
   run: DeepScanRunState,
-  runWorker: (
+  runWorker: <T>(
     prompt: string,
     schema: Record<string, unknown>,
-  ) => Promise<string>,
+    read: (response: string) => T,
+  ) => Promise<T>,
   checkTarget: () => Promise<void>,
   retry: (attempt: number, error: unknown) => Promise<void>,
 ): Promise<boolean> {
@@ -73,30 +74,38 @@ export async function repairAcceptedEvidence(
     let diagnostic = "";
     for (let attempt = 0; ; attempt++) {
       try {
-        const response = await runWorker(
+        findings[index] = await runWorker(
           prompt + diagnostic,
           z.toJSONSchema(patchSchema),
+          (response) => {
+            const patch = patchSchema.parse(JSON.parse(response));
+            const fields = {
+              ...finding,
+              validation: { ...finding.validation },
+            };
+            if (missing.codeEvidence) fields.codeEvidence = patch.codeEvidence;
+            if (missing.rootCause)
+              fields.rootCause = withSummary(
+                finding.rootCause,
+                patch.rootCause,
+              );
+            if (missing.dataflow)
+              fields.attackPath = {
+                ...finding.attackPath,
+                dataflow: withSummary(
+                  finding.attackPath?.dataflow,
+                  patch.attackPath.dataflow,
+                ),
+              };
+            for (const key of ["method", "summary", "evidence"] as const)
+              if (missing[key]) fields.validation[key] = patch.validation[key];
+            const repaired =
+              scanDraftInputSchema.shape.findings.element.parse(fields);
+            validateFindingSemantics([repaired]);
+            validateCompletedFindingEvidence([repaired]);
+            return repaired;
+          },
         );
-        const patch = patchSchema.parse(JSON.parse(response));
-        const fields = { ...finding, validation: { ...finding.validation } };
-        if (missing.codeEvidence) fields.codeEvidence = patch.codeEvidence;
-        if (missing.rootCause)
-          fields.rootCause = withSummary(finding.rootCause, patch.rootCause);
-        if (missing.dataflow)
-          fields.attackPath = {
-            ...finding.attackPath,
-            dataflow: withSummary(
-              finding.attackPath?.dataflow,
-              patch.attackPath.dataflow,
-            ),
-          };
-        for (const key of ["method", "summary", "evidence"] as const)
-          if (missing[key]) fields.validation[key] = patch.validation[key];
-        const repaired =
-          scanDraftInputSchema.shape.findings.element.parse(fields);
-        validateFindingSemantics([repaired]);
-        validateCompletedFindingEvidence([repaired]);
-        findings[index] = repaired;
         changed = true;
         break;
       } catch (error) {

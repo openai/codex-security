@@ -186,12 +186,12 @@ for (const state of [
     );
     assert.equal(repairCalls, withLaterBatch ? 3 : 2);
     assert.equal(evidenceAttempts.size, repairCalls);
-    for (const attempt of evidenceAttempts) {
+    for (const [index, attempt] of [...evidenceAttempts].entries()) {
       const receipt = await readJson(
         path.join(fixture.run.workerUsageDirectory!, `${attempt}.json`),
       );
       assert.equal(receipt.kind, "evidence");
-      assert.equal(receipt.outcome, "succeeded");
+      assert.equal(receipt.outcome, index === 0 ? "failed" : "succeeded");
       assert.equal(receipt.threadId, `evidence-${attempt}`);
       assert.equal(receipt.turnId, "evidence-turn");
       assert.deepEqual(receipt.usage, workerUsage(1));

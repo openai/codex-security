@@ -800,7 +800,8 @@ export class DeepScanCoordinator {
         (await repairAcceptedEvidence(
           result.findings,
           this.state,
-          (prompt, schema) => this.runReportWorker("evidence", prompt, schema),
+          (prompt, schema, read) =>
+            this.runReportWorker("evidence", prompt, schema, read),
           () => this.options.store.checkRepairTarget(scanId),
           async (attempt, error) => {
             signal.throwIfAborted();
@@ -933,10 +934,10 @@ export class DeepScanCoordinator {
       result,
       batch,
       this.artifacts.scanDir,
-      async (prompt, schema) => {
+      async (prompt, schema, read) => {
         if (stop) throw stop;
         try {
-          return await this.runReportWorker("compare", prompt, schema);
+          return await this.runReportWorker("compare", prompt, schema, read);
         } catch (error) {
           // Finish checkpointing accepted workers before stopping discovery.
           if (error instanceof DeepScanNonRetryableError) stop = error;
@@ -955,11 +956,12 @@ export class DeepScanCoordinator {
     return { counts, stop };
   }
 
-  private async runReportWorker(
+  private async runReportWorker<T>(
     kind: "compare" | "evidence",
     prompt: string,
     schema: Record<string, unknown>,
-  ): Promise<string> {
+    read: (response: string) => T,
+  ): Promise<T> {
     const { executor } = this.options;
     const run =
       kind === "compare"
@@ -1028,8 +1030,9 @@ export class DeepScanCoordinator {
           },
         },
       );
+      const result = read(report);
       receipt.outcome = "succeeded";
-      return report;
+      return result;
     } catch (error) {
       receipt.outcome = signal.aborted ? "canceled" : "failed";
       throw error;
