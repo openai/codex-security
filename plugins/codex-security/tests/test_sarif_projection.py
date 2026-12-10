@@ -68,6 +68,37 @@ class SarifProjectionTest(TestCase):
             )
 
     @pytest.mark.cross_platform
+    def test_sarif_uses_the_same_nested_evidence_span_as_markdown(self) -> None:
+        self.finding["rootCause"] = {
+            "codeEvidence": [
+                {
+                    "path": "proof.py",
+                    "location": {"path": "proof.py", "startLine": 17, "endLine": 19},
+                    "code": "read()",
+                },
+                {
+                    "path": "other.py",
+                    "startLine": 39,
+                    "location": {"path": "proof.py", "startLine": 24},
+                    "code": "check()",
+                },
+            ]
+        }
+        coverage = json.loads((EXAMPLE_DIR / "coverage.json").read_text())
+        markdown = FINALIZER.report_projection.build_report_markdown(
+            self.manifest, self.findings, coverage
+        )
+        self.assertIn("proof.py:17-19", markdown)
+        self.assertIn("proof.py:24", markdown)
+
+        run = FINALIZER.build_sarif(self.manifest, self.findings)["runs"][0]
+        _, first, second = run["results"][0]["locations"]
+        for location, start, end in [(first, 17, 19), (second, 24, 24)]:
+            physical = location["physicalLocation"]
+            self.assertEqual(physical["artifactLocation"]["uri"], "proof.py")
+            self.assertEqual(physical["region"], {"startLine": start, "endLine": end})
+
+    @pytest.mark.cross_platform
     def test_sarif_merges_shared_rule_metadata_without_mixing_results(self) -> None:
         first = copy.deepcopy(self.finding)
         first["severity"] = {"level": "low"}
