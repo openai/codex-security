@@ -6986,6 +6986,7 @@ export async function main(
               status,
               attempt,
               maxCostUsd,
+              deferredCount,
               error,
               warning,
             }) => {
@@ -6996,12 +6997,15 @@ export async function main(
                 );
               }
               const detail = error ?? warning;
+              const deferred = deferredCount
+                ? `, ${formatItemCount(deferredCount, "review item")} deferred`
+                : "";
               const budget =
                 maxCostUsd === undefined
                   ? ""
                   : `, ${formatUsd(maxCostUsd)} per repository attempt`;
               errorOutput.write(
-                `codex-security: ${repository} ${status} (attempt ${attempt}${budget})${detail === undefined ? "" : `: ${diagnosticValue(detail)}`}\n`,
+                `codex-security: ${repository} ${status} (attempt ${attempt}${budget}${deferred})${detail === undefined ? "" : `: ${diagnosticValue(detail)}`}\n`,
               );
             },
           });

@@ -57,25 +57,6 @@ afterEach(cleanup);
 const testPosix = test.skipIf(process.platform === "win32");
 
 describe("multiscan", () => {
-  test("keeps deferred review counts separate from completion in bulk receipts", async () => {
-    const paths = await twoModes();
-    const summary = await runMultiscan(
-      options(
-        paths,
-        client(async (_checkout, scan = {}) => {
-          const result = await completedScan(scan.outputDir!);
-          result.review["deferredCount"] = scan.mode === "deep" ? 2 : 0;
-          return result;
-        }),
-      ),
-    );
-    expect(summary).toMatchObject({ completed: 2, failed: 0 });
-    expect(await results(summary.resultsPath)).toMatchObject([
-      { id: "standard", deferredCount: 0 },
-      { id: "deep", deferredCount: 2 },
-    ]);
-  });
-
   test("divides an invocation budget across pending repositories and retries", async () => {
     const paths = await fixture();
     const source = await repository(paths.root, "source");
@@ -725,6 +706,48 @@ second,${source.path},${source.revision}
     expect(await results(summary.resultsPath)).toMatchObject([
       { id: "over-budget", status: "failed", attempt: 1, cost },
     ]);
+  });
+
+  test("shows deferred review work on completed and reused bulk scans", async () => {
+    const paths = await twoModes();
+    const run = mock<SecurityClient["run"]>(async (_, scan = {}) => {
+      const result = await completedScan(scan.outputDir!);
+      result.review["deferredCount"] = scan.mode === "deep" ? 2 : 0;
+      return result;
+    });
+    const deps = dependencies({ currentDirectory: paths.root });
+    const args = [
+      "bulk-scan",
+      "repositories.csv",
+      "--output-dir",
+      "results",
+      "--workers",
+      "1",
+      "--json",
+    ];
+    for (const skipped of [0, 2]) {
+      const { runCli, stdout, stderr } = createCliTest(main);
+      expect(
+        await runCli(args, {
+          ...deps,
+          createSecurity: (config) => ({
+            ...deps.createSecurity(config),
+            run,
+          }),
+        }),
+      ).toBe(0);
+      const summary = JSON.parse(stdout.text());
+      expect(summary).toMatchObject({ completed: 2, failed: 0, skipped });
+      expect(await results(summary.resultsPath)).toMatchObject([
+        { id: "standard", deferredCount: 0 },
+        { id: "deep", deferredCount: 2 },
+      ]);
+      expect(stderr.text()).toContain(
+        "deep completed (attempt 1, 2 review items deferred)",
+      );
+      expect(stderr.text()).not.toContain("0 review items deferred");
+      expect(run).toHaveBeenCalledTimes(2);
+    }
   });
 
   test("forwards a bulk CLI cost limit and rejects zero", async () => {
