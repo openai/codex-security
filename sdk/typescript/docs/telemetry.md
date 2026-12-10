@@ -72,6 +72,8 @@ native evidence; terminal snapshots are not backfilled.
 The outcome is `completed`, `failed`, `canceled`, or `unresolved`. A hosted
 submission with unknown acceptance is unresolved. A start without a terminal
 receipt, including process loss, also remains unresolved when summarized.
+If a spending limit ends a scan with an error, the outcome is `failed` and
+the failure category is `budget`, including when the scan was resumed.
 Completion describes operation execution; finding counts do not measure accuracy.
 A terminal `reusedResult: true` identifies a cached workflow return. The summary
 counts these as `reusedAttempts`; exclude them from new-work, finding-yield, and
@@ -167,6 +169,10 @@ Coverage applies to the tracked scan threads, including optional owner evidence
 recorded during the scan. Automatic owner reports validate that evidence without
 additional model calls. Standalone owner suggestions, finding comparisons, and
 severity-review helpers do not contribute usage to these scan/component subtotals.
+
+A turn with usage for three of four requests can still show
+`coverage: "complete"` if the recorded thread total matches those three
+receipts. Session records alone cannot reveal the missing response.
 
 If the final session read fails during a scan without a cost limit, the scan
 can still complete. `ScanResult.cost` and `turnResult.usage` are null because
