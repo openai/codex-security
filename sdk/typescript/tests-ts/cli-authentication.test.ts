@@ -1150,66 +1150,93 @@ describe("skill authentication", () => {
     );
   });
 
-  test("native validation sends the request to the provider selected in the Codex home", async () => {
-    const requests: { path: string; authorization: string | null }[] = [];
-    using server = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
-      fetch(request) {
-        if (request.method !== "POST")
-          return new Response(null, { status: 426 });
-        requests.push({
-          path: new URL(request.url).pathname,
-          authorization: request.headers.get("authorization"),
-        });
-        return Response.json(
-          { error: { message: "synthetic validation" } },
-          { status: 400 },
+  test.each([false, true])(
+    "native validation keeps the selected provider in a trusted checkout (stored credentials %p)",
+    async (stored) => {
+      const requests: { path: string; authorization: string | null }[] = [];
+      using server = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(request) {
+          if (request.method !== "POST")
+            return new Response(null, { status: 426 });
+          requests.push({
+            path: new URL(request.url).pathname,
+            authorization: request.headers.get("authorization"),
+          });
+          return Response.json(
+            { error: { message: "synthetic validation" } },
+            { status: 400 },
+          );
+        },
+      });
+      const environment = nativeSkillEnvironment(stateDirectory);
+      await mkdir(environment.CODEX_HOME);
+      expect(spawnSync("git", ["init", "--quiet", skillDirectory]).status).toBe(
+        0,
+      );
+      await mkdir(join(skillDirectory, ".codex"));
+      await writeFile(
+        join(skillDirectory, ".codex", "config.toml"),
+        `[mcp_servers.example]\nurl="${server.url.origin}/example"`,
+      );
+      if (stored)
+        await writeFile(
+          join(environment.CODEX_HOME, "auth.json"),
+          STORED_KEY_JSON,
+          { mode: 0o600 },
         );
-      },
-    });
-    const environment = nativeSkillEnvironment(stateDirectory);
-    await mkdir(environment.CODEX_HOME);
-    await writeFile(
-      join(environment.CODEX_HOME, "config.toml"),
-      [
-        'model_provider="gateway"',
-        "[model_providers.gateway]",
-        'name="Synthetic gateway"',
-        `base_url="${server.url.origin}/gateway/v1"`,
-        'wire_api="responses"',
-        'env_key="GATEWAY_API_KEY"',
-        "requires_openai_auth=false",
-      ].join("\n"),
-    );
-    const { runCli } = createCliTest(main);
-    await runCli(
-      ["validate", "Synthetic issue", "--model", "gpt-test"],
-      dependencies({
-        currentDirectory: skillDirectory,
-        environment: { ...environment, GATEWAY_API_KEY: "synthetic-key" },
-        onCodex: (args, output, env, input) =>
-          runCodexSkillCommand(
-            [
-              ...args,
-              "--config",
-              `model_catalog_json=${JSON.stringify(modelCatalog)}`,
-              "--config",
-              `openai_base_url="${server.url.origin}/default/v1"`,
-              "--config",
-              `chatgpt_base_url="${server.url.origin}/backend-api"`,
-            ],
-            output,
-            undefined,
-            env,
-            input,
-          ),
-      }),
-    );
-    expect(requests).toEqual([
-      { path: "/gateway/v1/responses", authorization: "Bearer synthetic-key" },
-    ]);
-  });
+      await writeFile(
+        join(environment.CODEX_HOME, "config.toml"),
+        [
+          'model_provider="gateway"',
+          "[model_providers.gateway]",
+          'name="Synthetic gateway"',
+          `base_url="${server.url.origin}/gateway/v1"`,
+          'wire_api="responses"',
+          ...(stored
+            ? ["requires_openai_auth=true"]
+            : ['env_key="GATEWAY_API_KEY"', "requires_openai_auth=false"]),
+          `[projects.${JSON.stringify(skillDirectory)}]`,
+          'trust_level="trusted"',
+        ].join("\n"),
+      );
+      const { runCli } = createCliTest(main);
+      await runCli(
+        ["validate", "Synthetic issue", "--model", "gpt-test"],
+        dependencies({
+          currentDirectory: skillDirectory,
+          environment: stored
+            ? environment
+            : { ...environment, GATEWAY_API_KEY: "synthetic-key" },
+          onCodex: (args, output, env, input) =>
+            runCodexSkillCommand(
+              [
+                ...args,
+                "--config",
+                `model_catalog_json=${JSON.stringify(modelCatalog)}`,
+                "--config",
+                `openai_base_url="${server.url.origin}/default/v1"`,
+                "--config",
+                `chatgpt_base_url="${server.url.origin}/backend-api"`,
+              ],
+              output,
+              undefined,
+              env,
+              input,
+            ),
+        }),
+      );
+      expect(requests).toEqual([
+        {
+          path: "/gateway/v1/responses",
+          authorization: stored
+            ? "Bearer SYNTHETIC_STORED_KEY"
+            : "Bearer synthetic-key",
+        },
+      ]);
+    },
+  );
 
   test.each(["auto", "api-key"] as const)(
     "validate uses the ambient provider's key with %s authentication",

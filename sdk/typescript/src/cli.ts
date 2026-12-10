@@ -358,6 +358,7 @@ import {
   resolvePluginPath,
   acquireCodexSecurityCredentialHomeLock,
   withCredentialHomeLock,
+  preserveCredentialHomeSettings,
   writeCredentialHomeConfig,
   requireOutputOutsideRepositories,
   canonicalizeModelSafePath,
@@ -1972,6 +1973,19 @@ async function runCodexSkillProcess(
       } = resolved;
       authentication = resolved.authentication;
       modelProvider = output.modelProvider;
+      // Native exec ignores even a named profile with --ignore-user-config.
+      // Load just the selected provider in a private home, keeping inherited
+      // headers and credentials out of the process arguments.
+      const validationProvider =
+        output.command === "validate" &&
+        typeof provider === "string" &&
+        providerConfiguration !== undefined &&
+        asRecord(ambientConfig["model_providers"])?.[provider] !== undefined
+          ? {
+              model_provider: provider,
+              model_providers: { [provider]: providerConfiguration },
+            }
+          : undefined;
       let credentialConfig: JsonObject | undefined;
       let selected = resolved.environment;
       args = [
@@ -1999,16 +2013,18 @@ async function runCodexSkillProcess(
           output.signal,
         );
         let credentialsAvailable: boolean;
-        credentialConfig = await readCodexHomeConfig({
-          ...selected,
-          CODEX_HOME: codexHome,
-        });
-        // Let native Codex apply the ambient home's project-trust decisions.
-        for (const key of [
-          ...CODEX_AUTH_CONFIG_KEYS,
-          "projects",
-          "project_root_markers",
-        ]) {
+        // Validation loads this file to resolve the provider. Keep repository
+        // trust and unrelated server definitions out of that launch.
+        credentialConfig = validationProvider
+          ? await preserveCredentialHomeSettings(codexHome, {})
+          : await readCodexHomeConfig({
+              ...selected,
+              CODEX_HOME: codexHome,
+            });
+        const inheritedKeys = validationProvider
+          ? CODEX_AUTH_CONFIG_KEYS
+          : [...CODEX_AUTH_CONFIG_KEYS, "projects", "project_root_markers"];
+        for (const key of inheritedKeys) {
           const value = ambientAuthConfig[key];
           if (value === undefined) delete credentialConfig[key];
           else credentialConfig[key] = value;
@@ -2102,19 +2118,6 @@ async function runCodexSkillProcess(
           selected = { ...selected, [providerEnvKey]: providerKey };
         }
       }
-      // Native exec ignores even a named profile with --ignore-user-config.
-      // Load just the selected provider in a private home, keeping inherited
-      // headers and credentials out of the process arguments.
-      const validationProvider =
-        output.command === "validate" &&
-        typeof provider === "string" &&
-        providerConfiguration !== undefined &&
-        asRecord(ambientConfig["model_providers"])?.[provider] !== undefined
-          ? {
-              model_provider: provider,
-              model_providers: { [provider]: providerConfiguration },
-            }
-          : undefined;
       if (
         (validationProvider ||
           output.stackTarget ||
@@ -2145,7 +2148,22 @@ async function runCodexSkillProcess(
           );
         }
         // Stored account auth already wrote the provider to its locked home.
-        args = args.filter((arg) => arg !== "--ignore-user-config");
+        const directory = await realpath(output.directory ?? process.cwd());
+        const trustKey =
+          process.platform === "win32"
+            ? directory.replace(/[A-Z]/g, (letter) => letter.toLowerCase())
+            : directory;
+        args = [
+          ...args.filter((arg) => arg !== "--ignore-user-config"),
+          "--config",
+          "project_root_markers=[]",
+          "--config",
+          `projects=${inlineToml({ [trustKey]: { trust_level: "untrusted" } })}`,
+          "--config",
+          "mcp_servers={}",
+          "--disable",
+          "plugins",
+        ];
       } else if (isolatedHome) {
         credentialConfig = ambientConfig;
         args = [
