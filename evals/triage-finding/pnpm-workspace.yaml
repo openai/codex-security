@@ -7,7 +7,7 @@ minimumReleaseAgeExclude:
 trustLockfile: true
 
 overrides:
-  # Keep Promptfoo's interactive dependencies compatible with Node 22.22.0.
+  # Keep Promptfoo's interactive dependencies compatible with Node 22.
   "@inquirer/ansi": 2.0.10
   "@inquirer/core": 12.0.6
   "@inquirer/editor": 5.3.6
@@ -18,7 +18,6 @@ overrides:
   "minimatch@10": 11.0.10
   "minimatch@11": 11.0.10
   "ws@8": 8.23.0
-  "promptfoo@0.126.0>@hono/node-server": 2.1.11
   "get-uri@8.0.1>basic-ftp": 6.2.6
 
 allowBuilds:

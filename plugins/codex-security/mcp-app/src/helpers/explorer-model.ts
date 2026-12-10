@@ -377,7 +377,6 @@ function effectCoverage(scenario: Scenario, control: Item): Coverage[] {
       `${control.id}: source-scoped controls require alternative sources; combined semantics are not inferred`,
     );
   const chosen = select(control, "routeIds", routes);
-  if (!isRecord(control.effect) || control.effect.edge === undefined) return [];
   // Report the first uncovered source in scenario order.
   if (!base)
     return selected?.sort((a, b) => a.order - b.order) ?? [...sources.values()];
@@ -387,6 +386,8 @@ function effectCoverage(scenario: Scenario, control: Item): Coverage[] {
   const applicable = chosen
     ? chosen.filter((route) => allowed.has(route.id))
     : Array.from(allowed, (id) => routes.get(id)!);
+  if (!applicable.length)
+    fail(control.id, "sourceIds and routeIds must share a route");
   return [base, ...applicable];
 }
 
@@ -410,22 +411,12 @@ function checkMarker(graph: Graph, marker: unknown, id: unknown, edge?: Edge) {
   if (edge.path.length < 2) fail(id, "marker edge must have nonzero length");
 }
 
-function controlKey(id: unknown) {
-  // Legacy scalar IDs use Python equality, where true, 1 and 1.0 share a key.
-  if (typeof id === "boolean") return id ? 1n : 0n;
-  if (typeof id === "number" && Number.isInteger(id)) return BigInt(id);
-  return id;
-}
-
 const outcomes = ["blocks", "limits", "detects", "does-not-block", "unknown"];
 const bases = ["declared", "verified", "hypothetical", "unverified"];
 
-function validateControl(scenario: Scenario, control: Item) {
+function validateControl(scenario: Scenario, control: Named) {
   const { graph, steps } = scenario;
   const { id, kind, effect } = control;
-  if (id === undefined) fail("'id'");
-  if (id !== null && typeof id === "object")
-    fail("control ID must be a scalar");
   if (kind !== "existing" && kind !== "proposed")
     fail(id, "invalid control kind");
   const evidence = citations(graph.evidence, control);
@@ -600,10 +591,8 @@ export function prepareExplorer(modelBytes: Buffer, bytes: Buffer) {
   for (const item of graph.scenarios) {
     const scenario = readScenario(graph, item);
     const { controls = [] } = item;
-    const list = records(controls, `${item.id}: controls must be an array`);
-    if (!unique(list.map((c) => controlKey(c.id))))
-      fail(item.id, "duplicate control ID");
-    for (const control of list) validateControl(scenario, control);
+    for (const control of named(controls, `${item.id}: controls`))
+      validateControl(scenario, control);
   }
   validateEvidence(graph.evidence, assessment);
   if (

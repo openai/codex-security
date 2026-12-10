@@ -5,13 +5,19 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
+from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 # Keep sibling helpers importable when Python starts in isolated mode.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import report_projection as report
+
+# Earlier footers left only intraword underscores literal, or escaped them all.
+EARLIER_URL_LITERALS = (re.compile(r"(?<=[^\W_])_+(?=[^\W_])|&"), re.compile("&"))
 
 
 def _is_structured_model(model: dict[str, Any]) -> bool:
@@ -27,7 +33,7 @@ def _is_structured_model(model: dict[str, Any]) -> bool:
     )
 
 
-def threat_model_body(model: dict[str, Any]) -> str:
+def threat_model_body(model: dict[str, Any], *, legacy_markers: bool = False) -> str:
     """Return the authored Markdown body verbatim or render a legacy summary and its sections.
 
     Raises:
@@ -67,8 +73,14 @@ def threat_model_body(model: dict[str, Any]) -> str:
         if model.get("format") == "markdown":
             raise ValueError("threatModel.content: expected non-empty Markdown")
         raise ValueError("threatModel.summary: expected a non-empty string")
+
+    def escape_marker(value: str) -> str:
+        return value if legacy_markers else report._escape_block_marker(value)
+
     sections = [
-        summary if summary.strip() else "No explicit canonical threat-model summary was recorded."
+        escape_marker(summary)
+        if summary.strip()
+        else "No explicit canonical threat-model summary was recorded."
     ]
     for heading, key in report.THREAT_MODEL_SECTIONS:
         values = model.get(key, [])
@@ -80,11 +92,13 @@ def threat_model_body(model: dict[str, Any]) -> str:
             if not isinstance(value, str) or not value:
                 raise ValueError(f"threatModel.{key}[{index}]: expected a non-empty string")
         sections.append(f"## {heading}")
-        sections.append("\n".join("- " + value.replace("\n", "\n  ") for value in values))
+        sections.append(
+            "\n".join("- " + escape_marker(value).replace("\n", "\n  ") for value in values)
+        )
     return "\n\n".join(sections)
 
 
-def _scope_lines(scope: Any, label: str) -> list[str]:
+def _scope_lines(scope: Any, label: str, text: Callable[[Any, str], str]) -> list[str]:
     # Older structured models may use these extension names for unrelated data.
     included = scope.get("includePaths") if isinstance(scope, dict) else None
     if not isinstance(included, list) or not all(isinstance(path, str) for path in included):
@@ -97,27 +111,36 @@ def _scope_lines(scope: Any, label: str) -> list[str]:
         lines.append(f"- {label} exclusions: {excluded_text or 'none'}")
     summary = scope.get("summary")
     if isinstance(summary, str) and summary:
-        lines.append(f"- {label} description: {report._text(summary, 'not recorded')}")
+        lines.append(f"- {label} description: {text(summary, 'not recorded')}")
     return lines
 
 
-def render_threat_model(model: dict[str, Any], provenance: dict[str, Any] | None = None) -> bytes:
+def render_threat_model(
+    model: dict[str, Any],
+    provenance: dict[str, Any] | None = None,
+    *,
+    url_pattern: re.Pattern[str] = report.URL_LITERAL_RE,
+    legacy_markers: bool = False,
+) -> bytes:
     """Return the saved threat model as UTF-8 Markdown, including its provenance footer.
 
     Args:
         model (dict): Authored Markdown or a legacy structured model from a scan.
         provenance (dict | None): Optional saved scan identifiers, scope, and provisional status.
+        url_pattern: Select the literal URL characters for a saved footer.
+        legacy_markers: Reproduce unescaped markers in older structured models.
     """
-    body = threat_model_body(model)
+    body = threat_model_body(model, legacy_markers=legacy_markers)
     if report.markdown_threat_model_content(model) is None:
         body = "# Threat Model\n\n" + body
-    text = report._text
+    text = partial(report._text, url_pattern=url_pattern)
     provenance = provenance or {}
     footer = ["---", "", "## Saved Model Context", ""]
     for key, label in (
         ("source", "Source"),
         ("scanId", "Scan"),
         ("target", "Target"),
+        ("baseRevision", "Diff base"),
         ("revision", "Revision"),
         ("snapshotDigest", "Snapshot"),
         ("status", "Result status"),
@@ -125,10 +148,10 @@ def render_threat_model(model: dict[str, Any], provenance: dict[str, Any] | None
         if provenance.get(key):
             footer.append(f"- {label}: {text(str(provenance[key]), 'not recorded')}")
     footer.append(f"- Model origin: {text(model.get('origin'), 'not recorded')}")
-    footer.extend(_scope_lines(model.get("scope"), "Model scope"))
+    footer.extend(_scope_lines(model.get("scope"), "Model scope", text))
     scan_scope = provenance.get("scanScope")
     if isinstance(scan_scope, dict):
-        footer.extend(_scope_lines(scan_scope, "Scan scope"))
+        footer.extend(_scope_lines(scan_scope, "Scan scope", text))
     if provenance.get("provisional"):
         footer.extend(["", "This is a provisional model saved before successful completion."])
     return (body + ("\n" if body.endswith("\n") else "\n\n") + "\n".join(footer) + "\n").encode(

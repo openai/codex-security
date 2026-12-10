@@ -6,7 +6,6 @@ import {
   filesystemErrorMessage,
   fsPath,
   isMissingPathError,
-  mkdir,
   normalizePath,
   readFile,
 } from "./helper-files";
@@ -31,11 +30,45 @@ function render(assets: string, model: string, assessment: string): string {
   );
 }
 
+function checkPath(path: string, output: boolean) {
+  const parents = [];
+  for (let dir = dirname(path); dirname(dir) !== dir; dir = dirname(dir))
+    parents.push(dir);
+  for (const dir of parents.reverse()) {
+    const parent = fsPath(dir);
+    const info = fs.lstatSync(parent, { throwIfNoEntry: false });
+    if (!info && output) {
+      fs.mkdirSync(parent);
+      continue;
+    }
+    // macOS exposes its temporary directories through these system aliases.
+    if (
+      process.platform === "darwin" &&
+      (dir === "/tmp" || dir === "/var") &&
+      fs.realpathSync(parent) === "/private" + dir
+    )
+      continue;
+    if (!info?.isDirectory())
+      throw new Error(`Expected unlinked directory: ${dir}`);
+  }
+  const info = fs.lstatSync(fsPath(path), { throwIfNoEntry: false });
+  if (!info && output) return;
+  if (!info?.isFile())
+    throw new Error(`Expected regular file without symbolic links: ${path}`);
+  if (output && info.nlink !== 1)
+    throw new Error(`Output must not have hard links: ${path}`);
+}
+
 function build(assets: string, inputs: [string, string], output: string) {
   const { O_RDONLY, O_WRONLY, O_CREAT, O_NONBLOCK } = fs.constants;
   const descriptors: number[] = [];
   function open(path: string, flags: number) {
-    const fd = fs.openSync(fsPath(normalizePath(path)), flags);
+    const name = normalizePath(path);
+    checkPath(name, (flags & O_WRONLY) !== 0);
+    const fd = fs.openSync(
+      fsPath(name),
+      flags | (fs.constants.O_NOFOLLOW ?? 0),
+    );
     descriptors.push(fd);
     return fd;
   }
@@ -53,7 +86,6 @@ function build(assets: string, inputs: [string, string], output: string) {
     );
     const prepared = prepareExplorer(model, source);
     const html = render(assets, prepared.modelJson, prepared.assessment);
-    mkdir(dirname(output));
     const fd = open(output, O_WRONLY | O_CREAT);
     // Protect the files read and any replacements. Compare handles to follow Windows links.
     inputs.forEach(openCurrent);
@@ -66,7 +98,9 @@ function build(assets: string, inputs: [string, string], output: string) {
           "output must not overwrite the model or assessment input",
         );
     }
-    if (target.isFile()) fs.ftruncateSync(fd, 0);
+    if (!target.isFile() || target.nlink !== 1n)
+      throw new Error("Expected regular output without links");
+    fs.ftruncateSync(fd, 0);
     fs.writeFileSync(fd, html);
     return prepared;
   } finally {

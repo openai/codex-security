@@ -22,6 +22,7 @@ function renderer() {
    cloneNode(){
     const viewport={...element('viewport'),attributes:new Map(element('viewport').attributes)};
     return {...this,attributes:new Map(this.attributes),querySelector:selector=>selector==='#viewport' ? viewport : null,
+     querySelectorAll:()=>[],
      insertAdjacentHTML(_,html){this.innerHTML+=html;}};
    }
   });

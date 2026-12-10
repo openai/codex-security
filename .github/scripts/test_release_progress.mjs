@@ -112,7 +112,7 @@ function fixture(repo) {
     setRun(id, name, extra) {
       const input = run(id, name, extra);
       responses[`actions/runs/${id}`] = input;
-      jobs(id, []);
+      if (name !== "node-ci") jobs(id, []);
       approval(id, null);
       return input;
     },

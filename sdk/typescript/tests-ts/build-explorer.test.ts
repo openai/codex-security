@@ -5,6 +5,7 @@ import {
   cpSync,
   existsSync,
   linkSync,
+  renameSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -322,7 +323,10 @@ test("arrival checks apply only to reachable decisions", () => {
   Object.assign(second, { routeIds: otherRoute });
   edit(control, { sourceIds: firstSource });
   edit(control, { sourceIds: secondSource }, requiresArrival);
-  edit(control, { routeIds: mainRoute });
+  const mismatch = "sourceIds and routeIds must share a route";
+  edit(control, { routeIds: mainRoute }, mismatch);
+  edit(control, { effect: undefined }, mismatch);
+  edit(control, { sourceIds: allSources });
 });
 
 test("the effect edge must occur on every route in the control's source and route scope", () => {
@@ -444,30 +448,22 @@ test("embeds the final value for duplicate keys and exact large integers", () =>
   expect(modelJson).toContain("9007199254740993");
 });
 
-test.each([
-  ["1", "1.0", "duplicate control ID"],
-  ["true", "1e0", "duplicate control ID"],
-  ["false", "0", "duplicate control ID"],
-  ["1", '"1"', undefined],
-  ["1", "1.5", undefined],
-  ["9007199254740993", "9007199254740992.0", undefined],
-] as const)(
-  "compares legacy control IDs %s and %s",
-  (first, second, error?: string) => {
-    const { scenario, control, edit } = fixture();
-    const controls = [first, second].map((id) => ({ ...control, id: raw(id) }));
-    edit(scenario, { controls }, error);
-  },
-);
+test("control IDs must be unique nonempty strings", () => {
+  const { scenario, control, edit } = fixture();
+  edit(scenario, { controls: [null] }, "controls must be a list");
+  for (const id of [undefined, null, "", 7, true, []])
+    edit(scenario, { controls: [{ ...control, id }] }, "nonempty string IDs");
+  edit(scenario, { controls: [control, { ...control }] }, "duplicate IDs");
+});
 
 function inputs(model: unknown, assessment: string | Buffer = quote) {
   return explorerInputs(roots.create("explorer test "), { model, assessment });
 }
 
 test.skipIf(process.platform === "win32")(
-  "can write to a nonseekable destination",
+  "requires a regular file output",
   () => {
-    inputs(fixture().model).build([], "/dev/null");
+    inputs(fixture().model).fail("regular file", "/dev/null");
   },
 );
 
@@ -499,29 +495,64 @@ test("invalid UTF-8 diagnostics include the byte offset before checking quotatio
   );
 });
 
+function symlink(target: string, path: string, directory = false) {
+  try {
+    symlinkSync(target, path, directory ? "junction" : "file");
+    return true;
+  } catch (error) {
+    if (
+      process.platform === "win32" &&
+      (error as NodeJS.ErrnoException).code === "EPERM"
+    )
+      return false;
+    throw error;
+  }
+}
+
 test.each(["modelPath", "assessmentPath"] as const)(
-  "rejects output aliases of %s",
+  "rejects output aliases and symbolic links to %s",
   (field) => {
     const files = inputs(fixture().model);
     const target = files[field];
-    const error = "output must not overwrite";
-    files.fail(error, target);
+    files.fail("output must not overwrite", target);
     linkSync(target, files.output);
-    files.fail(error);
+    files.fail("hard links");
     rmSync(files.output);
-    try {
-      symlinkSync(target, files.output);
-    } catch (error) {
-      if (
-        process.platform === "win32" &&
-        (error as NodeJS.ErrnoException).code === "EPERM"
-      )
-        return;
-      throw error;
-    }
-    files.fail(error);
+    const original = target + ".original";
+    renameSync(target, original);
+    if (symlink(original, target)) files.fail("symbolic links");
   },
 );
+
+test("rebuilds a regular output with hard-linked inputs", () => {
+  const files = inputs(fixture().model);
+  linkSync(files.assessmentPath, files.assessmentPath + ".other");
+  const output = join(files.root, "new", "explorer.html");
+  files.build([], output);
+  writeFileSync(output, "previous");
+  files.build([], output);
+  expect(readFileSync(output, "utf8")).toContain(quote);
+});
+
+test.each(["symlink", "hardlink", "dangling"])(
+  "preserves a %s output",
+  (kind) => {
+    const files = inputs(fixture().model);
+    const previous = join(files.root, "previous.html");
+    if (kind !== "dangling") writeFileSync(previous, "previous");
+    if (kind === "hardlink") linkSync(previous, files.output);
+    else if (!symlink(previous, files.output)) return;
+    files.fail("links");
+  },
+);
+
+test("rejects linked output parents before creating subdirectories", () => {
+  const files = inputs(fixture().model);
+  const link = join(files.root, "link");
+  if (!symlink(files.root, link, true)) return;
+  files.fail("unlinked directory", join(link, "new", "output.html"));
+  expect(existsSync(join(files.root, "new"))).toBe(false);
+});
 
 test("connector warnings distinguish bent legs and node interiors", () => {
   const { model } = fixture();
