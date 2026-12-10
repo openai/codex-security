@@ -136,12 +136,13 @@ test(sharedWorkspace, async () => {
     note: { value: { kind: "note", sources: [{ excerpt: manifest }] } },
   });
 
-  await write("trace-code", {
+  const trace = {
     package: "example-codec",
     files: paths,
     max_hops: 0,
     time_budget_ms: 25_000,
-  });
+  };
+  await write("trace-code", trace);
   await write("ingest-graph-evidence", {
     receiptId: receipt.sha256,
     textBlock: null,
@@ -153,5 +154,10 @@ test(sharedWorkspace, async () => {
   // The next connection recovers static facts without rescanning changed files.
   await writeFile(join(repository, file), "{}");
   expect(await read(query, {})).toEqual(graph);
+  // A fresh search reads the edited manifest without removing the earlier match.
+  expect(await read("trace-code", trace)).toMatchObject({
+    trace: [],
+    coverage: { complete: true },
+  });
   expect(await read(query, { search: "example-codec" })).toEqual(facts);
 });

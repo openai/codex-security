@@ -28,7 +28,7 @@ type GraphChange =
 const dependencyGraphTools = {
   "trace-code": {
     description:
-      "Search source files and dependency manifests in this checkout. Use source_terms with a required symbol and optional directory paths to select files for OpenGrep. When supplying exact files, omit source_terms. The graph retains cited dependency declarations, candidate calls, and same-file flows.",
+      "Search source files and dependency manifests in the current working tree, including local edits. Use source_terms with a required symbol and optional directory paths to select files for OpenGrep. When supplying exact files, omit source_terms. The graph retains cited dependency declarations, candidate calls, and same-file flows.",
     schema: traceInputSchema,
     search: traceSearch,
   },
@@ -40,7 +40,7 @@ const dependencyGraphTools = {
   },
   "query-graph": {
     description:
-      "Read the graph and service lookup status. Search names or give a node ID for static paths and citations. Sampled stacks are separate witnesses: select a witness to inspect ordered frames, or node plus witness for its adjacent observed calls. Calls from different witnesses do not form an observed path; missing sampled calls do not prove absence.",
+      "Read the graph and service lookup status. The graph retains earlier trace matches even when files change. Search names or give a node ID for static paths and citations. Sampled stacks are separate witnesses: select a witness to inspect ordered frames, or node plus witness for its adjacent observed calls. Calls from different witnesses do not form an observed path; missing sampled calls do not prove absence.",
     schema: graphQuerySchema,
     search: () => ({ source: "Dependency evidence graph" }),
   },
