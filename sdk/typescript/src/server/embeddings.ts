@@ -263,7 +263,8 @@ export class OpenAiFindingEmbedder implements FindingEmbedder {
         !embedding.every(
           (value: unknown) =>
             typeof value === "number" && Number.isFinite(value),
-        )
+        ) ||
+        embedding.every((value) => value === 0)
       ) {
         throw invalidEmbeddingResponse();
       }

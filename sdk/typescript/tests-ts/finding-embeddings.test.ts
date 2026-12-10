@@ -237,6 +237,23 @@ test("direct OpenAI v3 models support shorter vectors and chunk long findings", 
   expect(await embed([longFinding])).toEqual([{ model, vector: [0.8, 0.6] }]);
 });
 
+test("rejects a zero chunk before pooling it with a valid vector", async () => {
+  const { embed, observations } = provider({
+    request: async () =>
+      Response.json({
+        model: EMBEDDING_MODEL,
+        data: [
+          { index: 1, embedding: vector() },
+          { index: 0, embedding: vector().fill(0) },
+        ],
+      }),
+  });
+  await expect(embed([longFinding])).rejects.toMatchObject({
+    code: "embedding_failed",
+  });
+  expect(observations).toEqual([batch("failed", null, 2)]);
+});
+
 test("custom models receive complete text in batches bounded by UTF-8 size", async () => {
   const finding = { ...example, title: "🦋a".repeat(1130) };
   const text = JSON.stringify(finding);
