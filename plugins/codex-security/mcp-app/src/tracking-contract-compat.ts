@@ -11,6 +11,7 @@ import { isWindowsUnsafePathComponent } from "./windows-path.js";
 export function adaptTrackingSchema(
   filename: string,
   schema: Record<string, unknown>,
+  profile: "tracking" | "threat-model",
 ): void {
   const findingProperties = ["properties", "findings", "items", "properties"];
   const scanProperties = ["properties", "scan", "properties"];
@@ -51,11 +52,12 @@ export function adaptTrackingSchema(
       "^codex-security-snapshot/v1:sha256:[a-f0-9]{64}$",
       "^codex-security-snapshot/v1:sha256:[a-f0-9]{64}(?:\\n)?$",
     );
-    adapt(
-      [...scanProperties, "threatModel", "anyOf", 1, "properties", "content"],
-      "^[\\s\\S]*\\S[\\s\\S]*$",
-      "^[\\s\\S]*[^\\p{White_Space}\\u001c-\\u001f][\\s\\S]*$",
-    );
+    if (profile === "tracking")
+      adapt(
+        [...scanProperties, "threatModel", "anyOf", 1, "properties", "content"],
+        "^[\\s\\S]*\\S[\\s\\S]*$",
+        "^[\\s\\S]*[^\\p{White_Space}\\u001c-\\u001f][\\s\\S]*$",
+      );
   } else if (filename === "coverage.json") {
     adapt(
       ["properties", "surfaces", "items", "properties", "receiptRefs", "items"],
