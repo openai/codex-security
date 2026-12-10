@@ -1,3 +1,4 @@
+import type { TokenCounters } from "./token-usage.js";
 import { splitCommand } from "./command-words.js";
 import { isSafeNonNegativeInteger, parseJson } from "./value.js";
 import type { JsonObject } from "./config.js";
@@ -407,6 +408,7 @@ function createSessionUsage(observeUsage: boolean) {
     inheritedUsage: null as ReturnType<typeof parseTokenCounters>,
     legacyCoverage: null as "missing" | "native" | null,
     replaying: false,
+    firstReplayCounter: false,
     usage: null as ScanTokenUsage | null,
     tokensUpdatedAt: null as string | null,
     accountRateLimits: observeUsage
@@ -3430,6 +3432,7 @@ function readSessionEvent(
   if (event["type"] === "session_meta") {
     if (session.threadId !== null) {
       session.replaying = payload["id"] !== session.threadId;
+      session.firstReplayCounter = session.replaying;
       if (!session.replaying)
         session.events?.push(sessionObservation(session, event));
       return;
@@ -3448,10 +3451,20 @@ function readSessionEvent(
   if (session.replaying) {
     if (event["type"] !== "event_msg") return;
     if (payload["type"] === "token_count" && isRecord(payload["info"])) {
-      if (session.inheritedUsage !== "overflow")
-        session.inheritedUsage =
-          parseTokenCounters(payload["info"]["total_token_usage"]) ??
-          session.inheritedUsage;
+      const next = parseTokenCounters(payload["info"]["total_token_usage"]);
+      const previous = session.inheritedUsage;
+      // Compare within this replay only. A new fork can start lower, and
+      // the parent's total can exceed the safe range before subtraction.
+      if (
+        next !== null &&
+        (session.firstReplayCounter ||
+          previous === null ||
+          next === "overflow" ||
+          (previous !== "overflow" && newerCounter(previous, next)))
+      ) {
+        session.inheritedUsage = next;
+        session.firstReplayCounter = false;
+      }
     }
     if (
       payload["type"] === "task_started" &&
@@ -3480,7 +3493,9 @@ function readSessionEvent(
     // Native thread totals include compaction and any earlier turns. They are
     // scoped to thread_id, unlike inherited legacy token_count snapshots.
     const recorded =
-      total !== null && total.total_tokens >= responses.total_tokens
+      total !== null &&
+      total.total_tokens >= responses.total_tokens &&
+      !losesCacheWriteDetail(responses, total)
         ? total
         : responses;
     if (
@@ -3664,7 +3679,8 @@ function readSessionEvent(
     (session.usage === null ||
       ownUsage.total_tokens > session.usage.total_tokens ||
       (session.responses.usage === null &&
-        ownUsage.total_tokens === session.usage.total_tokens));
+        ownUsage.total_tokens === session.usage.total_tokens &&
+        !losesCacheWriteDetail(session.usage, ownUsage)));
   observeUsageEvent(
     session,
     event["timestamp"],
@@ -3672,6 +3688,32 @@ function readSessionEvent(
     payload["rate_limits"],
   );
   if (measured) session.usage = ownUsage;
+}
+
+function newerCounter(previous: TokenCounters, next: TokenCounters) {
+  const before = BigInt(previous.input_tokens) + BigInt(previous.output_tokens);
+  const after = BigInt(next.input_tokens) + BigInt(next.output_tokens);
+  return (
+    after > before ||
+    (after === before && !losesCacheWriteDetail(previous, next))
+  );
+}
+
+// Native thread totals and legacy replays can omit cache writes for the same usage.
+function losesCacheWriteDetail(
+  previous: TokenCounters,
+  next: TokenCounters,
+): boolean {
+  return (
+    next.cache_write_input_tokens_reported === false &&
+    (previous.cache_write_input_tokens > next.cache_write_input_tokens ||
+      (previous.cache_write_input_tokens === next.cache_write_input_tokens &&
+        previous.cache_write_input_tokens_reported !== false)) &&
+    previous.input_tokens === next.input_tokens &&
+    previous.cached_input_tokens === next.cached_input_tokens &&
+    previous.output_tokens === next.output_tokens &&
+    previous.reasoning_output_tokens === next.reasoning_output_tokens
+  );
 }
 
 function observeUsageEvent(

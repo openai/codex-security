@@ -1302,6 +1302,25 @@ describe("CodexSecurity policy API", () => {
     expect(await readdir(f.repository)).toEqual([]);
   });
 
+  test("keeps unknown cache writes scoped to their policy stage in telemetry", async () => {
+    const observed: OperationTelemetryEvent[] = [];
+    await using f = await setup();
+    await writeSession(
+      f.runtime.codexHome,
+      "policy-worker",
+      basicUsage(1_000, 0),
+      { parent: "policy-architecture" },
+    );
+    const result = await f.generate({
+      onTelemetry: (event) => observed.push(event),
+    });
+    expect(result.cost?.inputTokens).toBe(1_300);
+    expect(result.cost?.cacheWriteInputTokensReported).toBe(false);
+    expect(observed.at(-1)?.measurement?.cost?.estimatedUsdRange).toEqual(
+      result.cost?.estimatedUsdRange,
+    );
+  });
+
   test("enforces one cost budget across stages and preserves completed evidence", async () => {
     await using f = await setup();
     const observed: OperationTelemetryEvent[] = [];
@@ -1431,14 +1450,39 @@ describe("CodexSecurity policy API", () => {
     expect(warnings.some((warning) => warning.includes("track"))).toBe(true);
   });
 
-  test("rejects a cost cap after an overflowed policy receipt", async () => {
+  test("withholds the policy cost when exact stage totals overflow together", async () => {
     await using f = await setup();
-    const unsafe = basicUsage(Number.MAX_SAFE_INTEGER + 1, 0);
-    await writeSession(f.runtime.codexHome, "policy-architecture", unsafe);
-    await expect(f.generate({ maxCostUsd: 1 })).rejects.toThrow(
-      "Could not verify the requested policy-generation cost limit",
+    await writeSession(
+      f.runtime.codexHome,
+      "policy-architecture",
+      basicUsage(Number.MAX_SAFE_INTEGER, 0),
     );
+    const observed: OperationTelemetryEvent[] = [];
+    const result = await f.generate({
+      onTelemetry: (event) => observed.push(event),
+    });
+    expect(result.cost).toBeNull();
+    expect(observed.at(-1)?.measurement).toMatchObject({
+      usage: null,
+      cost: null,
+      warnings: expect.arrayContaining(["token_usage_overflow"]),
+    });
   });
+
+  test.each([Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER + 1])(
+    "rejects a cost cap after policy overflow starting with %p input tokens",
+    async (input) => {
+      await using f = await setup();
+      await writeSession(
+        f.runtime.codexHome,
+        "policy-architecture",
+        basicUsage(input, 0),
+      );
+      await expect(f.generate({ maxCostUsd: 1e15 })).rejects.toThrow(
+        "Could not verify the requested policy-generation cost limit",
+      );
+    },
+  );
 
   test("keeps both stages' usage when the second stream fails after completion", async () => {
     await using f = await setup({

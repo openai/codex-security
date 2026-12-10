@@ -7011,7 +7011,7 @@ if __name__ == "__main__":
     },
   );
 
-  test("warns and keeps the completed scan when restoration setup fails before the follow-up", async () => {
+  test("warns and keeps the completed scan when the rollback writer cannot start before the follow-up", async () => {
     const { root, repository, codexHome, scanDir } = await scanDirectories();
     const turn = mock(async () => {
       await copyCompletedScan(root);
@@ -7020,7 +7020,8 @@ if __name__ == "__main__":
     const warnings: string[] = [];
     await using client = TestClient.withDependencies({
       ...scanRuntimeDependencies(codexHome, scanDir),
-      prepareScanArtifactRestorer: rejecting("restoration setup failed"),
+      resolvePluginPython: async () => join(root, "unavailable-python"),
+      prepareScanArtifactRestorer: runtime.prepareScanArtifactRestorer,
       createCodex: codexFactory(turn, "thread-1"),
     });
     const result = await client.run(repository, {
@@ -7030,7 +7031,9 @@ if __name__ == "__main__":
     expect(result.scanDir).toBe(scanDir);
     expect(turn).toHaveBeenCalledTimes(1);
     expect(warnings).toEqual([
-      expect.stringContaining("restoration setup failed"),
+      expect.stringContaining(
+        "Could not securely prepare completed scan artifact restoration",
+      ),
     ]);
   });
 
@@ -8976,14 +8979,17 @@ if __name__ == "__main__":
   });
 
   test.each(["ChatGPT", "an API key", "a personal access token"])(
-    "accepts keyring login with %s and does not cache its account type",
+    "accepts keyring login with %s despite a startup warning and does not cache its account type",
     async (credential) => {
       const f = await scanDirectories();
       const login = join(f.root, "active-login");
       await writeFile(login, credential);
+      const warning =
+        "WARNING: could not create PATH aliases in unauthenticated-home";
       const status = mock(() =>
         nativeScript(`
       if (process.argv.slice(1).join(" ") !== "login status" || process.env.CODEX_HOME !== ${JSON.stringify(f.codexHome)}) process.exit(1);
+      console.error(${JSON.stringify(warning)});
       console.log("Logged in using " + require("node:fs").readFileSync(${JSON.stringify(login)},"utf8"));
     `),
       );
@@ -9006,7 +9012,7 @@ if __name__ == "__main__":
         await writeFile(login, "an API key");
         expect(await start.client.account()).toEqual({
           authenticated: true,
-          details: "Logged in using an API key",
+          details: `Logged in using an API key\n${warning}`,
         });
       }
       // Keyring status establishes availability. The next scan has no fresh account type.

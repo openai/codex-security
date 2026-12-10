@@ -6,6 +6,7 @@ import {
   readdir,
   readFile,
   rename,
+  link,
   writeFile,
 } from "node:fs/promises";
 import { existsSync } from "node:fs";
@@ -539,6 +540,14 @@ test("counts cumulative resume costs, retries, cached results and interrupted ca
   await resumed.start();
   expect(observed).toEqual([]);
   await resumed.activatePersistence([]);
+  const dir = join(directory, "telemetry");
+  const name = (await readdir(dir)).find((n) => n.endsWith(".binding.json"))!;
+  const binding = join(dir, name);
+  const prior = join(directory, "old-binding");
+  await link(binding, prior);
+  await resumed.bindScan("synthetic-scan");
+  expect((await Bun.file(prior).json()).attemptId).toBe(first.attemptId);
+  expect((await Bun.file(binding).json()).attemptId).toBe(resumed.attemptId);
   resumed.measurement = measurement(15);
   await resumed.finish("completed");
   const retry = new OperationTelemetry({

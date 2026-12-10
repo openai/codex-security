@@ -809,9 +809,12 @@ describe("multiscan", () => {
     },
   );
 
-  test.each(["high", "low"] as const)(
+  test.each([
+    ["high", {}, 3],
+    ["low", { deferredCount: 0 }, 0],
+  ] as const)(
     "recovery applies the campaign severity policy to %s findings and retains the outcome",
-    async (severity) => {
+    async (severity, summary, expectedCount) => {
       const { paths } = await repositoryFixture("policy-recovery", "repo");
       const configured = options(paths, client(rejecting("Interrupted scan")), {
         maxAttempts: 1,
@@ -828,9 +831,13 @@ describe("multiscan", () => {
           expect(prompts.scanPrompt).toBe("Shared scan instructions.");
           await completedScan(scanDir);
           const recovered = fakeResult([severity]);
+          recovered.manifest.scan.review = {
+            excludedPaths: [],
+            deferredCount: 3,
+          };
           return {
             manifest: recovered.manifest,
-            review: recovered.review,
+            review: { excludedPaths: [], ...summary },
             mode: recovered.mode,
             cost: recovered.cost,
             findings: recovered.findings,
@@ -842,8 +849,11 @@ describe("multiscan", () => {
         failed: 0,
         policyFailed: severity === "high",
       });
-      expect((await results(result.resultsPath)).at(-1)).toMatchObject({
+      const receipts = await results(result.resultsPath);
+      expect(receipts[0]).not.toHaveProperty("deferredCount");
+      expect(receipts.at(-1)).toMatchObject({
         attempt: 1,
+        deferredCount: expectedCount,
         policyFailed: severity === "high",
       });
       expect(await runMultiscan(configured)).toMatchObject({

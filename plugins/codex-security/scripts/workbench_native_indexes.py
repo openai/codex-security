@@ -344,7 +344,7 @@ def list_repositories(
         LEFT JOIN scan_lifecycles AS lifecycle ON lifecycle.scan_id = scans.id
         ORDER BY julianday(upper(scans.started_at)) DESC, scans.id DESC, targets.id
         """
-    ).fetchall():
+    ):
         target_id = row["repository_id"]
         if target_id not in by_target:
             by_target[target_id] = {

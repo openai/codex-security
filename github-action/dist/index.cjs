@@ -98269,6 +98269,7 @@ var OUTPUT_NAMES = [
   "medium-count",
   "low-count",
   "informational-count",
+  "deferred-count",
   "estimated-cost"
 ];
 async function context5() {
@@ -98299,6 +98300,7 @@ function outputs(result, target, exitCode) {
     "scanned-sha": target.scannedSha,
     "analysis-ref": target.analysisRef,
     "sarif-upload-ready": result.sarifUploadReady,
+    "deferred-count": result.deferredCount ?? "",
     "estimated-cost": result.estimatedCost ?? ""
   };
   for (const [level, count] of Object.entries(result.counts ?? {})) values[`${level}-count`] = count;

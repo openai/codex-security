@@ -1,14 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
-import {
-  appendFile,
-  mkdir,
-  readFile,
-  readdir,
-  writeFile,
-} from "node:fs/promises";
+import { appendFile, mkdir, readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { tokenUsage } from "./cost-model.js";
 import type { ScanUsageMeasurement } from "./cost.js";
+import { writeAtomicJson } from "./publication-state.js";
 import {
   canonicalConfigPath,
   requireOutputOutsideRepositories,
@@ -195,16 +190,11 @@ export class OperationTelemetry {
   async bindScan(scanId: string): Promise<void> {
     if (!this.#ready) return;
     try {
-      await writeFile(
-        this.#bindingPath(scanId),
-        JSON.stringify({
-          ...this.context,
-          usageScopeId: this.#usageScopeId,
-        }),
-        {
-          mode: 0o600,
-        },
-      );
+      // A concurrent resume must never read a truncated cumulative usage scope.
+      await writeAtomicJson(this.#bindingPath(scanId), {
+        ...this.context,
+        usageScopeId: this.#usageScopeId,
+      });
     } catch (error) {
       this.#error(error);
     }
