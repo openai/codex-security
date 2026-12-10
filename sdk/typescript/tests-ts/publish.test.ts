@@ -2102,11 +2102,13 @@ describe("connected Linear publication", () => {
           expect(receipt.indeterminate).toBe(true);
           expect(receipt.warnings?.join(" ")).toContain(failure.message);
         }
-        expect(persisted).toHaveBeenCalledTimes(hasEvents ? 1 : 0);
       } else {
         expect(writeReceipt).not.toHaveBeenCalled();
-        expect(persisted).not.toHaveBeenCalled();
+        expect((rejected as Error).message).toContain(
+          "recorded in local history",
+        );
       }
+      expect(persisted).toHaveBeenCalledTimes(hasEvents ? 1 : 0);
     },
   );
 

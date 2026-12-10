@@ -560,11 +560,19 @@ async function publishScanAttempt(
   if (handoffResults.created.length > 0) {
     try {
       await preserveVerifiedHandoff(handoff, handoffResults.created);
+    } catch (cause) {
+      // A failed recovery copy must not turn a confirmed write into a duplicate on retry.
+      persistenceFailure = { cause, detail: errorMessage(cause) };
+    }
+    try {
       result.created = await (
         dependencies.recordPublishedIssues ?? recordPublishedIssues
       )(preparedScan, handoffResults.created, environment);
     } catch (cause) {
-      persistenceFailure = { cause, detail: errorMessage(cause) };
+      const detail = [errorMessage(cause), persistenceFailure?.detail]
+        .filter(Boolean)
+        .join(". ");
+      persistenceFailure = { cause, detail };
     }
   }
   result.counts.created = result.created.length;
@@ -587,7 +595,9 @@ async function publishScanAttempt(
     const reason =
       persistenceFailure === undefined
         ? `Linear publication ${options.signal?.aborted ? "was interrupted" : "could not verify every completed mutation"}`
-        : `Could not persist created Linear issues: ${persistenceFailure.detail}`;
+        : result.created.length
+          ? `Linear issues were recorded in local history, but the recovery copy failed: ${persistenceFailure.detail}`
+          : `Could not persist created Linear issues: ${persistenceFailure.detail}`;
     const cause =
       persistenceFailure === undefined
         ? options.signal?.aborted
@@ -1002,21 +1012,6 @@ async function createPublicationHandoff(
   }
 }
 
-async function readPublicationHandoff(
-  file: string,
-  identity?: PublicationHandoff["identity"],
-): Promise<string> {
-  try {
-    return await readRegularInputFile(file, [], identity);
-  } catch (error) {
-    if (isRecord(error) && error["code"] === "ENOENT") return "";
-    throw new CodexSecurityError(
-      `Could not read the publication handoff: ${errorMessage(error)}. The publication handoff remains at ${file}; recover it before retrying to avoid creating duplicate issues.`,
-      { cause: error },
-    );
-  }
-}
-
 async function collectPublicationHandoffEvidence(
   publication: PublicationHandoff,
 ): Promise<PublicationHandoffEvidence[]> {
@@ -1042,7 +1037,7 @@ async function collectPublicationHandoffEvidence(
         "The original Linear publication handoff was replaced or removed.",
       );
     }
-    content = await readPublicationHandoff(file, current);
+    content = await readRegularInputFile(file, [], current);
   } catch (error) {
     return [
       {
@@ -1330,7 +1325,7 @@ async function preserveVerifiedHandoff(
   issues: readonly PublishedScanIssue[],
 ): Promise<void> {
   const { file } = publication;
-  const current = await readPublicationHandoff(file);
+  const current = await readRegularInputFile(file, []);
   const missing = new Map(issues.map(findingEntry));
   for (const { ownerFindingId, resolution, status } of parsePublicationHandoff(
     current,
