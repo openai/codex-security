@@ -601,6 +601,8 @@ describe("database-backed Linear publication integration", () => {
     const result = JSON.parse(stdout.text()) as PublishScanResult;
     expect(result.counts).toEqual({ findings: 1, created: 1, failed: 0 });
     expect(result.warnings?.[0]).toContain(message);
+    expect(result.warnings?.[1]).toContain("SEC-801");
+    expect(stderr.text()).toContain("Verify these issue keys in Linear");
     expect(stderr.text()).toContain("do not retry publication");
     expect(storedPublications(completed)).toMatchObject([
       { external_id: "SEC-801", project_id: OPTIONS.projectId },
