@@ -782,20 +782,18 @@ function jsonRpcPreflightError(
       : undefined;
   const api = JSON.stringify(method);
   const prefix = executableFailurePrefix(options);
+  const message =
+    typeof error?.message === "string" ? error.message : undefined;
   const suffix =
     `${subject(options.context)} did not run.` +
-    (typeof error?.message === "string" ? "\n" + error.message : "");
+    (message === undefined ? "" : "\n" + message);
   if (code === -32601)
     return new DeepScanNonRetryableError(
       `${prefix} does not support the required ${api} API. Update the Codex installation at that path (the desktop app if it is bundled, otherwise the selected CLI) and retry. ${suffix}`,
     );
   const detail = code === undefined ? "" : ` (JSON-RPC code ${code})`;
   const configError =
-    method === "config/read" &&
-    code === -32603 &&
-    typeof error?.message === "string"
-      ? error.message
-      : "";
+    method === "config/read" && code === -32603 ? (message ?? "") : "";
   const typeMismatch = configError.startsWith(
     "invalid configuration: invalid type: ",
   );
