@@ -111,6 +111,7 @@ export async function docker(...args) {
 class CleanupError extends Error {}
 
 export async function remove(resource, names, execute = docker) {
+  if (!names.length) return;
   const args =
     resource === "container"
       ? ["rm", "-fv", ...names]
@@ -118,12 +119,8 @@ export async function remove(resource, names, execute = docker) {
   try {
     await execute(...args);
   } catch (error) {
-    throw new CleanupError(
-      `Docker ${args.join(" ")} failed: ${error.message}`,
-      {
-        cause: error,
-      },
-    );
+    const message = `Docker ${args.join(" ")} failed: ${error.message}`;
+    throw new CleanupError(message, { cause: error });
   }
 }
 
@@ -363,9 +360,7 @@ async function exercise(plan, result, reference, identity, upgrade = false) {
       }
       return observations;
     },
-    async () => {
-      if (volumes.length) await remove("volume", volumes);
-    },
+    () => remove("volume", volumes),
   );
 }
 

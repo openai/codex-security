@@ -44,7 +44,6 @@ export async function demo() {
       return report;
     },
     async () => {
-      if (!tags.length) return;
       try {
         await remove("image", tags);
       } catch (error) {

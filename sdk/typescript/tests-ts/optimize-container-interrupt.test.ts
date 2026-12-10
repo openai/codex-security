@@ -86,21 +86,20 @@ test("Docker diagnostics survive and interrupted comparisons remove owned resour
   );
   const inspect =
     'console.log(JSON.stringify([{Id: process.argv[3], Os: "linux", Size: 1, Config: {}}]));';
-  assert.match(await run(inspect), /interrupted/);
-  assert.equal(
-    await readFile(join(root, "removed"), "utf8"),
-    "service-id\ndata-volume\n",
-  );
+  async function checkInterrupt(container: string) {
+    await fixture("removed", "");
+    assert.match(await run(inspect), /interrupted/);
+    assert.equal(
+      await readFile(join(root, "removed"), "utf8"),
+      `${container}\ndata-volume\n`,
+    );
+  }
+  await checkInterrupt("service-id");
 
   // Ctrl-C reaches the whole foreground group, including Docker unless isolated.
   const interruptGroup =
     'process.kill(-Number(process.env.CLI_PID), "SIGINT");';
   await fixture("create", interruptGroup + 'console.log("pending-id");');
   await fixture("rm", interruptGroup + remove);
-  await fixture("removed", "");
-  assert.match(await run(inspect), /interrupted/);
-  assert.equal(
-    await readFile(join(root, "removed"), "utf8"),
-    "pending-id\ndata-volume\n",
-  );
+  await checkInterrupt("pending-id");
 });
