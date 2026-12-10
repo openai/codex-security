@@ -7241,6 +7241,7 @@ if __name__ == "__main__":
       { coverage: "partial", input: 2000 },
       { coverage: "partial", input: 1000 },
       { coverage: "unavailable", input: 2000 },
+      { coverage: "complete", input: 1000 },
       { coverage: "complete", input: 2000 },
     ])(
       "reports $coverage coverage at budget stop with $input final input tokens",
@@ -7264,8 +7265,9 @@ if __name__ == "__main__":
         ).rejects.toMatchObject({
           name: ScanCostLimitExceededError.name,
           cost: { estimatedUsd: 0.01 },
+          costComplete: coverage === "complete" && input === 2000,
           message:
-            coverage === "complete"
+            coverage === "complete" && input === 2000
               ? expect.not.stringContaining("partial")
               : expect.stringContaining("partial, total unknown"),
         });

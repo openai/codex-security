@@ -1643,6 +1643,9 @@ estimate. Models without known prices have no estimate.
 The component dashboard marks the subtotal as partial if any component lacks
 a price or complete usage. If no component has an estimate, it shows
 `unavailable` once a measurement arrives or a component finishes.
+After a budget stop, bulk and component receipts keep the final `measurement`
+but omit the top-level `cost` if that reading is partial or lower than the
+estimate that triggered the stop.
 
 JSON, history, and bulk receipts include `cost.estimatedUsdRange` (`min`, `max`,
 and `context: "unknown"`). A null maximum means no upper estimate is available.

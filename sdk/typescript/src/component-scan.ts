@@ -278,6 +278,7 @@ export async function runComponentScans(
                   onWarning: (value) => emit({ type: "warning", value }),
                 };
           const reservation = pool?.tryReserve(maxCostUsd);
+          let cost: Readonly<ScanCost> | null = null;
           try {
             if (pool && !reservation)
               throw new ConfigurationError(BATCH_COST_EXHAUSTED);
@@ -304,6 +305,7 @@ export async function runComponentScans(
               onMeasurement: (measurement) => {
                 reservation?.record(measurement.cost);
                 receipt.measurement = measurement;
+                cost = measurement.cost;
                 notify(() => options.scanOptions?.onMeasurement?.(measurement));
                 emit({ type: "measurement", value: measurement });
               },
@@ -314,6 +316,7 @@ export async function runComponentScans(
             const deferred = deferredReviewCount(result.review);
             if (deferred !== undefined) receipt.deferredCount = deferred;
             results.set(receipt.id, result);
+            cost = result.cost ?? cost;
             receipt.scanId = result.manifest.scan.id;
             receipt.findingCount = result.findings.findings.length;
             receipt.status = "completed";
@@ -321,8 +324,10 @@ export async function runComponentScans(
             if (result.threatModelPath !== null)
               receipt.threatModelPath = result.threatModelPath;
           } catch (error) {
-            if (error instanceof ScanCostLimitExceededError)
+            if (error instanceof ScanCostLimitExceededError) {
               reservation?.record(error.cost);
+              cost = error.costComplete ? error.cost : null;
+            }
             receipt.status = "failed";
             receipt.outcome = options.signal?.aborted ? "canceled" : "failed";
             receipt.error = errorMessage(error);
@@ -336,7 +341,6 @@ export async function runComponentScans(
             }
           }
           const { measurement } = receipt;
-          const cost = results.get(receipt.id)?.cost ?? measurement?.cost;
           if (cost && (!measurement || measurement.coverage === "complete"))
             receipt.cost = cost;
           notify(() => options.onProgress?.(copyReceipt(receipt)));
