@@ -105,6 +105,7 @@ interface SavedComparisonContext {
 
 export interface ScanMatchingBatch {
   supportsBatchSave?: boolean;
+  saveIfMissing?: boolean;
   afterScanId: string;
   afterFindings?: readonly Finding[];
   beforeScans: ({
@@ -159,6 +160,7 @@ export function resolveMatchingBatch(
     afterScanId,
     input,
     supportsBatchSave: batch.supportsBatchSave,
+    saveIfMissing: batch.saveIfMissing,
   };
 }
 
@@ -1054,6 +1056,7 @@ export async function saveMatchingBatch(
     beforeScans,
     afterScanId,
     supportsBatchSave,
+    saveIfMissing,
   }: ReturnType<typeof resolveMatchingBatch>,
   comparison: ScanComparisonResult,
   options: Pick<CompletedScanMatchingOptions, "workbench" | "signal">,
@@ -1066,6 +1069,7 @@ export async function saveMatchingBatch(
         beforeScanId: scanId,
         afterScanId,
         matchesJsonStdin: true,
+        saveIfMissing,
       }),
       JSON.stringify(payload),
     );

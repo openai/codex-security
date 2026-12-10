@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { preloadIntegrationClients } from "./integration-clients.js";
 import { DEFAULT_REVIEW_RUNS, reviewRunsOption } from "./severity-review.js";
 import { severityRubricSchema } from "./severity-rubric.js";
 import { explicitlyCanceled } from "./scan-executor.js";
@@ -135,6 +136,7 @@ import {
 } from "./api.js";
 import {
   accountStatus,
+  isChatGPTLogin,
   nativeLogoutArgs,
   prepareLoginConfig,
   NO_CREDENTIALS_MESSAGE,
@@ -349,7 +351,7 @@ import {
   type PublishScanProgress,
   type PublishScanResult,
 } from "./publish.js";
-import type { ScanResult } from "./result.js";
+import { deferredReviewCount, type ScanResult } from "./result.js";
 import { importScan, type ImportScanOptions } from "./import-scan.js";
 import {
   bundledPluginRoot,
@@ -1764,7 +1766,7 @@ export async function hasStoredChatGPTSignIn(
       { ...storedEnvironment, CODEX_HOME: home },
       signal,
     );
-    if (dedicated.authenticated) return /\bchatgpt\b/iu.test(dedicated.details);
+    if (dedicated.authenticated) return isChatGPTLogin(dedicated);
     try {
       if (
         !(await codexSecurityCredentialAllowsAmbientImport(home)) ||
@@ -1778,7 +1780,7 @@ export async function hasStoredChatGPTSignIn(
     }
   }
   const ambient = await accountStatus(command, storedEnvironment, signal);
-  return ambient.authenticated && /\bchatgpt\b/iu.test(ambient.details);
+  return isChatGPTLogin(ambient);
 }
 
 const DEFAULT_DEPENDENCIES: CliDependencies = {
@@ -1931,6 +1933,7 @@ export async function runCodexSkillCommand(
 ): Promise<number> {
   let journal: OperationTelemetry | null = null;
   if (output !== undefined) {
+    await preloadIntegrationClients();
     try {
       journal = new OperationTelemetry({
         directory: codexSecurityStateDirectory(processEnvironment),
@@ -3035,6 +3038,7 @@ export async function main(
           options.signal,
         );
       if (matchingCached && !selection.force) return comparison;
+      const { saveIfMissing, expectedReverseHash } = comparison;
       const input = matchingInputs as JsonObject & ScanComparisonInput;
       const matching = await dependencies.matchFindings(input, options);
       options.signal?.throwIfAborted();
@@ -3043,6 +3047,11 @@ export async function main(
           beforeScanId: beforeId,
           afterScanId: afterId,
           matchesJsonStdin: true,
+          saveIfMissing: saveIfMissing === true && !selection.force,
+          expectedReverseHash:
+            !selection.force && typeof expectedReverseHash === "string"
+              ? expectedReverseHash
+              : undefined,
         }),
         JSON.stringify(matching),
         options.signal,
@@ -3980,17 +3989,13 @@ export async function main(
               ),
             ),
           );
-          const selectedScans: { scanDir: string; scanId?: string }[] =
+          let selectedScans: { scanDir: string; scanId?: string }[] =
             directories.map((scanDir) => ({ scanDir }));
           for (const requestedId of new Set(options.scan)) {
             controller.signal.throwIfAborted();
-            const scan = await resolveCompletedScan(
-              requestedId,
-              scanDependencies,
+            selectedScans.push(
+              await resolveCompletedScan(requestedId, scanDependencies),
             );
-            if (!selectedScans.some(({ scanId }) => scanId === scan.scanId)) {
-              selectedScans.push(scan);
-            }
           }
           if (options.workflowId !== undefined && selectedScans.length === 0) {
             selectedScans.push(
@@ -4177,24 +4182,22 @@ export async function main(
           }
 
           if (options.to === "cloud") {
-            const seenDirectories = new Set<string>();
-            for (let index = 0; index < selectedScans.length;) {
-              const selected = selectedScans[index]!;
+            const unique = new Map<string, (typeof selectedScans)[number]>();
+            for (const selected of selectedScans) {
               const canonical = await realpath(selected.scanDir).catch(
                 () => selected.scanDir,
               );
+              // A stale history entry can point at another scan's directory.
+              // Validate each distinct saved ID against the sealed artifacts.
               const identity =
-                process.platform === "win32"
+                selected.scanId ??
+                (process.platform === "win32"
                   ? canonical.toLowerCase()
-                  : canonical;
-              if (seenDirectories.has(identity)) {
-                selectedScans.splice(index, 1);
-                continue;
-              }
-              seenDirectories.add(identity);
-              selected.scanDir = canonical;
-              index++;
+                  : canonical);
+              if (!unique.has(identity))
+                unique.set(identity, { ...selected, scanDir: canonical });
             }
+            selectedScans = [...unique.values()];
             scanDir = selectedScans[0]!.scanDir;
             controller.signal.throwIfAborted();
             if (selectedScans.length > 1) {
@@ -6595,6 +6598,7 @@ export async function main(
         const controller = new AbortController();
         let dashboard: ScanDashboard | null = null;
         const componentNames = new Map<string, string>();
+        const measuredComponents = new Set<string>();
         const stopDashboard = (): void => {
           try {
             dashboard?.stop();
@@ -6721,6 +6725,14 @@ export async function main(
             onScanEvent:
               dashboard === null
                 ? (event) => {
+                    // Measurements precede legacy totals, which omit incomplete readings.
+                    if (event.type === "measurement")
+                      measuredComponents.add(event.componentId);
+                    else if (
+                      (event.type === "usage" || event.type === "cost") &&
+                      measuredComponents.has(event.componentId)
+                    )
+                      return;
                     const componentName = diagnosticValue(
                       componentNames.get(event.componentId) ??
                         event.componentId,
@@ -6973,10 +6985,7 @@ export async function main(
                     ).options,
                   ]),
                 );
-          if (options.maxTotalCost !== undefined)
-            errorOutput.write(
-              `codex-security: ${formatUsd(options.maxTotalCost)} total limit for this invocation. Model-based finding matching and owner suggestions are skipped.\n`,
-            );
+          let matchingNoticePending = options.maxTotalCost !== undefined;
           const result = await runMultiscan({
             inputPath,
             outputDir,
@@ -7028,6 +7037,7 @@ export async function main(
                       return {
                         alreadyCompleted: true,
                         manifest: contract.manifest,
+                        review: contract.review,
                         findings: contract.findings,
                         cost:
                           (scan["cost"] as unknown as ScanCost | undefined) ??
@@ -7105,27 +7115,55 @@ export async function main(
                 }
               : {}),
             signal: controller.signal,
+            onBudget: ({ repositories, attempts, shareUsd }) => {
+              if (options.maxTotalCost === undefined) return;
+              errorOutput.write(
+                `codex-security: ${formatUsd(options.maxTotalCost)} total limit for this invocation. Pending repositories: ${repositories}. Budget per attempt: ${formatUsd(shareUsd)} across ${formatItemCount(attempts, "slot")} before per-scan limits and overruns.\n`,
+              );
+            },
             onProgress: ({
               repository,
               status,
               attempt,
               maxCostUsd,
+              deferredCount,
               error,
               warning,
             }) => {
+              if (matchingNoticePending && status === "started") {
+                matchingNoticePending = false;
+                errorOutput.write(
+                  "Model-based finding matching and owner suggestions are skipped for new and resumed scans. Independent bulk checkouts cannot be matched later by scan ID.\n",
+                );
+              }
               const detail = error ?? warning;
+              const deferred = deferredCount
+                ? `, ${formatItemCount(deferredCount, "review item")} deferred`
+                : "";
               const budget =
                 maxCostUsd === undefined
                   ? ""
                   : `, ${formatUsd(maxCostUsd)} per repository attempt`;
               errorOutput.write(
-                `codex-security: ${repository} ${status} (attempt ${attempt}${budget})${detail === undefined ? "" : `: ${diagnosticValue(detail)}`}\n`,
+                `codex-security: ${repository} ${status} (attempt ${attempt}${budget}${deferred})${detail === undefined ? "" : `: ${diagnosticValue(detail)}`}\n`,
               );
             },
           });
+          if (result.deferred)
+            errorOutput.write(
+              `codex-security: The budget ran out before ${result.deferred} pending ${result.deferred === 1 ? "row" : "rows"} could start in this invocation. Use --recover to retry failed or interrupted scans. Run without --recover to include unstarted rows.\n`,
+            );
+          if (result.unstarted)
+            errorOutput.write(
+              `codex-security: Repositories skipped because they never started: ${result.unstarted}. Run again without --recover to include them.\n`,
+            );
           exitCode =
             interruptedExitCode(controller.signal) ??
-            (result.failed > 0 ? 2 : result.policyFailed ? 1 : 0);
+            (result.failed > 0 || result.deferred
+              ? 2
+              : result.policyFailed
+                ? 1
+                : 0);
           return { ...result };
         } catch (error) {
           exitCode =
@@ -8190,7 +8228,7 @@ export async function main(
           }
         },
       }).command("status", {
-        description: "Check effective scan authentication.",
+        description: "Check authentication in the default CLI environment.",
         hint: "Use codex-security login status --json for automation. With stored credentials, the first check can import an existing Codex sign-in.",
         output: z
           .object({
@@ -14281,6 +14319,7 @@ function printScanSummary(
         : severities.has("medium")
           ? 33
           : 36;
+  const deferred = deferredReviewCount(result.review);
   const threatModelPath = result.threatModelPath;
   errorOutput.write(
     `\n  ${paint("REPORT", "1;36")}    ${paint(errorMessage(result.reportPath), 4)}\n` +
@@ -14289,6 +14328,9 @@ function printScanSummary(
         : `  ${paint("THREAT MODEL", "1;36")}  ${paint(errorMessage(threatModelPath), 4)}\n`) +
       `\n  ${paint("FINDINGS", 1)}  ${paint(`${findingCount}${findingSummary === "" ? "" : ` (${findingSummary})`}`, findingColor)}\n` +
       `  ${paint("SCOPE", 1)}     ${formatCoverageScope({ mode: result.mode, ...result.manifest.scan.scope, explicitExclusions: result.review.excludedPaths.map((pattern) => ({ pattern, reason: "Excluded from review" })) })}\n` +
+      (deferred !== undefined
+        ? `  ${paint("DEFERRED", 1)}  ${formatItemCount(deferred, "review item")}\n`
+        : "") +
       (deepScanStop === undefined
         ? ""
         : `  ${paint("STOPPED", 1)}   ${deepScanStop.reason}\n`) +
@@ -14361,6 +14403,18 @@ function componentScanEventLine(
       ? "consolidating results"
       : "discovery";
     return `codex-security: ${componentName} ${phase} | ${formatDeepScanReviews(event.value)}\n`;
+  }
+  if (event.type === "measurement") {
+    const { usage, cost, coverage } = event.value;
+    const partial = coverage === "partial" ? " (partial)" : "";
+    const tokens = formatTokenUsage(usage);
+    const prefix = `codex-security: ${componentName} | `;
+    return (
+      `${prefix}Tokens: ${tokens === null ? "unavailable" : tokens + partial}\n` +
+      (showCost
+        ? `${prefix}Cost: ${cost === null ? "unavailable" : formatScanCost(cost) + partial}\n`
+        : "")
+    );
   }
   if (event.type === "usage") {
     const tokens = formatTokenUsage(event.value);

@@ -1,3 +1,6 @@
+import { normalizedScanRelativePath } from "./contract-values.js";
+import { readCompletedThreatModelPath } from "./contract.js";
+import type { ScanManifest } from "./models.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 import { spawn } from "node:child_process";
 import { realpath as callbackRealpath } from "node:fs";
@@ -223,13 +226,35 @@ export async function writeThreatModel(
   return result.stderr.trim().replace(/^codex-security: warning: /u, "");
 }
 
+export interface ModelPathOptions extends HelperOptions {
+  bundled?: boolean;
+}
+
 /** Read the current document path without making an optional projection required. */
 export async function readThreatModelPath(
   directory: string,
-  options: HelperOptions = {},
+  options: ModelPathOptions & { manifest?: ScanManifest } = {},
 ): Promise<string | null> {
   try {
     options.signal?.throwIfAborted();
+    const { manifest, bundled, signal } = options;
+    if (bundled && manifest?.scan.status === "completed") {
+      if (!manifest.scan.threatModel) {
+        // Only indexed Markdown can provide a historical model in a sealed scan.
+        const historical = manifest.scan.artifacts.some(({ path }) =>
+          /(?:^|\/)threat_?model\.md$/iu.test(
+            normalizedScanRelativePath(path) ?? "",
+          ),
+        );
+        if (!historical) return null;
+      } else if (
+        process.platform === "linux" ||
+        process.platform === "darwin"
+      ) {
+        // Keep the Windows reader's reparse-point and sharing checks.
+        return await readCompletedThreatModelPath(directory, manifest, signal);
+      }
+    }
     const result = await runArtifactHelper(
       ["--scan-dir", directory, "--describe-threat-model"],
       options,
@@ -277,7 +302,7 @@ export async function runArtifactExport(
       ...(arguments_.output === "-" && output !== undefined ? { output } : {}),
     },
   );
-  if (arguments_.format === "servicenow-avit" && result.stderr) {
+  if (artifact === "findings" && result.stderr) {
     diagnostics.write(result.stderr);
   }
   return (arguments_.output === "-" && output === undefined) ||
