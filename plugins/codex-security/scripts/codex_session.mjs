@@ -70,6 +70,6 @@ const POLICY_REFUSAL_MESSAGES = new Set([
 
 export function isPolicyRefusal(message) {
   return POLICY_REFUSAL_MESSAGES.has(
-    message.replace(/^Error running remote compact task: /, ""),
+    message.trimEnd().replace(/^Error running remote compact task: /, ""),
   );
 }

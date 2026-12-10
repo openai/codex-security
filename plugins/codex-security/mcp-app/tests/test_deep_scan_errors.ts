@@ -30,9 +30,11 @@ test("only policy failures from completed parent turns stop a scan", () => {
     ["bio_policy", "Synthetic refusal", "Synthetic refusal"],
     ["misalignment_policy_violation", "Synthetic refusal", "Synthetic refusal"],
     ["invalid_prompt", fallback, fallback],
+    ["invalid_prompt", fallback + "\n", fallback + "\n"],
     ["invalid_prompt", "Content policy violation", "Content policy violation"],
     ["invalid_prompt", "Command failed: " + fallback, undefined],
     ["policy_capacity_unavailable", fallback, undefined],
+    ["policy_capacity_unavailable", fallback + "\n", undefined],
   ]) {
     assert.equal(
       parentPolicyRefusal({ codex_error_info: code, message }),
