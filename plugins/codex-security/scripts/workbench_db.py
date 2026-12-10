@@ -1572,7 +1572,6 @@ def register_cli_scan(
     hosted = False
     surface = None
     package_version = None
-    registration = {}
     if args.registration_json_stdin:
         registration = json.load(sys.stdin)
         recipe_json = json.dumps(registration["recipe"], ensure_ascii=False, separators=(",", ":"))
@@ -1584,6 +1583,7 @@ def register_cli_scan(
         if isinstance(registration.get("packageVersion"), str):
             package_version = registration["packageVersion"] or None
     else:
+        registration = {}
         recipe_json = sys.stdin.read() if args.recipe_json_stdin else args.recipe_json
     recipe = parse_scan_recipe(recipe_json, repository)
     launch_kind = "scan"
