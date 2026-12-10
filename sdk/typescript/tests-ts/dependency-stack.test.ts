@@ -15,6 +15,7 @@ import {
   indexStackPacket,
   prepareStackInput,
 } from "../src/exploitability/analyzers/stacks/packet.js";
+import { firstPinnedCaller } from "../src/exploitability/analyzers/stacks/observations.js";
 import { resolveSink } from "../src/exploitability/analyzers/stacks/sinks.js";
 import { capture, dependencies } from "./cli-fixtures.js";
 import { git, initGitFixture } from "./git-fixture.js";
@@ -29,6 +30,27 @@ import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
 const cve = "CVE-2099-0001";
 const condition = "Caller controls the decoder input.";
+test("pinned callers resolve the main Bazel runfiles tree without matching unrelated paths", () => {
+  const sourceRevision = "a".repeat(40);
+  const caller = (location: string) =>
+    firstPinnedCaller(
+      {
+        frames: [
+          { name: "decode" },
+          { name: "request", location, line: 2, sourceRevision },
+        ],
+      },
+      0,
+      sourceRevision,
+    );
+  expect(caller("/build/app.runfiles/_main/src/app.js")).toEqual({
+    path: "src/app.js",
+    line: 2,
+  });
+  expect(caller("/build/app.runfiles/other/src/app.js")).toBeUndefined();
+  expect(caller("/build/src/app.js")).toBeUndefined();
+});
+
 async function sample(root: string, bindSource: boolean) {
   const repo = join(root, "target");
   await mkdir(repo);
