@@ -128,10 +128,9 @@ function scopeLines(
 
 export function renderThreatModel(
   input: ThreatModelRenderInput,
-  { legacyUrlUnderscores = false } = {},
+  urlPattern?: RegExp,
 ): string {
-  const field = (value: unknown) =>
-    text(value, "not recorded", legacyUrlUnderscores);
+  const field = (value: unknown) => text(value, "not recorded", urlPattern);
   const model = input.threatModel;
   if (!isRecord(model)) throw new Error("threatModel: expected an object");
   const provenance = input.provenance ?? {};

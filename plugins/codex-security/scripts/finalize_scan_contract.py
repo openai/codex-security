@@ -259,12 +259,16 @@ def _read_saved_threat_model(
                     saved = handle.read()
 
                 def matches_projection(context: dict[str, Any], current: bytes) -> bool:
-                    # Compare full documents. Only generated metadata changed its URL escaping.
+                    # Compare complete renderings, including non-ASCII URLs that
+                    # used to have fewer escapes than their current projection.
                     return saved == current or (
-                        b"\\_" in saved
-                        and saved
-                        == threat_model_projection.render_threat_model(
-                            model, context, legacy_url_underscores=True
+                        b"_" in current
+                        and any(
+                            saved
+                            == threat_model_projection.render_threat_model(
+                                model, context, url_pattern=pattern
+                            )
+                            for pattern in threat_model_projection.EARLIER_URL_LITERALS
                         )
                     )
 
