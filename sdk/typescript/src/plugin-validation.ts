@@ -83,19 +83,20 @@ function reconcileDispute(
   )
     siblingOnly = true;
   if (siblingOnly && !update.siblingOnly) return;
-  const scoreConflict =
-    "Continuum has not returned a newer score to resolve the earlier conflict. Retry validation.";
+  const { scoredAt } = tied.freshness;
+  const scoreDelay = scoredAt
+    ? "Continuum has not returned a newer score to resolve the earlier conflict. Retry validation."
+    : "Continuum did not return the pending validation. Retry to refresh its score.";
   if (
     tied.scoringPending &&
     current.validationArtifactId === tied.validationArtifactId
   ) {
-    const scoredAt = tied.freshness.scoredAt;
     if (!scoredAt) return;
     if (compareTimestamps(current.freshness.scoredAt ?? "", scoredAt) > 0)
       return;
     if (current.scoringPending) current.freshness.scoredAt = scoredAt;
     else if (current.scoringArtifactId)
-      deferAssessment(update, tied, scoreConflict);
+      deferAssessment(update, tied, scoreDelay);
     return;
   }
 
@@ -119,13 +120,7 @@ function reconcileDispute(
     linkedValidation &&
     linkedValidation === tied.validationArtifactId
   ) {
-    deferAssessment(
-      update,
-      tied,
-      tied.freshness.scoredAt
-        ? scoreConflict
-        : "Continuum did not return the pending validation. Retry to refresh its score.",
-    );
+    deferAssessment(update, tied, scoreDelay);
     return;
   }
 
@@ -302,6 +297,7 @@ export async function assessPluginFindings(
             (!current.issueArn || prior.issueArn === current.issueArn)))
       ) {
         update.record = { ...prior, unavailable: update.unavailable };
+        update.siblingOnly = saved?.siblingOnly;
         if (prior.scoringPending) update.report = validationSummary([update]);
       } else if (!current?.findingArn) {
         const itemId = String(finding["occurrenceId"]);

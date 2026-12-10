@@ -129,6 +129,12 @@ const newerValidation = {
   },
 };
 
+const sibling = {
+  ...newerValidation,
+  resultScope: "issue",
+  siblingOnly: true,
+} as const;
+
 const scoreTie = { ...pendingScore, freshness: scored.freshness };
 const newerScore = {
   ...scored,
@@ -845,11 +851,6 @@ test("a first association without evidence can be completed by the CLI", async (
 });
 
 test("a sibling-only bundle cannot resolve a disputed issue score after a move", async () => {
-  const sibling = {
-    ...newerValidation,
-    resultScope: "issue" as const,
-    siblingOnly: true,
-  };
   await pollPlugin({ ...scoreTie, resultScope: "issue", siblingOnly: false });
   await pollPlugin(unlinked);
   await pollPlugin(sibling);
@@ -975,21 +976,18 @@ test("a CLI verdict from before unlinking cannot return when plugin retries fini
 });
 
 test.each([
-  ["older validation", olderValidation, "EXPLOITABLE"],
+  ["older run", pendingScore, olderValidation],
+  ["sibling-only run", pendingScore, sibling],
   [
-    "sibling-only validation",
-    { ...newerValidation, resultScope: "issue", siblingOnly: true },
-    "EXPLOITABLE",
-  ],
-  [
-    "equal-time validation",
-    { ...completed, validationArtifactId: "other" },
-    "UNKNOWN",
+    "sibling-only run after an issue verdict",
+    { ...pendingScore, resultScope: "issue", siblingOnly: false },
+    sibling,
   ],
 ] as const)(
-  "retrying a missing score cannot finalize a contrary %s",
-  async (_, replacement, verdict) => {
-    await pollPlugin(pendingScore);
+  "a score retry cannot accept a contrary %s",
+  async (_, prior, replacement) => {
+    await pollPlugin(prior);
+    await pollPlugin(Error("Connection lost"));
     const result = await pollPlugin({
       ...replacement,
       scoringPending: undefined,
@@ -997,29 +995,33 @@ test.each([
       verdict: "NOT_EXPLOITABLE",
     });
     expect(result.status).toBe("incomplete");
-    expect(result.records.items[0]?.verdict).toBe(verdict);
     expect(result.records.items[0]?.scoringArtifactId).toBeUndefined();
-    if (verdict === "EXPLOITABLE") {
-      expect(await selected()).toEqual(expectedPending);
-      expect((await pollPlugin(scored)).status).toBe("complete");
-    } else {
-      expect((await pollPlugin(scored)).status).toBe("incomplete");
-      expect((await pollPlugin(newerValidation)).status).toBe("complete");
-    }
+    const { resultScope } = prior;
+    expect(await selected()).toEqual({ ...expectedPending, resultScope });
+    expect((await pollPlugin({ ...scored, resultScope })).status).toBe(
+      "complete",
+    );
   },
 );
 
-test("a newer score cannot resolve conflicting validations at the same time", async () => {
-  await pollPlugin(scoreTie);
-  const conflict = await pollPlugin({
-    ...scored,
-    validationArtifactId: "other",
-    verdict: "NOT_EXPLOITABLE",
-  });
-  expect(conflict.records.items[0]?.verdict).toBe("UNKNOWN");
-  expect(conflict.records.items[0]?.validationArtifactId).toBeUndefined();
-  expect((await pollPlugin(newerScore)).status).toBe("incomplete");
-});
+test.each([
+  ["score conflict", scoreTie],
+  ["score timeout", pendingScore],
+] as const)(
+  "a newer score after a %s cannot resolve tied validations",
+  async (_, prior) => {
+    await pollPlugin(prior);
+    const conflict = await pollPlugin({
+      ...scored,
+      validationArtifactId: "other",
+      verdict: "NOT_EXPLOITABLE",
+    });
+    expect(conflict.records.items[0]?.verdict).toBe("UNKNOWN");
+    expect(conflict.records.items[0]?.validationArtifactId).toBeUndefined();
+    expect((await pollPlugin(newerScore)).status).toBe("incomplete");
+    expect((await pollPlugin(newerValidation)).status).toBe("complete");
+  },
+);
 
 test("a pending linked score survives transport failures until a move is observed", async () => {
   const prior = { ...completed, scoringPending: true };
