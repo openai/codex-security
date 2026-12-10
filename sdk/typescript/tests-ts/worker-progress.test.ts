@@ -1,8 +1,44 @@
 import { expect, test } from "bun:test";
 import {
+  formatScanProgressCount,
   scanProgressUpdatesFromEvent,
   workerStatusFromEvent,
 } from "../src/worker-progress.js";
+
+test("an empty review queue keeps the file inventory visible", () => {
+  const inventory = {
+    phase: "discovery" as const,
+    filesCompleted: 0,
+    filesTotal: 1,
+    reviewItems: { completed: 0, total: 0 },
+  };
+  expect(formatScanProgressCount(inventory, "phase")).toBe(
+    "1 file inventoried",
+  );
+  expect(formatScanProgressCount(inventory, "status")).toBe(
+    "File inventory: 1",
+  );
+  expect(formatScanProgressCount(inventory, "component")).toBe("—/1 files");
+  expect(
+    formatScanProgressCount({ ...inventory, filesTotal: 0 }, "component"),
+  ).toBe("0 files");
+  expect(
+    formatScanProgressCount({ ...inventory, filesCompleted: 1 }, "status"),
+  ).toBe("Files: 1/1");
+});
+
+test("pending reviews take precedence over completed files", () => {
+  const progress = {
+    phase: "validation" as const,
+    filesCompleted: 10,
+    filesTotal: 10,
+    reviewItems: { completed: 0, total: 3 },
+  };
+  expect(formatScanProgressCount(progress, "status")).toBe("Reviews: 0/3");
+  expect(formatScanProgressCount(progress, "phase")).toBe("0/3 reviews");
+  progress.reviewItems.completed = 2;
+  expect(formatScanProgressCount(progress, "component")).toBe("2/3 reviews");
+});
 
 function message(text: string) {
   return { type: "item.completed", item: { type: "agent_message", text } };

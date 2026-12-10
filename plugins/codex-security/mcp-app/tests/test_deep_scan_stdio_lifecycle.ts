@@ -699,16 +699,19 @@ lifecycle(
   "detached validation replays once and a later failed completion retries by ID",
   async (fixture) => {
     const { targetPath, projectConfigPath } = fixture;
-    // Empty reviews reach provider validation without contacting AWS.
+    // One empty discovery run reaches validation without contacting AWS.
     await writeFile(
       projectConfigPath,
-      "scan: {validation: {provider: continuum, continuum: {environment_id: synthetic}}}\n",
+      "scan:\n  deep: {max_discovery_runs: 1, stop_after_no_new: 1}\n  validation: {provider: continuum, continuum: {environment_id: synthetic}}\n",
     );
     const request = { targetPath, projectConfigPath };
     const first = await fixture.connect();
     const { id, scanId } = await first.start(request);
     first.detach(id);
     const { scanDir } = await fixture.deep(scanId);
+    await waitFor("detached discovery", () =>
+      first.events("coordinator_terminal").find((e) => e.scanId === scanId),
+    );
     await waitFor("detached validation", () =>
       existsSync(path.join(scanDir, "validation.json")),
     );
@@ -716,6 +719,7 @@ lifecycle(
     assert.equal(first.rpc.response(id)?.result?.structuredContent, undefined);
     const report = await readFile(path.join(scanDir, "report.md"), "utf8");
     const count = (await fixture.starts()).length;
+    assert.equal(count, 1);
     await first.rpc.stop();
     const next = await fixture.connect();
     const replay = await next.success(startTool, request);
@@ -727,10 +731,15 @@ lifecycle(
     assert.equal((await fixture.starts()).length, count);
 
     await fixture.failNext("complete-scan");
-    const failed = await next.call(startTool, request);
+    const failedId = next.send(startTool, request);
+    const fresh = await waitFor("fresh discovery", () =>
+      next.events("coordinator_terminal").find((e) => e.scanId !== scanId),
+    );
+    const failed = await next.rpc.waitForResponse(failedId);
     assert.match(toolError(failed), /injected complete-scan failure/);
     const retryId = failed.result.structuredContent.scanId;
     assert.ok(retryId);
+    assert.equal(retryId, fresh.scanId);
     assert.notEqual(
       retryId,
       scanId,
