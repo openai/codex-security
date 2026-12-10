@@ -350,7 +350,6 @@ import {
   validateOutputDir,
 } from "./runtime.js";
 import {
-  enclosingGitWorktreeRoot,
   pathAncestors,
   normalizeRepository,
   normalizeTarget,
@@ -1124,7 +1123,7 @@ export class CodexSecurity {
             repository,
           ));
         protectedRoots = [
-          (await enclosingGitWorktreeRoot(repository, signal)) ?? repository,
+          (await gitMarkerRoot(repository, signal, "outermost")) ?? repository,
           ...(await knowledgeBaseProtectedRoots(snapshot, signal)),
         ];
       }
@@ -5959,7 +5958,7 @@ export class CodexSecurity {
     throwIfAborted(signal);
     const protectedRoot =
       protectedRoots?.[0] ??
-      (await enclosingGitWorktreeRoot(repo, signal)) ??
+      (await gitMarkerRoot(repo, signal, "outermost")) ??
       repo;
     protectedRoots ??= [protectedRoot];
     const requestedOutput = await prepareScanOutputDir(
