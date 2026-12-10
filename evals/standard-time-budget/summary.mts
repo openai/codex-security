@@ -64,7 +64,26 @@ function summarizeArm(records: RunRecord[]) {
     completed.length
       ? completed.reduce((total, record) => total + getValue(record.report), 0)
       : null;
+  const delivered = records.reduce(
+    (total, record) => total + (record.report?.foundCount ?? 0),
+    0,
+  );
+  const expected = records.reduce(
+    (total, record) =>
+      total +
+      (record.status === "completed"
+        ? record.report.expectedCount
+        : record.expectedCount),
+    0,
+  );
+  const tokens = sumKnown(records.map(totalTokens));
   return {
+    delivery: {
+      foundCount: delivered,
+      expectedCount: expected,
+      recall: expected ? delivered / expected : null,
+      tokensPerFound: delivered && tokens !== null ? tokens / delivered : null,
+    },
     attempted: records.length,
     completed: completed.length,
     failed: records.length - completed.length,
@@ -88,7 +107,7 @@ function summarizeArm(records: RunRecord[]) {
           sumKnown(records.map((record) => usageValue(record, field))),
         ]),
       ) as Record<UsageField, number | null>),
-      total_tokens: sumKnown(records.map(totalTokens)),
+      total_tokens: tokens,
       missingUsageRuns: records.filter((record) =>
         usageFields.some((field) => usageValue(record, field) === null),
       ).length,

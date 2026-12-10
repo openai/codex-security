@@ -971,6 +971,9 @@ async function testWorkerPythonEnvironment() {
     for (const resumeThreadId of [undefined, "previous"]) {
       const environment = {
         ...runtime,
+        PATH: resumeThreadId
+          ? runtime.PATH + path.delimiter + path.join(root, "resumed")
+          : runtime.PATH,
         RUNNER_TRACKING_ID: resumeThreadId ? "resumed-job" : "initial-job",
       };
       const { probe, exec } = await launchWorker(
@@ -1194,8 +1197,19 @@ async function testLargeScopeTransport() {
 function runEvents(
   events: WorkerEvent[],
   options: Partial<CodexWorkerRequest> = {},
+  turn?: WorkerEvent,
 ) {
-  return withWorkerFixture(async (_fixture, prompt, output) => {
+  return withWorkerFixture(async (fixture, prompt, output) => {
+    if (turn) {
+      await writeJson(fixture.preflightMarkerPath + ".turn", {
+        status: "failed",
+        ...turn,
+      });
+      events = [
+        { type: "turn.started", ...("id" in turn && { turn_id: "current" }) },
+        ...events,
+      ];
+    }
     await writeFile(
       prompt,
       "FIXTURE_EVENTS_NULL_USAGE\n" + JSON.stringify(events),
@@ -1569,17 +1583,33 @@ async function testWorkerTerminalEvents() {
   assert.equal(result.usage, null);
   assert.equal(onNonRetryableError.mock.callCount(), 0);
 
-  for (const [message, permanent, resumeThreadId] of [
-    ["429 Too Many Requests: " + refusal, false, "previous"],
+  const response = "Synthetic provider response";
+  const outcome = (codexErrorInfo: string, message = response) => ({
+    error: { message, codexErrorInfo },
+  });
+  const cyber = outcome("cyberPolicy");
+  for (const [message, permanent, resumeThreadId, turn] of [
     [refusal, true, undefined],
-    ["Error running remote compact task: " + content, true, "previous"],
-    ["Error running remote compact task: " + quota, true, "previous"],
+    [refusal + " ", true, undefined],
+    ["Error running remote compact task: " + content + "\r\n", true, "prior"],
+    ["Command failed: " + content + "\n", false, "prior"],
+    ["Error running remote compact task: " + content, true, "prior"],
+    ["Error running remote compact task: " + quota, true, "prior"],
+    ["429 Too Many Requests: " + refusal, false, "prior"],
+    [response, true, undefined, cyber],
+    [response, true, "prior", { ...outcome("bioPolicy"), id: "current" }],
+    [response, true, "prior", outcome("misalignmentPolicyViolation")],
+    [response, false, "prior", { ...cyber, id: "earlier" }],
+    [response, false, "prior", { ...cyber, startedAt: 1 }],
+    [response, false, "prior", outcome("cyberPolicy", "Other")],
+    [response, false, undefined, outcome("other")],
   ] as const) {
     onNonRetryableError.mock.resetCalls();
-    const run = runEvents([{ type: "turn.failed", error: { message } }], {
-      onNonRetryableError,
-      resumeThreadId,
-    });
+    const run = runEvents(
+      [{ type: "turn.failed", error: { message } }],
+      { onNonRetryableError, resumeThreadId },
+      turn,
+    );
     await assert.rejects(run, {
       name: permanent ? "DeepScanNonRetryableError" : "Error",
       message,

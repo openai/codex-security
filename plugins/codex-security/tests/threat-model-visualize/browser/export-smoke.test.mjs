@@ -135,15 +135,22 @@ test('inspector keyboard navigation preserves the selected route and detection b
   const visibleFocus = () => evaluate(`(() => {
     const el = document.activeElement, box = el.getBoundingClientRect();
     const center = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
-    return el.contains(center) ? el.id || el.dataset.node : null;
+    return el.contains(center) ? el.id || el.dataset.node || el.dataset.control : null;
   })()`);
   await evaluate('document.querySelector("[data-node=gateway]").focus()');
   await press('Enter');
   assert.equal(await visibleFocus(), 'close-inspector');
   await press(' ');
   assert.equal(await visibleFocus(), 'gateway');
-  await send('Emulation.clearDeviceMetricsOverride');
   await click('[data-scenario="H1"]');
+  for (const panel of ['trace', 'map']) {
+    await evaluate(`document.querySelector('#${panel} [data-control-inspect="filter"]').focus()`);
+    await press(panel === 'trace' ? ' ' : 'Enter');
+    assert.equal(await visibleFocus(), 'filter');
+    assert.equal(await evaluate('document.activeElement.ariaPressed'), 'true');
+    await click('[data-panel="path"]');
+  }
+  await send('Emulation.clearDeviceMetricsOverride');
   await node('#route-select');
   await evaluate(`(() => {
     const select = document.querySelector('#route-select');

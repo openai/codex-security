@@ -3,7 +3,7 @@ import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { rootCertificates } from "node:tls";
 import { parse as parseToml, stringify as stringifyToml } from "smol-toml";
-import { assertFlagPair } from "./assertions.ts";
+import { assertConfigOverrides, assertFlagPair } from "./assertions.ts";
 import {
   assertReadOnlyWorkerPolicy,
   assertWorkerPermissionProfile,
@@ -28,6 +28,31 @@ import { readJson, writeJson } from "./support/json.ts";
 export async function testSelectedOperatorProfile() {
   await withWorkerFixture(async ({ root }, prompt, output) => {
     const configPath = path.join(root, "parent.toml");
+    const scan = path.join(root, "parent scan");
+    const deepPath = path.join(root, "deep.toml");
+    await mkdir(scan);
+    await writeFile(deepPath, "[worker_runtime]\n");
+    const homeConfig = stringifyToml({
+      model_provider: "synthetic",
+      model_providers: {
+        synthetic: {
+          name: "Synthetic gateway",
+          wire_api: "responses",
+          auth: {
+            command: "./synthetic-auth",
+            cwd: path.join(root, "helpers"),
+          },
+        },
+      },
+      otel: {
+        exporter: {
+          "otlp-http": {
+            tls: { "client-private-key": path.join(root, "client.key") },
+          },
+        },
+      },
+    });
+    await writeFile(path.join(root, "config.toml"), homeConfig);
     const codeMode = {
       enabled: true,
       excluded_tool_namespaces: ["synthetic_tools"],
@@ -42,9 +67,10 @@ export async function testSelectedOperatorProfile() {
       stringifyToml({
         profile: "selected",
         model_reasoning_summary: "none",
-        model_instructions_file: "instructions.md",
-        model_catalog_json: "catalog.json",
-        experimental_compact_prompt_file: "compact.md",
+        model_instructions_file: "../instructions.md",
+        model_catalog_json: "model catalog.json",
+        experimental_compact_prompt_file: "./compact.md",
+        agents: { enabled: true, max_depth: 3 },
         skills: { config: [] },
         analytics: { enabled: true },
         otel: {
@@ -62,7 +88,13 @@ export async function testSelectedOperatorProfile() {
           selected: {
             skills,
             analytics: {},
-            features: { code_mode: codeMode },
+            features: {
+              code_mode: codeMode,
+              view_image: false,
+              shell_tool: false,
+              unified_exec: false,
+              enable_fanout: true,
+            },
             otel: {
               exporter: { "otlp-http": { endpoint: "http://localhost:4318" } },
             },
@@ -71,46 +103,59 @@ export async function testSelectedOperatorProfile() {
         },
       }),
     );
-    await writeFile(prompt, "Review.");
+    await writeFile(prompt, "CAPTURE_SYNTHETIC_CODEX_CONFIG");
     const executor = new CodexSdkWorkerExecutor({
       parentSandbox: trustedParentSandbox,
     });
-    const { exec, config } = await launchWorker(
-      executor,
-      workerRequest(prompt, output),
-      {
-        CODEX_SECURITY_CONFIG_PATH: configPath,
-        CODEX_SECURITY_SCAN_DIR: root,
-      },
-    );
-    assert.equal(config.profile, undefined);
-    assert.equal(config.profiles, undefined);
-    assert.equal(config.model_reasoning_summary, "none");
-    assert.equal(
-      config.model_instructions_file,
-      path.join(root, "instructions.md"),
-    );
-    assert.equal(config.model_catalog_json, path.join(root, "catalog.json"));
-    assert.equal(
-      config.experimental_compact_prompt_file,
-      path.join(root, "compact.md"),
-    );
-    assert.deepEqual(config.skills, skills);
-    assert.deepEqual(config.analytics, { enabled: true });
-    assert.deepEqual(config.otel, {
-      environment: "parent",
-      exporter: {
-        "otlp-http": {
-          endpoint: "http://localhost:4318",
-          headers: { "X-Scan": "parent" },
+    const environment = {
+      CODEX_HOME: root,
+      CODEX_SECURITY_CONFIG_PATH: configPath,
+      CODEX_SECURITY_SCAN_DIR: scan,
+      CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: deepPath,
+    };
+    for (const resumeThreadId of [undefined, "running"]) {
+      const { exec, probe, config } = await launchWorker(
+        executor,
+        workerRequest(prompt, output, {
+          resumeThreadId,
+          attemptId: resumeThreadId ? "resumed" : "initial",
+        }),
+        environment,
+      );
+      assert.equal(exec.argv.includes("resume"), Boolean(resumeThreadId));
+      assertFlagPair(exec.argv, "--cd", output);
+      assertConfigOverrides(exec.argv, {
+        model_instructions_file: path.join(root, "instructions.md"),
+        model_catalog_json: path.join(scan, "model catalog.json"),
+        experimental_compact_prompt_file: path.join(scan, "compact.md"),
+        "agents.max_depth": 3,
+        "features.view_image": false,
+        "features.shell_tool": false,
+        "features.unified_exec": false,
+      });
+      assert.equal(config.profile, undefined);
+      assert.equal(config.profiles, undefined);
+      assert.equal(config.model_reasoning_summary, "none");
+      assert.deepEqual(config.skills, skills);
+      assert.deepEqual(config.analytics, { enabled: true });
+      assert.deepEqual(config.otel, {
+        environment: "parent",
+        exporter: {
+          "otlp-http": {
+            endpoint: "http://localhost:4318",
+            headers: { "X-Scan": "parent" },
+          },
         },
-      },
-    });
-    assert.partialDeepStrictEqual(config.responses_api_metadata, {
-      operator: "root",
-      tag: "selected",
-    });
-    assertWorkerSubagentPolicy(exec.argv, 0, codeMode);
+      });
+      assert.partialDeepStrictEqual(config.responses_api_metadata, {
+        operator: "root",
+        tag: "selected",
+      });
+      assertWorkerSubagentPolicy(exec.argv, 0, codeMode);
+      assertWorkerSubagentPolicy(probe.argv, 0, codeMode);
+      assert.equal(exec.codexConfig, homeConfig);
+      assert.equal(exec.deepConfigPath, deepPath);
+    }
   });
 }
 
@@ -134,7 +179,7 @@ refresh_interval_ms = 2000
         "synthetic worker configuration fixture\nCAPTURE_SYNTHETIC_CODEX_CONFIG";
       await writeFile(prompt, capture + "\nInitial review");
       const futureModel = 'future-"model"\\模型';
-      const futureEffort = 'future-"effort"\\強度\u007f';
+      const futureEffort = 'future-provider-specific-"effort"\\強度\u007f';
       const metadata = {
         codex_security_surface: "sdk",
         codex_security_integration: "github_action",
