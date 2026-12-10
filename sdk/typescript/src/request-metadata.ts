@@ -1,11 +1,5 @@
 import type { CodexSecuritySurface } from "./api.js";
-import {
-  inlineToml,
-  isBedrockProvider,
-  isExternalModelProvider,
-  resolveCodexProfile,
-  type JsonObject,
-} from "./config.js";
+import { inlineToml, resolveCodexProfile, type JsonObject } from "./config.js";
 import { isRecord } from "./record.js";
 import type { ScanMode } from "./scan-modes.js";
 import { VERSION } from "./version.js";
@@ -30,14 +24,6 @@ export function codexSecurityRequestContext(
 ) {
   const resolved = resolveCodexProfile(config);
   const configured = resolved["responses_api_metadata"];
-  // Inherited request tags are not evidence of the runtime selected by the wrapper.
-  const runtime = Object.freeze({
-    pluginVersion: context.pluginVersion,
-    providerFamily:
-      context.providerResolved === false
-        ? undefined
-        : providerFamily(resolved["model_provider"]),
-  });
   const metadata = Object.freeze({
     ...(isRecord(configured) ? configured : {}),
     codex_security_surface: context.surface,
@@ -52,19 +38,20 @@ export function codexSecurityRequestContext(
     ...(context.parentAttemptId === undefined
       ? {}
       : { codex_security_parent_attempt_id: context.parentAttemptId }),
-    ...(runtime.pluginVersion === undefined
+    ...(context.pluginVersion === undefined
       ? {}
-      : { codex_security_plugin_version: runtime.pluginVersion }),
-    ...(runtime.providerFamily === undefined
+      : { codex_security_plugin_version: context.pluginVersion }),
+    ...(context.providerResolved === false
       ? {}
-      : { codex_security_provider: runtime.providerFamily }),
+      : {
+          codex_security_provider: providerFamily(resolved["model_provider"]),
+        }),
     ...(context.mode === undefined
       ? {}
       : { codex_security_scan_mode: context.mode }),
   }) as Readonly<Record<string, string>>;
   return Object.freeze({
     metadata,
-    runtime,
     // The SDK's structured config flattens literal dotted keys into nested tables.
     configOverride: `responses_api_metadata=${inlineToml(metadata)}`,
   });
@@ -73,9 +60,18 @@ export function codexSecurityRequestContext(
 function providerFamily(provider: unknown): string {
   if (typeof provider !== "string")
     return provider === undefined ? "openai" : "custom";
-  if (isBedrockProvider(provider)) return "amazon-bedrock";
-  return isExternalModelProvider(provider) ||
-    ["openai", "gcp", "ollama", "lmstudio"].includes(provider)
-    ? provider
-    : "custom";
+  switch (provider) {
+    case "amazon-bedrock-runtime":
+      return "amazon-bedrock";
+    case "openai":
+    case "amazon-bedrock":
+    case "gcp":
+    case "openrouter":
+    case "fireworks":
+    case "ollama":
+    case "lmstudio":
+      return provider;
+    default:
+      return "custom";
+  }
 }

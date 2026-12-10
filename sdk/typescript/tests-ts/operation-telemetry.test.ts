@@ -11,8 +11,6 @@ import {
 } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { PolicyCostLimitExceededError } from "../src/errors.js";
-import { hostedScanFailureStatus } from "../src/scan-executor.js";
 import {
   OperationTelemetry,
   readOperationTelemetry,
@@ -25,11 +23,6 @@ import { workflowFixture } from "./support/workflow-fixture.js";
 
 const { temporaryDirectory, cleanup } = createApiTestFixtures("telemetry-");
 afterEach(cleanup);
-
-test("a late caller abort cannot turn a policy cost limit into a cancellation", () => {
-  const stop = new PolicyCostLimitExceededError("over budget");
-  expect(hostedScanFailureStatus(stop, AbortSignal.abort())).toBe("failed");
-});
 
 type Dependencies = Parameters<typeof TestClient.withDependencies>[0];
 function trackedClient(
@@ -268,6 +261,14 @@ test.each(["saved", "requested"])(
       reusedResult: true,
       collection: { persisted: 0, writeFailures: 1 },
     });
+    expect(summarizeOperationTelemetry(observed)).toMatchObject({
+      operations: 0,
+      successfulOperations: 0,
+      attempts: 1,
+      reusedAttempts: 1,
+      outcomes: { completed: 1 },
+      durationMs: [observed[1]!.durationMs],
+    });
     expect(warnings).toHaveLength(1);
   },
 );
@@ -287,10 +288,12 @@ test("reports corrupt records, including an interrupted final write, while retai
     { attemptId: "" },
     { type: "attempt_started" },
     { ...events[0], eventId: terminal.eventId, failureCategory: "input" },
-    { durationMs: -1 },
-    { reusedResult: "false" },
     { outcome: "unknown" },
     { outcome: undefined },
+    { reusedResult: "false" },
+    { resumed: "false" },
+    { durationMs: "five" },
+    { durationMs: -1 },
     { measurement: { coverage: "unknown" } },
   ];
   const corrupt = invalid.map((patch, index) => ({
@@ -314,40 +317,6 @@ test("reports corrupt records, including an interrupted final write, while retai
       ...events,
     ]),
   ).toEqual(summarizeOperationTelemetry(events));
-});
-
-test("a corrupt resume binding cannot discard the next attempt", async () => {
-  const directory = await temporaryDirectory();
-  const options = { directory, ...journalOptions };
-  const first = new OperationTelemetry(options);
-  await first.start();
-  await first.bindOperation("saved-scan");
-  await first.finish("failed");
-  const root = join(directory, "telemetry");
-  const binding = (await readdir(root)).find((name) =>
-    name.endsWith(".binding.json"),
-  )!;
-  await writeFile(
-    join(root, binding),
-    JSON.stringify({ operationId: first.operationId }),
-  );
-  const errors: unknown[] = [];
-  const resumed = new OperationTelemetry({
-    ...options,
-    resumeScanId: "saved-scan",
-    onError: (error) => errors.push(error),
-  });
-  await resumed.start();
-  await resumed.finish("completed");
-  const { events, parseFailures } = await readOperationTelemetry(directory);
-  expect(errors).toHaveLength(1);
-  expect(parseFailures).toBe(0);
-  expect(events).toHaveLength(4);
-  expect(summarizeOperationTelemetry(events)).toMatchObject({
-    operations: 2,
-    attempts: 2,
-    successfulOperations: 1,
-  });
 });
 
 test("concurrent workflow validations share a review but keep separate attempts", async () => {
@@ -430,6 +399,44 @@ test.each([{}, { estimatedUsd: -1 }])(
       pricedAttempts: 0,
       observedCostUsd: 0,
       totalEstimatedCostUsd: null,
+    });
+  },
+);
+
+test.each(["operationId", "usageScopeId"] as const)(
+  "an incomplete resume binding preserves its %s",
+  async (field) => {
+    const directory = await temporaryDirectory();
+    const options = { directory, ...journalOptions };
+    const first = new OperationTelemetry({
+      ...options,
+      context: { operationId: "" },
+    });
+    await first.start();
+    await first.bindOperation("scan");
+    await first.finish("failed");
+    const store = join(directory, "telemetry");
+    const binding = (await readdir(store)).find((name) =>
+      name.endsWith(".binding.json"),
+    )!;
+    const value = field === "operationId" ? first.operationId : first.attemptId;
+    await writeFile(join(store, binding), JSON.stringify({ [field]: value }));
+    const resumed = new OperationTelemetry({
+      ...options,
+      resumeScanId: "scan",
+    });
+    await resumed.start();
+    await resumed.bindOperation("scan");
+    await resumed.finish("completed");
+    const { events, parseFailures } = await readOperationTelemetry(directory);
+    expect(parseFailures).toBe(0);
+    expect(summarizeOperationTelemetry(events)).toMatchObject({
+      operations: 1,
+      successfulOperations: 1,
+    });
+    expect(events.find((event) => event.resumed)).toMatchObject({
+      [field]: value,
+      collection: { writeFailures: 1 },
     });
   },
 );
@@ -781,6 +788,35 @@ async function checkAttemptSummary(deferred: boolean) {
       ]),
     ).toMatchObject({
       observedTokens: 0,
+      totalTokens: null,
+      observedCostUsd: 3,
+      totalEstimatedCostUsd: null,
+    });
+  }
+  const unlinked = { ...unpriced, resumed: true, measurement: measurement(5) };
+  const later = { ...unlinked, attemptId: "later", eventId: "later" };
+  const linkedIds = [
+    terminal,
+    unlinked,
+    { ...later, operationId: "replacement" },
+    ...["replacement", "third"].map((id) => ({
+      ...unlinked,
+      attemptId: id,
+      eventId: id,
+      operationId: id,
+      usageScopeId: "other",
+    })),
+  ];
+  for (const events of [linkedIds, [...linkedIds].reverse()]) {
+    expect(summarizeOperationTelemetry(events)).toMatchObject({
+      operations: 1,
+      successfulOperations: 1,
+    });
+  }
+  for (const resumes of [[later, unlinked], [later]]) {
+    expect(summarizeOperationTelemetry([terminal, ...resumes])).toMatchObject({
+      pricedAttempts: resumes.length + 1,
+      observedTokens: 3,
       totalTokens: null,
       observedCostUsd: 3,
       totalEstimatedCostUsd: null,

@@ -11,15 +11,7 @@ import {
 import { join } from "node:path";
 import { z } from "zod";
 import type { ScanUsageMeasurement } from "./cost.js";
-import {
-  AuthenticationRequiredError,
-  ConfigurationError,
-  InvalidTargetError,
-  OutputDirectoryError,
-  isCostLimitExceeded,
-} from "./errors.js";
 import { writeAtomicJson } from "./publication-state.js";
-import type { ScanFailureStatus } from "./scan-executor.js";
 import {
   canonicalConfigPath,
   expandHomeForLookup,
@@ -44,18 +36,6 @@ export type OperationFailureCategory =
   | "budget"
   | "execution"
   | "canceled";
-
-function failureCategory(error: unknown): OperationFailureCategory {
-  if (isCostLimitExceeded(error)) return "budget";
-  if (error instanceof AuthenticationRequiredError) return "authentication";
-  if (error instanceof ConfigurationError) return "configuration";
-  if (
-    error instanceof InvalidTargetError ||
-    error instanceof OutputDirectoryError
-  )
-    return "input";
-  return "execution";
-}
 
 /** Content-free operational receipts. IDs are for joins, never metric labels. */
 export interface OperationTelemetryEvent {
@@ -128,7 +108,6 @@ export class OperationTelemetry {
   operationId: string;
   measurement: Readonly<ScanUsageMeasurement> | undefined;
   reusedResult = false;
-  scanFailureStatus?: ScanFailureStatus;
   readonly #started = performance.now();
   readonly #startedAt = new Date().toISOString();
   readonly #options: OperationTelemetryOptions;
@@ -235,14 +214,19 @@ export class OperationTelemetry {
     let data = await readFile(path, "utf8").catch(nullIfMissingFile);
     if (data === null && review) data = await this.#claimReview(path);
     if (data === null) return;
+    // Native resume can still use either half of an incomplete binding.
+    if (this.#options.resumeScanId !== undefined) {
+      const { operationId, usageScopeId } = JSON.parse(data);
+      if (typeof operationId === "string") this.operationId = operationId;
+      if (isNonEmptyString(usageScopeId)) this.#usageScopeId = usageScopeId;
+      if (typeof operationId !== "string" || !isNonEmptyString(usageScopeId))
+        throw new Error("Invalid scan telemetry binding.");
+      return;
+    }
     const schema = review ? reviewBinding : scanBinding;
-    const saved: { operationId: string; usageScopeId?: string } | undefined =
-      schema.safeParse(JSON.parse(data)).data;
+    const saved = schema.safeParse(JSON.parse(data)).data;
     if (!saved) throw new Error("Invalid operation telemetry binding.");
     this.operationId = saved.operationId;
-    // Only native resume continues prior usage.
-    if (this.#options.resumeScanId !== undefined && saved.usageScopeId)
-      this.#usageScopeId = saved.usageScopeId;
   }
 
   // Publish the complete review ID once, even when two clients arrive together.
@@ -282,20 +266,11 @@ export class OperationTelemetry {
     }
   }
 
-  describe(
-    runtime: Pick<OperationTelemetryEvent, "pluginVersion" | "providerFamily">,
-  ): void {
-    this.#runtime = runtime;
-  }
-
-  fail(status: ScanFailureStatus, error?: unknown): Promise<void> {
-    return this.finish(
-      status === "acceptance_unknown" ? "unresolved" : status,
-      {
-        failureCategory:
-          status === "canceled" ? "canceled" : failureCategory(error),
-      },
-    );
+  describe(metadata: Readonly<Record<string, string>>): void {
+    this.#runtime = {
+      pluginVersion: metadata["codex_security_plugin_version"],
+      providerFamily: metadata["codex_security_provider"],
+    };
   }
 
   async finish(
@@ -404,7 +379,8 @@ function validReceipt(event: OperationTelemetryEvent): boolean {
     event?.schemaVersion !== 1 ||
     !isNonEmptyString(event.eventId) ||
     !isNonEmptyString(event.attemptId) ||
-    !isNonEmptyString(event.operationId) ||
+    typeof event.operationId !== "string" ||
+    (event.resumed !== undefined && typeof event.resumed !== "boolean") ||
     !isNonEmptyString(event.usageScopeId)
   )
     return false;
@@ -428,13 +404,16 @@ function validReceipt(event: OperationTelemetryEvent): boolean {
     ) &&
     (event.reusedResult === undefined ||
       typeof event.reusedResult === "boolean") &&
-    (event.durationMs === undefined ||
-      (Number.isFinite(event.durationMs) && event.durationMs >= 0)) &&
+    (event.durationMs === undefined || validAmount(event.durationMs)) &&
     (event.measurement === undefined ||
       ["complete", "partial", "unavailable"].includes(
         event.measurement?.coverage,
       ))
   );
+}
+
+function validAmount(value: number): boolean {
+  return Number.isFinite(value) && value >= 0;
 }
 
 /** Read durable receipts, retaining explicit evidence of truncated/corrupt records. */
@@ -476,7 +455,6 @@ export function summarizeOperationTelemetry(
   const attempts = new Map<string, OperationTelemetryEvent>();
   let duplicates = 0;
   for (const event of events) {
-    // Hosts may combine observer deliveries and journal replay in either order.
     if (!validReceipt(event)) continue;
     if (seen.has(event.eventId)) {
       duplicates++;
@@ -490,6 +468,27 @@ export function summarizeOperationTelemetry(
     )
       attempts.set(event.attemptId, event);
   }
+  // A damaged binding can assign multiple operation IDs to the same scope.
+  // Join them before counting, including retries under any of those IDs.
+  const aliases = new Map<string, string>();
+  function root(id: string): string {
+    let current = id;
+    while (aliases.has(current)) current = aliases.get(current)!;
+    if (id !== current) aliases.set(id, current);
+    return current;
+  }
+  const origins = new Map<string, OperationTelemetryEvent>();
+  for (const event of attempts.values()) {
+    if (event.reusedResult === true) continue;
+    const origin = origins.get(event.usageScopeId);
+    if (origin) {
+      const from = root(event.operationId);
+      const to = root(origin.operationId);
+      if (from !== to) aliases.set(from, to);
+    }
+    if (!origin || event.resumed !== true)
+      origins.set(event.usageScopeId, event);
+  }
   const operations = new Map<string, boolean>();
   const outcomes = { completed: 0, failed: 0, canceled: 0, unresolved: 0 };
   const usageCoverage = { complete: 0, partial: 0, unavailable: 0 };
@@ -501,18 +500,24 @@ export function summarizeOperationTelemetry(
   const tokensByScope = new Map<string, number>();
   const costsByScope = new Map<string, number>();
   for (const event of attempts.values()) {
-    operations.set(
-      event.operationId,
-      operations.get(event.operationId) === true ||
-        event.outcome === "completed",
-    );
     outcomes[event.outcome ?? "unresolved"]++;
     if (event.durationMs !== undefined) durationMs.push(event.durationMs);
     if (event.reusedResult === true) {
       reusedAttempts++;
       continue;
     }
+    const origin = origins.get(event.usageScopeId)!;
+    const operationId = root(event.operationId);
+    operations.set(
+      operationId,
+      operations.get(operationId) === true || event.outcome === "completed",
+    );
     usageCoverage[event.measurement?.coverage ?? "unavailable"]++;
+    const estimate = event.measurement?.cost?.estimatedUsd;
+    const priced = estimate !== undefined && validAmount(estimate);
+    if (priced) pricedAttempts++;
+    // Without the initial attempt, resumed usage may overlap another scope.
+    if (origin.resumed === true) continue;
     const usage = event.measurement?.usage;
     if (
       usage &&
@@ -528,13 +533,11 @@ export function summarizeOperationTelemetry(
       );
       measuredAttempts++;
     }
-    const estimate = event.measurement?.cost?.estimatedUsd;
-    if (estimate !== undefined && Number.isFinite(estimate) && estimate >= 0) {
+    if (priced) {
       costsByScope.set(
         event.usageScopeId,
         Math.max(costsByScope.get(event.usageScopeId) ?? 0, estimate),
       );
-      pricedAttempts++;
     }
   }
   let tokenSum = 0;
@@ -557,7 +560,11 @@ export function summarizeOperationTelemetry(
     totalTokens: complete ? observedTokens : null,
     observedCostUsd,
     totalEstimatedCostUsd:
-      complete && pricedAttempts === newAttempts ? observedCostUsd : null,
+      complete &&
+      pricedAttempts === newAttempts &&
+      costsByScope.size === origins.size
+        ? observedCostUsd
+        : null,
     pricedAttempts,
     reusedAttempts,
     duplicates,

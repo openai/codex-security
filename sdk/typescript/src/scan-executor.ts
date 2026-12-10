@@ -3,7 +3,7 @@ import type { severityRubricSnapshotSchema } from "./classify-severity-records.j
 import {
   CodexConnectionError,
   CodexSecurityError,
-  isCostLimitExceeded,
+  ScanCostLimitExceededError,
   ScanInterruptedError,
 } from "./errors.js";
 import type { ScanActivity } from "./scan-activity.js";
@@ -127,7 +127,7 @@ export class ScanExecutionError extends CodexSecurityError {
 export function explicitlyCanceled(signal?: AbortSignal): boolean {
   return (
     signal?.aborted === true &&
-    !isCostLimitExceeded(signal.reason) &&
+    !(signal.reason instanceof ScanCostLimitExceededError) &&
     !(
       signal.reason instanceof DOMException &&
       signal.reason.name === "TimeoutError"
@@ -135,23 +135,17 @@ export function explicitlyCanceled(signal?: AbortSignal): boolean {
   );
 }
 
-export type ScanFailureStatus = Exclude<
-  ScanExecutionResult["status"],
-  "completed"
->;
-
 /** Classify the scan separately from the executor's retained outcome. */
 export function hostedScanFailureStatus(
   error: unknown,
   signal?: AbortSignal,
   execution?: ScanExecutionResult,
-): ScanFailureStatus {
+): "failed" | "canceled" | "acceptance_unknown" {
   const status = (
     error instanceof ScanExecutionError ? error.result : execution
   )?.status;
   if (status === "acceptance_unknown") return status;
-  // The cost tracker interrupts execution independently of the caller.
-  if (isCostLimitExceeded(error)) return "failed";
+  if (error instanceof ScanCostLimitExceededError) return "failed";
   if (signal?.aborted)
     return explicitlyCanceled(signal) ? "canceled" : "failed";
   return status === "canceled" ||

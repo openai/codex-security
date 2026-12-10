@@ -72,6 +72,7 @@ import {
 } from "./scan-settings.js";
 import { workflowDigest } from "./finding-workflow.js";
 import type { ScanResult } from "./result.js";
+import { explicitlyCanceled } from "./scan-executor.js";
 import {
   resolveTrustedExecutable,
   withProtectedExecutableRoots,
@@ -620,8 +621,8 @@ async function runCampaign(
         let checkout: string | undefined;
         let protectedRoot = join(output, "checkouts", task.id);
         let attemptedResume = false;
-        let outcome: MultiscanReceipt["outcome"];
         let failure: string | undefined;
+        let failureOutcome: "failed" | "canceled" | undefined;
         let cleanupFailure: string | undefined;
         const runWarnings: string[] = [];
         let attemptPolicyFailed: boolean | undefined;
@@ -639,9 +640,8 @@ async function runCampaign(
           },
           onTelemetry: (event) => {
             operationId = event.operationId;
-            // SDK cleanup can outlast the caller's cancellation signal.
             if (event.outcome === "failed" || event.outcome === "canceled")
-              outcome = event.outcome;
+              failureOutcome = event.outcome;
           },
         };
         const onWarning = (warning: string) => {
@@ -829,7 +829,6 @@ async function runCampaign(
           );
           if (result.manifest.scan.status !== "completed")
             throw new Error(`Multiscan scan ${result.manifest.scan.status}.`);
-          outcome = "completed";
           scanId = result.manifest.scan.id;
           // The SDK validated these paths against the checkout, which is
           // removed after completion and cannot resolve aliases on replay.
@@ -840,7 +839,9 @@ async function runCampaign(
           // Recovery retains its resumable attempt and checkout; SDK telemetry records cancellation.
           if (options.signal?.aborted && options.recoverScan !== undefined)
             options.signal.throwIfAborted();
-          outcome ??= options.signal?.aborted ? "canceled" : "failed";
+          failureOutcome ??= explicitlyCanceled(options.signal)
+            ? "canceled"
+            : "failed";
           if (error instanceof ScanCostLimitExceededError) {
             // The last measurement may cover every session but price less usage
             // than the estimate that stopped the scan.
@@ -862,19 +863,15 @@ async function runCampaign(
         );
         let reportedError =
           reportedErrors.length === 0 ? undefined : reportedErrors.join("; ");
-        const status = outcome === "canceled" ? "failed" : outcome;
+        const status = failure !== undefined ? "failed" : "completed";
         if (threatModelPath === undefined)
           threatModelPath = await readThreatModelPath(scanDir, {
             pythonPath: options.config.pythonPath,
             protectedRoot,
             signal: options.signal?.aborted ? undefined : options.signal,
-          }).catch((error: unknown) => {
-            // Save the settled attempt before propagating campaign cancellation.
-            if (!options.signal?.aborted) throw error;
-            return null;
           });
         const recoveryCheckout =
-          options.recoverScan !== undefined && status === "completed"
+          options.recoverScan !== undefined && failure === undefined
             ? checkout
             : undefined;
         const receipt: MultiscanReceipt = {
@@ -889,11 +886,11 @@ async function runCampaign(
           ...(measurement === null ? {} : { measurement }),
           ...(savedUsage === undefined ? {} : { usage: savedUsage }),
           deferredCount,
-          outcome,
+          outcome: failureOutcome ?? status,
           ...(reportedError === undefined ? {} : { error: reportedError }),
           ...(recoveryCheckout !== undefined
             ? { cleanupPending: "recovery-checkout" }
-            : status === "completed" && cleanupFailure !== undefined
+            : failure === undefined && cleanupFailure !== undefined
               ? { cleanupPending: "checkout" }
               : {}),
           ...(knowledgeBaseFailure ? { knowledgeBaseFailure: true } : {}),
@@ -930,7 +927,7 @@ async function runCampaign(
           ...(deferredCount ? { deferredCount } : {}),
           ...(reportedError === undefined ? {} : { error: reportedError }),
         });
-        if (status === "completed") {
+        if (failure === undefined) {
           policyFailed ||= attemptPolicyFailed === true;
           if (runWarnings.length > 0) {
             warnings.push({ repository: task.id, warnings: runWarnings });
@@ -942,12 +939,12 @@ async function runCampaign(
           exhaustedBudget ||
           attemptedResume ||
           requiresRecovery ||
-          checkoutOccupied ||
-          retry === options.maxAttempts - 1
+          checkoutOccupied
         ) {
           failed += 1;
           break;
         }
+        if (retry === options.maxAttempts - 1) failed += 1;
       }
     }
   };
