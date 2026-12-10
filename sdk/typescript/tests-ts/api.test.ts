@@ -6985,7 +6985,7 @@ if __name__ == "__main__":
     },
   );
 
-  test("warns and keeps the completed scan when restoration setup fails before the follow-up", async () => {
+  test("warns and keeps the completed scan when the rollback writer cannot start before the follow-up", async () => {
     const { root, repository, codexHome, scanDir } = await scanDirectories();
     const turn = mock(async () => {
       await copyCompletedScan(root);
@@ -6994,7 +6994,8 @@ if __name__ == "__main__":
     const warnings: string[] = [];
     await using client = TestClient.withDependencies({
       ...scanRuntimeDependencies(codexHome, scanDir),
-      prepareScanArtifactRestorer: rejecting("restoration setup failed"),
+      resolvePluginPython: async () => join(root, "unavailable-python"),
+      prepareScanArtifactRestorer: runtime.prepareScanArtifactRestorer,
       createCodex: codexFactory(turn, "thread-1"),
     });
     const result = await client.run(repository, {
@@ -7004,7 +7005,9 @@ if __name__ == "__main__":
     expect(result.scanDir).toBe(scanDir);
     expect(turn).toHaveBeenCalledTimes(1);
     expect(warnings).toEqual([
-      expect.stringContaining("restoration setup failed"),
+      expect.stringContaining(
+        "Could not securely prepare completed scan artifact restoration",
+      ),
     ]);
   });
 

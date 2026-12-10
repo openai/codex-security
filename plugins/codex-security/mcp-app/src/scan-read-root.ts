@@ -9,7 +9,7 @@ import {
   realpathSync,
   type BigIntStats,
 } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { fsPath } from "./helpers/helper-files.js";
 
 const linux = process.platform === "linux";
@@ -156,4 +156,21 @@ export function openScanReadRoot(path: string, readable = false) {
       closed = true;
     },
   };
+}
+
+export function scanRestorationIdentity(path: string) {
+  if (
+    (!linux && process.platform !== "darwin") ||
+    !path.isWellFormed() ||
+    resolve(path) !== path
+  )
+    return null;
+  const root = openScanReadRoot(path, true);
+  try {
+    const { dev, ino } = root.verify();
+    // Node's bigint stats can represent unsigned inode numbers as negative.
+    return [path, ...[dev, ino].map((id) => String(BigInt.asUintN(64, id)))];
+  } finally {
+    root.close();
+  }
 }

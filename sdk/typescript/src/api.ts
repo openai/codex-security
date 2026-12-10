@@ -28,6 +28,7 @@ import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { isDeepStrictEqual } from "node:util";
 import { pathToFileURL } from "node:url";
+import { contractHelper } from "./bundled-plugin.js";
 import {
   basename,
   dirname,
@@ -4200,6 +4201,7 @@ export class CodexSecurity {
           const writer = await prepareArtifactRestorer(
             workbenchOptions,
             scanDir,
+            "publish",
           );
           result.ownerSuggestionsPath = await writeScanOwnerSuggestions(
             repo,
@@ -6333,11 +6335,7 @@ export async function runScanEvents(
         ),
       ),
     );
-    const helper = (
-      await import(
-        pathToFileURL(join(await bundledPluginRoot(), "mcp/helpers.mjs")).href
-      )
-    ).default;
+    const helper = await contractHelper();
     const draft = helper.parseCanonicalScanDraft({
       scanId: options.scanId ?? manifest.scan.id,
       manifest,
