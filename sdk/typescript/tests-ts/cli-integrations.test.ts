@@ -10,6 +10,7 @@ import {
 } from "node:fs/promises";
 import { basename, join, resolve, sep } from "node:path";
 import { homedir } from "node:os";
+import { startMcpClient } from "../../../plugins/codex-security/mcp-app/tests/support/mcp-client.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { runCommand } from "./support/shell.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
@@ -19,12 +20,15 @@ const cliTestTimeoutMs = Number(
 );
 setDefaultTimeout(cliTestTimeoutMs);
 
+const cli = join(import.meta.dir, "../src/cli.ts");
+const defaultLauncher = { command: process.execPath, args: [cli, "--mcp"] };
+
 function runFrom(cwd: string, env: NodeJS.ProcessEnv, ...args: string[]) {
-  return runCommand(
-    process.execPath,
-    [join(import.meta.dir, "../src/cli.ts"), ...args],
-    { env, cwd, timeout: cliTestTimeoutMs },
-  );
+  return runCommand(process.execPath, [cli, ...args], {
+    env,
+    cwd,
+    timeout: cliTestTimeoutMs,
+  });
 }
 
 async function isolatedCli(root: string, environment: NodeJS.ProcessEnv = {}) {
@@ -213,15 +217,12 @@ describe("integration command dispatch", () => {
     expect(local.status).toBe(0);
     expect(JSON.parse(local.stdout)).toMatchObject({
       agents: ["Cursor"],
-      command: "npx --yes @openai/codex-security --mcp",
+      command: expect.stringMatching(/ --mcp$/u),
     });
     const projectConfig = JSON.parse(
       await readFile(join(project, ".cursor", "mcp.json"), "utf8"),
     );
-    expect(projectConfig.mcpServers["codex-security"]).toMatchObject({
-      command: "npx",
-      args: ["--yes", "@openai/codex-security", "--mcp"],
-    });
+    expect(projectConfig.mcpServers["codex-security"]).toEqual(defaultLauncher);
     expect(await readdir(home)).toEqual([]);
     const global = await run(
       "mcp",
@@ -245,6 +246,38 @@ describe("integration command dispatch", () => {
       command: "my-tool",
       args: ["--mcp"],
     });
+  });
+
+  test("refreshes a user registration and starts the same CLI in another directory", async () => {
+    await using temp = await scopedTemporaryDirectory("cli-mcp-refresh-");
+    const { env, run } = await isolatedCli(temp.path, {
+      PATH: join(temp.path, "no-executables"),
+    });
+    await mkdir(env.CODEX_HOME);
+    const file = join(env.CODEX_HOME, "config.toml");
+    await writeFile(
+      file,
+      `[mcp_servers.codex-security]
+command = "npx"
+args = ["--yes", "@openai/codex-security", "--mcp"]
+`,
+    );
+    const result = await run("mcp", "add", "--agent=codex", "--json");
+    expect(result.status, result.stderr).toBe(0);
+    const config = Bun.TOML.parse(await readFile(file, "utf8")) as {
+      mcp_servers: { "codex-security": typeof defaultLauncher };
+    };
+    const launcher = config.mcp_servers["codex-security"];
+    expect(launcher).toEqual(defaultLauncher);
+    const client = await startMcpClient(
+      { ...launcher, cwd: temp.path, env: env as Record<string, string> },
+      "cli-registration-test",
+    );
+    try {
+      expect(client.getServerVersion()?.name).toBe("codex-security");
+    } finally {
+      await client.close();
+    }
   });
 
   test("empty scopes require explicit targets and --all registers compatible project clients", async () => {

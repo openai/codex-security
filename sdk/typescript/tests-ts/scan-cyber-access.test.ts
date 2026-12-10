@@ -253,6 +253,7 @@ function workspacePolicyEndpoints(
   const inference = "/project/v1/responses";
   const requests: { path: string; headers: Headers }[] = [];
   const programs: unknown[] = [];
+  const tools = new Set<string>();
   const policy = {
     id: "managed",
     name: "Disabled Daybreak",
@@ -275,7 +276,9 @@ function workspacePolicyEndpoints(
       }
       if (path !== inference) return new Response(null, { status: 404 });
       if (request.method !== "POST") return new Response(null, { status: 426 });
-      programs.push((await request.json()).access_programs?.cyber);
+      const body = await request.json();
+      programs.push(body.access_programs?.cyber);
+      for (const { name } of body.tools ?? []) tools.add(name);
       return Response.json(
         { error: { message: "synthetic inference" } },
         { status: 400 },
@@ -293,6 +296,7 @@ function workspacePolicyEndpoints(
     projectRoutes,
     requests,
     programs,
+    tools,
     bundle,
     projectBundle,
     login,
@@ -356,6 +360,7 @@ test.each(["cli_daybreak", "api_key_cyber_access_programs"])(
     );
     expect(requests.map(({ path }) => path)).toContain(bundle);
     expect(programs).toEqual(disabled ? [] : ["standard"]);
+    expect(endpoints.tools).not.toContain("view_image");
     expect(await Bun.file(join(managed, "auth.json")).text()).toBe(saved);
     endpoints.checkAuthorization();
   },
@@ -404,6 +409,7 @@ test("component planning keeps an ambient catalog login separate from the scan w
   ).rejects.toThrow("synthetic inference");
   expect(requests.map(({ path }) => path)).not.toContain(bundle);
   expect(programs).toEqual(["daybreak_blue"]);
+  expect(endpoints.tools).not.toContain("view_image");
   endpoints.checkAuthorization();
   expect(await Bun.file(homeFile("auth.json")).text()).toBe(saved);
 });
