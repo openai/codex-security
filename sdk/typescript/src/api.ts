@@ -226,6 +226,7 @@ import {
   type KnowledgeBaseSnapshot,
 } from "./knowledge-base.js";
 import { scanInputIdentity, saveScanKnowledge } from "./scan-inputs.js";
+import { readScanLeads, type LeadCatalogSummary } from "./scan-leads.js";
 import {
   FindingWorkflow,
   scanArtifactDigest,
@@ -487,6 +488,7 @@ export interface ScanOptions extends ScanSettings {
     scanId: string;
     scanDir: string;
     startedAt?: string;
+    leadsSha256?: string;
     cyberAccessProgram?: ScanSettings["cyberAccessProgram"];
   }) => void;
   onAuthentication?: (authentication: ScanAuthentication) => void;
@@ -761,6 +763,8 @@ export interface ScanPreflight extends DeepScanOptions, ScanModelConfiguration {
   excludePaths?: string[];
   mode: ScanMode;
   knowledgeBasePaths?: string[];
+  leadsFile?: string;
+  leadCatalog?: LeadCatalogSummary;
   outputDir: string | null;
   stateDirectory?: string;
   archiveDir?: string;
@@ -778,6 +782,7 @@ interface LocalScanInputs extends Omit<
   protectedRoots: readonly string[];
   stateDirectory: string;
   deepScanConfiguration?: ResolvedDeepScanConfig;
+  leads?: Awaited<ReturnType<typeof readScanLeads>>;
   prompts: ScanPromptSettings;
   retryRecipe?: JsonObject;
 }
@@ -966,6 +971,7 @@ export class CodexSecurity {
         options: {
           ...options,
           ...local.prompts,
+          ...(local.leads && { leadsSha256: local.leads.summary.sha256 }),
           target: options.target ?? "repository",
           mode: options.mode ?? DEFAULT_SCAN_MODE,
           workflowId: undefined,
@@ -1861,6 +1867,10 @@ export class CodexSecurity {
         ? { excludePaths: inputs.excludePaths }
         : {}),
       mode: inputs.mode,
+      ...(inputs.leads && {
+        leadsFile: inputs.leads.path,
+        leadCatalog: inputs.leads.summary,
+      }),
       ...inputs.deepScanConfiguration?.settings,
       ...(inputs.deepScanConfiguration === undefined
         ? {}
@@ -2307,6 +2317,7 @@ export class CodexSecurity {
     let targetPathsFile: string | null = null;
     let stagedPluginRoot: string | undefined;
     let stagedPluginDirectory: string | undefined;
+    let leadsDirectory: string | undefined;
     let knowledgeBase: PreparedKnowledgeBase | null = null;
     let costTracker: ScanCostTracker | null = null;
     let scanProgressTracker: ScanProgressTracker | null = null;
@@ -2412,6 +2423,7 @@ export class CodexSecurity {
       if (
         requestedOutput === null ||
         this.#runtime === null ||
+        inputs.leads ||
         options.knowledgeBasePaths?.length
       ) {
         temporaryRoot = await checkedTemporaryRoot(inputs.protectedRoots);
@@ -2515,7 +2527,7 @@ export class CodexSecurity {
       requireModelSafeOutputDir(scanDir);
       if (
         !hosted &&
-        mode === "standard" &&
+        mode !== "deep" &&
         (normalized.kind === "repository" || normalized.kind === "paths")
       ) {
         releaseStandardScan = await acquireScanExecutionLock(
@@ -2649,6 +2661,13 @@ export class CodexSecurity {
           ? await pluginCapabilities(shellPluginRoot)
           : undefined;
       const standard = standardCapabilities?.["standardScanHandoff"] === 1;
+      if (
+        mode === "leads" &&
+        (!standard || standardCapabilities?.["leadScan"] !== 1)
+      )
+        throw new IncompleteScanError(
+          "The installed plugin does not support leads mode.",
+        );
       const discoveryPrompt =
         options.validationPrompt === undefined
           ? undefined
@@ -2662,11 +2681,21 @@ export class CodexSecurity {
           resolveCodexProfile(session.sessionConfig),
           runtime.plugin.installedRoot,
         );
-      const skillPath = join(shellPluginRoot, "skills", skillName, "SKILL.md");
-      if (!(await lstat(skillPath).catch(() => null))?.isFile()) {
-        throw new IncompleteScanError(
-          `Installed plugin is missing scan skill: ${skillName}`,
+      const required = [scanWorkflow(mode, skillName)];
+      if (inputs.leads)
+        required.push("security-scan/references/lead-catalog.md");
+      for (const workflow of required) {
+        const skillPath = join(shellPluginRoot, "skills", workflow);
+        if (!(await lstat(skillPath).catch(() => null))?.isFile())
+          throw new IncompleteScanError(
+            `Installed plugin is missing scan skill: ${mode === "leads" ? workflow : skillName}`,
+          );
+      }
+      if (inputs.leads) {
+        leadsDirectory = await mkdtemp(
+          join(temporaryRoot!, "codex-security-leads-"),
         );
+        await inputs.leads.stage(leadsDirectory, signal);
       }
       checkOpen();
       const readRepositoryRevision =
@@ -2922,6 +2951,10 @@ export class CodexSecurity {
         options.scanPrompt,
         scanKnowledge,
       );
+      if (inputs.leads) {
+        recipe["leadsFile"] = inputs.leads.path;
+        recipe["leadsSha256"] = inputs.leads.summary.sha256;
+      }
       if (options.safetyIdentifier !== undefined)
         recipe["safetyIdentifier"] = options.safetyIdentifier;
       if (options.postScanPrompt !== undefined)
@@ -3116,6 +3149,14 @@ export class CodexSecurity {
           expectation.pluginVersion = registration["sealedProducerVersion"];
         }
         const savedInputs = savedRecipe["scanInputs"];
+        if (
+          (mode === "leads") !== (savedRecipe["mode"] === "leads") ||
+          savedRecipe["leadsSha256"] !== recipe["leadsSha256"]
+        ) {
+          throw new CodexSecurityError(
+            "Restore the original discovery mode and lead catalog to resume this scan, or start a new scan.",
+          );
+        }
         severityRubric = severityRubricSchema
           .optional()
           .parse(savedRecipe["severityRubric"]);
@@ -3377,6 +3418,7 @@ export class CodexSecurity {
       )({
         scanId,
         scanDir,
+        ...(inputs.leads && { leadsSha256: inputs.leads.summary.sha256 }),
         ...(cyberAccessProgram === undefined ? {} : { cyberAccessProgram }),
         ...(typeof registration["startedAt"] === "string"
           ? { startedAt: registration["startedAt"] }
@@ -3607,7 +3649,7 @@ export class CodexSecurity {
       }
       if (
         process.platform === "win32" &&
-        mode === "standard" &&
+        mode !== "deep" &&
         this.#dependencies.hostedScan === undefined
       ) {
         prompt += [
@@ -3627,7 +3669,7 @@ export class CodexSecurity {
         prompt +=
           mode === "deep"
             ? "\nResume the existing Deep Scan through its coordinator. Preserve completed workers and saved artifacts; do not recreate the scan directory or restart completed analysis. If the coordinator already finished, continue with completion of this same scan."
-            : "\nContinue this Standard scan from the saved scan-manifest.json, findings.json, and review checkpoints in its output directory. Keep existing evidence, validation decisions, finding IDs, and surface IDs. Finish outstanding work and finalize the same scan.";
+            : `\nContinue this ${mode === "leads" ? "Leads" : "Standard"} scan from the saved scan-manifest.json, findings.json, and review checkpoints in its output directory. Keep existing evidence, validation decisions, finding IDs, and surface IDs. Finish outstanding work and finalize the same scan.`;
       }
       const feedbackFile = "artifacts/01_context/false_positive_feedback.json";
       const hasFeedback =
@@ -3673,6 +3715,7 @@ export class CodexSecurity {
         CODEX_SECURITY_STATE_DIR: stateDirectory,
         CODEX_SECURITY_SURFACE: this.#surface,
         CODEX_SECURITY_SCAN_ID: scanId,
+        CODEX_SECURITY_LEAD_INDEX: leadsDirectory,
         ...Object.fromEntries(
           targetBindings.map(([, name, value]) => [name, value]),
         ),
@@ -3800,7 +3843,7 @@ export class CodexSecurity {
           return followUp.runStreamed(postScanPrompt, turnOptions);
         };
       }
-      if (mode === "standard" && options.maxTimeMinutes !== undefined) {
+      if (mode !== "deep" && options.maxTimeMinutes !== undefined) {
         const timePolicy = await readScanTimeBudgetPolicy(
           runtime.plugin.pluginRoot,
         );
@@ -3859,7 +3902,7 @@ export class CodexSecurity {
             !hosted &&
             !signal.aborted
           ) {
-            if (refused && mode === "standard") runPostScan = null;
+            if (refused && mode !== "deep") runPostScan = null;
             nativeTurnFailure = message;
             if (this.#operationTelemetry !== null)
               this.#operationTelemetry.nativeTurnFailed = true;
@@ -4538,6 +4581,9 @@ export class CodexSecurity {
       try {
         for (const cleanup of await Promise.allSettled([
           knowledgeBase?.cleanup(),
+          leadsDirectory === undefined
+            ? undefined
+            : cleanupSdkDirectory(leadsDirectory),
           removeTargetPathsFile(targetPathsFile),
           stagedPluginDirectory === undefined
             ? undefined
@@ -5116,9 +5162,11 @@ export class CodexSecurity {
       process.platform === "win32" && command === "scan"
         ? runtimePaths["CODEX_SECURITY_REPOSITORY"]
         : undefined;
+    const leadsReadRoot = runtimePaths["CODEX_SECURITY_LEAD_INDEX"];
     // This snapshot outlives a Deep Scan when the client reuses its runtime.
     if (
       runtime.deepScanConfigPath !== undefined ||
+      leadsReadRoot !== undefined ||
       pluginReadRoot !== undefined ||
       sourceReadRoot !== undefined
     ) {
@@ -5128,6 +5176,9 @@ export class CodexSecurity {
           ":workspace_roots": "write",
           ...(sourceReadRoot !== undefined
             ? { [sourceReadRoot]: { ".": "read" } }
+            : {}),
+          ...(leadsReadRoot !== undefined
+            ? { [leadsReadRoot]: { ".": "read" } }
             : {}),
           ...(pluginReadRoot === undefined
             ? {}
@@ -5880,7 +5931,7 @@ export class CodexSecurity {
   ): Promise<LocalScanInputs> {
     if (
       options.resumeScanId !== undefined &&
-      ((options.mode !== "deep" && options.mode !== "standard") ||
+      (options.mode === undefined ||
         !options.outputDir ||
         options.archiveExisting ||
         options.parentScanId !== undefined ||
@@ -5888,12 +5939,12 @@ export class CodexSecurity {
         options.mock)
     ) {
       throw new CodexSecurityError(
-        "Resume requires the original Standard or Deep Scan output directory without archive, rerun, or workflow options.",
+        "Resume requires the original Standard, Leads, or Deep Scan output directory without archive, rerun, or workflow options.",
       );
     }
     if (
       options.mock &&
-      (options.mode === "deep" ||
+      ((options.mode ?? DEFAULT_SCAN_MODE) !== "standard" ||
         options.validationPrompt !== undefined ||
         options.postScanPrompt !== undefined ||
         options.validationPromptFile !== undefined ||
@@ -5943,6 +5994,16 @@ export class CodexSecurity {
     throwIfAborted(signal);
     const mode = options.mode ?? DEFAULT_SCAN_MODE;
     validateMode(normalized, mode);
+    if (mode === "leads" && this.#dependencies.hostedScan)
+      throw new ConfigurationError("Hosted scans do not support Leads mode.");
+    if (options.leadsFile !== undefined && mode !== "leads")
+      throw new ConfigurationError(
+        "leadsFile / --leads-file requires leads mode.",
+      );
+    const leads =
+      options.leadsFile === undefined
+        ? undefined
+        : await readScanLeads(options.leadsFile, repo);
     const prompts = await resolveScanPrompts(options, repo);
     if (prompts.validationPrompt !== undefined) {
       if (
@@ -5953,9 +6014,9 @@ export class CodexSecurity {
           "The validation prompt must not be empty.",
         );
       }
-      if (mode === "deep")
+      if (mode !== "standard")
         throw new CodexSecurityError(
-          "Custom validation is not supported for Deep scans.",
+          `Custom validation is not supported for ${mode === "deep" ? "Deep" : "Leads"} scans.`,
         );
     }
     await validateCommittedDiffCheckout(repo, normalized, signal);
@@ -5988,6 +6049,7 @@ export class CodexSecurity {
       protectedRoot,
       protectedRoots,
       stateDirectory,
+      leads,
       prompts,
       ...(mode === "deep"
         ? {
@@ -6566,6 +6628,12 @@ function trustedAccessWarning(
   return `Some cybersecurity requests or findings may be refused because ${access} could not be verified. Check ${apiOrganization ? "your organization's access" : "your access"} or apply at ${applicationUrl}.`;
 }
 
+function scanWorkflow(mode: ScanMode, skillName: string): string {
+  return mode === "leads"
+    ? "security-scan/references/leads.md"
+    : `${skillName}/SKILL.md`;
+}
+
 function scanPrompt(
   targetDescription: string,
   mode: ScanMode,
@@ -6611,7 +6679,7 @@ function scanPrompt(
     : [];
   const skillPath = shellEnvironmentReference(
     "CODEX_SECURITY_PLUGIN_ROOT",
-    `/skills/${skillName}/SKILL.md`,
+    `/skills/${scanWorkflow(mode, skillName)}`,
   );
   if (standard) {
     const scanDir = shellEnvironmentReference("CODEX_SECURITY_SCAN_DIR");
@@ -6627,7 +6695,9 @@ function scanPrompt(
       discoveryPrompt ??
         `Follow ${skillPath}. Resolve Markdown links and bare reference filenames from the file that names them. Resolve plugin resources such as schemas/ and examples/ from ${shellEnvironmentReference("CODEX_SECURITY_PLUGIN_ROOT")}.`,
       `The SDK has already registered this scan. Use ${JSON.stringify(scanId)} and ${scanDir}. Do not call scan-start or completion tools. Return the unsealed result to the SDK.`,
-      "This Standard scan authorizes its independent baseline auditor and focused investigators. Review the source yourself if workers are unavailable.",
+      mode === "leads"
+        ? "This is a Leads scan. Follow the selected discovery workflow with the registered Standard artifact handoff. Scout from source before consulting a catalog. The independent and focused reviewers in that workflow are authorized."
+        : "This Standard scan authorizes its independent baseline auditor and focused investigators. Review the source yourself if workers are unavailable.",
       `Resolve inherited SECURITY.md in the scan shell when reviewing each starting scope, or the repository root for a repository-wide scan. Read starting paths from the supplied scope file when present. Use the resolve-security-md helper described in ${shellEnvironmentReference("CODEX_SECURITY_PLUGIN_ROOT", "/references/security-guidance.md")}.`,
       `At the first usable threat model, checkpoint with record_codex_security_scan_draft from [$codex-security](mcp://codex-security). Follow ${shellEnvironmentReference("CODEX_SECURITY_PLUGIN_ROOT", "/skills/security-scan/references/scan-results.md")} for checkpoints and the SDK handoff.`,
       'At discovery start, emit a standalone progress line, for example CODEX_SECURITY_SCAN_PROGRESS {"phase":"discovery","filesCompleted":0,"filesTotal":8}. For a scoped scan, emit it immediately after the inventory helper succeeds and before reviewing files or dispatching workers. Replace 8 with the actual file count from the helper or the host estimate for a repository-wide scan. Emit progress again after meaningful batches and on later phase changes with the actual phase and count of distinct fully reviewed paths. Do not create receipts for progress.',
@@ -7252,6 +7322,13 @@ function observeSettledScan(
       activeScan.options.environment,
       activeScan.id,
     );
+    // The database view reports the underlying Standard artifact mode.
+    if (
+      options.mode === "leads" &&
+      isRecord(lifecycle) &&
+      lifecycle["mode"] === "standard"
+    )
+      lifecycle["mode"] = options.mode;
     notifyScanLifecycle(options, { lifecycle }, true);
   } catch {
     // Preserve the original failure when its persisted outcome cannot be read.

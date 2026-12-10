@@ -3,6 +3,7 @@ import stringWidth from "string-width";
 import { cliShellLabel, quoteCliPath } from "./cli-argument.js";
 import { fitCell, graphemes } from "./terminal-columns.js";
 import { asRecord } from "./record.js";
+import { isScanMode } from "./scan-modes.js";
 import type { JsonObject } from "./config.js";
 import {
   formatCoverageScopeParts,
@@ -278,7 +279,7 @@ export function renderScanHistory(
       ) {
         lines.push(`    ${dim(`Last activity: ${clean(updatedAt)}`)}`);
         if (
-          (scan["mode"] === "deep" || scan["mode"] === "standard") &&
+          isScanMode(scan["mode"]) &&
           scan["recipeAvailable"] === true &&
           scan["handoffStatus"] === "delivered" &&
           scan["continuationThreadId"]
@@ -457,6 +458,13 @@ export function renderScanHistory(
       lines.push(
         `  ${strong("KNOWLEDGE BASE")}  ${knowledgeBase.map((path) => dim(clean(path))).join(", ")}`,
       );
+    }
+    if (typeof recipe?.["leadsFile"] === "string") {
+      lines.push(
+        `  ${strong("LEAD CATALOG")}  ${dim(clean(recipe["leadsFile"]))}`,
+      );
+      if (typeof recipe["leadsSha256"] === "string")
+        lines.push(`    sha256:${clean(recipe["leadsSha256"])}`);
     }
     const inputs = recipe?.["scanInputs"] as JsonObject | undefined;
     if (inputs) {

@@ -30,7 +30,7 @@ import {
 } from "./trusted-executable.js";
 import { windowsUnsafePathComponent } from "./windows-path.js";
 
-import type { ScanMode } from "./scan-modes.js";
+import { isScanMode, type ScanMode } from "./scan-modes.js";
 export type { ScanMode } from "./scan-modes.js";
 
 const execFile = promisify(execFileCallback);
@@ -858,15 +858,15 @@ async function verifyAssumedUnchangedFiles(
 }
 
 export function validateMode(target: NormalizedTarget, mode: ScanMode): void {
-  if (mode !== "standard" && mode !== "deep") {
+  if (!isScanMode(mode)) {
     throw new InvalidTargetError(`Unsupported scan mode: ${String(mode)}`);
   }
   if (
-    mode === "deep" &&
+    mode !== "standard" &&
     (target.kind === "refs" || target.kind === "working_tree")
   ) {
     throw new InvalidTargetError(
-      "Deep mode supports repository and path targets only.",
+      `${mode === "deep" ? "Deep" : "Leads"} mode supports repository and path targets only.`,
     );
   }
 }

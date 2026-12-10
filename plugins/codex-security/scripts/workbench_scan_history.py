@@ -79,6 +79,21 @@ def scan_recipe(scan: sqlite3.Row) -> dict[str, Any]:
     }
 
 
+def lead_recipe(scan: sqlite3.Row) -> dict[str, Any] | None:
+    """Leads uses Standard checkpoints. The launch recipe identifies the discovery mode."""
+    if scan["mode"] != "standard" or scan["recipe_json"] is None:
+        return None
+    recipe = json.loads(scan["recipe_json"])
+    return recipe if recipe.get("mode") == "leads" else None
+
+
+def public_lifecycle(scan: sqlite3.Row, mode: str) -> dict[str, Any]:
+    snapshot = json.loads(scan["lifecycle_json"])
+    if mode == "leads" and snapshot["mode"] == "standard":
+        snapshot["mode"] = mode
+    return snapshot
+
+
 def expected_coverage_mode(scan: sqlite3.Row) -> str:
     """Return the coverage mode implied by the recorded scope, scan mode, and diff target kind."""
     if scan["mode"] == "diff":
@@ -141,7 +156,7 @@ def cli_scan_resume(
 
     scan = scan_with_progress(connection, scan["id"])
     if scan["mode"] not in {"standard", "deep"} or scan["recipe_json"] is None:
-        raise SystemExit("Resume requires a Standard or Deep Scan with a saved CLI launch recipe.")
+        raise SystemExit("Resume requires a Standard, Leads, or Deep Scan with a saved CLI recipe.")
     if scan["status"] != "running" or scan["canceled_at"] is not None:
         raise SystemExit(
             "Resume requires a running scan; completed, failed, and canceled scans cannot resume."
@@ -209,7 +224,7 @@ def cli_scan_resume(
             )
     result = {
         "contract": wb.scan_contract(scan),
-        "lifecycle": json.loads(scan["lifecycle_json"]),
+        "lifecycle": public_lifecycle(scan, recipe["mode"]),
         "recipe": recipe,
         "scanDir": str(scan_dir),
         "scanId": scan["id"],
@@ -406,10 +421,14 @@ def _same_repository(
     )
 
 
-SCAN_SUMMARY_COLUMNS = """
+DISCOVERY_MODE_SQL = """CASE
+    WHEN scans.mode = 'standard' AND json_extract(scans.recipe_json, '$.mode') = 'leads'
+    THEN 'leads' ELSE scans.mode END"""
+SCAN_SUMMARY_COLUMNS = f"""
     scans.id, scans.name, scans.parent_scan_id, scans.continuation_thread_id,
     scans.target_id, scans.target_path, scans.target_revision, scans.target_summary,
-    scans.mode, scans.scope, scans.scan_dir, scans.model, scans.reasoning_effort,
+    {DISCOVERY_MODE_SQL} AS mode,
+    scans.scope, scans.scan_dir, scans.model, scans.reasoning_effort,
     scans.status, scans.phase, scans.handoff_status, scans.canceled_at,
     scans.started_at, scans.updated_at, scans.completed_at, scans.log_completed_at,
     scans.cost_json, scans.completion_warnings_json,
@@ -475,7 +494,7 @@ def activity_timestamp_key(value: str) -> tuple[bool, int | Fraction | None, str
 def scan_summary_metadata(row: sqlite3.Row) -> dict[str, Any]:
     return {
         **stored_scan_cost_fields(row["cost_json"]),
-        "lifecycle": json.loads(row["lifecycle_json"]),
+        "lifecycle": public_lifecycle(row, row["mode"]),
         **(
             {"warnings": json.loads(row["completion_warnings_json"])}
             if row["completion_warnings_json"] != "[]"
@@ -577,7 +596,7 @@ def list_scans(
         clauses.append("scans.target_id = ?")
         values.append(args.target_id)
     if args is not None and args.mode:
-        clauses.append("scans.mode = ?")
+        clauses.append(f"{DISCOVERY_MODE_SQL} = ?")
         values.append(args.mode)
     if args is not None and args.status:
         if args.status == "canceled":
@@ -594,7 +613,7 @@ def list_scans(
                 "OR instr(casefold(COALESCE(scans.name, '')), ?) > 0 "
                 "OR instr(casefold(COALESCE(scans.target_summary, '')), ?) > 0 "
                 "OR instr(casefold(scans.scope), ?) > 0 "
-                "OR instr(casefold(scans.mode), ?) > 0)"
+                f"OR instr(casefold({DISCOVERY_MODE_SQL}), ?) > 0)"
             )
             values.extend([query] * 6)
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""

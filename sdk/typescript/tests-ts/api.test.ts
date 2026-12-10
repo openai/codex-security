@@ -9290,8 +9290,8 @@ if __name__ == "__main__":
         `
         import { appendFileSync } from "node:fs";
         let prompt = ""; for await (const chunk of process.stdin) prompt += chunk;
-        const { CODEX_HOME:home, CODEX_API_KEY:key } = process.env;
-        appendFileSync(${JSON.stringify(marker)}, JSON.stringify({args:process.argv, home, key, prompt}) + "\\n");
+        const { CODEX_HOME:home, CODEX_API_KEY:key, CODEX_SECURITY_LEAD_INDEX: leads } = process.env;
+        appendFileSync(${JSON.stringify(marker)}, JSON.stringify({args:process.argv, home, key, prompt, leads}) + "\\n");
         console.log(JSON.stringify({type:"thread.started",thread_id:${JSON.stringify(thread)}}));
         console.log(JSON.stringify({type:"item.completed",item:{type:"agent_message",text:"scan complete"}}));
         console.log(JSON.stringify({type:"turn.completed",usage:null}));
@@ -9323,7 +9323,10 @@ if __name__ == "__main__":
           },
           prepareRuntime: runtimePreparer(codexHome, () => ({
             configPath: join(codexHome, "preflight.toml"),
-            environment: native.environment,
+            environment: {
+              ...native.environment,
+              CODEX_SECURITY_LEAD_INDEX: join(root, "stale-leads"),
+            },
           })),
           createCodex: async (options) => {
             await copyCompletedScan(root, mode);
@@ -9345,6 +9348,7 @@ if __name__ == "__main__":
       expect(children[1].args).toContain(thread);
       for (const child of children) {
         expect(child).toMatchObject({ home: codexHome, key });
+        expect(child).not.toHaveProperty("leads");
         expect(child.args).toEqual(
           expect.arrayContaining([
             `model="${model}"`,

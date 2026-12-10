@@ -549,7 +549,7 @@ const scanListSchema = {
     .optional(),
   ...collectionPageSchema,
   ...targetCollectionFiltersSchema,
-  mode: z.enum(["diff", "standard", "deep"]).optional(),
+  mode: z.enum(["diff", "standard", "deep", "leads"]).optional(),
   status: z.enum(["running", "complete", "failed", "canceled"]).optional(),
 };
 const repositoryListSchema = {

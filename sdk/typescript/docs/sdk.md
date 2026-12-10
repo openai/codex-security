@@ -4,8 +4,9 @@ Run Codex Security from TypeScript or the command line to find, validate, and fi
 security vulnerabilities in your code. The package includes the Codex runtime,
 security plugin, and TypeScript declarations. It uses ES modules.
 
-- Scan repositories, selected paths, or Git changes. Deep scans repeat Standard
-  scans of the selected scope and merge their findings after each batch.
+- Scan repositories, selected paths, or Git changes. For repositories and
+  selected paths, Leads can use supplied hints and dependency source.
+  Deep repeats Standard scans and merges their findings after each batch.
 - Validate findings, generate patches, and verify existing fixes.
 - Draft security policies and retain threat models.
 - Review saved findings, identify duplicates, classify severity, and suggest owners.
@@ -197,7 +198,8 @@ is no exclusions. Requested exclusions are recorded in `result.manifest.scan.sco
 | Option                                      | Use                                                                            |
 | ------------------------------------------- | ------------------------------------------------------------------------------ |
 | `target`                                    | Whole repository (default), repository-relative paths, or a `DiffTarget`.      |
-| `mode`                                      | `"standard"` (default) or `"deep"`. Deep scans support repositories and paths. |
+| `mode`                                      | `"standard"` (default), `"deep"` or `"leads"`. Diffs require Standard mode.    |
+| `leadsFile`                                 | Optional local catalog of leads and versioned dependency files for Leads mode. |
 | `knowledgeBasePaths`                        | Supporting text, PDF, DOCX files, or directories.                              |
 | `scanPrompt` / `scanPromptFile`             | Additional scan instructions. Inline text takes precedence.                    |
 | `validationPrompt` / `validationPromptFile` | Custom validation instructions for standard scans.                             |
@@ -211,6 +213,13 @@ is no exclusions. Requested exclusions are recorded in `result.manifest.scan.sco
 
 The exported `ScanOptions` type describes all options and callbacks. For full
 CLI behavior, see [scan options and output](cli.md#scan-options-and-output).
+
+Use `{ mode: "leads", leadsFile: "./catalog.json" }` to investigate code
+alongside supplied leads, OSV records and versioned dependency sources.
+The exported `LeadCatalog` type describes the
+[catalog format](cli.md#prepare-a-lead-catalog). Omit `leadsFile` to derive
+leads from the checkout alone. Use `preflight()` to check the catalog
+before inference.
 
 Set `ownerSuggestions: true` or run `codex-security scan --owner-suggestions`
 to write `owner-suggestions.json` beside a completed committed Git scan. Project

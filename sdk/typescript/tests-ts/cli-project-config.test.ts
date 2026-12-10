@@ -240,6 +240,42 @@ test.each(["yaml", "json"])(
   },
 );
 
+test("Leads preflights the selected catalog and ignores it in other modes", async () => {
+  const input = await fixture(
+    "scan:\n  mode: leads\n  leads_file: catalog.json\n",
+  );
+  const projectFile = join(input.configDirectory, "catalog.json");
+  const callerFile = join(input.repository, "catalog.json");
+  await writeFile(
+    projectFile,
+    JSON.stringify({
+      version: 1,
+      leads: [{ id: "upload", origin: "review", summary: "Check ownership." }],
+    }),
+  );
+  await writeFile(callerFile, JSON.stringify({ version: 1 }));
+  const configured = await dryRun(input);
+  expect(configured).toMatchObject({
+    mode: "leads",
+    leadsFile: projectFile,
+    leadCatalog: { leads: 1 },
+  });
+  expect(JSON.stringify(configured)).not.toContain("Check ownership.");
+  const selected = await dryRun(input, ["--leads-file", "catalog.json"]);
+  expect(selected).toMatchObject({
+    leadsFile: callerFile,
+    leadCatalog: { leads: 0 },
+  });
+  expect(selected.leadCatalog.sha256).not.toBe(configured.leadCatalog.sha256);
+  await writeFile(projectFile, "invalid JSON");
+  for (const mode of ["standard", "deep"]) {
+    const other = await dryRun(input, ["--mode", mode]);
+    expect(other.mode).toBe(mode);
+    expect(other.leadCatalog).toBeUndefined();
+    expect(other.leadsFile).toBeUndefined();
+  }
+});
+
 test("info resolves a config and its sources without a target, prompt reads, or runtime", async () => {
   const input = await fixture({
     scan: {

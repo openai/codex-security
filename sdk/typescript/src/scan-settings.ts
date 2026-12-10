@@ -104,12 +104,17 @@ export const ScanSettingsSchema = DeepScanSettingsSchema.extend({
       "Experimental Cyber access program for OpenAI scan turns. With bundled Codex, scans request Daybreak Blue when the selected model advertises it for the scan credentials.",
     ),
   mode: z.enum(SCAN_MODES).optional().meta({ default: DEFAULT_SCAN_MODE }),
+  leadsFile: inputPath
+    .optional()
+    .describe(
+      "Local JSON catalog of untrusted leads and dependency source. Requires leads mode.",
+    ),
   maxTimeMinutes: z
     .number()
     .positive()
     .optional()
     .describe(
-      "Investigation minutes: advisory in Standard (default: unset); enforced Deep discovery limit (default and maximum: 5760). Scans may finish early; reporting may run longer.",
+      "Investigation minutes. Advisory in Standard and Leads (unset by default). Deep discovery uses an enforced limit of up to 5760 minutes (default 5760). Reporting may run longer.",
     ),
   knowledgeBasePaths: z.array(inputPath).optional(),
   excludePaths: z.array(inputPath).optional(),
@@ -141,6 +146,7 @@ export interface ResolvedScanSettings extends ScanSettings {
   mode: ScanMode;
   target: ScanTarget;
   knowledgeBasePaths: AbsolutePath[];
+  leadsFile?: AbsolutePath;
   scanPromptFile?: AbsolutePath;
   validationPromptFile?: AbsolutePath;
   postScanPromptFile?: AbsolutePath;

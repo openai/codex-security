@@ -1619,6 +1619,9 @@ def _populate_unsealed_manifest_envelope(
     scan["startedAt"] = completion_binding["startedAt"]
     scan["completedAt"] = completion_binding["completedAt"]
     scan["producer"] = copy.deepcopy(completion_binding["producer"])
+    scan.pop("discovery", None)
+    if "discovery" in completion_binding:
+        scan["discovery"] = copy.deepcopy(completion_binding["discovery"])
 
     target = scan.setdefault("target", {})
     if isinstance(target, dict):
@@ -1763,6 +1766,8 @@ def _validate_completion_binding(
         raise ContractError("manifest.scan.completedAt: must match the workbench completion")
     if scan.get("producer") != completion_binding["producer"]:
         raise ContractError("manifest.scan.producer: must match the workbench producer")
+    if scan.get("discovery") != completion_binding.get("discovery"):
+        raise ContractError("manifest.scan.discovery: must match the registered discovery inputs")
     target = _require_dict(scan, "target", "manifest.scan")
     allowed_target_kinds = completion_binding["allowedTargetKinds"]
     if target.get("kind") not in allowed_target_kinds:

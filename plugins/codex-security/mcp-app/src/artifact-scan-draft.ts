@@ -233,6 +233,25 @@ export async function recordCodexSecurityScanDraftViaWorkbench(
 ): Promise<ScanDraftResult> {
   const parsed = parseScanDraft(input);
   requireBoundScan(context, parsed, true);
+  const contract = requireObject(
+    context.targetContract,
+    "scan draft: authoritative target contract",
+  );
+  const trustedScope = requireObject(
+    contract.scope,
+    "scan draft: authoritative scope",
+  );
+  const paths = buildScope(context, trustedScope);
+  const inScope = (findings: ScanDraftInput["findings"]) =>
+    findingsWithinScope(
+      findings,
+      paths.includePaths,
+      trustedScope.filePaths as string[] | undefined,
+      paths.excludePaths,
+    );
+  // A finding that won't be published must not close a pending lead or
+  // supersede a scoped finding when this checkpoint is replayed.
+  if (context.mode === "leads") parsed.findings = inScope(parsed.findings);
   const finalDeepDraft = context.mode === "deep" && parsed.complete !== false;
   if (
     finalDeepDraft &&
@@ -252,28 +271,17 @@ export async function recordCodexSecurityScanDraftViaWorkbench(
       ? await preserveDeepThreatModel(context, parsed)
       : await preserveScanDraft(context, parsed, false);
     const reconciled = preserved.input;
-    const contract = requireObject(
-      context.targetContract,
-      "scan draft: authoritative target contract",
-    );
     const trustedTarget = requireObject(
       contract.target,
       "scan draft: authoritative target",
     );
-    const trustedScope = requireObject(
-      contract.scope,
-      "scan draft: authoritative scope",
-    );
     const target = buildTarget(context, contract, trustedTarget);
-    const scope = buildScope(context, trustedScope, reconciled.scope);
+    const scope = { ...reconciled.scope, ...paths };
     const scopedFindings =
-      context.mode === "deep" || (scope.excludePaths as string[]).length > 0
-        ? findingsWithinScope(
-            reconciled.findings,
-            scope.includePaths as string[],
-            trustedScope.filePaths as string[] | undefined,
-            scope.excludePaths as string[],
-          )
+      context.mode === "deep" ||
+      context.mode === "leads" ||
+      paths.excludePaths.length > 0
+        ? inScope(reconciled.findings)
         : reconciled.findings;
     // Coordinator publication also carries retained historical payloads.
     if (finalDeepDraft && publication === undefined)
@@ -3076,16 +3084,11 @@ function buildTarget(
   return target;
 }
 
-function buildScope(
-  context: ArtifactContext,
-  trustedScope: JsonObject,
-  semanticScope?: JsonObject,
-): JsonObject {
+function buildScope(context: ArtifactContext, trustedScope: JsonObject) {
   const includePaths = trustedScope.requiredIncludePaths;
   const excludePaths = trustedScope.requiredExcludePaths;
 
   return {
-    ...semanticScope,
     includePaths:
       includePaths === undefined
         ? [
@@ -3259,7 +3262,15 @@ function normalizeDeferred(
     ),
   );
   return rows.map((item) => {
-    if (typeof item.id === "string") return item;
+    // Connect resolution to the original candidate, even when the model
+    // named it only in the payload. Keep the task's own identity so separate
+    // questions about the same candidate survive successive checkpoints.
+    const originalId = asRecord(item.candidate)?.candidateId;
+    const linked =
+      item.candidateId === undefined && isNonEmptyString(originalId)
+        ? { ...item, candidateId: originalId }
+        : item;
+    if (typeof item.id === "string") return linked;
 
     const candidateId = item.candidateId;
     const baseId =
@@ -3279,7 +3290,7 @@ function normalizeDeferred(
       suffix += 1;
     }
     ids.add(id);
-    return { ...item, id };
+    return { ...linked, id };
   });
 }
 

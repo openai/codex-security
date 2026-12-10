@@ -144,6 +144,14 @@
             "deep_repository"
           ]
         },
+        "discovery": {
+          "type": "object",
+          "properties": {
+            "mode": { "const": "leads" },
+            "catalogSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
+          },
+          "required": ["mode"]
+        },
         "review": {
           "type": "object",
           "properties": {

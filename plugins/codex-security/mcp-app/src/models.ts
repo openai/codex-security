@@ -77,6 +77,11 @@ export interface ScanManifest {
       | "branch_diff"
       | "working_tree"
       | "deep_repository";
+    discovery?: {
+      mode: "leads";
+      catalogSha256?: string;
+      [k: string]: unknown;
+    };
     review?: {
       excludedPaths: string[];
       deferredCount?: number;

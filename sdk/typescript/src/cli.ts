@@ -505,7 +505,8 @@ import {
 } from "./validation-provider.js";
 import { resolveConfigPath, type AbsolutePath } from "./config-path.js";
 import { deepScanOptions, resolveDeepScanConfig } from "./deep-config.js";
-import { SCAN_MODES } from "./scan-modes.js";
+import { BULK_SCAN_MODES } from "./scan-modes.js";
+import { leadCatalogSummary } from "./scan-leads.js";
 import {
   DEEP_SCAN_SETTINGS,
   DeepScanSettingsSchema,
@@ -1293,6 +1294,7 @@ interface ScanArguments extends ResolvedScanSettings {
   rubricPath?: string;
   severityRubric?: ScanOptions["severityRubric"];
   rerunInputIdentity?: JsonValue;
+  rerunLeadsSha256?: string;
   knowledgeBaseSnapshot?: KnowledgeBaseSnapshot;
   codexOverrides: JsonObject;
   projectConfig?: ProjectConfigProvenance;
@@ -1401,6 +1403,8 @@ const scanPreflightOutput = z.looseObject({
   costLimitNote: z.string().optional(),
   timeLimitNote: z.string().optional(),
   knowledgeBasePaths: ScanSettingsSchema.shape.knowledgeBasePaths,
+  leadsFile: ScanSettingsSchema.shape.leadsFile,
+  leadCatalog: leadCatalogSummary.optional(),
   excludePaths: ScanSettingsSchema.shape.excludePaths,
   scanPromptFile: ScanSettingsSchema.shape.scanPromptFile,
   validationPromptFile: ScanSettingsSchema.shape.validationPromptFile,
@@ -3457,7 +3461,7 @@ export async function main(
     })
     .command("resume", {
       description:
-        "Resume an interrupted Standard or Deep Scan in its original session.",
+        "Resume an interrupted Standard, Leads, or Deep Scan in its original session.",
       examples: [{ args: { scanId: "SCAN_ID" } }],
       hint: "Execution failures keep available scan results under data in failed full-output JSON, JSONL, YAML, or TOON envelopes.",
       args: z.object({
@@ -5773,8 +5777,9 @@ export async function main(
             "Git base ref for --working-tree (default: HEAD).",
           ),
           mode: ScanSettingsSchema.shape.mode.describe(
-            "standard runs one scan; deep repeats discovery across workers for repository/path targets (default: standard).",
+            "Standard is the default. Leads traces possible vulnerabilities from source and optional hints. Deep repeats discovery across workers. Diffs require Standard.",
           ),
+          leadsFile: ScanSettingsSchema.shape.leadsFile,
           maxTime: ScanSettingsSchema.shape.maxTimeMinutes,
           ...DEEP_SCAN_OPTION_SCHEMAS,
           ...modelOptions(
@@ -6838,9 +6843,11 @@ export async function main(
           .describe(
             "Concurrent repository scans. Per-scan Codex workers are separate.",
           ),
-        mode: ScanSettingsSchema.shape.mode.describe(
-          "Default scan mode for repositories without a CSV mode.",
-        ),
+        mode: z
+          .enum(BULK_SCAN_MODES)
+          .optional()
+          .meta({ default: "standard" })
+          .describe("Default scan mode for repositories without a CSV mode."),
         scanPromptFile: optionalValue("--scan-prompt-file").describe(
           "Append instructions from FILE to every scan.",
         ),
@@ -6906,6 +6913,10 @@ export async function main(
             currentDirectory,
           );
           const settings = resolved.options;
+          if (settings.mode === "leads")
+            throw new ConfigurationError(
+              "Use scan --mode leads for an individual repository or path.",
+            );
           let inputPath: string;
           let outputDir: string;
           let githubHost: string | undefined;
@@ -6937,7 +6948,7 @@ export async function main(
             project === undefined
               ? undefined
               : Object.fromEntries(
-                  SCAN_MODES.map((mode) => [
+                  BULK_SCAN_MODES.map((mode) => [
                     mode,
                     resolveScanSettings(
                       project,
@@ -9343,6 +9354,7 @@ async function prepareScanArgumentsFromRecipe(
     invalidRecipe("contains an invalid target");
   }
   const mode = read("mode", "an invalid mode");
+  const leadsFile = read("leadsFile", "an invalid lead catalog path");
   const config = recipe["config"];
   if (config === undefined || !isJsonObject(config)) {
     invalidRecipe("contains invalid configuration");
@@ -9442,6 +9454,10 @@ async function prepareScanArgumentsFromRecipe(
           : kind === "working_tree"
             ? DiffTarget.workingTree({ base: reference ?? "HEAD" })
             : "repository",
+    leadsFile:
+      leadsFile === undefined
+        ? undefined
+        : resolveInputPath(leadsFile, directory),
     knowledgeBasePaths: knowledgeBasePaths.map((path) =>
       resolveInputPath(path, directory),
     ),
@@ -9460,7 +9476,12 @@ async function prepareScanArgumentsFromRecipe(
     dryRun: false,
     ...(recipe["mock"] === true ? { mock: true } : {}),
     ...(operation === "rerun"
-      ? { rerunInputIdentity: recipe["scanInputs"] ?? null }
+      ? {
+          rerunInputIdentity: recipe["scanInputs"] ?? null,
+          ...(typeof recipe["leadsSha256"] === "string" && {
+            rerunLeadsSha256: recipe["leadsSha256"],
+          }),
+        }
       : {}),
     // Resumes use the installed engine with the saved checkpoints.
     expectedPluginVersion:
@@ -12956,6 +12977,17 @@ async function executeScan(
         registeredScan = scan;
         scanDir = scan.scanDir;
         if (
+          arguments_.rerunLeadsSha256 !== undefined &&
+          scan.leadsSha256 !== undefined &&
+          arguments_.rerunLeadsSha256 !== scan.leadsSha256
+        ) {
+          writeAboveProgress(() =>
+            errorOutput.write(
+              "codex-security: The lead catalog changed since the original scan.\n",
+            ),
+          );
+        }
+        if (
           arguments_.cyberAccessProgram === undefined &&
           scan.cyberAccessProgram === "daybreak_blue"
         ) {
@@ -13573,7 +13605,7 @@ async function executeScan(
           timeLimitNote:
             effectivePreflight.mode === "deep"
               ? "Deep Scan stops discovery at the deadline. Merging completed results and writing the report can continue afterward."
-              : "The Standard scan budget is advisory. Scans may finish early and should stop opening investigations at the deadline. Reporting can continue afterward.",
+              : `The ${effectivePreflight.mode === "leads" ? "Leads" : "Standard"} scan budget is advisory. Scans may finish early and should stop opening investigations at the deadline. Reporting can continue afterward.`,
         }),
         scanPromptFile: arguments_.scanPromptFile,
         validationPromptFile: arguments_.validationPromptFile,

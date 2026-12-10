@@ -27,6 +27,7 @@ including file names that begin with a dash.
 - [Scan a repository or selected paths](#scan-options-and-output),
   [configure a Deep Scan](#configure-deep-scans), or
   [save project settings](#project-files).
+- [Investigate leads from source, advisories, and prior reviews](#experimental-lead-driven-scans).
 - [Review one system across repositories](#review-one-system-across-repositories)
   or [run independent bulk scans](#bulk-scans).
 - [Choose an import command](#import-vendor-findings-locally) to save a scan,
@@ -42,6 +43,118 @@ including file names that begin with a dash.
 - [Draft a security policy](#generate-a-security-policy).
 - [Use a hosted executor](#hosted-standard-scan) or
   [run bulk scans in containers](#containerized-bulk-scans).
+
+## Experimental lead-driven scans
+
+Use `--mode leads` to investigate possible vulnerabilities in a local
+repository or selected paths. Codex reviews the checkout first. It can
+then trace leads from prior reviews, advisories, and dependency source
+back to callers in scope. A package version match alone is insufficient
+for a finding.
+
+```sh
+cs scan . --mode leads
+cs scan . --mode leads --leads-file ../inputs/catalog.json --dry-run --json
+cs scan . --mode leads --leads-file ../inputs/catalog.json --path src
+```
+
+Without a catalog, Codex uses the checkout, including vendored code.
+It does not download advisories, install dependencies, or run the target.
+Leads supports the [advisory time budget](#set-investigation-time).
+Diff, hosted, mock, bulk, and component scans and custom validation
+prompts do not support Leads.
+
+### Prepare a lead catalog
+
+Keep the catalog outside the checkout so the independent review stays
+separate. Use a UTF-8 JSON object with `version: 1` and any combination
+of `leads`, `osv`, and `sources`.
+
+```json
+{
+  "version": 1,
+  "leads": [
+    {
+      "id": "review-17",
+      "origin": "security review",
+      "summary": "Check whether compressed request bodies have a size limit after expansion.",
+      "paths": ["src/import.ts"],
+      "symbols": ["expand"],
+      "package": "npm:example-decoder",
+      "affected": "<2.0.0"
+    }
+  ],
+  "sources": [
+    {
+      "package": "npm:example-decoder",
+      "version": "1.4.0",
+      "path": "src/decode.js",
+      "content": "export function expand(data) { return inflateSync(data) }\n"
+    }
+  ]
+}
+```
+
+- Each lead needs an `id`, `origin`, and `summary`. Omit `package` for
+  application leads. `paths` are relative to the checkout. `symbols` and
+  `affected` are hints to investigate.
+- `osv` accepts [OSV records](https://ossf.github.io/osv-schema/).
+  Withdrawn records and affected entries without a package are skipped.
+  To combine local records, use
+  `jq -s '{version: 1, osv: .}' advisories/*.json > catalog.json`.
+- In `sources`, supply the same `ecosystem:name` as the lead, the exact
+  release version, the relative path in that release, and the full text.
+  The scanner rejects conflicting copies of a file for the same release.
+
+Use the lockfile or a software bill of materials to select releases.
+Verify the source and include relevant wrappers and guards. With `jq`
+you can pair a local OSV record with the corresponding file.
+
+```sh
+jq -n --slurpfile records advisory.json --rawfile code upstream/src/decode.js \
+  '{version: 1, osv: $records, sources: [{
+    package: "npm:example-decoder", version: "1.4.0",
+    path: "src/decode.js", content: $code
+  }]}' > catalog.json
+```
+
+Extract full records from an OSV-Scanner report. An ID alone cannot
+identify the affected package.
+
+```sh
+jq '{version: 1, osv: [.results[].packages[].vulnerabilities[]?]}' \
+  osv-report.json > catalog.json
+```
+
+To search for variants of previous findings, convert a reviewed
+`findings.json` from the same project into leads.
+
+```sh
+jq '{version: 1, leads: [.findings[] | {
+  id: .findingId, origin: "previous review",
+  summary: (.title + ". " + .summary), paths: ([.locations[].path] | unique)
+}]}' findings.json > previous.json
+```
+
+`--dry-run --json` reports the catalog SHA-256 and counts of indexed
+packages, leads, and files under `leadCatalog`. One advisory can yield
+a lead for each affected package.
+
+The SDK gives Codex read-only access to a temporary index. Codex can
+search for callers by symbol and compare copies of the same file across
+releases. Indirect calls and missing source files can limit those checks.
+Catalog entries cannot expand the scan scope or authorize access to a
+path or URL. Text Codex reads can enter model context and appear in the
+report. Verify any IDs and origins in `provenance.suppliedLeads` against
+the original records.
+
+The sealed manifest records the mode and optional digest in
+`scan.discovery`. `cs scans show` also shows the local catalog path.
+Keep the original file to [resume](#resuming-an-interrupted-scan).
+A rerun reads the file again and warns if its contents changed.
+
+See the [SDK options](sdk.md#scan-options-and-output) and
+[project settings](../../../docs/project-configuration.md#settings).
 
 ## Experimental dependency investigations
 
@@ -1058,8 +1171,8 @@ Choose the next step from the recorded reason:
   start a new scan with the intended scope, including for plugin scans without
   a recipe. Retained findings can still be reviewed, but absence of findings
   from a stopped run is inconclusive.
-- **A Standard or Deep Scan was interrupted and is still recorded as `running`:** it may
-  support [resume](#resuming-an-interrupted-scan) with the original checkout,
+- **A Standard, Leads, or Deep Scan still shows `running` after interruption.**
+  It may support [resume](#resuming-an-interrupted-scan) with the original checkout,
   artifacts, and session. Completed, failed, and canceled scans cannot resume.
 
 For example, after identifying an omitted API directory:
@@ -1298,7 +1411,7 @@ A retry repeats matching calls and can incur additional charges.
 
 ### Choose a severity rubric
 
-Standalone Standard and Deep scans grade findings with the bundled rubric by
+Standalone Standard, Leads, and Deep scans grade findings with the bundled rubric by
 default. Set `CODEX_SECURITY_ENABLE_REMOTE_SEVERITY_RUBRIC=1` to fetch the
 current default from Statsig once when starting a scan. If that lookup fails,
 the scan uses the bundled rubric.
@@ -1330,7 +1443,7 @@ codex-security scan . --mode deep --max-time 90
 For scans with a time budget, including Deep scans with the default limit,
 `scan --dry-run` shows `maxTimeMinutes` and explains its scope in `timeLimitNote`.
 
-`--max-time` accepts positive fractional **minutes**. Standard scans have no
+`--max-time` accepts positive fractional **minutes**. Standard and Leads scans have no
 time allowance by default. When selected, it is advisory: spend the available
 time on useful investigation and validation, finish early if no worthwhile work
 remains, and stop starting investigations at the deadline. Reporting can run
@@ -1341,7 +1454,7 @@ behavior are unchanged.
 
 The SDK setting is `maxTimeMinutes`; project files use `scan.max_time_minutes`.
 Each launched scan or rerun gets its own allowance after setup, and reconnects
-do not reset it. [Resumed Standard scans](#resuming-an-interrupted-scan) keep the original deadline. For batch and
+do not reset it. [Resumed Standard and Leads scans](#resuming-an-interrupted-scan) keep the original deadline. For batch and
 component scans, the project setting applies separately to each scan attempt,
 not to planning, result matching, or the total campaign.
 
@@ -2724,7 +2837,7 @@ in the workbench, without changing sealed report timestamps.
 | `scans list [REPOSITORY]`                             | List scans; `--scan-root DIR` filters artifact roots.                            |
 | `scans show [SCAN_ID]`                                | Show a scan; defaults to latest completed.                                       |
 | `scans logs [SCAN_ID]`                                | Show session events; defaults to latest, including active.                       |
-| `scans resume SCAN_ID`                                | Continue an interrupted Standard or Deep Scan.                                   |
+| `scans resume SCAN_ID`                                | Continue an interrupted Standard, Leads, or Deep Scan.                           |
 | `scans rerun [SCAN_ID]`                               | Rerun a saved recipe in its checkout.                                            |
 | `scans match --all`                                   | Match completed scans in this repository generation, including linked worktrees. |
 | `scans compare [BEFORE] [AFTER]`                      | Compare scans; defaults to latest two completed.                                 |
@@ -2837,7 +2950,7 @@ codex-security scans resume SCAN_ID
 ```
 
 The terminal list shows the full scan ID and labels the last activity of a
-`running` scan after 24 hours without an update. For a Standard or Deep Scan with a saved
+`running` scan after 24 hours without an update. For a Standard, Leads, or Deep Scan with a saved
 launch recipe and its original session, it also shows the resume command to use after interruption.
 
 The scan must still be `running`, with its original checkout, output directory,
@@ -2849,7 +2962,7 @@ output. It lets the workbench verify the original output even before the first
 checkpoint. If an older scan stopped with an empty output, start a new scan with
 `codex-security scans rerun SCAN_ID`.
 
-New Windows Standard and Deep Scans also record the checkout's native volume and file ID
+New Windows Standard, Leads, and Deep scans also record the checkout's native volume and file ID
 when the filesystem supplies them. Validation and remediation verify the same
 checkout identity. An older scan can resume across Python
 versions when its saved checkout identity can be verified. If the workbench
@@ -2857,12 +2970,13 @@ cannot verify it, resume with the Python runtime that started the scan or use
 `codex-security scans rerun SCAN_ID` to start a new scan.
 
 Resume keeps the scan ID, saved settings and instructions, completed workers, artifacts,
-and accumulated cost. A Standard scan continues in its original Codex session with
+and accumulated cost. A Standard or Leads scan continues in its original Codex session with
 the same `--max-cost` limit and `--max-time` deadline. Only one CLI or SDK call
 can run it at a time. If the connection fails after the session is saved, the CLI
 prints the resume command. Work since the last checkpoint may need to be repeated.
 Use `scans rerun` for canceled or failed scans, including authentication failures.
 For custom validation, rerun with the original validation instructions.
+If you supplied a lead catalog, restore the original file before resuming.
 
 Knowledge-bearing scans save their extracted documents in
 the private `.scan-knowledge.json` continuation file beside the scan artifacts.

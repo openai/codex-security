@@ -19,10 +19,15 @@
         "mode": {
           "default": "standard",
           "type": "string",
-          "enum": ["standard", "deep"]
+          "enum": ["standard", "deep", "leads"]
+        },
+        "leads_file": {
+          "description": "Local JSON catalog of untrusted leads and dependency source. Requires leads mode.",
+          "type": "string",
+          "minLength": 1
         },
         "max_time_minutes": {
-          "description": "Investigation minutes: advisory in Standard (default: unset); enforced Deep discovery limit (default and maximum: 5760). Scans may finish early; reporting may run longer.",
+          "description": "Investigation minutes. Advisory in Standard and Leads (unset by default). Deep discovery uses an enforced limit of up to 5760 minutes (default 5760). Reporting may run longer.",
           "type": "number",
           "exclusiveMinimum": 0
         },

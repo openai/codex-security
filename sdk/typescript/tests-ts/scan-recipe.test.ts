@@ -103,9 +103,14 @@ test("successful registration retains private clears when the client closes", as
   });
 });
 
-type Mode = "standard" | "deep";
+type Mode = "standard" | "deep" | "leads";
 const interrupted = "Stopped after scan registration";
-type Launch = { config: JsonObject; providers: unknown; profile?: string };
+type Launch = {
+  config: JsonObject;
+  providers: unknown;
+  profile?: string;
+  prompt: string;
+};
 
 // Use the real recipe producer, workbench and CLI replay. Stop at inference
 // after recording the public settings and native provider file for the turn.
@@ -114,7 +119,7 @@ async function campaign(mode: Mode) {
   const { root, repository, home, scanDir, environment } = dirs;
   const command = workbenchCommand(python()!, () => environment);
   let threads = 0;
-  async function run(args: string[], overrides?: JsonObject) {
+  async function attempt(args: string[], overrides?: JsonObject) {
     const { runCli, stderr } = createCliTest(main);
     let launch!: Launch;
     const status = await runCli([...args, "--json"], {
@@ -131,15 +136,15 @@ async function campaign(mode: Mode) {
             }),
             resolvePluginPython: async () => python()!,
             runWorkbench: async (_, args, input) => {
-              // Leave the interrupted deep scan resumable.
-              if (mode === "deep" && args[0] === "fail-scan")
+              // Leave the interrupted scan resumable.
+              if (mode !== "standard" && args[0] === "fail-scan")
                 throw new Error("Workbench disconnected");
               return command(args, input);
             },
             createCodex: async (options) => {
               const thread = (id: string, cwd?: string) => ({
                 id,
-                async runStreamed() {
+                async runStreamed(prompt: string) {
                   const profile =
                     options.nativeProfile &&
                     join(
@@ -153,6 +158,7 @@ async function campaign(mode: Mode) {
                     config: options.config as JsonObject,
                     providers,
                     profile,
+                    prompt,
                   };
                   await writeSession(home, id, {}, { cwd });
                   return {
@@ -173,8 +179,12 @@ async function campaign(mode: Mode) {
           },
         ),
     });
-    expect(status, stderr.text()).toBe(2);
-    expect(stderr.text()).toContain(interrupted);
+    return { status, stderr: stderr.text(), launch };
+  }
+  async function run(args: string[], overrides?: JsonObject) {
+    const { status, stderr, launch } = await attempt(args, overrides);
+    expect(status, stderr).toBe(2);
+    expect(stderr).toContain(interrupted);
     expect(launch).toBeDefined();
     if (launch.profile)
       await expect(readFile(launch.profile)).rejects.toMatchObject({
@@ -202,8 +212,71 @@ async function campaign(mode: Mode) {
       replay: (action: "rerun" | "resume") => run(["scans", action, id]),
     };
   }
-  return { ...dirs, command, start };
+  return { ...dirs, command, start, attempt };
 }
+
+test("lead scans retain their mode and catalog identity across registration and resume", async () => {
+  const { root, repository, command, start, attempt } = await campaign("leads");
+  const file = join(root, "leads.json");
+  const original = JSON.stringify({ version: 1, leads: [] });
+  await writeFile(file, original);
+  const { id, recipe, replay } = await start({}, ["--leads-file", file]);
+  expect(recipe).toMatchObject({ mode: "leads", leadsFile: file });
+  expect(recipe["leadsSha256"]).toMatch(/^[a-f0-9]{64}$/);
+  const list = async (mode: Mode) =>
+    (await command(["list-scans", "--repository", repository, "--mode", mode]))[
+      "scans"
+    ];
+  expect(await list("leads")).toMatchObject([
+    { scanId: id, mode: "leads", lifecycle: { mode: "leads" } },
+  ]);
+  expect(await list("standard")).toEqual([]);
+  await writeFile(file, JSON.stringify({ version: 1, sources: [] }));
+  const changed = await attempt(["scans", "resume", id]);
+  expect(changed.status).toBe(2);
+  expect(changed.stderr).toContain("original discovery mode and lead catalog");
+  expect(changed.launch).toBeUndefined();
+  await writeFile(file, original);
+  const resumed = await replay("resume");
+  expect(resumed.prompt).toMatch(/continue.*Leads scan/i);
+  const same = await attempt(["scans", "rerun", id]);
+  expect(same.stderr).toContain(interrupted);
+  expect(same.stderr).not.toContain("lead catalog changed");
+  await writeFile(file, original + "\n");
+  const updated = await attempt(["scans", "rerun", id]);
+  expect(updated.stderr).toContain(interrupted);
+  expect(updated.stderr).toContain("lead catalog changed");
+});
+
+test("Leads lifecycle retains its mode after a lost cancellation reply", async () => {
+  const { repository, home, scanDir, environment } = await directories();
+  const command = workbenchCommand(python()!, () => environment);
+  const controller = new AbortController();
+  const observed: string[][] = [];
+  await using client = TestClient.withDependencies({
+    environment,
+    prepareRuntime: async () => preparedRuntime(home),
+    resolvePluginPython: async () => python()!,
+    runWorkbench: async (_, args, input) => {
+      const saved = await command(args, input);
+      if (args[0] === "cancel-scan") throw new Error("Workbench disconnected");
+      return saved;
+    },
+  });
+  await expect(
+    client.run(repository, {
+      mode: "leads",
+      outputDir: scanDir,
+      signal: controller.signal,
+      onScanRegistered: () => controller.abort(),
+      onLifecycle: ({ mode, status }) => observed.push([mode, status]),
+    }),
+  ).rejects.toThrow();
+  expect(observed).toEqual([
+    ["leads", "running"],
+    ["leads", "canceled"],
+  ]);
+});
 
 test.each([
   ["openrouter", "standard"],

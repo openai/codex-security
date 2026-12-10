@@ -16,6 +16,18 @@ const show = (fields: JsonObject) =>
   renderScanHistory({ ...scan, ...fields }, "show", plain);
 
 describe("scan history renderer", () => {
+  test("shows the saved catalog path and digest without terminal controls", () => {
+    const digest = "b".repeat(64);
+    const text = show({
+      mode: "leads",
+      recipe: { leadsFile: "/data/cat\u001b[2Jalog.json", leadsSha256: digest },
+    });
+    expect(text).toContain("/data/catalog.json");
+    expect(text).toContain("sha256:" + digest);
+    expect(text).not.toContain("\u001b");
+    expect(show({ mode: "leads", recipe: {} })).not.toContain("LEAD CATALOG");
+  });
+
   test("distinguishes recorded coverage from the saved recipe", () => {
     const recipe = { target: { kind: "paths", paths: ["src"] } };
     const text = show({

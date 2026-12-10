@@ -211,6 +211,12 @@ const scanManifest = z.looseObject({
         .optional(),
       coverageRef: z.literal("coverage.json").optional(),
       mode: scanMode.optional(),
+      discovery: z
+        .object({
+          mode: z.literal("leads"),
+          catalogSha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+        })
+        .optional(),
       review: z
         .looseObject({
           excludedPaths: strings,

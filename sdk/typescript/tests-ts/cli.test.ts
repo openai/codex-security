@@ -464,7 +464,8 @@ describe("CLI", () => {
       options: {
         properties: {
           path: { type: "array" },
-          mode: { enum: ["standard", "deep"] },
+          mode: { enum: ["standard", "deep", "leads"] },
+          leadsFile: { type: "string" },
           workers: { type: "integer" },
           subagents: { type: "integer" },
           stopAfterNoNew: { type: "integer" },

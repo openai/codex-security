@@ -182,14 +182,15 @@ when `$CODEX_HOME` is unset.
 | Field                          | Meaning                                                                              | Default                            |
 | ------------------------------ | ------------------------------------------------------------------------------------ | ---------------------------------- |
 | `auth`                         | Credential source: `auto`, `chatgpt`, or `api-key`; never a credential value         | `auto`                             |
-| `scan.mode`                    | `standard` or `deep`                                                                 | `standard`                         |
-| `scan.max_time_minutes`        | Advisory Standard investigation allowance; enforced Deep discovery limit, in minutes | Unset in Standard; 5760 in Deep    |
+| `scan.mode`                    | `standard`, `deep` or `leads`                                                        | `standard`                         |
+| `scan.leads_file`              | Local JSON catalog for Leads mode, relative to the project file                      | Unset                              |
+| `scan.max_time_minutes`        | In minutes. Standard and Leads use it as guidance. Deep limits total discovery time. | Unset except in Deep (5760)        |
 | `scan.cyber_access_program`    | Experimental OpenAI program: `standard`, `daybreak_blue`, or `daybreak_red`          | Blue when bundled Codex offers it  |
 | `scan.scope`                   | Exactly one of `paths: [src]`, `diff: {base: HEAD}`, or `working_tree: {}`           | Whole repository                   |
 | `scan.exclude_paths`           | Literal repository-relative files or directories to exclude                          | Empty list                         |
 | `scan.knowledge_base`          | Context files or directories                                                         | Empty list                         |
 | `scan.instructions_file`       | Additional scan instructions                                                         | Unset                              |
-| `scan.validation_file`         | Custom validation instructions; incompatible with active deep mode                   | Built-in validation                |
+| `scan.validation_file`         | Custom validation instructions for Standard mode                                     | Built-in validation                |
 | `scan.validation.provider`     | Host-side follow-up provider; `--validate=NAME` can override its name                | Static Codex validation            |
 | `scan.owner_suggestions`       | Generate an owner-suggestions report after a committed Git scan                      | `false`                            |
 | `scan.deep`                    | Deep discovery settings shown below                                                  | Existing deep defaults             |
@@ -200,6 +201,11 @@ when `$CODEX_HOME` is unset.
 
 See [owner suggestions](../sdk/typescript/docs/cli.md#scan-options-and-output) for
 supported scan types, cost-limit behavior, and the saved report.
+
+The project catalog is read only when the effective mode is `leads`.
+An explicit `--leads-file` takes precedence and requires Leads mode.
+See [lead-driven scans](../sdk/typescript/docs/cli.md#experimental-lead-driven-scans)
+for the catalog format and supported targets.
 
 Patching, PR creation, publication, post-scan prompt files, and machine-specific
 plugin or Python selection remain explicit CLI/SDK inputs.

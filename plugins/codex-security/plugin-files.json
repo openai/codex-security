@@ -151,6 +151,8 @@
     "skills/security-scan/SKILL.md",
     "skills/security-scan/agents/openai.yaml",
     "skills/security-scan/references/desktop-scan.md",
+    "skills/security-scan/references/lead-catalog.md",
+    "skills/security-scan/references/leads.md",
     "skills/security-scan/references/managed-scan.md",
     "skills/security-scan/references/scan-artifacts-and-ledger.md",
     "skills/security-scan/references/scan-results.md",

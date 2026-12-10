@@ -157,6 +157,13 @@ export interface ComponentScanResult {
 export async function runComponentScans(
   options: ComponentScanOptions,
 ): Promise<ComponentScanResult> {
+  if (
+    options.scanOptions?.mode === "leads" ||
+    options.scanOptions?.leadsFile !== undefined
+  )
+    throw new Error(
+      "Use scan --mode leads for an individual repository or path.",
+    );
   const workers = options.workers ?? 4;
   if (!Number.isSafeInteger(workers) || workers < 1)
     throw new Error("Component workers must be a positive integer.");
