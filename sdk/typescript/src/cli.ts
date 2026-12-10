@@ -567,15 +567,13 @@ function runtimeOptions(value: typeof optionValue) {
       .describe(CODEX_OVERRIDE_DESCRIPTION),
   };
 }
-const SCAN_AUTH_OPTION = ScanSettingsSchema.shape.auth.describe(
-  "Select ChatGPT, OPENAI_API_KEY/CODEX_API_KEY, or automatic authentication (default: auto). OpenRouter and Fireworks use their provider key even with --auth chatgpt.",
-);
+const AUTH_HELP =
+  "Select ChatGPT, OPENAI_API_KEY/CODEX_API_KEY, or automatic authentication (default: auto). OpenRouter and Fireworks use their provider key even with --auth chatgpt.";
+const SCAN_AUTH_OPTION = ScanSettingsSchema.shape.auth.describe(AUTH_HELP);
 const SKILL_AUTH_OPTION = z
   .enum(SCAN_AUTH_MODES)
   .default("auto")
-  .describe(
-    "Select ChatGPT, OPENAI_API_KEY/CODEX_API_KEY, or automatic authentication. OpenRouter and Fireworks use their provider key even with --auth chatgpt.",
-  );
+  .describe(AUTH_HELP);
 const VERIFICATION_MODE_OPTION = VerificationModeSchema.optional().describe(
   "Use static source review or standard verification (default: standard).",
 );
@@ -12824,11 +12822,10 @@ async function executeScan(
           progress?.stage(
             `Authentication: API key from ${authentication.source}.`,
           );
-          progress?.stage(
-            providerEnvKey === undefined
-              ? "To use your ChatGPT sign-in, retry with --auth chatgpt."
-              : "To use your ChatGPT sign-in, select a provider configured for account authentication.",
-          );
+          if (providerEnvKey === undefined)
+            progress?.stage(
+              "To use your ChatGPT sign-in, retry with --auth chatgpt.",
+            );
         } else if (authentication.method === "aws_credentials") {
           progress?.stage(
             `Authentication: AWS credentials from ${authentication.source}.`,
@@ -13721,7 +13718,7 @@ function scanFailureMessage(
   error: unknown,
   classification: ReturnType<typeof classifyScanFailure>,
   authentication: ScanAuthentication | null,
-  provider?: string,
+  provider = "openai",
 ): string {
   // A local failure keeps its own message. Classification matches bare words
   // such as "permission denied" anywhere in the text, so an EACCES from a
