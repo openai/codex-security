@@ -280,9 +280,10 @@ function directoryCounts(files: readonly string[]): Map<string, number> {
   return counts;
 }
 
-async function inventoryFiles(
+export async function inventoryFiles(
   repository: string,
   signal?: AbortSignal,
+  include?: (path: string, directory: boolean) => boolean,
 ): Promise<string[]> {
   signal?.throwIfAborted();
   const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -313,6 +314,7 @@ async function inventoryFiles(
     for (const path of stdout.toString("latin1").split("\0").filter(Boolean)) {
       signal?.throwIfAborted();
       const bytes = Buffer.from(path, "latin1");
+      if (include && !include(utf8.decode(bytes), false)) continue;
       const metadata = await lstat(
         Buffer.from(
           join(Buffer.from(repository).toString("latin1"), path),
@@ -351,6 +353,7 @@ async function inventoryFiles(
           : utf8.decode(entry.name);
       if (name === ".git") continue;
       const path = directory ? `${directory}/${name}` : name;
+      if (include && !include(path, entry.isDirectory())) continue;
       if (entry.isDirectory()) pending.push(path);
       else if (entry.isFile()) files.push(path);
     }

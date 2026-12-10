@@ -107,7 +107,7 @@ export const ScanSettingsSchema = DeepScanSettingsSchema.extend({
   leadsFile: inputPath
     .optional()
     .describe(
-      "Local JSON catalog of untrusted leads and dependency source. Requires leads mode.",
+      "Local lead catalog (JSON) or OSV database (JSONL). Leads mode only. Defaults to advisories.jsonl in the state directory when present.",
     ),
   maxTimeMinutes: z
     .number()

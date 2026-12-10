@@ -199,7 +199,7 @@ is no exclusions. Requested exclusions are recorded in `result.manifest.scan.sco
 | ------------------------------------------- | ------------------------------------------------------------------------------ |
 | `target`                                    | Whole repository (default), repository-relative paths, or a `DiffTarget`.      |
 | `mode`                                      | `"standard"` (default), `"deep"` or `"leads"`. Diffs require Standard mode.    |
-| `leadsFile`                                 | Optional local catalog of leads and versioned dependency files for Leads mode. |
+| `leadsFile`                                 | Optional local catalog of leads and sources (JSON) or an OSV database (JSONL). |
 | `knowledgeBasePaths`                        | Supporting text, PDF, DOCX files, or directories.                              |
 | `scanPrompt` / `scanPromptFile`             | Additional scan instructions. Inline text takes precedence.                    |
 | `validationPrompt` / `validationPromptFile` | Custom validation instructions for standard scans.                             |
@@ -217,9 +217,10 @@ CLI behavior, see [scan options and output](cli.md#scan-options-and-output).
 Use `{ mode: "leads", leadsFile: "./catalog.json" }` to investigate code
 alongside supplied leads, OSV records and versioned dependency sources.
 The exported `LeadCatalog` type describes the
-[catalog format](cli.md#prepare-a-lead-catalog). Omit `leadsFile` to derive
-leads from the checkout alone. Use `preflight()` to check the catalog
-before inference.
+[catalog format](cli.md#prepare-a-lead-catalog). If you omit `leadsFile`,
+Leads checks for [a local OSV database](cli.md#match-dependency-advisories)
+in the state directory. Without one it uses the checkout alone.
+`preflight()` reports the catalog digest and counts before inference.
 
 Set `ownerSuggestions: true` or run `codex-security scan --owner-suggestions`
 to write `owner-suggestions.json` beside a completed committed Git scan. Project

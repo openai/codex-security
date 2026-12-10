@@ -58,17 +58,72 @@ cs scan . --mode leads --leads-file ../inputs/catalog.json --dry-run --json
 cs scan . --mode leads --leads-file ../inputs/catalog.json --path src
 ```
 
-Without a catalog, Codex uses the checkout, including vendored code.
-It does not download advisories, install dependencies, or run the target.
+Leads checks for a local advisory database. Without one or an explicit
+catalog, it uses the checkout, including vendored code. It does not
+download advisories, send a package list to a lookup service, install
+dependencies, or run the target.
 Leads supports the [advisory time budget](#set-investigation-time).
 Diff, hosted, mock, bulk, and component scans and custom validation
 prompts do not support Leads.
+
+### Match dependency advisories
+
+Put one complete [OSV record](https://ossf.github.io/osv-schema/) per
+line in `advisories.jsonl` in the Codex Security state directory.
+The default is `~/.codex/state/plugins/codex-security`. If you set
+`CODEX_HOME`, the directory is `$CODEX_HOME/state/plugins/codex-security`.
+`CODEX_SECURITY_STATE_DIR` overrides both. You can also select a
+`.jsonl` file with `--leads-file` or `scan.leads_file`. An explicit
+file takes precedence. Other scan modes ignore the default database.
+
+For example, use `jq` to prepare a file from a local copy of the
+[GitHub Advisory Database](https://github.com/github/advisory-database).
+Refresh it when the published records change.
+
+```sh
+find ../advisory-database/advisories/github-reviewed -name '*.json' \
+  -exec jq -c . {} + > ../advisories.jsonl
+cs scan . --mode leads --leads-file ../advisories.jsonl --dry-run --json
+```
+
+The SDK compares in-scope versions with the advisory's affected releases
+and supported intervals. It keeps High and Critical records by
+`database_specific.severity`. It also keeps unrated records with
+structured affected functions. It does not score CVSS vectors. These
+ratings guide investigation. Finding severity depends on the caller's
+actual exposure and impact.
+
+- Supported inputs include npm lockfiles with a `packages` table,
+  pnpm package keys of the form `name@version`, `uv.lock`, exact pins
+  in `requirements.txt`, `go.mod`, `Cargo.lock`, `gradle.lockfile`
+  and versions or local properties in `pom.xml`.
+- For a path scan, include the manifest in scope. Exclusions also apply
+  to manifests. Git inventories omit ignored, untracked files. A pin
+  may describe a test, optional feature, private build or dependency
+  override. Selection does not resolve the build.
+- Range matching supports SemVer, PyPI and numeric Maven releases
+  (including numbered `-alpha`, `-beta`, `-M` and `-rc` prereleases).
+  For other schemes, an explicit affected version can still match.
+  An unsupported range or missing pin can leave a gap.
+
+In `--dry-run --json`, `leadCatalog.dependencies` counts manifests,
+distinct package versions, unparsed manifests and unresolved comparisons
+between eligible advisory entries and versions. A zero count of leads
+does not establish that the dependencies are safe.
 
 ### Prepare a lead catalog
 
 Keep the catalog outside the checkout so the independent review stays
 separate. Use a UTF-8 JSON object with `version: 1` and any combination
 of `leads`, `osv`, and `sources`.
+
+Explicit JSON catalogs accept all ratings by default. Add
+`"matchDependencies": true` to apply the automatic OSV selection.
+This also skips package hints for absent packages and keeps dependency
+source only when a supplied version exactly matches the spelling of
+a pin, including any `v` prefix. Other supplied
+releases of that package remain available for comparison. Hints
+without a package always remain available.
 
 ```json
 {

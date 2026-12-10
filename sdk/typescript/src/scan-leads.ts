@@ -2,9 +2,13 @@ import { createHash } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
+import {
+  dependencyInventory,
+  packageKey,
+  type DependencyScope,
+} from "./dependency-leads.js";
 import { ConfigurationError, errorMessage } from "./errors.js";
 import { osvLeadRecord } from "./exploitability/advisory.js";
-import { pythonName } from "./exploitability/package.js";
 import { readRegularInputFileBytes } from "./prompt-files.js";
 import { resolveInputPath } from "./runtime.js";
 
@@ -37,8 +41,9 @@ const sourceSchema = z.strictObject({
   content: z.string(),
 });
 
-export const catalogSchema = z.strictObject({
+const catalogSchema = z.strictObject({
   version: z.literal(1),
+  matchDependencies: z.boolean().optional(),
   leads: z.array(leadSchema).optional(),
   osv: z.array(osvLeadRecord).optional(),
   sources: z.array(sourceSchema).optional(),
@@ -50,6 +55,14 @@ export const leadCatalogSummary = z.object({
   packages: z.int(),
   leads: z.int(),
   sources: z.int(),
+  dependencies: z
+    .object({
+      manifests: z.int(),
+      versions: z.int(),
+      unparsed: z.int(),
+      unresolved: z.int(),
+    })
+    .optional(),
 });
 export type LeadCatalogSummary = z.infer<typeof leadCatalogSummary>;
 
@@ -80,6 +93,7 @@ function addSearchTerms(
 
 type SourceFiles = Map<string, Map<string, string>>;
 interface PackageIndex {
+  via?: { manifest: string; importer: string };
   leads: Set<string>;
   terms: Set<string>;
   sources: SourceFiles;
@@ -108,14 +122,44 @@ function changedFiles(sources: SourceFiles) {
     );
 }
 
-export async function readScanLeads(file: string, repository: string) {
+// Validate one raw OSV record at a time. Unmatched records need no staged files.
+function* advisoryLines(bytes: Buffer) {
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  let start = 0;
+  let line = 0;
+  while (start < bytes.length) {
+    line++;
+    const newline = bytes.indexOf(10, start);
+    const end = newline < 0 ? bytes.length : newline;
+    const row = decoder.decode(bytes.subarray(start, end)).trim();
+    start = end + 1;
+    if (!row) continue;
+    try {
+      yield osvLeadRecord.parse(JSON.parse(row));
+    } catch (cause) {
+      throw new ConfigurationError(
+        `Invalid OSV record on line ${line}: ${errorMessage(cause)}`,
+        { cause },
+      );
+    }
+  }
+}
+
+export async function readScanLeads(
+  file: string,
+  repository: string,
+  scope: DependencyScope = { paths: [], excludePaths: [] },
+) {
   const path = resolveInputPath(file, process.cwd());
   const bytes = await readRegularInputFileBytes(path, repository);
+  const raw = path.endsWith(".jsonl");
   let catalog: z.output<typeof catalogSchema>;
   try {
-    catalog = catalogSchema.parse(
-      JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)),
-    );
+    catalog = raw
+      ? { version: 1, matchDependencies: true }
+      : catalogSchema.parse(
+          JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)),
+        );
   } catch (cause) {
     throw new ConfigurationError(
       `Invalid lead catalog: ${errorMessage(cause)}`,
@@ -124,25 +168,31 @@ export async function readScanLeads(file: string, repository: string) {
   }
 
   const sha256 = createHash("sha256").update(bytes).digest("hex");
-  return { ...indexScanLeads(catalog, sha256), path };
-}
-
-export function indexScanLeads(
-  catalog: z.output<typeof catalogSchema>,
-  sha256: string,
-  path?: string,
-) {
+  const inventory = catalog.matchDependencies
+    ? await dependencyInventory(repository, scope)
+    : undefined;
   const groups = new Map<string | null, PackageIndex>();
   const group = (name: string | null) => {
-    if (name?.startsWith("PyPI:")) name = "PyPI:" + pythonName(name.slice(5));
+    if (name !== null) name = packageKey(name);
     let value = groups.get(name);
     if (value === undefined) {
-      value = { leads: new Set(), terms: new Set(), sources: new Map() };
+      value = {
+        via: name === null ? undefined : inventory?.via.get(name),
+        leads: new Set(),
+        terms: new Set(),
+        sources: new Map(),
+      };
       groups.set(name, value);
     }
     return value;
   };
   for (const lead of catalog.leads ?? []) {
+    if (
+      inventory &&
+      lead.package &&
+      !inventory.releases.has(packageKey(lead.package))
+    )
+      continue;
     const item = group(lead.package ?? null);
     item.leads.add(JSON.stringify(lead));
     addSearchTerms(item.terms, lead.symbols ?? [], lead.summary);
@@ -157,10 +207,14 @@ export function indexScanLeads(
     }
     return blob;
   };
-  for (const record of catalog.osv ?? []) {
+  for (const record of raw ? advisoryLines(bytes) : (catalog.osv ?? [])) {
     if (record.withdrawn) continue;
     const byPackage = Map.groupBy(
-      record.affected ?? [],
+      (record.affected ?? []).flatMap((affected) => {
+        const selected = inventory?.match(record, affected);
+        if (inventory && !selected) return [];
+        return [{ ...affected, selected }];
+      }),
       ({ entry: { package: pkg } }) => pkg && `${pkg.ecosystem}:${pkg.name}`,
     );
     for (const [name, affected] of byPackage) {
@@ -175,6 +229,8 @@ export function indexScanLeads(
           origin: "OSV",
           summary: record.summary,
           symbols,
+          // Positions correspond to the affected entries in the detail file.
+          selected: inventory && affected.map((item) => item.selected),
           detail: store(
             JSON.stringify({
               affected: affected.map((item) => item.entry),
@@ -186,8 +242,18 @@ export function indexScanLeads(
       );
     }
   }
+  // Keep other copies for comparison only when the inventory names a supplied release.
+  const selectedSources = new Set<string>();
+  if (inventory) {
+    for (const source of catalog.sources ?? []) {
+      const name = packageKey(source.package);
+      if (inventory.releases.get(name)?.has(source.version))
+        selectedSources.add(name);
+    }
+  }
   for (const source of catalog.sources ?? []) {
     const { package: name, version, path, content } = source;
+    if (inventory && !selectedSources.has(packageKey(name))) continue;
     const blob = store(content);
     const sources = group(name).sources;
     let paths = sources.get(version);
@@ -199,17 +265,29 @@ export function indexScanLeads(
     }
     paths.set(path, blob);
   }
-  const summary = { sha256, packages: 0, leads: 0, sources: 0 };
+  const summary: LeadCatalogSummary = {
+    sha256,
+    packages: 0,
+    leads: 0,
+    sources: 0,
+  };
+  if (inventory) summary.dependencies = inventory.summary;
   for (const [name, { leads, sources }] of groups) {
     if (name !== null) summary.packages++;
     summary.leads += leads.size;
     for (const files of sources.values()) summary.sources += files.size;
   }
+  // Surface direct dependencies and their framework callees without hiding
+  // packages for which the lockfile supplies no importer.
+  const rank = ([name, { via }]: [string | null, PackageIndex]) =>
+    name === null ? 0 : !via ? 3 : via.manifest.includes("/") ? 2 : 1;
+  const rows = [...groups];
+  if (inventory) rows.sort((a, b) => rank(a) - rank(b));
   return {
     path,
     summary,
     stage: (directory: string, signal: AbortSignal) =>
-      stageIndex(directory, signal, groups, blobs),
+      stageIndex(directory, signal, rows, blobs),
   };
 }
 
@@ -217,7 +295,7 @@ export function indexScanLeads(
 async function stageIndex(
   directory: string,
   signal: AbortSignal,
-  groups: Map<string | null, PackageIndex>,
+  rows: [string | null, PackageIndex][],
   blobs: Map<string, string>,
 ) {
   signal.throwIfAborted();
@@ -236,7 +314,7 @@ async function stageIndex(
   if (blobs.size) await mkdir(join(directory, "text"), { mode: 0o700 });
   for (const [contents, blob] of blobs) await write(blob, contents);
   const index: string[] = [];
-  for (const [name, { leads, terms, sources }] of groups) {
+  for (const [name, { via, leads, terms, sources }] of rows) {
     const i = index.length;
     const versions: { version: string; manifest: string }[] = [];
     for (const [version, files] of sources) {
@@ -250,6 +328,7 @@ async function stageIndex(
     index.push(
       JSON.stringify({
         package: name,
+        via,
         leads: await listing(`leads-${i}.jsonl`, [...leads]),
         terms: await listing(`terms-${i}.txt`, [...terms].sort()),
         changes: await listing(`changes-${i}.jsonl`, changedFiles(sources)),

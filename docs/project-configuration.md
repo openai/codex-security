@@ -183,7 +183,7 @@ when `$CODEX_HOME` is unset.
 | ------------------------------ | ------------------------------------------------------------------------------------ | ---------------------------------- |
 | `auth`                         | Credential source: `auto`, `chatgpt`, or `api-key`; never a credential value         | `auto`                             |
 | `scan.mode`                    | `standard`, `deep` or `leads`                                                        | `standard`                         |
-| `scan.leads_file`              | Local JSON catalog for Leads mode, relative to the project file                      | Unset                              |
+| `scan.leads_file`              | Local JSON catalog or OSV JSONL database, relative to the project file               | State directory if available       |
 | `scan.max_time_minutes`        | In minutes. Standard and Leads use it as guidance. Deep limits total discovery time. | Unset except in Deep (5760)        |
 | `scan.cyber_access_program`    | Experimental OpenAI program: `standard`, `daybreak_blue`, or `daybreak_red`          | Blue when bundled Codex offers it  |
 | `scan.scope`                   | Exactly one of `paths: [src]`, `diff: {base: HEAD}`, or `working_tree: {}`           | Whole repository                   |
@@ -204,6 +204,8 @@ supported scan types, cost-limit behavior, and the saved report.
 
 The project catalog is read only when the effective mode is `leads`.
 An explicit `--leads-file` takes precedence and requires Leads mode.
+If neither option is set, Leads looks for `advisories.jsonl` in the
+Codex Security state directory.
 See [lead-driven scans](../sdk/typescript/docs/cli.md#experimental-lead-driven-scans)
 for the catalog format and supported targets.
 

@@ -6000,10 +6000,6 @@ export class CodexSecurity {
       throw new ConfigurationError(
         "leadsFile / --leads-file requires leads mode.",
       );
-    const leads =
-      options.leadsFile === undefined
-        ? undefined
-        : await readScanLeads(options.leadsFile, repo);
     const prompts = await resolveScanPrompts(options, repo);
     if (prompts.validationPrompt !== undefined) {
       if (
@@ -6040,6 +6036,19 @@ export class CodexSecurity {
       canonicalStateDirectory,
       "state",
     );
+    let leadsFile: string | undefined = options.leadsFile;
+    if (mode === "leads" && leadsFile === undefined) {
+      const database = join(canonicalStateDirectory, "advisories.jsonl");
+      if (await lstat(database).catch(nullIfMissingFile)) leadsFile = database;
+    }
+    const leads =
+      leadsFile === undefined
+        ? undefined
+        : await readScanLeads(leadsFile, repo, {
+            paths: normalized.paths,
+            excludePaths,
+            signal,
+          });
     return {
       repository: repo,
       target: normalized,
