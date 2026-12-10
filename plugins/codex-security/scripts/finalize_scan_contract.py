@@ -257,13 +257,24 @@ def _read_saved_threat_model(
                 )
                 with os.fdopen(descriptor, "rb") as handle:
                     saved = handle.read()
-                matches = saved == contents
+
+                def matches_projection(context: dict[str, Any], current: bytes) -> bool:
+                    # Compare full documents. Only generated metadata changed its URL escaping.
+                    return saved == current or (
+                        b"\\_" in saved
+                        and saved
+                        == threat_model_projection.render_threat_model(
+                            model, context, legacy_url_underscores=True
+                        )
+                    )
+
+                matches = matches_projection(provenance, contents)
                 if not matches and "baseRevision" in provenance:
                     # Older diff documents omitted the base and preferred revision over headRevision.
                     legacy = provenance.copy()
                     del legacy["baseRevision"]
                     legacy["revision"] = scan["target"].get("revision") or provenance["revision"]
-                    matches = saved == _render_threat_model(model, legacy)
+                    matches = matches_projection(legacy, _render_threat_model(model, legacy))
                 if matches:
                     current_path = str(scan_dir / "threatmodel.md")
             except (ContractError, OSError):
