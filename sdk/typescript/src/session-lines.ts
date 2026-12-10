@@ -13,8 +13,13 @@ export function parseSessionLine(line: string | undefined) {
   return asRecord(parseJson(() => line));
 }
 
+export type HeaderDamage = { error?: Error };
+
 /** Plain and cold compressed rollouts have the same newline-delimited format. */
-export async function* sessionLines(path: string): AsyncGenerator<string> {
+export async function* sessionLines(
+  path: string,
+  damage?: HeaderDamage,
+): AsyncGenerator<string> {
   const decompressor = path.endsWith(".zst")
     ? await sessionDecompressor()
     : null;
@@ -24,6 +29,10 @@ export async function* sessionLines(path: string): AsyncGenerator<string> {
   const lines = createInterface({ input: stream, crlfDelay: Infinity });
   try {
     yield* lines;
+  } catch (error) {
+    const decodeError = decompressor?.decodeError;
+    if (!damage || !decodeError || error !== decodeError) throw error;
+    damage.error ??= decodeError;
   } finally {
     lines.close();
     stream.destroy();
@@ -56,13 +65,13 @@ export async function firstNativeSessionLine(
   }
 }
 
-async function sessionDecompressor(): Promise<Transform> {
+async function sessionDecompressor() {
   // Decode every concatenated frame and reject truncated tails. Native Node
   // Zstandard streams can finish successfully after only the first frame.
   const decoder = (await import(
     pathToFileURL(
       join(await bundledPluginRoot(), "mcp", "session-decompression.mjs"),
     ).href
-  )) as { createZstdDecompress: () => Transform };
+  )) as { createZstdDecompress: () => Transform & { decodeError?: Error } };
   return decoder.createZstdDecompress();
 }

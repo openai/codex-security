@@ -307,6 +307,13 @@ def test_diff_registration_does_not_fetch_missing_local_objects(
     if missing_object == "base_commit":
         assert result["returncode"] != 0
         assert "Base revision does not resolve to a local Git commit" in result["stderr"]
+    elif missing_object == "base_tree":
+        draft = Draft(tmp_path / "state", result["scanId"], tmp_path / "scan")
+        with draft.db() as db:
+            db.row_factory = sqlite3.Row
+            scan = db.execute("SELECT * FROM scans WHERE id = ?", (draft.scan_id,)).fetchone()
+        with pytest.raises(SystemExit, match="Diff inventory was unavailable"):
+            load_script("workbench_db").requested_finding_scope(scan)
     assert (
         subprocess.run(
             ["git", "-C", str(target), "cat-file", "-e", oid],
@@ -481,6 +488,32 @@ def test_completion_binds_diff_snapshot_digest(tmp_path, kind):
     sealed = draft.artifacts()
     assert draft.run()["progress"]["status"] == "complete"
     assert draft.artifacts() == sealed
+
+
+@pytest.mark.parametrize("kind", ["paths", "commit", "range", "working_tree"])
+@pytest.mark.parametrize("connected", [False, True])
+def test_completion_requires_a_location_in_the_selected_files(tmp_path, kind, connected):
+    if kind == "paths":
+        target = tmp_path / "target"
+        initialize_git_repository(target)
+        state, directory = tmp_path / "state", tmp_path / "scan"
+        registered = register_cli_scan(
+            state, target, directory, scan_target={"kind": "paths", "paths": ["README.md"]}
+        )
+        draft = Draft(state, registered["scanId"], directory)
+        write_completed_contract(directory, draft.scan_id, target)
+    else:
+        draft, _ = _diff_draft(tmp_path, kind)
+    finding = draft.findings()[0]
+    finding["locations"] = [{"path": "helper.py", "startLine": 1}]
+    if connected:
+        finding["locations"].append({"path": "README.md", "startLine": 1})
+    draft.set_findings(finding)
+    result = draft.run()
+    assert result["findingCount"] == int(connected)
+    assert [item["locations"] for item in draft.findings()] == (
+        [finding["locations"]] if connected else []
+    )
 
 
 def test_completion_preserves_legacy_sealed_diff_snapshot_digest(tmp_path):

@@ -35,6 +35,10 @@ export function decodeUnreserved(value: string): string {
   });
 }
 
+export function qualifiedBranch(ref: string) {
+  return ref.startsWith("refs/") ? ref : `refs/heads/${ref}`;
+}
+
 export function isGitHubCloudHost(host: string): boolean {
   return host === "github.com" || host.endsWith(".ghe.com");
 }
