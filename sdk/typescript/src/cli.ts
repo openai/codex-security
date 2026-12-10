@@ -361,6 +361,7 @@ import {
   preserveCredentialHomeSettings,
   writeCredentialHomeConfig,
   requireOutputOutsideRepositories,
+  canonicalConfigPath,
   canonicalizeModelSafePath,
   codexSecurityCredentialAllowsAmbientImport,
   codexSecurityCredentialHome,
@@ -458,6 +459,7 @@ import {
 } from "./targets.js";
 import {
   inspectTrustedExecutable,
+  isWithin,
   resolveTrustedExecutable,
 } from "./trusted-executable.js";
 import {
@@ -1992,6 +1994,36 @@ async function runCodexSkillProcess(
     let modelProvider: string | undefined;
     // runSkill selects auth; other process callers supply their own environment.
     if (output?.auth !== undefined) {
+      const directory = await realpath(
+        output.directory ?? output.appServer?.directory ?? process.cwd(),
+      );
+      const protectedRoots = [
+        directory,
+        ...(await enclosingGitWorktreeRoots(directory, output.signal)),
+      ];
+      if (output.stackTarget)
+        protectedRoots.push(
+          ...(await enclosingGitWorktreeRoots(
+            output.stackTarget,
+            output.signal,
+          )),
+        );
+
+      // A checkout must not choose the endpoint for a provider credential.
+      const home = configuredCodexHome(processEnvironment);
+      const configPaths = [
+        home,
+        await canonicalConfigPath(home),
+        await canonicalConfigPath(join(home, "config.toml")),
+      ];
+      if (
+        protectedRoots.some((root) =>
+          configPaths.some((path) => isWithin(root, path)),
+        )
+      )
+        throw new ConfigurationError(
+          "Keep CODEX_HOME and its config.toml outside the target and any enclosing Git worktree.",
+        );
       const ambientAuthConfig = await readCodexHomeConfig(
         processEnvironment,
         output.signal,
@@ -2032,17 +2064,6 @@ async function runCodexSkillProcess(
         (validationProvider ||
           output.stackTarget ||
           output.appServer?.linkedEvidence);
-      const cwd =
-        output.directory ?? output.appServer?.directory ?? process.cwd();
-      const directory = stored || isolated ? await realpath(cwd) : cwd;
-      const protectedRoots = [directory];
-      if (stored || isolated)
-        protectedRoots.push(
-          ...(await enclosingGitWorktreeRoots(
-            isolated && output.stackTarget ? output.stackTarget : directory,
-            output.signal,
-          )),
-        );
       const checkHome = (path: string) =>
         requireOutputOutsideRepositories(protectedRoots, path, "runtime");
       if (stored) {

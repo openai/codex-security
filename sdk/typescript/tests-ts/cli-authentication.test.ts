@@ -1150,6 +1150,21 @@ describe("skill authentication", () => {
     );
   });
 
+  test("validation rejects provider settings from an enclosing checkout before launch", async () => {
+    expect(spawnSync("git", ["init", "--quiet", stateDirectory]).status).toBe(
+      0,
+    );
+    const result = await runProviderSkill(stateDirectory, {
+      command: "validate",
+      overrides: [],
+      ambientConfig: GATEWAY_CONFIGURATION,
+      environment: { GATEWAY_API_KEY: "synthetic-key" },
+    });
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain("CODEX_HOME");
+    expect(result.launch).toBeUndefined();
+  });
+
   test.each([false, true])(
     "native validation keeps the selected provider in a trusted checkout (stored credentials %p)",
     async (stored) => {
@@ -1674,6 +1689,7 @@ describe("skill authentication", () => {
       await stderr.run(
         [command, "Synthetic issue", "--auth", "api-key"],
         dependencies({
+          currentDirectory: skillDirectory,
           onCodex: (_args, output, environment, input) =>
             runCodexSkillCommand(
               ["-e", 'throw new Error("must not launch")'],
@@ -1950,6 +1966,7 @@ describe("skill authentication", () => {
           {
             command,
             auth,
+            directory: skillDirectory,
             modelProvider: provider,
             stdout: capture().stream,
             stderr: capture().stream,
