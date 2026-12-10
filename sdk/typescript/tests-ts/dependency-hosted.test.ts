@@ -53,6 +53,22 @@ const handler = {
   remainingQuestions: ["Can an external caller reach the handler?"],
 };
 
+const decodeSink = {
+  id: "decode",
+  function: "decode",
+  package: "sample-codec",
+  versionScheme: "semver",
+  affectedVersions: ["<2.0.0"],
+  preconditions: [],
+};
+
+function document(name: string) {
+  return {
+    format: "codex-security.stacks/v2",
+    captures: [{ stacks: [{ frames: [{ name: "decode" }, { name }] }] }],
+  };
+}
+
 function selectFrames(receiptId: string, indices = [0]) {
   return indices.map((index) => ({
     receiptId,
@@ -166,11 +182,7 @@ test("hosted init freezes raw captures, catalog selectors and scope for resume",
   await mkdir(raw);
   const write = (name: string, data: unknown) =>
     writeFile(join(raw, name + ".json"), JSON.stringify(data));
-  const capture = (name: string) =>
-    write("stacks", {
-      format: "codex-security.stacks/v2",
-      captures: [{ stacks: [{ frames: [{ name: "decode" }, { name }] }] }],
-    });
+  const capture = (name: string) => write("stacks", document(name));
   await capture("handler");
   await write("sources", {
     format: "codex-security.sources/v2",
@@ -182,16 +194,7 @@ test("hosted init freezes raw captures, catalog selectors and scope for resume",
   await write("sinks", {
     format: "codex-security.sinks/v2",
     cve,
-    sinks: [
-      {
-        id: "decoder",
-        function: "decode",
-        package: "sample-codec",
-        versionScheme: "semver",
-        affectedVersions: ["1.0.0"],
-        preconditions: [],
-      },
-    ],
+    sinks: [{ ...decodeSink, id: "decoder", affectedVersions: ["1.0.0"] }],
   });
   using lookup = spyOn(globalThis, "fetch").mockResolvedValue(
     Response.json(advisory),
@@ -480,21 +483,6 @@ const hypothesis = [
   "Does the decoder consume external bytes?",
 ];
 const window = { start: "2026-01-01T00:00:00Z", end: "2026-01-02T00:00:00Z" };
-const decodeSink = {
-  id: "decode",
-  function: "decode",
-  package: "sample-codec",
-  versionScheme: "semver",
-  affectedVersions: ["<2.0.0"],
-  preconditions: [],
-};
-
-function document(name: string) {
-  return {
-    format: "codex-security.stacks/v2",
-    captures: [{ stacks: [{ frames: [{ name: "decode" }, { name }] }] }],
-  };
-}
 
 test("captured uses stay within the selected labels, query window and workload", async () => {
   await using dir = await scopedTemporaryDirectory("hosted-scope-");
@@ -764,8 +752,7 @@ test("profiler receipts preserve page coverage and convert root-first frames onc
       clickhouse_query_id: "query-id",
       scope: {
         service: "sample",
-        start: window.start,
-        end: window.end,
+        ...window,
         query: {
           kind: "pair",
           requestTag: "profiler-request-tag",
