@@ -240,6 +240,7 @@ export function createMultiscanFixtures() {
       maxCostUsd?: number;
       ownerSuggestions?: boolean;
       target: NormalizedTarget;
+      excludePaths: string[];
     }
   >();
   let fixtureState: string | undefined;
@@ -332,6 +333,8 @@ export function createMultiscanFixtures() {
       manifest.scan.id = request.id;
       findings.scanId = request.id;
       coverage.scanId = request.id;
+      manifest.scan.scope.excludePaths = coverage.excludePaths =
+        request.excludePaths;
       if (targetRoot !== undefined) request.repository = targetRoot;
     }
     const id = basename(dirname(outputDir));
@@ -343,7 +346,8 @@ export function createMultiscanFixtures() {
       const digest = sha256(`local-workspace\0${checkout}`);
       manifest.scan.target.targetId = `target_sha256_${digest}`;
       manifest.scan.target.displayName = basename(checkout);
-      manifest.scan.target.revision = task["revision"]!;
+      manifest.scan.target.revision =
+        request?.revision ?? task["revision"]!.trim().toLowerCase();
       delete manifest.scan.target.snapshotDigest;
       const scope = task["scope"]?.trim();
       let normalizedScope = scope ? posix.normalize(scope) : ".";
@@ -412,6 +416,7 @@ export function createMultiscanFixtures() {
       digest: scanRequestDigest(config, settings, repository),
       maxCostUsd: settings.maxCostUsd,
       ownerSuggestions: settings.ownerSuggestions,
+      excludePaths: normalizeExcludedPaths(settings.excludePaths),
       target: Array.isArray(settings.target)
         ? await normalizeTarget(repository, settings.target)
         : { kind: "repository", paths: [] },
@@ -463,6 +468,7 @@ export function createMultiscanFixtures() {
             maxCostUsd: request.maxCostUsd,
             ownerSuggestions: request.ownerSuggestions,
             target: request.target,
+            excludePaths: request.excludePaths,
           }),
           bytes ? `sha256:${sha256(bytes)}` : null,
         ],

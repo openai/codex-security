@@ -719,6 +719,11 @@ storage location without creating a scan directory. Deep dry runs report on
 stderr that the [worker sandbox](https://github.com/openai/codex-security/blob/main/docs/project-configuration.md#deep-scan-sandbox-qualification)
 is untested because no workers start.
 
+With or without a project file, `scan --dry-run --json` shows the selected
+`failOnSeverity`, `scanPromptFile`, `validationPromptFile`, and `postScanPromptFile`
+when set. It reports `cyberAccessProgram` only for an explicit choice. Dry runs
+do not check program availability or discover an automatic selection.
+
 Pass boolean scan options as bare flags or use lowercase `=true` or `=false`.
 
 When a cost limit is configured, `scan --dry-run` shows the resolved
@@ -1681,6 +1686,9 @@ estimate. Models without known prices have no estimate.
 The component dashboard marks the subtotal as partial if any component lacks
 a price or complete usage. If no component has an estimate, it shows
 `unavailable` once a measurement arrives or a component finishes.
+After a budget stop, bulk and component receipts keep the final `measurement`
+but omit the top-level `cost` if that reading is partial or lower than the
+estimate that triggered the stop.
 
 JSON, history, and bulk receipts include `cost.estimatedUsdRange` (`min`, `max`,
 and `context: "unknown"`). A null maximum means no upper estimate is available.
@@ -1951,9 +1959,11 @@ so appends and interrupted-line repairs stay local to the campaign.
 
 Each nonempty committed line in `results.jsonl` must be a JSON object with a task
 ID from the manifest, a supported status, and a positive safe integer attempt
-number. Older recovery runs could record a failure as attempt zero before the
-first scan started. Resume validates that record and skips it when selecting
-a scan to recover. Each absolute output directory must end with the corresponding
+number. Recovery ignores a legacy attempt-zero budget denial after a pre-scan
+failure. New receipts record the scan ID and resolved paths. Recovery verifies
+the revision, coverage mode and paths against the campaign before reuse.
+A mismatch preserves the old output and starts a fresh attempt.
+Each absolute output directory must end with the corresponding
 `artifacts/<task-id>/attempt-<number>` path. To skip a completed attempt, the
 saved path must identify that attempt under the canonical or user-selected
 campaign directory. Resume evaluates the campaign severity threshold against
@@ -3444,6 +3454,8 @@ the next page when more tokens are available. `--token-count` returns the
 estimated size instead. A failed full-output JSON or JSONL response always
 retains its error code and message. If the failure carries result data,
 `--token-count` reports its size in `meta.tokenCount`.
+For invalid `scan` arguments, stderr still explains the error in full even
+when you request only a token count or a short excerpt.
 
 `skills add` syncs generated CLI command guidance; it does not install the full
 Codex Security plugin. `mcp add` registers the CLI as an MCP server, exposing

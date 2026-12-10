@@ -34,6 +34,7 @@ import type { CodexSecurity, ScanOptions } from "./api.js";
 import type { CodexSecurityConfig, JsonObject } from "./config.js";
 import {
   ContractSchemaError,
+  expectedCoverageMode,
   loadContractWithScanDirectory,
   readScanFile,
   validatedFileDigests,
@@ -111,6 +112,7 @@ interface MultiscanReceipt extends MultiscanTask {
   targetId?: string;
   scanId?: string;
   resolvedScope?: string;
+  resolvedPaths?: readonly string[];
   snapshotDigest?: string;
   threatModelPath?: string;
   cost?: ScanCost;
@@ -558,7 +560,10 @@ async function runCampaign(
         selectAttempt(task, artifactOutput, receipt),
         (warning) => emitWarnings([warning]),
       );
-      if (resumed !== undefined) {
+      if (resumed instanceof Error) {
+        // A different scan occupies this attempt. It cannot be resumed as the original.
+        work.rejectedAttempt = receipt.attempt;
+      } else if (resumed !== undefined) {
         if (receipt.status !== "failed" && receipt.warnings?.length)
           emitWarnings(receipt.warnings);
         policyFailed ||=
@@ -674,6 +679,7 @@ async function runCampaign(
         let targetId: string | undefined;
         let scanId: string | undefined;
         let resolvedScope: string | undefined;
+        let resolvedPaths: readonly string[] | undefined;
         let snapshotDigest: string | undefined;
         let cost: Readonly<ScanCost> | null = null;
         let measurement: Readonly<ScanUsageMeasurement> | null = null;
@@ -930,6 +936,8 @@ async function runCampaign(
           savedUsage = result.usage;
           if (task.scope !== undefined)
             resolvedScope ??= result.manifest.scan.scope.includePaths[0];
+          if (task.scope !== undefined || Array.isArray(scanSettings?.target))
+            resolvedPaths = result.manifest.scan.scope.includePaths;
           targetId = result.manifest.scan.target.targetId;
           scanId = result.manifest.scan.id;
           snapshotDigest = result.manifest.scan.target.snapshotDigest;
@@ -995,6 +1003,7 @@ async function runCampaign(
           ...(targetId === undefined ? {} : { targetId }),
           ...(scanId === undefined ? {} : { scanId }),
           ...(resolvedScope === undefined ? {} : { resolvedScope }),
+          resolvedPaths,
           ...(snapshotDigest === undefined ? {} : { snapshotDigest }),
           ...(threatModelPath === null ? {} : { threatModelPath }),
           ...(measurement === null ? {} : { measurement }),
@@ -1481,12 +1490,18 @@ function recordReceipt(
     throw new Error("Receipt task id is absent from the campaign manifest");
   saved.id = taskId;
   const previous = receipts.get(id);
-  // Older recovery used the prior scan number, or zero before the first scan.
-  const legacyPreflightFailure =
-    previous?.scan === undefined &&
+  // Older versions wrote failed receipts when the budget denied dispatch.
+  const denied =
     saved.status === "failed" &&
+    saved.error === BATCH_COST_EXHAUSTED &&
+    saved.operationId === previous?.scan?.operationId &&
+    !saved.cost &&
+    !saved.measurement;
+  const legacyPreflightFailure =
     saved.attempt === 0 &&
-    typeof saved.error === "string" &&
+    previous !== undefined &&
+    previous.scan === undefined &&
+    denied &&
     saved.policyFailed === undefined;
   if (
     !legacyPreflightFailure &&
@@ -1562,13 +1577,6 @@ function recordReceipt(
   )
     throw new Error("Expected complete, partial or unknown receipt coverage");
   if (legacyPreflightFailure) return;
-  // Older versions wrote failed receipts when the budget denied dispatch.
-  const denied =
-    saved.status === "failed" &&
-    saved.error === BATCH_COST_EXHAUSTED &&
-    saved.operationId === previous?.scan?.operationId &&
-    !saved.cost &&
-    !saved.measurement;
   receipts.set(id, {
     onlyBudgetDenials: denied && (!previous || previous.onlyBudgetDenials),
     maxAttempt: Math.max(previous?.maxAttempt ?? 0, saved.attempt),
@@ -1883,7 +1891,7 @@ async function loadResumableScan(
       )) === undefined
     )
       throw accepted;
-    return undefined;
+    return accepted;
   }
   if (!accepted || !receipt || !isCompletedReceipt(receipt)) return undefined;
   const matchedRoot = await verifiedCampaignCheckout(accepted, attempt);
@@ -1945,12 +1953,12 @@ async function verifiedCampaignCheckout(
   const matchedRoot = targetRoots.find(
     (root) => target.targetId === targetIdFor(root),
   );
-  const expectedMode =
-    requestedPaths !== undefined
-      ? "scoped_path"
-      : task.mode === "deep"
-        ? "deep_repository"
-        : "repository";
+  const expectedMode = expectedCoverageMode(
+    requestedPaths === undefined
+      ? { kind: "repository", paths: [] }
+      : { kind: "paths", paths: [...requestedPaths] },
+    task.mode,
+  );
   if (
     manifest.scan.status !== "completed" ||
     (receipt?.scanId !== undefined && receipt.scanId !== manifest.scan.id) ||
@@ -1993,12 +2001,15 @@ async function verifiedCampaignCheckout(
       metadata !== undefined &&
       receipt?.scope !== undefined &&
       receipt.resolvedScope === undefined &&
+      receipt.resolvedPaths === undefined &&
       expectedPaths[0] !== posix.normalize(receipt.scope).replace(/\/+$/u, "")
     )
       return undefined;
   }
   const actualPaths = new Set(scope.includePaths);
   if (
+    (receipt?.resolvedPaths !== undefined &&
+      !isDeepStrictEqual(receipt.resolvedPaths, scope.includePaths)) ||
     actualPaths.size !== scope.includePaths.length ||
     actualPaths.size !== expectedPaths.length ||
     !expectedPaths.every(
