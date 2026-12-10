@@ -24,11 +24,8 @@ import {
 } from "./private-finding-import.js";
 import { readCloudCredentials } from "./cloud-publish.js";
 import type { LocalExternalImportOptions } from "./external-findings-import.js";
-import { armorCodeRepositoryUrl } from "./armorcode-findings.js";
+import { armorCodeRepositoryUrls } from "./armorcode-findings.js";
 import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
-import { tenableReportFormat } from "./tenable-findings.js";
-import { crowdstrikeReportFormat } from "./crowdstrike-findings.js";
-import { tenzaiReportFormat } from "./tenzai-findings.js";
 import {
   guardianFindingId,
   guardianFindingRepository,
@@ -44,6 +41,7 @@ import {
   EXTERNAL_FINDINGS_PROVIDERS,
   readExternalFindings,
   requireCloudReader,
+  localOnlyReaders,
   semgrepSarifRepositories,
   snykFileRepositories,
   type CloudFindingsReader,
@@ -573,12 +571,8 @@ function checkFindingProvider(
   provider: Provider,
 ): void {
   function checkFormat(format: unknown) {
-    if (format === tenableReportFormat)
-      requireCloudReader({ provider: "tenable" });
-    if (format === crowdstrikeReportFormat)
-      requireCloudReader({ provider: "crowdstrike" });
-    if (format === tenzaiReportFormat)
-      requireCloudReader({ provider: "tenzai" });
+    for (const reader of localOnlyReaders)
+      if (format === reader.format) requireCloudReader(reader);
     if (format === guardianSelectionFormat && provider !== "semgrep")
       throw new CodexSecurityError(
         "Use the semgrep provider for Guardian findings.",
@@ -1652,7 +1646,7 @@ async function preparePublicationInput(
         evidence.details?.repository?.url,
       ];
       if (provider === "armorcode") {
-        urls.push(armorCodeRepositoryUrl(evidence.source_data, "cloud"));
+        urls.push(...armorCodeRepositoryUrls(evidence.source_data, "cloud"));
       } else if (provider === "wiz") {
         const native =
           hasProjection ||

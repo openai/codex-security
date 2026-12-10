@@ -968,9 +968,9 @@ async function xaiDiscoveryProbe(
     expect(fetch).toHaveBeenCalledTimes(1);
     const [url, options] = fetch.mock.calls[0]!;
     expect(url.href).toBe("https://api.x.ai/v1/responses?version=preview");
-    expect(new Headers(options.headers).get("authorization")).toBe(
-      "Bearer synthetic-xai-key",
-    );
+    const headers = new Headers(options.headers);
+    expect(headers.get("authorization")).toBe("Bearer synthetic-xai-key");
+    expect(headers.get("x-synthetic")).toBe(workerHeader);
     const { tools } = JSON.parse(options.body);
     const hasTool = (name: string) =>
       tools.some(
@@ -982,6 +982,8 @@ async function xaiDiscoveryProbe(
     fetch.mockClear();
   };
 }
+
+const workerHeader = "synthetic-worker-header";
 
 test.each([
   ["root", "openai", "rerun", "api-key"],
@@ -1015,6 +1017,18 @@ test.each([
       provider === "xai"
         ? "https://api.x.ai/v1"
         : "https://endpoint.example.test/v1";
+    const providerTable = {
+      ...(probe
+        ? { name: "xAI", env_key: "XAI_API_KEY" }
+        : OPENROUTER_CODEX_PROVIDER),
+      base_url: endpoint,
+      query_params: { version: "preview" },
+      ...(probe &&
+        selection === "profile" && {
+          "http_headers.X-Synthetic": workerHeader,
+        }),
+    };
+    const overridden = "https://unused-provider.example.test/v1";
     const routing: JsonObject =
       provider === "openai"
         ? {
@@ -1024,26 +1038,41 @@ test.each([
         : {
             ...(probe && {
               model_catalog_json: catalogPath,
+              "model_providers.gateway": {
+                name: "Synthetic",
+                auth: { command: "synthetic-auth" },
+              },
+              ...(selection === "root"
+                ? {
+                    "model_providers.gateway.auth.env.HELPER_MODE":
+                      "synthetic-mode",
+                    "model_providers.xai.http_headers": {
+                      "X-Synthetic": workerHeader,
+                    },
+                  }
+                : {
+                    "model_providers.gateway.auth": {
+                      "env.HELPER_MODE": "synthetic-mode",
+                    },
+                    model_providers: {
+                      xai: { http_headers: { "X-Synthetic": "unused" } },
+                    },
+                  }),
               "features.incremental_tools": true,
               features: { incremental_tools: true },
               "features ": { incremental_tools: true },
             }),
             model_provider: provider,
-            model_providers: {
-              [provider]: {
-                ...(probe
-                  ? { name: "xAI", env_key: "XAI_API_KEY" }
-                  : OPENROUTER_CODEX_PROVIDER),
-                base_url: endpoint,
-                query_params: { version: "preview" },
-              },
-            },
+            ...(probe
+              ? { "model_providers.xai": providerTable }
+              : { model_providers: { [provider]: providerTable } }),
           };
     const environment = {
       CODEX_HOME: join(root, "ambient"),
       CODEX_SECURITY_STATE_DIR: join(root, "state"),
       OPENAI_API_KEY: "synthetic-openai-key",
       CODEX_SECURITY_EMBEDDINGS_API_KEY: "synthetic-embedding-key",
+      Codex_Security_Embeddings_Api_Key: "mixed-case-key",
       OPENROUTER_API_KEY: "synthetic-openrouter-key",
       XAI_API_KEY: "synthetic-xai-key",
       NO_PROXY: "example.invalid",
@@ -1077,10 +1106,10 @@ test.each([
           repositoryRevision: async () => "deadbeef",
           createCodex: async (options) => {
             const worker = await workerRuntimeSettings(options.env!);
-            for (const env of [options.env, worker.environment])
-              expect(
-                env?.["CODEX_SECURITY_EMBEDDINGS_API_KEY"],
-              ).toBeUndefined();
+            const keys = Object.keys({ ...options.env, ...worker.environment });
+            expect(keys.map((key) => key.toUpperCase())).not.toContain(
+              "CODEX_SECURITY_EMBEDDINGS_API_KEY",
+            );
             const profile = worker.nativeProfile
               ? await readProviderProfile(
                   options.env!["CODEX_HOME"]!,
@@ -1102,6 +1131,20 @@ test.each([
               );
             }
             if (probe) {
+              const flags = [
+                worker.config,
+                options.config,
+                options.configOverrides,
+              ];
+              expect(JSON.stringify(flags)).not.toContain(workerHeader);
+              expect(JSON.stringify(flags)).not.toContain(overridden);
+              expect(JSON.stringify(flags)).not.toContain("synthetic-mode");
+              expect(profile).toMatchObject({
+                model_providers: {
+                  xai: { http_headers: { "X-Synthetic": workerHeader } },
+                  gateway: { auth: { env: { HELPER_MODE: "synthetic-mode" } } },
+                },
+              });
               expect(options.configOverrides).toContain(
                 "features.incremental_tools=false",
               );
@@ -1122,14 +1165,16 @@ test.each([
         },
       );
     await using client = createSecurity({
-      codexOverrides:
-        selection === "root"
+      codexOverrides: {
+        ...(probe && { "model_providers.xai.base_url": overridden }),
+        ...(selection === "root"
           ? routing
           : {
               openai_base_url: "https://unused.example.test/v1",
               profile: "selected",
               profiles: { selected: routing },
-            },
+            }),
+      },
     });
     await expect(
       client.run(repository, { mode: "deep", outputDir: scan, auth }),
@@ -1150,6 +1195,9 @@ test.each([
     expect(status, stderr.text()).toBe(2);
     expect(JSON.parse(stdout.text()).message).toContain(
       "worker snapshot ready",
+    );
+    expect(environment.CODEX_SECURITY_EMBEDDINGS_API_KEY).toBe(
+      "synthetic-embedding-key",
     );
   },
 );

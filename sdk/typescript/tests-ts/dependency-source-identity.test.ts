@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { hash } from "node:crypto";
-import { basename } from "node:path";
+import { copyFile, unlink } from "node:fs/promises";
+import { basename, join } from "node:path";
 import {
   readDependencySourceCitation,
   readDependencyTarget,
@@ -55,6 +56,14 @@ test("a citation hashes the whole committed blob and decodes only the requested 
     await expect(
       readDependencySourceCitation(repo, rev, { ...range, path: file }),
     ).rejects.toThrow(reason);
+
+  // Simulate a damaged loose object in the throwaway checkout.
+  const objectPath = (id: string) =>
+    join(repo, ".git", "objects", id.slice(0, 2), id.slice(2));
+  const dirty = git(repo, "hash-object", "-w", path);
+  await unlink(objectPath(blob));
+  await copyFile(objectPath(dirty), objectPath(blob));
+  await expect(cite(1, 1)).rejects.toThrow(/object ID/);
 });
 
 test("target labels use the remote repository path without credentials or local directories", async () => {
