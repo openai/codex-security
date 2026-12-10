@@ -1659,8 +1659,6 @@ describe("connected Linear publication", () => {
     );
 
     expect(recorded).toEqual(["SEC-WRITTEN", "SEC-SALVAGED"]);
-    expect(receipt?.warnings?.join(" ")).toContain("SEC-WRITTEN");
-    expect(receipt?.warnings?.join(" ")).not.toContain("SEC-SALVAGED");
     expect(receipt).toMatchObject({
       scanId: publication.scanId,
       created: [
@@ -1675,6 +1673,8 @@ describe("connected Linear publication", () => {
         counts: { created: 2, acknowledged: 2, failed: null },
       },
     });
+    expect(receipt?.warnings?.join(" ")).toContain(recorded[0]!);
+    expect(receipt?.warnings?.join(" ")).not.toContain(recorded[1]!);
     expect(observations).toMatchObject([
       {
         outcome: "indeterminate",
