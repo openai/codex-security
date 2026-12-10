@@ -10974,6 +10974,7 @@ async function runFindingPatches(
   stderr.write(
     `\nPatching ${formatItemCount(selected.findings.length, "confirmed finding")}...\n`,
   );
+  const { repository } = selected;
   const patches: FindingPatch[] = [];
   for (const finding of await remediationFindings(selected, dependencies)) {
     const response = captureOutput();
@@ -10981,7 +10982,7 @@ async function runFindingPatches(
     const progress = new FindingProgressPresenter(
       stderr,
       dependencies,
-      selected.repository,
+      repository,
       selected.findings.length,
       interactive,
     );
@@ -10993,12 +10994,9 @@ async function runFindingPatches(
       },
     });
     let status: number;
-    let changed: boolean;
-    let observedTree: string | undefined;
-    let observedFiles: Set<string> | undefined;
-    let base: string | Map<string, string>;
+    let changes: Set<string> | { before: string; after: string };
     try {
-      base = await snapshotPatchState(selected.repository, dependencies);
+      const base = await snapshotPatchState(repository, dependencies);
       status = await runSkill(
         "fix-finding",
         [],
@@ -11008,7 +11006,7 @@ async function runFindingPatches(
         dependencies,
         {
           ...options,
-          directory: selected.repository,
+          directory: repository,
           findings: [finding],
           findingInstructions: instruction?.trim()
             ? { [finding.occurrenceId]: instruction }
@@ -11020,28 +11018,26 @@ async function runFindingPatches(
         throw new CodexSecurityError("Patch operation was interrupted.");
       }
       if (publication && typeof base === "string") {
-        observedTree = await snapshotPatchTree(
-          selected.repository,
-          dependencies,
-        );
-        changed = base !== observedTree;
+        changes = {
+          before: base,
+          after: await snapshotPatchTree(repository, dependencies),
+        };
       } else {
         // Compare against this turn only, including both sides of a rename.
-        const files = await changedPatchFiles(
-          selected.repository,
-          base,
-          dependencies,
-          ["--relative", "--no-renames"],
-        );
-        observedFiles = new Set(
-          files.map((file) => resolve(selected.repository, file)),
-        );
-        changed = observedFiles.size > 0;
+        const files = await changedPatchFiles(repository, base, dependencies, [
+          "--relative",
+          "--no-renames",
+        ]);
+        changes = new Set(files.map((file) => resolve(repository, file)));
       }
     } finally {
       progress.stop();
     }
 
+    const changed =
+      changes instanceof Set
+        ? changes.size > 0
+        : changes.before !== changes.after;
     const failed = (reason: string, files: string[] = []): FindingPatch => ({
       occurrenceId: finding.occurrenceId,
       status: "failed",
@@ -11088,17 +11084,6 @@ async function runFindingPatches(
           patch = failed(
             "The verified patch did not identify any changed files.",
           );
-        } else if (
-          parsed.data.status === "verified" &&
-          observedFiles &&
-          parsed.data.files.some(
-            (file) => !observedFiles.has(resolve(selected.repository, file)),
-          )
-        ) {
-          patch = failed(
-            "The patch reported files that did not change for this finding.",
-            parsed.data.files,
-          );
         } else {
           patch = parsed.data;
         }
@@ -11108,18 +11093,24 @@ async function runFindingPatches(
       }
     }
 
-    if (
-      publication &&
-      typeof base === "string" &&
-      observedTree !== undefined &&
-      patch.status === "verified"
-    ) {
-      const reason = await publication.record(
-        verifiedPatchFiles(selected, [patch]),
-        base,
-        observedTree,
-      );
-      if (reason) patch = failed(reason);
+    if (patch.status === "verified") {
+      if (changes instanceof Set) {
+        if (
+          patch.files.some((file) => !changes.has(resolve(repository, file)))
+        ) {
+          patch = failed(
+            "The patch reported files that did not change for this finding.",
+            patch.files,
+          );
+        }
+      } else if (publication) {
+        const reason = await publication.record(
+          verifiedPatchFiles(selected, [patch]),
+          changes.before,
+          changes.after,
+        );
+        if (reason) patch = failed(reason);
+      }
     }
     const title = safePatchText(finding.title);
     stderr.write(

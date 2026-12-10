@@ -1053,17 +1053,17 @@ describe("scan and patch workflow", () => {
       "high",
       "high",
     ]);
-    const repository = fixtures.currentDirectory;
-    let turn = 0;
     const outcome = await runWorkflow(
       ["scan", "--patch", "--fail-on-severity", "high", "--json"],
       {
         ...fixtures,
         onRepositoryCommand: runGitRepositoryCommand,
-        onCodex: async (_args, output) => {
-          const file = ++turn === 1 ? "src/finding-1.ts" : "unrelated.ts";
-          await writeFile(join(repository, file), "updated\n");
-          completePatch(output, { files: ["./src/finding-1.ts"] });
+        onCodex: (_args, output) => {
+          const finding = completePatch(output, {
+            files: ["./src/finding-1.ts"],
+          });
+          const path = finding.locations[0]!.path;
+          writeSource(fixtures.currentDirectory, path, "updated\n");
           return 0;
         },
       },
