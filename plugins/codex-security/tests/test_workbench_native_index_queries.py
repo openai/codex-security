@@ -816,6 +816,66 @@ def test_repository_summary_excludes_scans_without_progress(workbench_api, index
     assert unscanned["latestScan"] is None
 
 
+def test_exact_scan_lookup_accepts_uppercase_uuid(workbench_api, indexed_collections):
+    db, targets = indexed_collections
+    scan_id = "a0000000-0000-4000-8000-00000000abcd"
+    add_scan(db, scan_id, targets[0], target_id=stable_target_id(targets[0]))
+    db.execute("INSERT INTO scan_progress (scan_id,updated_at) VALUES (?,?)", (scan_id, NOW))
+    read = workbench_api["scan_history"].list_scans
+    result = read(db, query_args(scan_id=scan_id.upper()))
+    assert [row["scanId"] for row in result["scans"]] == [scan_id]
+    assert read(db, query_args(scan_id=scan_id[:8]))["total"] == 0
+
+
+def test_repository_activity_uses_all_scans_without_replacing_latest_scan(
+    workbench_api, indexed_collections
+):
+    db, targets = indexed_collections
+    target = stable_target_id(targets[0])
+    db.execute(
+        "UPDATE scans SET target_id = ?, status = 'running', started_at = ? WHERE id = ?",
+        (target, "2030-01-01T01:00:00Z", SCAN_IDS[1]),
+    )
+    db.execute(
+        "UPDATE scan_progress SET updated_at = '2030-01-01T03:00:00Z' WHERE scan_id = ?",
+        (SCAN_IDS[0],),
+    )
+    db.execute("UPDATE scans SET updated_at = '2030-01-01T02:00:00Z' WHERE id = ?", (SCAN_IDS[2],))
+    read = workbench_api["native_indexes"].list_repositories
+    for sort, offset in (("updated_desc", 0), ("updated_asc", 1)):
+        page = read(db, query_args(sort=sort, status="scanned", limit=1, offset=offset))
+        (repository,) = page["repositories"]
+        assert repository["targetId"] == target
+        assert repository["latestScan"]["scanId"] == SCAN_IDS[1]
+
+
+def test_running_repository_scan_uses_full_timestamp_precision(workbench_api, indexed_collections):
+    db, targets = indexed_collections
+    target = stable_target_id(targets[0])
+    for scan_id, fraction in zip(SCAN_IDS[:2], ("123200", "123100")):
+        db.execute(
+            "UPDATE scans SET target_id = ?, status = 'running', started_at = ? WHERE id = ?",
+            (target, f"2026-10-08T01:00:00.{fraction}Z", scan_id),
+        )
+    read = workbench_api["native_indexes"].list_repositories
+    (row,) = read(db, query_args(sort="updated_desc", target_id=target))["repositories"]
+    assert row["latestScan"]["scanId"] == SCAN_IDS[0]
+
+
+def test_repository_duplicate_name_includes_unscanned_targets(workbench_api, indexed_collections):
+    db, targets = indexed_collections
+    db.execute("DELETE FROM scan_progress WHERE scan_id = ?", (SCAN_IDS[1],))
+    db.execute(
+        "UPDATE security_targets SET current_path = ? WHERE id = ?",
+        (str(targets[1] / targets[0].name), stable_target_id(targets[1])),
+    )
+    read = workbench_api["native_indexes"].list_repositories
+    for target in targets:
+        args = query_args(sort="name_asc", target_id=stable_target_id(target))
+        (row,) = read(db, args)["repositories"]
+        assert row["duplicateName"] is (target != targets[2])
+
+
 def test_sorted_index_pages_and_exact_scan_lookup(workbench_api, indexed_collections):
     db, targets = indexed_collections
     scans = workbench_api["scan_history"].list_scans
