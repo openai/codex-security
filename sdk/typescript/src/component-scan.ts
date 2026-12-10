@@ -38,7 +38,7 @@ import type { Finding } from "./models.js";
 import { deferredReviewCount, type ScanResult } from "./result.js";
 import type { ScanActivity } from "./scan-activity.js";
 import { formatItemCount, type DeepScanProgress } from "./scan-progress.js";
-import type { ScanSettings } from "./scan-settings.js";
+import { SCAN_SEVERITIES, type ScanSettings } from "./scan-settings.js";
 import {
   BATCH_COST_EXHAUSTED,
   BatchCostPool,
@@ -493,6 +493,15 @@ export async function resumeComponentMatching(
       throw new Error("Expected one distinct source per unmatched finding.");
     seen.add(source.occurrenceId);
   }
+  if (
+    saved.findings.some(
+      ({ finding }) =>
+        typeof finding.findingId !== "string" ||
+        !finding.findingId.trim() ||
+        !SCAN_SEVERITIES.includes(finding.severity?.level),
+    )
+  )
+    throw new Error("Expected a finding ID and a known severity level.");
   const repository = await normalizeRepository(
     options.repository,
     options.signal,
@@ -549,6 +558,8 @@ async function matchComponents(
       return { ...finding, findingId };
     });
   const previous = first === undefined ? [] : componentFindings(first);
+  const original = findings;
+  const groups = new Map<string, string>();
   let error: string | undefined;
   try {
     options.signal?.throwIfAborted();
@@ -585,7 +596,16 @@ async function matchComponents(
         matching.related ??= [];
         matching.related.push(...comparison.related);
       }
-      findings = mergeFindingGroups(findings, comparison.matches);
+      if (comparison.matches.length) {
+        // Reconciliation expands prior groups. Reassign all their occurrences
+        // before rebuilding the groups in the original component order.
+        for (const match of comparison.matches) {
+          const group = match.beforeOccurrenceIds[0]!;
+          for (const id of match.beforeOccurrenceIds) groups.set(id, group);
+          for (const id of match.afterOccurrenceIds) groups.set(id, group);
+        }
+        findings = mergeFindingGroups(original, groups);
+      }
       previous.push(...current);
     }
   } catch (failure) {
@@ -619,44 +639,31 @@ async function matchComponents(
 
 function mergeFindingGroups(
   findings: CombinedFinding[],
-  matches: ScanComparisonResult["matches"],
+  groups: ReadonlyMap<string, string>,
 ): CombinedFinding[] {
-  if (!matches.length) return findings;
-  // Reconciliation expands confirmed groups and validates that each
-  // occurrence belongs to at most one match. Any member identifies it.
-  const byOccurrence = new Map<string, { merged?: CombinedFinding }>();
-  for (const match of matches) {
-    const group = {};
-    for (const id of match.beforeOccurrenceIds) byOccurrence.set(id, group);
-    for (const id of match.afterOccurrenceIds) byOccurrence.set(id, group);
-  }
-  // Build fresh groups in input order so ties favor the first finding and
-  // callers can retry with the original saved document.
+  const merged = new Map<string, CombinedFinding>();
   const result: CombinedFinding[] = [];
   for (const entry of findings) {
-    const group = byOccurrence.get(entry.finding.occurrenceId);
-    if (!group) {
+    const key = groups.get(entry.finding.occurrenceId);
+    if (key === undefined) {
       result.push(entry);
-    } else if (!group.merged) {
-      group.merged = { finding: entry.finding, sources: [...entry.sources] };
-      result.push(group.merged);
-    } else {
-      group.merged.finding = strongerFinding(
-        group.merged.finding,
-        entry.finding,
-      );
-      for (const source of entry.sources) group.merged.sources.push(source);
+      continue;
     }
+    const group = merged.get(key);
+    if (!group) {
+      const first = { finding: entry.finding, sources: [...entry.sources] };
+      merged.set(key, first);
+      result.push(first);
+      continue;
+    }
+    if (
+      SCAN_SEVERITIES.indexOf(entry.finding.severity.level) <
+      SCAN_SEVERITIES.indexOf(group.finding.severity.level)
+    )
+      group.finding = entry.finding;
+    for (const source of entry.sources) group.sources.push(source);
   }
   return result;
-}
-
-function strongerFinding(first: Finding, second: Finding): Finding {
-  const levels = ["critical", "high", "medium", "low", "informational"];
-  return levels.indexOf(second.severity.level) <
-    levels.indexOf(first.severity.level)
-    ? second
-    : first;
 }
 
 function renderReport(

@@ -530,6 +530,35 @@ test("resumed matches keep input order and severity ties without changing the sa
   expect(saved).toEqual(await json(summary.findingsPath!));
 });
 
+test("a transitive join keeps the earliest finding tied for highest severity", async () => {
+  const paths = await fixture();
+  const batches = [
+    [finding("a"), finding("b", "critical")],
+    [finding("c", "critical")],
+    [finding("d")],
+  ];
+  const summary = await scan(paths, {
+    maxTotalCostUsd: 9,
+    createSecurity: client(async (repository, options) =>
+      completed(repository, options, batches.shift()),
+    ),
+  });
+  const saved = await json(summary.findingsPath!);
+  const result = await resumeComponentMatching(saved, {
+    repository: paths.repository,
+    matchFindings: matcher(({ after }) => ({
+      matches: [
+        after[0]!.occurrenceId === "c"
+          ? match(["a"], ["c"])
+          : match(["b", "c"], ["d"]),
+      ],
+      uncertain: [],
+    })),
+  });
+  expect(groups(result)).toEqual([["a", "b", "c", "d"]]);
+  expect(result.findings[0]!.finding.occurrenceId).toBe("b");
+});
+
 test("rejects already matched or inconsistent component results before matching", async () => {
   const paths = await fixture();
   const summary = await scan(paths, { maxTotalCostUsd: 9 });
@@ -543,6 +572,17 @@ test("rejects already matched or inconsistent component results before matching"
   saved.findings.push(saved.findings[0]);
   await expect(resume()).rejects.toThrow("distinct source");
   saved.findings.pop();
+  const originalFinding = saved.findings[0].finding;
+  for (const invalid of [
+    { findingId: undefined },
+    { findingId: " " },
+    { severity: { level: "unknown" } },
+    { severity: undefined },
+  ]) {
+    saved.findings[0].finding = { ...originalFinding, ...invalid };
+    await expect(resume()).rejects.toThrow("finding ID and a known severity");
+  }
+  saved.findings[0].finding = originalFinding;
   saved.deduplication.status = "completed";
   await expect(resume()).rejects.toThrow("skipped matching");
   expect(matchFindings).not.toHaveBeenCalled();
