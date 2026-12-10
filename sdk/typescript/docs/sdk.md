@@ -81,8 +81,11 @@ printenv OPENAI_API_KEY | cs login --with-api-key
 
 SDK calls accept `auth: "auto" | "chatgpt" | "api-key"`. The default, `"auto"`,
 prefers `OPENAI_API_KEY`, then `CODEX_API_KEY`, then stored credentials.
-Use `"chatgpt"` to ignore environment API keys. The CLI uses the same `--auth`
-values and prompts in an interactive terminal when both credential types are available.
+With the OpenAI provider, use `"chatgpt"` to ignore environment API keys.
+The `openrouter` and `fireworks` presets use their provider key even with
+`auth: "chatgpt"`, including when you override their endpoint or `env_key`.
+The CLI uses the same `--auth` values and prompts in an interactive terminal
+when both OpenAI credential types are available.
 
 Some cybersecurity requests and protected findings require
 [Trusted Access for Cyber](https://chatgpt.com/cyber) approval. See the
@@ -503,8 +506,12 @@ completes, fails, or is canceled.
 Costs estimate API-equivalent model usage, not your bill or ChatGPT subscription
 allowance. Use `cost.estimatedUsdRange` for reporting. `maxCostUsd` uses the
 short-context estimate; in-flight requests can exceed it. Post-scan prompts run
-outside that limit. With a cost limit, completing the scan requires verifiable
-usage for the scan and its workers. Matching earlier findings can also make model calls.
+outside that limit. Verifying that the scan stayed within the limit requires
+complete usage for the scan and its workers. After successful Deep discovery,
+an observed subtotal above the limit can still yield a completed report.
+If usage is partial, `cost` and `turnResult.usage` are null. Use `onMeasurement`
+for the subtotal and `onWarning` for the cost stop.
+Matching earlier findings can also make model calls.
 See [progress and cost](cli.md#progress-and-cost) for accounting and budget callbacks.
 
 ### Validate an existing finding
@@ -748,7 +755,9 @@ For issue tracking, see [Linear publication](cli.md#publish-completed-scans-to-l
 For an agent-written parser, use the normalized import API. Pass an absolute
 checkout path, a stable source namespace and the repository URL when known.
 Count each input occurrence in `read` and supply its evidence or a numbered
-exclusion. Keep the upstream occurrence ID as a string.
+exclusion. Use each exclusion position once, from 1 through `read`. Keep
+the upstream occurrence ID as a string. If a built-in reader groups multiple
+input records into one finding, retain its original `read` count.
 
 ```ts
 import { prepareNormalizedLocalImport } from "@openai/codex-security";

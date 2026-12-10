@@ -347,7 +347,10 @@ def test_overlapping_preview_receipts_survive_deep_scan_upgrade(source, destinat
                 "SELECT version, name FROM schema_migrations WHERE applied_at = 'preview'"
             )
             assert dict(saved) == {destination: name}
-            assert migration_name_row(db, source)[0] == dict(EXPECTED_MIGRATIONS)[source]
+            if source in dict(EXPECTED_MIGRATIONS):
+                assert migration_name_row(db, source)[0] == dict(EXPECTED_MIGRATIONS)[source]
+            else:
+                assert source not in dict(db.execute("SELECT version, name FROM schema_migrations"))
 
 
 @pytest.mark.parametrize(
@@ -1235,7 +1238,7 @@ def test_issue_ownership_upgrade_indexes_existing_receipts():
         )
         receipt = tuple(db.execute("SELECT * FROM finding_issue_receipts").fetchone())
         apply_migrations(db)
-        assert tuple(db.execute("SELECT * FROM finding_issue_receipts").fetchone()) == receipt
+        assert tuple(db.execute("SELECT * FROM finding_issue_receipts").fetchone()) == (*receipt, 0)
         plan = db.execute(
             "EXPLAIN QUERY PLAN SELECT 1 FROM finding_issue_receipts WHERE destination_key = ? AND external_id = ? AND finding_id != ? LIMIT 1",
             ("destination", "ISSUE-129", "other"),

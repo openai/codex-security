@@ -14,7 +14,7 @@ export interface Migration {
   statements: readonly string[];
 }
 
-const isDeepScanRecovery = (version: number) => version >= 83 && version <= 86;
+const isDeepScanRecovery = (version: number) => version >= 92 && version <= 95;
 
 // Select SQL migrations explicitly so Python can run its repository backfills.
 export const migrations: readonly Migration[] = history.filter(

@@ -294,6 +294,7 @@ test("invalid captures and catalogs fail before either analyzer starts", async (
     ["legacy.json", /stacks\/v2|unsupported/i],
     ["empty.json", /query|empty/i],
     ["link.json", /symlink|symbolic link|regular file/i],
+    ["link*.json", /symlink|symbolic link|regular file/i],
     ["../", /Supply at least one sink/],
   ] as const) {
     const io = createCliTest(main);
@@ -348,6 +349,49 @@ test("capture parsing preserves input positions, empty searches, and opaque cata
     /duplicate|repeated/i,
   );
 });
+
+test.skipIf(process.platform !== "linux")(
+  "directory and glob inputs catch invalid UTF-8 in capture names and subdirectories",
+  async () => {
+    await using dir = await scopedTemporaryDirectory("stack-filenames-");
+    const { repo, stacksPath } = await sample(dir.path, false);
+    const folder = join(dir.path, "captures");
+    await mkdir(folder);
+    const document = await readFile(stacksPath);
+    await writeFile(join(folder, "\ufffd.json"), document);
+    const load = (input: string) =>
+      prepareStackInput({ repository: repo, input, cve });
+    const inputs = [folder, join(folder, "*.json")];
+    for (const input of inputs)
+      expect((await load(input)).stacks.captures).toHaveLength(1);
+
+    const raw = (parent: string, suffix = "") =>
+      Buffer.concat([
+        Buffer.from(parent + "/"),
+        Buffer.from([0xff]),
+        Buffer.from(suffix),
+      ]);
+    const recursive = join(folder, "**/*.json");
+    await writeFile(raw(folder, ".txt"), "ignored");
+    expect((await load(recursive)).stacks.captures).toHaveLength(1);
+    await mkdir(raw(folder));
+    await writeFile(raw(folder, "/valid.json"), document);
+    await expect(load(recursive)).rejects.toThrow(/UTF-8/u);
+
+    const part = join(folder, "part");
+    await mkdir(part);
+    await writeFile(raw(part), "ignored");
+    await writeFile(join(part, "valid.json"), document);
+    for (const pattern of ["*/valid.json", "{*/valid.json,part/valid.json}"])
+      await expect(load(join(folder, pattern))).rejects.toThrow(/UTF-8/u);
+    const subset = await load(join(folder, "part*/**/*.json"));
+    expect(subset.stacks.captures).toHaveLength(1);
+
+    await writeFile(raw(folder, ".json"), document);
+    for (const input of inputs)
+      await expect(load(input)).rejects.toThrow(/UTF-8/u);
+  },
+);
 
 test("a glob preserves identical captures from separate files in lexical order", async () => {
   await using dir = await scopedTemporaryDirectory("stack-glob-order-");

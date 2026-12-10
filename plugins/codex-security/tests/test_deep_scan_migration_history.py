@@ -42,12 +42,12 @@ def test_reader_relocates_writer_context_before_repairing_its_own_history(versio
 
 
 @pytest.mark.cross_platform
-@pytest.mark.parametrize("first_preview", [63, 64, 67, 73, 82])
+@pytest.mark.parametrize("first_preview", [63, 64, 67, 73, 82, 83])
 def test_durable_recovery_preview_preserves_receipts_and_saved_input(first_preview: int) -> None:
     preview = tuple(
-        (version - 83 + first_preview, name, sql)
+        (version - 92 + first_preview, name, sql)
         for version, name, sql in SCHEMA.MIGRATIONS
-        if 83 <= version <= 86
+        if 92 <= version <= 95
     )
     with historical_database(first_preview) as db:
         timestamp = "2026-10-01T00:00:00Z"
@@ -81,9 +81,14 @@ def test_durable_recovery_preview_preserves_receipts_and_saved_input(first_previ
             assert [
                 tuple(row)
                 for row in db.execute(
-                    "SELECT version, name, applied_at FROM schema_migrations WHERE version BETWEEN 83 AND 86 ORDER BY version"
+                    "SELECT version, name, applied_at FROM schema_migrations WHERE version BETWEEN 92 AND 95 ORDER BY version"
                 )
-            ] == [(version + 83 - first_preview, name, timestamp) for version, name, _ in preview]
+            ] == [(version + 92 - first_preview, name, timestamp) for version, name, _ in preview]
+            assert (
+                db.execute("SELECT name FROM schema_migrations WHERE version = 83").fetchone()[0]
+                == "distinguish handoff-only issue receipts"
+            )
+            db.execute("SELECT handoff_only FROM finding_issue_receipts")
             if first_preview == 82:
                 assert (
                     db.execute(

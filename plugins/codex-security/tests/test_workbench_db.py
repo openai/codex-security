@@ -413,13 +413,14 @@ def test_completion_warns_and_preserves_scanned_snapshot_after_directory_changes
 def test_running_scan_tracks_its_model_and_monotonic_progress(tmp_path):
     state, target = empty_target_paths(tmp_path)
     workspace = create_saved_workspace(state, target)
+    effort = "future_reasoning_effort_exampleAB"
     started = start_delivered_scan(
-        state, workspace["id"], "--model", "gpt-5.6-sol", "--reasoning-effort", "high"
+        state, workspace["id"], "--model", "gpt-5.6-sol", "--reasoning-effort", effort
     )
     scan_id = started["scanId"]
     [listed] = run_workbench(state, "list-scans")["scans"]
     for row in (started, listed):
-        assert (row["model"], row["reasoningEffort"]) == ("gpt-5.6-sol", "high")
+        assert (row["model"], row["reasoningEffort"]) == ("gpt-5.6-sol", effort)
     update = partial(update_progress, state, scan_id)
     changed = update(
         "--phase",
@@ -431,7 +432,7 @@ def test_running_scan_tracks_its_model_and_monotonic_progress(tmp_path):
         "--model",
         "gpt-5.6-terra",
         "--reasoning-effort",
-        "low",
+        effort + "-updated",
     )["scan"]
     assert changed["progress"]["updatedAt"] > started["progress"]["updatedAt"]
     preserved = update("--phase", "validation")["scan"]
@@ -440,7 +441,7 @@ def test_running_scan_tracks_its_model_and_monotonic_progress(tmp_path):
     reject("cannot exceed", update, "--review-items-completed", "11")
     reject("Only Deep Scan", update, "--deep-review-pass", "1")
     for row in (changed, preserved, get_scan(state, scan_id)["scan"]):
-        assert (row["model"], row["reasoningEffort"]) == ("gpt-5.6-terra", "low")
+        assert (row["model"], row["reasoningEffort"]) == ("gpt-5.6-terra", effort + "-updated")
         assert row["progress"]["phase"] == "validation"
         assert row["progress"]["coverage"] == {
             "closedRows": 6,
@@ -1658,7 +1659,9 @@ def test_removing_git_metadata_keeps_original_revision_and_warns(tmp_path):
     assert manifest["scan"]["target"]["revision"] == rev
 
 
-def test_writeup_and_poc_projection_keeps_safe_artifacts_and_omits_escaped_source(tmp_path):
+def test_writeup_and_poc_projection_keeps_safe_artifacts_and_omits_escaped_source(
+    tmp_path, monkeypatch, workbench_api
+):
     state, target = empty_target_paths(tmp_path)
     outside = tmp_path / "outside"
     outside.mkdir()
@@ -1700,6 +1703,11 @@ def test_writeup_and_poc_projection_keeps_safe_artifacts_and_omits_escaped_sourc
         # A supplemental file with a non-UTF-8 name cannot be served through JSON.
         (poc / os.fsdecode(b"caf\xe9.txt")).write_text("Supplemental fixture.\n")
         assert get_scan(state, scan_id)["scan"]["findings"][0]["artifactPaths"] == expected
+
+    moved = report.parent.rename(outside / "review")
+    report.parent.symlink_to(moved, target_is_directory=True)
+    monkeypatch.setattr(os, "walk", lambda root: pytest.fail(f"Unexpected directory walk: {root}"))
+    assert workbench_api["finding_artifact_paths"](scan_dir, findings["findings"][0]) == []
 
 
 # The 2048-byte display limit cuts through the first multibyte character,

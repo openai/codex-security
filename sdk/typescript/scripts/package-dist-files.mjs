@@ -19,6 +19,7 @@ const distModules = [
   "cli-hook",
   "cli-integrations",
   "cli-mcp",
+  "cli-pre-commit",
   "cli-scan-logs-json",
   "cli-signals",
   "cli-token-view",

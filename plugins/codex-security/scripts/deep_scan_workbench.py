@@ -955,7 +955,7 @@ def begin_deep_scan_for_scan(
     if existing is not None:
         return deep_scan_result(connection, scan_id, start_disposition="joined")
     model = optional_text(args.model, maximum=200)
-    reasoning_effort = optional_text(args.reasoning_effort, maximum=32)
+    reasoning_effort = args.reasoning_effort
     workspace = dependencies().require_workspace(connection, scan["workspace_id"])
     configuration = effective_deep_scan_config(args, workspace)
     config = configuration["settings"]
@@ -1100,7 +1100,7 @@ def begin_deep_scan_for_target(
         target_root = dependencies().scan_target_root(args.scan_root, target)
         create_private_directory(target_root, scan_output=True)
         model = optional_text(args.model, maximum=200)
-        reasoning_effort = optional_text(args.reasoning_effort, maximum=32)
+        reasoning_effort = args.reasoning_effort
         workspace_id = str(uuid.uuid4())
         scan_id = str(uuid.uuid4())
         timestamp = dependencies().now()

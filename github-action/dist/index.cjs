@@ -54572,6 +54572,8 @@ async function gitResult(repository, args, acceptedExitCodes = [0]) {
     "-c",
     "core.untrackedCache=false",
     "-c",
+    "core.warnAmbiguousRefs=true",
+    "-c",
     "credential.helper=",
     "-c",
     "core.askPass=/bin/false",
@@ -54585,7 +54587,10 @@ async function git(repository, args) {
   return (await gitResult(repository, args)).stdout;
 }
 async function commit(repository, value) {
-  const sha = (await git(repository, ["rev-parse", "--verify", "--end-of-options", `${value}^{commit}`])).trim();
+  const result = await gitResult(repository, ["rev-parse", "--verify", "--end-of-options", `${value}^{commit}`]);
+  if (/\bis ambiguous\b/.test(result.stderr))
+    throw new Error("Git revision is ambiguous. Use a full ref name or commit ID.");
+  const sha = result.stdout.trim();
   if (!SHA.test(sha)) throw new Error("Git revision did not resolve to a commit ID.");
   return sha;
 }
@@ -55055,7 +55060,7 @@ async function processReportFile(root, name, adapt) {
 async function readReportFile(root, name) {
   return processReportFile(root, name);
 }
-async function prepareSarif(root) {
+async function prepareSarif(root, scanId) {
   await processReportFile(root, "exports/results.sarif", (bytes) => {
     const sarif = parseSarif(bytes);
     let changed = false;
@@ -55069,6 +55074,11 @@ async function prepareSarif(root) {
       }
       delete run.automationDetails;
       changed = true;
+    }
+    for (const run of sarif.runs) {
+      if (!isRecord(run) || !isRecord(run.properties)) continue;
+      const id = run.properties.codexSecurityScanId;
+      if (id !== void 0 && id !== scanId) throw new Error("SARIF scan ID does not match the manifest.");
     }
     if (changed) return Buffer.from(JSON.stringify(sarif));
   });
@@ -55100,10 +55110,14 @@ async function analyzeResults(options) {
     result.errors.push("CLI report directory does not match the private output directory.");
     return result;
   }
-  const target = value.manifest.scan.target;
-  const revision = target.kind === "git_diff" ? target.headRevision : target.kind === "git_revision" ? target.revision : void 0;
-  if (revision !== options.scannedSha) {
-    result.errors.push("CLI scan revision does not match the requested checkout commit.");
+  const { id, status, target } = value.manifest.scan;
+  if (typeof id !== "string" || !id || value.findings.scanId !== id || value.coverage && value.coverage.scanId !== id) {
+    result.errors.push("CLI scan reports do not identify the same scan.");
+    return result;
+  }
+  const matches = options.diffBase === void 0 ? target.kind === "git_revision" && target.revision === options.scannedSha : target.kind === "git_diff" && target.baseRevision === options.diffBase && target.headRevision === options.scannedSha;
+  if (!matches) {
+    result.errors.push("CLI scan revision does not match the requested checkout commit or diff range.");
     return result;
   }
   try {
@@ -55138,8 +55152,12 @@ async function analyzeResults(options) {
       result.usage = { input_tokens, cached_input_tokens, output_tokens };
     }
   }
-  result.estimatedCost = value.cost?.estimatedUsd;
-  result.estimatedCostRange = value.cost?.estimatedUsdRange;
+  const estimate = value.cost?.estimatedUsd;
+  const range2 = value.cost?.estimatedUsdRange;
+  if (Number.isFinite(estimate) && estimate >= 0) result.estimatedCost = estimate;
+  if (Number.isFinite(range2?.min) && range2.min >= 0 && (range2.max === null || Number.isFinite(range2.max) && range2.max >= range2.min))
+    result.estimatedCostRange = range2;
+  result.reportIdentity = { id, status, target };
   result.paths = {
     resultsDirectory: options.resultsDirectory,
     manifestPath: (0, import_node_path5.join)(options.resultsDirectory, "scan-manifest.json"),
@@ -55148,7 +55166,7 @@ async function analyzeResults(options) {
     sarifPath: ""
   };
   const warnings = value.warnings ?? [];
-  if (options.executionFailed || value.manifest.scan.status !== "completed" || warnings.length > 0 || options.exitCode !== 0 && options.exitCode !== 1) {
+  if (options.executionFailed || status !== "completed" || warnings.length > 0 || options.exitCode !== 0 && options.exitCode !== 1) {
     result.errors.push("CLI did not complete successfully. See the CLI diagnostics.");
   } else {
     result.scanStatus = "completed";
@@ -55159,10 +55177,10 @@ async function analyzeResults(options) {
   if (value.sarifPath != null) {
     try {
       if (value.sarifPath !== sarifPath) throw new Error("SARIF path is outside the expected report location.");
-      await prepareSarif(options.resultsDirectory);
+      await prepareSarif(options.resultsDirectory, value.manifest.scan.id);
       result.paths.sarifPath = sarifPath;
     } catch {
-      result.errors.push("SARIF report is missing, unsafe, or unreadable.");
+      result.errors.push("SARIF report is missing, unsafe, unreadable, or from a different scan.");
     }
   }
   result.reportStatus = result.paths.sarifPath ? "ready" : "partial";
@@ -98160,8 +98178,10 @@ var client = new DefaultArtifactClient();
 // src/artifacts.ts
 var import_promises9 = require("node:fs/promises");
 var import_node_path6 = require("node:path");
+var import_node_util4 = require("node:util");
 async function collectReports(result) {
   const reports = /* @__PURE__ */ new Map();
+  const expected = result.reportIdentity;
   for (const [name, path6] of [
     ["scan-manifest.json", result.paths.manifestPath],
     ["findings.json", result.paths.jsonPath],
@@ -98170,6 +98190,18 @@ async function collectReports(result) {
   ]) {
     if (!path6) continue;
     const data = await readReportFile(result.paths.resultsDirectory, name);
+    if (name !== "exports/results.sarif") {
+      let document2;
+      try {
+        document2 = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(data));
+      } catch (error2) {
+        throw new Error(`Invalid required report: ${name}. ${error2 instanceof Error ? error2.message : String(error2)}`);
+      }
+      const scanId = name === "scan-manifest.json" ? document2?.scan?.id : document2?.scanId;
+      const valid = name === "findings.json" ? Array.isArray(document2?.findings) && document2.findings.length === result.findings.length : name === "scan-manifest.json" ? document2?.scan?.status === expected?.status && (0, import_node_util4.isDeepStrictEqual)(document2?.scan?.target, expected?.target) : document2?.documentType === "codex-security.coverage";
+      if (!valid || !expected || scanId !== expected.id)
+        throw new Error(`Required report is invalid or belongs to a different scan: ${name}.`);
+    }
     reports.set(name, data);
   }
   return reports;
@@ -98436,6 +98468,7 @@ async function runAction(actionRoot, overrides = {}) {
           stdout: execution.stdout,
           resultsDirectory: runtime.resultsDirectory,
           scannedSha: target.scannedSha,
+          diffBase: target.diffBase,
           exitCode: execution.exitCode,
           executionFailed: interrupted || !!checkoutError,
           publishable: target.publishable

@@ -87,6 +87,7 @@ async function patchSettings(
     ],
     dependencies({
       onValidate: options.onValidate,
+      onRepositoryCommand: options.standalone ? undefined : () => "",
       currentDirectory: repository,
       environment,
       result,

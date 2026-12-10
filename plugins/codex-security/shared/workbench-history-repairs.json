@@ -17,7 +17,7 @@
     "        ELSE 'UPDATE schema_migrations SET version = ' || destination END",
     "        || ' WHERE version = ' || version AS value",
     "FROM schema_migrations AS receipt JOIN history USING (name)",
-    "WHERE (destination BETWEEN 83 AND 86 AND (version BETWEEN 44 AND 77 OR version = destination - 1))",
+    "WHERE (destination BETWEEN 92 AND 95 AND (version BETWEEN 44 AND 77 OR version IN (destination - 10, destination - 9)))",
     "    OR (destination = 88 AND (version BETWEEN 44 AND 77 OR version = 86))",
     "    OR (destination = 89 AND version IN (73, 80, 83))",
     "    OR (destination = 90 AND version IN (81, 84))",
@@ -354,7 +354,7 @@
     "SELECT 'error' AS operation,",
     "    'Unsupported workbench migration receipt at version ' || receipt.version || '.' AS value",
     "FROM schema_migrations AS receipt JOIN history USING (version)",
-    "WHERE (receipt.version BETWEEN 82 AND 86 OR receipt.version = 88) AND receipt.name != history.name",
+    "WHERE (receipt.version IN (82, 83, 88) OR receipt.version BETWEEN 92 AND 95) AND receipt.name != history.name",
     "ORDER BY receipt.version LIMIT 1;"
   ]
 ]

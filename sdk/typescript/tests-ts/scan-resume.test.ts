@@ -794,7 +794,9 @@ test("Standard resume preserves checkpoints through another disconnect and compl
           );
           if (attempts === 1)
             return {
-              events: failedEvents("Connection failed: error sending request"),
+              events: failedEvents(
+                "stream disconnected before completion: stream closed before response.completed",
+              ),
             };
           await saveDraft(true);
           return { events: completedEvents(id) };

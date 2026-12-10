@@ -45,6 +45,7 @@ import { type DocumentRoots, resolveScanPrompts } from "./prompt-files.js";
 import {
   requireSecureOutputAncestry,
   resolvePluginPath,
+  resolveScanOutputPath,
   validateOutputDir,
 } from "./runtime.js";
 import {
@@ -212,7 +213,7 @@ export async function runMultiscan(
   let pendingRoots: Promise<DocumentRoots> | undefined;
   const documentRoots = () =>
     (pendingRoots ??= bulkDocumentRoots(tasks, options.signal));
-  const requestedOutput = resolve(options.outputDir);
+  const requestedOutput = await resolveScanOutputPath(options.outputDir);
   const localSources = [
     ...new Set(tasks.map((task) => task.repository).filter(isAbsolute)),
   ];
@@ -233,6 +234,7 @@ export async function runMultiscan(
   );
   const resolvedOptions: MultiscanOptions = {
     ...options,
+    outputDir: requestedOutput,
     ...prompts,
     ...(options.scanOptionsByMode === undefined
       ? {}
@@ -426,7 +428,7 @@ async function runCampaign(
     );
     const artifactOutput = join(artifactRoot, `attempt-${receipt.attempt}`);
     const selectedArtifactOutput = join(
-      resolve(options.outputDir),
+      options.outputDir,
       "artifacts",
       task.id,
       `attempt-${receipt.attempt}`,
@@ -452,7 +454,7 @@ async function runCampaign(
         pending.push(task);
         continue;
       }
-      if (deferredCount === undefined) deferredCount = review["deferredCount"];
+      deferredCount = review["deferredCount"] ?? receipt.deferredCount;
     }
     if (artifactsPresent) {
       if (receipt.status === "completed") {
@@ -797,8 +799,10 @@ async function runCampaign(
           if (options.signal?.aborted && options.recoverScan !== undefined)
             options.signal.throwIfAborted();
           if (error instanceof ScanCostLimitExceededError) {
-            cost = error.cost;
-            reservation?.record(cost);
+            // The last measurement may cover every session but price less usage
+            // than the estimate that stopped the scan.
+            reservation?.record(error.cost);
+            cost = error.costComplete ? error.cost : null;
             exhaustedBudget = true;
           }
           requiresRecovery = error instanceof OutputDirectoryNotEmptyError;

@@ -24,7 +24,9 @@ Only proceed when the user explicitly requests this experimental workflow. For a
 
 ## Executable comparison
 
-Create a plan with immutable local Docker image IDs. Replace the placeholders with full sha256 IDs. Supply only synthetic, non-secret env and args shared by both deployments. Use up to 32 distinct state paths. They must include every declared VOLUME. Use an empty list for a stateless service.
+Use full sha256 IDs for immutable local Docker images. Supply only synthetic, non-secret env and args shared by both deployments.
+
+List up to 32 distinct paths in `state`. Include every `VOLUME` declared by `source` or any candidate `app`. The helper creates separate volumes for each service image and reuses them on replacement. Omit paths used only by `dev` or `probe`, which run without these mounts. Use `[]` for a stateless service with no declared volumes.
 
 ```json
 {
