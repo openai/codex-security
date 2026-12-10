@@ -110,9 +110,13 @@ try {
         threadId,
         requestPath: requests.at(-1).path,
         resumed: workerArgs.includes("resume"),
-        ...(request.kind === "compare" && {
-          tools: requests.at(-1).body.tools ?? [],
-        }),
+        ...(request.kind === "compare"
+          ? { tools: requests.at(-1).body.tools ?? [] }
+          : {
+              viewImage: (requests.at(-1).body.tools ?? []).some(
+                (tool) => tool.name === "view_image",
+              ),
+            }),
         program: requests.at(-1).body.access_programs?.cyber,
         workspaceUrl: config.chatgpt_base_url,
         daybreak: config.daybreak ?? null,

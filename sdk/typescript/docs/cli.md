@@ -1413,6 +1413,11 @@ Matching and severity classification default to Codex's configured model and
 the host's Codex model and effort settings override those defaults for both
 stages.
 
+The built-in CLI and SDK helpers for component planning, finding matching,
+severity classification, and owner suggestions work from text. They disable
+`view_image` for those turns. Fresh and resumed Deep Scan discovery workers
+keep the scan's own tool settings.
+
 `codex-security dedupe --scan SCAN_ID --json` prepares embeddings and deduplicates
 directly in local SQLite. An optional `--findings-url URL` selects an existing
 findings service instead. Local mode uses an [embedding provider](findings-service.md#choose-an-embedding-provider)

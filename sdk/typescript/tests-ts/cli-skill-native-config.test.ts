@@ -371,7 +371,10 @@ test.each(["omitted", "explicit"] as const)(
             },
             responses_api_metadata: { "synthetic.tag": "worker" },
           };
-    await writeCodexConfig(scanConfig, {});
+    await writeCodexConfig(
+      scanConfig,
+      settings === "explicit" ? { features: { view_image: false } } : {},
+    );
     const prompt = join(root, "prompt.md");
     await writeFile(prompt, "Synthetic worker request.");
     const executor = new URL(
@@ -434,19 +437,25 @@ test.each(["omitted", "explicit"] as const)(
           "codex-security": { url: `${baseUrl}/mcp`, enabled: false },
         },
         cli_auth_credentials_store: "file",
-        features: { plugins: false, respect_system_proxy: true },
+        features: {
+          plugins: false,
+          respect_system_proxy: true,
+          view_image: true,
+        },
         analytics: { enabled: false },
         otel: { environment: "synthetic-shared", exporter: "none" },
       };
       await writeCodexConfig(join(sharedHome, "config.toml"), workerConfig);
       // The first worker initializes the executor's per-scan snapshot.
-      const { threadId, resumed, ...baseline } = await worker("discovery");
+      const { threadId, resumed, viewImage, ...baseline } =
+        await worker("discovery");
       expect(threadId).toBeString();
       expect(resumed).toBe(false);
       expect(baseline.requestPath).toBe(
         settings === "explicit" ? "/worker/v1/responses" : "/v1/responses",
       );
       expect(baseline.program).toBe("standard");
+      expect(viewImage).toBe(settings === "omitted");
       expect(baseline.daybreak).toBe(settings === "explicit" ? false : null);
       expect(baseline.telemetry).toEqual({
         analyticsEnabled: false,
@@ -476,10 +485,12 @@ test.each(["omitted", "explicit"] as const)(
       });
       expect(await worker("discovery")).toMatchObject({
         ...baseline,
+        viewImage,
         resumed: false,
       });
       expect(await worker("discovery", threadId)).toMatchObject({
         ...baseline,
+        viewImage,
         resumed: true,
         threadId,
       });

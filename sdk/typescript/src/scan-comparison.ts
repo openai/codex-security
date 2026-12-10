@@ -648,6 +648,7 @@ export async function withReadOnlyCodex<T>(
       providerResolved: sdkConfig["model_provider"] !== undefined,
     },
   );
+  delete sdkConfig["features.view_image"];
   delete sdkConfig["responses_api_metadata"];
   delete sdkConfig["default_permissions"];
   const providerSettings =
@@ -728,6 +729,7 @@ export async function withReadOnlyCodex<T>(
         plugins: false,
         shell_tool: false,
         unified_exec: false,
+        view_image: false,
       },
       shell_environment_policy: {
         inherit: "core",
