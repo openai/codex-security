@@ -10,7 +10,10 @@ import {
   listenForSignals,
   type SignalName,
 } from "./cli-signals.js";
-import { appServerCyberAccessProgram } from "./cli-daybreak.js";
+import {
+  appServerCyberAccessProgram,
+  preferredPatchModel,
+} from "./cli-daybreak.js";
 import type {
   DependencyCoordinatorRecovery,
   DependencyCoordinatorEvents,
@@ -259,6 +262,8 @@ import {
   resolveCodexProfile,
   selectedScanProfile,
   mergedCodexConfig,
+  PREFERRED_PATCH_MODEL,
+  loadCodexConfig,
   readCodexAuthConfig,
   readCodexFileProfile,
   scanPricingContext,
@@ -1149,7 +1154,7 @@ class FindingProgressPresenter {
       } catch {}
     }
 
-    this.#write(
+    this.note(
       `Verifying ${formatItemCount(this.#total, "finding")} against the current checkout.`,
     );
   }
@@ -1232,7 +1237,7 @@ class FindingProgressPresenter {
         activity.kind === "reasoning" || activity.kind === "message"
           ? "Codex"
           : "Tool";
-      this.#write(`${label}: ${activity.description}`);
+      this.note(`${label}: ${activity.description}`);
     }
   }
 
@@ -1255,7 +1260,7 @@ class FindingProgressPresenter {
     this.#dashboard = null;
   }
 
-  #write(message: string): void {
+  public note(message: string): void {
     try {
       this.#progress.writeAboveTimer(() => {
         this.#stream.write(`${safePatchText(message)}\n`);
@@ -1481,12 +1486,14 @@ interface SkillCommandOutput {
   readonly onExecEvent?: (event: Readonly<Record<string, unknown>>) => void;
   readonly command: "validate" | "patch" | "verify-fix" | "exploitability";
   readonly telemetryCommand?: OperationTelemetryEvent["command"];
+  readonly requestMetadata?: Readonly<Record<string, string>>;
   readonly stdout: Writable;
   readonly stderr: Writable;
   readonly appServer?: {
     readonly directory: string;
     readonly prompt: string;
     readonly threadSource: SkillThreadSource;
+    readonly onAutomaticPatchModel?: (model: string, reason: string) => void;
     readonly linkedEvidence?: DependencyCoordinatorEvents;
     readonly onCoordinatorAnswer?: DependencyAgentRequest["onCoordinatorAnswer"];
     readonly sandbox?: "read-only" | "workspace-write";
@@ -1509,6 +1516,7 @@ const SANDBOX_UNAVAILABLE_MESSAGE =
   "The patch sandbox could not start. Check the runner's sandbox permissions and retry. No patch was applied; 0 files changed.";
 
 interface SkillRunOptions {
+  patchProgress?: FindingProgressPresenter;
   readonly signal?: AbortSignal;
   context?: string;
   contextFile?: string;
@@ -1879,6 +1887,7 @@ export async function runCodexSkillCommand(
         },
       });
       await journal.start();
+      if (output.requestMetadata) journal.describe(output.requestMetadata);
       args = [
         ...args,
         ...Object.entries({
@@ -5794,7 +5803,7 @@ export async function main(
             "Exit 1 for unresolved findings at or above LEVEL after patching.",
           ),
           patch: optInFlag(
-            "Patch and verify findings after a scan without a cost limit.",
+            `Patch and verify findings after a scan without a cost limit. Unless a model is set, prefer ${PREFERRED_PATCH_MODEL} when compatible.`,
           ),
           validate: optInFlag(
             "Validate after sealing the scan. Uses the configured provider, or the existing Codex validator. --validate=NAME overrides the provider.",
@@ -7803,7 +7812,9 @@ export async function main(
         ),
         verificationMode: VERIFICATION_MODE_OPTION,
         auth: SKILL_AUTH_OPTION,
-        ...MODEL_OPTIONS.shape,
+        ...modelOptions(
+          `Pin the patch model. On OpenAI, prefer ${PREFERRED_PATCH_MODEL} when compatible with your effort and access settings. Otherwise use ${DEFAULT_SCAN_MODEL_CONFIGURATION.model}.`,
+        ).shape,
         externalSandbox: optInFlag(
           "Use the container's isolation instead of the Codex sandbox (default: false).",
         ),
@@ -7886,6 +7897,8 @@ export async function main(
               "WARNING: --external-sandbox disables Codex sandbox enforcement for patching. The container must provide isolation.\n",
             );
           }
+          // Pin the first automatic selection for all findings and the risk review.
+          const patchConfiguration: SkillConfiguration = { ...options };
           if (savedFindings) {
             const selected = await selectSavedFindings(
               positionals,
@@ -7912,7 +7925,7 @@ export async function main(
                 : await snapshotPatchState(selected.repository, dependencies));
             const patches = await runFindingPatches(
               selected,
-              options,
+              patchConfiguration,
               errorOutput,
               dependencies,
               {
@@ -7961,7 +7974,7 @@ export async function main(
                     head: publication?.tree,
                     files: verified,
                     observedFiles: files,
-                    configuration: options,
+                    configuration: patchConfiguration,
                     auth: options.auth,
                   },
                   errorOutput,
@@ -8035,7 +8048,7 @@ export async function main(
           exitCode = await runSkill(
             "fix-finding",
             [...positionals, ...imports],
-            options,
+            patchConfiguration,
             report.stream,
             errorOutput,
             dependencies,
@@ -8079,7 +8092,7 @@ export async function main(
                   environment: snapshots.assessmentEnvironment(environment),
                   base: patchGitBase!,
                   files,
-                  configuration: options,
+                  configuration: patchConfiguration,
                   auth: options.auth,
                 },
                 errorOutput,
@@ -11008,6 +11021,7 @@ async function runFindingPatches(
           ...options,
           directory: repository,
           findings: [finding],
+          patchProgress: progress,
           findingInstructions: instruction?.trim()
             ? { [finding.occurrenceId]: instruction }
             : undefined,
@@ -11380,14 +11394,15 @@ async function executeDependencyAgent(
     };
   }
   const command = "exploitability";
+  const { metadata } = codexSecurityRequestContext(overrides, {
+    surface: "cli",
+    command,
+    providerResolved: provider !== undefined || !linkedEvidence,
+  });
   const settings: JsonObject = {
     ...overrides,
     developer_instructions: investigationSkill("Search the checkout"),
-    responses_api_metadata: codexSecurityRequestContext(overrides, {
-      surface: "cli",
-      command,
-      providerResolved: false,
-    }).metadata,
+    responses_api_metadata: metadata,
     model: model.model,
     model_reasoning_effort: request.coordinator
       ? "high"
@@ -11467,6 +11482,7 @@ async function executeDependencyAgent(
       auth: "auto",
       modelProvider: provider,
       codexOverrides: overrides,
+      requestMetadata: metadata,
       investigationServers: servers,
       ...(linkedEvidence && {
         appServer: {
@@ -11764,6 +11780,7 @@ async function runSkill(
       {
         command: verify ? "verify-fix" : patch || assess ? "patch" : "validate",
         ...(assess ? { telemetryCommand: "assess-patch-risk" as const } : {}),
+        requestMetadata: requestContext.metadata,
         signal: options.signal,
         auth: options.auth ?? "auto",
         directory,
@@ -11778,6 +11795,19 @@ async function runSkill(
                 directory,
                 prompt,
                 threadSource,
+                onAutomaticPatchModel:
+                  patch && overrides["model"] === undefined
+                    ? (selected, reason) => {
+                        configuration.model = selected;
+                        const message = `Patch model: ${selected} (${reasoningEffort}) · ${reason}.`;
+                        if (options.patchProgress)
+                          options.patchProgress.note(message);
+                        else
+                          notify(() =>
+                            stderr.write(`${safePatchText(message)}\n`),
+                          );
+                      }
+                    : undefined,
                 ...(options.externalSandbox ? { externalSandbox: true } : {}),
                 ...(options.cyberAccessProgram === undefined
                   ? {}
@@ -11798,6 +11828,41 @@ async function runSkill(
   }
 }
 
+// Both patch model selection and Daybreak fallback can request an authenticated
+// catalog. Check the effective route, even when a project disables Daybreak.
+function trustedPatchCatalog(config: JsonObject, origins: unknown): boolean {
+  const provider = asRecord(asRecord(config["model_providers"])?.["openai"]);
+  const routes = {
+    "model_providers.openai.model_catalog_url": provider?.["model_catalog_url"],
+    "model_providers.openai.base_url": provider?.["base_url"],
+    openai_base_url: config["openai_base_url"],
+    chatgpt_base_url: config["chatgpt_base_url"],
+  };
+  return Object.entries(routes).every(([key, url]) => {
+    if (
+      url == null ||
+      (key === "chatgpt_base_url" && url === "https://chatgpt.com/backend-api/")
+    )
+      return true;
+    const origin = asRecord(asRecord(origins)?.[key]);
+    const source = asRecord(origin?.["name"])?.["type"];
+    return (
+      typeof origin?.["version"] === "string" &&
+      typeof source === "string" &&
+      [
+        "sessionFlags",
+        "user",
+        "system",
+        "mdm",
+        "enterpriseManaged",
+        "packagedDefaults",
+        "legacyManagedConfigTomlFromFile",
+        "legacyManagedConfigTomlFromMdm",
+      ].includes(source)
+    );
+  });
+}
+
 export async function readSkillCommandOutput(
   stream: AsyncIterable<Buffer | string>,
   appServer?: {
@@ -11807,6 +11872,7 @@ export async function readSkillCommandOutput(
     readonly directory?: string;
     readonly prompt: string;
     readonly threadSource: SkillThreadSource;
+    readonly onAutomaticPatchModel?: (model: string, reason: string) => void;
     readonly linkedEvidence?: DependencyCoordinatorEvents;
     readonly onCoordinatorAnswer?: DependencyAgentRequest["onCoordinatorAnswer"];
     readonly recovery?: DependencyCoordinatorRecovery;
@@ -11846,6 +11912,14 @@ export async function readSkillCommandOutput(
   const send = (request: JsonObject): void => {
     appServer?.input.write(`${JSON.stringify(request)}\n`);
   };
+  const patch =
+    appServer?.threadSource === CODEX_SECURITY_THREAD_SOURCES.remediation;
+  const login = (apiKey: string) =>
+    send({
+      id: patch ? "patch-login" : "login",
+      method: "account/login/start",
+      params: { type: "apiKey", apiKey },
+    });
   const recovery = appServer?.recovery;
   const resumeId = recovery?.threadId;
   const coordinator = appServer?.linkedEvidence
@@ -11860,33 +11934,38 @@ export async function readSkillCommandOutput(
   let connectionClosed = false;
   let settling: Promise<void> | undefined;
   let callbackFailure: { cause: unknown } | undefined;
+  const request = (method: string, params: JsonObject) =>
+    new Promise<JsonObject>((resolve, reject) => {
+      const id = `daybreak-${daybreakRequestId++}`;
+      daybreakRequest = { id, resolve, reject };
+      send({ id, method, params });
+    });
+  const selected = appServer?.cyberAccessProgram;
+  const explicitProgram =
+    selected === "daybreak_blue"
+      ? "daybreakBlue"
+      : selected === "daybreak_red"
+        ? "daybreakRed"
+        : selected;
+  let patchChoice: Awaited<ReturnType<typeof preferredPatchModel>> | undefined;
   const startTurn = (prompt = appServer!.prompt): void => {
     if (connectionClosed) return;
-    const selected = appServer?.cyberAccessProgram;
     const program =
-      selected === undefined
+      explicitProgram === undefined
         ? appServerCyberAccessProgram(
             config,
             model,
             provider,
             threadId!,
-            (method, params) =>
-              new Promise<JsonObject>((resolve, reject) => {
-                const id = `daybreak-${daybreakRequestId++}`;
-                daybreakRequest = { id, resolve, reject };
-                send({ id, method, params });
-              }),
+            request,
+            patchChoice?.entry,
           )
-        : Promise.resolve(
-            selected === "daybreak_blue"
-              ? "daybreakBlue"
-              : selected === "daybreak_red"
-                ? "daybreakRed"
-                : selected,
-          );
+        : Promise.resolve(explicitProgram);
     void program.then(
       (cyberAccessProgram) => {
         if (connectionClosed) return;
+        if (patchChoice)
+          appServer?.onAutomaticPatchModel?.(model, patchChoice.reason);
         if (recovery) recovery.sent = true;
         send({
           id: 3,
@@ -11952,6 +12031,7 @@ export async function readSkillCommandOutput(
         ...(resumeId
           ? { threadId: resumeId, excludeTurns: false }
           : { threadSource: appServer.threadSource }),
+        ...(patchChoice?.entry ? { model: PREFERRED_PATCH_MODEL } : {}),
         ...(appServer.modelProvider === undefined
           ? {}
           : { modelProvider: appServer.modelProvider }),
@@ -12037,12 +12117,8 @@ export async function readSkillCommandOutput(
         } else if (value["id"] === 1 || value["id"] === "login") {
           if (value["id"] === 1) {
             send({ method: "initialized" });
-            if (appServer.apiKey !== undefined) {
-              send({
-                id: "login",
-                method: "account/login/start",
-                params: { type: "apiKey", apiKey: appServer.apiKey },
-              });
+            if (!patch && appServer.apiKey !== undefined) {
+              login(appServer.apiKey);
               continue;
             }
           }
@@ -12066,20 +12142,47 @@ export async function readSkillCommandOutput(
                 Boolean(coordinator) || appServer.sandbox === "read-only",
             },
           });
-        } else if (value["id"] === 4) {
-          const result = value["result"];
-          config =
-            isJsonObject(result) && isJsonObject(result["config"])
-              ? (result["config"] as JsonObject)
-              : {};
+        } else if (value["id"] === 4 || value["id"] === "patch-login") {
+          const result = asRecord(value["result"]);
+          if (value["id"] === 4) {
+            const settings = asRecord(result?.["config"]);
+            config = (settings as JsonObject | undefined) ?? {};
+            if (patch) {
+              if (
+                !settings ||
+                !trustedPatchCatalog(config, result?.["origins"])
+              ) {
+                error =
+                  "Codex could not verify a trusted patch catalog route. Remove repository endpoint overrides and retry.";
+                appServer.input.end();
+                continue;
+              }
+              if (appServer.apiKey !== undefined) {
+                login(appServer.apiKey);
+                continue;
+              }
+            }
+          }
           if (!coordinator && appServer.sandbox !== "read-only") {
-            startThread();
+            if (
+              appServer.onAutomaticPatchModel &&
+              config["model"] === DEFAULT_SCAN_MODEL_CONFIGURATION.model &&
+              (appServer.modelProvider ??
+                config["model_provider"] ??
+                "openai") === "openai"
+            ) {
+              // Keep consuming responses while discovery uses this authenticated connection.
+              void preferredPatchModel(config, explicitProgram, request).then(
+                (choice) => {
+                  if (connectionClosed) return;
+                  patchChoice = choice;
+                  startThread();
+                },
+              );
+            } else startThread();
             continue;
           }
-          const layers =
-            typeof result === "object" && result !== null && "layers" in result
-              ? result.layers
-              : undefined;
+          const layers = result?.["layers"];
           if (!Array.isArray(layers)) {
             error = coordinator
               ? "Codex did not provide the configuration layers required for the investigation."
@@ -12169,8 +12272,15 @@ export async function readSkillCommandOutput(
           model = result.model;
           provider = result.modelProvider;
           if (
-            appServer.threadSource === CODEX_SECURITY_THREAD_SOURCES.remediation
+            patchChoice?.entry &&
+            (model !== PREFERRED_PATCH_MODEL || provider !== "openai")
           ) {
+            error =
+              "Codex did not start the patch with the requested model and provider.";
+            appServer.input.end();
+            continue;
+          }
+          if (patch) {
             send({
               id: 5,
               method: "command/exec",
@@ -12609,6 +12719,7 @@ async function executeScan(
   let security: ReturnType<CliDependencies["createSecurity"]> | null = null;
   let result: ScanResult | null = null;
   let preflight: ScanPreflight | null = null;
+  let explicitScanModel = false;
   let effectiveModel = DEFAULT_SCAN_MODEL_CONFIGURATION;
   let providerOptions: SkillRunOptions = { provider: "openai" };
   let patchOtel: JsonObject | undefined;
@@ -12649,16 +12760,17 @@ async function executeScan(
     const inlineProfiles = config.codexOverrides?.["profiles"];
     // Saved recipes keep their existing validation path; file profiles need
     // an early merge so CLI reporting reflects the selected file.
-    const effectiveConfiguration =
+    const { config: effectiveConfiguration, overrides } =
       typeof selectedProfileName === "string" &&
       (inlineProfiles === undefined ||
         !isJsonObject(inlineProfiles) ||
         !isJsonObject(inlineProfiles[selectedProfileName] ?? null))
-        ? await mergedCodexConfig(
-            config,
-            scanCodexHome(dependencies.environment),
-          )
-        : { ...DEFAULT_CODEX_CONFIG, ...config.codexOverrides };
+        ? await loadCodexConfig(config, scanCodexHome(dependencies.environment))
+        : {
+            config: { ...DEFAULT_CODEX_CONFIG, ...config.codexOverrides },
+            overrides: config.codexOverrides ?? {},
+          };
+    explicitScanModel = scanModel(overrides) !== undefined;
     effectiveModel = scanModelConfiguration(effectiveConfiguration);
     resolvedConfiguration = resolveCodexProfile(effectiveConfiguration);
     const providerAuth = scanProviderAuth(
@@ -13774,11 +13886,26 @@ async function executeScan(
               dependencies,
             )
           : undefined;
+      const cyberAccessProgram =
+        arguments_.cyberAccessProgram ?? result.requestedCyberAccessProgram;
+      // Native Daybreak can select different programs for different models.
+      const implicitDaybreak =
+        resolvedConfiguration["daybreak"] === true && !cyberAccessProgram;
+      if (implicitDaybreak && !explicitScanModel && selected.findings.length)
+        notify(() =>
+          errorOutput.write(
+            safePatchText(
+              `Patch model: ${effectiveModel.model} (${effectiveModel.reasoningEffort}) · the scan did not report its Daybreak program.`,
+            ) + "\n",
+          ),
+        );
       patches = await runFindingPatches(
         selected,
         {
           codex: [
-            `model=${quoteTomlString(effectiveModel.model)}`,
+            ...(explicitScanModel || implicitDaybreak
+              ? [`model=${quoteTomlString(effectiveModel.model)}`]
+              : []),
             `model_reasoning_effort=${quoteTomlString(effectiveModel.reasoningEffort)}`,
             `daybreak=${inlineToml(resolvedConfiguration["daybreak"] ?? false)}`,
             ...(isJsonObject(analytics) && analytics["enabled"] !== undefined
@@ -13798,8 +13925,7 @@ async function executeScan(
           }).metadata,
           otel: patchOtel,
           daybreakFeatures: patchDaybreakFeatures,
-          cyberAccessProgram:
-            arguments_.cyberAccessProgram ?? result.requestedCyberAccessProgram,
+          cyberAccessProgram,
           safetyIdentifier: arguments_.safetyIdentifier,
           auth,
           findingInstructions: patchSelection?.instructions,
