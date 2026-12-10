@@ -1416,18 +1416,7 @@ function cliFailureSchema(...codes: [string, ...string[]]) {
 function scanOutputSchema(
   ...codes: [string, ...string[]]
 ): z.ZodType<Record<string, unknown> | number | string | undefined> {
-  const failedScanEnvelopeSchema = z
-    .looseObject({
-      ok: z.literal(false),
-      error: z.object({
-        code: z.literal(codes),
-        message: z.string(),
-        fieldErrors: z.array(z.unknown()).optional(),
-      }),
-      data: z.unknown().optional(),
-      meta: z.record(z.string(), z.unknown()),
-    })
-    .describe("Failed full-output JSON or JSONL with available scan results.");
+  const failure = cliFailureSchema(...codes);
 
   return z
     .union([
@@ -1438,8 +1427,19 @@ function scanOutputSchema(
         .describe("Token count for the rendered scan output."),
       completedScanOutput,
       scanPreflightOutput,
-      cliFailureSchema(...codes).loose(),
-      failedScanEnvelopeSchema,
+      failure.loose(),
+      z
+        .looseObject({
+          ok: z.literal(false),
+          error: failure.omit({ status: true }).extend({
+            fieldErrors: z.array(z.unknown()).optional(),
+          }),
+          data: z.unknown().optional(),
+          meta: jsonDocument,
+        })
+        .describe(
+          "Failed full-output JSON or JSONL with available scan results.",
+        ),
       z.looseObject({
         ok: z.literal(true),
         data: z.union([
@@ -1447,7 +1447,7 @@ function scanOutputSchema(
           scanPreflightOutput,
           z.string().describe("Text from a token-truncated result."),
         ]),
-        meta: z.record(z.string(), z.unknown()),
+        meta: jsonDocument,
       }),
       retainedScanOutput,
       z.string().describe("Token-window excerpt from raw JSON output."),

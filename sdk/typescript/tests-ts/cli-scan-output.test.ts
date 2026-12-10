@@ -78,11 +78,8 @@ describe("scan output schema", () => {
           ["--token-limit=2"],
           ["--full-output", "--token-limit=2"],
         ]) {
-          const { stdout } = await run(
-            [...command, "scan-original", "--json", ...flags],
-            options,
-            status,
-          );
+          const args = [...command, "scan-original", "--json", ...flags];
+          const { stdout } = await run(args, options, status);
           expect(
             accepts(JSON.parse(stdout)),
             JSON.stringify(accepts.errors),
