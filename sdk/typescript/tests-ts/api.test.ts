@@ -408,6 +408,11 @@ describe("CodexSecurity orchestration", () => {
       "error sending request for url (https://example.test) error=invalid.api.key",
       "unauthorized",
     ],
+    [
+      "stream disconnected before completion: stream closed before response.completed",
+      "network_error",
+    ],
+    ["stream disconnected before completion: HTTP 403", "forbidden"],
     ["token.expired: synthetic detail", "unauthorized"],
     ['{"error":{"message":"expired.token."}}', "unauthorized"],
     ["error: 'model.access'", "forbidden"],
@@ -794,6 +799,9 @@ describe("CodexSecurity orchestration", () => {
       await expect(start.client.run(f.repository)).rejects.toThrow(missing);
       expect(prepareRuntime).not.toHaveBeenCalled();
       environment[key] = "synthetic-selected";
+      expect(
+        await start.client.preflight(f.repository, { auth: "chatgpt" }),
+      ).toMatchObject({ authentication });
       const onAuthentication = mock();
       const { codex } = await start.run({ onAuthentication });
       expect(onAuthentication).toHaveBeenCalledWith(authentication);
@@ -1529,6 +1537,54 @@ describe("CodexSecurity orchestration", () => {
     },
   );
 
+  test.each(["standard", "deep", "mock"] as const)(
+    "cancels a committed %s scan even when the registration reply is lost",
+    async (mode) => {
+      const { root, repository, codexHome, scanDir } = await scanDirectories();
+      const environment = { CODEX_SECURITY_STATE_DIR: join(root, "state") };
+      const python = pythonExecutable()!;
+      const controller = new AbortController();
+      let registeredId: string | undefined;
+      await using client = new TestClient(
+        {},
+        {
+          environment,
+          prepareRuntime:
+            mode === "mock"
+              ? rejecting("Mock scan initialized Codex")
+              : async () => preparedRuntime(codexHome),
+          resolvePluginPython: async () => python,
+          repositoryRevision: async () => null,
+          runWorkbench: async (options, args, input) => {
+            const result = await runWorkbench(options, args, input);
+            if (args[0] === "register-cli-scan") {
+              registeredId = result["scanId"] as string;
+              controller.abort();
+              throw new DOMException("Lost reply", "AbortError");
+            }
+            return result;
+          },
+          createCodex: codexMustNotStart,
+        },
+      );
+      await expect(
+        client.run(repository, {
+          ...(mode === "mock" ? { mock: true } : { mode, outputDir: scanDir }),
+          signal: controller.signal,
+        }),
+      ).rejects.toThrow(ScanInterruptedError);
+      expect(registeredId).toEqual(expect.any(String));
+      const { scan } = await runWorkbench(
+        { environment, python, pluginRoot: PLUGIN_ROOT },
+        ["get-scan", "--scan-id", registeredId!],
+      );
+      expect(scan).toMatchObject({
+        scanId: registeredId,
+        lifecycle: { status: "canceled" },
+      });
+    },
+  );
+
   test.each([false, true])(
     "archives accepted output before starting, cancellation=%p",
     async (cancelRegistration) => {
@@ -2020,7 +2076,7 @@ if __name__ == "__main__":
     expect(fixture.prepareRuntime).not.toHaveBeenCalled();
   });
 
-  test("rejects output inside normal and linked Git worktrees before runtime initialization", async () => {
+  test("rejects state and output inside enclosing normal and linked worktrees, including nested repositories", async () => {
     const root = await temporaryDirectory();
     const normal = join(root, "normal");
     const linked = join(root, "linked");
@@ -2033,7 +2089,8 @@ if __name__ == "__main__":
       const repository = join(worktree, "packages", "service");
       const output = join(worktree, "scan");
       await mkdir(repository, { recursive: true });
-      const fixture = localClient();
+      const state = join(worktree, "state");
+      const fixture = localClient({}, { CODEX_SECURITY_STATE_DIR: state });
       await using client = fixture.client;
 
       await expect(
@@ -2044,6 +2101,22 @@ if __name__ == "__main__":
         protectedRoot: worktree,
         pathKind: "output",
       });
+      initGit(repository);
+      for (const operation of ["preflight", "run"] as const) {
+        for (const [pathKind, outputDir] of [
+          ["state", join(root, "outside")],
+          ["output", output],
+        ] as const) {
+          await expect(
+            client[operation](repository, { outputDir }),
+          ).rejects.toMatchObject({
+            name: OutputInsideProtectedRootError.name,
+            protectedRoot: worktree,
+            pathKind,
+          });
+        }
+      }
+      expect(existsSync(state)).toBe(false);
       expect(fixture.prepareRuntime).not.toHaveBeenCalled();
       await expect(stat(output)).rejects.toThrow();
     }

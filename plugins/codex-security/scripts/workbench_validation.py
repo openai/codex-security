@@ -175,6 +175,7 @@ def _valid_measured_scan_usage(usage: object) -> bool:
         "byRole",
         "window",
         "observedAt",
+        "tokensObservedAt",
         "tokensUpdatedAt",
         "accountRateLimits",
         "cacheWriteInputTokensReported",
@@ -227,7 +228,7 @@ def _valid_measured_scan_usage(usage: object) -> bool:
         return False
     if coverage == "partial" and not (warnings or missing):
         return False
-    for field in ("observedAt", "tokensUpdatedAt"):
+    for field in ("observedAt", "tokensObservedAt", "tokensUpdatedAt"):
         if field in usage and usage_timestamp(usage[field]) is None:
             return False
     if "window" in usage:

@@ -12,10 +12,12 @@ def uses_legacy_review(scan: dict[str, Any]) -> bool:
     return "coverageRef" in scan or ("reviewState" not in scan and "review" not in scan)
 
 
-def deferred_review_count(scan: dict[str, Any], coverage: dict[str, Any]) -> int | None:
+def deferred_review_count(
+    scan: dict[str, Any], coverage: dict[str, Any], saved_count: int | None = None
+) -> int | None:
     if "coverageRef" in scan:
         return len(coverage.get("deferred", []))
-    return scan.get("review", {}).get("deferredCount")
+    return scan.get("review", {}).get("deferredCount", saved_count)
 
 
 def review_summary(state: dict[str, Any]) -> dict[str, Any]:
@@ -73,6 +75,20 @@ def checkpoint_review_state(state: dict[str, Any]) -> dict[str, Any]:
             for key in ("resolvedDeferred", "openQuestions", "reviews")
             if key in state
         },
+    }
+
+
+def final_review_checkpoint(
+    scan: dict[str, Any], findings: dict[str, Any], coverage: dict[str, Any]
+) -> dict[str, Any]:
+    """Build the review checkpoint that preserves the finalized coverage and findings."""
+    return {
+        "scanId": scan["id"],
+        "complete": scan["status"] == "completed",
+        "scope": scan["scope"],
+        "findings": findings["findings"],
+        "reviewState": checkpoint_review_state(coverage),
+        **({"threatModel": scan["threatModel"]} if "threatModel" in scan else {}),
     }
 
 

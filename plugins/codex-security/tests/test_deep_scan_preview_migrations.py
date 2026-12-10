@@ -25,6 +25,7 @@ from workbench_db import apply_migrations
         "before-repository-migrations",
         "before-preview-coordination",
         "previous-writer",
+        "pre-handoff",
     ],
 )
 def test_original_deep_scan_history_upgrades_without_skipping_local_embeddings(
@@ -44,16 +45,18 @@ def test_original_deep_scan_history_upgrades_without_skipping_local_embeddings(
         "before-repository-migrations": 67,
         "before-preview-coordination": 73,
         "previous-writer": 82,
+        "pre-handoff": 83,
     }.get(snapshot)
     if first_preview_version is not None:
+        names = dict(EXPECTED_MIGRATIONS)
         original_versions = {
-            name: first_preview_version + index
-            for index, (_, name, _) in enumerate(
-                m for m in SCHEMA.MIGRATIONS if m[0] in (83, 84, 85, 86, 88)
-            )
+            names[version]: first_preview_version + index
+            for index, version in enumerate((92, 93, 94, 95, 88))
         }
         if snapshot == "before-worker-usage":
-            original_versions["preserve original deep scan discovery context"] = 63
+            original_versions[names[88]] = 63
+        elif snapshot == "pre-handoff":
+            original_versions[names[88]] = 88
     elif snapshot != "early":
         original_versions = {
             name: version
@@ -79,6 +82,7 @@ def test_original_deep_scan_history_upgrades_without_skipping_local_embeddings(
                 "before-repository-migrations": 66,
                 "before-preview-coordination": 72,
                 "previous-writer": 81,
+                "pre-handoff": 82,
                 "early": 43,
                 "previous": 46,
                 "current": 47,
@@ -151,7 +155,7 @@ def test_original_deep_scan_history_upgrades_without_skipping_local_embeddings(
         ] == recorded
 
 
-@pytest.mark.parametrize("version", [83, 84, 85, 86, 88])
+@pytest.mark.parametrize("version", [83, 88, 92, 93, 94, 95])
 def test_conflicting_deep_scan_receipt_preserves_database(version: int) -> None:
     with historical_database(73) as connection:
         connection.execute(

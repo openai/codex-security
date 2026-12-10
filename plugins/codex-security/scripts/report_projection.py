@@ -68,12 +68,13 @@ def markdown_threat_model_content(model: dict[str, Any]) -> str | None:
     return None
 
 
-def _escape_markdown(value: str) -> str:
+def _escape_markdown(value: str, *, legacy_url_underscores: bool = False) -> str:
     if MARKDOWN_ESCAPE_RE.search(value) is None:
         return value
     literal = bytearray(len(value))
+    pattern = re.compile("&") if legacy_url_underscores else URL_LITERAL_RE
     for url in URL_TOKEN_RE.finditer(value):
-        for match in URL_LITERAL_RE.finditer(value, *url.span()):
+        for match in pattern.finditer(value, *url.span()):
             literal[match.start() : match.end()] = b"\x01" * len(match[0])
 
     def escape(match: re.Match[str]) -> str:
@@ -84,12 +85,12 @@ def _escape_markdown(value: str) -> str:
     return MARKDOWN_SPAN_RE.sub(escape, value)
 
 
-def _text(value: Any, fallback: str) -> str:
+def _text(value: Any, fallback: str, *, legacy_url_underscores: bool = False) -> str:
     candidate = value if isinstance(value, str) and value.strip() else fallback
     normalized = " ".join(candidate.split())
     if re.match(r"^(?:#{1,6}\s|[-*+]\s|>\s|```|~~~|\d+[.)]\s|\|)", normalized):
         normalized = f"Text: {normalized}"
-    return _escape_markdown(normalized)
+    return _escape_markdown(normalized, legacy_url_underscores=legacy_url_underscores)
 
 
 def _escape_block_marker(text: str) -> str:
@@ -305,6 +306,12 @@ def code_evidence_rows(*catalogs: Any) -> Iterator[dict[str, Any]]:
             )
 
 
+def code_evidence_coordinates(item: dict[str, Any]) -> dict[str, Any]:
+    """Prefer a nested location with its own path. Never mix fields from two sources."""
+    nested = item.get("location")
+    return nested if isinstance(nested, dict) and nested.get("path") else item
+
+
 def embedded_code_evidence(section: dict[str, Any]) -> Iterator[dict[str, Any]]:
     """Collect code evidence from both supported field spellings."""
     return code_evidence_rows(section.get("codeEvidence"), section.get("code_evidence"))
@@ -451,11 +458,9 @@ def _root_cause_code_evidence(
 
 
 def _code_evidence_location(item: dict[str, Any]) -> str:
-    location = item.get("location")
-    if isinstance(location, str):
+    if isinstance(location := item.get("location"), str):
         return " ".join(location.split())
-    if isinstance(location, dict):
-        item = location
+    item = code_evidence_coordinates(item)
     path = item.get("path")
     start = item.get("startLine")
     end = item.get("endLine")
@@ -839,10 +844,13 @@ def _has_distinct_model(reviews: object, canonical: dict[str, Any]) -> bool:
 
 
 def deferred_review_note(
-    scan: dict[str, Any], coverage: dict[str, Any] | None = None
+    scan: dict[str, Any],
+    coverage: dict[str, Any] | None = None,
+    *,
+    saved_count: int | None = None,
 ) -> str | None:
     """Pass coverage only for exports that do not list individual legacy items."""
-    count = deferred_review_count(scan, coverage or {})
+    count = deferred_review_count(scan, coverage or {}, saved_count)
     return f"Deferred review items: {count}" if count else None
 
 

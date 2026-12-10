@@ -25,6 +25,7 @@ import {
 } from "./provider-profile.js";
 import { startXaiAdapter } from "./responses-compat-proxy.js";
 import { isNonEmptyString, notify, parseJson } from "./value.js";
+import { contractHelper } from "./bundled-plugin.js";
 import { compareTimestamps } from "./timestamps.js";
 
 import {
@@ -105,9 +106,10 @@ import {
   resolveArtifactFormat,
   artifactSourceProtectionRoots,
   resolveArtifactExportOutput,
-  resolveSavedArtifactDirectory,
+  resolveSavedArtifact,
   runArtifactExport,
   writeArtifactOutput as writeCliOutput,
+  writeOptionalDiagnostic,
   type ArtifactExportArguments,
 } from "./artifact-export.js";
 export { exportEnvironment } from "./artifact-export.js";
@@ -568,15 +570,13 @@ function runtimeOptions(value: typeof optionValue) {
       .describe(CODEX_OVERRIDE_DESCRIPTION),
   };
 }
-const SCAN_AUTH_OPTION = ScanSettingsSchema.shape.auth.describe(
-  "Select ChatGPT, OPENAI_API_KEY/CODEX_API_KEY, or automatic authentication (default: auto).",
-);
+const AUTH_HELP =
+  "Select ChatGPT, OPENAI_API_KEY/CODEX_API_KEY, or automatic authentication (default: auto). OpenRouter and Fireworks use their provider key even with --auth chatgpt.";
+const SCAN_AUTH_OPTION = ScanSettingsSchema.shape.auth.describe(AUTH_HELP);
 const SKILL_AUTH_OPTION = z
   .enum(SCAN_AUTH_MODES)
   .default("auto")
-  .describe(
-    "Select ChatGPT, OPENAI_API_KEY/CODEX_API_KEY, or automatic authentication.",
-  );
+  .describe(AUTH_HELP);
 const VERIFICATION_MODE_OPTION = VerificationModeSchema.optional().describe(
   "Use static source review or standard verification (default: standard).",
 );
@@ -1520,7 +1520,7 @@ interface SkillRunOptions {
   outputSchema?: string;
   externalSandbox?: boolean;
   readonly auth?: ScanAuthMode;
-  serviceTier?: JsonValue;
+  scanOverrides?: JsonObject;
   daybreakFeatures?: JsonObject;
   cyberAccessProgram?: ScanOptions["cyberAccessProgram"];
   safetyIdentifier?: string;
@@ -2630,26 +2630,6 @@ async function skillStartupConfigOverrides(
   return overrides;
 }
 
-function writeOptionalDiagnostic(stream: Writable, message: string): void {
-  try {
-    if (!(stream instanceof NodeWritable)) {
-      stream.write(message);
-    } else if (stream.writable) {
-      stream.write(message, (error) => {
-        // Node calls the write callback before emitting its error. A stalled
-        // write needs no listener, and other consumers still receive the event.
-        if (
-          error &&
-          !stream.closed &&
-          stream.errored === error &&
-          !stream.listenerCount("error")
-        )
-          stream.once("error", () => {});
-      });
-    }
-  } catch {}
-}
-
 function guardDisconnectedVerificationTerminal(stream: Writable): void {
   if (stream !== process.stderr || !stream.isTTY) return;
   const stderr = process.stderr;
@@ -2815,12 +2795,15 @@ export async function main(
     withTerminalErrorsHandled(errorOutput, () =>
       runScanImport(options, errorOutput, dependencies),
     );
-  function failCommand(error: unknown, status = 2, hint = ""): never {
-    exitCode = status;
+  function writeCommandError(error: unknown, hint = "") {
     writeOptionalDiagnostic(
       errorOutput,
       `codex-security: ${diagnosticLines(error)}\n${hint}`,
     );
+  }
+  function failCommand(error: unknown, status = 2, hint = ""): never {
+    exitCode = status;
+    writeCommandError(error, hint);
     throw error;
   }
   function unsupportedScanFormat(): never {
@@ -3498,6 +3481,10 @@ export async function main(
         let scanArguments: ScanArguments;
         try {
           let scanId = args.scanId;
+          if (scanId === "latest")
+            throw new CodexSecurityError(
+              "Omit latest to rerun the latest completed scan in this worktree. Use codex-security scans rerun.",
+            );
           let localScan: WorktreeScan | undefined;
           if (scanId === undefined) {
             localScan = await preferredScan(
@@ -3765,6 +3752,7 @@ export async function main(
       return await withTerminalErrorsHandled(errorOutput, async () => {
         const controller = new AbortController();
         let cloudRequestStarted = false;
+        let csvRetryHint = "";
         let singleCloudScanId: string | undefined;
         const cloudFetch = (
           url: string,
@@ -3778,7 +3766,7 @@ export async function main(
           cloudRequestStarted &&
           controller.signal.aborted &&
           error === controller.signal.reason
-            ? "Any upload already in flight may have been accepted. Check Cloud before retrying."
+            ? `Any upload already in flight may have been accepted. Check Cloud before retrying.${csvRetryHint}`
             : errorMessage(error);
         let presentation: PublicationProgressPresenter | undefined;
         let firstSignalAt = 0;
@@ -3929,6 +3917,9 @@ export async function main(
               dependencies.publishFindingsCsvToCloud ??
               publishFindingsCsvToCloud
             )(csvPath, {
+              onRetryHint: (hint) => {
+                csvRetryHint = hint;
+              },
               environment: dependencies.environment,
               dryRun: options.dryRun,
               signal: controller.signal,
@@ -5915,7 +5906,7 @@ export async function main(
         { args: { file: "findings.csv" } },
         { args: { file: "report" }, options: { inputFormat: "json" } },
       ],
-      hint: "Each input row is retained, including duplicates. Use FILE --json for JSON output. Legacy --csv FILE and --json FILE still select the input format.",
+      hint: "Finding IDs may repeat. Each occurrence ID must be unique within the file. Use FILE --json for JSON output. Legacy --csv FILE and --json FILE still select the input format.",
       output: z.record(z.string(), z.unknown()).optional(),
       async run({ args, options, format, error: incurError }) {
         const directory = dependencies.currentDirectory();
@@ -6019,13 +6010,17 @@ export async function main(
             { encoding: "utf8", env: git.environment },
           ).replace(/\r?\n$/u, "");
           const hook = join(hooksDirectory, "pre-commit");
-          const command = [
-            realpathSync(process.execPath),
-            realpathSync(fileURLToPath(import.meta.url)),
-          ]
-            .map((path) => `'${path.replaceAll("'", `'"'"'`)}'`)
-            .join(" ");
-          await installManagedHook(hook, command, options.failOnSeverity);
+          const cli = realpathSync(fileURLToPath(import.meta.url));
+          const command = (entry: string) =>
+            [realpathSync(process.execPath), entry]
+              .map((path) => `'${path.replaceAll("'", `'"'"'`)}'`)
+              .join(" ");
+          await installManagedHook(
+            hook,
+            command(join(dirname(cli), `cli-pre-commit${extname(cli)}`)),
+            command(cli),
+            options.failOnSeverity,
+          );
           return {
             hook,
             failOnSeverity: options.failOnSeverity,
@@ -7177,8 +7172,12 @@ export async function main(
             sourceRoot,
             currentDirectory,
           );
-          let scanDir = args.scanDir;
-          if (scanDir === undefined) {
+          let source;
+          if (args.scanDir !== undefined) {
+            source = {
+              scanDir: resolveInputPath(args.scanDir, currentDirectory),
+            };
+          } else {
             let scanId = options.scan;
             if (!scanId || scanId === "latest") {
               const scans = await latestScans(1, "complete", {
@@ -7188,7 +7187,7 @@ export async function main(
               scanId = scans?.[0]?.scanId;
             }
             if (scanId === undefined) return;
-            scanDir = await resolveSavedArtifactDirectory(
+            source = await resolveSavedArtifact(
               scanId,
               options.artifact,
               (args) =>
@@ -7208,7 +7207,7 @@ export async function main(
               : resolveCliPath(currentDirectory, destination);
           const prepared = await resolveArtifactExportOutput(
             {
-              scanDir: resolveInputPath(scanDir, currentDirectory),
+              ...source,
               artifact: options.artifact,
               format,
               output: outputPath,
@@ -7229,7 +7228,10 @@ export async function main(
               await writeCliOutput(output, Buffer.from(contents));
             }
           } else {
-            errorOutput.write(`${format.toUpperCase()}: ${outputPath}\n`);
+            writeOptionalDiagnostic(
+              errorOutput,
+              `${format.toUpperCase()}: ${outputPath}\n`,
+            );
           }
           exitCode = 0;
         } catch (error) {
@@ -8774,7 +8776,7 @@ export async function main(
     code?: string,
     fieldErrors?: unknown[],
   ) => {
-    errorOutput.write(`codex-security: ${diagnosticLines(message)}\n`);
+    writeCommandError(message);
     if (jsonFormat && (envelopeFormat || (scanCommand && !inspection))) {
       const envelope = argumentEnvelope(message, code, fieldErrors);
       const failure = envelopeFormat
@@ -8794,7 +8796,7 @@ export async function main(
             : rendered,
         );
       } catch (error) {
-        errorOutput.write(`codex-security: ${diagnosticValue(error)}\n`);
+        writeCommandError(diagnosticValue(error));
       }
     }
     return 2;
@@ -8997,8 +8999,7 @@ export async function main(
         );
       }
       // Handlers that set an exit code have already reported the execution error.
-      if (exitCode === 0)
-        errorOutput.write(`codex-security: ${diagnosticLines(message)}\n`);
+      if (exitCode === 0) writeCommandError(message);
       if (!structuredFailure) return 2;
       if (exitCode === 0) exitCode = 2;
       // Incur parses its built-in flags before selecting a format.
@@ -9096,7 +9097,7 @@ export async function main(
     await writeCliOutput(output, logOutput ?? response);
     return exitCode;
   } catch (error) {
-    errorOutput.write(`codex-security: ${diagnosticLines(error)}\n`);
+    writeCommandError(error);
     return 2;
   } finally {
     if (deferredVerificationDiagnostic !== undefined) {
@@ -10058,7 +10059,7 @@ async function readSavedFindings(
   workbench: CliDependencies["runWorkbench"],
   expectedManifestDigest?: string,
 ): Promise<readonly Finding[]> {
-  const directory = await resolveSavedArtifactDirectory(
+  const { scanDir: directory } = await resolveSavedArtifact(
     scanId,
     "findings",
     workbench,
@@ -10549,7 +10550,9 @@ function safePatchReport(value: string): string {
   return value.split(/\r?\n/gu).map(safePatchText).join("\n").trim();
 }
 
-function parsePatchRiskReport(report: string): PatchRiskAssessment {
+async function parsePatchRiskReport(
+  report: string,
+): Promise<PatchRiskAssessment> {
   const start = report.indexOf(PATCH_RISK_SUMMARY_START);
   const end = report.indexOf(
     PATCH_RISK_SUMMARY_END,
@@ -10568,10 +10571,21 @@ function parsePatchRiskReport(report: string): PatchRiskAssessment {
       "Patch risk assessment returned an empty marked summary.",
     );
   }
+  const receipt = report.slice(end + PATCH_RISK_SUMMARY_END.length).trim();
+  const fenced = /^```(?:json)?\s*\n([\s\S]*?)\n```$/iu.exec(receipt);
+  const helper = await contractHelper();
+  const errors = await helper.validatePatchRiskAssessment(
+    parseJson(() => fenced?.[1] ?? receipt),
+  );
+  if (errors.length) {
+    throw new CodexSecurityError(
+      `Invalid patch risk assessment: ${errors.join("\n")}`,
+    );
+  }
   const cleanReport = [
     report.slice(0, start).trim(),
     report.slice(start + PATCH_RISK_SUMMARY_START.length, end).trim(),
-    report.slice(end + PATCH_RISK_SUMMARY_END.length).trim(),
+    receipt,
   ]
     .filter(Boolean)
     .join("\n\n");
@@ -10591,7 +10605,7 @@ async function runPatchRiskAssessment(
   if (!result.report.trim()) {
     throw new CodexSecurityError("Patch risk assessment returned no report.");
   }
-  const assessment = parsePatchRiskReport(result.report);
+  const assessment = await parsePatchRiskReport(result.report);
   stderr.write(
     `Patch risk assessment:\n${safePatchReport(assessment.report)}\n`,
   );
@@ -10892,6 +10906,15 @@ async function runFindingPatches(
           );
         } else if (parsed.data.status === "verified" && !changed) {
           patch = failed("No patch was applied; 0 files changed.");
+        } else if (parsed.data.status === "no_change" && changed) {
+          patch = failed("The patch reported no change, but files changed.");
+        } else if (
+          parsed.data.status === "verified" &&
+          parsed.data.files.length === 0
+        ) {
+          patch = failed(
+            "The verified patch did not identify any changed files.",
+          );
         } else {
           patch = parsed.data;
         }
@@ -11349,8 +11372,7 @@ async function runSkill(
       "Skill commands only support model, model_reasoning_effort, model_provider, model_providers, daybreak, and analytics.enabled overrides.",
     );
   }
-  if (options.serviceTier !== undefined)
-    overrides["service_tier"] = options.serviceTier;
+  Object.assign(overrides, options.scanOverrides);
   const { model, reasoningEffort } = scanModelConfiguration(
     await mergedCodexConfig({ codexOverrides: overrides }),
   );
@@ -11526,8 +11548,8 @@ async function runSkill(
       const configure = (value: string) => args.push("--config", value);
       configure(`model=${quoteTomlString(model)}`);
       configure(`model_reasoning_effort=${quoteTomlString(reasoningEffort)}`);
-      if (overrides["service_tier"] !== undefined)
-        configure(`service_tier=${JSON.stringify(overrides["service_tier"])}`);
+      for (const [key, value] of Object.entries(options.scanOverrides ?? {}))
+        configure(`${key}=${inlineToml(value)}`);
       if (overrides["daybreak"] !== undefined)
         configure(`daybreak=${inlineToml(overrides["daybreak"])}`);
       for (const [key, value] of Object.entries(options.daybreakFeatures ?? {}))
@@ -12864,9 +12886,10 @@ async function executeScan(
           progress?.stage(
             `Authentication: API key from ${authentication.source}.`,
           );
-          progress?.stage(
-            "To use your ChatGPT sign-in, retry with --auth chatgpt.",
-          );
+          if (providerEnvKey === undefined)
+            progress?.stage(
+              "To use your ChatGPT sign-in, retry with --auth chatgpt.",
+            );
         } else if (authentication.method === "aws_credentials") {
           progress?.stage(
             `Authentication: AWS credentials from ${authentication.source}.`,
@@ -13456,6 +13479,7 @@ async function executeScan(
     deepScanStop = (await readDeepScanStop(
       result,
       maxCostUsd,
+      latestMeasurement,
       dependencies.runWorkbench,
     ).catch(() => undefined)) ?? {
       reason: "Stop reason unavailable. See the report for details.",
@@ -13559,6 +13583,19 @@ async function executeScan(
 
   let patches: FindingPatch[] = [];
   if (patchThreshold !== undefined) {
+    const { service_tier, openai_base_url, chatgpt_base_url } =
+      resolvedConfiguration;
+    const scanOverrides: JsonObject = {
+      service_tier: service_tier ?? "default",
+    };
+    if (providerOptions.provider === "openai" && openai_base_url != null)
+      scanOverrides["openai_base_url"] = openai_base_url;
+    // A project API key must leave workspace routing to the saved login.
+    if (
+      selectedAuthentication?.method !== "api_key" &&
+      chatgpt_base_url != null
+    )
+      scanOverrides["chatgpt_base_url"] = chatgpt_base_url;
     const analytics = resolvedConfiguration["analytics"];
     const features = resolvedConfiguration["features"];
     const featureSettings = isJsonObject(features) ? features : {};
@@ -13600,7 +13637,7 @@ async function executeScan(
         dependencies,
         {
           ...providerOptions,
-          serviceTier: resolvedConfiguration["service_tier"] ?? "default",
+          scanOverrides,
           requestMetadata: codexSecurityRequestContext(resolvedConfiguration, {
             surface: "cli",
             command: "scan",
@@ -13715,6 +13752,7 @@ function classifyScanFailure(error: unknown) {
 
 function authenticationFailureMessage(
   authentication: ScanAuthentication | null,
+  provider = "openai",
 ): string {
   if (authentication?.method === "command") {
     return "Native Codex command authentication failed. Check the configured provider auth command.";
@@ -13737,8 +13775,9 @@ function authenticationFailureMessage(
   if (authentication?.method === "api_key") {
     return (
       `Authentication failed using ${authentication.source}. ` +
+      (provider === "openai" &&
       (authentication.source === "OPENAI_API_KEY" ||
-      authentication.source === "CODEX_API_KEY"
+        authentication.source === "CODEX_API_KEY")
         ? "Retry with '--auth chatgpt' or provide a valid API key."
         : `Provide a valid ${authentication.source} for the selected provider.`)
     );
@@ -13757,7 +13796,7 @@ function scanFailureMessage(
   error: unknown,
   classification: ReturnType<typeof classifyScanFailure>,
   authentication: ScanAuthentication | null,
-  provider?: string,
+  provider = "openai",
 ): string {
   // A local failure keeps its own message. Classification matches bare words
   // such as "permission denied" anywhere in the text, so an EACCES from a
@@ -13825,7 +13864,7 @@ function scanFailureMessage(
   }
   switch (classification) {
     case "unauthorized":
-      return detail + authenticationFailureMessage(authentication);
+      return detail + authenticationFailureMessage(authentication, provider);
     case "forbidden":
       if (authentication?.method === "command") {
         return `${detail}The configured Codex provider denied access. Check the command credentials and provider permissions.`;
@@ -13837,7 +13876,9 @@ function scanFailureMessage(
         return `${detail}The stored API key cannot access the configured model. Use an API key with model access.`;
       return authentication?.method === "api_key"
         ? `${detail}The API key from ${authentication.source} cannot access the configured model. ` +
-            "Retry with '--auth chatgpt' or use an API key with model access."
+            (provider === "openai"
+              ? "Retry with '--auth chatgpt' or use an API key with model access."
+              : "Use a provider key with model access.")
         : `${detail}The stored ChatGPT credentials cannot access the configured model. ` +
             "Use an account or API key with model access.";
     case "rate_limited":
@@ -13882,13 +13923,11 @@ interface DeepScanStop {
 async function readDeepScanStop(
   result: ScanResult,
   maxCostUsd: number | undefined,
+  measurement: Readonly<ScanUsageMeasurement> | null,
   runWorkbench: CliDependencies["runWorkbench"],
 ): Promise<DeepScanStop | undefined> {
-  if (
-    maxCostUsd !== undefined &&
-    result.cost !== null &&
-    result.cost.estimatedUsd > maxCostUsd
-  ) {
+  const cost = result.cost ?? measurement?.cost;
+  if (maxCostUsd !== undefined && cost && cost.estimatedUsd > maxCostUsd) {
     return {
       reason: `Reached the ${formatUsd(maxCostUsd)} cost limit. More issues may remain.`,
       nextStep: "To scan further, rerun with a higher --max-cost.",
@@ -14554,12 +14593,15 @@ function requireExternalProviderModel(
   if (isExternalModelProvider(provider) || isBedrockProvider(provider)) {
     const selectedModel = scanModel(config);
     if (typeof selectedModel !== "string" || !selectedModel.trim()) {
+      const selection = PROVIDER_OPTION.safeParse(provider).success
+        ? `--provider ${provider}`
+        : `the ${provider} provider`;
       throw new CodexSecurityError(
         command === "info"
           ? `Set codex.model or the model in the selected profile to a nonempty string for provider ${provider}.`
           : selectedModel === undefined
-            ? `--model is required when using --provider ${provider}`
-            : `--model must be a nonempty string when using --provider ${provider}`,
+            ? `--model is required when using ${selection}`
+            : `--model must be a nonempty string when using ${selection}`,
       );
     }
   }
