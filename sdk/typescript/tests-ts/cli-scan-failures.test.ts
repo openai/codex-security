@@ -341,7 +341,7 @@ test.each([
   { verb: "rerun", ownerSuggestions: false },
   { verb: "rerun", ownerSuggestions: undefined },
 ])(
-  "restores saved owner suggestions (%j)",
+  "restores saved owner suggestions and disabled chaining (%j)",
   async ({ verb, ownerSuggestions }) => {
     const saved = savedLaunch();
     const observed: (boolean | undefined)[] = [];
@@ -350,10 +350,12 @@ test.each([
         ...saved,
         recipe: {
           ...saved.recipe,
+          chaining: false,
           ...(ownerSuggestions === undefined ? {} : { ownerSuggestions }),
         },
       }),
       onTurn: (_repository, options) => {
+        expect(options.chaining).toBe(false);
         observed.push(options.ownerSuggestions);
       },
     });

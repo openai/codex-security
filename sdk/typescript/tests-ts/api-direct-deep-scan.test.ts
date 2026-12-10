@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -19,9 +20,13 @@ import { writeSession } from "./support/usage-rollout.js";
 const { temporaryDirectory, cleanup } = createApiTestFixtures();
 afterEach(cleanup);
 
-test.each([undefined, "Summarize the completed scan."])(
-  "Deep Scan preserves worker usage and the finalized report with post-scan prompt %p",
-  async (postScanPrompt) => {
+test.each([
+  {},
+  { postScanPrompt: "Summarize the completed scan." },
+  { chaining: false },
+])(
+  "Deep Scan preserves worker usage and the finalized report with %j",
+  async ({ postScanPrompt, chaining }) => {
     const root = await temporaryDirectory();
     const repository = join(root, "repository");
     const codexHome = join(root, "codex-home");
@@ -70,7 +75,7 @@ test.each([undefined, "Summarize the completed scan."])(
           expect(options.pluginRoot).toBe(PLUGIN_ROOT);
           const shellPlugin =
             options.codexOptions.env!["CODEX_SECURITY_PLUGIN_ROOT"]!;
-          if (process.platform === "win32") {
+          if (process.platform === "win32" || chaining === false) {
             expect(dirname(shellPlugin)).toBe(bootstrapWorkspace);
             const skill = join("skills", "security-scan", "SKILL.md");
             expect(await readFile(join(shellPlugin, skill))).toEqual(
@@ -88,6 +93,28 @@ test.each([undefined, "Summarize the completed scan."])(
               },
             });
           } else expect(shellPlugin).toBe(PLUGIN_ROOT);
+          expect(options.prompt).not.toMatch(/chaining|chain-findings/iu);
+          expect(
+            existsSync(join(shellPlugin, "references/chain-findings.md")),
+          ).toBe(chaining !== false);
+          for (const [file, retained] of [
+            ["references/core-scan.md", "validate-scan-findings.md"],
+            ["skills/finding-discovery/SKILL.md", "root_control"],
+            [
+              "skills/security-diff-scan/references/compact-phases.md",
+              "record_codex_security_discovery_candidates",
+            ],
+          ] as const) {
+            const workflow = await readFile(join(shellPlugin, file), "utf8");
+            expect(workflow).toContain(retained);
+            expect(workflow.includes("chain-findings.md")).toBe(
+              chaining !== false,
+            );
+            if (chaining === false)
+              expect(workflow).not.toMatch(
+                /chaining|vulnerability chains|unmet prerequisites/iu,
+              );
+          }
           expect(options.codexOptions.env).toMatchObject({
             CODEX_SECURITY_SCAN_ID: options.scanId,
             CODEX_SECURITY_SCAN_DIR: scanDir,
@@ -151,6 +178,7 @@ test.each([undefined, "Summarize the completed scan."])(
     );
     const result = await client.run(repository, {
       mode: "deep",
+      chaining,
       postScanPrompt,
       onScanStarted: started,
       onCost: (cost) => recordCost(cost.inputTokens),

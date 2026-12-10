@@ -300,6 +300,7 @@ import {
   codexExecutableReadPaths,
   copyPluginTree,
   createIsolatedHome,
+  omitFindingChains,
   logoutCredentialHome,
   executablePathForSpawn,
   expandHome,
@@ -744,6 +745,7 @@ type ScanObserverName =
   | "onWarning";
 
 export interface ScanPreflight extends DeepScanOptions, ScanModelConfiguration {
+  chaining?: boolean;
   maxTimeMinutes?: number;
   repository: string;
   target: NormalizedTarget;
@@ -1850,6 +1852,7 @@ export class CodexSecurity {
         ? { excludePaths: inputs.excludePaths }
         : {}),
       mode: inputs.mode,
+      ...(options.chaining === undefined ? {} : { chaining: options.chaining }),
       ...inputs.deepScanConfiguration?.settings,
       ...(inputs.deepScanConfiguration === undefined
         ? {}
@@ -2583,23 +2586,7 @@ export class CodexSecurity {
           `Shell-visible plugin root must be outside CODEX_HOME: ${canonicalShellPluginRoot}`,
         );
       }
-      // Windows grants directory reads to its sandbox account through inheritable
-      // ACLs. Grant only disposable plugin content prepared for this scan.
-      if (
-        process.platform === "win32" &&
-        this.config.pluginPath === undefined &&
-        runtime.bootstrapWorkspace !== undefined &&
-        this.#dependencies.hostedScan === undefined
-      ) {
-        stagedPluginDirectory = stagedPluginRoot = await mkdtemp(
-          join(runtime.bootstrapWorkspace, "bundled-plugin-"),
-        );
-        await copyPluginTree(
-          canonicalShellPluginRoot,
-          stagedPluginRoot,
-          signal,
-        );
-      } else if (runtime.pluginZipSource !== undefined) {
+      if (runtime.pluginZipSource !== undefined) {
         const staged = await prepareWindowsScanPluginZip(
           runtime.pluginZipSource,
           scanDir,
@@ -2621,6 +2608,32 @@ export class CodexSecurity {
         stagedPluginDirectory = staged?.workspace;
         stagedPluginRoot = staged?.root;
       }
+      // Windows grants inheritable sandbox ACLs. Both those grants and edits
+      // to the workflows must stay on a disposable copy for this scan.
+      const stageBundledPlugin =
+        process.platform === "win32" &&
+        this.config.pluginPath === undefined &&
+        runtime.bootstrapWorkspace !== undefined &&
+        !hosted;
+      if (
+        stagedPluginRoot === undefined &&
+        (stageBundledPlugin || options.chaining === false)
+      ) {
+        const workspace =
+          (hosted ? undefined : runtime.bootstrapWorkspace) ??
+          temporaryRoot ??
+          (await checkedTemporaryRoot(inputs.protectedRoots));
+        stagedPluginDirectory = stagedPluginRoot = await mkdtemp(
+          join(workspace, "bundled-plugin-"),
+        );
+        await copyPluginTree(
+          canonicalShellPluginRoot,
+          stagedPluginRoot,
+          signal,
+        );
+      }
+      if (options.chaining === false && stagedPluginRoot !== undefined)
+        await omitFindingChains(stagedPluginRoot, signal);
       const shellPluginRoot = stagedPluginRoot ?? runtime.plugin.pluginRoot;
       const skillName = skillNameFor(normalized, mode);
       // Native no-turn resume retains saved permissions; exec refreshes them.
@@ -4978,7 +4991,7 @@ export class CodexSecurity {
                         ].join("\n"),
                   ...model,
                   runtime: {
-                    pluginRoot: session.runtime.plugin.pluginRoot,
+                    pluginRoot: runtimePaths["CODEX_SECURITY_PLUGIN_ROOT"]!,
                     pluginVersion: session.runtime.plugin.version,
                     stateDirectory: runtimePaths["CODEX_SECURITY_STATE_DIR"]!,
                     outputDirectory: runtimePaths["CODEX_SECURITY_SCAN_DIR"]!,
@@ -6788,6 +6801,7 @@ function scanRecipe({
   deepScan?: Required<DeepScanOptions>;
 }): JsonObject {
   const optionalSettings = {
+    chaining: options.chaining,
     excludePaths: options.excludePaths?.length
       ? options.excludePaths
       : undefined,

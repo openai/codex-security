@@ -26,7 +26,10 @@ const SCAN_GROUPS: readonly Group[] = [
     "Scope (at most one: --path, --diff, --working-tree)",
     ["path", "diff", "head", "working-tree", "base"],
   ],
-  ["Configuration", ["config", "mode", "knowledge-base", "dry-run"]],
+  [
+    "Configuration",
+    ["config", "mode", "chaining", "knowledge-base", "dry-run"],
+  ],
   ["Model and authentication", ["auth", "model", "effort", "provider"]],
   [
     "Deep Scan (deep mode only)",

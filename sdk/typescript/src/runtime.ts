@@ -3488,6 +3488,30 @@ export async function copyPluginTree(
   }
 }
 
+/** Render only the scan's private copy. Older plugins may lack these workflows. */
+export async function omitFindingChains(
+  pluginRoot: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  for (const file of [
+    "references/core-scan.md",
+    "skills/finding-discovery/SKILL.md",
+    "skills/security-diff-scan/references/compact-phases.md",
+  ]) {
+    const path = join(pluginRoot, file);
+    const source = await readFile(path, { encoding: "utf8", signal }).catch(
+      nullIfMissingFileError,
+    );
+    if (source === null) continue;
+    const workflow = source.replace(
+      /<!-- finding-chains -->.*?<!-- \/finding-chains -->(?:\r?\n){0,2}/gsu,
+      "",
+    );
+    if (workflow !== source) await writeFile(path, workflow, { signal });
+  }
+  await rm(join(pluginRoot, "references/chain-findings.md"), { force: true });
+}
+
 async function readExactly(
   fd: number,
   length: number,

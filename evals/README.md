@@ -4,6 +4,8 @@ Start with the [deterministic triage checks](triage-finding/README.md#check-the-
 
 - [Dependency reachability](dependency-reachability/README.md) grades local CVE and
   package investigations against controlled application builds and measured stack evidence.
+- [Finding chains](finding-chains/README.md) compares Standard scans on a
+  cross-team disclosure and two controls that each repair one required link.
 - [Triage finding](triage-finding/README.md): Promptfoo input contracts, OSS
   calibration, and SastBench. This suite owns its private package and lockfile.
 - [Secret discovery](secret-discovery/README.md): checks whether the production
@@ -18,7 +20,7 @@ Start with the [deterministic triage checks](triage-finding/README.md#check-the-
 - The [skill review fixtures](check-skills/README.md) cover pre-install decisions
   for individual skill files and bundles, including cross-file behavior.
 
-CI runs the deterministic triage, [secret-discovery](secret-discovery/README.md#deterministic-checks), [time-budget](standard-time-budget/README.md#interpretation-and-checks), and [workflow-routing](workflow-routing/README.md#deterministic-checks) checks. The [MCP suite](../plugins/codex-security/mcp-app/TESTING.md) covers Deep Scan iterations, recovery, and publication.
+CI runs the deterministic triage, [finding-chains](finding-chains/README.md#check-the-fixture), [secret-discovery](secret-discovery/README.md#deterministic-checks), [time-budget](standard-time-budget/README.md#interpretation-and-checks), and [workflow-routing](workflow-routing/README.md#deterministic-checks) checks. The [MCP suite](../plugins/codex-security/mcp-app/TESTING.md) covers Deep Scan iterations, recovery, and publication.
 
 ## Build the evaluation tools
 

@@ -751,6 +751,7 @@ test.each(["standard", "deep"] as const)(
           input.config,
           "--component",
           "lib",
+          "--no-chaining",
           "--headless",
           "--json",
         ],
@@ -766,6 +767,7 @@ test.each(["standard", "deep"] as const)(
     expect(selected).toMatchObject({
       mode,
       target: [join(input.repository, "lib")],
+      chaining: false,
       scanPrompt: "Review synthetic boundaries.",
       failureSeverity: "high",
       maxCostUsd: 7,
@@ -1299,6 +1301,7 @@ test("dry-run uses the real SDK without initializing its runtime and reports pro
       input,
       [
         "--verbose",
+        "--no-chaining",
         "--subagents",
         "0",
         "--model",
@@ -1312,6 +1315,7 @@ test("dry-run uses the real SDK without initializing its runtime and reports pro
     dryRun: true,
     repository: input.repository,
     mode: "deep",
+    chaining: false,
     model: "gpt-5.6-terra",
     reasoningEffort: "medium",
     target: { kind: "paths", paths: ["src"] },

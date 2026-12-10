@@ -8620,6 +8620,27 @@ if __name__ == "__main__":
     ).rejects.toThrow("legacy scope prepared");
   });
 
+  test("keeps the chaining opt-out local to each scan and its saved recipe", async () => {
+    const f = await scanDirectories();
+    initGit(f.repository);
+    await using start = captureScanStart(f);
+    for (const target of ["repository", DiffTarget.workingTree()] as const) {
+      const disabled = await start.run({ target, chaining: false });
+      expect(disabled.prompt).not.toMatch(/chaining|chain-findings/iu);
+      expect(disabled.recipe).toMatchObject({ chaining: false });
+      expect(disabled.recipe).not.toHaveProperty("requiresScanPrompt");
+      const copy = disabled.codex.env!["CODEX_SECURITY_PLUGIN_ROOT"]!;
+      expect(existsSync(copy)).toBe(false);
+
+      const normal = await start.run({ target });
+      expect(normal.prompt).toBe(disabled.prompt);
+      expect(normal.recipe).not.toHaveProperty("chaining");
+      expect(
+        existsSync(join(PLUGIN_ROOT, "references/chain-findings.md")),
+      ).toBe(true);
+    }
+  });
+
   test("resolves distinct Unicode refs to their commits and scopes finalization to the budget", async () => {
     const f = await scanDirectories();
     const git = (...args: string[]) =>

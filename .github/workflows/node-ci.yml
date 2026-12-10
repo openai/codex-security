@@ -464,6 +464,8 @@ jobs:
         run: node --run test:deterministic
       - name: Test secret discovery eval contracts
         run: node --experimental-strip-types --test evals/secret-discovery/test_*.mts
+      - name: Test finding chain fixture
+        run: node --test evals/finding-chains/test_fixture.mjs
       - name: Build plugin for Standard eval integration
         run: pnpm --dir sdk/typescript run build:plugin
       - name: Test dependency reachability eval contracts
