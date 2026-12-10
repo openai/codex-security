@@ -65,7 +65,8 @@ const result = await runHostedScan(
 // These host methods are application code, outside the CLI.
 await host.persistReceipt(result);
 if (result.status === "completed") {
-  // Check the frozen identity/scope and artifact paths, hashes, sizes and seals.
+  // Check the frozen identity/scope, artifact paths, hashes, sizes and seals.
+  // Check generated reports separately before relying on them.
   await host.verifyAndAcceptArtifacts(result);
 } else if (result.status === "acceptance_unknown") {
   // Look up the existing attempt/session; do not call runHostedScan again.
@@ -105,11 +106,13 @@ Preparation errors throw before execution. Execution and finalization return a
 `HostedScanResult` receipt with status `completed`, `failed`,
 `canceled`, or `acceptance_unknown`. The receipt retains the executor's outcome, session
 identity, usage, message and structured error even if artifact finalization
-fails. Only validated artifacts receive hashes and sizes. Repeated invocations
-are separate scans; the host decides whether a new invocation is allowed.
+fails. A completed receipt includes hashes and sizes for the files collected at
+finalization. See [artifact verification](#artifact-verification) for the checks
+that apply to each file. Each invocation starts a separate scan. The host
+decides whether another invocation is allowed.
 
 Temporary runtime cleanup failures preserve the terminal receipt, including
-its execution outcome, session identity, usage, and validated artifacts. They
+its execution outcome, session identity, usage, and artifact receipts. They
 are reported separately through `onEvent` as a failed message activity with
 ID `runtime.cleanup` (a `scan.progress` notification over JSON-RPC). A cleanup
 failure does not change the scan status or require another execution attempt.
@@ -197,7 +200,7 @@ the same state. This includes:
 - The whole `stateDirectory`, including the registered workbench database,
   journals, and scan inputs; a live database file alone is not a consistent copy.
 - `outputDirectory`, where the executor records its draft and the CLI later
-  writes the validated manifest, findings and report.
+  writes the validated manifest and findings. It also generates the report.
 - The temporary files named by `CODEX_SECURITY_CONFIG_PATH` and, for path scans,
   `CODEX_SECURITY_TARGET_PATHS_FILE` in `runtime.environment`. These are required
   by preflight and scope binding, even though they can live outside the state
@@ -308,7 +311,8 @@ invalid hints produce per-finding owner errors. Neither invalid hints nor report
 failures invalidate sealed findings. A completed receipt includes the artifact
 when available, or `ownerSuggestionsError` if finalization fails.
 
-Read the owner report from the completed receipt. Finalization uses
+Use the path in the completed receipt to read the owner report from the
+output directory. Validate its JSON and revision before use. Finalization uses
 `suggestOwnersFromScan` and can run after the scan reaches `maxCostUsd`.
 
 The standalone `suggestOwners` API and `suggest-owners` command can call a
@@ -350,12 +354,26 @@ must not be presented as missing paths.
 The terminal run result includes `version: 2`, `status`, frozen
 identity/revision/normalized scope, output directory, scan ID when registered,
 plugin version when known, `provenance` (CLI/plugin/build identity), optional `execution`,
-and `artifacts`. Each artifact is `{path, sha256, bytes}` over its exact bytes.
-Receipts cover canonical outputs, sealed supplemental files, and preserved
-source files bound by the manifest. Coverage limitations remain diagnostics in
-completed scans; required-output failures return `failed`, and unvalidated files
-never receive artifact receipts. `acceptance_unknown`, failed
-and canceled results are not accepted completed scans.
+and `artifacts`. Coverage limitations remain diagnostics in completed scans.
+Required-output failures return `failed`. Only accept output from a `completed`
+result.
 
-The host verifies receipt paths, hashes, sizes, scope, revision and seals before
-accepting output.
+### Artifact verification
+
+Each `{path, sha256, bytes}` entry describes the bytes the CLI read when
+collecting the receipt. Keep the output directory private to the attempt.
+Stop other writers before finalization and keep the directory unchanged until
+the host has copied and verified the files.
+
+- The CLI compares the manifest and sealed artifacts with the digests recorded
+  during validation. A mismatch fails finalization.
+- For preserved source files, the receipt hashes the bytes on disk. A checkpoint
+  digest in `scan.preservedSources` can differ from the receipt hash.
+- For generated files such as `report.md` and `owner-suggestions.json`, a receipt
+  alone cannot establish that the file still contains the original generated
+  content. Use the sealed findings for ingestion. Validate any generated reports
+  separately before relying on them.
+
+Before accepting output, verify the scope, revision and manifest seals. Resolve
+each receipt path inside the output directory and compare the size and SHA-256
+of the bytes you keep with the receipt.
