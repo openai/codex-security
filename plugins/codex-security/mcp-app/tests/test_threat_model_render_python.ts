@@ -39,6 +39,12 @@ equivalent("all structured sections and multiline bodies", {
   securityObjectives: ["Keep [records] private"],
   assumptions: ["Authenticated callers"],
 });
+equivalent("marker-only structured fields alongside authored Markdown", {
+  summary: "---\r\n",
+  assumptions: ["#", "1.", "---", "+", "999999999)", "***", "```"],
+  assets: [" # ", "1.\n", "*", "_ _ _", ">", "~~~", "**Records**", "A\n- B"],
+});
+equivalent("authored Markdown rule", { format: "markdown", content: "---" });
 equivalent("whitespace-only structured strings", {
   summary: " \n\t",
   assets: [" \n\t"],
@@ -150,6 +156,20 @@ equivalent(
   provenance,
 );
 equivalent(
+  "web paths with leading underscores and letters added in Unicode 16",
+  markdownModel,
+  {
+    target:
+      "https://example.com/_next/static https://example.com/__init__.py HtTpS://example.com/\u1c89_x //example.com/\u1c89_x //example.com/\u212a_x (www.example.com/_api/v1) !https://example.com/path/_file.py then __init__.py",
+  },
+  {
+    includes: [
+      "https://example.com/_next/static",
+      "https://example.com/__init__.py",
+    ],
+  },
+);
+equivalent(
   "URL query parameters beside prose and code entities",
   markdownModel,
   {
@@ -246,10 +266,18 @@ for (const value of ["\ufeff", "\u0085", "\u001c", "\u00a0"]) {
     { target: `a${value}b` },
   );
 }
-equivalent("a BOM is authored Markdown", {
-  ...markdownModel,
-  content: "\ufeff",
-});
+equivalent(
+  "a next-line character is authored Markdown",
+  { ...markdownModel, content: "\u0085" },
+  undefined,
+  { prefix: "\u0085" },
+);
+equivalent(
+  "BOM-only Markdown falls back to the structured model",
+  { ...markdownModel, summary: "Saved summary", content: "\ufeff" },
+  undefined,
+  { includes: ["Saved summary"] },
+);
 
 function invalid(field: string, ...models: unknown[]) {
   for (const model of models) {
@@ -266,7 +294,7 @@ invalid(
   { summary: "Queue", assets: "records" },
 );
 invalid("assets[0]", { summary: "Model", assets: [""] });
-invalid("content", { ...markdownModel, content: "\u0085" });
+invalid("content", { ...markdownModel, content: "\ufeff" });
 for (const [scope, field] of [
   [null, "scope"],
   [[], "scope"],
