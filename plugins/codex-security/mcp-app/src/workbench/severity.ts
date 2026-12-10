@@ -1,3 +1,5 @@
+import { renameSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { parseJson, stringifyJson } from "../helpers/json";
 import { sqliteFilename } from "../windows-path";
@@ -34,12 +36,19 @@ export type SeverityCheckpoint =
       findingIds: string[];
       assessedAt: string;
       rubricSha256: string | null;
-      rubric?: { sha256: string | null; revision?: number };
+      rubric?: { sha256: string | null; revision?: number; reviewId?: string };
       knowledgeBaseSha256: string | null;
       classificationRuns?: number;
     }
   | {
+      action: "finish";
+      reviewId: string;
+      scanId: string;
+      temporary: string;
+    }
+  | {
       action: "save";
+      reviewId?: string;
       scanId: string;
       finding: Finding;
       previousInputSha256?: string | null;
@@ -133,6 +142,30 @@ export function severityCheckpoint(
         assessments: assessments(database, payload.findingIds, payload.scanId),
       };
     }
+    const requireCurrentReview = () => {
+      if (
+        !database
+          .prepare(
+            `SELECT 1 FROM scan_severity_classifications
+             WHERE scan_id = ? AND json_extract(rubric_binding_json, '$.reviewId') IS ?`,
+          )
+          .get(payload.scanId, payload.reviewId ?? null)
+      ) {
+        throw new Error(
+          "A newer severity classification superseded this review.",
+        );
+      }
+    };
+    if (payload.action === "finish") {
+      // Hold the same write transaction as begin through the atomic replacement.
+      // Even a cache-only review can be superseded before exporting its result.
+      requireCurrentReview();
+      renameSync(
+        payload.temporary,
+        join(dirname(payload.temporary), "severity-classification.json"),
+      );
+      return {};
+    }
     if (payload.action !== "save")
       throw new Error("Unknown severity checkpoint action.");
     const { finding } = payload;
@@ -191,6 +224,7 @@ export function severityCheckpoint(
         "Severity evidence changed during review. Retry classification.",
       );
     }
+    requireCurrentReview();
     // External scan directories may not have been indexed on this machine.
     if (
       !database
