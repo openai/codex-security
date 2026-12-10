@@ -584,6 +584,18 @@ def test_generate_requires_the_published_patch_at_its_recorded_path(
 
 
 def test_failed_remediation_steps_can_retry_or_regenerate(tmp_path):
+    def cancel_replacement(request, failed):
+        replacement = RemediationRequest(state_dir, occurrence_id)
+        token = str(uuid.uuid4())
+        replacement.start(token)
+        stale = request.claim_resend(str(uuid.uuid4()), check=False)
+        assert "Only the latest remediation attempt" in stale["stderr"]
+        restored = replacement.cancel(token)["scan"]["findings"][0]["remediationState"]
+        assert restored["requestId"] == request.id
+        assert restored["pendingAction"] == failed["pendingAction"]
+        assert restored["version"] == failed["version"]
+        assert restored["actionClaimToken"] is None
+
     state_dir, target = empty_target_paths(tmp_path)
     source = target / "source.txt"
     source.write_text("vulnerable\n")
@@ -625,6 +637,7 @@ def test_failed_remediation_steps_can_retry_or_regenerate(tmp_path):
     )
     assert failed["summary"] == save_error
     assert failed["pendingAction"] == "generate"
+    cancel_replacement(request, failed)
     assert failed["actionClaimToken"] is None
     assert failed["actionDeliveredAt"] is None
 
@@ -688,6 +701,8 @@ def test_failed_remediation_steps_can_retry_or_regenerate(tmp_path):
             request, apply_token, version, "failed", "--summary", "Interrupted apply"
         )
         assert failed["pendingAction"] == "apply"
+        if version == 3:
+            cancel_replacement(request, failed)
         apply_token = str(uuid.uuid4())
         request.claim_resend(apply_token)
         if version == 3:
@@ -717,6 +732,7 @@ def test_failed_remediation_steps_can_retry_or_regenerate(tmp_path):
     assert failed["actionDeliveredAt"] is None
     canceled = request.cancel(verify_token)["scan"]["findings"][0]["remediationState"]
     assert canceled == failed
+    cancel_replacement(request, failed)
     verify_retry_token = str(uuid.uuid4())
     request.claim_resend(verify_retry_token)
     delivered = request.mark_delivered(verify_retry_token)["scan"]["findings"][0][

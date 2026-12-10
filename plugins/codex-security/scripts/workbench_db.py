@@ -1939,8 +1939,8 @@ def request_finding_remediation(
                     UPDATE finding_remediation_attempts
                     SET state = CASE WHEN state = 'failed' THEN state ELSE 'superseded' END,
                         version = CASE WHEN state = 'failed' THEN version ELSE version + 1 END,
-                        pending_action = NULL, pending_action_claimed_at = NULL,
-                        pending_action_claim_token = NULL,
+                        pending_action = CASE WHEN state = 'failed' THEN pending_action END,
+                        pending_action_claimed_at = NULL, pending_action_claim_token = NULL,
                         pending_action_delivered_at = NULL, updated_at = ?
                     WHERE request_id = ?
                     """,
@@ -2038,7 +2038,10 @@ def claim_finding_remediation_resend(
         timestamp = now()
         occurrence = require_occurrence(connection, args.occurrence_id)
         require_finding_open(connection, occurrence["id"])
-        current = remediation_state.require_request(connection, request_id, occurrence)
+        # A failed attempt keeps its retry action in case its replacement is canceled.
+        current = remediation_state.latest_attempt(connection, occurrence["id"])
+        if current is None or current["request_id"] != request_id:
+            raise SystemExit("Only the latest remediation attempt can be retried.")
         if current["pending_action"] is None:
             raise SystemExit("This remediation attempt does not have a pending host request.")
         previous_token = current["pending_action_claim_token"]
