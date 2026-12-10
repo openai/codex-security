@@ -29,16 +29,21 @@ import type {
 import type { ScanTokenUsage } from "./cost-model.js";
 import { readThreatModelPath } from "./artifact-export.js";
 import {
+  ConfigurationError,
   errorMessage,
   OutputDirectoryNotEmptyError,
   ScanCostLimitExceededError,
 } from "./errors.js";
 import type { Finding } from "./models.js";
-import type { ScanResult } from "./result.js";
+import { deferredReviewCount, type ScanResult } from "./result.js";
 import type { ScanActivity } from "./scan-activity.js";
 import { formatItemCount, type DeepScanProgress } from "./scan-progress.js";
 import type { ScanSettings } from "./scan-settings.js";
-import { BatchCostPool, batchScanBudget } from "./batch-cost.js";
+import {
+  BATCH_COST_EXHAUSTED,
+  BatchCostPool,
+  batchScanBudget,
+} from "./batch-cost.js";
 import type { ScanProgress, ScanWorkerStatus } from "./worker-progress.js";
 import {
   matchScanFindingsInternal,
@@ -90,6 +95,7 @@ export interface ComponentReceipt {
   operationId?: string;
   threatModelPath?: string;
   findingCount?: number;
+  deferredCount?: number;
   cost?: Readonly<ScanCost>;
   measurement?: Readonly<ScanUsageMeasurement>;
   outcome?: "completed" | "failed" | "canceled";
@@ -271,9 +277,10 @@ export async function runComponentScans(
                   onWorkerStatus: (value) => emit({ type: "workers", value }),
                   onWarning: (value) => emit({ type: "warning", value }),
                 };
-          let reservation: ReturnType<BatchCostPool["reserve"]> | undefined;
+          const reservation = pool?.tryReserve(maxCostUsd);
           try {
-            reservation = pool?.reserve(maxCostUsd);
+            if (pool && !reservation)
+              throw new ConfigurationError(BATCH_COST_EXHAUSTED);
             if (reservation !== undefined)
               receipt.maxCostUsd = reservation.maxCostUsd;
             receipt.status = "started";
@@ -304,6 +311,8 @@ export async function runComponentScans(
             reservation?.record(result.cost);
             if (result.manifest.scan.status !== "completed")
               throw new Error(`Component scan ${result.manifest.scan.status}.`);
+            const deferred = deferredReviewCount(result.review);
+            if (deferred !== undefined) receipt.deferredCount = deferred;
             results.set(receipt.id, result);
             receipt.scanId = result.manifest.scan.id;
             receipt.findingCount = result.findings.findings.length;
@@ -532,11 +541,13 @@ async function matchComponents(
   if (capped && components.size > 1)
     return { ...matching, findings, skipped: true };
   const [first, ...remaining] = components.values();
+  const ids = new Map<string, string>();
   const componentFindings = (group: CombinedFinding[]): Finding[] =>
-    group.map(({ finding, sources }) => ({
-      ...finding,
-      findingId: `${sources[0]!.componentId}:${finding.findingId}`,
-    }));
+    group.map(({ finding, sources }) => {
+      const findingId = `${sources[0]!.componentId}:${finding.findingId}`;
+      ids.set(finding.occurrenceId, findingId);
+      return { ...finding, findingId };
+    });
   const previous = first === undefined ? [] : componentFindings(first);
   let error: string | undefined;
   try {
@@ -544,10 +555,17 @@ async function matchComponents(
     if (remaining.length) notify(() => options.onDeduplicationStarted?.());
     for (const component of remaining) {
       const current = componentFindings(component);
+      // Present each confirmed group as one catalogue entry while keeping
+      // every occurrence available for evidence requests.
+      const knownFindingGroups = findings
+        .filter(({ sources }) => sources.length > 1)
+        .map(({ sources }) =>
+          sources.map(({ occurrenceId }) => ids.get(occurrenceId)!),
+        );
       const comparison = await (
         options.matchFindings ?? matchScanFindingsInternal
       )(
-        { before: [...previous], after: current },
+        { before: [...previous], after: current, knownFindingGroups },
         {
           componentRepository: options.repository,
           allowHistoricalUncertainty: true,
@@ -567,12 +585,7 @@ async function matchComponents(
         matching.related ??= [];
         matching.related.push(...comparison.related);
       }
-      for (const match of comparison.matches) {
-        findings = mergeFindingGroups(
-          findings,
-          new Set([...match.beforeOccurrenceIds, ...match.afterOccurrenceIds]),
-        );
-      }
+      findings = mergeFindingGroups(findings, comparison.matches);
       previous.push(...current);
     }
   } catch (failure) {
@@ -606,19 +619,36 @@ async function matchComponents(
 
 function mergeFindingGroups(
   findings: CombinedFinding[],
-  occurrenceIds: Set<string>,
+  matches: ScanComparisonResult["matches"],
 ): CombinedFinding[] {
-  const selected = findings.filter(({ sources }) =>
-    sources.some(({ occurrenceId }) => occurrenceIds.has(occurrenceId)),
-  );
-  if (selected.length < 2) return findings;
-  const merged = {
-    finding: selected.map(({ finding }) => finding).reduce(strongerFinding),
-    sources: selected.flatMap(({ sources }) => sources),
-  };
-  return findings.flatMap((group) =>
-    group === selected[0] ? [merged] : selected.includes(group) ? [] : [group],
-  );
+  if (!matches.length) return findings;
+  // Reconciliation expands confirmed groups and validates that each
+  // occurrence belongs to at most one match. Any member identifies it.
+  const byOccurrence = new Map<string, { merged?: CombinedFinding }>();
+  for (const match of matches) {
+    const group = {};
+    for (const id of match.beforeOccurrenceIds) byOccurrence.set(id, group);
+    for (const id of match.afterOccurrenceIds) byOccurrence.set(id, group);
+  }
+  // Build fresh groups in input order so ties favor the first finding and
+  // callers can retry with the original saved document.
+  const result: CombinedFinding[] = [];
+  for (const entry of findings) {
+    const group = byOccurrence.get(entry.finding.occurrenceId);
+    if (!group) {
+      result.push(entry);
+    } else if (!group.merged) {
+      group.merged = { finding: entry.finding, sources: [...entry.sources] };
+      result.push(group.merged);
+    } else {
+      group.merged.finding = strongerFinding(
+        group.merged.finding,
+        entry.finding,
+      );
+      for (const source of entry.sources) group.merged.sources.push(source);
+    }
+  }
+  return result;
 }
 
 function strongerFinding(first: Finding, second: Finding): Finding {
@@ -665,7 +695,11 @@ function renderReport(
       const modelLink = receipt.threatModelPath
         ? ` · [Threat model](./${receipt.id}/${relative(receipt.outputDir, receipt.threatModelPath).split(sep).join("/")})`
         : "";
-      return `- ${JSON.stringify(receipt.name)}: ${receipt.status}. [Scan files](./${receipt.id}/)${modelLink}${receipt.error ? ` — ${receipt.error}` : ""}`;
+      const deferred =
+        receipt.deferredCount === undefined
+          ? ""
+          : ` ${formatItemCount(receipt.deferredCount, "deferred review item")}.`;
+      return `- ${JSON.stringify(receipt.name)}: ${receipt.status}.${deferred} [Scan files](./${receipt.id}/)${modelLink}${receipt.error ? ` — ${receipt.error}` : ""}`;
     }),
     "",
     "## Findings",

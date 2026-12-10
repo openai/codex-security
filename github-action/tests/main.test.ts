@@ -166,6 +166,7 @@ test('enterprise Bedrock PR forwards the captured session and threshold and reta
   assert.equal(result.outputs['scan-status'], 'completed'); assert.equal(result.outputs['policy-status'], 'failed');
   assert.equal(result.outputs['sarif-upload-ready'], 'true'); assert.equal(result.outputs['analysis-ref'], 'refs/pull/4/head');
   assert.equal(result.outputs['scanned-sha'], app.sha); assert.equal(result.outputs['high-count'], '1');
+  assert.equal(result.outputs['deferred-count'], '1');
   const sarif = JSON.parse(await readFile(result.outputs['sarif-path'], 'utf8'));
   assert.equal(sarif.runs[0].versionControlProvenance[0].repositoryUri, `${enterprise}/example/repo`);
   assertFlag(result.args, '--diff', app.base);
@@ -597,6 +598,7 @@ test('disabled summary leaves requested artifact upload and scan outcome intact'
   const upload = t.mock.method(DefaultArtifactClient.prototype, 'uploadArtifact', async () => ({id: 2468, size: 1}));
   const result = await app.run();
   assert.equal(result.exitCode, 0); assert.equal(upload.mock.callCount(), 1); assert.equal(result.summary, '');
+  assert.equal(result.outputs['deferred-count'], '0');
   assert.equal(result.outputs['report-status'], 'ready');
 });
 
@@ -785,6 +787,7 @@ for (const deferredCount of [0, 2, undefined]) {
     assert.equal(result.exitCode, 0);
     assert.equal(result.outputs['policy-status'], 'passed');
     assert.equal(result.outputs['sarif-upload-ready'], 'true');
+    assert.equal(result.outputs['deferred-count'], String(deferredCount ?? ''));
     assert.ok(result.summary.includes(`**Deferred review items:** ${deferredCount ?? 'unavailable'}`));
   });
 }

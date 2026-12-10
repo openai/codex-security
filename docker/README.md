@@ -5,6 +5,9 @@ Codex Security publishes Debian and Wolfi scanner images at
 same verified npm tarball and runtime dependency lock. Both images use the
 runner's local SQLite database to deduplicate saved scans.
 
+The Debian image includes npm and npx for custom workflows. The scanner runs
+with its bundled Codex CLI.
+
 | Tag                                       | Image                             | Platforms             |
 | ----------------------------------------- | --------------------------------- | --------------------- |
 | `X.Y.Z`, `sha-<scanner-commit>`, `latest` | Debian                            | Linux amd64 and arm64 |

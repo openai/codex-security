@@ -1,3 +1,4 @@
+import { isSafeNonNegativeInteger } from "./value.js";
 import type { ScanPricingContext } from "./cost-model.js";
 import { statSync } from "node:fs";
 import { join } from "node:path";
@@ -63,12 +64,19 @@ export interface ScanResultOptions {
   ownerSuggestionsError?: string;
 }
 
+export function deferredReviewCount(
+  review: ScanResult["review"],
+): number | undefined {
+  const count = review["deferredCount"];
+  return isSafeNonNegativeInteger(count) ? count : undefined;
+}
+
 /** Saved scan artifacts and any available usage estimates or follow-up results. */
 export class ScanResult {
   public readonly mode: NonNullable<ScanManifest["scan"]["mode"]>;
   public readonly manifest: ScanManifest;
   public readonly findings: FindingsDocument;
-  /** Additional path exclusions recorded during review. */
+  /** Path exclusions and the deferred review count, when recorded. */
   public readonly review: NonNullable<ScanManifest["scan"]["review"]>;
   public readonly scanDir: string;
   public readonly threadId: string;
@@ -90,6 +98,9 @@ export class ScanResult {
     this.findings = options.findings;
     this.review = options.review ??
       options.manifest.scan.review ?? {
+        ...(Array.isArray(options.coverage!.deferred)
+          ? { deferredCount: options.coverage!.deferred.length }
+          : {}),
         excludedPaths: options.coverage!.explicitExclusions.map(
           (item) => item.pattern,
         ),

@@ -731,6 +731,7 @@ All outputs are strings. An empty cost or count means unavailable, not zero.
 | `medium-count` | Number of medium findings, or empty if unavailable. |
 | `low-count` | Number of low findings, or empty if unavailable. |
 | `informational-count` | Number of informational findings, or empty if unavailable. |
+| `deferred-count` | Number of review items deferred by the scan, or empty if unavailable. |
 | `estimated-cost` | Estimated USD cost reported by the CLI. Empty means unavailable, not zero. |
 
 <!-- action-reference:end -->
