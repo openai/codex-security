@@ -95,10 +95,15 @@ The scan can take longer to finish its report. In
 limits discovery time. Run `cs scan --help` for scan options or `cs --help` for
 all commands.
 
-For larger projects, you can [review one system across repositories](sdk/typescript/docs/cli.md#review-one-system-across-repositories)
-or run independent [bulk scans](sdk/typescript/docs/cli.md#bulk-scans) in a
-resumable campaign. Scans read `SECURITY.md` guidance at the repository root
-and in components; you can also [draft or revise that guidance](#generate-securitymd).
+You can [choose a separate model for patching](sdk/typescript/docs/cli.md#choose-a-patch-model).
+
+For an application spread across repositories, see
+[review one system across repositories](sdk/typescript/docs/cli.md#review-one-system-across-repositories).
+Use [bulk scans](sdk/typescript/docs/cli.md#bulk-scans) for independent repository
+reviews in one resumable campaign.
+
+Scans use existing root and component `SECURITY.md` guidance. To write or
+revise it, see [Generate SECURITY.md](#generate-securitymd).
 
 Some cybersecurity requests and protected findings require
 [Trusted Access for Cyber](https://chatgpt.com/cyber). With bundled Codex, OpenAI

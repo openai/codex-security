@@ -1326,6 +1326,130 @@ function deploymentFor(
   return { records, positive };
 }
 
+test("deployment and caller access must cover this workload and selected build", async () => {
+  await using f = await fixture({
+    "package-lock.json": JSON.stringify({
+      packages: {
+        "node_modules/helper": {
+          version: "2.0.0",
+          dependencies: { "fixture-parser": "3.0.0" },
+        },
+        "node_modules/fixture-parser": { version: "1.0.0" },
+      },
+    }),
+    "pnpm-lock.yaml":
+      "packages:\n  fixture-parser@4.0.0:\n  helper@1.0.0(fixture-parser@1.0.0):\n",
+    "packages.lock.json":
+      '{"Fixture-Parser":{"type":"Direct","requested":"[1.0.0, )","resolved":"4.0.5"},"helper":{"type":"Transitive","resolved":"1.0.0"}}',
+    "requirements.txt": "fixture-parser[fast]==4.0.9\nhelper[io]==1.0.0\n",
+    "Pipfile.lock":
+      '{"default":{"fixture_parser":{"version":"==4.0.6"},"helper":{"version":"==1.0.0"}}}',
+    "Gemfile.lock":
+      "  specs:\n    fixture-parser (4.0.7)\n    helper (1.0.0)\n      fixture-parser (>= 1.0.0, < 5)\n",
+    "gradle.lockfile":
+      "test:fixture-parser:4.0.8=compileClasspath\ntest:helper:1.0.0=runtimeClasspath\n",
+    "importer/pnpm-lock.yaml":
+      "  fixture-parser:\n    specifier: ^4.0.0\n    version: 4.0.4(helper@1.0.0)\n  helper:\n    version: 1.0.0\n",
+    "v6/pnpm-lock.yaml":
+      'packages:\n  /fixture-parser@4.0.1:\n  "/@other/fixture-parser@1.0.0":\n',
+    "yarn.lock":
+      'fixture-parser@^4.0.0:\n  version "4.0.2"\nhelper@^1:\n  version "1.0.0"\n',
+    "Cargo.lock":
+      '[[package]]\nname = "fixture-parser"\nversion = "4.0.3"\n[[package]]\nname = "helper"\nversion = "1.0.0"\n',
+  });
+  const { positive } = deploymentFor(f, "example");
+  const running = positive.observations[0]!.quote;
+  const access = positive.observations[1]!.quote;
+  const deployed = `Deployed example at ${f.revision}`;
+  function verify(
+    build: string | string[],
+    {
+      caller = access,
+      scope = f.scope,
+      version = "1.0.0",
+      evidence = positive.evidence,
+    } = {},
+  ) {
+    const records: DependencyEvidenceRecord[] = [];
+    function cite(quote: string, index: number) {
+      const ref = positive.observations[index]!;
+      const record = returnedEvidence(ref.tool, quote);
+      records.push(record);
+      return { ...ref, quote, sha256: record.sha256 };
+    }
+    const observations = [
+      ...[build].flat().map((q) => cite(q, 0)),
+      cite(caller, 1),
+    ];
+    return validateDraftFinding({
+      ...context(f.path, scope, records),
+      use: { ...positive, version, evidence, observations },
+    });
+  }
+  for (const [path, endLine, ecosystem, version, name] of [
+    ["pnpm-lock.yaml", 3, "npm", "4.0.0"],
+    ["importer/pnpm-lock.yaml", 5, "npm", "4.0.4"],
+    ["v6/pnpm-lock.yaml", 3, "npm", "4.0.1"],
+    ["yarn.lock", 4, "npm", "4.0.2"],
+    ["Cargo.lock", 6, "crates.io", "4.0.3"],
+    ["packages.lock.json", 1, "NuGet", "4.0.5"],
+    ["Pipfile.lock", 1, "PyPI", "4.0.6"],
+    ["requirements.txt", 2, "PyPI", "4.0.9"],
+    ["Gemfile.lock", 4, "RubyGems", "4.0.7"],
+    ["gradle.lockfile", 2, "Maven", "4.0.8", "test:fixture-parser"],
+  ] as const) {
+    const scope = { ...f.scope, ecosystem };
+    if (name) scope.component = name;
+    const evidence = [
+      positive.evidence[0]!,
+      { ...positive.evidence[1]!, path, endLine },
+    ];
+    await verify(deployed, { scope, version, evidence });
+    await expect(verify(deployed, { scope, evidence })).rejects.toThrow(
+      "version",
+    );
+  }
+  await verify(deployed, {
+    caller: `${deployed} accepts unauthenticated calls.`,
+  });
+  await verify(`${deployed} with fixture-parser.`);
+  await verify(
+    `${deployed} with helper@2.0.0 and fixture-parser version v1.0.0.`,
+  );
+  await verify(
+    `${deployed} with {"packages":[{"name":"helper","version":"1.0.0"},{"version":"2.0.0","package":"fixture-parser"}]}`,
+    { version: "2.0.0" },
+  );
+  const alias = { ...f.scope, component: "Fixture_Parser" };
+  await verify(running, { scope: { ...alias, ecosystem: "PyPI" } });
+  await expect(verify(running, { scope: alias })).rejects.toThrow("version");
+  for (const version of ["2.0.0", "3.0.0"])
+    await expect(verify(deployed, { version })).rejects.toThrow("version");
+  for (const copy of [
+    "fixture-parser@2.0.0 and helper@1.0.0.",
+    "helper@1.0.0, fixture-parser@2.0.0",
+    '{"packages":[{"version":"2.0.0","name":"fixture-parser"},{"name":"helper","version":"1.0.0"}]}',
+    '{"dependencies":{"fixture-parser":"2.0.0","helper":"1.0.0"}}',
+    "fixture-parser@1.0.0-rc1",
+    "fixture-parser 2.0.0",
+    "fixture-parser version v2.0.0",
+  ])
+    await expect(verify(`${deployed} with ${copy}`)).rejects.toThrow("version");
+
+  const wrongCopy = running.replace("1.0.0", "2.0.0");
+  const wrongRevision = running.replace(f.revision, "0".repeat(40));
+  const wrongService = running.replace("example", "example-worker");
+  for (const build of [
+    "Healthy",
+    [wrongRevision, wrongService],
+    [wrongCopy, wrongRevision],
+    [wrongCopy, wrongService],
+  ])
+    await expect(verify(build)).rejects.toThrow("running workload");
+  for (const caller of [running, access.replace("example", "other")])
+    await expect(verify(running, { caller })).rejects.toThrow("access");
+});
+
 test("the reviewer corrects an omitted direct access citation without repeating the investigation", async () => {
   await using f = await fixture();
   const { records, positive } = deploymentFor(f, "example");
