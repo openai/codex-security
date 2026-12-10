@@ -120,6 +120,7 @@ test("trace coverage keeps exact manifest paths and identifies changes in scope"
     Response.json(advisory),
   );
   await run(["init", cve, "--repo", repo]);
+  expect(lookup).toHaveBeenCalledTimes(1);
   await writeFile(join(repo, "worker", "package.json"), manifest("other"));
   const trace = (file: string) =>
     run(["trace-code"], {
