@@ -192,10 +192,12 @@ test.each(["model interruption", "lost receipt"] as const)(
     const reused = finished.find((event) => event.reusedResult);
     expect(reused).toMatchObject({ outcome: "completed", findingCount: 1 });
     expect(reused?.measurement).toBeUndefined();
+    expect(new Set(started.map((event) => event.operationId)).size).toBe(1);
     const attempts = lostReceipt ? 2 : 3;
     expect(summarizeOperationTelemetry(events)).toMatchObject({
       operations: 1,
-      successfulOperations: 1,
+      // A cached reload cannot turn the failed receipt write into a fresh success.
+      successfulOperations: lostReceipt ? 0 : 1,
       attempts,
       reusedAttempts: 1,
     });
