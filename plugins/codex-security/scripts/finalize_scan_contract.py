@@ -141,15 +141,8 @@ def _reject_non_finite_json(value: str) -> None:
     raise ValueError(f"non-finite JSON number {value!r} is not supported")
 
 
-def _parse_decimal(value: str) -> int | float:
-    # JSON Schema treats 1, 1.0 and 1e0 as integers. Keep the original bytes
-    # for digest verification and exports, but use integer counts and lines.
-    number = float(value)
-    return int(number) if number.is_integer() else number
-
-
 def _loads_json(value: str | bytes) -> Any:
-    return json.loads(value, parse_constant=_reject_non_finite_json, parse_float=_parse_decimal)
+    return json.loads(value, parse_constant=_reject_non_finite_json)
 
 
 def _read_json(path: Path) -> dict[str, Any]:
@@ -1085,6 +1078,29 @@ def _stable_id(prefix: str, *parts: str) -> str:
     return f"{prefix}_{hashlib.sha256(chr(0).join(parts).encode('utf-8')).hexdigest()[:24]}"
 
 
+def _normalize_integers(record: Any, *fields: str) -> None:
+    # Only schema integer fields accept integral decimals. Worker attempt IDs
+    # must retain their original JSON type when saved coverage is recovered.
+    if isinstance(record, dict):
+        for field in fields:
+            value = record.get(field)
+            if isinstance(value, float) and value.is_integer():
+                record[field] = int(value)
+
+
+def _normalize_finding_lines(findings: dict[str, Any]) -> None:
+    rows = findings.get("findings")
+    if not isinstance(rows, list):
+        return
+    for finding in rows:
+        if not isinstance(finding, dict):
+            continue
+        for field in ("locations", "codeEvidence"):
+            if isinstance(items := finding.get(field), list):
+                for item in items:
+                    _normalize_integers(item, "startLine", "endLine")
+
+
 def _validate_location(location: dict[str, Any], context: str) -> None:
     _require_safe_relative_path(location.get("path"), f"{context}.path")
     start = location.get("startLine")
@@ -2005,6 +2021,7 @@ def _validate_manifest(manifest: dict[str, Any]) -> None:
             _require_safe_relative_path(
                 value, f"manifest.scan.scope.{field}[{index}]", allow_dot=True
             )
+    _normalize_integers(scan.get("review"), "deferredCount")
     _validate_contract_refs(scan)
     artifacts = _require_list(scan, "artifacts", "manifest.scan")
     if not artifacts:
@@ -2750,6 +2767,7 @@ def _read_scan_artifacts(
     findings, findings_bytes = _read_scan_local_json_bytes(
         scan_dir, scan["findingsRef"], scan["findingsRef"]
     )
+    _normalize_finding_lines(findings)
     contents = {scan["findingsRef"]: findings_bytes}
     if "coverageRef" in scan:
         coverage, coverage_bytes = _read_scan_local_json_bytes(
@@ -3135,6 +3153,7 @@ def _prepare_scan_finalization(
     else:
         findings, coverage = copy.deepcopy(draft_documents[1:])
         contents = {scan["findingsRef"]: _json_bytes(findings)}
+        _normalize_finding_lines(findings)
         if "coverageRef" in scan:
             contents[scan["coverageRef"]] = _json_bytes(coverage)
     if "coverageRef" not in scan:
