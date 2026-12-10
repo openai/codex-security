@@ -52,6 +52,7 @@ export async function testWorkerSelectedProfileFiles() {
       model_instructions_file: "../instructions.md",
       model_catalog_json: "model catalog.json",
       experimental_compact_prompt_file: "./compact.md",
+      agents: { enabled: true, max_depth: 3 },
       features: {
         view_image: false,
         shell_tool: false,
@@ -71,24 +72,33 @@ export async function testWorkerSelectedProfileFiles() {
   const original = childProcess.spawn;
   const launches = captureWorkerLaunches(original, fixture);
   try {
-    await new CodexSdkWorkerExecutor({
+    const executor = new CodexSdkWorkerExecutor({
       parentSandbox: trustedParentSandbox,
-    }).run(workerRequest(prompt, worker));
-    const launch = launches.find(({ args }) => args[0] === "exec");
-    assert.ok(launch);
-    const child = await readJson(launch.markerPath);
-    assertFlagPair(child.argv, "--cd", worker);
-    assertConfigOverrides(child.argv, {
-      model_instructions_file: path.join(root, "instructions.md"),
-      model_catalog_json: path.join(scan, "model catalog.json"),
-      experimental_compact_prompt_file: path.join(scan, "compact.md"),
-      "features.view_image": false,
-      "features.shell_tool": false,
-      "features.unified_exec": false,
     });
-    assertWorkerSubagentPolicy(child.argv, 0, codeMode);
-    assert.equal(child.codexConfig, homeConfig);
-    assert.equal(child.deepConfigPath, deepPath);
+    for (const resumeThreadId of [undefined, "running"]) {
+      const start = launches.length;
+      await executor.run(workerRequest(prompt, worker, { resumeThreadId }));
+      const calls = launches.slice(start);
+      const launch = calls.find(({ args }) => args[0] === "exec");
+      const preflight = calls.find(({ args }) => args.includes("app-server"));
+      assert.ok(launch && preflight);
+      const child = await readJson(launch.markerPath);
+      assert.equal(child.argv.includes("resume"), Boolean(resumeThreadId));
+      assertFlagPair(child.argv, "--cd", worker);
+      assertConfigOverrides(child.argv, {
+        model_instructions_file: path.join(root, "instructions.md"),
+        model_catalog_json: path.join(scan, "model catalog.json"),
+        experimental_compact_prompt_file: path.join(scan, "compact.md"),
+        "agents.max_depth": 3,
+        "features.view_image": false,
+        "features.shell_tool": false,
+        "features.unified_exec": false,
+      });
+      assertWorkerSubagentPolicy(child.argv, 0, codeMode);
+      assertWorkerSubagentPolicy(preflight.args, 0, codeMode);
+      assert.equal(child.codexConfig, homeConfig);
+      assert.equal(child.deepConfigPath, deepPath);
+    }
   } finally {
     childProcess.spawn = original;
     syncBuiltinESMExports();

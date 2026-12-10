@@ -649,23 +649,18 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
 
 function workerSubagentConfig(subagents: number, inheritedFeatures: unknown) {
   return {
-    // V1 counts children; V2 counts the root plus its children. Keeping its
-    // feature disabled lets the model choose either runtime without rejecting
-    // inherited agents.max_threads configuration.
-    ...(subagents > 0 ? { "agents.max_threads": subagents } : {}),
+    // V1 counts children and rejects a zero thread limit. Disable agent
+    // tools explicitly at zero, including when the model selects V1.
+    ...(subagents > 0
+      ? { "agents.max_threads": subagents }
+      : { "agents.enabled": false }),
     features: {
       ...(isRecord(inheritedFeatures) ? inheritedFeatures : {}),
       multi_agent_v2: {
         enabled: false,
         max_concurrent_threads_per_session: subagents + 1,
       },
-      ...(subagents === 0
-        ? {
-            // V1 rejects max_threads=0. Worker prompts request no children;
-            // preserve host tool exclusions instead of weakening them.
-            enable_fanout: false,
-          }
-        : {}),
+      ...(subagents === 0 ? { enable_fanout: false } : {}),
     },
   };
 }
