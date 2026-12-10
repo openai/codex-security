@@ -216,6 +216,20 @@ def test_oversized_evidence_metadata_leaves_room_for_later_citations(position):
         assert len(snippets) == 5
 
 
+def test_long_explanations_leave_reserved_and_cited_snippets_identifiable():
+    snippets = [{"id": str(index), "code": "read()"} for index in range(4)]
+    rows = [{"explanation": "😀" * 2_000, **row} for row in snippets]
+    cited = {"id": "cited", "code": "check()"}
+    finding = {"rootCause": {"evidenceRefs": ["cited"]}, "codeEvidence": [*rows, cited]}
+    diagnostics = {"validation": {"summary": "confirmed", "evidence": "x" * 2_000}}
+    assert bounded({**finding, **diagnostics})["codeEvidence"] == [*snippets, cited]
+
+    # Guidance gets spare bytes before extra snippets, but cannot crowd out the reserved four.
+    result = bounded({**finding, "remediationTests": ["test" + "x" * 15_900]})
+    assert result["codeEvidence"] == snippets
+    assert result["remediationTests"][0].startswith("test")
+
+
 def test_large_code_preview_avoids_oversized_encoding_probes(monkeypatch):
     original = preview.json_size
 
