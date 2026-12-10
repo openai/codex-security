@@ -304,6 +304,25 @@ def alternatives(scenario, path):
     return other
 
 
+def test_control_ids_are_unique_nonempty_strings(model, scenario, control):
+    for invalid in (None, "", 7, []):
+        control["id"] = invalid
+        reject(model, "control IDs must be unique nonempty strings")
+    control["id"] = "7"
+    validate(model)
+    scenario["controls"].append(control.copy())
+    reject(model, "control IDs must be unique nonempty strings")
+
+
+def test_control_must_apply_to_at_least_one_route(model, alternatives, control):
+    control.update(sourceIds=["second"], routeIds=["r"])
+    reject(model, "sourceIds and routeIds must share a route")
+    del control["effect"]
+    reject(model, "sourceIds and routeIds must share a route")
+    control["routeIds"].append("other")
+    validate(model)
+
+
 def test_arrival_check_applies_only_to_reachable_decisions(model, alternatives, control):
     model["edges"].append(edge("bd"))
     alternatives["branches"] = [{"edges": ["bd"], "evidence": ["ev"], "beforeStep": 1}]
@@ -311,7 +330,7 @@ def test_arrival_check_applies_only_to_reachable_decisions(model, alternatives, 
     validate(model)
     control["sourceIds"] = ["second"]
     reject(model, "destination requires arrival:true")
-    control["routeIds"] = ["r"]
+    control.update(sourceIds=["first", "second"], routeIds=["r"])
     validate(model)
 
 

@@ -303,8 +303,10 @@ def validate(model, assessment_bytes: bytes):
         scenario_edges = step_edges.union(s.get("affectedEdges", []), *route_edges.values())
         continuous = bool(routes) or all(a["to"] == b["from"] for a, b in pairwise(s["steps"]))
         controls = s.get("controls", [])
+        ids = [c.get("id") for c in controls]
         require(
-            len({c["id"] for c in controls}) == len(controls), f"{s['id']}: duplicate control ID"
+            all(isinstance(i, str) and i for i in ids) and len(ids) == len(set(ids)),
+            f"{s['id']}: control IDs must be unique nonempty strings",
         )
         for c in controls:
             require(c["kind"] in ("existing", "proposed"), f"{c['id']}: invalid control kind")
@@ -326,6 +328,11 @@ def validate(model, assessment_bytes: bytes):
                             s.get("sourceMode") == "alternatives",
                             f"{c['id']}: source-scoped controls require alternative sources; combined semantics are not inferred",
                         )
+            applicable_ids = applicable_routes(c, route_edges, sources)
+            require(
+                not route_edges or applicable_ids,
+                f"{c['id']}: sourceIds and routeIds must share a route",
+            )
             effect = c.get("effect")
             if effect is None:
                 continue  # Legacy descriptive overlays never acquire blocking semantics.
@@ -360,7 +367,6 @@ def validate(model, assessment_bytes: bytes):
                     stopping and isinstance(effect["arrival"], bool),
                     f"{c['id']}: arrival must be a boolean on a traffic-stopping block",
                 )
-            applicable_ids = applicable_routes(c, route_edges, sources)
             if "edge" in effect:
                 require(effect["edge"] in edges, f"{c['id']}: unresolved effect edge")
                 if sources and unordered_alternatives:
