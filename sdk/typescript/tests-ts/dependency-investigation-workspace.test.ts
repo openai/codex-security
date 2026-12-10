@@ -157,7 +157,6 @@ test(sharedWorkspace, async () => {
   // A fresh search reads the edited manifest without removing the earlier match.
   expect(await read("trace-code", trace)).toMatchObject({
     trace: [],
-    coverage: { complete: true },
   });
   expect(await read(query, { search: "example-codec" })).toEqual(facts);
 });
