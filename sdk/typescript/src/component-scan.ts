@@ -38,7 +38,11 @@ import { findingIdentity } from "./finding-catalogue.js";
 import type { Finding } from "./models.js";
 import { deferredReviewCount, type ScanResult } from "./result.js";
 import type { ScanActivity } from "./scan-activity.js";
-import { formatItemCount, type DeepScanProgress } from "./scan-progress.js";
+import {
+  formatComponentFailures,
+  formatItemCount,
+  type DeepScanProgress,
+} from "./scan-progress.js";
 import { SCAN_SEVERITIES, type ScanSettings } from "./scan-settings.js";
 import {
   BATCH_COST_EXHAUSTED,
@@ -99,6 +103,8 @@ export interface ComponentReceipt {
   deferredCount?: number;
   cost?: Readonly<ScanCost>;
   measurement?: Readonly<ScanUsageMeasurement>;
+  /** The component was still queued when it failed or was canceled. */
+  notStarted?: true;
   outcome?: "completed" | "failed" | "canceled";
   error?: string;
 }
@@ -143,6 +149,8 @@ export interface ComponentScanResult {
   total: number;
   completed: number;
   failed: number;
+  /** Subset of failed components that never reached the scan client. */
+  notStarted?: number;
   planPath: string;
   summaryPath?: string;
   findingsPath?: string;
@@ -330,10 +338,11 @@ export async function runComponentScans(
               reservation?.record(error.cost);
               cost = error.costComplete ? error.cost : null;
             }
+            if (receipt.status === "pending") receipt.notStarted = true;
             receipt.status = "failed";
             receipt.outcome = options.signal?.aborted ? "canceled" : "failed";
             receipt.error = errorMessage(error);
-            if (!options.signal?.aborted) {
+            if (!receipt.notStarted && !options.signal?.aborted) {
               const path = await readThreatModelPath(receipt.outputDir, {
                 pythonPath: options.config?.pythonPath,
                 protectedRoot,
@@ -355,6 +364,7 @@ export async function runComponentScans(
   const failed = settled.find((result) => result.status === "rejected");
   for (const receipt of receipts) {
     if (receipt.status === "pending" || receipt.status === "started") {
+      if (receipt.status === "pending") receipt.notStarted = true;
       receipt.status = "failed";
       receipt.outcome = options.signal?.aborted ? "canceled" : "failed";
       receipt.error = options.signal?.aborted
@@ -379,6 +389,7 @@ export async function runComponentScans(
   const retryComponents = receipts
     .filter(({ status }) => status === "failed")
     .map(({ name, paths }) => ({ name, paths }));
+  const notStarted = receipts.filter((receipt) => receipt.notStarted).length;
   const retryPlanPath =
     retryComponents.length === 0
       ? undefined
@@ -389,7 +400,8 @@ export async function runComponentScans(
   const summary = {
     ...base,
     completed: receipts.filter(({ status }) => status === "completed").length,
-    failed: receipts.filter(({ status }) => status === "failed").length,
+    failed: retryComponents.length,
+    ...(notStarted ? { notStarted } : {}),
     summaryPath: join(output, "summary.json"),
     findingsPath: join(output, "findings.json"),
     reportPath: join(output, "report.md"),
@@ -662,7 +674,7 @@ function renderReport(
   return [
     "# Component scan report",
     "",
-    `${summary.completed} complete, ${summary.failed} failed. ${formatItemCount(findings.length, "finding group")}.`,
+    `${summary.completed} complete, ${formatComponentFailures(summary.failed, summary.notStarted)}. ${formatItemCount(findings.length, "finding group")}.`,
     ...(summary.deduplication?.status === "skipped"
       ? [
           "",
@@ -682,11 +694,16 @@ function renderReport(
     "Coverage applies only to the selected components. See each scan for exclusions and deferred work.",
     ...(summary.retryPlanPath === undefined
       ? []
-      : ["", "[Retry plan for failed components](./retry-components.json)"]),
+      : [
+          "",
+          "[Retry plan for unfinished components](./retry-components.json)",
+        ]),
     "",
     "## Components",
     "",
     ...receipts.map((receipt) => {
+      if (receipt.notStarted)
+        return `- ${JSON.stringify(receipt.name)}: not started — ${receipt.error}`;
       const modelLink = receipt.threatModelPath
         ? ` · [Threat model](./${receipt.id}/${relative(receipt.outputDir, receipt.threatModelPath).split(sep).join("/")})`
         : "";
