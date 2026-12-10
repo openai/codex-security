@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFile, stat } from "node:fs/promises";
+import { readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { importSource } from "./import-module.ts";
@@ -234,4 +234,34 @@ test("a late severity vote cannot replace a newer classification with different 
   assert.deepEqual(severityCheckpoint(database, settings, "resume"), {
     assessments: expected,
   });
+});
+
+test("a superseded review cannot publish its cached export", async (t) => {
+  const database = open(t);
+  const directory = await temporary.create("severity-export-");
+  const output = join(directory, "severity-classification.json");
+  const start = begin("scan", []);
+  for (const reviewId of ["first", "second"]) {
+    severityCheckpoint(
+      database,
+      { ...start, rubric: { sha256: null, reviewId } },
+      "started",
+    );
+  }
+  const finish = (reviewId: string) =>
+    severityCheckpoint(
+      database,
+      {
+        action: "finish",
+        scanId: "scan",
+        reviewId,
+        temporary: join(directory, reviewId),
+      },
+      "completed",
+    );
+  await writeFile(join(directory, "first"), "earlier");
+  await writeFile(join(directory, "second"), "current");
+  finish("second");
+  assert.throws(() => finish("first"), /superseded/);
+  assert.equal(await readFile(output, "utf8"), "current");
 });

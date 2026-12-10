@@ -899,3 +899,34 @@ test("a late review cannot replace a saved assessment of changed evidence", asyn
   await classify({ ...options, codex: retry.codex });
   expect(retry.calls).toEqual([]);
 });
+
+test.each([0, 1])(
+  "a late refresh cannot replace a newer review selecting finding %i",
+  async (selection) => {
+    const { findings, classify, scanDirectory, preparePublication } =
+      await fixture();
+    const first = findings[0]!;
+    const selected = findings[selection]!;
+    const options = { classificationRuns: 1, reprocess: true };
+    const late = codexWithRun(async () => {
+      await classify({
+        ...options,
+        findingIds: [selected.findingId],
+        codex: classifier(selected),
+      });
+      return { finalResponse: JSON.stringify(assessment(first, true)) };
+    });
+    await expect(
+      classify({ ...options, findingIds: [first.findingId], codex: late }),
+    ).rejects.toThrow("superseded");
+    const saved = await readJson(
+      join(scanDirectory, "severity-classification.json"),
+    );
+    expect(saved).toMatchObject({
+      assessments: [{ findingId: selected.findingId, decision: "assessed" }],
+    });
+    expect((await preparePublication()).issues).toMatchObject([
+      { findingId: selected.findingId, priority: 3 },
+    ]);
+  },
+);

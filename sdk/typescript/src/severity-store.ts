@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
 import { join } from "node:path";
 import {
@@ -21,6 +22,7 @@ import {
 
 /** @internal */
 export class SeverityStore {
+  private readonly reviewId = randomUUID();
   private options?: Promise<Omit<WorkbenchCommandOptions, "python">>;
 
   constructor(
@@ -46,6 +48,7 @@ export class SeverityStore {
           classificationRuns: result.classificationRuns,
           rubricSha256: result.rubricCheckpointSha256,
           rubric: {
+            reviewId: this.reviewId,
             sha256: result.rubricSha256,
             revision: result.rubricRevision,
           },
@@ -66,6 +69,7 @@ export class SeverityStore {
       save: async (finding, assessment, result) => {
         await this.run("severity-classification", {
           action: "save",
+          reviewId: this.reviewId,
           scanId,
           finding,
           previousInputSha256: previousInputs.get(finding.findingId) ?? null,
@@ -78,6 +82,15 @@ export class SeverityStore {
         });
       },
     };
+  }
+
+  async finish(scanId: string, temporary: string): Promise<void> {
+    await this.run("severity-classification", {
+      action: "finish",
+      scanId,
+      reviewId: this.reviewId,
+      temporary,
+    });
   }
 
   async read(scanId: string): Promise<SeverityClassification | undefined> {

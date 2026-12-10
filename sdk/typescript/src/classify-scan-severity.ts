@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { rename, rm, writeFile } from "node:fs/promises";
+import { rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   classifySeverityInternal,
@@ -20,7 +20,6 @@ import {
 import { SeverityStore } from "./severity-store.js";
 import { documentSourceRoot, nullIfMissingPath } from "./targets.js";
 
-const CLASSIFICATION_FILE = "severity-classification.json";
 export interface ScanSeverityClassification extends SeverityClassification {
   scanId: string;
 }
@@ -150,7 +149,7 @@ export async function classifyScanDirectorySeverityInternal(
       signal: options.signal,
     });
     options.signal?.throwIfAborted();
-    await rename(temporary, join(scanDirectory, CLASSIFICATION_FILE));
+    await store.finish(result.scanId, temporary);
   } finally {
     await rm(temporary, { force: true });
   }
