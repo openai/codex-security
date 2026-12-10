@@ -116,13 +116,29 @@ test('a failure envelope takes precedence over retained fields even at exit zero
   assert.deepEqual(result.errors, ['Synthetic runtime failure.']);
 });
 
-test('missing advertised SARIF leaves a completed scan with partial reports', async t => {
+test('Missing or mismatched SARIF is omitted without changing the scan or policy outcome', async t => {
   const {value, analyze} = await fixture(t);
-  await rm(value.sarifPath);
-  const result = await analyze();
-  assert.equal(result.scanStatus, 'completed');
-  assert.equal(result.reportStatus, 'partial');
-  assert.equal(result.sarifUploadReady, false);
+  const sarif = JSON.parse(await readFile(value.sarifPath, 'utf8'));
+  const [run] = sarif.runs;
+  for (const other of [
+    undefined,
+    {...run, automationDetails: {id: 'another-scan'}},
+    {...run, automationDetails: undefined, properties: {codexSecurityScanId: 'another-scan'}, results: []},
+  ]) {
+    const input = other && JSON.stringify({...sarif, runs: [run, other]});
+    if (input) await writeFile(value.sarifPath, input);
+    else await rm(value.sarifPath);
+    const result = await analyze({exitCode: input ? 1 : 0});
+    assert.equal(result.scanStatus, 'completed');
+    assert.equal(result.policyStatus, input ? 'failed' : 'passed');
+    assert.equal(result.reportStatus, 'partial');
+    assert.equal(result.sarifUploadReady, false);
+    assert.equal(result.paths.sarifPath, '');
+    const reports = await collectReports(result);
+    assert.ok(reports.has('findings.json'));
+    assert.ok(!reports.has('exports/results.sarif'));
+    if (input) assert.equal(await readFile(value.sarifPath, 'utf8'), input);
+  }
 });
 
 test('non-publishable checkouts retain reports without enabling upload', async t => {
