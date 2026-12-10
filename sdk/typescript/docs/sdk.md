@@ -153,6 +153,10 @@ Read `result.manifest.scan.status` and `result.manifest.scan.scope` alongside
 `result.review.excludedPaths` to see the outcome, the requested scope and any
 additional exclusions. A completed scan can report zero findings within that scope.
 
+For legacy reports with a coverage file, `result.review.deferredCount` counts
+open deferred items. It excludes resolved items. A missing count means the
+number of deferred items is unknown.
+
 If the run retained a draft or checkpoint, its `reviewState.deferred` lists
 unfinished work and `reviewState.openQuestions` lists follow-up questions.
 See [saved scan files](cli.md#understand-scan-scope-and-follow-up-work)
@@ -890,8 +894,10 @@ Saved-scan deduplication uses local SQLite directly:
 cs dedupe --scan SCAN_ID --json
 ```
 
-The [findings guide](findings-service.md) covers local storage, embedding
-credentials, deduplication, backups, and independently operated HTTP endpoints.
+`deduplicateScan` and `deduplicateScanDirectory` use the same
+[embedding provider settings](findings-service.md#choose-an-embedding-provider).
+Pass an [embedding binding](findings-service.md#use-sqlite-from-the-sdk) to
+choose an adapter per call without changing process-wide settings.
 For an older service deployment, see [migration guidance](findings-service.md#local-service-removal).
 For records stored in your own system, see
 [SDK records deduplication](dedupe-records.md).

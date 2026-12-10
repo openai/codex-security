@@ -363,7 +363,11 @@ test("reviewed trace and service citations keep their revision through publicati
 
 test("repository investigators share pinned source notes without promoting assertions to reviewed claims", async () => {
   const captured = 'export const selectedMode = "archive";';
-  await using f = await fixture({ "modes.js": captured + "\n" });
+  const path = " modes.js";
+  await using f = await fixture({
+    [path]: captured + "\n",
+    "modes.js": 'export const selectedMode = "live";\n',
+  });
   f.git("remote", "add", "origin", "git@example.invalid:team/parser.git");
   const tool = "update-graph";
   const graph = "query-graph";
@@ -372,7 +376,7 @@ test("repository investigators share pinned source notes without promoting asser
     scope: "parser",
     claim: "The checkout selects an archive mode.",
   };
-  const range = { path: "modes.js", startLine: 1, endLine: 1 };
+  const range = { path, startLine: 1, endLine: 1 };
   const input = { ...assertion, evidence: [range] };
   let noteId = "";
   let reviewerRead = false;
@@ -408,7 +412,7 @@ test("repository investigators share pinned source notes without promoting asser
         const other = await req.investigationTools!();
         const query = (note: unknown) => other.call(graph, { note });
         await writeFile(
-          join(f.path, "modes.js"),
+          join(f.path, path),
           "export const selectedMode = null;\n",
         );
         const written = (await tools.call(tool, { note: input })) as {

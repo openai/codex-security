@@ -421,6 +421,50 @@ describe("saved scan logs", () => {
     expect(parentEvents(invalid)).toEqual(history);
   });
 
+  test("honors sub-millisecond scan boundaries for turns and inferred sessions", async () => {
+    const home = await temporaryHome();
+    const cwd = join(home, "artifacts");
+    const startedAt = "2026-08-11T12:00:00.900500Z";
+    const earlier = "2026-08-11T12:00:00.900400Z";
+    const finalWorkerStart = "2026-08-11T12:03:00.123700Z";
+    const scanTurn = [
+      taskEvent("task_started", "scan", startedAt),
+      taskEvent("task_complete", "scan", during),
+    ];
+    await writeSession(home, "parent", [
+      taskEvent("task_started", "earlier", before),
+      taskEvent("task_complete", "earlier", earlier),
+      ...scanTurn,
+    ]);
+    await writeSession(home, "earlier", [], { cwd, timestamp: earlier });
+    await writeSession(home, "first", [], { cwd, timestamp: startedAt });
+    await writeSession(home, "last", [], { cwd, timestamp: finalWorkerStart });
+    await writeSession(home, "later", [], { cwd, timestamp: finish });
+    const scan = {
+      ...parentScan(),
+      lifecycle: { startedAt },
+      mode: "deep",
+      scanDir: home,
+      progress: { status: "complete", updatedAt: finish },
+    };
+    const sealed = await readSavedScanLogs(
+      { ...scan, logCompletedAt: finish },
+      home,
+    );
+    expect(
+      sealed.events
+        .filter((item) => item["threadId"] === "parent")
+        .slice(1)
+        .map((item) => item["event"]),
+    ).toEqual(scanTurn);
+    expect(ids(sealed)).toEqual(["first", "last", "parent"]);
+    expect(ids(await readSavedScanLogs(scan, home))).toEqual([
+      "first",
+      "last",
+      "parent",
+    ]);
+  });
+
   test("excludes inherited turns until the worker reaches its own starting second", async () => {
     const home = await temporaryHome();
     const turn = (seconds: number) => ({
@@ -504,6 +548,10 @@ describe("saved scan logs", () => {
     const read = () => readSavedScanLogs(desktop, home, allowMissingRoot);
     const complete = await read();
     const frame = zstdCompressSync(await readFile(owner));
+    // The window descriptor makes the portable decoder throw an uncoded RangeError.
+    await writeFile(owner + ".zst", Buffer.from("28b52ffd00a8", "hex"));
+    expect(await read()).toEqual(complete);
+    await expect(findScanSession(home, "missing")).rejects.toThrow(RangeError);
     await writeFile(owner + ".zst", frame.subarray(0, 6));
     expect(await read()).toEqual(complete);
     expect((await findScanSession(home, "worker"))?.threadId).toBe("worker");
