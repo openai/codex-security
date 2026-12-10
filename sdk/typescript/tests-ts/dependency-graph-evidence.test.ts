@@ -57,11 +57,14 @@ test("only a cited declaration can settle a catalog lookup; observed rows surviv
       },
     ],
   };
-  const lookup = (data: object, complete?: boolean) =>
+  const lookup = (data: object, complete?: boolean, page = {}, envelope = {}) =>
     tools([
       {
         ...make(data),
-        result: { structuredContent: { data, coverage: { complete } } },
+        result: {
+          ...envelope,
+          structuredContent: { data, coverage: { complete }, ...page },
+        },
       },
     ])[resolve]!(input);
   expect(await lookup({ services: [] }, true)).toMatchObject({
@@ -86,6 +89,26 @@ test("only a cited declaration can settle a catalog lookup; observed rows surviv
     complete: false,
   });
   expect(await lookup({ services: [] })).toMatchObject({ complete: false });
+  for (const page of [
+    { coverage: { complete: true, truncated: true } },
+    { truncated: true },
+    { hasMore: true },
+    { nextCursor: "page-2" },
+  ]) {
+    expect(await lookup({ services: [] }, true, page)).toMatchObject({
+      complete: false,
+      services: [],
+    });
+  }
+  expect(
+    await lookup({ services: [row] }, true, {}, { nextCursor: "page-2" }),
+  ).toMatchObject({
+    complete: false,
+    services: [{ name: "mailer" }],
+  });
+  expect(
+    await lookup({ services: [] }, true, { nextCursor: null, hasMore: false }),
+  ).toMatchObject({ complete: true });
   const linked = {
     ...make({ services: [], everyPageRead: true }),
     tool: "read_mcp_resource",
