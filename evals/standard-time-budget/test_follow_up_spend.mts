@@ -80,6 +80,16 @@ test("reject replayed charges, unplanned work and invalid amounts", () => {
       /Duplicate follow-up unit/,
     );
   }
+  // Trim only for duplicate detection. Charges must match the original ID.
+  const padded = { ...plan, targeted: ["audit", " review "] };
+  assert.throws(() => compareFollowUpSpend(padded, attempts), /Unplanned/);
+  const exact = attempts.map((attempt) =>
+    attempt.arm === "targeted" && attempt.id === "review"
+      ? { ...attempt, id: " review " }
+      : attempt,
+  );
+  assert.equal(compareFollowUpSpend(padded, exact).equalSpend, true);
+
   for (const change of [
     { attemptId: attempts[0].attemptId },
     { attemptId: attempts[0].attemptId + " " },
