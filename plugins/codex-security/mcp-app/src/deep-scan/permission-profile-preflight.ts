@@ -136,6 +136,37 @@ export async function readDeepScanRuntimeConfigWithOrigins(
   );
 }
 
+/** Codex exec can omit the policy code and turn ID from its failure event. */
+export async function workerTurnWasRefused(
+  options: RuntimeConfigReadOptions,
+  threadId: string,
+  failure: { turnId?: string; startedAt: number; message: string },
+): Promise<boolean> {
+  return withPreflightClient(options, async (client) => {
+    const { data } = await client.request("thread/turns/list", {
+      threadId,
+      limit: 1,
+    });
+    const turn = Array.isArray(data) ? record(data[0]) : undefined;
+    if (turn?.status !== "failed") return false;
+    // A resumed thread may still show the previous failed attempt.
+    if (
+      failure.turnId !== undefined
+        ? turn.id !== failure.turnId
+        : typeof turn.startedAt !== "number" ||
+          turn.startedAt < failure.startedAt
+    )
+      return false;
+    const error = record(turn.error);
+    if (error?.message !== failure.message) return false;
+    return (
+      error.codexErrorInfo === "cyberPolicy" ||
+      error.codexErrorInfo === "bioPolicy" ||
+      error.codexErrorInfo === "misalignmentPolicyViolation"
+    );
+  });
+}
+
 export interface DeepScanParentTurn {
   readonly threadId: string;
   readonly turnId: string;
@@ -203,6 +234,7 @@ async function readParentRollout(
       // Never apply an offset or a turn context to a replacement log.
       if (identity !== id || size < position) return;
       let incomplete = false;
+      let malformed: unknown;
       if (size > position)
         for await (const line of file.readLines({
           start: position,
@@ -215,7 +247,7 @@ async function readParentRollout(
             entry = record(JSON.parse(line));
             incomplete = false;
           } catch (error) {
-            if (initial && !context) throw error;
+            if (initial && !context) malformed ??= error;
             incomplete = true;
             continue;
           }
@@ -236,6 +268,8 @@ async function readParentRollout(
             return parentPolicyRefusal(payload.error);
           if (payload.type === "turn_aborted") return;
         }
+      // Older rows can be damaged while the exact initiating turn is intact.
+      if (malformed && !context) throw malformed;
       // Retry a partial tail, but keep inspecting records after a damaged line.
       if (!incomplete) position = size;
     } catch (error) {
@@ -798,23 +832,30 @@ function jsonRpcPreflightError(
       : undefined;
   const api = JSON.stringify(method);
   const prefix = executableFailurePrefix(options);
+  const message =
+    typeof error?.message === "string" ? error.message : undefined;
   const suffix =
     `${subject(options.context)} did not run.` +
-    (typeof error?.message === "string" ? "\n" + error.message : "");
+    (message === undefined ? "" : "\n" + message);
   if (code === -32601)
     return new DeepScanNonRetryableError(
       `${prefix} does not support the required ${api} API. Update the Codex installation at that path (the desktop app if it is bundled, otherwise the selected CLI) and retry. ${suffix}`,
     );
   const detail = code === undefined ? "" : ` (JSON-RPC code ${code})`;
-  const typeMismatch =
-    method === "config/read" &&
-    code === -32603 &&
-    typeof error?.message === "string" &&
-    error.message.startsWith("invalid configuration: invalid type: ");
+  const configError =
+    method === "config/read" && code === -32603 ? (message ?? "") : "";
+  const typeMismatch = configError.startsWith(
+    "invalid configuration: invalid type: ",
+  );
+  const duplicateKey =
+    /^failed to read configuration layers: .+:\d+:\d+: duplicate key$/u.test(
+      configError,
+    );
   const advice = typeMismatch
     ? "Check the setting's type against the selected Codex version. Update that installation if the setting requires a newer version."
     : "Check the Codex configuration and retry.";
-  const Failure = typeMismatch ? DeepScanNonRetryableError : Error;
+  const Failure =
+    typeMismatch || duplicateKey ? DeepScanNonRetryableError : Error;
   return new Failure(
     `${prefix} returned an error for ${api}${detail}. ${advice} ${suffix}`,
     { cause: value },

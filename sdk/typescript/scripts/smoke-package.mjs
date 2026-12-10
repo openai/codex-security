@@ -354,12 +354,10 @@ await withInstalledConsumer(installArgs, async (consumer, npm) => {
     "Installed package must contain its declared CLI launcher.",
   );
 
-  const shim = join(
-    consumer,
-    "node_modules",
-    ".bin",
-    process.platform === "win32" ? "codex-security.cmd" : "codex-security",
-  );
+  const installedEntry =
+    process.platform === "win32"
+      ? launcher
+      : join(consumer, "node_modules", ".bin", "codex-security");
   const launchEnvironment = {
     ...process.env,
     NODE_OPTIONS: "--preserve-symlinks-main --no-experimental-detect-module",
@@ -409,12 +407,7 @@ await withInstalledConsumer(installArgs, async (consumer, npm) => {
   );
   const failed = spawnSync(
     process.execPath,
-    [
-      "--import",
-      pathToFileURL(preload).href,
-      process.platform === "win32" ? launcher : shim,
-      "scan",
-    ],
+    ["--import", pathToFileURL(preload).href, installedEntry, "scan"],
     {
       cwd: consumer,
       env: launchEnvironment,
@@ -459,10 +452,10 @@ await withInstalledConsumer(installArgs, async (consumer, npm) => {
   for (const action of [["--demo"], ["--plan", "plan.json"]]) {
     const denied = spawnSync(
       process.execPath,
-      [launcher, "optimize-container", "--experimental", ...action],
+      [installedEntry, "optimize-container", "--experimental", ...action],
       {
         cwd: subdir,
-        env: { ...process.env, PATH: checkout },
+        env: { ...launchEnvironment, PATH: checkout },
         encoding: "utf8",
       },
     );
