@@ -1,11 +1,12 @@
 import { expect, test } from "bun:test";
 import { hash } from "node:crypto";
-import { basename } from "node:path";
+import { chmod, copyFile } from "node:fs/promises";
+import { basename, join } from "node:path";
 import {
   readDependencySourceCitation,
   readDependencyTarget,
 } from "../src/exploitability/source-identity.js";
-import { git } from "./git-fixture.js";
+import { git, initGitFixture } from "./git-fixture.js";
 import { writeSource } from "./support/shell.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
@@ -76,4 +77,48 @@ test("target labels use the remote repository path without credentials or local 
     if (origin) git(repo, "config", "remote.origin.url", origin);
     expect(await readDependencyTarget(repo)).toEqual({ repository, sha });
   }
+});
+
+test("citations use the same nested checkout as source tracing", async () => {
+  await using directory = await scopedTemporaryDirectory("source-nested-");
+  const repo = directory.path;
+  initGitFixture(repo, {
+    "app.js": "root caller",
+    "nested/app.js": "nested caller",
+    "outside.js": "unrelated code",
+  });
+  const commit = git(repo, "rev-parse", "HEAD");
+  const cite = (path: string) =>
+    readDependencySourceCitation(join(repo, "nested"), commit, {
+      path,
+      startLine: 1,
+      endLine: 1,
+    });
+  expect(await cite("app.js")).toMatchObject({
+    path: "app.js",
+    blob: git(repo, "rev-parse", "HEAD:nested/app.js"),
+    excerpt: "nested caller",
+  });
+  await expect(cite("outside.js")).rejects.toThrow(/regular Git file/);
+});
+
+test("citations reject bytes that disagree with the committed blob ID", async () => {
+  await using directory = await scopedTemporaryDirectory("source-blob-");
+  const repo = directory.path;
+  initGitFixture(repo, { "app.js": "one", "other.js": "two" });
+  const commit = git(repo, "rev-parse", "HEAD");
+  function looseObject(path: string) {
+    const id = git(repo, "rev-parse", "HEAD:" + path);
+    return join(repo, ".git", "objects", id.slice(0, 2), id.slice(2));
+  }
+  const blob = looseObject("app.js");
+  await chmod(blob, 0o600);
+  await copyFile(looseObject("other.js"), blob);
+  await expect(
+    readDependencySourceCitation(repo, commit, {
+      path: "app.js",
+      startLine: 1,
+      endLine: 1,
+    }),
+  ).rejects.toThrow(/object ID/);
 });
