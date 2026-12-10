@@ -241,6 +241,19 @@ def cli_scan_resume(
     return result
 
 
+def finalized_review(scan: sqlite3.Row) -> dict[str, Any] | None:
+    """Return only the workbench review bound to the recorded seal."""
+    if scan["seal_manifest_digest"] is None:
+        return None
+    try:
+        review = json.loads(scan["finalized_review_json"] or "null")
+    except (ValueError, RecursionError):
+        return None
+    if isinstance(review, dict) and review.get("manifestDigest") == scan["seal_manifest_digest"]:
+        return review
+    return None
+
+
 def coverage_summary_for_history(
     wb: Any,
     scan: sqlite3.Row,
@@ -311,16 +324,7 @@ def coverage_summary_for_history(
             state = coverage
         elif scan["seal_manifest_digest"] is not None:
             # A preserved checkpoint is a finalization input, even if its digest is sealed.
-            state = saved_scan.get("reviewState")
-            try:
-                finalized = json.loads(scan["finalized_review_json"] or "null")
-            except (ValueError, RecursionError):
-                finalized = None
-            if (
-                isinstance(finalized, dict)
-                and finalized.get("manifestDigest") == scan["seal_manifest_digest"]
-            ):
-                state = finalized
+            state = finalized_review(scan) or saved_scan.get("reviewState")
         deferred = state.get("deferred") if isinstance(state, dict) else None
         if isinstance(deferred, list) and all(
             isinstance(row, dict)

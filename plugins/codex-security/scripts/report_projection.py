@@ -819,10 +819,15 @@ def _has_distinct_model(reviews: object, canonical: dict[str, Any]) -> bool:
 
 
 def deferred_review_note(
-    scan: dict[str, Any], coverage: dict[str, Any] | None = None
+    scan: dict[str, Any],
+    coverage: dict[str, Any] | None = None,
+    *,
+    saved_count: int | None = None,
 ) -> str | None:
     """Pass coverage only for exports that do not list individual legacy items."""
     count = deferred_review_count(scan, coverage or {})
+    if count is None:
+        count = saved_count
     return f"Deferred review items: {count}" if count else None
 
 
