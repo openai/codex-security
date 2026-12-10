@@ -130,7 +130,27 @@ test('inspector keyboard navigation preserves the selected route and detection b
     await send('Input.dispatchMouseEvent', {type: 'mousePressed', x, y, button: 'left', clickCount: 1});
     await send('Input.dispatchMouseEvent', {type: 'mouseReleased', x, y, button: 'left', clickCount: 1});
   }
+  // On narrow screens the inspector opens below the map.
+  await send('Emulation.setDeviceMetricsOverride', {width: 380, height: 550, deviceScaleFactor: 1, mobile: false});
+  const visibleFocus = () => evaluate(`(() => {
+    const el = document.activeElement, box = el.getBoundingClientRect();
+    const center = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+    return el.contains(center) ? el.id || el.dataset.node || el.dataset.control : null;
+  })()`);
+  await evaluate('document.querySelector("[data-node=gateway]").focus()');
+  await press('Enter');
+  assert.equal(await visibleFocus(), 'close-inspector');
+  await press(' ');
+  assert.equal(await visibleFocus(), 'gateway');
   await click('[data-scenario="H1"]');
+  for (const panel of ['trace', 'map']) {
+    await evaluate(`document.querySelector('#${panel} [data-control-inspect="filter"]').focus()`);
+    await press(panel === 'trace' ? ' ' : 'Enter');
+    assert.equal(await visibleFocus(), 'filter');
+    assert.equal(await evaluate('document.activeElement.ariaPressed'), 'true');
+    await click('[data-panel="path"]');
+  }
+  await send('Emulation.clearDeviceMetricsOverride');
   await node('#route-select');
   await evaluate(`(() => {
     const select = document.querySelector('#route-select');
@@ -140,7 +160,7 @@ test('inspector keyboard navigation preserves the selected route and detection b
   assert.equal(await evaluate('document.querySelector("#route-select").value'), 'alternate-route');
   async function press(key, modifiers = 0) {
     for (const type of ['keyDown', 'keyUp'])
-      await send('Input.dispatchKeyEvent', {type, key, code: key, modifiers, windowsVirtualKeyCode: key === 'Tab' ? 9 : undefined});
+      await send('Input.dispatchKeyEvent', {type, key, code: key === ' ' ? 'Space' : key, modifiers, windowsVirtualKeyCode: {Tab: 9, ' ': 32}[key]});
   }
   for (const target of ['panel', 'tab']) {
     await click('[data-panel="controls"]');

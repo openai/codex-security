@@ -64,6 +64,7 @@ await withEvalState(
       codexExecutable,
     });
     await saveJson(join(reportDirectory, "fixture.json"), prepared.fixture);
+    await saveJson(join(reportDirectory, "runs.json"), []);
     const summaryPath = join(reportDirectory, "summary.json");
     await saveJson(summaryPath, summarizeExperiment([], config.pairs));
     const records = await runComparison({
@@ -88,16 +89,19 @@ await withEvalState(
           reportDirectory,
           `pair-${record.pair}-${record.variant}`,
         );
-        if (semanticResult !== undefined) {
-          await saveJson(join(directory, "result.json"), semanticResult);
+        try {
+          if (semanticResult !== undefined) {
+            await saveJson(join(directory, "result.json"), semanticResult);
+          }
+          await saveJson(join(directory, "report.json"), record);
+        } finally {
+          // Include the attempt even if its individual export failed.
+          await saveJson(join(reportDirectory, "runs.json"), completedRecords);
+          await saveJson(
+            summaryPath,
+            summarizeExperiment(completedRecords, config.pairs),
+          );
         }
-        await saveJson(join(directory, "report.json"), record);
-        await saveJson(join(reportDirectory, "runs.json"), completedRecords);
-        await saveJson(
-          summaryPath,
-          summarizeExperiment(completedRecords, config.pairs),
-        );
-        // A failed prompt export must not erase the attempt from usage and recall.
         if (prompt !== undefined)
           await writeFile(join(directory, "prompt.txt"), prompt);
         console.log(
