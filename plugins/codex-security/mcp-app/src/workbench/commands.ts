@@ -29,6 +29,7 @@ import {
   severityCheckpoint,
   type SeverityCheckpoint,
 } from "./severity";
+import { bindScanThread } from "./scan-thread";
 
 export async function workbenchCommand(
   command: string,
@@ -93,6 +94,7 @@ export async function workbenchCommand(
         command !== "store-external-findings" &&
         command !== "record-external-finding-publications" &&
         command !== "store-dedupe-groups" &&
+        command !== "set-scan-thread" &&
         command !== "severity-classification",
     },
   );
@@ -154,6 +156,7 @@ export async function workbenchCommand(
       );
     if (command === "list-dedupe-groups")
       return listDedupeGroups(database, selection.findingId);
+    if (command === "set-scan-thread") return bindScanThread(database, payload);
     if (command === "find-potential-duplicates")
       return findPotentialDuplicates(
         database,

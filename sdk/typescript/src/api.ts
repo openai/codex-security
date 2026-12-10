@@ -1,4 +1,5 @@
 /// <reference lib="esnext.disposable" preserve="true" />
+import { preloadIntegrationClients } from "./integration-clients.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 
 import { isSafeNonNegativeInteger as safeInteger } from "./value.js";
@@ -329,6 +330,7 @@ import {
   resolvePluginPython,
   resolveScanOutputPath,
   runWorkbench,
+  setScanThread,
   setCodexSecurityCredentialLogout,
   type CodexCommand,
   type PluginInstall,
@@ -3862,16 +3864,13 @@ export class CodexSecurity {
             tracker.recordUsage(DIRECT_DEEP_SCAN_CONTROL_USAGE, threadId);
           tracker.start(threadId);
           try {
-            await workbench(
-              workbenchOptions,
-              workbenchArgs("set-scan-thread", {
-                scanId,
-                threadId,
-                ...(registration["canSaveTimeBudgetStart"] === true && {
-                  timeBudgetStartedAt,
-                }),
+            await setScanThread(workbench, workbenchOptions, {
+              scanId,
+              threadId,
+              ...(registration["canSaveTimeBudgetStart"] === true && {
+                timeBudgetStartedAt,
               }),
-            );
+            });
           } catch (error) {
             notifyObserver(
               options,
@@ -5209,6 +5208,7 @@ export class CodexSecurity {
     temporaryRoot?: string,
     deepScan = false,
   ): Promise<PreparedSession> {
+    await preloadIntegrationClients();
     if (this.#activeOperation?.journalStarted)
       await this.#activeOperation.journalStarted;
     if (this.#dependencies.hostedScan !== undefined) {

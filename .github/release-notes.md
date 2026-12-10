@@ -296,6 +296,10 @@
 - keep Markdown block markers visible in scan reports ([#2448](https://github.com/openai/codex-security/pull/2448))
 - preserve intraword underscores in URLs and skip unnecessary Markdown escaping ([#2709](https://github.com/openai/codex-security/pull/2709))
 - preserve relative Windows launcher paths with spaces ([#2938](https://github.com/openai/codex-security/pull/2938))
+- skip redundant worktree probe for non-Git targets ([#2908](https://github.com/openai/codex-security/pull/2908))
+- defer GitHub and Linear client loading ([#3032](https://github.com/openai/codex-security/pull/3032))
+- resolve common scan storage roots in TypeScript ([#3039](https://github.com/openai/codex-security/pull/3039))
+- save scan threads through the bundled Node workbench helper ([#3068](https://github.com/openai/codex-security/pull/3068))
 
 </details>
 

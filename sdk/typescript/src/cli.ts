@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { preloadIntegrationClients } from "./integration-clients.js";
 import { DEFAULT_REVIEW_RUNS, reviewRunsOption } from "./severity-review.js";
 import { severityRubricSchema } from "./severity-rubric.js";
 import { explicitlyCanceled } from "./scan-executor.js";
@@ -1865,6 +1866,7 @@ export async function runCodexSkillCommand(
 ): Promise<number> {
   let journal: OperationTelemetry | null = null;
   if (output !== undefined) {
+    await preloadIntegrationClients();
     try {
       journal = new OperationTelemetry({
         directory: codexSecurityStateDirectory(processEnvironment),
