@@ -783,10 +783,12 @@ describe("CLI", () => {
     if (process.platform !== "win32") await chmod(hook, 0o600);
     expect(await install("medium")).toBe(managed);
 
+    const previous = managed.replace("cli-pre-commit.ts'", "cli.ts'");
     for (const legacy of [
       "#!/bin/sh\nset -eu\nexec npx --no-install codex-security scan . --working-tree --fail-on-severity medium\n",
-      managed.replace(/^unset .*\n/m, ""),
-      managed.replace(
+      previous,
+      previous.replace(/^unset .*\n/m, ""),
+      previous.replace(
         /^unset .*\n/m,
         "unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE\n",
       ),
@@ -847,6 +849,9 @@ describe("CLI", () => {
       );
     }
     git(root, "add", "-f", "node_modules/.bin");
+    const tracked = join(root, "tracked.ts");
+    await writeFile(tracked, "original\n");
+    git(root, "add", "tracked.ts");
     // Host-supplied preload replaces the model call. Git runs the installed hook
     // through its own shell and the real CLI applies the severity policy.
     await writeFile(
@@ -885,11 +890,8 @@ CodexSecurity.prototype.run = async (repository, options) => {
       GIT_REPLACE_REF_BASE: "refs/replace/",
     };
     const record = join(dir.path, "scan.json");
-    for (const [severity, exit] of [
-      ["low", 0],
-      ["medium", 1],
-    ] as const) {
-      const commit = await runCommand(
+    const tryCommit = (severity: string) =>
+      runCommand(
         "git",
         [
           "-c",
@@ -904,6 +906,11 @@ CodexSecurity.prototype.run = async (repository, options) => {
         ],
         { cwd: root, env: { ...env, HOOK_FINDING: severity } },
       );
+    for (const [severity, exit] of [
+      ["low", 0],
+      ["medium", 1],
+    ] as const) {
+      const commit = await tryCommit(severity);
       expect(await Bun.file(join(root, "hijacked")).exists()).toBe(false);
       expect(commit.status, commit.stderr).toBe(exit);
       expect(commit.stderr).toContain(`1 (1 ${severity})`);
@@ -911,7 +918,7 @@ CodexSecurity.prototype.run = async (repository, options) => {
         launcher: [
           await realpath(process.execPath),
           await realpath(
-            fileURLToPath(new URL("../src/cli.ts", import.meta.url)),
+            fileURLToPath(new URL("../src/cli-pre-commit.ts", import.meta.url)),
           ),
         ],
         repository: root,
@@ -919,7 +926,33 @@ CodexSecurity.prototype.run = async (repository, options) => {
       });
       await rm(record);
     }
+    async function blockedBeforeScan() {
+      const commit = await tryCommit("low");
+      expect(commit.status, commit.stderr).toBe(1);
+      expect(commit.stderr).toContain("staged version");
+      expect(await Bun.file(record).exists()).toBe(false);
+    }
+    const added = join(root, "new file.ts");
+    await writeFile(added, "staged\n");
+    git(root, "add", "new file.ts");
+    await rm(added);
+    await blockedBeforeScan();
+    await writeFile(added, "changed\n");
+    await blockedBeforeScan();
+    git(root, "add", "new file.ts");
+    await writeFile(tracked, "staged\n");
+    git(root, "add", "tracked.ts");
+    await writeFile(tracked, "original\n");
+    await blockedBeforeScan();
+    git(root, "rm", "-f", "--cached", "tracked.ts");
+    await blockedBeforeScan();
     expect(git(root, "rev-list", "--count", "HEAD")).toBe("1");
+    // An unrelated edit can be scanned alongside a fully staged addition.
+    git(root, "restore", "--staged", "tracked.ts");
+    await writeFile(tracked, "unstaged\n");
+    const commit = await tryCommit("low");
+    expect(commit.status, commit.stderr).toBe(0);
+    expect(git(root, "show", "HEAD:tracked.ts")).toBe("original");
   });
 
   testInTemporaryHome(
