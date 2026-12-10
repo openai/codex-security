@@ -318,7 +318,7 @@ async function validateWizardOutput(outputDir: string): Promise<void> {
     throw new Error("The scan output must be a real directory.");
   }
 
-  for (const name of ["repositories.csv", "manifest.json"]) {
+  for (const name of ["repositories.csv", "manifest.json", "results.jsonl"]) {
     try {
       await lstat(join(outputDir, name));
     } catch (error) {

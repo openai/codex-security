@@ -1,7 +1,7 @@
 import { isSafeNonNegativeInteger, notify } from "./value.js";
 import { execFile as execFileCallback } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { realpathSync } from "node:fs";
+import { constants, realpathSync } from "node:fs";
 import {
   lstat,
   mkdir,
@@ -13,7 +13,7 @@ import {
   rename,
   rm,
   rmdir,
-  truncate,
+  type FileHandle,
   utimes,
   writeFile,
 } from "node:fs/promises";
@@ -344,6 +344,15 @@ async function runCampaign(
   documentRoots: () => Promise<DocumentRoots>,
 ): Promise<MultiscanResult> {
   const ledger = join(output, "results.jsonl");
+  const manifest = join(output, "manifest.json");
+  if (
+    (await lstat(ledger).catch(undefinedIfMissingFile)) &&
+    !(await lstat(manifest).catch(undefinedIfMissingFile))?.isFile()
+  ) {
+    throw new Error(
+      "Existing results.jsonl requires its campaign manifest. Restore the original manifest.json or start a new campaign in a separate --output-dir.",
+    );
+  }
   await ensureOutputDirectory(join(output, "checkouts"));
   await ensureOutputDirectory(join(output, "artifacts"));
   const knowledgeByMode: MultiscanKnowledge = {};
@@ -367,12 +376,7 @@ async function runCampaign(
       knowledgeByMode[mode] = { failure: { error } };
     }
   }
-  await ensureManifest(
-    join(output, "manifest.json"),
-    tasks,
-    options,
-    knowledgeByMode,
-  );
+  await ensureManifest(manifest, tasks, options, knowledgeByMode);
   const receipts = await readReceipts(
     ledger,
     new Set(tasks.map((task) => task.id.toLowerCase())),
@@ -986,8 +990,40 @@ async function ensureOutputDirectory(path: string): Promise<string> {
   return canonical;
 }
 
+async function openLedger(path: string, mode: "append" | "repair") {
+  const selected = await lstat(path, { bigint: true }).catch(
+    undefinedIfMissingFile,
+  );
+  if (!selected) return mode === "append" ? open(path, "ax", 0o600) : undefined;
+  const invalid = () =>
+    new Error(`${path} must be a regular file with a single link.`);
+  if (!selected.isFile() || selected.nlink !== 1n) throw invalid();
+  const flags =
+    mode === "append"
+      ? constants.O_WRONLY | constants.O_APPEND
+      : constants.O_RDWR;
+  const file = await open(
+    path,
+    flags | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  );
+  try {
+    const opened = await file.stat({ bigint: true });
+    if (
+      !opened.isFile() ||
+      opened.nlink !== 1n ||
+      opened.dev !== selected.dev ||
+      opened.ino !== selected.ino
+    )
+      throw invalid();
+    return file;
+  } catch (error) {
+    await file.close();
+    throw error;
+  }
+}
+
 async function appendReceipt(path: string, receipt: string): Promise<void> {
-  const file = await open(path, "a", 0o600);
+  const file = (await openLedger(path, "append"))!;
   try {
     await file.writeFile(receipt, "utf8");
     await file.sync();
@@ -1280,13 +1316,22 @@ async function readReceipts(
   campaignIds: ReadonlySet<string>,
   preserveInterrupted = false,
 ): Promise<Map<string, MultiscanHistory>> {
-  let contents: Buffer;
+  const file = await openLedger(path, "repair");
+  if (!file) return new Map();
   try {
-    contents = await readFile(path);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return new Map();
-    throw error;
+    return await readLedger(file, path, campaignIds, preserveInterrupted);
+  } finally {
+    await file.close();
   }
+}
+
+async function readLedger(
+  file: FileHandle,
+  path: string,
+  campaignIds: ReadonlySet<string>,
+  preserveInterrupted: boolean,
+): Promise<Map<string, MultiscanHistory>> {
+  const contents = await file.readFile();
   const end = contents.lastIndexOf(10) + 1;
   const lines = contents.subarray(0, end).toString("utf8").split("\n");
   const receipts = new Map<string, MultiscanHistory>();
@@ -1344,7 +1389,7 @@ async function readReceipts(
         mode: 0o600,
       });
     }
-    await truncate(path, end);
+    await file.truncate(end);
   }
   return receipts;
 }
