@@ -26,10 +26,14 @@ import { runHostedScanProtocol } from "../src/hosted-scan-protocol.js";
 import { runHostProtocol } from "../src/host-protocol.js";
 import { CodexSecurity, runHostedScan } from "../src/index.js";
 import * as config from "../src/config.js";
-import { readOperationTelemetry } from "../src/operation-telemetry.js";
+import {
+  readOperationTelemetry,
+  summarizeOperationTelemetry,
+} from "../src/operation-telemetry.js";
 import * as hostedScan from "../src/hosted-scan.js";
 import * as ownerSuggestions from "../src/suggest-owners.js";
 import {
+  ScanExecutionError,
   ScanExecutionEventSchema,
   ScanExecutionResultSchema,
   type ScanExecutionEvent,
@@ -198,6 +202,23 @@ function noExecution() {
 }
 
 const cleanupFailureMessage = "Synthetic hosted cleanup failed";
+
+function abortOnFailedLifecycle(controller: AbortController) {
+  const run = CodexSecurity.prototype.run;
+  return spyOn(CodexSecurity.prototype, "run").mockImplementation(function (
+    this: CodexSecurity,
+    repository,
+    options,
+  ) {
+    return run.call(this, repository, {
+      ...options,
+      onLifecycle(scan) {
+        // Simulate a hosted wrapper that never receives the terminal lifecycle.
+        if (scan.status === "failed") controller.abort();
+      },
+    });
+  });
+}
 
 function failHostedCleanup() {
   const close = CodexSecurity.prototype.close;
@@ -492,7 +513,9 @@ test("hosted execution preserves inspected runtime tool paths", async () => {
 test("cancellation before or during checkout verification precedes invalid targets, after input validation", async () => {
   const params = await fixture();
   const executor = noExecution();
-  const reason = new Error("Host canceled preparation");
+  const reason = new ScanExecutionError(
+    receipt({ requestId: "prior" }, { status: "acceptance_unknown" }),
+  );
   const signal = AbortSignal.abort(reason);
   for (const [path, during] of [
     ["missing", true],
@@ -513,6 +536,16 @@ test("cancellation before or during checkout verification precedes invalid targe
       name: "InvalidTargetError",
     });
   }
+  const timeout = new DOMException("Checkout deadline expired", "TimeoutError");
+  expect(
+    await runHostedScan(params, {
+      executor,
+      signal: AbortSignal.abort(timeout),
+    }),
+  ).toMatchObject({
+    status: "failed",
+    error: expect.stringContaining(timeout.message),
+  });
   await expect(
     runHostedScan({ ...params, revision: "invalid" }, { executor, signal }),
   ).rejects.toMatchObject({ name: "ZodError" });
@@ -579,7 +612,10 @@ test.each(["missing", "invalid"] as const)(
   "a completed model turn with %s artifacts fails the scan",
   async (artifacts) => {
     const usage = { input_tokens: 123, output_tokens: 7 };
+    const controller = new AbortController();
+    using _cancel = abortOnFailedLifecycle(controller);
     const result = await runHostedScan(await fixture(), {
+      signal: controller.signal,
       executor: {
         async run(request) {
           if (artifacts === "invalid") {
@@ -594,7 +630,11 @@ test.each(["missing", "invalid"] as const)(
         },
       },
     });
-    expect(result.status).toBe("failed");
+    expect(controller.signal.aborted).toBe(true);
+    expect(result).toMatchObject({
+      status: "failed",
+      error: expect.not.stringContaining("scan was interrupted"),
+    });
     expect(result.artifacts).toEqual([]);
     expect(result.execution).toMatchObject({
       status: "completed",
@@ -619,25 +659,47 @@ test("sealed review with follow-up diagnostics remains completed", async () => {
   );
 });
 
-test.each(["scan-manifest.json", "findings.json", "artifacts/evidence.txt"])(
+test.each([
+  "scan-manifest.json",
+  "findings.json",
+  "artifacts/evidence.txt",
+  "checkpoint",
+])(
   "changed bytes in %s cannot produce a completed hosted receipt",
-  async (path) => {
+  async (artifact) => {
+    let path: string = artifact;
+    const controller = new AbortController();
     const original = CodexSecurity.prototype.run;
     using _swap = spyOn(CodexSecurity.prototype, "run").mockImplementation(
       async function (this: CodexSecurity, ...args) {
         const validated = await original.apply(this, args);
-        await appendFile(join(validated.scanDir, path), "\n");
+        if (artifact === "checkpoint") {
+          path = Object.keys(
+            validated.manifest.scan["preservedSources"] ?? {},
+          ).find((name) => name.startsWith("checkpoints/"))!;
+          const file = join(validated.scanDir, path);
+          const draft = await readJson<Record<string, unknown>>(file);
+          await writeJson(file, {
+            ...draft,
+            scanId: "22222222-2222-4222-8222-222222222222",
+          });
+        } else await appendFile(join(validated.scanDir, path), "\n");
+        // The first seal mismatch should surface before a later file is read.
+        if (path === "artifacts/evidence.txt")
+          await unlink(join(validated.scanDir, "report.md"));
+        if (path === "findings.json") controller.abort();
         return validated;
       },
     );
     const result = await runHostedScan(await fixture(), {
+      signal: controller.signal,
       executor: {
         async run(request) {
           const evidence = "artifacts/evidence.txt";
           writeSource(
             request.runtime.outputDirectory,
             evidence,
-            "scan evidence",
+            "scan evidence".repeat(8192),
           );
           await writeDraft(request, [evidence]);
           return receipt(request);
@@ -1232,6 +1294,31 @@ const remoteError = {
   data: { remoteTurnId: "turn-1" },
 };
 
+test("unpriced hosted failures retain usage without reporting a zero total", async () => {
+  const input = await fixture();
+  input.model = "unpriced-model";
+  await runHostedScan(input, {
+    executor: {
+      run: async (request) =>
+        receipt(request, { status: "failed", usage, error: remoteError }),
+    },
+  });
+
+  const event = await telemetry(input);
+  expect(event).toMatchObject({
+    outcome: "failed",
+    measurement: {
+      coverage: "complete",
+      usage: { total_tokens: 130 },
+      cost: null,
+    },
+  });
+  expect(summarizeOperationTelemetry([event])).toMatchObject({
+    pricedAttempts: 0,
+    totalEstimatedCostUsd: null,
+  });
+});
+
 test.each([
   ["failed", "host-session", undefined, "failed"],
   ["failed", undefined, "cancel", "canceled"],
@@ -1289,7 +1376,12 @@ test.each([
       scanId,
       status: scanStatus === "canceled" ? "canceled" : "failed",
     });
-    expect(await telemetry(input)).toMatchObject({
+    const finished = await telemetry(input);
+    expect(run.mock.calls[0]![0].runtime.requestMetadata).not.toHaveProperty(
+      "codex_security_provider",
+    );
+    expect(finished).not.toHaveProperty("providerFamily");
+    expect(finished).toMatchObject({
       outcome: scanStatus === "acceptance_unknown" ? "unresolved" : scanStatus,
       failureCategory: scanStatus === "canceled" ? "canceled" : "execution",
       measurement: {
@@ -1303,6 +1395,13 @@ test.each([
 test("failed hosted config preparation removes its temporary runtime home", async () => {
   const input = await fixture();
   const executor = noExecution();
+  const controller = new AbortController();
+  const run = CodexSecurity.prototype.run;
+  using _cancel = spyOn(CodexSecurity.prototype, "run").mockImplementation(
+    function (this: CodexSecurity, ...args) {
+      return run.apply(this, args).finally(() => controller.abort());
+    },
+  );
   let runtimeHome: string | undefined;
   const writeConfig = spyOn(config, "writeCodexConfig").mockImplementation(
     async (path) => {
@@ -1311,7 +1410,10 @@ test("failed hosted config preparation removes its temporary runtime home", asyn
     },
   );
   try {
-    const result = await runHostedScan(input, { executor });
+    const result = await runHostedScan(input, {
+      executor,
+      signal: controller.signal,
+    });
     expect(result).toMatchObject({
       status: "failed",
       error: "Synthetic hosted config preparation failed",
@@ -1471,19 +1573,30 @@ test.each([false, true])(
   },
 );
 
+test("an executor failure preserves a cancellation committed by the workbench", async () => {
+  const input = await fixture();
+  const result = await runHostedScan(input, {
+    executor: {
+      async run(request) {
+        const { pluginRoot, environment } = request.runtime;
+        await runWorkbench(
+          { pluginRoot, environment, python: pythonExecutable()! },
+          ["cancel-scan", "--scan-id", request.scanId],
+        );
+        return receipt(request, { status: "failed" });
+      },
+    },
+  });
+  expect(result).toMatchObject({
+    status: "canceled",
+    execution: { status: "failed" },
+  });
+});
+
 test("a late cancel preserves a previously committed hosted failure", async () => {
   const input = await fixture();
   const controller = new AbortController();
-  const run = CodexSecurity.prototype.run;
-  using _cancel = spyOn(CodexSecurity.prototype, "run").mockImplementation(
-    async function (this: CodexSecurity, ...args) {
-      try {
-        return await run.apply(this, args);
-      } finally {
-        controller.abort();
-      }
-    },
-  );
+  using _cancel = abortOnFailedLifecycle(controller);
   const result = await runHostedScan(input, {
     signal: controller.signal,
     executor: {
@@ -1494,6 +1607,11 @@ test("a late cancel preserves a previously committed hosted failure", async () =
   expect(result).toMatchObject({
     status: "failed",
     execution: { status: "failed", message: "Recorded failure" },
+  });
+  expect(controller.signal.aborted).toBe(true);
+  expect(await telemetry(input)).toMatchObject({
+    outcome: "failed",
+    failureCategory: "execution",
   });
   const history = await hostedHistory(input, result.scanId!);
   expect(history["scan"]).toMatchObject({

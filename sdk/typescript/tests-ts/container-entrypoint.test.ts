@@ -51,6 +51,8 @@ describe("customer container entrypoint", () => {
     "2",
     "--max-cost",
     "12.50",
+    "--max-total-cost",
+    "30",
     "--config",
     "settings.json",
     "-c",
