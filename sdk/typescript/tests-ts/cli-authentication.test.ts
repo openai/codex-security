@@ -1,4 +1,8 @@
 import { readJsonLines } from "./support/json.js";
+import {
+  modelCatalog,
+  nativeSkillEnvironment,
+} from "./support/native-skill.js";
 import { runProviderSkill } from "./support/cli-provider-authentication.js";
 import { TestClient } from "./support/api-client.js";
 import { resolving } from "./support/promises.js";
@@ -1146,6 +1150,67 @@ describe("skill authentication", () => {
     );
   });
 
+  test("native validation sends the request to the provider selected in the Codex home", async () => {
+    const requests: { path: string; authorization: string | null }[] = [];
+    using server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        if (request.method !== "POST")
+          return new Response(null, { status: 426 });
+        requests.push({
+          path: new URL(request.url).pathname,
+          authorization: request.headers.get("authorization"),
+        });
+        return Response.json(
+          { error: { message: "synthetic validation" } },
+          { status: 400 },
+        );
+      },
+    });
+    const environment = nativeSkillEnvironment(stateDirectory);
+    await mkdir(environment.CODEX_HOME);
+    await writeFile(
+      join(environment.CODEX_HOME, "config.toml"),
+      [
+        'model_provider="gateway"',
+        "[model_providers.gateway]",
+        'name="Synthetic gateway"',
+        `base_url="${server.url.origin}/gateway/v1"`,
+        'wire_api="responses"',
+        'env_key="GATEWAY_API_KEY"',
+        "requires_openai_auth=false",
+      ].join("\n"),
+    );
+    const { runCli } = createCliTest(main);
+    await runCli(
+      ["validate", "Synthetic issue", "--model", "gpt-test"],
+      dependencies({
+        currentDirectory: skillDirectory,
+        environment: { ...environment, GATEWAY_API_KEY: "synthetic-key" },
+        onCodex: (args, output, env, input) =>
+          runCodexSkillCommand(
+            [
+              ...args,
+              "--config",
+              `model_catalog_json=${JSON.stringify(modelCatalog)}`,
+              "--config",
+              `openai_base_url="${server.url.origin}/default/v1"`,
+              "--config",
+              `chatgpt_base_url="${server.url.origin}/backend-api"`,
+            ],
+            output,
+            undefined,
+            env,
+            input,
+          ),
+      }),
+    );
+    expect(requests).toEqual([
+      { path: "/gateway/v1/responses", authorization: "Bearer synthetic-key" },
+    ]);
+  });
+
   test.each(["auto", "api-key"] as const)(
     "validate uses the ambient provider's key with %s authentication",
     async (auth) => {
@@ -1158,6 +1223,10 @@ describe("skill authentication", () => {
           ...GATEWAY_TABLE,
           'env_key="GATEWAY_API_KEY"',
           "requires_openai_auth=false",
+          "[model_providers.gateway.http_headers]",
+          'X-Selected="SYNTHETIC_HEADER"',
+          "[model_providers.other]",
+          'experimental_bearer_token="SYNTHETIC_UNRELATED"',
         ].join("\n"),
         environment: { GATEWAY_API_KEY: "synthetic-key" },
       });
@@ -1165,8 +1234,21 @@ describe("skill authentication", () => {
       expect(result.launch.environment).toEqual({
         GATEWAY_API_KEY: "synthetic-key",
       });
-      expect(result.launch.home).toBe(join(stateDirectory, "ambient"));
-      expect(result.launch.args.join(" ")).not.toContain("synthetic-key");
+      expect(result.launch.home).not.toBe(join(stateDirectory, "ambient"));
+      expect(existsSync(result.launch.home)).toBe(false);
+      expect(result.launch.args).not.toContain("--ignore-user-config");
+      expect(result.launch.args.join(" ")).not.toMatch(
+        /synthetic-key|SYNTHETIC_HEADER|SYNTHETIC_UNRELATED/u,
+      );
+      expect(parseToml(result.launch.config)).toEqual({
+        model_provider: "gateway",
+        model_providers: {
+          gateway: expect.objectContaining({
+            env_key: "GATEWAY_API_KEY",
+            http_headers: { "X-Selected": "SYNTHETIC_HEADER" },
+          }),
+        },
+      });
     },
   );
 

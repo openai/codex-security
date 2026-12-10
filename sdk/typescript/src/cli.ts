@@ -1946,7 +1946,7 @@ async function runCodexSkillProcess(
   input?: string,
 ): Promise<number> {
   let releaseCredentialHome: (() => Promise<void>) | undefined;
-  let stackHome: string | undefined;
+  let isolatedHome: string | undefined;
   let adapter: Awaited<ReturnType<typeof startXaiAdapter>>;
   try {
     let apiKey: string | undefined;
@@ -2102,22 +2102,52 @@ async function runCodexSkillProcess(
           selected = { ...selected, [providerEnvKey]: providerKey };
         }
       }
+      // Native exec ignores even a named profile with --ignore-user-config.
+      // Load just the selected provider in a private home, keeping inherited
+      // headers and credentials out of the process arguments.
+      const validationProvider =
+        output.command === "validate" &&
+        typeof provider === "string" &&
+        providerConfiguration !== undefined &&
+        asRecord(ambientConfig["model_providers"])?.[provider] !== undefined
+          ? {
+              model_provider: provider,
+              model_providers: { [provider]: providerConfiguration },
+            }
+          : undefined;
       if (
-        (output.stackTarget || output.appServer?.linkedEvidence) &&
+        (validationProvider ||
+          output.stackTarget ||
+          output.appServer?.linkedEvidence) &&
         releaseCredentialHome === undefined
       ) {
+        const directory = await realpath(output.directory ?? process.cwd());
         const protectedRoots = [
-          await realpath(output.directory!),
+          directory,
           ...(await enclosingGitWorktreeRoots(
-            output.stackTarget ?? output.directory!,
+            output.stackTarget ?? directory,
             output.signal,
           )),
         ];
-        stackHome = await createIsolatedHome(undefined, (path) =>
+        isolatedHome = await createIsolatedHome(undefined, (path) =>
           requireOutputOutsideRepositories(protectedRoots, path, "runtime"),
         );
+        selected = { ...selected, CODEX_HOME: isolatedHome };
+      }
+      if (validationProvider) {
+        if (isolatedHome) {
+          await writeCodexConfig(
+            join(isolatedHome, "config.toml"),
+            resolveCommandAuthConfig(
+              validationProvider,
+              configuredCodexHome(processEnvironment),
+            ),
+          );
+        }
+        // Stored account auth already wrote the provider to its locked home.
+        args = args.filter((arg) => arg !== "--ignore-user-config");
+      } else if (isolatedHome) {
         credentialConfig = ambientConfig;
-        selected = { ...selected, CODEX_HOME: stackHome };
         args = [
           ...args,
           "--config",
@@ -2129,10 +2159,20 @@ async function runCodexSkillProcess(
               [
                 configuredCodexHome(processEnvironment),
                 codexSecurityCredentialHome(processEnvironment),
-                stackHome,
+                isolatedHome,
               ],
             ),
           )}`,
+        ];
+      } else if (
+        output.command === "validate" &&
+        !output.modelProvider &&
+        typeof provider === "string"
+      ) {
+        args = [
+          ...args,
+          "--config",
+          `model_provider=${quoteTomlString(provider)}`,
         ];
       }
       if (output.appServer === undefined || output.appServer.linkedEvidence) {
@@ -2147,7 +2187,11 @@ async function runCodexSkillProcess(
           ),
         ];
       }
-      if (output.appServer === undefined && !output.stackTarget)
+      if (
+        output.appServer === undefined &&
+        !output.stackTarget &&
+        !validationProvider
+      )
         await releaseCredentialHome?.();
       adapter = await startXaiAdapter(resolved.config, selected, provider);
       if (adapter) {
@@ -2435,7 +2479,8 @@ async function runCodexSkillProcess(
       await adapter?.close();
     } finally {
       await releaseCredentialHome?.();
-      if (stackHome) await rm(stackHome, { recursive: true, force: true });
+      if (isolatedHome)
+        await rm(isolatedHome, { recursive: true, force: true });
     }
   }
 }
