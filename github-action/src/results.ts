@@ -100,13 +100,13 @@ export async function readReportFile(root: string, name: string): Promise<Buffer
 
 async function prepareSarif(root: string): Promise<void> {
   await processReportFile(root, 'exports/results.sarif', (bytes) => {
-    const sarif: unknown = JSON.parse(bytes.toString('utf8'));
-    assertSafeSarif(sarif);
+    const source = new TextDecoder('utf-8', {fatal: true, ignoreBOM: true}).decode(bytes);
+    const sarif: unknown = JSON.parse(source);
+    assertSafeSarif(sarif, source);
     // Migrate older CLI scan IDs so upload-sarif can assign the workflow category.
-    if (!isRecord(sarif) || !Array.isArray(sarif.runs)) return;
     let changed = false;
     for (const run of sarif.runs) {
-      if (!isRecord(run) || run.automationDetails === undefined) continue;
+      if (run.automationDetails === undefined) continue;
       const details = run.automationDetails;
       if (isRecord(details) && typeof details.id === 'string') {
         const properties = isRecord(run.properties) ? run.properties : {};

@@ -54957,7 +54957,20 @@ function isRecord(value) {
 function safeSourcePath(value) {
   return typeof value === "string" && value.length > 0 && !/[\\\x00-\x1f\x7f]/u.test(value) && !value.startsWith("/") && !/^(?:[a-z]:|[a-z][a-z0-9+.-]*:\/\/)/iu.test(value) && value.split("/").every((part) => part !== "..");
 }
-function assertSafeSarif(value) {
+function memberCount(source) {
+  let count = 0;
+  let quoted = false;
+  for (let i = 0; i < source.length; i++) {
+    if (quoted && source[i] === "\\") i++;
+    else if (source[i] === '"') quoted = !quoted;
+    else if (!quoted && source[i] === ":") count++;
+  }
+  return count;
+}
+function assertSafeSarif(value, source) {
+  if (!isRecord(value) || value.version !== "2.1.0" || !Array.isArray(value.runs) || !value.runs.length || !value.runs.every((run) => isRecord(run) && isRecord(run.tool) && isRecord(run.tool.driver) && typeof run.tool.driver.name === "string" && run.tool.driver.name.length > 0))
+    throw new Error("Invalid SARIF report.");
+  let members = 0;
   const pending = [value];
   while (pending.length) {
     const item = pending.pop();
@@ -54965,6 +54978,7 @@ function assertSafeSarif(value) {
       for (const child of item) pending.push(child);
     } else if (isRecord(item)) {
       for (const [key, child] of Object.entries(item)) {
+        members++;
         if (key === "externalPropertyFileReferences" || key === "originalUriBaseIds")
           throw new Error("External SARIF references are unsupported.");
         if (key === "artifactLocation") {
@@ -54974,6 +54988,7 @@ function assertSafeSarif(value) {
       }
     }
   }
+  if (members !== memberCount(source)) throw new Error("Duplicate SARIF object member.");
 }
 
 // src/results.ts
@@ -55028,12 +55043,12 @@ async function readReportFile(root, name) {
 }
 async function prepareSarif(root) {
   await processReportFile(root, "exports/results.sarif", (bytes) => {
-    const sarif = JSON.parse(bytes.toString("utf8"));
-    assertSafeSarif(sarif);
-    if (!isRecord(sarif) || !Array.isArray(sarif.runs)) return;
+    const source = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    const sarif = JSON.parse(source);
+    assertSafeSarif(sarif, source);
     let changed = false;
     for (const run of sarif.runs) {
-      if (!isRecord(run) || run.automationDetails === void 0) continue;
+      if (run.automationDetails === void 0) continue;
       const details = run.automationDetails;
       if (isRecord(details) && typeof details.id === "string") {
         const properties = isRecord(run.properties) ? run.properties : {};

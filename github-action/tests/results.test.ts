@@ -198,8 +198,32 @@ function location(uri: string) {
   return {physicalLocation: {artifactLocation: {uri}}};
 }
 
+test('SARIF publication requires unambiguous UTF-8 and a report envelope', async t => {
+  const {value, analyze} = await fixture(t);
+  const sarif = JSON.parse(await readFile(value.sarifPath, 'utf8'));
+  delete sarif.runs[0].automationDetails;
+  const current = JSON.stringify(sarif);
+  const invalid = Buffer.from(current);
+  invalid[invalid.indexOf('src/extract.py')] = 0xff;
+  for (const report of [
+    'null', '{}', '{"version":"2.1.0","runs":[]}', '{"version":"2.1.0","runs":[null]}',
+    '{"version":"2.1.0","runs":[{}]}', invalid,
+    current.replace('"uri":', '"uri":"first.py","uri":'),
+    current.replace('"uri":', String.raw`"u\u0072i":"first.py","uri":`),
+  ]) {
+    await writeFile(value.sarifPath, report);
+    const result = await analyze();
+    assert.equal(result.scanStatus, 'completed');
+    assert.equal(result.reportStatus, 'partial');
+    assert.equal(result.paths.sarifPath, '');
+    assert.equal(result.sarifUploadReady, false);
+    assert.equal((await collectReports(result)).has('exports/results.sarif'), false);
+  }
+});
+
 test('SARIF publication rejects external references and encoded traversal paths', async t => {
   const {value, analyze} = await fixture(t);
+  const sarif = JSON.parse(await readFile(value.sarifPath, 'utf8'));
   for (const run of [
     {results: [{relatedLocations: [location('%2e%2e/secret')]}]},
     {results: [{locations: [location('https://example.invalid/source')]}]},
@@ -207,7 +231,7 @@ test('SARIF publication rejects external references and encoded traversal paths'
     {results: [{locations: [location('C%3A/source.ts')]}]},
     {externalPropertyFileReferences: {}},
   ]) {
-    await writeFile(value.sarifPath, JSON.stringify({runs: [run]}));
+    await writeFile(value.sarifPath, JSON.stringify({...sarif, runs: [{...sarif.runs[0], ...run}]}));
     const result = await analyze();
     assert.equal(result.scanStatus, 'completed');
     assert.equal(result.reportStatus, 'partial');
@@ -218,10 +242,12 @@ test('SARIF publication rejects external references and encoded traversal paths'
 
 test('accepted relative path spellings preserve findings and SARIF', async t => {
   const {value, analyze} = await fixture(t);
+  const sarif = JSON.parse(await readFile(value.sarifPath, 'utf8'));
   for (const path of ['./src/extract.py', 'src//extract.py', 'module:handler.ts']) {
     value.findings.findings[0].locations[0].path = path;
     const locations = [location(path.replaceAll(':', '%3A'))];
-    await writeFile(value.sarifPath, JSON.stringify({runs: [{results: [{locations}]}]}));
+    sarif.runs[0].results[0].locations = locations;
+    await writeFile(value.sarifPath, JSON.stringify(sarif));
     const result = await analyze();
     assert.equal(result.findings[0]?.path, path);
     assert.equal(result.sarifUploadReady, true);
@@ -240,7 +266,7 @@ test('SARIF preparation migrates legacy scan IDs and preserves current exports',
   const bytes = await readFile(result.paths.sarifPath);
   assert.deepEqual(JSON.parse(bytes.toString()), expected);
   assert.deepEqual((await collectReports(result)).get('exports/results.sarif'), bytes);
-  const current = JSON.stringify(expected, null, 2);
+  const current = JSON.stringify({...expected, properties: {note: String.raw`"one": "two": \\ \"`}}, null, 2);
   // Reprocessing a categorized export must preserve the original scan ID.
   expected.runs[0].automationDetails = {id: 'workflow-category/'};
   await writeFile(value.sarifPath, JSON.stringify(expected));
