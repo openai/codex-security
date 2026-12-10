@@ -1135,7 +1135,7 @@ async function registerCli(fixture: Fixture, paths: string[] = []) {
       [fixture.serverPath, "--deep-scan-engine"],
       {
         env: { ...fixture.env, ...environment },
-        timeout: 30_000,
+        timeout: lifecycleTimeoutMs,
         stdio: diagnostics ? ["pipe", "pipe", "pipe", "ipc"] : "pipe",
       },
     );
