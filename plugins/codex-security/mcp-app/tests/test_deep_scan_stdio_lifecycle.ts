@@ -118,39 +118,45 @@ async function expireCoordinator(fixture: Fixture, scanId: string) {
   );
 }
 
+const refusal = "The input was rejected by the content policy.";
+function refusalEvent(turnId: string) {
+  return {
+    type: "event_msg",
+    payload: {
+      type: "task_complete",
+      turn_id: turnId,
+      error: { message: refusal, codex_error_info: "invalid_prompt" },
+    },
+  };
+}
+
+async function interruptDiscovery(fixture: Fixture) {
+  const first = await fixture.connect();
+  const { scanId } = await first.start({ targetPath: fixture.targetPath });
+  await fixture.workers(1);
+  await first.rpc.stop();
+  await expireCoordinator(fixture, scanId);
+  return scanId;
+}
+
 for (const restart of [false, true])
   lifecycle(
     `a terminal refusal in the ${restart ? "resuming" : "initiating"} native turn stops the pending worker`,
     async (fixture) => {
       const rollout = path.join(fixture.codexHome, threadId + ".jsonl");
-      const refusal = "The input was rejected by the content policy.";
-      const completed = (turnId: string) => ({
-        type: "event_msg",
-        payload: {
-          type: "task_complete",
-          turn_id: turnId,
-          error: { message: refusal, codex_error_info: "invalid_prompt" },
-        },
-      });
-      const terminal = jsonLines([completed("active")]);
+      const terminal = jsonLines([refusalEvent("active")]);
       // The native writer can append a terminal record across multiple reads.
       await writeFile(
         rollout,
         jsonLines([
           { type: "turn_context", payload: { turn_id: "active" } },
-          completed("older"),
+          refusalEvent("older"),
         ]) + terminal.slice(0, 32),
       );
       await fixture.workerMode("wait");
-      let request: Record<string, unknown> = { targetPath: fixture.targetPath };
-      if (restart) {
-        const first = await fixture.connect();
-        const { scanId } = await first.start(request);
-        await fixture.workers(1);
-        await first.rpc.stop();
-        await expireCoordinator(fixture, scanId);
-        request = { scanId };
-      }
+      const request = restart
+        ? { scanId: await interruptDiscovery(fixture) }
+        : { targetPath: fixture.targetPath };
       const server = await fixture.connect();
       const { id, scanId } = await server.start(request, {
         [turnMetadata]: { thread_id: threadId, turn_id: "active" },
@@ -178,29 +184,17 @@ lifecycle(
   "a resuming native turn is checked when the deadline prevents another worker",
   async (fixture) => {
     await fixture.workerMode("wait");
-    const first = await fixture.connect();
-    const { scanId } = await first.start({ targetPath: fixture.targetPath });
-    await fixture.workers(1);
-    await first.rpc.stop();
-    await expireCoordinator(fixture, scanId);
+    const scanId = await interruptDiscovery(fixture);
     fixture.query(
       "UPDATE deep_scan_runs SET created_at='2000-01-01T00:00:00Z' WHERE scan_id=?",
       scanId,
     );
 
-    const refusal = "The input was rejected by the content policy.";
     await writeFile(
       path.join(fixture.codexHome, threadId + ".jsonl"),
       jsonLines([
         { type: "turn_context", payload: { turn_id: "resume" } },
-        {
-          type: "event_msg",
-          payload: {
-            type: "task_complete",
-            turn_id: "resume",
-            error: { message: refusal, codex_error_info: "invalid_prompt" },
-          },
-        },
+        refusalEvent("resume"),
       ]),
     );
     const next = await fixture.connect();
