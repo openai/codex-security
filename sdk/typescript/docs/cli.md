@@ -1079,12 +1079,14 @@ can continue to select the input that way. The input must be a
 regular file with no symlinks or directory junctions in its path.
 
 Each import creates a completed scan in local history, retains the input under
-`artifacts/import/`, and preserves each occurrence, including duplicates.
-Original identifiers live in `extensions.import`; referenced writeup paths are
-metadata only. Completion means import finished; no security analysis occurred.
-Import needs no model calls or authentication. `--dry-run` validates without
-saving; `--output-dir` and `--archive-existing` control output. `scans rerun`
-reimports the retained input.
+`artifacts/import/`, and preserves each occurrence. Multiple rows can share a
+finding ID. Each occurrence ID (`occurrence_id` in CSV, `occurrenceId` in JSON)
+must be unique within the file. Original identifiers live in `extensions.import`.
+Referenced writeup paths are metadata only.
+
+Import runs no security analysis and needs no model calls or authentication.
+`--dry-run` validates without saving. `--output-dir` and `--archive-existing`
+control output. `scans rerun` reimports the retained input.
 
 For vendor exports, use [local vendor import](#import-vendor-findings-locally)
 instead. That flow retains unassessed source evidence without creating a scan.
