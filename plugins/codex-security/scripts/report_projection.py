@@ -11,6 +11,8 @@ from collections.abc import Iterator
 from itertools import chain
 from typing import Any
 
+from review_state import deferred_review_count
+
 SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "informational": 4}
 CONFIDENCE_ORDER = {"high": 0, "medium": 1, "low": 2}
 REPORTABLE_SEVERITIES = {"critical", "high", "medium", "low"}
@@ -31,11 +33,17 @@ DISPOSITION_LABELS = {
 WRITEUP_REPORT_PATH_RE = re.compile(r"^findings/([a-z0-9][a-z0-9._-]*)/\1\.md$")
 INLINE_CODE_RE = r"(?<!`)`[^`\n]+`(?!`)"
 ENTITY_AMP_RE = re.compile(r"&(?=(?:#[0-9]+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]*);)")
-WWW_LINK_RE = re.compile(r"(?<![^\s*_~(])(?i:www)\.[^\s<>]+")
 MARKDOWN_PUNCTUATION = r"[\\`*_\[\]<>]"
-MARKDOWN_ESCAPE_RE = re.compile(
-    f"(?P<code>{INLINE_CODE_RE})|{MARKDOWN_PUNCTUATION}|{ENTITY_AMP_RE.pattern}"
+# Whole tokens with // or a dotted host and /, ? or #. A bare www link can also
+# start just inside Markdown punctuation.
+URL_TOKEN_RE = re.compile(
+    r"(?<![^\s<>])(?:[^\s<>]*//|[^./\s<>]*\.[^\s<>]*[/?#])[^\s<>]*"
+    r"|(?<![^\s*_~(])(?i:www)\.[^\s<>]+"
 )
+# Backslashes alter GFM link destinations. Intraword runs cannot delimit emphasis.
+URL_LITERAL_RE = re.compile(r"(?<=[^\W_])_+(?=[^\W_])|&")
+MARKDOWN_ESCAPE_RE = re.compile(f"{MARKDOWN_PUNCTUATION}|{ENTITY_AMP_RE.pattern}")
+MARKDOWN_SPAN_RE = re.compile(f"{INLINE_CODE_RE}|{MARKDOWN_ESCAPE_RE.pattern}")
 
 
 class ReportProjectionError(ValueError):
@@ -63,35 +71,26 @@ def markdown_threat_model_content(model: dict[str, Any]) -> str | None:
     return _string_field(model, "content") if model.get("format") == "markdown" else None
 
 
-def _autolink_ampersands(value: str) -> set[int]:
-    positions = set()
-    if "&" not in value or not ENTITY_AMP_RE.search(value):
-        return positions
-    # Preserve protocol-relative and fuzzy links without a domain/TLD table.
-    for match in re.finditer(r"[^\s<>]+", value):
-        token = match[0]
-        if "&" not in token:
-            continue
-        dot = token.split("/", 1)[0].find(".")
-        if "//" in token or (dot >= 0 and re.search(r"[/?#]", token[dot + 1 :])):
-            url = match
-        else:
-            url = WWW_LINK_RE.search(value, *match.span())
-        if url is not None:
-            positions.update(amp.start() for amp in ENTITY_AMP_RE.finditer(value, *url.span()))
-    return positions
-
-
 def _escape_markdown(value: str) -> str:
-    # GFM autolinks preserve backslashes literally, even inside query strings.
-    literal_ampersands = _autolink_ampersands(value)
+    if MARKDOWN_ESCAPE_RE.search(value) is None:
+        return value
+    # Both scans run left to right, so only the next literal span is needed.
+    literals = (
+        match
+        for url in URL_TOKEN_RE.finditer(value)
+        for match in URL_LITERAL_RE.finditer(value, *url.span())
+    )
+    literal = next(literals, None)
 
     def escape(match: re.Match[str]) -> str:
-        if match.lastgroup == "code" or match.start() in literal_ampersands:
+        nonlocal literal
+        while literal is not None and literal.end() <= match.start():
+            literal = next(literals, None)
+        if len(match[0]) > 1 or (literal is not None and literal.start() <= match.start()):
             return match[0]
         return "\\" + match[0]
 
-    return MARKDOWN_ESCAPE_RE.sub(escape, value)
+    return MARKDOWN_SPAN_RE.sub(escape, value)
 
 
 def _text(value: Any, fallback: str) -> str:
@@ -100,6 +99,20 @@ def _text(value: Any, fallback: str) -> str:
     if re.match(r"^(?:#{1,6}\s|[-*+]\s|>\s|```|~~~|\d+[.)]\s|\|)", normalized):
         normalized = f"Text: {normalized}"
     return _escape_markdown(normalized)
+
+
+def _escape_block_marker(text: str) -> str:
+    if re.fullmatch(r"#{1,6}|\+|-(?: ?-)*", text):
+        return "\\" + text
+    return re.sub(r"^([0-9]{1,9})([.)])$", r"\1\\\2", text)
+
+
+def _block_text(value: Any, fallback: str) -> str:
+    return _escape_block_marker(_text(value, fallback))
+
+
+def _heading(value: Any, fallback: str) -> str:
+    return re.sub(r"(?<!\S)(#*)#$", r"\1\\#", _text(value, fallback))
 
 
 def _string_values(value: Any) -> Iterator[str]:
@@ -262,7 +275,7 @@ def _hardening_portfolio_path(scan: dict[str, Any]) -> str | None:
 
 
 def _bullet_section(heading: str, items: list[str]) -> list[str]:
-    return ["", heading, *(f"- {item}" for item in items)] if items else []
+    return ["", heading, *(f"- {_escape_block_marker(item)}" for item in items)] if items else []
 
 
 CODE_EVIDENCE_KEYS = ("codeEvidence", "code_evidence")
@@ -444,7 +457,7 @@ def _code_evidence_lines(evidence: list[dict[str, Any]]) -> list[str]:
             heading += f" — {_inline_code(location)}"
         lines.extend(["", heading])
         if explanation:
-            lines.extend(["", explanation])
+            lines.extend(["", _escape_block_marker(explanation)])
         lines.extend(["", f"{fence}{language}", code, fence])
     return lines
 
@@ -505,7 +518,7 @@ def _surface_notes(surface: dict[str, Any]) -> str:
 
 def _remediation_section(finding: dict[str, Any]) -> list[str]:
     remediation = _text(finding.get("remediation"), "No canonical remediation was recorded.")
-    lines = ["", "#### Remediation", "", remediation]
+    lines = ["", "#### Remediation", "", _escape_block_marker(remediation)]
     seen = {remediation}
     originals: list[tuple[str, dict[str, Any]]] = []
     pending = [("finding", finding)]
@@ -551,7 +564,7 @@ def _remediation_section(finding: dict[str, Any]) -> list[str]:
 
 def _finding_header(number: int, finding: dict[str, Any]) -> list[str]:
     cwes = ", ".join(finding["taxonomy"]["cwe"]) or "none"
-    title = _text(finding["title"], "Untitled finding")
+    title = _heading(finding["title"], "Untitled finding")
     return [
         f'<a id="finding-{number}"></a>',
         "",
@@ -632,14 +645,14 @@ def _finding_section(number: int, finding: dict[str, Any]) -> list[str]:
         "",
         "#### Summary",
         "",
-        _text(finding["summary"], "No canonical finding summary was recorded."),
+        _block_text(finding["summary"], "No canonical finding summary was recorded."),
     ]
     if root_cause_summary or root_cause_code_evidence:
         lines.extend(["", "#### Root Cause", ""])
         if root_cause_summary:
-            lines.append(root_cause_summary)
+            lines.append(_escape_block_marker(root_cause_summary))
         lines.extend(_code_evidence_lines(root_cause_code_evidence))
-    lines.extend(["", "#### Validation", "", validation_summary])
+    lines.extend(["", "#### Validation", "", _escape_block_marker(validation_summary)])
     if validation.get("method"):
         lines.extend(["", f"Validation method: {_text(validation['method'], 'not recorded')}"])
     if validation_outcomes:
@@ -652,7 +665,7 @@ def _finding_section(number: int, finding: dict[str, Any]) -> list[str]:
         ("Limitations", "limitations"),
     ):
         lines.extend(_bullet_section(f"{label}:", _strings(validation.get(key))))
-    lines.extend(["", "#### Dataflow", "", dataflow_summary])
+    lines.extend(["", "#### Dataflow", "", _escape_block_marker(dataflow_summary)])
     lines.extend(_bullet_section("Attack steps:", _strings(attack_path.get("steps"))))
     for row in _assessment_rows(dataflow, "source", "sink", "outcome"):
         lines.extend(["", row])
@@ -660,7 +673,7 @@ def _finding_section(number: int, finding: dict[str, Any]) -> list[str]:
         _bullet_section("Transformations:", [_text(value, "") for value in transformations])
     )
     lines.extend(_code_evidence_lines(dataflow_code_evidence))
-    lines.extend(["", "#### Reachability", "", reachability_summary])
+    lines.extend(["", "#### Reachability", "", _escape_block_marker(reachability_summary)])
     for label, key in (
         ("Attacker", "attacker"),
         ("Entry point", "entrypoint"),
@@ -691,7 +704,7 @@ def _finding_section(number: int, finding: dict[str, Any]) -> list[str]:
             "",
             f"**{severity['level'].capitalize()}** — {severity_rationale}",
             "",
-            severity_change,
+            _escape_block_marker(severity_change),
         ]
     )
     for label, key in (("Impact", "impact"), ("Likelihood", "likelihood")):
@@ -736,7 +749,7 @@ def _deferred_note(item: dict[str, Any]) -> str:
         prompt += f" Paths: {_path_list(paths)}."
     if surfaces := item.get("surfaceIds"):
         prompt += f" Surfaces: {', '.join(_strings(surfaces))}."
-    return f"{reason}\n  - Follow-up prompt: {prompt}"
+    return f"{_escape_block_marker(reason)}\n  - Follow-up prompt: {prompt}"
 
 
 def _has_distinct_model(reviews: object, canonical: dict[str, Any]) -> bool:
@@ -748,11 +761,12 @@ def _has_distinct_model(reviews: object, canonical: dict[str, Any]) -> bool:
     )
 
 
-def deferred_review_note(scan: dict[str, Any]) -> str | None:
-    """Legacy reports already list individual deferred items from coverage.json."""
-    if "coverageRef" not in scan and (count := scan.get("review", {}).get("deferredCount")):
-        return f"Deferred review items: {count}"
-    return None
+def deferred_review_note(
+    scan: dict[str, Any], coverage: dict[str, Any] | None = None
+) -> str | None:
+    """Pass coverage only for exports that do not list individual legacy items."""
+    count = deferred_review_count(scan, coverage or {})
+    return f"Deferred review items: {count}" if count else None
 
 
 def build_report_markdown(
@@ -807,11 +821,11 @@ def build_report_markdown(
     include_paths = coverage.get("includePaths", scope.get("includePaths", []))
     exclude_paths = coverage.get("excludePaths", scope.get("excludePaths", []))
     lines = [
-        f"# Security Review: {_text(target['displayName'], 'Unknown target')}",
+        f"# Security Review: {_heading(target['displayName'], 'Unknown target')}",
         "",
         "## Scope",
         "",
-        _text(
+        _block_text(
             scope.get("summary"),
             "The scan was configured for the include paths and exclusions listed below.",
         ),
@@ -873,15 +887,13 @@ def build_report_markdown(
         lines.append(content)
     else:
         lines.append(
-            _text(
+            _block_text(
                 threat_model.get("summary"),
                 "No explicit canonical threat-model summary was recorded.",
             )
         )
         for heading, key in THREAT_MODEL_SECTIONS:
-            values = _strings(threat_model.get(key))
-            if values:
-                lines.extend(["", f"### {heading}", "", *(f"- {value}" for value in values)])
+            lines.extend(_bullet_section(f"### {heading}\n", _strings(threat_model.get(key))))
     reviews = scan.get("reviewState", {}).get("reviews")
     source = None
     if _has_distinct_model(reviews, threat_model):
@@ -1010,7 +1022,7 @@ def build_report_markdown(
         for question in open_questions:
             if not isinstance(question, dict):
                 continue
-            lines.append(f"- {_text(question.get('question'), 'Unspecified open question.')}")
+            lines.append(f"- {_block_text(question.get('question'), 'Unspecified open question.')}")
             prompt = _text(question.get("followUpPrompt"), "")
             if prompt:
                 lines.append(f"  - Follow-up prompt: {prompt}")

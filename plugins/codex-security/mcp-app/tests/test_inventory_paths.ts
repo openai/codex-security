@@ -8,9 +8,12 @@ import { join } from "node:path";
 import { bundledMcpDefine, importSource } from "./import-module.ts";
 
 const define = bundledMcpDefine("helpers");
-const { runTool } = await importSource("src/helpers/inventory-git.ts", {
-  define,
-});
+const { blobPreviews, runTool } = await importSource(
+  "src/helpers/inventory-git.ts",
+  {
+    define,
+  },
+);
 
 const posix = { skip: process.platform === "win32" };
 const input = Buffer.from([0, 128, 255, 10]);
@@ -171,12 +174,10 @@ for (const platform of ["linux", "win32"]) {
   });
 }
 
-const { previewForBytes, sampleFile, PREVIEW_READ_BYTES } = await importSource(
-  "src/helpers/source-preview.ts",
-  {
+const { renderTextPreview, sampleFile, PREVIEW_READ_BYTES } =
+  await importSource("src/helpers/source-preview.ts", {
     define,
-  },
-);
+  });
 
 test("single-line previews keep indentation and respect UTF-8 byte limits after trimming blank lines", () => {
   const line = "  single source line 😀";
@@ -184,11 +185,8 @@ test("single-line previews keep indentation and respect UTF-8 byte limits after 
   for (const text of [line, padding + "\r\n" + line, line + "\n" + padding]) {
     const data = Buffer.from(text);
     const size = Buffer.byteLength(line);
-    assert.deepEqual(previewForBytes(data, size), [line, false]);
-    assert.deepEqual(previewForBytes(data, size - 1), [
-      line.slice(0, -2),
-      false,
-    ]);
+    assert.equal(renderTextPreview(data, size), line);
+    assert.equal(renderTextPreview(data, size - 1), line.slice(0, -2));
   }
 });
 
@@ -225,7 +223,7 @@ test("source sampling keeps split UTF-16 units when input buffers are reused", a
 });
 
 test("UTF-16 binary checks ignore zeros across code unit boundaries", async () => {
-  const { createSourceSampler, isBinarySample } = await importSource(
+  const { createSourceSampler } = await importSource(
     "src/helpers/source-preview.ts",
     { define },
   );
@@ -244,8 +242,7 @@ test("UTF-16 binary checks ignore zeros across code unit boundaries", async () =
     for (const zeros of [0, 1, 2]) {
       const input = Buffer.concat([bytes, Buffer.alloc(zeros)]);
       const binary = zeros === 2;
-      assert.equal(isBinarySample(input), binary);
-      for (let split = 1; split < input.length; split++) {
+      for (let split = 0; split < input.length; split++) {
         const sampler = createSourceSampler();
         sampler.consume(input.subarray(0, split));
         sampler.consume(input.subarray(split));
@@ -301,9 +298,62 @@ test(
         data.subarray(0, PREVIEW_READ_BYTES),
         false,
       ]);
+      calls = 0;
+      assert.deepEqual(sampleFile(file, { preview: false }), [
+        data.subarray(0, 2),
+        false,
+      ]);
       fs.appendFileSync(file, Buffer.from([0, 0]));
       calls = 0;
       assert.equal(sampleFile(file)[1], true);
+      calls = 0;
+      assert.equal(sampleFile(file, { preview: false })[1], true);
     }
   },
 );
+
+test("binary-only sampling retains just the BOM prefix and checks late NULs", async () => {
+  const { createSourceSampler } = await importSource(
+    "src/helpers/source-preview.ts",
+    { define },
+  );
+  for (const binary of [false, true]) {
+    const sampler = createSourceSampler({ preview: false });
+    sampler.consume(utf16.subarray(0, 1));
+    sampler.consume(utf16.subarray(1));
+    sampler.consume(Buffer.from([0]));
+    sampler.consume(Buffer.from([binary ? 0 : 1]));
+    const [sample, detected] = sampler.finish();
+    assert.equal(detected, binary);
+    assert.equal(sample.length, binary ? 0 : 2);
+  }
+});
+
+test("Git returns only requested preview text and checks the whole blob for binary data", async (t) => {
+  const cwd = directory(t);
+  childProcess.execFileSync("git", ["init", "-q"], { cwd });
+  const blob = (contents: string) =>
+    childProcess
+      .execFileSync("git", ["hash-object", "-w", "--stdin"], {
+        cwd,
+        input: contents,
+        encoding: "utf8",
+      })
+      .trim();
+  const text = blob("résumé\n");
+  const binary = blob("x".repeat(70_000) + "\0");
+  assert.deepEqual(
+    await blobPreviews(cwd, [
+      { name: text, previewBytes: 0 },
+      { name: "missing", previewBytes: 10 },
+      { name: binary, previewBytes: 4 },
+      { name: text, previewBytes: 3 },
+    ]),
+    [
+      { binary: false, preview: "" },
+      undefined,
+      { binary: true, preview: "" },
+      { binary: false, preview: "ré" },
+    ],
+  );
+});

@@ -13,7 +13,7 @@ const SEVERITY_RANK: Record<Severity, number> = { critical: 0, high: 1, medium: 
 export const OUTPUT_NAMES = [
   'sarif-path', 'json-path', 'manifest-path', 'coverage-path', 'results-directory', 'scan-status', 'skip-reason',
   'policy-status', 'report-status', 'exit-code', 'cli-version', 'scanned-sha', 'analysis-ref', 'sarif-upload-ready',
-  'critical-count', 'high-count', 'medium-count', 'low-count', 'informational-count', 'estimated-cost',
+  'critical-count', 'high-count', 'medium-count', 'low-count', 'informational-count', 'deferred-count', 'estimated-cost',
 ] as const;
 interface Dependencies {
   setupRuntime: typeof setupRuntime;
@@ -36,6 +36,7 @@ function outputs(result: ScanResults, target: Target, exitCode: number): void {
     'results-directory': result.paths.resultsDirectory, 'scan-status': result.scanStatus, 'policy-status': result.policyStatus,
     'report-status': result.reportStatus, 'exit-code': exitCode, 'scanned-sha': target.scannedSha,
     'analysis-ref': target.analysisRef, 'sarif-upload-ready': result.sarifUploadReady,
+    'deferred-count': result.deferredCount ?? '',
     'estimated-cost': result.estimatedCost ?? '',
   };
   for (const [level, count] of Object.entries(result.counts ?? {})) values[`${level}-count`] = count;
