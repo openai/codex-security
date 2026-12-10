@@ -237,11 +237,13 @@ def parse_scan_cost(value: str | None) -> str | None:
 
 
 def encode_scan_cost(cost: Any, *, stored: bool = True) -> str:
-    """Validate and encode a receipt. Only stored receipts carry a separate price timestamp."""
+    """Validate and encode a receipt. Only stored receipts carry merge metadata."""
     if isinstance(cost, dict) and "usage" in cost:
         allowed = {"usage", "cost"}
         if stored and "cost" in cost and usage_timestamp(cost.get("costObservedAt")) is not None:
             allowed.add("costObservedAt")
+        if stored and _valid_measured_scan_usage(cost.get("alternateUsage")):
+            allowed.add("alternateUsage")
         if (
             not set(cost).issubset(allowed)
             or not _valid_measured_scan_usage(cost["usage"])

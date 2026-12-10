@@ -3000,22 +3000,26 @@ def test_delayed_reading_cannot_replace_a_newer_breakdown_with_carried_writes(sc
     assert merge(merge(first, latest), delayed) == batch
 
 
+def _partial_usage_receipt(observed, cached, subtotal, updated=None):
+    usage = {
+        **_counts(100, cached, 0, cache_write_input_tokens=subtotal),
+        "cacheWriteInputTokensReported": False,
+        "coverage": "complete",
+        "threadCount": 1,
+        "source": "codex_runtime" if updated is None else "codex_rollout",
+        "observedAt": (START + timedelta(seconds=observed)).isoformat(),
+    }
+    if updated is not None:
+        usage["tokensUpdatedAt"] = (START + timedelta(seconds=updated)).isoformat()
+        usage["window"] = {"startedAt": START.isoformat(), "endedAt": usage["observedAt"]}
+    return {"usage": usage}
+
+
 @pytest.mark.parametrize(("reads", "writes"), [(20, 0), (10, 8)])
 def test_saved_rollout_keeps_event_time_when_it_borrows_runtime_writes(scan_usage, reads, writes):
-    def receipt(observed, cached, subtotal, updated=None):
-        usage = {
-            **_counts(100, cached, 0, cache_write_input_tokens=subtotal),
-            "cacheWriteInputTokensReported": False,
-            "coverage": "complete",
-            "observedAt": (START + timedelta(seconds=observed)).isoformat(),
-        }
-        if updated is not None:
-            usage["tokensUpdatedAt"] = (START + timedelta(seconds=updated)).isoformat()
-        return {"usage": usage}
-
-    runtime = receipt(1, 10, 8)
-    rollout = receipt(4, 10, 0, updated=2)
-    delayed = receipt(3, reads, 0, updated=3)
+    runtime = _partial_usage_receipt(1, 10, 8)
+    rollout = _partial_usage_receipt(4, 10, 0, updated=2)
+    delayed = _partial_usage_receipt(3, reads, 0, updated=3)
     merge = scan_usage.merge_scan_usage_fields
     saved = merge(runtime, rollout)
     result = merge(saved, delayed)
@@ -3024,3 +3028,28 @@ def test_saved_rollout_keeps_event_time_when_it_borrows_runtime_writes(scan_usag
     assert result["usage"]["tokensUpdatedAt"] == delayed["usage"]["tokensUpdatedAt"]
     assert saved["usage"]["tokensUpdatedAt"] == rollout["usage"]["tokensUpdatedAt"]
     assert result == merge(runtime, rollout, delayed)
+
+
+def test_saved_runtime_survives_a_delayed_rollout_correction(scan_usage, workbench_api):
+    runtime = _partial_usage_receipt(3, 10, 8)
+    rollout = _partial_usage_receipt(4, 10, 0, updated=1)
+    delayed = _partial_usage_receipt(2, 20, 0, updated=2)
+    merge = scan_usage.merge_scan_usage_fields
+    stored = workbench_api["encode_scan_cost"](merge(runtime, rollout))
+    saved = scan_usage.stored_scan_cost_fields(stored, for_merge=True)
+    result = merge(saved, delayed)
+    assert result["usage"]["cachedInputTokens"] == 10
+    assert result["usage"]["cacheWriteInputTokens"] == 8
+    assert result == merge(runtime, rollout, delayed)
+    assert scan_usage.stored_scan_cost_fields(stored) == {"usage": saved["usage"]}
+    with pytest.raises(SystemExit, match="invalid measured token usage"):
+        workbench_api["parse_scan_cost"](stored)
+
+
+def test_partial_writes_do_not_replace_the_newer_rollout_window(scan_usage):
+    first = _partial_usage_receipt(2, 10, 8, updated=1)
+    latest = _partial_usage_receipt(4, 10, 0, updated=3)
+    usage = scan_usage.merge_scan_usage_fields(first, latest)["usage"]
+    assert usage["cacheWriteInputTokens"] == 8
+    assert usage["window"] == latest["usage"]["window"]
+    assert usage["window"]["startedAt"] <= usage["tokensUpdatedAt"] <= usage["window"]["endedAt"]

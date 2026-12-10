@@ -65,6 +65,8 @@ def stored_scan_cost_fields(value: str | None, *, for_merge: bool = False) -> di
     if "usage" not in stored:
         return {"cost": stored}
     fields = {"usage": stored["usage"]}
+    if for_merge and isinstance(stored.get("alternateUsage"), dict):
+        fields["alternateUsage"] = stored["alternateUsage"]
     if isinstance(stored.get("cost"), dict):
         fields["cost"] = stored["cost"]
         if for_merge:
@@ -137,6 +139,9 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
             continue
         for snapshot in usage.get("accountRateLimits", []):
             _retain_rate_limit(rate_limits, snapshot)
+        # The saved alternative contributes counts only, never coverage or price.
+        if isinstance(observation.get("alternateUsage"), dict):
+            readings.append(observation["alternateUsage"])
         # Rank the token counts by their own observation time, separately from coverage.
         readings.append(
             {**usage, "observedAt": usage["tokensObservedAt"]}
@@ -148,16 +153,14 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
         latest_coverage = (
             usage if latest_coverage is None else _merge_usage_coverage(latest_coverage, usage)
         )
-    usage, breakdown = _best_usage(readings) if readings else (None, None)
+    usage, breakdown, alternate = _best_usage(readings) if readings else (None, None, None)
+    if alternate is not None:
+        merged["alternateUsage"] = alternate
     if usage is not None and latest_coverage is not None and latest_coverage is not usage:
-        # A later coverage check can measure fewer tokens.
-        # The strongest partial write count can predate the chosen breakdown.
+        # Borrow only the write subtotal. The window and source belong to
+        # the reading that supplied the breakdown, even on a later retry.
         token_time = breakdown.get("observedAt")
-        usage = {**usage}
-        if "tokensUpdatedAt" in breakdown:
-            usage["tokensUpdatedAt"] = breakdown["tokensUpdatedAt"]
-        else:
-            usage.pop("tokensUpdatedAt", None)
+        usage = {**breakdown, "cacheWriteInputTokens": usage["cacheWriteInputTokens"]}
         usage.pop("tokensObservedAt", None)
         if token_time is not None and token_time != latest_coverage.get("observedAt"):
             usage["tokensObservedAt"] = token_time
@@ -302,8 +305,10 @@ def _token_quality(usage: Mapping[str, Any]) -> tuple[int, bool]:
     return usage.get("totalTokens", -1), usage.get("cacheWriteInputTokensReported") is not False
 
 
-def _best_usage(readings: list[dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Return the strongest compatible counts and the observation that chose the breakdown."""
+def _best_usage(
+    readings: list[dict[str, Any]],
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None]:
+    """Return compatible counts, the chosen breakdown and the competing reading for retries."""
     quality = max(map(_token_quality, readings))
     tied = [item for item in reversed(readings) if _token_quality(item) == quality]
     # A fresh read of an old rollout can undo a newer token correction.
@@ -325,7 +330,15 @@ def _best_usage(readings: list[dict[str, Any]]) -> tuple[dict[str, Any], dict[st
     for reading in tied:
         if _prefer_usage(reading, best):
             best = reading
-    return best, latest_reading
+    # A delayed correction can displace the latest rollout without
+    # displacing runtime usage. Keep one observation of each kind.
+    timed = "tokensUpdatedAt" in latest_reading
+    alternate = max(
+        (item for item in current if ("tokensUpdatedAt" in item) != timed),
+        key=observation_order,
+        default=None,
+    )
+    return best, latest_reading, alternate
 
 
 def _prefer_usage(candidate: Mapping[str, Any], previous: Mapping[str, Any]) -> bool:
@@ -624,7 +637,7 @@ def _worker_usage_receipts(
                 pass
     receipts = {}
     for thread_id, candidates in readings.items():
-        best, latest = _best_usage(candidates)
+        best, latest, _ = _best_usage(candidates)
         # Reusing an older subtotal must not backdate the worker's latest correction.
         observed = _timestamp(latest["observedAt"])
         best.pop("observedAt")
