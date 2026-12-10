@@ -21,7 +21,6 @@ from collections import deque
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from functools import cache
 from itertools import chain
 from pathlib import Path, PurePosixPath
 from typing import Any, NamedTuple, TextIO
@@ -43,6 +42,12 @@ from posix_scan_local_files import (
 from posix_scan_local_files import managed_fd, stage_write
 from report_projection import _has_identity_text
 from review_state import checkpoint_review_state, review_state, review_summary
+from scan_schema_values import (
+    matches_sealed_path_exclusion,
+    normalize_finding_lines,
+    normalize_integers,
+    schema_pattern,
+)
 
 SCHEMA_VERSION = "1.0"
 PRODUCER_NAME = "codex-security-plugin"
@@ -2023,6 +2028,7 @@ def _validate_manifest(manifest: dict[str, Any]) -> None:
             _require_safe_relative_path(
                 value, f"manifest.scan.scope.{field}[{index}]", allow_dot=True
             )
+    normalize_integers(scan.get("review"), "deferredCount")
     _validate_contract_refs(scan)
     artifacts = _require_list(scan, "artifacts", "manifest.scan")
     if not artifacts:
@@ -2127,29 +2133,6 @@ def _resolve_schema_reference(
     return target
 
 
-@cache
-def _schema_pattern(pattern: str) -> re.Pattern[str]:
-    # Match ECMAScript line terminators and end anchors outside escapes and character classes.
-    tokens = r"\\.|\[(?:\\.|[^\]\\])*\]|[.$]"
-    replacements = {".": r"[^\r\n\u2028\u2029]", "$": r"\Z"}
-    return re.compile(re.sub(tokens, lambda match: replacements.get(match[0], match[0]), pattern))
-
-
-def _matches_sealed_path_exclusion(value: str, one_of: Any) -> bool:
-    # The empty alternative always matches, so a path must not match the second one.
-    if not isinstance(one_of, list) or len(one_of) != 2 or one_of[0] != {}:
-        return False
-    excluded = one_of[1]
-    return (
-        isinstance(excluded, dict)
-        and excluded.keys() == {"$comment", "type", "pattern"}
-        and excluded["$comment"] == "invalidSealedDeferredPath"
-        and excluded["type"] == "string"
-        and isinstance(excluded["pattern"], str)
-        and _schema_pattern(excluded["pattern"]).search(value) is not None
-    )
-
-
 def _validate_schema_node(
     value: Any,
     schema: dict[str, Any],
@@ -2197,9 +2180,9 @@ def _validate_schema_node(
             raise ContractError(f"{context}: string is too short")
         if "maxLength" in schema and len(value) > schema["maxLength"]:
             raise ContractError(f"{context}: string is too long")
-        if "pattern" in schema and not _schema_pattern(schema["pattern"]).search(value):
+        if "pattern" in schema and not schema_pattern(schema["pattern"]).search(value):
             raise ContractError(f"{context}: string does not match schema pattern")
-        if _matches_sealed_path_exclusion(value, schema.get("oneOf")):
+        if matches_sealed_path_exclusion(value, schema.get("oneOf")):
             raise ContractError(f"{context}: string matches excluded schema pattern")
         if schema.get("format") == "date-time":
             _validate_date_time(value, context)
@@ -2769,6 +2752,7 @@ def _read_scan_artifacts(
     findings, findings_bytes = _read_scan_local_json_bytes(
         scan_dir, scan["findingsRef"], scan["findingsRef"]
     )
+    normalize_finding_lines(findings)
     contents = {scan["findingsRef"]: findings_bytes}
     if "coverageRef" in scan:
         coverage, coverage_bytes = _read_scan_local_json_bytes(
@@ -3168,6 +3152,7 @@ def _prepare_scan_finalization(
     else:
         findings, coverage = copy.deepcopy(draft_documents[1:])
         contents = {scan["findingsRef"]: _json_bytes(findings)}
+        normalize_finding_lines(findings)
         if "coverageRef" in scan:
             contents[scan["coverageRef"]] = _json_bytes(coverage)
     if "coverageRef" not in scan:
