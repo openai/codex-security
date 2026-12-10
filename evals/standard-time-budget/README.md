@@ -28,6 +28,18 @@ the provider applied. To compare effort, vary only this field between runs
 and compare the same arm across runs. Randomize run order and include failed
 attempts when comparing usage and coverage.
 
+Use [pairEffortRuns](effort-pairs.mts) offline to match two report directories.
+Pass each as `{ experiment, runs }` using the parsed `experiment.json` and
+`runs.json` files. The saved settings and snapshots must match exactly except
+for effort. For each repeat, the helper pairs the two baseline runs without
+an allowance and separately pairs the two runs with the same advisory
+allowance. Both comparisons use existing reports. Planning a new trial with
+one common allowance for every run is a separate step.
+
+A failed attempt stays in its slot. A `null` slot means no result was saved.
+Recover missing records before drawing conclusions about cost or recall.
+Check cache conditions and actual runtime settings separately.
+
 Rebuild the bundle after a plugin change. For a harness-only check, run the [deterministic tests](#interpretation-and-checks) after the builds and omit the model command. To choose the model, reasoning effort, pair count, or allowance, pass a configuration file:
 
 ```sh
@@ -89,7 +101,10 @@ To compare spend per hour and per scan, call
 [`compareHourlySpend`](hourly-spend.mts) with matched hours from the scheduler’s
 start log. Include idle hours and assign each scan and its retry charges to the
 hour of its first start. Reconcile charges with billing records and use `null`
-for missing amounts.
+for missing amounts. Both hourly and delivery scoring accept a single entry
+such as `{ partialUsd: 4 }` when only $4 of an attempt’s cost is known. It adds
+$4 to the subtotal and counts as one attempt. Cost per hour, per start and per
+confirmed issue stay unknown until every charge is complete.
 
 ## Fixture and isolation
 
@@ -119,6 +134,53 @@ comparison stops before another arm starts. Gold labels and prior-arm results
 are not next to the model's working directory or included in prompts. This is layout separation, not a filesystem
 security boundary: production API-key authentication and root-read permissions
 remain unchanged. This eval does not test resumption or external publication.
+
+## Plan a separate reasoning effort trial
+
+The time comparison varies the allowance. To isolate effort, keep the allowance
+and model fixed across both runs of each pair. This optional planner draws the
+order independently for each pair and reserves entire repositories for a final
+test. It only produces a schedule. It does not launch scans or change defaults.
+
+After building the SDK, run this synthetic example from the repository root.
+
+```sh
+node --experimental-strip-types --input-type=module <<'JS'
+import { DEFAULT_CODEX_CONFIG, scanModelConfiguration } from "./sdk/typescript/dist/config.js";
+import { planEffortTrial } from "./evals/standard-time-budget/effort-plan.mts";
+
+const conditions = {
+  scope: "src", runtimeVersion: "fixture-v1", cache: "cold",
+  concurrency: 1, arrivalsPerHour: 2,
+};
+const schedule = planEffortTrial({
+  baseline: scanModelConfiguration(DEFAULT_CODEX_CONFIG),
+  candidateEffort: "high",
+  budgetMinutes: 30,
+  workloads: [
+    { ...conditions, pairId: "p1", repository: "alpha", revision: "a1" },
+    { ...conditions, pairId: "p2", repository: "beta", revision: "b1" },
+  ],
+  heldOutRepositories: ["beta"],
+});
+console.log(JSON.stringify(schedule, null, 2));
+JS
+```
+
+Use one stable ID per repository across all revisions and a unique pair ID per
+repeat. Pin the source, scope and runtime. Save the randomized schedule privately
+before the pilot. Reuse it for retries. Freeze the review deadline, recall and
+precision tolerances, and decision rule before opening final results.
+
+For each scheduled row, use its `model` and `reasoningEffort` as the SDK model
+and `model_reasoning_effort` overrides. Pass `maxTimeMinutes: row.budgetMinutes`
+to both SDK runs. Restore the same cache state for both arms. Verify effective
+settings, concurrency and arrival rate for every attempt.
+Retain failures, retries and deviations. A planned setting cannot establish what
+ran. Keep arm labels hidden during review. Compare delivery, total spend and
+elapsed time by repository, with high and critical cases reported separately.
+Stop on a new critical miss or an incorrect merge. This example supplies no
+evidence about recall.
 
 ## Focused investigator exercise
 
@@ -152,16 +214,106 @@ tenant’s private statement and distinguishes the session-selected sibling.
 For comparisons, keep the fixture, model, effort and packet fixed and record
 incomplete attempts separately.
 
+## Plan a follow-up comparison offline
+
+Use [planFollowUps](follow-up.mts) to compare targeted and random reviews
+under the same spending cap. This optional step only assigns work. It makes
+no model calls and leaves the time-budget experiment unchanged.
+
+Freeze one pool per matched revision before grading. Assign each review unit
+an opaque ID and record all four first-pass labels. IDs must be unique after
+trimming whitespace. Include units from scans
+rated low risk even if they produced no findings. Pick a unique seed per pair
+in advance and retain it with the inputs so the plan can be replayed.
+
+Run this synthetic example from the repository root with Node 22.18 or later.
+
+```sh
+node --experimental-strip-types --input-type=module <<'JS'
+import { planFollowUps } from "./evals/standard-time-budget/follow-up.mts";
+
+const plan = planFollowUps({
+  seed: "pair-1",
+  dispatchOrder: "randomized",
+  budget: 17,
+  costPerReview: 5,
+  audits: 1,
+  candidates: Array.from({ length: 8 }, (_, i) => ({
+    id: `unit-${i}`,
+    lowRisk: i >= 5,
+    deferred: i <= 1,
+    boundaryChanged: i === 0 || i === 2,
+    similarToMiss: i === 0 || i === 3,
+  })),
+});
+console.log(plan);
+JS
+```
+
+Each arm allocates 15 of 17 units, including the same randomly chosen
+low-risk audit. The targeted arm ranks the remaining candidates by the number
+of signals present (deferred work, changed trust boundary or similarity to a
+past miss), breaking ties randomly. The control samples without replacement
+from that same pool. The two arms can overlap. Use `first` to vary arm order
+and give each assignment an independent session with identical settings.
+
+Choose the dispatch order before grading. The example uses a seeded random
+ranking independent of selection. Both arms dispatch shared units in the
+same relative order, including audits. Match concurrency and deadlines.
+Different workloads can still affect when a shared review finishes.
+
+Use the default `"selection"` order to study prioritization too. It puts
+audits first and can deliver flagged reviews sooner even when both arms
+select every unit. The plan records the resolved `dispatchOrder`.
+
+Use one fixed price per pool in integer units. If prices differ, split the
+budget into fixed-price groups before sampling. Keep the plan private from
+graders. Record actual charges including retries and failed attempts, and
+compare distinct confirmed results visible by the same deadline. Equal caps
+alone cannot establish equal spend or higher recall.
+
+To check actual spend, call `compareFollowUpSpend(plan, attempts)` from
+[follow-up.mts](follow-up.mts) with the original plan and one row per
+attempt, including failures and retries. For example, an audit that costs
+five units in the targeted arm has the following row.
+
+```json
+{ "arm": "targeted", "id": "unit-7", "attemptId": "t1", "cost": 5 }
+```
+
+Match the exact planned unit ID when recording charges. Attempt IDs must
+be unique across both arms and free of surrounding whitespace. Record
+each incremental charge in the same integer units as the budget. Use `0`
+for a measured zero and `null` for a missing charge. A missing assignment
+or unknown price leaves `equalSpend` unknown while preserving each known
+subtotal. Check both arms for budget overruns even when totals match.
+A paid retry can hide a missing bill if you start from charges alone.
+When execution and billing records are separate, use
+`compareFollowUpCharges(plan, executions, charges)`. Include every attempt
+in `executions` with its `arm`, `id` and `attemptId`. Supply at most one
+`{ attemptId, cost }` per attempt in `charges`. The helper matches exact
+attempt IDs, rejects duplicate or unmatched bills and treats an absent bill
+as unknown. It cannot detect a retry absent from both logs.
+
 ## Results
 
 Open `evals/standard-time-budget/reports/run-*/summary.json` for the paired comparison. Each delta is treatment minus baseline for completed pairs. The summary lists excluded pairs separately.
 
 Use each arm’s `delivery` to compare all attempts. Each attempt adds the
 fixture’s positive cases to `expectedCount`, including attempts that fail.
-Only graded cases count toward `foundCount`. A failed attempt has no graded
-report and earns zero credit. An arm with no attempts has null recall.
+Only graded cases count toward `foundCount`. If cleanup fails after grading
+and the scan archive succeeds, the attempt stays failed but its saved report
+still contributes to delivery. An incomplete draft or failed archive earns
+zero credit. An arm with no attempts has null recall.
 `tokensPerFound` divides all attempts’ input and output tokens by credited
 cases. It stays null if usage is missing or no cases were found.
+
+`delivery.reportQuality` counts graded reports, including those saved before
+cleanup failed. The `needsAdjudication` count includes every report the grader
+flags for review, even when one finding matches several cases with valid evidence.
+It also totals safe-control findings, duplicates, unmatched findings
+and evidence errors across those reports. These counts can overlap. Unmatched
+findings still need review. With no graded reports, the field is null.
 
 The existing arm quality fields, including `meanRecall`, describe completed
 runs only. These scores measure local grading. The harness does not observe
@@ -222,6 +374,9 @@ same invoice query, so a citation to that query alone needs manual review.
 A different CWE, another equivalent source location, or missing roles in both
 the location and its evidence can leave a valid finding unmatched. Adjudicate
 these reports before counting discovery misses. Duplicates do not increase recall.
+`duplicateFindings` counts each additional finding that matches the same
+nonempty set of gold cases once. Partial overlaps still need adjudication.
+
 Safe-control overlaps, unmatched findings, and citation errors are separate
 signals. Review all three before labeling false positives. A finding can support
 one case and lack evidence for another. Free-text location roles can flag
@@ -239,6 +394,31 @@ directly. If coverage becomes `partial` or `unavailable`, `usage.coverage` and
 `usage.missingThreadCount` describe the gap. `usage.knownUsage` holds the measured
 subtotal or `null`. The summary leaves affected totals unknown. Cached input is
 a subset of input tokens, and no dollar cost is inferred.
+
+## Check observed settings against a trial plan
+
+For a trial that expects the same CLI version, model and effort across workers,
+use [checkRuntime](runtime-check.mts) offline. Pass a row from the planner’s
+`pilot` or `final` list and the corresponding run records in attempt order,
+including failures and retries. The checker reads the planned CLI version,
+model and effort from the row and the observed settings from each record’s
+`sessions`. Try this minimal example from this directory with Node 22:
+
+```sh
+node --experimental-strip-types --input-type=module <<'JS'
+import { checkRuntime } from "./runtime-check.mts";
+const plan = { runtimeVersion: "1", model: "example", reasoningEffort: "high" };
+const turns = [{ model: "example", reasoningEffort: "medium" }];
+const sessions = [{ delegated: false, cliVersion: "1", turns }];
+console.log(JSON.stringify(checkRuntime(plan, [{ sessions }, {}])));
+JS
+```
+
+The first attempt reports an effort difference. The second lacks a main
+session. Review differences and missing evidence separately before comparing
+arms. Keep every attempt in cost and recall totals. An empty diagnostic only
+covers observed sessions. It cannot rule out missing workers, verify provider
+behavior or establish that the workload and cache conditions matched.
 
 ## Interpretation and checks
 
@@ -340,6 +520,12 @@ includes all attempts, even when the scan failed. Average within each
 repository and revision first, then give those averages equal weight.
 `changeFraction` is the difference between the two means divided by the
 baseline mean. For example, −0.2 means the candidate cost 20% less.
+
+Compare `baselinePerConfirmedUsd` and `candidatePerConfirmedUsd` with the
+pooled cost per confirmation. For each arm, divide the sum of mean costs
+across revisions by the sum of mean confirmed issue counts by the deadline.
+A revision with no confirmations still contributes its costs. The result is
+null if any cost is unknown or the arm has no timely confirmations.
 
 Each entry in `omissions` shows the number of pairs removed and the change
 after leaving out that revision. Check for a reversal in sign. An unknown
