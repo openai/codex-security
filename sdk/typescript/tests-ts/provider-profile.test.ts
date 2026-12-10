@@ -21,7 +21,12 @@ import {
   providerPreflightCommand,
   restoreProviderProfile,
 } from "../src/provider-profile.js";
-import { mergeCodexOverrides, structuredCodexConfig } from "../src/config.js";
+import {
+  mergeCodexOverrides,
+  splitCodexConfig,
+  structuredCodexConfig,
+  type JsonObject,
+} from "../src/config.js";
 import {
   type CodexCommand,
   codexSecurityCredentialHome,
@@ -216,6 +221,7 @@ test("provider header overrides merge into the private profile before launch", a
       name: "Synthetic",
       wire_api: "responses",
       http_headers: { "X-Root": "keep", "X-Selected": "root" },
+      "http_headers.X-Inner": "inner",
     },
     profile: "review",
     profiles: {
@@ -228,7 +234,11 @@ test("provider header overrides merge into the private profile before launch", a
       gateway: {
         name: "Synthetic",
         wire_api: "responses",
-        http_headers: { "X-Root": "keep", "X-Selected": "review" },
+        http_headers: {
+          "X-Root": "keep",
+          "X-Selected": "review",
+          "X-Inner": "inner",
+        },
       },
     },
   });
@@ -240,6 +250,27 @@ test("provider header overrides merge into the private profile before launch", a
     settings,
   );
   expect(command.args?.join(" ")).not.toContain("http_headers");
+});
+
+test("equivalent SDK header spellings use the same private provider table", () => {
+  const headers = { "X-Synthetic": "marker" };
+  const gateway = { http_headers: headers };
+  const dotted = { "http_headers.X-Synthetic": "marker" };
+  const spellings: JsonObject[] = [
+    { model_providers: { gateway } },
+    { "model_providers ": { gateway } },
+    { model_providers: { gateway: dotted } },
+    { "model_providers.gateway": gateway },
+    { "model_providers.gateway": dotted },
+    { "model_providers.gateway.http_headers": headers },
+    { "model_providers.gateway.http_headers.X-Synthetic": "marker" },
+  ];
+  for (const settings of spellings) {
+    expect(splitCodexConfig(settings)).toEqual({
+      structured: {},
+      resolved: { model_providers: { gateway } },
+    });
+  }
 });
 
 test("native startup selects a dotted profile with only its public provider metadata in argv", async () => {

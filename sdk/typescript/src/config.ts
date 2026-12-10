@@ -384,36 +384,43 @@ function normalizeCyberSettings(layer: JsonObject): void {
     layer["features"] = features;
     delete layer[key];
   }
-  // Resolve private provider settings in the same layer as their nested
-  // equivalents, before separating the profile from SDK flags.
+  // Literal SDK overrides and nested provider tables must share the same
+  // private profile, including when replaying a selected profile.
   for (const [key, value] of Object.entries(layer)) {
-    const [table, id, field, ...rest] = key
+    const [table, id, ...fields] = key
       .replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "")
       .split(".");
-    if (table !== "model_providers" || !id) continue;
-    let provider: JsonObject;
-    if (field === "http_headers") {
-      provider = {
-        http_headers: rest.length ? { [rest.join(".")]: value } : value,
-      };
-    } else if (
-      id === "openai" &&
-      field === "model_catalog_url" &&
-      !rest.length
-    ) {
-      provider = { model_catalog_url: value };
-    } else if (
-      field === undefined &&
-      isObject(value) &&
-      ("http_headers" in value ||
-        (id === "openai" && "model_catalog_url" in value))
-    ) {
-      provider = value;
-    } else continue;
+    if (table !== "model_providers" || key === table) continue;
+    if (id === undefined) {
+      deepMerge(layer, { model_providers: value });
+      delete layer[key];
+      continue;
+    }
+    const provider = fields.length ? { [fields.join(".")]: value } : value;
+    if (!isObject(provider)) continue;
+    const hasCatalog = id === "openai" && "model_catalog_url" in provider;
+    const hasHeaders = Object.keys(provider).some(
+      (field) => field === "http_headers" || field.startsWith("http_headers."),
+    );
+    if (!hasHeaders && !hasCatalog) continue;
     const setting = { model_providers: { [id]: provider } };
     validateOverrideKeys(setting);
     deepMerge(layer, setting);
     delete layer[key];
+  }
+  const providers = layer["model_providers"];
+  if (!isObject(providers)) return;
+  for (const provider of Object.values(providers)) {
+    if (!isObject(provider)) continue;
+    for (const [name, header] of Object.entries(provider)) {
+      if (!name.startsWith("http_headers.")) continue;
+      const setting = {
+        http_headers: { [name.slice("http_headers.".length)]: header },
+      };
+      validateOverrideKeys(setting);
+      deepMerge(provider, setting);
+      delete provider[name];
+    }
   }
 }
 
