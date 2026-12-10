@@ -385,7 +385,8 @@ function normalizeCyberSettings(layer: JsonObject): void {
     delete layer[key];
   }
   // Literal SDK overrides and nested provider tables must share the same
-  // private profile, including when replaying a selected profile.
+  // private profile. Merge provider tables last to preserve catalog precedence.
+  const providerTables: JsonObject = {};
   for (const [key, value] of Object.entries(layer)) {
     const [table, id, ...fields] = key
       .replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "")
@@ -405,9 +406,10 @@ function normalizeCyberSettings(layer: JsonObject): void {
     if (!hasHeaders && !hasCatalog) continue;
     const setting = { model_providers: { [id]: provider } };
     validateOverrideKeys(setting);
-    deepMerge(layer, setting);
+    deepMerge(fields.length ? layer : providerTables, setting);
     delete layer[key];
   }
+  deepMerge(layer, providerTables);
   const providers = layer["model_providers"];
   if (!isObject(providers)) return;
   for (const provider of Object.values(providers)) {

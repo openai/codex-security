@@ -22,6 +22,7 @@ import {
   restoreProviderProfile,
 } from "../src/provider-profile.js";
 import {
+  loadCodexConfig,
   mergeCodexOverrides,
   splitCodexConfig,
   structuredCodexConfig,
@@ -210,6 +211,21 @@ test("saved provider reads preserve JSON parse and permission failures", async (
     } finally {
       await chmod(jsonPath, 0o600);
     }
+  }
+});
+
+test("literal catalog tables take precedence over dotted values in either order", async () => {
+  const openai = { model_catalog_url: "https://example.test/table" };
+  const table = { "model_providers.openai": openai };
+  const leaf = {
+    "model_providers.openai.model_catalog_url": "https://example.test/leaf",
+  };
+  for (const codexOverrides of [
+    { ...table, ...leaf },
+    { ...leaf, ...table },
+  ]) {
+    const { overrides } = await loadCodexConfig({ codexOverrides });
+    expect(overrides).toEqual({ model_providers: { openai } });
   }
 });
 

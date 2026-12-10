@@ -968,12 +968,9 @@ async function xaiDiscoveryProbe(
     expect(fetch).toHaveBeenCalledTimes(1);
     const [url, options] = fetch.mock.calls[0]!;
     expect(url.href).toBe("https://api.x.ai/v1/responses?version=preview");
-    expect(new Headers(options.headers).get("authorization")).toBe(
-      "Bearer synthetic-xai-key",
-    );
-    expect(new Headers(options.headers).get("x-synthetic")).toBe(
-      "synthetic-worker-header",
-    );
+    const headers = new Headers(options.headers);
+    expect(headers.get("authorization")).toBe("Bearer synthetic-xai-key");
+    expect(headers.get("x-synthetic")).toBe(workerHeader);
     const { tools } = JSON.parse(options.body);
     const hasTool = (name: string) =>
       tools.some(
@@ -985,6 +982,8 @@ async function xaiDiscoveryProbe(
     fetch.mockClear();
   };
 }
+
+const workerHeader = "synthetic-worker-header";
 
 test.each([
   ["root", "openai", "rerun", "api-key"],
@@ -1030,12 +1029,12 @@ test.each([
               ...(selection === "root"
                 ? {
                     "model_providers.xai.http_headers": {
-                      "X-Synthetic": "synthetic-worker-header",
+                      "X-Synthetic": workerHeader,
                     },
                   }
                 : {
                     "model_providers.xai.http_headers.X-Synthetic":
-                      "synthetic-worker-header",
+                      workerHeader,
                   }),
               "features.incremental_tools": true,
               features: { incremental_tools: true },
@@ -1115,20 +1114,17 @@ test.each([
               );
             }
             if (probe) {
+              const flags = [
+                worker.config,
+                options.config,
+                options.configOverrides,
+              ];
+              expect(JSON.stringify(flags)).not.toContain(workerHeader);
               expect(profile).toMatchObject({
                 model_providers: {
-                  xai: {
-                    http_headers: { "X-Synthetic": "synthetic-worker-header" },
-                  },
+                  xai: { http_headers: { "X-Synthetic": workerHeader } },
                 },
               });
-              expect(
-                JSON.stringify([
-                  worker.config,
-                  options.config,
-                  options.configOverrides,
-                ]),
-              ).not.toContain("synthetic-worker-header");
               expect(options.configOverrides).toContain(
                 "features.incremental_tools=false",
               );
