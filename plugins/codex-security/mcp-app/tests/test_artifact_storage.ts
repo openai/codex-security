@@ -230,7 +230,13 @@ test(
       Buffer.from(root + "/scans-"),
       Buffer.from([0xff]),
     ]);
-    await mkdir(directory);
+    try {
+      await mkdir(directory);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EILSEQ")
+        return t.skip("Filesystem rejects non-UTF-8 directory names");
+      throw error;
+    }
     const alias = path.join(root, "alias");
     await symlink(directory, alias);
     const tools = await connect({ CODEX_SECURITY_SCAN_ROOT: alias });
