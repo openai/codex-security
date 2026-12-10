@@ -3418,7 +3418,8 @@ function readSessionEvent(
         : responses;
     if (
       session.usage === null ||
-      recorded.total_tokens >= session.usage.total_tokens
+      (recorded.total_tokens >= session.usage.total_tokens &&
+        !losesCacheWriteDetail(session.usage, recorded))
     ) {
       observeUsageEvent(session, event["timestamp"], recorded);
       session.usage = recorded;
@@ -3592,15 +3593,16 @@ function readSessionEvent(
     session.inheritedUsage === null || usage === null
       ? usage
       : subtractTokenUsage(usage, session.inheritedUsage);
-  // Older runtimes only emit token_count. In newer rollouts these snapshots can
-  // lag compaction receipts, so do not replace a more complete native total.
+  // A legacy snapshot can add missing cache writes to matching native usage.
+  // Otherwise prefer the native counters on ties, as snapshots can lag compaction.
   const measured =
     ownUsage !== null &&
     (session.usage === null ||
       ownUsage.total_tokens > session.usage.total_tokens ||
-      (session.responseUsage === null &&
-        ownUsage.total_tokens === session.usage.total_tokens &&
-        !losesCacheWriteDetail(session.usage, ownUsage)));
+      (ownUsage.total_tokens === session.usage.total_tokens &&
+        (session.responseUsage === null
+          ? !losesCacheWriteDetail(session.usage, ownUsage)
+          : losesCacheWriteDetail(ownUsage, session.usage))));
   observeUsageEvent(
     session,
     event["timestamp"],
