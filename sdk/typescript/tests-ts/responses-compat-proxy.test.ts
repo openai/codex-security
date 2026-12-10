@@ -332,6 +332,25 @@ test("only complete and consistent tool batches may dispatch", async () => {
   ]) {
     await expect(read(done(flat[1]), ...tail)).rejects.toThrow();
   }
+
+  // Parallel calls can finish in reverse order after a non-tool item.
+  const other = { type: "message" };
+  const indexed = (output: unknown[]) =>
+    read(
+      { ...done(flat[1]), output_index: 2 },
+      { ...done(flat[0]), output_index: 1 },
+      complete(output),
+    );
+  expect(await indexed([other, ...flat])).toEqual([
+    null,
+    null,
+    { ...done(edit), output_index: 2 },
+    { ...done(call), output_index: 1 },
+    complete([other, call, edit]),
+  ]);
+  await expect(indexed([other, flat[1], flat[0]])).rejects.toThrow(
+    /Conflicting/,
+  );
 });
 
 test("rejects invalid routes, redirects and conflicting completions before dispatch", async () => {

@@ -39,6 +39,11 @@ test("a severity edit between workbench calls cannot displace a finding from the
   const target = { repository };
   const changed = ids.pop()!;
   const result = await listRepositoryFindings(async (...args) => {
+    expect(args[0].slice(0, 2)).toEqual([
+      "list-global-findings",
+      "--all-pages",
+    ]);
+    expect(args[1]).toBeUndefined();
     const response = await read(...args);
     // Move the last finding ahead of the first page after the first read.
     db.run(
