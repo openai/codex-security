@@ -103,6 +103,12 @@ test.each(["deferred", "receiptRefs"])(
       field === "deferred" ? "accept" : "",
       custom.pluginRoot,
     );
+    if (field === "deferred") {
+      const { review } = await loadContract(scan.scanDir, {
+        pluginRoot: custom.pluginRoot,
+      });
+      expect(review).not.toHaveProperty("deferredCount");
+    }
   },
 );
 

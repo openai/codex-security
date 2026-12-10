@@ -159,6 +159,24 @@ export function scanModelProvider(config: Readonly<JsonObject>): unknown {
   return selectedSetting(config, "model_provider");
 }
 
+/** @internal Mantle and Runtime both authenticate with AWS and select Daybreak by model ID. */
+export function isBedrockProvider(
+  provider: unknown,
+): provider is "amazon-bedrock" | "amazon-bedrock-runtime" {
+  return provider === "amazon-bedrock" || provider === "amazon-bedrock-runtime";
+}
+
+/** @internal */
+export function validateScanCyberAccessProgram(
+  provider: unknown,
+  program: CyberAccessProgram | undefined,
+) {
+  if (program !== undefined && isBedrockProvider(provider))
+    throw new ConfigurationError(
+      "Amazon Bedrock selects Cyber access through the provisioned model ID. Remove --cyber-access-program and choose the appropriate Bedrock model.",
+    );
+}
+
 function bedrockPricingRegion(
   provider: JsonValue | undefined,
   environment: Readonly<Record<string, string | undefined>>,
@@ -195,7 +213,7 @@ export function scanPricingContext(
     : config;
   const providers = resolved["model_providers"];
   const provider = isObject(providers) ? providers[selected] : undefined;
-  if (selected === "amazon-bedrock" || selected === "amazon-bedrock-runtime") {
+  if (isBedrockProvider(selected)) {
     return {
       provider: "amazon-bedrock",
       region: bedrockPricingRegion(provider, environment),
@@ -246,7 +264,8 @@ export function scanProviderAuth(
   let providerEnvKey: string | undefined;
   if (
     typeof modelProvider === "string" &&
-    !["openai", "ollama", "lmstudio", "amazon-bedrock"].includes(modelProvider)
+    !isBedrockProvider(modelProvider) &&
+    !["openai", "ollama", "lmstudio"].includes(modelProvider)
   ) {
     const key = provider?.["env_key"];
     if (typeof key === "string") providerEnvKey = key;
@@ -297,13 +316,15 @@ export function modelProviderConfigOverride(config: JsonObject): string[] {
     : [`model_providers=${inlineToml(config["model_providers"])}`];
 }
 
-/** @internal Resolve settings; literal-key tables use native file layers. */
+/** @internal Literal-key tables belong in native files, never SDK flags. */
+export function splitCodexConfig(config: JsonObject = {}) {
+  const resolved = resolveCodexProfile(config);
+  const { projects, permissions, model_providers, ...structured } = resolved;
+  return { resolved, structured };
+}
+
 export function structuredCodexConfig(config: JsonObject = {}): JsonObject {
-  const structured = resolveCodexProfile(config);
-  delete structured["projects"];
-  delete structured["permissions"];
-  delete structured["model_providers"];
-  return structured;
+  return splitCodexConfig(config).structured;
 }
 
 /** @internal Quote a TOML string without changing its contents. */
@@ -351,9 +372,47 @@ export function selectedScanProfile(
   return isObject(configuredProfile) ? configuredProfile : undefined;
 }
 
+// TOML emits literal scalar flags before nested tables. Fold these per layer
+// so inline profiles win and workers can forward a single features table.
+function normalizeCyberSettings(layer: JsonObject): void {
+  for (const name of DAYBREAK_FEATURES) {
+    const key = `features.${name}`;
+    const value = layer[key];
+    if (typeof value !== "boolean") continue;
+    const features = isObject(layer["features"]) ? layer["features"] : {};
+    features[name] ??= value;
+    layer["features"] = features;
+    delete layer[key];
+  }
+  // Keep literal OpenAI catalog overrides in the private provider table,
+  // including on replay. The SDK would otherwise emit their URLs as flags.
+  const leaf = layer["model_providers.openai.model_catalog_url"];
+  const table = layer["model_providers.openai"];
+  if (
+    typeof leaf === "string" ||
+    (isObject(table) && typeof table["model_catalog_url"] === "string")
+  ) {
+    const providers = isObject(layer["model_providers"])
+      ? layer["model_providers"]
+      : {};
+    const provider = providers["openai"];
+    providers["openai"] = {
+      ...(isObject(provider) ? provider : {}),
+      ...(typeof leaf === "string" && { model_catalog_url: leaf }),
+      ...(isObject(table) && table),
+    };
+    layer["model_providers"] = providers;
+    delete layer["model_providers.openai"];
+    delete layer["model_providers.openai.model_catalog_url"];
+  }
+}
+
 export function resolveCodexProfile(config: JsonObject): JsonObject {
   const normalized = parse(serializeCodexConfig(config)) as JsonObject;
-  const resolved = deepMerge(normalized, selectedScanProfile(normalized) ?? {});
+  const selected = selectedScanProfile(normalized) ?? {};
+  normalizeCyberSettings(normalized);
+  normalizeCyberSettings(selected);
+  const resolved = deepMerge(normalized, selected);
   delete resolved["profile"];
   delete resolved["profiles"];
   return resolved;
@@ -473,6 +532,15 @@ export async function mergedCodexConfig(
   profileHome?: string,
   purpose: "scan" | "login" = "scan",
 ): Promise<JsonObject> {
+  return (await loadCodexConfig(config, profileHome, purpose)).config;
+}
+
+/** @internal Keep the requested settings and SDK defaults from a single profile read. */
+export async function loadCodexConfig(
+  config: CodexSecurityConfig,
+  profileHome?: string,
+  purpose: "scan" | "login" = "scan",
+) {
   if (config.codexOverrides !== undefined && !isObject(config.codexOverrides)) {
     throw new ConfigurationError("codexOverrides must be an object.");
   }
@@ -490,11 +558,14 @@ export async function mergedCodexConfig(
     );
   const effectiveOverrides = deepMerge(nativeProfile, overrides);
   validateNativeMultiAgentV2Overrides(effectiveOverrides);
-  if (scanModelProvider(effectiveOverrides) === "amazon-bedrock") {
+  if (isBedrockProvider(scanModelProvider(effectiveOverrides))) {
     // Bedrock models can reject reasoning.summary before the scan starts.
     defaults["model_reasoning_summary"] = "none";
   }
-  return deepMerge(defaults, effectiveOverrides);
+  return {
+    config: deepMerge(defaults, effectiveOverrides),
+    overrides: effectiveOverrides,
+  };
 }
 
 /** @internal Preserve existing native Windows backend selections. */
@@ -636,6 +707,7 @@ function prepareOverrides(overrides: JsonObject): void {
       );
     }
     normalizeLegacyWindowsSandboxOverride(table);
+    normalizeCyberSettings(table);
   }
 }
 

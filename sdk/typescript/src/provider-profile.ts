@@ -5,6 +5,7 @@ import { pathToFileURL } from "node:url";
 import type { Codex, CodexOptions } from "@openai/codex-sdk";
 import { parse } from "smol-toml";
 import { configuredCodexHome } from "./auth.js";
+import { startXaiAdapter } from "./responses-compat-proxy.js";
 import { CodexSecurityError } from "./errors.js";
 import {
   resolveCodexProfile,
@@ -31,7 +32,43 @@ import {
 export interface ProviderProfile {
   name: string;
   path: string;
+  environment?: Record<string, string>;
+  configOverrides?: string[];
   cleanup(): Promise<void>;
+}
+
+/** With a separate OpenAI key, native Codex still reads policy with the saved workspace login. */
+export function workspacePolicyConfig<T extends Record<string, unknown>>(
+  config: T,
+  projectKey: string | null | undefined,
+  operation: "preflight" | "inference",
+) {
+  if (!projectKey || (config["model_provider"] ?? "openai") !== "openai")
+    return config;
+  const workspace = { ...config };
+  delete workspace["chatgpt_base_url"];
+  if (operation === "preflight") delete workspace["openai_base_url"];
+  return workspace;
+}
+
+/** Match the flags the selected launcher will pass to Codex. */
+export async function preflightConfigOverrides(
+  config: JsonObject,
+  nativeProfile = false,
+): Promise<string[]> {
+  if (nativeProfile)
+    return (await nativeProfileClient()).profileConfigOverrides(config);
+  return sdkConfigFlags(config);
+}
+
+// The stock SDK emits one flag per leaf, including literal dotted keys in order.
+function sdkConfigFlags(config: JsonObject, prefix = ""): string[] {
+  return Object.entries(config).flatMap(([key, value]) => {
+    const path = prefix ? `${prefix}.${key}` : key;
+    return isRecord(value) && Object.keys(value).length
+      ? sdkConfigFlags(value, path)
+      : [`${path}=${inlineToml(value)}`];
+  });
 }
 
 /** Keep provider metadata, analytics consent, and attribution on no-turn commands. */
@@ -96,6 +133,7 @@ export async function createProviderProfile(
   config: JsonObject,
   options: {
     replay?: boolean;
+    environment?: ProcessEnvironment;
   } = {},
 ): Promise<ProviderProfile> {
   const name = `codex_security_${randomUUID()}`;
@@ -107,15 +145,32 @@ export async function createProviderProfile(
     await requireSecureCredentialHome(home, { metadata });
   }
   const path = join(home, `${name}.config.${options.replay ? "json" : "toml"}`);
+  const cleanup = () => rm(path, { force: true });
   if (options.replay) {
     await writePrivateConfig(path, JSON.stringify(config));
-  } else {
-    const providers = resolveCodexProfile(config)["model_providers"];
-    await writeCodexConfig(path, {
-      model_providers: isRecord(providers) ? providers : {},
-    });
+    return { name, path, cleanup };
   }
-  return { name, path, cleanup: () => rm(path, { force: true }) };
+
+  const settings = resolveCodexProfile(config);
+  const definitions = settings["model_providers"];
+  const adapter = await startXaiAdapter(settings, options.environment);
+  try {
+    const config = {
+      model_providers: isRecord(definitions) ? definitions : {},
+    };
+    await writeCodexConfig(path, deepMerge(config, adapter?.config ?? {}));
+  } catch (error) {
+    await adapter?.close();
+    throw error;
+  }
+  return {
+    name,
+    path,
+    environment: adapter?.environment,
+    configOverrides:
+      adapter && sdkConfigFlags({ features: adapter.config.features }),
+    cleanup: adapter ? () => adapter.close().finally(cleanup) : cleanup,
+  };
 }
 
 /** Restore private replay settings from the credential home, never scan artifacts. */
@@ -227,7 +282,10 @@ export async function preflightReadOnlyProfileCodex(
       codexPath: executablePathForSpawn(command),
       cwd,
       configOverrides: [
-        ...client.profileConfigOverrides(options.config ?? {}),
+        // The metadata table below replaces any literal provider overrides.
+        ...client
+          .profileConfigOverrides(options.config ?? {})
+          .filter((flag: string) => !flag.startsWith("model_providers.")),
         ...configOverrides,
       ],
       providerConfigOverrides: modelProviderConfigOverride({

@@ -31,14 +31,16 @@ codex-security publish findings "$report_dir/armorcode-findings.json" \
 
 If any SAST row omits its repository URL, verify the report's repository in
 ArmorCode and add `--source-repository-url URL` to the command. The import
-checks declared repository URLs against the checkout's configured remotes.
-A conflicting repository in the report causes the import to fail.
+checks every nonblank repository URL against the checkout's configured remotes.
+If one finding supplies several repository fields, they must all identify the
+same repository. A conflict causes the import to fail.
 
 The import preserves the complete source record as evidence. It maps severity,
 description, mitigation, finding URLs, CVE identifiers, file path and line
 number, and the last-updated timestamp when present. The evidence URL uses the
-source scanner's `url` when present. ArmorCode's `findingUrl` remains in the
-retained source record. Findings whose `scanType` contains `SAST` also expose
+source scanner's `url` when present. For an empty or whitespace-only `url`,
+the import uses a valid ArmorCode `findingUrl` or keeps the finding without a link.
+Findings whose `scanType` contains `SAST` also expose
 their source status, scanner origin and verdict, rule IDs, CWE IDs, and
 mitigation as typed SAST details. A record's `sourceRepositoryUrl`,
 `repositoryUrl`, or repository URL is projected when present. Unknown severities

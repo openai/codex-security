@@ -101,6 +101,7 @@ equivalent(
     source: "- source",
     scanId: "1. scan",
     target: "> workspace",
+    baseRevision: "branch_[base]",
     revision: "``revision``",
     snapshotDigest: "| digest",
     status: "```status",
@@ -142,7 +143,7 @@ equivalent(
   markdownModel,
   {
     target:
-      "https://example.com/?tag=&lt;x&gt; //localhost:8080/?x=&amp; WwW.example.com/?y=&amp; 例子.com/?z=&amp; then &amp; and `literal &amp;`",
+      "https://example.com/a__b_café_été?tag=&lt;x&gt; //localhost:8080/?x=&amp; WwW.example.com/?y=&amp; 例子.com/?z=&amp; then &amp; and `literal &amp;`",
   },
 );
 for (const [paths, expected] of [

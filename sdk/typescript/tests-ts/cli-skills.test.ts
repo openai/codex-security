@@ -817,6 +817,21 @@ describe("CLI skill commands", () => {
     expect(stderr.text()).toBe("");
   });
 
+  test("validate keeps all findings after -- literal", async () => {
+    const onCodex = mock<OnCodex>().mockReturnValue(0);
+    const findings = ["--help", "--json"];
+    await expectCliExit(
+      0,
+      ["validate", "--", ...findings],
+      dependencies({
+        currentDirectory: await skillState.temporaryDirectory(),
+        onCodex,
+      }),
+    );
+    const prompt = onCodex.mock.lastCall?.[3] ?? "";
+    expect(JSON.parse(prompt.split("\n").at(-1)!)).toEqual(findings);
+  });
+
   const missingLocalInput =
     "explicit local finding file URLs resolve escapes and fail before model work when missing";
   test(missingLocalInput, async () => {
@@ -1158,7 +1173,7 @@ describe("CLI skill commands", () => {
     },
   );
 
-  test("preserves the selected Codex home from copied Windows environments", async () => {
+  test("preserves the selected Codex home and excludes the embedding key from copied environments", async () => {
     const configuredHome = "./synthetic home with spaces";
     const source = `
 process.stdout.write(JSON.stringify({
@@ -1168,6 +1183,7 @@ process.stdout.write(JSON.stringify({
     text: JSON.stringify({
       home: process.env.CODEX_HOME ?? null,
       homeKeys: Object.keys(process.env).filter((name) => name.toUpperCase() === "CODEX_HOME"),
+      hasEmbeddingKey: "CODEX_SECURITY_EMBEDDINGS_API_KEY" in process.env,
       other: process.env.SYNTHETIC_OTHER,
     }),
   },
@@ -1176,6 +1192,7 @@ process.stdout.write(JSON.stringify({
     for (const name of ["CODEX_HOME", "Codex_Home"]) {
       const environment = Object.freeze({
         [name]: configuredHome,
+        CODEX_SECURITY_EMBEDDINGS_API_KEY: "synthetic-embedding-key",
         SYNTHETIC_OTHER: "preserved",
       });
       const { status, stdout, stderr } = await runValidationChild(
@@ -1187,6 +1204,7 @@ process.stdout.write(JSON.stringify({
       expect(JSON.parse(stdout)).toEqual({
         home: selected ? resolve(configuredHome) : null,
         homeKeys: selected ? ["CODEX_HOME"] : [],
+        hasEmbeddingKey: false,
         other: "preserved",
       });
       expect(stderr).toBe("");

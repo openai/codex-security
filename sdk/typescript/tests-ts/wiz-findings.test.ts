@@ -496,9 +496,10 @@ test("normalized JSONL with leading blanks and CSV column names retains explicit
       source_finding_id: id,
       evidence: { title: "Normalized", severity: "high", source_data, details },
     });
-  const { findings } = await read(
-    "\r\n" + encode("first", null) + "\r\n" + encode("second", details),
-  );
+  const rows = ["", encode("first", null), "", encode("second", details)];
+  const jsonl = rows.join("\r\n");
+  await expect(read(jsonl + "\r\n{\r\n")).rejects.toThrow("JSONL line 5:");
+  const { findings } = await read(jsonl);
   expect(findings).toMatchObject([
     { source_finding_id: "first", evidence: { source_data } },
     { source_finding_id: "second", evidence: { source_data, details } },

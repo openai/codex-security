@@ -603,6 +603,13 @@
     ]
   },
   {
+    "version": 83,
+    "name": "distinguish handoff-only issue receipts",
+    "statements": [
+      "ALTER TABLE finding_issue_receipts ADD COLUMN handoff_only INTEGER NOT NULL DEFAULT 0;"
+    ]
+  },
+  {
     "version": 91,
     "name": "stabilize macOS repository generations",
     "statements": ["ALTER TABLE scans ADD COLUMN target_volume_uuid TEXT;"]
