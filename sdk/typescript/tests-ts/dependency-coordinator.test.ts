@@ -244,72 +244,105 @@ test("native permission table merging cannot silently widen linked evidence sess
   expect(dependencyCoordinatorPermissionsMatch(config, [])).toBe(false);
 });
 
-test.each([true, false])(
-  "coordinator recovery keeps deltas across stale cache writes (missing prefix: %s)",
-  (missingPrefix) => {
-    const deltas: ScanTokenUsage[] = [];
-    const recovery: DependencyCoordinatorRecovery = {
-      sent: true,
-      terminalError: false,
-      parents: new Map(),
-      pendingWrites: new Set(),
-      usage: new Map(),
-    };
-    function connect() {
-      const session = createDependencyCoordinatorSession(
-        { async item() {}, usage: (value) => deltas.push(value) },
-        () => {},
-        recovery,
-      );
-      session.register("root");
-      return session;
-    }
-    let session = connect();
-    function update(
-      inputTokens: number,
-      outputTokens: number,
-      cacheWriteInputTokens?: number,
-    ) {
-      session.receive({
-        method: "thread/tokenUsage/updated",
-        params: {
-          threadId: "root",
-          tokenUsage: {
-            total: { inputTokens, outputTokens, cacheWriteInputTokens },
+function replayUsage() {
+  const deltas: ScanTokenUsage[] = [];
+  const recovery: DependencyCoordinatorRecovery = {
+    sent: true,
+    terminalError: false,
+    parents: new Map(),
+    pendingWrites: new Set(),
+    usage: new Map(),
+  };
+  function connect() {
+    const session = createDependencyCoordinatorSession(
+      { async item() {}, usage: (value) => deltas.push(value) },
+      () => {},
+      recovery,
+    );
+    session.register("root");
+    return session;
+  }
+  let session = connect();
+  function update(
+    inputTokens: number,
+    outputTokens: number,
+    cacheWriteInputTokens?: number,
+    cachedInputTokens = 0,
+  ) {
+    session.receive({
+      method: "thread/tokenUsage/updated",
+      params: {
+        threadId: "root",
+        tokenUsage: {
+          total: {
+            inputTokens,
+            outputTokens,
+            cacheWriteInputTokens,
+            cachedInputTokens,
           },
         },
-      });
-    }
+      },
+    });
+  }
 
-    if (missingPrefix) {
-      update(10, 2, 5);
-      update(12, 3);
-      session.close();
-      session = connect();
-      update(12, 3);
-    }
-    // At most seven of the eight writes could precede this update.
-    update(15, 4, 8);
-    // Replaying the same totals after reconnecting must keep the measured writes.
+  function reconnect() {
     session.close();
     session = connect();
-    update(15, 4);
-    update(15, 4, 5);
-    update(16, 5, 8);
-    session.close();
+  }
+  return { deltas, update, reconnect, close: () => session.close() };
+}
 
+test.each([0, 8])(
+  "coordinator recovery preserves %i measured writes at unchanged totals",
+  (writes) => {
+    const { deltas, update, reconnect, close } = replayUsage();
+    update(15, 4, writes);
+    reconnect();
+    update(15, 4);
+    if (writes > 0) update(15, 4, 5);
+    update(16, 5, writes === 0 ? 1 : writes);
+    close();
+    expect(deltas.map((delta) => delta.total_tokens)).toEqual([19, 2]);
+    expect(deltas[1]?.cache_write_input_tokens).toBe(writes === 0 ? 1 : 0);
+    expect(deltas[1]?.cache_write_input_tokens_reported).not.toBe(false);
+  },
+);
+
+test.each([
+  { reads: 0, stale: false, writes: 1 },
+  { reads: 0, stale: true, writes: 0 },
+  { reads: 2, stale: false, writes: 3 },
+])(
+  "coordinator bounds missing writes across reconnects %o",
+  ({ reads, stale, writes }) => {
+    const { deltas, update, reconnect, close } = replayUsage();
+    update(10, 2, 5);
+    update(12, 3, undefined, reads);
+    reconnect();
+    update(12, 3, undefined, reads);
+    if (stale) {
+      update(12, 3, 4, reads);
+      update(13, 3, undefined, reads);
+    }
+    update(15, 4, 8, reads);
+    reconnect();
+    update(15, 4, undefined, reads);
+    update(15, 4, 5, reads);
+    update(16, 5, 8, reads);
+    close();
     expect(deltas.map((delta) => delta.total_tokens)).toEqual(
-      missingPrefix ? [12, 3, 4, 2] : [19, 2],
+      stale ? [12, 3, 1, 3, 2] : [12, 3, 4, 2],
     );
     expect(deltas.map((delta) => delta.cache_write_input_tokens)).toEqual(
-      missingPrefix ? [5, 0, 1, 0] : [8, 0],
+      stale ? [5, 0, 0, 0, 0] : [5, 0, writes, 0],
     );
     const total = deltas.reduce<ScanTokenUsage | null>(addTokenUsage, null);
     expect(dependencyTokenUsageSchema.parse(total)).toMatchObject({
       input_tokens: 16,
       output_tokens: 5,
-      cache_write_input_tokens: missingPrefix ? 6 : 8,
-      ...(missingPrefix ? { cache_write_input_tokens_reported: false } : {}),
+      cached_input_tokens: reads,
+      cache_write_input_tokens: 5 + writes,
+      cache_write_input_tokens_reported: false,
     });
   },
 );
