@@ -496,12 +496,13 @@ test("captured uses stay within the selected labels, query window and workload",
   await run(["init", cve, "--repo", repo]);
   const window = { start: "2026-01-01T00:00:00Z", end: "2026-01-02T00:00:00Z" };
   const labels = { service: "api" };
+  const staging = { ...labels, environment: "staging" };
   const query = { selectors: { labels }, window };
   const frames = [{ name: "decode" }, { name: "handler" }];
   const stacks = [
     { frames, labels: { service: "worker" }, observedAt: window.start },
     { frames, labels, observedAt: "2026-01-02T00:00:00.000001Z" },
-    { frames, labels, observedAt: window.end },
+    { frames, labels: staging, observedAt: window.end },
     { frames, observedAt: window.start },
   ];
   await run(["record-observations"], {
@@ -509,12 +510,14 @@ test("captured uses stay within the selected labels, query window and workload",
     captures: [{ query, stacks }],
   });
   const { observations } = await run(["next"]);
-  function submit(i: number, workload: string, verdict = "ruled_out") {
+  const api = { workload: staging.service, environment: staging.environment };
+  const worker = { ...api, workload: "worker" };
+  function submit(i: number, place = api, verdict = "ruled_out") {
     const { id, receiptId } = observations[i];
     const use = {
       ...handler,
       verdict,
-      place: { workload },
+      place,
       evidence: [{ path, startLine: 1, endLine: 2, supports: ["exclusion"] }],
       receiptSelections: selectFrames(receiptId),
     };
@@ -522,14 +525,17 @@ test("captured uses stay within the selected labels, query window and workload",
       items: [{ id: "call-" + i, observationId: id, use }],
     });
   }
-  await expect(submit(0, "worker")).rejects.toThrow(/label service/i);
-  await expect(submit(1, "api")).rejects.toThrow(/query window/i);
-  await expect(submit(2, "worker")).rejects.toThrow(/workload/i);
-  await expect(submit(3, "api")).rejects.toThrow(/label service/i);
-  await submit(0, "worker", "unknown");
-  await submit(1, "api", "unknown");
-  await submit(2, "api");
-  await submit(3, "api", "unknown");
+  await expect(submit(0, worker)).rejects.toThrow(/label service/i);
+  await expect(submit(1)).rejects.toThrow(/query window/i);
+  await expect(submit(2, worker)).rejects.toThrow(/workload/i);
+  await expect(
+    submit(2, { ...api, environment: "production" }),
+  ).rejects.toThrow(/environment/i);
+  await expect(submit(3)).rejects.toThrow(/label service/i);
+  await submit(0, worker, "unknown");
+  await submit(1, api, "unknown");
+  await submit(2);
+  await submit(3, api, "unknown");
   expect(
     (await run(["finalize"])).report.vulnerabilities[0].result.verdict,
   ).toBe("unknown");
