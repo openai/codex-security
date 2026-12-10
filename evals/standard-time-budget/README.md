@@ -89,7 +89,10 @@ To compare spend per hour and per scan, call
 [`compareHourlySpend`](hourly-spend.mts) with matched hours from the scheduler’s
 start log. Include idle hours and assign each scan and its retry charges to the
 hour of its first start. Reconcile charges with billing records and use `null`
-for missing amounts.
+for missing amounts. Both hourly and delivery scoring accept a single entry
+such as `{ partialUsd: 4 }` when only $4 of an attempt’s cost is known. It adds
+$4 to the subtotal and counts as one attempt. Cost per hour, per start and per
+confirmed issue stay unknown until every charge is complete.
 
 ## Fixture and isolation
 

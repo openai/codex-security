@@ -1,5 +1,7 @@
+import { summarizeCosts, type AttemptCost } from "./hourly-spend.mts";
+
 interface Arm {
-  costsUsd: (number | null)[];
+  costsUsd: AttemptCost[];
   completedMs: number | null;
   reviews: {
     issueId: string;
@@ -103,9 +105,6 @@ function summarizeArm(
   let completed = 0;
   let firstWaitMs = 0;
   let completionWaitMs = 0;
-  let knownCostUsd = 0;
-  let attempts = 0;
-  let missingCosts = 0;
   for (const score of scores) {
     const result = score[key];
     delivered += result.delivered.size;
@@ -122,13 +121,12 @@ function summarizeArm(
       completionMs += measurement(arm.completedMs);
       completed++;
     }
-    if (!arm.costsUsd.length) throw new Error("Missing attempt costs");
-    for (const cost of arm.costsUsd) {
-      attempts++;
-      if (cost === null) missingCosts++;
-      else knownCostUsd += measurement(cost);
-    }
   }
+  const {
+    attempts,
+    knownUsd: knownCostUsd,
+    missingCosts,
+  } = summarizeCosts(scores.map(({ pair }) => pair[key]));
   function recall(severity?: "critical" | "high") {
     let expected = 0;
     let found = 0;
