@@ -968,8 +968,8 @@ describe("direct Linear API publication", () => {
 
   test("does not emit terminal direct successes before duplicate identity reconciliation", async () => {
     const publication = preparedPublication(3);
-    const duplicateIdentifier = "SYNTH-DUPLICATE";
-    const duplicateUrl = "https://linear.app/example/issue/SYNTH-DUPLICATE";
+    const duplicateIdentifier = "SYNTH-107";
+    const duplicateUrl = "https://linear.app/example/issue/SYNTH-107";
     const updates: PublishScanProgress[] = [];
     const receipts: PublishScanResult[] = [];
     let persisted: string[] = [];
@@ -1348,6 +1348,24 @@ describe("connected Linear publication", () => {
   const conflict = "conflicting Linear issue";
   test.each<[string, Record<string, unknown>[], string[], string]>([
     [
+      "malformed handoff key",
+      [{ ...handoff, issueIdentifier: "no issue number" }],
+      [],
+      missing,
+    ],
+    [
+      "non-web handoff URL",
+      [{ ...handoff, url: "file:///example" }],
+      [],
+      missing,
+    ],
+    [
+      "malformed connector key",
+      [],
+      [issueEventWithResult(issue, { identifier: "not a key" })],
+      "did not return a created issue identifier",
+    ],
+    [
       "UUID without a human key",
       [{ ...keyless, id: entityId }],
       [issueEventWithResult(issue, { id: entityId.toUpperCase() })],
@@ -1556,7 +1574,7 @@ describe("connected Linear publication", () => {
           handoffFile = publicationData(input).handoffFile;
           await writeHandoff(input, [
             handoffRecord(publication, publication.issues[0]!, {
-              identifier: "SEC-RECOVERABLE",
+              identifier: "SEC-101",
             }),
             handoffRecord(publication, publication.issues[1]!, {
               error: "The model could not write the created issue.",
@@ -1574,7 +1592,7 @@ describe("connected Linear publication", () => {
 
     const records = await readJsonLines<Record<string, unknown>>(handoffFile!);
     expect(records.map(issueMapping)).toEqual([
-      ["finding-1", "SEC-RECOVERABLE"],
+      ["finding-1", "SEC-101"],
       ["finding-2", undefined],
       ["finding-2", "SEC-2"],
     ]);
@@ -1616,17 +1634,17 @@ describe("connected Linear publication", () => {
             ({ handoffFile, publicationFile } = publicationData(input));
             await writeHandoff(input, [
               handoffRecord(publication, publication.issues[0]!, {
-                identifier: "SEC-WRITTEN",
+                identifier: "SEC-102",
               }),
               {
                 ...handoffRecord(publication, publication.issues[2]!, {
-                  identifier: "SEC-UNVERIFIED",
+                  identifier: "SEC-103",
                 }),
                 scanId: "another-scan",
               },
             ]);
             const observed = issueEvent(publication.issues[1]!, {
-              identifier: "SEC-SALVAGED",
+              identifier: "SEC-104",
             });
             onEvent?.(JSON.parse(observed) as unknown);
             controller.abort("SIGINT");
@@ -1653,12 +1671,12 @@ describe("connected Linear publication", () => {
       /Linear publication was interrupted.*indeterminate.*publication handoff remains at .*; recover it before retrying to avoid creating duplicate issues\./u,
     );
 
-    expect(recorded).toEqual(["SEC-WRITTEN", "SEC-SALVAGED"]);
+    expect(recorded).toEqual(["SEC-102", "SEC-104"]);
     expect(receipt).toMatchObject({
       scanId: publication.scanId,
       created: [
-        { findingId: "finding-1", issueIdentifier: "SEC-WRITTEN" },
-        { findingId: "finding-2", issueIdentifier: "SEC-SALVAGED" },
+        { findingId: "finding-1", issueIdentifier: "SEC-102" },
+        { findingId: "finding-2", issueIdentifier: "SEC-104" },
       ],
       failed: [{ findingId: "finding-3" }],
       counts: { findings: 3, created: 2, failed: 1 },
@@ -1675,14 +1693,14 @@ describe("connected Linear publication", () => {
         counts: { created: 2, acknowledged: 2, failed: null },
       },
     ]);
-    expect(JSON.stringify(receipt)).not.toContain("SEC-UNVERIFIED");
+    expect(JSON.stringify(receipt)).not.toContain("SEC-103");
     expect(updates.some((event) => event.type === "completed")).toBe(false);
 
     const recovery = await readJsonLines<Record<string, unknown>>(handoffFile!);
     expect(recovery.map(issueMapping)).toEqual([
-      ["finding-1", "SEC-WRITTEN"],
-      ["finding-3", "SEC-UNVERIFIED"],
-      ["finding-2", "SEC-SALVAGED"],
+      ["finding-1", "SEC-102"],
+      ["finding-3", "SEC-103"],
+      ["finding-2", "SEC-104"],
     ]);
     expect(await readFile(publicationFile!, "utf8")).toContain("unsafe(input)");
     if (process.platform !== "win32") {
@@ -1707,14 +1725,14 @@ describe("connected Linear publication", () => {
             handoffFile = publicationData(input).handoffFile;
             await writeHandoff(input, [
               handoffRecord(publication, publication.issues[0]!, {
-                identifier: "SEC-WRITTEN",
+                identifier: "SEC-102",
               }),
             ]);
             controller.abort("SIGTERM");
             return {
               exitCode: 143,
               stdout: issueEvent(publication.issues[1]!, {
-                identifier: "SEC-SALVAGED",
+                identifier: "SEC-104",
               }),
               stderr: "",
             };
@@ -1732,8 +1750,8 @@ describe("connected Linear publication", () => {
     expect(writeReceipt).not.toHaveBeenCalled();
     const recovery = await readJsonLines<Record<string, unknown>>(handoffFile!);
     expect(recovery.map(issueMapping)).toEqual([
-      ["finding-1", "SEC-WRITTEN"],
-      ["finding-2", "SEC-SALVAGED"],
+      ["finding-1", "SEC-102"],
+      ["finding-2", "SEC-104"],
     ]);
   });
 
@@ -1773,8 +1791,8 @@ describe("connected Linear publication", () => {
   test("retains distinct duplicate Linear issue IDs for indeterminate recovery", async () => {
     const publication = preparedPublication(2);
     const issue = publication.issues[0]!;
-    const first = issueEvent(issue, { identifier: "SYNTH-DUPLICATE-A" });
-    const unverified = toolEvent(issue, { identifier: "SYNTH-DUPLICATE-B" });
+    const first = issueEvent(issue, { identifier: "SYNTH-105" });
+    const unverified = toolEvent(issue, { identifier: "SYNTH-106" });
     unverified.item.arguments.title = "Changed title";
     const output = [
       first,
@@ -1791,10 +1809,10 @@ describe("connected Linear publication", () => {
           handoffFile = publicationData(input).handoffFile;
           await writeHandoff(input, [
             handoffRecord(publication, issue, {
-              identifier: "SYNTH-DUPLICATE-A",
+              identifier: "SYNTH-105",
             }),
             handoffRecord(publication, issue, {
-              identifier: "SYNTH-DUPLICATE-B",
+              identifier: "SYNTH-106",
             }),
             handoffRecord(publication, publication.issues[1]!),
           ]);
@@ -1822,8 +1840,8 @@ describe("connected Linear publication", () => {
     });
     const records = await readJsonLines<Record<string, unknown>>(handoffFile!);
     expect(records.map((record) => record["issueIdentifier"])).toEqual([
-      "SYNTH-DUPLICATE-A",
-      "SYNTH-DUPLICATE-B",
+      "SYNTH-105",
+      "SYNTH-106",
       "SEC-2",
     ]);
     expect(
@@ -1951,7 +1969,7 @@ describe("connected Linear publication", () => {
             if (!hasEvents) {
               await writeHandoff(input, [
                 handoffRecord(publication, publication.issues[0]!, {
-                  identifier: "SEC-RECOVERABLE",
+                  identifier: "SEC-101",
                 }),
               ]);
             }
@@ -2011,7 +2029,7 @@ describe("connected Linear publication", () => {
           expect((rejected as Error).message).toContain(eventsFile);
         }
       } else {
-        expect(handoffContent).toContain("SEC-RECOVERABLE");
+        expect(handoffContent).toContain("SEC-101");
         expect(
           (await readdir(dirname(handoffFile))).filter((name) =>
             name.startsWith("events-"),
@@ -2047,7 +2065,7 @@ describe("connected Linear publication", () => {
         handoffFile = publicationData(input).handoffFile;
         await writeHandoff(input, [
           handoffRecord(publication, publication.issues[0]!, {
-            identifier: "SEC-RECOVERABLE",
+            identifier: "SEC-101",
           }),
         ]);
         throw new CodexSecurityError(
@@ -2069,7 +2087,7 @@ describe("connected Linear publication", () => {
       publishScanInternal(publication.scanDirectory, OPTIONS, injected),
     ).rejects.toThrow("The publisher failed after a possible mutation.");
 
-    expect(await readFile(handoffFile!, "utf8")).toContain("SEC-RECOVERABLE");
+    expect(await readFile(handoffFile!, "utf8")).toContain("SEC-101");
     expect(
       await readFile(join(dirname(handoffFile!), "publication.json"), "utf8"),
     ).toContain("unsafe(input)");

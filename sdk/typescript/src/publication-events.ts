@@ -151,7 +151,14 @@ export function resolveClaims(
     );
   }
   if (canonicalUrls.size > 1) return conflicting;
-  if (!identifier) return { state: "absent", claims: retained };
+  // Keep unresolved claims in the ledger so they still participate in
+  // cross-finding checks, but only a human issue key can confirm creation.
+  if (
+    !identifier ||
+    !isLinearIssueIdentifier(identifier) ||
+    urls.some((url) => !/^https?:\/\//iu.test(url) || !URL.canParse(url))
+  )
+    return { state: "absent", claims: retained };
   const url = urls.find((value) => /^https:\/\//iu.test(value)) ?? urls[0];
   return {
     state: "resolved",
