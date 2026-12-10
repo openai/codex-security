@@ -7,7 +7,7 @@ description: Optimize an application Dockerfile with multi-stage builds and non-
 
 Produce a reviewable Dockerfile change, reusable functional probes and measured results. Use this workflow in a disposable Linux Docker environment with Node.js 22+. It runs on the selected executor. It does not launch a hosted scan, change a deployment, or publish images.
 
-Only proceed when the user explicitly requests this experimental workflow. For a demo, run `codex-security optimize-container --experimental --demo` on a disposable Docker daemon. This synthetic fixture removes build-only data and tests order persistence across replacement. For real applications, work in a scratch checkout and get approval before building or running repository code. Leave existing deployments untouched.
+Only proceed when the user explicitly requests this experimental workflow. For a demo, run `codex-security optimize-container --experimental --demo` on a disposable Docker daemon. This synthetic fixture removes build-only data and checks that a non-root service can read orders created by the original service. One rejected candidate tries to rewrite an existing order. For real applications, work in a scratch checkout and get approval before building or running repository code. Leave existing deployments untouched.
 
 ## Establish the workload
 
@@ -24,7 +24,9 @@ Only proceed when the user explicitly requests this experimental workflow. For a
 
 ## Executable comparison
 
-Create a plan with immutable local Docker image IDs. Replace the placeholders with full sha256 IDs. Supply only synthetic, non-secret env and args shared by both deployments. Use up to 32 distinct state paths. They must include every declared VOLUME. Use an empty list for a stateless service.
+Use full sha256 IDs for immutable local Docker images. Supply only synthetic, non-secret env and args shared by both deployments.
+
+List up to 32 distinct paths in `state`. Include every `VOLUME` declared by `source` or any candidate `app`. The helper creates separate volumes for each service image and reuses them on replacement. Omit paths used only by `dev` or `probe`, which run without these mounts. Use `[]` for a stateless service with no declared volumes.
 
 ```json
 {
@@ -46,10 +48,12 @@ Run the following with the reviewed plan.
 codex-security optimize-container --experimental --plan plan.json > comparison.json
 ```
 
-The helper compares each phase against the corresponding original, samples PID 1 UIDs before and after the workload, verifies matching USER settings and the running dev shell’s UIDs, cleans up its containers and volumes, and selects the smallest fully passing pair. Shutdown must exit with code 0 or 143 (SIGTERM) and no OOM kill. A failed baseline or no passing candidate exits nonzero. Check savedBytes before claiming a size reduction. A valid non-root candidate can be larger.
+Each candidate accepts only app and dev. The helper tests fresh startup and same-image replacement. For stateful services, it also starts the original on new volumes and replaces it with the candidate on those volumes. These deployments have `upgrade: true` and identify the image used. Include read and write checks for every operation needed after an upgrade. Testing synthetic data does not establish compatibility with all existing deployments.
+
+The helper compares each phase against the corresponding original, samples PID 1 UIDs and primary GIDs before and after the workload, verifies matching USER settings and the same non-root IDs in the running dev shell, and cleans up its containers and volumes. If cleanup fails, the comparison stops with a nonzero exit and identifies the resource for manual cleanup. Among passing pairs, the smallest app wins. The smaller dev image breaks a tie. Equal sizes retain plan order. Shutdown must exit with code 0 or 143 (SIGTERM) and no OOM kill. A failed baseline or no passing candidate exits nonzero. Check savedBytes before claiming a size reduction. A valid non-root candidate can be larger.
 
 ## Deliver
 
-Compare PID 1 UID, effective and bounding capability masks, NoNewPrivs and seccomp before and after each workload. Report Docker privilege, capability overrides and read-only root settings separately. A missing field means unknown.
+Compare PID 1 UID, primary GID, effective and bounding capability masks, NoNewPrivs and seccomp before and after each workload. Report Docker privilege, capability overrides and read-only root settings separately. A missing field means unknown.
 
 Show the before/after recipe, inspected image sizes, user, outcomes per deployment, rejected attempts, coverage limits and reproduction commands. Report vulnerabilities as **not scanned**. There is no bundled scanner or advisory data. Only compare separately supplied, authorized scan results if bound to the exact image IDs with matching scanner version, database and scope. A higher count does not invalidate a migration. Non-root execution alone does not establish privilege escalation resistance. Keep read-only root filesystems and capability changes separate.

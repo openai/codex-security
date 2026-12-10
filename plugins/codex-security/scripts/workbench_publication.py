@@ -31,6 +31,7 @@ from snapshot_sqlite import readonly_sqlite_uri
 from validate_scan_contract import validate_contract
 from windows_scan_local_files import _extended_path
 from workbench_constants import PRIMARY_FINDING_LOCATION_SQL
+from workbench_scan_history import finalized_review
 
 
 def destination_key(destination: Any) -> str:
@@ -108,6 +109,7 @@ def issue_receipt(row: sqlite3.Row) -> dict[str, Any]:
         "occurrenceId": row["occurrence_id"],
         "issueIdentifier": row["external_id"],
         "operation": row["operation"],
+        **({"handoffOnly": True} if "handoff_only" in row.keys() and row["handoff_only"] else {}),
         **({"url": row["external_url"]} if row["external_url"] is not None else {}),
         **({"readback": json.loads(row["readback_json"])} if row["readback_json"] else {}),
     }
@@ -267,12 +269,13 @@ def finding_issues(db: Any, payload: Any) -> dict[str, Any]:
                         """
                         INSERT INTO finding_issue_receipts (
                             scan_id, finding_id, occurrence_id, destination_key,
-                            external_id, external_url, operation, readback_json, created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            external_id, external_url, operation, readback_json, handoff_only, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT (occurrence_id, destination_key, external_id, operation)
                         DO UPDATE SET
                             external_url = COALESCE(external_url, excluded.external_url),
                             readback_json = COALESCE(excluded.readback_json, readback_json),
+                            handoff_only = MIN(handoff_only, excluded.handoff_only),
                             updated_at = excluded.updated_at
                         """,
                         (
@@ -284,6 +287,7 @@ def finding_issues(db: Any, payload: Any) -> dict[str, Any]:
                             receipt.get("url"),
                             receipt["operation"],
                             json.dumps(receipt["readback"]) if "readback" in receipt else None,
+                            receipt.get("handoffOnly") is True,
                             timestamp,
                             timestamp,
                         ),
@@ -325,10 +329,19 @@ def export_findings(
     scan_dir = db.require_canonical_scan_directory(Path(scan["scan_dir"]))
     db.require_recorded_manifest_digest(scan, scan_dir)
     manifest_path = scan_dir / db.ARTIFACTS["manifest"]
-    db.verify_manifest_binding(scan, db.read_json_object(manifest_path))
+    manifest = db.read_json_object(manifest_path)
+    db.verify_manifest_binding(scan, manifest)
+    saved = {"scanId": scan["id"], "scanDir": str(scan_dir)}
+    # Older inline manifests recorded the deferred list only in the workbench.
+    saved_count = None
+    if artifact == "findings" and deferred_review_count(manifest["scan"], {}) is None:
+        deferred = (finalized_review(scan) or {}).get("deferred")
+        if isinstance(deferred, list):
+            saved_count = len(deferred)
+            saved["savedDeferredCount"] = saved_count
     if getattr(args, "validate_only", False):
         # SDK/CLI exports use their requested destination without modifying saved artifacts.
-        return {"scan": {"scanId": scan["id"], "scanDir": str(scan_dir)}}
+        return {"scan": saved}
     if artifact == "threat-model":
         path = scan_dir / "exports" / "threatmodel.md"
         try:
@@ -345,6 +358,7 @@ def export_findings(
         manifest, findings_document, coverage = finalize_scan(
             scan_dir,
             expected_coverage_mode=db.expected_coverage_mode(scan),
+            refresh_projections=False,
         )
     except ContractError as exc:
         raise SystemExit(str(exc)) from exc
@@ -355,7 +369,7 @@ def export_findings(
         path = db.artifact_path(scan_dir, db.ARTIFACTS["findings"], required=True)
     elif args.format == "sarif":
         try:
-            write_sarif_projection(scan_dir)
+            write_sarif_projection(scan_dir, saved_count=saved_count)
         except ContractError as exc:
             raise SystemExit(str(exc)) from exc
         path = db.artifact_path(scan_dir, "exports/results.sarif", required=True)
@@ -364,7 +378,7 @@ def export_findings(
     del findings_document
     if path is None:
         raise SystemExit(f"Could not export Codex Security findings as {args.format.upper()}.")
-    deferred_count = deferred_review_count(manifest["scan"], coverage)
+    deferred_count = deferred_review_count(manifest["scan"], coverage, saved_count)
     export = {"format": args.format, "path": str(path)}
     if deferred_count:
         export["deferredCount"] = deferred_count

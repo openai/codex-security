@@ -70,6 +70,7 @@
     "scripts/report_projection.py",
     "scripts/review_state.py",
     "scripts/reserved_artifact_paths.json",
+    "scripts/scan_schema_values.py",
     "scripts/servicenow_avit.py",
     "scripts/skill_instructions.mjs",
     "scripts/skill_runtime.mjs",

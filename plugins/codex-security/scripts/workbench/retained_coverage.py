@@ -20,6 +20,7 @@ from candidate_identity import (
 )
 from finalize_scan_contract import (
     ContractError,
+    FindingScope,
     _finding_strength,
     _read_json,
     _recover_unsealed_findings,
@@ -149,7 +150,7 @@ def merge_saved_results(
     canonical_model: dict[str, Any] | None = None,
     canonical_model_source: str | None = None,
     canonical_sources: dict[str, str] | None = None,
-    finding_scope: list[tuple[str, bool]] | None = None,
+    finding_scope: FindingScope | None = None,
     preserve_canonical_parent: bool = False,
     project_worker_coverage: bool = False,
     created_paths: set[str] | None = None,

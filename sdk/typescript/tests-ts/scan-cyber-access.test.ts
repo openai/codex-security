@@ -224,7 +224,10 @@ test.each([false, true])(
   },
 );
 
-function workspacePolicyEndpoints(workspaceDisablesDaybreak: boolean) {
+function workspacePolicyEndpoints(
+  workspaceDisablesDaybreak: boolean,
+  disabledFeature = "cli_daybreak",
+) {
   const account = "synthetic-workspace";
   const claims = Buffer.from(
     JSON.stringify({
@@ -253,7 +256,7 @@ function workspacePolicyEndpoints(workspaceDisablesDaybreak: boolean) {
   const policy = {
     id: "managed",
     name: "Disabled Daybreak",
-    contents: "[features]\ncli_daybreak=false\n",
+    contents: `[features]\n${disabledFeature}=false\n`,
   };
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -293,6 +296,18 @@ function workspacePolicyEndpoints(workspaceDisablesDaybreak: boolean) {
     bundle,
     projectBundle,
     login,
+    async saveLogin(environment: NodeJS.ProcessEnv) {
+      const managed =
+        await runtime.prepareCodexSecurityCredentialHome(environment);
+      const saved = JSON.stringify(login);
+      await writeFile(
+        join(managed, "config.toml"),
+        `chatgpt_base_url="${origin}/backend-api"\n`,
+        { mode: 0o600 },
+      );
+      await writeFile(join(managed, "auth.json"), saved, { mode: 0o600 });
+      return { managed, saved };
+    },
     checkAuthorization() {
       for (const { path, headers } of requests) {
         if (path === bundle) {
@@ -310,7 +325,43 @@ function workspacePolicyEndpoints(workspaceDisablesDaybreak: boolean) {
   };
 }
 
-test("catalog reads and component planning use the saved login for workspace policy", async () => {
+test.each(["cli_daybreak", "api_key_cyber_access_programs"])(
+  "component planning honors the dedicated workspace's disabled %s",
+  async (feature) => {
+    const endpoints = workspacePolicyEndpoints(true, feature);
+    const { projectRoutes, requests, programs, bundle } = endpoints;
+    using _server = endpoints.server;
+    const repository = await temporaryDirectory();
+    execFileSync("git", ["init", "-q", repository]);
+    await writeFile(join(repository, "source.ts"), "export {};\n");
+    const environment = keyEnvironment();
+    const { managed, saved } = await endpoints.saveLogin(environment);
+    const disabled = feature === "api_key_cyber_access_programs";
+    if (disabled) await unlink(homeFile("auth.json"));
+    const plan = planComponents(repository, {
+      auth: disabled ? "api-key" : "auto",
+      config: {
+        codexOverrides: {
+          ...projectRoutes,
+          model: "gpt-test",
+          model_catalog_json: catalog,
+        },
+      },
+      environment,
+    });
+    await expect(plan).rejects.toThrow(
+      disabled
+        ? "features.api_key_cyber_access_programs"
+        : "synthetic inference",
+    );
+    expect(requests.map(({ path }) => path)).toContain(bundle);
+    expect(programs).toEqual(disabled ? [] : ["standard"]);
+    expect(await Bun.file(join(managed, "auth.json")).text()).toBe(saved);
+    endpoints.checkAuthorization();
+  },
+);
+
+test("component planning keeps an ambient catalog login separate from the scan workspace", async () => {
   const endpoints = workspacePolicyEndpoints(true);
   const { projectRoutes, requests, programs, bundle, login } = endpoints;
   using server = endpoints.server;
@@ -331,6 +382,7 @@ test("catalog reads and component planning use the saved login for workspace pol
       ({ path }) => path.startsWith("/project") || path.includes("/plugins/"),
     ),
   ).toBe(false);
+  requests.length = 0;
   const repository = await temporaryDirectory();
   execFileSync("git", ["init", "-q", repository]);
   await writeFile(join(repository, "source.ts"), "export {};\n");
@@ -340,6 +392,7 @@ test("catalog reads and component planning use the saved login for workspace pol
       config: {
         codexOverrides: {
           model: "gpt-test",
+          model_catalog_json: catalog,
           ...projectRoutes,
           model_providers: {
             extra: { name: "Synthetic", wire_api: "responses" },
@@ -349,7 +402,8 @@ test("catalog reads and component planning use the saved login for workspace pol
       environment: keyEnvironment(),
     }),
   ).rejects.toThrow("synthetic inference");
-  expect(programs).toEqual(["standard"]);
+  expect(requests.map(({ path }) => path)).not.toContain(bundle);
+  expect(programs).toEqual(["daybreak_blue"]);
   endpoints.checkAuthorization();
   expect(await Bun.file(homeFile("auth.json")).text()).toBe(saved);
 });
@@ -363,7 +417,6 @@ test.each(["standard", "daybreak_blue"] as const)(
     using server = endpoints.server;
     const { origin } = server.url;
     const repository = await temporaryDirectory();
-    const saved = JSON.stringify(login);
     await writeFile(
       homeFile("config.toml"),
       `chatgpt_base_url="${origin}/ambient"\n`,
@@ -378,20 +431,14 @@ test.each(["standard", "daybreak_blue"] as const)(
       HTTPS_PROXY: endpoint,
       NO_PROXY: "127.0.0.1",
     };
-    const managed =
-      await runtime.prepareCodexSecurityCredentialHome(environment);
-    await writeFile(
-      join(managed, "config.toml"),
-      `chatgpt_base_url="${origin}/backend-api"\n`,
-      { mode: 0o600 },
-    );
-    await writeFile(join(managed, "auth.json"), saved, { mode: 0o600 });
+    const { managed, saved } = await endpoints.saveLogin(environment);
     const policyCache = join(managed, "cloud-config-bundle-cache.json");
     let beforeTurn = requests.length;
     await using client = new TestClient(
       {
         codexOverrides: {
           ...projectRoutes,
+          "chatgpt_base_url ": projectRoutes.chatgpt_base_url,
           model: "gpt-test",
           model_catalog_json: catalog,
         },
@@ -432,6 +479,9 @@ test("explicit opt-outs request Standard even for a Red-only model", async () =>
   for (const config of [
     { daybreak: false },
     { "features.cli_daybreak": false },
+    { "features.cli_daybreak ": false },
+    { features: { "cli_daybreak ": false } },
+    { " features": { cli_daybreak: false } },
     scanPreflightCodexConfig({ "features.cli_daybreak": false }),
   ] as JsonObject[]) {
     for (const credentials of [stored, {}])
@@ -539,7 +589,12 @@ test("bulk catalog reads stay bound to bundled Codex when a source alias changes
   expect(program).toBe("daybreak_blue");
 });
 
-test("automatically selected Blue reaches fresh and resumed direct workers", async () => {
+test.each(["daybreak_blue", "standard"] as const)(
+  "fresh and resumed workers use the workspace route and selected %s program",
+  checkDirectWorkers,
+);
+
+async function checkDirectWorkers(program: "daybreak_blue" | "standard") {
   const repository = await temporaryDirectory();
   const { root, ...dependencies } = await scanFixture();
   const prompt = join(repository, "prompt.md");
@@ -554,7 +609,13 @@ test("automatically selected Blue reaches fresh and resumed direct workers", asy
       codexOverrides: {
         model: "gpt-test",
         model_catalog_json: catalog,
-        "features.api_key_model_discovery": false,
+        "chatgpt_base_url ": endpoint,
+        ...(program === "standard"
+          ? {
+              "daybreak ": false,
+              " features": { api_key_model_discovery: false },
+            }
+          : { "features.api_key_model_discovery": false }),
         model_provider: null,
       },
     },
@@ -586,9 +647,10 @@ test("automatically selected Blue reaches fresh and resumed direct workers", asy
             encoding: "utf8",
           },
         );
-        const [, fresh, resumed] = parseJsonLines(output);
+        const [server, fresh, resumed] = parseJsonLines(output);
         const expected = {
-          program: "daybreak_blue",
+          workspaceUrl: new URL("/", server.baseUrl).href,
+          program,
           daybreakFeatures: { api_key_model_discovery: false },
         };
         expect(fresh.threadId).toBeString();
@@ -604,5 +666,5 @@ test("automatically selected Blue reaches fresh and resumed direct workers", asy
     },
   );
   const result = await client.run(repository, { mode: "deep" });
-  expect(result.requestedCyberAccessProgram).toBe("daybreak_blue");
-});
+  expect(result.requestedCyberAccessProgram).toBe(program);
+}
