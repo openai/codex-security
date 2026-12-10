@@ -199,29 +199,24 @@ test("a disposition can revise an approved use only for the reviewed caller", as
           return approvedReview(claims);
         }
         const { call } = await req.investigationTools!();
-        const id = "handler";
-        await call("record-assessments", {
-          assessments: [{ id, expectedRevision: 0, use: f.use }],
-        });
+        const record = (expectedRevision: number, change: object) =>
+          call("record-assessments", {
+            assessments: [{ id: "handler", expectedRevision, ...change }],
+          });
+        await record(0, { use: f.use });
         await call("query-claims", { ids: ["assessment:handler"], wait: true });
         const dismiss = (path: string) =>
-          call("record-assessments", {
-            assessments: [
-              {
-                id,
-                expectedRevision: 1,
-                disposition: {
-                  kind: "dismissed",
-                  scope: f.use.scope,
-                  locations: [{ path, line: 2 }],
-                  reason: "Only called in a test fixture.",
-                  evidence: [
-                    { path, startLine: 1, endLine: 2, supports: ["context"] },
-                  ],
-                  observations: [],
-                },
-              },
-            ],
+          record(1, {
+            disposition: {
+              kind: "dismissed",
+              scope: f.use.scope,
+              locations: [{ path, line: 2 }],
+              reason: "Only called in a test fixture.",
+              evidence: [
+                { path, startLine: 1, endLine: 2, supports: ["context"] },
+              ],
+              observations: [],
+            },
           });
         await expect(dismiss("secondary.js")).rejects.toThrow(
           "same scope and caller",
