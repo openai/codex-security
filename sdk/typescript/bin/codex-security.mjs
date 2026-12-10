@@ -10,12 +10,14 @@ async function launch() {
   if (entrypoint === undefined) {
     throw new Error("Cannot resolve CLI entrypoint.");
   }
+  const bin = dirname(realpathSync(entrypoint));
   // Keep local Docker execution out of scan routing, completions and MCP.
   if (process.argv[2] === "optimize-container" && !process.env.COMPLETE) {
-    const { run } = await import("./optimize-container/run.mjs");
+    const container = join(bin, "optimize-container", "run.mjs");
+    const { run } = await import(pathToFileURL(container).href);
     return run(process.argv.slice(3));
   }
-  const cli = join(dirname(realpathSync(entrypoint)), "..", "dist", "cli.js");
+  const cli = join(bin, "..", "dist", "cli.js");
   const { runCli } = await import(pathToFileURL(cli).href);
   return await runCli();
 }

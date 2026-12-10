@@ -407,14 +407,10 @@ await withInstalledConsumer(installArgs, async (consumer, npm) => {
       "});\n",
     ].join("\n"),
   );
+  const installedEntry = process.platform === "win32" ? launcher : shim;
   const failed = spawnSync(
     process.execPath,
-    [
-      "--import",
-      pathToFileURL(preload).href,
-      process.platform === "win32" ? launcher : shim,
-      "scan",
-    ],
+    ["--import", pathToFileURL(preload).href, installedEntry, "scan"],
     {
       cwd: consumer,
       env: launchEnvironment,
@@ -459,10 +455,10 @@ await withInstalledConsumer(installArgs, async (consumer, npm) => {
   for (const action of [["--demo"], ["--plan", "plan.json"]]) {
     const denied = spawnSync(
       process.execPath,
-      [launcher, "optimize-container", "--experimental", ...action],
+      [installedEntry, "optimize-container", "--experimental", ...action],
       {
         cwd: subdir,
-        env: { ...process.env, PATH: checkout },
+        env: { ...launchEnvironment, PATH: checkout },
         encoding: "utf8",
       },
     );
