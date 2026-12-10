@@ -5839,7 +5839,7 @@ export class CodexSecurity {
       );
       // Stable fixture identities are indexed by complete-scan without model matching.
       result.repositoryFindings = (await listRepositoryFindings(
-        (args, input) => workbench(workbenchOptions, args, input),
+        (args) => workbench(workbenchOptions, args),
         targetId,
       )) as RepositoryFinding[] | undefined;
       return result;
@@ -6101,7 +6101,7 @@ export class CodexSecurity {
 }
 
 export async function listRepositoryFindings(
-  workbench: (args: readonly string[], input?: string) => Promise<JsonObject>,
+  workbench: (args: readonly string[]) => Promise<JsonObject>,
   target: string | { repository: string },
   status: "open" | "all" = "open",
 ): Promise<JsonObject[] | undefined> {

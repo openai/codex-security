@@ -8,7 +8,7 @@ import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { ContinuumValidationProvider } from "../src/continuum-validation-provider.js";
 import { exportEnvironment, main, runRepositoryCommand } from "../src/cli.js";
 import type { Finding, FindingsDocument, ScanManifest } from "../src/models.js";
-import { resolvePluginPython } from "../src/runtime.js";
+import { resolvePluginPython, runWorkbench } from "../src/runtime.js";
 import { dependencies, completePatch } from "./cli-fixtures.js";
 import { copyRegisteredDraft } from "./support/workbench-fixtures.js";
 import { readJson, writeJson } from "./support/json.js";
@@ -458,6 +458,66 @@ async function patchAfterClose(requestBoth: boolean) {
   expect(globalCalls).toBe(1);
   expect(received).toEqual([second!.occurrenceId]);
 }
+
+test("patch finds a saved ID on the second page of an older external workbench", async () => {
+  const fixture = await savedEvidence();
+  const finding = fixture.canonical.findings[0]!;
+  const scripts = join(fixture.root, "scripts");
+  await mkdir(scripts);
+  await writeFile(
+    join(scripts, "workbench_db.py"),
+    `import json, sys
+assert sys.stdin.read() == ""
+args = sys.argv[1:]
+assert args[:3] == ["list-global-findings", "--status", "open"]
+if len(args) == 3:
+    print(json.dumps({"findings": [{"occurrenceId": "occ_unrelated"}], "nextOffset": 1}))
+else:
+    assert args[3:] == ["--offset", "1"]
+    with open(sys.argv[0] + ".json") as row:
+        print(json.dumps({"findings": [json.load(row)]}))
+`,
+  );
+  await writeJson(join(scripts, "workbench_db.py.json"), {
+    occurrenceId: finding.occurrenceId,
+    scanId: fixture.scanId,
+  });
+  const received: string[] = [];
+  let globalCalls = 0;
+  const current = dependencies({
+    environment: { CODEX_SECURITY_STATE_DIR: join(fixture.root, "state") },
+    onWorkbench: async (args, input) => {
+      if (args[0] !== "list-global-findings")
+        return fixture.workbench(args, input);
+      globalCalls++;
+      return runWorkbench(
+        {
+          python: await resolvePluginPython(),
+          pluginRoot: fixture.root,
+          environment: { PATH: process.env["PATH"] },
+        },
+        args,
+        input,
+      );
+    },
+    onRepositoryCommand: runRepositoryCommand,
+    onCodex: async (_args, output) => {
+      await writeFile(join(fixture.repository, "src", "extract.py"), "fixed");
+      received.push(
+        completePatch(output, { files: ["src/extract.py"] }).occurrenceId,
+      );
+      return 0;
+    },
+  });
+  delete current.readSavedFindings;
+  const cli = createCliTest(main);
+  expect(
+    await cli.runCli(["patch", finding.occurrenceId, "--json"], current),
+    cli.stderr.text(),
+  ).toBe(0);
+  expect(globalCalls).toBe(2);
+  expect(received).toEqual([finding.occurrenceId]);
+});
 
 test("global ID lookup keeps closed findings out of mixed selections", async () => {
   const { workbench, canonical } = await savedEvidence();

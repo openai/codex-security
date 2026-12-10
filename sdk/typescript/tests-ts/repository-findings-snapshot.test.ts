@@ -43,7 +43,7 @@ test("a severity edit between workbench calls cannot displace a finding from the
       "list-global-findings",
       "--all-pages",
     ]);
-    expect(args[1]).toBeUndefined();
+    expect(args).toHaveLength(1);
     const response = await read(...args);
     // Move the last finding ahead of the first page after the first read.
     db.run(
@@ -91,7 +91,7 @@ print(json.dumps({"findings": [{"id": offset}], "nextOffset": 1 if not offset el
 `,
   );
   const rows = await listRepositoryFindings(
-    (args, input) =>
+    (args) =>
       runWorkbench(
         {
           python: python()!,
@@ -99,7 +99,6 @@ print(json.dumps({"findings": [{"id": offset}], "nextOffset": 1 if not offset el
           environment: { PATH: process.env["PATH"] },
         },
         args,
-        input,
       ),
     "target",
   );
