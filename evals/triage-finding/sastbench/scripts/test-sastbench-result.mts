@@ -49,7 +49,7 @@ test("SastBench accepts plain JSON or complete line-delimited blocks after malfo
     assert.throws(() => verdict(output), /parseable triage-finding/);
 });
 
-test("opposite verdict blocks earn no decision in either order", () => {
+test("multiple verdict blocks earn no decision, even if identical", () => {
   const dismissal = answer({
     ...finding,
     verdict: "not_actionable",
@@ -65,6 +65,7 @@ test("opposite verdict blocks earn no decision in either order", () => {
   const multiline = JSON.stringify(JSON.parse(dismissal), null, 2);
   assert.equal(verdict(closed), "not_actionable");
   for (const output of [
+    fenced + "\n" + fenced,
     fenced + "\n" + closed,
     closed + "\n" + fenced,
     ...["The template starts with {.", 'The template starts with ".'].flatMap(
