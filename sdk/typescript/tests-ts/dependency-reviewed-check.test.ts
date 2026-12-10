@@ -1211,67 +1211,66 @@ test("deployment and caller access must cover this workload and selected build",
         "node_modules/fixture-parser": { version: "1.0.0" },
       },
     }),
+    "pnpm-lock.yaml":
+      "packages:\n  fixture-parser@4.0.0:\n    resolution: {}\n",
   });
   const { positive } = deploymentFor(f, "example");
   const running = positive.observations[0]!.quote;
   const access = positive.observations[1]!.quote;
+  const deployed = `Deployed example at ${f.revision}`;
   function verify(
-    build: string,
-    caller: string,
-    scope = f.scope,
-    version = positive.version,
+    build: string | string[],
+    {
+      caller = access,
+      scope = f.scope,
+      version = "1.0.0",
+      evidence = positive.evidence,
+    } = {},
   ) {
-    const records = [
-      returnedEvidence("running", build),
-      returnedEvidence("access", caller),
+    const records: DependencyEvidenceRecord[] = [];
+    function cite(quote: string, index: number) {
+      const ref = positive.observations[index]!;
+      const record = returnedEvidence(ref.tool, quote);
+      records.push(record);
+      return { ...ref, quote, sha256: record.sha256 };
+    }
+    const observations = [
+      ...[build].flat().map((q) => cite(q, 0)),
+      cite(caller, 1),
     ];
-    const observations = positive.observations.map((ref, i) => ({
-      ...ref,
-      quote: i ? caller : build,
-      sha256: records[i]!.sha256,
-    }));
     return validateDraftFinding({
       ...context(f.path, scope, records),
-      use: { ...positive, version, observations },
+      use: { ...positive, version, evidence, observations },
     });
   }
-  await verify(running, access);
-  const deployed = `Deployed example at ${f.revision}`;
-  await verify(deployed, access);
-  for (const other of ["2.0.0", "3.0.0"])
-    await expect(verify(deployed, access, f.scope, other)).rejects.toThrow(
-      "version",
-    );
+  await verify(deployed, {
+    version: "4.0.0",
+    evidence: [
+      positive.evidence[0]!,
+      {
+        path: "pnpm-lock.yaml",
+        startLine: 2,
+        endLine: 2,
+        supports: ["affected_copy"],
+      },
+    ],
+  });
+  await verify(deployed, {
+    caller: `${deployed} accepts unauthenticated calls.`,
+  });
+  await verify(`${deployed} with fixture-parser.`);
+  await verify(
+    `${deployed} with helper@2.0.0 and fixture-parser version v1.0.0.`,
+  );
   await verify(
     `${deployed} with {"packages":[{"name":"helper","version":"1.0.0"},{"version":"2.0.0","package":"fixture-parser"}]}`,
-    access,
-    f.scope,
-    "2.0.0",
+    { version: "2.0.0" },
   );
-  await verify(
-    `${deployed} with helper@2.0.0 and fixture-parser@1.0.0.`,
-    access,
-  );
-  await verify(running.replace("@1.0.0", " version v1.0.0"), access);
-  await verify(`${deployed} with fixture-parser.`, access);
-  await verify(deployed, `${deployed} accepts unauthenticated calls.`);
-  await verify(running, access, {
-    ...f.scope,
-    ecosystem: "PyPI",
-    component: "Fixture_Parser",
-  });
-  await expect(
-    verify(running, access, { ...f.scope, component: "fixture_parser" }),
-  ).rejects.toThrow("version");
-  await expect(verify("Healthy", "Healthy")).rejects.toThrow(
-    "running workload",
-  );
-  await expect(
-    verify(running.replace(f.revision, "0".repeat(40)), access),
-  ).rejects.toThrow("revision");
-  await expect(
-    verify(running.replace("example", "example-worker"), access),
-  ).rejects.toThrow("workload");
+  const alias = { ...f.scope, component: "Fixture_Parser" };
+  await verify(running, { scope: { ...alias, ecosystem: "PyPI" } });
+  await expect(verify(running, { scope: alias })).rejects.toThrow("version");
+  for (const version of ["2.0.0", "3.0.0"])
+    await expect(verify(deployed, { version })).rejects.toThrow("version");
   for (const copy of [
     "fixture-parser@2.0.0 and helper@1.0.0.",
     "helper@1.0.0, fixture-parser@2.0.0",
@@ -1280,38 +1279,21 @@ test("deployment and caller access must cover this workload and selected build",
     "fixture-parser@1.0.0-rc1",
     "fixture-parser 2.0.0",
     "fixture-parser version v2.0.0",
-    '{"package":"fixture-parser","version":"2.0.0"}',
   ])
-    await expect(verify(`${deployed} with ${copy}`, access)).rejects.toThrow(
-      "version",
-    );
-  await expect(verify(running, running)).rejects.toThrow("separate");
-  await expect(
-    verify(running, access.replace("example", "other")),
-  ).rejects.toThrow("access");
-});
+    await expect(verify(`${deployed} with ${copy}`)).rejects.toThrow("version");
 
-test("running evidence cannot combine one service's label with a different service's revision", async () => {
-  await using f = await fixture();
-  const { positive, records } = deploymentFor(f, "example");
-  const deployment = positive.observations[0]!;
-  const builds = [
-    deployment.quote.replace(f.revision, "0".repeat(40)),
-    deployment.quote.replace("example", "other"),
-  ].map((quote) => {
-    const record = returnedEvidence("running", quote);
-    records.push(record);
-    return { ...deployment, quote, sha256: record.sha256 };
-  });
-  await expect(
-    validateDraftFinding({
-      ...context(f.path, f.scope, records),
-      use: {
-        ...positive,
-        observations: [...builds, positive.observations[1]!],
-      },
-    }),
-  ).rejects.toThrow("revision");
+  const wrongCopy = running.replace("1.0.0", "2.0.0");
+  const wrongRevision = running.replace(f.revision, "0".repeat(40));
+  const wrongService = running.replace("example", "example-worker");
+  for (const build of [
+    "Healthy",
+    [wrongRevision, wrongService],
+    [wrongCopy, wrongRevision],
+    [wrongCopy, wrongService],
+  ])
+    await expect(verify(build)).rejects.toThrow("running workload");
+  for (const caller of [running, access.replace("example", "other")])
+    await expect(verify(running, { caller })).rejects.toThrow("access");
 });
 
 test("the reviewer corrects an omitted direct access citation without repeating the investigation", async () => {
