@@ -1323,7 +1323,9 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
   const libs = path.join(dir, "libraries");
   const version = explicit ? "9.9.1" : "9.9.0";
   const model = explicit ? 'scan-"future"\\模型' : undefined;
-  const reasoningEffort = explicit ? 'future-"effort"\\強度\u007f' : undefined;
+  const reasoningEffort = explicit
+    ? 'future-provider-specific-"effort"\\強度\u007f'
+    : undefined;
   const workerUsageDirectory = path.join(
     explicit ? dir : home,
     "worker-usage",
@@ -2581,7 +2583,7 @@ async function testWorkerTerminalEvents() {
       result: null,
       error: { message: server + " disconnected" },
     });
-  await withWorkerFixture(async (_fixture, prompt, output) => {
+  await withWorkerFixture(async (fixture, prompt, output) => {
     const events = [
       { type: "error", message: retry },
       { type: "error", message: quota },
@@ -2621,17 +2623,40 @@ async function testWorkerTerminalEvents() {
         message: ipcFrameError.replace("76008279", "76008280"),
       },
     ]);
-    for (const [message, permanent, resumeThreadId] of [
+    const response = "Synthetic provider response";
+    const outcome = (codexErrorInfo: string, message = response) => ({
+      error: { message, codexErrorInfo },
+    });
+    const cyber = outcome("cyberPolicy");
+    for (const [message, permanent, resumeThreadId, turn] of [
       [policy, true, undefined],
+      [policy + " ", true, undefined],
+      ["Error running remote compact task: " + refusal + "\r\n", true, "prior"],
+      ["Command failed: " + refusal + "\n", false, "prior"],
       ["Error running remote compact task: " + refusal, true, "prior"],
       ["Error running remote compact task: " + quota, true, "prior"],
       ["429 Too Many Requests: " + policy, false, "prior"],
+      [response, true, undefined, cyber],
+      [response, true, "prior", { ...outcome("bioPolicy"), id: "current" }],
+      [response, true, "prior", outcome("misalignmentPolicyViolation")],
+      [response, false, "prior", { ...cyber, id: "earlier" }],
+      [response, false, "prior", { ...cyber, startedAt: 1 }],
+      [response, false, "prior", outcome("cyberPolicy", "Other")],
+      [response, false, undefined, outcome("other")],
     ] as const) {
-      await writeFile(
-        prompt,
-        "STREAM_EVENTS\n" +
-          JSON.stringify([{ type: "turn.failed", error: { message } }]),
-      );
+      const stream = [];
+      if (turn) {
+        await writeFile(
+          fixture.preflightMarkerPath + ".turn",
+          JSON.stringify({ status: "failed", ...turn }),
+        );
+        stream.push({
+          type: "turn.started",
+          ...("id" in turn && { turn_id: "current" }),
+        });
+      }
+      stream.push({ type: "turn.failed", error: { message } });
+      await writeFile(prompt, "STREAM_EVENTS\n" + JSON.stringify(stream));
       onNonRetryableError.mock.resetCalls();
       await assert.rejects(
         runWorker(prompt, output, { onNonRetryableError, resumeThreadId }),

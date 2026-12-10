@@ -339,6 +339,19 @@ test("standalone storage rejects a collection inside the target through its name
     await client.close();
   }
 });
+test("standalone collections stay under the selected scan root", async (t) => {
+  const { root, repo, connect } = await artifactFixture(t, sourceServer);
+  const scans = path.join(root, "scans");
+  const other = path.join(root, "other");
+  await mkdir(scans);
+  await mkdir(other);
+  await symlink(other, path.join(scans, "repository"), linkType);
+  const tools = await connect({ CODEX_SECURITY_SCAN_ROOT: scans });
+  const artifact = { targetPath: repo, ...retained, path: file };
+  await tools.reject(save, { ...artifact, content }, /scan root/);
+  await tools.reject(read, artifact, /scan root/);
+  assert.deepEqual(await readdir(other), []);
+});
 test("temporary evidence survives a blocked persistent root and can be imported after repair", async (t) => {
   const { repo, root, connect } = await artifactFixture(t, sourceServer);
   const blocker = path.join(root, "blocked");

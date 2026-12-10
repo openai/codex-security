@@ -1214,7 +1214,7 @@ def test_issue_ownership_upgrade_indexes_existing_receipts():
         )
         receipt = tuple(db.execute("SELECT * FROM finding_issue_receipts").fetchone())
         apply_migrations(db)
-        assert tuple(db.execute("SELECT * FROM finding_issue_receipts").fetchone()) == receipt
+        assert tuple(db.execute("SELECT * FROM finding_issue_receipts").fetchone()) == (*receipt, 0)
         plan = db.execute(
             "EXPLAIN QUERY PLAN SELECT 1 FROM finding_issue_receipts WHERE destination_key = ? AND external_id = ? AND finding_id != ? LIMIT 1",
             ("destination", "ISSUE-129", "other"),
