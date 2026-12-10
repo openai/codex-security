@@ -219,8 +219,7 @@ await security.close();
 Use the official image and included Docker Compose configuration for
 noninteractive, resumable scans of repositories pinned to immutable Git
 revisions. See the [container quick start](sdk/typescript/README.md#containerized-bulk-scans)
-for authentication, private result storage, and optional Ubuntu AppArmor
-hardening.
+for authentication, private result storage, and Ubuntu AppArmor requirements.
 
 Pass `--knowledge-base PATH` to share security documents with every repository;
 repeat the option for multiple files or directories.
