@@ -16,6 +16,7 @@ import reservedArtifactPaths from "../../scripts/reserved_artifact_paths.json";
 import { requireArtifactRoot, type ArtifactContext } from "./artifact-io.js";
 import type { RunArtifactWorkbench } from "./artifact-context.js";
 import { openScanReadRoot } from "./scan-read-root.js";
+import { isWithin } from "./trusted-executable.js";
 import { trackingPortableRelativePath } from "./tracking-contract-compat.js";
 import { handoffClaimTokenSchema } from "./server/handoff-tools.js";
 import { usesLoadedWorkbench } from "./workbench/loaded-plugin.js";
@@ -127,6 +128,8 @@ async function storageContext(
     await fs.realpath(tmpdir()),
     `codex-security-artifacts-${identity}`,
   );
+  if (isWithin(context.repoRoot, root))
+    throw new Error("Artifact storage must be outside the target repository.");
   if (create)
     await fs
       .mkdir(root, { mode: 0o700 })
