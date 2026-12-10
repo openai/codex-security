@@ -17,6 +17,7 @@ import { mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { Writable } from "node:stream";
+import { pathToFileURL } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 import type { Finding, JsonObject, SeverityLevel } from "../src/index.js";
 import { main, runRepositoryCommand } from "../src/cli.js";
@@ -76,6 +77,7 @@ afterEach(directories.cleanup);
 
 const savedPatch = ["patch", "--scan", "scan-1", "--json"];
 const branch = "codex-security/patch-scan-1";
+const destinationKey = `branch.${branch}.codexSecurityPatchPushUrlDigest`;
 const resume = ["patch", "--resume-pr", branch, "--json"];
 const initialPatchFiles = {
   "src/finding-1.ts": "unsafe\n",
@@ -1130,6 +1132,150 @@ describe("scan and patch workflow", () => {
   });
 
   describe("saved-finding Git publication", () => {
+    test("keeps Git diagnostics in UTF-8 when reading raw push URLs", async () => {
+      const { currentDirectory } = await publicationFixtures();
+      await expect(
+        runRepositoryCommand(
+          "git",
+          ["remote", "get-url", "--push", "--all", "mîrror"],
+          currentDirectory,
+          { trim: false, encoding: "latin1" },
+        ),
+      ).rejects.toMatchObject({ stderr: expect.stringContaining("mîrror") });
+    });
+
+    test.skipIf(process.platform === "win32")(
+      "resuming from a subdirectory checks the worktree's local destination after a branch switch",
+      async () => {
+        const checkout = await publicationFixtures(initialPatchFiles);
+        const { git, remote, currentDirectory } = checkout;
+        const mirror = join(currentDirectory, "mirror");
+        const other = join(dirname(remote), "other.git");
+        git("init", "-q", "--bare", other);
+        await symlink(other, mirror, "dir");
+        git("add", "mirror");
+        git("commit", "-m", "Select alternate mirror");
+        git("branch", "alternate");
+        await rm(mirror);
+        await symlink(remote, mirror, "dir");
+        git("commit", "-am", "Select original mirror");
+        git("remote", "set-url", "origin", "./mirror");
+        let failDraft = true;
+        const review = mock(async (action: string) => {
+          if (action === "create") {
+            if (failDraft) throw new Error("Synthetic draft failure");
+            return "https://reviews.example.test/review/42";
+          }
+          return "";
+        });
+        const fixtures: Parameters<typeof dependencies>[0] = {
+          ...checkout,
+          onRepositoryCommand: (cmd, args, cwd, options) =>
+            cmd === "git"
+              ? runGitRepositoryCommand(cmd, args, cwd, options)
+              : review(args[1]!),
+        };
+        const first = await runWorkflow(
+          [...savedPatch, "--create-pr"],
+          fixtures,
+        );
+        expect(first.stderr).toContain("Synthetic draft failure");
+        expect(repositoryGit(remote)("rev-parse", branch)).toBe(
+          git("rev-parse", branch),
+        );
+        failDraft = false;
+        git("switch", "--quiet", "alternate");
+        const nested = {
+          ...fixtures,
+          currentDirectory: join(currentDirectory, "src"),
+        };
+        const retried = await runWorkflow(resume, nested);
+        expect(retried.exitCode).toBe(2);
+        expect(retried.stderr).toContain("push URL has changed");
+        expect(review).toHaveBeenCalledTimes(2);
+        expect(repositoryGit(other)("for-each-ref")).toBe("");
+        git("switch", "--quiet", branch);
+        const restored = await runWorkflow(resume, nested);
+        expect(restored.exitCode, restored.stderr).toBe(0);
+      },
+    );
+
+    test("rechecks a file URL's directory link after provider lookup", async () => {
+      const checkout = await publicationFixtures(initialPatchFiles);
+      const { git, remote } = checkout;
+      const mirror = join(dirname(remote), "local mirror");
+      const other = join(dirname(remote), "other.git");
+      git("init", "-q", "--bare", other);
+      const linkType = process.platform === "win32" ? "junction" : "dir";
+      await symlink(remote, mirror, linkType);
+      git("remote", "set-url", "origin", pathToFileURL(mirror).href);
+      const result = await runWorkflow([...savedPatch, "--create-pr"], {
+        ...checkout,
+        onRepositoryCommand: async (cmd, args, cwd, options) => {
+          if (cmd === "git")
+            return runGitRepositoryCommand(cmd, args, cwd, options);
+          await rm(mirror);
+          await symlink(other, mirror, linkType);
+          return "";
+        },
+      });
+      expect(result.exitCode).toBe(2);
+      expect(result.stderr).toContain("push URL has changed");
+      for (const repo of [remote, other])
+        expect(repositoryGit(repo)("for-each-ref")).toBe("");
+    });
+
+    test("concurrent first resumes in linked worktrees bind only one destination before lookup", async () => {
+      const checkout = await publicationFixtures(initialPatchFiles);
+      const { git, currentDirectory } = checkout;
+      const linked = join(dirname(currentDirectory), "linked");
+      git("worktree", "add", "--quiet", "--detach", linked);
+      git("branch", branch);
+      git(
+        "config",
+        `branch.${branch}.codexSecurityPatchCommit`,
+        git("rev-parse", branch),
+      );
+      const lookup = mock(async () => "https://reviews.example.test/review/42");
+      const ready = Promise.withResolvers<void>();
+      let arrivals = 0;
+      const retry = (directory: string, url: string) =>
+        runWorkflow(resume, {
+          ...checkout,
+          currentDirectory: directory,
+          onRepositoryCommand: async (cmd, args, cwd, options) => {
+            if (cmd !== "git") return lookup();
+            const output = await runGitRepositoryCommand(cmd, args, cwd, {
+              ...options,
+              environment: {
+                ...options?.environment,
+                GIT_CONFIG_COUNT: "1",
+                GIT_CONFIG_KEY_0: "remote.origin.pushurl",
+                GIT_CONFIG_VALUE_0: url,
+              },
+            });
+            if (args[0] === "remote" && args[1] === "get-url") {
+              if (++arrivals === 2) ready.resolve();
+              await ready.promise;
+            }
+            return output;
+          },
+        });
+      const urls = [
+        "https://example.test/one.git",
+        "https://example.test/two.git",
+      ] as const;
+      const outcomes = await Promise.all([
+        retry(currentDirectory, urls[0]),
+        retry(linked, urls[1]),
+      ]);
+      expect(outcomes.map((x) => x.exitCode).sort()).toEqual([0, 2]);
+      const winner = outcomes.findIndex((x) => x.exitCode === 0);
+      expect(git("config", destinationKey)).toBe(hash("sha256", urls[winner]!));
+      expect(outcomes[1 - winner]!.stderr).toContain("push URL has changed");
+      expect(lookup).toHaveBeenCalledTimes(1);
+    });
+
     test.each(["pushurl", "url"])(
       "rejects multiple origin %s destinations on creation and resume before publication",
       async (setting) => {
@@ -1158,6 +1304,9 @@ describe("scan and patch workflow", () => {
         const resumed = await runWorkflow(resume, fixtures);
         expect(resumed.exitCode).toBe(2);
         expect(resumed.stderr).toContain("exactly one origin push URL");
+        expect(git("config", "--get", "--default", "", destinationKey)).toBe(
+          "",
+        );
         expect(publication).not.toHaveBeenCalled();
         for (const destination of [remote, secondary])
           expect(repositoryGit(destination)("for-each-ref")).toBe("");
@@ -1214,7 +1363,6 @@ describe("scan and patch workflow", () => {
           fixtures,
         );
         expect(first.exitCode).toBe(2);
-        const destinationKey = `branch.${branch}.codexSecurityPatchPushUrlDigest`;
         expect(git("config", destinationKey)).toBe(hash("sha256", remote));
         let rejected = first;
         if (when === "resume") {
@@ -1764,11 +1912,7 @@ describe("scan and patch workflow", () => {
         } else if (failure === "missing client") {
           git("config", "--unset", savedBodyKey);
           // Older saved branches have no destination binding.
-          git(
-            "config",
-            "--unset",
-            `branch.${branch}.codexSecurityPatchPushUrlDigest`,
-          );
+          git("config", "--unset", destinationKey);
           resumedBody =
             ">>>\nApplies verified security fixes from a completed scan.";
         }
@@ -1785,6 +1929,22 @@ describe("scan and patch workflow", () => {
         expect(remote("rev-parse", branch)).toBe(commit);
         expect(git("diff", "--name-only")).toBe("unrelated.ts");
         expect(descriptions.at(-1)).toBe(resumedBody);
+
+        if (failure === "missing client") {
+          const original = git("remote", "get-url", "--push", "origin");
+          expect(git("config", destinationKey)).toBe(hash("sha256", original));
+          git(
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            "git@review.example.test:example/other.git",
+          );
+          const moved = await runWorkflow(resume, fixtures);
+          expect(moved.exitCode).toBe(2);
+          expect(moved.stderr).toContain("push URL has changed");
+          git("remote", "set-url", "--push", "origin", original);
+        }
 
         const repeated = await runWorkflow(
           ["patch", "--resume-pr", branch],

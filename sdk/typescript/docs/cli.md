@@ -3488,10 +3488,15 @@ during the run and Git cannot update the index, the CLI reports it and keeps
 the existing staging.
 Supplied-issue patching requires a clean tree. If publication fails, run the printed
 `patch --resume-pr BRANCH` command in the same repository. It reuses the saved
-commit and refuses changed branches. The first publication attempt saves a
-binding to its resolved push URL; later attempts refuse a changed destination.
-Branches saved by older versions acquire this binding on their first publication
-attempt with the current version. Retain the GitLab host setting on resume.
+commit and refuses changed branches. Once Git reports exactly one push URL,
+the CLI saves a digest of that URL for the branch before looking up the review.
+For a local destination, the digest also covers the canonical path. Git resolves
+relative paths from the worktree root. The CLI rechecks the destination before
+pushing and stops if it changed.
+
+Branches saved by older versions acquire this binding on the first retry that
+resolves a single destination. A retry with multiple push URLs saves no binding.
+Retain the GitLab host setting on resume.
 
 ### Patch Linear issues
 

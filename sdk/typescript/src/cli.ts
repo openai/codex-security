@@ -199,6 +199,11 @@ import {
   publishPatchReview,
   resolvePatchReviewPublisher,
 } from "./patch-publication.js";
+import { withPublicationLock } from "./publication-state.js";
+import {
+  isLocalGitRemote,
+  isWindowsGitDrive,
+} from "./hosted-git-repository.js";
 import { DEFAULT_DEDUPE_CONCURRENCY } from "./deduplication/deduplication.js";
 import {
   savedCheckoutBoundaries,
@@ -462,6 +467,7 @@ import {
   enclosingGitWorktreeRoots,
   gitMarkerRoot,
   normalizeRepository,
+  nullIfMissingFile,
   trustedGitCommand,
   type ScanTarget,
   relativePathIsOutside as isOutsidePath,
@@ -1679,7 +1685,9 @@ export const runRepositoryCommand: CliDependencies["runRepositoryCommand"] =
     }
     const result = execFile(executable.executable, [...args], {
       cwd: repository,
-      encoding: options?.encoding ?? "utf8",
+      // execFile applies the same encoding to both streams. Only successful
+      // stdout may need a byte-preserving encoding.
+      encoding: options?.encoding ? "buffer" : "utf8",
       env: { ...executable.environment, ...options?.environment },
       windowsHide: true,
       maxBuffer: Infinity,
@@ -1688,8 +1696,18 @@ export const runRepositoryCommand: CliDependencies["runRepositoryCommand"] =
       result.child.stdin?.on("error", () => {});
       result.child.stdin?.end(options.input);
     }
-    const { stdout } = await result;
-    return options?.trim === false ? stdout : stdout.trim();
+    const { stdout } = await result.catch((error: unknown) => {
+      if (error instanceof Error) {
+        if ("stderr" in error && Buffer.isBuffer(error.stderr))
+          error.stderr = error.stderr.toString("utf8");
+        if ("stdout" in error && Buffer.isBuffer(error.stdout))
+          error.stdout = error.stdout.toString("utf8");
+      }
+      throw error;
+    });
+    const text =
+      typeof stdout === "string" ? stdout : stdout.toString(options?.encoding);
+    return options?.trim === false ? text : text.trim();
   };
 
 /** @internal Inspect the sign-in that an interactive scan could actually select. */
@@ -10241,7 +10259,16 @@ async function publishPatchBranch(
 ): Promise<{ branch: string; url: string }> {
   const run = (command: "git" | "gh" | "glab", args: readonly string[]) =>
     dependencies.runRepositoryCommand(command, args, repository);
-  const pushUrl = async () => {
+  const gitPath = async (flag: "--show-toplevel" | "--git-common-dir") => {
+    const path = await dependencies.runRepositoryCommand(
+      "git",
+      ["rev-parse", "--path-format=absolute", flag],
+      repository,
+      { trim: false },
+    );
+    return path.replace(process.platform === "win32" ? /\r?\n$/u : /\n$/u, "");
+  };
+  const pushDestination = async () => {
     const output = await dependencies.runRepositoryCommand(
       "git",
       ["remote", "get-url", "--push", "--all", "origin"],
@@ -10250,42 +10277,64 @@ async function publishPatchBranch(
       { trim: false, encoding: "latin1" },
     );
     // Git appends LF; a preceding CR or space belongs to the destination.
-    const urls = output.replace(/\n$/u, "").split("\n");
-    if (urls.length !== 1 || !urls[0]) {
+    const bytes = Buffer.from(output.replace(/\n$/u, ""), "latin1");
+    if (!bytes.length || bytes.includes(0x0a)) {
       throw new CodexSecurityError(
         "Patch publication requires exactly one origin push URL.",
       );
     }
-    return urls[0];
+    const url = bytes.toString("utf8");
+    const digest = createHash("sha256").update(bytes);
+    if (isLocalGitRemote(url) || isWindowsGitDrive(url)) {
+      // Git resolves relative remotes from the worktree root, even on resume
+      // from a subdirectory. Resolve links again after the provider lookup.
+      const path = url.startsWith("file://")
+        ? Buffer.from(fileURLToPath(url))
+        : bytes;
+      const absolute = isAbsolute(path.toString())
+        ? path
+        : Buffer.concat([
+            Buffer.from((await gitPath("--show-toplevel")) + sep),
+            path,
+          ]);
+      // The remote may not exist yet. In that case bind the resolved parent
+      // and missing suffix so a later retry can still use the same path.
+      const canonical =
+        (await realpath(absolute, { encoding: "buffer" }).catch(
+          nullIfMissingFile,
+        )) ?? Buffer.from(await canonicalConfigPath(absolute.toString()));
+      if (!canonical.equals(bytes)) digest.update("\0").update(canonical);
+    }
+    return { url, digest: digest.digest("hex") };
   };
   try {
-    const remote = await pushUrl();
-    const remoteDigest = createHash("sha256")
-      .update(remote, "latin1")
-      .digest("hex");
-    const savedRemoteDigest = await run("git", [
-      "config",
-      "--local",
-      "--get",
-      "--default",
-      "",
-      patchPushUrlDigestKey(branch),
-    ]);
+    const remote = await pushDestination();
     const changedDestination = () =>
       new CodexSecurityError(
         "The origin push URL has changed since publication was prepared. Review it before publishing.",
       );
-    if (savedRemoteDigest && savedRemoteDigest !== remoteDigest)
-      throw changedDestination();
-    if (!savedRemoteDigest)
-      await run("git", [
-        "config",
-        "--local",
-        patchPushUrlDigestKey(branch),
-        remoteDigest,
-      ]);
+    // Branch configuration is shared by linked worktrees. Serialize the
+    // first binding without holding the lock during provider calls or push.
+    await withPublicationLock(
+      join(await gitPath("--git-common-dir"), "codex-security-patch-locks"),
+      sha256Text(branch),
+      undefined,
+      async () => {
+        const key = patchPushUrlDigestKey(branch);
+        const saved = await run("git", [
+          "config",
+          "--local",
+          "--get",
+          "--default",
+          "",
+          key,
+        ]);
+        if (saved && saved !== remote.digest) throw changedDestination();
+        if (!saved) await run("git", ["config", "--local", key, remote.digest]);
+      },
+    );
     const publisher = resolvePatchReviewPublisher(
-      Buffer.from(remote, "latin1").toString("utf8"),
+      remote.url,
       dependencies.environment,
       run,
     );
@@ -10295,7 +10344,8 @@ async function publishPatchBranch(
       body,
       publisher,
       pushBranch: async (branch) => {
-        if ((await pushUrl()) !== remote) throw changedDestination();
+        if ((await pushDestination()).digest !== remote.digest)
+          throw changedDestination();
         // Keep Git's named-remote semantics: passing the expanded URL back to
         // Git can apply insteadOf/pushInsteadOf rewrites a second time.
         await run("git", ["push", "origin", `${commit}:refs/heads/${branch}`]);
