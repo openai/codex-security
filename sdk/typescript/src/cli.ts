@@ -14511,12 +14511,15 @@ function requireExternalProviderModel(
   if (isExternalModelProvider(provider) || isBedrockProvider(provider)) {
     const selectedModel = scanModel(config);
     if (typeof selectedModel !== "string" || !selectedModel.trim()) {
+      const selection = PROVIDER_OPTION.safeParse(provider).success
+        ? `--provider ${provider}`
+        : `the ${provider} provider`;
       throw new CodexSecurityError(
         command === "info"
           ? `Set codex.model or the model in the selected profile to a nonempty string for provider ${provider}.`
           : selectedModel === undefined
-            ? `--model is required when using --provider ${provider}`
-            : `--model must be a nonempty string when using --provider ${provider}`,
+            ? `--model is required when using ${selection}`
+            : `--model must be a nonempty string when using ${selection}`,
       );
     }
   }
