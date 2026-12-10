@@ -294,6 +294,7 @@ test("invalid captures and catalogs fail before either analyzer starts", async (
     ["legacy.json", /stacks\/v2|unsupported/i],
     ["empty.json", /query|empty/i],
     ["link.json", /symlink|symbolic link|regular file/i],
+    ["link*.json", /symlink|symbolic link|regular file/i],
     ["../", /Supply at least one sink/],
   ] as const) {
     const io = createCliTest(main);
@@ -374,13 +375,15 @@ test.skipIf(process.platform !== "linux")(
     await writeFile(raw(folder, ".txt"), "ignored");
     expect((await load(recursive)).stacks.captures).toHaveLength(1);
     await mkdir(raw(folder));
-    await writeFile(raw(folder, "/nested.json"), document);
+    await writeFile(raw(folder, "/valid.json"), document);
     await expect(load(recursive)).rejects.toThrow(/UTF-8/u);
 
     const part = join(folder, "part");
     await mkdir(part);
     await writeFile(raw(part), "ignored");
     await writeFile(join(part, "valid.json"), document);
+    for (const pattern of ["*/valid.json", "{*/valid.json,part/valid.json}"])
+      await expect(load(join(folder, pattern))).rejects.toThrow(/UTF-8/u);
     const subset = await load(join(folder, "part*/**/*.json"));
     expect(subset.stacks.captures).toHaveLength(1);
 
