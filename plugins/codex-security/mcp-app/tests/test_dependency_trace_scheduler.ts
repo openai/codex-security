@@ -43,14 +43,14 @@ for (const detour of [false, true]) {
   const route = detour ? "a shorter" : "an equal";
   test(`a late branch reaches a completed scope by ${route} path without repeated lookups`, async () => {
     const release = Promise.withResolvers<void>();
-    const calls: string[] = [];
+    let sharedLookups = 0;
     const result = await processTrace(
       { ...request, max_hops: 2 },
       async ({ path }) => {
-        calls.push(path!);
         if (path === "a") await release.promise;
         if (path === "b" && detour) return finished(file("middle"));
         if (path === "shared") {
+          sharedLookups++;
           // Let the coordinator process this completion before the late branch.
           setImmediate(() => release.resolve());
           return finished(file("leaf"));
@@ -61,7 +61,7 @@ for (const detour of [false, true]) {
     );
     assert.equal(result.complete, true);
     assert.deepEqual(result.frontier, []);
-    assert.equal(calls.filter((path) => path === "shared").length, 1);
+    assert.equal(sharedLookups, 1);
     assert.deepEqual(
       result.scopes.map(({ scope, hops }) => [scope.path, hops]),
       [
