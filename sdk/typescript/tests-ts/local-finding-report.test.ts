@@ -145,7 +145,9 @@ test("a custom parser binds all declared sources to one repository", async () =>
   expect((await prepare()).matchesRepositoryRemote).toBe(false);
   const other = "https://github.com/example/other";
   await expect(prepare(other)).rejects.toThrow(/does not match/u);
-  for (const provider of ["wiz", "snyk"])
+  const legacy = await prepare(source.sourceRepositoryUrl, "modelscan");
+  expect(legacy.preview.findings).toMatchObject(input.findings);
+  for (const provider of ["wiz", "snyk", "modelscan"])
     await expect(prepare(other, provider)).rejects.toThrow(/does not match/u);
   fixture.git("remote", "add", "upstream", other);
   const details = {

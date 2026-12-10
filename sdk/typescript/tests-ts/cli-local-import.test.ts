@@ -4,6 +4,7 @@ import { git } from "./git-fixture.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 import { join, sep } from "node:path";
 import { afterEach, expect, mock, test } from "bun:test";
+import modelscan from "../../../examples/modelscan/report.json";
 import { main } from "../src/cli.js";
 import { prepareLocalExternalImport } from "../src/external-findings-import.js";
 import { readLocalExternalFindings } from "../src/external-findings-local.js";
@@ -103,6 +104,33 @@ async function fixture(provider = "wiz", destination = "local") {
       expect(readdir(state)).rejects.toThrow("ENOENT"),
   };
 }
+
+test("ModelScan distinguishes no coverage, a clean scan and partial findings", async () => {
+  const f = await fixture("modelscan");
+  const args = [...f.command, "--source-repository-url", url, "--dry-run"];
+  const summary = { ...modelscan.summary, scanned: { total_scanned: 0 } };
+  await f.write({ summary, issues: [], errors: [] });
+  expect(await f.json(args, 2)).toMatchObject({
+    error: expect.stringContaining("scanned no files"),
+    report: { total_scanned: 0 },
+  });
+  summary.scanned.total_scanned = 1;
+  await f.write({ summary, issues: [], errors: [] });
+  expect(await f.json(args)).toMatchObject({ read: 0, report: { errors: [] } });
+
+  await writeJson(join(f.repository, "encoder.keras"), {});
+  const errors = [{ source: "broken.pkl", description: "Parsing error" }];
+  const skipped = { total_skipped: 1 };
+  await f.write({ ...modelscan, summary: { ...summary, skipped }, errors });
+  expect(await f.json(args)).toMatchObject({
+    read: 1,
+    report: { total_scanned: 1, total_skipped: 1, errors },
+  });
+  const { stderr } = await f.run(args);
+  expect(stderr).toContain("skipped 1 file");
+  expect(stderr).toContain("Scan coverage may be incomplete");
+  expect(stderr).toContain(errors[0]!.source);
+});
 
 test.each(["local", "cloud"])(
   "zero-record OpenGrep imports to %s preserve scanner diagnostics",

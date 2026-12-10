@@ -4338,7 +4338,7 @@ export async function main(
         provider: z
           .enum(EXTERNAL_FINDINGS_READERS)
           .describe(
-            "Select the file reader for this report. OpenGrep findings use the semgrep storage provider. Tenable and Tenzai require --to local and --source-repository-url. CrowdStrike requires --to local.",
+            "Select the file reader for this report. OpenGrep findings use the semgrep storage provider. Tenable, Tenzai and ModelScan require --to local and --source-repository-url. CrowdStrike requires --to local.",
           ),
         sourceRepositoryUrl: optionalValue("--source-repository-url").describe(
           "Source repository URL when required by the selected reader. Checked against the Cloud destination or configured local Git remotes.",
@@ -4421,8 +4421,15 @@ export async function main(
             return prompt.confirm(`${action}?`, false, controller.signal);
           };
           const showScannerReport = (preview: ExternalFindings) => {
-            if (options.provider !== "opengrep") return;
-            writeDiagnostic("Reader: OpenGrep (stored provider: semgrep)\n");
+            if (options.provider === "opengrep")
+              writeDiagnostic("Reader: OpenGrep (stored provider: semgrep)\n");
+            else if (options.provider === "modelscan") {
+              const skipped = preview.report?.["total_skipped"];
+              if (typeof skipped === "number" && skipped > 0)
+                writeDiagnostic(
+                  `ModelScan skipped ${formatItemCount(skipped, "file")}.\n`,
+                );
+            } else return;
             const diagnostics = preview.report?.["errors"];
             if (Array.isArray(diagnostics) && diagnostics.length) {
               writeDiagnostic(

@@ -124,6 +124,7 @@ const distModules = [
   "veracode-findings",
   "tenable-findings",
   "tenzai-findings",
+  "modelscan-findings",
   "crowdstrike-findings",
   "wiz-findings",
   "codex-prompt",

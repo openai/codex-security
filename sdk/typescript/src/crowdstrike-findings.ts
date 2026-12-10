@@ -10,7 +10,6 @@ import {
   repositoryUrlKey,
   validateExternalEvidence,
 } from "./external-import-contract.js";
-import { isGitHubCloudHost } from "./git-remote.js";
 import {
   array,
   normalizeRecords,
@@ -24,6 +23,7 @@ import {
 } from "./scanner-import.js";
 import {
   declaredScannerRepositoryUrl,
+  hostedSource,
   validScannerRepositoryUrl,
 } from "./scanner-repository-url.js";
 
@@ -187,15 +187,7 @@ export async function crowdstrikeCheckout(
   const url = urls[0];
   if (url === undefined || declarations.every((claim) => claim == null))
     return undefined;
-  const { hostname } = new URL(url);
-  return {
-    url,
-    platform: isGitHubCloudHost(hostname)
-      ? "github"
-      : hostname === "gitlab.com"
-        ? "gitlab"
-        : undefined,
-  };
+  return hostedSource(url);
 }
 
 /** Read a saved FCS CLI 4.x IaC JSON report. */

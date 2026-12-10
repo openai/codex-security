@@ -1,21 +1,21 @@
 import { z } from "zod";
 import { CodexSecurityError } from "./errors.js";
 import { asRecord } from "./record.js";
-import { isGitHubCloudHost } from "./git-remote.js";
 import type {
   ExternalFindings,
   ExternalSourceRepository,
 } from "./external-findings.js";
-import {
-  repositoryUrlKey,
-  validateExternalEvidence,
-} from "./external-import-contract.js";
+import { validateExternalEvidence } from "./external-import-contract.js";
 import {
   readScannerJson,
   repositoryFilePath,
   scannerSeverity,
 } from "./scanner-import.js";
-import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
+import {
+  declaredScannerRepositoryUrl,
+  hostedSource,
+  matchingLocalRepositoryUrl,
+} from "./scanner-repository-url.js";
 
 export const tenableReportFormat = "tenable-one-code-repository/v1";
 
@@ -61,12 +61,7 @@ function findingLocations(rawPath?: string, rawLine?: number | string) {
 }
 
 function assertRepository(claim: unknown, expected: string) {
-  const url = declaredScannerRepositoryUrl(claim, "Tenable", "local");
-  if (repositoryUrlKey(url) !== repositoryUrlKey(expected))
-    throw new CodexSecurityError(
-      "Tenable repository URL does not match --source-repository-url.",
-    );
-  return url;
+  return matchingLocalRepositoryUrl("Tenable", claim, expected);
 }
 
 /** Verify retained identities when importing a normalized selection through the SDK. */
@@ -106,15 +101,7 @@ export function tenableSourceRepository(
     if (evidence.details?.repository?.url !== undefined)
       assertRepository(evidence.details.repository.url, url);
   }
-  const { hostname } = new URL(url);
-  return {
-    url,
-    platform: isGitHubCloudHost(hostname)
-      ? "github"
-      : hostname === "gitlab.com"
-        ? "gitlab"
-        : undefined,
-  };
+  return hostedSource(url);
 }
 
 export async function readTenableFindings(
