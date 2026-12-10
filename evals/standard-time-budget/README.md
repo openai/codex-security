@@ -158,8 +158,10 @@ Open `evals/standard-time-budget/reports/run-*/summary.json` for the paired comp
 
 Use each arm’s `delivery` to compare all attempts. Each attempt adds the
 fixture’s positive cases to `expectedCount`, including attempts that fail.
-Only graded cases count toward `foundCount`. A failed attempt has no graded
-report and earns zero credit. An arm with no attempts has null recall.
+Only graded cases count toward `foundCount`. If cleanup fails after grading
+and the scan archive succeeds, the attempt stays failed but its saved report
+still contributes to delivery. An incomplete draft or failed archive earns
+zero credit. An arm with no attempts has null recall.
 `tokensPerFound` divides all attempts’ input and output tokens by credited
 cases. It stays null if usage is missing or no cases were found.
 
