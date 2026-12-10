@@ -47,6 +47,7 @@ import {
   parentMetadata,
   writeRollout,
   writeSession,
+  writeSessionEvents,
   ownershipRollout,
   readPythonRolloutUsage,
   scanThreadId,
@@ -863,6 +864,67 @@ describe("live scan cost tracking", () => {
     }
   });
 
+  test.each([
+    [basicUsage(100, 10), 12, true],
+    [basicUsage(101, 10), 0, false],
+    [basicUsage(99, 11), 0, false],
+    [{ ...basicUsage(100, 10), cached_input_tokens: 5 }, 0, false],
+    [{ ...basicUsage(100, 10), reasoning_output_tokens: 5 }, 0, false],
+    [{ ...basicUsage(100, 10), cache_write_input_tokens: 0 }, 0, true],
+  ] as const)(
+    "keeps earlier cache writes only for a matching legacy replay (%p)",
+    async (next, writes, reported) => {
+      const home = await codexHome();
+      const path = await writeSession(home, scanThreadId, {
+        ...basicUsage(100, 10),
+        cache_write_input_tokens: 12,
+      });
+      await appendRecords(path, [legacyUsageRecord(next)]);
+      const tracker = costTracker(home);
+      tracker.start(scanThreadId);
+      const snapshot = await tracker.stop();
+      expect(snapshot.usage).toMatchObject({
+        input_tokens: next.input_tokens,
+        output_tokens: next.output_tokens,
+        cache_write_input_tokens: writes,
+      });
+      expect(
+        snapshot.measurement.usage?.cache_write_input_tokens_reported !== false,
+      ).toBe(reported);
+    },
+  );
+
+  test.each([
+    [basicUsage(100, 10), [12], 12],
+    [basicUsage(100, 10), [12, 0], 0],
+    [basicUsage(100, 10), [0, 12], 12],
+    [{ ...basicUsage(100, 10), cache_write_input_tokens: 0 }, [12], 0],
+    [basicUsage(99, 11), [12], undefined],
+  ] as const)(
+    "reconciles native usage %p with legacy cache writes %p in either order",
+    async (usage, snapshots, writes) => {
+      const native = nativeUsageRecord(scanThreadId, "response", usage);
+      const legacy = snapshots.map((cache_write_input_tokens) =>
+        legacyUsageRecord({ ...basicUsage(100, 10), cache_write_input_tokens }),
+      );
+      for (const records of [
+        [native, ...legacy],
+        [...legacy, native],
+      ]) {
+        const home = await codexHome();
+        await writeSessionEvents(home, scanThreadId, records);
+        const tracker = costTracker(home);
+        tracker.start(scanThreadId);
+        expect((await tracker.stop()).cost).toEqual(
+          estimateScanCost("gpt-5.6-sol", {
+            ...usage,
+            cache_write_input_tokens: writes,
+          }),
+        );
+      }
+    },
+  );
+
   test("keeps receipt cache-write detail when an equal legacy counter omits it", async () => {
     const home = await codexHome();
     const usage = {
@@ -947,6 +1009,64 @@ describe("live scan cost tracking", () => {
     }
   });
 
+  test.each([
+    ["matching totals", basicUsage(200, 20), 24, false],
+    ["missing writes on the second response", basicUsage(200, 20), 12, true],
+    [
+      "different reasoning counts",
+      { ...basicUsage(200, 20), reasoning_output_tokens: 5 },
+      undefined,
+      false,
+    ],
+    [
+      "explicit zero",
+      { ...basicUsage(200, 20), cache_write_input_tokens: 0 },
+      0,
+      false,
+    ],
+    ["earlier turns", basicUsage(300, 30), undefined, false],
+    ["different inputs", basicUsage(210, 10), undefined, false],
+    [
+      "different cache reads",
+      { ...basicUsage(200, 20), cached_input_tokens: 10 },
+      undefined,
+      false,
+    ],
+  ] as const)(
+    "reconciles cache writes from native responses with %s",
+    async (_name, total, writes, partial) => {
+      const home = await codexHome();
+      const usage = { ...basicUsage(100, 10), cache_write_input_tokens: 12 };
+      const first = nativeUsageRecord(scanThreadId, "first", usage);
+      await writeRollout(home, scanThreadId, [
+        { type: "session_meta", payload: { id: scanThreadId } },
+        first,
+        first,
+        nativeUsageRecord(
+          scanThreadId,
+          "second",
+          partial ? basicUsage(100, 10) : usage,
+          total,
+        ),
+      ]);
+      const model = "gpt-6-astra";
+      const tracker = new ScanCostTracker({ codexHome: home, model });
+      tracker.start(scanThreadId);
+      const snapshot = await tracker.stop();
+      expect(snapshot.usage).toMatchObject({
+        ...total,
+        cache_write_input_tokens: writes ?? 0,
+      });
+      expect(snapshot.cost).toEqual(
+        estimateScanCost(model, {
+          ...total,
+          cache_write_input_tokens: writes,
+          ...(partial ? { cache_write_input_tokens_reported: false } : {}),
+        }),
+      );
+    },
+  );
+
   test("reports a resumed compaction before the next token count and bills its replay once", async () => {
     // Codex 0.172.0, exec then resume with auto-compaction at 100 tokens.
     // Rows 16, 22 and 34 capture the previous turn, compaction and final response.
@@ -985,6 +1105,73 @@ describe("live scan cost tracking", () => {
       400,
     );
   });
+
+  test.each([false, true])(
+    "subtracts the largest inherited counter within one replay (new replay: %p)",
+    async (newReplay) => {
+      const home = await codexHome();
+      const parent = { ...basicUsage(1000, 100), cache_write_input_tokens: 12 };
+      await writeSession(home, scanThreadId, parent);
+      const rollout = ownershipRollout([lowerUuid7Turn]);
+      // After the 1,100-token parent snapshot, replay a smaller total
+      // immediately before the worker's first turn.
+      rollout.splice(
+        -4,
+        1,
+        legacyUsageRecord(parent),
+        ...(newReplay
+          ? [{ type: "session_meta", payload: { id: "other" } }]
+          : []),
+        legacyUsageRecord(basicUsage(500, 50)),
+      );
+      // The worker omits writes from its cumulative snapshot.
+      rollout.splice(-2, 1, legacyUsageRecord(basicUsage(1100, 110)));
+      await writeRollout(home, childUuid7Thread, rollout);
+      const tracker = costTracker(home);
+      tracker.start(scanThreadId);
+      expect((await tracker.stop()).usage).toMatchObject({
+        ...(newReplay ? basicUsage(1600, 160) : basicUsage(1100, 110)),
+        cache_write_input_tokens: 12,
+        cache_write_input_tokens_reported: false,
+      });
+    },
+  );
+
+  test.each([0, 12])(
+    "keeps %p parent cache writes when a fork replays the same counter without them",
+    async (writes) => {
+      const home = await codexHome();
+      const parent = {
+        ...basicUsage(1000, 100),
+        cache_write_input_tokens: writes,
+      };
+      await writeSession(home, scanThreadId, parent);
+      const rollout = ownershipRollout([lowerUuid7Turn]);
+      rollout.splice(
+        -4,
+        1,
+        legacyUsageRecord(parent),
+        legacyUsageRecord(basicUsage(1000, 100)),
+      );
+      rollout.splice(
+        -2,
+        1,
+        legacyUsageRecord({
+          ...basicUsage(1100, 110),
+          cache_write_input_tokens: 20,
+        }),
+      );
+      await writeRollout(home, childUuid7Thread, rollout);
+      const tracker = costTracker(home);
+      tracker.start(scanThreadId);
+      const snapshot = await tracker.stop();
+      expect(snapshot.usage).toMatchObject({
+        total_tokens: 1210,
+        cache_write_input_tokens: 20,
+      });
+      expect(snapshot.cost).not.toHaveProperty("cacheWriteInputTokensReported");
+    },
+  );
 
   test("bills a fork's receipts across compaction and resume, excluding parent receipts", async () => {
     const home = await codexHome();
@@ -1104,7 +1291,7 @@ describe("live scan cost tracking", () => {
       estimatedUsd: 0.004085,
     });
     expect(formatTokenUsage(snapshot.usage)).toContain(
-      "unavailable cache writes",
+      "at least 50 cache writes",
     );
   });
 
@@ -1821,6 +2008,56 @@ describe("live scan cost tracking", () => {
         input_tokens: 1_250,
         output_tokens: 12,
       });
+    },
+  );
+
+  test.each([
+    [10, null, 10],
+    [null, 20, 0],
+    [null, 110, 10],
+  ] as const)(
+    "counts only attributable cache writes across a fork (%p to %p, %p known)",
+    async (before, after, expected) => {
+      const home = await codexHome();
+      const inherited = {
+        ...basicUsage(100, 10),
+        ...(before !== null && { cache_write_input_tokens: before }),
+      };
+      await writeSession(home, scanThreadId, inherited);
+      await writeRollout(home, "worker", [
+        {
+          type: "session_meta",
+          payload: {
+            id: "worker",
+            timestamp: "2026-07-26T12:02:00.250Z",
+            ...parentMetadata(scanThreadId, "source"),
+          },
+        },
+        { type: "session_meta", payload: { id: scanThreadId, source: "exec" } },
+        legacyUsageRecord(inherited),
+        {
+          type: "event_msg",
+          payload: { type: "task_started", started_at: 1_785_067_320 },
+        },
+        legacyUsageRecord({
+          ...basicUsage(140, 18),
+          ...(after !== null && { cache_write_input_tokens: after }),
+        }),
+      ]);
+      const tracker = new ScanCostTracker({
+        codexHome: home,
+        model: "gpt-5.6-terra",
+      });
+      tracker.start(scanThreadId);
+      const snapshot = await tracker.stop();
+      expect(snapshot.usage).toMatchObject({
+        input_tokens: 140,
+        output_tokens: 18,
+        total_tokens: 158,
+        cache_write_input_tokens: expected,
+        cache_write_input_tokens_reported: false,
+      });
+      expect(snapshot.cost?.cacheWriteInputTokensReported).toBe(false);
     },
   );
 
@@ -3217,6 +3454,38 @@ describe("live scan cost tracking", () => {
     ]);
   });
 
+  test("counts readable worker receipts even when other receipts cannot be parsed", async () => {
+    const home = await codexHome();
+    const { workerReceipts, save } = await receiptStore(home);
+    const measurements: Readonly<ScanUsageMeasurement>[] = [];
+    const tracker = costTracker(home, {
+      workerReceipts,
+      onMeasurement: (measurement) => measurements.push(measurement),
+    });
+    tracker.start("scan-thread");
+    await tracker.stop(basicUsage(100, 1));
+
+    await writeFile(join(workerReceipts.directory, "a.json"), "{");
+    await save("b", "worker", basicUsage(500, 5));
+    await writeFile(join(workerReceipts.directory, "c.json"), "{");
+    await expect(tracker.refresh()).rejects.toMatchObject({
+      errors: [expect.any(SyntaxError), expect.any(SyntaxError)],
+    });
+    expect(measurements.at(-1)).toMatchObject({
+      coverage: "partial",
+      usage: { total_tokens: 606 },
+    });
+
+    await save("a", "worker", basicUsage(200, 2));
+    await save("c", "other", basicUsage(100, 1));
+    await writeSession(home, "worker", basicUsage(500, 5));
+    await writeSession(home, "other", basicUsage(100, 1));
+    expect((await tracker.refresh()).measurement).toMatchObject({
+      coverage: "complete",
+      usage: { total_tokens: 707 },
+    });
+  });
+
   test("retains the known worker subtotal through read failures, deleted receipts and recovery", async () => {
     const home = await codexHome();
     const { workerReceipts, save } = await receiptStore(home);
@@ -3270,6 +3539,12 @@ describe("live scan cost tracking", () => {
       }
     }
     await writeFile(latest, "{invalid");
+    const denied = Object.assign(new Error("EACCES"), { code: "EACCES" });
+    using _reading = spyOn(filesystem, "readdir").mockRejectedValueOnce(denied);
+    await expect(tracker.refresh()).rejects.toMatchObject({
+      errors: [denied, expect.any(SyntaxError)],
+    });
+    expectUnknownScope();
     await expect(tracker.refresh()).rejects.toBeInstanceOf(SyntaxError);
     expectUnknownScope();
     await filesystem.rm(latest);
@@ -3278,7 +3553,7 @@ describe("live scan cost tracking", () => {
     expect((await tracker.refresh()).measurement).toMatchObject(known);
     await filesystem.rename(directory + "-gone", directory);
 
-    await save("latest", "worker", basicUsage(1_200, 12));
+    await save("latest", "worker", basicUsage(1_000, 10));
     await save("unknown", "other-worker", basicUsage(0, 0));
     await writeSession(home, "worker", basicUsage(1_200, 12));
     await writeSession(home, "other-worker", basicUsage(0, 0));

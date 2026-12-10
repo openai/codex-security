@@ -77,7 +77,7 @@ async function fixture(root: string) {
 
   async function run(args: string[], input?: unknown) {
     const deps = dependencies({
-      currentDirectory: repo,
+      currentDirectory: root,
       onCodex: () => {
         throw new Error("A hosted investigation must not launch Codex.");
       },
@@ -579,6 +579,29 @@ test("pasted documents and stored receipts append once, preserving existing IDs 
   await expect(run(["draft"])).rejects.toThrow(/missing observations/i);
 });
 
+test("a finalized investigation from another report version gives recovery instructions", async () => {
+  await using dir = await scopedTemporaryDirectory("hosted-version-");
+  const { repo, run, state } = await fixture(dir.path);
+  await run(["init", ...hypothesis, "--repo", repo]);
+  const prior = { report: { schemaVersion: 3, status: "complete" } };
+  const store = new DependencyAttemptStore(state, { create: false });
+  try {
+    store.set("investigation", "final", prior);
+    for (const args of [
+      ["next"],
+      ["finalize", "--json"],
+      ["finalize", "--format", "md", "--report-file", "review.md"],
+      ["finalize", "--format", "html", "--report-file", "review.html"],
+    ])
+      await expect(run(args)).rejects.toThrow(
+        /schema version 3.*original.*new --state/u,
+      );
+    expect(store.get("investigation", "final")).toEqual(prior);
+  } finally {
+    store.close();
+  }
+});
+
 test("draft exports stay editable and finalization seals the reviewed revision", async () => {
   await using dir = await scopedTemporaryDirectory("hosted-draft-");
   const { repo, run, state } = await fixture(dir.path);
@@ -598,8 +621,9 @@ test("draft exports stay editable and finalization seals the reviewed revision",
       ],
     });
   await submit(handler.reason, 0);
-  const reportPath = join(dir.path, "draft.json");
-  const draft = await run(["draft", "--json", "--report-file", reportPath]);
+  const filename = " draft.json";
+  const reportPath = join(dir.path, filename);
+  const draft = await run(["draft", "--json", "--report-file", filename]);
   expect(JSON.parse(await readFile(reportPath, "utf8"))).toEqual(draft.report);
   const issue = draft.report.vulnerabilities[0];
   expect(issue.findings[0]).toMatchObject({

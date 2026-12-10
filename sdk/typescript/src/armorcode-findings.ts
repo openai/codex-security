@@ -1,5 +1,5 @@
 import type { ExternalImportTarget } from "./external-import-contract.js";
-import { validateExternalEvidence } from "./external-import-contract.js";
+import { validateEnrichedExternalEvidence } from "./external-import-contract.js";
 import type { ExternalFindings } from "./external-findings.js";
 import type { ExternalFindingEvidence } from "./external-import-models.js";
 import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
@@ -32,18 +32,19 @@ function stringValues(value: unknown): string[] {
 }
 
 /** Recover the source repository independently of the finding's scan type. */
-export function armorCodeRepositoryUrl(
+export function armorCodeRepositoryUrls(
   finding: ArmorCodeFinding | null | undefined,
   target: ExternalImportTarget,
-): string | undefined {
+): string[] {
   const repository = finding?.["repository"];
-  const url =
-    text(finding?.["sourceRepositoryUrl"]) ??
-    text(finding?.["repositoryUrl"]) ??
-    text(isRecord(repository) ? repository["url"] : repository);
-  return url
-    ? declaredScannerRepositoryUrl(url, "ArmorCode", target)
-    : undefined;
+  return [
+    finding?.["sourceRepositoryUrl"],
+    finding?.["repositoryUrl"],
+    isRecord(repository) ? repository["url"] : repository,
+  ].flatMap((value) => {
+    const url = text(value);
+    return url ? [declaredScannerRepositoryUrl(url, "ArmorCode", target)] : [];
+  });
 }
 
 /** Normalize stable finding records while retaining the original ArmorCode row. */
@@ -104,12 +105,13 @@ export function normalizeArmorCodeFindings(
         ...stringValues(finding["cwesStrings"]),
       ];
       const repositoryUrl =
-        armorCodeRepositoryUrl(finding, target) ?? declaredUrl;
+        armorCodeRepositoryUrls(finding, target)[0] ?? declaredUrl;
       if (isSast && !repositoryUrl)
         throw new Error(
           "ArmorCode SAST evidence requires its source repository. For a single-repository report, supply its verified --source-repository-url.",
         );
-      const evidence: ExternalFindingEvidence = {
+      const { url, findingUrl } = finding;
+      const evidence = {
         title: requiredText(
           finding["title"] ?? finding["name"] ?? finding["findingName"],
           "ArmorCode finding title",
@@ -128,9 +130,7 @@ export function normalizeArmorCodeFindings(
           : description && mitigation
             ? `${description}\n\nMitigation: ${mitigation}`
             : (description ?? mitigation),
-        // ArmorCode's findingUrl remains available in source_data; url points
-        // to the originating scanner when ArmorCode provides both links.
-        url: text(finding["url"] ?? finding["findingUrl"]),
+        url: text(url ?? findingUrl),
         ...(Array.isArray(finding["cve"]) && {
           advisory_ids: finding["cve"].filter(
             (value): value is string => typeof value === "string",
@@ -175,9 +175,17 @@ export function normalizeArmorCodeFindings(
           },
         }),
         source_data: structuredClone(finding),
-      };
-      validateExternalEvidence(evidence, target);
-      return evidence;
+      } satisfies ExternalFindingEvidence;
+      // A bad secondary link must not disqualify an otherwise valid finding.
+      const fallback =
+        typeof url === "string" && !evidence.url ? text(findingUrl) : null;
+      return validateEnrichedExternalEvidence(
+        evidence,
+        target,
+        fallback && !/\p{Cc}/u.test(fallback) && URL.canParse(fallback)
+          ? { url: fallback }
+          : undefined,
+      );
     },
     (finding) =>
       armorCodeId(

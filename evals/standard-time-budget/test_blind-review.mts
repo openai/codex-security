@@ -33,6 +33,10 @@ test("only on-time findings reach the reviewer, without arm or timing metadata",
   assert.equal(new Set(packet.map(({ id }) => id)).size, 2);
   for (const item of packet) {
     assert.match(item.id, /^[a-f0-9-]{36}$/);
+    assert.equal(
+      JSON.stringify(item.locations),
+      JSON.stringify([location, single, single, single]),
+    );
     assert.deepEqual(item, {
       id: item.id,
       title: "Example",
@@ -47,13 +51,15 @@ test("only on-time findings reach the reviewer, without arm or timing metadata",
 
 test("unblinding preserves duplicate review time and empty arms regardless of decision order", () => {
   const { key } = prepareReview(arms, 10);
-  const issue = { issueId: "case-1", confirmed: true };
+  const issue = { issueId: "case one", confirmed: true };
   const decisions = key[0].items.map(({ id }, index) => ({
     id,
     ...issue,
     reviewMinutes: index + 1,
     visibleMs: 0,
   }));
+  // At a 5 ms scoring deadline the 10 ms window retains a late duplicate.
+  assert.equal(prepareReview(arms, 5).packet.length, 1);
   assert.deepEqual(adjudicate(key, decisions.reverse()), [
     {
       armId: "baseline",
@@ -76,6 +82,12 @@ test("reject ambiguous inputs and incomplete or inconsistent verdicts", () => {
     confirmed: false,
     reviewMinutes: 2,
   }));
+  for (const issueId of ["case-1 ", "\tcase-1", "case-1\n", "case-1\u00a0"]) {
+    assert.throws(
+      () => adjudicate(key, [first, { ...second, issueId }]),
+      new RegExp(`issue ID .*${second.id}`),
+    );
+  }
   assert.throws(() => adjudicate(key, [first]), /Missing/);
   assert.throws(() => adjudicate(key, [first, first]), /Duplicate/);
   assert.throws(

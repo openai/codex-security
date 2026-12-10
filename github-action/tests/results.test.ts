@@ -39,6 +39,23 @@ test('usage and estimated cost are independent measurements', async t => {
   }
 });
 
+test('unusable token counts do not replace an independent estimate', async t => {
+  const {value, analyze} = await fixture(t);
+  for (const usage of [
+    {output_tokens: 2, cached_input_tokens: 0},
+    {input_tokens: 4, output_tokens: -1, cached_input_tokens: 0},
+    {input_tokens: 4, output_tokens: 2},
+    {input_tokens: 4, output_tokens: 2, cached_input_tokens: null},
+    {input_tokens: 4, output_tokens: 2, cached_input_tokens: 5},
+    {input_tokens: 4, output_tokens: 2, cached_input_tokens: '1'},
+  ]) {
+    Object.assign(value, {turn: {usage}, cost: {estimatedUsd: 0.125}});
+    const result = await analyze();
+    assert.equal(result.usage, undefined);
+    assert.equal(result.estimatedCost, 0.125);
+  }
+});
+
 test('annotations use the CLI finding and prefer its root control over an earlier entry point', async t => {
   const {value, analyze} = await fixture(t);
   const finding = value.findings.findings[0];
@@ -181,30 +198,44 @@ function location(uri: string) {
   return {physicalLocation: {artifactLocation: {uri}}};
 }
 
-test('SARIF publication rejects external references and encoded traversal paths', async t => {
+test('invalid SARIF is omitted without changing a completed scan', async t => {
   const {value, analyze} = await fixture(t);
-  for (const run of [
-    {results: [{relatedLocations: [location('%2e%2e/secret')]}]},
-    {results: [{locations: [location('https://example.invalid/source')]}]},
-    {results: [{locations: [location('file:/etc/passwd')]}]},
-    {results: [{locations: [location('C%3A/source.ts')]}]},
-    {externalPropertyFileReferences: {}},
+  const sarif = JSON.parse(await readFile(value.sarifPath, 'utf8'));
+  const [run] = sarif.runs;
+  delete run.automationDetails;
+  const current = JSON.stringify(sarif);
+  const invalid = Buffer.from(current);
+  invalid[invalid.indexOf('src/extract.py')] = 0xff;
+  const withRun = (fields: object) => JSON.stringify({...sarif, runs: [{...run, ...fields}]});
+  for (const report of [
+    'null', '{}', '{"version":"2.1.0","runs":[]}', '{"version":"2.1.0","runs":[null]}',
+    '{"version":"2.1.0","runs":[{}]}', invalid,
+    JSON.stringify({...sarif, version: '1.0.0'}), withRun({tool: {driver: {name: ''}}}),
+    current.replace('"uri":', '"uri":"first.py","uri":'),
+    current.replace('"uri":', String.raw`"u\u0072i":"first.py","uri":`),
+    withRun({externalPropertyFileReferences: {}}),
+    withRun({results: [{relatedLocations: [location('%2e%2e/secret')]}]}),
+    ...['https://example.invalid/source', 'file:/etc/passwd', 'C%3A/source.ts'].map(uri =>
+      withRun({results: [{locations: [location(uri)]}]})),
   ]) {
-    await writeFile(value.sarifPath, JSON.stringify({runs: [run]}));
+    await writeFile(value.sarifPath, report);
     const result = await analyze();
     assert.equal(result.scanStatus, 'completed');
     assert.equal(result.reportStatus, 'partial');
     assert.equal(result.paths.sarifPath, '');
     assert.equal(result.sarifUploadReady, false);
+    assert.equal((await collectReports(result)).has('exports/results.sarif'), false);
   }
 });
 
 test('accepted relative path spellings preserve findings and SARIF', async t => {
   const {value, analyze} = await fixture(t);
+  const sarif = JSON.parse(await readFile(value.sarifPath, 'utf8'));
   for (const path of ['./src/extract.py', 'src//extract.py', 'module:handler.ts']) {
     value.findings.findings[0].locations[0].path = path;
     const locations = [location(path.replaceAll(':', '%3A'))];
-    await writeFile(value.sarifPath, JSON.stringify({runs: [{results: [{locations}]}]}));
+    sarif.runs[0].results[0].locations = locations;
+    await writeFile(value.sarifPath, JSON.stringify(sarif));
     const result = await analyze();
     assert.equal(result.findings[0]?.path, path);
     assert.equal(result.sarifUploadReady, true);
@@ -223,7 +254,7 @@ test('SARIF preparation migrates legacy scan IDs and preserves current exports',
   const bytes = await readFile(result.paths.sarifPath);
   assert.deepEqual(JSON.parse(bytes.toString()), expected);
   assert.deepEqual((await collectReports(result)).get('exports/results.sarif'), bytes);
-  const current = JSON.stringify(expected, null, 2);
+  const current = JSON.stringify({...expected, properties: {note: String.raw`"one": "two": \\ \"`}}, null, 2);
   // Reprocessing a categorized export must preserve the original scan ID.
   expected.runs[0].automationDetails = {id: 'workflow-category/'};
   await writeFile(value.sarifPath, JSON.stringify(expected));
@@ -264,5 +295,18 @@ test('review-based reports preserve manifest status and findings without a cover
     assert.equal(result.scanStatus, status === 'completed' ? 'completed' : 'failed');
     assert.equal(result.policyStatus, status === 'completed' ? 'passed' : 'not-evaluated');
     assert.equal(result.sarifUploadReady, status === 'completed');
+  }
+});
+
+test('invalid deferred counts stay unavailable without changing the severity policy', async t => {
+  const {value, analyze} = await fixture(t);
+  delete value.coverage;
+  delete value.manifest.scan.coverageRef;
+  for (const deferredCount of [-1, 0.5, Number.MAX_SAFE_INTEGER + 1, '2', '<b>0</b>']) {
+    Object.assign(value, {review: {excludedPaths: [], deferredCount}});
+    const result = await analyze({exitCode: 1});
+    assert.equal(result.deferredCount, undefined);
+    assert.equal(result.policyStatus, 'failed');
+    assert.equal(result.scanStatus, 'completed');
   }
 });

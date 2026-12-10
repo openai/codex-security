@@ -406,7 +406,9 @@ function createSessionUsage(observeUsage: boolean) {
     startedAt: null as number | null,
     inheritedUsage: null as ScanTokenUsage | null,
     replaying: false,
+    firstReplayCounter: false,
     usage: null as ScanTokenUsage | null,
+    nativeUsage: null as ScanTokenUsage | null,
     tokensUpdatedAt: null as string | null,
     accountRateLimits: observeUsage
       ? new Map<string, ScanAccountRateLimit>()
@@ -3191,8 +3193,8 @@ async function readWorkerReceipts(
           await readFile(join(directory, entry.name), "utf8"),
         );
       } catch (error) {
-        if (isMissingFile(error)) continue;
-        throw error;
+        if (!isMissingFile(error)) result.errors.push(error);
+        continue;
       }
       if (
         !isRecord(receipt) ||
@@ -3347,6 +3349,7 @@ function readSessionEvent(
   if (event["type"] === "session_meta") {
     if (session.threadId !== null) {
       session.replaying = payload["id"] !== session.threadId;
+      session.firstReplayCounter = session.replaying;
       if (!session.replaying)
         session.events?.push(sessionObservation(session, event));
       return;
@@ -3366,7 +3369,16 @@ function readSessionEvent(
     if (event["type"] !== "event_msg") return;
     if (payload["type"] === "token_count" && isRecord(payload["info"])) {
       const usage = tokenUsage(payload["info"]["total_token_usage"]);
-      if (usage !== null) session.inheritedUsage = usage;
+      // Older cumulative snapshots can replay after a newer parent total.
+      // Compare only within one replay, since another fork can start lower.
+      if (
+        usage !== null &&
+        (session.firstReplayCounter ||
+          shouldReplaceUsage(session.inheritedUsage, usage))
+      ) {
+        session.inheritedUsage = usage;
+        session.firstReplayCounter = false;
+      }
     }
     if (
       payload["type"] === "task_started" &&
@@ -3395,14 +3407,14 @@ function readSessionEvent(
     // Native thread totals include compaction and any earlier turns. They are
     // scoped to thread_id, unlike inherited legacy token_count snapshots.
     const total = tokenUsage(payload["thread_token_usage"]);
+    const responses = session.responseUsage;
     const recorded =
-      total !== null && total.total_tokens >= session.responseUsage.total_tokens
+      total !== null && shouldReplaceUsage(responses, total)
         ? total
-        : session.responseUsage;
-    if (
-      session.usage === null ||
-      recorded.total_tokens >= session.usage.total_tokens
-    ) {
+        : responses;
+    if (shouldReplaceUsage(session.nativeUsage, recorded))
+      session.nativeUsage = recorded;
+    if (shouldReplaceUsage(session.usage, recorded)) {
       observeUsageEvent(session, event["timestamp"], recorded);
       session.usage = recorded;
     }
@@ -3575,14 +3587,12 @@ function readSessionEvent(
     session.inheritedUsage === null || usage === null
       ? usage
       : subtractTokenUsage(usage, session.inheritedUsage);
-  // Older runtimes only emit token_count. In newer rollouts these snapshots can
-  // lag compaction receipts, so do not replace a more complete native total.
+  // A later legacy snapshot can correct earlier writes only if the native
+  // record for those counters omitted them.
   const measured =
     ownUsage !== null &&
-    (session.usage === null ||
-      ownUsage.total_tokens > session.usage.total_tokens ||
-      (session.responseUsage === null &&
-        ownUsage.total_tokens === session.usage.total_tokens));
+    shouldReplaceUsage(session.usage, ownUsage) &&
+    shouldReplaceUsage(session.nativeUsage, ownUsage, true);
   observeUsageEvent(
     session,
     event["timestamp"],
@@ -3590,6 +3600,36 @@ function readSessionEvent(
     payload["rate_limits"],
   );
   if (measured) session.usage = ownUsage;
+}
+
+function shouldReplaceUsage(
+  previous: ScanTokenUsage | null,
+  next: ScanTokenUsage,
+  preferPreviousOnTie = false,
+): boolean {
+  if (previous === null) return true;
+  if (next.total_tokens !== previous.total_tokens)
+    return next.total_tokens > previous.total_tokens;
+  // Either source can omit cache writes for the same usage.
+  return preferPreviousOnTie
+    ? losesCacheWriteDetail(next, previous)
+    : !losesCacheWriteDetail(previous, next);
+}
+
+function losesCacheWriteDetail(
+  previous: ScanTokenUsage,
+  next: ScanTokenUsage,
+): boolean {
+  return (
+    next.cache_write_input_tokens_reported === false &&
+    (previous.cache_write_input_tokens > next.cache_write_input_tokens ||
+      (previous.cache_write_input_tokens === next.cache_write_input_tokens &&
+        previous.cache_write_input_tokens_reported !== false)) &&
+    previous.input_tokens === next.input_tokens &&
+    previous.cached_input_tokens === next.cached_input_tokens &&
+    previous.output_tokens === next.output_tokens &&
+    previous.reasoning_output_tokens === next.reasoning_output_tokens
+  );
 }
 
 function observeUsageEvent(
@@ -3970,16 +4010,22 @@ function subtractTokenUsage(
   usage: ScanTokenUsage,
   inherited: ScanTokenUsage,
 ): ScanTokenUsage | null {
+  const unknownWrites =
+    usage.cache_write_input_tokens_reported === false ||
+    inherited.cache_write_input_tokens_reported === false;
+  // An omitted count is a lower bound. Only writes beyond the parent's
+  // maximum possible writes can be attributed to the fork.
+  const parentWrites =
+    inherited.cache_write_input_tokens_reported === false
+      ? inherited.input_tokens - inherited.cached_input_tokens
+      : inherited.cache_write_input_tokens;
+  const writes = usage.cache_write_input_tokens - parentWrites;
   return tokenUsage({
     input_tokens: usage.input_tokens - inherited.input_tokens,
     cached_input_tokens:
       usage.cached_input_tokens - inherited.cached_input_tokens,
-    cache_write_input_tokens:
-      usage.cache_write_input_tokens - inherited.cache_write_input_tokens,
-    ...(usage.cache_write_input_tokens_reported === false ||
-    inherited.cache_write_input_tokens_reported === false
-      ? { cache_write_input_tokens_reported: false }
-      : {}),
+    cache_write_input_tokens: unknownWrites ? Math.max(0, writes) : writes,
+    ...(unknownWrites ? { cache_write_input_tokens_reported: false } : {}),
     output_tokens: usage.output_tokens - inherited.output_tokens,
     reasoning_output_tokens:
       usage.reasoning_output_tokens - inherited.reasoning_output_tokens,

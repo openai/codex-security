@@ -460,11 +460,17 @@ Anyone signed in to GitHub with read access to the repository can download the
 reports, which can contain source code and vulnerability details. Set
 `retention-days` to change the default of seven days.
 
+The job summary and log show how many review items the scan deferred, even
+when it reported no findings. If the CLI omitted that information, the Action
+shows `unavailable`. Deferred items do not change the severity policy.
+
 When the scan records scope limitations, the job summary displays them. For
 example, a time-limited Deep scan can finish before any source review completes.
 
 The job summary includes the configured provider, reported input/cached/output
-token usage, and estimated USD cost, including a range when supplied by the CLI.
+token usage, and estimated USD cost. Both the summary and the log show the
+CLI's cost range or indicate when the upper estimate is unavailable.
+The numeric `estimated-cost` output keeps the CLI's baseline estimate.
 Missing measurements or pricing appear as `unavailable`; measured zeros remain
 zero. Cost estimates are not billing totals.
 
@@ -497,7 +503,10 @@ After an execution failure, the Action returns paths to usable reports and sets
 checkout, and requested artifact-upload or runtime-cleanup failures also fail
 the step. Empty diffs and dry runs use `scan-status: skipped`.
 
-SARIF is optional. If it cannot be produced, the Action warns and sets
+SARIF is optional. Before enabling upload, the Action checks for UTF-8 JSON
+with unique object keys, a SARIF 2.1.0 report with at least one run and a
+driver name for each run, and supported source references. If the CLI cannot
+produce the report or these checks fail, the Action warns and sets
 `report-status: partial` and `sarif-upload-ready: false`. Summaries, annotations,
 and JSON reports remain available, and the scan outcome is preserved. This report
 availability status does not describe scan coverage. A requested
@@ -530,6 +539,34 @@ uploader can apply that category.
 See [GitHub's SARIF upload requirements](https://docs.github.com/en/code-security/how-tos/find-and-fix-code-vulnerabilities/integrate-with-existing-tools/upload-sarif-file)
 for code scanning availability and permissions.
 
+### Publish SARIF from a separate job
+
+For trusted default-branch pushes, copy the [split SARIF workflow](examples/split-sarif.yml)
+into `.github/workflows`, pin a reviewed Action distribution commit as in
+[Quick start](#quick-start), and configure `CODEX_SECURITY_API_KEY`.
+
+The scan job checks out the triggering SHA with `contents: read` and receives the
+inference key. It stages eligible SARIF as one unarchived file with one-day
+retention. A severity threshold can fail the scan and the overall workflow while
+still allowing publication. SARIF can contain source and vulnerability details,
+so restrict artifact access.
+
+Only the publisher has `security-events: write`. It runs on a fresh hosted
+runner without a checkout or inference key. It checks the scan SHA and ref
+against the push, downloads the immutable artifact by ID from the same run,
+verifies its digest and requires exactly one regular file from the producing
+attempt. You can retry the publisher until the artifact expires, then rerun the
+full workflow. Without source, the uploader relies on the CLI for fingerprints
+and source-line hashes. The publisher still parses scanner-controlled SARIF.
+A compromised scanner can falsify findings and use its inference key and
+artifact-service credentials.
+
+For pull requests, use the [PR workflow's](examples/pull-request.yml)
+same-repository and current head/base checks, define how to handle forks and
+secrets, bind uploads to the verified PR head/ref, and preserve the required
+review gate. Never execute untrusted PR code with scan or publishing credentials
+under `pull_request_target`.
+
 ## Runtime
 
 The Action installs a pinned CLI release from npm using a committed dependency
@@ -539,7 +576,9 @@ Bubblewrap from `PATH`; see [Ubuntu sandbox setup](#ubuntu-sandbox-setup) for VM
 setup and requirements for self-hosted runners and job containers.
 
 npm and Python are found on the runner's `PATH`; `actions/setup-node` and `actions/setup-python` can select installations.
-Python helpers preserve the selected virtual environment and library settings.
+Install runner tools and virtual environments outside the checkout. The Action
+skips search directories inside the checkout and those that link npm or Python
+back into it. Python helpers preserve the selected virtual environment and library settings.
 The runner's process tracking marker is retained by the scan coordinator and Deep Scan workers.
 See [inference providers](#inference-providers) for the environment variables
 to pass to the scan step.
@@ -688,6 +727,7 @@ All outputs are strings. An empty cost or count means unavailable, not zero.
 | `policy-status` | passed, failed, or not-evaluated. Failed or skipped scans are not-evaluated. |
 | `report-status` | ready, partial, or failed. Missing optional SARIF yields partial without failing the scan; required reporting failures yield failed. |
 | `exit-code` | CLI exit code, or empty if the CLI was not started. 0 means success, 1 means findings policy failed, and 2 means execution failed. |
+| `cli-version` | Installed Codex Security CLI version, or empty if runtime setup was skipped or failed. |
 | `scanned-sha` | Verified checkout commit SHA. |
 | `analysis-ref` | GitHub ref matching the scanned revision. |
 | `sarif-upload-ready` | true only for validated SARIF from a completed scan with a publishable immutable revision. Remains true after severity-policy failure. |
@@ -696,6 +736,7 @@ All outputs are strings. An empty cost or count means unavailable, not zero.
 | `medium-count` | Available medium findings, or empty before results are available. |
 | `low-count` | Available low findings, or empty before results are available. |
 | `informational-count` | Available informational findings, or empty before results are available. |
+| `deferred-count` | Number of review items deferred by the scan, or empty if unavailable. |
 | `estimated-cost` | Estimated USD cost reported by the CLI. Empty means unavailable, not zero. |
 
 <!-- action-reference:end -->

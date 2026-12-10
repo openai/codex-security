@@ -1,0 +1,109 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { test } from "bun:test";
+import {
+  checkShell,
+  checkShutdown,
+  compare,
+  differences,
+} from "../bin/optimize-container/scripts/compare.mjs";
+
+test("semantic changes, missing checks and failed references cannot pass", () => {
+  const keys = ["locale", "published"];
+  assert.deepEqual(
+    differences(
+      { locale: "Dokument", published: true },
+      { locale: "Document" },
+      keys,
+    ),
+    keys,
+  );
+  assert.deepEqual(
+    differences(null, { locale: "", published: false }, keys),
+    keys,
+  );
+  assert.throws(() => differences(null, { other: true }, keys));
+  assert.throws(() => compare({ checks: [] }), /check names/);
+  assert.throws(
+    () =>
+      compare({ checks: keys, candidates: [{}], state: ["/data,source=/"] }),
+    /volume path/,
+  );
+  assert.throws(
+    () => compare({ checks: keys, candidates: [{}], source: "demo:latest" }),
+    /image ID/,
+  );
+});
+
+test("rejects ignored options, duplicate state and excessive volume creation", () => {
+  const plan = { checks: ["ok"], candidates: [{}] };
+  assert.throws(() => compare({ ...plan, privileged: true }), /Unrecognized/);
+  for (const state of [
+    ["/a", "/a"],
+    Array.from({ length: 33 }, (_, i) => `/v${i}`),
+  ]) {
+    assert.throws(() => compare({ ...plan, state }), /volume path/);
+  }
+});
+
+test("rejects crashes, forced shutdown and OOM kills", () => {
+  checkShutdown("exited 0 false");
+  checkShutdown("exited 143 false");
+  for (const status of [
+    "exited 1 false",
+    "exited 137 false",
+    "exited 0 true",
+    "running 0 false",
+  ]) {
+    assert.throws(() => checkShutdown(status), /stop cleanly/);
+  }
+});
+
+test("all four shell UIDs must match the declared non-root user", () => {
+  checkShell("70 70 70 70", "70");
+  for (const status of ["", "ready", "70 0 70 70", "70 70 0 70", "1 1 1 1"]) {
+    assert.throws(() => checkShell(status, "70"), /UID mismatch/);
+  }
+});
+
+const entry = fileURLToPath(
+  new URL("../bin/codex-security.mjs", import.meta.url),
+);
+function cli(...args: string[]) {
+  return spawnSync("node", [entry, "optimize-container", ...args], {
+    encoding: "utf8",
+  });
+}
+
+test("Docker actions require explicit opt-in and unambiguous arguments", () => {
+  for (const args of [
+    ["--demo"],
+    ["--skill"],
+    ["--plan", "missing"],
+    ["--experimental", "--demo", "--plan", "missing"],
+    ["--experimental", "--plan", "--help"],
+  ]) {
+    const result = cli(...args);
+    assert.equal(result.status, 2);
+    assert.match(result.stderr, /--experimental/);
+    assert.equal(result.stdout, "");
+  }
+  const skill = cli("--experimental", "--skill");
+  assert.equal(skill.status, 0);
+  assert.match(skill.stdout, /--experimental --plan/);
+});
+
+test.skipIf(process.env["CODEX_SECURITY_DOCKER_TEST"] !== "1")(
+  "replacement detects lost state and selects a smaller non-root pair",
+  () => {
+    const result = cli("--experimental", "--demo");
+    assert.equal(result.status, 0, result.stderr);
+    const { candidates, selected } = JSON.parse(result.stdout);
+    assert.match(candidates[0].error, /USER/);
+    assert.deepEqual(candidates[1].deployments[1].failed, ["phase"]);
+    assert.deepEqual(selected, candidates[3]);
+    assert.ok(selected.devShell && selected.savedBytes > 0);
+  },
+  180000,
+);

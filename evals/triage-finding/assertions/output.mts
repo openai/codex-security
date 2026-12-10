@@ -1,4 +1,32 @@
-import type { TriageResult } from "../types.ts";
+import type { TriageFinding, TriageResult } from "../types.ts";
+
+export function fixHandoffError(finding: TriageFinding) {
+  const handoff = finding.fix_finding_handoff;
+  if (finding.verdict === "confirmed") {
+    if (typeof handoff !== "string" || !handoff.trim()) {
+      return "confirmed finding must include a non-empty fix_finding_handoff";
+    }
+  } else if (handoff !== null) {
+    return "non-confirmed finding must use null for fix_finding_handoff";
+  }
+}
+
+export function rankError(finding: TriageFinding) {
+  const priority = finding.exploitability_stack_rank;
+  if (finding.verdict === "not_actionable") {
+    if (
+      priority?.rank !== null ||
+      priority.rank_queue !== null ||
+      priority.drivers?.length
+    ) {
+      return "not_actionable finding must use null rank and rank_queue and no drivers";
+    }
+  } else if (priority?.rank_queue !== finding.verdict) {
+    return `rank_queue must match verdict ${finding.verdict}`;
+  } else if (!Number.isInteger(priority?.rank) || priority.rank! < 1) {
+    return "actionable or unresolved finding must use a positive integer rank";
+  }
+}
 
 export function gradeFailures(failures: string[], successReason: string) {
   const pass = failures.length === 0;

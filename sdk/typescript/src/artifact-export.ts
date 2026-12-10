@@ -1,10 +1,13 @@
+import { normalizedScanRelativePath } from "./contract-values.js";
+import { readCompletedThreatModelPath } from "./contract.js";
+import type { ScanManifest } from "./models.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 import { spawn } from "node:child_process";
 import { realpath as callbackRealpath } from "node:fs";
 import { lstat, realpath } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve } from "node:path";
-import { Writable as NodeWritable } from "node:stream";
-import { pipeline } from "node:stream/promises";
+import { finished as watchFinished, Writable } from "node:stream";
+import { finished, pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
 import type { JsonObject } from "./config.js";
 import { resolveConfigPath } from "./config-path.js";
@@ -223,13 +226,35 @@ export async function writeThreatModel(
   return result.stderr.trim().replace(/^codex-security: warning: /u, "");
 }
 
+export interface ModelPathOptions extends HelperOptions {
+  bundled?: boolean;
+}
+
 /** Read the current document path without making an optional projection required. */
 export async function readThreatModelPath(
   directory: string,
-  options: HelperOptions = {},
+  options: ModelPathOptions & { manifest?: ScanManifest } = {},
 ): Promise<string | null> {
   try {
     options.signal?.throwIfAborted();
+    const { manifest, bundled, signal } = options;
+    if (bundled && manifest?.scan.status === "completed") {
+      if (!manifest.scan.threatModel) {
+        // Only indexed Markdown can provide a historical model in a sealed scan.
+        const historical = manifest.scan.artifacts.some(({ path }) =>
+          /(?:^|\/)threat_?model\.md$/iu.test(
+            normalizedScanRelativePath(path) ?? "",
+          ),
+        );
+        if (!historical) return null;
+      } else if (
+        process.platform === "linux" ||
+        process.platform === "darwin"
+      ) {
+        // Keep the Windows reader's reparse-point and sharing checks.
+        return await readCompletedThreatModelPath(directory, manifest, signal);
+      }
+    }
     const result = await runArtifactHelper(
       ["--scan-dir", directory, "--describe-threat-model"],
       options,
@@ -277,8 +302,8 @@ export async function runArtifactExport(
       ...(arguments_.output === "-" && output !== undefined ? { output } : {}),
     },
   );
-  if (arguments_.format === "servicenow-avit" && result.stderr) {
-    diagnostics.write(result.stderr);
+  if (artifact === "findings" && result.stderr) {
+    writeOptionalDiagnostic(diagnostics, result.stderr);
   }
   return (arguments_.output === "-" && output === undefined) ||
     arguments_.includeMetadata
@@ -473,15 +498,46 @@ export async function exportArtifact(
   };
 }
 
+export function writeOptionalDiagnostic(
+  stream: ArtifactOutput,
+  message: string,
+): void {
+  try {
+    if (!(stream instanceof Writable)) {
+      stream.write(message);
+    } else if (stream.writable) {
+      stream.write(message, (error) => {
+        // Node calls the write callback before emitting its error. A stalled
+        // write needs no listener, and other consumers still receive the event.
+        if (
+          error &&
+          !stream.closed &&
+          stream.errored === error &&
+          !stream.listenerCount("error")
+        )
+          stream.once("error", () => {});
+      });
+    }
+  } catch {}
+}
+
 export async function writeArtifactOutput(
   output: ArtifactOutput,
   value: string | Uint8Array | AsyncIterable<Uint8Array>,
 ): Promise<void> {
-  const destination = new NodeWritable({
+  const stream = output instanceof Writable ? output : undefined;
+  let writePending = false;
+  const destination = new Writable({
     write(chunk, _encoding, callback) {
       try {
-        if (output instanceof NodeWritable) {
-          output.write(chunk, callback);
+        if (stream) {
+          writePending = true;
+          stream.write(chunk, (error) => {
+            // Stdio can still be writable here, before it emits the write error.
+            if (!error) writePending = false;
+            callback(error);
+            if (destination.destroyed) detachIfIdle();
+          });
         } else if (output.write(chunk)) {
           callback();
         } else {
@@ -492,26 +548,31 @@ export async function writeArtifactOutput(
           );
         }
       } catch (error) {
+        writePending = false;
         callback(error instanceof Error ? error : new Error(String(error)));
       }
     },
   });
-  const forwardError = (error: Error): void => {
-    destination.destroy(error);
-  };
-  if (output instanceof NodeWritable) output.once("error", forwardError);
-  try {
-    await pipeline(
-      typeof value === "string" || value instanceof Uint8Array
-        ? [value]
-        : value,
-      destination,
-    );
-  } finally {
-    if (output instanceof NodeWritable) {
-      output.removeListener("error", forwardError);
-    }
+  const detach =
+    stream &&
+    watchFinished(stream, { readable: false }, (error) => {
+      detach?.();
+      destination.destroy(error ?? undefined);
+    });
+  function detachIfIdle() {
+    // A producer can fail during a write. A write can fail before its
+    // stream emits the error from asynchronous destruction.
+    if (!writePending && stream?.writable) detach?.();
   }
+  destination.once("close", detachIfIdle);
+  const source =
+    typeof value === "string" || value instanceof Uint8Array ? [value] : value;
+  // An exporter may wait for the destination before producing another chunk.
+  // Observe write failures before pipeline waits for the source to close.
+  await Promise.all([
+    finished(destination, { cleanup: true }),
+    pipeline(source, destination),
+  ]);
 }
 
 export function exportEnvironment(

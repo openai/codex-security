@@ -1,7 +1,7 @@
 import { constants } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { isRecord, safeSourcePath, assertSafeSarif } from './sarif.ts';
+import { isRecord, safeSourcePath, parseSarif } from './sarif.ts';
 
 export type Severity = 'critical' | 'high' | 'medium' | 'low' | 'informational';
 export type ScanStatus = 'completed' | 'failed' | 'skipped';
@@ -36,6 +36,7 @@ export interface ScanResults {
   reportStatus: ReportStatus;
   findings: Finding[];
   scopeLimitations?: string[];
+  deferredCount?: number;
   counts?: Record<Severity, number>;
   usage?: { input_tokens: number; cached_input_tokens: number; output_tokens: number };
   estimatedCost?: number;
@@ -99,13 +100,11 @@ export async function readReportFile(root: string, name: string): Promise<Buffer
 
 async function prepareSarif(root: string): Promise<void> {
   await processReportFile(root, 'exports/results.sarif', (bytes) => {
-    const sarif: unknown = JSON.parse(bytes.toString('utf8'));
-    assertSafeSarif(sarif);
+    const sarif = parseSarif(bytes);
     // Migrate older CLI scan IDs so upload-sarif can assign the workflow category.
-    if (!isRecord(sarif) || !Array.isArray(sarif.runs)) return;
     let changed = false;
     for (const run of sarif.runs) {
-      if (!isRecord(run) || run.automationDetails === undefined) continue;
+      if (run.automationDetails === undefined) continue;
       const details = run.automationDetails;
       if (isRecord(details) && typeof details.id === 'string') {
         const properties = isRecord(run.properties) ? run.properties : {};
@@ -160,12 +159,21 @@ export async function analyzeResults(options: ResultOptions): Promise<ScanResult
     result.errors.push((error as Error).message);
     return result;
   }
+  const deferredCount = value.review?.deferredCount ?? value.manifest.scan.review?.deferredCount;
+  if (Number.isSafeInteger(deferredCount) && deferredCount >= 0) result.deferredCount = deferredCount;
+  else if (Array.isArray(value.coverage?.deferred)) result.deferredCount = value.coverage.deferred.length;
   const limitations = value.manifest.scan.scope?.limitations;
   if (Array.isArray(limitations)) result.scopeLimitations = limitations.filter((item: unknown) => typeof item === 'string');
   result.counts = { critical: 0, high: 0, medium: 0, low: 0, informational: 0 };
   for (const finding of result.findings) result.counts[finding.severity] += 1;
   const usage = value.turn?.usage;
-  result.usage = usage == null ? undefined : {...usage, cached_input_tokens: usage.cached_input_tokens ?? 0};
+  if (usage != null) {
+    const {input_tokens, cached_input_tokens, output_tokens} = usage;
+    if ([input_tokens, cached_input_tokens, output_tokens].every(count => Number.isSafeInteger(count) && count >= 0) &&
+        cached_input_tokens <= input_tokens) {
+      result.usage = {input_tokens, cached_input_tokens, output_tokens};
+    }
+  }
   result.estimatedCost = value.cost?.estimatedUsd;
   result.estimatedCostRange = value.cost?.estimatedUsdRange;
   result.paths = {resultsDirectory: options.resultsDirectory, manifestPath: join(options.resultsDirectory, 'scan-manifest.json'),

@@ -25,8 +25,8 @@ function nonempty(value: string) {
 }
 
 /** One matched revision per packet. Keep the key with the evaluator. */
-export function prepareReview(arms: Arm[], deadlineMs: number) {
-  if (!Number.isFinite(deadlineMs) || deadlineMs < 0)
+export function prepareReview(arms: Arm[], reviewThroughMs: number) {
+  if (!Number.isFinite(reviewThroughMs) || reviewThroughMs < 0)
     throw new Error("Expected a nonnegative review deadline.");
   const seen = new Set<string>();
   const packet: (Delivery["finding"] & { id: string })[] = [];
@@ -37,7 +37,7 @@ export function prepareReview(arms: Arm[], deadlineMs: number) {
     const items = deliveries.flatMap(({ visibleMs, finding }, index) => {
       if (!Number.isFinite(visibleMs) || visibleMs < 0)
         throw new Error("Expected elapsed time to first visibility.");
-      if (visibleMs > deadlineMs) return [];
+      if (visibleMs > reviewThroughMs) return [];
       const id = randomUUID();
       const { title, locations } = finding;
       if (!nonempty(title)) throw new Error("Expected a finding title.");
@@ -76,8 +76,11 @@ export function adjudicate(
   for (const decision of decisions) {
     const { id, issueId, confirmed, reviewMinutes } = decision;
     if (pending.has(id)) throw new Error("Duplicate review ID.");
+    if (!nonempty(issueId) || issueId !== issueId.trim())
+      throw new Error(
+        `Expected a nonempty, trimmed issue ID for review ${id}.`,
+      );
     if (
-      !nonempty(issueId) ||
       typeof confirmed !== "boolean" ||
       !Number.isFinite(reviewMinutes) ||
       reviewMinutes < 0

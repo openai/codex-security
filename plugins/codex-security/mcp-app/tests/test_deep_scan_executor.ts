@@ -1163,6 +1163,9 @@ env_key = "CODEX_API_KEY"
         ? [undefined, "fixture-resume"]
         : [undefined]) {
         if (resumeThreadId) {
+          runtimeEnvironment.PATH +=
+            path.delimiter + path.join(fixture.root, "resumed");
+          process.env.PATH = runtimeEnvironment.PATH;
           runtimeEnvironment.RUNNER_TRACKING_ID = "synthetic-resumed-job";
           process.env.RUNNER_TRACKING_ID =
             runtimeEnvironment.RUNNER_TRACKING_ID;
@@ -2559,6 +2562,7 @@ async function withWorkerFixture<Result>(
 async function testWorkerTerminalEvents() {
   const quota = "Quota exceeded. Check your plan and billing details.";
   const policy = "Request blocked by cyberPolicy.";
+  const refusal = "The input was rejected by the content policy.";
   const namespace =
     "private source\nbwrap: Creating new namespace failed: nesting depth or /proc/sys/user/max_user_namespaces exceeded (ENOSPC)";
   const retry = "Reconnecting... 2/5 (stream disconnected before completion)";
@@ -2581,6 +2585,7 @@ async function testWorkerTerminalEvents() {
     const events = [
       { type: "error", message: retry },
       { type: "error", message: quota },
+      { type: "error", message: refusal },
       item("reply", { type: "agent_message", text: policy }),
       item("command", {
         type: "command_execution",
@@ -2607,6 +2612,7 @@ async function testWorkerTerminalEvents() {
     assert.deepEqual(result.diagnostics, [
       { code: "worker_error", message: retry },
       { code: "worker_error", message: quota },
+      { code: "worker_error", message: refusal },
       { code: "sandbox_namespace_exhausted", message: namespace },
       { code: "artifact_tool_failed", message: "cs_artifacts disconnected" },
       { code: "artifact_tool_failed", message: ipcFrameError },
@@ -2617,6 +2623,7 @@ async function testWorkerTerminalEvents() {
     ]);
     for (const [message, permanent, resumeThreadId] of [
       [policy, true, undefined],
+      ["Error running remote compact task: " + refusal, true, "prior"],
       ["Error running remote compact task: " + quota, true, "prior"],
       ["429 Too Many Requests: " + policy, false, "prior"],
     ] as const) {

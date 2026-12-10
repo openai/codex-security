@@ -356,6 +356,13 @@ test("a required check can block a pending verdict without saving a checkpoint",
 });
 
 const flagged = "Request flagged for possible cybersecurity risk.";
+const bioMessage = "This content was flagged for possible biological risk.";
+const bioRequest =
+  "This request has been flagged for possible biological risk.";
+const misalignment =
+  "This request was blocked due to a misalignment policy violation.";
+const contentMessage = "The input was rejected by the content policy.";
+const compactMessage = `Error running remote compact task:   ${contentMessage}  `;
 const refusal = "I’m sorry, but I can’t assist with your request.";
 const blocked = "Request blocked.";
 const policyText = "Request rejection due to cyber_policy.";
@@ -372,6 +379,13 @@ test.each([
   ["request wording", failedRequest(policyText), policyText],
   ["turn code", failedTurn(blocked, "cyberPolicy"), blocked],
   ["turn wording", failedTurn(flagged, "other"), flagged],
+  ["bare policy code", failedTurn("cyber_policy", "other"), "cyber_policy"],
+  ["biological policy code", failedTurn(blocked, "bioPolicy"), blocked],
+  ["legacy biological policy", failedTurn(bioMessage, "other"), bioMessage],
+  ["biological request", failedRequest(bioRequest), bioRequest],
+  ["misalignment wording", failedTurn(misalignment, "other"), misalignment],
+  ["content policy", failedTurn(contentMessage, "other"), contentMessage],
+  ["remote compaction", failedTurn(compactMessage, "other"), compactMessage],
   ["assistant response", { turns: [[response(refusal), completed]] }, refusal],
   [
     "required check",
@@ -387,6 +401,10 @@ test.each([
     );
   },
 );
+
+function modelFailure(text: string) {
+  return [text, failedTurn(text, "other"), "model", modelReason, text] as const;
+}
 
 test.each([
   [
@@ -410,13 +428,9 @@ test.each([
     modelReason,
     flagged,
   ],
-  [
-    "unknown model error",
-    failedTurn("Unknown failure", "other"),
-    "model",
-    modelReason,
-    "Unknown failure",
-  ],
+  modelFailure("Request refused: cyber policy service unavailable"),
+  modelFailure("Connection refused while fetching cyber-policy.ts"),
+  modelFailure("Unknown failure"),
 ] as const)(
   "reports %s once despite provider wording or a pending decision",
   async (_case, script, category, reason, display) => {
@@ -446,7 +460,10 @@ test.each([
     "usageLimitExceeded",
     failedTurn("Rate limit exceeded", "usageLimitExceeded"),
   ],
-  ["rateLimitExceeded", failedTurn("Rate limit reached", "rateLimitExceeded")],
+  [
+    "rateLimitExceeded",
+    failedTurn("Too many requests for cyber_policy.", "rateLimitExceeded"),
+  ],
   [
     "policyCapacityUnavailable",
     failedTurn(flagged, "policyCapacityUnavailable"),
@@ -455,10 +472,7 @@ test.each([
     "serverOverloaded",
     failedTurn("Selected model is at capacity.", "serverOverloaded"),
   ],
-  [
-    "internalServerError",
-    failedTurn("Internal server error", "internalServerError"),
-  ],
+  ["internalServerError", failedTurn(contentMessage, "internalServerError")],
   ["HTTP 408", failedTurn(flagged, httpStatus(408))],
   ["HTTP 429", failedRequest(flagged, httpStatus(429))],
   ["HTTP 500", failedTurn(flagged, httpStatus(500))],
@@ -614,6 +628,7 @@ test("starts an isolated read-only review with ephemeral credentials", async () 
   const server = await reviewServer();
   server.env["OPENAI_API_KEY"] = " \t";
   server.env["CODEX_API_KEY"] = apiKey;
+  server.env["CODEX_SECURITY_EMBEDDINGS_API_KEY"] = "synthetic-embedding-key";
   expect(await server.run()).toEqual(distinct);
   const session = server.sessions[0]!;
   const command = resolveCodexCommand({}).command;
@@ -624,6 +639,7 @@ test("starts an isolated read-only review with ephemeral credentials", async () 
   expect(existsSync(session.cwd)).toBe(false);
   expect(session.args).toContain('cli_auth_credentials_store="ephemeral"');
   expect(session.args.join(" ")).not.toContain(apiKey);
+  expect(session.env["CODEX_SECURITY_EMBEDDINGS_API_KEY"]).toBeUndefined();
   expect(configArg(session.args, "windows")).toEqual({
     sandbox: "elevated",
   });
@@ -977,6 +993,9 @@ test.each([
   "Request blocked by a safety policy violation.",
   "Safety policy violation",
   "Content policy refusal",
+  "Cyber_policy_violation",
+  "Request was rejected by cyber policy because the request is prohibited.",
+  "Error running remote compact task: Content policy violation",
   "The review has been blocked under the safety policy.",
   "This request was refused under the safety policy",
   "Request flagged for potentially high-risk cyber activity.",
@@ -1019,9 +1038,15 @@ test.each([
   "Safety policy: request refused as the upstream service is unavailable.",
   "Failed to contact safety policy: request refused by upstream with 503",
   "Connection refused while fetching content-policy.ts",
+  "Command failed: " + contentMessage,
+  "Command failed: " + bioRequest,
+  "Command failed: " + misalignment,
   "Artifact upload failed due to content policy violation",
   "Artifact upload failed due to safety policy violation",
   "Content policy refusal report upload failed",
+  "Cyber policy refusal report upload failed",
+  "Artifact upload failed due to cyber policy violation",
+  "Request rejected by the cyber policy service after a timeout",
   "Artifact publication was refused due to the content policy.",
   "Artifact publication refusal due to the content policy.",
   "The review failed because the content policy requires refusal of unsupported media",

@@ -12,7 +12,7 @@ from fractions import Fraction
 from functools import cache
 from itertools import chain
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, TypeVar
+from typing import Any, Callable, Literal, TypeVar
 
 # Some plugin hosts launch Python with safe-path isolation enabled.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -332,6 +332,11 @@ def coverage_summary_for_history(
             summary["deferredReview"] = [
                 {"reason": row["reason"], "paths": row.get("paths", [])} for row in deferred
             ]
+        elif scan["seal_manifest_digest"] is not None and "coverageRef" not in saved_scan:
+            # A scan sealed before workbench completion may have only a summary.
+            count = saved_scan.get("review", {}).get("deferredCount")
+            if type(count) is int and 0 <= count <= 9_007_199_254_740_991:
+                summary["deferredCount"] = count
     return summary
 
 
@@ -369,6 +374,8 @@ def _same_repository(
         and before_state.resolved_path == after_state.resolved_path
     ):
         return before_stored is None or after_stored is None
+    if before_state.missing or after_state.missing:
+        return False
     if before_state.repository is None or after_state.repository is None:
         if same_repository_worktree(Path(before_state.target_path), Path(after_state.target_path)):
             return True
@@ -396,7 +403,13 @@ def _same_repository(
 
 
 SCAN_SUMMARY_COLUMNS = """
-    scans.*,
+    scans.id, scans.name, scans.parent_scan_id, scans.continuation_thread_id,
+    scans.target_id, scans.target_path, scans.target_revision, scans.target_summary,
+    scans.mode, scans.scope, scans.scan_dir, scans.model, scans.reasoning_effort,
+    scans.status, scans.phase, scans.handoff_status, scans.canceled_at,
+    scans.started_at, scans.updated_at, scans.completed_at, scans.log_completed_at,
+    scans.cost_json, scans.completion_warnings_json,
+    scans.recipe_json IS NOT NULL AS recipe_available,
     lifecycle.snapshot AS lifecycle_json,
     progress.reportable_findings_count,
     progress.scope_file_count,
@@ -435,9 +448,36 @@ def scan_with_progress(connection: sqlite3.Connection, scan_id: str) -> sqlite3.
     ).fetchone()
 
 
+def scan_start_order(*, ascending: bool = False) -> Callable[[str, str], int]:
+    """Compare scan starts at full precision with missing timestamps last."""
+    instant = cache(_timestamp_ns)
+
+    def compare(left: str, right: str) -> int:
+        a, b = instant(left), instant(right)
+        if a is None or b is None:
+            return (a is None) - (b is None)
+        if not ascending:
+            a, b = b, a
+        return (a > b) - (a < b)
+
+    return compare
+
+
 def activity_timestamp_key(value: str) -> tuple[bool, int | Fraction | None, str]:
     instant = _timestamp_ns(value)
     return instant is not None, instant, value
+
+
+def scan_summary_metadata(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        **stored_scan_cost_fields(row["cost_json"]),
+        "lifecycle": json.loads(row["lifecycle_json"]),
+        **(
+            {"warnings": json.loads(row["completion_warnings_json"])}
+            if row["completion_warnings_json"] != "[]"
+            else {}
+        ),
+    }
 
 
 def scan_summary(row: sqlite3.Row) -> dict[str, Any]:
@@ -445,9 +485,8 @@ def scan_summary(row: sqlite3.Row) -> dict[str, Any]:
         "completedAt": row["completed_at"],
         "logCompletedAt": row["log_completed_at"],
         "continuationThreadId": row["continuation_thread_id"],
-        **stored_scan_cost_fields(row["cost_json"]),
+        **scan_summary_metadata(row),
         "findingCount": row["finding_count"],
-        "lifecycle": json.loads(row["lifecycle_json"]),
         "handoffStatus": row["handoff_status"],
         "mode": row["mode"],
         "model": row["model"],
@@ -464,7 +503,7 @@ def scan_summary(row: sqlite3.Row) -> dict[str, Any]:
             "status": "canceled" if row["canceled_at"] else row["status"],
             "updatedAt": row["progress_updated_at"],
         },
-        "recipeAvailable": row["recipe_json"] is not None,
+        "recipeAvailable": bool(row["recipe_available"]),
         "reasoningEffort": row["reasoning_effort"],
         "scanDir": row["scan_dir"],
         "scanId": row["id"],
@@ -475,11 +514,6 @@ def scan_summary(row: sqlite3.Row) -> dict[str, Any]:
         "targetRevision": row["target_revision"],
         "targetSummary": row["target_summary"],
         "updatedAt": max(row["updated_at"], row["progress_updated_at"], key=activity_timestamp_key),
-        **(
-            {"warnings": json.loads(row["completion_warnings_json"])}
-            if row["completion_warnings_json"] != "[]"
-            else {}
-        ),
     }
 
 
@@ -527,7 +561,7 @@ def list_scans(
         values.extend((scan_root, len(prefix), prefix))
     if getattr(args, "scan_id", None):
         clauses.append("scans.id = ?")
-        values.append(args.scan_id)
+        values.append(args.scan_id.lower())
     if args is not None and args.target_id:
         clauses.append("scans.target_id = ?")
         values.append(args.target_id)
@@ -563,26 +597,40 @@ def list_scans(
         julianday(upper(scans.started_at)) DESC
     """
     if sort:
-        direction = "ASC" if sort.endswith("_asc") else "DESC"
+        # SQLite's julianday rounds to milliseconds and rejects some RFC 3339 offsets.
+        compare_starts = scan_start_order(ascending=sort == "started_asc")
+        connection.create_collation("scan_start", compare_starts)
         if sort.startswith("name_"):
+            direction = "ASC" if sort.endswith("_asc") else "DESC"
             connection.create_function("basename", 1, os.path.basename, deterministic=True)
-            order = f"casefold(basename(scans.target_path)) {direction}, scans.started_at DESC"
+            order = (
+                f"casefold(basename(scans.target_path)) {direction}, "
+                "scans.started_at COLLATE scan_start NULLS LAST"
+            )
         else:
-            order = f"julianday(upper(scans.started_at)) {direction} NULLS LAST"
-    if limit is not None:
-        total = connection.execute(
-            f"SELECT COUNT(*) FROM ({SCAN_SUMMARY_QUERY} {where})", values
-        ).fetchone()[0]
-        values.extend((limit + 1, args.offset))
-    rows = connection.execute(
-        f"""
-        {SCAN_SUMMARY_QUERY}
-        {where}
-        ORDER BY {worktree_order} {order}, scans.id
-        {pagination}
-        """,
-        values,
-    ).fetchall()
+            order = "scans.started_at COLLATE scan_start NULLS LAST"
+    # Keep the count and page on one SQLite snapshot even if a scan is renamed.
+    start_snapshot = limit is not None and not connection.in_transaction
+    if start_snapshot:
+        connection.execute("BEGIN")
+    try:
+        if limit is not None:
+            total = connection.execute(
+                f"SELECT COUNT(*) FROM ({SCAN_SUMMARY_QUERY} {where})", values
+            ).fetchone()[0]
+            values.extend((limit + 1, args.offset))
+        rows = connection.execute(
+            f"""
+            {SCAN_SUMMARY_QUERY}
+            {where}
+            ORDER BY {worktree_order} {order}, scans.id
+            {pagination}
+            """,
+            values,
+        ).fetchall()
+    finally:
+        if start_snapshot:
+            connection.rollback()
     scans = [scan_summary(row) for row in rows[:limit]]
     if worktree_order:
         for scan in scans:
@@ -705,18 +753,19 @@ def list_unmatched_scan_pairs(
             continue
         available.append(scan)
 
-    saved_pairs = {
-        frozenset((row["before_scan_id"], row["after_scan_id"]))
-        for row in connection.execute("SELECT before_scan_id, after_scan_id FROM scan_comparisons")
-    }
     if focus_scan_id is not None and focus_scan_id not in scan_ids:
         raise SystemExit("The scan to match is not a completed scan in this repository.")
+    saved_pairs = set()
+    if not args.force and len(available) > 1:
+        saved_pairs = _saved_scan_pairs(
+            connection, {scan["id"] for scan in available}, focus_scan_id
+        )
     batches = []
     skipped = 0
     matching_findings: dict[str, list[dict[str, Any]]] = {}
     compact = os.environ.get("CODEX_SECURITY_MATCHING_PLAN_FORMAT") == "compact"
     sites: dict[str, _FindingSites] = {}
-    known_links: list[sqlite3.Row] | None = None
+    history = None
     for index, after in enumerate(available):
         if focus_scan_id is not None and after["id"] != focus_scan_id:
             continue
@@ -728,27 +777,35 @@ def list_unmatched_scan_pairs(
         previous = [
             before
             for before in candidates
-            if args.force or frozenset((before["id"], after["id"])) not in saved_pairs
+            if frozenset((before["id"], after["id"])) not in saved_pairs
         ]
         skipped += len(candidates) - len(previous)
         if not previous:
             continue
-        if known_links is None:
-            known_links = [] if args.force else _saved_finding_links(connection, set(scan_ids))
+        if args.force:
+            known_groups = []
+        elif focus_scan_id is not None:
+            # Only one batch can be requested, so only read links in its history.
+            through_after = set(scan_ids[: scan_ids.index(focus_scan_id) + 1])
+            known_groups = _known_finding_groups(_saved_finding_links(connection, through_after))
+        else:
+            if history is None:
+                history = _MatchingHistory(connection, scan_ids)
+            known_groups = history.through(after["id"])
         for scan in (*previous, after):
             if scan["id"] not in matching_findings:
                 backfill_finding_details(connection, scan)
                 matching_findings[scan["id"]] = [
-                    _matching_input(row) for row in _scan_findings(connection, scan["id"]).values()
+                    _matching_input(row)
+                    for row in _scan_findings(
+                        connection, scan["id"], include_evidence=True
+                    ).values()
                 ]
-        known_groups = []
-        if known_links:
-            # Unavailable scans can still contribute a saved finding identity.
-            through_after = set(scan_ids[: scan_ids.index(after["id"]) + 1])
-            known_groups = _known_finding_groups(known_links, through_after)
         batches.append(
             {
                 "afterScanId": after["id"],
+                "supportsBatchSave": True,
+                "saveIfMissing": not args.force,
                 **({} if compact else {"afterFindings": matching_findings[after["id"]]}),
                 "beforeScans": [
                     {
@@ -768,6 +825,30 @@ def list_unmatched_scan_pairs(
         "scanCount": len(selected),
         "skippedPairs": skipped,
         "unavailableScans": len(selected) - len(available),
+    }
+
+
+def _saved_scan_pairs(
+    connection: sqlite3.Connection, scan_ids: set[str], focus_scan_id: str | None
+) -> set[frozenset[str]]:
+    # Explicit comparisons can have been saved in either direction.
+    if focus_scan_id is not None:
+        rows = connection.execute(
+            "SELECT before_scan_id, after_scan_id FROM scan_comparisons "
+            "WHERE before_scan_id = ? OR after_scan_id = ?",
+            (focus_scan_id, focus_scan_id),
+        )
+    else:
+        rows = _rows_for_ids(
+            connection,
+            "SELECT before_scan_id, after_scan_id FROM scan_comparisons "
+            "WHERE before_scan_id IN (SELECT value FROM json_each(?))",
+            scan_ids,
+        )
+    return {
+        frozenset((before, after))
+        for before, after in rows
+        if before in scan_ids and after in scan_ids
     }
 
 
@@ -796,8 +877,10 @@ _FindingKey = TypeVar("_FindingKey")
 
 def _finding_aliases(
     links: Iterable[tuple[_FindingKey, _FindingKey]],
+    parents: dict[_FindingKey, _FindingKey] | None = None,
 ) -> dict[_FindingKey, _FindingKey]:
-    parents: dict[_FindingKey, _FindingKey] = {}
+    if parents is None:
+        parents = {}
 
     def root(value: _FindingKey) -> _FindingKey:
         parents.setdefault(value, value)
@@ -813,16 +896,52 @@ def _finding_aliases(
     return parents
 
 
-def _known_finding_groups(links: list[sqlite3.Row], scan_ids: set[str]) -> list[list[str]]:
+def _known_finding_groups(
+    links: list[sqlite3.Row], aliases: dict[str, str] | None = None
+) -> list[list[str]]:
     aliases = _finding_aliases(
-        (link["before_finding_id"], link["after_finding_id"])
-        for link in links
-        if link["before_scan_id"] in scan_ids and link["after_scan_id"] in scan_ids
+        ((link["before_finding_id"], link["after_finding_id"]) for link in links),
+        aliases,
     )
     groups: dict[str, list[str]] = {}
     for finding_id, identity in aliases.items():
         groups.setdefault(identity, []).append(finding_id)
     return sorted(sorted(group) for group in groups.values() if len(group) > 1)
+
+
+class _MatchingHistory:
+    """Accumulate saved matches in batch order, including scans without artifacts."""
+
+    def __init__(self, connection: sqlite3.Connection, scan_ids: list[str]):
+        self.pending = iter(scan_ids)
+        self.aliases: dict[str, str] = {}
+        self.groups: list[list[str]] = []
+        self.links: dict[str, list[sqlite3.Row]] = {}
+        order = {scan_id: i for i, scan_id in enumerate(scan_ids)}
+        for link in _saved_finding_links(connection, set(scan_ids)):
+            # Comparisons can be saved in either direction. Wait for both endpoints.
+            later = max(link["before_scan_id"], link["after_scan_id"], key=order.__getitem__)
+            self.links.setdefault(later, []).append(link)
+
+    def through(self, after_id: str) -> list[list[str]]:
+        new_links = []
+        for scan_id in self.pending:
+            new_links.extend(self.links.pop(scan_id, []))
+            if scan_id == after_id:
+                break
+        if new_links:
+            self.groups = _known_finding_groups(new_links, self.aliases)
+        return self.groups
+
+
+def _reverse_comparison_hash(
+    connection: sqlite3.Connection, before_id: str, after_id: str
+) -> str | None:
+    row = connection.execute(
+        "SELECT result_json FROM scan_comparisons WHERE before_scan_id = ? AND after_scan_id = ?",
+        (after_id, before_id),
+    ).fetchone()
+    return hashlib.sha256(row["result_json"].encode()).hexdigest() if row else None
 
 
 def compare_scans(
@@ -832,7 +951,7 @@ def compare_scans(
     require_scan: Callable[[sqlite3.Connection, str], sqlite3.Row],
     read_coverage: Callable[[sqlite3.Row], dict[str, Any]],
     backfill_finding_details: Callable[[sqlite3.Connection, sqlite3.Row], None] | None = None,
-    include_matching_inputs: bool = False,
+    include_matching_inputs: Literal["always", "if-missing"] | None = None,
     require_matches: bool = False,
 ) -> dict[str, Any]:
     """Compare completed scans of the same repository, returning finding groups and any inputs needed for matching."""
@@ -848,12 +967,11 @@ def compare_scans(
         "SELECT result_json FROM scan_comparisons WHERE before_scan_id = ? AND after_scan_id = ?",
         (before["id"], after["id"]),
     ).fetchone()
+    reverse_hash = None
+    if cached is None and (require_matches or include_matching_inputs):
+        reverse_hash = _reverse_comparison_hash(connection, before["id"], after["id"])
     if cached is None and require_matches:
-        reversed_comparison = connection.execute(
-            "SELECT 1 FROM scan_comparisons WHERE before_scan_id = ? AND after_scan_id = ?",
-            (after["id"], before["id"]),
-        ).fetchone()
-        if reversed_comparison is not None:
+        if reverse_hash is not None:
             raise SystemExit(
                 "These scans are in the wrong order. Run "
                 f"'codex-security scans compare {after['id']} {before['id']}'."
@@ -861,12 +979,15 @@ def compare_scans(
         raise SystemExit(
             "No saved matches for these scans. Run 'codex-security scans compare BEFORE AFTER' first."
         )
-    if include_matching_inputs and backfill_finding_details is not None:
+    load_inputs = include_matching_inputs == "always" or (
+        include_matching_inputs == "if-missing" and cached is None
+    )
+    if load_inputs and backfill_finding_details is not None:
         backfill_finding_details(connection, before)
         backfill_finding_details(connection, after)
     after_coverage = read_coverage(after)
-    before_findings = _scan_findings(connection, before["id"])
-    after_findings = _scan_findings(connection, after["id"])
+    before_findings = _scan_findings(connection, before["id"], include_evidence=load_inputs)
+    after_findings = _scan_findings(connection, after["id"], include_evidence=load_inputs)
     matches = json.loads(cached["result_json"]) if cached is not None else None
     saved_matches = matches["matches"] if matches is not None else []
     occurrences = before_findings | after_findings
@@ -965,6 +1086,11 @@ def compare_scans(
         "repository": before["target_path"],
         "summary": summary,
     }
+    if include_matching_inputs and cached is None:
+        if reverse_hash is None:
+            result["saveIfMissing"] = True
+        else:
+            result["expectedReverseHash"] = reverse_hash
     if matches is not None and matches.get("related"):
         related = _separate_finding_pairs(matches["related"], occurrences, aliases)
         if related:
@@ -977,11 +1103,25 @@ def compare_scans(
                 for pair in related
             ]
     if include_matching_inputs:
+        result["matchingCached"] = cached is not None
+    if load_inputs:
         identities = RepositoryIdentityCache(connection)
         after_key = (timestamp_key(after["started_at"]), after["id"])
         known_scan_ids = {
             scan["id"]
-            for scan in connection.execute("SELECT * FROM scans WHERE status = 'complete'")
+            for scan in connection.execute(
+                """
+                SELECT * FROM scans
+                WHERE status = 'complete' AND (
+                    EXISTS (SELECT 1 FROM scan_comparison_matches WHERE before_scan_id = scans.id)
+                    OR EXISTS (
+                        SELECT 1 FROM scan_comparisons AS saved
+                        JOIN scan_comparison_matches USING (before_scan_id, after_scan_id)
+                        WHERE saved.after_scan_id = scans.id
+                    )
+                )
+                """
+            )
             if (timestamp_key(scan["started_at"]), scan["id"]) <= after_key
             and _same_repository(connection, scan, after, identities=identities)
         }
@@ -992,13 +1132,11 @@ def compare_scans(
                 for link in _saved_finding_links(connection, known_scan_ids)
                 if (link["before_scan_id"], link["after_scan_id"]) not in excluded_pairs
             ],
-            known_scan_ids,
         )
         inputs = {
             before["id"]: [_matching_input(row) for row in before_findings.values()],
             after["id"]: [_matching_input(row) for row in after_findings.values()],
         }
-        result["matchingCached"] = cached is not None
         result["matchingInputs"] = {
             "before": inputs[before["id"]],
             "after": inputs[after["id"]],
@@ -1016,19 +1154,6 @@ def save_scan_comparison(
     require_scan: Callable[[sqlite3.Connection, str], sqlite3.Row],
     read_coverage: Callable[[sqlite3.Row], dict[str, Any]],
 ) -> dict[str, Any]:
-    before = require_scan(connection, args.before_scan_id)
-    after = require_scan(connection, args.after_scan_id)
-    if before["id"] == after["id"]:
-        raise SystemExit("Select two different scans to compare.")
-    if before["status"] != "complete" or after["status"] != "complete":
-        raise SystemExit("Only completed scans can be compared.")
-    if not _same_repository(connection, before, after):
-        raise SystemExit("Semantic scan comparisons require the same repository target.")
-    read_coverage(after)
-    allowed = {
-        "before": set(_scan_findings(connection, before["id"])),
-        "after": set(_scan_findings(connection, after["id"])),
-    }
     matches_json = (
         sys.stdin.read() if getattr(args, "matches_json_stdin", False) else args.matches_json
     )
@@ -1036,6 +1161,52 @@ def save_scan_comparison(
         payload = json.loads(matches_json)
     except (TypeError, ValueError) as exc:
         raise SystemExit("Scan comparison matches must be a valid JSON object.") from exc
+    batch = isinstance(payload, dict) and set(payload) == {"comparisons"}
+    if batch:
+        comparisons = payload["comparisons"]
+        if not isinstance(comparisons, dict) or args.before_scan_id not in comparisons:
+            raise SystemExit("Expected comparisons including the selected scan.")
+    else:
+        comparisons = {args.before_scan_id: payload}
+
+    after = require_scan(connection, args.after_scan_id)
+    if after["status"] != "complete":
+        raise SystemExit("Only completed scans can be compared.")
+    read_coverage(after)
+    after_ids = set(_scan_findings(connection, after["id"]))
+    timestamp = now()
+    with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        for scan_id, comparison in comparisons.items():
+            before = require_scan(connection, scan_id)
+            if batch and scan_id != before["id"]:
+                raise SystemExit("Use full scan IDs for batched comparisons.")
+            if before["id"] == after["id"]:
+                raise SystemExit("Select two different scans to compare.")
+            if before["status"] != "complete":
+                raise SystemExit("Only completed scans can be compared.")
+            if not _same_repository(connection, before, after):
+                raise SystemExit("Semantic scan comparisons require the same repository target.")
+            allowed = {
+                "before": set(_scan_findings(connection, before["id"])),
+                "after": after_ids,
+            }
+            _validate_comparison(comparison, allowed)
+            _save_comparison(
+                connection,
+                before,
+                after,
+                comparison,
+                timestamp,
+                save_if_missing=getattr(args, "save_if_missing", False),
+                expected_reverse_hash=getattr(args, "expected_reverse_hash", None),
+            )
+    if batch:
+        return {"saved": len(comparisons)}
+    return compare_scans(connection, args, require_scan=require_scan, read_coverage=read_coverage)
+
+
+def _validate_comparison(payload: Any, allowed: dict[str, set[str]]) -> None:
     if (
         not isinstance(payload, dict)
         or not {"matches", "uncertain"}.issubset(payload)
@@ -1099,43 +1270,60 @@ def save_scan_comparison(
         ):
             raise SystemExit("Related scan comparison findings must identify distinct findings.")
         related_pairs.add(pair)
-    timestamp = now()
-    with connection:
-        connection.execute("BEGIN IMMEDIATE")
-        connection.execute(
-            "DELETE FROM scan_comparisons "
-            "WHERE (before_scan_id = ? AND after_scan_id = ?) "
-            "OR (before_scan_id = ? AND after_scan_id = ?)",
-            (before["id"], after["id"], after["id"], before["id"]),
-        )
-        connection.execute(
-            """
-            INSERT INTO scan_comparisons (
-                before_scan_id, after_scan_id, result_json, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?)
-            """,
-            (
-                before["id"],
-                after["id"],
-                json.dumps(payload, allow_nan=False, sort_keys=True),
-                timestamp,
-                timestamp,
-            ),
-        )
-        connection.executemany(
-            """
-            INSERT INTO scan_comparison_matches (
-                before_scan_id, after_scan_id, before_occurrence_id, after_occurrence_id, reason
-            ) VALUES (?, ?, ?, ?, ?)
-            """,
-            (
-                (before["id"], after["id"], previous, current, match["reason"])
-                for match in payload["matches"]
-                for previous in match["beforeOccurrenceIds"]
-                for current in match["afterOccurrenceIds"]
-            ),
-        )
-    return compare_scans(connection, args, require_scan=require_scan, read_coverage=read_coverage)
+
+
+def _save_comparison(
+    connection: sqlite3.Connection,
+    before: sqlite3.Row,
+    after: sqlite3.Row,
+    payload: dict[str, Any],
+    timestamp: str,
+    *,
+    save_if_missing: bool,
+    expected_reverse_hash: str | None,
+) -> None:
+    pair = (
+        "FROM scan_comparisons "
+        "WHERE (before_scan_id = ? AND after_scan_id = ?) "
+        "OR (before_scan_id = ? AND after_scan_id = ?)"
+    )
+    ids = (before["id"], after["id"], after["id"], before["id"])
+    if save_if_missing:
+        if connection.execute("SELECT 1 " + pair, ids).fetchone():
+            raise SystemExit("A comparison was already saved. Rerun matching to refresh the plan.")
+    else:
+        if expected_reverse_hash is not None and expected_reverse_hash != _reverse_comparison_hash(
+            connection, before["id"], after["id"]
+        ):
+            raise SystemExit("The saved comparison changed. Rerun matching to refresh the plan.")
+        connection.execute("DELETE " + pair, ids)
+    connection.execute(
+        """
+        INSERT INTO scan_comparisons (
+            before_scan_id, after_scan_id, result_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?)
+        """,
+        (
+            before["id"],
+            after["id"],
+            json.dumps(payload, allow_nan=False, sort_keys=True),
+            timestamp,
+            timestamp,
+        ),
+    )
+    connection.executemany(
+        """
+        INSERT INTO scan_comparison_matches (
+            before_scan_id, after_scan_id, before_occurrence_id, after_occurrence_id, reason
+        ) VALUES (?, ?, ?, ?, ?)
+        """,
+        (
+            (before["id"], after["id"], previous, current, match["reason"])
+            for match in payload["matches"]
+            for previous in match["beforeOccurrenceIds"]
+            for current in match["afterOccurrenceIds"]
+        ),
+    )
 
 
 def _valid_finding_pair(value: Any) -> bool:
@@ -1521,11 +1709,19 @@ def finding_occurrence_conditions(
     return " AND ".join(conditions), values
 
 
-def _scan_findings(connection: sqlite3.Connection, scan_id: str) -> dict[str, sqlite3.Row]:
+def _scan_findings(
+    connection: sqlite3.Connection, scan_id: str, *, include_evidence: bool = False
+) -> dict[str, sqlite3.Row]:
     """Index one scan's finding rows by the occurrence IDs used in comparisons."""
+    evidence = (
+        "occurrences.details_json, occurrences.summary, occurrences.remediation,"
+        if include_evidence
+        else ""
+    )
     rows = connection.execute(
         f"""
-        SELECT occurrences.*,
+        SELECT occurrences.id, occurrences.finding_id, occurrences.title, occurrences.severity,
+            {evidence}
             COALESCE(triage.status, 'open') AS triage_status, triage.close_reason,
             (SELECT relative_path {PRIMARY_FINDING_LOCATION_SQL}) AS relative_path
         FROM finding_occurrences AS occurrences
