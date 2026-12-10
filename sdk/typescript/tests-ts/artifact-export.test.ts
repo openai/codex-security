@@ -27,7 +27,8 @@ import {
   runArtifactHelper,
   writeThreatModel,
 } from "../src/artifact-export.js";
-import { PLUGIN_ROOT } from "./plugin-root.js";
+import { copyCompletedScan, PLUGIN_ROOT } from "./plugin-root.js";
+import { loadContract } from "../src/contract.js";
 import { withProtectedExecutableRoots } from "../src/trusted-executable.js";
 import { PYTHON } from "./support/security-policy.js";
 
@@ -454,6 +455,41 @@ describe("offline artifact export", () => {
     ).toBe(join(await realpath(reports), "results.sarif"));
   });
 
+  test("recognizes exact current and earlier diff model footers", async () => {
+    const root = await fixtures.temporaryDirectory();
+    const directory = await copyCompletedScan(root);
+    const path = join(directory, "scan-manifest.json");
+    const draft = JSON.parse(await readFile(path, "utf8"));
+    Object.assign(draft.scan.target, {
+      kind: "git_diff",
+      baseRevision: "base",
+      headRevision: "head",
+      revision: "older",
+      displayName: "example.com/repo_name",
+    });
+    draft.scan.threatModel = { summary: "Service boundaries." };
+    await writeFile(path, JSON.stringify(draft));
+    const options = { pluginRoot: PLUGIN_ROOT, pythonPath: PYTHON };
+    await writeThreatModel(directory, options);
+    const { manifest } = await loadContract(directory, options);
+    const lookup = () =>
+      readThreatModelPath(directory, { ...options, manifest, bundled: true });
+    const modelPath = join(directory, "threatmodel.md");
+    const current = await readFile(modelPath, "utf8");
+    expect(current).toContain("- Diff base: base\n- Revision: head");
+    expect(await lookup()).toBe(modelPath);
+    const earlier = current
+      .replace("- Diff base: base\n- Revision: head", "- Revision: older")
+      .replace("repo_name", "repo\\_name");
+    await writeFile(modelPath, earlier);
+    expect(await lookup()).toBe(modelPath);
+    await writeFile(
+      modelPath,
+      earlier.replace("Service boundaries.", "Stale model."),
+    );
+    expect(await lookup()).toBeNull();
+  });
+
   test("only exposes a document matching the current canonical model", async () => {
     const root = await fixtures.temporaryDirectory();
     const modelPath = join(root, "threatmodel.md");
@@ -492,6 +528,40 @@ describe("offline artifact export", () => {
         signal: controller.signal,
       }),
     ).rejects.toThrow("Synthetic path lookup cancellation");
+  });
+
+  test("recognizes earlier marker and URL escaping in sealed models", async () => {
+    const root = await fixtures.temporaryDirectory();
+    const directory = await copyCompletedScan(root);
+    const path = join(directory, "scan-manifest.json");
+    const draft = JSON.parse(await readFile(path, "utf8"));
+    draft.scan.threatModel = {
+      summary: "---",
+      assets: ["#"],
+      scope: {
+        includePaths: ["src/"],
+        summary: "https://example.com/a_b/_next",
+      },
+    };
+    await writeFile(path, JSON.stringify(draft));
+    const options = { pluginRoot: PLUGIN_ROOT, pythonPath: PYTHON };
+    await writeThreatModel(directory, options);
+    const { manifest } = await loadContract(directory, options);
+    const lookup = () =>
+      readThreatModelPath(directory, { ...options, manifest, bundled: true });
+    const modelPath = join(directory, "threatmodel.md");
+    const current = await readFile(modelPath, "utf8");
+    const oldBody = current.replace("\\---", "---").replace("- \\#", "- #");
+    const oldUrl = (doc: string) => doc.replace("a_b/_next", "a_b/\\_next");
+    for (const stored of [oldBody, oldUrl(current), oldUrl(oldBody)]) {
+      expect(stored).not.toBe(current);
+      await writeFile(modelPath, stored);
+      expect(await lookup()).toBe(modelPath);
+    }
+    await writeFile(modelPath, current.replace("\\---", "---"));
+    expect(await lookup()).toBeNull();
+    await writeFile(modelPath, oldUrl(oldBody) + "stale");
+    expect(await lookup()).toBeNull();
   });
 
   test("exports canonical policy Markdown before completion without its convenience file", async () => {

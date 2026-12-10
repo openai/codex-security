@@ -1451,13 +1451,13 @@ def copy_git_worktree_files(
                     raise SystemExit(f"Unexpected root for nested Git working tree: {relative}")
                 # The outer listing already includes children of a replaced index path.
                 continue
-            nested_git_dir = git_output(source_path, "rev-parse", "--absolute-git-dir")
-            if nested_git_dir is None:
+            nested_git_dir = git_bytes(source_path, "rev-parse", "--absolute-git-dir")
+            if not nested_git_dir:
                 raise SystemExit(f"Could not inspect nested Git working tree: {relative}")
             _, nested_junctions = copy_git_worktree_files(source_path, destination_path, excluded)
             junctions.update(relative / path for path in nested_junctions)
             nested_worktrees.append(relative)
-            (destination_path / ".git").write_text(f"gitdir: {nested_git_dir}\n", encoding="utf-8")
+            (destination_path / ".git").write_bytes(b"gitdir: " + nested_git_dir)
         else:
             raise SystemExit(f"Unsupported Git working-tree file type: {relative}")
     if _WINDOWS:

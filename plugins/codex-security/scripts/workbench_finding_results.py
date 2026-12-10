@@ -13,7 +13,12 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import workbench_scan_history as scan_history
-from finalize_scan_contract import ContractError, _loads_json, open_scan_local_file_descriptor
+from finalize_scan_contract import (
+    ContractError,
+    _loads_json,
+    _require_scan_directory,
+    open_scan_local_file_descriptor,
+)
 from finding_preview import bounded_finding_details
 from report_projection import WRITEUP_REPORT_PATH_RE
 from workbench_constants import (
@@ -223,8 +228,9 @@ def finding_artifact_paths(
     while visited < len(directories):
         directory = directories[visited]
         visited += 1
-        root = scan_dir / directory
-        if not ordinary_directory(root):
+        try:
+            root = _require_scan_directory(scan_dir / directory)
+        except (ContractError, RuntimeError):
             continue
         _, children, files = next(os.walk(root), (None, [], []))
         for name in sorted(files):
@@ -253,17 +259,10 @@ def scan_local_regular_file(scan_dir: Path, relative_path: str) -> bool:
     try:
         if len(relative_path.encode("utf-8")) > FINDING_LOCATION_PATH_BYTES:
             return False
-        descriptor = open_scan_local_file_descriptor(
-            scan_dir,
-            relative_path,
-            f"finding artifact {relative_path}",
-        )
-    except (ContractError, OSError, UnicodeEncodeError):
+        os.close(open_scan_local_file_descriptor(scan_dir, relative_path, "scan artifact"))
+        return True
+    except (OSError, ValueError):
         return False
-    try:
-        return stat.S_ISREG(os.fstat(descriptor).st_mode)
-    finally:
-        os.close(descriptor)
 
 
 def read_finding_details(value: str) -> dict[str, Any]:

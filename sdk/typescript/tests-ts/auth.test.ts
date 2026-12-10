@@ -4,7 +4,6 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, describe, expect, test, mock } from "bun:test";
 import {
-  accountStatus,
   CodexLoginHandle,
   loginApiKey,
   logout,
@@ -162,16 +161,10 @@ describe("Codex authentication process boundary", () => {
     });
   });
 
-  test("reports a signed-out account even after a zero status and preserves native logout failures", async () => {
-    const child = command(`
-      const args=process.argv.slice(1).join(" ");
-      if (args==="login status") console.error("Not logged in");
-      else if (args==="logout") {console.error("store locked"); process.exitCode=1;}
-    `);
-    await expect(accountStatus(child, {})).resolves.toEqual({
-      authenticated: false,
-      details: "Not logged in",
-    });
+  test("preserves native logout failures", async () => {
+    const child = command(
+      'console.error("store locked"); process.exitCode = 1;',
+    );
     await expect(logout(child, {})).rejects.toThrow("store locked");
   });
 

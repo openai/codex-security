@@ -106,6 +106,8 @@ def test_legacy_matching_inputs_only_include_prior_links_from_the_selected_check
         ("foreign-a", other),
         ("foreign-b", other),
         ("uncompared", other),
+        ("empty-a", other),
+        ("empty-b", other),
         ("selected-one", selected),
         ("selected-two", selected),
         ("selected-three", selected),
@@ -129,6 +131,7 @@ def test_legacy_matching_inputs_only_include_prior_links_from_the_selected_check
         ("selected-three", "selected-four"),
     ]:
         link(db, before, after)
+    cache_comparison(db, "empty-a", "empty-b")
     history = workbench_api["scan_history"]
     checked = []
     same_repository = history._same_registered_repository
@@ -147,6 +150,7 @@ def test_legacy_matching_inputs_only_include_prior_links_from_the_selected_check
         include_matching_inputs="always",
     )
     assert "uncompared" not in checked
+    assert {"empty-a", "empty-b"}.isdisjoint(checked)
     assert {"foreign-a", "foreign-b"} <= set(checked)
     inputs = result["matchingInputs"]
     assert inputs["knownFindingGroups"] == [["selected-one", "selected-two"]]
@@ -383,7 +387,13 @@ def test_cached_group_status_follows_coverage_uncertainty_and_confirmed_links(
     payload["uncertain"] = []
     cache_comparison(db, "scan-before", "scan-after", payload)
     assert counts(compare()) == {"new": 1, "unknown": 1}
+    # Exclude paths are literal even when the same text would match as a pattern.
+    coverage["excludePaths"] = ["src/exclude[d].py"]
+    assert counts(compare()) == {"new": 1, "not_observed": 1}
     coverage["excludePaths"] = []
+    coverage["explicitExclusions"] = [{"pattern": "src/exclude[d].py"}]
+    assert counts(compare()) == {"new": 1, "unknown": 1}
+    coverage["explicitExclusions"] = []
     unlinked = compare()
     assert counts(unlinked) == {"new": 1, "not_observed": 1}
 
