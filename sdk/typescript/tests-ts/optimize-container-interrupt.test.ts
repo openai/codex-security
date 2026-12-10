@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { text } from "node:stream/consumers";
 import { cp, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "bun:test";
@@ -47,17 +49,23 @@ test("Docker diagnostics survive and interrupted comparisons remove owned resour
   ];
   async function run(inspect: string) {
     await fixture("image", inspect);
-    const result = spawnSync("node", args, {
+    const child = spawn("node", args, {
       cwd: root,
-      encoding: "utf8",
+      detached: process.platform !== "win32",
+      stdio: ["ignore", "pipe", "pipe"],
       timeout: 15000,
       killSignal: "SIGKILL",
       env: { PATH: process.env["PATH"] },
     });
 
-    assert.equal(result.status, 2, result.stderr);
-    assert.equal(result.stdout, "");
-    return result.stderr;
+    const [[status], stdout, stderr] = await Promise.all([
+      once(child, "close"),
+      text(child.stdout),
+      text(child.stderr),
+    ]);
+    assert.equal(status, 2, stderr);
+    assert.equal(stdout, "");
+    return stderr;
   }
   const denied = await run(
     'console.error("test context unavailable"); process.exitCode = 1;',
@@ -76,12 +84,23 @@ test("Docker diagnostics survive and interrupted comparisons remove owned resour
     "start",
     `const cli = Number(process.env.CLI_PID); if (process.ppid === cli) process.kill(cli, "SIGTERM");`,
   );
-  const stopped = await run(
-    'console.log(JSON.stringify([{Id: process.argv[3], Os: "linux", Size: 1, Config: {}}]));',
-  );
-  assert.match(stopped, /interrupted/);
+  const inspect =
+    'console.log(JSON.stringify([{Id: process.argv[3], Os: "linux", Size: 1, Config: {}}]));';
+  assert.match(await run(inspect), /interrupted/);
   assert.equal(
     await readFile(join(root, "removed"), "utf8"),
     "service-id\ndata-volume\n",
+  );
+
+  // Ctrl-C reaches the whole foreground group, including Docker unless isolated.
+  const interruptGroup =
+    'process.kill(-Number(process.env.CLI_PID), "SIGINT");';
+  await fixture("create", interruptGroup + 'console.log("pending-id");');
+  await fixture("rm", interruptGroup + remove);
+  await fixture("removed", "");
+  assert.match(await run(inspect), /interrupted/);
+  assert.equal(
+    await readFile(join(root, "removed"), "utf8"),
+    "pending-id\ndata-volume\n",
   );
 });

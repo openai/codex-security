@@ -78,7 +78,7 @@ test("cleanup failures identify the operation and generated resources", async ()
         () => remove("container", ["example"], unavailable),
         () => remove("volume", ["one", "two"], unavailable),
       ),
-    /Docker rm -fv example failed.*\nDocker volume rm one two failed/,
+    /Docker rm -fv example failed: unavailable\nDocker volume rm one two failed: unavailable/,
   );
 });
 

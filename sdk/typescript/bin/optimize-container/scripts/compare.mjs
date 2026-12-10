@@ -1,8 +1,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { realpathSync } from "node:fs";
 import { delimiter, dirname, isAbsolute, resolve } from "node:path";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { randomUUID } from "node:crypto";
 
 function requireThat(condition, message) {
@@ -57,7 +57,19 @@ export async function withDocker(planPath, action) {
   }
 }
 
-const execute = promisify(execFile);
+async function readOutput(child, stream) {
+  const chunks = [];
+  let bytes = 0;
+  for await (const chunk of stream) {
+    bytes += chunk.length;
+    if (bytes > 2 ** 20) {
+      child.kill("SIGKILL");
+      throw new Error("Docker output exceeded maxBuffer");
+    }
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
 
 export async function docker(...args) {
   const { executable, environment, signal } = dockerClient.getStore();
@@ -65,31 +77,34 @@ export async function docker(...args) {
     args[0] === "volume" || args[0] === "image" ? args[1] : args[0];
   const removing = operation === "rm";
   if (!removing) signal.throwIfAborted();
-  // Finish in-flight creation so we can remove the returned resource.
-  const creating = operation === "create" || operation === "build";
+  // Ctrl-C signals the whole foreground group. Let Docker return resource
+  // IDs and finish removal even if the user interrupts again during cleanup.
+  const finish = removing || operation === "create" || operation === "build";
+  const child = spawn(executable, args, {
+    env: environment,
+    stdio: ["ignore", "pipe", "pipe"],
+    detached: finish && process.platform !== "win32",
+    signal: finish ? undefined : signal,
+    timeout: 180_000,
+    killSignal: "SIGKILL",
+  });
   try {
-    const command = execute(executable, args, {
-      env: environment,
-      signal: removing || creating ? undefined : signal,
-      encoding: "utf8",
-      timeout: 180_000,
-      killSignal: "SIGKILL",
-      maxBuffer: 2 ** 20,
-    });
-    command.child.stdin?.end();
-    const { stdout } = await command;
-    return stdout.trim();
-  } catch (error) {
-    if (!removing) signal.throwIfAborted();
-    const reason =
-      error.killed && typeof error.code !== "string"
-        ? "timed out"
-        : `failed (${error.code ?? error.signal})`;
-    const detail = error.stderr?.trimEnd();
+    const [[code, termination], stdout, stderr] = await Promise.all([
+      once(child, "close"),
+      readOutput(child, child.stdout),
+      readOutput(child, child.stderr),
+    ]);
+    if (code === 0) return stdout.trim();
+    const reason = child.killed
+      ? "timed out"
+      : `failed (${code ?? termination})`;
+    const detail = stderr.trimEnd();
     throw new Error(
       `Docker ${args[0]} ${reason}${detail ? ": " + detail : ""}`,
-      { cause: error },
     );
+  } catch (error) {
+    if (!removing) signal.throwIfAborted();
+    throw error;
   }
 }
 
@@ -102,9 +117,13 @@ export async function remove(resource, names, execute = docker) {
       : [resource, "rm", ...names];
   try {
     await execute(...args);
-  } catch {
-    // Only cleanup commands with generated resource names reach this path.
-    throw new CleanupError(`Docker ${args.join(" ")} failed or timed out`);
+  } catch (error) {
+    throw new CleanupError(
+      `Docker ${args.join(" ")} failed: ${error.message}`,
+      {
+        cause: error,
+      },
+    );
   }
 }
 
@@ -156,7 +175,7 @@ async function container(options, command, action) {
   );
 }
 
-function once(options, command) {
+function runOnce(options, command) {
   return container(options, command, async (id) => {
     const output = await docker("start", "-a", id);
     requireThat(
@@ -216,7 +235,7 @@ function uidOf(image) {
 async function observe(probe, app) {
   // The application can be shellless. Read its namespace from a separate trusted
   // observer, without mounting /proc from the host or injecting tools into it.
-  const status = await once(
+  const status = await runOnce(
     [
       "--network=none",
       "--pid",
@@ -272,7 +291,10 @@ async function runDeployment(plan, run, expected, uid) {
   );
   run.runtime = { ReadonlyRootfs, Privileged, CapAdd, CapDrop };
   run.before = await observe(plan.probe, id);
-  const raw = await once(["--network", `container:${id}`], [plan.probe, phase]);
+  const raw = await runOnce(
+    ["--network", `container:${id}`],
+    [plan.probe, phase],
+  );
   const actual = parseProbe(raw);
   run.failed = differences(expected, actual, plan.checks);
   run.after = await observe(plan.probe, id);
@@ -455,7 +477,7 @@ async function compareImages(plan) {
       requireThat(app.Config.User === dev.Config.User, "Dev user differs");
       result.dev = dev.Id;
       result.devBytes = dev.Size;
-      const shell = await once(
+      const shell = await runOnce(
         ["--network=none", "--entrypoint=/bin/sh"],
         [
           dev.Id,
