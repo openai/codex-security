@@ -116,13 +116,29 @@ test('a failure envelope takes precedence over retained fields even at exit zero
   assert.deepEqual(result.errors, ['Synthetic runtime failure.']);
 });
 
-test('missing advertised SARIF leaves a completed scan with partial reports', async t => {
+test('Missing or mismatched SARIF is omitted without changing the scan or policy outcome', async t => {
   const {value, analyze} = await fixture(t);
-  await rm(value.sarifPath);
-  const result = await analyze();
-  assert.equal(result.scanStatus, 'completed');
-  assert.equal(result.reportStatus, 'partial');
-  assert.equal(result.sarifUploadReady, false);
+  const sarif = JSON.parse(await readFile(value.sarifPath, 'utf8'));
+  const [run] = sarif.runs;
+  for (const other of [
+    undefined,
+    {...run, automationDetails: {id: 'another-scan'}},
+    {...run, automationDetails: undefined, properties: {codexSecurityScanId: 'another-scan'}, results: []},
+  ]) {
+    const input = other && JSON.stringify({...sarif, runs: [run, other]});
+    if (input) await writeFile(value.sarifPath, input);
+    else await rm(value.sarifPath);
+    const result = await analyze({exitCode: 1});
+    assert.equal(result.scanStatus, 'completed');
+    assert.equal(result.policyStatus, 'failed');
+    assert.equal(result.reportStatus, 'partial');
+    assert.equal(result.sarifUploadReady, false);
+    assert.equal(result.paths.sarifPath, '');
+    const reports = await collectReports(result);
+    assert.ok(reports.has('findings.json'));
+    assert.ok(!reports.has('exports/results.sarif'));
+    if (input) assert.equal(await readFile(value.sarifPath, 'utf8'), input);
+  }
 });
 
 test('non-publishable checkouts retain reports without enabling upload', async t => {
@@ -250,29 +266,6 @@ test('SARIF preparation migrates legacy scan IDs and preserves current exports',
   await chmod(value.sarifPath, 0o400);
   assert.equal((await analyze()).sarifUploadReady, true);
   assert.equal(await readFile(value.sarifPath, 'utf8'), current);
-});
-
-test('SARIF from another scan is omitted without changing the scan or policy outcome', async t => {
-  const {value, analyze} = await fixture(t);
-  const sarif = JSON.parse(await readFile(value.sarifPath, 'utf8'));
-  const [run] = sarif.runs;
-  for (const other of [
-    {...run, automationDetails: {id: 'another-scan'}},
-    {...run, automationDetails: undefined, properties: {codexSecurityScanId: 'another-scan'}, results: []},
-  ]) {
-    const input = JSON.stringify({...sarif, runs: [run, other]});
-    await writeFile(value.sarifPath, input);
-    const result = await analyze({exitCode: 1});
-    assert.equal(result.scanStatus, 'completed');
-    assert.equal(result.policyStatus, 'failed');
-    assert.equal(result.reportStatus, 'partial');
-    assert.equal(result.sarifUploadReady, false);
-    assert.equal(result.paths.sarifPath, '');
-    const reports = await collectReports(result);
-    assert.ok(reports.has('findings.json'));
-    assert.ok(!reports.has('exports/results.sarif'));
-    assert.equal(await readFile(value.sarifPath, 'utf8'), input);
-  }
 });
 
 test('SARIF preparation never rewrites linked report files', async t => {
