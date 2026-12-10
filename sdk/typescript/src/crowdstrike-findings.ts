@@ -6,11 +6,7 @@ import type {
   ExternalFindings,
   ExternalSourceRepository,
 } from "./external-findings.js";
-import {
-  repositoryUrlKey,
-  validateExternalEvidence,
-} from "./external-import-contract.js";
-import { isGitHubCloudHost } from "./git-remote.js";
+import { validateExternalEvidence } from "./external-import-contract.js";
 import {
   array,
   normalizeRecords,
@@ -24,6 +20,7 @@ import {
 } from "./scanner-import.js";
 import {
   declaredScannerRepositoryUrl,
+  localScannerRepository,
   validScannerRepositoryUrl,
 } from "./scanner-repository-url.js";
 import { isWithin } from "./trusted-executable.js";
@@ -178,7 +175,7 @@ export async function crowdstrikeCheckout(
   const declarations: unknown[] = [
     declared,
     input.report["repositoryUrl"],
-    ...references.map(({ url }) => url),
+    references[0]?.url,
   ];
   const claims = new Set(declarations);
   const checkedScans = new Set<string>();
@@ -233,15 +230,14 @@ export async function crowdstrikeCheckout(
       (files.get(file) ?? new Set()).add(detection["file_sha256"]),
     );
   }
-  const urls = [...claims]
-    .filter((claim) => claim != null)
-    .map((claim) =>
-      declaredScannerRepositoryUrl(claim, "CrowdStrike", "local"),
-    );
-  if (new Set(urls.map((url) => repositoryUrlKey(url))).size > 1)
-    throw new CodexSecurityError(
-      "CrowdStrike findings name a different repository than --source-repository-url.",
-    );
+  const [first, ...rest] = [...claims].filter((claim) => claim != null);
+  const binding =
+    first != null
+      ? localScannerRepository(first, references, "CrowdStrike")
+      : undefined;
+  if (binding) {
+    for (const claim of rest) binding.check(claim);
+  }
   // Paths are relative to where FCS ran, so a missing file means a different root or checkout.
   // FCS follows symlinks. Only verify targets inside the selected checkout.
   for (const [file, hashes] of files) {
@@ -268,21 +264,9 @@ export async function crowdstrikeCheckout(
         `${JSON.stringify(file)} changed after the FCS scan. Select a checkout of the scanned commit, or scan again.`,
       );
   }
-  const url = urls[0];
-  if (
-    url === undefined ||
-    (!boundGitScan && declarations.every((claim) => claim == null))
-  )
-    return undefined;
-  const { hostname } = new URL(url);
-  return {
-    url,
-    platform: isGitHubCloudHost(hostname)
-      ? "github"
-      : hostname === "gitlab.com"
-        ? "gitlab"
-        : undefined,
-  };
+  return !boundGitScan && declarations.every((claim) => claim == null)
+    ? undefined
+    : binding?.source;
 }
 
 /** Read a saved FCS CLI 4.x IaC JSON report. */

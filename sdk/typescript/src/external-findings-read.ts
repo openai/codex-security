@@ -51,7 +51,11 @@ export const LOCAL_ONLY_PROVIDERS = {
   tenable: {
     name: "Tenable",
     format: tenableReportFormat,
-    read: (path: string, url = "") => readTenableFindings(path, url),
+    read: (
+      path: string,
+      url = "",
+      references?: readonly ExternalSourceRepository[],
+    ) => readTenableFindings(path, url, references),
     checkout: tenableSourceRepository,
   },
   tenzai: {
@@ -224,7 +228,9 @@ export async function readExternalFindings(
   if (isLocalOnly(provider)) {
     if (target === "cloud") requireCloudReader(options);
     const { read } = LOCAL_ONLY_PROVIDERS[provider];
-    return { findings: await read(path, options.sourceRepositoryUrl) };
+    return {
+      findings: await read(path, options.sourceRepositoryUrl, references),
+    };
   }
   if (provider === "crowdstrike")
     return {

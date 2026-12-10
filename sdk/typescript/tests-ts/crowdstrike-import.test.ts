@@ -546,3 +546,18 @@ test("Cloud rejects an unverifiable Git scan URL even with a declared remote", a
     ),
   ).rejects.toThrow(/verified HTTPS Git scan URL/);
 });
+
+test("CrowdStrike keeps distinct Git paths on an unknown host", async () => {
+  await using fixture = await checkout();
+  const url = "https://git.example.test/team/repo";
+  fixture.git("remote", "set-url", "origin", url);
+  await fixture.writeJson({ ...report, path: "git::" + url + ".git" });
+  await expect(fixture.prepare({ sourceRepositoryUrl: url })).rejects.toThrow(
+    /different repository/u,
+  );
+  await fixture.writeJson({ ...report, path: "git::" + url });
+  expect(
+    (await fixture.prepare({ sourceRepositoryUrl: url }))
+      .matchesRepositoryRemote,
+  ).toBe(true);
+});
