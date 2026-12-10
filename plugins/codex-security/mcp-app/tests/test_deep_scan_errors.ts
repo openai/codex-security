@@ -26,6 +26,8 @@ test("only policy failures from completed parent turns stop a scan", () => {
   const fallback =
     "Error running remote compact task: The input was rejected by the content policy.";
   for (const [code, message, expected] of [
+    ["cyber_policy", "", "cyber_policy"],
+    ["other", "", undefined],
     ["cyber_policy", "Synthetic refusal", "Synthetic refusal"],
     ["bio_policy", "Synthetic refusal", "Synthetic refusal"],
     ["misalignment_policy_violation", "Synthetic refusal", "Synthetic refusal"],
