@@ -124,6 +124,29 @@ def test_global_finding_filters_apply_before_pagination(workbench_api, indexed_c
     ]
 
 
+@pytest.mark.cross_platform
+@pytest.mark.parametrize("scoped", [False, True])
+def test_history_orders_each_completed_scan_once(
+    workbench_api, indexed_collections, monkeypatch, scoped
+):
+    db, targets = indexed_collections
+    index = workbench_api["native_indexes"]
+    target = stable_target_id(targets[0])
+    db.execute("UPDATE scans SET target_id = ? WHERE id = ?", (target, SCAN_IDS[1]))
+    for i in range(10):
+        add_occurrence(db, SCAN_IDS[0], f"extra-{i}")
+    order = Mock(wraps=index.scan_history._scan_completion_order)
+    monkeypatch.setattr(index.scan_history, "_scan_completion_order", order)
+    args = query_args(target_id=target if scoped else None)
+    rows = index.list_global_findings(db, args)["findings"]
+    assert len(rows) == (12 if scoped else 13)
+    # Equal completion times break ties by scan ID within each repository.
+    assert {row["scanId"] for row in rows if row["confirmedInLatestScan"]} == (
+        {SCAN_IDS[1]} if scoped else set(SCAN_IDS[1:])
+    )
+    assert order.call_count == (2 if scoped else 3)
+
+
 @pytest.mark.parametrize("matched", [False, True])
 def test_latest_scan_confirmation_uses_group_membership(
     workbench_api, indexed_collections, matched
@@ -217,7 +240,39 @@ def test_global_findings_compare_decisions_and_return_original_update_text(
     )["findings"]
     assert finding["status"] == status
     assert finding["updatedAt"] == updated
+    (repository,) = workbench_api["native_indexes"].list_repositories(
+        connection, query_args(target_id=stable_target_id(targets[0]))
+    )["repositories"]
+    assert repository["openFindingsCount"] == int(status == "open")
     assert connection.execute("SELECT id, updated_at FROM scans ORDER BY id").fetchall() == before
+
+
+@pytest.mark.cross_platform
+def test_repository_counts_skip_finding_details(workbench_api, indexed_collections):
+    db, targets = indexed_collections
+    target = stable_target_id(targets[0])
+    db.execute("UPDATE scans SET target_id = ? WHERE id = ?", (target, SCAN_IDS[1]))
+    link(db, "occurrence-0", "occurrence-1")
+    add_occurrence(db, SCAN_IDS[0], "separate", path="source.py")
+
+    def deny_details(action, table, column, database, trigger):
+        if action == sqlite3.SQLITE_READ and (
+            table == "finding_locations"
+            or (table == "finding_occurrences" and column in {"title", "summary"})
+        ):
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    statements = []
+    db.set_trace_callback(statements.append)
+    db.set_authorizer(deny_details)
+    (repository,) = workbench_api["native_indexes"].list_repositories(
+        db, query_args(target_id=target, status="open_findings")
+    )["repositories"]
+    assert repository["openFindingsCount"] == 2
+    # Keep the repository summary but skip the separate latest completed scan lookup.
+    assert any("LEFT JOIN scans" in sql for sql in statements)
+    assert not any("FROM scans" in sql and "scans.status = 'complete'" in sql for sql in statements)
 
 
 ORDER_CASES = [
@@ -383,6 +438,36 @@ def test_scan_list_returns_lightweight_running_first_summaries(workbench_api, in
     assert scans[1]["progress"]["status"] == "canceled"
     assert "artifacts" not in scans[0]
     assert "findings" not in scans[0]
+
+
+@pytest.mark.cross_platform
+@pytest.mark.parametrize("legacy", [False, True])
+def test_latest_completed_scans_ignore_later_activity(workbench_api, indexed_collections, legacy):
+    db, targets = indexed_collections
+    db.execute("UPDATE scans SET target_id = ?", (stable_target_id(targets[0]),))
+    db.executemany(
+        "UPDATE scans SET completion_sequence = ?, completed_at = ? WHERE id = ?",
+        [
+            (1, "2026-01-02T00:00:00Z", SCAN_IDS[0]),
+            (2, "2026-01-02T02:00:00.000000002+02:00", SCAN_IDS[1]),
+            (3, "2026-01-02T00:00:00.000000001Z", SCAN_IDS[2]),
+        ],
+    )
+    # Starting remediation on the oldest scan changes its activity.
+    db.execute("UPDATE scans SET updated_at = '2026-01-03T00:00:00Z' WHERE id = ?", (SCAN_IDS[0],))
+    if legacy:
+        db.execute("ALTER TABLE scans RENAME COLUMN completion_sequence TO unused_sequence")
+
+    def latest(**options):
+        args = query_args(repository=str(targets[0]), status="complete", limit=2, **options)
+        scans = workbench_api["scan_history"].list_scans(db, args)["scans"]
+        return [scan["scanId"] for scan in scans]
+
+    # The sequence takes precedence even when the clock moves backwards.
+    expected = [SCAN_IDS[1], SCAN_IDS[2]] if legacy else [SCAN_IDS[2], SCAN_IDS[1]]
+    assert latest() == expected
+    assert latest(prefer_worktree=True) == [SCAN_IDS[0], expected[0]]
+    assert latest(sort="name_asc") == SCAN_IDS[:2]
 
 
 @pytest.mark.cross_platform

@@ -170,6 +170,10 @@ recorded during the scan. Automatic owner reports validate that evidence without
 additional model calls. Standalone owner suggestions, finding comparisons, and
 severity-review helpers do not contribute usage to these scan/component subtotals.
 
+A turn with usage for three of four requests can still show
+`coverage: "complete"` if the recorded thread total matches those three
+receipts. Session records alone cannot reveal the missing response.
+
 If the final session read fails during a scan without a cost limit, the scan
 can still complete. `ScanResult.cost` and `turnResult.usage` are null because
 the parent thread alone cannot establish the total. Check `onMeasurement`

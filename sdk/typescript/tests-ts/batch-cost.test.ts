@@ -12,6 +12,24 @@ function cost(estimatedUsd: number) {
   };
 }
 
+test("each share fits through the last attempt without funding an extra one", () => {
+  for (const [total, slots, share] of [
+    [1, 5, 0.2],
+    [0.21, 3, 0.07],
+    [1, 3, 1 / 3],
+    // 1 / 11 rounds up, so eleven copies exceed the decimal budget.
+    [1, 11, 0.0909090909090909],
+  ] as const) {
+    const pool = new BatchCostPool(total, slots);
+    for (let index = 0; index < slots; index++) {
+      const attempt = pool.tryReserve()!;
+      expect(attempt.maxCostUsd).toBe(share);
+      attempt.record(cost(share));
+    }
+    expect(pool.tryReserve()).toBeUndefined();
+  }
+});
+
 test("a rounding remainder after an overrun cannot fund another attempt", () => {
   const pool = new BatchCostPool(1, 100);
   const first = pool.tryReserve()!;
