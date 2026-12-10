@@ -5,9 +5,18 @@ import { posix } from "node:path";
 export function decodePosixBytes(bytes: Buffer): string {
   // Node 20's fatal TextDecoder can replace invalid bytes in longer inputs.
   if (isUtf8(bytes)) return bytes.toString("utf8");
+  // A bounded source preview can end partway through a UTF-8 character.
+  // Decode the complete prefix at once and leave up to three bytes to escape.
+  let offset = 0;
+  for (let tail = 1; tail <= 3 && tail < bytes.length; tail++) {
+    if (isUtf8(bytes.subarray(0, bytes.length - tail))) {
+      offset = bytes.length - tail;
+      break;
+    }
+  }
+  let value = bytes.toString("utf8", 0, offset);
   // Preserve undecodable POSIX bytes as lone low surrogates.
-  let value = "";
-  for (let offset = 0; offset < bytes.length;) {
+  while (offset < bytes.length) {
     let decoded = false;
     for (let size = 1; size <= 4 && offset + size <= bytes.length; size++) {
       const part = bytes.subarray(offset, offset + size);

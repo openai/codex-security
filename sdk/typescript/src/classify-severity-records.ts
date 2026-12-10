@@ -95,8 +95,6 @@ export type SeverityDiagnosticCode =
 export interface ClassifySeverityRecordsOptions {
   /** Content-free operational events; omitted for ordinary SDK calls. */
   onDiagnostic?: (code: SeverityRecordDiagnosticCode, ordinal?: number) => void;
-  /** Observe whether the first two validated votes per record have the same level. */
-  onFirstPairAgreement?: (agree: boolean) => void;
   /** Independent reviews per record: integer 1–10, default 3. */
   classificationRuns?: number;
   reviewRunner: {
@@ -194,7 +192,6 @@ export async function classifySeverityRecords(
   for (const record of data.records) {
     options.signal?.throwIfAborted();
     let ordinal = 0;
-    let firstLevel: SeverityDecision["level"];
     let code: "review_failed" | "invalid_assessment" = "review_failed";
     try {
       const { findingId: _findingId, ...decision } = await reviewSeverity(
@@ -222,13 +219,6 @@ export async function classifySeverityRecords(
           code = "invalid_assessment";
           const decision = parseSeverityDecision(response, record.id);
           emit("review_accepted", ordinal);
-          if (ordinal === 1) firstLevel = decision.level;
-          if (ordinal === 2) {
-            notify(() =>
-              options.onFirstPairAgreement?.(firstLevel === decision.level),
-            );
-            options.signal?.throwIfAborted();
-          }
           return decision;
         },
         classificationRuns,
