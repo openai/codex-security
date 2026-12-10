@@ -17,7 +17,8 @@ export function rankError(finding: TriageFinding) {
     if (
       priority?.rank !== null ||
       priority.rank_queue !== null ||
-      priority.drivers?.length
+      !Array.isArray(priority.drivers) ||
+      priority.drivers.length !== 0
     ) {
       return "not_actionable finding must use null rank and rank_queue and no drivers";
     }
@@ -42,9 +43,12 @@ export function outputText(output: unknown) {
 }
 
 export function hasTriageJson(text: string) {
+  // Consume escaped quotes and backslashes between matches. Retrying a quoted
+  // token at every escaped quote can rescan the entire remaining response.
   for (const [, key, literal] of text.matchAll(
-    /("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?<=[{,])\s*(?:schema_version|verdict))\s*:\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:triage-finding\/v0|confirmed|needs_review|not_actionable)(?=\s*[,}]))/g,
+    /\\["'\\]|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?<=[{,])\s*(?:schema_version|verdict))\s*:\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:triage-finding\/v0|confirmed|needs_review|not_actionable)(?=\s*[,}]))/g,
   )) {
+    if (key === undefined) continue;
     try {
       const name = /^["']/.test(key)
         ? JSON.parse(key.replace(/^'|'$/g, '"'))
@@ -87,8 +91,8 @@ function* objectSpans(text: string, standalone = false) {
   const starts: number[] = [];
   // Unmatched braces or quotes in prose must not hide a later verdict.
   const tokens = standalone
-    ? /"(?:\\.|[^"\\\r\n])*"|(?<!\w)'(?:\\.|[^'\\\r\n])*'|[{}]/g
-    : /"(?:\\.|[^"\\])*"|(?<!\w)'(?:\\.|[^'\\])*'|[{}]/g;
+    ? /\\["'\\]|"(?:\\.|[^"\\\r\n])*"|(?<!\w)'(?:\\.|[^'\\\r\n])*'|[{}]/g
+    : /\\["'\\]|"(?:\\.|[^"\\])*"|(?<!\w)'(?:\\.|[^'\\])*'|[{}]/g;
   for (const match of text.matchAll(tokens)) {
     if (match[0] === "{") {
       starts.push(match.index);
