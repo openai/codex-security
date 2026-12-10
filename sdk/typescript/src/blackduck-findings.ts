@@ -333,41 +333,46 @@ function originPackage(row: Record<string, unknown>) {
   }
 }
 
+export function parsePackageUrl(value: unknown) {
+  const purl =
+    /^pkg:([a-z][a-z0-9.+-]*)\/((?:@[^/@?#]+\/)?[^@?#]+)(?:@([^@?#]+))?(?:[?#].*)?$/iu.exec(
+      text(value) ?? "",
+    );
+  if (!purl) return;
+  try {
+    const ecosystem = purl[1]!.toLowerCase();
+    const name = packageUrlName(
+      ecosystem,
+      purl[2]!.split("/").map(decodeURIComponent),
+    );
+    if (name)
+      return {
+        ecosystem,
+        name,
+        version: purl[3] && decodeURIComponent(purl[3]),
+      };
+  } catch {
+    // A malformed escape leaves the native coordinate available to the reader.
+  }
+}
+
 function blackDuckPackages(row: Record<string, unknown>) {
   const origin = originPackage(row);
   const fallback = origin ? [origin] : [];
-  const purl =
-    /^pkg:([a-z][a-z0-9.+-]*)\/((?:@[^/@?#]+\/)?[^@?#]+)(?:@([^@?#]+))?(?:[?#].*)?$/iu.exec(
-      text(row["packageUrl"]) ?? "",
-    );
-  if (purl) {
-    try {
-      const ecosystem = purl[1]!.toLowerCase();
-      const name = packageUrlName(
-        ecosystem,
-        purl[2]!.split("/").map(decodeURIComponent),
-      );
-      if (name) {
-        if (!purl[3] && origin?.ecosystem === ecosystem && origin.name === name)
-          return { packages: fallback };
-        const pkg = {
-          name,
-          ecosystem,
-          installed_version: purl[3]
-            ? decodeURIComponent(purl[3])
-            : text(row["componentVersionName"]),
-        };
-        // Retain the origin coordinate if the qualified owner/repository PURL exceeds a Cloud limit.
-        return ecosystem === "github" && name.includes("/")
-          ? { packages: fallback, enrichment: { packages: [pkg] } }
-          : { packages: [pkg] };
-      }
-    } catch {
-      // A malformed escape does not invalidate the native origin coordinate.
-    }
-  }
-
-  return { packages: fallback };
+  const purl = parsePackageUrl(row["packageUrl"]);
+  if (!purl) return { packages: fallback };
+  const { ecosystem, name, version } = purl;
+  if (!version && origin?.ecosystem === ecosystem && origin.name === name)
+    return { packages: fallback };
+  const pkg = {
+    name,
+    ecosystem,
+    installed_version: version ?? text(row["componentVersionName"]),
+  };
+  // Retain the origin coordinate if the qualified owner/repository PURL exceeds a Cloud limit.
+  return ecosystem === "github" && name.includes("/")
+    ? { packages: fallback, enrichment: { packages: [pkg] } }
+    : { packages: [pkg] };
 }
 
 export function normalizeBlackDuckFindings(

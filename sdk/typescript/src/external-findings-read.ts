@@ -6,6 +6,7 @@ import type {
 import { readScannerJson, sarifRunRepositories } from "./scanner-import.js";
 import type { Provider } from "./external-import-models.js";
 import { CodexSecurityError } from "./errors.js";
+import { readGrypeFindings } from "./grype-findings.js";
 import { readTenableFindings } from "./tenable-findings.js";
 import { readCrowdStrikeFindings } from "./crowdstrike-findings.js";
 import { readTenzaiFindings } from "./tenzai-findings.js";
@@ -41,6 +42,7 @@ import { normalizeArmorCodeFindings } from "./armorcode-findings.js";
 
 /** Readers whose findings Cloud does not accept, with their display names. */
 export const LOCAL_ONLY_PROVIDERS = {
+  grype: "Grype",
   tenable: "Tenable",
   crowdstrike: "CrowdStrike",
   tenzai: "Tenzai",
@@ -66,6 +68,7 @@ export const EXTERNAL_FINDINGS_PROVIDERS = {
   sonar: "sonar",
   continuum: "continuum",
   checkmarx: "checkmarx",
+  grype: "grype",
   tenable: "tenable",
   crowdstrike: "crowdstrike",
   tenzai: "tenzai",
@@ -196,24 +199,29 @@ export async function readExternalFindings(
   target: ExternalImportTarget = "cloud",
   references: readonly ExternalSourceRepository[] = [],
 ): Promise<ReadExternalFindings> {
+  if (target === "cloud") requireCloudReader(options);
   const { provider } = options;
   const url = options.sourceRepositoryUrl ?? "";
   if (provider === "tenable") {
-    if (target === "cloud") requireCloudReader(options);
     return { findings: await readTenableFindings(path, url) };
   }
   if (provider === "tenzai") {
-    if (target === "cloud") requireCloudReader(options);
     return { findings: await readTenzaiFindings(path, url) };
   }
   if (provider === "crowdstrike") {
-    if (target === "cloud") requireCloudReader(options);
     return {
       findings: await readCrowdStrikeFindings(
         path,
         options.sourceRepositoryUrl,
       ),
     };
+  }
+  if (provider === "grype") {
+    if (options.sourceRepositoryUrl !== undefined)
+      throw new CodexSecurityError(
+        "Grype reports record no source repository; do not supply --source-repository-url.",
+      );
+    return { findings: await readGrypeFindings(path) };
   }
   if (provider === "sonar") {
     const findings = await readSonarFindings(path, url, target);

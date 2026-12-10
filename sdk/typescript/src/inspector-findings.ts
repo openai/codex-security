@@ -504,7 +504,7 @@ const manifests = new Set([
   "packages.lock.json",
 ]);
 
-function manifestPath(path: string | null): string | null {
+export function manifestPath(path: string | null): string | null {
   if (!path) return null;
   const name = posix.basename(path);
   return manifests.has(name) ||

@@ -17,12 +17,12 @@ import { scopedTemporaryDirectory } from "./temporary-directories.js";
 type Source = {
   provider: keyof typeof LOCAL_ONLY_PROVIDERS;
   sourceKey: string;
-  sourceRepositoryUrl: string;
+  sourceRepositoryUrl?: string;
 };
 
 export function fileReader(
   read: (file: string, url: string) => Promise<ExternalFindings>,
-  source: Source,
+  source: Required<Source>,
 ) {
   return async (report: unknown) => {
     await using directory = await scopedTemporaryDirectory(
@@ -54,7 +54,9 @@ export async function localOnlyPreview(
       "--format=json",
       `--provider=${provider}`,
       `--source-key=${sourceKey}`,
-      `--source-repository-url=${sourceRepositoryUrl}`,
+      ...(sourceRepositoryUrl
+        ? [`--source-repository-url=${sourceRepositoryUrl}`]
+        : []),
       `--repository=${repository}`,
     ],
     dependencies({ environment }),

@@ -26,6 +26,7 @@ import { readCloudCredentials } from "./cloud-publish.js";
 import type { LocalExternalImportOptions } from "./external-findings-import.js";
 import { armorCodeRepositoryUrl } from "./armorcode-findings.js";
 import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
+import { grypeReportFormat } from "./grype-findings.js";
 import { tenableReportFormat } from "./tenable-findings.js";
 import { crowdstrikeReportFormat } from "./crowdstrike-findings.js";
 import { tenzaiReportFormat } from "./tenzai-findings.js";
@@ -573,6 +574,7 @@ function checkFindingProvider(
   provider: Provider,
 ): void {
   function checkFormat(format: unknown) {
+    if (format === grypeReportFormat) requireCloudReader({ provider: "grype" });
     if (format === tenableReportFormat)
       requireCloudReader({ provider: "tenable" });
     if (format === crowdstrikeReportFormat)

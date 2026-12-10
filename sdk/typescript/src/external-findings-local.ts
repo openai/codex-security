@@ -53,6 +53,7 @@ import {
   semgrepSarifRepositories,
   LOCAL_ONLY_PROVIDERS,
 } from "./external-findings-read.js";
+import { grypeReportFormat } from "./grype-findings.js";
 import {
   tenableReportFormat,
   tenableSourceRepository,
@@ -845,6 +846,23 @@ export async function prepareNormalizedLocalImport(
   requireIdentity(settings.sourceKey, "Source key");
   const current = snapshotNormalizedFindings(input, checkStoredNumber);
   validateFindingIds(current);
+  return prepareLocalImportWithDeclaredSources(
+    current,
+    settings,
+    dependencies,
+    references,
+  );
+}
+
+// Local reports without an SCM binding use the caller's checkout. Validate any
+// source claims on normalized evidence using the same rules as custom readers.
+async function prepareLocalImportWithDeclaredSources(
+  current: ExternalFindings,
+  settings: NormalizedLocalImportOptions,
+  dependencies: LocalExternalImportDependencies,
+  references: readonly ExternalSourceRepository[],
+) {
+  const { signal } = dependencies;
   if (current.report !== undefined && !isRecord(current.report))
     throw new CodexSecurityError("Report metadata must be an object.");
   if (current.read !== current.findings.length + current.excluded.length)
@@ -946,6 +964,7 @@ export async function prepareLocalImport(
   input: ExternalFindings & Partial<SnykIssuesFindings>,
   options: NormalizedLocalImportOptions &
     (
+      | { provider: "grype" }
       | { provider: "tenable" }
       | { provider: "crowdstrike" }
       | { provider: "tenzai" }
@@ -977,6 +996,7 @@ export async function prepareLocalImport(
     options.provider,
   );
   for (const [provider, format] of [
+    ["grype", grypeReportFormat],
     ["tenable", tenableReportFormat],
     ["crowdstrike", crowdstrikeReportFormat],
     ["tenzai", tenzaiReportFormat],
@@ -1013,6 +1033,13 @@ export async function prepareLocalImport(
       );
     dependabotSource = native;
   }
+  if (options.provider === "grype")
+    return prepareLocalImportWithDeclaredSources(
+      current,
+      options,
+      dependencies,
+      readerSources,
+    );
   const context = await localContext(options.repository, dependencies);
   // Neither report records the checkout, so check the operator's URL against its remotes.
   const requireFetchRemote = async (
