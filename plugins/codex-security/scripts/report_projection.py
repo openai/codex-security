@@ -93,9 +93,10 @@ def _text(value: Any, fallback: str) -> str:
 
 
 def _escape_block_marker(text: str) -> str:
-    if re.fullmatch(r"#{1,6}|\+|>|-(?: ?-)*|\*(?: ?\*)*|_(?: ?_){2,}|~{3,}|`{3,}", text):
-        return "\\" + text
-    return re.sub(r"^([0-9]{1,9})([.)])\Z", r"\1\\\2", text)
+    marker = r"#{1,6}|\+|>|-(?: ?-)*|\*(?: ?\*)*|_(?: ?_){2,}|~{3,}|`{3,}|[0-9]{1,9}[.)]"
+    if re.fullmatch(marker, text.strip(" \t\r\n")):
+        return re.sub(r"[^0-9 \t\r\n]", r"\\\g<0>", text, count=1)
+    return text
 
 
 def _block_text(value: Any, fallback: str) -> str:

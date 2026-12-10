@@ -44,16 +44,13 @@ function markdownContent(model: Record<string, unknown>): string | undefined {
     : undefined;
 }
 
-// Protect marker-only fields without escaping authored Markdown in legacy models.
-// Match report_projection._escape_block_marker.
-function escapeBlockMarker(value: string): string {
-  if (
-    /^(?:#{1,6}|\+|>|-(?: ?-)*|\*(?: ?\*)*|_(?: ?_){2,}|~{3,}|`{3,})$/u.test(
-      value,
-    )
-  )
-    return "\\" + value;
-  return value.replace(/^([0-9]{1,9})([.)])$/u, "$1\\$2");
+// Match report_projection._escape_block_marker, including padded legacy fields.
+const blockMarker =
+  /^[ \t\r\n]*(?:#{1,6}|\+|>|-(?: ?-)*|\*(?: ?\*)*|_(?: ?_){2,}|~{3,}|`{3,}|[0-9]{1,9}[.)])[ \t\r\n]*$/u;
+function escapeMarker(value: string): string {
+  return blockMarker.test(value)
+    ? value.replace(/[^0-9 \t\r\n]/u, "\\$&")
+    : value;
 }
 
 function body(model: Record<string, unknown>): string {
@@ -81,7 +78,7 @@ function body(model: Record<string, unknown>): string {
   const { summary } = structured.data;
   const result = [
     nonblank(summary)
-      ? escapeBlockMarker(summary)
+      ? escapeMarker(summary)
       : "No explicit canonical threat-model summary was recorded.",
   ];
   for (const [heading, key] of sections) {
@@ -90,9 +87,7 @@ function body(model: Record<string, unknown>): string {
       result.push(
         `## ${heading}`,
         values
-          .map(
-            (value) => "- " + escapeBlockMarker(value).replaceAll("\n", "\n  "),
-          )
+          .map((value) => "- " + escapeMarker(value).replaceAll("\n", "\n  "))
           .join("\n"),
       );
   }
