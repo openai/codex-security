@@ -2160,6 +2160,39 @@ def test_only_protected_receipts_for_this_scan_can_change_accounting(tmp_path, m
     assert ("worker_usage_receipt_unavailable" in foreign.get("warnings", [])) == (mode == "deep")
 
 
+@pytest.mark.parametrize("blocker", ["dangling-parent", "file"])
+def test_saved_worker_usage_recovers_after_receipt_directory_failure(deep, blocker):
+    path = deep.receipts.parent if blocker == "dangling-parent" else deep.receipts
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if blocker == "file":
+        path.touch()
+    else:
+        path.symlink_to(path.parent / "missing", target_is_directory=True)
+    deep.write_parent_rollout([_token_event(deep.started_at, 12)])
+    usage = deep.fail()["scan"]["usage"]
+    assert usage["coverage"] == "partial"
+    assert usage["totalTokens"] == 12
+    assert usage["missingThreadCount"] == 1
+    assert usage["coverageScope"] == ["thread:scan-parent", "worker-receipts"]
+
+    usage["coverageScope"].insert(1, "thread:worker-receipts")  # Legacy saved label.
+    path.unlink()
+    retry = deep.fail("--cost-json", json.dumps({"usage": usage}))["scan"]["usage"]
+    assert retry["coverage"] == "partial"
+
+    receipt = deep.receipt("worker", _tokens(100))
+    receipt.write_text("[" * 10_000 + "]" * 10_000)
+    unreadable = deep.fail()["scan"]["usage"]
+    assert unreadable["coverage"] == "partial"
+    assert unreadable["coverageScope"] == ["thread:scan-parent", f"worker-attempt:{receipt.stem}"]
+
+    deep.receipt("worker", _tokens(100))
+    deep.write_rollout("worker", [_token_event(deep.started_at, 100)], parent="scan-parent")
+    recovered = deep.fail()["scan"]["usage"]
+    assert recovered["coverage"] == "complete"
+    assert recovered["totalTokens"] == 112
+
+
 def test_cumulative_worker_receipts_count_once_without_native_database(deep):
     deep.receipt("receipt-worker", _tokens(100))
     deep.receipt("receipt-worker", _tokens(150), attempt=2)

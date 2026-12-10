@@ -16,7 +16,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from snapshot_sqlite import readonly_sqlite_uri
@@ -63,8 +63,13 @@ def stored_scan_cost_fields(value: str | None) -> dict[str, Any]:
         return {}
     if "usage" not in stored:
         return {"cost": stored}
+    usage = stored["usage"]
+    scope = usage.get("coverageScope") if isinstance(usage, dict) else None
+    # Older measurements also reported the receipt directory as a missing thread.
+    if isinstance(scope, list) and "worker-receipts" in scope and "thread:worker-receipts" in scope:
+        scope.remove("thread:worker-receipts")
     return {
-        "usage": stored["usage"],
+        "usage": usage,
         **({"cost": stored["cost"]} if isinstance(stored.get("cost"), dict) else {}),
     }
 
@@ -219,13 +224,14 @@ def _merge_usage_coverage(previous: dict[str, Any], observed: dict[str, Any]) ->
         previous, observed = observed, previous
     previous_scope = previous.get("coverageScope")
     observed_scope = observed.get("coverageScope")
-    covers_previous = (
-        previous_scope is not None
-        and observed_scope is not None
-        and set(previous_scope).issubset(observed_scope)
-    )
-    scope_gap = previous_scope is not None and observed_scope is not None and not covers_previous
-    unresolved_previous = (previous["coverage"] == "partial" and not covers_previous) or scope_gap
+    both_scoped = previous_scope is not None and observed_scope is not None
+    scope_gap = set(previous_scope).difference(observed_scope) if both_scoped else set()
+    # A discovered worker attempt replaces the gap left by a failed directory listing.
+    if "worker-receipts" in scope_gap and any(
+        label.startswith("worker-attempt:") for label in observed_scope
+    ):
+        scope_gap.remove("worker-receipts")
+    unresolved_previous = bool(scope_gap) or (not both_scoped and previous["coverage"] == "partial")
     merged = {**observed}
     if unresolved_previous:
         merged["coverage"] = "partial"
@@ -241,8 +247,8 @@ def _merge_usage_coverage(previous: dict[str, Any], observed: dict[str, Any]) ->
             merged["warnings"] = sorted(warnings)
         if previous.get("completion", {}).get("finalized") is False:
             merged["completion"] = previous["completion"]
-    if previous_scope is not None and observed_scope is not None:
-        merged["coverageScope"] = sorted(set(previous_scope) | set(observed_scope))
+    if both_scoped:
+        merged["coverageScope"] = sorted(scope_gap.union(observed_scope))
     elif previous_scope is not None and observed["coverage"] == "complete":
         merged["coverageScope"] = previous_scope
     elif unresolved_previous:
@@ -441,9 +447,8 @@ def collect_scan_usage(
                 tokens_updated_at = max(
                     tokens_updated_at or receipt.tokens_updated_at, receipt.tokens_updated_at
                 )
-    unresolved_receipts = missing_receipts - complete_native_thread_ids
-    if unresolved_receipts:
-        missing_thread_ids.update(unresolved_receipts)
+    missing = missing_receipts - _thread_scope(complete_native_thread_ids)
+    if missing:
         warnings.add("worker_usage_unavailable")
     if not accepted_thread_ids:
         return _unavailable_usage("scan_thread_unavailable", warnings=warnings)
@@ -471,19 +476,13 @@ def collect_scan_usage(
 
     if (completed_turn_id is not None or runtime_receipts_used) and tokens_updated_at is not None:
         stopped_at = max(stopped_at, tokens_updated_at)
+    missing.update(_thread_scope(missing_thread_ids))
     result: dict[str, Any] = {
-        "coverage": "partial" if missing_thread_ids or warnings else "complete",
+        "coverage": "partial" if missing or warnings else "complete",
         "source": "codex_runtime" if runtime_receipts_used else "codex_rollout",
         **_empty_token_usage(),
         "threadCount": len(measured_threads),
-        "coverageScope": sorted(
-            receipt_scope
-            | {f"thread:{identity}" for identity in measured_threads}
-            | {
-                identity if identity.startswith("worker-attempt:") else f"thread:{identity}"
-                for identity in missing_thread_ids
-            }
-        ),
+        "coverageScope": sorted(receipt_scope | missing | _thread_scope(measured_threads)),
         "byRole": by_role,
         "window": {"startedAt": started_at.isoformat(), "endedAt": stopped_at.isoformat()},
         "observedAt": observed_at.isoformat(),
@@ -493,11 +492,15 @@ def collect_scan_usage(
         _add_token_usage(result, role)
     if tokens_updated_at is not None:
         result["tokensUpdatedAt"] = tokens_updated_at.isoformat()
-    if missing_thread_ids:
-        result["missingThreadCount"] = len(missing_thread_ids)
+    if missing:
+        result["missingThreadCount"] = len(missing)
     if warnings:
         result["warnings"] = sorted(warnings)
     return result
+
+
+def _thread_scope(threads: Iterable[str]) -> set[str]:
+    return {f"thread:{identity}" for identity in threads}
 
 
 def _worker_usage_receipts(
@@ -506,12 +509,14 @@ def _worker_usage_receipts(
     completed_at: datetime,
     warnings: set[str],
 ) -> tuple[dict[str, RolloutUsage], set[str], set[str]]:
+    """Return usage by thread, missing identities, and all receipt identities in scope."""
     if scan["mode"] != "deep":
         return {}, set(), set()
     directory = worker_usage_directory(scan["id"])
     try:
-        if directory.resolve(strict=True) != directory:
+        if directory.resolve() != directory:
             raise ValueError("Worker usage directory is not a canonical protected directory.")
+        paths = sorted(path for path in directory.iterdir() if path.match("*.json"))
     except FileNotFoundError:
         return {}, set(), set()
     except (OSError, RuntimeError, ValueError):
@@ -520,8 +525,8 @@ def _worker_usage_receipts(
     receipts: dict[str, RolloutUsage] = {}
     missing: set[str] = set()
     attempts: set[str] = set()
-    scope: set[str] = set()
-    for path in sorted(directory.glob("*.json")):
+    for path in paths:
+        attempt = f"worker-attempt:{path.stem}"
         try:
             if _rollout_path(str(path)) is None:
                 raise ValueError("Worker usage receipt path is unavailable.")
@@ -536,39 +541,35 @@ def _worker_usage_receipts(
                 or receipt.get("attemptId") != path.stem
             ):
                 raise ValueError("Worker usage receipt identity is invalid.")
-            attempt_id = receipt["attemptId"]
             begin = _timestamp(receipt.get("startedAt"))
             observed = _timestamp(receipt.get("observedAt"))
             if begin is None or observed is None:
                 raise ValueError("Worker usage receipt timestamps are invalid.")
-            if begin < started_at or begin > completed_at or attempt_id in attempts:
+            if begin < started_at or begin > completed_at or attempt in attempts:
                 continue
-            attempts.add(attempt_id)
-            scope.add(f"worker-attempt:{attempt_id}")
+            attempts.add(attempt)
             thread_id = receipt.get("threadId")
             if not isinstance(thread_id, str) or not thread_id:
-                missing.add(f"worker-attempt:{attempt_id}")
+                missing.add(attempt)
                 continue
-            scope.add(f"thread:{thread_id}")
             tokens = _usage_counts(receipt.get("usage"))
             if tokens is None:
-                missing.add(thread_id)
+                missing.add(f"thread:{thread_id}")
                 continue
             previous = receipts.get(thread_id)
             if previous is None or _usage_quality(tokens, observed_at=observed) > _usage_quality(
                 previous.tokens, observed_at=previous.tokens_updated_at
             ):
                 receipts[thread_id] = RolloutUsage(tokens, set(), observed, {})
-        except (OSError, UnicodeError, ValueError) as exc:
+        except (OSError, ValueError, RecursionError) as exc:
             warnings.add("worker_usage_receipt_unavailable")
-            missing.add(f"worker-attempt:{path.stem}")
-            scope.add(f"worker-attempt:{path.stem}")
+            missing.add(attempt)
             try:
                 print(f"Could not read worker token usage: {exc}", file=sys.stderr)
             except OSError:
                 # The receipt warning and missing-attempt scope are already retained.
                 pass
-    return receipts, missing, scope
+    return receipts, missing, attempts | missing | _thread_scope(receipts)
 
 
 def _thread_ids(*ids: str | None) -> list[str]:
