@@ -568,13 +568,13 @@ function runtimeOptions(value: typeof optionValue) {
   };
 }
 const SCAN_AUTH_OPTION = ScanSettingsSchema.shape.auth.describe(
-  "Select ChatGPT, OPENAI_API_KEY/CODEX_API_KEY, or automatic authentication (default: auto).",
+  "Select ChatGPT, OPENAI_API_KEY/CODEX_API_KEY, or automatic authentication (default: auto). OpenRouter and Fireworks use their provider key even with --auth chatgpt.",
 );
 const SKILL_AUTH_OPTION = z
   .enum(SCAN_AUTH_MODES)
   .default("auto")
   .describe(
-    "Select ChatGPT, OPENAI_API_KEY/CODEX_API_KEY, or automatic authentication.",
+    "Select ChatGPT, OPENAI_API_KEY/CODEX_API_KEY, or automatic authentication. OpenRouter and Fireworks use their provider key even with --auth chatgpt.",
   );
 const VERIFICATION_MODE_OPTION = VerificationModeSchema.optional().describe(
   "Use static source review or standard verification (default: standard).",
@@ -12825,7 +12825,9 @@ async function executeScan(
             `Authentication: API key from ${authentication.source}.`,
           );
           progress?.stage(
-            "To use your ChatGPT sign-in, retry with --auth chatgpt.",
+            providerEnvKey === undefined
+              ? "To use your ChatGPT sign-in, retry with --auth chatgpt."
+              : "To use your ChatGPT sign-in, select a provider configured for account authentication.",
           );
         } else if (authentication.method === "aws_credentials") {
           progress?.stage(
@@ -13675,6 +13677,7 @@ function classifyScanFailure(error: unknown) {
 
 function authenticationFailureMessage(
   authentication: ScanAuthentication | null,
+  provider = "openai",
 ): string {
   if (authentication?.method === "command") {
     return "Native Codex command authentication failed. Check the configured provider auth command.";
@@ -13697,8 +13700,9 @@ function authenticationFailureMessage(
   if (authentication?.method === "api_key") {
     return (
       `Authentication failed using ${authentication.source}. ` +
+      (provider === "openai" &&
       (authentication.source === "OPENAI_API_KEY" ||
-      authentication.source === "CODEX_API_KEY"
+        authentication.source === "CODEX_API_KEY")
         ? "Retry with '--auth chatgpt' or provide a valid API key."
         : `Provide a valid ${authentication.source} for the selected provider.`)
     );
@@ -13785,7 +13789,7 @@ function scanFailureMessage(
   }
   switch (classification) {
     case "unauthorized":
-      return detail + authenticationFailureMessage(authentication);
+      return detail + authenticationFailureMessage(authentication, provider);
     case "forbidden":
       if (authentication?.method === "command") {
         return `${detail}The configured Codex provider denied access. Check the command credentials and provider permissions.`;
@@ -13797,7 +13801,9 @@ function scanFailureMessage(
         return `${detail}The stored API key cannot access the configured model. Use an API key with model access.`;
       return authentication?.method === "api_key"
         ? `${detail}The API key from ${authentication.source} cannot access the configured model. ` +
-            "Retry with '--auth chatgpt' or use an API key with model access."
+            (provider === "openai"
+              ? "Retry with '--auth chatgpt' or use an API key with model access."
+              : "Use a provider key with model access.")
         : `${detail}The stored ChatGPT credentials cannot access the configured model. ` +
             "Use an account or API key with model access.";
     case "rate_limited":

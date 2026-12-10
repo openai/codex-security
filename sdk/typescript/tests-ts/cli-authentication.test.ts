@@ -1027,6 +1027,53 @@ describe("CLI authentication", () => {
     },
   );
 
+  test.each([
+    ["openrouter", "401 invalid API key", "OPENAI_API_KEY"],
+    ["fireworks", "403 model access denied", "SYNTHETIC_PROVIDER_KEY"],
+  ] as const)(
+    "scan explains how to switch from %s to ChatGPT",
+    async (provider, failure, source) => {
+      const { runCli, stderr } = createCliTest(main);
+      const deps = dependencies({
+        environment: { [source]: "synthetic-provider-key" },
+      });
+      deps.createSecurity = () =>
+        fakeSecurity(async (_repository, options) => {
+          options?.onAuthentication?.({
+            method: "api_key",
+            source,
+            verified: false,
+          });
+          throw new CodexSecurityError(failure);
+        });
+      expect(
+        await runCli(
+          [
+            "scan",
+            "--json",
+            "--auth",
+            "chatgpt",
+            "--model",
+            "synthetic-model",
+            "--codex",
+            `model_provider=${JSON.stringify(provider)}`,
+            "--codex",
+            `model_providers.${provider}.env_key="${source}"`,
+          ],
+          deps,
+        ),
+      ).toBe(2);
+      expect(stderr.text()).toContain(
+        `Authentication: API key from ${source}.`,
+      );
+      expect(stderr.text()).toContain(
+        "select a provider configured for account authentication",
+      );
+      expect(stderr.text()).toContain(failure);
+      expect(stderr.text()).not.toContain("--auth chatgpt");
+    },
+  );
+
   test("scan rejects an explicit ChatGPT login with a required native provider key", async () => {
     const home = await createCredentialHome();
     await writeFile(join(home, "review.config.toml"), GATEWAY_CONFIGURATION);
