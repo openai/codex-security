@@ -116,6 +116,30 @@ def test_projection_normalizes_block_syntax_and_preserves_inline_tildes() -> Non
     assert f"Text: {instruction}" in markdown
 
 
+@pytest.mark.parametrize(
+    "escaped", [r"\#", r"\######", r"\+", r"\-", r"1\.", r"999999999\)", r"\--", r"\-- -"]
+)
+def test_projection_keeps_markers_literal_in_paragraphs_and_lists(escaped):
+    marker = escaped.replace("\\", "")
+    markdown = report_with_finding(
+        summary=f" {marker} ", remediation=marker, remediationTests=[marker, "--flag"]
+    )
+    for heading in ("Summary", "Remediation"):
+        assert section(markdown, heading).strip().splitlines()[0] == escaped
+    assert f"\n- {escaped}\n- --flag\n" in markdown
+
+
+def test_projection_keeps_heading_hashes_visible_and_preserves_inline_values():
+    manifest, findings, coverage = canonical_documents()
+    manifest["scan"]["target"].update(displayName="C# ##", revision="1.")
+    findings["findings"][0]["title"] = "#"
+    markdown = PROJECTION.build_report_markdown(manifest, findings, coverage)
+    assert "# Security Review: C# #\\#\n" in markdown
+    assert "### [1] \\#\n" in markdown
+    assert "[#](#finding-1)" in markdown
+    assert "- Revision: 1.\n" in markdown
+
+
 @pytest.mark.parametrize("writeup", [None, {"reportPath": "findings/parser/parser.md"}])
 def test_projection_merges_unique_fixes_from_each_source(writeup):
     original = {
