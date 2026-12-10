@@ -8,7 +8,12 @@ import {
   type ServiceResolution,
 } from "./graph.js";
 import { findProjectReferences, localProvider } from "./provider.js";
-import { boundTraceResponse, traceResponse, traceSearch } from "./response.js";
+import {
+  boundTraceResponse,
+  traceHistory,
+  traceResponse,
+  traceSearch,
+} from "./response.js";
 import {
   graphQuerySchema,
   serviceInputSchema,
@@ -24,9 +29,6 @@ type GraphChange =
   | { paths: string[]; project?: string }
   | { answer: ServiceResolution }
   | { observations: Parameters<EvidenceGraph["recordObservations"]> };
-
-const traceHistory =
-  "The graph retains earlier trace matches even when files change.";
 
 const dependencyGraphTools = {
   "trace-code": {

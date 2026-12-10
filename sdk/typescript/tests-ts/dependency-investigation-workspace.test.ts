@@ -160,10 +160,12 @@ test(sharedWorkspace, async () => {
     trace: [],
   });
   expect(await read(query, { search: "example-codec" })).toEqual(facts);
-  const includes = (text: string) =>
-    expect.arrayContaining([expect.stringContaining(text)]);
-  expect(b.store.values("search").slice(-2)).toMatchObject([
-    { tool: "trace-code", details: includes("working tree") },
-    { tool: query, details: includes("earlier") },
-  ]);
+  // Hosted graph queries are read-only. The trace itself records the history note.
+  expect(b.store.values("search").at(-1)).toMatchObject({
+    tool: "trace-code",
+    details: expect.arrayContaining([
+      expect.stringContaining("working tree"),
+      expect.stringContaining("earlier"),
+    ]),
+  });
 });
