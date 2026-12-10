@@ -38,6 +38,47 @@ from workbench_test_support import (
 CASE_ALIAS = pytest.param("case", marks=pytest.mark.native_macos)
 
 
+@pytest.mark.cross_platform
+def test_local_diff_expands_untracked_repositories(tmp_path: Path) -> None:
+    target = tmp_path / "repository"
+    initialize_git_repository(target)
+    nested = target / "nested"
+    initialize_git_repository(nested)
+    (nested / ".git" / "info" / "exclude").write_text("*.md\n")
+    (nested / "ignored.md").write_text("ignored")
+    (nested / "new.py").write_text("pass\n")
+    expected = [(nested / "README.md", "A"), (nested / "new.py", "A")]
+    changed = workbench_target.git_changed_paths(target, "HEAD", "HEAD", "local-patch")
+    assert changed == sorted(expected)
+
+
+@pytest.mark.cross_platform
+@pytest.mark.parametrize(
+    ("destination", "missing", "selected"),
+    [
+        ("new.py", False, ("new.py", "R")),
+        ("new.py", True, ("old.py", "D")),
+        (".svn/new.py", False, ("old.py", "D")),
+    ],
+)
+def test_local_diff_selects_renamed_source(tmp_path, destination, missing, selected):
+    target = tmp_path / "repository"
+    initialize_git_repository(target)
+    (target / "old.py").write_bytes(b"historical text\n")
+    git_in(target, "add", "old.py")
+    git_in(target, "commit", "-qm", "add source")
+    git_in(target, "config", "diff.renames", "true")
+    (target / destination).parent.mkdir(exist_ok=True)
+    git_in(target, "mv", "old.py", destination)
+    if missing:
+        git_in(target, "update-index", "--skip-worktree", destination)
+        (target / destination).unlink()
+
+    assert workbench_target.git_changed_paths(target, "HEAD", "HEAD", "local-patch") == [
+        (target / selected[0], selected[1])
+    ]
+
+
 @pytest.fixture(
     params=[
         pytest.param(False, id="emulated"),

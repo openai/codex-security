@@ -483,18 +483,21 @@ Do not retarget a release tag or publish a second package under the same
 version. The workflows are designed to recover from partial publication while
 keeping the original tag and package identity.
 
-When the package is already published, `node-release` requests **npm** approval
-for **Verify existing npm release**. This job verifies the original archive
-and its signed provenance. Container publication uses the approval from the
-run attempt that signed the package. If that attempt has no record of a
-combined approval, the coordinator requests **container** approval before
+`node-release` can recover only the highest stable version published on npm.
+A newer stable version stops recovery before approval. On eligible retries,
+**Verify existing npm release** requests **npm** approval to check the
+original archive and its signed provenance.
+
+Container publication reuses the signing attempt’s combined approval.
+If none was recorded, the coordinator requests **container** approval before
 publishing missing images.
 
-To retry GitHub publication, run `node-github-release` from `main` with the
-existing `npm-vX.Y.Z` tag. Supply the successful `node-release` run ID when
-automatic lookup is not enough. The workflow verifies the npm artifact and
-provenance again before it creates or updates the release, repeats the
-exact-version installation checks, and completes applicable Action publication.
+To retry GitHub publication or backfill an older release, run
+`node-github-release` from `main` with the existing `npm-vX.Y.Z` tag.
+If automatic lookup fails, pass the successful `node-release` run ID for that
+tag as `run_id`. The workflow rechecks the npm artifact and provenance before
+creating or updating the release, repeats exact-version installation checks
+and completes applicable Action publication.
 If `action-vX.Y.Z` already exists, recovery checks its package manifests and
 lockfiles against the reviewed source and CLI release identity before installing
 dependencies or running package scripts. It then reuses that distribution commit.
