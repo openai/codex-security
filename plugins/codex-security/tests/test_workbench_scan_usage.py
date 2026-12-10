@@ -709,6 +709,27 @@ def test_snapshot_after_resume_can_include_the_next_receipt(measure):
     assert not usage.warnings
 
 
+def test_snapshot_includes_an_equal_sized_receipt_after_reset(measure):
+    second = _response_event(START, "scan-parent", "r2", 30, 3, turn_id="first", turn_usage=(60, 6))
+    second["payload"]["thread_token_usage"] = _tokens(30, 3)
+    third = _response_event(START, "scan-parent", "r3", 30, 3, turn_id="first", turn_usage=(90, 9))
+    third["payload"]["thread_token_usage"] = _tokens(60, 6)
+    usage = measure(
+        _task(START, "task_started", "first"),
+        _response_event(START, "scan-parent", "r1", 30, 3, turn_id="first"),
+        _task(START, "task_started", "first"),
+        second,
+        _token_event(START, 60, 6),
+        third,
+        _task(START, "task_complete", "first"),
+        _task(START, "task_started", "second"),
+        _token_event(START, 70, 7),
+        _task(START, "task_complete", "second"),
+    )
+    assert usage.tokens == _counts(100, 0, 10)
+    assert not usage.warnings
+
+
 def test_uncounted_snapshot_is_not_a_receipt_from_before_resume(measure):
     receipt = _response_event(START, "scan-parent", "only", 30, 3, turn_id="second")
     receipt["payload"]["thread_token_usage"] = _tokens(50, 5)
@@ -780,6 +801,65 @@ def test_resumed_receipt_keeps_reported_writes_when_snapshot_omits_them(
     if writes is None:
         expected["cacheWriteInputTokensReported"] = False
     assert usage.tokens == expected
+    assert not usage.warnings
+
+
+@pytest.mark.parametrize("order", ["snapshot_first", "receipt_first", "thread_only"])
+@pytest.mark.parametrize("reads", [27, 28])
+def test_receipt_writes_must_fit_with_reported_reads(measure, order, reads):
+    receipt = _response_event(
+        START, "scan-parent", "r2", 30, 3, turn_id="first", turn_usage=(50, 5)
+    )
+    receipt["payload"].update(
+        usage=_tokens(30, 3, writes=3),
+        turn_token_usage=_tokens(50, 5, writes=3),
+        thread_token_usage=_tokens(30, 3, writes=3),
+    )
+    snapshot = _token_event(START, 30, 3, cached_input_tokens=reads, writes=None)
+    if order == "thread_only":
+        receipt["payload"]["thread_token_usage"] = _tokens(
+            30, 3, cached_input_tokens=reads, writes=None
+        )
+    usage = measure(
+        _task(START, "task_started", "first"),
+        _response_event(START, "scan-parent", "r1", 20, 2, turn_id="first"),
+        _task(START, "task_started", "first"),
+        *([snapshot] if order == "snapshot_first" else []),
+        receipt,
+        *([snapshot] if order == "receipt_first" else []),
+        _task(START, "task_complete", "first"),
+        _task(START, "task_started", "second"),
+        _token_event(START, 40, 4, writes=3),
+        _task(START, "task_complete", "second"),
+    )
+    assert usage.warnings == ({"token_breakdown_unavailable"} if reads == 28 else set())
+    assert usage.tokens == _counts(60, 0, 6, cache_write_input_tokens=3)
+
+
+@pytest.mark.parametrize("first_snapshot_before_receipt", [False, True])
+@pytest.mark.parametrize("second_snapshot_before_receipt", [False, True])
+def test_sparse_snapshots_keep_zero_writes_across_resume(
+    measure, scan_usage, first_snapshot_before_receipt, second_snapshot_before_receipt
+):
+    first = _response_event(START, "scan-parent", "r1", 20, 2, turn_id="first")
+    second = _response_event(START, "scan-parent", "r2", 30, 3, turn_id="first", turn_usage=(50, 5))
+    second["payload"]["thread_token_usage"] = _tokens(30, 3)
+    before = _token_event(START, 20, 2, writes=None)
+    after = _token_event(START, 50, 5, writes=None)
+    usage = measure(
+        _task(START, "task_started", "first"),
+        *([before, first] if first_snapshot_before_receipt else [first, before]),
+        _task(START, "task_started", "first"),
+        *([after, second] if second_snapshot_before_receipt else [second, after]),
+        _task(START, "task_complete", "first"),
+        _task(START, "task_started", "second"),
+        _token_event(START, 10, 1),
+        _task(START, "task_complete", "second"),
+    )
+    assert not scan_usage._cost_matches_usage(
+        _counts(60, 0, 6, cache_write_input_tokens=5), usage.tokens
+    )
+    assert usage.tokens == _counts(60, 0, 6)
     assert not usage.warnings
 
 
@@ -872,20 +952,24 @@ def test_reset_fills_missing_cache_counts_from_response(
     assert not usage.warnings
 
 
-def test_worker_baseline_includes_inherited_counts_and_only_new_receipts(scan_usage, tmp_path):
+@pytest.mark.parametrize("prefix", [1000, 30])
+def test_worker_baseline_includes_inherited_counts_and_only_new_receipts(
+    scan_usage, tmp_path, prefix
+):
+    # With a 30-token prefix the first snapshot happens to match the second thread total.
     worker = _rollout(
         tmp_path,
         "scan-worker",
         [
             _response_event(START, "scan-worker", "one", 20, 2),
-            _token_event(START, 1020, 102),
+            _token_event(START, prefix + 20, prefix // 10 + 2),
             _response_event(START, "scan-worker", "two", 30, 3, turn_usage=(50, 5)),
             _task(START, "task_complete", "turn-scan-worker"),
             _task(START, "task_started", "legacy"),
-            _token_event(START, 1060, 106),
+            _token_event(START, prefix + 60, prefix // 10 + 6),
         ],
         parent_thread_id="scan-parent",
-        copied_events=[_token_event(START, 1000, 100)],
+        copied_events=[_token_event(START, prefix, prefix // 10)],
     )
     usage = _measure_rollout(
         scan_usage, worker, START, START, thread_id="scan-worker", parent_id="scan-parent"
@@ -895,16 +979,48 @@ def test_worker_baseline_includes_inherited_counts_and_only_new_receipts(scan_us
 
 
 @pytest.mark.parametrize("snapshot_first", [False, True])
-@pytest.mark.parametrize("snapshot_input", [20, 1040])
+@pytest.mark.parametrize(("snapshot_reads", "expected_reads"), [(None, 5), (0, 10), (5, 5)])
+def test_resumed_worker_fills_only_omitted_reads(
+    scan_usage, tmp_path, snapshot_first, snapshot_reads, expected_reads
+):
+    receipt = _response_event(START, "scan-worker", "two", 20, 2, cached_input_tokens=5)
+    receipt["payload"]["turn_token_usage"] = _tokens(40, 4, cached_input_tokens=5)
+    snapshot = _token_event(START, 1040, 104, cached_input_tokens=snapshot_reads)
+    worker = _rollout(
+        tmp_path,
+        "scan-worker",
+        [
+            _response_event(START, "scan-worker", "one", 20, 2),
+            _token_event(START, 1020, 102),
+            _task(START, "task_started", "turn-scan-worker"),
+            *([snapshot, receipt] if snapshot_first else [receipt, snapshot]),
+            _task(START, "task_complete", "turn-scan-worker"),
+            _task(START, "task_started", "legacy"),
+            _token_event(START, 1050, 105, cached_input_tokens=5),
+            _task(START, "task_complete", "legacy"),
+        ],
+        parent_thread_id="scan-parent",
+        copied_events=[_token_event(START, 1000, 100)],
+    )
+    usage = _measure_rollout(
+        scan_usage, worker, START, START, thread_id="scan-worker", parent_id="scan-parent"
+    )
+    assert usage.tokens == _counts(50, expected_reads, 5)
+    assert not usage.warnings
+
+
+@pytest.mark.parametrize("snapshot_first", [False, True])
+@pytest.mark.parametrize(("prefix", "snapshot_input"), [(1000, 20), (1000, 1040), (10, 50)])
 @pytest.mark.parametrize("extra_input", [0, 30])
 @pytest.mark.parametrize("snapshot_writes", [None, 0])
 def test_resumed_worker_reset_with_or_without_inherited_snapshot_counts(
-    scan_usage, tmp_path, snapshot_first, snapshot_input, extra_input, snapshot_writes
+    scan_usage, tmp_path, snapshot_first, prefix, snapshot_input, extra_input, snapshot_writes
 ):
     receipt = _response_event(START, "scan-worker", "two", 20, 2, turn_usage=(40, 4))
     receipt["payload"]["thread_token_usage"] = _tokens(20, 2)
     snapshot = _token_event(START, snapshot_input, snapshot_input // 10, writes=snapshot_writes)
-    # A further receipt can arrive without its own snapshot.
+    # With a 10-token prefix, the extra receipt's thread total matches
+    # the earlier snapshot even though this receipt is new.
     extra = _response_event(START, "scan-worker", "three", 30, 3, turn_usage=(70, 7))
     extra["payload"]["thread_token_usage"] = _tokens(50, 5)
     final_input = snapshot_input + extra_input + 10
@@ -913,7 +1029,7 @@ def test_resumed_worker_reset_with_or_without_inherited_snapshot_counts(
         "scan-worker",
         [
             _response_event(START, "scan-worker", "one", 20, 2),
-            _token_event(START, 1020, 102),
+            _token_event(START, prefix + 20, prefix // 10 + 2),
             _task(START, "task_started", "turn-scan-worker"),
             *([snapshot, receipt] if snapshot_first else [receipt, snapshot]),
             *([extra] if extra_input else []),
@@ -923,7 +1039,7 @@ def test_resumed_worker_reset_with_or_without_inherited_snapshot_counts(
             _task(START, "task_complete", "legacy"),
         ],
         parent_thread_id="scan-parent",
-        copied_events=[_token_event(START, 1000, 100)],
+        copied_events=[_token_event(START, prefix, prefix // 10)],
     )
     usage = _measure_rollout(
         scan_usage, worker, START, START, thread_id="scan-worker", parent_id="scan-parent"
