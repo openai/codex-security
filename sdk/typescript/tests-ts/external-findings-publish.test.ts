@@ -4512,49 +4512,61 @@ test("Cloud row failures produce partial results with or without local exclusion
   expect(await submit()).toMatchObject({ ...expected, excluded: [] });
 });
 
-test("a restarted CLI preserves ordered receipts and retries only the batch rejected by the rate limit", async () => {
-  const records = Array.from({ length: 201 }, (_, i) =>
+test("a restarted CLI resumes at the rate-limited batch and submits the remaining tail", async () => {
+  const records = Array.from({ length: 1_101 }, (_, i) =>
     normalized(`vendor-${i}`),
   );
   const f = await fixture(records);
-  f.state.postBudget = 2;
+  f.state.postBudget = 10;
   const first = await startPublication(f).result;
   expect(first.status).toBe(2);
   expect(first.stderr).toContain("HTTP 429");
   const partial = JSON.parse(first.stdout);
   expect(partial).toMatchObject({
     status: "interrupted",
-    ready: 201,
-    counts: { created: 200 },
-    unacknowledged: 1,
+    ready: 1_101,
+    counts: { created: 1_000 },
+    unacknowledged: 101,
     verified: 0,
   });
-  const batches = f.posts.map((body): FindingImportRequest => JSON.parse(body));
-  expect(batches.map((batch) => batch.items.length)).toEqual([100, 100, 1]);
+  const saved = JSON.parse(await readFile(await f.pendingPath(), "utf8"));
+  const batches: FindingImportRequest[] = saved.requests;
+  expect(batches.map((batch) => batch.items.length)).toEqual([
+    ...Array<number>(11).fill(100),
+    1,
+  ]);
   expect(
     batches.flatMap((batch) =>
       batch.items.map((item) => item.source_finding_id),
     ),
   ).toEqual(records.map((row) => row.source_finding_id));
-  expect(batches[2]!.items[0]!.client_id).toBe("item-201");
-  expect(partial.receipts).toMatchObject([
-    { id: batches[0]!.request_id },
-    { id: batches[1]!.request_id },
-  ]);
+  expect(batches[10]!.items[0]!.client_id).toBe("item-1001");
+  expect(f.posts.map((body) => JSON.parse(body))).toEqual(batches.slice(0, 11));
+  expect(saved.receipts).toEqual(partial.receipts);
+  expect(partial.receipts).toMatchObject(
+    batches.slice(0, 10).map((batch) => ({ id: batch.request_id })),
+  );
+  expect(f.reports.size).toBe(1_000);
   expect(partial.savedSubmission).toBe(await f.pendingPath());
   expect(partial.error).toContain("Repeat the same command");
 
-  f.state.postBudget = 1;
+  f.state.postBudget = 2;
   const retry = await startPublication(f).result;
   expect(retry.status, retry.stderr).toBe(0);
-  expect(JSON.parse(retry.stdout)).toMatchObject({
+  const complete = JSON.parse(retry.stdout);
+  expect(complete).toMatchObject({
     status: "complete",
-    counts: { created: 201 },
+    counts: { created: 1_101 },
     unacknowledged: 0,
-    verified: 201,
+    verified: 1_101,
   });
-  expect(f.posts).toHaveLength(4);
-  expect(f.posts[3]).toBe(f.posts[2]);
+  expect(f.reports.size).toBe(1_101);
+  expect(f.posts).toHaveLength(13);
+  expect(f.posts[11]).toBe(f.posts[10]);
+  expect(JSON.parse(f.posts[12]!)).toEqual(batches[11]);
+  expect(complete.receipts).toEqual(
+    batches.map((batch) => f.receipts.get(batch.request_id)),
+  );
 });
 
 test("readback retry preserves acknowledged findings and scanner diagnostics", async () => {
@@ -4758,8 +4770,11 @@ test("invalid Cloud endpoints fail before authentication", async () => {
     CODEX_SECURITY_CLOUD_WEB_URL: invalid,
     CODEX_SECURITY_CLOUD_BASE_URL: [
       ...invalid,
+      "https://example.test/?",
+      "https://example.test/#",
       "https://example.test?deployment=pilot",
       "https://example.test#pilot",
+      "http://localhost.example.test",
       "http://127.example.test",
       "http://192.0.2.1",
     ],

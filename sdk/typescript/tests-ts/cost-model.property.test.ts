@@ -32,6 +32,7 @@ test.each([
   ["gpt-5.5-2026-04-23", [5, 0.5, 5, 30], [10, 1, 10, 45]],
   ["gpt-6-sol", [2, 0.2, 2.5, 10], [4, 0.4, 5, 15]],
   ["gpt-6.1-sol", [2, 0.1, 2.5, 10], [4, 0.2, 5, 15]],
+  ["gpt-6.2-sol", [2, 0.1, 2.5, 10], [4, 0.2, 5, 15]],
   ["gpt-6-astra", [10, 1, 12.5, 50], [20, 2, 25, 75]],
   ["gpt-6-luna", [0.1, 0.01, 0.125, 0.5], [0.2, 0.02, 0.25, 0.75]],
   ["gpt-5.6", [5, 0.5, 6.25, 30], [10, 1, 12.5, 45]],
@@ -80,6 +81,7 @@ const bedrock =
 test.each([
   ["gpt-6-astra", 13.95, 25.4, "2026-12-04", openai + "/pricing"],
   ["gpt-6-sol", 2.79, 5.08, "2026-12-04", openai + "/models/gpt-6-sol"],
+  ["gpt-6.2-sol", 2.77, 5.04, "2026-12-06", openai + "/models/gpt-6.2-sol"],
   ["gpt-5.6-cyber", 18.6875, null, "2026-12-04", openai + "/pricing"],
   ["gpt-6-cyber", 27.9, 50.8, "2026-12-04", openai + "/pricing"],
   [
@@ -277,6 +279,12 @@ test("component totals carry uncertainty from any scan, including legacy charges
   const { estimatedUsdRange: _range, pricing: _pricing, ...legacy } = heavy;
   legacy.estimatedUsd = 3;
   expect(formatScanCosts([heavy, legacy, cyber])).toBe(
-    "$186.125 (legacy estimate, context unknown)",
+    "$186.125 (includes legacy estimate, upper estimate unavailable)",
+  );
+  expect(formatScanCosts([legacy, withWrites()])).toBe(
+    "$7.10 (includes legacy estimate, upper estimate unavailable, cache writes unknown)",
+  );
+  expect(formatScanCost(legacy)).toBe(
+    "$3.00 (legacy estimate, context unknown)",
   );
 });
