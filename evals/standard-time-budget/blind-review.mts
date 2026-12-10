@@ -25,8 +25,8 @@ function nonempty(value: string) {
 }
 
 /** One matched revision per packet. Keep the key with the evaluator. */
-export function prepareReview(arms: Arm[], deadlineMs: number) {
-  if (!Number.isFinite(deadlineMs) || deadlineMs < 0)
+export function prepareReview(arms: Arm[], reviewThroughMs: number) {
+  if (!Number.isFinite(reviewThroughMs) || reviewThroughMs < 0)
     throw new Error("Expected a nonnegative review deadline.");
   const seen = new Set<string>();
   const packet: (Delivery["finding"] & { id: string })[] = [];
@@ -37,7 +37,7 @@ export function prepareReview(arms: Arm[], deadlineMs: number) {
     const items = deliveries.flatMap(({ visibleMs, finding }, index) => {
       if (!Number.isFinite(visibleMs) || visibleMs < 0)
         throw new Error("Expected elapsed time to first visibility.");
-      if (visibleMs > deadlineMs) return [];
+      if (visibleMs > reviewThroughMs) return [];
       const id = randomUUID();
       const { title, locations } = finding;
       if (!nonempty(title)) throw new Error("Expected a finding title.");
@@ -53,7 +53,7 @@ export function prepareReview(arms: Arm[], deadlineMs: number) {
               (!Number.isInteger(endLine) || endLine < startLine))
           )
             throw new Error("Invalid finding location.");
-          return { path, startLine, endLine };
+          return { path, startLine, endLine: endLine ?? startLine };
         }),
       });
       return [{ id, index, visibleMs }];

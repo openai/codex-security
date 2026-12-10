@@ -30,7 +30,7 @@ import {
   workflowFixture,
 } from "./support/workflow-fixture.js";
 import { rejecting } from "./support/errors.js";
-import { readJson } from "./support/json.js";
+import { workbenchMigrations } from "./support/workbench-fixtures.js";
 import { git, initGitFixture } from "./git-fixture.js";
 
 async function fixture(count?: number) {
@@ -132,20 +132,17 @@ test("completed workflows preserve refusal outcomes without caching a false verd
 
 type Checkpoint = { key: string; binding: JsonObject; result: unknown };
 const timestamp = "2026-08-01T00:00:00Z";
-async function restoreLegacyWorkflow(
+function restoreLegacyWorkflow(
   environment: NodeJS.ProcessEnv,
   state: WorkflowState,
   reviews: Checkpoint[] = [],
 ) {
-  const migrations = await readJson<
-    { version: number; statements: string[] }[]
-  >(join(PLUGIN_ROOT, "shared/workbench-migrations.json"));
   using db = openWorkflowStore(environment);
   db.exec(`DROP TABLE finding_workflow_reviews;
     DROP TABLE finding_workflows;
     DELETE FROM schema_migrations WHERE version IN (38, 39);`);
-  for (const { version, statements } of migrations)
-    if (version === 36 || version === 37) db.exec(statements.join("\n"));
+  for (const { statements } of workbenchMigrations(36, 37))
+    db.exec(statements.join("\n"));
   db.query("INSERT INTO finding_workflows VALUES (?, ?, ?, ?)").run(
     state.id,
     JSON.stringify(state),
@@ -619,7 +616,7 @@ test("an interrupted request replays a legacy pending write and prepares only th
   delete state.repositoryPath;
   delete (state.stages.dedupe.result as Partial<typeof f.result>)
     .scanRepresentativeFindingIds;
-  await restoreLegacyWorkflow(f.environment, state);
+  restoreLegacyWorkflow(f.environment, state);
   expect(await f.run()).toEqual(f.result);
   const cached = await f.run();
   expect(cached).toEqual(f.result);
@@ -675,7 +672,7 @@ test("a prepared group survives failures recording, sending and completing the w
   f.expectWrites(3);
 });
 
-test("older workflow databases store and resume typed screening and pair decisions", async () => {
+test("the Node workbench stores and resumes typed screening and pair decisions on older workflow databases", async () => {
   const { environment, repository, document } = await fixture();
   const workflow = new FindingWorkflow("all-decisions", environment);
   await workflow.bind({});
@@ -697,8 +694,16 @@ test("older workflow databases store and resume typed screening and pair decisio
     args,
     input,
   ) => {
-    const result = await runWorkbench(options, args, input);
     const payload = input ? JSON.parse(input) : {};
+    const review =
+      payload.action === "get-review" || payload.action === "save-review";
+    const result = await runWorkbench(
+      review
+        ? { ...options, python: join(repository, "unavailable-python") }
+        : options,
+      review ? ["finding-workflow-review"] : args,
+      input,
+    );
     if (payload.action === "save-review") checkpoints.push(payload);
     return result;
   };
@@ -728,11 +733,7 @@ test("older workflow databases store and resume typed screening and pair decisio
   const screening = await first.screen(originals);
   const pair = await first.reviewPair(originals);
   expectRows(false);
-  await restoreLegacyWorkflow(
-    environment,
-    (await workflow.get())!,
-    checkpoints,
-  );
+  restoreLegacyWorkflow(environment, (await workflow.get())!, checkpoints);
   const resumed = await makeReviewer();
   expect(await resumed.screen(originals)).toEqual(screening);
   expect(await resumed.reviewPair(originals)).toEqual(pair);

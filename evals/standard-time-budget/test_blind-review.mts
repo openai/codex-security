@@ -3,9 +3,16 @@ import test from "node:test";
 import { adjudicate, prepareReview } from "./blind-review.mts";
 
 const location = { path: "sample.ts", startLine: 1, endLine: 3 };
+const line = { path: "sample.ts", startLine: 5 };
+const single = { ...line, endLine: 5 };
 const finding = {
   title: "Example",
-  locations: [{ ...location, metadata: "private" }],
+  locations: [
+    { ...location, metadata: "private" },
+    line,
+    { ...line, endLine: null },
+    single,
+  ],
   provenance: "private",
 };
 const arms = [
@@ -26,10 +33,14 @@ test("only on-time findings reach the reviewer, without arm or timing metadata",
   assert.equal(new Set(packet.map(({ id }) => id)).size, 2);
   for (const item of packet) {
     assert.match(item.id, /^[a-f0-9-]{36}$/);
+    assert.equal(
+      JSON.stringify(item.locations),
+      JSON.stringify([location, single, single, single]),
+    );
     assert.deepEqual(item, {
       id: item.id,
       title: "Example",
-      locations: [location],
+      locations: [location, single, single, single],
     });
   }
   assert.deepEqual(
@@ -47,6 +58,8 @@ test("unblinding preserves duplicate review time and empty arms regardless of de
     reviewMinutes: index + 1,
     visibleMs: 0,
   }));
+  // At a 5 ms scoring deadline the 10 ms window retains a late duplicate.
+  assert.equal(prepareReview(arms, 5).packet.length, 1);
   assert.deepEqual(adjudicate(key, decisions.reverse()), [
     {
       armId: "baseline",
