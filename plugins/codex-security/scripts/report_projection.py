@@ -74,12 +74,13 @@ def markdown_threat_model_content(model: dict[str, Any]) -> str | None:
     return None
 
 
-def _escape_markdown(value: str) -> str:
+def _escape_markdown(value: str, *, legacy_url_underscores: bool = False) -> str:
     if MARKDOWN_ESCAPE_RE.search(value) is None:
         return value
     literal = bytearray(len(value))
+    pattern = re.compile("&") if legacy_url_underscores else URL_LITERAL_RE
     for url in URL_TOKEN_RE.finditer(value):
-        for match in URL_LITERAL_RE.finditer(value, *url.span()):
+        for match in pattern.finditer(value, *url.span()):
             literal[match.start() : match.end()] = b"\x01" * len(match[0])
 
     def escape(match: re.Match[str]) -> str:
@@ -90,12 +91,12 @@ def _escape_markdown(value: str) -> str:
     return MARKDOWN_SPAN_RE.sub(escape, value)
 
 
-def _text(value: Any, fallback: str) -> str:
+def _text(value: Any, fallback: str, *, legacy_url_underscores: bool = False) -> str:
     candidate = value if isinstance(value, str) and value.strip() else fallback
     normalized = " ".join(candidate.split())
     if re.match(r"^(?:#{1,6}\s|[-*+]\s|>\s|```|~~~|\d+[.)]\s|\|)", normalized):
         normalized = f"Text: {normalized}"
-    return _escape_markdown(normalized)
+    return _escape_markdown(normalized, legacy_url_underscores=legacy_url_underscores)
 
 
 def _escape_block_marker(text: str) -> str:
