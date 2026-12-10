@@ -372,9 +372,28 @@ export function selectedScanProfile(
   return isObject(configuredProfile) ? configuredProfile : undefined;
 }
 
+// Match native Codex's whitespace handling for the flags we read before
+// launch. Literal keys inside provider definitions and other tables stay intact.
+function normalizeScanFlags(table: JsonObject, names: readonly string[]): void {
+  for (const [key, value] of Object.entries(table)) {
+    const name = key.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+    if (!names.includes(name)) continue;
+    if (key !== name) delete table[key];
+    table[name] = value;
+  }
+}
+
 // TOML emits literal scalar flags before nested tables. Fold these per layer
 // so inline profiles win and workers can forward a single features table.
 function normalizeCyberSettings(layer: JsonObject): void {
+  normalizeScanFlags(layer, [
+    "chatgpt_base_url",
+    "openai_base_url",
+    "daybreak",
+    ...DAYBREAK_FEATURES.map((name) => `features.${name}`),
+  ]);
+  if (isObject(layer["features"]))
+    normalizeScanFlags(layer["features"], DAYBREAK_FEATURES);
   for (const name of DAYBREAK_FEATURES) {
     const key = `features.${name}`;
     const value = layer[key];
