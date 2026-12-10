@@ -116,6 +116,14 @@ test("detects a duplicate npm member even when the final path and bytes agree", 
   expect(result.matchesNpm).toBe(false);
 });
 
+test("a repeated member after the end marker differs from npm's inventory", () => {
+  const member = file("first");
+  const result = read(member, Buffer.alloc(2 * blockSize), member);
+  expect(result.entries).toHaveLength(2);
+  expect(text(result.npmFiles)).toEqual({ [readmePath]: "first" });
+  expect(result.matchesNpm).toBe(false);
+});
+
 test("npm skips a leading zero block and stops at two consecutive zero blocks", () => {
   const { files, npmFiles } = read(
     Buffer.alloc(blockSize),
