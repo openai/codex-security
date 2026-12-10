@@ -191,6 +191,18 @@ describe("patch outcomes", () => {
     expect(await readFile(f.path("local.txt"), "utf8")).toBe("untracked");
   });
 
+  test("local patch snapshots leave untracked contents out of the Git object store", async () => {
+    await using f = await repositoryFixture();
+    await mkdir(f.path("nested"));
+    await f.write("local.txt", "untracked local work");
+    const local = f.git("hash-object", "local.txt");
+    await f.expectChanges([], async () => {}, f.path("nested"));
+    expect(() => f.git("cat-file", "-e", local)).toThrow();
+    await f.expectChanges(["app.ts"], () => f.write("app.ts"));
+    const updated = f.git("hash-object", "app.ts");
+    expect(() => f.git("cat-file", "-e", updated)).toThrow();
+  });
+
   test("reports actual changed files in full output", async () => {
     await using f = await repositoryFixture();
     const result = await f.patch(["issue", "--full-output"], {
