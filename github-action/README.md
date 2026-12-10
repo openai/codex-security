@@ -620,6 +620,9 @@ and artifact uploads retain their existing controls.
 
 - **Checkout or history errors:** use the triggering revision, `fetch-depth: 0`
   for PRs, and `persist-credentials: false`.
+- **CLI installation errors:** Even dry runs need direct HTTPS access to
+  `registry.npmjs.org` with a certificate chain Node trusts. The installer
+  isolates npm configuration and ignores runner proxy settings and `NODE_EXTRA_CA_CERTS`.
 - **Authentication errors:** for OpenAI, check the repository secret and model access.
   For Bedrock, check the AWS identity, session expiry, region, and permission to
   invoke the exact model ID.
