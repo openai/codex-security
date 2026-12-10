@@ -258,7 +258,9 @@ for (const lost of [false, true]) {
         return result;
       });
       await publication.entered;
-      ok(await scan.fail());
+      const failure = await scan.fail();
+      assert.equal(ok(failure).scan.progress.status, "canceled");
+      assert.match(JSON.stringify(failure.content), /already canceled/);
       assert.equal(returned, false);
       assert.equal((await scan.deep()).status, "canceled");
       assert.equal((await scan.saved()).progress.status, "canceled");
