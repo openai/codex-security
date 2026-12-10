@@ -61,28 +61,21 @@ test("rejects crashes, forced shutdown and OOM kills", () => {
 });
 
 test("the dev shell and service must keep all four non-root UIDs and GIDs", () => {
-  const uids = ["70", "70", "70", "70"];
-  const gids = ["80", "80", "80", "80"];
+  const uids = Array(4).fill("70");
+  const gids = Array(4).fill("80");
   const identity = checkIdentity({ uids, gids }, { uid: "70" }, "Dev shell");
   assert.deepEqual(identity, { uid: "70", gid: "80" });
   checkIdentity({ uids, gids }, identity, "Runtime");
-  for (const ids of [
-    [],
-    ["70"],
-    ["70", "0", "70", "70"],
-    ["1", "1", "1", "1"],
-  ]) {
+  for (const ids of [[], ["70"], ["70", "0", "70", "70"], Array(4).fill("1")])
     assert.throws(
       () => checkIdentity({ uids: ids, gids }, identity, "Runtime"),
       /UID mismatch/,
     );
-  }
-  for (const ids of [[], ["80", "80", "0", "80"], ["0", "0", "0", "0"]]) {
+  for (const ids of [[], ["80", "80", "0", "80"], Array(4).fill("0")])
     assert.throws(
       () => checkIdentity({ uids, gids: ids }, { uid: "70" }, "Dev shell"),
       /GID/,
     );
-  }
   assert.throws(
     () => checkIdentity({ uids, gids: uids }, identity, "Runtime"),
     /GID/,

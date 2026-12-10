@@ -129,9 +129,17 @@ function identityOf(image) {
 }
 
 function fieldsOf(status) {
-  return Object.fromEntries(
+  const fields = Object.fromEntries(
     status.split("\n").map((line) => line.split(/:\s+/)),
   );
+  return {
+    uids: fields.Uid?.split(/\s+/) ?? [],
+    gids: fields.Gid?.split(/\s+/) ?? [],
+    capEff: fields.CapEff,
+    capBnd: fields.CapBnd,
+    noNewPrivs: fields.NoNewPrivs ?? null,
+    seccomp: fields.Seccomp ?? null,
+  };
 }
 
 function observe(probe, app) {
@@ -153,23 +161,16 @@ function observe(probe, app) {
   );
   const fields = fieldsOf(status);
   requireThat(
-    [fields.Uid, fields.Gid].every((field) =>
-      /^\d+\s+\d+\s+\d+\s+\d+$/.test(field),
+    [fields.uids, fields.gids].every(
+      (ids) => ids.length === 4 && ids.every((id) => /^\d+$/.test(id)),
     ),
     "Unable to observe PID 1",
   );
   requireThat(
-    [fields.CapEff, fields.CapBnd].every((x) => /^[0-9a-f]{16}$/i.test(x)),
+    [fields.capEff, fields.capBnd].every((x) => /^[0-9a-f]{16}$/i.test(x)),
     "Unable to observe capability masks",
   );
-  return {
-    uids: fields.Uid.split(/\s+/),
-    gids: fields.Gid.split(/\s+/),
-    capEff: fields.CapEff,
-    capBnd: fields.CapBnd,
-    noNewPrivs: fields.NoNewPrivs ?? null,
-    seccomp: fields.Seccomp ?? null,
-  };
+  return fields;
 }
 
 export function checkShutdown(status) {
@@ -359,16 +360,8 @@ export function compare(input) {
           'while read -r key rest; do case "$key" in Uid:|Gid:) echo "$key $rest";; esac; done < /proc/self/status',
         ],
       );
-      const fields = fieldsOf(shell);
       // A numeric USER without a group uses the image's account database.
-      const identity = checkIdentity(
-        {
-          uids: fields.Uid?.split(/\s+/) ?? [],
-          gids: fields.Gid?.split(/\s+/) ?? [],
-        },
-        user,
-        "Dev shell",
-      );
+      const identity = checkIdentity(fieldsOf(shell), user, "Dev shell");
       result.devShell = true;
       exercise(plan, result, reference, identity);
       result.savedBytes = source.Size - app.Size;
