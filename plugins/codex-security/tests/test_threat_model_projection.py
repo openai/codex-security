@@ -86,6 +86,23 @@ class ThreatModelProjectionTest(ScanFixtureTestCase):
         self.assertIn(b"tmp/\\*", document)
         self.assertIn(b"Service boundaries.", document)
 
+    def test_reopen_previous_url_escaping(self) -> None:
+        self.manifest["scan"]["threatModel"] = {
+            "summary": "Service.",
+            "scope": {"includePaths": ["src/"], "summary": "https://example.com/a_b/_next"},
+        }
+        self.write_sealed_scan()
+        path = self.scan_dir / "threatmodel.md"
+        current = path.read_bytes()
+        self.assertIn(rb"a_b/_next", current)
+        earlier = current.replace(rb"a_b/_next", rb"a_b/\_next")
+        path.write_bytes(earlier)
+        self.assertEqual(FINALIZER.describe_threat_model(self.scan_dir)["path"], str(path))
+        self.assertEqual(FINALIZER.build_threat_model_export(self.scan_dir), current)
+        self.assertEqual(path.read_bytes(), earlier)
+        path.write_bytes(earlier + b"stale")
+        self.assertIsNone(FINALIZER.describe_threat_model(self.scan_dir)["path"])
+
     def test_scope_paths_distinguish_ambiguous_literals_from_empty_paths(self):
         scope = {
             "includePaths": ["a  b", "Résumé.md", "Résumé, final.md", "\U0001fae9,notes.md"],
@@ -177,6 +194,19 @@ class ThreatModelProjectionTest(ScanFixtureTestCase):
         self.assertIn("Original queue", (self.scan_dir / "threatmodel.md").read_text())
         self.assertIn(b"Updated queue", FINALIZER.build_threat_model_export(self.scan_dir))
 
+    def test_marker_only_structured_values_remain_visible(self) -> None:
+        self.manifest["scan"]["threatModel"] = {
+            "summary": "---\n",
+            "assumptions": ["*", "***", "_ _ _", ">", "~~~", "```"],
+            "assets": [" # ", "1. ", "---", "**Records**", "First\n- Nested"],
+        }
+        self.write_scan()
+        document = FINALIZER.build_threat_model_export(self.scan_dir).decode()
+        self.assertIn(r"\---", document.split("## Assets")[0])
+        for marker in self.manifest["scan"]["threatModel"]["assumptions"]:
+            self.assertIn(f"- \\{marker}\n", document)
+        self.assertIn("-  \\# \n- 1\\. \n- \\---\n- **Records**\n- First\n  - Nested", document)
+
     def test_exports_provisional_model_without_sealing_or_collapsing_summary_markdown(self) -> None:
         body = "A summary.\n\n- First boundary\n- Second boundary\n\n```text\nA -> B\n```"
         self.manifest["scan"]["threatModel"] = {"summary": body, "assets": ["Stored records"]}
@@ -247,6 +277,23 @@ class ThreatModelProjectionTest(ScanFixtureTestCase):
             ):
                 path.write_bytes(stale)
                 self.assertIsNone(FINALIZER.describe_threat_model(self.scan_dir)["path"])
+
+    def test_reopen_previous_structured_markers(self) -> None:
+        self.manifest["scan"]["threatModel"] = {"summary": "---", "assets": ["#"]}
+        self.write_sealed_scan()
+        path = self.scan_dir / "threatmodel.md"
+        current = path.read_bytes()
+        self.assertIn(rb"\---", current)
+        partial = current.replace(rb"\---", b"---")
+        path.write_bytes(partial)
+        self.assertIsNone(FINALIZER.describe_threat_model(self.scan_dir)["path"])
+        earlier = partial.replace(rb"- \#", b"- #")
+        path.write_bytes(earlier)
+        self.assertEqual(FINALIZER.describe_threat_model(self.scan_dir)["path"], str(path))
+        self.assertEqual(FINALIZER.build_threat_model_export(self.scan_dir), current)
+        self.assertEqual(path.read_bytes(), earlier)
+        path.write_bytes(earlier + b"stale")
+        self.assertIsNone(FINALIZER.describe_threat_model(self.scan_dir)["path"])
 
     def test_missing_threat_model_does_not_create_placeholder(self) -> None:
         self.write_sealed_scan()

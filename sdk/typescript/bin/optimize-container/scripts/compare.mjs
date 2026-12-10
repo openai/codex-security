@@ -226,10 +226,24 @@ export function differences(expected, actual, checks) {
   );
 }
 
-function uidOf(image) {
-  const match = /^([1-9]\d*)(?::[1-9]\d*)?$/.exec(image.Config.User);
+function identityOf(image) {
+  const match = /^([1-9]\d*)(?::([1-9]\d*))?$/.exec(image.Config.User);
   requireThat(match, "Set an explicit non-root numeric USER");
-  return match[1];
+  return { uid: match[1], gid: match[2] };
+}
+
+function fieldsOf(status) {
+  const fields = Object.fromEntries(
+    status.split("\n").map((line) => line.split(/:\s+/)),
+  );
+  return {
+    uids: fields.Uid?.split(/\s+/) ?? [],
+    gids: fields.Gid?.split(/\s+/) ?? [],
+    capEff: fields.CapEff,
+    capBnd: fields.CapBnd,
+    noNewPrivs: fields.NoNewPrivs ?? null,
+    seccomp: fields.Seccomp ?? null,
+  };
 }
 
 async function observe(probe, app) {
@@ -246,27 +260,21 @@ async function observe(probe, app) {
     [
       probe,
       "-c",
-      'while read -r key rest; do case "$key" in Uid:|CapEff:|CapBnd:|NoNewPrivs:|Seccomp:) echo "$key $rest";; esac; done < /proc/1/status',
+      'while read -r key rest; do case "$key" in Uid:|Gid:|CapEff:|CapBnd:|NoNewPrivs:|Seccomp:) echo "$key $rest";; esac; done < /proc/1/status',
     ],
   );
-  const fields = Object.fromEntries(
-    status.split("\n").map((line) => line.split(/:\s+/)),
-  );
+  const fields = fieldsOf(status);
   requireThat(
-    /^\d+\s+\d+\s+\d+\s+\d+$/.test(fields.Uid),
+    [fields.uids, fields.gids].every(
+      (ids) => ids.length === 4 && ids.every((id) => /^\d+$/.test(id)),
+    ),
     "Unable to observe PID 1",
   );
   requireThat(
-    [fields.CapEff, fields.CapBnd].every((x) => /^[0-9a-f]{16}$/i.test(x)),
+    [fields.capEff, fields.capBnd].every((x) => /^[0-9a-f]{16}$/i.test(x)),
     "Unable to observe capability masks",
   );
-  return {
-    uids: fields.Uid.split(/\s+/),
-    capEff: fields.CapEff,
-    capBnd: fields.CapBnd,
-    noNewPrivs: fields.NoNewPrivs ?? null,
-    seccomp: fields.Seccomp ?? null,
-  };
+  return fields;
 }
 
 export function checkShutdown(status) {
@@ -276,14 +284,21 @@ export function checkShutdown(status) {
   );
 }
 
-export function checkShell(status, uid) {
+export function checkIdentity({ uids, gids }, { uid, gid = gids[0] }, label) {
   requireThat(
-    status === [uid, uid, uid, uid].join(" "),
-    "Dev shell UID mismatch",
+    uids.length === 4 && uids.every((value) => value === uid),
+    label + " UID mismatch",
   );
+  requireThat(
+    /^[1-9]\d*$/.test(gid) &&
+      gids.length === 4 &&
+      gids.every((value) => value === gid),
+    label + " GID mismatch or root group",
+  );
+  return { uid, gid };
 }
 
-async function runDeployment(plan, run, expected, uid) {
+async function runDeployment(plan, run, expected, identity) {
   const { id, phase } = run;
   await docker("start", id);
   const { ReadonlyRootfs, Privileged, CapAdd, CapDrop } = JSON.parse(
@@ -298,11 +313,9 @@ async function runDeployment(plan, run, expected, uid) {
   const actual = parseProbe(raw);
   run.failed = differences(expected, actual, plan.checks);
   run.after = await observe(plan.probe, id);
-  if (uid) {
-    requireThat(
-      [...run.before.uids, ...run.after.uids].every((value) => value === uid),
-      "Runtime UID mismatch",
-    );
+  if (identity) {
+    checkIdentity(run.before, identity, "Runtime");
+    checkIdentity(run.after, identity, "Runtime");
   }
   requireThat(!run.failed.length, "Functional regression or failed check");
   requireThat(
@@ -314,7 +327,7 @@ async function runDeployment(plan, run, expected, uid) {
   return actual;
 }
 
-async function exercise(plan, result, reference, uid, upgrade = false) {
+async function exercise(plan, result, reference, identity, upgrade = false) {
   const volumes = [];
   const options = ["--network=none", ...plan.env.flatMap((e) => ["--env", e])];
   const observations = {};
@@ -343,7 +356,7 @@ async function exercise(plan, result, reference, uid, upgrade = false) {
               plan,
               run,
               reference?.[phase],
-              seed ? undefined : uid,
+              seed ? undefined : identity,
             );
           },
         );
@@ -472,7 +485,7 @@ async function compareImages(plan) {
       const app = await inspect(pair.app);
       Object.assign(result, describe(app));
       checkVolumes(app, plan.state);
-      const uid = uidOf(app);
+      const user = identityOf(app);
       const dev = await inspect(pair.dev);
       requireThat(app.Config.User === dev.Config.User, "Dev user differs");
       result.dev = dev.Id;
@@ -482,14 +495,15 @@ async function compareImages(plan) {
         [
           dev.Id,
           "-c",
-          'while read -r key r e s f; do if [ "$key" = Uid: ]; then echo "$r $e $s $f"; exit; fi; done < /proc/self/status',
+          'while read -r key rest; do case "$key" in Uid:|Gid:) echo "$key $rest";; esac; done < /proc/self/status',
         ],
       );
-      checkShell(shell, uid);
+      // A numeric USER without a group uses the image's account database.
+      const identity = checkIdentity(fieldsOf(shell), user, "Dev shell");
       result.devShell = true;
-      await exercise(plan, result, reference, uid);
+      await exercise(plan, result, reference, identity);
       if (plan.state.length && app.Id !== source.Id)
-        await exercise(plan, result, reference, uid, true);
+        await exercise(plan, result, reference, identity, true);
       result.savedBytes = source.Size - app.Size;
       if (smallerPair(result, report.selected)) report.selected = result;
     } catch (error) {
