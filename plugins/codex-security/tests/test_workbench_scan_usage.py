@@ -2998,3 +2998,29 @@ def test_delayed_reading_cannot_replace_a_newer_breakdown_with_carried_writes(sc
         # A prior coverage refresh kept an explicit timestamp for the old counts.
         first["usage"]["tokensObservedAt"] = START.isoformat()
     assert merge(merge(first, latest), delayed) == batch
+
+
+@pytest.mark.parametrize(("reads", "writes"), [(20, 0), (10, 8)])
+def test_saved_rollout_keeps_event_time_when_it_borrows_runtime_writes(scan_usage, reads, writes):
+    def receipt(observed, cached, subtotal, updated=None):
+        usage = {
+            **_counts(100, cached, 0, cache_write_input_tokens=subtotal),
+            "cacheWriteInputTokensReported": False,
+            "coverage": "complete",
+            "observedAt": (START + timedelta(seconds=observed)).isoformat(),
+        }
+        if updated is not None:
+            usage["tokensUpdatedAt"] = (START + timedelta(seconds=updated)).isoformat()
+        return {"usage": usage}
+
+    runtime = receipt(1, 10, 8)
+    rollout = receipt(4, 10, 0, updated=2)
+    delayed = receipt(3, reads, 0, updated=3)
+    merge = scan_usage.merge_scan_usage_fields
+    saved = merge(runtime, rollout)
+    result = merge(saved, delayed)
+    assert result["usage"]["cachedInputTokens"] == reads
+    assert result["usage"]["cacheWriteInputTokens"] == writes
+    assert result["usage"]["tokensUpdatedAt"] == delayed["usage"]["tokensUpdatedAt"]
+    assert saved["usage"]["tokensUpdatedAt"] == rollout["usage"]["tokensUpdatedAt"]
+    assert result == merge(runtime, rollout, delayed)

@@ -154,6 +154,10 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
         # The strongest partial write count can predate the chosen breakdown.
         token_time = breakdown.get("observedAt")
         usage = {**usage}
+        if "tokensUpdatedAt" in breakdown:
+            usage["tokensUpdatedAt"] = breakdown["tokensUpdatedAt"]
+        else:
+            usage.pop("tokensUpdatedAt", None)
         usage.pop("tokensObservedAt", None)
         if token_time is not None and token_time != latest_coverage.get("observedAt"):
             usage["tokensObservedAt"] = token_time
@@ -307,15 +311,16 @@ def _best_usage(readings: list[dict[str, Any]]) -> tuple[dict[str, Any], dict[st
     # readings without event timestamps still compete by observation time.
     updates = [_timestamp_ns(item.get("tokensUpdatedAt")) for item in tied]
     latest = max((update for update in updates if update is not None), default=None)
-    tied = [item for item, update in zip(tied, updates, strict=True) if update in (None, latest)]
+    current = [item for item, update in zip(tied, updates, strict=True) if update in (None, latest)]
 
     # Persisted receipts can distinguish instants within the same microsecond.
     def observation_order(reading):
         observed = _timestamp_ns(reading.get("observedAt"))
         return observed is not None, observed
 
-    # Let recency choose the breakdown before comparing partial write counts.
-    latest_reading = max(tied, key=observation_order)
+    # Older events cannot choose the breakdown, but may still supply a
+    # stronger partial write count for exactly the same breakdown.
+    latest_reading = max(current, key=observation_order)
     best = latest_reading
     for reading in tied:
         if _prefer_usage(reading, best):
