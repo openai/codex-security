@@ -2015,7 +2015,7 @@ if __name__ == "__main__":
     expect(fixture.prepareRuntime).not.toHaveBeenCalled();
   });
 
-  test("rejects output inside normal and linked Git worktrees before runtime initialization", async () => {
+  test("rejects state and output inside enclosing normal and linked worktrees, including nested repositories", async () => {
     const root = await temporaryDirectory();
     const normal = join(root, "normal");
     const linked = join(root, "linked");
@@ -2028,7 +2028,8 @@ if __name__ == "__main__":
       const repository = join(worktree, "packages", "service");
       const output = join(worktree, "scan");
       await mkdir(repository, { recursive: true });
-      const fixture = localClient();
+      const state = join(worktree, "state");
+      const fixture = localClient({}, { CODEX_SECURITY_STATE_DIR: state });
       await using client = fixture.client;
 
       await expect(
@@ -2039,6 +2040,22 @@ if __name__ == "__main__":
         protectedRoot: worktree,
         pathKind: "output",
       });
+      initGit(repository);
+      for (const operation of ["preflight", "run"] as const) {
+        for (const [pathKind, outputDir] of [
+          ["state", join(root, "outside")],
+          ["output", output],
+        ] as const) {
+          await expect(
+            client[operation](repository, { outputDir }),
+          ).rejects.toMatchObject({
+            name: OutputInsideProtectedRootError.name,
+            protectedRoot: worktree,
+            pathKind,
+          });
+        }
+      }
+      expect(existsSync(state)).toBe(false);
       expect(fixture.prepareRuntime).not.toHaveBeenCalled();
       await expect(stat(output)).rejects.toThrow();
     }
@@ -7856,37 +7873,6 @@ if __name__ == "__main__":
     }
     await client.close();
     expect(existsSync(join(result.scanDir, "scan-manifest.json"))).toBe(true);
-  });
-
-  test("keeps scan state and artifacts outside nested repositories' enclosing worktrees", async () => {
-    const { root, repository } = await repositoryDirectories();
-    const nested = join(repository, "nested");
-    await mkdir(nested);
-    initGit(repository);
-    initGit(nested);
-    const state = join(repository, "state");
-    const output = join(repository, "output");
-    await using client = TestClient.withDependencies({
-      environment: { CODEX_SECURITY_STATE_DIR: state },
-      prepareRuntime: async () => fail("Runtime must not start"),
-      createCodex: codexMustNotStart,
-    });
-    for (const operation of ["preflight", "run"] as const) {
-      for (const [pathKind, outputDir] of [
-        ["state", join(root, "outside")],
-        ["output", output],
-      ] as const) {
-        await expect(
-          client[operation](nested, { outputDir }),
-        ).rejects.toMatchObject({
-          name: OutputInsideProtectedRootError.name,
-          protectedRoot: repository,
-          pathKind,
-        });
-      }
-    }
-    expect(existsSync(state)).toBe(false);
-    expect(existsSync(output)).toBe(false);
   });
 
   test("rejects state directories overlapping the selected repository", async () => {
