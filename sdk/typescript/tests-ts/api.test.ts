@@ -748,6 +748,44 @@ describe("CodexSecurity orchestration", () => {
       ).toEqual([]);
   });
 
+  test("auto starts a custom native provider without an OpenAI login", async () => {
+    const f = await scanDirectories();
+    await using start = captureScanStart(
+      f,
+      {
+        codexOverrides: {
+          model_provider: "gateway",
+          model_providers: {
+            gateway: {
+              name: "Gateway",
+              base_url: "https://gateway.example.test/v1",
+              requires_openai_auth: false,
+            },
+          },
+        },
+      },
+      {
+        prepareRuntime: unauthenticatedRuntime(f.codexHome),
+        resolveCodexCommand: throwing("Unexpected native login"),
+      },
+    );
+    const authentication = { method: "host", verified: false } as const;
+    expect((await start.client.preflight(f.repository)).authentication).toEqual(
+      authentication,
+    );
+    await expect(
+      start.client.preflight(f.repository, { auth: "api-key" }),
+    ).rejects.toBeInstanceOf(AuthenticationRequiredError);
+    expect(
+      (await start.client.preflight(f.repository, { auth: "chatgpt" }))
+        .authentication.method,
+    ).toBe("stored_credentials");
+    const onAuthentication = mock();
+    const { codex } = await start.run({ onAuthentication });
+    expect(onAuthentication).toHaveBeenCalledWith(authentication);
+    expect(codex.apiKey).toBeUndefined();
+  });
+
   test.each(EXTERNAL_PROVIDER_CASES)(
     "requires its own %s key at startup despite competing credentials",
     async (name, provider, key, model, providerConfig) => {
@@ -825,13 +863,15 @@ describe("CodexSecurity orchestration", () => {
       sources.map((name) => [name, "private"]),
     );
     for (const source of [...sources, "default_credential_chain"] as const) {
-      expect(scanAuthentication(environment, "auto", "amazon-bedrock")).toEqual(
-        {
-          method: "aws_credentials",
-          source,
-          verified: false,
-        },
-      );
+      expect(
+        scanAuthentication(environment, "auto", {
+          modelProvider: "amazon-bedrock",
+        }),
+      ).toEqual({
+        method: "aws_credentials",
+        source,
+        verified: false,
+      });
       delete environment[source];
     }
   });
@@ -7314,6 +7354,7 @@ if __name__ == "__main__":
       { coverage: "partial", input: 2000 },
       { coverage: "partial", input: 1000 },
       { coverage: "unavailable", input: 2000 },
+      { coverage: "complete", input: 1000 },
       { coverage: "complete", input: 2000 },
     ])(
       "reports $coverage coverage at budget stop with $input final input tokens",
@@ -7336,6 +7377,7 @@ if __name__ == "__main__":
           createOperationTelemetry: (options) =>
             new OperationTelemetry(options),
         });
+        const costComplete = coverage === "complete" && input === 2000;
         await expect(
           client.run(f.repository, {
             maxCostUsd,
@@ -7344,10 +7386,10 @@ if __name__ == "__main__":
         ).rejects.toMatchObject({
           name: ScanCostLimitExceededError.name,
           cost: { estimatedUsd: 0.01 },
-          message:
-            coverage === "complete"
-              ? expect.not.stringContaining("partial")
-              : expect.stringContaining("partial, total unknown"),
+          costComplete,
+          message: costComplete
+            ? expect.not.stringContaining("partial")
+            : expect.stringContaining("partial, total unknown"),
         });
         expect(telemetry.at(-1)).toMatchObject({
           type: "attempt_finished",

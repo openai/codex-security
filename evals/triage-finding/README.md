@@ -6,7 +6,7 @@ The suite uses Promptfoo's Codex SDK provider to grade the final assistant outpu
 
 ## Set up the runner
 
-With Node.js 22.22.0 or newer, run these commands from the repository root. Setup installs the eval and MCP app dependencies and type-checks the eval sources:
+For these evals, use Node.js 24.15.0 or newer in the 24.x series, as CI does. Promptfoo also supports 22.x starting at 22.22.2 and Node.js 26 or newer. From the repository root, install the SDK dependencies and set up the eval. Setup installs the eval and MCP app dependencies and type-checks the eval sources.
 
 ```bash
 pnpm --dir sdk/typescript install --frozen-lockfile

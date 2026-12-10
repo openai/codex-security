@@ -31,19 +31,21 @@ def validate(model, assessment_bytes: bytes):
         KeyError: A required field is missing when accessed by name.
     """
 
-    def indexed(key, default=None):
+    def indexed(items, key):
         """Index a model collection by its unique, nonempty string IDs."""
-        items = model.get(key, default)
-        require(isinstance(items, list), f"{key} must be a list")
+        require(
+            isinstance(items, list) and all(isinstance(item, dict) for item in items),
+            f"{key} must be a list of objects",
+        )
         ids = [item.get("id") for item in items]
         require(all(isinstance(i, str) and i for i in ids), f"{key}: nonempty string IDs required")
         require(len(ids) == len(set(ids)), f"{key}: duplicate IDs")
         return dict(zip(ids, items))
 
     nodes, edges, scenarios, evidence = (
-        indexed(k) for k in ("nodes", "edges", "scenarios", "evidence")
+        indexed(model.get(k), k) for k in ("nodes", "edges", "scenarios", "evidence")
     )
-    regions = indexed("regions", [])
+    regions = indexed(model.get("regions", []), "regions")
     require(nodes, "At least one node is required")
     if "metadata" in model:
         metadata = model["metadata"]
@@ -117,13 +119,8 @@ def validate(model, assessment_bytes: bytes):
         refs(n)
 
     def source_roles(items, label, participant=False, routes=()):
-        require(isinstance(items, list), f"{label}: source roles must be an array")
-        ids = [item.get("id") for item in items]
-        require(
-            all(isinstance(i, str) and i for i in ids) and len(ids) == len(set(ids)),
-            f"{label}: source role IDs must be unique nonempty strings",
-        )
-        for item in items:
+        roles = indexed(items, f"{label}: source roles")
+        for item in roles.values():
             node = item.get("node")
             require(
                 "node" in item and (node in nodes or (node is None and not participant)),
@@ -166,7 +163,7 @@ def validate(model, assessment_bytes: bytes):
                         f"{label}: source routeIds must resolve to scenario routes",
                     )
 
-        return dict(zip(ids, items))
+        return roles
 
     source_roles(model.get("participants", []), "participants", participant=True)
 
@@ -305,11 +302,8 @@ def validate(model, assessment_bytes: bytes):
         step_edges = {step["edge"] for step in s["steps"]}
         scenario_edges = step_edges.union(s.get("affectedEdges", []), *route_edges.values())
         continuous = bool(routes) or all(a["to"] == b["from"] for a, b in pairwise(s["steps"]))
-        controls = s.get("controls", [])
-        require(
-            len({c["id"] for c in controls}) == len(controls), f"{s['id']}: duplicate control ID"
-        )
-        for c in controls:
+        controls = indexed(s.get("controls", []), f"{s['id']}: controls")
+        for c in controls.values():
             require(c["kind"] in ("existing", "proposed"), f"{c['id']}: invalid control kind")
             refs(c)
             require(
@@ -329,6 +323,11 @@ def validate(model, assessment_bytes: bytes):
                             s.get("sourceMode") == "alternatives",
                             f"{c['id']}: source-scoped controls require alternative sources; combined semantics are not inferred",
                         )
+            applicable_ids = applicable_routes(c, route_edges, sources)
+            require(
+                not route_edges or applicable_ids,
+                f"{c['id']}: sourceIds and routeIds must share a route",
+            )
             effect = c.get("effect")
             if effect is None:
                 continue  # Legacy descriptive overlays never acquire blocking semantics.
@@ -363,7 +362,6 @@ def validate(model, assessment_bytes: bytes):
                     stopping and isinstance(effect["arrival"], bool),
                     f"{c['id']}: arrival must be a boolean on a traffic-stopping block",
                 )
-            applicable_ids = applicable_routes(c, route_edges, sources)
             if "edge" in effect:
                 require(effect["edge"] in edges, f"{c['id']}: unresolved effect edge")
                 if sources and unordered_alternatives:
