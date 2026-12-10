@@ -1278,8 +1278,9 @@ The container accepts the repository CSV before or after bulk-scan options.
 Interactive repository discovery remains disabled, including when global CLI
 options appear before `bulk-scan`.
 
-On Ubuntu hosts that restrict unprivileged user namespaces, an administrator
-can install the optional, narrowly scoped AppArmor profile once:
+Codex 0.175.0 requires Bubblewrap for filesystem isolation on Linux. On Ubuntu
+hosts that restrict unprivileged user namespaces, have an administrator install
+the AppArmor profile once, then use the Compose override for scans.
 
 ```bash
 sudo install -m 0644 docker/codex-security.apparmor /etc/apparmor.d/codex-security-container
@@ -1288,8 +1289,9 @@ docker compose -f compose.yaml -f compose.apparmor.yaml run --rm codex-security
 ```
 
 The override preserves the nonroot user, dropped capabilities,
-no-new-privileges, and hardened seccomp policy. Other Docker hosts do not need
-the profile or override.
+no-new-privileges, and hardened seccomp policy. It enables the nested namespaces
+that Bubblewrap needs. Docker hosts that already allow these namespaces do not
+need the override.
 
 ## Local security model
 
