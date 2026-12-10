@@ -73,35 +73,38 @@ test('annotations use the CLI finding and prefer its root control over an earlie
 
 test('a diff report must match the requested head even if its revision matches', async t => {
   const {value, analyze} = await fixture(t);
-  value.manifest.scan.target = {kind: 'git_diff', revision: scannedSha, headRevision: 'b'.repeat(40)};
-  const result = await analyze();
+  const diffBase = 'c'.repeat(40);
+  value.manifest.scan.target = {kind: 'git_diff', revision: scannedSha, headRevision: 'b'.repeat(40), baseRevision: diffBase};
+  const result = await analyze({diffBase});
   assert.equal(result.scanStatus, 'failed');
   assert.equal(result.paths.jsonPath, '');
   assert.equal(result.sarifUploadReady, false);
   assert.match(result.errors.join('\n'), /revision does not match/);
 
-  const diffBase = 'c'.repeat(40);
-  value.manifest.scan.target = {kind: 'git_diff', headRevision: scannedSha, baseRevision: diffBase};
+  value.manifest.scan.target.headRevision = scannedSha;
   assert.equal((await analyze({diffBase})).scanStatus, 'completed');
   assert.equal((await analyze()).scanStatus, 'failed');
   assert.equal((await analyze({diffBase: 'd'.repeat(40)})).scanStatus, 'failed');
 });
 
-test('required reports must contain readable JSON even with valid stdout', async t => {
+test('required reports must match the CLI scan and parse as JSON', async t => {
   const {root, value, analyze} = await fixture(t);
   const {scan} = value.manifest;
+  const result = await analyze();
   for (const [name, contents] of [
     ['findings.json', '{"findings":['],
     ['findings.json', JSON.stringify({...value.findings, scanId: 'different'})],
+    ['findings.json', JSON.stringify({...value.findings, findings: []})],
     ['coverage.json', JSON.stringify({...value.coverage, scanId: 'different'})],
+    ['scan-manifest.json', JSON.stringify({scan: {...scan, status: 'failed'}})],
     ['scan-manifest.json', JSON.stringify({scan: {...scan, target: {...scan.target, revision: 'different'}}})],
-    ['coverage.json', Buffer.from([123,34,255,34,58,49,125])],
+    ['coverage.json', Buffer.from(JSON.stringify({...value.coverage, includePaths: ['café']}), 'latin1')],
     ['scan-manifest.json', '{}'],
   ] as const) {
     const file = join(root, name);
     const original = await readFile(file);
     await writeFile(file, contents);
-    await assert.rejects(collectReports(await analyze()), new RegExp(name));
+    await assert.rejects(collectReports(result), new RegExp(name));
     await writeFile(file, original);
   }
 });
@@ -156,15 +159,19 @@ test('non-publishable checkouts retain reports without enabling upload', async t
 
 test('unusable CLI output cannot publish counts from leftover reports', async t => {
   const {value, analyze} = await fixture(t);
-  for (const stdout of [
-    '', 'null',
-    JSON.stringify({...value, findings: {findings: null}}),
-    JSON.stringify({...value, findings: {findings: [{locations: [], severity: null}]}}),
-    JSON.stringify({...value, coverage: null}),
-    JSON.stringify({...value, manifest: {scan: null}}),
-    JSON.stringify({...value, scanDir: join(value.scanDir, '..')}),
+  const {findings, coverage, manifest: {scan}} = value;
+  for (const output of [
+    '', null,
+    {...value, findings: {...findings, scanId: 'different'}},
+    {...value, coverage: {...coverage, scanId: 'different'}},
+    {...value, manifest: {scan: {...scan, id: ''}}, findings: {...findings, scanId: ''}, coverage: {...coverage, scanId: ''}},
+    {...value, findings: {findings: null}},
+    {...value, findings: {...findings, findings: [{locations: [], severity: null}]}},
+    {...value, coverage: null},
+    {...value, manifest: {scan: null}},
+    {...value, scanDir: join(value.scanDir, '..')},
   ]) {
-    const result = await analyze({stdout});
+    const result = await analyze({stdout: output === '' ? '' : JSON.stringify(output)});
     assert.equal(result.scanStatus, 'failed');
     assert.equal(result.policyStatus, 'not-evaluated');
     assert.equal(result.sarifUploadReady, false);

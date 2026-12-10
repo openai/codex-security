@@ -101,6 +101,7 @@ async function harness(t: TestContext, scenario: Scenario = 'schedule', serverUr
     if (configuration.missingSarif) await rm(sarifPath);
     const value = {...fixture, sarifPath: configuration.missingSarif ? null : sarifPath, cost: {estimatedUsd: 0.125}};
     configuration.scanResult?.(value);
+    await writeFile(join(runtime.resultsDirectory, 'findings.json'), JSON.stringify(value.findings));
     await writeFile(join(runtime.resultsDirectory, 'coverage.json'), JSON.stringify(coverage));
     await writeFile(join(runtime.resultsDirectory, 'scan-manifest.json'), JSON.stringify(manifest));
     if (configuration.missingReport) await rm(join(runtime.resultsDirectory, configuration.missingReport));

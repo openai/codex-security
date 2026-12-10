@@ -23,8 +23,8 @@ export async function collectReports(result: ScanResults): Promise<Map<string, B
         throw new Error(`Invalid required report: ${name}. ${error instanceof Error ? error.message : String(error)}`);
       }
       const scanId = name === 'scan-manifest.json' ? document?.scan?.id : document?.scanId;
-      const valid = name === 'findings.json' ? Array.isArray(document?.findings)
-        : name === 'scan-manifest.json' ? isDeepStrictEqual(document?.scan?.target, expected?.target)
+      const valid = name === 'findings.json' ? Array.isArray(document?.findings) && document.findings.length === result.findings.length
+        : name === 'scan-manifest.json' ? document?.scan?.status === expected?.status && isDeepStrictEqual(document?.scan?.target, expected?.target)
         : document?.documentType === 'codex-security.coverage';
       if (!valid || !expected || scanId !== expected.id)
         throw new Error(`Required report is invalid or belongs to a different scan: ${name}.`);

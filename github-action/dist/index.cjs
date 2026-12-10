@@ -55078,7 +55078,11 @@ async function analyzeResults(options) {
     result.errors.push("CLI report directory does not match the private output directory.");
     return result;
   }
-  const target = value.manifest.scan.target;
+  const { id, status, target } = value.manifest.scan;
+  if (typeof id !== "string" || !id || value.findings.scanId !== id || value.coverage && value.coverage.scanId !== id) {
+    result.errors.push("CLI scan reports do not identify the same scan.");
+    return result;
+  }
   const matches = options.diffBase === void 0 ? target.kind === "git_revision" && target.revision === options.scannedSha : target.kind === "git_diff" && target.baseRevision === options.diffBase && target.headRevision === options.scannedSha;
   if (!matches) {
     result.errors.push("CLI scan revision does not match the requested checkout commit or diff range.");
@@ -55121,7 +55125,7 @@ async function analyzeResults(options) {
   if (Number.isFinite(estimate) && estimate >= 0) result.estimatedCost = estimate;
   if (Number.isFinite(range2?.min) && range2.min >= 0 && (range2.max === null || Number.isFinite(range2.max) && range2.max >= range2.min))
     result.estimatedCostRange = range2;
-  result.reportIdentity = { id: value.manifest.scan.id, target };
+  result.reportIdentity = { id, status, target };
   result.paths = {
     resultsDirectory: options.resultsDirectory,
     manifestPath: (0, import_node_path5.join)(options.resultsDirectory, "scan-manifest.json"),
@@ -55130,7 +55134,7 @@ async function analyzeResults(options) {
     sarifPath: ""
   };
   const warnings = value.warnings ?? [];
-  if (options.executionFailed || value.manifest.scan.status !== "completed" || warnings.length > 0 || options.exitCode !== 0 && options.exitCode !== 1) {
+  if (options.executionFailed || status !== "completed" || warnings.length > 0 || options.exitCode !== 0 && options.exitCode !== 1) {
     result.errors.push("CLI did not complete successfully. See the CLI diagnostics.");
   } else {
     result.scanStatus = "completed";
@@ -98162,7 +98166,7 @@ async function collectReports(result) {
         throw new Error(`Invalid required report: ${name}. ${error2 instanceof Error ? error2.message : String(error2)}`);
       }
       const scanId = name === "scan-manifest.json" ? document2?.scan?.id : document2?.scanId;
-      const valid = name === "findings.json" ? Array.isArray(document2?.findings) : name === "scan-manifest.json" ? (0, import_node_util4.isDeepStrictEqual)(document2?.scan?.target, expected?.target) : document2?.documentType === "codex-security.coverage";
+      const valid = name === "findings.json" ? Array.isArray(document2?.findings) && document2.findings.length === result.findings.length : name === "scan-manifest.json" ? document2?.scan?.status === expected?.status && (0, import_node_util4.isDeepStrictEqual)(document2?.scan?.target, expected?.target) : document2?.documentType === "codex-security.coverage";
       if (!valid || !expected || scanId !== expected.id)
         throw new Error(`Required report is invalid or belongs to a different scan: ${name}.`);
     }

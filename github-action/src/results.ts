@@ -32,7 +32,7 @@ export interface ResultPaths {
   sarifPath: string;
 }
 export interface ScanResults {
-  reportIdentity?: {id: string; target: unknown};
+  reportIdentity?: {id: string; status: string; target: unknown};
   scanStatus: ScanStatus;
   policyStatus: PolicyStatus;
   reportStatus: ReportStatus;
@@ -144,7 +144,11 @@ export async function analyzeResults(options: ResultOptions): Promise<ScanResult
     result.errors.push('CLI report directory does not match the private output directory.');
     return result;
   }
-  const target = value.manifest.scan.target;
+  const {id, status, target} = value.manifest.scan;
+  if (typeof id !== 'string' || !id || value.findings.scanId !== id || (value.coverage && value.coverage.scanId !== id)) {
+    result.errors.push('CLI scan reports do not identify the same scan.');
+    return result;
+  }
   const matches = options.diffBase === undefined
     ? target.kind === 'git_revision' && target.revision === options.scannedSha
     : target.kind === 'git_diff' && target.baseRevision === options.diffBase && target.headRevision === options.scannedSha;
@@ -186,13 +190,13 @@ export async function analyzeResults(options: ResultOptions): Promise<ScanResult
   if (Number.isFinite(range?.min) && range.min >= 0 &&
       (range.max === null || (Number.isFinite(range.max) && range.max >= range.min)))
     result.estimatedCostRange = range;
-  result.reportIdentity = {id: value.manifest.scan.id, target};
+  result.reportIdentity = {id, status, target};
   result.paths = {resultsDirectory: options.resultsDirectory, manifestPath: join(options.resultsDirectory, 'scan-manifest.json'),
     jsonPath: join(options.resultsDirectory, 'findings.json'), coveragePath: value.coverage ? join(options.resultsDirectory, 'coverage.json') : '', sarifPath: ''};
   const warnings: string[] = value.warnings ?? [];
   // Execution and severity-policy outcomes come from the CLI, not coverage notes.
   // Target-change warnings still prevent publication of a changed checkout.
-  if (options.executionFailed || value.manifest.scan.status !== 'completed' || warnings.length > 0 ||
+  if (options.executionFailed || status !== 'completed' || warnings.length > 0 ||
       (options.exitCode !== 0 && options.exitCode !== 1)) {
     result.errors.push('CLI did not complete successfully. See the CLI diagnostics.');
   } else {
