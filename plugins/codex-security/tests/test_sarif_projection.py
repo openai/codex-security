@@ -68,14 +68,16 @@ class SarifProjectionTest(TestCase):
             )
 
     @pytest.mark.cross_platform
-    def test_sarif_uses_the_same_nested_evidence_span_as_markdown(self) -> None:
+    def test_sarif_uses_the_same_evidence_coordinates_as_markdown(self) -> None:
         span = {"path": "proof.py", "startLine": 17, "endLine": 19}
         line = {"path": "proof.py", "startLine": 24}
         self.finding["rootCause"] = {
+            "summary": "Read before checking the input.",
             "codeEvidence": [
                 {"path": "proof.py", "location": span, "code": "read()"},
                 {"path": "other.py", "startLine": 39, "location": line, "code": "check()"},
-            ]
+                {"path": "proof.py", "startLine": 32, "location": {}, "code": "close()"},
+            ],
         }
         coverage = json.loads((EXAMPLE_DIR / "coverage.json").read_text())
         markdown = FINALIZER.report_projection.build_report_markdown(
@@ -83,10 +85,12 @@ class SarifProjectionTest(TestCase):
         )
         self.assertIn("proof.py:17-19", markdown)
         self.assertIn("proof.py:24", markdown)
+        self.assertIn("proof.py:32", markdown)
 
         run = FINALIZER.build_sarif(self.manifest, self.findings)["runs"][0]
-        _, first, second = run["results"][0]["locations"]
-        for location, start, end in [(first, 17, 19), (second, 24, 24)]:
+        locations = run["results"][0]["locations"][1:]
+        expected = [(17, 19), (24, 24), (32, 32)]
+        for location, (start, end) in zip(locations, expected, strict=True):
             physical = location["physicalLocation"]
             self.assertEqual(physical["artifactLocation"]["uri"], "proof.py")
             self.assertEqual(physical["region"], {"startLine": start, "endLine": end})

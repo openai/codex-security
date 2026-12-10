@@ -305,6 +305,12 @@ def code_evidence_rows(*catalogs: Any) -> Iterator[dict[str, Any]]:
             )
 
 
+def code_evidence_coordinates(item: dict[str, Any]) -> dict[str, Any]:
+    """Prefer a nested location with its own path. Never mix fields from two sources."""
+    nested = item.get("location")
+    return nested if isinstance(nested, dict) and nested.get("path") else item
+
+
 def embedded_code_evidence(section: dict[str, Any]) -> Iterator[dict[str, Any]]:
     """Collect code evidence from both supported field spellings."""
     return code_evidence_rows(section.get("codeEvidence"), section.get("code_evidence"))
@@ -451,11 +457,9 @@ def _root_cause_code_evidence(
 
 
 def _code_evidence_location(item: dict[str, Any]) -> str:
-    location = item.get("location")
-    if isinstance(location, str):
+    if isinstance(location := item.get("location"), str):
         return " ".join(location.split())
-    if isinstance(location, dict):
-        item = location
+    item = code_evidence_coordinates(item)
     path = item.get("path")
     start = item.get("startLine")
     end = item.get("endLine")
