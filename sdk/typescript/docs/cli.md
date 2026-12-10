@@ -819,11 +819,14 @@ and the `scan import --json FILE` input syntax unchanged.
 JSON token windows return the excerpt as a JSON string. With `--full-output`, the
 excerpt is in `data` and failure diagnostics remain in `error`.
 
-If the scan target changed, the error explains that the results no longer
-represent the current checkout. Retained sealed results remain available under
-`data`, including their manifest, findings, review summary, scan directory, and report
-path. Unsealed or invalid artifacts are not included. This also applies to
-`scans rerun` and `scans resume`.
+Always check the exit code before using scan results in automation. If the
+target changes during a scan, the command exits with code 2 because the results
+no longer represent the current checkout. When sealed results are available,
+plain JSON and JSONL return the scan result with `warnings`, even if its manifest
+says `completed`. With `--full-output`, check `ok: false` and read the diagnostic
+under `error`. The retained manifest, findings, review summary, scan directory
+and report path appear under `data`. Unsealed or invalid artifacts are excluded.
+This also applies to `scans rerun` and `scans resume`.
 For `scans rerun` and `scans resume`, `--filter-output` applies to retained `data`;
 selecting an unavailable field can return `null` or omit `data`.
 
