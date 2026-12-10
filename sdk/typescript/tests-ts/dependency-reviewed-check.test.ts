@@ -185,6 +185,65 @@ async function fixture(extraFiles: Record<string, string> = {}) {
   };
 }
 
+test("a rejected correction cannot hide the approved caller from a later disposition", async () => {
+  await using f = await fixture();
+  let replacement;
+  const batch = await f.check(
+    { vulnDescription: "Parser issue" },
+    {
+      async runAgent(req) {
+        if (!req.coordinator) {
+          const { claims } = agentInput(req.prompt);
+          const [claim] = claims;
+          if (claim.revision === 2) {
+            const decision = approval(claim, "Caller not established.");
+            decision.approved = false;
+            return JSON.stringify({ decisions: [decision] });
+          }
+          if (claim.payload.kind === "disposition")
+            replacement = claim.previousUse;
+          return approvedReview(claims);
+        }
+        const { call } = await req.investigationTools!();
+        const record = (expectedRevision: number, change: object) =>
+          call("record-assessments", {
+            assessments: [{ id: "handler", expectedRevision, ...change }],
+          });
+        const review = () =>
+          call("query-claims", { ids: ["assessment:handler"], wait: true });
+        await record(0, { use: f.use });
+        expect(await review()).toMatchObject([{ state: "approved" }]);
+        await record(1, { use: { ...f.use, location: "another handler" } });
+        expect(await review()).toMatchObject([{ state: "rejected" }]);
+        const dismiss = (path: string) =>
+          record(2, {
+            disposition: {
+              kind: "dismissed",
+              scope: f.use.scope,
+              locations: [{ path, line: 2 }],
+              reason: "Only called in a test fixture.",
+              evidence: [
+                { path, startLine: 1, endLine: 2, supports: ["context"] },
+              ],
+              observations: [],
+            },
+          });
+        await expect(dismiss("secondary.js")).rejects.toThrow(
+          "same scope and caller",
+        );
+        await dismiss("app.js");
+        return proposalJson();
+      },
+    },
+  );
+  expect(batch.status).toBe("complete");
+  expect(replacement).toMatchObject({
+    id: "assessment:handler",
+    revision: 1,
+    payload: { kind: "use", use: { proof: f.use.proof } },
+  });
+});
+
 test("a large coverage review keeps every approved caller and can page the original source", async () => {
   const app =
     'import parse from "fixture-parser";\nparse(request.body); // ' +
