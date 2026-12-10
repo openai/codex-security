@@ -7260,16 +7260,16 @@ if __name__ == "__main__":
           ...f.dependencies,
           createCodex,
         });
+        const costComplete = coverage === "complete" && input === 2000;
         await expect(
           client.run(f.repository, { maxCostUsd }),
         ).rejects.toMatchObject({
           name: ScanCostLimitExceededError.name,
           cost: { estimatedUsd: 0.01 },
-          costComplete: coverage === "complete" && input === 2000,
-          message:
-            coverage === "complete" && input === 2000
-              ? expect.not.stringContaining("partial")
-              : expect.stringContaining("partial, total unknown"),
+          costComplete,
+          message: costComplete
+            ? expect.not.stringContaining("partial")
+            : expect.stringContaining("partial, total unknown"),
         });
       },
     );

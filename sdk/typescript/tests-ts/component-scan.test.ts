@@ -330,7 +330,6 @@ test("keeps partial component costs out of receipt totals", async () => {
 });
 
 test("keeps a lower final reading separate from the component budget stop", async () => {
-  const paths = await fixture();
   const reading = (tokens: number) =>
     measurementFromUsage(
       { input_tokens: tokens, output_tokens: 0, cache_write_input_tokens: 0 },
@@ -338,13 +337,16 @@ test("keeps a lower final reading separate from the component budget stop", asyn
     );
   const stop = reading(2_000);
   const lower = reading(1_000);
-  const summary = await scan(paths, {
+  const maxCostUsd = reading(1_500).cost!.estimatedUsd;
+  const summary = await scan(await fixture(), {
     components: pair,
+    scanOptions: { maxCostUsd },
     createSecurity: client(async (repository, options) => {
       const confirmed = scope(repository, options) === "apps/web";
-      options.onMeasurement?.(confirmed ? stop : lower);
+      options.onMeasurement?.(stop);
+      if (!confirmed) options.onMeasurement?.(lower);
       throw new ScanCostLimitExceededError(
-        lower.cost!.estimatedUsd,
+        options.maxCostUsd!,
         stop.cost!,
         options.outputDir!,
         confirmed,
