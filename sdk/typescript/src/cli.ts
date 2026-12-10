@@ -1521,7 +1521,7 @@ interface SkillRunOptions {
   outputSchema?: string;
   externalSandbox?: boolean;
   readonly auth?: ScanAuthMode;
-  serviceTier?: JsonValue;
+  scanOverrides?: JsonObject;
   daybreakFeatures?: JsonObject;
   cyberAccessProgram?: ScanOptions["cyberAccessProgram"];
   safetyIdentifier?: string;
@@ -11294,8 +11294,7 @@ async function runSkill(
       "Skill commands only support model, model_reasoning_effort, model_provider, model_providers, daybreak, and analytics.enabled overrides.",
     );
   }
-  if (options.serviceTier !== undefined)
-    overrides["service_tier"] = options.serviceTier;
+  Object.assign(overrides, options.scanOverrides);
   const { model, reasoningEffort } = scanModelConfiguration(
     await mergedCodexConfig({ codexOverrides: overrides }),
   );
@@ -11471,8 +11470,8 @@ async function runSkill(
       const configure = (value: string) => args.push("--config", value);
       configure(`model=${quoteTomlString(model)}`);
       configure(`model_reasoning_effort=${quoteTomlString(reasoningEffort)}`);
-      if (overrides["service_tier"] !== undefined)
-        configure(`service_tier=${JSON.stringify(overrides["service_tier"])}`);
+      for (const [key, value] of Object.entries(options.scanOverrides ?? {}))
+        configure(`${key}=${inlineToml(value)}`);
       if (overrides["daybreak"] !== undefined)
         configure(`daybreak=${inlineToml(overrides["daybreak"])}`);
       for (const [key, value] of Object.entries(options.daybreakFeatures ?? {}))
@@ -13504,6 +13503,19 @@ async function executeScan(
 
   let patches: FindingPatch[] = [];
   if (patchThreshold !== undefined) {
+    const { service_tier, openai_base_url, chatgpt_base_url } =
+      resolvedConfiguration;
+    const scanOverrides: JsonObject = {
+      service_tier: service_tier ?? "default",
+    };
+    if (providerOptions.provider === "openai" && openai_base_url != null)
+      scanOverrides["openai_base_url"] = openai_base_url;
+    // A project API key must leave workspace routing to the saved login.
+    if (
+      selectedAuthentication?.method !== "api_key" &&
+      chatgpt_base_url != null
+    )
+      scanOverrides["chatgpt_base_url"] = chatgpt_base_url;
     const analytics = resolvedConfiguration["analytics"];
     const features = resolvedConfiguration["features"];
     const featureSettings = isJsonObject(features) ? features : {};
@@ -13545,7 +13557,7 @@ async function executeScan(
         dependencies,
         {
           ...providerOptions,
-          serviceTier: resolvedConfiguration["service_tier"] ?? "default",
+          scanOverrides,
           requestMetadata: codexSecurityRequestContext(resolvedConfiguration, {
             surface: "cli",
             command: "scan",
