@@ -366,7 +366,7 @@ test("patch rechecks files against the workbench's identity and digest before st
   const current = dependencies({
     onWorkbench: () => ({ scan }),
     onCodex: (_args, output) => {
-      completePatch(output, { status: "no_change", files: [] });
+      completePatch(output);
       return 0;
     },
   });
