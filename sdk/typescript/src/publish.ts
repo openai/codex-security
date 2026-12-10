@@ -1315,9 +1315,10 @@ async function preserveVerifiedHandoff(
   });
   if (records.length === 0) return;
   const prefix = current.length === 0 || current.endsWith("\n") ? "" : "\n";
-  await replacePublicationFile(
+  await writePrivateFile(
     file,
     `${current}${prefix}${records.join("\n")}\n`,
+    "replace",
   );
 }
 
@@ -1532,16 +1533,8 @@ async function writePublicationEvents(
   events: readonly string[],
 ): Promise<string> {
   const file = join(directory, `events-${randomUUID()}.jsonl`);
-  const handle = await open(file, "wx", 0o600);
-  try {
-    await handle.writeFile(`${events.join("\n")}\n`, "utf8");
-    await handle.close();
-    return file;
-  } catch (error) {
-    await handle.close().catch(() => undefined);
-    await rm(file, { force: true }).catch(() => undefined);
-    throw error;
-  }
+  await writePrivateFile(file, `${events.join("\n")}\n`, "create");
+  return file;
 }
 
 async function writePublicationReceipt(
@@ -1556,27 +1549,28 @@ async function writePublicationReceipt(
   await mkdir(directory, { mode: 0o700, recursive: true });
   const name = createHash("sha256").update(result.scanId).digest("hex");
   const contents = JSON.stringify(result);
-  await writeFile(join(directory, `${name}-${randomUUID()}.json`), contents, {
-    encoding: "utf8",
-    flag: "wx",
-    mode: 0o600,
-  });
-  await replacePublicationFile(join(directory, `${name}.json`), contents);
+  const archive = join(directory, `${name}-${randomUUID()}.json`);
+  await writePrivateFile(archive, contents, "create");
+  await writePrivateFile(join(directory, `${name}.json`), contents, "replace");
 }
 
-async function replacePublicationFile(file: string, contents: string) {
-  const temporary = join(
-    dirname(file),
-    `.${randomUUID()}-${basename(file)}.tmp`,
-  );
-  const handle = await open(temporary, "wx", 0o600);
+async function writePrivateFile(
+  file: string,
+  contents: string,
+  mode: "create" | "replace",
+) {
+  const path =
+    mode === "create"
+      ? file
+      : join(dirname(file), `.${randomUUID()}-${basename(file)}.tmp`);
+  const handle = await open(path, "wx", 0o600);
   try {
     await handle.writeFile(contents, "utf8");
     await handle.close();
-    await rename(temporary, file);
+    if (mode === "replace") await rename(path, file);
   } catch (error) {
     await handle.close().catch(() => undefined);
-    await rm(temporary, { force: true }).catch(() => undefined);
+    await rm(path, { force: true }).catch(() => undefined);
     throw error;
   }
 }
