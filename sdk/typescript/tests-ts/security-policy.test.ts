@@ -301,18 +301,18 @@ test("detached or malformed Git directories remain protected beside ordinary sou
     await policy(path);
     metadata.push(path);
   }
-  for (const [file, contents] of [
+  for (const [file, contents, alias] of [
     ["HEAD", "application header"],
+    ["header", "linked application header", "HEAD"],
     ["config", "[app]\nname = example\n"],
-    ["app.config", "[app]\nname = example\n"],
+    ["app.config", "[app]\nname = example\n", "config"],
   ] as const) {
     const dir = join(f.repository, "source-" + file);
     await mkdir(join(dir, "objects"), { recursive: true });
     await mkdir(join(dir, "refs"));
     await writeFile(join(dir, file), contents);
-    if (file === "HEAD") await mkdir(join(dir, "commondir"));
-    if (file === "app.config")
-      await symlink(join(dir, file), join(dir, "config"), "file");
+    if (alias) await symlink(join(dir, file), join(dir, alias), "file");
+    if ((alias ?? file) === "HEAD") await mkdir(join(dir, "commondir"));
     await policy(join(dir, "objects"));
   }
   const inventory = await inspect(f.repository);
@@ -320,6 +320,7 @@ test("detached or malformed Git directories remain protected beside ordinary sou
     "source-HEAD/objects/SECURITY.md",
     "source-app.config/objects/SECURITY.md",
     "source-config/objects/SECURITY.md",
+    "source-header/objects/SECURITY.md",
   ]);
   expect(inventory.gitMetadataPaths).toEqual(expect.arrayContaining(metadata));
   expect(await readFile(join(f.repository, "malformed/config"), "utf8")).toBe(

@@ -7,6 +7,7 @@ import {
   lstat,
   mkdtemp,
   readFile,
+  readlink,
   realpath,
   rm,
   stat,
@@ -430,10 +431,13 @@ export async function isGitMetadataDirectory(
   if (common && !common.isFile()) {
     // Git checks for a symbolic ref or detached object ID before reading
     // commondir. An unrelated source header needs no Git pointer checks.
-    if (head.isFile()) {
-      const header = await readGitPointer(join(repository, "HEAD"), signal);
-      if (!/^(?:ref:\s*refs\/|[a-fA-F0-9]{40})/u.test(header)) return false;
-    }
+    const path = join(repository, "HEAD");
+    const gitHead = head.isSymbolicLink()
+      ? (await readlink(path)).startsWith("refs/")
+      : /^(?:ref:\s*refs\/|[a-fA-F0-9]{40})/u.test(
+          await readGitPointer(path, signal),
+        );
+    if (!gitHead) return false;
     requireGitPointer(join(repository, "commondir"), common);
   }
   try {
