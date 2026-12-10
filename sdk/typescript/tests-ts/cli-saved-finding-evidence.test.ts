@@ -400,6 +400,33 @@ test("patch reads both pages before rechecking which findings are still open", a
   await patchAfterClose(true);
 });
 
+async function runSavedPatch(
+  fixture: Awaited<ReturnType<typeof savedEvidence>>,
+  ids: string[],
+  onWorkbench: (args: readonly string[], input?: string) => Promise<JsonObject>,
+) {
+  const received: string[] = [];
+  const current = dependencies({
+    environment: { CODEX_SECURITY_STATE_DIR: join(fixture.root, "state") },
+    onWorkbench,
+    onRepositoryCommand: runRepositoryCommand,
+    onCodex: async (_args, output) => {
+      await writeFile(join(fixture.repository, "src", "extract.py"), "fixed");
+      received.push(
+        completePatch(output, { files: ["src/extract.py"] }).occurrenceId,
+      );
+      return 0;
+    },
+  });
+  delete current.readSavedFindings;
+  const cli = createCliTest(main);
+  expect(
+    await cli.runCli(["patch", ...ids, "--json"], current),
+    cli.stderr.text(),
+  ).toBe(0);
+  return received;
+}
+
 async function patchAfterClose(requestBoth: boolean) {
   const fixture = await savedEvidence();
   const { workbench } = fixture;
@@ -414,11 +441,10 @@ async function patchAfterClose(requestBoth: boolean) {
   const [first, second] = page["findings"] as { occurrenceId: string }[];
   const requested = requestBoth ? [first!, second!] : [second!];
   let globalCalls = 0;
-  const cli = createCliTest(main);
-  const received: string[] = [];
-  const current = dependencies({
-    environment: { CODEX_SECURITY_STATE_DIR: join(fixture.root, "state") },
-    onWorkbench: async (args, input) => {
+  const received = await runSavedPatch(
+    fixture,
+    requested.map((finding) => finding.occurrenceId),
+    async (args, input) => {
       if (args[0] !== "list-global-findings") return workbench(args, input);
       globalCalls++;
       const result = await workbench([...args, "--limit", "1"], input);
@@ -438,23 +464,7 @@ async function patchAfterClose(requestBoth: boolean) {
       }
       return result;
     },
-    onRepositoryCommand: runRepositoryCommand,
-    onCodex: async (_args, output) => {
-      await writeFile(join(fixture.repository, "src", "extract.py"), "fixed");
-      received.push(
-        completePatch(output, { files: ["src/extract.py"] }).occurrenceId,
-      );
-      return 0;
-    },
-  });
-  delete current.readSavedFindings;
-  expect(
-    await cli.runCli(
-      ["patch", ...requested.map((finding) => finding.occurrenceId), "--json"],
-      current,
-    ),
-    cli.stderr.text(),
-  ).toBe(0);
+  );
   expect(globalCalls).toBe(1);
   expect(received).toEqual([second!.occurrenceId]);
 }
@@ -482,11 +492,11 @@ else:
     occurrenceId: finding.occurrenceId,
     scanId: fixture.scanId,
   });
-  const received: string[] = [];
   let globalCalls = 0;
-  const current = dependencies({
-    environment: { CODEX_SECURITY_STATE_DIR: join(fixture.root, "state") },
-    onWorkbench: async (args, input) => {
+  const received = await runSavedPatch(
+    fixture,
+    [finding.occurrenceId],
+    async (args, input) => {
       if (args[0] !== "list-global-findings")
         return fixture.workbench(args, input);
       globalCalls++;
@@ -500,21 +510,7 @@ else:
         input,
       );
     },
-    onRepositoryCommand: runRepositoryCommand,
-    onCodex: async (_args, output) => {
-      await writeFile(join(fixture.repository, "src", "extract.py"), "fixed");
-      received.push(
-        completePatch(output, { files: ["src/extract.py"] }).occurrenceId,
-      );
-      return 0;
-    },
-  });
-  delete current.readSavedFindings;
-  const cli = createCliTest(main);
-  expect(
-    await cli.runCli(["patch", finding.occurrenceId, "--json"], current),
-    cli.stderr.text(),
-  ).toBe(0);
+  );
   expect(globalCalls).toBe(2);
   expect(received).toEqual([finding.occurrenceId]);
 });
