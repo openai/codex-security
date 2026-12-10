@@ -111,6 +111,15 @@ export function normalizeArmorCodeFindings(
           "ArmorCode SAST evidence requires its source repository. For a single-repository report, supply its verified --source-repository-url.",
         );
       const { url, findingUrl } = finding;
+      const primary = text(url ?? findingUrl);
+      // The shared evidence validator handles bracketed hosts, including
+      // scoped IPv6 and IPvFuture addresses that URL.canParse rejects.
+      if (
+        primary &&
+        !URL.canParse(primary) &&
+        !/^https?:\/\/\[/iu.test(primary.trimStart())
+      )
+        throw new Error("Invalid ArmorCode finding URL.");
       const evidence = {
         title: requiredText(
           finding["title"] ?? finding["name"] ?? finding["findingName"],
@@ -130,7 +139,7 @@ export function normalizeArmorCodeFindings(
           : description && mitigation
             ? `${description}\n\nMitigation: ${mitigation}`
             : (description ?? mitigation),
-        url: text(url ?? findingUrl),
+        url: primary,
         ...(Array.isArray(finding["cve"]) && {
           advisory_ids: finding["cve"].filter(
             (value): value is string => typeof value === "string",

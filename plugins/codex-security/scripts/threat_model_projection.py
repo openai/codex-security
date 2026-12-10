@@ -33,7 +33,7 @@ def _is_structured_model(model: dict[str, Any]) -> bool:
     )
 
 
-def threat_model_body(model: dict[str, Any]) -> str:
+def threat_model_body(model: dict[str, Any], *, legacy_markers: bool = False) -> str:
     """Return the authored Markdown body verbatim or render a legacy summary and its sections.
 
     Raises:
@@ -73,8 +73,14 @@ def threat_model_body(model: dict[str, Any]) -> str:
         if model.get("format") == "markdown":
             raise ValueError("threatModel.content: expected non-empty Markdown")
         raise ValueError("threatModel.summary: expected a non-empty string")
+
+    def escape_marker(value: str) -> str:
+        return value if legacy_markers else report._escape_block_marker(value)
+
     sections = [
-        summary if summary.strip() else "No explicit canonical threat-model summary was recorded."
+        escape_marker(summary)
+        if summary.strip()
+        else "No explicit canonical threat-model summary was recorded."
     ]
     for heading, key in report.THREAT_MODEL_SECTIONS:
         values = model.get(key, [])
@@ -86,7 +92,9 @@ def threat_model_body(model: dict[str, Any]) -> str:
             if not isinstance(value, str) or not value:
                 raise ValueError(f"threatModel.{key}[{index}]: expected a non-empty string")
         sections.append(f"## {heading}")
-        sections.append("\n".join("- " + value.replace("\n", "\n  ") for value in values))
+        sections.append(
+            "\n".join("- " + escape_marker(value).replace("\n", "\n  ") for value in values)
+        )
     return "\n\n".join(sections)
 
 
@@ -112,6 +120,7 @@ def render_threat_model(
     provenance: dict[str, Any] | None = None,
     *,
     url_pattern: re.Pattern[str] = report.URL_LITERAL_RE,
+    legacy_markers: bool = False,
 ) -> bytes:
     """Return the saved threat model as UTF-8 Markdown, including its provenance footer.
 
@@ -119,8 +128,9 @@ def render_threat_model(
         model (dict): Authored Markdown or a legacy structured model from a scan.
         provenance (dict | None): Optional saved scan identifiers, scope, and provisional status.
         url_pattern: Select the literal URL characters for a saved footer.
+        legacy_markers: Reproduce unescaped markers in older structured models.
     """
-    body = threat_model_body(model)
+    body = threat_model_body(model, legacy_markers=legacy_markers)
     if report.markdown_threat_model_content(model) is None:
         body = "# Threat Model\n\n" + body
     text = partial(report._text, url_pattern=url_pattern)

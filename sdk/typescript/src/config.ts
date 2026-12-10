@@ -390,27 +390,71 @@ function normalizeCyberSettings(layer: JsonObject): void {
     layer["features"] = features;
     delete layer[key];
   }
-  // Keep literal OpenAI catalog overrides in the private provider table,
-  // including on replay. The SDK would otherwise emit their URLs as flags.
-  const leaf = layer["model_providers.openai.model_catalog_url"];
-  const table = layer["model_providers.openai"];
-  if (
-    typeof leaf === "string" ||
-    (isObject(table) && typeof table["model_catalog_url"] === "string")
-  ) {
-    const providers = isObject(layer["model_providers"])
-      ? layer["model_providers"]
-      : {};
-    const provider = providers["openai"];
-    providers["openai"] = {
-      ...(isObject(provider) ? provider : {}),
-      ...(typeof leaf === "string" && { model_catalog_url: leaf }),
-      ...(isObject(table) && table),
-    };
-    layer["model_providers"] = providers;
-    delete layer["model_providers.openai"];
-    delete layer["model_providers.openai.model_catalog_url"];
+  // Literal SDK overrides and nested provider tables must share the same
+  // private profile. Merge provider tables last so they win over sibling fields.
+  const providerFields: JsonObject = {};
+  const nested = [layer["model_providers"]];
+  const providerTables: JsonObject[] = [];
+  for (const [key, value] of Object.entries(layer)) {
+    const [table, id, ...fields] = key
+      .replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "")
+      .split(".");
+    if (table !== "model_providers" || key === table) continue;
+    if (id === undefined) {
+      if (!isObject(value)) nested.length = 0;
+      nested.push(value);
+      layer["model_providers"] = value;
+    } else if (fields.length) {
+      const field = { [id]: { [fields.join(".")]: value } };
+      validateOverrideKeys(field);
+      deepMerge(providerFields, field);
+    } else if (isObject(value)) {
+      providerTables.push({ [id]: value });
+    } else continue;
+    delete layer[key];
   }
+  // Expand each source first so a dotted override can replace a nested value.
+  const providers: JsonObject = {};
+  for (const source of [providerFields, ...nested, ...providerTables]) {
+    if (!isObject(source)) continue;
+    validateOverrideKeys(source);
+    for (const [id, provider] of Object.entries(source)) {
+      const settings = isObject(provider)
+        ? expandProviderSettings(provider)
+        : provider;
+      deepMerge(providers, { [id]: settings });
+    }
+  }
+  if (Object.keys(providers).length) layer["model_providers"] = providers;
+}
+
+// Dotted paths can start inside a table too. Expand each level before merging
+// its explicit tables, without splitting literal header and query names.
+function expandProviderSettings(settings: JsonObject): JsonObject {
+  const dotted: JsonObject = {};
+  const direct: JsonObject = {};
+  for (const [key, value] of Object.entries(settings)) {
+    const dot = key.indexOf(".");
+    if (dot < 0) {
+      direct[key] = value;
+      continue;
+    }
+    const field = { [key.slice(0, dot)]: { [key.slice(dot + 1)]: value } };
+    validateOverrideKeys(field);
+    deepMerge(dotted, field);
+  }
+  for (const source of [dotted, direct]) {
+    for (const [name, value] of Object.entries(source)) {
+      if (
+        isObject(value) &&
+        name !== "http_headers" &&
+        name !== "env_http_headers" &&
+        name !== "query_params"
+      )
+        source[name] = expandProviderSettings(value);
+    }
+  }
+  return deepMerge(dotted, direct);
 }
 
 export function resolveCodexProfile(config: JsonObject): JsonObject {
