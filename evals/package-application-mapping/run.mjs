@@ -15,7 +15,7 @@ import {
   jsonFile,
 } from "../dependency-reachability/fixtures.mjs";
 import { cases, catalogServer, catalogTool } from "./cases.mts";
-import { gradeMapping, graphReplies } from "./grade.mts";
+import { gradeMapping, graphReplies, repositoryAnalysis } from "./grade.mts";
 
 const usage =
   "Usage: node --experimental-strip-types evals/package-application-mapping/run.mjs --cli PATH [--case ID] [--model MODEL] [--out NEW_DIR]";
@@ -123,7 +123,7 @@ async function run(c) {
       id: c.id,
       sourceSha: sha,
       elapsedMs: Math.round(performance.now() - start),
-      usage: report.checks?.[0]?.usage ?? null,
+      usage: repositoryAnalysis(report)?.audit?.usage ?? null,
       grade,
     };
   } catch (error) {

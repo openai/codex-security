@@ -134,24 +134,35 @@ export function gradeMapping(c: MappingCase, snapshots: readonly unknown[]) {
   return { pass: errors.length === 0, errors, applications };
 }
 
+export function repositoryAnalysis(report: unknown) {
+  if (
+    !isRecord(report) ||
+    !Array.isArray(report.vulnerabilities) ||
+    report.vulnerabilities.length !== 1
+  )
+    return;
+  const issue = report.vulnerabilities[0];
+  if (!isRecord(issue) || !Array.isArray(issue.analyses)) return;
+  const active = issue.analyses.filter(
+    (a) => isRecord(a) && a.status !== "skipped",
+  );
+  const analysis = active[0];
+  if (
+    active.length === 1 &&
+    isRecord(analysis) &&
+    analysis.analyzer === "repository" &&
+    analysis.status === "complete"
+  )
+    return analysis;
+}
+
 // Only host-captured graph replies establish the identity and scope of an
 // application. The investigator's generated reasoning is not a graph record.
 export function graphReplies(report: unknown): unknown[] {
-  if (
-    !isRecord(report) ||
-    !Array.isArray(report.checks) ||
-    report.checks.length !== 1
-  )
-    return [];
-  const check = report.checks[0];
-  if (
-    !isRecord(check) ||
-    !isRecord(check.claimEvidence) ||
-    !isRecord(check.claimEvidence.receipts)
-  )
-    return [];
+  const evidence = repositoryAnalysis(report)?.evidence;
+  if (!isRecord(evidence) || !isRecord(evidence.receipts)) return [];
   const replies = [];
-  for (const row of Object.values(check.claimEvidence.receipts)) {
+  for (const row of Object.values(evidence.receipts)) {
     if (
       !isRecord(row) ||
       row.server !== "dependency_investigation" ||

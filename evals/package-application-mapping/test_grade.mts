@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { cases } from "./cases.mts";
-import { gradeMapping, graphReplies } from "./grade.mts";
+import { gradeMapping, graphReplies, repositoryAnalysis } from "./grade.mts";
 
 const shared = cases.find((c) => c.id === "shared-project")!;
 const empty = cases.find((c) => c.id === "runnable-package")!;
@@ -121,6 +121,31 @@ test("reads only the host graph's tool output from the reviewed report", () => {
     external: { ...call, server: "mapping_catalog" },
     unrelated: { ...call, tool: "inspect_package" },
   };
-  const report = { checks: [{ claimEvidence: { receipts } }] };
+  const repository = {
+    analyzer: "repository",
+    status: "complete",
+    evidence: { receipts, sources: {} },
+    audit: { usage: { inputTokens: 10 } },
+  };
+  const skipped = { analyzer: "stacks", status: "skipped" };
+  const report = {
+    schemaVersion: 4,
+    vulnerabilities: [{ analyses: [skipped, repository] }],
+  };
   assert.deepEqual(graphReplies(report), [good]);
+  assert.equal(gradeMapping(shared, graphReplies(report)).pass, true);
+  assert.equal(repositoryAnalysis(report), repository);
+  for (const analyses of [
+    [skipped],
+    [{ ...repository, status: "blocked" }],
+    [{ ...repository, analyzer: "stacks" }],
+    [repository, repository],
+  ])
+    assert.deepEqual(graphReplies({ vulnerabilities: [{ analyses }] }), []);
+  assert.deepEqual(
+    graphReplies({
+      vulnerabilities: [...report.vulnerabilities, ...report.vulnerabilities],
+    }),
+    [],
+  );
 });
