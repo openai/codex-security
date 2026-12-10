@@ -52,33 +52,24 @@ test.each([
   },
 );
 
-test("rerun explains how to select the latest completed scan", async () => {
+test.each([
+  [[], "No completed scans found for the current repository."],
+  [
+    ["latest"],
+    "Omit latest to rerun the latest completed scan in this worktree. Use codex-security scans rerun.",
+  ],
+] as const)("explains why rerun failed for %j", async (args, message) => {
   const { stdout, stderr } = await expectCliExit(
     2,
-    ["scans", "rerun", "latest", "--json"],
-    dependencies(),
-  );
-  expect(JSON.parse(stdout)).toMatchObject({
-    code: "SCAN_REPLAY_UNAVAILABLE",
-    message: expect.stringContaining("codex-security scans rerun."),
-  });
-  expect(stderr).toContain("latest completed scan in this worktree");
-});
-
-test("reports empty rerun history once with the replay failure code", async () => {
-  const deps = dependencies({ onWorkbench: () => ({ scans: [] }) });
-  const diagnostic = "No completed scans found for the current repository.";
-  const { stdout, stderr } = await expectCliExit(
-    2,
-    ["scans", "rerun", "--json"],
-    deps,
+    ["scans", "rerun", ...args, "--json"],
+    dependencies({ onWorkbench: () => ({ scans: [] }) }),
   );
   expect(JSON.parse(stdout)).toEqual({
     status: "failed",
     code: "SCAN_REPLAY_UNAVAILABLE",
-    message: diagnostic,
+    message,
   });
-  expect(stderr).toBe(`codex-security: ${diagnostic}\n`);
+  expect(stderr).toBe(`codex-security: ${message}\n`);
 });
 
 test("reports unavailable working directories as rerun preparation failures", async () => {
