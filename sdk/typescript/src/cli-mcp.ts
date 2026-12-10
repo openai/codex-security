@@ -57,8 +57,10 @@ function mcpServerConfig(
   // Preserve an existing literal path with spaces. Otherwise a path starts
   // a command line and can be followed by positional arguments or flags.
   const isPath = /^(?:\/|~(?:\/|$)|\.{1,2}\/|[A-Za-z]:[\\/]|\\\\)/u.test(value);
+  const windowsRelative =
+    process.platform === "win32" && /^\.{1,2}\\/u.test(value);
   const argsAt = isPath ? value.search(/\s/u) : 0;
-  if (argsAt === -1 || (isPath && existsSync(value)))
+  if (argsAt === -1 || ((isPath || windowsRelative) && existsSync(value)))
     return { command: value, args: [] };
   const words = value.slice(argsAt).trim();
   // Quotes group launcher words. Keep backslashes literal, including in

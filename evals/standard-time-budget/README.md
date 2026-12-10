@@ -89,7 +89,10 @@ To compare spend per hour and per scan, call
 [`compareHourlySpend`](hourly-spend.mts) with matched hours from the scheduler’s
 start log. Include idle hours and assign each scan and its retry charges to the
 hour of its first start. Reconcile charges with billing records and use `null`
-for missing amounts.
+for missing amounts. Both hourly and delivery scoring accept a single entry
+such as `{ partialUsd: 4 }` when only $4 of an attempt’s cost is known. It adds
+$4 to the subtotal and counts as one attempt. Cost per hour, per start and per
+confirmed issue stay unknown until every charge is complete.
 
 ## Fixture and isolation
 
@@ -158,8 +161,10 @@ Open `evals/standard-time-budget/reports/run-*/summary.json` for the paired comp
 
 Use each arm’s `delivery` to compare all attempts. Each attempt adds the
 fixture’s positive cases to `expectedCount`, including attempts that fail.
-Only graded cases count toward `foundCount`. A failed attempt has no graded
-report and earns zero credit. An arm with no attempts has null recall.
+Only graded cases count toward `foundCount`. If cleanup fails after grading
+and the scan archive succeeds, the attempt stays failed but its saved report
+still contributes to delivery. An incomplete draft or failed archive earns
+zero credit. An arm with no attempts has null recall.
 `tokensPerFound` divides all attempts’ input and output tokens by credited
 cases. It stays null if usage is missing or no cases were found.
 
@@ -222,6 +227,9 @@ same invoice query, so a citation to that query alone needs manual review.
 A different CWE, another equivalent source location, or missing roles in both
 the location and its evidence can leave a valid finding unmatched. Adjudicate
 these reports before counting discovery misses. Duplicates do not increase recall.
+`duplicateFindings` counts each additional finding that matches the same
+nonempty set of gold cases once. Partial overlaps still need adjudication.
+
 Safe-control overlaps, unmatched findings, and citation errors are separate
 signals. Review all three before labeling false positives. A finding can support
 one case and lack evidence for another. Free-text location roles can flag
@@ -340,6 +348,12 @@ includes all attempts, even when the scan failed. Average within each
 repository and revision first, then give those averages equal weight.
 `changeFraction` is the difference between the two means divided by the
 baseline mean. For example, −0.2 means the candidate cost 20% less.
+
+Compare `baselinePerConfirmedUsd` and `candidatePerConfirmedUsd` with the
+pooled cost per confirmation. For each arm, divide the sum of mean costs
+across revisions by the sum of mean confirmed issue counts by the deadline.
+A revision with no confirmations still contributes its costs. The result is
+null if any cost is unknown or the arm has no timely confirmations.
 
 Each entry in `omissions` shows the number of pairs removed and the change
 after leaving out that revision. Check for a reversal in sign. An unknown
