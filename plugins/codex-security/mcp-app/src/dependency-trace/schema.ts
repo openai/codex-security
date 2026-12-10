@@ -1,8 +1,7 @@
 import * as z from "zod/v4";
 
 const text = z.string().trim().min(1);
-const literalName = z.string().min(1).regex(/\S/u);
-const scopePaths = z.array(literalName).min(1).optional();
+const path = z.string().regex(/\S/u, "Expected a nonblank path.");
 
 export const traceInputSchema = z
   .strictObject({
@@ -16,9 +15,13 @@ export const traceInputSchema = z
       .describe(
         "Known bare name of a local input-producing call; with symbol, check candidate flow to that sink within one file.",
       ),
-    paths: scopePaths.describe(
-      "Checkout-relative directories to search recursively. Defaults to the checkout when neither paths nor files is supplied.",
-    ),
+    paths: z
+      .array(path)
+      .min(1)
+      .optional()
+      .describe(
+        "Checkout-relative directories to search recursively. Defaults to the checkout when neither paths nor files is supplied.",
+      ),
     source_terms: z
       .array(text)
       .min(1)
@@ -27,9 +30,13 @@ export const traceInputSchema = z
       .describe(
         "Literal source import or wrapper names. Search directories for any term and the operation, then pass those files to OpenGrep in batches. This is initial source discovery even at zero hops.",
       ),
-    files: scopePaths.describe(
-      "Exact checkout-relative source files or dependency manifests to analyze directly. With a symbol, start structural call or flow matching in these files even at zero hops.",
-    ),
+    files: z
+      .array(path)
+      .min(1)
+      .optional()
+      .describe(
+        "Exact checkout-relative source files or dependency manifests to analyze directly. With a symbol, start structural call or flow matching in these files even at zero hops.",
+      ),
     rules: z
       .array(z.record(z.string(), z.unknown()))
       .optional()
@@ -72,7 +79,7 @@ export const traceInputSchema = z
 
 export type TraceRequest = z.output<typeof traceInputSchema>;
 
-const graphName = literalName.max(4096);
+const graphName = z.string().min(1).regex(/\S/u).max(4096);
 export const serviceInputSchema = z
   .strictObject({
     project: graphName
