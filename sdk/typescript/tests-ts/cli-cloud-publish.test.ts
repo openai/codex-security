@@ -1,6 +1,7 @@
 import { setImmediate } from "node:timers/promises";
 import { writePublicationFindings } from "./support/sealed-scan.js";
 import {
+  cp,
   mkdir,
   readFile,
   realpath,
@@ -235,6 +236,37 @@ describe("publish scan to Cloud", () => {
     },
   );
 
+  test("identifies the saved scan for a manual retry after latest changes", async () => {
+    const { scans, deps, run } = await signedIn();
+    const original = scans[0]!;
+    const requests: string[] = [];
+    deps.cloudFetch = async (_, request) => {
+      requests.push(String(request.body));
+      if (requests.length === 1) return new Response(null, { status: 502 });
+      return accepted("accepted-finding");
+    };
+
+    const failed = await run("--scan", "latest");
+    expect(failed.code).toBe(2);
+    expect(failed.stdout).toBe("");
+    expect(failed.stderr).toContain(original.scanId);
+    expect(failed.stderr).toMatch(/502.*check.*accepted/i);
+    expect(requests).toHaveLength(1);
+
+    scans.reverse();
+    const retry = createCliTest(main);
+    expect(
+      await retry.runCli(cloud("--scan", original.scanId, "--json"), deps),
+    ).toBe(0);
+    expect(requests).toHaveLength(2);
+    expect(requests[1]).toBe(requests[0]);
+    expect(JSON.parse(retry.stdout.text())).toEqual({
+      scanId: original.scanId,
+      findingCount: 1,
+      findingIds: ["accepted-finding"],
+    });
+  });
+
   test("resolves IDs, prefixes, and latest before publishing and deduplicates aliases", async () => {
     const { scans, deps, workbenchCalls } = await savedScansFixture();
     const [first, second, third] = scans;
@@ -255,6 +287,8 @@ describe("publish scan to Cloud", () => {
       resolve(deps.currentDirectory()),
       "--status",
       "complete",
+      "--limit",
+      "1",
     ]);
     const receipts = scans
       .slice(0, 2)
@@ -309,6 +343,37 @@ describe("publish scan to Cloud", () => {
       expect(stderr.text()).toContain(message);
       if (failure !== "missing")
         expect(stderr.text()).toContain(second!.scanId);
+    },
+  );
+
+  test.each(["stale", "current"])(
+    "checks both saved IDs when scans share a directory (%s first)",
+    async (first) => {
+      const { scans, deps, run } = await signedIn();
+      const current = scans[0]!;
+      const stale = scans[1]!;
+      stale.scanDir = current.scanDir;
+      const uploaded: string[] = [];
+      deps.cloudFetch = async (_, request) => {
+        uploaded.push(JSON.parse(String(request.body)).scan.id);
+        return accepted("id-1");
+      };
+      const order = first === "stale" ? [stale, current] : [current, stale];
+      const { code, stdout } = await run(
+        ...order.flatMap(({ scanId }) => ["--scan", scanId]),
+      );
+      expect(code).toBe(2);
+      expect(uploaded).toEqual([current.scanId]);
+      expect(JSON.parse(stdout)).toMatchObject({
+        results: [{ scanId: current.scanId }],
+        failed: [
+          {
+            scanId: stale.scanId,
+            error: expect.stringContaining("do not match selected scan"),
+          },
+        ],
+        notAttempted: [],
+      });
     },
   );
 
@@ -528,6 +593,51 @@ describe("publish scan to Cloud", () => {
     },
   );
 
+  test.each(["accepted", "lost receipt", "reordered manifest"])(
+    "does not resend a copied report in the same batch (%s)",
+    async (outcome) => {
+      const { scans, deps, run, root } = await signedIn();
+      const [first, other] = scans;
+      const copy = join(root, "copy");
+      await cp(first!.scanDir, copy, { recursive: true });
+      if (outcome === "reordered manifest") {
+        const path = join(copy, "scan-manifest.json");
+        const manifest = JSON.parse(await readFile(path, "utf8"));
+        manifest.scan = Object.fromEntries(
+          Object.entries(manifest.scan).reverse(),
+        );
+        await writeFile(path, JSON.stringify(manifest));
+      }
+      const attempts: string[] = [];
+      deps.cloudFetch = async (_, request) => {
+        attempts.push(JSON.parse(String(request.body)).scan.id);
+        if (attempts.length === 1 && outcome === "lost receipt")
+          throw new Error("connection lost");
+        return accepted("accepted-finding");
+      };
+      const { code, stdout } = await run(
+        ...[first!.scanDir, copy, other!.scanDir].flatMap((dir) => [
+          "--scan-dir",
+          dir,
+        ]),
+      );
+      expect(attempts).toEqual([first!.scanId, other!.scanId]);
+      expect(code).toBe(2);
+      const { results, failed, notAttempted } = JSON.parse(stdout);
+      expect(results).toMatchObject(
+        outcome === "lost receipt"
+          ? [{ scanDir: other!.scanDir }]
+          : [{ scanDir: first!.scanDir }, { scanDir: other!.scanDir }],
+      );
+      expect(failed).toHaveLength(outcome === "lost receipt" ? 2 : 1);
+      expect(failed.at(-1)).toMatchObject({
+        scanDir: copy,
+        error: expect.stringContaining(first!.scanId),
+      });
+      expect(notAttempted).toEqual([]);
+    },
+  );
+
   test.each(["preflight", "lost receipt", "denied"] as const)(
     "accounts for the first and remaining uploads after canceling the second during %s",
     async (stage) => {
@@ -611,6 +721,41 @@ describe("publish scan to Cloud", () => {
     expect(stdout).toBe("");
     expect(stderr).toMatch(/terminated.*accepted.*check.*retry/i);
   });
+
+  test.each([
+    ["request", "SIGINT", 130],
+    ["receipt", "SIGTERM", 143],
+  ] as const)(
+    "identifies the submitted CSV after cancellation during the %s",
+    async (stage, signal, expectedCode) => {
+      const { root, deps, run, interrupt } = await signedIn();
+      const csv = join(root, "findings.csv");
+      await writeFile(csv, `${csvHeader}\n${csvRow}`);
+      const send = mock(async (_url: string, request: RequestInit) => {
+        const cancel = async (): Promise<never> => {
+          await writeFile(csv, "changed after submission");
+          interrupt(signal);
+          request.signal!.throwIfAborted();
+          throw new Error("Request still active");
+        };
+        if (stage === "request") return cancel();
+        const response = accepted("accepted");
+        response.json = cancel;
+        return response;
+      });
+      deps.cloudFetch = send;
+      const { code, stdout, stderr } = await run("--csv", csv);
+      expect(code).toBe(expectedCode);
+      expect(send).toHaveBeenCalledTimes(1);
+      const { scan } = JSON.parse(send.mock.calls[0]![1].body as string);
+      expect(stdout).toBe("");
+      expect(stderr).toMatch(/accepted.*check.*retry/i);
+      expect(stderr).toContain(`CSV scan ${scan.id}.`);
+      expect(stderr).toContain(
+        `unchanged CSV and Codex Security ${scan.producer.version}.`,
+      );
+    },
+  );
 
   test.each(["CSV read", "scan preview"])(
     "cancels a %s before an upload",

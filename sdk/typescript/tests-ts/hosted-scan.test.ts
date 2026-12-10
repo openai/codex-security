@@ -26,7 +26,10 @@ import { runHostedScanProtocol } from "../src/hosted-scan-protocol.js";
 import { runHostProtocol } from "../src/host-protocol.js";
 import { CodexSecurity, runHostedScan } from "../src/index.js";
 import * as config from "../src/config.js";
-import { readOperationTelemetry } from "../src/operation-telemetry.js";
+import {
+  readOperationTelemetry,
+  summarizeOperationTelemetry,
+} from "../src/operation-telemetry.js";
 import * as hostedScan from "../src/hosted-scan.js";
 import * as ownerSuggestions from "../src/suggest-owners.js";
 import {
@@ -619,14 +622,33 @@ test("sealed review with follow-up diagnostics remains completed", async () => {
   );
 });
 
-test.each(["scan-manifest.json", "findings.json", "artifacts/evidence.txt"])(
+test.each([
+  "scan-manifest.json",
+  "findings.json",
+  "artifacts/evidence.txt",
+  "checkpoint",
+])(
   "changed bytes in %s cannot produce a completed hosted receipt",
-  async (path) => {
+  async (artifact) => {
+    let path: string = artifact;
     const original = CodexSecurity.prototype.run;
     using _swap = spyOn(CodexSecurity.prototype, "run").mockImplementation(
       async function (this: CodexSecurity, ...args) {
         const validated = await original.apply(this, args);
-        await appendFile(join(validated.scanDir, path), "\n");
+        if (artifact === "checkpoint") {
+          path = Object.keys(
+            validated.manifest.scan["preservedSources"] ?? {},
+          ).find((name) => name.startsWith("checkpoints/"))!;
+          const file = join(validated.scanDir, path);
+          const draft = await readJson<Record<string, unknown>>(file);
+          await writeJson(file, {
+            ...draft,
+            scanId: "22222222-2222-4222-8222-222222222222",
+          });
+        } else await appendFile(join(validated.scanDir, path), "\n");
+        // The first seal mismatch should surface before a later file is read.
+        if (path === "artifacts/evidence.txt")
+          await unlink(join(validated.scanDir, "report.md"));
         return validated;
       },
     );
@@ -637,7 +659,7 @@ test.each(["scan-manifest.json", "findings.json", "artifacts/evidence.txt"])(
           writeSource(
             request.runtime.outputDirectory,
             evidence,
-            "scan evidence",
+            "scan evidence".repeat(8192),
           );
           await writeDraft(request, [evidence]);
           return receipt(request);
@@ -1231,6 +1253,31 @@ const remoteError = {
   message: "Recorded remote outcome",
   data: { remoteTurnId: "turn-1" },
 };
+
+test("unpriced hosted failures retain usage without reporting a zero total", async () => {
+  const input = await fixture();
+  input.model = "unpriced-model";
+  await runHostedScan(input, {
+    executor: {
+      run: async (request) =>
+        receipt(request, { status: "failed", usage, error: remoteError }),
+    },
+  });
+
+  const event = await telemetry(input);
+  expect(event).toMatchObject({
+    outcome: "failed",
+    measurement: {
+      coverage: "complete",
+      usage: { total_tokens: 130 },
+      cost: null,
+    },
+  });
+  expect(summarizeOperationTelemetry([event])).toMatchObject({
+    pricedAttempts: 0,
+    totalEstimatedCostUsd: null,
+  });
+});
 
 test.each([
   ["failed", "host-session", undefined, "failed"],

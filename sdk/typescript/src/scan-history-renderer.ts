@@ -210,22 +210,17 @@ export function renderScanHistory(
 
   if (command === "list") {
     const scans = result["scans"] as JsonObject[];
-    const repository = basename(
-      String(
-        options.scanRoot ??
-          options.repository ??
-          scans[0]?.["targetPath"] ??
-          "",
-      ),
-    );
     const latest = scans.find(
       (scan) => (scan["progress"] as JsonObject)["status"] === "complete",
     )?.["findingCount"];
     const repositoryPaths = new Set(
       scans.map((scan) => String(scan["targetPath"])),
     );
-    const multipleRepositories =
-      options.repository === undefined && repositoryPaths.size > 1;
+    const [target] = repositoryPaths;
+    const root = options.scanRoot ?? options.repository ?? target ?? "";
+    const multipleRepositories = repositoryPaths.size > 1;
+    if (multipleRepositories && options.repository)
+      repositoryPaths.add(options.repository);
     const wide = width >= (multipleRepositories ? 97 : 80);
     const repositoryLabel = (path: string): string => {
       const name = basename(clean(path));
@@ -233,9 +228,10 @@ export function renderScanHistory(
     };
     const repositoriesByLabel = Map.groupBy(repositoryPaths, repositoryLabel);
     lines.push(
-      `  ${strong(clean(repository))}  ${accent("·")}  ${scans.length} ${scans.length === 1 ? "scan" : "scans"}${latest === undefined ? "" : `  ${accent("·")}  latest: ${clean(latest)} finding${latest === 1 ? "" : "s"}`}`,
-      "",
+      `  ${strong(clean(basename(root)))}  ${accent("·")}  ${scans.length} ${scans.length === 1 ? "scan" : "scans"}${latest === undefined ? "" : `  ${accent("·")}  latest: ${clean(latest)} finding${latest === 1 ? "" : "s"}`}`,
     );
+    if (!multipleRepositories && target && target !== root) wrap([target], 4);
+    lines.push("");
     if (wide) {
       lines.push(
         `  ${strong("SCAN".padEnd(36))} ${strong("DATE".padEnd(10))} ${strong("MODE".padEnd(8))}${multipleRepositories ? ` ${strong("REPOSITORY".padEnd(18))}` : ""} ${strong("FINDINGS")} ${strong("STATUS")}`,
@@ -264,10 +260,7 @@ export function renderScanHistory(
         const separator = `  ${accent("·")}  `;
         const summary = `${findings} finding${scan["findingCount"] === 1 ? "" : "s"}${separator}${statusLabel}`;
         const scanRepository = ambiguous ? clean(repositoryPath) : label;
-        const location =
-          multipleRepositories || ambiguous
-            ? `${scanRepository}${separator}`
-            : "";
+        const location = multipleRepositories ? scanRepository + separator : "";
         const line = `    ${started}${separator}${location}${summary}`;
         if (location && stringWidth(line) > width) {
           lines.push(`    ${started}${separator}${summary}`);
@@ -330,6 +323,7 @@ export function renderScanHistory(
       lines.push(`  ${strong(label.toUpperCase())}  ${clean(time)}`);
     const canonicalCoverage = result["coverage"] as
       | (CoverageSummary & {
+          deferredCount?: number;
           deferredReview?: { reason: string; paths: string[] }[];
         })
       | undefined;
@@ -419,9 +413,15 @@ export function renderScanHistory(
       }
       const deferred = canonicalCoverage?.deferredReview;
       lines.push(`  ${strong("DEFERRED REVIEW")}`);
-      if (!deferred?.length) {
+      const count = canonicalCoverage?.deferredCount;
+      if (!deferred && count !== undefined && count > 0) {
         wrap(
-          deferred
+          `${count} ${count === 1 ? "item" : "items"} deferred. Details unavailable.`,
+          4,
+        );
+      } else if (!deferred?.length) {
+        wrap(
+          deferred || count === 0
             ? "None recorded in saved review state"
             : "Saved review state unavailable or unverifiable",
           4,
