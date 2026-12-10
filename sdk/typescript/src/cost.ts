@@ -408,6 +408,7 @@ function createSessionUsage(observeUsage: boolean) {
     replaying: false,
     firstReplayCounter: false,
     usage: null as ScanTokenUsage | null,
+    nativeUsage: null as ScanTokenUsage | null,
     tokensUpdatedAt: null as string | null,
     accountRateLimits: observeUsage
       ? new Map<string, ScanAccountRateLimit>()
@@ -3411,6 +3412,8 @@ function readSessionEvent(
       total !== null && shouldReplaceUsage(responses, total)
         ? total
         : responses;
+    if (shouldReplaceUsage(session.nativeUsage, recorded))
+      session.nativeUsage = recorded;
     if (shouldReplaceUsage(session.usage, recorded)) {
       observeUsageEvent(session, event["timestamp"], recorded);
       session.usage = recorded;
@@ -3584,10 +3587,12 @@ function readSessionEvent(
     session.inheritedUsage === null || usage === null
       ? usage
       : subtractTokenUsage(usage, session.inheritedUsage);
-  // Legacy snapshots can lag compaction, so prefer native counters on ties.
+  // A later legacy snapshot can correct earlier writes only if the native
+  // record for those counters omitted them.
   const measured =
     ownUsage !== null &&
-    shouldReplaceUsage(session.usage, ownUsage, session.responseUsage !== null);
+    shouldReplaceUsage(session.usage, ownUsage) &&
+    shouldReplaceUsage(session.nativeUsage, ownUsage, true);
   observeUsageEvent(
     session,
     event["timestamp"],
