@@ -7,6 +7,7 @@ import { Tiktoken } from "js-tiktoken/lite";
 import cl100kBase from "js-tiktoken/ranks/cl100k_base";
 import type { Finding, FindingsDocument } from "../src/models.js";
 import {
+  DEFAULT_EMBEDDING,
   EMBEDDING_DIMENSIONS,
   EMBEDDING_MODEL,
   EMBEDDINGS_URL,
@@ -240,31 +241,19 @@ test("direct OpenAI v3 models support shorter vectors and chunk long findings", 
 test.each([307, 308])(
   "reports HTTP %i at the configured embedding endpoint",
   async (status) => {
-    const paths: string[] = [];
+    const local = { hostname: "127.0.0.1", port: 0 };
+    const redirected = mock(success);
+    using target = Bun.serve({ ...local, fetch: redirected });
     using server = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
-      fetch(request) {
-        const path = new URL(request.url).pathname;
-        paths.push(path);
-        if (path === "/embeddings")
-          return new Response(null, { status, headers: { Location: "/next" } });
-        return Response.json({
-          model: "local",
-          data: [{ index: 0, embedding: [1] }],
-        });
-      },
+      ...local,
+      fetch: () => Response.redirect(target.url, status),
     });
     const { embed } = provider({
-      endpoint: {
-        url: new URL("/embeddings", server.url).href,
-        model: "local",
-        dimensions: 1,
-      },
+      endpoint: { url: server.url.href, ...DEFAULT_EMBEDDING },
       request: fetch,
     });
     await expect(embed()).rejects.toThrow(`HTTP ${status}`);
-    expect(paths).toEqual(["/embeddings"]);
+    expect(redirected).not.toHaveBeenCalled();
   },
 );
 
