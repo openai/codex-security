@@ -907,16 +907,19 @@ export async function gitHistoryIdentity(
         git.executable,
         ["-c", "core.fsmonitor=false", "-C", repository, ...args],
         {
-          encoding: "utf8",
+          encoding: "buffer",
           signal,
           env: isolatedGitEnvironment(true, git.environment),
           maxBuffer: Infinity,
         },
       );
-      const value = stdout.replace(
-        process.platform === "win32" ? /\r?\n$/u : /\n$/u,
-        "",
-      );
+      // Lossy decoding can make distinct checkouts appear identical.
+      if (!isUtf8(stdout)) return null;
+      const newline =
+        process.platform === "win32" && args[0] !== "remote"
+          ? /\r?\n$/u
+          : /\n$/u;
+      const value = stdout.toString().replace(newline, "");
       return value || (allowEmpty ? "" : null);
     } catch {
       throwIfAborted(signal);

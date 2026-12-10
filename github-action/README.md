@@ -502,7 +502,10 @@ After an execution failure, the Action returns paths to usable reports and sets
 checkout, and requested artifact-upload or runtime-cleanup failures also fail
 the step. Empty diffs and dry runs use `scan-status: skipped`.
 
-SARIF is optional. If it cannot be produced, the Action warns and sets
+SARIF is optional. Before enabling upload, the Action checks for UTF-8 JSON
+with unique object keys, a SARIF 2.1.0 report with at least one run and a
+driver name for each run, and supported source references. If the CLI cannot
+produce the report or these checks fail, the Action warns and sets
 `report-status: partial` and `sarif-upload-ready: false`. Summaries, annotations,
 and JSON reports remain available, and the scan outcome is preserved. This report
 availability status does not describe scan coverage. A requested
@@ -571,13 +574,15 @@ GitHub-hosted Ubuntu 24.04 VMs supply Node and Python. Codex uses the system
 Bubblewrap from `PATH`; see [Ubuntu sandbox setup](#ubuntu-sandbox-setup) for VM
 setup and requirements for self-hosted runners and job containers.
 
-The Action finds npm and Python on the runner's `PATH`. Use `actions/setup-node`
-or `actions/setup-python` to select a different installation. Python helpers
-preserve the selected virtual environment and library settings, and the scan
-coordinator and Deep Scan workers retain the runner's process tracking marker.
-Pass the environment variables listed under [Inference providers](#inference-providers)
-to the scan step. Temporary runtime files are removed after the job; reports
-remain available to downstream steps.
+Install runner tools and virtual environments outside the checkout. The Action
+looks for npm and Python on the runner's `PATH`. It skips directories inside
+the checkout and directories that link npm or Python back into it. Use
+`actions/setup-node` or `actions/setup-python` to select an installation.
+Python helpers preserve the selected virtual environment and library settings.
+The scan coordinator and Deep Scan workers retain the runner's process tracking
+marker. Pass the environment variables listed under [Inference providers](#inference-providers)
+to the scan step. The Action removes temporary runtime files after the job.
+Reports remain available to downstream steps.
 
 The Action uses the CLI’s validated JSON result for findings and scan status.
 If the CLI exits without a usable result, the Action reports failure and leaves
