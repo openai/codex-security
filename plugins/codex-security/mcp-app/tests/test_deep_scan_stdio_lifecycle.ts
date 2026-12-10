@@ -718,8 +718,7 @@ lifecycle(
     assert.equal((await fixture.scan(scanId)).progress.status, "complete");
     assert.equal(first.rpc.response(id)?.result?.structuredContent, undefined);
     const report = await readFile(path.join(scanDir, "report.md"), "utf8");
-    const count = (await fixture.starts()).length;
-    assert.equal(count, 1);
+    assert.equal((await fixture.starts()).length, 1);
     await first.rpc.stop();
     const next = await fixture.connect();
     const replay = await next.success(startTool, request);
@@ -728,7 +727,7 @@ lifecycle(
     assert.equal(replay.scanDir, scanDir);
     assert.equal(replay.completion.scan.reportAvailable, true);
     assert.equal(await readFile(replay.reportPath, "utf8"), report);
-    assert.equal((await fixture.starts()).length, count);
+    assert.equal((await fixture.starts()).length, 1);
 
     await fixture.failNext("complete-scan");
     const failedId = next.send(startTool, request);

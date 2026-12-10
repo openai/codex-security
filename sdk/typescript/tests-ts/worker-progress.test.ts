@@ -3,6 +3,7 @@ import {
   formatScanProgressCount,
   scanPhaseLabel,
   scanPhaseSchema,
+  type ScanProgress,
   scanProgressUpdatesFromEvent,
   workerStatusFromEvent,
 } from "../src/worker-progress.js";
@@ -17,37 +18,24 @@ test("each scan and worker phase has a visible progress label", () => {
   }
 });
 
-test("the initial inventory is formatted before review counts arrive", () => {
-  const progress = {
-    phase: "discovery" as const,
+test("file counts stay visible until there are review items", () => {
+  const progress: ScanProgress = {
+    phase: "discovery",
     filesCompleted: 0,
     filesTotal: 1_234,
   };
   expect(formatScanProgressCount(progress, "phase")).toBe(
     "1,234 files inventoried",
   );
-});
-
-test("an empty review queue keeps the file inventory visible", () => {
-  const inventory = {
-    phase: "discovery" as const,
-    filesCompleted: 0,
-    filesTotal: 1,
-    reviewItems: { completed: 0, total: 0 },
-  };
-  expect(formatScanProgressCount(inventory, "phase")).toBe(
-    "1 file inventoried",
-  );
-  expect(formatScanProgressCount(inventory, "status")).toBe(
-    "File inventory: 1",
-  );
-  expect(formatScanProgressCount(inventory, "component")).toBe("—/1 files");
-  expect(
-    formatScanProgressCount({ ...inventory, filesTotal: 0 }, "component"),
-  ).toBe("0 files");
-  expect(
-    formatScanProgressCount({ ...inventory, filesCompleted: 1 }, "status"),
-  ).toBe("Files: 1/1");
+  progress.reviewItems = { completed: 0, total: 0 };
+  progress.filesTotal = 0;
+  expect(formatScanProgressCount(progress, "component")).toBe("0 files");
+  progress.filesTotal = 1;
+  expect(formatScanProgressCount(progress, "phase")).toBe("1 file inventoried");
+  expect(formatScanProgressCount(progress, "status")).toBe("File inventory: 1");
+  expect(formatScanProgressCount(progress, "component")).toBe("—/1 files");
+  progress.filesCompleted = 1;
+  expect(formatScanProgressCount(progress, "status")).toBe("Files: 1/1");
 });
 
 test("pending reviews take precedence over completed files", () => {
