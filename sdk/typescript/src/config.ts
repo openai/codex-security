@@ -159,6 +159,24 @@ export function scanModelProvider(config: Readonly<JsonObject>): unknown {
   return selectedSetting(config, "model_provider");
 }
 
+/** @internal Mantle and Runtime both authenticate with AWS and select Daybreak by model ID. */
+export function isBedrockProvider(
+  provider: unknown,
+): provider is "amazon-bedrock" | "amazon-bedrock-runtime" {
+  return provider === "amazon-bedrock" || provider === "amazon-bedrock-runtime";
+}
+
+/** @internal */
+export function validateScanCyberAccessProgram(
+  provider: unknown,
+  program: CyberAccessProgram | undefined,
+) {
+  if (program !== undefined && isBedrockProvider(provider))
+    throw new ConfigurationError(
+      "Amazon Bedrock selects Cyber access through the provisioned model ID. Remove --cyber-access-program and choose the appropriate Bedrock model.",
+    );
+}
+
 function bedrockPricingRegion(
   provider: JsonValue | undefined,
   environment: Readonly<Record<string, string | undefined>>,
@@ -195,7 +213,7 @@ export function scanPricingContext(
     : config;
   const providers = resolved["model_providers"];
   const provider = isObject(providers) ? providers[selected] : undefined;
-  if (selected === "amazon-bedrock" || selected === "amazon-bedrock-runtime") {
+  if (isBedrockProvider(selected)) {
     return {
       provider: "amazon-bedrock",
       region: bedrockPricingRegion(provider, environment),
@@ -244,19 +262,26 @@ export function scanProviderAuth(
       : undefined;
   const provider = isObject(entry) ? entry : undefined;
   let providerEnvKey: string | undefined;
+  let providerManaged = false;
   if (
     typeof modelProvider === "string" &&
-    !["openai", "ollama", "lmstudio", "amazon-bedrock"].includes(modelProvider)
+    !isBedrockProvider(modelProvider) &&
+    !["openai", "ollama", "lmstudio"].includes(modelProvider)
   ) {
     const key = provider?.["env_key"];
     if (typeof key === "string") providerEnvKey = key;
     else if (isExternalModelProvider(modelProvider))
       providerEnvKey = EXTERNAL_CODEX_PROVIDERS[modelProvider].env_key;
+    else
+      providerManaged =
+        provider?.["requires_openai_auth"] === false &&
+        provider["auth"] == null;
   }
   // Native Codex validates the auth table, including invalid selections.
   return {
     modelProvider,
     providerEnvKey,
+    providerManaged,
     commandAuth: provider?.["auth"] != null,
   };
 }
@@ -297,13 +322,15 @@ export function modelProviderConfigOverride(config: JsonObject): string[] {
     : [`model_providers=${inlineToml(config["model_providers"])}`];
 }
 
-/** @internal Resolve settings; literal-key tables use native file layers. */
+/** @internal Literal-key tables belong in native files, never SDK flags. */
+export function splitCodexConfig(config: JsonObject = {}) {
+  const resolved = resolveCodexProfile(config);
+  const { projects, permissions, model_providers, ...structured } = resolved;
+  return { resolved, structured };
+}
+
 export function structuredCodexConfig(config: JsonObject = {}): JsonObject {
-  const structured = resolveCodexProfile(config);
-  delete structured["projects"];
-  delete structured["permissions"];
-  delete structured["model_providers"];
-  return structured;
+  return splitCodexConfig(config).structured;
 }
 
 /** @internal Quote a TOML string without changing its contents. */
@@ -351,9 +378,122 @@ export function selectedScanProfile(
   return isObject(configuredProfile) ? configuredProfile : undefined;
 }
 
+// Match native Codex's whitespace handling for the flags we read before
+// launch. Literal keys inside provider definitions and other tables stay intact.
+function normalizeScanFlags(
+  table: JsonObject,
+  names: readonly string[],
+  target = table,
+): void {
+  for (const [key, value] of Object.entries(table)) {
+    const name = key.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+    if (!names.includes(name)) continue;
+    if (key !== name || table !== target) delete table[key];
+    target[name] = value;
+  }
+}
+
+// TOML emits literal scalar flags before nested tables. Fold these per layer
+// so inline profiles win and workers can forward a single features table.
+function normalizeCyberSettings(layer: JsonObject): void {
+  normalizeScanFlags(layer, [
+    "chatgpt_base_url",
+    "openai_base_url",
+    "daybreak",
+    ...DAYBREAK_FEATURES.map((name) => `features.${name}`),
+  ]);
+  // The SDK emits a nested setting as `features.name`. Only leading
+  // whitespace on the table name reaches the outside of that flag.
+  const featureFlags: JsonObject = {};
+  for (const [key, value] of Object.entries(layer)) {
+    if (!/^\p{White_Space}*features$/u.test(key) || !isObject(value)) continue;
+    normalizeScanFlags(value, DAYBREAK_FEATURES, featureFlags);
+    if (key !== "features" && !Object.keys(value).length) delete layer[key];
+  }
+  if (Object.keys(featureFlags).length)
+    deepMerge(layer, { features: featureFlags });
+  for (const name of DAYBREAK_FEATURES) {
+    const key = `features.${name}`;
+    const value = layer[key];
+    if (typeof value !== "boolean") continue;
+    const features = isObject(layer["features"]) ? layer["features"] : {};
+    features[name] ??= value;
+    layer["features"] = features;
+    delete layer[key];
+  }
+  // Literal SDK overrides and nested provider tables must share the same
+  // private profile. Merge provider tables last so they win over sibling fields.
+  const providerFields: JsonObject = {};
+  const nested = [layer["model_providers"]];
+  const providerTables: JsonObject[] = [];
+  for (const [key, value] of Object.entries(layer)) {
+    const [table, id, ...fields] = key
+      .replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "")
+      .split(".");
+    if (table !== "model_providers" || key === table) continue;
+    if (id === undefined) {
+      if (!isObject(value)) nested.length = 0;
+      nested.push(value);
+      layer["model_providers"] = value;
+    } else if (fields.length) {
+      const field = { [id]: { [fields.join(".")]: value } };
+      validateOverrideKeys(field);
+      deepMerge(providerFields, field);
+    } else if (isObject(value)) {
+      providerTables.push({ [id]: value });
+    } else continue;
+    delete layer[key];
+  }
+  // Expand each source first so a dotted override can replace a nested value.
+  const providers: JsonObject = {};
+  for (const source of [providerFields, ...nested, ...providerTables]) {
+    if (!isObject(source)) continue;
+    validateOverrideKeys(source);
+    for (const [id, provider] of Object.entries(source)) {
+      const settings = isObject(provider)
+        ? expandProviderSettings(provider)
+        : provider;
+      deepMerge(providers, { [id]: settings });
+    }
+  }
+  if (Object.keys(providers).length) layer["model_providers"] = providers;
+}
+
+// Dotted paths can start inside a table too. Expand each level before merging
+// its explicit tables, without splitting literal header and query names.
+function expandProviderSettings(settings: JsonObject): JsonObject {
+  const dotted: JsonObject = {};
+  const direct: JsonObject = {};
+  for (const [key, value] of Object.entries(settings)) {
+    const dot = key.indexOf(".");
+    if (dot < 0) {
+      direct[key] = value;
+      continue;
+    }
+    const field = { [key.slice(0, dot)]: { [key.slice(dot + 1)]: value } };
+    validateOverrideKeys(field);
+    deepMerge(dotted, field);
+  }
+  for (const source of [dotted, direct]) {
+    for (const [name, value] of Object.entries(source)) {
+      if (
+        isObject(value) &&
+        name !== "http_headers" &&
+        name !== "env_http_headers" &&
+        name !== "query_params"
+      )
+        source[name] = expandProviderSettings(value);
+    }
+  }
+  return deepMerge(dotted, direct);
+}
+
 export function resolveCodexProfile(config: JsonObject): JsonObject {
   const normalized = parse(serializeCodexConfig(config)) as JsonObject;
-  const resolved = deepMerge(normalized, selectedScanProfile(normalized) ?? {});
+  const selected = selectedScanProfile(normalized) ?? {};
+  normalizeCyberSettings(normalized);
+  normalizeCyberSettings(selected);
+  const resolved = deepMerge(normalized, selected);
   delete resolved["profile"];
   delete resolved["profiles"];
   return resolved;
@@ -473,6 +613,15 @@ export async function mergedCodexConfig(
   profileHome?: string,
   purpose: "scan" | "login" = "scan",
 ): Promise<JsonObject> {
+  return (await loadCodexConfig(config, profileHome, purpose)).config;
+}
+
+/** @internal Keep the requested settings and SDK defaults from a single profile read. */
+export async function loadCodexConfig(
+  config: CodexSecurityConfig,
+  profileHome?: string,
+  purpose: "scan" | "login" = "scan",
+) {
   if (config.codexOverrides !== undefined && !isObject(config.codexOverrides)) {
     throw new ConfigurationError("codexOverrides must be an object.");
   }
@@ -490,11 +639,14 @@ export async function mergedCodexConfig(
     );
   const effectiveOverrides = deepMerge(nativeProfile, overrides);
   validateNativeMultiAgentV2Overrides(effectiveOverrides);
-  if (scanModelProvider(effectiveOverrides) === "amazon-bedrock") {
+  if (isBedrockProvider(scanModelProvider(effectiveOverrides))) {
     // Bedrock models can reject reasoning.summary before the scan starts.
     defaults["model_reasoning_summary"] = "none";
   }
-  return deepMerge(defaults, effectiveOverrides);
+  return {
+    config: deepMerge(defaults, effectiveOverrides),
+    overrides: effectiveOverrides,
+  };
 }
 
 /** @internal Preserve existing native Windows backend selections. */
@@ -636,6 +788,7 @@ function prepareOverrides(overrides: JsonObject): void {
       );
     }
     normalizeLegacyWindowsSandboxOverride(table);
+    normalizeCyberSettings(table);
   }
 }
 

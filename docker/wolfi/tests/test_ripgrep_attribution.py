@@ -47,6 +47,7 @@ class RipgrepAttributionTest(unittest.TestCase):
         for version, source in (
             ("0.164.0-linux-x64", "e89fff89ac9af12e8d4ce9d5fd07beb408ca730f"),
             ("0.174.0-linux-x64", "669cb4c755db20b26c3af3d923c042ae224c7496"),
+            ("0.175.0-linux-x64", "669cb4c755db20b26c3af3d923c042ae224c7496"),
         ):
             with self.subTest(version=version):
                 licenses = self.stage_attributions(version)

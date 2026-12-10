@@ -4,6 +4,7 @@ import argparse
 import os
 import sqlite3
 import sys
+from collections import Counter
 from collections.abc import Iterator
 from functools import cache
 from itertools import islice
@@ -331,18 +332,22 @@ def list_repositories(
     """Return tracked targets with scan summaries, finding counts, and current checkout availability."""
     by_target: dict[str, dict[str, Any]] = {}
     latest_rows: dict[str, sqlite3.Row] = {}
+    sort = getattr(args, "sort", None)
+    activity = {}
+    connection.create_collation("repository_start", scan_history.scan_start_order())
     for row in connection.execute(
         f"""
         SELECT targets.id AS repository_id, targets.display_name, targets.current_path,
+               {_completion_column(connection)} AS completion_sequence,
                {scan_history.SCAN_SUMMARY_COLUMNS}
         FROM security_targets AS targets
         LEFT JOIN scans ON scans.target_id = targets.id
             AND scans.id IN (SELECT scan_id FROM scan_progress)
         LEFT JOIN scan_progress AS progress ON progress.scan_id = scans.id
         LEFT JOIN scan_lifecycles AS lifecycle ON lifecycle.scan_id = scans.id
-        ORDER BY julianday(upper(scans.started_at)) DESC, scans.id DESC, targets.id
+        ORDER BY scans.started_at COLLATE repository_start NULLS LAST, scans.id DESC, targets.id
         """
-    ).fetchall():
+    ):
         target_id = row["repository_id"]
         if target_id not in by_target:
             by_target[target_id] = {
@@ -356,8 +361,14 @@ def list_repositories(
         if row["id"] is None:
             continue
         repository = by_target[target_id]
-        scan = scan_history.scan_summary(row)
         repository["scanCount"] += 1
+        if sort in ("updated_asc", "updated_desc"):
+            # A scan that started earlier can still have the newest progress.
+            activity[target_id] = max(
+                activity.get(target_id, (False, None)),
+                scan_history.activity_timestamp_key(row["updated_at"])[:2],
+                scan_history.activity_timestamp_key(row["progress_updated_at"])[:2],
+            )
         previous = latest_rows.get(target_id)
         if previous is None or (
             previous["status"] == row["status"] == "complete"
@@ -365,7 +376,10 @@ def list_repositories(
             > scan_history._scan_completion_order(previous)
         ):
             latest_rows[target_id] = row
-            repository["latestScan"] = scan
+            repository["latestScan"] = scan_history.scan_summary(row)
+        else:
+            # Surface invalid stored data even when a newer scan supplies the summary.
+            scan_history.scan_summary_metadata(row)
 
     identities = RepositoryIdentityCache(connection)
     legacy_generations = _legacy_generations(connection, identities)
@@ -404,17 +418,35 @@ def list_repositories(
             )
             and (args.status != "open_findings" or open_findings_count(repository["targetId"]) > 0)
         ]
+        if sort:
+            # Detect identical checkout labels across page boundaries and searches.
+            names = Counter(os.path.basename(row["targetPath"]) for row in by_target.values())
+            for row in repositories:
+                row["duplicateName"] = names[os.path.basename(row["targetPath"])] > 1
+            # Ignore timestamp spelling so equal instants keep the target ID tie-breaker.
+            repositories.sort(key=lambda row: row["targetId"])
+            repositories.sort(
+                key=lambda row: (
+                    os.path.basename(row["targetPath"]).casefold()
+                    if sort.startswith("name_")
+                    else activity.get(row["targetId"], (False, None))
+                ),
+                reverse=sort.endswith("_desc"),
+            )
         if args.limit is not None or args.offset:
             limit = args.limit or FINDINGS_PAGE_MAX
             end = args.offset + limit
             pagination = {
                 "limit": limit,
+                "total": len(repositories),
                 "nextOffset": end if end < len(repositories) else None,
                 "offset": args.offset,
             }
             repositories = repositories[args.offset : end]
     for repository in repositories:
         repository["openFindingsCount"] = open_findings_count(repository["targetId"])
+        if getattr(args, "sort", None):
+            repository["countsAvailable"] = identities.scope(repository["targetId"]).available
         path = os.path.expanduser(repository["targetPath"])
         try:
             repository["checkoutAvailable"] = Path(path).is_absolute() and os.path.isdir(
@@ -423,6 +455,16 @@ def list_repositories(
         except (OSError, RecursionError):
             repository["checkoutAvailable"] = False
     return {"repositories": repositories, **pagination}
+
+
+def _completion_column(connection: sqlite3.Connection) -> str:
+    # Older histories use completion timestamps. Inspect the schema without fetching any rows.
+    columns = connection.execute("SELECT * FROM scans LIMIT 0").description
+    return (
+        "scans.completion_sequence"
+        if any(col[0] == "completion_sequence" for col in columns)
+        else "NULL"
+    )
 
 
 if __name__ == "__main__":
