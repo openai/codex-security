@@ -10852,6 +10852,15 @@ async function runFindingPatches(
           );
         } else if (parsed.data.status === "verified" && !changed) {
           patch = failed("No patch was applied; 0 files changed.");
+        } else if (parsed.data.status === "no_change" && changed) {
+          patch = failed("The patch reported no change, but files changed.");
+        } else if (
+          parsed.data.status === "verified" &&
+          parsed.data.files.length === 0
+        ) {
+          patch = failed(
+            "The verified patch did not identify any changed files.",
+          );
         } else {
           patch = parsed.data;
         }
