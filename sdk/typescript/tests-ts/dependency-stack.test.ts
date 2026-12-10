@@ -30,23 +30,21 @@ import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
 const cve = "CVE-2099-0001";
 const condition = "Caller controls the decoder input.";
-test("pinned callers resolve the main Bazel runfiles tree without matching unrelated paths", () => {
+
+test("pinned callers resolve only the main Bazel runfiles tree at the selected revision", () => {
   const sourceRevision = "a".repeat(40);
-  const caller = (location: string) =>
+  const frame = { name: "request", line: 2, sourceRevision };
+  const caller = (location: string, revision = sourceRevision) =>
     firstPinnedCaller(
-      {
-        frames: [
-          { name: "decode" },
-          { name: "request", location, line: 2, sourceRevision },
-        ],
-      },
+      { frames: [{ name: "decode" }, { ...frame, location }] },
       0,
-      sourceRevision,
+      revision,
     );
-  expect(caller("/build/app.runfiles/_main/src/app.js")).toEqual({
-    path: "src/app.js",
-    line: 2,
-  });
+  const main = "/build/app.runfiles/_main/src/app.js";
+  const expected = { path: "src/app.js", line: 2 };
+  expect(caller(main)).toEqual(expected);
+  expect(caller("C:" + main.replaceAll("/", "\\"))).toEqual(expected);
+  expect(caller(main, "b".repeat(40))).toBeUndefined();
   expect(caller("/build/app.runfiles/other/src/app.js")).toBeUndefined();
   expect(caller("/build/src/app.js")).toBeUndefined();
 });
