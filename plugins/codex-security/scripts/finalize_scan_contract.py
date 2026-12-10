@@ -2493,8 +2493,7 @@ def _sarif_locations(finding: dict[str, Any]) -> list[dict[str, Any]]:
     for section in _root_cause_sections(finding):
         evidence_rows.extend(report_projection.embedded_code_evidence(section))
     for evidence in evidence_rows:
-        nested = evidence.get("location")
-        loc = nested if isinstance(nested, dict) and "path" not in evidence else evidence
+        loc = report_projection.code_evidence_coordinates(evidence)
         start, end = loc.get("startLine"), loc.get("endLine")
         if type(start) is not int or start < 1:
             continue
