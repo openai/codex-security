@@ -10,9 +10,8 @@ import { REPORTABLE_SEVERITIES, SCAN_SEVERITIES } from "./scan-settings.js";
 import { asRecord, isRecord } from "./record.js";
 
 export function record(value: unknown, label: string): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value))
-    throw new Error(`${label} must be an object.`);
-  return value as Record<string, unknown>;
+  if (!isRecord(value)) throw new Error(`${label} must be an object.`);
+  return value;
 }
 
 export function array(value: unknown, label: string): unknown[] {
@@ -309,11 +308,28 @@ export async function readScannerText(path: string): Promise<string> {
 export function parseJsonOrJsonl(contents: string): unknown {
   try {
     return JSON.parse(contents);
-  } catch {
-    return contents
-      .split(/\r?\n/u)
-      .filter((line) => line.trim())
-      .map((line) => JSON.parse(line));
+  } catch (documentError) {
+    const records: unknown[] = [];
+    // Stop at a CSV header without splitting the entire Wiz export.
+    let start = 0;
+    for (let lineNumber = 1; start < contents.length; lineNumber++) {
+      const newline = contents.indexOf("\n", start);
+      const end = newline === -1 ? contents.length : newline;
+      const line = contents.slice(
+        start,
+        contents[end - 1] === "\r" ? end - 1 : end,
+      );
+      start = end + 1;
+      if (!line.trim()) continue;
+      try {
+        records.push(JSON.parse(line));
+      } catch (cause) {
+        if (records.length === 0) throw documentError;
+        const message = `JSONL line ${lineNumber}: ${errorMessage(cause)}`;
+        throw new CodexSecurityError(message, { cause });
+      }
+    }
+    return records;
   }
 }
 
@@ -509,18 +525,15 @@ export function readSarifResults(
     qualify(driver, run);
     validateSarifRun(run, producer);
 
-    const snyk = producer === "Snyk";
-    const path = `${producer} SARIF runs[${index}].results`;
-    // A driver-only Snyk run lacks both arrays. Report the missing findings first.
-    if (snyk && !("rules" in driver)) array(run["results"], path);
     const rulesById = indexSarifRules(driver, producer);
     const project = readProject?.(run) ?? null;
     // Keep each scanner's original metadata traversal order for lazy SDK inputs.
+    const snyk = producer === "Snyk";
     let documentContext = snyk ? undefined : documentMetadata(document);
     const { results: _results, tool: _tool, ...runContext } = run;
     const { rules: _rules, ...driverContext } = driver;
     const { driver: _driver, ...toolContext } = tool;
-    // endorctl serializes zero findings as a single run with just its driver identity.
+    // endorctl emits only its driver identity when it has no findings.
     if (producer === "Endor" && runs.length === 1 && !("results" in run)) {
       const { name: _name, semanticVersion, ...metadata } = driver;
       const extra = [runContext, toolContext, metadata];
@@ -539,6 +552,7 @@ export function readSarifResults(
       document: documentContext,
       selectRun: sarifRunContextSelector(runContext),
     };
+    const path = `${producer} SARIF runs[${index}].results`;
     return array(run["results"], path).map((result) => ({ result, context }));
   });
 }

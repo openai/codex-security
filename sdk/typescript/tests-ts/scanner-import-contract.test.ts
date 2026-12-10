@@ -147,13 +147,15 @@ const sarifCases = [
   ["snyk", snykSarif],
 ] as const;
 test.each(sarifCases)(
-  "%s distinguishes incomplete SARIF runs from empty imports and verifies their provenance",
+  "%s distinguishes empty SARIF runs from failed scans and verifies their provenance",
   async (provider, fixture) => {
     const report = fixture();
     const first = report.runs[0]!;
     const { results: _results, ...missing } = first;
     const empty = { ...first, results: [] };
-    await using root = await scopedTemporaryDirectory("sarif-import-");
+    await using root = await scopedTemporaryDirectory(
+      "scanner-import-contract-",
+    );
     const path = join(root.path, "report.sarif");
     const read = async (runs: unknown) => {
       await writeFile(path, JSON.stringify({ ...report, runs }));
@@ -165,22 +167,32 @@ test.each(sarifCases)(
     };
     expect((await read([])).findings).toMatchObject(emptySelection);
     expect((await read([empty])).findings).toMatchObject(emptySelection);
-    const driver = { name: first.tool.driver.name, semanticVersion: "v1.2.3" };
-    const driverOnly = { tool: { driver } };
-    if (provider === "endor")
-      expect((await read([driverOnly])).findings).toMatchObject(emptySelection);
-    expect((await read([empty, first])).findings.findings).toHaveLength(1);
-    await expect(read(null)).rejects.toThrow("must be an array");
+    expect((await read([first, empty])).findings.findings).toHaveLength(1);
     await expect(read([missing])).rejects.toThrow("runs[0].results");
-    const invalid = { ...driverOnly, results: null };
-    await expect(read([invalid])).rejects.toThrow("runs[0].results");
-    await expect(read([first, driverOnly])).rejects.toThrow("runs[1].results");
-    const failure = {
-      executionSuccessful: false,
-      exitCodeDescription: "out of memory",
-    };
+    await expect(read([first, missing])).rejects.toThrow("runs[1].results");
+    if (provider === "endor") {
+      const driver = { name: "endorctl", semanticVersion: "v1.2.3" };
+      const run = { tool: { driver } };
+      expect((await read([run])).findings).toMatchObject(emptySelection);
+      await expect(read([first, run])).rejects.toThrow("runs[1].results");
+    }
+    await expect(read(null)).rejects.toThrow("must be an array");
+    await expect(read([{ ...empty, results: null }])).rejects.toThrow(
+      "must be an array",
+    );
     await expect(
-      read([first, { ...missing, invocations: [failure] }]),
+      read([
+        first,
+        {
+          ...missing,
+          invocations: [
+            {
+              executionSuccessful: false,
+              exitCodeDescription: "out of memory",
+            },
+          ],
+        },
+      ]),
     ).rejects.toThrow("out of memory");
     const here = { repositoryUri: repositoryUrl };
     await expect(

@@ -5,7 +5,10 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import re
+import stat
+import sys
 from itertools import pairwise
 from pathlib import Path
 
@@ -28,19 +31,21 @@ def validate(model, assessment_bytes: bytes):
         KeyError: A required field is missing when accessed by name.
     """
 
-    def indexed(key, default=None):
+    def indexed(items, key):
         """Index a model collection by its unique, nonempty string IDs."""
-        items = model.get(key, default)
-        require(isinstance(items, list), f"{key} must be a list")
+        require(
+            isinstance(items, list) and all(isinstance(item, dict) for item in items),
+            f"{key} must be a list of objects",
+        )
         ids = [item.get("id") for item in items]
         require(all(isinstance(i, str) and i for i in ids), f"{key}: nonempty string IDs required")
         require(len(ids) == len(set(ids)), f"{key}: duplicate IDs")
         return dict(zip(ids, items))
 
     nodes, edges, scenarios, evidence = (
-        indexed(k) for k in ("nodes", "edges", "scenarios", "evidence")
+        indexed(model.get(k), k) for k in ("nodes", "edges", "scenarios", "evidence")
     )
-    regions = indexed("regions", [])
+    regions = indexed(model.get("regions", []), "regions")
     require(nodes, "At least one node is required")
     if "metadata" in model:
         metadata = model["metadata"]
@@ -114,13 +119,8 @@ def validate(model, assessment_bytes: bytes):
         refs(n)
 
     def source_roles(items, label, participant=False, routes=()):
-        require(isinstance(items, list), f"{label}: source roles must be an array")
-        ids = [item.get("id") for item in items]
-        require(
-            all(isinstance(i, str) and i for i in ids) and len(ids) == len(set(ids)),
-            f"{label}: source role IDs must be unique nonempty strings",
-        )
-        for item in items:
+        roles = indexed(items, f"{label}: source roles")
+        for item in roles.values():
             node = item.get("node")
             require(
                 "node" in item and (node in nodes or (node is None and not participant)),
@@ -163,7 +163,7 @@ def validate(model, assessment_bytes: bytes):
                         f"{label}: source routeIds must resolve to scenario routes",
                     )
 
-        return dict(zip(ids, items))
+        return roles
 
     source_roles(model.get("participants", []), "participants", participant=True)
 
@@ -302,11 +302,8 @@ def validate(model, assessment_bytes: bytes):
         step_edges = {step["edge"] for step in s["steps"]}
         scenario_edges = step_edges.union(s.get("affectedEdges", []), *route_edges.values())
         continuous = bool(routes) or all(a["to"] == b["from"] for a, b in pairwise(s["steps"]))
-        controls = s.get("controls", [])
-        require(
-            len({c["id"] for c in controls}) == len(controls), f"{s['id']}: duplicate control ID"
-        )
-        for c in controls:
+        controls = indexed(s.get("controls", []), f"{s['id']}: controls")
+        for c in controls.values():
             require(c["kind"] in ("existing", "proposed"), f"{c['id']}: invalid control kind")
             refs(c)
             require(
@@ -326,6 +323,11 @@ def validate(model, assessment_bytes: bytes):
                             s.get("sourceMode") == "alternatives",
                             f"{c['id']}: source-scoped controls require alternative sources; combined semantics are not inferred",
                         )
+            applicable_ids = applicable_routes(c, route_edges, sources)
+            require(
+                not route_edges or applicable_ids,
+                f"{c['id']}: sourceIds and routeIds must share a route",
+            )
             effect = c.get("effect")
             if effect is None:
                 continue  # Legacy descriptive overlays never acquire blocking semantics.
@@ -360,7 +362,6 @@ def validate(model, assessment_bytes: bytes):
                     stopping and isinstance(effect["arrival"], bool),
                     f"{c['id']}: arrival must be a boolean on a traffic-stopping block",
                 )
-            applicable_ids = applicable_routes(c, route_edges, sources)
             if "edge" in effect:
                 require(effect["edge"] in edges, f"{c['id']}: unresolved effect edge")
                 if sources and unordered_alternatives:
@@ -505,6 +506,39 @@ def connector_warnings(model):
                 yield f"{edge['id']}: enters node {node['id']}. Route outside its box."
 
 
+def check_file(path: Path, *, output=False) -> os.stat_result | None:
+    """Check parents before using them, including when creating a new output tree."""
+    for parent in reversed(path.parents):
+        try:
+            info = parent.lstat()
+        except FileNotFoundError:
+            if not output:
+                raise
+            parent.mkdir()
+            continue
+        # macOS exposes its temporary directories through these system aliases.
+        if (
+            sys.platform == "darwin"
+            and parent in (Path("/tmp"), Path("/var"))
+            and parent.resolve() == Path("/private", parent.name)
+        ):
+            continue
+        junction = os.name == "nt" and info.st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+        require(
+            stat.S_ISDIR(info.st_mode) and not junction, f"Expected unlinked directory: {parent}"
+        )
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        if output:
+            return None
+        raise
+    require(stat.S_ISREG(info.st_mode), f"Expected regular file without symbolic links: {path}")
+    if output:
+        require(info.st_nlink == 1, f"Output must not have hard links: {path}")
+    return info
+
+
 def main():
     """Validate the assessment and model, write a self-contained HTML file, and print layout warnings."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -513,15 +547,17 @@ def main():
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
     try:
+        inputs = (check_file(args.model), check_file(args.assessment))
         model = json.loads(args.model.read_text(encoding="utf-8-sig"))
         assessment_bytes = args.assessment.read_bytes()
         assessment = assessment_bytes.decode("utf-8")
-        if args.output.exists():
+        validate(model, assessment_bytes)
+        output = check_file(args.output, output=True)
+        if output is not None:
             require(
-                not any(args.output.samefile(path) for path in (args.model, args.assessment)),
+                not any(os.path.samestat(output, source) for source in inputs),
                 "output must not overwrite the model or assessment input",
             )
-        validate(model, assessment_bytes)
         assets = Path(__file__).resolve().parents[1] / "assets"
         template = (assets / "explorer.html").read_text(encoding="utf-8")
         replacements = {
@@ -543,7 +579,6 @@ def main():
             lambda match: replacements[match.group()],
             template,
         )
-        args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(result, encoding="utf-8")
         print(
             f"Built {args.output} ({len(model['nodes'])} nodes, {len(model['scenarios'])} scenarios)"

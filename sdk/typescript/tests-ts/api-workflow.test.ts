@@ -37,6 +37,8 @@ test.each(["model interruption", "lost receipt"] as const)(
   "recovers a workflow across clients after %s",
   async (scenario) => {
     const lostReceipt = scenario === "lost receipt";
+    const program = lostReceipt ? undefined : "daybreak_blue";
+    const resolveProgram = mock(async () => program);
     const root = await temporaryDirectory();
     const repository = join(root, "repository");
     const home = join(root, "codex-home");
@@ -51,6 +53,9 @@ test.each(["model interruption", "lost receipt"] as const)(
       TMP: process.env["TMP"],
       CODEX_SECURITY_STATE_DIR: join(root, "state"),
     };
+    const config = lostReceipt
+      ? { pythonPath: await runtime.resolvePluginPython({ environment }) }
+      : {};
     const workflowId = "durable-scan";
     const scanPrompt = "Review synthetic authentication boundaries.";
     const document = join(root, "guidance.md");
@@ -84,9 +89,10 @@ test.each(["model interruption", "lost receipt"] as const)(
     ) {
       const promptFile = join(root, phase + ".md");
       await writeFile(promptFile, scanPrompt);
-      await using client = TestClient.withDependencies({
+      await using client = new TestClient(config, {
         environment,
         prepareRuntime: async () => prepared,
+        resolveScanCyberAccessProgram: resolveProgram,
         prepareOutputDir: async () =>
           phase === "interrupt" ? temporaryDirectory() : scanDir,
         createOperationTelemetry: (config) => new OperationTelemetry(config),
@@ -146,9 +152,12 @@ test.each(["model interruption", "lost receipt"] as const)(
     }
     using python = spyOn(runtime, "resolvePluginPython");
     const result = await run("reload");
-    expect(python).toHaveBeenCalledWith(
-      expect.objectContaining({ protectedRoot: repository }),
-    );
+    expect(resolveProgram).toHaveBeenCalledTimes(1);
+    expect(result.requestedCyberAccessProgram).toBe(program);
+    expect(result.threatModelPath).toBeNull();
+    const lookup = expect.objectContaining({ protectedRoot: repository });
+    if (config.pythonPath) expect(python).toHaveBeenCalledWith(lookup);
+    else expect(python).not.toHaveBeenCalledWith(lookup);
     const scanId = registrations.at(-1)!;
     expect(result.manifest.scan.id).toBe(scanId);
     if (original) expect(result.toJSON()).toEqual(original);
@@ -269,6 +278,17 @@ const openRangeCost = {
   estimatedUsdRange: { ...historicalRange, max: null },
   pricing: historicalPricing,
 };
+const measuredUsage = {
+  source: "codex_runtime",
+  coverage: "complete",
+  threadCount: 1,
+  inputTokens: 10,
+  cachedInputTokens: 2,
+  cacheWriteInputTokens: 0,
+  outputTokens: 3,
+  reasoningOutputTokens: 0,
+  totalTokens: 13,
+};
 const fallbackModel = "gpt-5.6-sol";
 const turnUsage = {
   input_tokens: 10,
@@ -299,6 +319,32 @@ test.each([
       cacheWriteInputTokensReported: "false",
     },
     historicalCost,
+  ],
+  [
+    "partial worker usage",
+    {
+      usage: { ...measuredUsage, coverage: "partial", missingThreadCount: 1 },
+      cost: fullCost,
+    },
+    null,
+  ],
+  [
+    "earlier cost estimate",
+    {
+      usage: {
+        ...measuredUsage,
+        inputTokens: 23,
+        warnings: ["cost_estimate_covers_earlier_usage"],
+        totalTokens: 26,
+      },
+      cost: fullCost,
+    },
+    null,
+  ],
+  [
+    "complete measured usage",
+    { usage: measuredUsage, cost: fullCost },
+    fullCost,
   ],
   ["different scan directory", fullCost, null],
   [
@@ -337,7 +383,8 @@ test.each([
         turnResult: {
           status: "completed",
           model:
-            scenario === "unreadable cost"
+            scenario === "unreadable cost" ||
+            (typeof saved === "object" && "usage" in saved)
               ? fallbackModel
               : historicalCost.model,
           usage: turnUsage,

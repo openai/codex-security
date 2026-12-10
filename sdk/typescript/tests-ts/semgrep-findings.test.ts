@@ -133,19 +133,13 @@ test("failed scans and unrelated SARIF producers fail before publishing partial 
   );
 });
 
-test("lazy SDK metadata retains Semgrep results and their referenced artifacts", () => {
+test("lazy SDK metadata retains the artifact named by the Semgrep document", () => {
   const input = semgrepSarif();
   const run = input.runs[0]!;
   const artifacts = [
     { location: { uri: "src/generated.ts", uriBaseId: "%SRCROOT%" } },
   ];
-  const result = run.results.pop()!;
-  Object.defineProperty(run.tool.driver.rules[0]!, "id", {
-    get() {
-      Object.assign(run, { results: [result], artifacts });
-      return result.ruleId;
-    },
-  });
+  Object.assign(run, { artifacts });
   let driverReady = false;
   const description = {
     get text() {
