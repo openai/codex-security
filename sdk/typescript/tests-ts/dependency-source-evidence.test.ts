@@ -3,7 +3,10 @@ import { hash } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { JsonObject } from "../src/config.js";
-import { DependencyAttemptStore } from "../src/exploitability/attempt-store.js";
+import {
+  DependencyAttemptStore,
+  dependencyRecordHash,
+} from "../src/exploitability/attempt-store.js";
 import { createDependencySourceTools } from "../src/exploitability/analyzers/repository/source-evidence.js";
 import { git } from "./git-fixture.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
@@ -61,7 +64,7 @@ test("captures a pinned public source or advisory once and binds only actual lin
   expect(calls).toEqual([
     `https://raw.githubusercontent.com/example/decoder/${request.commit}/src/file%20with%20spaces.c`,
   ]);
-  const sourceId = first["sourceId"];
+  const sourceId = String(first["sourceId"]);
   expect(await reopened.read({ sourceId, search: "second" })).toMatchObject({
     matchingLines: [2],
   });
@@ -101,23 +104,20 @@ test("captures a pinned public source or advisory once and binds only actual lin
         ? new Response("incomplete", { status: 206 })
         : new Response(source),
   });
-  await expect(partial.fetch({ ...request, path: "partial" })).rejects.toThrow(
-    "HTTP 206",
-  );
-  expect(await partial.fetch({ ...request, path: "partial" })).toMatchObject({
-    sha256: hash("sha256", source),
-  });
-  const saved = options.store.get<JsonObject>(
-    "source-artifact",
-    String(sourceId),
-  );
-  options.store.set("source-artifact", String(sourceId), {
-    ...saved,
+  const retry = { ...request, path: "partial" };
+  await expect(partial.fetch(retry)).rejects.toThrow("HTTP 206");
+  expect(await partial.fetch(retry)).toMatchObject({ sha256: first["sha256"] });
+  const { store } = options;
+  store.set("source-request", dependencyRecordHash(retry), sourceId);
+  await expect(partial.fetch(retry)).rejects.toThrow("does not match");
+  store.set("source-artifact", sourceId, {
+    ...store.get<JsonObject>("source-artifact", sourceId),
     source: "changed",
   });
-  await expect(reopened.read({ sourceId, search: "changed" })).rejects.toThrow(
-    "Saved source evidence changed",
-  );
+  await expect(
+    reopened.read({ sourceId, startLine: 1, endLine: 1 }),
+  ).rejects.toThrow("Saved source evidence changed");
+  expect(captures).toHaveLength(1);
   const advisory = await reopened.fetch({
     kind: "github_advisory",
     owner: "example",
