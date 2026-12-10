@@ -2273,8 +2273,8 @@ export class CodexSecurity {
       scanCodexHome(this.#dependencies.environment),
     );
     const model = scanModelConfiguration(configuration);
-    const { modelProvider, commandAuth, providerEnvKey } =
-      scanProviderAuth(configuration);
+    const providerAuth = scanProviderAuth(configuration);
+    const { modelProvider } = providerAuth;
     validateScanCyberAccessProgram(modelProvider, options.cyberAccessProgram);
     validateScanCostLimit(
       options.maxCostUsd,
@@ -2306,10 +2306,8 @@ export class CodexSecurity {
       authentication: scanAuthentication(
         this.#dependencies.environment,
         options.auth,
-        modelProvider,
-        commandAuth,
+        providerAuth,
         true,
-        providerEnvKey,
       ),
       ...model,
       ...(typeof modelProvider === "string" ? { modelProvider } : {}),
@@ -3007,7 +3005,12 @@ export class CodexSecurity {
         await writeDeepScanConfig(
           runtime.deepScanConfigPath!,
           deepScanConfiguration,
-          workspacePolicyConfig(workerSnapshot, session.apiKey, "inference"),
+          workspacePolicyConfig(
+            workerSnapshot,
+            session.apiKey,
+            "inference",
+            !hosted && session.authentication.method === "host",
+          ),
         );
       }
       checkOpen();
@@ -5509,7 +5512,7 @@ export class CodexSecurity {
       apiKey,
       sessionConfig,
     } = session;
-    const commandAuth = hasCommandAuth(sessionConfig);
+    const { method } = session.authentication;
     const environment = bindRuntimeEnvironment(
       {
         ...environmentWithGit(
@@ -5517,7 +5520,7 @@ export class CodexSecurity {
             python,
             withoutCodexHome(
               selectedScanEnvironment(
-                commandAuth
+                method === "command" || method === "host"
                   ? withoutOpenAiApiKeys(runtime.environment)
                   : runtime.environment,
                 auth,
@@ -5544,6 +5547,7 @@ export class CodexSecurity {
       structuredCodexConfig(config ?? sessionConfig),
       apiKey,
       "inference",
+      method === "host",
     );
     // Windows configures sandbox ACL access for named roots, including private sources.
     const sourceReadRoot =
@@ -5757,10 +5761,7 @@ export class CodexSecurity {
       let authentication = scanAuthentication(
         this.#dependencies.environment,
         options.auth,
-        modelProvider,
-        commandAuth,
-        false,
-        providerEnvKey,
+        providerAuth,
       );
       const apiKey =
         authentication.method === "api_key"
@@ -5771,7 +5772,7 @@ export class CodexSecurity {
             )
           : null;
       const scanEnvironment = selectedScanEnvironment(
-        commandAuth
+        authentication.method === "command" || authentication.method === "host"
           ? withoutOpenAiApiKeys(this.#dependencies.environment)
           : this.#dependencies.environment,
         options.auth,
@@ -5805,9 +5806,9 @@ export class CodexSecurity {
                     path,
                     "runtime",
                   ),
-                options.auth,
+                scanEnvironment,
                 requestedConfig,
-                providerAuth,
+                authentication,
               );
         this.#requireOpen();
       } else if (this.#dependencies.prepareRuntime === undefined) {
@@ -5839,7 +5840,13 @@ export class CodexSecurity {
         runtime.providerProfile = await createProviderProfile(
           runtimeHome,
           effectiveConfig,
-          { environment: runtime.environment },
+          {
+            environment: runtime.environment,
+            headerEnvironment:
+              authentication.method === "host"
+                ? this.#dependencies.environment
+                : undefined,
+          },
         );
       } else {
         delete runtime.providerProfile;
@@ -5885,16 +5892,10 @@ export class CodexSecurity {
         );
         nativeChatGptLogin = isChatGPTLogin(status);
         runtime.credentialsAvailable = status.authenticated;
+        if (!status.authenticated)
+          throw new AuthenticationRequiredError(NO_CREDENTIALS_MESSAGE);
       }
-      if (
-        !runtime.credentialsAvailable &&
-        apiKey === null &&
-        !commandAuth &&
-        authentication.method !== "aws_credentials"
-      ) {
-        throw new AuthenticationRequiredError(NO_CREDENTIALS_MESSAGE);
-      }
-      if (!commandAuth)
+      if (authentication.method === "stored_credentials")
         authentication = await runtimeScanAuthentication(
           this.#dependencies.environment,
           runtime.codexHome,
@@ -6469,19 +6470,10 @@ export class CodexSecurity {
     signal: AbortSignal,
     temporaryRoot: string | undefined,
     validateLocation: (path: string) => void,
-    auth: ScanAuthMode | undefined,
+    processEnvironment: ProcessEnvironment,
     requestedConfig: JsonObject,
-    providerAuth: ReturnType<typeof scanProviderAuth>,
+    authentication: ScanAuthentication,
   ): Promise<PreparedRuntime> {
-    const { modelProvider, commandAuth, providerEnvKey } = providerAuth;
-    const processEnvironment = selectedScanEnvironment(
-      commandAuth
-        ? withoutOpenAiApiKeys(this.#dependencies.environment)
-        : this.#dependencies.environment,
-      auth,
-      modelProvider,
-      providerEnvKey,
-    );
     let bootstrapWorkspace: string | undefined;
     let deepScanConfigDirectory: string | undefined;
     try {
@@ -6525,15 +6517,13 @@ export class CodexSecurity {
           ? undefined
           : join(deepScanConfigDirectory, "deep-scan-config.toml");
       const credentialsAvailable =
-        commandAuth ||
-        providerEnvKey !== undefined ||
-        isBedrockProvider(modelProvider)
-          ? false
-          : await initialCredentialsAvailable(
+        authentication.method === "stored_credentials"
+          ? await initialCredentialsAvailable(
               processEnvironment,
               ambientHome,
               codexHome,
-            );
+            )
+          : null;
       return {
         codexHome,
         bootstrapWorkspace,
@@ -7447,13 +7437,17 @@ async function collectResult(
   });
 }
 
+/** @internal */
 export function scanAuthentication(
   environment: ProcessEnvironment,
   auth: ScanAuthMode = DEFAULT_SCAN_AUTH,
-  modelProvider?: unknown,
-  commandAuth = false,
+  {
+    modelProvider,
+    commandAuth,
+    providerManaged,
+    providerEnvKey,
+  }: Partial<ReturnType<typeof scanProviderAuth>> = {},
   preflight = false,
-  providerEnvKey?: string,
 ): ScanAuthentication {
   if (!SCAN_AUTH_MODES.includes(auth)) {
     throw new TypeError(
@@ -7461,6 +7455,8 @@ export function scanAuthentication(
     );
   }
   if (commandAuth) return { method: "command", verified: false };
+  if (providerManaged && auth === "auto")
+    return { method: "host", verified: false };
   if (isBedrockProvider(modelProvider)) {
     const sources = [
       "AWS_BEARER_TOKEN_BEDROCK",
@@ -7536,14 +7532,10 @@ export async function runtimeScanAuthentication(
   modelProvider?: unknown,
   providerEnvKey?: string,
 ): Promise<ScanAuthentication> {
-  const authentication = scanAuthentication(
-    environment,
-    auth,
+  const authentication = scanAuthentication(environment, auth, {
     modelProvider,
-    false,
-    false,
     providerEnvKey,
-  );
+  });
   if (authentication.method !== "stored_credentials") return authentication;
 
   try {
@@ -7585,21 +7577,15 @@ export function scanHelperEnvironment(
   auth: ScanAuthMode | undefined,
   config: JsonObject,
 ) {
-  const { modelProvider, commandAuth, providerEnvKey } =
-    scanProviderAuth(config);
-  scanAuthentication(
-    environment,
-    auth,
-    modelProvider,
-    commandAuth,
-    false,
-    providerEnvKey,
-  );
+  const provider = scanProviderAuth(config);
+  const authentication = scanAuthentication(environment, auth, provider);
   return selectedScanEnvironment(
-    environment,
+    authentication.method === "host"
+      ? withoutOpenAiApiKeys(environment)
+      : environment,
     auth,
-    modelProvider,
-    providerEnvKey,
+    provider.modelProvider,
+    provider.providerEnvKey,
     config,
   );
 }

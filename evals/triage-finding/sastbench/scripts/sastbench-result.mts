@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { Ajv } from "ajv";
 import {
   extractTriageResult,
   fixHandoffError,
@@ -6,7 +8,18 @@ import {
 
 export { extractTriageResult };
 
-const VALID_VERDICTS = new Set(["confirmed", "not_actionable", "needs_review"]);
+const ajv = new Ajv();
+const validate = ajv.compile(
+  JSON.parse(
+    readFileSync(
+      new URL(
+        "../../../../plugins/codex-security/schemas/triage-result.schema.json",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  ),
+);
 
 export function parseCaseOutcome(output: unknown, expectedInputId: string) {
   const result = extractTriageResult(output);
@@ -24,9 +37,9 @@ export function parseCaseOutcome(output: unknown, expectedInputId: string) {
       `SastBench source_type mismatch: expected scanner_ticket, got ${finding.source_type}`,
     );
   }
-  if (!VALID_VERDICTS.has(finding.verdict)) {
+  if (!validate(result)) {
     throw new Error(
-      `SastBench output has unsupported verdict: ${finding.verdict}`,
+      `Invalid triage result: ${ajv.errorsText(validate.errors)}`,
     );
   }
   const error = fixHandoffError(finding) ?? rankError(finding);
