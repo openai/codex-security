@@ -1,16 +1,8 @@
-interface Plan {
-  runtimeVersion: string;
-  model: string;
-  reasoningEffort: string;
-}
+import type { ScheduledArm } from "./effort-plan.mts";
+import type { RunRecord } from "./experiment.mts";
 
-interface Attempt {
-  sessions?: {
-    delegated: boolean;
-    cliVersion: string | null;
-    turns: { model: string | null; reasoningEffort: string | null }[];
-  }[];
-}
+type Plan = Pick<ScheduledArm, "runtimeVersion" | "model" | "reasoningEffort">;
+type Attempt = Pick<RunRecord, "sessions">;
 
 /** Compare every attempt for one scheduled arm, including retries and failures. */
 export function checkRuntime(plan: Plan, attempts: Attempt[]) {
@@ -53,22 +45,13 @@ export function checkRuntime(plan: Plan, attempts: Attempt[]) {
   });
 }
 
-interface Workload {
-  pairId: string;
-  arm: string;
-  repository: string;
-  revision: string;
-  scope: string;
-  cache: string;
-  concurrency: number;
-  arrivalsPerHour: number;
-}
+type Workload = Omit<ScheduledArm, keyof Plan>;
 
 type Observation = { [K in keyof Workload]?: Workload[K] | null };
 
 /** Check one arm against independent scheduler observations in attempt order. */
 export function checkTrialAttempts(
-  plan: Plan & Workload,
+  plan: ScheduledArm,
   attempts: (Attempt & { workload?: Observation })[],
 ) {
   const labels = [
@@ -90,7 +73,15 @@ export function checkTrialAttempts(
   if (!Number.isFinite(plan.arrivalsPerHour) || plan.arrivalsPerHour <= 0) {
     throw new Error("Invalid planned arrival rate.");
   }
-  const fields = [...labels, "concurrency", "arrivalsPerHour"] as const;
+  if (!Number.isFinite(plan.budgetMinutes) || plan.budgetMinutes <= 0) {
+    throw new Error("Invalid planned time allowance.");
+  }
+  const fields = [
+    ...labels,
+    "concurrency",
+    "arrivalsPerHour",
+    "budgetMinutes",
+  ] as const;
   return checkRuntime(plan, attempts).map((runtime, index) => {
     const { workload } = attempts[index];
     const missing: string[] = [];

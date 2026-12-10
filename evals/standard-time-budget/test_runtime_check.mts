@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { planEffortTrial } from "./effort-plan.mts";
 import { checkRuntime, checkTrialAttempts } from "./runtime-check.mts";
 
 const plan = { runtimeVersion: "1", model: "model-a", reasoningEffort: "high" };
@@ -53,15 +54,29 @@ test("missing sessions and workers without a main session leave gaps", () => {
 
 const workload = {
   pairId: "p1",
-  arm: "candidate",
+  arm: "candidate" as const,
   repository: "alpha",
   revision: "a1",
   scope: "src",
   cache: "cold",
   concurrency: 2,
   arrivalsPerHour: 0.5,
+  budgetMinutes: 1.25,
 };
-const scheduled = { ...plan, ...workload };
+const conditions = { ...workload, runtimeVersion: plan.runtimeVersion };
+const [scheduled] = planEffortTrial(
+  {
+    baseline: { model: plan.model, reasoningEffort: "low" },
+    candidateEffort: plan.reasoningEffort,
+    budgetMinutes: 1.25,
+    workloads: [
+      conditions,
+      { ...conditions, pairId: "p2", repository: "beta" },
+    ],
+    heldOutRepositories: ["beta"],
+  },
+  () => true,
+).pilot;
 
 test("matching settings and a successful retry do not hide workload drift", () => {
   const attempts = [
@@ -90,6 +105,25 @@ test("matching settings and a successful retry do not hide workload drift", () =
     { field: "arrivalsPerHour", expected: 0.5, observed: 2 },
   ]);
   assert.deepEqual(retry, { runtime: clean, workload: clean });
+
+  const [missing, changed, matched] = checkTrialAttempts(
+    scheduled,
+    [undefined, 30, 1.25].map((maxTimeMinutes) => ({
+      sessions: [main],
+      workload: { ...workload, budgetMinutes: maxTimeMinutes },
+    })),
+  );
+  assert.deepEqual(missing.workload.missing, ["budgetMinutes"]);
+  assert.deepEqual(changed.workload.differences, [
+    { field: "budgetMinutes", expected: 1.25, observed: 30 },
+  ]);
+  assert.deepEqual(matched, { runtime: clean, workload: clean });
+  for (const budgetMinutes of [0, -1, NaN, Infinity]) {
+    assert.throws(
+      () => checkTrialAttempts({ ...scheduled, budgetMinutes }, [{}]),
+      /allowance/,
+    );
+  }
 });
 
 test("missing scheduler observations and misassigned attempts stay visible", () => {
