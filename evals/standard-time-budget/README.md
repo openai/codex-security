@@ -173,7 +173,7 @@ Run this synthetic example from the repository root with Node 22.18 or later.
 node --experimental-strip-types --input-type=module <<'JS'
 import { planFollowUps } from "./evals/standard-time-budget/follow-up.mts";
 
-console.log(planFollowUps({
+const plan = planFollowUps({
   seed: "pair-1",
   dispatchOrder: "randomized",
   budget: 17,
@@ -186,7 +186,8 @@ console.log(planFollowUps({
     boundaryChanged: i === 0 || i === 2,
     similarToMiss: i === 0 || i === 3,
   })),
-}));
+});
+console.log(plan);
 JS
 ```
 
@@ -211,6 +212,29 @@ budget into fixed-price groups before sampling. Keep the plan private from
 graders. Record actual charges including retries and failed attempts, and
 compare distinct confirmed results visible by the same deadline. Equal caps
 alone cannot establish equal spend or higher recall.
+
+To check actual spend, call `compareFollowUpSpend(plan, attempts)` from
+[follow-up.mts](follow-up.mts) with the original plan and one row per
+attempt, including failures and retries. For example, an audit that costs
+five units in the targeted arm has the following row.
+
+```json
+{ "arm": "targeted", "id": "unit-7", "attemptId": "t1", "cost": 5 }
+```
+
+Match the exact planned unit ID when recording charges. Attempt IDs must
+be unique across both arms and free of surrounding whitespace. Record
+each incremental charge in the same integer units as the budget. Use `0`
+for a measured zero and `null` for a missing charge. A missing assignment
+or unknown price leaves `equalSpend` unknown while preserving each known
+subtotal. Check both arms for budget overruns even when totals match.
+A paid retry can hide a missing bill if you start from charges alone.
+When execution and billing records are separate, use
+`compareFollowUpCharges(plan, executions, charges)`. Include every attempt
+in `executions` with its `arm`, `id` and `attemptId`. Supply at most one
+`{ attemptId, cost }` per attempt in `charges`. The helper matches exact
+attempt IDs, rejects duplicate or unmatched bills and treats an absent bill
+as unknown. It cannot detect a retry absent from both logs.
 
 ## Results
 
