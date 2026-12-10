@@ -1,6 +1,7 @@
+import { assessment as riskReceipt } from "./support/patch-risk.js";
 import { errorMonitor } from "node:events";
 import { requestMetadata } from "./support/request-metadata.js";
-import { writeSource } from "./support/shell.js";
+import { gitText, writeSource } from "./support/shell.js";
 import { emptyPage } from "./support/linear-pagination.js";
 import {
   copyPublicationScan,
@@ -46,11 +47,10 @@ const CURRENT_REPOSITORY = resolve("/current/repository");
 const STATE_DIRECTORY = resolve("/tmp/codex-security-state");
 
 const summary = "### Recommendation: human review required\n\n/close";
-const receipt =
-  '\n\n```json\n{"schemaVersion":1,"recommendation":"merge","workflowLabel":"human_review_required"}\n```';
-function patchRiskAssessment(text = summary) {
+const receipt = "\n\n```json\n" + JSON.stringify(riskReceipt()) + "\n```";
+function patchRiskAssessment(text = summary, suffix = receipt) {
   return {
-    report: `<!-- codex-security:patch-risk-summary:start -->\n${text}\n<!-- codex-security:patch-risk-summary:end -->${receipt}`,
+    report: `<!-- codex-security:patch-risk-summary:start -->\n${text}\n<!-- codex-security:patch-risk-summary:end -->${suffix}`,
   };
 }
 
@@ -62,6 +62,8 @@ async function readRiskArtifact(prompt: string) {
   const bytes = await readFile(file.path);
   expect(hash("sha256", bytes)).toBe(file.sha256);
   return {
+    base: file.base,
+    head: file.head,
     patch: bytes.toString(),
     files: file.changedFiles,
     type: file.sourceType,
@@ -704,6 +706,35 @@ describe("scan and patch workflow", () => {
     expect(outcome.stderr).toContain("Patch risk assessment:");
   });
 
+  test.each([null, { schemaVersion: 999 }, { recommendation: "block" }])(
+    "rejects invalid patch-risk data (%p) before publication",
+    async (fields) => {
+      const fixtures = await publicationFixtures(initialPatchFiles);
+      const suffix = fields
+        ? "\n" + JSON.stringify({ ...riskReceipt(), ...fields })
+        : "";
+      const outcome = await runWorkflow(
+        [...savedPatch, "--assess-patch-risk", "--create-pr"],
+        { ...fixtures, onRepositoryCommand: runGitRepositoryCommand },
+        {
+          configure(deps) {
+            deps.assessPatchRisk = async () =>
+              patchRiskAssessment(summary, suffix);
+          },
+        },
+      );
+      expect(outcome.exitCode, outcome.stderr).toBe(2);
+      expect(outcome.stderr).toContain("Invalid patch risk assessment");
+      expect(outcome.stderr).not.toContain(summary);
+      expect(JSON.parse(outcome.stdout)).toMatchObject({
+        ok: false,
+        applied: true,
+        error: { code: "PATCH_FAILED" },
+      });
+      expect(fixtures.git("branch", "--show-current")).toBe("main");
+    },
+  );
+
   test("creates a draft pull request with the Linear patch-risk summary", async () => {
     const { currentDirectory: repository, git } = await publicationFixtures({
       "src/checkout-hook.sh": "unsafe\n",
@@ -1033,6 +1064,11 @@ describe("scan and patch workflow", () => {
           )
         ) {
           risk = await readRiskArtifact(output.appServer.prompt);
+          const env = { ...process.env, ...args[2] };
+          const source = (tree: string) =>
+            gitText(["show", tree + ":src/finding-1.ts"], { cwd, env }).trim();
+          expect(source(risk.base)).toBe("user edit");
+          expect(source(risk.head)).toBe("fixed");
           output.stdout.write(patchRiskAssessment().report);
           return 0;
         }
@@ -1043,7 +1079,11 @@ describe("scan and patch workflow", () => {
     expect(outcome.exitCode, outcome.stderr).toBe(0);
     expect(risk?.files).toEqual(["src/finding-1.ts"]);
     expect(risk?.patch).toContain("-user edit\n+fixed\n");
-    expect(JSON.parse(outcome.stdout).patchRisk.report).toContain(summary);
+    expect(risk?.patch).not.toContain("concurrent edit");
+    const report = JSON.parse(outcome.stdout).patchRisk.report;
+    expect(report).toContain(summary);
+    for (const output of [report, outcome.stderr])
+      expect(output).toMatch(/\b1 changed file\b.*outside/i);
   });
 
   describe("saved-finding Git publication", () => {
@@ -1841,6 +1881,71 @@ describe("scan and patch workflow", () => {
     },
   );
 
+  test.each(["patch", "verify-fix"])(
+    "%s asks for a retry when recovery moves a requested finding across pages",
+    async (command) => {
+      let recovered = false;
+      const outcome = await runWorkflow(
+        [command, "occ_2", "--scan", "scan-1", "--json"],
+        {
+          onWorkbench: (args): JsonObject => {
+            if (args[0] === "get-scan")
+              return {
+                scan: {
+                  scanId: "scan-1",
+                  targetPath: CURRENT_REPOSITORY,
+                  progress: { status: "failed" },
+                  findingsTruncated: true,
+                  sealManifestDigest: recovered ? "after" : "before",
+                },
+              };
+            expect(args[0]).toBe("list-findings");
+            if (!args.includes("--offset"))
+              return {
+                findingsPage: {
+                  findings: [{ occurrenceId: "occ_1" }],
+                  nextOffset: 1,
+                },
+              };
+            // Recovery removed the first row. The requested row is now at offset zero.
+            recovered = true;
+            return { findingsPage: { findings: [], nextOffset: null } };
+          },
+        },
+      );
+      expect(outcome.exitCode).toBe(2);
+      expect(outcome.stderr).toContain("Saved scan results changed");
+    },
+  );
+
+  test("patches a paged failed scan when its report stays unchanged", async () => {
+    const result = resultWithFindings(["high"]);
+    const repository = await temporaryDirectory();
+    const outcome = await runWorkflow(savedPatch, {
+      result,
+      onWorkbench: (args): JsonObject => {
+        if (args[0] === "list-findings")
+          return {
+            findingsPage: {
+              findings: result.findings.findings as unknown as JsonObject[],
+              nextOffset: null,
+            },
+          };
+        return {
+          scan: {
+            scanId: "scan-1",
+            targetPath: repository,
+            progress: { status: "failed" },
+            findingsTruncated: true,
+            sealManifestDigest: "unchanged",
+          },
+        };
+      },
+    });
+    expect(outcome.exitCode, outcome.stderr).toBe(0);
+    expect(JSON.parse(outcome.stdout).patches).toHaveLength(1);
+  });
+
   test("patching an occurrence ID finds its owning scan and uses that checkout", async () => {
     const root = await temporaryDirectory();
     const repository = join(root, "repository");
@@ -1878,8 +1983,8 @@ describe("scan and patch workflow", () => {
     });
   });
 
-  test("patches high findings from every page of the latest completed scan in this checkout", async () => {
-    const result = resultWithFindings(["high", "medium", "critical"]);
+  test("patches each high finding once when a reviewer reopens an earlier row", async () => {
+    const result = resultWithFindings(["critical", "high", "high", "medium"]);
     const findings = result.findings.findings as unknown as JsonObject[];
     const directory = await temporaryDirectory();
     const validation = "Build the app and run the regression tests.\n";
@@ -1937,6 +2042,8 @@ describe("scan and patch workflow", () => {
                 directory,
                 "--status",
                 "complete",
+                "--limit",
+                "1",
               ]);
               return { scans: [{ scanId: "scan-complete" }] };
             case "get-scan":
@@ -1949,20 +2056,28 @@ describe("scan and patch workflow", () => {
                   findingsTruncated: true,
                 },
               };
-            case "list-findings":
+            case "list-findings": {
               expect(args[args.indexOf("--scan-id") + 1]).toBe("scan-complete");
-              expect(args[args.indexOf("--status") + 1]).toBe("open");
-              if (!args.includes("--offset"))
-                return {
-                  findingsPage: {
-                    findings: findings.slice(0, 2),
-                    nextOffset: 2,
-                  },
-                };
-              expect(args[args.indexOf("--offset") + 1]).toBe("2");
+              const offset = args.includes("--offset")
+                ? Number(args[args.indexOf("--offset") + 1])
+                : 0;
+              // A reviewer reopens the second finding between page reads.
+              const rows = findings.map((finding, index) => ({
+                ...finding,
+                triage: {
+                  status: index === 1 && offset === 0 ? "closed" : "open",
+                },
+              }));
+              const visible = args.includes("--status")
+                ? rows.filter((row) => row.triage.status === "open")
+                : rows;
               return {
-                findingsPage: { findings: findings.slice(2), nextOffset: null },
+                findingsPage: {
+                  findings: visible.slice(offset, offset + 2),
+                  nextOffset: offset + 2 < visible.length ? offset + 2 : null,
+                },
               };
+            }
             default:
               throw new Error(args.join(" "));
           }

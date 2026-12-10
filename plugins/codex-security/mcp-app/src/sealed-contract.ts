@@ -7,6 +7,8 @@ import { setImmediate } from "node:timers/promises";
 import Ajv2020, { type ErrorObject } from "ajv/dist/2020.js";
 import { regexes } from "zod";
 import { normalizePersistedFindingDetails } from "./finding-normalization.js";
+import { earlierUrlLiterals } from "./threat-model-format.js";
+import { renderThreatModel } from "./threat-model-render.js";
 import { isRecord } from "./record.js";
 import {
   adaptTrackingSchema,
@@ -41,18 +43,67 @@ const DOCUMENTS = {
   "coverage.json": "coverage.schema.json",
 } as const;
 
-type ContractProfile = "sdk" | "tracking";
+type AdmissionProfile = "sdk" | "tracking";
+type ContractProfile = AdmissionProfile | "threat-model";
 
 type ScanRoot = {
   path: string;
+  digestBuffer?: Buffer;
   reader: ReturnType<typeof openScanReadRoot>;
-  profile: ContractProfile;
+  profile: AdmissionProfile;
 };
 export interface LoadedSealedContract {
   mode: NonNullable<ScanManifest["scan"]["mode"]>;
   manifest: ScanManifest;
   findings: FindingsDocument;
   review: NonNullable<ScanManifest["scan"]["review"]>;
+}
+
+async function readThreatModelPath(
+  root: ScanRoot,
+  scan: ScanManifest["scan"],
+  signal?: AbortSignal,
+): Promise<string | null> {
+  const name = "threatmodel.md";
+  const matches = (text: string) =>
+    root.reader.matches(name, Buffer.from(text), signal);
+  const { target, threatModel } = scan;
+  const base = target.kind === "git_diff" && target.baseRevision;
+  // Earlier diff documents omitted the base and preferred revision over headRevision.
+  for (const baseRevision of base ? [base, undefined] : [undefined]) {
+    const input = {
+      threatModel,
+      provenance: {
+        source: "scan",
+        scanId: scan.id,
+        target: target.displayName,
+        baseRevision,
+        revision: baseRevision
+          ? target.headRevision || target.revision
+          : target.revision || target.headRevision,
+        snapshotDigest: target.snapshotDigest,
+        scanScope: scan.scope,
+        status: scan.status,
+      },
+    };
+    const current = renderThreatModel(input);
+    if (await matches(current)) return join(root.path, name);
+    // Compare complete documents. Older structured bodies left block markers
+    // unescaped, independently of the URL spelling in the generated footer.
+    const patterns = current.includes("_")
+      ? [undefined, ...earlierUrlLiterals]
+      : [undefined];
+    for (const pattern of patterns) {
+      const rendered = pattern ? renderThreatModel(input, pattern) : current;
+      if (pattern && rendered === current) continue;
+      if (pattern && (await matches(rendered))) return join(root.path, name);
+      if (!rendered.includes("\\")) continue;
+      const earlier = renderThreatModel(input, pattern, true);
+      if (earlier !== rendered && (await matches(earlier)))
+        return join(root.path, name);
+    }
+  }
+  return null;
 }
 
 export async function loadSealedContract(
@@ -67,12 +118,16 @@ export async function loadSealedContract(
   } = {},
 ): Promise<{
   contract: LoadedSealedContract;
+  threatModelPath: string | null;
   scanDirectory: string;
   fileDigests: ReadonlyMap<string, string>;
   findingsBytes: Buffer | undefined;
 }> {
   const operation = options.profile ?? "sdk";
-  // Tracking and projections share the historical Python validation rules.
+  // Saved models share tracking's file checks, but follow the current
+  // projection rules for Markdown content and integral line numbers.
+  const validationProfile =
+    operation === "findings-export" ? "tracking" : operation;
   const profile = operation === "sdk" ? "sdk" : "tracking";
   const validators = await loadContractValidators(
     options.pluginRoot ??
@@ -84,29 +139,35 @@ export async function loadSealedContract(
         ),
       ),
     options.signal,
-    profile,
+    validationProfile,
   );
-  const scanRoot = await requireScanRoot(
+  return withVerifiedScanRoot(
     scanDirectory,
     options.signal,
+    readContract,
     profile,
   );
-  try {
+
+  async function readContract(scanRoot: ScanRoot) {
     const fileDigests = new Map<string, string>();
     const payloads: Record<string, unknown> = {};
     const manifestFile = "scan-manifest.json";
-    const exporting = operation === "findings-export";
-    const readDocument = async (name: keyof typeof DOCUMENTS) => {
-      const bytes = await readHeldFile(scanRoot, name, name, options.signal);
-      fileDigests.set(name, hash("sha256", bytes));
-      payloads[name] = parseJson(
-        profile === "tracking" ? name : join(scanRoot.path, name),
-        bytes,
-        profile,
+    let findingsBytes: Buffer | undefined;
+    async function readScanJson(filename: keyof typeof DOCUMENTS) {
+      const bytes = await readHeldFile(
+        scanRoot,
+        filename,
+        filename,
+        options.signal,
       );
-      return exporting ? bytes : undefined;
-    };
-    await readDocument(manifestFile);
+      if (operation === "findings-export" && filename === "findings.json")
+        findingsBytes = bytes;
+      fileDigests.set(filename, hash("sha256", bytes));
+      const path =
+        profile === "tracking" ? filename : join(scanRoot.path, filename);
+      return parseJson(path, bytes, validationProfile);
+    }
+    const rawManifest = await readScanJson(manifestFile);
     if (
       options.expectedManifestDigest !== undefined &&
       options.expectedManifestDigest !==
@@ -116,26 +177,30 @@ export async function loadSealedContract(
         "The sealed scan manifest changed after completion.",
       );
     }
-    const manifest = payloads[manifestFile] as ScanManifest;
-    const { scan } = manifest;
+    payloads[manifestFile] = rawManifest;
+    const scan = rawManifest["scan"];
     if (
-      exporting &&
+      operation === "findings-export" &&
       isRecord(scan) &&
-      (!Array.isArray(scan.artifacts) || scan.artifacts.length === 0)
+      (!Array.isArray(scan["artifacts"]) || scan["artifacts"].length === 0)
     )
       throw new ContractValidationError(
         "manifest.scan: JSON export requires a sealed scan",
       );
     const hasCoverage = isRecord(scan) && scan["coverageRef"] !== undefined;
-    const findingsBytes = await readDocument("findings.json");
-    if (hasCoverage) await readDocument("coverage.json");
+    for (const filename of ["findings.json", "coverage.json"] as const) {
+      if (filename === "coverage.json" && !hasCoverage) continue;
+      payloads[filename] = await readScanJson(filename);
+    }
     throwIfAborted(options.signal);
 
     for (const { filename, schemaName, validate } of validators) {
       if (filename === "coverage.json" && !hasCoverage) {
         if (profile === "sdk") continue;
         // Inline coverage shares nested data with the returned manifest.
-        payloads[filename] = structuredClone(trackingReviewState(scan));
+        payloads[filename] = structuredClone(
+          trackingReviewState((payloads[manifestFile] as ScanManifest).scan),
+        );
       }
       const payload = payloads[filename];
       if (profile === "tracking" && filename === "findings.json") {
@@ -168,11 +233,16 @@ export async function loadSealedContract(
       }
       throwIfAborted(options.signal);
     }
+    const manifest = payloads["scan-manifest.json"] as ScanManifest;
     const findings = payloads["findings.json"] as FindingsDocument;
     const coverage = payloads["coverage.json"] as CoverageDocument | undefined;
     const mode = coverage?.mode ?? manifest.scan.mode!;
     const review = coverage
       ? {
+          // Tracking also validates synthetic coverage for inline reports.
+          ...(hasCoverage && Array.isArray(coverage.deferred)
+            ? { deferredCount: coverage.deferred.length }
+            : {}),
           excludedPaths: (coverage.explicitExclusions ?? []).map(
             (entry) => entry.pattern,
           ),
@@ -223,15 +293,16 @@ export async function loadSealedContract(
     );
     if (operation === "tracking")
       await checkScanFile(scanRoot, "report.md", "report.md", options.signal);
-    await verifyScanRoot(scanRoot, options.signal);
     return {
       contract: { mode, manifest, findings, review },
+      threatModelPath:
+        operation === "threat-model"
+          ? await readThreatModelPath(scanRoot, manifest.scan, options.signal)
+          : null,
       scanDirectory: scanRoot.path,
       fileDigests,
       findingsBytes,
     };
-  } finally {
-    scanRoot.reader.close();
   }
 }
 
@@ -264,7 +335,7 @@ function trackingReviewState(scan: ScanManifest["scan"]) {
 /** Normalize freshly parsed legacy details. Seals always cover the original bytes. */
 function normalizePersistedFindings(
   payload: unknown,
-  profile: ContractProfile,
+  profile: AdmissionProfile,
 ): void {
   if (!isRecord(payload) || !Array.isArray(payload["findings"])) return;
   for (const finding of payload["findings"]) {
@@ -290,7 +361,7 @@ function validateCanonicalContract(
   manifest: ScanManifest,
   findings: FindingsDocument,
   coverage: CoverageDocument | undefined,
-  profile: ContractProfile,
+  profile: AdmissionProfile,
 ): void {
   const requireText = (value: string | undefined, context: string) => {
     if (profile === "sdk" && value === undefined) return;
@@ -538,7 +609,7 @@ function validateCanonicalContract(
 function portableContractPath(
   value: string,
   context: string,
-  profile: ContractProfile,
+  profile: AdmissionProfile,
 ): string {
   return profile === "tracking"
     ? trackingPortableRelativePath(value, context)
@@ -580,7 +651,7 @@ async function validateSeal(
     artifactCollisionKeys.add(collisionKey);
     const digest =
       fileDigests.get(normalized) ??
-      (await sha256ScanFile(root, normalized, context, signal));
+      (await sha256ScanFile(root, normalized, context, signal)).sha256;
     if (digest !== artifact.sha256) {
       throw new ContractValidationError(
         `${context}: sealed artifact changed or is missing.`,
@@ -645,20 +716,32 @@ async function validateSeal(
   }
 }
 
+async function withVerifiedScanRoot<T>(
+  directory: string,
+  signal: AbortSignal | undefined,
+  read: (root: ScanRoot) => Promise<T>,
+  profile?: ScanRoot["profile"],
+): Promise<T> {
+  const root = await requireScanRoot(directory, signal, profile);
+  try {
+    const result = await read(root);
+    await verifyScanRoot(root, signal);
+    return result;
+  } finally {
+    root.reader.close();
+  }
+}
+
 export async function requireSealedScanFile(
   scanDirectory: string,
   relativePath: string,
   context: string,
   signal?: AbortSignal,
 ): Promise<string> {
-  const root = await requireScanRoot(scanDirectory, signal);
-  try {
+  return withVerifiedScanRoot(scanDirectory, signal, async (root) => {
     await checkScanFile(root, relativePath, context, signal);
-    await verifyScanRoot(root, signal);
     return join(root.path, portableRelativePath(relativePath, context));
-  } finally {
-    root.reader.close();
-  }
+  });
 }
 
 export async function readSealedScanFile(
@@ -667,20 +750,15 @@ export async function readSealedScanFile(
   context: string,
   signal?: AbortSignal,
 ): Promise<Buffer> {
-  const root = await requireScanRoot(scanDirectory, signal);
-  try {
-    const bytes = await readHeldFile(root, relativePath, context, signal);
-    await verifyScanRoot(root, signal);
-    return bytes;
-  } finally {
-    root.reader.close();
-  }
+  return withVerifiedScanRoot(scanDirectory, signal, (root) =>
+    readHeldFile(root, relativePath, context, signal),
+  );
 }
 
 async function requireScanRoot(
   scanDirectory: string,
   signal?: AbortSignal,
-  profile: ContractProfile = "sdk",
+  profile: AdmissionProfile = "sdk",
 ): Promise<ScanRoot> {
   throwIfAborted(signal);
   const absolute = resolve(scanDirectory);
@@ -829,25 +907,30 @@ async function readHeldFile(
   relativePath: string,
   context: string,
   signal?: AbortSignal,
-  digest?: ReturnType<typeof createHash>,
+  // Consume each chunk before its buffer is reused, in place of collecting it.
+  consume?: (chunk: Buffer) => void,
 ): Promise<Buffer> {
-  const file = openHeldFile(root, relativePath, context, signal);
+  const chunkSize = 64 * 1024;
+  const scratch = consume
+    ? (root.digestBuffer ??= Buffer.allocUnsafe(chunkSize))
+    : undefined;
   const chunks: Buffer[] = [];
+  const onChunk = consume ?? ((chunk: Buffer) => chunks.push(chunk));
+  const file = openHeldFile(root, relativePath, context, signal);
   try {
     while (true) {
       throwIfAborted(signal);
-      const chunk = file.read(64 * 1024);
+      const chunk = file.read(scratch ?? Buffer.allocUnsafe(chunkSize));
       if (chunk.length === 0) break;
-      if (digest) digest.update(chunk);
-      else chunks.push(chunk);
+      onChunk(chunk);
       await setImmediate();
     }
     throwIfAborted(signal);
     root.reader.verify();
-    return Buffer.concat(chunks);
   } finally {
     file.close();
   }
+  return Buffer.concat(chunks);
 }
 
 async function sha256ScanFile(
@@ -855,10 +938,36 @@ async function sha256ScanFile(
   relativePath: string,
   context: string,
   signal?: AbortSignal,
-): Promise<string> {
+) {
   const digest = createHash("sha256");
-  await readHeldFile(root, relativePath, context, signal, digest);
-  return digest.digest("hex");
+  let bytes = 0;
+  await readHeldFile(root, relativePath, context, signal, (chunk) => {
+    digest.update(chunk);
+    bytes += chunk.byteLength;
+  });
+  return { path: relativePath, sha256: digest.digest("hex"), bytes };
+}
+
+export async function digestSealedScanFiles(
+  scanDirectory: string,
+  relativePaths: readonly string[],
+  expected: ReadonlyMap<string, string>,
+) {
+  return withVerifiedScanRoot(scanDirectory, undefined, async (root) => {
+    const digests = [];
+    for (const path of relativePaths) {
+      const digest = await sha256ScanFile(root, path, path);
+      const seal = expected.get(path);
+      if (seal !== undefined && seal !== digest.sha256) {
+        throw new ContractValidationError(
+          `The sealed file ${path} changed before the hosted receipt was created.`,
+        );
+      }
+      digests.push(digest);
+      if (digest.bytes === 0) await setImmediate();
+    }
+    return digests;
+  });
 }
 
 async function readJson(
@@ -922,7 +1031,7 @@ function parseJson(
   } catch (error) {
     const message = `${path}: invalid JSON: ${String(error)}`;
     throw new ContractValidationError(
-      profile === "tracking" && error instanceof SyntaxError
+      profile !== "sdk" && error instanceof SyntaxError
         ? escapeControls(message)
         : message,
       { cause: error },
@@ -932,8 +1041,7 @@ function parseJson(
     throw new ContractValidationError(`${path}: expected a JSON object.`);
   }
   const trackingFindings =
-    profile === "tracking" &&
-    payload["documentType"] === "codex-security.findings";
+    profile !== "sdk" && payload["documentType"] === "codex-security.findings";
   validateParsedJson(payload, path, !trackingFindings);
   const findings = payload["findings"];
   if (!trackingFindings || !decimalFields.size || !Array.isArray(findings))
@@ -1016,7 +1124,7 @@ async function loadContractValidators(
   ajv.addFormat("date-time", {
     type: "string",
     validate:
-      profile === "tracking"
+      profile !== "sdk"
         ? (value: string) => isTrackingDateTime(value, validRfc3339DateTime)
         : validRfc3339DateTime,
   });
@@ -1029,7 +1137,7 @@ async function loadContractValidators(
       throwIfAborted(signal);
       const message = error instanceof Error ? error.message : String(error);
       throw new ContractSchemaError(
-        profile === "tracking" &&
+        profile !== "sdk" &&
           error instanceof ContractValidationError &&
           (error.cause instanceof SyntaxError ||
             (error.cause instanceof Error &&
@@ -1039,7 +1147,7 @@ async function loadContractValidators(
         { cause: error },
       );
     });
-    if (profile === "tracking") adaptTrackingSchema(filename, schema);
+    if (profile !== "sdk") adaptTrackingSchema(filename, schema, profile);
     try {
       const validate = ajv.compile(schema);
       if ("$async" in validate && validate.$async === true) {

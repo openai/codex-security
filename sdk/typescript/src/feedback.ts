@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { configuredCodexHome, readCodexHomeConfig } from "./auth.js";
+import { definedEnvironment } from "./codex-sdk-environment.js";
 import { CodexSecurityError } from "./errors.js";
 import {
   codexSecurityCredentialHome,
@@ -11,11 +12,7 @@ import {
   resolveCodexCommand,
   type StartCodex,
 } from "./runtime.js";
-import {
-  readSavedScanLogs,
-  savedScanLogBoundaries,
-  type ScanLogSource,
-} from "./scan-logs.js";
+import { readSavedScanLogs, type ScanLogSource } from "./scan-logs.js";
 import {
   BUNDLED_PLUGIN_VERSION,
   CODEX_EXECUTABLE_VERSION,
@@ -49,8 +46,16 @@ export async function sendFeedback(
 
   let directory: string | undefined;
   try {
+    let threadId = scan?.continuationThreadId;
     const extraLogFiles: string[] = [];
     if (includeLogs && scan !== undefined) {
+      // Codex would also collect the entire thread and its descendants.
+      if (
+        scan.progress?.status === "running" ||
+        scan.logCompletedAt != null ||
+        !scan.executionThreadIds?.includes(threadId ?? "")
+      )
+        threadId = undefined;
       try {
         const logs = await readSavedScanLogs(
           scan,
@@ -78,7 +83,7 @@ export async function sendFeedback(
       ["app-server", "--stdio"],
       {
         cwd: options.workingDirectory,
-        env: { ...environment, CODEX_HOME: codexHome },
+        env: definedEnvironment({ ...environment, CODEX_HOME: codexHome }),
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
         signal: options.signal,
@@ -141,16 +146,7 @@ export async function sendFeedback(
             params: {
               classification: "bug",
               reason: options.reason,
-              // Codex collects the whole thread and its descendants. Use the
-              // scoped attachment for shared owners and completed scan turns.
-              threadId:
-                !includeLogs ||
-                (scan?.executionThreadIds?.includes(
-                  scan.continuationThreadId ?? "",
-                ) &&
-                  savedScanLogBoundaries(scan).logCompletedAt === null)
-                  ? scan?.continuationThreadId
-                  : undefined,
+              threadId,
               includeLogs,
               extraLogFiles,
               tags: {

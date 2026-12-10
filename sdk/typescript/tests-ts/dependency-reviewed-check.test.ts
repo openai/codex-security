@@ -363,7 +363,11 @@ test("reviewed trace and service citations keep their revision through publicati
 
 test("repository investigators share pinned source notes without promoting assertions to reviewed claims", async () => {
   const captured = 'export const selectedMode = "archive";';
-  await using f = await fixture({ "modes.js": captured + "\n" });
+  const path = " modes.js";
+  await using f = await fixture({
+    [path]: captured + "\n",
+    "modes.js": 'export const selectedMode = "live";\n',
+  });
   f.git("remote", "add", "origin", "git@example.invalid:team/parser.git");
   const tool = "update-graph";
   const graph = "query-graph";
@@ -372,7 +376,7 @@ test("repository investigators share pinned source notes without promoting asser
     scope: "parser",
     claim: "The checkout selects an archive mode.",
   };
-  const range = { path: "modes.js", startLine: 1, endLine: 1 };
+  const range = { path, startLine: 1, endLine: 1 };
   const input = { ...assertion, evidence: [range] };
   let noteId = "";
   let reviewerRead = false;
@@ -408,7 +412,7 @@ test("repository investigators share pinned source notes without promoting asser
         const other = await req.investigationTools!();
         const query = (note: unknown) => other.call(graph, { note });
         await writeFile(
-          join(f.path, "modes.js"),
+          join(f.path, path),
           "export const selectedMode = null;\n",
         );
         const written = (await tools.call(tool, { note: input })) as {
@@ -1543,6 +1547,46 @@ test("an embedded component has its own selected version, deployment and decidin
       endLine: 1,
     },
   ]);
+});
+
+test("deployment quotes come from reply content, excluding protocol metadata", async () => {
+  await using f = await fixture();
+  const { positive, records } = deploymentFor(f, "example");
+  const { server, quote: text } = positive.observations[0]!;
+  const verify = (result: Record<string, unknown>, tool = "running") => {
+    const deployment = receipt({ server, tool, arguments: {}, result });
+    return validateDraftFinding({
+      ...context(f.path, f.scope, [deployment, records[1]!]),
+      use: {
+        ...positive,
+        observations: [
+          { ...positive.observations[0]!, tool, sha256: deployment.sha256 },
+          positive.observations[1]!,
+        ],
+      },
+    });
+  };
+  for (const result of [
+    {
+      _meta: { prompt: text },
+      content: [{ type: "text", text: "No deployments." }],
+    },
+    { isError: true, content: [{ type: "text", text }] },
+    { is_error: true, structuredContent: { text } },
+  ])
+    await expect(verify(result)).rejects.toThrow(
+      /quote from the recorded reply/,
+    );
+  const resource = { uri: "example://deployment", text };
+  const wrapped = (value: unknown) => ({
+    content: [{ type: "text", text: JSON.stringify(value) }],
+  });
+  await expect(
+    verify(wrapped({ uri: text, contents: [] }), "read_mcp_resource"),
+  ).rejects.toThrow(/quote from the recorded reply/);
+  await verify({ content: [{ type: "resource", resource }] });
+  await verify({ contents: [resource] }, "read_mcp_resource");
+  await verify(wrapped({ contents: [resource] }), "read_mcp_resource");
 });
 
 test("an investigator tool cannot substitute for a running deployment and provenance selects an actual returned record", async () => {
@@ -2843,4 +2887,52 @@ test("summarizes external lookups without publishing argument values in the sear
       sha256: dependencyRecordHash(original),
     });
   }
+});
+
+test("resource observations cite the text returned for the requested URI", async () => {
+  await using f = await fixture();
+  const { positive, records } = deploymentFor(f, "example");
+  const server = "deployments";
+  const tool = "read_mcp_resource";
+  const uri = "release://example";
+  const args = { server, uri };
+  const resource = { uri, text: positive.observations[0]!.quote };
+  const other = { ...resource, uri: "release://other" };
+  const verify = (result: Record<string, unknown>, imported = false) => {
+    const deployment = receipt({
+      server,
+      tool,
+      arguments: imported
+        ? { provenance: "caller_imported", arguments: args }
+        : args,
+      result,
+    });
+    return validateDraftFinding({
+      ...context(f.path, f.scope, [deployment, records[1]!]),
+      use: {
+        ...positive,
+        observations: [
+          { ...positive.observations[0]!, tool, sha256: deployment.sha256 },
+          positive.observations[1]!,
+        ],
+      },
+    });
+  };
+  const wrapped = (response: object) => ({
+    content: [
+      { type: "text", text: "Loading" },
+      { type: "text", text: JSON.stringify(response) },
+    ],
+  });
+  await verify({ contents: [resource] });
+  await verify(wrapped({ server, uri, contents: [resource] }), true);
+  await expect(
+    verify({ contents: [{ uri, text: "No data." }, other] }),
+  ).rejects.toThrow(/requested resource/);
+  await expect(
+    verify(wrapped({ server, uri: other.uri, contents: [resource] }), true),
+  ).rejects.toThrow(/requested resource/);
+  await expect(
+    verify(wrapped({ server: "other", uri, contents: [resource] })),
+  ).rejects.toThrow(/requested resource/);
 });

@@ -18,7 +18,7 @@ import { ContractValidationError, loadContract } from "../src/index.js";
 import {
   loadContractWithScanDirectory,
   readScanFile,
-  readSealedFindingsBytes,
+  readSealedFindingsExport,
   sameCheckedFileDevice,
   validatedFileDigests,
 } from "../src/contract.js";
@@ -295,7 +295,7 @@ describe("canonical scan contract", () => {
       "target_sha256_example",
     );
     expect(contract.findings.findings[0]?.severity.level).toBe("high");
-    expect(contract.review).toEqual({ excludedPaths: [] });
+    expect(contract.review).toEqual({ excludedPaths: [], deferredCount: 0 });
     expect(contract.findings.scanId).toBe(contract.manifest.scan.id);
   });
 
@@ -493,7 +493,7 @@ describe("canonical scan contract", () => {
       await writeFile(path, bytes);
       saved.set(path, bytes);
     }
-    expect(await readSealedFindingsBytes(scanDir)).toEqual(
+    expect((await readSealedFindingsExport(scanDir)).findingsBytes).toEqual(
       saved.get(findingsPath)!,
     );
     const exported = pythonExport(scanDir);
@@ -711,7 +711,8 @@ describe("canonical scan contract", () => {
     await saveAndSeal("coverage");
     const sealedBytes = await readFile(coveragePath);
 
-    await load(scanDir);
+    const contract = await load(scanDir);
+    expect(contract.review).toEqual({ excludedPaths: [], deferredCount: 1 });
     expect(await readFile(coveragePath)).toEqual(sealedBytes);
   });
 
@@ -922,6 +923,18 @@ describe("canonical scan contract", () => {
     second.identity.instance = "changed";
     await saveAndSeal("findings");
     await expect(load(scanDir)).rejects.toThrow("derived fingerprint identity");
+  });
+
+  test("validates the scan mode and review exclusions in the manifest", async () => {
+    const { scanDir, scan, manifest, manifestPath } = await editableContract();
+    scan.mode = "unknown";
+    await writeJson(manifestPath, manifest);
+    await expect(load(scanDir)).rejects.toThrow("/scan/mode");
+
+    scan.mode = "repository";
+    scan.review = { excludedPaths: [42] };
+    await writeJson(manifestPath, manifest);
+    await expect(load(scanDir)).rejects.toThrow("/scan/review/excludedPaths/0");
   });
 
   test("identifies null and absent schema members", async () => {

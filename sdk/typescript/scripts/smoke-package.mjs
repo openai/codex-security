@@ -354,12 +354,10 @@ await withInstalledConsumer(installArgs, async (consumer, npm) => {
     "Installed package must contain its declared CLI launcher.",
   );
 
-  const shim = join(
-    consumer,
-    "node_modules",
-    ".bin",
-    process.platform === "win32" ? "codex-security.cmd" : "codex-security",
-  );
+  const installedEntry =
+    process.platform === "win32"
+      ? launcher
+      : join(consumer, "node_modules", ".bin", "codex-security");
   const launchEnvironment = {
     ...process.env,
     NODE_OPTIONS: "--preserve-symlinks-main --no-experimental-detect-module",
@@ -409,12 +407,7 @@ await withInstalledConsumer(installArgs, async (consumer, npm) => {
   );
   const failed = spawnSync(
     process.execPath,
-    [
-      "--import",
-      pathToFileURL(preload).href,
-      process.platform === "win32" ? launcher : shim,
-      "scan",
-    ],
+    ["--import", pathToFileURL(preload).href, installedEntry, "scan"],
     {
       cwd: consumer,
       env: launchEnvironment,
@@ -434,6 +427,41 @@ await withInstalledConsumer(installArgs, async (consumer, npm) => {
       capture: true,
       env,
     });
+  }
+
+  // Exercise both installed actions with only an untrusted checkout shim.
+  const checkout = join(consumer, "docker-fixture");
+  const subdir = join(checkout, "app");
+  await mkdir(join(checkout, ".git"), { recursive: true });
+  await mkdir(subdir);
+  const dockerShim = join(
+    checkout,
+    process.platform === "win32" ? "docker.exe" : "docker",
+  );
+  await writeFile(dockerShim, "#!/bin/sh\necho unexpected > executed\n", {
+    mode: 0o755,
+  });
+  await writeFile(
+    join(subdir, "plan.json"),
+    JSON.stringify({
+      source: "sha256:" + "0".repeat(64),
+      checks: ["ok"],
+      candidates: [{}],
+    }),
+  );
+  for (const action of [["--demo"], ["--plan", "plan.json"]]) {
+    const denied = spawnSync(
+      process.execPath,
+      [installedEntry, "optimize-container", "--experimental", ...action],
+      {
+        cwd: subdir,
+        env: { ...launchEnvironment, PATH: checkout },
+        encoding: "utf8",
+      },
+    );
+    assert.equal(denied.status, 2);
+    assert.match(denied.stderr, /Docker is unavailable on a trusted PATH/);
+    await assert.rejects(stat(join(subdir, "executed")), { code: "ENOENT" });
   }
 
   const policyHelp = runLauncher(["policy", "--help"]);
