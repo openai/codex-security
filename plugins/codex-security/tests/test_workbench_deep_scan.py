@@ -1347,6 +1347,9 @@ def test_idle_preflight_stops_requiring_consent_and_can_still_be_rejoined(tmp_pa
     assert_warns_about_first()
 
     heartbeat.unlink()
+    if hasattr(os, "mkfifo"):
+        # A damaged heartbeat must not block another scan waiting for a writer.
+        os.mkfifo(heartbeat)
     result = launch()
     assert not result.get("confirmationRequired")
     assert result["startDisposition"] == "created"

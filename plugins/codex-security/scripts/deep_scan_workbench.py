@@ -1029,14 +1029,14 @@ def coordinator_lease_is_live(
             seconds=DEEP_SCAN_LEGACY_COORDINATOR_GRACE_SECONDS
         )
     heartbeat_time = _parse_timestamp(str(run["updated_at"]))
-    heartbeat_path = (
-        Path(scan["scan_dir"])
-        / "artifacts"
-        / "deep_discovery"
-        / f"coordinator-heartbeat-{run['coordinator_generation']}.json"
-    )
     try:
-        heartbeat = json.loads(heartbeat_path.read_text(encoding="utf-8"))
+        descriptor = open_scan_local_file_descriptor(
+            Path(scan["scan_dir"]),
+            f"artifacts/deep_discovery/coordinator-heartbeat-{run['coordinator_generation']}.json",
+            "Deep Scan coordinator heartbeat",
+        )
+        with os.fdopen(descriptor, encoding="utf-8") as source:
+            heartbeat = json.load(source)
         if heartbeat["coordinatorGeneration"] == run["coordinator_generation"]:
             heartbeat_time = max(heartbeat_time, _parse_timestamp(heartbeat["updatedAt"]))
     except (OSError, KeyError, TypeError, ValueError):
