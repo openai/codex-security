@@ -253,6 +253,7 @@ function workspacePolicyEndpoints(
   const inference = "/project/v1/responses";
   const requests: { path: string; headers: Headers }[] = [];
   const programs: unknown[] = [];
+  const tools = new Set<string>();
   const policy = {
     id: "managed",
     name: "Disabled Daybreak",
@@ -275,7 +276,9 @@ function workspacePolicyEndpoints(
       }
       if (path !== inference) return new Response(null, { status: 404 });
       if (request.method !== "POST") return new Response(null, { status: 426 });
-      programs.push((await request.json()).access_programs?.cyber);
+      const body = await request.json();
+      programs.push(body.access_programs?.cyber);
+      for (const { name } of body.tools ?? []) tools.add(name);
       return Response.json(
         { error: { message: "synthetic inference" } },
         { status: 400 },
@@ -293,6 +296,7 @@ function workspacePolicyEndpoints(
     projectRoutes,
     requests,
     programs,
+    tools,
     bundle,
     projectBundle,
     login,
@@ -356,6 +360,7 @@ test.each(["cli_daybreak", "api_key_cyber_access_programs"])(
     );
     expect(requests.map(({ path }) => path)).toContain(bundle);
     expect(programs).toEqual(disabled ? [] : ["standard"]);
+    expect(endpoints.tools).not.toContain("view_image");
     expect(await Bun.file(join(managed, "auth.json")).text()).toBe(saved);
     endpoints.checkAuthorization();
   },
@@ -404,6 +409,7 @@ test("component planning keeps an ambient catalog login separate from the scan w
   ).rejects.toThrow("synthetic inference");
   expect(requests.map(({ path }) => path)).not.toContain(bundle);
   expect(programs).toEqual(["daybreak_blue"]);
+  expect(endpoints.tools).not.toContain("view_image");
   endpoints.checkAuthorization();
   expect(await Bun.file(homeFile("auth.json")).text()).toBe(saved);
 });
@@ -438,6 +444,7 @@ test.each(["standard", "daybreak_blue"] as const)(
       {
         codexOverrides: {
           ...projectRoutes,
+          "chatgpt_base_url ": projectRoutes.chatgpt_base_url,
           model: "gpt-test",
           model_catalog_json: catalog,
         },
@@ -478,6 +485,9 @@ test("explicit opt-outs request Standard even for a Red-only model", async () =>
   for (const config of [
     { daybreak: false },
     { "features.cli_daybreak": false },
+    { "features.cli_daybreak ": false },
+    { features: { "cli_daybreak ": false } },
+    { " features": { cli_daybreak: false } },
     scanPreflightCodexConfig({ "features.cli_daybreak": false }),
   ] as JsonObject[]) {
     for (const credentials of [stored, {}])
@@ -585,7 +595,12 @@ test("bulk catalog reads stay bound to bundled Codex when a source alias changes
   expect(program).toBe("daybreak_blue");
 });
 
-test("automatically selected Blue reaches fresh and resumed direct workers", async () => {
+test.each(["daybreak_blue", "standard"] as const)(
+  "fresh and resumed workers use the workspace route and selected %s program",
+  checkDirectWorkers,
+);
+
+async function checkDirectWorkers(program: "daybreak_blue" | "standard") {
   const repository = await temporaryDirectory();
   const { root, ...dependencies } = await scanFixture();
   const prompt = join(repository, "prompt.md");
@@ -600,7 +615,13 @@ test("automatically selected Blue reaches fresh and resumed direct workers", asy
       codexOverrides: {
         model: "gpt-test",
         model_catalog_json: catalog,
-        "features.api_key_model_discovery": false,
+        "chatgpt_base_url ": endpoint,
+        ...(program === "standard"
+          ? {
+              "daybreak ": false,
+              " features": { api_key_model_discovery: false },
+            }
+          : { "features.api_key_model_discovery": false }),
         model_provider: null,
       },
     },
@@ -632,9 +653,10 @@ test("automatically selected Blue reaches fresh and resumed direct workers", asy
             encoding: "utf8",
           },
         );
-        const [, fresh, resumed] = parseJsonLines(output);
+        const [server, fresh, resumed] = parseJsonLines(output);
         const expected = {
-          program: "daybreak_blue",
+          workspaceUrl: new URL("/", server.baseUrl).href,
+          program,
           daybreakFeatures: { api_key_model_discovery: false },
         };
         expect(fresh.threadId).toBeString();
@@ -650,5 +672,5 @@ test("automatically selected Blue reaches fresh and resumed direct workers", asy
     },
   );
   const result = await client.run(repository, { mode: "deep" });
-  expect(result.requestedCyberAccessProgram).toBe("daybreak_blue");
-});
+  expect(result.requestedCyberAccessProgram).toBe(program);
+}

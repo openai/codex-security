@@ -17,6 +17,7 @@ import commonJsFilesystem, * as filesystem from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { afterEach, describe, expect, spyOn, test, mock } from "bun:test";
 import { main } from "../src/cli.js";
+import type { JsonObject } from "../src/config.js";
 import { loadContract } from "../src/contract.js";
 import * as contracts from "../src/contract.js";
 import { writeThreatModel } from "../src/artifact-export.js";
@@ -51,6 +52,7 @@ function bulkCli(
   paths: Paths,
   run: SecurityClient["run"],
   flags: string[] = [],
+  runWorkbench?: ReturnType<typeof dependencies>["runWorkbench"],
 ) {
   const deps = dependencies({ currentDirectory: paths.root });
   return async (extra: string[] = [], expected = 0) => {
@@ -67,6 +69,7 @@ function bulkCli(
       ],
       {
         ...deps,
+        runWorkbench: runWorkbench ?? deps.runWorkbench,
         createSecurity: (config) => ({ ...deps.createSecurity(config), run }),
       },
     );
@@ -1427,12 +1430,7 @@ describe("multiscan", () => {
     });
   });
 
-  test("validates a resumed scan with the selected ZIP's schema and cleans up after success or failure", async () => {
-    const { paths } = await repositoryFixture("custom");
-    const pluginPath = await customPlugin(paths.root, "zip");
-    const { configured, scanDir, run } = await sealed(paths, {
-      config: { pluginPath },
-    });
+  async function useCustomCoverage(scanDir: string) {
     const path = join(scanDir, "coverage.json");
     const coverage = JSON.parse(await readFile(path, "utf8"));
     await writeFile(
@@ -1440,6 +1438,62 @@ describe("multiscan", () => {
       JSON.stringify({ ...coverage, schemaVersion: "custom-test" }),
     );
     await reseal(scanDir);
+  }
+
+  test.each(["complete", "running"])(
+    "uses the selected Python and plugin to recover a %s scan without a receipt",
+    async (status) => {
+      const { paths } = await repositoryFixture("custom");
+      const plugin = await customPlugin(paths.root, "zip");
+      const run = mock(completeRun);
+      const commands: string[] = [];
+      const flags = [
+        "--mode=deep",
+        "--plugin-path",
+        plugin,
+        "--python",
+        PYTHON,
+      ];
+      const bulk = bulkCli(
+        paths,
+        run,
+        flags,
+        async (...args): Promise<JsonObject> => {
+          const [[command], , , python, , , root] = args;
+          expect(python).toBe(PYTHON);
+          const schema = join(root!, "schemas", "coverage.schema.json");
+          expect(await readFile(schema, "utf8")).toContain("custom-test");
+          commands.push(command!);
+          return command === "list-scans"
+            ? { scans: [scan] }
+            : { unavailable: "No saved session" };
+        },
+      );
+      const { summary } = await bulk();
+      const [receipt] = await results(summary.resultsPath);
+      const scanDir = receipt!["outputDir"] as string;
+      const scanId = receipt!["scanId"] as string;
+      const scan = { scanId, scanDir, mode: "deep", progress: { status } };
+      if (status === "complete") await useCustomCoverage(scanDir);
+      await rm(summary.resultsPath);
+      expect((await bulk(["--recover"])).summary.completed).toBe(1);
+      expect(commands).toEqual(
+        status === "complete"
+          ? ["list-scans"]
+          : ["list-scans", "get-cli-scan-resume"],
+      );
+      expect(run).toHaveBeenCalledTimes(status === "complete" ? 1 : 2);
+      await expectCleanup(paths.output);
+    },
+  );
+
+  test("validates a resumed scan with the selected ZIP's schema and cleans up after success or failure", async () => {
+    const { paths } = await repositoryFixture("custom");
+    const pluginPath = await customPlugin(paths.root, "zip");
+    const { configured, scanDir, run } = await sealed(paths, {
+      config: { pluginPath },
+    });
+    await useCustomCoverage(scanDir);
     await expect(
       loadContract(scanDir, { pluginRoot: PLUGIN_ROOT }),
     ).rejects.toThrow();

@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { parseTokenUsage } from "../../sdk/typescript/src/token-usage.ts";
 import type { RunRecord, Variant } from "./experiment.mts";
+import { isValidAttempt } from "./experiment.mts";
 
 type Attempt = Pick<RunRecord, "pair" | "variant" | "status" | "usage">;
 interface Prices {
@@ -104,17 +105,11 @@ export function compareCosts(
     output: dollars(usdPerMillion.output),
   };
   const keys = new Set<string>();
-  for (const { pair, variant, status } of attempts) {
-    if (
-      !Number.isSafeInteger(pair) ||
-      pair < 1 ||
-      (experiment !== undefined && pair > experiment.pairs) ||
-      (variant !== "baseline" && variant !== "time-aware") ||
-      (status !== "completed" && status !== "failed")
-    ) {
+  for (const attempt of attempts) {
+    if (!isValidAttempt(attempt, experiment?.pairs)) {
       throw new Error("Invalid attempt in runs.json");
     }
-    const key = `pair-${pair}-${variant}`;
+    const key = `pair-${attempt.pair}-${attempt.variant}`;
     if (keys.has(key)) throw new Error(`Duplicate attempt: ${key}`);
     keys.add(key);
   }

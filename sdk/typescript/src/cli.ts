@@ -59,6 +59,7 @@ import {
 import { tmpdir } from "node:os";
 import {
   basename,
+  delimiter,
   dirname,
   extname,
   isAbsolute,
@@ -359,8 +360,10 @@ import {
   resolvePluginPath,
   acquireCodexSecurityCredentialHomeLock,
   withCredentialHomeLock,
+  preserveCredentialHomeSettings,
   writeCredentialHomeConfig,
   requireOutputOutsideRepositories,
+  canonicalConfigPath,
   canonicalizeModelSafePath,
   codexSecurityCredentialAllowsAmbientImport,
   codexSecurityCredentialHome,
@@ -458,6 +461,7 @@ import {
 } from "./targets.js";
 import {
   inspectTrustedExecutable,
+  isWithin,
   resolveTrustedExecutable,
 } from "./trusted-executable.js";
 import {
@@ -1550,6 +1554,7 @@ interface PatchRiskRequest {
   base: string;
   head?: string;
   files?: readonly string[];
+  observedFiles?: readonly string[];
   configuration: SkillConfiguration;
 }
 
@@ -1928,6 +1933,43 @@ export async function runCodexSkillCommand(
   }
 }
 
+// Codex uses ASCII lowercase for Windows project trust keys.
+function untrustedProject(directory: string) {
+  const key =
+    process.platform === "win32"
+      ? directory.replace(/[A-Z]/g, (letter) => letter.toLowerCase())
+      : directory;
+  return { [key]: { trust_level: "untrusted" } };
+}
+
+async function pinValidationHelper(
+  provider: JsonObject,
+  environment: NodeJS.ProcessEnv,
+  roots: string[],
+) {
+  const auth = asRecord(provider["auth"]);
+  if (!auth || typeof auth["command"] !== "string") return environment;
+  const helper = auth["command"];
+  const home = configuredCodexHome(environment);
+  const cwd = auth["cwd"];
+  const base =
+    typeof cwd === "string"
+      ? resolve(home, expandHome(cwd, environment))
+      : home;
+  // Resolve links before ".." in the helper name, just as the host does.
+  const candidate =
+    !isAbsolute(helper) && /[\\/]/u.test(helper)
+      ? `${base}${sep}${helper}`
+      : helper;
+  const trusted = await resolveTrustedExecutable(candidate, environment, roots);
+  if (!trusted)
+    throw new ConfigurationError(
+      "The provider auth command is not available on a trusted PATH.",
+    );
+  auth["command"] = trusted.executable;
+  return trusted.environment;
+}
+
 async function runCodexSkillProcess(
   args: readonly string[],
   output: SkillCommandOutput | undefined,
@@ -1936,7 +1978,7 @@ async function runCodexSkillProcess(
   input?: string,
 ): Promise<number> {
   let releaseCredentialHome: (() => Promise<void>) | undefined;
-  let stackHome: string | undefined;
+  let isolatedHome: string | undefined;
   let adapter: Awaited<ReturnType<typeof startXaiAdapter>>;
   try {
     let apiKey: string | undefined;
@@ -1944,10 +1986,41 @@ async function runCodexSkillProcess(
     let modelProvider: string | undefined;
     // runSkill selects auth; other process callers supply their own environment.
     if (output?.auth !== undefined) {
-      const ambientConfig =
-        output.appServer === undefined && output.command !== "exploitability"
-          ? {}
-          : resolveCodexProfile(await readCodexHomeConfig(processEnvironment));
+      const directory = await realpath(
+        output.directory ?? output.appServer?.directory ?? process.cwd(),
+      );
+      const protectedRoots = [
+        directory,
+        ...(await enclosingGitWorktreeRoots(directory, output.signal)),
+      ];
+      if (output.stackTarget)
+        protectedRoots.push(
+          ...(await enclosingGitWorktreeRoots(
+            output.stackTarget,
+            output.signal,
+          )),
+        );
+
+      // A checkout must not choose the endpoint for a provider credential.
+      const home = configuredCodexHome(processEnvironment);
+      const configPaths = [
+        home,
+        await canonicalConfigPath(home),
+        await canonicalConfigPath(join(home, "config.toml")),
+      ];
+      if (
+        protectedRoots.some((root) =>
+          configPaths.some((path) => isWithin(root, path)),
+        )
+      )
+        throw new ConfigurationError(
+          "Keep CODEX_HOME and its config.toml outside the target and any enclosing Git worktree.",
+        );
+      const ambientAuthConfig = await readCodexHomeConfig(
+        processEnvironment,
+        output.signal,
+      );
+      const ambientConfig = resolveCodexProfile(ambientAuthConfig);
       const resolved = resolveSkillAuthentication(
         { ...output, auth: output.auth },
         processEnvironment,
@@ -1961,44 +2034,51 @@ async function runCodexSkillProcess(
       } = resolved;
       authentication = resolved.authentication;
       modelProvider = output.modelProvider;
+      // Native exec ignores even a named profile with --ignore-user-config.
+      // Load just the selected provider in a private home, keeping inherited
+      // headers and credentials out of the process arguments.
+      const validationProvider =
+        output.command === "validate" &&
+        typeof provider === "string" &&
+        providerConfiguration !== undefined &&
+        (authentication.method === "command" ||
+          asRecord(ambientConfig["model_providers"])?.[provider] !== undefined);
       let credentialConfig: JsonObject | undefined;
       let selected = resolved.environment;
       args = [
         ...args,
         ...resolved.configOverrides.flatMap((value) => ["--config", value]),
       ];
-      if (
-        authentication.method === "stored_credentials" &&
-        requiresOpenAiAuth
-      ) {
-        const directory = await realpath(
-          output.directory ?? output.appServer?.directory ?? process.cwd(),
-        );
-        const protectedRoots = [
-          directory,
-          ...(await enclosingGitWorktreeRoots(directory, output.signal)),
-        ];
+      const stored =
+        authentication.method === "stored_credentials" && requiresOpenAiAuth;
+      const isolated =
+        !stored &&
+        (validationProvider ||
+          output.stackTarget ||
+          output.appServer?.linkedEvidence);
+      const checkHome = (path: string) =>
+        requireOutputOutsideRepositories(protectedRoots, path, "runtime");
+      if (stored) {
         const codexHome = await prepareCodexSecurityCredentialHome(
           selected,
-          (path) =>
-            requireOutputOutsideRepositories(protectedRoots, path, "runtime"),
+          checkHome,
         );
         releaseCredentialHome = await acquireCodexSecurityCredentialHomeLock(
           codexHome,
           output.signal,
         );
-        let credentialsAvailable: boolean;
-        const ambientAuthConfig = await readCodexHomeConfig(selected);
-        credentialConfig = await readCodexHomeConfig({
-          ...selected,
-          CODEX_HOME: codexHome,
-        });
-        // Let native Codex apply the ambient home's project-trust decisions.
-        for (const key of [
-          ...CODEX_AUTH_CONFIG_KEYS,
-          "projects",
-          "project_root_markers",
-        ]) {
+        // Validation loads this file to resolve the provider. Keep repository
+        // trust and unrelated server definitions out of that launch.
+        credentialConfig = validationProvider
+          ? await preserveCredentialHomeSettings(codexHome, {})
+          : await readCodexHomeConfig({
+              ...selected,
+              CODEX_HOME: codexHome,
+            });
+        const inheritedKeys = validationProvider
+          ? CODEX_AUTH_CONFIG_KEYS
+          : [...CODEX_AUTH_CONFIG_KEYS, "projects", "project_root_markers"];
+        for (const key of inheritedKeys) {
           const value = ambientAuthConfig[key];
           if (value === undefined) delete credentialConfig[key];
           else credentialConfig[key] = value;
@@ -2014,7 +2094,7 @@ async function runCodexSkillProcess(
             [provider]: providerConfiguration,
           };
         await writeCredentialHomeConfig(codexHome, credentialConfig);
-        credentialsAvailable = await initialCredentialsAvailable(
+        const credentialsAvailable = await initialCredentialsAvailable(
           selected,
           configuredCodexHome(selected),
           codexHome,
@@ -2092,22 +2172,40 @@ async function runCodexSkillProcess(
           selected = { ...selected, [providerEnvKey]: providerKey };
         }
       }
-      if (
-        (output.stackTarget || output.appServer?.linkedEvidence) &&
-        releaseCredentialHome === undefined
-      ) {
-        const protectedRoots = [
-          await realpath(output.directory!),
-          ...(await enclosingGitWorktreeRoots(
-            output.stackTarget ?? output.directory!,
-            output.signal,
-          )),
+      if (isolated) {
+        isolatedHome = await createIsolatedHome(undefined, checkHome);
+        if (validationProvider) {
+          selected = await pinValidationHelper(
+            providerConfiguration,
+            selected,
+            protectedRoots,
+          );
+          const config = resolveCommandAuthConfig(
+            {
+              model_provider: provider,
+              model_providers: { [provider]: providerConfiguration },
+            },
+            configuredCodexHome(processEnvironment),
+          );
+          await writeCodexConfig(join(isolatedHome, "config.toml"), config);
+        }
+        selected = { ...selected, CODEX_HOME: isolatedHome };
+      }
+      if (validationProvider) {
+        // Stored account auth already wrote the provider to its locked home.
+        args = [
+          ...args.filter((arg) => arg !== "--ignore-user-config"),
+          "--config",
+          "project_root_markers=[]",
+          "--config",
+          `projects=${inlineToml(untrustedProject(directory))}`,
+          "--config",
+          "mcp_servers={}",
+          "--disable",
+          "plugins",
         ];
-        stackHome = await createIsolatedHome(undefined, (path) =>
-          requireOutputOutsideRepositories(protectedRoots, path, "runtime"),
-        );
+      } else if (isolatedHome) {
         credentialConfig = ambientConfig;
-        selected = { ...selected, CODEX_HOME: stackHome };
         args = [
           ...args,
           "--config",
@@ -2119,15 +2217,24 @@ async function runCodexSkillProcess(
               [
                 configuredCodexHome(processEnvironment),
                 codexSecurityCredentialHome(processEnvironment),
-                stackHome,
+                isolatedHome,
               ],
             ),
           )}`,
         ];
+      } else if (
+        output.command === "validate" &&
+        !output.modelProvider &&
+        typeof provider === "string"
+      ) {
+        args = [
+          ...args,
+          "--config",
+          `model_provider=${quoteTomlString(provider)}`,
+        ];
       }
       if (output.appServer === undefined || output.appServer.linkedEvidence) {
-        const authConfig =
-          credentialConfig ?? (await readCodexHomeConfig(selected));
+        const authConfig = credentialConfig ?? ambientAuthConfig;
         args = [
           ...args,
           ...CODEX_AUTH_CONFIG_KEYS.flatMap((key) =>
@@ -2138,7 +2245,11 @@ async function runCodexSkillProcess(
           ),
         ];
       }
-      if (output.appServer === undefined && !output.stackTarget)
+      if (
+        output.appServer === undefined &&
+        !output.stackTarget &&
+        !validationProvider
+      )
         await releaseCredentialHome?.();
       adapter = await startXaiAdapter(resolved.config, selected, provider);
       if (adapter) {
@@ -2426,7 +2537,8 @@ async function runCodexSkillProcess(
       await adapter?.close();
     } finally {
       await releaseCredentialHome?.();
-      if (stackHome) await rm(stackHome, { recursive: true, force: true });
+      if (isolatedHome)
+        await rm(isolatedHome, { recursive: true, force: true });
     }
   }
 }
@@ -5397,7 +5509,6 @@ export async function main(
     description: "Find, review, and fix security issues in your code.",
     version: VERSION,
     mcp: {
-      command: "npx --yes @openai/codex-security --mcp",
       tools: { discovery: "direct", include: ["info"] },
       instructions:
         "Use info for read-only SDK metadata. Scans and other state-changing commands are CLI-only because the MCP transport cannot cancel active commands.",
@@ -6866,10 +6977,18 @@ export async function main(
             ...(options.recover
               ? {
                   recoverScan: async (scanDir, prompts) => {
-                    const history = await dependencies.runWorkbench(
+                    const readHistory = (args: string[]) =>
+                      dependencies.runWorkbench(
+                        args,
+                        undefined,
+                        controller.signal,
+                        options.python,
+                        undefined,
+                        undefined,
+                        prompts.pluginRoot,
+                      );
+                    const history = await readHistory(
                       workbenchArgs("list-scans", { scanRoot: scanDir }),
-                      undefined,
-                      controller.signal,
                     );
                     const scan = (history["scans"] as SavedScan[]).find(
                       (scan) => resolve(scan.scanDir) === scanDir,
@@ -6878,7 +6997,8 @@ export async function main(
                     const status = (scan["progress"] as JsonObject)["status"];
                     if (status === "complete") {
                       const contract = await loadContract(scanDir, {
-                        pluginRoot: await bundledPluginRoot(),
+                        pluginRoot:
+                          prompts.pluginRoot ?? (await bundledPluginRoot()),
                         expectedScanId: scan.scanId,
                         signal: controller.signal,
                       });
@@ -6895,13 +7015,11 @@ export async function main(
                     }
                     if (status !== "running" || scan["mode"] !== "deep")
                       return undefined;
-                    const saved = await dependencies.runWorkbench(
+                    const saved = await readHistory(
                       workbenchArgs("get-cli-scan-resume", {
                         scanId: scan.scanId,
                         allowUnavailable: true,
                       }),
-                      undefined,
-                      controller.signal,
                     );
                     if (typeof saved["unavailable"] === "string") {
                       errorOutput.write(
@@ -7718,7 +7836,9 @@ export async function main(
           filesChanged: 0,
           files: [],
         };
+        const snapshots = patchSnapshots(dependencies, options.createPr);
         try {
+          const { dependencies } = snapshots;
           if (options.host)
             throw new CodexSecurityError("Use patch --host alone.");
           if (options.resumePr !== undefined) {
@@ -7806,7 +7926,7 @@ export async function main(
               selected.repository,
               patchBase,
               dependencies,
-              publication !== undefined,
+              publication ? ["--ignore-submodules=none"] : [],
             );
             patchResult = {
               scanId: selected.scanId,
@@ -7827,16 +7947,18 @@ export async function main(
             );
             let patchRisk: PatchRiskAssessment | undefined;
             if (options.assessPatchRisk && typeof patchBase === "string") {
-              const files = publication
+              const verified = publication
                 ? undefined
                 : verifiedPatchFiles(selected, patches);
-              if (publication ? publication.hasChanges : files?.length) {
+              if (publication ? publication.hasChanges : verified?.length) {
                 patchRisk = await runPatchRiskAssessment(
                   {
                     repository: selected.repository,
+                    environment: snapshots.assessmentEnvironment(),
                     base: publication?.parent ?? patchBase,
                     head: publication?.tree,
-                    files,
+                    files: verified,
+                    observedFiles: files,
                     configuration: options,
                     auth: options.auth,
                   },
@@ -7952,7 +8074,7 @@ export async function main(
             ? await runPatchRiskAssessment(
                 {
                   repository,
-                  environment,
+                  environment: snapshots.assessmentEnvironment(environment),
                   base: patchGitBase!,
                   files,
                   configuration: options,
@@ -8003,6 +8125,8 @@ export async function main(
               }) + "\n";
           }
           return commandError({ ...failure, exitCode });
+        } finally {
+          await snapshots.close();
         }
       },
     })
@@ -10435,7 +10559,7 @@ async function changedPatchFiles(
   repository: string,
   base: string | Map<string, string>,
   dependencies: CliDependencies,
-  includeSubmodules = false,
+  diffOptions: readonly string[] = [],
 ): Promise<string[]> {
   if (base instanceof Map) {
     const head = await snapshotPatchDirectory(repository);
@@ -10449,7 +10573,7 @@ async function changedPatchFiles(
     [
       "--literal-pathspecs",
       "diff",
-      ...(includeSubmodules ? ["--ignore-submodules=none"] : []),
+      ...diffOptions,
       "--name-only",
       "-z",
       base,
@@ -10664,10 +10788,72 @@ async function assessPatchRisk(
         `Patch risk assessment exited with status ${status}.`,
       );
     }
-    return { report: report.text().trim() };
+    const text = report.text().trim();
+    const assessed = new Set(changedFiles);
+    const omitted = request.observedFiles?.filter(
+      (file) => !assessed.has(file),
+    ).length;
+    if (!text || !omitted) return { report: text };
+    return {
+      report: `Review ${formatItemCount(omitted, "changed file")} outside this assessment separately.\n\n${text}`,
+    };
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+}
+
+// A private index still writes staged blobs into the checkout by default.
+// Keep local snapshots readable through assessment, then discard them together.
+function patchSnapshots(dependencies: CliDependencies, publish = false) {
+  const local = { ...dependencies };
+  let directory: string | undefined;
+  const inherited =
+    dependencies.environment["GIT_ALTERNATE_OBJECT_DIRECTORIES"];
+  const alternate = (path: string) =>
+    [JSON.stringify(path), inherited].filter(Boolean).join(delimiter);
+  let alternates: string | undefined;
+  if (!publish) {
+    local.runRepositoryCommand = async (command, args, repository, options) => {
+      const run = dependencies.runRepositoryCommand;
+      if (command !== "git") return run(command, args, repository, options);
+      // Non-Git directories skip the private index and never need a store.
+      if (!directory && options?.environment?.["GIT_INDEX_FILE"]) {
+        const objects = await run(
+          "git",
+          ["rev-parse", "--path-format=absolute", "--git-path", "objects"],
+          repository,
+        );
+        alternates = alternate(objects);
+        directory = await mkdtemp(
+          join(await realpath(tmpdir()), "codex-security-patch-objects-"),
+        );
+      }
+      if (directory)
+        options = {
+          ...options,
+          environment: {
+            ...options?.environment,
+            GIT_OBJECT_DIRECTORY: directory,
+            GIT_ALTERNATE_OBJECT_DIRECTORIES: alternates,
+          },
+        };
+      return run(command, args, repository, options);
+    };
+  }
+  return {
+    dependencies: local,
+    assessmentEnvironment(environment?: NodeJS.ProcessEnv) {
+      // Only the read-only assessor needs to resolve the supplied tree IDs.
+      if (!directory) return environment;
+      return {
+        ...(environment ?? dependencies.environment),
+        GIT_ALTERNATE_OBJECT_DIRECTORIES: alternate(directory),
+      };
+    },
+    async close() {
+      if (directory) await rm(directory, { recursive: true, force: true });
+    },
+  };
 }
 
 async function withPatchIndex<T>(
@@ -10786,6 +10972,7 @@ async function runFindingPatches(
   stderr.write(
     `\nPatching ${formatItemCount(selected.findings.length, "confirmed finding")}...\n`,
   );
+  const { repository } = selected;
   const patches: FindingPatch[] = [];
   for (const finding of await remediationFindings(selected, dependencies)) {
     const response = captureOutput();
@@ -10793,7 +10980,7 @@ async function runFindingPatches(
     const progress = new FindingProgressPresenter(
       stderr,
       dependencies,
-      selected.repository,
+      repository,
       selected.findings.length,
       interactive,
     );
@@ -10805,11 +10992,9 @@ async function runFindingPatches(
       },
     });
     let status: number;
-    let changed: boolean;
-    let observedTree: string | undefined;
-    let base: string | Map<string, string>;
+    let changes: Set<string> | { before: string; after: string };
     try {
-      base = await snapshotPatchState(selected.repository, dependencies);
+      const base = await snapshotPatchState(repository, dependencies);
       status = await runSkill(
         "fix-finding",
         [],
@@ -10819,7 +11004,7 @@ async function runFindingPatches(
         dependencies,
         {
           ...options,
-          directory: selected.repository,
+          directory: repository,
           findings: [finding],
           findingInstructions: instruction?.trim()
             ? { [finding.occurrenceId]: instruction }
@@ -10831,20 +11016,26 @@ async function runFindingPatches(
         throw new CodexSecurityError("Patch operation was interrupted.");
       }
       if (publication && typeof base === "string") {
-        observedTree = await snapshotPatchTree(
-          selected.repository,
-          dependencies,
-        );
-        changed = base !== observedTree;
+        changes = {
+          before: base,
+          after: await snapshotPatchTree(repository, dependencies),
+        };
       } else {
-        changed =
-          (await changedPatchFiles(selected.repository, base, dependencies))
-            .length > 0;
+        // Compare against this turn only, including both sides of a rename.
+        const files = await changedPatchFiles(repository, base, dependencies, [
+          "--relative",
+          "--no-renames",
+        ]);
+        changes = new Set(files.map((file) => resolve(repository, file)));
       }
     } finally {
       progress.stop();
     }
 
+    const changed =
+      changes instanceof Set
+        ? changes.size > 0
+        : changes.before !== changes.after;
     const failed = (reason: string, files: string[] = []): FindingPatch => ({
       occurrenceId: finding.occurrenceId,
       status: "failed",
@@ -10900,18 +11091,24 @@ async function runFindingPatches(
       }
     }
 
-    if (
-      publication &&
-      typeof base === "string" &&
-      observedTree !== undefined &&
-      patch.status === "verified"
-    ) {
-      const reason = await publication.record(
-        verifiedPatchFiles(selected, [patch]),
-        base,
-        observedTree,
-      );
-      if (reason) patch = failed(reason);
+    if (patch.status === "verified") {
+      if (changes instanceof Set) {
+        if (
+          patch.files.some((file) => !changes.has(resolve(repository, file)))
+        ) {
+          patch = failed(
+            "The patch reported files that did not change for this finding.",
+            patch.files,
+          );
+        }
+      } else if (publication) {
+        const reason = await publication.record(
+          verifiedPatchFiles(selected, [patch]),
+          changes.before,
+          changes.after,
+        );
+        if (reason) patch = failed(reason);
+      }
     }
     const title = safePatchText(finding.title);
     stderr.write(
@@ -11180,10 +11377,6 @@ async function executeDependencyAgent(
       default_tools_approval_mode: "approve",
     };
   }
-  const trustKey =
-    process.platform === "win32"
-      ? request.directory.replace(/[A-Z]/g, (letter) => letter.toLowerCase())
-      : request.directory;
   const command = "exploitability";
   const settings: JsonObject = {
     ...overrides,
@@ -11208,7 +11401,7 @@ async function executeDependencyAgent(
     },
     project_doc_max_bytes: 0,
     project_root_markers: [],
-    projects: { [trustKey]: { trust_level: "untrusted" } },
+    projects: untrustedProject(request.directory),
     mcp_servers: servers,
     features: {
       // App tools are discovered independently of the native MCP server table.
@@ -12241,18 +12434,16 @@ async function chooseInteractiveAuthentication(
 ): Promise<ScanAuthMode | undefined> {
   const { auth, config, signal } = options;
   if (errorOutput.isTTY !== true) return auth;
-  const { modelProvider, commandAuth, providerEnvKey } =
-    scanProviderAuth(config);
+  const provider = scanProviderAuth(config);
   if (
-    commandAuth ||
-    providerEnvKey !== undefined ||
+    provider.providerEnvKey !== undefined ||
     (auth !== undefined && auth !== "auto")
   )
     return auth;
   const authentication = scanAuthentication(
     dependencies.environment,
     auth,
-    modelProvider,
+    provider,
   );
   if (authentication.method !== "api_key") return auth;
   const prompt =
@@ -12466,11 +12657,11 @@ async function executeScan(
         : { ...DEFAULT_CODEX_CONFIG, ...config.codexOverrides };
     effectiveModel = scanModelConfiguration(effectiveConfiguration);
     resolvedConfiguration = resolveCodexProfile(effectiveConfiguration);
-    const {
-      modelProvider: provider,
-      commandAuth,
-      providerEnvKey,
-    } = scanProviderAuth(effectiveConfiguration, resolvedConfiguration);
+    const providerAuth = scanProviderAuth(
+      effectiveConfiguration,
+      resolvedConfiguration,
+    );
+    const { modelProvider: provider } = providerAuth;
     const otel = resolvedConfiguration["otel"];
     if (isJsonObject(otel)) patchOtel = otel;
     auth =
@@ -12506,10 +12697,8 @@ async function executeScan(
       : scanAuthentication(
           dependencies.environment,
           auth,
-          provider,
-          commandAuth,
+          providerAuth,
           arguments_.dryRun,
-          providerEnvKey,
         );
     diagnostic("scan.configuration", {
       cli_version: VERSION,
@@ -12824,7 +13013,9 @@ async function executeScan(
                 ? `Using AWS credentials from ${authentication.source}`
                 : authentication.method === "command"
                   ? "Using native Codex command authentication"
-                  : "Using stored Codex credentials",
+                  : authentication.method === "host"
+                    ? "Using native provider configuration"
+                    : "Using stored Codex credentials",
           );
           if (bedrock) {
             dashboard.note(
@@ -12838,7 +13029,7 @@ async function executeScan(
           progress?.stage(
             `Authentication: API key from ${authentication.source}.`,
           );
-          if (providerEnvKey === undefined)
+          if (providerAuth.providerEnvKey === undefined)
             progress?.stage(
               "To use your ChatGPT sign-in, retry with --auth chatgpt.",
             );
@@ -12848,6 +13039,8 @@ async function executeScan(
           );
         } else if (authentication.method === "command") {
           progress?.stage("Authentication: native Codex command.");
+        } else if (authentication.method === "host") {
+          progress?.stage("Authentication: native provider configuration.");
         } else {
           progress?.stage("Authentication: stored Codex credentials.");
         }
@@ -13564,6 +13757,10 @@ async function executeScan(
             patchSelection.occurrenceIds.includes(finding.occurrenceId)),
       ),
     };
+    const snapshots = patchSnapshots(
+      dependencies,
+      arguments_.createPr || patchSelection?.createPullRequest,
+    );
     try {
       const publication =
         (arguments_.createPr || patchSelection?.createPullRequest) &&
@@ -13586,7 +13783,7 @@ async function executeScan(
           ],
         },
         errorOutput,
-        dependencies,
+        snapshots.dependencies,
         {
           ...providerOptions,
           scanOverrides,
@@ -13623,6 +13820,8 @@ async function executeScan(
       errorOutput.write(`codex-security: ${diagnosticValue(error)}\n`);
       scanData = { ...scanData, patches };
       return finishResult(2, errorMessage(error));
+    } finally {
+      await snapshots.close();
     }
   }
 

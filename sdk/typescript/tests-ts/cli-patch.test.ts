@@ -1,7 +1,7 @@
 import { assessment as riskReceipt } from "./support/patch-risk.js";
 import { errorMonitor } from "node:events";
 import { requestMetadata } from "./support/request-metadata.js";
-import { writeSource } from "./support/shell.js";
+import { gitText, writeSource } from "./support/shell.js";
 import { emptyPage } from "./support/linear-pagination.js";
 import {
   copyPublicationScan,
@@ -62,6 +62,8 @@ async function readRiskArtifact(prompt: string) {
   const bytes = await readFile(file.path);
   expect(hash("sha256", bytes)).toBe(file.sha256);
   return {
+    base: file.base,
+    head: file.head,
     patch: bytes.toString(),
     files: file.changedFiles,
     type: file.sourceType,
@@ -1046,6 +1048,33 @@ describe("scan and patch workflow", () => {
       { status: "verified" },
     ]);
   });
+  test("the severity gate requires edits from the same finding's turn", async () => {
+    const fixtures = await publicationFixtures(initialPatchFiles, [
+      "high",
+      "high",
+    ]);
+    const outcome = await runWorkflow(
+      ["scan", "--patch", "--fail-on-severity", "high", "--json"],
+      {
+        ...fixtures,
+        onRepositoryCommand: runGitRepositoryCommand,
+        onCodex: (_args, output) => {
+          const finding = completePatch(output, {
+            files: ["./src/finding-1.ts"],
+          });
+          const path = finding.locations[0]!.path;
+          writeSource(fixtures.currentDirectory, path, "updated\n");
+          return 0;
+        },
+      },
+    );
+    expect(outcome.exitCode, outcome.stderr).toBe(2);
+    expect(JSON.parse(outcome.stdout).patches).toMatchObject([
+      { occurrenceId: "occ_1", status: "verified" },
+      { occurrenceId: "occ_2", status: "failed" },
+    ]);
+  });
+
   test("assesses only verified saved patch changes against the initial worktree", async () => {
     const fixtures = await publicationFixtures(initialPatchFiles);
     const cwd = fixtures.currentDirectory;
@@ -1062,6 +1091,11 @@ describe("scan and patch workflow", () => {
           )
         ) {
           risk = await readRiskArtifact(output.appServer.prompt);
+          const env = { ...process.env, ...args[2] };
+          const source = (tree: string) =>
+            gitText(["show", tree + ":src/finding-1.ts"], { cwd, env }).trim();
+          expect(source(risk.base)).toBe("user edit");
+          expect(source(risk.head)).toBe("fixed");
           output.stdout.write(patchRiskAssessment().report);
           return 0;
         }
@@ -1072,7 +1106,11 @@ describe("scan and patch workflow", () => {
     expect(outcome.exitCode, outcome.stderr).toBe(0);
     expect(risk?.files).toEqual(["src/finding-1.ts"]);
     expect(risk?.patch).toContain("-user edit\n+fixed\n");
-    expect(JSON.parse(outcome.stdout).patchRisk.report).toContain(summary);
+    expect(risk?.patch).not.toContain("concurrent edit");
+    const report = JSON.parse(outcome.stdout).patchRisk.report;
+    expect(report).toContain(summary);
+    for (const output of [report, outcome.stderr])
+      expect(output).toMatch(/\b1 changed file\b.*outside/i);
   });
 
   describe("saved-finding Git publication", () => {
@@ -1294,6 +1332,7 @@ describe("scan and patch workflow", () => {
         ]);
         const { currentDirectory: repository, git, remote, result } = fixtures;
         let expectedTree = "";
+        let reported = from;
         result.findings.findings[0]!.locations[0]!.path = from;
         result.findings.findings[1]!.locations[0]!.path = "entry";
         const outcome = await runWorkflow(
@@ -1301,8 +1340,9 @@ describe("scan and patch workflow", () => {
           {
             ...fixtures,
             onCodex: async (_args, output) => {
-              const finding = completePatch(output);
+              const finding = completePatch(output, { files: [reported] });
               if (finding!.occurrenceId === "occ_1") {
+                reported = "entry";
                 await writeFile(join(repository, from), "first fix\n");
               } else {
                 git("rm", "-f", "--", from);

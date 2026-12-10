@@ -21,6 +21,7 @@ from typing import Any, Literal, Mapping
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from snapshot_sqlite import readonly_sqlite_uri
 from workbench.storage import archive_source_directory, worker_usage_directory
+from workbench_target_state import _timestamp_ns
 
 TOKEN_FIELDS = {
     "input_tokens": "inputTokens",
@@ -53,7 +54,7 @@ class RolloutUsage:
     rate_limits: dict[str, dict[str, Any]]
 
 
-def stored_scan_cost_fields(value: str | None) -> dict[str, Any]:
+def stored_scan_cost_fields(value: str | None, *, for_merge: bool = False) -> dict[str, Any]:
     """Project measured usage without changing the existing legacy cost contract."""
 
     if value is None:
@@ -63,10 +64,13 @@ def stored_scan_cost_fields(value: str | None) -> dict[str, Any]:
         return {}
     if "usage" not in stored:
         return {"cost": stored}
-    return {
-        "usage": stored["usage"],
-        **({"cost": stored["cost"]} if isinstance(stored.get("cost"), dict) else {}),
-    }
+    fields = {"usage": stored["usage"]}
+    if isinstance(stored.get("cost"), dict):
+        fields["cost"] = stored["cost"]
+        if for_merge:
+            # Older records lack a price timestamp. Their usage can be newer than the price.
+            fields["costObservedAt"] = stored.get("costObservedAt")
+    return fields
 
 
 def reconcile_completed_scan_cost(
@@ -76,7 +80,7 @@ def reconcile_completed_scan_cost(
 ) -> None:
     """Persist authoritative SDK cost without discarding measured worker usage."""
 
-    stored = stored_scan_cost_fields(scan["cost_json"])
+    stored = stored_scan_cost_fields(scan["cost_json"], for_merge=True)
     completion = stored.get("usage", {}).get("completion")
     native = collect_scan_usage_safely(
         connection,
@@ -109,7 +113,9 @@ def _retain_rate_limit(limits: dict[str, dict[str, Any]], snapshot: dict[str, An
     if not snapshot or not (snapshot.get("primary") or snapshot.get("secondary")):
         return
     key = snapshot["limitId"]
-    if key not in limits or snapshot["observedAt"] >= limits[key]["observedAt"]:
+    if key not in limits or _timestamp_ns(snapshot["observedAt"]) >= _timestamp_ns(
+        limits[key]["observedAt"]
+    ):
         limits[key] = snapshot
 
 
@@ -136,9 +142,11 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     estimates = []
     readings = []
     for observation in observations:
-        if isinstance(observation.get("cost"), dict):
-            estimates.append(observation["cost"])
         usage = observation.get("usage")
+        if isinstance(observation.get("cost"), dict):
+            # Only a fresh receipt derives the price time from its own usage.
+            observed = usage.get("observedAt") if isinstance(usage, dict) else None
+            estimates.append((observation["cost"], observation.get("costObservedAt", observed)))
         if not isinstance(usage, dict):
             continue
         # Rank the token counts by their own observation time, separately from coverage.
@@ -153,13 +161,6 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
             usage if latest_coverage is None else _merge_usage_coverage(latest_coverage, usage)
         )
     usage = _best_usage(readings) if readings else None
-    if usage is not None:
-        merged["usage"] = usage
-    # Prefer the fullest estimate, then the one matching the retained token breakdown.
-    # Read newest first so an equally applicable price correction wins the tie.
-    cost = max(reversed(estimates), key=lambda item: _cost_quality(item, usage), default=None)
-    if cost is not None:
-        merged["cost"] = cost
     if usage is not None and latest_coverage is not None and latest_coverage is not usage:
         # A later coverage check can measure fewer tokens.
         token_time = usage.get("observedAt")
@@ -186,7 +187,30 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
             usage.get(field) != latest_coverage.get(field) for field in TOKEN_FIELDS.values()
         ):
             usage.pop("byRole")
+    if usage is not None:
         merged["usage"] = usage
+    # Match complete usage first. For partial readings keep the fullest estimate.
+    # Compare equally applicable prices by observation time. For legacy
+    # corrections missing a timestamp, prefer the last receipt.
+    cost = None
+    quality = None
+    cost_time = None
+    cost_observed_at = None
+    for estimate, timestamp in reversed(estimates):
+        candidate = _cost_quality(estimate, usage)
+        observed = _timestamp_ns(timestamp)
+        if quality is not None and candidate < quality:
+            continue
+        if candidate == quality and (
+            observed is None or cost_time is None or observed <= cost_time
+        ):
+            continue
+        cost, quality, cost_time = estimate, candidate, observed
+        cost_observed_at = timestamp
+    if cost is not None:
+        merged["cost"] = cost
+        if cost_time is not None:
+            merged["costObservedAt"] = cost_observed_at
     cost_warning = "cost_estimate_covers_earlier_usage"
     if (
         cost is not None
@@ -196,11 +220,7 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     ):
         warnings = set(usage.get("warnings", []))
         warnings.discard(cost_warning)
-        priced_tokens = cost["inputTokens"] + cost["outputTokens"]
-        # A late cache breakdown can change the price without adding tokens.
-        if usage["totalTokens"] > priced_tokens or (
-            usage["totalTokens"] == priced_tokens and not _cost_matches_usage(cost, usage)
-        ):
+        if not _cost_matches_usage(cost, usage):
             warnings.add(cost_warning)
         if warnings != set(usage.get("warnings", [])):
             updated = {**usage}
@@ -223,6 +243,9 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _cost_matches_usage(cost: Mapping[str, Any], usage: Mapping[str, Any]) -> bool:
+    if usage.get("totalTokens") != cost["inputTokens"] + cost["outputTokens"]:
+        return False
+    # A late cache breakdown can change the price without adding tokens.
     fields = ["inputTokens", "outputTokens", "cachedInputTokens"]
     if usage.get("cacheWriteInputTokensReported") is not False:
         fields.append("cacheWriteInputTokens")
@@ -234,8 +257,8 @@ def _cost_matches_usage(cost: Mapping[str, Any], usage: Mapping[str, Any]) -> bo
 def _merge_usage_coverage(previous: dict[str, Any], observed: dict[str, Any]) -> dict[str, Any]:
     if previous == observed:
         return observed
-    previous_at = _timestamp(previous.get("observedAt"))
-    observed_at = _timestamp(observed.get("observedAt"))
+    previous_at = _timestamp_ns(previous.get("observedAt"))
+    observed_at = _timestamp_ns(observed.get("observedAt"))
     if previous_at is not None and observed_at is not None and previous_at > observed_at:
         previous, observed = observed, previous
     previous_scope = previous.get("coverageScope")
@@ -273,9 +296,12 @@ def _merge_usage_coverage(previous: dict[str, Any], observed: dict[str, Any]) ->
     return merged
 
 
-def _cost_quality(cost: Mapping[str, Any], usage: Mapping[str, Any] | None) -> tuple[int, bool]:
+def _cost_quality(
+    cost: Mapping[str, Any], usage: Mapping[str, Any] | None
+) -> tuple[bool, int, bool]:
     matches = usage is not None and _cost_matches_usage(cost, usage)
-    return cost["inputTokens"] + cost["outputTokens"], matches
+    complete = usage is not None and usage.get("coverage") == "complete"
+    return complete and matches, cost["inputTokens"] + cost["outputTokens"], matches
 
 
 def _token_quality(usage: Mapping[str, Any]) -> tuple[int, bool]:
@@ -286,24 +312,24 @@ def _best_usage(readings: list[dict[str, Any]]) -> dict[str, Any]:
     quality = max(map(_token_quality, readings))
     tied = [item for item in reversed(readings) if _token_quality(item) == quality]
     # A fresh read of an old rollout can undo a newer token correction.
-    # Compare event times only when all contenders have them. Runtime reports
-    # can carry just the observation time, which also breaks event-time ties.
-    updates = [_timestamp(item.get("tokensUpdatedAt")) for item in tied]
-    if None not in updates:
-        latest = max(updates)
-        tied = [item for item, update in zip(tied, updates, strict=True) if update == latest]
-    return max(tied, key=_usage_quality)
+    # Eliminate stale events before comparing observation times. Runtime
+    # readings without event timestamps still compete by observation time.
+    updates = [_timestamp_ns(item.get("tokensUpdatedAt")) for item in tied]
+    latest = max((update for update in updates if update is not None), default=None)
+    tied = [item for item, update in zip(tied, updates, strict=True) if update in (None, latest)]
+
+    # Persisted receipts can distinguish instants within the same microsecond.
+    def observation_order(reading):
+        observed = _timestamp_ns(reading.get("observedAt"))
+        return observed is not None, observed
+
+    return max(tied, key=observation_order)
 
 
 def _usage_quality(
-    usage: Mapping[str, Any], *, observed_at: datetime | None = None
+    usage: Mapping[str, Any], *, observed_at: datetime | None
 ) -> tuple[int, bool, datetime]:
-    return (
-        *_token_quality(usage),
-        observed_at
-        or _timestamp(usage.get("observedAt"))
-        or datetime.min.replace(tzinfo=timezone.utc),
-    )
+    return (*_token_quality(usage), observed_at or datetime.min.replace(tzinfo=timezone.utc))
 
 
 def collect_scan_usage_safely(
