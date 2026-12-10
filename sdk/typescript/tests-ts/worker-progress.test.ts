@@ -1,9 +1,32 @@
 import { expect, test } from "bun:test";
 import {
   formatScanProgressCount,
+  scanPhaseLabel,
+  scanPhaseSchema,
   scanProgressUpdatesFromEvent,
   workerStatusFromEvent,
 } from "../src/worker-progress.js";
+
+test("each scan and worker phase has a visible progress label", () => {
+  for (const phase of [
+    ...scanPhaseSchema.options,
+    "ranking",
+    "file_review",
+  ] as const) {
+    expect(scanPhaseLabel(phase)).toMatch(/\S/u);
+  }
+});
+
+test("the initial inventory is formatted before review counts arrive", () => {
+  const progress = {
+    phase: "discovery" as const,
+    filesCompleted: 0,
+    filesTotal: 1_234,
+  };
+  expect(formatScanProgressCount(progress, "phase")).toBe(
+    "1,234 files inventoried",
+  );
+});
 
 test("an empty review queue keeps the file inventory visible", () => {
   const inventory = {
