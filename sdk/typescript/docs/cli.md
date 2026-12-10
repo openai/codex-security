@@ -3354,7 +3354,9 @@ the local edits available for review.
 The assessment does not change the patch or merge state.
 If a saved finding reports no change after editing files, or reports a verified
 patch without naming any files, the command exits with code 2 before assessment
-or publication. Inspect the local edits before retrying.
+or publication. For local patches, every file listed in a verified result must
+have changed during that finding's patch turn. A mismatch also exits with code 2
+and leaves the finding unresolved. Inspect the local edits before retrying.
 
 Patching first checks that its sandbox can start. Failure reports
 `SANDBOX_UNAVAILABLE`; no file changes from the task reports `NO_PATCH_APPLIED`.

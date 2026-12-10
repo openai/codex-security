@@ -7928,7 +7928,7 @@ export async function main(
               selected.repository,
               patchBase,
               dependencies,
-              publication !== undefined,
+              publication ? ["--ignore-submodules=none"] : [],
             );
             patchResult = {
               scanId: selected.scanId,
@@ -10561,7 +10561,7 @@ async function changedPatchFiles(
   repository: string,
   base: string | Map<string, string>,
   dependencies: CliDependencies,
-  includeSubmodules = false,
+  diffOptions: readonly string[] = [],
 ): Promise<string[]> {
   if (base instanceof Map) {
     const head = await snapshotPatchDirectory(repository);
@@ -10575,7 +10575,7 @@ async function changedPatchFiles(
     [
       "--literal-pathspecs",
       "diff",
-      ...(includeSubmodules ? ["--ignore-submodules=none"] : []),
+      ...diffOptions,
       "--name-only",
       "-z",
       base,
@@ -10995,6 +10995,7 @@ async function runFindingPatches(
     let status: number;
     let changed: boolean;
     let observedTree: string | undefined;
+    let observedFiles: Set<string> | undefined;
     let base: string | Map<string, string>;
     try {
       base = await snapshotPatchState(selected.repository, dependencies);
@@ -11025,9 +11026,17 @@ async function runFindingPatches(
         );
         changed = base !== observedTree;
       } else {
-        changed =
-          (await changedPatchFiles(selected.repository, base, dependencies))
-            .length > 0;
+        // Compare against this turn only, including both sides of a rename.
+        const files = await changedPatchFiles(
+          selected.repository,
+          base,
+          dependencies,
+          ["--relative", "--no-renames"],
+        );
+        observedFiles = new Set(
+          files.map((file) => resolve(selected.repository, file)),
+        );
+        changed = observedFiles.size > 0;
       }
     } finally {
       progress.stop();
@@ -11078,6 +11087,17 @@ async function runFindingPatches(
         ) {
           patch = failed(
             "The verified patch did not identify any changed files.",
+          );
+        } else if (
+          parsed.data.status === "verified" &&
+          observedFiles &&
+          parsed.data.files.some(
+            (file) => !observedFiles.has(resolve(selected.repository, file)),
+          )
+        ) {
+          patch = failed(
+            "The patch reported files that did not change for this finding.",
+            parsed.data.files,
           );
         } else {
           patch = parsed.data;
