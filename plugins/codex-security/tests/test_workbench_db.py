@@ -1658,6 +1658,25 @@ def test_removing_git_metadata_keeps_original_revision_and_warns(tmp_path):
     assert manifest["scan"]["target"]["revision"] == rev
 
 
+def test_artifact_listing_does_not_enumerate_a_linked_finding(tmp_path, workbench_api, monkeypatch):
+    scan = tmp_path / "scan"
+    (scan / "findings").mkdir(parents=True)
+    sibling = tmp_path / "other"
+    poc = sibling / "poc"
+    poc.mkdir(parents=True)
+    (poc / "example.txt").write_text("other")
+    (scan / "findings" / "example").symlink_to(sibling, target_is_directory=True)
+    details = {"writeup": {"reportPath": "findings/example/example.md"}}
+    original = os.scandir
+
+    def inspect(directory):
+        assert not os.path.samefile(directory, poc)
+        return original(directory)
+
+    monkeypatch.setattr(os, "scandir", inspect)
+    assert workbench_api["finding_artifact_paths"](scan, details) == []
+
+
 def test_writeup_and_poc_projection_keeps_safe_artifacts_and_omits_escaped_source(tmp_path):
     state, target = empty_target_paths(tmp_path)
     outside = tmp_path / "outside"
@@ -1805,6 +1824,18 @@ def test_source_excerpt_at_last_source_line(tmp_path, workbench_api, source, exp
     excerpt = partial(workbench_api["finding_source_excerpt"], scan, target, scopes=["."])
     assert excerpt([{"path": "README.md", "startLine": last}]) == expected
     assert excerpt([{"path": "README.md", "startLine": last + 1}]) is None
+
+
+@pytest.mark.parametrize("encoding", ["utf-16-le", "utf-16-be"])
+def test_source_excerpt_decodes_bom_marked_utf16(tmp_path, workbench_api, encoding):
+    target = tmp_path / "target"
+    revision = commit_source_fixture(target, "\ufeffone\r\n二😀".encode(encoding))
+    scan = {"target_revision": revision, "target_snapshot_digest": None, "diff_target_kind": None}
+    location = {"path": "README.md", "startLine": 2}
+    assert (
+        workbench_api["finding_source_excerpt"](scan, target, [location], ["."])
+        == "1  one\n2  二😀"
+    )
 
 
 def test_workbench_preserves_dirty_git_scan_after_worktree_changes(tmp_path: Path) -> None:

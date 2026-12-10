@@ -46,6 +46,8 @@ from finalize_scan_contract import (
     PRODUCER_NAME,
     ContractError,
     RecoverableContractError,
+    _open_scan_local_directory,
+    _open_verified_scan_directory,
     _prepare_scan_finalization,
     _write_prepared_scan_finalization,
     finalize_scan,
@@ -54,7 +56,7 @@ from finalize_scan_contract import (
 )
 from finding_preview import bounded_finding_details
 from report_projection import WRITEUP_REPORT_PATH_RE
-from windows_scan_local_files import pin_replay_metadata
+from windows_scan_local_files import _checked_output_directory, pin_replay_metadata
 from workbench import handoff
 from workbench.storage import (
     create_private_directory,
@@ -3038,6 +3040,29 @@ def finding_result(
     return result
 
 
+def _finding_directory_entries(
+    scan_dir: Path, directory: PurePosixPath
+) -> tuple[list[str], list[str]]:
+    """Enumerate through verified directories before checking individual artifact files."""
+    children, files = [], []
+    with ExitStack() as stack:
+        if os.name == "nt":
+            root = (scan_dir / directory).absolute()
+            stack.enter_context(_checked_output_directory(root))
+        else:
+            scan = _open_verified_scan_directory(scan_dir)
+            stack.callback(os.close, scan)
+            root = _open_scan_local_directory(scan, directory.parts, create=False)
+            stack.callback(os.close, root)
+        with os.scandir(root) as entries:
+            for entry in entries:
+                if entry.is_dir(follow_symlinks=False):
+                    children.append(entry.name)
+                elif entry.is_file(follow_symlinks=False):
+                    files.append(entry.name)
+    return children, files
+
+
 def finding_artifact_paths(scan_dir: Path, details: dict[str, Any]) -> list[str]:
     writeup = details.get("writeup")
     report_path = writeup.get("reportPath") if isinstance(writeup, dict) else None
@@ -3051,10 +3076,10 @@ def finding_artifact_paths(scan_dir: Path, details: dict[str, Any]) -> list[str]
     while visited < len(directories):
         directory = directories[visited]
         visited += 1
-        root = scan_dir / directory
-        if os.path.islink(root):
+        try:
+            children, files = _finding_directory_entries(scan_dir, directory)
+        except (OSError, ValueError):
             continue
-        _, children, files = next(os.walk(root), (None, [], []))
         for name in sorted(files):
             path = (directory / name).as_posix()
             if scan_local_regular_file(scan_dir, path):
@@ -3064,8 +3089,7 @@ def finding_artifact_paths(scan_dir: Path, details: dict[str, Any]) -> list[str]
         for name in sorted(children):
             if len(directories) >= FINDING_ARTIFACT_DIRECTORIES_LIMIT:
                 break
-            if not os.path.islink(root / name):
-                directories.append(directory / name)
+            directories.append(directory / name)
     return artifacts
 
 
