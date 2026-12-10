@@ -352,6 +352,11 @@ export class DeepScanCoordinator {
 
       this.setupComplete = true;
       const loopResult = await this.runIterations();
+      // Recovery can reach publication without dispatching a worker.
+      await this.options.executor.prepareParentTurn?.(
+        this.state.scanDir,
+        this.abortController.signal,
+      );
       await this.checkParentRefusal();
       if (this.canceled || this.externallyFailed) return;
       this.abortController.signal.throwIfAborted();

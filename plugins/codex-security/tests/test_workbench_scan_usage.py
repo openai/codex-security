@@ -14,6 +14,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from functools import partial
+from itertools import permutations
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -566,6 +567,28 @@ def test_native_usage_respects_scan_window_and_preserves_cache_details(
 
     assert usage.tokens == _counts(20, 3, 2, cache_write_input_tokens=4)
     assert usage.warnings == set()
+
+
+@pytest.mark.parametrize(("new_replay", "worker_tokens"), [(False, 110), (True, 660)])
+def test_worker_excludes_largest_parent_counter_within_one_replay(scan, new_replay, worker_tokens):
+    at = scan.started_at
+    parent = _token_event(at, 1_000, 100)
+    scan.write_parent_rollout([parent])
+    copied = [_event(at, "session_meta", {"id": "scan-parent"}), parent]
+    if new_replay:
+        copied.append(_event(at, "session_meta", {"id": "other"}))
+    copied.append(_token_event(at, 500, 50))
+    scan.write_rollout(
+        "worker",
+        [_token_event(at, 1_100, 110)],
+        parent="scan-parent",
+        copied_events=copied,
+    )
+
+    usage = scan.read_usage()
+    assert usage["coverage"] == "complete"
+    assert usage["byRole"]["workers"]["totalTokens"] == worker_tokens
+    assert usage["totalTokens"] == 1_100 + worker_tokens
 
 
 def test_native_worker_usage_excludes_inherited_totals_and_survives_resume(
@@ -1803,24 +1826,36 @@ def test_failed_scan_reconciles_runtime_subtotals_without_double_counting(scan) 
 
 
 def test_replayed_estimate_keeps_the_price_for_the_corrected_cache_breakdown(scan) -> None:
-    def receipt(second: int, cached: int, usd: float) -> str:
+    _check_cache_correction(scan, (0, 1, 0))
+
+
+@pytest.mark.parametrize("order", list(permutations(range(3))))
+def test_lower_subtotal_does_not_mask_a_delayed_cache_correction(scan, order) -> None:
+    replay = _check_cache_correction(scan, order)
+    assert replay["usage"]["observedAt"] == (START + timedelta(seconds=3)).isoformat()
+    assert replay["usage"]["tokensObservedAt"] == (START + timedelta(seconds=2)).isoformat()
+
+
+def _check_cache_correction(scan, order):
+    readings = [(40, 0, 0.01), (40, 12, 0.009), (20, 0, 0.006)]
+    for index in order:
+        inputs, cached, price = readings[index]
         usage = {
             "coverage": "complete",
             "source": "codex_runtime",
             "threadCount": 1,
-            "observedAt": (START + timedelta(seconds=second)).isoformat(),
-            **_counts(40, cached, 5),
+            "observedAt": (START + timedelta(seconds=index + 1)).isoformat(),
+            **_counts(inputs, cached, 5),
         }
-        cost = scan_cost("fixture-model", input_tokens=40, cached=cached, output_tokens=5, usd=usd)
-        return json.dumps({"usage": usage, "cost": cost})
+        cost = scan_cost(
+            "fixture-model", input_tokens=inputs, cached=cached, output_tokens=5, usd=price
+        )
+        replay = scan.fail("--cost-json", json.dumps({"usage": usage, "cost": cost}))["scan"]
 
-    original = receipt(1, 0, 0.01)
-    scan.fail("--cost-json", original)
-    scan.fail("--cost-json", receipt(2, 12, 0.009))
-    replay = scan.fail("--cost-json", original)["scan"]
     assert replay["usage"]["cachedInputTokens"] == 12
     assert replay["cost"]["cachedInputTokens"] == 12
     assert replay["cost"]["estimatedUsd"] == 0.009
+    return replay
 
 
 @pytest.mark.parametrize("writes", [None, 0])
