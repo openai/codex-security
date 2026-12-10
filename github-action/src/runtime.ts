@@ -40,6 +40,7 @@ export interface RuntimeOptions {
   repository: string;
   provider: ScanCredentials['provider'];
   model: string;
+  useRunnerNpmConfig?: boolean;
   log?: (line: string) => void;
 }
 export interface Runtime {
@@ -95,6 +96,16 @@ async function regularFile(path: string): Promise<string> {
   const info = await lstat(target);
   if (!info.isFile()) throw new Error('Runtime prerequisite must be a regular file.');
   return target;
+}
+
+async function runnerConfigurationFile(name: 'NPM_CONFIG_USERCONFIG' | 'NODE_EXTRA_CA_CERTS'): Promise<string | undefined> {
+  const path = process.env[name];
+  if (path === undefined) return undefined;
+  if (!isAbsolute(path)) throw new Error(`${name} must be an absolute path.`);
+  const file = await regularFile(path);
+  // npm silently falls back to its default registry for an unreadable user config.
+  await fs.promises.access(file, fs.constants.R_OK);
+  return file;
 }
 
 /** Anchor PATH lookup before installer, scanner, or worker cwd changes. */
@@ -243,11 +254,17 @@ export async function setupRuntime(options: RuntimeOptions): Promise<Runtime> {
     const destination = join(root, 'install');
     await copyFile(packagePath, join(destination, 'package.json'));
     await writeFile(join(destination, 'package-lock.json'), lockBytes, { mode: 0o600, flag: 'wx' });
-    const userConfig = join(root, 'npm-user.conf');
+    const [userConfig, caCerts] = options.useRunnerNpmConfig
+      ? await Promise.all([runnerConfigurationFile('NPM_CONFIG_USERCONFIG'), runnerConfigurationFile('NODE_EXTRA_CA_CERTS')])
+      : [];
     const globalConfig = join(root, 'npm-global.conf');
-    await writeFile(userConfig, '', { mode: 0o600, flag: 'wx' });
     await writeFile(globalConfig, '', { mode: 0o600, flag: 'wx' });
-    const install = await runProcess(npmPath, ['ci', '--ignore-scripts', '--include=optional', `--registry=${REGISTRY}`, `--userconfig=${userConfig}`, `--globalconfig=${globalConfig}`, `--cache=${join(root, 'npm-cache')}`, '--no-audit', '--no-fund', '--loglevel=error'], { cwd: destination, env, timeoutMs: 10 * 60 * 1000, log: options.log });
+    const args = ['ci', '--ignore-scripts', '--include=optional', '--no-audit', '--no-fund', '--loglevel=error',
+      `--userconfig=${userConfig ?? '/dev/null'}`, `--globalconfig=${globalConfig}`, `--cache=${join(root, 'npm-cache')}`];
+    if (!userConfig) args.push(`--registry=${REGISTRY}`);
+    const install = await runProcess(npmPath, args, {
+      cwd: destination, env: {...env, NODE_EXTRA_CA_CERTS: caCerts}, timeoutMs: 10 * 60 * 1000, log: options.log,
+    });
     if (install.exitCode !== 0 || install.timedOut || install.interrupted) {
       // npm can write lockfile diagnostics to stdout.
       const details = safeLogLines([install.stderr, install.stdout].join('\n')).join('\n');

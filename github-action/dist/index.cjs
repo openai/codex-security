@@ -54363,6 +54363,7 @@ function parseInputs(read, workspace) {
     failOnSeverity,
     verbose: bool("verbose", true),
     dryRun,
+    useRunnerNpmConfig: bool("use-runner-npm-config", false),
     summary: bool("summary", true),
     annotations: bool("annotations", true),
     uploadArtifacts: bool("upload-artifacts", false),
@@ -54778,6 +54779,14 @@ async function regularFile(path6) {
   if (!info2.isFile()) throw new Error("Runtime prerequisite must be a regular file.");
   return target;
 }
+async function runnerConfigurationFile(name) {
+  const path6 = process.env[name];
+  if (path6 === void 0) return void 0;
+  if (!(0, import_node_path4.isAbsolute)(path6)) throw new Error(`${name} must be an absolute path.`);
+  const file = await regularFile(path6);
+  await import_node_fs.default.promises.access(file, import_node_fs.default.constants.R_OK);
+  return file;
+}
 function captureRunnerPath(value = process.env.PATH ?? "/usr/bin:/bin", cwd = process.cwd()) {
   return value.split(import_node_path4.delimiter).map((entry) => (0, import_node_path4.resolve)(cwd, entry)).join(import_node_path4.delimiter);
 }
@@ -54915,11 +54924,27 @@ async function setupRuntime(options) {
     const destination = (0, import_node_path4.join)(root, "install");
     await (0, import_promises3.copyFile)(packagePath, (0, import_node_path4.join)(destination, "package.json"));
     await (0, import_promises3.writeFile)((0, import_node_path4.join)(destination, "package-lock.json"), lockBytes, { mode: 384, flag: "wx" });
-    const userConfig = (0, import_node_path4.join)(root, "npm-user.conf");
+    const [userConfig, caCerts] = options.useRunnerNpmConfig ? await Promise.all([runnerConfigurationFile("NPM_CONFIG_USERCONFIG"), runnerConfigurationFile("NODE_EXTRA_CA_CERTS")]) : [];
     const globalConfig = (0, import_node_path4.join)(root, "npm-global.conf");
-    await (0, import_promises3.writeFile)(userConfig, "", { mode: 384, flag: "wx" });
     await (0, import_promises3.writeFile)(globalConfig, "", { mode: 384, flag: "wx" });
-    const install = await runProcess(npmPath, ["ci", "--ignore-scripts", "--include=optional", `--registry=${REGISTRY}`, `--userconfig=${userConfig}`, `--globalconfig=${globalConfig}`, `--cache=${(0, import_node_path4.join)(root, "npm-cache")}`, "--no-audit", "--no-fund", "--loglevel=error"], { cwd: destination, env, timeoutMs: 10 * 60 * 1e3, log: options.log });
+    const args = [
+      "ci",
+      "--ignore-scripts",
+      "--include=optional",
+      "--no-audit",
+      "--no-fund",
+      "--loglevel=error",
+      `--userconfig=${userConfig ?? "/dev/null"}`,
+      `--globalconfig=${globalConfig}`,
+      `--cache=${(0, import_node_path4.join)(root, "npm-cache")}`
+    ];
+    if (!userConfig) args.push(`--registry=${REGISTRY}`);
+    const install = await runProcess(npmPath, args, {
+      cwd: destination,
+      env: { ...env, NODE_EXTRA_CA_CERTS: caCerts },
+      timeoutMs: 10 * 60 * 1e3,
+      log: options.log
+    });
     if (install.exitCode !== 0 || install.timedOut || install.interrupted) {
       const details = safeLogLines([install.stderr, install.stdout].join("\n")).join("\n");
       throw new Error(`Integrity-locked CLI installation failed (exit ${install.exitCode}${install.timedOut ? ", timed out" : ""}${install.interrupted ? ", interrupted" : ""}).
@@ -98355,7 +98380,15 @@ async function runAction(actionRoot, overrides = {}) {
       const preparationStarted = performance.now();
       let timer = heartbeat("CLI preparation", preparationStarted);
       try {
-        runtime = await deps.setupRuntime({ actionRoot, tempRoot, repository: target.repository, provider: inputs.provider, model: inputs.model, log: inputs.verbose ? info : void 0 });
+        runtime = await deps.setupRuntime({
+          actionRoot,
+          tempRoot,
+          repository: target.repository,
+          provider: inputs.provider,
+          model: inputs.model,
+          useRunnerNpmConfig: inputs.useRunnerNpmConfig,
+          log: inputs.verbose ? info : void 0
+        });
       } finally {
         clearInterval(timer);
       }
