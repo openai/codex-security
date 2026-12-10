@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import { jsonLineInputSource } from "./support/json-line-input-source.ts";
-import { readJson, readJsonLines } from "./support/json.ts";
+import { jsonLines, readJson, readJsonLines } from "./support/json.ts";
 import type { ChildProcess, SpawnOptions } from "node:child_process";
 interface PreflightFixture {
   codexPath: string;
@@ -533,10 +533,23 @@ test(async function testStdioFailuresRemainRetryable() {
   }
 });
 
-test("only a native config type mismatch stops retries while preserving the RPC diagnostic", async () => {
+test("native config type mismatches and duplicate keys stop retries and preserve the RPC diagnostic", async () => {
   const mismatch =
     "invalid configuration: invalid type: integer `1`, expected a string\nin `model`\n";
+  const duplicate =
+    "failed to read configuration layers: /example home/config.toml:12:2: duplicate key";
   for (const [method, code, message, terminal, context] of [
+    ["config/read", -32603, duplicate, true],
+    ["config/read", -32603, duplicate, true, "parent"],
+    ["config/read", -32602, duplicate, false],
+    ["initialize", -32603, duplicate, false],
+    ["config/read", -32603, "transport error: " + duplicate, false],
+    [
+      "config/read",
+      -32603,
+      "failed to read configuration layers: duplicate key",
+      false,
+    ],
     ["config/read", -32603, mismatch, true],
     ["config/read", -32603, mismatch, true, "parent"],
     ["config/read", -32602, mismatch, false],
@@ -859,6 +872,23 @@ test(async function testParentTurnCyberAccessProgram() {
       assert.equal(await check(), undefined);
     },
   );
+  await withFakeCodex({}, async (fixture) => {
+    const file = fixture.callsPath + ".parent.jsonl";
+    await writeFile(
+      file,
+      jsonLines([context("older", "other_program")]) + "{broken\n",
+    );
+    // Without the current turn the initial read must still report damaged input.
+    await assert.rejects(load(fixture, true), SyntaxError);
+    await appendFile(
+      file,
+      jsonLines([context(parentTurn.turnId, "future_program"), refusal]),
+    );
+    const parent = await load(fixture, true);
+    assert.equal(parent?.cyberAccessProgram, "future_program");
+    assert.equal(await parent?.readRefusal?.(), "Refused");
+    assert.equal(await read(fixture), "future_program");
+  });
   for (const program of ["future_program", null]) {
     await withFakeCodex(
       {

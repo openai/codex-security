@@ -21,7 +21,13 @@ import {
   providerPreflightCommand,
   restoreProviderProfile,
 } from "../src/provider-profile.js";
-import { mergeCodexOverrides, structuredCodexConfig } from "../src/config.js";
+import {
+  loadCodexConfig,
+  mergeCodexOverrides,
+  splitCodexConfig,
+  structuredCodexConfig,
+  type JsonObject,
+} from "../src/config.js";
 import {
   type CodexCommand,
   codexSecurityCredentialHome,
@@ -205,6 +211,166 @@ test("saved provider reads preserve JSON parse and permission failures", async (
     } finally {
       await chmod(jsonPath, 0o600);
     }
+  }
+});
+
+test("literal provider tables merge with sibling catalog overrides in either order", async () => {
+  const leaf = "https://example.test/leaf";
+  const provider = { name: "Synthetic", base_url: "https://example.test/v1" };
+  for (const openai of [
+    provider,
+    { ...provider, model_catalog_url: "https://example.test/table" },
+  ]) {
+    const table = { "model_providers.openai": openai };
+    const catalog = { "model_providers.openai.model_catalog_url": leaf };
+    for (const codexOverrides of [
+      { ...table, ...catalog },
+      { ...catalog, ...table },
+    ]) {
+      const { overrides } = await loadCodexConfig({ codexOverrides });
+      const resolved = {
+        model_providers: { openai: { model_catalog_url: leaf, ...openai } },
+      };
+      expect(overrides).toEqual(resolved);
+      expect(splitCodexConfig(codexOverrides)).toEqual({
+        resolved,
+        structured: {},
+      });
+    }
+  }
+});
+
+test("provider routes stay private and respect table and profile precedence", () => {
+  const gateway = {
+    name: "Synthetic",
+    base_url: "https://gateway.example.test",
+  };
+  const table = { "model_providers.gateway": gateway };
+  const leaves = {
+    "model_providers.gateway.base_url": "https://unused.example.test",
+    "model_providers.gateway.env_key": "SYNTHETIC_KEY",
+    "model_providers.gateway.query_params.api.version": "preview",
+    "model_providers.gateway.env_http_headers.X-Test.Id": "SYNTHETIC_HEADER",
+    "model_providers.gateway.auth.env.PRIVATE_TOKEN": "synthetic",
+  };
+  for (const settings of [
+    { ...table, ...leaves },
+    { ...leaves, ...table },
+    { ...leaves, model_providers: { gateway } },
+    { ...leaves, profile: "review", profiles: { review: table } },
+  ]) {
+    expect(splitCodexConfig(settings)).toEqual({
+      structured: {},
+      resolved: {
+        model_providers: {
+          gateway: {
+            ...gateway,
+            env_key: "SYNTHETIC_KEY",
+            query_params: { "api.version": "preview" },
+            env_http_headers: { "X-Test.Id": "SYNTHETIC_HEADER" },
+            auth: { env: { PRIVATE_TOKEN: "synthetic" } },
+          },
+        },
+      },
+    });
+  }
+});
+
+test("provider auth settings expand at each level in private profiles", () => {
+  const auth = { command: "synthetic-auth", "env.PRIVATE_TOKEN": "synthetic" };
+  const spellings: JsonObject[] = [
+    { "model_providers.gateway.auth": auth },
+    { "model_providers.gateway": { auth } },
+    { model_providers: { gateway: { auth } } },
+    {
+      "model_providers.gateway.auth.env.PRIVATE_TOKEN": "unused",
+      model_providers: { gateway: { auth } },
+    },
+    {
+      "model_providers.gateway": {
+        "auth.env": { PRIVATE_TOKEN: "synthetic" },
+        "auth.env.PRIVATE_TOKEN": "unused",
+        "auth.command": auth.command,
+      },
+    },
+  ];
+  const gateway = {
+    auth: { command: auth.command, env: { PRIVATE_TOKEN: "synthetic" } },
+  };
+  for (const settings of spellings) {
+    expect(splitCodexConfig(settings)).toEqual({
+      structured: {},
+      resolved: { model_providers: { gateway } },
+    });
+  }
+});
+
+test("provider header overrides merge into the private profile before launch", async () => {
+  const home = await temporaryDirectory();
+  const settings = {
+    model_provider: "gateway",
+    model_providers: { gateway: { http_headers: { "X-Inner": "root" } } },
+    "model_providers.gateway": {
+      name: "Synthetic",
+      wire_api: "responses",
+      http_headers: { "X-Root": "keep", "X-Selected": "root" },
+      "http_headers.X-Inner": "inner",
+      "auth.env.HELPER_MODE": "synthetic",
+    },
+    profile: "review",
+    profiles: {
+      review: { "model_providers.gateway.http_headers.X-Selected": "review" },
+    },
+  };
+  const native = await createProviderProfile(home, settings);
+  expect(parse(await readFile(native.path, "utf8"))).toEqual({
+    model_providers: {
+      gateway: {
+        name: "Synthetic",
+        wire_api: "responses",
+        auth: { env: { HELPER_MODE: "synthetic" } },
+        http_headers: {
+          "X-Root": "keep",
+          "X-Selected": "review",
+          "X-Inner": "inner",
+        },
+      },
+    },
+  });
+  expect(structuredCodexConfig(settings)).toEqual({
+    model_provider: "gateway",
+  });
+  const command = await providerPreflightCommand(
+    resolveCodexCommand({}),
+    settings,
+  );
+  expect(command.args?.join(" ")).not.toContain("http_headers");
+});
+
+test("equivalent SDK header spellings use the same private provider table", () => {
+  const headers = { "X-Synthetic": "marker" };
+  const gateway = { http_headers: headers };
+  const dotted = { "http_headers.X-Synthetic": "marker" };
+  const spellings: JsonObject[] = [
+    { model_providers: { gateway } },
+    { "model_providers ": { gateway } },
+    {
+      model_providers: {
+        gateway: { http_headers: { "X-Synthetic": "unused" } },
+      },
+      "model_providers ": { gateway: dotted },
+    },
+    { model_providers: { gateway: dotted } },
+    { "model_providers.gateway": gateway },
+    { "model_providers.gateway": dotted },
+    { "model_providers.gateway.http_headers": headers },
+    { "model_providers.gateway.http_headers.X-Synthetic": "marker" },
+  ];
+  for (const settings of spellings) {
+    expect(splitCodexConfig(settings)).toEqual({
+      structured: {},
+      resolved: { model_providers: { gateway } },
+    });
   }
 });
 

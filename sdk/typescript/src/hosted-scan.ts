@@ -1,7 +1,7 @@
 import { hash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
-  readScanFile,
+  digestScanFiles,
   safeScopePath,
   validatedFileDigests,
 } from "./contract.js";
@@ -21,7 +21,7 @@ import { isAbsolute, relative, resolve, sep } from "node:path";
 import { z } from "zod";
 import { CodexSecurity, type CodexSecuritySurface } from "./api.js";
 import { severityRubricSnapshotSchema } from "./classify-severity-records.js";
-import { errorMessage } from "./errors.js";
+import { errorMessage, ScanInterruptedError } from "./errors.js";
 import {
   abortable,
   DiffTarget,
@@ -301,13 +301,15 @@ export async function runHostedScanInternal(
       options.signal?.aborted &&
       (Object.is(error, options.signal.reason) ||
         (error instanceof DOMException && error.name === "AbortError"))
-    )
+    ) {
+      const status = hostedScanFailureStatus(undefined, options.signal);
       return {
         ...base(),
-        status: "canceled" as const,
-        error: `Canceled before checkout verification finished: ${errorMessage(error)}`,
+        status,
+        error: `${status === "canceled" ? "Canceled" : "Failed"} before checkout verification finished: ${errorMessage(error)}`,
         artifacts: [],
       };
+    }
     throw error;
   }
   const onEvent = (event: ScanExecutionEvent): void => {
@@ -365,6 +367,10 @@ export async function runHostedScanInternal(
         if (scan.status === "canceled" || scan.status === "failed")
           stoppedStatus = scan.status;
       },
+      onTelemetry({ outcome }) {
+        if (outcome === "canceled" || outcome === "failed")
+          stoppedStatus ??= outcome;
+      },
       onProgress(progress) {
         onEvent({ type: "progress", progress });
       },
@@ -398,7 +404,6 @@ export async function runHostedScanInternal(
     )
       throw new Error("Completed artifacts do not match the requested scope.");
     const sources = result.manifest.scan["preservedSources"];
-    const sealedDigests = validatedFileDigests.get(result.manifest)!;
     const names = new Set([
       "scan-manifest.json",
       "findings.json",
@@ -408,25 +413,11 @@ export async function runHostedScanInternal(
     ]);
     if (result.ownerSuggestionsPath !== undefined)
       names.add("owner-suggestions.json");
-    const artifacts = await Promise.all(
-      [...names].sort().map(async (path) => {
-        const contents = await readScanFile(outputDirectory, path, path);
-        return {
-          path,
-          sha256: hash("sha256", contents),
-          bytes: contents.byteLength,
-        };
-      }),
+    const artifacts = await digestScanFiles(
+      outputDirectory,
+      [...names].sort(),
+      validatedFileDigests.get(result.manifest)!,
     );
-    // Report a seal mismatch after the concurrent reads have closed their files.
-    for (const { path, sha256 } of artifacts) {
-      const expected = sealedDigests.get(path);
-      if (expected !== undefined && expected !== sha256) {
-        throw new Error(
-          `The sealed file ${path} changed before the hosted receipt was created.`,
-        );
-      }
-    }
     return {
       ...base(),
       status: "completed" as const,
@@ -436,8 +427,11 @@ export async function runHostedScanInternal(
       artifacts,
     };
   } catch (error) {
+    // A late abort cannot turn a preparation or integrity error into cancellation.
+    let signal = options.signal;
     if (error instanceof ScanExecutionError) execution = error.result;
-    const status = hostedScanFailureStatus(error, options.signal, execution);
+    else if (!(error instanceof ScanInterruptedError)) signal = undefined;
+    const status = hostedScanFailureStatus(error, signal, execution);
     return {
       ...base(),
       // A late abort during cleanup cannot change an already committed failure.
