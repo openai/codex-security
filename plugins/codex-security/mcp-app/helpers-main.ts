@@ -108,9 +108,9 @@ function runHelper(): void {
     "list-dedupe-groups":
       "Usage: list-dedupe-groups\nReads a JSON object from stdin with an absolute stateDirectory and payload.findingId.",
     "set-scan-thread":
-      "Usage: set-scan-thread\nReads a JSON object from stdin with an absolute stateDirectory and payload containing scanId, threadId and optional timeBudgetStartedAt.",
+      "Usage: set-scan-thread\nReads a JSON object from stdin with an absolute stateDirectory and payload containing scanId, threadId and optional timeBudgetStartedAt. Use the full scanId exactly as returned by scan registration, including case.",
     "severity-classification":
-      "Usage: severity-classification\nReads a JSON object from stdin with an absolute stateDirectory and payload describing the begin or save action.",
+      "Usage: severity-classification\nReads a JSON object from stdin with an absolute stateDirectory and payload describing the begin, save, or finish action.",
     "read-severity-classification":
       "Usage: read-severity-classification --scan-id <id>\nReads a JSON object from stdin with an absolute stateDirectory. Reads saved assessments without updating the database.",
   };

@@ -701,6 +701,7 @@ describe("Cloud publication", () => {
       Response.json({ ...accepted, finding_count: 1 }),
       Response.json({ ...accepted, finding_ids: ["first"] }),
       Response.json({ ...accepted, finding_ids: ["first", "first"] }),
+      Response.json({ ...accepted, finding_ids: ["first", " \t "] }),
     ]) {
       await expect(
         publishFindingsCsvToCloud(path, {

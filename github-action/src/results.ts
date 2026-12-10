@@ -1,7 +1,7 @@
 import { constants } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { isRecord, safeSourcePath, assertSafeSarif } from './sarif.ts';
+import { isRecord, safeSourcePath, parseSarif } from './sarif.ts';
 
 export type Severity = 'critical' | 'high' | 'medium' | 'low' | 'informational';
 export type ScanStatus = 'completed' | 'failed' | 'skipped';
@@ -98,15 +98,13 @@ export async function readReportFile(root: string, name: string): Promise<Buffer
   return processReportFile(root, name);
 }
 
-async function prepareSarif(root: string): Promise<void> {
+async function prepareSarif(root: string, scanId: string): Promise<void> {
   await processReportFile(root, 'exports/results.sarif', (bytes) => {
-    const sarif: unknown = JSON.parse(bytes.toString('utf8'));
-    assertSafeSarif(sarif);
+    const sarif = parseSarif(bytes);
     // Migrate older CLI scan IDs so upload-sarif can assign the workflow category.
-    if (!isRecord(sarif) || !Array.isArray(sarif.runs)) return;
     let changed = false;
     for (const run of sarif.runs) {
-      if (!isRecord(run) || run.automationDetails === undefined) continue;
+      if (run.automationDetails === undefined) continue;
       const details = run.automationDetails;
       if (isRecord(details) && typeof details.id === 'string') {
         const properties = isRecord(run.properties) ? run.properties : {};
@@ -115,6 +113,11 @@ async function prepareSarif(root: string): Promise<void> {
       }
       delete run.automationDetails;
       changed = true;
+    }
+    for (const run of sarif.runs) {
+      if (!isRecord(run) || !isRecord(run.properties)) continue;
+      const id = run.properties.codexSecurityScanId;
+      if (id !== undefined && id !== scanId) throw new Error('SARIF scan ID does not match the manifest.');
     }
     if (changed) return Buffer.from(JSON.stringify(sarif));
   });
@@ -195,9 +198,9 @@ export async function analyzeResults(options: ResultOptions): Promise<ScanResult
   if (value.sarifPath != null) {
     try {
       if (value.sarifPath !== sarifPath) throw new Error('SARIF path is outside the expected report location.');
-      await prepareSarif(options.resultsDirectory);
+      await prepareSarif(options.resultsDirectory, value.manifest.scan.id);
       result.paths.sarifPath = sarifPath;
-    } catch { result.errors.push('SARIF report is missing, unsafe, or unreadable.'); }
+    } catch { result.errors.push('SARIF report is missing, unsafe, unreadable, or from a different scan.'); }
   }
   result.reportStatus = result.paths.sarifPath ? 'ready' : 'partial';
   result.sarifUploadReady = result.scanStatus === 'completed' && result.reportStatus === 'ready' && options.publishable;

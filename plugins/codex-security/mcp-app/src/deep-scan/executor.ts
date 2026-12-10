@@ -160,6 +160,84 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
     this.watchRefusal = this.modelSettings.parentTurn?.threadId === threadId;
   }
 
+  private async workerEnvironment(parentSandbox: DeepWorkerParentSandbox) {
+    const childEnv = await snapshotWorkerEnvironment();
+    // Snapshot the SDK's per-scan config once for this coordinator, including resumes.
+    const runtimeSettings = await this.getRuntimeSettings(childEnv);
+    for (const [name, value] of Object.entries(
+      runtimeSettings.environment ?? {},
+    )) {
+      if (process.platform === "win32") {
+        for (const key of Object.keys(childEnv)) {
+          if (key.toUpperCase() === name.toUpperCase()) delete childEnv[key];
+        }
+      }
+      childEnv[name] = value;
+    }
+    if (parentSandbox.pluginReadRoot !== undefined)
+      childEnv.CODEX_SECURITY_PLUGIN_ROOT = parentSandbox.pluginReadRoot;
+    return { childEnv, runtimeSettings };
+  }
+
+  async prepareParentTurn(cwd: string, signal: AbortSignal): Promise<void> {
+    const { parentTurn, parentSandbox } = this.modelSettings;
+    if (!this.watchRefusal || !parentTurn || !parentSandbox || this.parentTurn)
+      return;
+    signal.throwIfAborted();
+    const { childEnv, runtimeSettings } =
+      await this.workerEnvironment(parentSandbox);
+    const originalCwd = process.cwd();
+    const executable = await this.getCodexExecutable(
+      childEnv,
+      originalCwd,
+      signal,
+      runtimeSettings,
+    );
+    await verifyBoundCodexExecutable(executable, signal);
+    const toolPath = this.prepareScriptPath(
+      childEnv,
+      originalCwd,
+      executable.path,
+    );
+    try {
+      // This client only reads the initiating thread. It never starts a turn.
+      const parent = await readDeepScanParentTurn({
+        codexPath: executable.path,
+        cwd,
+        configOverrides: profileConfigOverrides(runtimeSettings.config),
+        providerConfigOverrides: runtimeSettings.preflightProviderOverrides,
+        env: childEnv,
+        signal,
+        parentTurn,
+        watchRefusal: true,
+      });
+      this.readParentRefusal = parent?.readRefusal;
+    } finally {
+      toolPath?.cleanup();
+    }
+  }
+
+  private prepareScriptPath(
+    childEnv: Record<string, string>,
+    originalCwd: string,
+    executable: string,
+  ) {
+    if (!this.executableRoots.size || !needsScriptPath(executable)) return;
+    const toolPath = inventoryToolPath(
+      childEnv.PATH ?? "/usr/bin:/bin",
+      originalCwd,
+      [...this.executableRoots],
+      "campaign",
+    );
+    if (!toolPath.allows(executable)) {
+      toolPath.cleanup();
+      throw protectedExecutableError();
+    }
+    // Preflight and execution share this path, including the launcher's interpreter.
+    childEnv.PATH = toolPath.path;
+    return toolPath;
+  }
+
   async run(request: CodexWorkerRequest): Promise<CodexWorkerResult> {
     const { threadId, turnId, usage, diagnostics } =
       await this.runTurn(request);
@@ -299,21 +377,8 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         request.workerUsageDirectory,
       );
       const originalCwd = process.cwd();
-      const childEnv = await snapshotWorkerEnvironment();
-      // Snapshot the SDK's per-scan config once for this coordinator, including resumes.
-      const runtimeSettings = await this.getRuntimeSettings(childEnv);
-      for (const [name, value] of Object.entries(
-        runtimeSettings.environment ?? {},
-      )) {
-        if (process.platform === "win32") {
-          for (const key of Object.keys(childEnv)) {
-            if (key.toUpperCase() === name.toUpperCase()) delete childEnv[key];
-          }
-        }
-        childEnv[name] = value;
-      }
-      if (parentSandbox.pluginReadRoot !== undefined)
-        childEnv.CODEX_SECURITY_PLUGIN_ROOT = parentSandbox.pluginReadRoot;
+      const { childEnv, runtimeSettings } =
+        await this.workerEnvironment(parentSandbox);
       if (deepConfigFile !== undefined) {
         const config = this.modelSettings.deepScanConfig!;
         // The saved run owns these limits, including after a coordinator restart.
@@ -475,17 +540,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         runtimeSettings,
       );
       await verifyBoundCodexExecutable(executable, request.signal);
-      if (this.executableRoots.size && needsScriptPath(executable.path)) {
-        toolPath = inventoryToolPath(
-          childEnv.PATH ?? "/usr/bin:/bin",
-          originalCwd,
-          [...this.executableRoots],
-          "campaign",
-        );
-        if (!toolPath.allows(executable.path)) throw protectedExecutableError();
-        // Preflight and execution share this path, including the launcher's interpreter.
-        childEnv.PATH = toolPath.path;
-      }
+      toolPath = this.prepareScriptPath(childEnv, originalCwd, executable.path);
       const preflightOptions = {
         codexPath: executable.path,
         cwd: request.workingDirectory,
@@ -735,23 +790,18 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
 
 function workerSubagentConfig(subagents: number, inheritedFeatures: unknown) {
   return {
-    // V1 counts children; V2 counts the root plus its children. Keeping its
-    // feature disabled lets the model choose either runtime without rejecting
-    // inherited agents.max_threads configuration.
-    ...(subagents > 0 ? { "agents.max_threads": subagents } : {}),
+    // V1 counts children and rejects a zero thread limit. Disable agent
+    // tools explicitly at zero, including when the model selects V1.
+    ...(subagents > 0
+      ? { "agents.max_threads": subagents }
+      : { "agents.enabled": false }),
     features: {
       ...(isRecord(inheritedFeatures) ? inheritedFeatures : {}),
       multi_agent_v2: {
         enabled: false,
         max_concurrent_threads_per_session: subagents + 1,
       },
-      ...(subagents === 0
-        ? {
-            // V1 rejects max_threads=0. Worker prompts request no children;
-            // preserve host tool exclusions instead of weakening them.
-            enable_fanout: false,
-          }
-        : {}),
+      ...(subagents === 0 ? { enable_fanout: false } : {}),
     },
   };
 }

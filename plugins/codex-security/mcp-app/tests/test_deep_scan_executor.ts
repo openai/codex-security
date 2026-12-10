@@ -1163,6 +1163,9 @@ env_key = "CODEX_API_KEY"
         ? [undefined, "fixture-resume"]
         : [undefined]) {
         if (resumeThreadId) {
+          runtimeEnvironment.PATH +=
+            path.delimiter + path.join(fixture.root, "resumed");
+          process.env.PATH = runtimeEnvironment.PATH;
           runtimeEnvironment.RUNNER_TRACKING_ID = "synthetic-resumed-job";
           process.env.RUNNER_TRACKING_ID =
             runtimeEnvironment.RUNNER_TRACKING_ID;
@@ -2620,6 +2623,9 @@ async function testWorkerTerminalEvents() {
     ]);
     for (const [message, permanent, resumeThreadId] of [
       [policy, true, undefined],
+      [policy + " ", true, undefined],
+      ["Error running remote compact task: " + refusal + "\r\n", true, "prior"],
+      ["Command failed: " + refusal + "\n", false, "prior"],
       ["Error running remote compact task: " + refusal, true, "prior"],
       ["Error running remote compact task: " + quota, true, "prior"],
       ["429 Too Many Requests: " + policy, false, "prior"],
