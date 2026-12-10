@@ -1770,9 +1770,13 @@ def path_within_scope(path: str, scope: str) -> bool:
     return candidate.is_relative_to(requested)
 
 
+# Diff inventories contain only exact file paths and may be large.
+FindingScope = Sequence[tuple[str, bool]] | frozenset[str]
+
+
 def finding_within_scope(
     finding: dict[str, Any],
-    scope: Sequence[tuple[str, bool]] | None,
+    scope: FindingScope | None,
     exclusions: Sequence[str] = (),
 ) -> bool:
     locations = finding.get("locations")
@@ -1783,7 +1787,10 @@ def finding_within_scope(
             continue
         if any(path_within_scope(name, path) for path in exclusions):
             continue
-        if scope is None or any(
+        if isinstance(scope, frozenset):
+            if PurePosixPath(name).as_posix() in scope:
+                return True
+        elif scope is None or any(
             PurePosixPath(name) == PurePosixPath(path) if is_file else path_within_scope(name, path)
             for path, is_file in scope
         ):
@@ -3087,7 +3094,7 @@ def _prepare_scan_finalization(
     recover_unsealed: bool = False,
     allow_missing_writeups: bool = False,
     draft_documents: tuple[dict[str, Any], dict[str, Any], dict[str, Any]] | None = None,
-    finding_scope: list[tuple[str, bool]] | None = None,
+    finding_scope: FindingScope | None = None,
 ) -> PreparedScanFinalization:
     """Prepare validated documents and warnings without writing any output files."""
 

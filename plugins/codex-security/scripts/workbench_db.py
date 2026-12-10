@@ -45,6 +45,7 @@ import workbench_scan_usage as scan_usage
 from finalize_scan_contract import (
     PRODUCER_NAME,
     ContractError,
+    FindingScope,
     RecoverableContractError,
     _prepare_scan_finalization,
     _write_prepared_scan_finalization,
@@ -350,12 +351,17 @@ def requested_scan_file_paths(scan: sqlite3.Row) -> list[str]:
     return recipe.get("scopeFilePaths", [])
 
 
-def requested_finding_scope(scan: sqlite3.Row) -> list[tuple[str, bool]]:
-    """Return requested paths paired with whether the stored recipe identified each one as a file."""
+def requested_finding_scope(scan: sqlite3.Row) -> FindingScope:
+    """Use the frozen diff inventory when available, or the scan’s original path selection."""
     if scan["mode"] == "diff" and scan["source_scopes_json"]:
         saved = json.loads(scan["source_scopes_json"])
         if "diffPaths" in saved:
-            return [(name, True) for name in saved["diffPaths"]]
+            if saved["diffPaths"] is None:
+                raise SystemExit(
+                    "Diff inventory was unavailable at registration. "
+                    "Start a new scan with the required Git objects available locally."
+                )
+            return frozenset(saved["diffPaths"])
     files = {PurePosixPath(path) for path in requested_scan_file_paths(scan)}
     return [(path, PurePosixPath(path) in files) for path in requested_scan_paths(scan)]
 

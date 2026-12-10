@@ -293,12 +293,19 @@ def test_diff_registration_does_not_fetch_missing_local_objects(
     missing.chmod(0o600)  # Git marks loose objects read-only on Windows.
     missing.unlink()
 
-    register_cli_scan(
+    registered = register_cli_scan(
         tmp_path / "state",
         target,
         tmp_path / "scan",
         scan_target={"kind": "refs", "paths": [], "base": base, "head": "HEAD"},
     )
+    if missing_object == "base_tree":
+        draft = Draft(tmp_path / "state", registered["scanId"], tmp_path / "scan")
+        with draft.db() as db:
+            db.row_factory = sqlite3.Row
+            scan = db.execute("SELECT * FROM scans WHERE id = ?", (draft.scan_id,)).fetchone()
+        with pytest.raises(SystemExit, match="Diff inventory was unavailable"):
+            load_script("workbench_db").requested_finding_scope(scan)
     assert (
         subprocess.run(
             ["git", "-C", str(target), "cat-file", "-e", oid],

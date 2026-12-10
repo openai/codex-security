@@ -8,6 +8,7 @@ import os
 import re
 import sqlite3
 import stat
+import subprocess
 import sys
 from collections.abc import Iterable, Iterator
 from functools import cache
@@ -262,13 +263,17 @@ def capture_source_scopes(
     if diff_target is not None:
         # Freeze the inventory before review. Recovery must not use a later checkout.
         local = diff_target["kind"] == "working_tree"
-        changes = git_changed_paths(
-            target,
-            diff_target["baseRevision"],
-            diff_target["headRevision"],
-            "local-patch" if local else "revisions",
-        )
-        result["diffPaths"] = [path.relative_to(target).as_posix() for path, _ in changes]
+        try:
+            changes = git_changed_paths(
+                target,
+                diff_target["baseRevision"],
+                diff_target["headRevision"],
+                "local-patch" if local else "revisions",
+            )
+            result["diffPaths"] = [path.relative_to(target).as_posix() for path, _ in changes]
+        except subprocess.CalledProcessError:
+            # Partial clones may lack objects. Unknown is distinct from an empty diff.
+            result["diffPaths"] = None
         if local:
             # HEAD cannot represent the uncommitted bytes reviewed by a working-tree scan.
             return result
