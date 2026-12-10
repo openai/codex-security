@@ -25,6 +25,7 @@ import {
 } from "./provider-profile.js";
 import { startXaiAdapter } from "./responses-compat-proxy.js";
 import { isNonEmptyString, notify, parseJson } from "./value.js";
+import { contractHelper } from "./bundled-plugin.js";
 import { compareTimestamps } from "./timestamps.js";
 
 import {
@@ -10509,7 +10510,9 @@ function safePatchReport(value: string): string {
   return value.split(/\r?\n/gu).map(safePatchText).join("\n").trim();
 }
 
-function parsePatchRiskReport(report: string): PatchRiskAssessment {
+async function parsePatchRiskReport(
+  report: string,
+): Promise<PatchRiskAssessment> {
   const start = report.indexOf(PATCH_RISK_SUMMARY_START);
   const end = report.indexOf(
     PATCH_RISK_SUMMARY_END,
@@ -10528,10 +10531,21 @@ function parsePatchRiskReport(report: string): PatchRiskAssessment {
       "Patch risk assessment returned an empty marked summary.",
     );
   }
+  const receipt = report.slice(end + PATCH_RISK_SUMMARY_END.length).trim();
+  const fenced = /^```(?:json)?\s*\n([\s\S]*?)\n```$/iu.exec(receipt);
+  const helper = await contractHelper();
+  const errors = await helper.validatePatchRiskAssessment(
+    parseJson(() => fenced?.[1] ?? receipt),
+  );
+  if (errors.length) {
+    throw new CodexSecurityError(
+      `Invalid patch risk assessment: ${errors.join("\n")}`,
+    );
+  }
   const cleanReport = [
     report.slice(0, start).trim(),
     report.slice(start + PATCH_RISK_SUMMARY_START.length, end).trim(),
-    report.slice(end + PATCH_RISK_SUMMARY_END.length).trim(),
+    receipt,
   ]
     .filter(Boolean)
     .join("\n\n");
@@ -10551,7 +10565,7 @@ async function runPatchRiskAssessment(
   if (!result.report.trim()) {
     throw new CodexSecurityError("Patch risk assessment returned no report.");
   }
-  const assessment = parsePatchRiskReport(result.report);
+  const assessment = await parsePatchRiskReport(result.report);
   stderr.write(
     `Patch risk assessment:\n${safePatchReport(assessment.report)}\n`,
   );

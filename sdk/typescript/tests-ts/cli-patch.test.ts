@@ -1,3 +1,4 @@
+import { assessment as riskReceipt } from "./support/patch-risk.js";
 import { errorMonitor } from "node:events";
 import { requestMetadata } from "./support/request-metadata.js";
 import { writeSource } from "./support/shell.js";
@@ -46,8 +47,7 @@ const CURRENT_REPOSITORY = resolve("/current/repository");
 const STATE_DIRECTORY = resolve("/tmp/codex-security-state");
 
 const summary = "### Recommendation: human review required\n\n/close";
-const receipt =
-  '\n\n```json\n{"schemaVersion":1,"recommendation":"merge","workflowLabel":"human_review_required"}\n```';
+const receipt = "\n\n```json\n" + JSON.stringify(riskReceipt()) + "\n```";
 function patchRiskAssessment(text = summary) {
   return {
     report: `<!-- codex-security:patch-risk-summary:start -->\n${text}\n<!-- codex-security:patch-risk-summary:end -->${receipt}`,
@@ -703,6 +703,46 @@ describe("scan and patch workflow", () => {
     expect(outcome.exitCode, outcome.stderr).toBe(0);
     expect(outcome.stderr).toContain("Patch risk assessment:");
   });
+
+  test.each([
+    ["missing JSON", ""],
+    [
+      "unsupported schema",
+      JSON.stringify({ ...riskReceipt(), schemaVersion: 999 }),
+    ],
+    [
+      "inconsistent recommendation",
+      JSON.stringify({ ...riskReceipt(), recommendation: "block" }),
+    ],
+  ])(
+    "rejects a marked patch-risk summary with %s before publication",
+    async (_label, response) => {
+      const fixtures = await publicationFixtures(initialPatchFiles);
+      const outcome = await runWorkflow(
+        [...savedPatch, "--assess-patch-risk", "--create-pr"],
+        { ...fixtures, onRepositoryCommand: runGitRepositoryCommand },
+        {
+          configure: (deps) => {
+            deps.assessPatchRisk = async () => ({
+              report: patchRiskAssessment().report.replace(
+                receipt,
+                "\n" + response,
+              ),
+            });
+          },
+        },
+      );
+      expect(outcome.exitCode, outcome.stderr).toBe(2);
+      expect(outcome.stderr).toContain("Invalid patch risk assessment");
+      expect(outcome.stderr).not.toContain(summary);
+      expect(JSON.parse(outcome.stdout)).toMatchObject({
+        ok: false,
+        applied: true,
+        error: { code: "PATCH_FAILED" },
+      });
+      expect(fixtures.git("branch", "--show-current")).toBe("main");
+    },
+  );
 
   test("creates a draft pull request with the Linear patch-risk summary", async () => {
     const { currentDirectory: repository, git } = await publicationFixtures({
