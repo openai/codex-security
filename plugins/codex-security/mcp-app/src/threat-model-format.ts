@@ -14,17 +14,23 @@ function collapse(value: string): string {
 // with /, ? or #, and bare www links inside Markdown punctuation.
 const urlTokens =
   /(?<![^ <>])(?:[^ <>]*\/\/|[^./ <>]*\.[^ <>]*[/?#])[^ <>]*|(?<![^ *_~(])www\.[^ <>]+/giu;
-const urlLiteral = /(?<=[\p{L}\p{N}])_+(?=[\p{L}\p{N}])|&/gu;
+// Match Python's ASCII case folding. With /iu, [a-z] also matches ſ and K.
+const urlLiteral =
+  /(?<![a-z0-9])(?:https?:\/\/[^./?# <>]+\.|www\.)[^ <>]+|(?<=[a-z0-9])_+(?=[a-z0-9])|&/gi;
+// Earlier footers left only intraword underscores literal, or escaped them all.
+export const earlierUrlLiterals = [
+  /(?<=[\p{L}\p{N}])_+(?=[\p{L}\p{N}])|&/gu,
+  /&/gu,
+];
 const markdown = new RegExp(
   /(?<!`)`[^`\n]+`(?!`)|[\\`*_\[\]<>]/u.source + "|" + entityAmp.source,
   "gu",
 );
 
 /** Match report_projection._escape_markdown, including URL literals. */
-function escapeMarkdown(value: string, legacyUrlUnderscores: boolean): string {
+function escapeMarkdown(value: string, pattern: RegExp): string {
   if (value.search(markdown) < 0) return value;
   const literal = new Uint8Array(value.length);
-  const pattern = legacyUrlUnderscores ? /&/gu : urlLiteral;
   for (const url of value.matchAll(urlTokens)) {
     for (const match of url[0].matchAll(pattern)) {
       const start = url.index + match.index;
@@ -32,7 +38,9 @@ function escapeMarkdown(value: string, legacyUrlUnderscores: boolean): string {
     }
   }
   return value.replace(markdown, (match, offset: number) =>
-    match.length > 1 || literal[offset] ? match : "\\" + match,
+    match.length > 1 || ("_&".includes(match) && literal[offset])
+      ? match
+      : "\\" + match,
   );
 }
 
@@ -66,7 +74,7 @@ export function pathText(value: string): string {
 export function text(
   value: unknown,
   fallback = "",
-  legacyUrlUnderscores = false,
+  urlPattern = urlLiteral,
 ): string {
   const candidate =
     typeof value === "string" && nonblank(value) ? value : fallback;
@@ -77,5 +85,5 @@ export function text(
     )
       ? `Text: ${normalized}`
       : normalized;
-  return escapeMarkdown(protectedText, legacyUrlUnderscores);
+  return escapeMarkdown(protectedText, urlPattern);
 }

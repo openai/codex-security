@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from collections.abc import Callable
 from functools import partial
@@ -14,6 +15,9 @@ from typing import Any
 # Keep sibling helpers importable when Python starts in isolated mode.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import report_projection as report
+
+# Earlier footers left only intraword underscores literal, or escaped them all.
+EARLIER_URL_LITERALS = (re.compile(r"(?<=[^\W_])_+(?=[^\W_])|&"), re.compile("&"))
 
 
 def _is_structured_model(model: dict[str, Any]) -> bool:
@@ -112,19 +116,19 @@ def render_threat_model(
     model: dict[str, Any],
     provenance: dict[str, Any] | None = None,
     *,
-    legacy_url_underscores: bool = False,
+    url_pattern: re.Pattern[str] = report.URL_LITERAL_RE,
 ) -> bytes:
     """Return the saved threat model as UTF-8 Markdown, including its provenance footer.
 
     Args:
         model (dict): Authored Markdown or a legacy structured model from a scan.
         provenance (dict | None): Optional saved scan identifiers, scope, and provisional status.
-        legacy_url_underscores: Reproduce the escaped URLs in older saved footers.
+        url_pattern: Select the literal URL characters for a saved footer.
     """
     body = threat_model_body(model)
     if report.markdown_threat_model_content(model) is None:
         body = "# Threat Model\n\n" + body
-    text = partial(report._text, legacy_url_underscores=legacy_url_underscores)
+    text = partial(report._text, url_pattern=url_pattern)
     provenance = provenance or {}
     footer = ["---", "", "## Saved Model Context", ""]
     for key, label in (
