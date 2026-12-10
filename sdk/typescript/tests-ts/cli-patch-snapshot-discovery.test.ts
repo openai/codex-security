@@ -116,7 +116,7 @@ for (const transition of [
       selected === undefined
         ? undefined
         : await realpath(join(selected, ".git"));
-    const snapshots: string[] = [];
+    const snapshots: string[][] = [];
     let launches = 0;
     const outcome = await runIssuePatch(root, {
       onRepositoryCommand: async (command, args, cwd, options) => {
@@ -126,8 +126,16 @@ for (const transition of [
           cwd,
           options,
         );
-        if (cwd === root && args.length === 1 && args[0] === "write-tree")
-          snapshots.push(output.trim());
+        if (cwd === root && args.length === 1 && args[0] === "write-tree") {
+          // Inspect the private tree before patch cleanup discards its objects.
+          const snapshot = repositoryGit(root, options?.environment);
+          snapshots.push(
+            snapshot("ls-tree", "-r", "-z", output.trim())
+              .split("\0")
+              .filter((entry) => entry.startsWith("160000 "))
+              .map((entry) => entry.slice(entry.indexOf("\t") + 1)),
+          );
+        }
         return output;
       },
       onCodex: async (_args, output) => {
@@ -148,13 +156,8 @@ for (const transition of [
     expect(launches).toBe(1);
     expect(JSON.parse(outcome.stdout).files).toEqual(["app.ts"]);
     expect(snapshots.length).toBeGreaterThanOrEqual(2);
-    for (const tree of snapshots) {
-      const gitlinks = git("ls-tree", "-r", "-z", tree)
-        .split("\0")
-        .filter((entry) => entry.startsWith("160000 "))
-        .map((entry) => entry.slice(entry.indexOf("\t") + 1));
+    for (const gitlinks of snapshots)
       expect(gitlinks).toEqual(expectedGitlinks);
-    }
     expect(git("rev-parse", "--revs-only", "HEAD")).toBe(head);
     expect(await readFile(join(root, ".git", "index"))).toEqual(index);
     expect(await readFile(join(root, "app.ts"), "utf8")).toBe("after\n");

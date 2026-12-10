@@ -17815,13 +17815,6 @@ async function runFindingPatches(
             "Patch reported no changes, but files changed.",
             changedFiles,
           );
-        } else if (
-          parsed.data.status === "verified" &&
-          parsed.data.files.length === 0
-        ) {
-          patch = failed(
-            "The verified patch did not identify any changed files.",
-          );
         } else {
           patch = parsed.data;
         }

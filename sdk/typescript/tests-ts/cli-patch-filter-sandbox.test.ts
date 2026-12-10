@@ -162,7 +162,8 @@ test.each([
     const profile = await fixtures.create("patch-askpass-profile-");
     const global = join(home, "gitconfig");
     const included = join(home, "branch.gitconfig");
-    const objectDirectory = join(directory, ".git", "objects");
+    // The checkout's object database is read-only during private snapshots.
+    await writeFile(join(directory, ".git", "info", "exclude"), "/askpass-*\n");
     const helper = join(directory, ".git", "fixture-askpass.sh").replaceAll(
       "\\",
       "/",
@@ -172,7 +173,7 @@ test.each([
     await writeFile(join(profile, "config.toml"), patchSnapshotWindowsConfig());
     await writeFile(
       helper,
-      "#!/bin/sh\nprintf called > .git/objects/askpass-called\nprintf '%s\\n' fixture-askpass-answer\n",
+      "#!/bin/sh\nprintf called > askpass-called\nprintf '%s\\n' fixture-askpass-answer\n",
       { mode: 0o755 },
     );
     await writeFile(
@@ -183,7 +184,7 @@ test.each([
         'case "$answer" in',
         "  *password=fixture-askpass-answer*) printf returned ;;",
         "  *) printf unavailable ;;",
-        "esac > .git/objects/askpass-result",
+        "esac > askpass-result",
         "cat",
         "",
       ].join("\n"),
@@ -283,7 +284,7 @@ test.each([
       },
     });
     const readMarker = (name: string) =>
-      readFile(join(objectDirectory, name), "utf8").catch(
+      readFile(join(directory, name), "utf8").catch(
         (error: NodeJS.ErrnoException) => {
           if (error.code !== "ENOENT") throw error;
           return undefined;
