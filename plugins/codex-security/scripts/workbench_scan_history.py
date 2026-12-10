@@ -502,21 +502,6 @@ def scan_summary(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
-def register_scan_start_order(connection: sqlite3.Connection, *, descending: bool) -> None:
-    # SQLite's julianday rounds to milliseconds and rejects some RFC 3339 offsets.
-    instant = cache(_timestamp_ns)
-
-    def compare_starts(left: str, right: str) -> int:
-        a, b = instant(left), instant(right)
-        if a is None or b is None:
-            return (a is None) - (b is None)
-        if descending:
-            a, b = b, a
-        return (a > b) - (a < b)
-
-    connection.create_collation("scan_start", compare_starts)
-
-
 def list_scans(
     connection: sqlite3.Connection, args: argparse.Namespace | None = None
 ) -> dict[str, Any]:
@@ -597,7 +582,18 @@ def list_scans(
         julianday(upper(scans.started_at)) DESC
     """
     if sort:
-        register_scan_start_order(connection, descending=sort != "started_asc")
+        # SQLite's julianday rounds to milliseconds and rejects some RFC 3339 offsets.
+        instant = cache(_timestamp_ns)
+
+        def compare_starts(left: str, right: str) -> int:
+            a, b = instant(left), instant(right)
+            if a is None or b is None:
+                return (a is None) - (b is None)
+            if sort != "started_asc":
+                a, b = b, a
+            return (a > b) - (a < b)
+
+        connection.create_collation("scan_start", compare_starts)
         if sort.startswith("name_"):
             direction = "ASC" if sort.endswith("_asc") else "DESC"
             connection.create_function("basename", 1, os.path.basename, deterministic=True)
