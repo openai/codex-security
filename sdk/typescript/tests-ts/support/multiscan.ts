@@ -1,12 +1,14 @@
 import { gitText } from "./shell.js";
 import { readJson, readJsonLines, writeJson } from "./json.js";
 import { reseal } from "./sealed-scan.js";
+import { setFindingIdentity } from "./finding-identity.js";
 export { reseal };
 import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, posix } from "node:path";
 import { zipSync } from "fflate";
 import type { ScanResult } from "../../src/result.js";
 import type { runMultiscan } from "../../src/multiscan.js";
+import { normalizeExcludedPaths, normalizeTarget } from "../../src/targets.js";
 import { fakeResult } from "../cli-fixtures.js";
 import { createApiTestFixtures } from "./temporary-directories.js";
 import { copyCompletedScanFixture, PLUGIN_ROOT } from "../plugin-root.js";
@@ -77,32 +79,61 @@ export function commit(path: string) {
   return git(path, "rev-parse", "HEAD");
 }
 
+type FixtureTask = {
+  id: string;
+  mode: string;
+  revision: string;
+  scope?: string;
+};
+
 export async function completedScan(
   outputDir: string,
   completeness?: "complete" | "partial" | "unknown",
+  paths?: readonly string[],
+  exclusions?: readonly string[],
 ): Promise<ScanResult> {
   await mkdir(outputDir, { recursive: true, mode: 0o700 });
   await chmod(outputDir, 0o700);
   await copyCompletedScanFixture(outputDir);
-  const campaign = await readJson<{
-    tasks: { id: string; revision: string }[];
-  }>(join(outputDir, "../../..", "manifest.json"));
-  const id = basename(dirname(outputDir));
-  const manifestPath = join(outputDir, "scan-manifest.json");
-  const manifest = await readJson<ScanResult["manifest"]>(manifestPath);
-  manifest.scan.target.revision = campaign.tasks.find(
-    (task) => task.id === id,
-  )!.revision;
-  await writeJson(manifestPath, manifest);
   await writeFile(join(outputDir, "report.md"), "{}\n");
-  if (completeness !== undefined) {
-    const coveragePath = join(outputDir, "coverage.json");
-    const coverage = JSON.parse(await readFile(coveragePath, "utf8"));
-    coverage.completeness = completeness;
-    await writeFile(coveragePath, `${JSON.stringify(coverage, null, 2)}\n`);
-    await reseal(outputDir);
-  }
-  return fakeResult([], completeness);
+  const id = basename(dirname(outputDir));
+  const task = (
+    await readJson<{ tasks: FixtureTask[] }>(
+      join(outputDir, "../../../manifest.json"),
+    )
+  ).tasks.find((row) => row.id === id);
+  if (!task) throw new Error("Missing fixture task " + id);
+  const manifest = await readJson<ScanResult["manifest"]>(
+    join(outputDir, "scan-manifest.json"),
+  );
+  const coveragePath = join(outputDir, "coverage.json");
+  const coverage = JSON.parse(await readFile(coveragePath, "utf8"));
+  const result = fakeResult([], completeness);
+  const findingsPath = join(outputDir, "findings.json");
+  const findings = await readJson<ScanResult["findings"]>(findingsPath);
+  const scanId = id + "-" + basename(outputDir);
+  manifest.scan.id = coverage.scanId = findings.scanId = scanId;
+  for (const finding of findings.findings)
+    setFindingIdentity(manifest.scan, finding);
+  manifest.scan.target.revision = task.revision;
+  manifest.scan.scope.includePaths = coverage.includePaths = paths
+    ? [...paths]
+    : [posix.normalize(task.scope ?? ".").replace(/\/+$/u, "")];
+  manifest.scan.scope.excludePaths = coverage.excludePaths =
+    normalizeExcludedPaths(exclusions);
+  coverage.mode =
+    paths || task.scope
+      ? "scoped_path"
+      : task.mode === "deep"
+        ? "deep_repository"
+        : "repository";
+  if (completeness !== undefined) coverage.completeness = completeness;
+  await writeJson(findingsPath, findings);
+  await writeJson(coveragePath, coverage);
+  await reseal(outputDir, manifest);
+  result.manifest.scan = manifest.scan;
+  Object.assign(result.findings, findings);
+  return result;
 }
 
 export async function customPlugin(
@@ -136,10 +167,18 @@ export async function customPlugin(
   return path;
 }
 
-export const completeRun: SecurityClient["run"] = (
-  _repository,
+export const completeRun: SecurityClient["run"] = async (
+  repository,
   scanOptions = {},
-) => completedScan(scanOptions.outputDir!);
+) =>
+  completedScan(
+    scanOptions.outputDir!,
+    undefined,
+    Array.isArray(scanOptions.target)
+      ? (await normalizeTarget(repository, scanOptions.target)).paths
+      : undefined,
+    scanOptions.excludePaths,
+  );
 
 export function client<Run extends SecurityClient["run"]>(
   run: Run,

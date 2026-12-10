@@ -1893,8 +1893,10 @@ receipt unchanged. If neither records a count, the number is unknown.
 Each nonempty committed line in `results.jsonl` must be valid JSON with a string
 task ID from the manifest and a positive safe integer attempt number. Recovery
 ignores an older attempt-zero budget denial after a pre-scan failure. The CLI
-checks a saved report's revision against the pinned commit and reapplies the
-severity threshold to its findings before skipping a completed row. For an invalid line,
+checks a saved report's revision, coverage mode and paths against the campaign
+and reapplies the severity threshold to its findings before skipping a completed
+row. New receipts also record the scan ID and resolved path targets. A mismatch
+preserves the existing output and starts a fresh attempt. For an invalid line,
 the command reports its line number and preserves the ledger. Restore a complete
 ledger backup that includes every committed attempt, or start a separate campaign
 in a new `--output-dir`. If a repository exhausts its attempt numbers, starting
