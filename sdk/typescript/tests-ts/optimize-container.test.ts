@@ -3,11 +3,11 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { test } from "bun:test";
 import {
+  parseProbe,
   checkShell,
   checkShutdown,
   compare,
   differences,
-  parseProbe,
 } from "../bin/optimize-container/scripts/compare.mjs";
 
 test("semantic changes, missing checks and failed references cannot pass", () => {
@@ -46,41 +46,6 @@ test("rejects ignored options, duplicate state and excessive volume creation", (
   ]) {
     assert.throws(() => compare({ ...plan, state }), /volume path/);
   }
-});
-
-test("validates every candidate before starting the reference", () => {
-  const id = "sha256:" + "1".repeat(64);
-  const pair = { app: id, dev: id };
-  const plan = { source: id, probe: id, checks: ["ok"] };
-  for (const invalid of [
-    null,
-    [],
-    {},
-    { app: id },
-    { ...pair, dev: "demo:latest" },
-  ]) {
-    assert.throws(
-      () => compare({ ...plan, candidates: [pair, invalid] }),
-      /image ID/,
-    );
-  }
-  for (const option of ["checks", "env", "state"]) {
-    assert.throws(
-      () => compare({ ...plan, candidates: [{ ...pair, [option]: [] }] }),
-      /candidate option/,
-    );
-  }
-});
-
-test("probe check names must be unique after decoding JSON escapes", () => {
-  for (const raw of [
-    '{"order":false,"order":true}',
-    '{"order":false,"\\u006frder":true}',
-  ]) {
-    assert.throws(() => parseProbe(raw), /unique check names/);
-  }
-  const valid = { order: true, phase: 'value: "order": false' };
-  assert.deepEqual(parseProbe(JSON.stringify(valid)), valid);
 });
 
 test("rejects crashes, forced shutdown and OOM kills", () => {
@@ -143,3 +108,30 @@ test.skipIf(process.env["CODEX_SECURITY_DOCKER_TEST"] !== "1")(
   },
   180000,
 );
+
+test("validates every image before starting the reference", () => {
+  const id = "sha256:" + "1".repeat(64);
+  const pair = { app: id, dev: id };
+  const plan = { source: id, probe: id, checks: ["ok"] };
+  const comparePair = (candidate: unknown) => () =>
+    compare({ ...plan, candidates: [pair, candidate] });
+  for (const invalid of [{}, { app: id }, { ...pair, dev: "demo:latest" }])
+    assert.throws(comparePair(invalid), /image ID/);
+  const extra = ["checks", "env", "state"].map((key) => ({
+    ...pair,
+    [key]: [],
+  }));
+  for (const invalid of [null, [], ...extra])
+    assert.throws(comparePair(invalid), /only app and dev/);
+});
+
+test("probe check names must be unique after decoding JSON escapes", () => {
+  for (const raw of [
+    '{"order":false,"order":true}',
+    '{"order":false,"\\u006frder":true}',
+  ]) {
+    assert.throws(() => parseProbe(raw), /unique check names/);
+  }
+  const valid = { order: true, phase: 'value: "order": false' };
+  assert.deepEqual(parseProbe(JSON.stringify(valid)), valid);
+});
