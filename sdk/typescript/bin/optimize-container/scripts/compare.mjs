@@ -1,7 +1,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { realpathSync } from "node:fs";
 import { delimiter, dirname, isAbsolute, resolve } from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { randomUUID } from "node:crypto";
 
 function requireThat(condition, message) {
@@ -40,23 +41,56 @@ export async function withDocker(planPath, action) {
   );
   requireThat(client, "Docker is unavailable on a trusted PATH");
   client.executable = realpathSync(client.executable);
-  return dockerClient.run(client, action);
+  const controller = new AbortController();
+  const interrupt = () =>
+    controller.abort(new Error("Container comparison interrupted"));
+  process.on("SIGINT", interrupt);
+  process.on("SIGTERM", interrupt);
+  try {
+    const result = await dockerClient.run(
+      { ...client, signal: controller.signal },
+      action,
+    );
+    controller.signal.throwIfAborted();
+    return result;
+  } finally {
+    process.off("SIGINT", interrupt);
+    process.off("SIGTERM", interrupt);
+  }
 }
 
-export function docker(...args) {
-  const { executable, environment } = dockerClient.getStore();
+const execute = promisify(execFile);
+
+export async function docker(...args) {
+  const { executable, environment, signal } = dockerClient.getStore();
+  const removing = args[0] === "rm" || args[1] === "rm";
+  if (!removing) signal.throwIfAborted();
+  // Finish in-flight creation so we can remove the returned resource.
+  const creating =
+    args[0] === "create" || args[1] === "create" || args[0] === "build";
   try {
-    return execFileSync(executable, args, {
+    const command = execute(executable, args, {
       env: environment,
+      signal: removing || creating ? undefined : signal,
       encoding: "utf8",
       timeout: 180_000,
       killSignal: "SIGKILL",
       maxBuffer: 2 ** 20,
-      stdio: ["ignore", "pipe", "pipe"],
-    }).trim();
-  } catch {
-    // Docker errors can contain application output or injected environment values.
-    throw new Error(`Docker ${args[0]} failed or timed out`);
+    });
+    command.child.stdin?.end();
+    const { stdout } = await command;
+    return stdout.trim();
+  } catch (error) {
+    if (!removing) signal.throwIfAborted();
+    const reason =
+      error.killed && typeof error.code !== "string"
+        ? "timed out"
+        : `failed (${error.code ?? error.signal})`;
+    const detail = error.stderr?.trimEnd();
+    throw new Error(
+      `Docker ${args[0]} ${reason}${detail ? ": " + detail : ""}`,
+      { cause: error },
+    );
   }
 }
 
@@ -67,8 +101,8 @@ function validateImageId(id) {
   );
 }
 
-function inspect(id) {
-  const [image] = JSON.parse(docker("image", "inspect", id));
+async function inspect(id) {
+  const [image] = JSON.parse(await docker("image", "inspect", id));
   requireThat(
     image.Id === id &&
       image.Os === "linux" &&
@@ -84,21 +118,23 @@ function inspectContainer(id, format) {
 }
 
 // Explicit create/start separates resource ownership from workload success.
-function container(options, command, action) {
-  const id = docker("create", "--pull=never", ...options, ...command);
+async function container(options, command, action) {
+  const id = await docker("create", "--pull=never", ...options, ...command);
   try {
-    return action(id);
+    return await action(id);
   } finally {
-    docker("rm", "-fv", id);
+    await docker("rm", "-fv", id);
   }
 }
 
 function once(options, command) {
-  return container(options, command, (id) => {
-    const output = docker("start", "-a", id);
+  return container(options, command, async (id) => {
+    const output = await docker("start", "-a", id);
     requireThat(
-      inspectContainer(id, "{{.State.Status}} {{.State.ExitCode}}") ===
-        "exited 0",
+      (await inspectContainer(
+        id,
+        "{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}",
+      )) === "exited 0 false",
       "Probe or shell did not exit successfully",
     );
     return output;
@@ -151,10 +187,10 @@ function uidOf(image) {
   return match[1];
 }
 
-function observe(probe, app) {
+async function observe(probe, app) {
   // The application can be shellless. Read its namespace from a separate trusted
   // observer, without mounting /proc from the host or injecting tools into it.
-  const status = once(
+  const status = await once(
     [
       "--network=none",
       "--pid",
@@ -202,18 +238,18 @@ export function checkShell(status, uid) {
   );
 }
 
-function runDeployment(plan, run, expected, uid) {
+async function runDeployment(plan, run, expected, uid) {
   const { id, phase } = run;
-  docker("start", id);
+  await docker("start", id);
   const { ReadonlyRootfs, Privileged, CapAdd, CapDrop } = JSON.parse(
-    inspectContainer(id, "{{json .HostConfig}}"),
+    await inspectContainer(id, "{{json .HostConfig}}"),
   );
   run.runtime = { ReadonlyRootfs, Privileged, CapAdd, CapDrop };
-  run.before = observe(plan.probe, id);
-  const raw = once(["--network", `container:${id}`], [plan.probe, phase]);
+  run.before = await observe(plan.probe, id);
+  const raw = await once(["--network", `container:${id}`], [plan.probe, phase]);
   const actual = parseProbe(raw);
   run.failed = differences(expected, actual, plan.checks);
-  run.after = observe(plan.probe, id);
+  run.after = await observe(plan.probe, id);
   if (uid) {
     requireThat(
       [...run.before.uids, ...run.after.uids].every((value) => value === uid),
@@ -222,12 +258,12 @@ function runDeployment(plan, run, expected, uid) {
   }
   requireThat(!run.failed.length, "Functional regression or failed check");
   requireThat(
-    inspectContainer(id, "{{.State.Running}}") === "true",
+    (await inspectContainer(id, "{{.State.Running}}")) === "true",
     "Service exited",
   );
-  docker("stop", "-t", "20", id);
+  await docker("stop", "-t", "20", id);
   checkShutdown(
-    inspectContainer(
+    await inspectContainer(
       id,
       "{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}",
     ),
@@ -235,13 +271,13 @@ function runDeployment(plan, run, expected, uid) {
   return actual;
 }
 
-function exercise(plan, result, reference, uid) {
+async function exercise(plan, result, reference, uid) {
   const volumes = [];
   const options = ["--network=none", ...plan.env.flatMap((e) => ["--env", e])];
   const observations = {};
   try {
     for (const path of plan.state) {
-      const volume = docker(
+      const volume = await docker(
         "volume",
         "create",
         `codex-security-${randomUUID()}`,
@@ -250,7 +286,7 @@ function exercise(plan, result, reference, uid) {
       options.push("--mount", `type=volume,source=${volume},target=${path}`);
     }
     for (const phase of ["fresh", "replacement"]) {
-      observations[phase] = container(
+      observations[phase] = await container(
         options,
         [result.id, ...plan.args],
         (id) => {
@@ -262,7 +298,7 @@ function exercise(plan, result, reference, uid) {
     }
     return observations;
   } finally {
-    if (volumes.length) docker("volume", "rm", ...volumes);
+    if (volumes.length) await docker("volume", "rm", ...volumes);
   }
 }
 
@@ -341,9 +377,13 @@ export function compare(input) {
     "Unrecognized comparison option",
   );
   validatePlan(plan);
-  const source = inspect(plan.source);
+  return compareImages(plan);
+}
+
+async function compareImages(plan) {
+  const source = await inspect(plan.source);
   checkVolumes(source, plan.state);
-  inspect(plan.probe);
+  await inspect(plan.probe);
   const report = {
     source: describe(source),
     probe: plan.probe,
@@ -355,8 +395,9 @@ export function compare(input) {
   };
   let reference;
   try {
-    reference = exercise(plan, report.source);
+    reference = await exercise(plan, report.source);
   } catch (error) {
+    if (dockerClient.getStore().signal.aborted) throw error;
     report.source.error = error.message;
     return report;
   }
@@ -364,14 +405,14 @@ export function compare(input) {
     const result = {};
     report.candidates.push(result);
     try {
-      const app = inspect(pair.app);
+      const app = await inspect(pair.app);
       Object.assign(result, describe(app));
       checkVolumes(app, plan.state);
       const uid = uidOf(app);
-      const dev = inspect(pair.dev);
+      const dev = await inspect(pair.dev);
       requireThat(app.Config.User === dev.Config.User, "Dev user differs");
       result.dev = dev.Id;
-      const shell = once(
+      const shell = await once(
         ["--network=none", "--entrypoint=/bin/sh"],
         [
           dev.Id,
@@ -381,11 +422,12 @@ export function compare(input) {
       );
       checkShell(shell, uid);
       result.devShell = true;
-      exercise(plan, result, reference, uid);
+      await exercise(plan, result, reference, uid);
       result.savedBytes = source.Size - app.Size;
       if (!report.selected || result.bytes < report.selected.bytes)
         report.selected = result;
     } catch (error) {
+      if (dockerClient.getStore().signal.aborted) throw error;
       result.error = error.message;
     }
   }
