@@ -1804,28 +1804,17 @@ def test_failed_scan_reconciles_runtime_subtotals_without_double_counting(scan) 
 
 
 def test_replayed_estimate_keeps_the_price_for_the_corrected_cache_breakdown(scan) -> None:
-    def receipt(second: int, cached: int, usd: float) -> str:
-        usage = {
-            "coverage": "complete",
-            "source": "codex_runtime",
-            "threadCount": 1,
-            "observedAt": (START + timedelta(seconds=second)).isoformat(),
-            **_counts(40, cached, 5),
-        }
-        cost = scan_cost("fixture-model", input_tokens=40, cached=cached, output_tokens=5, usd=usd)
-        return json.dumps({"usage": usage, "cost": cost})
-
-    original = receipt(1, 0, 0.01)
-    scan.fail("--cost-json", original)
-    scan.fail("--cost-json", receipt(2, 12, 0.009))
-    replay = scan.fail("--cost-json", original)["scan"]
-    assert replay["usage"]["cachedInputTokens"] == 12
-    assert replay["cost"]["cachedInputTokens"] == 12
-    assert replay["cost"]["estimatedUsd"] == 0.009
+    _check_cache_correction(scan, (0, 1, 0))
 
 
 @pytest.mark.parametrize("order", list(permutations(range(3))))
 def test_lower_subtotal_does_not_mask_a_delayed_cache_correction(scan, order) -> None:
+    replay = _check_cache_correction(scan, order)
+    assert replay["usage"]["observedAt"] == (START + timedelta(seconds=3)).isoformat()
+    assert replay["usage"]["tokensObservedAt"] == (START + timedelta(seconds=2)).isoformat()
+
+
+def _check_cache_correction(scan, order):
     readings = [(40, 0, 0.01), (40, 12, 0.009), (20, 0, 0.006)]
     for index in order:
         inputs, cached, price = readings[index]
@@ -1841,11 +1830,10 @@ def test_lower_subtotal_does_not_mask_a_delayed_cache_correction(scan, order) ->
         )
         replay = scan.fail("--cost-json", json.dumps({"usage": usage, "cost": cost}))["scan"]
 
-    assert replay["usage"]["observedAt"] == (START + timedelta(seconds=3)).isoformat()
-    assert replay["usage"]["tokensObservedAt"] == (START + timedelta(seconds=2)).isoformat()
     assert replay["usage"]["cachedInputTokens"] == 12
     assert replay["cost"]["cachedInputTokens"] == 12
     assert replay["cost"]["estimatedUsd"] == 0.009
+    return replay
 
 
 @pytest.mark.parametrize("writes", [None, 0])
