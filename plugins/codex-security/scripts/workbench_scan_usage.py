@@ -129,7 +129,12 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
             continue
         for snapshot in usage.get("accountRateLimits", []):
             _retain_rate_limit(rate_limits, snapshot)
-        readings.append(usage)
+        # Rank the token counts by their own observation time, separately from coverage.
+        readings.append(
+            {**usage, "observedAt": usage["tokensObservedAt"]}
+            if "tokensObservedAt" in usage
+            else usage
+        )
         if usage.get("coverage") not in ("complete", "partial"):
             continue
         latest_coverage = (
@@ -144,7 +149,11 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     if cost is not None:
         merged["cost"] = cost
     if usage is not None and latest_coverage is not None and latest_coverage is not usage:
+        # A later coverage check can measure fewer tokens.
+        token_time = usage.get("observedAt")
         usage = {**usage}
+        if token_time is not None and token_time != latest_coverage.get("observedAt"):
+            usage["tokensObservedAt"] = token_time
         for field in (
             "coverage",
             "coverageScope",

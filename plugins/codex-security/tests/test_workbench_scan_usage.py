@@ -14,6 +14,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from functools import partial
+from itertools import permutations
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -1818,6 +1819,30 @@ def test_replayed_estimate_keeps_the_price_for_the_corrected_cache_breakdown(sca
     scan.fail("--cost-json", original)
     scan.fail("--cost-json", receipt(2, 12, 0.009))
     replay = scan.fail("--cost-json", original)["scan"]
+    assert replay["usage"]["cachedInputTokens"] == 12
+    assert replay["cost"]["cachedInputTokens"] == 12
+    assert replay["cost"]["estimatedUsd"] == 0.009
+
+
+@pytest.mark.parametrize("order", list(permutations(range(3))))
+def test_lower_subtotal_does_not_mask_a_delayed_cache_correction(scan, order) -> None:
+    readings = [(40, 0, 0.01), (40, 12, 0.009), (20, 0, 0.006)]
+    for index in order:
+        inputs, cached, price = readings[index]
+        usage = {
+            "coverage": "complete",
+            "source": "codex_runtime",
+            "threadCount": 1,
+            "observedAt": (START + timedelta(seconds=index + 1)).isoformat(),
+            **_counts(inputs, cached, 5),
+        }
+        cost = scan_cost(
+            "fixture-model", input_tokens=inputs, cached=cached, output_tokens=5, usd=price
+        )
+        replay = scan.fail("--cost-json", json.dumps({"usage": usage, "cost": cost}))["scan"]
+
+    assert replay["usage"]["observedAt"] == (START + timedelta(seconds=3)).isoformat()
+    assert replay["usage"]["tokensObservedAt"] == (START + timedelta(seconds=2)).isoformat()
     assert replay["usage"]["cachedInputTokens"] == 12
     assert replay["cost"]["cachedInputTokens"] == 12
     assert replay["cost"]["estimatedUsd"] == 0.009
