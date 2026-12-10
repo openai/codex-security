@@ -1532,6 +1532,8 @@ interface SkillRunOptions {
   onEvent?: (event: Readonly<Record<string, unknown>>) => void;
   provider?: string;
   providerConfiguration?: JsonObject;
+  openaiBaseUrl?: JsonValue;
+  chatgptBaseUrl?: JsonValue;
   environment?: NodeJS.ProcessEnv;
   requestMetadata?: JsonObject;
   otel?: JsonObject;
@@ -11311,6 +11313,10 @@ async function runSkill(
   }
   if (options.serviceTier !== undefined)
     overrides["service_tier"] = options.serviceTier;
+  if (options.openaiBaseUrl != null)
+    overrides["openai_base_url"] = options.openaiBaseUrl;
+  if (options.chatgptBaseUrl != null)
+    overrides["chatgpt_base_url"] = options.chatgptBaseUrl;
   const { model, reasoningEffort } = scanModelConfiguration(
     await mergedCodexConfig({ codexOverrides: overrides }),
   );
@@ -11499,6 +11505,10 @@ async function runSkill(
         configure(`otel=${inlineToml(options.otel)}`);
       if (provider !== undefined)
         configure(`model_provider=${JSON.stringify(provider)}`);
+      for (const key of ["openai_base_url", "chatgpt_base_url"]) {
+        const value = effectiveOverrides[key];
+        if (value !== undefined) configure(`${key}=${inlineToml(value)}`);
+      }
       for (const value of modelProviderConfigOverride(effectiveOverrides))
         configure(value);
       configure(
@@ -13560,6 +13570,16 @@ async function executeScan(
         dependencies,
         {
           ...providerOptions,
+          openaiBaseUrl:
+            providerOptions.provider === "openai"
+              ? resolvedConfiguration["openai_base_url"]
+              : undefined,
+          // As in workspacePolicyConfig, a project API key does not change
+          // the endpoint for the signed-in workspace.
+          chatgptBaseUrl:
+            selectedAuthentication?.method === "api_key"
+              ? undefined
+              : resolvedConfiguration["chatgpt_base_url"],
           serviceTier: resolvedConfiguration["service_tier"] ?? "default",
           requestMetadata: codexSecurityRequestContext(resolvedConfiguration, {
             surface: "cli",
