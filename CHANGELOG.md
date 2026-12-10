@@ -1,8 +1,8 @@
 # Changelog
 
-Find highlights and upgrade instructions on [GitHub Releases](https://github.com/openai/codex-security/releases). Open the [latest release](https://github.com/openai/codex-security/releases/latest) for the current version, or select the `npm-vX.Y.Z` tag for the version you use. Some older entries contain only the generated change list.
+The [latest release](https://github.com/openai/codex-security/releases/latest) is the GitHub Action. It lists the distribution commit SHA for pinning and links to the matching CLI changelog.
 
-For a GitHub Action pin, open the companion `action-vX.Y.Z` release. It lists the distribution commit SHA and links to the matching CLI changelog.
+For highlights and upgrade instructions for a specific version, select its `npm-vX.Y.Z` tag on [GitHub Releases](https://github.com/openai/codex-security/releases). The companion Action uses `action-vX.Y.Z`. Some older entries contain only the generated change list.
 
 ## Upgrading to 0.8.3
 

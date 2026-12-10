@@ -475,7 +475,15 @@ export function releaseHistory(tag, history) {
     ...history.githubReleaseTags.map(npmTagSuffix),
   ]);
   const reachableTags = new Set(history.reachableTags);
-  let makeLatest = true;
+  // Action releases compete for Latest but never define CLI changelog ranges.
+  let makeLatest = !history.githubReleaseTags.some((tag) => {
+    if (typeof tag !== "string" || !tag.startsWith("action-v")) return false;
+    const candidate = tag.slice("action-v".length);
+    return (
+      stableVersion.test(candidate) &&
+      compareReleaseVersions(candidate, version) > 0
+    );
+  });
   let previousVersion = null;
   for (const candidate of publishedVersions) {
     if (typeof candidate !== "string" || !stableVersion.test(candidate))
