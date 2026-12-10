@@ -23,10 +23,12 @@ export function optionalArray(value: unknown, label: string): unknown[] {
   return value === undefined ? [] : array(value, label);
 }
 
-// SARIF uses the same index/GUID/ID references for components and descriptors.
+// SARIF references descriptors by index, GUID or ID, and components by index,
+// GUID or name.
 function sarifReferences<T>(
   entries: unknown[],
   select: (entry: Record<string, unknown>) => T,
+  key: "id" | "name",
   first = 0,
 ) {
   const refs = new Map<string | number, T>();
@@ -36,13 +38,13 @@ function sarifReferences<T>(
     refs.set(index + first, item);
     if (typeof entry["guid"] === "string")
       refs.set("guid:" + entry["guid"].toLowerCase(), item);
-    if (typeof entry["id"] === "string") refs.set("id:" + entry["id"], item);
+    if (typeof entry[key] === "string") refs.set("key:" + entry[key], item);
   });
   return (ref: unknown) => {
-    const { index, guid, id } = asRecord(ref) ?? {};
+    const { index, guid, [key]: name } = asRecord(ref) ?? {};
     if (typeof index === "number" && index >= 0) return refs.get(index);
     if (typeof guid === "string") return refs.get("guid:" + guid.toLowerCase());
-    return typeof id === "string" ? refs.get("id:" + id) : refs.get(-1);
+    return typeof name === "string" ? refs.get("key:" + name) : refs.get(-1);
   };
 }
 
@@ -58,7 +60,9 @@ function notificationDescriptors(value: unknown) {
       sarifReferences(
         optionalArray(owner["notifications"], "SARIF notification descriptors"),
         (entry) => entry,
+        "id",
       ),
+    "name",
     -1,
   );
   return (ref: unknown) => component(asRecord(ref)?.["toolComponent"])?.(ref);

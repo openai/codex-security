@@ -130,6 +130,35 @@ test("SARIF resolves extension descriptors by index, ID and GUID before applying
   expect(() => check()).toThrow("missing coverage");
 });
 
+test("SARIF resolves extension descriptors through a component name", () => {
+  const tool = {
+    driver: { name: "scanner", notifications: [{ id: "coverage" }] },
+    extensions: [
+      {
+        name: "coverage-pack",
+        notifications: [
+          { id: "coverage", defaultConfiguration: { level: "error" } },
+        ],
+      },
+    ],
+  };
+  const invocation = {
+    executionSuccessful: true,
+    toolConfigurationNotifications: [
+      {
+        message: { text: "missing coverage" },
+        descriptor: {
+          id: "coverage",
+          toolComponent: { name: "coverage-pack" },
+        },
+      },
+    ],
+  };
+  expect(() =>
+    validateSarifRun({ tool, invocations: [invocation] }, "Snyk"),
+  ).toThrow("missing coverage");
+});
+
 test("malformed SARIF invocations cannot hide a scanner error", () => {
   const check = (
     executionSuccessful: unknown,
