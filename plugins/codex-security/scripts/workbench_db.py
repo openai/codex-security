@@ -1588,6 +1588,7 @@ def register_cli_scan(
         if isinstance(registration.get("packageVersion"), str):
             package_version = registration["packageVersion"] or None
     else:
+        registration = {}
         recipe_json = sys.stdin.read() if args.recipe_json_stdin else args.recipe_json
     recipe = parse_scan_recipe(recipe_json, repository)
     launch_kind = "scan"
@@ -1595,6 +1596,10 @@ def register_cli_scan(
         launch_kind = "import"
     elif recipe.get("mock") is True:
         launch_kind = "mock"
+    config = recipe["config"] if launch_kind == "scan" else {}
+    # File profiles can resolve settings omitted from the replay recipe.
+    model = registration.get("model", config.get("model"))
+    effort = registration.get("reasoningEffort", config.get("model_reasoning_effort"))
     requested_target = recipe["target"]
     paths = requested_target["paths"]
     recipe.pop("_codexSecurityFileScopes", None)
@@ -1726,6 +1731,8 @@ def register_cli_scan(
                 timestamp=timestamp,
                 handoff_status="delivered",
                 scan_dir=scan_dir,
+                model=model if isinstance(model, str) else None,
+                reasoning_effort=effort if isinstance(effort, str) else None,
                 surface=surface,
                 package_version=package_version,
                 launch_kind=launch_kind,

@@ -190,7 +190,7 @@ const startScanSchema = {
   confirmedConcurrentScanIds: confirmedConcurrentScanIdsSchema,
   ...sessionSchema,
   model: requiredText.max(200).optional(),
-  reasoningEffort: requiredText.max(32).optional(),
+  reasoningEffort: z.string().min(1).optional(),
 };
 const selectedProjectConfigSchema = pathSchema
   .optional()
@@ -2541,7 +2541,7 @@ function codexModelSettingsFromExtra(extra: unknown): {
   const effort = turnMetadata?.reasoning_effort;
   return {
     ...(isNonEmptyString(model) ? { model: model.trim() } : {}),
-    ...(isNonEmptyString(effort) ? { reasoningEffort: effort.trim() } : {}),
+    ...(isNonEmptyString(effort) ? { reasoningEffort: effort } : {}),
   };
 }
 
