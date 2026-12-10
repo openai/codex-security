@@ -334,13 +334,7 @@ def list_repositories(
     latest_rows: dict[str, sqlite3.Row] = {}
     sort = getattr(args, "sort", None)
     activity = {}
-    timestamp = cache(scan_history.activity_timestamp_key)
-
-    def compare_starts(left: str, right: str) -> int:
-        a, b = timestamp(left)[:2], timestamp(right)[:2]
-        return (a > b) - (a < b)
-
-    connection.create_collation("repository_start", compare_starts)
+    connection.create_collation("repository_start", scan_history.scan_start_order())
     for row in connection.execute(
         f"""
         SELECT targets.id AS repository_id, targets.display_name, targets.current_path,
@@ -351,7 +345,7 @@ def list_repositories(
             AND scans.id IN (SELECT scan_id FROM scan_progress)
         LEFT JOIN scan_progress AS progress ON progress.scan_id = scans.id
         LEFT JOIN scan_lifecycles AS lifecycle ON lifecycle.scan_id = scans.id
-        ORDER BY scans.started_at COLLATE repository_start DESC, scans.id DESC, targets.id
+        ORDER BY scans.started_at COLLATE repository_start NULLS LAST, scans.id DESC, targets.id
         """
     ):
         target_id = row["repository_id"]
