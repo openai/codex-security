@@ -198,7 +198,7 @@ function integrationGroups(
     })
     .command("add", {
       description:
-        "Register the read-only info tool with detected clients. Use --agent NAME or --all when no clients are detected. Amp supports user scope only.",
+        "Register the read-only info tool with detected clients. Defaults to absolute paths for the current runtime and CLI. Use --agent NAME or --all when no clients are detected. Amp supports user scope only.",
       options: z.object({
         agent: z
           .array(z.string().min(1))
@@ -239,7 +239,6 @@ function integrationGroups(
         const result = await registerMcp(
           cliName,
           options,
-          cliOptions.mcp ? (cliOptions.mcp.command ?? "") : "",
           projectScope(options),
         );
         if (plain)

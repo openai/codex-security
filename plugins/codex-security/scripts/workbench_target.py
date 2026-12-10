@@ -431,10 +431,30 @@ def git_changed_paths(repo: Path, base: str, head: str, mode: str) -> list[tuple
             elif source is not None and local_status(source, "D"):
                 selected.setdefault(source, "D")
         for relative in untracked.stdout.split(b"\0"):
-            if relative and not relative.endswith(b"/"):
-                name = os.fsdecode(relative)
+            if not relative:
+                continue
+            name = os.fsdecode(relative)
+            if not relative.endswith(b"/"):
                 if local_status(name, "A"):
                     selected[name] = "A"
+                continue
+            # Match the nested working-tree files selected by the review inventory.
+            directory = repo / name
+            if (
+                not SOURCE_METADATA_DIRECTORIES.isdisjoint(PurePosixPath(name).parts)
+                or _directory_link_boundary(repo, directory, linked_prefixes) != directory
+            ):
+                continue
+            metadata = directory.lstat()
+            if not stat.S_ISDIR(metadata.st_mode) or _is_directory_link(metadata):
+                continue
+            files = git_directory_snapshot_paths(directory)
+            if files is None:
+                raise SystemExit(f"Could not inspect untracked directory: {name}")
+            for child in files:
+                path = child.relative_to(repo).as_posix()
+                if local_status(path, "A"):
+                    selected[path] = "A"
         return sorted((repo / name, status) for name, status in selected.items())
     raise SystemExit(f"Unknown diff mode: {mode}")
 

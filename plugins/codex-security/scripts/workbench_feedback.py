@@ -19,6 +19,7 @@ from workbench_constants import (
     PRIMARY_FINDING_LOCATION_SQL,
 )
 from workbench_native_indexes import _indexed_findings
+from workbench_scan_history import scan_start_order
 from workbench_target_state import RepositoryIdentityCache
 from workbench_validation import bounded_output_text
 
@@ -46,6 +47,7 @@ def get_scan_feedback(connection: sqlite3.Connection, scan: sqlite3.Row) -> dict
         )
         if finding["status"] == "closed" and finding["close_reason"] == "false_positive"
     }
+    connection.create_collation("latest_first", scan_start_order())
     rows = connection.execute(
         f"""
         SELECT findings.id AS finding_id, findings.fingerprint, findings.rule_id,
@@ -61,8 +63,8 @@ def get_scan_feedback(connection: sqlite3.Connection, scan: sqlite3.Row) -> dict
         WHERE occurrences.id IN (SELECT value FROM json_each(?)) AND source_scans.id != ?
             AND (source_scans.status = 'complete' OR (source_scans.status = 'failed' AND source_scans.seal_manifest_digest IS NOT NULL))
             AND trim(triage.note) != ''
-        ORDER BY julianday(upper(triage.updated_at)) DESC,
-            julianday(upper(source_scans.completed_at)) DESC, source_scans.id DESC, findings.id DESC
+        ORDER BY triage.updated_at COLLATE latest_first,
+            COALESCE(source_scans.completed_at, '') COLLATE latest_first, source_scans.id DESC, findings.id DESC
         """,
         (json.dumps(sorted(reviewed)), scan["id"]),
     )
