@@ -12,8 +12,9 @@ import { createCliTest } from "./support/cli-run.js";
 export let CURRENT_REPOSITORY: string;
 export let SAVED_REPOSITORY: string;
 
-export function setupPatchWorkflowFixtures() {
-  const workflowDirectories = patchDirectories();
+export function setupPatchWorkflowFixtures(
+  workflowDirectories: ReturnType<typeof patchDirectories>,
+) {
   beforeEach(async () => {
     const root = await workflowDirectories.create("patch-workflow-");
     CURRENT_REPOSITORY = join(root, "current", "repository");
@@ -29,7 +30,6 @@ export function setupPatchWorkflowFixtures() {
       }),
     );
   });
-  return workflowDirectories;
 }
 
 export const STATE_DIRECTORY = resolve("/tmp/codex-security-state");

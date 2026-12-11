@@ -905,7 +905,7 @@ describe("patch change tracking", () => {
 });
 
 describe("patch publication integrity", () => {
-  const fixtures = setupPatchWorkflowFixtures();
+  setupPatchWorkflowFixtures(fixtures);
   const repositories = createTemporaryDirectories();
   afterEach(repositories.cleanup);
   test(

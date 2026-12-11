@@ -10,7 +10,7 @@ import {
 } from "./support/publication-history.js";
 import { resolving } from "./support/promises.js";
 import { parse as parseToml } from "smol-toml";
-import { afterEach, describe, expect, test, mock, spyOn } from "bun:test";
+import { describe, expect, test, mock, spyOn } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -40,10 +40,7 @@ import {
   dependencies,
   type OnCodex,
 } from "./cli-fixtures.js";
-import {
-  temporaryDirectory,
-  createTemporaryDirectories,
-} from "./support/temporary-directories.js";
+import { temporaryDirectory } from "./support/temporary-directories.js";
 import { throwing } from "./support/errors.js";
 import { createCliTest } from "./support/cli-run.js";
 import {
@@ -122,9 +119,7 @@ async function publicationFixtures(
 }
 
 describe("scan and patch workflow", () => {
-  const fixtures = setupPatchWorkflowFixtures();
-  const repositories = createTemporaryDirectories();
-  afterEach(repositories.cleanup);
+  setupPatchWorkflowFixtures(fixtures);
 
   test.each([false, true])(
     "inline patch accepts evidence only from the host (validate=%s)",
@@ -958,7 +953,7 @@ describe("scan and patch workflow", () => {
   );
 
   test("assesses patch risk only when the patch flag is selected", async () => {
-    const directory = await repositories.create("saved-patch-risk-");
+    const directory = await fixtures.create("saved-patch-risk-");
     repositoryGit(directory)("init", "--initial-branch=main");
     for (const enabled of [false, true]) {
       const result = resultWithFindings(["high"]);
@@ -1610,7 +1605,7 @@ describe("scan and patch workflow", () => {
   );
 
   test("continues with separate patch tasks when one finding fails", async () => {
-    const directory = await repositories.create("separate-patch-tasks-");
+    const directory = await fixtures.create("separate-patch-tasks-");
     repositoryGit(directory)("init", "--initial-branch=main");
     const result = resultWithFindings(["critical", "high", "medium"]);
     const tasks: string[] = [];
@@ -2680,7 +2675,7 @@ describe("scan and patch workflow", () => {
   test.each(["--assess-patch-risk", "--create-pr"])(
     "retains actual edits when saved patch scope validation fails for %s",
     async (flag) => {
-      const root = await repositories.create("patch-invalid-scope-");
+      const root = await fixtures.create("patch-invalid-scope-");
       const repository = join(root, "repository");
       const remote = join(root, "remote.git");
       await mkdir(repository);
@@ -2770,7 +2765,7 @@ describe("scan and patch workflow", () => {
   );
 
   test("does not publish blocked, unchanged, or repository-external patches", async () => {
-    const directory = await repositories.create("patch-unpublishable-");
+    const directory = await fixtures.create("patch-unpublishable-");
     repositoryGit(directory)("init", "--initial-branch=main");
     for (const status of ["blocked", "no_change", "outside"] as const) {
       let commandStarted = false;
