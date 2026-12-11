@@ -991,7 +991,7 @@ def _read_rollout_usage(
     period_reads_missing = False
     leading_snapshots: dict[tuple[int, int], tuple[dict[str, int], set[str]]] = {}
     worker_totals: dict[tuple[int, int], dict[str, int]] = {}
-    worker_adjustments: dict[str, tuple[int, int, int]] = {}
+    worker_adjustments: dict[str, tuple[dict[str, int], int]] = {}
     missing_since: dict[str, int] = {}
     snapshot_missing: set[str] = set()
     worker_reports: dict[str, list[tuple[dict[str, int], set[str]]]] = {}
@@ -1045,10 +1045,24 @@ def _read_rollout_usage(
         covered, confirmed = confirmed_cache.get(key, (0, 0))
         return total >= covered or count > confirmed
 
+    def remember_adjustments(
+        worker: dict[str, int], report: dict[str, int], missing: set[str]
+    ) -> None:
+        # Only missing fields can come from an ambiguous parent snapshot.
+        # Keep the original worker subtotal so a later backfill of the
+        # other field can rule out the adjustment.
+        for key in missing_since.keys() - missing:
+            worker_adjustments[key] = (worker, report[key])
+
     def worker_counter(receipts: dict[str, int]) -> dict[str, int]:
         counter = receipts.copy()
-        for key, (total, count, correction) in worker_adjustments.items():
-            if uncovered(key, total, count):
+        for key, (worker, count) in worker_adjustments.items():
+            if worker["totalTokens"] > receipts["totalTokens"]:
+                continue
+            correction = count - worker[key]
+            if correction <= _uncached_input(worker) and uncovered(
+                key, worker["totalTokens"], count
+            ):
                 counter[key] += correction
         return counter
 
@@ -1056,8 +1070,21 @@ def _read_rollout_usage(
         # The counter now represents the worker alone. Include confirmed
         # subtotals in the next thread comparison, even if another gap has
         # opened since the snapshot or the latest report omitted the field.
-        for key in missing_since:
-            period_receipts[key] = max(period_receipts[key], native_baseline[key])
+        for key, start in missing_since.items():
+            extra = native_baseline[key] - period_receipts[key]
+            if extra <= 0:
+                continue
+            # Later responses cannot lend space to an earlier missing count.
+            for report, missing in worker_reports.get(key, ()):
+                if start < report["totalTokens"] < period_receipts["totalTokens"]:
+                    if key not in missing:
+                        break
+                    if _uncached_input(report) < extra:
+                        warnings.add("token_breakdown_unavailable")
+                        break
+                    # Reads and writes draw on the same remaining input.
+                    report[key] += extra
+            period_receipts[key] += extra
 
     def remember_report(report: dict[str, int], missing: set[str]) -> None:
         for key in missing_since:
@@ -1700,12 +1727,7 @@ def _read_rollout_usage(
                                 report, missing, worker_counter(period_receipts)
                             )
                             if matched is not None:
-                                for key in missing_since.keys() - missing:
-                                    worker_adjustments[key] = (
-                                        matched["totalTokens"],
-                                        matched[key],
-                                        matched[key] - period_receipts[key],
-                                    )
+                                remember_adjustments(worker_totals[pair], matched, missing)
                 if (
                     resume_owner
                     and receipt_turn_id == current_turn_id
@@ -1827,12 +1849,8 @@ def _read_rollout_usage(
                     matched_earlier = True
                     for key in cache_fields:
                         native_baseline[key] += baseline[key] - candidate[key]
-                        if worker_match is not None:
-                            worker_adjustments[key] = (
-                                worker["totalTokens"],
-                                worker_match[key],
-                                worker_match[key] - worker[key],
-                            )
+                    if worker_match is not None:
+                        remember_adjustments(worker, worker_match, missing)
                 else:
                     baseline, filled = worker_match, worker_missing
                     if baseline is not None:

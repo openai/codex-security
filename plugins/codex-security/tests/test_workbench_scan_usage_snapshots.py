@@ -2106,12 +2106,52 @@ def test_late_worker_snapshot_fills_an_earlier_gap_once(
 
 
 @pytest.mark.parametrize("position", [0, 1])
-def test_repeated_parent_snapshot_must_fit_the_workers_cache_counts(scan_usage, tmp_path, position):
-    parent = _token_event(START, 60, 6, cached_input_tokens=None, writes=40)
+@pytest.mark.parametrize("parent_reads", [None, 0])
+@pytest.mark.parametrize("final_reads", [None, 60])
+def test_repeated_parent_snapshot_must_fit_the_workers_cache_counts(
+    scan_usage, tmp_path, position, parent_reads, final_reads
+):
+    parent = _token_event(START, 60, 6, cached_input_tokens=parent_reads, writes=40)
     events = list(_worker_cache_receipts([(60, 50, None, None), (10, 10, 0, None)]))
     events.insert(position, parent)
-    events.append(_token_event(START, 70, 7, cached_input_tokens=60, writes=None))
+    events.append(_token_event(START, 70, 7, cached_input_tokens=final_reads, writes=None))
     usage = _read_worker_snapshots(scan_usage, tmp_path, parent, events)
     assert usage.tokens["totalTokens"] == 77
     assert usage.tokens["cachedInputTokens"] == 60
     assert not usage.warnings
+
+
+@pytest.mark.parametrize("position", [0, 1, 2])
+def test_delayed_reads_rule_out_writes_from_a_repeated_parent(scan_usage, tmp_path, position):
+    parent = _token_event(START, 60, 6, cached_input_tokens=None, writes=40)
+    first, second = _worker_cache_receipts([(60, 50, None, None), (50, 10, 20, None)])
+    for field in ("usage", "thread_token_usage", "turn_token_usage"):
+        first["payload"][field].pop("cached_input_tokens")
+    second["payload"]["turn_token_usage"].pop("cached_input_tokens")
+    events = [first, second, _token_event(START, 110, 11, cached_input_tokens=60, writes=None)]
+    events.insert(position, parent)
+    usage = _read_worker_snapshots(scan_usage, tmp_path, parent, events)
+    assert usage.tokens["totalTokens"] == 121
+    assert usage.tokens["cacheWriteInputTokens"] == 20
+    assert not usage.warnings
+
+
+@pytest.mark.parametrize("position", [2, 3])
+@pytest.mark.parametrize("writes", [5, 15])
+@pytest.mark.parametrize("early_reads", [None, 55])
+def test_late_worker_writes_must_fit_the_receipt_that_omitted_them(
+    scan_usage, tmp_path, position, writes, early_reads
+):
+    events = list(
+        _worker_cache_receipts([(60, 55, None, None), (10, 0, 0, None), (10, 0, 0, writes)])
+    )
+    if early_reads is None:
+        events[0]["payload"]["usage"].pop("cached_input_tokens")
+        for event in events[:2]:
+            event["payload"]["thread_token_usage"].pop("cached_input_tokens")
+        for event in events:
+            event["payload"]["turn_token_usage"].pop("cached_input_tokens")
+    events.insert(position, _token_event(START, 70, 7, cached_input_tokens=55, writes=writes))
+    events.insert(1, _token_event(START, 60, 6, cached_input_tokens=early_reads, writes=None))
+    usage = _read_worker_snapshots(scan_usage, tmp_path, _token_event(START, 40, 4), events)
+    assert usage.warnings == ({"token_breakdown_unavailable"} if writes > 5 else set())
