@@ -2196,13 +2196,16 @@ def test_repeated_parent_writes_cannot_borrow_input_from_later_responses(
     assert usage.tokens["totalTokens"] == 88
 
 
-def test_reconciled_parent_snapshot_does_not_hide_a_worker_reset(scan_usage, tmp_path):
+@pytest.mark.parametrize("position", [None, 1, 2, 3])
+def test_reconciled_parent_snapshot_does_not_hide_a_worker_reset(scan_usage, tmp_path, position):
     parent = _token_event(START, 60, 6, cached_input_tokens=60, writes=0)
     events = [
         _token_event(START, 70, 7, cached_input_tokens=60, writes=10),
         *_worker_cache_receipts([(10, 0, 10, 10), (50, 0, 50, 60)]),
         _token_event(START, 60, 6, cached_input_tokens=0, writes=60),
     ]
+    if position is not None:
+        events.insert(position, _token_event(START, 120, 12, cached_input_tokens=60, writes=60))
     usage = _read_worker_snapshots(
         scan_usage,
         tmp_path,
@@ -2340,3 +2343,32 @@ def test_delayed_thread_reads_and_writes_share_the_same_gap(scan_usage, tmp_path
         scan_usage, tmp_path, _token_event(START, 40, 4), [first, second, third]
     )
     assert usage.warnings == ({"token_breakdown_unavailable"} if writes > 10 else set())
+
+
+@pytest.mark.parametrize("position", [2, 3])
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize(("reads", "writes"), [(55, 15), (50, 10)])
+def test_missing_reads_can_limit_writes_from_a_repeated_parent(
+    scan_usage, tmp_path, position, legacy, reads, writes
+):
+    parent = _token_event(START, 60, 6, cached_input_tokens=50, writes=10)
+    first, second = _worker_cache_receipts([(60, reads, None, None), (10, 0, 10, writes)])
+    for field in ("usage", "thread_token_usage", "turn_token_usage"):
+        first["payload"][field].pop("cached_input_tokens")
+    second["payload"]["turn_token_usage"].pop("cached_input_tokens")
+    second["payload"]["thread_token_usage"]["cache_write_input_tokens_reported"] = False
+    events = [first, parent, second]
+    events.insert(position, _token_event(START, 70, 7, cached_input_tokens=reads, writes=None))
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        parent,
+        events,
+        turn="next" if legacy else None,
+        following=_token_event(START, 80, 8, cached_input_tokens=reads, writes=writes),
+    )
+    assert not usage.warnings
+    assert usage.tokens["totalTokens"] == (88 if legacy else 77)
+    # Only the ten writes on the second receipt are billable. A later
+    # snapshot must not bill the earlier writes a second time.
+    assert usage.tokens["cacheWriteInputTokens"] == 10

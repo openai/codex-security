@@ -1634,6 +1634,10 @@ def _read_rollout_usage(
                         thread_usage[key] == period_receipts[key] + usage[key]
                         for key in ("inputTokens", "outputTokens")
                     )
+                    # A positive worker subtotal is evidence for the writes
+                    # even if the thread has not reported its final count.
+                    if extends_period and thread_usage["cacheWriteInputTokens"]:
+                        worker_adjustments.pop("cacheWriteInputTokens", None)
                     # Several snapshots can precede the responses they cover.
                     # An earlier worker total can rule out the parent even
                     # when the latest snapshot fits both explanations.
@@ -1653,7 +1657,16 @@ def _read_rollout_usage(
                                 native_baseline["cachedInputTokens"] = period_receipts[
                                     "cachedInputTokens"
                                 ]
-                            if thread_usage.get("cacheWriteInputTokensReported") is not False:
+                            # A partial report can confirm writes missing from an
+                            # earlier response. A delayed read count can also rule
+                            # out tentative writes copied from the parent.
+                            if thread_usage.get("cacheWriteInputTokensReported") is not False or (
+                                thread_reads is not None
+                                and thread_reads
+                                - usage["cachedInputTokens"]
+                                + native_baseline["cacheWriteInputTokens"]
+                                > period_receipts["inputTokens"]
+                            ):
                                 native_baseline["cacheWriteInputTokens"] = period_receipts[
                                     "cacheWriteInputTokens"
                                 ]
@@ -1865,9 +1878,10 @@ def _read_rollout_usage(
                     or _same_token_totals(snapshot, period_receipts)
                 )
                 and parent_match(snapshot) is not None
+                and any(parent_match(report) is None for report, _ in leading_snapshots.values())
             ):
-                # A repeated parent can arrive between a leading worker
-                # snapshot and its receipt. Keep the pending comparison.
+                # Only a pending worker total can explain the drop as a
+                # repeated parent. Earlier totals may already include it.
                 reset = False
             if reset:
                 check_pending_conflicts()
@@ -2199,7 +2213,7 @@ def _worker_receipt(
         comparison["cachedInputTokens"] = max(
             usage["cachedInputTokens"], thread_reads - period["cachedInputTokens"]
         )
-    if thread.get("cacheWriteInputTokensReported") is not False and (
+    if (
         usage.get("cacheWriteInputTokensReported") is False
         or period.get("cacheWriteInputTokensReported") is False
     ):
@@ -2207,7 +2221,8 @@ def _worker_receipt(
             usage["cacheWriteInputTokens"],
             thread["cacheWriteInputTokens"] - period["cacheWriteInputTokens"],
         )
-        comparison.pop("cacheWriteInputTokensReported", None)
+        if thread.get("cacheWriteInputTokensReported") is not False:
+            comparison.pop("cacheWriteInputTokensReported", None)
     return comparison
 
 
