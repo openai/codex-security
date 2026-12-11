@@ -330,37 +330,40 @@ export function completeCli(
   }
   integrationGroups(cli, cliOptions).register();
   const commands = Cli.toCommands.get(cli)!;
-  const complete = (value: string, reportFormat = false) =>
-    Completions.complete(
-      commands,
-      undefined,
-      [...before, value],
-      before.length,
-      {
-        schema: z.object({ format: z.enum(cliOutputFormats(reportFormat)) }),
-      },
-    );
-  // Only report-producing operations offer HTML as an output format.
-  const reportFormat =
-    before.at(-1) === "--format" &&
-    before.includes("exploitability") &&
-    complete("--report-file").some(({ value }) => value === "--report-file");
-  let candidates = complete(current, reportFormat);
+  let formats = cliOutputFormats(false);
   if (before.at(-1) === "--format") {
-    const [command, verb] = before
-      .slice(1)
-      .filter(
-        (word, i, all) =>
-          !word.startsWith("-") &&
-          !FRAMEWORK_VALUE_OPTIONS.has(all[i - 1] ?? ""),
-      );
-    const json = supportsJsonOutput(command, verb, before);
-    candidates = candidates.filter(
-      ({ value }) =>
+    // The command or its options can follow the cursor. Leave out the
+    // format being edited and any literal arguments after the terminator.
+    const args = [...before.slice(1, -1), ...words.slice(index + 1)];
+    const end = args.indexOf("--");
+    if (end !== -1) args.length = end;
+    const [command, verb] = args.filter(
+      (word, i) =>
+        !word.startsWith("-") &&
+        !FRAMEWORK_VALUE_OPTIONS.has(args[i - 1] ?? ""),
+    );
+    const report =
+      command === "exploitability" &&
+      Completions.complete(
+        commands,
+        undefined,
+        [...args, "--report-file"],
+        args.length,
+      ).some(({ value }) => value === "--report-file");
+    const json = supportsJsonOutput(command, verb, args);
+    formats = cliOutputFormats(report).filter(
+      (value) =>
         (json || (value !== "json" && value !== "jsonl")) &&
         (command !== "scan" || value !== "md"),
     );
   }
+  const candidates = Completions.complete(
+    commands,
+    undefined,
+    [...before, current],
+    before.length,
+    { schema: z.object({ format: z.enum(formats) }) },
+  );
   if (prefix === undefined) return Completions.format(shell, candidates);
   return Completions.format(
     shell,
