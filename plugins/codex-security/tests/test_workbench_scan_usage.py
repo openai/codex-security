@@ -3066,7 +3066,8 @@ def test_saved_alternate_keeps_compatible_writes_after_a_correction(scan_usage, 
     result = merge(saved, delayed)
     assert result["usage"]["cacheWriteInputTokens"] == 8
     assert result["usage"]["tokensObservedAt"] == runtime["usage"]["observedAt"]
-    assert "byRole" not in saved["alternateUsage"]
+    assert saved["alternateUsage"] == runtime["usage"]
+    assert "byRole" not in result["usage"]
     assert "byRole" in runtime["usage"]
     assert result == merge(first, runtime, rollout, delayed)
 
@@ -3366,3 +3367,71 @@ def test_untimed_prices_keep_their_order_when_the_worker_limit_changes(
     replay = merge(result, relaxed)
     assert replay["cost"] == estimates[-1]["cost"]
     assert replay == merge(limited, *estimates, relaxed)
+
+
+@pytest.mark.parametrize("alternate", [False, True])
+def test_delayed_worker_recovers_the_original_write_count(scan_usage, workbench_api, alternate):
+    merge = scan_usage.merge_scan_usage_fields
+    first = _partial_usage_receipt(2, 10, 8, updated=1)
+    latest = _partial_usage_receipt(4, 10, 2, updated=None if alternate else 2)
+    worker = _partial_usage_receipt(3, 10, 9, updated=2)
+    worker["usage"]["threadCount"] = 2
+    # An older rollout can temporarily outrank the runtime reading.
+    readings = [first, latest]
+    if alternate:
+        readings.append(_partial_usage_receipt(5, 20, 1, updated=1))
+    earlier = merge(*readings)
+    if not alternate:
+        assert earlier["usage"]["cacheWriteInputTokens"] == 8
+    stored = workbench_api["encode_scan_cost"](earlier)
+    saved = scan_usage.stored_scan_cost_fields(stored, for_merge=True)
+    result = merge(saved, worker)
+    assert result["usage"]["cacheWriteInputTokens"] == 2
+    assert result == merge(*readings, worker)
+    newer = _partial_usage_receipt(6, 10, 3, updated=3)
+    retry = merge(result, newer)
+    assert retry["usage"]["cacheWriteInputTokens"] == 8
+    assert retry == merge(*readings, worker, newer)
+
+
+def test_saved_price_retains_the_last_timed_arrival(scan_usage, workbench_api):
+    merge = scan_usage.merge_scan_usage_fields
+    newest = _priced_reading(3, 10, 5)
+    untimed = {"cost": _priced_reading(2, 10, 8)["cost"]}
+    last = _priced_reading(1, 10, 5)
+    unpriced = _partial_usage_receipt(4, 10, 5)
+    result = merge(newest, untimed, last)
+    for _ in range(2):
+        assert result["cost"] == newest["cost"]
+        stored = workbench_api["encode_scan_cost"](result)
+        saved = scan_usage.stored_scan_cost_fields(stored, for_merge=True)
+        result = merge(saved, unpriced)
+        assert result["cost"] == newest["cost"]
+        assert result == merge(newest, untimed, last, unpriced)
+
+
+def test_saved_write_subtotal_restores_the_original_roles(scan_usage, workbench_api):
+    merge = scan_usage.merge_scan_usage_fields
+    first = _partial_usage_receipt(2, 10, 8, updated=1)
+    latest = _partial_usage_receipt(4, 10, 2, updated=2)
+    latest["usage"]["byRole"] = {
+        "parent": {**_counts(100, 10, 0, cache_write_input_tokens=2), "threadCount": 1},
+        "workers": {**_counts(0, 0, 0), "threadCount": 0},
+    }
+    fields = merge(first, latest)
+    assert fields["usage"]["cacheWriteInputTokens"] == 8
+    assert "byRole" not in fields["usage"]
+    stored = workbench_api["encode_scan_cost"](fields)
+    saved = scan_usage.stored_scan_cost_fields(stored, for_merge=True)
+    assert saved["tokenWrites"] == 2
+    assert scan_usage.stored_scan_cost_fields(stored) == {"usage": fields["usage"]}
+    with pytest.raises(SystemExit, match="invalid measured token usage"):
+        workbench_api["parse_scan_cost"](stored)
+    for invalid in (-1, True, 9):
+        with pytest.raises(SystemExit, match="invalid measured token usage"):
+            workbench_api["encode_scan_cost"]({**saved, "tokenWrites": invalid})
+    worker = _partial_usage_receipt(3, 10, 9, updated=2)
+    worker["usage"]["threadCount"] = 2
+    restored = merge(saved, worker)
+    assert restored["usage"]["byRole"] == latest["usage"]["byRole"]
+    assert restored == merge(first, latest, worker)

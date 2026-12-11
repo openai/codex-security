@@ -70,6 +70,7 @@ def stored_scan_cost_fields(value: str | None, *, for_merge: bool = False) -> di
             ("alternateUsage", dict),
             ("multiThreadAt", (str, type(None))),
             ("tokenThreadCount", int),
+            ("tokenWrites", int),
             ("tokenRoles", dict),
             ("partialWrites", list),
             ("partialPrices", list),
@@ -167,17 +168,28 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
         if (
             "tokensObservedAt" in usage
             or "tokenThreadCount" in observation
+            or "tokenWrites" in observation
             or "tokenRoles" in observation
         ):
             reading = usage.copy()
             if "tokensObservedAt" in usage:
-                reading["observedAt"] = usage["tokensObservedAt"]
+                reading["observedAt"] = reading.pop("tokensObservedAt")
             if "tokenThreadCount" in observation:
                 reading["threadCount"] = observation["tokenThreadCount"]
+                reading.pop("byRole", None)
+            if "tokenWrites" in observation:
+                reading["cacheWriteInputTokens"] = observation["tokenWrites"]
                 reading.pop("byRole", None)
             if "tokenRoles" in observation:
                 reading["byRole"] = observation["tokenRoles"]
         readings.append(reading)
+        if (
+            "tokenWrites" in observation
+            and "tokensObservedAt" not in usage
+            and "tokenThreadCount" not in observation
+        ):
+            # The display subtotal hid the original coverage breakdown too.
+            usage = reading
         if usage.get("coverage") not in ("complete", "partial"):
             continue
         latest_coverage = (
@@ -232,7 +244,7 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     if usage is not None:
         merged["usage"] = usage
         # A newer, smaller coverage report cannot relax the workers' write limit.
-        if "tokenRoles" in merged:
+        if "tokenRoles" in merged and "tokenWrites" not in merged:
             priced_usage = {**usage, "byRole": merged["tokenRoles"]}
     cost, cost_observed_at = _select_cost(estimates, priced_usage)
     if (
@@ -281,37 +293,35 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
 def _partial_prices(
     estimates: list[tuple[dict[str, Any], str | None]], total: int, selected: Mapping[str, Any]
 ) -> list[dict[str, Any]]:
-    # A later worker breakdown may rule out a price that currently fits.
-    # Retain one estimate per distinct set of billable counts at this total.
-    def counts(cost):
-        return (
+    # The last arrival decides whether timestamps break a tie. If it is
+    # timed, a correction with a newer timestamp can win from an earlier row.
+    # Keep both positions for each set of counts a worker may report later.
+    last = {}
+    newest = {}
+    for index, (cost, observed) in enumerate(estimates):
+        if cost["inputTokens"] + cost["outputTokens"] != total:
+            continue
+        key = (
             cost["inputTokens"],
             cost["outputTokens"],
             cost["cachedInputTokens"],
             cost["cacheWriteInputTokens"],
         )
+        last[key] = index
+        timestamp = _timestamp_ns(observed)
+        if timestamp is not None and (key not in newest or timestamp >= newest[key][0]):
+            newest[key] = (timestamp, index)
 
-    groups = {}
-    for cost, observed in estimates:
-        if cost["inputTokens"] + cost["outputTokens"] == total:
-            groups.setdefault(counts(cost), []).append((cost, observed))
-    if len(groups) == 1 and counts(selected) in groups:
+    keep = set(last.values()) | {index for _, index in newest.values()}
+    if len(keep) == 1 and estimates[next(iter(keep))][0] == selected:
         return []
-
-    # Keep the winning correction at its original position. Sorting by
-    # token counts would change the tie breaker for untimed estimates.
-    winners = {key: _select_cost(group, None) for key, group in groups.items()}
     prices = []
-    for cost, observed in reversed(estimates):
-        key = counts(cost)
-        if winners.get(key) != (cost, observed):
-            continue
-        del winners[key]
+    for index in sorted(keep):
+        cost, observed = estimates[index]
         row = {"cost": cost}
         if observed is not None:
             row["costObservedAt"] = observed
         prices.append(row)
-    prices.reverse()
     return prices
 
 
@@ -496,11 +506,17 @@ def _best_usage(
     best = strongest_writes(latest_reading)
     retained = {}
     if alternate is not None:
-        retained["alternateUsage"] = strongest_writes(alternate)
+        retained["alternateUsage"] = alternate
+    if best is not latest_reading:
+        # A delayed worker can rule out a borrowed subtotal. Restore the
+        # original reading on reload and reconsider the subtotal separately.
+        retained["tokenWrites"] = latest_reading["cacheWriteInputTokens"]
+        if "byRole" in latest_reading:
+            retained["tokenRoles"] = latest_reading["byRole"]
     if blocked_at and not quality[1]:
         # Runtime readings have no event timestamp and survive rollout updates.
         retained["multiThreadAt"] = None if None in blocked_at else blocked_at[0]
-    if can_reuse and writes:
+    if can_reuse and writes and best is latest_reading:
         writes.pop(_breakdown(best), None)
     if writes:
         retained["partialWrites"] = [writes[key] for key in sorted(writes)]

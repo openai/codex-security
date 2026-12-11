@@ -245,8 +245,20 @@ def encode_scan_cost(cost: Any, *, stored: bool = True) -> str:
         token_threads = cost.get("tokenThreadCount")
         if stored and type(token_threads) is int and token_threads > 0:
             allowed.add("tokenThreadCount")
+        token_writes = cost.get("tokenWrites")
+        if (
+            stored
+            and type(token_writes) is int
+            and isinstance(cost["usage"], dict)
+            and cost["usage"].get("cacheWriteInputTokensReported") is False
+            and type(cost["usage"].get("cacheWriteInputTokens")) is int
+            and 0 <= token_writes < cost["usage"]["cacheWriteInputTokens"]
+        ):
+            allowed.add("tokenWrites")
         if stored and "tokenRoles" in cost and isinstance(cost["usage"], dict):
             original = {**cost["usage"], "byRole": cost["tokenRoles"]}
+            if "tokenWrites" in allowed:
+                original["cacheWriteInputTokens"] = token_writes
             if token_threads is not None:
                 original["threadCount"] = token_threads
             if _valid_measured_scan_usage(original):
