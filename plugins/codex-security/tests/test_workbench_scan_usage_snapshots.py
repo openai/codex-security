@@ -2445,3 +2445,76 @@ def test_partial_writes_can_grow_before_the_thread_confirms_them(scan_usage, tmp
     assert not usage.warnings
     assert usage.tokens["totalTokens"] == 99
     assert usage.tokens["cacheWriteInputTokens"] == 0
+
+
+@pytest.mark.parametrize("snapshot_first", [False, True])
+def test_equal_size_receipt_can_restart_the_worker_counter(scan_usage, tmp_path, snapshot_first):
+    parent = _token_event(START, 60, 6)
+    first, second = _worker_cache_receipts([(60, 0, 0, 0), (60, 0, 5, 5)])
+    second["payload"]["thread_token_usage"] = _tokens(60, 6, writes=5)
+    snapshot = _token_event(START, 60, 6, writes=5)
+    events = [first, _token_event(START, 120, 12)]
+    events.extend([snapshot, second] if snapshot_first else [second, snapshot])
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        parent,
+        events,
+        turn="next",
+        following=_token_event(START, 70, 7, writes=5),
+    )
+    assert not usage.warnings
+    assert usage.tokens["totalTokens"] == 143
+    assert usage.tokens["cacheWriteInputTokens"] == 5
+
+
+@pytest.mark.parametrize("position", [4, 5])
+def test_repeating_parent_cannot_erase_receipt_writes(scan_usage, tmp_path, position):
+    parent = _token_event(START, 60, 6)
+    first, second, third = _worker_cache_receipts(
+        [(50, 0, None, None), (10, 0, 10, None), (10, 0, 0, 10)]
+    )
+    third["payload"]["thread_token_usage"]["cache_write_input_tokens_reported"] = False
+    events = [first, second, _token_event(START, 60, 6, writes=10), parent, third]
+    events.insert(position, _token_event(START, 70, 7, writes=None))
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        parent,
+        events,
+        turn="next",
+        following=_token_event(START, 80, 8, writes=10),
+    )
+    assert not usage.warnings
+    assert usage.tokens["totalTokens"] == 88
+    assert usage.tokens["cacheWriteInputTokens"] == 10
+
+
+@pytest.mark.parametrize("position", [2, 3])
+def test_complete_thread_report_can_rule_out_tentative_parent_writes(
+    scan_usage, tmp_path, position
+):
+    parent = _token_event(START, 60, 6, cached_input_tokens=50, writes=5)
+    first, second, third = _worker_cache_receipts(
+        [(60, 50, None, None), (10, 5, 5, 5), (10, 0, 0, 5)]
+    )
+    second["payload"]["thread_token_usage"]["cache_write_input_tokens_reported"] = False
+    events = [
+        first,
+        parent,
+        second,
+        third,
+        _token_event(START, 80, 8, cached_input_tokens=55, writes=None),
+    ]
+    events.insert(position, _token_event(START, 70, 7, cached_input_tokens=55, writes=None))
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        parent,
+        events,
+        turn="next",
+        following=_token_event(START, 90, 9, cached_input_tokens=55, writes=5),
+    )
+    assert not usage.warnings
+    assert usage.tokens["totalTokens"] == 99
+    assert usage.tokens["cacheWriteInputTokens"] == 5
