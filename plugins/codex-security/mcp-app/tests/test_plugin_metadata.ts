@@ -71,18 +71,25 @@ test("skill directories have matching frontmatter and agent interfaces", async (
       default_prompt: nonBlank,
     }),
   });
+  const { shippedExact } = await readJson(root, "plugin-files.json");
+  const shipped = new Set<string>(shippedExact);
   const names = await readdir(skills, { withFileTypes: true });
   const directories = names.filter((entry) => entry.isDirectory());
   assert.ok(directories.length);
   for (const { name } of directories) {
     await t.test(name, async () => {
-      const skill = await readText(skills, name, "SKILL.md");
+      const skillPath = `skills/${name}/SKILL.md`;
+      const agentPath = `skills/${name}/agents/openai.yaml`;
+      for (const path of [skillPath, agentPath]) {
+        assert.ok(shipped.has(path), `missing from plugin-files.json: ${path}`);
+      }
+      const skill = await readText(root, skillPath);
       const frontmatter = /^---\r?\n(.*?)\r?\n---\r?\n/s.exec(skill);
       assert.ok(frontmatter, "missing YAML frontmatter");
       z.strictObject({ name: z.literal(name), description: nonBlank }).parse(
         yaml(frontmatter[1]),
       );
-      agent.parse(yaml(await readText(skills, name, "agents/openai.yaml")));
+      agent.parse(yaml(await readText(root, agentPath)));
     });
   }
 });
