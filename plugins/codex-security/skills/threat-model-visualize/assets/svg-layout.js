@@ -140,6 +140,7 @@ const SvgLayout = (() => {
       for(const item of group){const length=distance(item.p.at(-2),item.p.at(-1));const size=Math.min(9,Math.max(.25,Math.floor(length*.65*4)/4));result.set(item.e.id,{visible:item===group[0],size,shared:group.length,points:item.p});}
     }return result;
   }
+  const graphemes = Intl.Segmenter ? new Intl.Segmenter() : null;
   function nodeRows(node,role,measure=fallback) {
     const specs=[...(role?[{key:'role',text:role,size:9,weight:700}]:[]),{key:'title',text:node.title,size:17,weight:600},...(node.subtitle?[{key:'subtitle',text:node.subtitle,size:14,weight:400}]:[])];
     const rows=specs.map(s=>{
@@ -147,8 +148,8 @@ const SvgLayout = (() => {
       const full=fit(s.text),limit=node.w-20;
       if(full.w<=limit)return full;
       // The SVG title and inspector keep the full label. Fit the visible
-      // prefix against actual glyph metrics without splitting surrogate pairs.
-      const chars=Array.from(s.text);
+      // prefix at grapheme boundaries where supported.
+      const chars=graphemes ? Array.from(graphemes.segment(s.text), g=>g.segment) : Array.from(s.text);
       let lo=0,hi=chars.length,short=fit('…');
       while(lo<hi){
         const mid=Math.ceil((lo+hi)/2),candidate=fit(chars.slice(0,mid).join('')+'…');

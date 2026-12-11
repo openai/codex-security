@@ -18,6 +18,12 @@ test('long node identifiers fit inside the diagram without changing the model',(
  assert.equal(node.title,title);
 });
 
+test('ellipses preserve complete grapheme clusters',()=>{
+ const node={x:0,y:0,w:75,h:90,title:'👩‍💻'.repeat(5)};
+ const {rows}=L.nodeRows(node,null);
+ assert.equal(rows[0].text,'👩‍💻…');
+});
+
 function assertSeparate(a, b) {
  assert.ok(a.x+a.w <= b.x || b.x+b.w <= a.x || a.y+a.h <= b.y || b.y+b.h <= a.y);
 }
