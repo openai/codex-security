@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from "node:util";
+import { stringify } from "smol-toml";
 import type { AgentType, McpServerConfig } from "add-mcp";
 import { existsSync } from "node:fs";
 import {
@@ -12,6 +14,7 @@ import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { splitCommand } from "./command-words.js";
+import { parseCodexSettings } from "./config.js";
 import { isRecord } from "./record.js";
 import { isWithin } from "./trusted-executable.js";
 
@@ -122,6 +125,53 @@ async function checkProjectConfig(root: string, file: string) {
   }
 }
 
+// Keep server preferences independent of the selected transport.
+async function refreshCodexServer(
+  path: string,
+  name: string,
+  launcher: unknown,
+) {
+  const text = await readFile(path, "utf8").catch(
+    (error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      return "";
+    },
+  );
+  const settings = parseCodexSettings(text);
+  const servers = settings["mcp_servers"];
+  if (!isRecord(servers) || !Object.hasOwn(servers, name)) return false;
+  const previous = servers[name];
+  if (!isRecord(previous) || !isRecord(launcher))
+    throw new Error(`Invalid Codex MCP server in ${path}.`);
+  if (
+    ["url", "command", "args", "type"].every((key) =>
+      isDeepStrictEqual(previous[key], launcher[key]),
+    )
+  )
+    return true;
+  const retained = Object.fromEntries(
+    [
+      "enabled",
+      "required",
+      "enabled_tools",
+      "disabled_tools",
+      "tools",
+      "default_tools_approval_mode",
+      "startup_timeout_sec",
+      "startup_timeout_ms",
+      "tool_timeout_sec",
+    ]
+      .filter((key) => Object.hasOwn(previous, key))
+      .map((key) => [key, previous[key]]),
+  );
+  const updated = {
+    ...settings,
+    mcp_servers: { ...servers, [name]: { ...retained, ...launcher } },
+  };
+  await writeFile(path, stringify(updated), { mode: 0o600 });
+  return true;
+}
+
 export async function registerMcp(
   cliName: string,
   options: Launcher & {
@@ -214,9 +264,19 @@ export async function registerMcp(
     : undefined;
   const installed = [];
   for (const type of targets) {
-    const result = upsertServer(type, cliName, config, { local, cwd });
-    if (!result.success)
-      throw new Error(`${agents[type].displayName}: ${result.error}`);
+    const agent = agents[type];
+    const refreshed =
+      type === "codex" &&
+      (await refreshCodexServer(
+        local ? join(cwd, agent.localConfigPath!) : agent.configPath,
+        cliName,
+        agent.transformConfig(cliName, config),
+      ));
+    if (!refreshed) {
+      const result = upsertServer(type, cliName, config, { local, cwd });
+      if (!result.success)
+        throw new Error(`${agent.displayName}: ${result.error}`);
+    }
     installed.push(agents[type].displayName);
   }
   if (settings !== undefined) {

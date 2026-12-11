@@ -27,6 +27,7 @@ import {
 import {
   abortable,
   enclosingGitWorktreeRoot,
+  enclosingGitWorktreeRoots,
   gitMarkerRoot,
   isGitMetadataDirectory,
   gitProtectionRoots,
@@ -954,4 +955,17 @@ test("executable protection follows native parent traversal before finding Git r
       expected.toSorted(),
     );
   }
+});
+
+test("nested checkouts include outer worktrees past an empty Git marker", async () => {
+  const outer = await realpath(await temporaryDirectory());
+  const middle = join(outer, "placeholder");
+  const inner = join(middle, "inner");
+  execFileSync("git", ["init", "-q", outer]);
+  await mkdir(join(middle, ".git"), { recursive: true });
+  execFileSync("git", ["init", "-q", inner]);
+  expect((await enclosingGitWorktreeRoots(inner)).slice(0, 2)).toEqual([
+    inner,
+    outer,
+  ]);
 });
