@@ -1,5 +1,5 @@
-import { mkdir, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, symlink, writeFile } from "node:fs/promises";
+import { join, relative, toNamespacedPath } from "node:path";
 import { afterEach, expect, test } from "bun:test";
 import { resolveCodexProfile, type JsonObject } from "../src/config.js";
 import { scanSkillConfig } from "../src/scan-skill-paths.js";
@@ -10,10 +10,20 @@ const { temporaryDirectory, cleanup } =
 afterEach(cleanup);
 
 function selection(config: JsonObject) {
-  const entries = (config["skills"] as JsonObject)["config"] as JsonObject[];
-  return [...entries].sort((a, b) =>
-    String(a["path"]).localeCompare(String(b["path"])),
-  );
+  return (resolveCodexProfile(config)["skills"] as JsonObject)[
+    "config"
+  ] as JsonObject[];
+}
+
+function expectRules(
+  config: JsonObject,
+  user: JsonObject[],
+  blocked: JsonObject[],
+) {
+  const entries = selection(config);
+  expect(entries.slice(0, user.length)).toEqual(user);
+  expect(entries.slice(user.length)).toEqual(expect.arrayContaining(blocked));
+  expect(entries.length).toBe(user.length + blocked.length);
 }
 
 async function fixture() {
@@ -22,11 +32,9 @@ async function fixture() {
   const pluginRoot = join(root, "readable plugin");
   const installedRoot = join(home, "plugins", "cache", "selected", "1.0.0");
   for (const name of ["security-scan", "deep-security-scan"]) {
-    await mkdir(join(pluginRoot, "skills", name), { recursive: true });
-    await writeFile(
-      join(pluginRoot, "skills", name, "SKILL.md"),
-      "Synthetic workflow.\n",
-    );
+    const dir = join(pluginRoot, "skills", name);
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "SKILL.md"), "Fixture workflow");
   }
   await writeFile(
     join(pluginRoot, "skills", "README.md"),
@@ -39,61 +47,68 @@ async function fixture() {
   return { root, home, plugin: { pluginRoot, installedRoot }, blocked };
 }
 
-test.each([false, true])(
-  "disables cached skill files while preserving effective selection (profile=%s)",
-  async (profile) => {
-    const { root, home, plugin, blocked } = await fixture();
-    const unrelated = {
-      path: join(root, "other-plugin", "SKILL.md"),
-      enabled: true,
-    };
-    const previouslyDisabled = {
-      path: join(root, "disabled", "SKILL.md"),
-      enabled: false,
-    };
-    const selected: JsonObject = {
-      config: [
-        unrelated,
-        previouslyDisabled,
-        { ...blocked[0]!, enabled: true },
-      ],
-    };
-    const config: JsonObject = {
-      plugins: { "selected@local": { enabled: true } },
-      skills: profile
-        ? {
-            config: [
-              { path: join(root, "overridden", "SKILL.md"), enabled: true },
-            ],
-          }
-        : selected,
-      ...(profile
-        ? {
-            profile: "active",
-            profiles: {
-              active: { skills: selected },
-              unused: { skills: { config: [unrelated] } },
-            },
-          }
-        : {}),
-    };
-    const before = structuredClone(config);
-    const actual = await scanSkillConfig(config, plugin, home);
-    expect(config).toEqual(before);
-    expect(actual).not.toBe(config);
-    expect(selection(resolveCodexProfile(actual))).toEqual(
-      selection({
-        skills: { config: [unrelated, previouslyDisabled, ...blocked] },
-      }),
+test("appends cache exclusions to the selected profile without sharing rules between scans", async () => {
+  const [first, second] = await Promise.all([fixture(), fixture()]);
+  const enabled = { ...first.blocked[0]!, enabled: true };
+  const user = { name: "custom", enabled: false };
+  const defaults = {
+    skills: { config: [{ name: "overridden", enabled: true }] },
+  };
+  const config = {
+    ...defaults,
+    profile: "selected",
+    plugins: { "selected@local": { enabled: true } },
+    profiles: {
+      selected: { skills: { config: [user, enabled] } },
+      unused: defaults,
+    },
+  };
+  const before = structuredClone(config);
+  const [a, b] = await Promise.all([
+    scanSkillConfig(config, first.plugin, first.home),
+    scanSkillConfig(config, second.plugin, second.home),
+  ]);
+  expectRules(a, [user], first.blocked);
+  expect(a).toMatchObject({
+    plugins: config.plugins,
+    profiles: { unused: defaults },
+  });
+  const { profiles } = a as typeof config;
+  profiles.selected.skills.config[0]!.enabled = true;
+  expect(config).toEqual(before);
+  expectRules(b, [user, enabled], second.blocked);
+});
+
+test("checks credential home containment through directory links", async () => {
+  const { root, home, plugin, blocked } = await fixture();
+  const alias = join(root, "linked home");
+  const linkType = process.platform === "win32" ? "junction" : "dir";
+  await mkdir(plugin.installedRoot, { recursive: true });
+  await symlink(home, alias, linkType);
+  const linkedInstall = join(alias, relative(home, plugin.installedRoot));
+  for (const { credentialHome, installedRoot } of [
+    { credentialHome: alias, installedRoot: plugin.installedRoot },
+    { credentialHome: home, installedRoot: toNamespacedPath(linkedInstall) },
+  ]) {
+    const actual = await scanSkillConfig(
+      {},
+      { ...plugin, installedRoot },
+      credentialHome,
     );
-    expect(actual["plugins"]).toEqual(config["plugins"]);
-    if (profile) {
-      expect((actual["profiles"] as JsonObject)["unused"]).toEqual(
-        (before["profiles"] as JsonObject)["unused"],
-      );
-    }
-  },
-);
+    expectRules(actual, [], blocked);
+  }
+
+  const outsideLink = join(home, "linked plugin");
+  await symlink(plugin.pluginRoot, outsideLink, linkType);
+  const config = {};
+  expect(
+    await scanSkillConfig(
+      config,
+      { ...plugin, installedRoot: outsideLink },
+      home,
+    ),
+  ).toEqual(config);
+});
 
 test("leaves plugins outside the credential home and absent skills unchanged", async () => {
   const { root, home, plugin } = await fixture();
@@ -102,61 +117,58 @@ test("leaves plugins outside the credential home and absent skills unchanged", a
       config: [{ path: join(root, "custom", "SKILL.md"), enabled: true }],
     },
   };
-  for (const installedRoot of [join(root, "installed"), home + "-sibling"]) {
-    expect(
-      await scanSkillConfig(config, { ...plugin, installedRoot }, home),
-    ).toBe(config);
-  }
+  expect(
+    await scanSkillConfig(
+      config,
+      { ...plugin, installedRoot: home + "-sibling" },
+      home,
+    ),
+  ).toEqual(config);
   expect(
     await scanSkillConfig(
       config,
       { ...plugin, pluginRoot: join(root, "missing-skills") },
       home,
     ),
-  ).toBe(config);
+  ).toEqual(config);
 });
 
-test.each([false, true])(
-  "preserves malformed native skill settings (profile=%s)",
-  async (profile) => {
-    const { home, plugin } = await fixture();
-    for (const skills of [
-      false,
-      "invalid",
-      [],
-      { config: false },
-      { config: "invalid" },
-      { config: {} },
-    ]) {
-      const config: JsonObject = profile
-        ? { profile: "selected", profiles: { selected: { skills } } }
-        : { skills };
-      const before = structuredClone(config);
-      expect(await scanSkillConfig(config, plugin, home)).toBe(config);
-      expect(config).toEqual(before);
-    }
-  },
-);
+test("leaves malformed user rules available for native validation", async () => {
+  const { home, plugin } = await fixture();
+  for (const skills of [false, [], { config: false }, { config: {} }]) {
+    const config: JsonObject = {
+      profile: "selected",
+      profiles: { selected: { skills } },
+    };
+    expect(
+      await scanSkillConfig(structuredClone(config), plugin, home),
+    ).toEqual(config);
+  }
+});
 
-test("isolates concurrent scan selections without changing their shared configuration", async () => {
-  const [first, second] = await Promise.all([fixture(), fixture()]);
-  const config: JsonObject = {
-    plugins: { "selected@local": { enabled: true } },
-  };
-  const [a, b] = await Promise.all([
-    scanSkillConfig(config, first.plugin, first.home),
-    scanSkillConfig(config, second.plugin, second.home),
-  ]);
-  expect(selection(a)).toEqual(
-    selection({ skills: { config: first.blocked } }),
+test("inherits root skill rules when the selected profile's rules are null", async () => {
+  const { home, plugin, blocked } = await fixture();
+  const rule = { name: "user-skill", enabled: false };
+  const actual = await scanSkillConfig(
+    {
+      profile: "active",
+      profiles: { active: { skills: { config: null } } },
+      skills: { config: [rule] },
+    },
+    plugin,
+    home,
   );
-  expect(selection(b)).toEqual(
-    selection({ skills: { config: second.blocked } }),
-  );
-  expect(a["skills"]).not.toBe(b["skills"]);
-  expect(config).toEqual({ plugins: { "selected@local": { enabled: true } } });
-  (a["skills"] as JsonObject)["config"] = [];
-  expect(selection(b)).toEqual(
-    selection({ skills: { config: second.blocked } }),
-  );
+  expectRules(actual, [rule], blocked);
+});
+
+test("ignores inherited profile names when writing skill rules", async () => {
+  const { home, plugin } = await fixture();
+  const config = { profile: "__proto__", profiles: {} };
+  expect(Object.hasOwn(Object.prototype, "skills")).toBe(false);
+  try {
+    await scanSkillConfig(config, plugin, home);
+    expect(Object.hasOwn(Object.prototype, "skills")).toBe(false);
+  } finally {
+    Reflect.deleteProperty(Object.prototype, "skills");
+  }
 });

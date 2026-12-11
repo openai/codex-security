@@ -1,19 +1,50 @@
 import { describe, expect, test } from "bun:test";
-import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { readFile } from "node:fs/promises";
 import type { LoadedContract } from "../src/contract.js";
-import { requireCloudScanEligibility } from "../src/cloud-scan-eligibility.js";
+import {
+  cloudRepositoryIdentity,
+  requireCloudScanEligibility,
+} from "../src/cloud-scan-eligibility.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 async function contract(): Promise<LoadedContract> {
   const root = join(PLUGIN_ROOT, "examples", "completed-scan");
-  const [manifest, findings, coverage] = await Promise.all(
-    ["scan-manifest.json", "findings.json", "coverage.json"].map(async (name) =>
-      JSON.parse(await readFile(join(root, name), "utf8")),
-    ),
+  const manifest = JSON.parse(
+    await readFile(join(root, "scan-manifest.json"), "utf8"),
+  );
+  const findings = JSON.parse(
+    await readFile(join(root, "findings.json"), "utf8"),
   );
   manifest.scan.target.repositoryPath = ".";
-  return { manifest, findings, coverage };
+  return {
+    manifest,
+    findings,
+    mode: manifest.scan.mode,
+    review: manifest.scan.review,
+  };
 }
+describe("native Cloud repository identity", () => {
+  test("preserves path case on hosts with case-sensitive repositories", () => {
+    expect(cloudRepositoryIdentity("ssh://Git.Example.org/Team/Repo.git")).toBe(
+      "git.example.org/Team/Repo",
+    );
+    expect(cloudRepositoryIdentity("ssh://git.example.org/team/repo.git")).toBe(
+      "git.example.org/team/repo",
+    );
+  });
+  test.each([
+    "team/%2e%2e/team/repo",
+    "team/../team/repo",
+    "%2e/repo",
+    "team/%2E%2e",
+    "team/repo%2fsubpath",
+    "team/repo?branch=main",
+  ])("rejects ambiguous raw path %s", (path) => {
+    expect(() =>
+      cloudRepositoryIdentity("ssh://git.example.org/" + path),
+    ).toThrow();
+  });
+});
 describe("native Cloud scope eligibility", () => {
   test.each([
     "https://github.com/example/repo.git/",
@@ -43,17 +74,17 @@ describe("native Cloud scope eligibility", () => {
       "snapshot identity",
     );
   });
-  test("checks both coverage and manifest scope", async () => {
+  test("checks both review exclusions and manifest scope", async () => {
     const input = await contract();
-    input.coverage.excludePaths = ["src"];
+    input.review.excludedPaths = ["src"];
     expect(() => requireCloudScanEligibility(input)).toThrow("scoped");
-    input.coverage.excludePaths = [];
+    input.review.excludedPaths = [];
     input.manifest.scan.scope.includePaths = ["src"];
     expect(() => requireCloudScanEligibility(input)).toThrow("scoped");
   });
   test("accepts full deep repository coverage and SSH provenance", async () => {
     const input = await contract();
-    input.coverage.mode = "deep_repository";
+    input.mode = "deep_repository";
     input.manifest.scan.target.remote = "ssh://github.com/Example/Repo.git";
     expect(requireCloudScanEligibility(input)).toBe("github.com/example/repo");
   });

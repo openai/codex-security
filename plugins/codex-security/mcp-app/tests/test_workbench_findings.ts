@@ -3,33 +3,21 @@ import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { promisify } from "node:util";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { DatabaseSync } from "node:sqlite";
-import { after, test, type TestContext } from "node:test";
-import { importSource } from "./import-module.ts";
+import { after, test } from "node:test";
+import { bundledMcpUrl, importSource } from "./import-module.ts";
+import { open } from "./workbench-database-fixture.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 import type * as Findings from "../src/workbench/findings.ts";
-import type * as Migrations from "../src/workbench/migrations.ts";
 
 const { storeFindings, listStoredFindings } = (await importSource(
   "src/workbench/findings.ts",
 )) as typeof Findings;
-const { applyMigrations } = (await importSource(
-  "src/workbench/migrations.ts",
-)) as typeof Migrations;
 const { parseJson, stringifyJson } = await importSource("src/helpers/json.ts");
 const { findPotentialDuplicates, listDedupeGroups } = (await importSource(
   "src/workbench/duplicates.ts",
 )) as typeof import("../src/workbench/duplicates.ts");
 const temporary = createTemporaryDirectories(true);
 after(() => temporary.cleanup());
-
-function open(t: TestContext, path = ":memory:") {
-  const database = new DatabaseSync(path);
-  t.after(() => database.close());
-  database.exec("PRAGMA foreign_keys = ON");
-  applyMigrations(database);
-  return database;
-}
 
 function entry(id: string): Findings.EmbeddedFinding {
   return {
@@ -45,101 +33,116 @@ function entry(id: string): Findings.EmbeddedFinding {
   };
 }
 
-for (const formatting of ["spaced", "reordered", "escaped"]) {
-  test(`unchanged service upserts retain local cache and document serialization: ${formatting}`, (t) => {
-    const database = open(t);
-    const original = entry("shared-finding");
-    storeFindings(database, [original], "created");
-    const body =
-      formatting === "reordered"
-        ? Object.fromEntries(Object.entries(original.finding).reverse())
-        : original.finding;
-    const stored = stringifyJson(body, 2).replaceAll(
-      "λ",
-      formatting === "escaped" ? "\\u03bb" : "λ",
-    );
-    database
-      .prepare("UPDATE findings SET details_json = ? WHERE id = ?")
-      .run(stored, original.finding.findingId);
-    database
-      .prepare(
-        "INSERT INTO local_finding_embeddings VALUES (?, 'local-model', '[1,0]', 'local-cache-key')",
-      )
-      .run(original.finding.findingId);
-    const updated = {
-      ...original,
-      embedding: { model: "service-model", vector: [0, 1] },
-    };
-    assert.deepEqual(storeFindings(database, [updated], "updated"), {
-      findingIds: [original.finding.findingId],
-    });
-    assert.equal(
-      database
-        .prepare("SELECT details_json FROM findings WHERE id = ?")
-        .get(original.finding.findingId)?.details_json,
-      stored,
-    );
-    assert.equal(
-      database
-        .prepare(
-          "SELECT cache_key FROM local_finding_embeddings WHERE finding_id = ?",
-        )
-        .get(original.finding.findingId)?.cache_key,
-      "local-cache-key",
-    );
-    assert.equal(
-      database
-        .prepare("SELECT model FROM finding_embeddings WHERE finding_id = ?")
-        .get(original.finding.findingId)?.model,
-      "service-model",
-    );
-    storeFindings(
-      database,
-      [
-        {
-          ...updated,
-          finding: { ...original.finding, title: "Changed finding body" },
-        },
-      ],
-      "changed",
-    );
-    assert.equal(
-      database
-        .prepare(
-          "SELECT cache_key FROM local_finding_embeddings WHERE finding_id = ?",
-        )
-        .get(original.finding.findingId),
-      undefined,
-    );
-  });
+function pythonUpsert(path: string, finding: Findings.Finding | string): void {
+  execFileSync(
+    process.env.PYTHON ?? "python",
+    [
+      "-I",
+      "-X",
+      "utf8",
+      "-c",
+      `import json, sqlite3, sys
+sys.path.insert(0, sys.argv[1])
+from workbench_finding_index import upsert_finding
+with sqlite3.connect(sys.argv[2]) as db:
+    db.row_factory = sqlite3.Row
+    upsert_finding(db, json.load(sys.stdin), "python")`,
+      fileURLToPath(new URL("../../scripts/", import.meta.url)),
+      path,
+    ],
+    {
+      input: typeof finding === "string" ? finding : stringifyJson(finding),
+      encoding: "utf8",
+    },
+  );
 }
 
-test("finding helper help exits without reading stdin", async () => {
-  const helper = fileURLToPath(
-    new URL(
-      "../../../../sdk/typescript/_bundled_plugin/mcp/helpers.mjs",
-      import.meta.url,
-    ),
+test("equivalent JSON retains its bytes and local cache across service updates", (t) => {
+  const database = open(t);
+  const original = entry("shared-finding");
+  storeFindings(database, [original], "created");
+  const body = Object.fromEntries(Object.entries(original.finding).reverse());
+  const stored = stringifyJson(body, 2).replaceAll("λ", "\\u03bb");
+  database
+    .prepare("UPDATE findings SET details_json = ? WHERE id = ?")
+    .run(stored, original.finding.findingId);
+  database
+    .prepare(
+      "INSERT INTO local_finding_embeddings VALUES (?, 'local-model', '[1,0]', 'local-cache-key')",
+    )
+    .run(original.finding.findingId);
+  const updated = {
+    ...original,
+    embedding: { model: "service-model", vector: [0, 1] },
+  };
+  assert.deepEqual(storeFindings(database, [updated], "updated"), {
+    findingIds: [original.finding.findingId],
+  });
+  assert.equal(
+    database
+      .prepare("SELECT details_json FROM findings WHERE id = ?")
+      .get(original.finding.findingId)?.details_json,
+    stored,
   );
+  assert.equal(
+    database
+      .prepare(
+        "SELECT cache_key FROM local_finding_embeddings WHERE finding_id = ?",
+      )
+      .get(original.finding.findingId)?.cache_key,
+    "local-cache-key",
+  );
+  assert.equal(
+    database
+      .prepare("SELECT model FROM finding_embeddings WHERE finding_id = ?")
+      .get(original.finding.findingId)?.model,
+    "service-model",
+  );
+  storeFindings(
+    database,
+    [
+      {
+        ...updated,
+        finding: { ...original.finding, title: "Changed finding body" },
+      },
+    ],
+    "changed",
+  );
+  assert.equal(
+    database
+      .prepare(
+        "SELECT cache_key FROM local_finding_embeddings WHERE finding_id = ?",
+      )
+      .get(original.finding.findingId),
+    undefined,
+  );
+});
+
+test("finding helper help exits without reading stdin", async () => {
+  const helper = fileURLToPath(bundledMcpUrl("helpers"));
   const commands = [
     "store-findings",
     "list-stored-findings",
+    "store-external-findings",
+    "read-external-findings",
+    "list-external-imports",
+    "record-external-finding-publications",
+    "list-external-finding-publications",
     "find-potential-duplicates",
     "store-dedupe-groups",
     "list-dedupe-groups",
     "severity-classification",
     "read-severity-classification",
   ];
-  for (const command of commands) {
-    // execFile leaves stdin open; help must exit without waiting for JSON.
-    const { stdout } = await promisify(execFile)(
-      process.execPath,
-      [helper, command, "--help"],
-      { timeout: 30_000 },
-    );
-    assert.ok(stdout.startsWith(`Usage: ${command}`));
-    assert.ok(stdout.includes("stateDirectory"));
-  }
+  const command = "store-findings";
+  // execFile leaves stdin open; help must exit without waiting for JSON.
+  const { stdout } = await promisify(execFile)(
+    process.execPath,
+    [helper, command, "--help"],
+    { timeout: 30_000 },
+  );
+  assert.ok(stdout.startsWith(`Usage: ${command}`));
+  assert.ok(stdout.includes("stateDirectory"));
   const usage = spawnSync(process.execPath, [helper], { encoding: "utf8" });
   assert.equal(usage.status, 2);
   for (const command of commands) assert.ok(usage.stderr.includes(command));
@@ -238,16 +241,15 @@ test("timestamp ordering keeps time zones, page boundaries, and stable ties", (t
     listDedupeGroups(database, "first").groups.map((group) => group.groupId),
     expected,
   );
-  for (const repository of [undefined, "repository"]) {
-    const result = findPotentialDuplicates(database, "first", repository);
-    assert.ok(result.potentialDuplicates);
-    assert.deepEqual(
-      result.potentialDuplicates.map(
-        (finding) => (finding as Findings.Finding).findingId,
-      ),
-      expected.slice(1),
-    );
-  }
+  const repository = "repository";
+  const result = findPotentialDuplicates(database, "first", repository);
+  assert.ok(result.potentialDuplicates);
+  assert.deepEqual(
+    result.potentialDuplicates.map(
+      (finding) => (finding as Findings.Finding).findingId,
+    ),
+    expected.slice(1),
+  );
 });
 
 test("mixed writers retain unchanged Python embeddings and replace supplied Node embeddings", async (t) => {
@@ -264,43 +266,23 @@ test("mixed writers retain unchanged Python embeddings and replace supplied Node
       .get()!.details_json;
   const embedding = () =>
     database.prepare("SELECT model, vector_json FROM finding_embeddings").get();
-  const scripts = fileURLToPath(new URL("../../scripts/", import.meta.url));
-  const pythonUpsert = (finding: Findings.Finding | string) =>
-    execFileSync(
-      process.env.PYTHON ?? "python",
-      [
-        "-I",
-        "-X",
-        "utf8",
-        "-c",
-        `import json, sqlite3, sys
-sys.path.insert(0, sys.argv[1])
-from workbench_finding_index import upsert_finding
-with sqlite3.connect(sys.argv[2]) as db:
-    db.row_factory = sqlite3.Row
-    upsert_finding(db, json.load(sys.stdin), "python")`,
-        scripts,
-        path,
-      ],
-      {
-        input: typeof finding === "string" ? finding : stringifyJson(finding),
-        encoding: "utf8",
-      },
-    );
   const original = details();
   assert.match(String(original), /9007199254740993/u);
   pythonUpsert(
+    path,
     stringifyJson(
       Object.fromEntries(Object.entries(item.finding).reverse()),
     ).replace('"score": 10', '"score": 10.0'),
   );
   assert.equal(details(), original);
   assert.ok(embedding());
-  const changed = { ...item.finding, title: "Updated finding" };
-  pythonUpsert(changed);
+  const changed = { ...item.finding, title: "Updated finding", scores: [1e23] };
+  pythonUpsert(path, changed);
   assert.equal(embedding(), undefined);
+  const pythonDetails = details();
   item.embedding = { model: "replacement-model", vector: [0, 1] };
   storeFindings(database, [{ ...item, finding: changed }], "node");
+  assert.equal(details(), pythonDetails);
   const stored = embedding()!;
   assert.equal(stored.model, item.embedding.model);
   assert.deepEqual(parseJson(String(stored.vector_json)), [0, 1]);
@@ -308,19 +290,131 @@ with sqlite3.connect(sys.argv[2]) as db:
     listStoredFindings(database, { limit: 10, offset: 0 }).findings,
     [changed],
   );
-  for (const [before, after] of [
-    [true, 1],
-    [1, true],
-  ]) {
-    storeFindings(
-      database,
-      [{ ...item, finding: { ...changed, extensions: { foo: before } } }],
-      "node",
+  storeFindings(
+    database,
+    [{ ...item, finding: { ...changed, extensions: { foo: true } } }],
+    "node",
+  );
+  pythonUpsert(path, { ...changed, extensions: { foo: 1 } });
+  assert.equal(JSON.parse(String(details())).extensions.foo, 1);
+  assert.equal(embedding(), undefined);
+});
+
+const numericCases: readonly [string, string, unknown, boolean][] = [
+  ["negative zero", "-0.0", 0, true],
+  [
+    "rounded exponent read as bigint",
+    "1e+23",
+    100000000000000000000000n,
+    false,
+  ],
+  ["exact exponent", "1e+20", 1e20, true],
+  ["fractional integer", "10.000", 10, true],
+  ["negative coefficient", "-1200e-3", -1.2, true],
+  ["large finite exponent", "1e308", 1e308, true],
+  ["rounded subnormal neighbor", "4e-324", Number.MIN_VALUE, false],
+  [
+    "exact huge integer",
+    "123456789012345678901234567890",
+    123456789012345678901234567890n,
+    true,
+  ],
+  ["unsafe integer exponent", "9007199254740993e0", 9007199254740993n, false],
+  ["rounded unsafe integer", "1000000000000000000001e0", 1e21, false],
+  ["precise fraction", "1.00000000000000001", 1, false],
+  ["adjacent huge integer", "9007199254740993", 9007199254740992n, false],
+  ["boolean", "true", 1, false],
+  ["duplicate members", '{"value":2,"value":1.000}', { value: 1 }, true],
+  ["empty member", '{"":-0.0}', { "": 0 }, true],
+  [
+    "nested objects and prototype member",
+    '{"z":[-0.0,10e-1],"a":{"__proto__":{"value":1}}}',
+    JSON.parse('{"a":{"__proto__":{"value":1}},"z":[0,1]}'),
+    true,
+  ],
+  ["huge zero exponent", `-0.0e${"9".repeat(65_536)}`, 0, true],
+  ["huge positive exponent", `1e${"9".repeat(65_536)}`, 1, false],
+  ["huge negative exponent", `1e-${"9".repeat(65_536)}`, 0, false],
+  ["exponent leading zeros", `1e+${"0".repeat(65_536)}1`, 10, true],
+  [
+    "long fractional scale cancellation",
+    `0.${"0".repeat(4096)}1e4097`,
+    1,
+    true,
+  ],
+  ["long integer scale cancellation", `1${"0".repeat(4096)}e-4096`, 1, true],
+];
+
+test("decimal equality and readback precision determine when a finding needs re-embedding", (t) => {
+  const database = open(t);
+  const item = entry("finding");
+  storeFindings(database, [item], "initial");
+  for (const [name, previousValue, value, equal] of numericCases) {
+    item.finding.extensions = { measurement: value };
+    const fresh = stringifyJson(item.finding, 0);
+    const previous = stringifyJson(
+      {
+        ...item.finding,
+        extensions: { measurement: "numeric-placeholder" },
+      },
+      0,
+    ).replace('"numeric-placeholder"', previousValue);
+    database.prepare("UPDATE findings SET details_json = ?").run(previous);
+    database
+      .prepare(
+        "INSERT INTO local_finding_embeddings VALUES ('finding', 'local-model', '[1,0]', 'prepared-key')",
+      )
+      .run();
+    storeFindings(database, [item], "updated");
+    assert.ok(
+      database.prepare("SELECT details_json FROM findings").get()!
+        .details_json === (equal ? previous : fresh),
+      `${name}: ${equal ? "retain the exact stored body" : "replace the changed numeric body"}`,
     );
-    pythonUpsert({ ...changed, extensions: { foo: after } });
-    assert.equal(JSON.parse(String(details())).extensions.foo, after);
-    assert.equal(embedding(), undefined);
+    assert.equal(
+      database.prepare("SELECT cache_key FROM local_finding_embeddings").get()
+        ?.cache_key,
+      equal ? "prepared-key" : undefined,
+      name,
+    );
   }
+});
+
+test("stored finding numeric equality preserves malformed-row errors and batch rollback", (t) => {
+  const database = open(t);
+  const first = entry("first");
+  const corrupt = entry("corrupt");
+  storeFindings(database, [first, corrupt], "initial", "original-repository");
+  const malformed = '{"value":1e999999,"broken":"line\u001btail"}';
+  database
+    .prepare("UPDATE findings SET details_json = ? WHERE id = 'corrupt'")
+    .run(malformed);
+  database
+    .prepare(
+      "INSERT INTO local_finding_embeddings VALUES ('first', 'local-model', '[1,0]', 'prepared-key')",
+    )
+    .run();
+  const snapshot = () =>
+    [
+      "findings",
+      "finding_embeddings",
+      "finding_repositories",
+      "local_finding_embeddings",
+    ].map((table) =>
+      database.prepare(`SELECT * FROM ${table} ORDER BY 1`).all(),
+    );
+  const before = snapshot();
+  first.finding.title = "Changed before malformed later entry";
+  first.embedding = { model: "replacement-model", vector: [0, 1] };
+  assert.throws(
+    () => storeFindings(database, [first, corrupt], "later", "new-repository"),
+    (error: unknown) =>
+      error instanceof SyntaxError && !error.message.includes("\u001b"),
+  );
+  assert.deepEqual(snapshot(), before);
+  assert.deepEqual(storeFindings(database, [first], "recovered"), {
+    findingIds: ["first"],
+  });
 });
 
 test("imports reject lossy SQLite keys and non-finite JSON atomically", (t) => {

@@ -11,16 +11,16 @@ export interface ScanManifest {
       [k: string]: unknown;
     };
     status: "completed" | "failed" | "canceled" | "interrupted";
+    warnings?: string[];
     startedAt: string;
     completedAt: string;
-    sealedAt: string;
     target: {
       kind: "git_revision" | "git_worktree" | "git_diff" | "directory_snapshot";
       targetId: string;
       displayName: string;
       remote?: string;
       /**
-       * Scan target path relative to the SCM repository root, captured at scan start; a full repository target is a dot.
+       * Path from the repository root to the scan target at scan start. A dot denotes the root.
        */
       repositoryPath?: string;
       revision?: string;
@@ -72,7 +72,23 @@ export interface ScanManifest {
       portfolioPath: "hardening/hardening.md";
       [k: string]: unknown;
     };
-    coverageRef: "coverage.json";
+    coverageRef?: "coverage.json";
+    mode?:
+      | "repository"
+      | "scoped_path"
+      | "diff"
+      | "commit"
+      | "branch_diff"
+      | "working_tree"
+      | "deep_repository";
+    review?: {
+      excludedPaths: string[];
+      deferredCount?: number;
+      [k: string]: unknown;
+    };
+    reviewState?: {
+      [k: string]: unknown;
+    };
     findingsRef: "findings.json";
     /**
      * @minItems 1

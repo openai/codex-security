@@ -1,6 +1,10 @@
+import type { z } from "zod";
+import type { candidateSchemaV1 } from "../deep-scan/artifact-contracts.js";
+import { artifactSchemaDocuments } from "../artifact-contracts.js";
 import { discoveryLocationRoles } from "../discovery-location-roles.js";
 import { isRecord as object } from "../record.js";
 import { decodeUtf8 } from "./utf8";
+import { escapeControls } from "./json";
 import { createHash, randomBytes } from "node:crypto";
 import {
   closeSync,
@@ -12,44 +16,28 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, isAbsolute, join, relative, sep } from "node:path";
-import { parseArgs } from "node:util";
-import { decodePosixBytes, encodePosixPath } from "./posix-path";
 import {
-  expandHome,
-  resolvedPath as resolveFilePath,
-  windowsFiles,
-  windowsRelativePath,
-} from "./resolve-security-md";
-import { pathText, widePath } from "../../../native/windows-files.mjs";
+  toNamespacedPath,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  sep,
+} from "node:path";
+import { parseArgs } from "node:util";
+import { fsPath, resolvedPathText as resolvedPath } from "./helper-files";
+import { decodePosixBytes } from "./posix-path";
+import { expandHome, windowsRelativePath } from "./resolve-security-md";
 
 const roles: readonly string[] = discoveryLocationRoles;
-const fields = new Set([
-  "candidate_id",
-  "cwe_ids",
-  "locations",
-  "summary",
-  "evidence",
-  "context",
-  "instance",
-]);
-const locationFields = new Set(["path", "start_line", "end_line", "role"]);
+const { discoveryCandidate, rawDiscoveryLocation } =
+  artifactSchemaDocuments["definitions/discovery-candidate"].$defs;
+const fields = new Set(Object.keys(discoveryCandidate.shape));
+const locationFields = new Set(Object.keys(rawDiscoveryLocation.shape));
 const jsonFields = [...fields, ...locationFields].sort();
 type Row = Record<string, unknown>;
-interface Location {
-  path: string;
-  start_line: number;
-  end_line: number;
-  role: string;
-}
-interface Candidate {
-  cwe_ids: string[];
-  locations: Location[];
-  summary: string;
-  evidence: string;
-  context?: string;
-  instance?: string;
-}
+type Candidate = Omit<z.infer<typeof candidateSchemaV1>, "candidate_id">;
+type Location = Candidate["locations"][number];
 
 function compare(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0;
@@ -60,27 +48,18 @@ export function stableJson(value: unknown): string {
 }
 
 const windows = process.platform === "win32";
-const fsPath = (value: string) =>
-  windows ? widePath(value) : encodePosixPath(value);
-const readFile = (path: string) =>
-  windows ? windowsFiles().readFile(fsPath(path)) : readFileSync(fsPath(path));
-const stat = (path: string) =>
-  windows ? windowsFiles().stat(fsPath(path)) : statSync(fsPath(path));
+const readFile = (path: string) => readFileSync(fsPath(path));
+const stat = (path: string) => statSync(fsPath(path));
 export const pathKey = (value: string) =>
   windows ? value.toLowerCase() : value;
-
-function resolvedPath(value: string, strict = true): string {
-  const path = resolveFilePath(fsPath(value), strict);
-  return windows ? pathText(path) : decodePosixBytes(path);
-}
 
 function inside(path: string, root: string, allowMissing = false): string {
   const result = windows
     ? windowsRelativePath(
-        widePath(path),
-        widePath(root),
+        Buffer.from(path),
+        Buffer.from(root),
         allowMissing,
-      )?.toString("utf16le")
+      )?.toString()
     : relative(root, path);
   if (
     result === undefined ||
@@ -310,7 +289,7 @@ function normalizeLocations(
       path: name,
       start_line: start,
       end_line: end,
-      role: item.role,
+      role: item.role as Location["role"],
     };
     normalized.set(stableJson(location), location);
   }
@@ -526,8 +505,7 @@ export function normalizeCandidatesCommand(
       }
     }
     const combined = normalizer.finish();
-    if (windows) windowsFiles().mkdir(fsPath(dirname(output)));
-    else mkdirSync(fsPath(dirname(output)), { recursive: true });
+    mkdirSync(fsPath(dirname(output)), { recursive: true });
     const temporary = fsPath(
       join(
         dirname(output),
@@ -535,35 +513,29 @@ export function normalizeCandidatesCommand(
       ),
     );
     let created = false;
-    function* contents() {
-      created = true;
-      for (const row of combined) yield Buffer.from(`${stableJson(row)}\n`);
-    }
     try {
-      if (windows) {
-        windowsFiles().writeFile(temporary, contents(), true);
-        windowsFiles().rename(temporary, fsPath(output));
-      } else {
-        const descriptor = openSync(temporary, "wx", 0o600);
-        try {
-          for (const chunk of contents()) writeFileSync(descriptor, chunk);
-        } finally {
-          closeSync(descriptor);
-        }
-        renameSync(temporary, fsPath(output));
+      const descriptor = openSync(temporary, "wx", 0o600);
+      try {
+        created = true;
+        for (const row of combined)
+          writeFileSync(descriptor, stableJson(row) + "\n");
+      } finally {
+        closeSync(descriptor);
       }
+      renameSync(temporary, fsPath(output));
+      created = false;
     } finally {
       try {
-        if (created) {
-          if (windows) windowsFiles().unlink(temporary);
-          else unlinkSync(temporary);
-        }
+        if (created) unlinkSync(temporary);
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT")
+          console.error(
+            `normalize_candidates: Could not remove temporary file: ${escapeControls((error as Error).message)}`,
+          );
       }
     }
     console.log(
-      `Combined ${rowCount} candidate rows into ${combined.length} rows in ${output}`,
+      `Combined ${rowCount} candidate rows into ${combined.length} rows in ${toNamespacedPath(output)}`,
     );
     return 0;
   } catch (error) {

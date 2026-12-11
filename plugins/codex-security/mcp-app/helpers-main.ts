@@ -1,24 +1,54 @@
+export { startDependencyToolServer } from "./src/dependency-trace/host-server.js";
 import { closeSync, readFileSync, existsSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 export {
   parseCanonicalScanDraft,
   parseCurrentFindings,
 } from "./src/artifact-scan-draft.js";
+export { scanRestorationIdentity } from "./src/scan-read-root.js";
+export {
+  digestSealedScanFiles,
+  loadSealedContract,
+  readSealedScanFile,
+  requireSealedScanFile,
+} from "./src/sealed-contract.js";
+import { withInventoryToolPaths } from "./src/helpers/inventory-git.js";
+export {
+  inventoryToolPath,
+  protectedHostPathResolver,
+} from "./src/helpers/inventory-git.js";
+export { validateTrackingSource } from "./src/helpers/validate-tracking-source.js";
+export async function validatePatchRiskAssessment(value: unknown) {
+  const validator =
+    await import("./src/helpers/validate-patch-risk-assessment.js");
+  return validator.validatePatchRiskAssessment(value);
+}
+export async function createDependencyGraphSession(
+  ...args: Parameters<
+    typeof import("./src/dependency-trace/session.js").createDependencyGraphSession
+  >
+) {
+  const { createDependencyGraphSession } =
+    await import("./src/dependency-trace/session.js");
+  return createDependencyGraphSession(...args);
+}
 import { parseArgs } from "node:util";
 import { isMainThread, parentPort, workerData } from "node:worker_threads";
 import { resolveSecurityMdCommand } from "./src/helpers/resolve-security-md";
 import { decodePosixBytes } from "./src/helpers/posix-path";
-import { windowsBinding } from "./src/native";
 import {
   normalizeCandidateBatch,
   normalizeCandidatesCommand,
 } from "./src/helpers/normalize-candidates";
-import { validatePatchRiskAssessmentCommand } from "./src/helpers/validate-patch-risk-assessment";
+import { validateTrackingSourceCommand } from "./src/helpers/validate-tracking-source.js";
 import { deepReviewInputCommand } from "./src/helpers/deep-review-input";
-import { rankShardsCommand } from "./src/helpers/rank-shards";
-import { rankPoolCommand } from "./src/helpers/rank-pool";
+import { inventoryCommand } from "./src/helpers/generate-inventory";
 import { bindRepoScopesCommand } from "./src/helpers/bind-repo-scopes";
-import { escapeControls, stringifyJson } from "./src/helpers/json";
+import {
+  escapeControls,
+  requireFiniteNumbers,
+  stringifyJson,
+} from "./src/helpers/json";
 import { decodeUtf8 } from "./src/helpers/utf8";
 
 // Importing the bundled parser does not invoke its CLI adapter.
@@ -37,12 +67,6 @@ if (
 
 function runHelper(): void {
   let commandLine = process.argv.slice(2);
-  if (process.platform === "win32") {
-    const original = windowsBinding().windowsArguments();
-    commandLine = original
-      .slice(original.length - commandLine.length)
-      .map((argument) => argument.toString("utf16le"));
-  }
   let posixHome = process.env.HOME;
   if (commandLine[0] === "--helper") {
     if (process.platform === "win32") {
@@ -63,44 +87,64 @@ function runHelper(): void {
   const workbenchUsage: Record<string, string> = {
     "database-info":
       "Usage: database-info (reads a JSON absolute state-directory string from stdin)",
+    "local-dedupe":
+      "Usage: local-dedupe\nReads a JSON object from stdin with an absolute stateDirectory and a prepare or embed payload.",
     "store-findings":
       "Usage: store-findings\nReads a JSON object from stdin with an absolute stateDirectory and payload.entries containing finding and embedding records; payload.repositoryId is optional.",
     "list-stored-findings":
       "Usage: list-stored-findings\nReads a JSON object from stdin with an absolute stateDirectory, positive payload.limit and non-negative payload.offset.",
+    "finding-workflow-review":
+      "Usage: finding-workflow-review\nReads a JSON object from stdin with an absolute stateDirectory and a get-review or save-review payload.",
+    "store-external-findings":
+      "Usage: store-external-findings\nReads a JSON object from stdin with an absolute stateDirectory and payload containing repository, provider, sourceKey and findings with source_finding_id and evidence.",
+    "read-external-findings":
+      "Usage: read-external-findings\nReads a JSON object from stdin with an absolute stateDirectory and payload.repository. Select an id, an importId, or a list of findings with id and version.",
+    "list-external-imports":
+      "Usage: list-external-imports\nReads a JSON object from stdin with an absolute stateDirectory and payload.repository.",
+    "record-external-finding-publications":
+      "Usage: record-external-finding-publications\nReads a JSON object from stdin with an absolute stateDirectory and publication receipts for stored finding versions.",
+    "list-external-finding-publications":
+      "Usage: list-external-finding-publications\nReads a JSON object from stdin with an absolute stateDirectory and payload.repository. Select an optional finding id.",
     "find-potential-duplicates":
       "Usage: find-potential-duplicates\nReads a JSON object from stdin with an absolute stateDirectory, payload.findingId and payload.scope containing either repositoryId or allRepositories: true.",
     "store-dedupe-groups":
       "Usage: store-dedupe-groups\nReads a JSON object from stdin with an absolute stateDirectory and payload.groups containing arrays of finding IDs.",
     "list-dedupe-groups":
       "Usage: list-dedupe-groups\nReads a JSON object from stdin with an absolute stateDirectory and payload.findingId.",
+    "set-scan-thread":
+      "Usage: set-scan-thread\nReads a JSON object from stdin with an absolute stateDirectory and payload containing scanId, threadId and optional timeBudgetStartedAt. Use the full scanId exactly as returned by scan registration, including case.",
     "severity-classification":
-      "Usage: severity-classification\nReads a JSON object from stdin with an absolute stateDirectory and payload describing the begin or save action.",
+      "Usage: severity-classification\nReads a JSON object from stdin with an absolute stateDirectory and payload describing the begin, save, or finish action.",
     "read-severity-classification":
       "Usage: read-severity-classification --scan-id <id>\nReads a JSON object from stdin with an absolute stateDirectory. Reads saved assessments without updating the database.",
   };
-  if (command === "resolve-security-md") {
+  if (
+    command === "generate-in-scope-files" ||
+    command === "make-repo-scope-input" ||
+    command === "make-hosted-repo-scope-input" ||
+    command === "make-diff-rank-input"
+  ) {
+    void withInventoryToolPaths(() => inventoryCommand(command, args)).then(
+      (code) => {
+        process.exitCode = code;
+      },
+    );
+  } else if (command === "resolve-security-md") {
     process.exitCode = resolveSecurityMdCommand(args, posixHome);
   } else if (command === "normalize-candidates") {
     process.exitCode = normalizeCandidatesCommand(args, posixHome);
   } else if (command === "validate-patch-risk-assessment") {
-    process.exitCode = validatePatchRiskAssessmentCommand(args);
-  } else if (
-    command === "copy-deep-review-input" ||
-    command === "select-deep-review-input"
-  ) {
-    process.exitCode = deepReviewInputCommand(command, args, posixHome);
-  } else if (
-    command === "make-rank-shards" ||
-    command === "validate-rank-shard" ||
-    command === "merge-rank-outputs"
-  ) {
-    process.exitCode = rankShardsCommand(command, args, posixHome);
-  } else if (
-    command === "make-rank-pool-plan" ||
-    command === "validate-rank-worker" ||
-    command === "validate-rank-pool"
-  ) {
-    process.exitCode = rankPoolCommand(command, args, posixHome);
+    void import("./src/helpers/validate-patch-risk-assessment").then(
+      ({ validatePatchRiskAssessmentCommand }) => {
+        process.exitCode = validatePatchRiskAssessmentCommand(args);
+      },
+    );
+  } else if (command === "validate-tracking-source") {
+    void validateTrackingSourceCommand(args, posixHome).then((status) => {
+      process.exitCode = status;
+    });
+  } else if (command === "copy-deep-review-input") {
+    process.exitCode = deepReviewInputCommand(args, posixHome);
   } else if (command === "bind-repo-scopes") {
     process.exitCode = bindRepoScopesCommand(args, posixHome);
   } else if (Object.hasOwn(workbenchUsage, command)) {
@@ -130,6 +174,8 @@ function runHelper(): void {
           values["scan-id"] as string | undefined,
         );
       }
+      // Preparation commits before response serialization, as other workbench writes do.
+      if (command === "local-dedupe") requireFiniteNumbers(result);
       console.log(
         stringifyJson(result, 0).replace(/[\p{Cc}\p{Cf}]/gu, (character) =>
           character
@@ -149,7 +195,7 @@ function runHelper(): void {
     });
   } else {
     console.error(
-      `Usage: launch_codex_security_mcp[.cmd] --helper <resolve-security-md | normalize-candidates | validate-patch-risk-assessment | copy-deep-review-input | select-deep-review-input | make-rank-shards | validate-rank-shard | merge-rank-outputs | make-rank-pool-plan | validate-rank-worker | validate-rank-pool | bind-repo-scopes | ${Object.keys(workbenchUsage).join(" | ")}> [options]`,
+      `Usage: launch_codex_security_mcp[.cmd] --helper <generate-in-scope-files | make-repo-scope-input | make-diff-rank-input | resolve-security-md | normalize-candidates | validate-patch-risk-assessment | validate-tracking-source | copy-deep-review-input | bind-repo-scopes | ${Object.keys(workbenchUsage).join(" | ")}> [options]`,
     );
     process.exitCode = 2;
   }

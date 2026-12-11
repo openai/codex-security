@@ -31,6 +31,8 @@ export interface OwnerEvidence {
   kind: "source" | "blame" | "history" | "codeowners";
   path: string;
   commit: string;
+  /** Original blamed commit; blame citations keep commit at the checkout revision. */
+  blameCommit?: string;
   startLine?: number;
   endLine?: number;
   rule?: string;
@@ -219,6 +221,7 @@ export async function collectOwnerEvidence(
   const add = (item: Omit<OwnerEvidence, "id">) => {
     context.evidence.push({ id: `e${context.evidence.length + 1}`, ...item });
   };
+  const locationsByPath = Map.groupBy(finding.locations, ({ path }) => path);
   const codeowners = await repository.codeowners();
   if (codeowners !== null) {
     if (codeowners.rules === null) {
@@ -226,7 +229,7 @@ export async function collectOwnerEvidence(
         "CODEOWNERS meets or exceeds GitHub's 3 MB file-size limit and was ignored.",
       );
     } else {
-      for (const { path } of finding.locations) {
+      for (const path of locationsByPath.keys()) {
         if (!hasFile(path)) continue;
         const rule = codeownersForPath(codeowners.rules, path);
         if (rule === undefined) continue;
@@ -251,7 +254,7 @@ export async function collectOwnerEvidence(
       }
     }
   }
-  for (const path of new Set(finding.locations.map(({ path }) => path))) {
+  for (const [path, locations] of locationsByPath) {
     if (!hasFile(path)) {
       context.limitations.push(`Not a regular file at HEAD: ${path}`);
       continue;
@@ -262,10 +265,7 @@ export async function collectOwnerEvidence(
       continue;
     }
     const lines = source.replace(/\n$/u, "").split("\n");
-    const locations = stale
-      ? [{ path }]
-      : finding.locations.filter((location) => location.path === path);
-    for (const location of locations) {
+    for (const location of stale ? [{ path }] : locations) {
       const start = location.startLine ?? 1;
       if (start > lines.length) {
         context.limitations.push(
@@ -319,7 +319,7 @@ export async function collectOwnerEvidence(
           const previous = context.evidence.at(-1);
           if (
             previous?.kind === "blame" &&
-            previous.content === `Authored in ${commit}.` &&
+            previous.blameCommit === commit &&
             previous.identityIndex === index &&
             previous.endLine === line - 1
           ) {
@@ -329,6 +329,7 @@ export async function collectOwnerEvidence(
               kind: "blame",
               path,
               commit: revision,
+              blameCommit: commit,
               startLine: line,
               endLine: line,
               content: `Authored in ${commit}.`,

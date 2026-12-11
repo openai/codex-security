@@ -18,7 +18,7 @@ export type Name =
 export type Sha256 = string;
 export type SizeBytes = number;
 /**
- * @minItems 3
+ * @minItems 2
  * @maxItems 4
  */
 export type Artifacts = ImportArtifactDeclaration[];

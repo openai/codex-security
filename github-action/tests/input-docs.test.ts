@@ -1,16 +1,16 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { copyFile, mkdir, readFile, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
+import { testDirectory } from './fixtures.ts';
 
-test('input docs preserve backslashes and escape adjacent table delimiters', async (t) => {
-  const root = await mkdtemp(join(tmpdir(), 'action-input-docs-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
+test('input docs preserve escaped table values and reject reversed reference markers', async (t) => {
+  const root = await testDirectory(t);
   const action = join(root, 'github-action');
   await mkdir(join(action, 'scripts'), { recursive: true });
+  await mkdir(join(action, 'examples'));
   await symlink(fileURLToPath(new URL('../node_modules', import.meta.url)), join(action, 'node_modules'), 'junction');
   const script = join(action, 'scripts', 'generate-input-docs.mjs');
   await copyFile(new URL('../scripts/generate-input-docs.mjs', import.meta.url), script);
@@ -24,7 +24,12 @@ test('input docs preserve backslashes and escape adjacent table delimiters', asy
     outputs: { example: { description: 'one|two' } },
   }));
   const readme = join(action, 'README.md');
-  await writeFile(readme, '<!-- action-reference:start -->\n<!-- action-reference:end -->\n');
+  let markers = '<!-- action-reference:start -->\n<!-- action-reference:end -->\n';
+  for (const name of ['repository', 'pull-request']) {
+    await writeFile(join(action, 'examples', `${name}.yml`), `name: ${name}\njobs: {}\n`);
+    markers += `<!-- action-workflow:${name}:start -->\n<!-- action-workflow:${name}:end -->\n`;
+  }
+  await writeFile(readme, markers);
   execFileSync(process.execPath, [script]);
   const generated = await readFile(readme, 'utf8');
   assert.ok(generated.includes(String.raw`Path C:\\temp\\\|value next line`), generated);
@@ -36,4 +41,18 @@ test('input docs preserve backslashes and escape adjacent table delimiters', asy
   assert.ok(generated.includes('`C:\\temp`'), generated);
   assert.ok(generated.includes('`one\\|two`'), generated);
   execFileSync(process.execPath, [script, '--check']);
+  await writeFile(join(action, 'examples', 'repository.yml'), 'name: updated repository\njobs: {}\n');
+  assert.throws(() => execFileSync(process.execPath, [script, '--check'], {stdio: 'pipe'}));
+  execFileSync(process.execPath, [script]);
+  assert.match(await readFile(readme, 'utf8'), /name: updated repository/);
+  execFileSync(process.execPath, [script, '--check']);
+
+  for (const [section, label] of [['action-reference', 'action reference'], ['action-workflow:repository', 'repository workflow'], ['action-workflow:pull-request', 'pull-request workflow']]) {
+    const start = `<!-- ${section}:start -->`;
+    const end = `<!-- ${section}:end -->`;
+    const reversed = markers.replace(`${start}\n${end}`, `${end}\nContributor notes\n${start}`);
+    await writeFile(readme, reversed);
+    assert.throws(() => execFileSync(process.execPath, [script], { stdio: 'pipe' }), new RegExp(`README must contain ${label} markers in order`));
+    assert.equal(await readFile(readme, 'utf8'), reversed);
+  }
 });

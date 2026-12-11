@@ -5,6 +5,7 @@ updates:
     directories:
       - /github-action
       - /sdk/typescript
+      - /sdk/mutation
       - /plugins/codex-security/mcp-app
       - /evals/triage-finding
     schedule:
@@ -32,6 +33,9 @@ updates:
       third-party:
         patterns:
           - "*"
+        exclude-patterns:
+          - incur
+          - promptfoo
         update-types:
           - minor
           - patch
@@ -55,7 +59,11 @@ updates:
 
   - package-ecosystem: github-actions
     labels: [dependencies]
-    directory: /
+    directories:
+      - /
+      - "/.github/actions/*"
+      - /examples/github-actions
+      - /github-action/examples
     schedule:
       interval: cron
       cronjob: "0 9 * * *"
@@ -63,24 +71,19 @@ updates:
       default-days: 7
       exclude:
         - "openai/*"
+    groups:
+      setup-node:
+        patterns: [actions/setup-node]
+      action-setup:
+        patterns: [pnpm/action-setup]
+      install-action:
+        patterns: [taiki-e/install-action]
     commit-message:
       prefix: ci
 
   - package-ecosystem: docker
     labels: [dependencies]
     directory: /
-    schedule:
-      interval: cron
-      cronjob: "0 9 * * *"
-    cooldown:
-      default-days: 7
-    commit-message:
-      prefix: chore
-      include: scope
-
-  - package-ecosystem: cargo
-    labels: [dependencies]
-    directory: /plugins/codex-security/native
     schedule:
       interval: cron
       cronjob: "0 9 * * *"

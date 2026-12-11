@@ -1,9 +1,9 @@
 import { z } from "zod";
-import { findingEntry } from "./value.js";
 import { stat } from "node:fs/promises";
 import { join } from "node:path";
 import { isRecord } from "./record.js";
 import { CodexSecurityError } from "./errors.js";
+import { isLinearIssueIdentifier, linearIssueReference } from "./linear.js";
 import type { PreparedScanPublication } from "./publication.js";
 import type { PublishedScanIssue } from "./publish.js";
 import {
@@ -12,46 +12,31 @@ import {
   runWorkbench,
 } from "./runtime.js";
 
+type StoredIssue = PublishedScanIssue & {
+  scanId: string;
+  handoffOnly?: boolean;
+};
+
 export async function inspectPublicationStore(
   publication: PreparedScanPublication,
   environment: NodeJS.ProcessEnv,
   signal?: AbortSignal,
+  handoffKeys?: Set<string>,
 ): Promise<PublishedScanIssue[]> {
-  const result = await runPublicationWorkbench(
-    "inspect-linear-publication",
-    publication,
-    environment,
-    undefined,
+  const receipts = await findingIssues("inspect", publication, environment, {
     signal,
-  );
-  const recorded = publicationRecordsSchema.safeParse(result["recorded"]);
-  if (
-    !matchesPublication(result, publication) ||
-    result["findingCount"] !==
-      (publication.sourceFindings ?? publication.issues).length ||
-    !recorded.success
-  ) {
-    throw invalidPublicationRecords();
-  }
-  const expected = new Map(
-    (publication.sourceFindings ?? publication.issues).map((issue) => [
-      issue.findingId,
-      issue.occurrenceId,
-    ]),
-  );
-  const found = new Map<string, PublishedScanIssue>();
-  for (const issue of recorded.data) {
-    if (
-      expected.get(issue.findingId) !== issue.occurrenceId ||
-      found.has(issue.findingId)
-    ) {
-      throw invalidPublicationRecords();
-    }
-    found.set(issue.findingId, issue);
+  });
+  // Tracking also returns other scans. Keep the first receipt for each
+  // selected occurrence, in publication order.
+  const first = new Map<string, StoredIssue>();
+  for (const receipt of receipts) {
+    if (receipt.scanId === publication.scanId && !first.has(receipt.findingId))
+      first.set(receipt.findingId, receipt);
   }
   return publication.issues.flatMap(({ findingId }) => {
-    const issue = found.get(findingId);
-    return issue === undefined ? [] : [issue];
+    const receipt = first.get(findingId);
+    if (receipt?.handoffOnly) handoffKeys?.add(receipt.issueIdentifier);
+    return receipt === undefined ? [] : [publishedIssue(receipt)];
   });
 }
 
@@ -59,75 +44,59 @@ export async function preparePublicationStore(
   publication: PreparedScanPublication,
   environment: NodeJS.ProcessEnv,
 ): Promise<void> {
-  const result = await runPublicationWorkbench(
-    "prepare-linear-publication",
-    publication,
-    environment,
-  );
-  if (
-    result["scanId"] !== publication.scanId ||
-    result["findingCount"] !==
-      (publication.sourceFindings ?? publication.issues).length
-  ) {
-    throw new CodexSecurityError(
-      "The workbench could not verify every finding selected for publication.",
-    );
-  }
+  await findingIssues("prepare", publication, environment);
 }
 
 export async function recordPublishedIssues(
   publication: PreparedScanPublication,
   issues: readonly PublishedScanIssue[],
   environment: NodeJS.ProcessEnv,
+  handoffKeys?: ReadonlySet<string>,
 ): Promise<PublishedScanIssue[]> {
-  const result = await runPublicationWorkbench(
-    "record-linear-publications",
-    publication,
-    environment,
+  const receipts = await findingIssues("record", publication, environment, {
     issues,
-  );
-  const created = publicationRecordsSchema.safeParse(result["created"]);
-  if (
-    !matchesPublication(result, publication) ||
-    !created.success ||
-    created.data.length !== issues.length
-  ) {
-    throw invalidPublicationRecords();
-  }
-
-  const expected = new Map(issues.map(findingEntry));
-  const ordered = publication.issues.flatMap((issue) => {
-    const record = expected.get(issue.findingId);
-    return record === undefined ? [] : [record];
+    handoffKeys,
   });
-  if (expected.size !== issues.length || ordered.length !== issues.length) {
+  if (receipts.length !== issues.length) {
     throw invalidPublicationRecords();
   }
-
-  return created.data.map((issue, index) => {
-    const expectedIssue = ordered[index]!;
+  const recorded = new Map<string, StoredIssue>();
+  for (const [index, receipt] of receipts.entries()) {
+    const expectedIssue = issues[index]!;
     if (
-      issue.findingId !== expectedIssue.findingId ||
-      issue.occurrenceId !== expectedIssue.occurrenceId ||
-      issue.issueIdentifier !== expectedIssue.issueIdentifier ||
-      (expectedIssue.url !== undefined && issue.url !== expectedIssue.url)
+      receipt.scanId !== publication.scanId ||
+      receipt.findingId !== expectedIssue.findingId ||
+      receipt.occurrenceId !== expectedIssue.occurrenceId ||
+      receipt.issueIdentifier !== expectedIssue.issueIdentifier ||
+      (expectedIssue.url !== undefined && receipt.url !== expectedIssue.url) ||
+      recorded.has(receipt.findingId)
     ) {
       throw invalidPublicationRecords();
     }
-    return issue;
+    recorded.set(receipt.findingId, receipt);
+  }
+  const ordered = publication.issues.flatMap(({ findingId }) => {
+    const receipt = recorded.get(findingId);
+    return receipt === undefined ? [] : [publishedIssue(receipt)];
   });
+  if (ordered.length !== issues.length) throw invalidPublicationRecords();
+  return ordered;
 }
 
-async function runPublicationWorkbench(
-  command:
-    | "inspect-linear-publication"
-    | "prepare-linear-publication"
-    | "record-linear-publications",
+async function findingIssues(
+  action: "inspect" | "prepare" | "record",
   publication: PreparedScanPublication,
   environment: NodeJS.ProcessEnv,
-  issues?: readonly PublishedScanIssue[],
-  signal?: AbortSignal,
-): Promise<Record<string, unknown>> {
+  {
+    signal,
+    issues,
+    handoffKeys,
+  }: {
+    signal?: AbortSignal;
+    issues?: readonly PublishedScanIssue[];
+    handoffKeys?: ReadonlySet<string>;
+  } = {},
+): Promise<StoredIssue[]> {
   signal?.throwIfAborted();
   const stateDirectory = codexSecurityStateDirectory(environment);
   const database = join(stateDirectory, "workbench.sqlite3");
@@ -146,35 +115,85 @@ async function runPublicationWorkbench(
   const [python, pluginRoot] = await resolveWorkbenchRuntime({
     environment,
     protectedRoot: publication.scanDirectory,
-    ...(signal === undefined ? {} : { signal }),
+    signal,
   });
   signal?.throwIfAborted();
-  const findings = (publication.sourceFindings ?? publication.issues).map(
-    ({ findingId, occurrenceId }) => ({
-      findingId,
-      occurrenceId,
-    }),
-  );
-  return await runWorkbench(
+  const result = await runWorkbench(
     {
       python,
       pluginRoot,
       environment,
-      ...(signal === undefined ? {} : { signal }),
+      signal,
       failureMessage:
-        command === "record-linear-publications"
+        action === "record"
           ? "Could not persist created Linear issues in the local Codex Security scan history"
           : "Cannot publish findings without their existing local Codex Security scan history",
     },
-    [command],
+    ["finding-issues"],
     JSON.stringify({
-      scanId: publication.scanId,
+      action,
       scanDirectory: publication.scanDirectory,
+      expectedScanId: publication.scanId,
       destination: publication.destination,
-      findings,
-      ...(issues === undefined ? {} : { publications: issues }),
+      findingIds: publication.issues.map(({ findingId }) => findingId),
+      requireHistory: true,
+      receipts: issues?.map((issue) => ({
+        ...issue,
+        operation: "create",
+        handoffOnly: handoffKeys?.has(issue.issueIdentifier),
+      })),
     }),
   );
+  const receipts = publicationRecordsSchema.safeParse(result["receipts"]);
+  if (
+    !matchesPublication(result, publication) ||
+    result["findingCount"] !== publication.issues.length ||
+    !receipts.success
+  ) {
+    throw invalidPublicationRecords();
+  }
+  const selected = new Map(
+    publication.issues.map(({ findingId, occurrenceId }) => [
+      findingId,
+      occurrenceId,
+    ]),
+  );
+  for (const receipt of receipts.data) {
+    if (
+      !selected.has(receipt.findingId) ||
+      (receipt.scanId === publication.scanId &&
+        selected.get(receipt.findingId) !== receipt.occurrenceId)
+    ) {
+      throw invalidPublicationRecords();
+    }
+  }
+  return receipts.data;
+}
+
+function validIssueIdentity({ issueIdentifier, url }: StoredIssue): boolean {
+  if (!isLinearIssueIdentifier(issueIdentifier)) return false;
+  if (url === undefined) return true;
+  const link = URL.parse(url);
+  if (!link || link.username || link.password || !/^https?:\/\//iu.test(url))
+    return false;
+  // The CLI accepts app subdomains. Parse the issue path with the same
+  // rules as a direct Linear link without changing the stored URL.
+  if (link.hostname.endsWith(".linear.app")) link.hostname = "linear.app";
+  try {
+    return linearIssueReference(link.href).id === issueIdentifier;
+  } catch {
+    return false;
+  }
+}
+
+function publishedIssue(issue: StoredIssue): PublishedScanIssue {
+  if (!validIssueIdentity(issue)) throw invalidPublicationRecords();
+  return {
+    findingId: issue.findingId,
+    occurrenceId: issue.occurrenceId,
+    issueIdentifier: issue.issueIdentifier,
+    ...(issue.url === undefined ? {} : { url: issue.url }),
+  };
 }
 
 function matchesPublication(
@@ -193,6 +212,8 @@ function matchesPublication(
 
 const publicationRecordsSchema = z
   .object({
+    scanId: z.string(),
+    handoffOnly: z.boolean().optional(),
     findingId: z.string(),
     occurrenceId: z.string(),
     issueIdentifier: z.string().refine((value) => Boolean(value.trim())),

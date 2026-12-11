@@ -1,18 +1,16 @@
-import {
-  spawn,
-  type ChildProcessWithoutNullStreams,
-  type SpawnOptionsWithoutStdio,
-} from "node:child_process";
+import { spawn } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { configuredCodexHome, readCodexHomeConfig } from "./auth.js";
+import { definedEnvironment } from "./codex-sdk-environment.js";
 import { CodexSecurityError } from "./errors.js";
 import {
   codexSecurityCredentialHome,
   executablePathForSpawn,
   resolveCodexCommand,
+  type StartCodex,
 } from "./runtime.js";
 import { readSavedScanLogs, type ScanLogSource } from "./scan-logs.js";
 import {
@@ -31,12 +29,6 @@ interface FeedbackOptions {
   signal?: AbortSignal;
 }
 
-type StartCodex = (
-  command: string,
-  args: readonly string[],
-  options: SpawnOptionsWithoutStdio & { stdio: ["pipe", "pipe", "pipe"] },
-) => ChildProcessWithoutNullStreams;
-
 export async function sendFeedback(
   options: FeedbackOptions,
   startCodex: StartCodex = spawn,
@@ -54,8 +46,16 @@ export async function sendFeedback(
 
   let directory: string | undefined;
   try {
+    let threadId = scan?.continuationThreadId;
     const extraLogFiles: string[] = [];
     if (includeLogs && scan !== undefined) {
+      // Codex would also collect the entire thread and its descendants.
+      if (
+        scan.progress?.status === "running" ||
+        scan.logCompletedAt != null ||
+        !scan.executionThreadIds?.includes(threadId ?? "")
+      )
+        threadId = undefined;
       try {
         const logs = await readSavedScanLogs(
           scan,
@@ -83,7 +83,7 @@ export async function sendFeedback(
       ["app-server", "--stdio"],
       {
         cwd: options.workingDirectory,
-        env: { ...environment, CODEX_HOME: codexHome },
+        env: definedEnvironment({ ...environment, CODEX_HOME: codexHome }),
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
         signal: options.signal,
@@ -126,17 +126,19 @@ export async function sendFeedback(
       once: true,
     });
     child.once("exit", releaseCanceledPipes);
+    let pendingId = 1;
     lines.on("line", (line) => {
       try {
         const message = JSON.parse(line) as {
           id?: number;
           method?: string;
           error?: { message: string };
-          result?: { threadId?: string };
+          result?: { threadId?: unknown };
         };
-        if (message.method !== undefined || message.id === undefined) return;
+        if (message.method !== undefined || message.id !== pendingId) return;
         if (message.error) throw new CodexSecurityError(message.error.message);
         if (message.id === 1) {
+          pendingId = 2;
           send({ method: "initialized" });
           send({
             id: 2,
@@ -144,15 +146,7 @@ export async function sendFeedback(
             params: {
               classification: "bug",
               reason: options.reason,
-              // Codex also collects this thread's descendants. Shared owners
-              // belong only in the explicit attachment, not in that subtree.
-              threadId:
-                !includeLogs ||
-                scan?.executionThreadIds?.includes(
-                  scan.continuationThreadId ?? "",
-                )
-                  ? scan?.continuationThreadId
-                  : undefined,
+              threadId,
               includeLogs,
               extraLogFiles,
               tags: {
@@ -166,9 +160,9 @@ export async function sendFeedback(
               },
             },
           });
-        } else if (message.id === 2) {
+        } else {
           const feedbackId = message.result?.threadId;
-          if (!feedbackId)
+          if (typeof feedbackId !== "string" || !feedbackId.trim())
             throw new CodexSecurityError("Codex did not return a feedback ID.");
           uploaded.resolve(feedbackId);
         }

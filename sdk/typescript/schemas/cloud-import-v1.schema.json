@@ -91,7 +91,7 @@
             "$ref": "#/$defs/ImportArtifactDeclaration"
           },
           "maxItems": 4,
-          "minItems": 3,
+          "minItems": 2,
           "title": "Artifacts",
           "type": "array"
         }

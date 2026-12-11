@@ -1,18 +1,21 @@
 from __future__ import annotations
 
+import hashlib
 import json
-import runpy
+import os
 import sqlite3
 import subprocess
 from pathlib import Path
 
 import pytest
 from workbench_test_support import (
-    SCRIPT,
-    create_saved_git_workspace,
+    get_scan,
+    git_in,
     initialize_git_repository,
-    run_workbench,
-    start_delivered_scan,
+    load_script,
+    scan_command,
+    start_saved_scan,
+    workbench_transaction,
     write_completed_contract,
 )
 
@@ -20,22 +23,15 @@ from workbench_test_support import (
 def test_migration_does_not_infer_repository_from_current_origin(tmp_path: Path) -> None:
     target, state = tmp_path / "target", tmp_path / "state"
     initialize_git_repository(target)
-    workspace = create_saved_git_workspace(state, target)
-    started = start_delivered_scan(
-        state, "--workspace-id", str(workspace["id"]), "--scan-root", str(tmp_path / "scans")
-    )
-    with sqlite3.connect(state / "workbench.sqlite3") as connection:
+    scan_id, _ = start_saved_scan(state, target, tmp_path / "scans")
+    with workbench_transaction(state) as connection:
         connection.execute("ALTER TABLE scans DROP COLUMN target_remote")
         connection.execute("ALTER TABLE scans DROP COLUMN target_repository_path")
         connection.execute("ALTER TABLE scans DROP COLUMN target_provenance_recorded")
-        connection.execute("DELETE FROM schema_migrations WHERE version = 48")
-    subprocess.run(
-        ["git", "remote", "add", "origin", "https://github.com/example/current.git"],
-        cwd=target,
-        check=True,
-    )
-    run_workbench(state, "get-scan", "--scan-id", str(started["results"]["scanId"]))
-    with sqlite3.connect(state / "workbench.sqlite3") as connection:
+        connection.execute("DELETE FROM schema_migrations WHERE version = 84")
+    git_in(target, "remote", "add", "origin", "https://github.com/example/current.git")
+    assert get_scan(state, scan_id)["scan"]["repositoryProvenance"] is None
+    with workbench_transaction(state) as connection:
         assert connection.execute(
             "SELECT target_remote, target_repository_path, target_provenance_recorded FROM scans"
         ).fetchall() == [(None, None, 0)]
@@ -49,49 +45,35 @@ def test_sealed_manifest_must_match_saved_repository_provenance(
     target, state = tmp_path / "target", tmp_path / "state"
     revision = initialize_git_repository(target)
     if has_remote:
-        subprocess.run(
-            ["git", "remote", "add", "origin", "https://github.com/example/original.git"],
-            cwd=target,
-            check=True,
-        )
-    workspace = create_saved_git_workspace(state, target)
-    started = start_delivered_scan(
-        state, "--workspace-id", str(workspace["id"]), "--scan-root", str(tmp_path / "scans")
-    )
-    scan_id = str(started["results"]["scanId"])
-    scan_dir = Path(str(started["results"]["scanDir"]))
+        git_in(target, "remote", "add", "origin", "https://github.com/example/original.git")
+    scan_id, scan_dir = start_saved_scan(state, target, tmp_path / "scans")
     write_completed_contract(
         scan_dir, scan_id, target, target_kind="git_revision", target_revision=revision
     )
-    run_workbench(state, "complete-scan", "--scan-id", scan_id)
-    stored = run_workbench(state, "get-scan", "--scan-id", scan_id)["scan"]
+    scan_command(state, "complete-scan", scan_id)
+    stored = get_scan(state, scan_id)["scan"]
     assert stored["repositoryProvenance"] == {
         "repositoryPath": ".",
         **({"remote": "https://github.com/example/original.git"} if has_remote else {}),
     }
     manifest = json.loads((scan_dir / "scan-manifest.json").read_text())
-    assert manifest["scan"]["sealedAt"]
-    namespace = runpy.run_path(str(SCRIPT), run_name="codex_security_workbench_db")
-    with sqlite3.connect(state / "workbench.sqlite3") as connection:
+    assert manifest["scan"]["artifacts"]
+    workbench = load_script("workbench_db")
+    with workbench_transaction(state) as connection:
         connection.row_factory = sqlite3.Row
         scan = connection.execute("SELECT * FROM scans WHERE id = ?", (scan_id,)).fetchone()
-        namespace["verify_manifest_binding"](scan, manifest)
+        workbench.verify_manifest_binding(scan, manifest)
         manifest["scan"]["target"][field] = (
             "https://github.com/example/changed.git" if field == "remote" else "nested"
         )
         with pytest.raises(SystemExit, match="must match saved scan provenance"):
-            namespace["verify_manifest_binding"](scan, manifest)
+            workbench.verify_manifest_binding(scan, manifest)
 
 
 def test_initial_completion_rejects_presealed_unrecorded_remote(tmp_path: Path) -> None:
     target, state = tmp_path / "target", tmp_path / "state"
     revision = initialize_git_repository(target)
-    workspace = create_saved_git_workspace(state, target)
-    started = start_delivered_scan(
-        state, "--workspace-id", str(workspace["id"]), "--scan-root", str(tmp_path / "scans")
-    )
-    scan_id = str(started["results"]["scanId"])
-    scan_dir = Path(str(started["results"]["scanDir"]))
+    scan_id, scan_dir = start_saved_scan(state, target, tmp_path / "scans")
     write_completed_contract(
         scan_dir, scan_id, target, target_kind="git_revision", target_revision=revision
     )
@@ -101,10 +83,10 @@ def test_initial_completion_rejects_presealed_unrecorded_remote(tmp_path: Path) 
         remote="https://github.com/example/invented.git", repositoryPath="."
     )
     manifest_path.write_text(json.dumps(manifest))
-    namespace = runpy.run_path(str(SCRIPT), run_name="codex_security_workbench_db")
-    namespace["finalize_scan"](scan_dir)
-    assert json.loads(manifest_path.read_text())["scan"]["sealedAt"]
-    completed = run_workbench(state, "complete-scan", "--scan-id", scan_id, check=False)
+    workbench = load_script("workbench_db")
+    workbench.finalize_scan(scan_dir)
+    assert json.loads(manifest_path.read_text())["scan"]["artifacts"]
+    completed = scan_command(state, "complete-scan", scan_id, check=False)
     assert completed["returncode"] != 0
     assert "must match saved scan provenance" in completed["stderr"]
 
@@ -115,13 +97,8 @@ def test_legacy_scan_cannot_claim_frozen_repository_provenance(
 ) -> None:
     target, state = tmp_path / "target", tmp_path / "state"
     revision = initialize_git_repository(target)
-    workspace = create_saved_git_workspace(state, target)
-    started = start_delivered_scan(
-        state, "--workspace-id", str(workspace["id"]), "--scan-root", str(tmp_path / "scans")
-    )
-    scan_id = str(started["results"]["scanId"])
-    scan_dir = Path(str(started["results"]["scanDir"]))
-    with sqlite3.connect(state / "workbench.sqlite3") as connection:
+    scan_id, scan_dir = start_saved_scan(state, target, tmp_path / "scans")
+    with workbench_transaction(state) as connection:
         connection.execute(
             "UPDATE scans SET target_provenance_recorded = 0, "
             "target_remote = NULL, target_repository_path = NULL WHERE id = ?",
@@ -136,20 +113,84 @@ def test_legacy_scan_cannot_claim_frozen_repository_provenance(
         remote="https://github.com/example/invented.git", repositoryPath="."
     )
     manifest_path.write_text(json.dumps(manifest))
-    namespace = runpy.run_path(str(SCRIPT), run_name="codex_security_workbench_db")
+    workbench = load_script("workbench_db")
     if presealed:
-        namespace["finalize_scan"](scan_dir)
-    completed = run_workbench(state, "complete-scan", "--scan-id", scan_id, check=False)
+        workbench.finalize_scan(scan_dir)
+    completed = scan_command(state, "complete-scan", scan_id, check=False)
     if presealed:
         assert completed["returncode"] != 0
         assert "must match saved scan provenance" in completed["stderr"]
     else:
         assert completed["returncode"] == 0, completed
         manifest = json.loads(manifest_path.read_text())
-        assert manifest["scan"]["sealedAt"]
+        assert manifest["scan"]["artifacts"]
         assert "repositoryPath" not in manifest["scan"]["target"]
-    with sqlite3.connect(state / "workbench.sqlite3") as connection:
+    with workbench_transaction(state) as connection:
         connection.row_factory = sqlite3.Row
         scan = connection.execute("SELECT * FROM scans WHERE id = ?", (scan_id,)).fetchone()
         with pytest.raises(SystemExit, match="must match saved scan provenance"):
-            namespace["verify_repository_provenance"](scan, {"repositoryPath": "."})
+            workbench.verify_repository_provenance(scan, {"repositoryPath": "."})
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Git command-line bytes on POSIX")
+def test_non_utf8_origin_does_not_prevent_local_scan(tmp_path: Path) -> None:
+    target, state = tmp_path / "target", tmp_path / "state"
+    initialize_git_repository(target)
+    subprocess.run(
+        [b"git", b"config", b"remote.origin.url", b"https://git.example.org/example/caf\xe9.git"],
+        cwd=target,
+        check=True,
+    )
+    scan_id, _ = start_saved_scan(state, target, tmp_path / "scans")
+    assert get_scan(state, scan_id)["scan"]["repositoryProvenance"] == {"repositoryPath": "."}
+
+
+@pytest.mark.parametrize("inline", [False, True])
+def test_saved_report_digest_is_bound_to_generated_bytes(tmp_path: Path, inline: bool) -> None:
+    target, state = tmp_path / "target", tmp_path / "state"
+    revision = initialize_git_repository(target)
+    scan_id, scan_dir = start_saved_scan(state, target, tmp_path / "scans")
+    documents = write_completed_contract(
+        scan_dir, scan_id, target, target_kind="git_revision", target_revision=revision
+    )
+    if inline:
+        scan = documents["manifest"]["scan"]
+        del scan["coverageRef"]
+        scan.update(mode="repository", reviewState=documents["coverage"])
+        (scan_dir / "scan-manifest.json").write_text(json.dumps(documents["manifest"]))
+        (scan_dir / "coverage.json").unlink()
+    scan_command(state, "complete-scan", scan_id)
+    digest = "sha256:" + hashlib.sha256((scan_dir / "report.md").read_bytes()).hexdigest()
+    manifest_digest = (
+        "sha256:" + hashlib.sha256((scan_dir / "scan-manifest.json").read_bytes()).hexdigest()
+    )
+    (scan_dir / "report.md").write_text("replacement report")
+    saved = get_scan(state, scan_id)["scan"]
+    assert saved["sealReportDigest"] == digest
+    assert saved["sealManifestDigest"] == manifest_digest
+
+
+def test_saved_report_digest_defers_to_presealed_report(tmp_path: Path) -> None:
+    target, state = tmp_path / "target", tmp_path / "state"
+    revision = initialize_git_repository(target)
+    scan_id, directory = start_saved_scan(state, target, tmp_path / "scans")
+    write_completed_contract(
+        directory, scan_id, target, target_kind="git_revision", target_revision=revision
+    )
+    scan_command(state, "prepare-scan-completion", scan_id)
+    path = directory / "scan-manifest.json"
+    manifest = json.loads(path.read_text())
+    report = b"# Sealed report\n"
+    (directory / "report.md").write_bytes(report)
+    manifest["scan"]["artifacts"].append(
+        {
+            "path": "report.md",
+            "sha256": hashlib.sha256(report).hexdigest(),
+            "mediaType": "text/markdown",
+        }
+    )
+    path.write_bytes((json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode())
+    saved = scan_command(state, "complete-scan", scan_id)["scan"]
+    assert saved["sealReportDigest"] is None
+    assert (directory / "report.md").read_bytes() == report
+    assert saved["sealManifestDigest"] == "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()

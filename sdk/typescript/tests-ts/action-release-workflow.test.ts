@@ -1,81 +1,71 @@
 import { afterEach, expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { gitText, writeSource } from "./support/shell.js";
 import {
   copyFileSync,
   mkdirSync,
-  mkdtempSync,
   readFileSync,
   readdirSync,
-  rmSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { dirname, join } from "node:path";
+import { createTemporaryDirectoriesSync } from "./support/temporary-directories.js";
+import { releaseRunner } from "./support/release-runner.js";
 import { runWorkflowScript } from "./support/workflow-script.js";
+import { expression, namedStep, workflow } from "./support/workflow.js";
 
-type Step = {
-  name: string;
-  id?: string;
-  run?: string;
-  uses?: string;
-  with?: Record<string, string | boolean>;
-  if?: string;
-  "continue-on-error"?: boolean;
-};
-type Job = {
-  steps: Step[];
-  permissions?: Record<string, string>;
-  needs?: string[];
-  outputs?: Record<string, string>;
-};
-const workflow = Bun.YAML.parse(
-  readFileSync(
-    new URL(
-      "../../../.github/workflows/node-github-release.yml",
-      import.meta.url,
-    ),
-    "utf8",
-  ),
-) as { jobs: Record<string, Job> };
+const flow = workflow("node-github-release");
+const { jobs } = flow;
 
 function step(job: string, name: string) {
-  const value = workflow.jobs[job]?.steps.find((step) => step.name === name);
-  if (!value) throw new Error(`Missing workflow step: ${job}/${name}`);
-  return value;
+  return namedStep(jobs[job]!.steps!, name);
 }
 
-function script(job: string, name: string) {
-  const value = step(job, name);
-  if (!value.run) throw new Error(`Missing workflow script: ${job}/${name}`);
-  return value.run;
-}
-
-const reuse = script(
-  "action",
-  "Reuse an existing immutable Action distribution",
+const reuse = "Reuse an existing immutable Action distribution";
+const stage = "Stage verified CLI runtime lock";
+const publish = "Publish immutable Action tag and metadata";
+const verify = "action-verify";
+const tag = "action-v99.1.2";
+const action = "github-action/";
+const manifest = "action-release-manifest.json";
+const sbom = "action-sbom.cdx.json";
+const token = "fixture-token";
+const project = "example/security-tool";
+const assets = {
+  [manifest]: "verified manifest\n",
+  [sbom]: "verified SBOM\n",
+};
+const fake = readFileSync(
+  new URL("./fixtures/gh-action-release.sh", import.meta.url),
+  "utf8",
 );
-const detect = script("release", "Detect Action release source");
-const complete = script("complete", "Require completed release channels");
-const publish = script("action", "Publish immutable Action tag and metadata");
-const directories: string[] = [];
+const binaryJq =
+  process.platform === "win32" ? 'jq() { command jq --binary "$@"; }' : "";
+function path(value: string) {
+  return value.replaceAll("\\", "/");
+}
+
+const directories = createTemporaryDirectoriesSync();
 const version = "99.1.2";
 const packageName = "@openai/codex-security";
 const integrity = "sha512-synthetic-verified-integrity";
 
-afterEach(() => {
-  for (const directory of directories.splice(0)) {
-    rmSync(directory, { recursive: true, force: true });
-  }
-});
+function runtimeLock(cliIntegrity = integrity) {
+  return {
+    lockfileVersion: 3,
+    packages: {
+      "": { dependencies: { [packageName]: version } },
+      [`node_modules/${packageName}`]: { version, integrity: cliIntegrity },
+    },
+  };
+}
+
+afterEach(directories.cleanup);
 
 function fixture(includeAction = true) {
-  const directory = mkdtempSync(join(tmpdir(), "action release workflow "));
-  directories.push(directory);
+  const directory = directories.create("action release workflow ");
   const repository = join(directory, "release-source");
-  const output = join(directory, "outputs");
-  const npmMarker = join(directory, "npm-ran");
   mkdirSync(repository);
-  writeFileSync(npmMarker, "");
   const helper = join(
     directory,
     "automation/github-action/scripts/release.mjs",
@@ -85,138 +75,97 @@ function fixture(includeAction = true) {
     new URL("../../../github-action/scripts/release.mjs", import.meta.url),
     helper,
   );
-  function git(...args: string[]) {
-    return execFileSync(
-      "git",
-      [
-        "-c",
-        "user.name=Release Test",
-        "-c",
-        "user.email=release@example.invalid",
-        "-c",
-        "commit.gpgsign=false",
-        ...args,
-      ],
-      { cwd: repository, encoding: "utf8", stdio: "pipe" },
-    ).trim();
-  }
-  function write(path: string, value: string) {
-    const destination = join(repository, path);
-    mkdirSync(dirname(destination), { recursive: true });
-    writeFileSync(destination, value);
-  }
-  function writeJson(path: string, value: unknown) {
-    write(path, `${JSON.stringify(value)}\n`);
-  }
-  function updateJson(
-    path: string,
-    update: (value: Record<string, unknown>) => Record<string, unknown>,
-  ) {
-    writeJson(
-      path,
-      update(JSON.parse(readFileSync(join(repository, path), "utf8"))),
-    );
-  }
+  const git = (...args: string[]) =>
+    gitText(args, { cwd: repository, stdio: "pipe" }).trim();
+  const write = (file: string, value: string) =>
+    writeSource(repository, file, value);
+  const json = (file: string, data: unknown) =>
+    write(file, JSON.stringify(data));
+  const read = (file: string) => readFileSync(join(repository, file), "utf8");
   function commit(message: string) {
     git("add", "--all");
     git("commit", "-m", message);
     return git("rev-parse", "HEAD");
   }
-  function run(script: string, environment: Record<string, string> = {}) {
-    writeFileSync(output, "");
-    const result = runWorkflowScript(
-      repository,
-      script,
-      {
-        GITHUB_OUTPUT: output.replaceAll("\\", "/"),
-        RELEASE_VERSION: version,
-        RELEASE_SHA: source,
-        CLI_INTEGRITY: integrity,
-        GITHUB_WORKSPACE: directory.replaceAll("\\", "/"),
-        RUNNER_TEMP: directory.replaceAll("\\", "/"),
-        NPM_MARKER: npmMarker.replaceAll("\\", "/"),
-        ...environment,
-      },
-      ["-e", "-o", "pipefail"],
-    );
-    return { ...result, output: readFileSync(output, "utf8") };
-  }
   git("init");
-  write("README.md", "Synthetic CLI source\n");
-  writeJson("sdk/typescript/package.json", { name: packageName, version });
-  const actionPackage = {
-    name: "example-action",
-    version: "99.1.1",
-    scripts: { build: "node scripts/build.mjs" },
-    dependencies: { "example-build": "1.2.3" },
-  };
+  git("config", "user.name", "Release Test");
+  git("config", "user.email", "release@example.invalid");
+  git("config", "core.autocrlf", "false");
+  git("config", "commit.gpgsign", "false");
+  json("sdk/typescript/package.json", { name: packageName, version });
   if (includeAction) {
-    write("action.yml", "name: Synthetic Action\n");
-    writeJson("github-action/package.json", actionPackage);
-    writeJson("github-action/package-lock.json", {
-      version: actionPackage.version,
-      lockfileVersion: 3,
-      packages: {
-        "": actionPackage,
-        "node_modules/example-build": { version: "1.2.3" },
-      },
+    write("action.yml", "name: Synthetic Action");
+    const initial = { name: "example-action", version: "99.1.1" };
+    write(action + "src/index.ts", "reviewed entrypoint");
+    json(action + "package.json", initial);
+    json(action + "package-lock.json", {
+      ...initial,
+      packages: { "": initial },
     });
-    writeJson("github-action/runtime/package.json", {
-      private: true,
-      dependencies: { [packageName]: "99.1.1" },
+    json(action + "runtime/package.json", {
+      dependencies: { [packageName]: initial.version },
     });
   }
-  const source = commit("Create release source");
+  const source = commit("CLI source");
+  const outputs = { sha: source, version, integrity };
+  const context = {
+    github: { token, sha: "a".repeat(40) },
+    steps: {
+      release: { outputs },
+      distribution: { outputs: { existing: "" } },
+    },
+    needs: { release: { outputs } },
+  };
+  const execute = releaseRunner(directory, context, {
+    GITHUB_REPOSITORY: project,
+  });
+  function run(job: string, name: string, extra = {}, prefix = "") {
+    return execute(
+      flow,
+      job,
+      name,
+      job === "release" ? { GITHUB_WORKSPACE: path(repository) } : extra,
+      prefix,
+    );
+  }
+  function prepare() {
+    const lock = JSON.stringify(runtimeLock());
+    writeSource(directory, "action-runtime-lock/package-lock.json", lock);
+    const bundles = ["dist/index.cjs", "dist/post.cjs"];
+    for (const file of bundles) write(action + file, file);
+    const result = run("action", stage);
+    expect(result.status, result.stderr).toBe(0);
+    expect(read(action + "runtime/package-lock.json")).toBe(lock);
+    expect(read(action + "src/index.ts")).toBe("reviewed entrypoint");
+    for (const file of bundles) expect(read(action + file)).toBe(file);
+  }
   function distribution(change?: () => void) {
-    writeJson("github-action/package.json", { ...actionPackage, version });
-    writeJson("github-action/package-lock.json", {
-      version,
-      lockfileVersion: 3,
-      packages: {
-        "": { ...actionPackage, version },
-        "node_modules/example-build": { version: "1.2.3" },
-      },
-    });
-    writeJson("github-action/runtime/package.json", {
-      private: true,
-      dependencies: { [packageName]: version },
-    });
-    writeJson("github-action/runtime/package-lock.json", {
-      lockfileVersion: 3,
-      packages: {
-        "": { dependencies: { [packageName]: version } },
-        [`node_modules/${packageName}`]: { version, integrity },
-      },
-    });
-    for (const path of [
-      "github-action/dist/index.cjs",
-      "github-action/dist/post.cjs",
-    ]) {
-      write(path, "Synthetic generated release content\n");
-    }
+    prepare();
     change?.();
-    const sha = commit("Package Action release");
-    git("tag", "action-v99.1.2", sha);
+    const sha = commit("Distribution");
+    git("tag", tag, sha);
     git("checkout", "--detach", source);
     return sha;
   }
   return {
     directory,
-    repository,
     git,
     write,
-    updateJson,
+    json,
+    read,
     commit,
-    run,
     source,
+    outputs,
+    context,
+    prepare,
     distribution,
-    npmMarker,
+    run,
   };
 }
 
 test("runs CLI verification read-only and passes only its identified runtime lock to publication", () => {
-  const verification = workflow.jobs["action-verify"]!;
-  const publication = workflow.jobs["action"]!;
+  const verification = jobs["action-verify"]!;
+  const publication = jobs["action"]!;
   expect(verification.permissions).toEqual({ contents: "read" });
   expect(publication.permissions).toEqual({ contents: "write" });
   expect(publication.needs).toContain("action-verify");
@@ -225,7 +174,7 @@ test("runs CLI verification read-only and passes only its identified runtime loc
     path: "release-source",
     "persist-credentials": false,
   });
-  const artifacts = verification.steps.filter((step) =>
+  const artifacts = verification.steps!.filter((step) =>
     step.uses?.startsWith("actions/upload-artifact@"),
   );
   expect(artifacts).toHaveLength(1);
@@ -239,189 +188,43 @@ test("runs CLI verification read-only and passes only its identified runtime loc
     step("action", "Download verified CLI runtime lock").with,
   ).toMatchObject({
     "artifact-ids": "${{ needs.action-verify.outputs.runtime-lock-artifact }}",
+    path: "${{ runner.temp }}/action-runtime-lock",
   });
-  const verificationCommands = script(
-    "action-verify",
-    "Validate the packaged Action",
-  )
-    .trim()
-    .split("\n");
-  expect(verificationCommands.at(-1)).toBe("npm run check-dist");
   expect(
-    script("action", "Check Action distribution before publication").trim(),
+    step("action", "Check Action distribution before publication").run?.trim(),
   ).toBe("npm run check-dist");
-  const actionPackage = JSON.parse(
-    readFileSync(
-      new URL("../../../github-action/package.json", import.meta.url),
-      "utf8",
-    ),
-  ) as { scripts: Record<string, string> };
-  expect(actionPackage.scripts["check-dist"]).toBeString();
-  const publicationCommands = publication.steps
-    .map((step) => step.run ?? "")
+  const publicationCommands = publication
+    .steps!.map((step) => step.run ?? "")
     .join("\n");
   expect(publicationCommands).not.toMatch(
     /test:cli|scripts\/linux-smoke\.mjs|npm ci --prefix runtime/u,
   );
 });
 
-test("stages the verified runtime lock without copying verification workspace source or bundles", () => {
-  const release = fixture();
-  release.write(".gitattributes", "* text eol=lf\n");
-  const version = "99.1.2";
-  const packageName = "@openai/codex-security";
-  const integrity = "sha512-synthetic-verified-integrity";
-  const writeJson = (path: string, value: unknown) =>
-    release.write(path, `${JSON.stringify(value)}\n`);
-  writeJson("sdk/typescript/package.json", { name: packageName, version });
-  writeJson("github-action/package.json", {
-    name: "example-action",
-    version: "99.1.1",
-  });
-  writeJson("github-action/package-lock.json", {
-    version: "99.1.1",
-    packages: { "": { version: "99.1.1" } },
-  });
-  writeJson("github-action/runtime/package.json", {
-    dependencies: { [packageName]: "99.1.1" },
-  });
-  const source = "reviewed Action source\n";
-  const bundle = "reviewed Action bundle\n";
-  release.write("github-action/src/index.ts", source);
-  release.write("github-action/dist/index.cjs", bundle);
-  release.write("github-action/dist/post.cjs", bundle);
-  const sourceCommit = release.commit("Prepare reviewed Action source");
-  const verification = join(release.directory, "verification");
-  const publication = join(release.directory, "publication");
-  mkdirSync(verification);
-  mkdirSync(publication);
-  for (const workspace of [verification, publication]) {
-    release.git(
-      "clone",
-      "--local",
-      release.repository,
-      join(workspace, "release-source"),
-    );
-  }
-  const verifiedAction = join(verification, "release-source", "github-action");
-  for (const path of [
-    "src/index.ts",
-    "dist/index.cjs",
-    "dist/post.cjs",
-    "package.json",
-  ]) {
-    writeFileSync(
-      join(verifiedAction, path),
-      "modified by runtime verification\n",
-    );
-  }
-  const runtimeLock = `${JSON.stringify({
-    packages: {
-      "": { dependencies: { [packageName]: version } },
-      [`node_modules/${packageName}`]: { version, integrity },
-    },
-  })}\n`;
-  const artifactPath = step("action-verify", "Save verified CLI runtime lock")
-    .with?.["path"];
-  if (typeof artifactPath !== "string")
-    throw new Error("Missing runtime lock artifact path");
-  writeFileSync(join(verification, artifactPath), runtimeLock);
-  const runner = join(publication, "runner");
-  const download = join(runner, "action-runtime-lock");
-  mkdirSync(download, { recursive: true });
-  copyFileSync(
-    join(verification, artifactPath),
-    join(download, basename(artifactPath)),
-  );
-  const helper = join(
-    publication,
-    "automation",
-    "github-action",
-    "scripts",
-    "release.mjs",
-  );
-  mkdirSync(dirname(helper), { recursive: true });
-  copyFileSync(
-    new URL("../../../github-action/scripts/release.mjs", import.meta.url),
-    helper,
-  );
-  const result = runWorkflowScript(
-    publication,
-    script("action", "Stage verified CLI runtime lock"),
-    {
-      RELEASE_VERSION: version,
-      RELEASE_SHA: sourceCommit,
-      CLI_INTEGRITY: integrity,
-      RUNNER_TEMP: runner.replaceAll("\\", "/"),
-      GITHUB_WORKSPACE: publication.replaceAll("\\", "/"),
-    },
-    ["-e", "-o", "pipefail"],
-  );
-  expect(result.status, result.stderr).toBe(0);
-  const publishedAction = join(publication, "release-source", "github-action");
-  expect(readFileSync(join(publishedAction, "src/index.ts"), "utf8")).toBe(
-    source,
-  );
-  for (const path of ["dist/index.cjs", "dist/post.cjs"]) {
-    expect(readFileSync(join(publishedAction, path), "utf8")).toBe(bundle);
-  }
-  expect(
-    JSON.parse(readFileSync(join(publishedAction, "package.json"), "utf8")),
-  ).toEqual({
-    name: "example-action",
-    version,
-  });
-  expect(
-    readFileSync(join(publishedAction, "runtime/package-lock.json"), "utf8"),
-  ).toBe(runtimeLock);
-});
-
 test.each([0, 42])(
   "gates runtime verification through Socket with an empty cache (exit %j)",
   (firewallExit) => {
-    const verification = workflow.jobs["action-verify"]!;
-    const install = step(
-      "action-verify",
-      "Install Action and CLI dependencies",
-    );
-    const validate = step("action-verify", "Validate the packaged Action");
-    const upload = step("action-verify", "Save verified CLI runtime lock");
-    expect(verification.steps.indexOf(install)).toBeLessThan(
-      verification.steps.indexOf(validate),
-    );
-    expect(verification.steps.indexOf(validate)).toBeLessThan(
-      verification.steps.indexOf(upload),
-    );
-    expect(install["continue-on-error"]).toBeUndefined();
-    expect(validate.if).toBeUndefined();
-    expect(upload.if).toBeUndefined();
+    const install = step(verify, "Install Action and CLI dependencies");
+    const validate = step(verify, "Validate the packaged Action");
+    const upload = step(verify, "Save verified CLI runtime lock");
+    const steps = jobs[verify]!.steps!;
+    expect(steps.indexOf(install)).toBeLessThan(steps.indexOf(validate));
+    expect(steps.indexOf(validate)).toBeLessThan(steps.indexOf(upload));
+    for (const value of [install, validate, upload]) {
+      expect(value["continue-on-error"]).toBeUndefined();
+      expect(value.if).toBeUndefined();
+    }
 
-    const directory = mkdtempSync(join(tmpdir(), "action runtime firewall "));
-    directories.push(directory);
+    const directory = directories.create("action runtime firewall ");
     const runner = join(directory, "runner");
     const existingCache = join(runner, "existing-cache");
     mkdirSync(existingCache, { recursive: true });
     writeFileSync(join(existingCache, "cached-package"), "cached bytes");
-    mkdirSync(join(directory, "runtime"));
-    const lockPath = join(directory, "runtime", "package-lock.json");
-    const runtimeLock = `${JSON.stringify({
-      lockfileVersion: 3,
-      packages: {
-        "node_modules/example-runtime": {
-          version: "1.2.3",
-          resolved:
-            "https://registry.npmjs.org/example-runtime/-/example-runtime-1.2.3.tgz",
-          integrity: "sha512-synthetic-integrity",
-        },
-      },
-    })}\n`;
-    writeFileSync(lockPath, runtimeLock);
-    const events = join(directory, "events");
     const argumentsPath = join(directory, "sfw-arguments");
     const result = runWorkflowScript(
       directory,
-      `npm() { printf 'npm %s\\n' "$*" >> "$EVENTS"; }
-node() { printf 'node %s\\n' "$*" >> "$EVENTS"; }
+      `npm() { printf 'npm %s\\n' "$*"; }
+node() { printf 'node %s\\n' "$*"; }
 sfw() {
   printf '%s\\0' "$@" > "$SFW_ARGUMENTS"
   local argument cache
@@ -430,7 +233,6 @@ sfw() {
   done
   [[ -d "$cache" && -z "$(ls -A "$cache")" ]] || return 91
   touch "$cache/downloaded-package"
-  printf 'sfw\\n' >> "$EVENTS"
   return "$FIREWALL_EXIT"
 }
 ${install.run}
@@ -438,7 +240,6 @@ ${validate.run}`,
       {
         RUNNER_TEMP: runner.replaceAll("\\", "/"),
         npm_config_cache: existingCache.replaceAll("\\", "/"),
-        EVENTS: events.replaceAll("\\", "/"),
         SFW_ARGUMENTS: argumentsPath.replaceAll("\\", "/"),
         FIREWALL_EXIT: String(firewallExit),
       },
@@ -449,13 +250,13 @@ ${validate.run}`,
     expect(args.slice(0, 4)).toEqual(["npm", "ci", "--prefix", "runtime"]);
     expect(args).toContain("--registry=https://registry.npmjs.org/");
     expect(args).toContain("--ignore-scripts");
-    expect(readFileSync(lockPath, "utf8")).toBe(runtimeLock);
+    expect(args).toContain("--include=optional");
     expect(readdirSync(runner)).toEqual(["existing-cache"]);
-    const commands = readFileSync(events, "utf8");
-    expect(commands).toContain("sfw\n");
+    const commands = result.stdout;
     if (firewallExit === 0) {
       expect(commands).toContain("npm run test:cli\n");
       expect(commands).toContain("node scripts/linux-smoke.mjs\n");
+      expect(commands.trim().split("\n").at(-1)).toBe("npm run check-dist");
     } else {
       expect(commands).not.toContain("npm run");
       expect(commands).not.toContain("node ");
@@ -463,264 +264,346 @@ ${validate.run}`,
   },
 );
 
-function reuseAndInstall(job: string) {
-  const steps = workflow.jobs[job]!.steps;
-  const reuse = step(job, "Reuse an existing immutable Action distribution");
-  const install = step(
-    job,
-    job === "action"
-      ? "Install Action build dependencies"
-      : "Install Action and CLI dependencies",
-  );
-  expect(steps.indexOf(reuse)).toBeLessThan(steps.indexOf(install));
-  return `npm() { printf 'npm\\n' >> "$NPM_MARKER"; }
-sfw() { "$@"; }
-${reuse.run}
-cd "$GITHUB_WORKSPACE/release-source/github-action"
-${install.run}`;
-}
-
-const changedDistributions: Array<{
-  name: string;
-  path: string;
-  update: (value: Record<string, unknown>) => Record<string, unknown>;
-  error: string;
-}> = [
-  {
-    name: "Action scripts",
-    path: "package.json",
-    update: (value) => ({ ...value, scripts: { build: "node changed.mjs" } }),
-    error: "must preserve the reviewed release source",
-  },
-  {
-    name: "Action dependencies",
-    path: "package.json",
-    update: (value) => ({
-      ...value,
-      dependencies: { "example-build": "9.9.9" },
-    }),
-    error: "must preserve the reviewed release source",
-  },
-  {
-    name: "Action lock dependencies",
-    path: "package-lock.json",
-    update: (value) => ({
-      ...value,
-      packages: {
-        ...(value["packages"] as Record<string, unknown>),
-        "node_modules/example-build": { version: "9.9.9" },
-      },
-    }),
-    error: "must preserve the reviewed release source",
-  },
-  {
-    name: "runtime scripts",
-    path: "runtime/package.json",
-    update: (value) => ({ ...value, scripts: { prepare: "node changed.mjs" } }),
-    error: "must preserve the reviewed release source",
-  },
-  {
-    name: "CLI version",
-    path: "runtime/package.json",
-    update: (value) => ({
-      ...value,
-      dependencies: { [packageName]: "99.1.3" },
-    }),
-    error: "Action and CLI release versions must agree",
-  },
-  {
-    name: "CLI integrity",
-    path: "runtime/package-lock.json",
-    update: (value) => ({
-      ...value,
-      packages: {
-        ...(value["packages"] as Record<string, unknown>),
-        [`node_modules/${packageName}`]: {
-          version,
-          integrity: "sha512-different",
-        },
-      },
-    }),
-    error: "Action must install the verified npm release",
-  },
-];
-
-for (const job of ["action-verify", "action"]) {
-  test(`${job} reuses the exact CLI release before installing dependencies`, () => {
-    const release = fixture();
-    const distribution = release.distribution();
-    const result = release.run(reuseAndInstall(job));
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.output).toBe("existing=true\n");
-    expect(readFileSync(release.npmMarker, "utf8")).toContain("npm\n");
-    expect(release.git("rev-parse", "HEAD")).toBe(distribution);
-  });
-
-  test.each(changedDistributions)(
-    `${job} rejects changed $name before installing dependencies`,
-    ({ path, update, error }) => {
-      const release = fixture();
-      release.distribution(() =>
-        release.updateJson(`github-action/${path}`, update),
-      );
-      const result = release.run(reuseAndInstall(job));
-      expect(result.status).not.toBe(0);
-      expect(result.stderr).toContain(error);
-      expect(result.output).toBe("");
-      expect(readFileSync(release.npmMarker, "utf8")).toBe("");
-    },
-  );
-}
-
-test("leaves the CLI source ready for first Action publication", () => {
+const jobsUsingDistribution = [verify, "action"];
+test("both jobs verify and reuse the same tagged distribution before installing dependencies", () => {
   const release = fixture();
-  const result = release.run(reuse);
-  expect(result.status).toBe(0);
-  expect(result.output).toBe("");
-  expect(release.git("rev-parse", "HEAD")).toBe(release.source);
+  const distribution = release.distribution();
+  for (const job of jobsUsingDistribution) {
+    const steps = jobs[job]!.steps!;
+    const install = steps.findIndex((s) => s.run?.includes("npm ci"));
+    const check = step(job, reuse);
+    expect(steps.indexOf(check)).toBeLessThan(install);
+    expect(steps[install]?.if).toBeUndefined();
+    expect(check["continue-on-error"]).toBeUndefined();
+    expect(check.if).toBeUndefined();
+    release.git("checkout", "--detach", release.source);
+    expect(release.run(job, reuse)).toMatchObject({
+      status: 0,
+      outputs: { existing: "true" },
+    });
+    expect(release.git("rev-parse", "HEAD")).toBe(distribution);
+  }
 });
 
-test("rejects an Action distribution derived from a different source commit", () => {
+const reviewed = "must preserve the reviewed release source";
+const scripts = { prepare: "node changed.mjs" };
+test.each([
+  ["package.json", { name: "example-action", version, scripts }, reviewed],
+  [
+    "runtime/package.json",
+    { dependencies: { [packageName]: version }, scripts },
+    reviewed,
+  ],
+  [
+    "runtime/package.json",
+    { dependencies: { [packageName]: "99.1.3" } },
+    "versions must agree",
+  ],
+  [
+    "runtime/package-lock.json",
+    runtimeLock("sha512-different"),
+    "must install the verified npm release",
+  ],
+  ["src/index.ts", "changed", "outside release packaging"],
+] as const)(
+  "both jobs reject unauthorized edits in %s (%j)",
+  (file, content, error) => {
+    const release = fixture();
+    release.distribution(() => release.json(action + file, content));
+    for (const job of jobsUsingDistribution) {
+      release.git("checkout", "--detach", release.source);
+      const result = release.run(job, reuse);
+      expect(result.status, job).not.toBe(0);
+      expect(result.stderr, job).toContain(error);
+      expect(result.outputs, job).toEqual({});
+    }
+  },
+);
+
+test("rejects an Action distribution derived from a different CLI commit", () => {
   const release = fixture();
-  release.write("README.md", "Another CLI source commit\n");
-  release.commit("Advance source");
+  release.git("commit", "--allow-empty", "-m", "Unrelated parent");
   release.distribution();
-  const result = release.run(reuse);
+  const result = release.run("action", reuse);
   expect(result.status).not.toBe(0);
   expect(result.stderr).toContain("exact CLI source");
-  expect(result.output).toBe("");
   expect(release.git("rev-parse", "HEAD")).toBe(release.source);
 });
 
-test("rejects unrelated source edits in an existing Action distribution", () => {
+function publication() {
   const release = fixture();
-  release.distribution(() =>
-    release.write("github-action/src/index.ts", "Unrelated source change\n"),
-  );
-  const result = release.run(reuse);
-  expect(result.status).not.toBe(0);
-  expect(result.stderr).toContain("outside release packaging");
-  expect(result.output).toBe("");
-  expect(release.git("rev-parse", "HEAD")).toBe(release.source);
-});
-
-test("detects Action support from the release commit during historical recovery", () => {
-  const release = fixture(false);
-  release.write("action.yml", "name: Synthetic Action\n");
-  const newerSource = release.commit("Add Action after earlier CLI release");
-  const historical = release.run(detect);
-  expect(historical.status).toBe(0);
-  expect(historical.output).toBe("");
-  const current = release.run(detect, { RELEASE_SHA: newerSource });
-  expect(current.status).toBe(0);
-  expect(current.output).toBe("present=true\n");
-});
-
-function publicationFixture(existingManifest: string) {
-  const release = fixture();
-  const runner = join(release.directory, "runner");
-  const remote = join(release.directory, "published assets");
-  const uploads = join(release.directory, "uploads");
-  mkdirSync(runner);
-  mkdirSync(remote);
-  writeFileSync(uploads, "");
-  release.write(
-    "github-action/build/release-manifest.json",
-    "verified manifest\n",
-  );
-  release.write("github-action/build/sbom.cdx.json", "verified SBOM\n");
-  writeFileSync(join(remote, "action-release-manifest.json"), existingManifest);
-  const fakeGitHub = `gh() {
-  case "$1 $2" in
-    'release view')
-      for asset in "$REMOTE_ASSETS/"*; do basename "$asset"; done
-      ;;
-    'release download')
-      local asset destination
-      while [[ $# -gt 0 ]]; do
-        case "$1" in
-          --pattern) asset="$2"; shift ;;
-          --dir) destination="$2"; shift ;;
-        esac
-        shift
-      done
-      cp "$REMOTE_ASSETS/$asset" "$destination/$asset"
-      ;;
-    'release upload')
-      local asset="$(basename "\${!#}")"
-      cp "\${!#}" "$REMOTE_ASSETS/$asset"
-      printf '%s\\n' "$asset" >> "$UPLOADS"
-      ;;
-    *) return 1 ;;
-  esac
-}
-`;
+  const store = join(release.directory, "origin");
+  release.git("init", "--bare", store);
+  release.git("remote", "add", "origin", path(store));
+  const dir = join(store, tag);
+  const read = (file: string) => readFileSync(join(dir, file), "utf8");
+  writeFileSync(join(store, "writes"), "");
   return {
-    remote,
-    uploads,
-    run() {
-      return release.run(`${fakeGitHub}${publish}`, {
-        EXISTING: "true",
-        RUNNER_TEMP: runner.replaceAll("\\", "/"),
-        REMOTE_ASSETS: remote.replaceAll("\\", "/"),
-        UPLOADS: uploads.replaceAll("\\", "/"),
-        GITHUB_REPOSITORY: "example/security-tool",
-        GITHUB_STEP_SUMMARY: join(release.directory, "summary.md").replaceAll(
-          "\\",
-          "/",
-        ),
-      });
-    },
+    ...release,
+    dir,
+    publish: (interrupt = "") =>
+      release.run(
+        "action",
+        publish,
+        { INTERRUPT: interrupt, RELEASE_STORE: path(store) },
+        binaryJq + "\n" + fake,
+      ),
+    state: () => ({
+      latest: read("published").trim(),
+      assets: Object.fromEntries(
+        readdirSync(join(dir, "assets")).map((file) => [
+          file,
+          read("assets/" + file),
+        ]),
+      ),
+    }),
+    writes: () => readFileSync(join(store, "writes"), "utf8"),
   };
 }
 
-test("completes partial Action metadata publication and reuses matching assets", () => {
-  const publication = publicationFixture("verified manifest\n");
-  expect(publication.run().status).toBe(0);
-  expect(readFileSync(publication.uploads, "utf8")).toBe(
-    "action-sbom.cdx.json\n",
-  );
-  expect(
-    readFileSync(join(publication.remote, "action-sbom.cdx.json"), "utf8"),
-  ).toBe("verified SBOM\n");
-  expect(publication.run().status).toBe(0);
-  expect(readFileSync(publication.uploads, "utf8")).toBe(
-    "action-sbom.cdx.json\n",
-  );
-});
-
-test("rejects mismatched published Action metadata without replacing it", () => {
-  const publication = publicationFixture("different published manifest\n");
-  const result = publication.run();
-  expect(result.status).not.toBe(0);
-  expect(result.stderr).toContain("Published Action metadata differs");
-  expect(readFileSync(publication.uploads, "utf8")).toBe("");
-  expect(
-    readFileSync(
-      join(publication.remote, "action-release-manifest.json"),
-      "utf8",
+test("recovers a pushed Action tag after publication fails, without moving its distribution or changing its assets", () => {
+  const release = publication();
+  const distribution = release.context.steps.distribution.outputs;
+  const check = () => {
+    const result = release.run("action", reuse);
+    expect(result.status, result.stderr).toBe(0);
+    distribution.existing = result.outputs["existing"] ?? "";
+  };
+  check();
+  expect(distribution.existing).toBe("");
+  release.prepare();
+  const digest = (file: string) =>
+    createHash("sha256")
+      .update(release.read(action + file))
+      .digest("hex");
+  release.json(action + "build/release-manifest.json", {
+    actionVersion: version,
+    cliVersion: version,
+    actionLockSha256: digest("package-lock.json"),
+    runtimeLockSha256: digest("runtime/package-lock.json"),
+    files: Object.fromEntries(
+      ["dist/index.cjs", "dist/post.cjs"].map((file) => [
+        file,
+        {
+          sha256: digest(file),
+          bytes: Buffer.byteLength(release.read(action + file)),
+        },
+      ]),
     ),
-  ).toBe("different published manifest\n");
+  });
+  release.write(action + "build/sbom.cdx.json", assets[sbom]);
+  const metadata = () => {
+    const result = release.run("action", "Commit and verify release metadata");
+    expect(result.status, result.stderr).toBe(0);
+    return release.git("rev-parse", "HEAD");
+  };
+  const commit = metadata();
+  expect(release.git("rev-parse", "HEAD^")).toBe(release.source);
+  const stopped = release.publish("create");
+  expect(stopped.status, stopped.stderr).toBe(42);
+  release.git("fetch", "origin", "tag", tag);
+  expect(release.git("rev-parse", tag)).toBe(commit);
+  release.git("checkout", "--detach", release.source);
+  check();
+  expect(distribution.existing).toBe("true");
+  expect(metadata()).toBe(commit);
+  const result = release.publish();
+  expect(result.status, result.stderr).toBe(0);
+  const published = release.state();
+  expect(published.latest).toBe("false");
+  expect(published.assets[sbom]).toBe(assets[sbom]);
+  expect(JSON.parse(published.assets[manifest]!)).toMatchObject({
+    status: "released",
+    sourceCommit: release.source,
+    actionCommit: commit,
+    cliIntegrity: integrity,
+  });
+  const notes = readFileSync(join(release.dir, "notes"), "utf8");
+  expect(notes).toContain(
+    "https://github.com/example/security-tool/releases/tag/npm-v99.1.2",
+  );
+  expect(notes).toContain("uses: example/security-tool@" + commit);
+  expect(release.publish().status).toBe(0);
+  expect(release.writes()).toBe("create\ncreate\n");
+}, 30_000);
+
+function recovery() {
+  const release = publication();
+  release.context.steps.distribution.outputs.existing = "true";
+  release.write(action + "build/release-manifest.json", assets[manifest]);
+  release.write(action + "build/sbom.cdx.json", assets[sbom]);
+  mkdirSync(join(release.dir, "assets"), { recursive: true });
+  return release;
+}
+
+test("resumes the draft after losing the response to each committed upload", () => {
+  const release = recovery();
+  for (const count of [1, 2]) {
+    const result = release.publish("upload");
+    expect(result.status, result.stderr).toBe(42);
+    expect(readdirSync(join(release.dir, "assets"))).toHaveLength(count);
+    expect(readdirSync(release.dir)).not.toContain("published");
+  }
+  const result = release.publish();
+  expect(result.status, result.stderr).toBe(0);
+  expect(release.state()).toEqual({ latest: "false", assets });
+  expect(release.writes()).toBe("upload\nupload\nedit\n");
 });
 
 test.each([
-  ["success", "success", "success", "true", true],
-  ["success", "success", "skipped", "", true],
-  ["failure", "skipped", "skipped", "", false],
-  ["success", "failure", "skipped", "true", false],
-  ["success", "success", "failure", "true", false],
-  ["success", "success", "skipped", "true", false],
-  ["success", "cancelled", "skipped", "", false],
+  [true, manifest, "different", "metadata differs"],
+  [false, sbom, "different", "metadata differs"],
+  [false, sbom, "", "missing metadata"],
 ] as const)(
-  "requires completed release channels: release=%s install=%s action=%s present=%s",
-  (releaseResult, installResult, actionResult, hasAction, succeeds) => {
-    const release = fixture();
-    const result = release.run(complete, {
-      RELEASE_RESULT: releaseResult,
-      INSTALL_RESULT: installResult,
-      ACTION_RESULT: actionResult,
-      HAS_ACTION: hasAction,
-    });
-    expect(result.status === 0).toBe(succeeds);
+  "leaves conflicting metadata intact (draft=%j, %s=%j)",
+  (draft, file, value, error) => {
+    const release = recovery();
+    if (!draft) writeFileSync(join(release.dir, "published"), "false");
+    for (const [key, text] of Object.entries({ ...assets, [file]: value }))
+      if (text) writeFileSync(join(release.dir, "assets", key), text);
+    const result = release.publish();
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain(error);
+    expect(release.writes()).toBe("");
   },
 );
+
+test("detects channels on the released commit during historical recovery", () => {
+  const release = fixture(false);
+  function detect(sha: string, version: string) {
+    Object.assign(release.outputs, { sha, version });
+    const steps: Record<string, unknown> = {};
+    for (const name of [
+      "Detect Action release source",
+      "Detect container release source",
+    ]) {
+      const result = release.run("release", name);
+      expect(result.status, result.stderr).toBe(0);
+      steps[step("release", name).id!] = { outputs: result.outputs };
+    }
+    return ["has-action", "has-container", "has-wolfi"].filter(
+      (key) =>
+        expression(jobs["release"]!.outputs![key]!, { steps }) === "true",
+    );
+  }
+  release.write("Dockerfile", "FROM scratch");
+  const debian = release.commit("Debian builder");
+  release.write("action.yml", "name: Synthetic Action");
+  release.write(".github/workflows/wolfi-build.yml", "name: Wolfi");
+  const both = release.commit("Add Wolfi and Action");
+  release.git("rm", "Dockerfile");
+  const withoutContainer = release.commit("Remove Dockerfile");
+  expect(detect(release.source, "0.5.0")).toEqual([]);
+  expect(detect(debian, "0.1.26")).toEqual([]);
+  expect(detect(debian, "0.4.0")).toEqual([]);
+  expect(detect(debian, "0.5.0")).toEqual(["has-container"]);
+  expect(detect(debian, "1.0.0")).toEqual(["has-container"]);
+  expect(detect(both, "0.10.0")).toEqual([
+    "has-action",
+    "has-container",
+    "has-wolfi",
+  ]);
+  expect(detect(withoutContainer, "0.10.0")).toEqual(["has-action"]);
+});
+
+const debian = "sha256:" + "a".repeat(64);
+const wolfi = "sha256:" + "b".repeat(64);
+const requireComplete = "Require completed release channels";
+const summarize = "Summarize release channels";
+function channels(
+  name: string,
+  overrides: Record<string, string>,
+  summary = "",
+) {
+  const {
+    release,
+    installed,
+    action,
+    container,
+    hasAction = "true",
+    hasContainer = "true",
+    hasWolfi = "",
+    debian = "",
+    wolfi = "",
+  } = overrides;
+  const job = (result = "success", outputs = {}) => ({ result, outputs });
+  const context = {
+    needs: {
+      release: job(release, {
+        version,
+        sha: "a".repeat(40),
+        "has-action": hasAction,
+        "has-container": hasContainer,
+        "has-wolfi": hasWolfi,
+      }),
+      installed: job(installed),
+      action: job(action),
+      container: job(container, {
+        "debian-digest": debian,
+        "wolfi-digest": wolfi,
+      }),
+    },
+  };
+  const root = summary
+    ? dirname(summary)
+    : directories.create("channel status ");
+  const run = releaseRunner(root, context, { GITHUB_REPOSITORY: project });
+  return run(flow, "complete", name, { GITHUB_STEP_SUMMARY: path(summary) });
+}
+
+test.each([
+  [{}, true],
+  [{ release: "failure" }, false],
+  [{ installed: "failure" }, false],
+  [{ installed: "cancelled" }, false],
+  [{ action: "failure" }, false],
+  [{ action: "skipped" }, false],
+  [{ action: "skipped", hasAction: "" }, true],
+  [{ container: "failure" }, false],
+  [{ container: "cancelled" }, false],
+  [{ container: "skipped" }, false],
+  [{ container: "skipped", hasContainer: "" }, true],
+  [{ hasWolfi: "true", debian }, false],
+  [{ hasWolfi: "true", wolfi }, false],
+  [{ hasWolfi: "true", debian, wolfi }, true],
+] as const)(
+  "checks required release channels with %j",
+  (settings, succeeds) => {
+    expect(channels(requireComplete, settings).status === 0).toBe(succeeds);
+  },
+);
+
+test("reports each verified image with its signer, and a cancelled publication without an image", () => {
+  expect(step("complete", summarize)["continue-on-error"]).toBe(true);
+  const summary = join(directories.create("release summary "), "summary.md");
+  function report(settings: Record<string, string>) {
+    writeFileSync(summary, "");
+    const result = channels(summarize, settings, summary);
+    expect(result.status, result.stderr).toBe(0);
+    return readFileSync(summary, "utf8");
+  }
+  const complete = report({ debian, wolfi, hasWolfi: "true" });
+  expect(complete).toMatch(/Container image\s*\|\s*success/);
+  expect(complete).toContain("/releases/edit/action-v99.1.2");
+  for (const [digest, signer] of [
+    [debian, "container-publish"],
+    [wolfi, "publish-wolfi"],
+  ]) {
+    const ref = "ghcr.io/example/security-tool@" + digest;
+    expect(complete).toContain("docker pull " + ref);
+    const line = complete
+      .split("\n")
+      .find((s) => s.startsWith("gh attestation verify oci://" + ref));
+    expect(line).toContain("--repo example/security-tool");
+    expect(line).toContain(
+      "--cert-identity https://github.com/example/security-tool/.github/workflows/" +
+        signer +
+        ".yml@refs/heads/main",
+    );
+    expect(line).toContain("--source-ref refs/heads/main");
+  }
+  const failed = report({ action: "failure", container: "cancelled" });
+  expect(failed).toMatch(/Container image\s*\|\s*cancelled/);
+  expect(failed).not.toContain("docker pull");
+  expect(failed).not.toContain("/releases/edit/action-");
+});

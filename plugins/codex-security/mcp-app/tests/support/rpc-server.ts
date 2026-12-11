@@ -1,7 +1,15 @@
+import { assertNoError } from "../assertions.ts";
 import { spawn } from "node:child_process";
 import { EventEmitter, once } from "node:events";
-import { setTimeout as delay } from "node:timers/promises";
-import { consumeStreamLines, writeMessage } from "./streams.ts";
+import { createInterface } from "node:readline";
+import type { Readable } from "node:stream";
+
+function consumeStreamLines(input: Readable, consume: (line: string) => void) {
+  createInterface({ input, crlfDelay: Infinity }).on("line", (line) => {
+    const trimmed = line.trim();
+    if (trimmed) consume(trimmed);
+  });
+}
 
 export function startRpcServer(
   parameters: {
@@ -53,7 +61,7 @@ export function startRpcServer(
       } catch {}
     });
   const send = (message: object) =>
-    writeMessage({ stdin: child.stdin! }, { jsonrpc: "2.0", ...message });
+    child.stdin!.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n");
   const response = (id: number) =>
     messages.find(
       (message) => message.id === id && message.method === undefined,
@@ -87,8 +95,11 @@ export function startRpcServer(
     send({ id, method, params });
     return waitForResponse(id);
   };
+  const callTool = (id: number, params: Record<string, unknown>) =>
+    request(id, "tools/call", params);
   return {
     pid: child.pid,
+    exitCode: () => child.exitCode,
     notify: (method: string, params = {}) => send({ method, params }),
     sendRequest: (id: number, method: string, params = {}) =>
       send({ id, method, params }),
@@ -99,15 +110,21 @@ export function startRpcServer(
     waitForMessage,
     waitForResponse,
     response,
-    initialize(name: string, capabilities: Record<string, unknown> = {}) {
-      return request(1, "initialize", {
+    async initialize(name: string, capabilities: Record<string, unknown> = {}) {
+      const response = await request(1, "initialize", {
         protocolVersion: "2025-11-25",
         capabilities,
         clientInfo: { name, version: "0.1.0" },
       });
+      assertNoError(response);
+      return response;
     },
-    callTool: (id: number, params: Record<string, unknown>) =>
-      request(id, "tools/call", params),
+    callTool,
+    async callSuccessfulTool(id: number, params: Record<string, unknown>) {
+      const response = await callTool(id, params);
+      assertNoError(response);
+      return response.result;
+    },
     stderrEvents: () => [...stderrEvents],
     stderrText: () => stderrLines.join("\n"),
     async stop() {
@@ -118,8 +135,8 @@ export function startRpcServer(
       child.stdin!.end();
       if (options.terminateOnStop) child.kill();
       else {
-        await Promise.race([exited, delay(2_000)]);
-        child.kill("SIGKILL");
+        const timer = setTimeout(() => child.kill("SIGKILL"), 2_000);
+        child.once("exit", () => clearTimeout(timer));
       }
       await exited;
     },

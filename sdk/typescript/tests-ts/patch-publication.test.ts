@@ -1,0 +1,151 @@
+import { expect, mock, test } from "bun:test";
+import {
+  createGitLabPatchPublisher,
+  publishPatchReview,
+  resolvePatchReviewPublisher,
+} from "../src/patch-publication.js";
+
+const request = {
+  branch: "patch/example",
+  title: "Fix a synthetic issue",
+  body: "Verified with a synthetic regression test.",
+};
+
+test("recovers a closed GitLab merge request in the selected project after a lost create response", async () => {
+  const project = "https://forge.example.test/team/subgroup/project.git";
+  const url = "https://reviews.example.test/review/42";
+  const failure = new Error("Connection closed after creation");
+  const pushBranch = mock(async (_branch: string) => {});
+  let closedRequest = "";
+  const create = mock(async () => {
+    expect(pushBranch).toHaveBeenCalledWith(request.branch);
+    closedRequest = url;
+    throw failure;
+  });
+  const publisher = createGitLabPatchPublisher({
+    project,
+    run: async (command, args) => {
+      expect(command).toBe("glab");
+      expect(args[args.indexOf("--repo") + 1]).toBe(project);
+      expect(args[args.indexOf("--source-branch") + 1]).toBe(request.branch);
+      if (args[1] === "list") {
+        expect(args[args.indexOf("--output") + 1]).toBe("json");
+        return args.includes("--all") ? closedRequest : "";
+      }
+      expect(args.slice(0, 2)).toEqual(["mr", "create"]);
+      expect(args).toContain("--draft");
+      expect(args).toContain("--yes");
+      expect(args[args.indexOf("--head") + 1]).toBe(project);
+      expect(args[args.indexOf("--title") + 1]).toBe(request.title);
+      expect(args[args.indexOf("--description") + 1]).toContain(request.body);
+      return create();
+    },
+  });
+  const options = { ...request, publisher, pushBranch };
+  await expect(publishPatchReview(options)).rejects.toBe(failure);
+  expect(await publishPatchReview(options)).toBe(url);
+  expect(pushBranch).toHaveBeenCalledTimes(1);
+  expect(create).toHaveBeenCalledTimes(1);
+});
+
+test("stops before pushing or creating when lookup fails", async () => {
+  const failure = new Error("Service unavailable");
+  const pushBranch = mock(async () => {});
+  const createDraft = mock(async () => "");
+  const publisher = {
+    label: "Review",
+    findExisting: async () => {
+      throw failure;
+    },
+    createDraft,
+  };
+  await expect(
+    publishPatchReview({ ...request, publisher, pushBranch }),
+  ).rejects.toBe(failure);
+  expect(pushBranch).not.toHaveBeenCalled();
+  expect(createDraft).not.toHaveBeenCalled();
+});
+
+test.each([
+  [
+    "https://gitlab.com/group/project.git",
+    "https://gitlab.com/group/project.git",
+    {},
+  ],
+  [
+    "ssh://git@gitlab.com/group/project.git",
+    "ssh://git@gitlab.com/group/project.git",
+    {},
+  ],
+  [
+    "reviewer@gitlab.com:group/project.git",
+    "ssh://reviewer@gitlab.com/group/project.git",
+    {},
+  ],
+  [
+    "[2001:db8::1]:group/subgroup/project.git",
+    "ssh://[2001:db8::1]/group/subgroup/project.git",
+    { GL_HOST: "[2001:db8::1]" },
+  ],
+  [
+    "ssh://git@[2001:db8::1]:2222/group/project.git",
+    "ssh://git@[2001:db8::1]:2222/group/project.git",
+    { GITLAB_URI: "https://[2001:db8::1]" },
+  ],
+] as const)(
+  "routes GitLab remote %s without changing the review project",
+  async (origin, expectedProject, environment) => {
+    const calls: { executable: string; args: readonly string[] }[] = [];
+    const publisher = resolvePatchReviewPublisher(
+      origin,
+      environment,
+      async (executable, args) => {
+        calls.push({ executable, args });
+        return "";
+      },
+    );
+    await publisher.findExisting(request.branch);
+    await publisher.createDraft(request);
+    expect(calls.map(({ args }) => args.slice(0, 2))).toEqual([
+      ["mr", "list"],
+      ["mr", "create"],
+    ]);
+    for (const { executable, args } of calls) {
+      expect(executable).toBe("glab");
+      expect(args[args.indexOf("--repo") + 1]).toBe(expectedProject);
+    }
+    const create = calls[1]!.args;
+    expect(create[create.indexOf("--head") + 1]).toBe(expectedProject);
+  },
+);
+
+test.each([{}, { GITLAB_HOST: "other.example.test" }])(
+  "keeps native gh repository resolution for an unrecognized remote host with %j",
+  async (environment) => {
+    const url = "https://forge.example.test/team/project/pull/42";
+    const calls: Array<readonly string[]> = [];
+    const publisher = resolvePatchReviewPublisher(
+      "ssh://git@gitlab.example.test/team/project.git",
+      environment,
+      async (command, args) => {
+        expect(command).toBe("gh");
+        calls.push(args);
+        return args[1] === "create" ? url : "";
+      },
+    );
+    expect(
+      await publishPatchReview({
+        ...request,
+        publisher,
+        pushBranch: async () => {},
+      }),
+    ).toBe(url);
+    expect(calls.map((args) => args.slice(0, 2))).toEqual([
+      ["pr", "list"],
+      ["pr", "create"],
+    ]);
+    for (const args of calls) expect(args).not.toContain("--repo");
+    const create = calls[1]!;
+    expect(create[create.indexOf("--body") + 1]).toBe(request.body);
+  },
+);

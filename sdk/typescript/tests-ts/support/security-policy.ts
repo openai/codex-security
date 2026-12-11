@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp } from "node:fs/promises";
 import { join } from "node:path";
 import {
   inspectSecurityPolicySources,
@@ -10,11 +10,11 @@ import {
   type SecurityPolicyStage,
   type SecurityPolicyStageResult,
 } from "../../src/security-policy.js";
+import { git } from "../git-fixture.js";
+import { readJson } from "./json.js";
+import { writeSource } from "./shell.js";
 import { PLUGIN_ROOT } from "../plugin-root.js";
-import {
-  createTemporaryDirectories,
-  temporaryDirectory,
-} from "./temporary-directories.js";
+import { createTemporaryDirectories } from "./temporary-directories.js";
 
 export const POLICY =
   "# Security Policy\n\n## Security Invariants\n\nRequests must be authorized before reading another account's records.\n";
@@ -25,26 +25,26 @@ export const PYTHON = execFileSync(
   { encoding: "utf8" },
 ).trim();
 
-export function policyGit(repository: string, ...args: string[]): void {
-  execFileSync("git", [
-    "-C",
-    repository,
-    "-c",
-    "user.name=Synthetic Test",
-    "-c",
-    "user.email=test@example.invalid",
-    "-c",
-    "commit.gpgsign=false",
-    ...args,
-  ]);
+export function policyGit(repository: string, ...args: string[]) {
+  return git(repository, "-c", "commit.gpgsign=false", ...args);
+}
+export function policyGitDirectory(repository: string) {
+  return policyGit(repository, "rev-parse", "--absolute-git-dir");
 }
 
-export function policyGitDirectory(repository: string): string {
-  return execFileSync(
-    "git",
-    ["-C", repository, "rev-parse", "--absolute-git-dir"],
-    { encoding: "utf8" },
-  ).trim();
+export function policyCheckpoint(f: { outputDir: string }) {
+  return readJson<Record<string, unknown>>(
+    join(f.outputDir, "policy-draft.json"),
+  );
+}
+
+export function createPolicyWorktree(repository: string, root: string) {
+  policyGit(repository, "init", "--quiet");
+  policyGit(repository, "config", "--local", "core.autocrlf", "false");
+  policyGit(repository, "commit", "--allow-empty", "--quiet", "-m", "initial");
+  const linked = join(root, "linked");
+  policyGit(repository, "worktree", "add", "--quiet", "--detach", linked);
+  return linked;
 }
 
 export async function addPolicySubmodule(
@@ -86,15 +86,14 @@ export function stageResult(
 }
 
 export function createPolicyTestFixtures() {
-  const directories = createTemporaryDirectories();
+  const directories = createTemporaryDirectories(true);
   return {
     async fixture() {
-      const root = await temporaryDirectory("codex-security-policy-", true);
+      const root = await directories.create("codex-security-policy-");
       const repository = join(root, "repository");
       const outputDir = join(root, "policy");
       await mkdir(repository);
       await mkdir(outputDir, { mode: 0o700 });
-      directories.track(root);
       return {
         root,
         repository,
@@ -154,12 +153,14 @@ export async function policyPlugin(
   script: string,
 ): Promise<string> {
   const plugin = await mkdtemp(join(root, "custom-plugin-"));
-  await mkdir(join(plugin, ".codex-plugin"));
-  await mkdir(join(plugin, "mcp"));
-  await writeFile(
-    join(plugin, ".codex-plugin", "plugin.json"),
+  writeSource(
+    plugin,
+    ".codex-plugin/plugin.json",
     JSON.stringify({ name: "codex-security", version: "test-policy-plugin" }),
   );
-  await writeFile(join(plugin, "mcp", "helpers.mjs"), script);
+  writeSource(plugin, "mcp/helpers.mjs", script);
+  writeSource(plugin, "references/security-guidance.md", "guidance");
+  writeSource(plugin, "references/threat-model.md", "model");
+  writeSource(plugin, "skills/define-security-policy/SKILL.md", "policy");
   return plugin;
 }

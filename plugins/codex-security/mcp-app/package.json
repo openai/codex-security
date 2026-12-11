@@ -1,7 +1,10 @@
 {
   "name": "codex-security-mcp-app",
-  "version": "0.1.160",
+  "version": "0.1.161",
   "type": "module",
+  "imports": {
+    "#validation-runtime": "./src/standalone-validation.ts"
+  },
   "private": true,
   "scripts": {
     "build": "node scripts/generate-artifact-schemas.mjs && tsc --noEmit",
@@ -10,16 +13,18 @@
     "typecheck": "node scripts/generate-artifact-schemas.mjs --check && tsc --noEmit"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.32.1",
-    "@openai/codex-sdk": "0.162.1",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@openai/codex-sdk": "0.175.0",
     "ajv": "8.20.0",
-    "smol-toml": "1.9.0",
-    "zod": "^4.6.5"
+    "fzstd": "0.1.1",
+    "smol-toml": "1.9.1",
+    "zod": "^4.6.7",
+    "yaml": "2.9.1"
   },
   "devDependencies": {
-    "@types/node": "^26.6.4",
+    "@types/node": "^26.6.11",
     "esbuild": "^0.28.2",
-    "prettier": "3.9.9",
+    "prettier": "3.10.2",
     "typescript": "^7.0.2"
   }
 }

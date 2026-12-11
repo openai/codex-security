@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { zstdCompressSync } from "node:zlib";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, beforeAll, expect, test } from "bun:test";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 
 const { temporaryDirectory, cleanup } = createApiTestFixtures(
@@ -12,6 +12,17 @@ const { temporaryDirectory, cleanup } = createApiTestFixtures(
 );
 
 afterEach(cleanup);
+
+let moduleSource: string;
+beforeAll(async () => {
+  const source = new URL("../src/scan-logs.ts", import.meta.url);
+  const built = await Bun.build({
+    entrypoints: [fileURLToPath(source)],
+    target: "node",
+    define: { "import.meta.url": JSON.stringify(source.href) },
+  });
+  moduleSource = await built.outputs[0]!.text();
+});
 
 test.each(["native", "without zstd"])(
   "reads saved logs with Node's %s capabilities",
@@ -37,16 +48,8 @@ test.each(["native", "without zstd"])(
       zstdCompressSync(`${JSON.stringify(worker)}\n`),
     );
 
-    const built = await Bun.build({
-      entrypoints: [
-        fileURLToPath(new URL("../src/scan-logs.ts", import.meta.url)),
-      ],
-      target: "node",
-      format: "esm",
-    });
-    expect(built.success).toBe(true);
     const module = join(root, "scan-logs.mjs");
-    await writeFile(module, await built.outputs[0]!.text());
+    await writeFile(module, moduleSource);
     const { stdout } = await promisify(execFile)(
       "node",
       [
@@ -62,7 +65,6 @@ test.each(["native", "without zstd"])(
           const { findScanSession, readScanLogs } = await import(${JSON.stringify(pathToFileURL(module).href)});
           const home = ${JSON.stringify(home)};
           console.log(JSON.stringify({
-            compressed: typeof zlib.createZstdDecompress === "function",
             parent: await findScanSession(home, "parent"),
             worker: await findScanSession(home, "worker"),
             logs: await readScanLogs({ scanId: "scan-1", threadId: "parent", codexHome: home }),
@@ -72,24 +74,17 @@ test.each(["native", "without zstd"])(
       { encoding: "utf8" },
     );
     const result = JSON.parse(stdout);
-    if (capabilities === "without zstd") {
-      expect(result.compressed).toBe(false);
-    }
     expect(result.parent).toMatchObject({
       threadId: "parent",
       workingDirectory: root,
     });
-    expect(result.worker).toEqual(
-      result.compressed
-        ? expect.objectContaining({
-            threadId: "worker",
-            workingDirectory: root,
-          })
-        : null,
-    );
+    expect(result.worker).toMatchObject({
+      threadId: "worker",
+      workingDirectory: root,
+    });
     expect(result.logs.events).toEqual([
       { threadId: "parent", event: parent },
-      ...(result.compressed ? [{ threadId: "worker", event: worker }] : []),
+      { threadId: "worker", event: worker },
     ]);
   },
 );

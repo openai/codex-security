@@ -1,5 +1,5 @@
 import { workbenchArgs } from "./workbench-arguments.js";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import {
   lstat,
@@ -24,7 +24,12 @@ import {
   bindImportedFindings,
   parseImportedFindings,
 } from "./findings-import.js";
+import { pathAncestors } from "./targets.js";
 import { ScanResult } from "./result.js";
+import {
+  recoverScanRegistration,
+  type RegisteredScan,
+} from "./saved-scan-bootstrap.js";
 import {
   bundledPluginRoot,
   cleanupSdkDirectory,
@@ -43,6 +48,7 @@ import {
   type ProcessEnvironment,
   type WorkbenchCommandOptions,
 } from "./runtime.js";
+import { VERSION } from "./version.js";
 
 export interface ImportScanOptions {
   sourcePath: string;
@@ -66,6 +72,7 @@ export interface ImportScanDependencies {
   environment?: ProcessEnvironment;
   runWorkbench?: typeof runWorkbench;
   resolvePluginPython?: typeof resolvePluginPython;
+  onWarning?: (warning: string) => void;
 }
 
 const IMPORT_DESCRIPTION =
@@ -80,14 +87,13 @@ async function readImportSource(
   if (!selected.isFile()) {
     throw new CodexSecurityError("Import source must be a regular file.");
   }
-  for (let parent = dirname(inputPath); ; parent = dirname(parent)) {
+  for (const parent of pathAncestors(dirname(inputPath))) {
     signal?.throwIfAborted();
     if ((await lstat(parent)).isSymbolicLink()) {
       throw new CodexSecurityError(
         "Import source must not traverse directory links. Use the direct filesystem path.",
       );
     }
-    if (dirname(parent) === parent) break;
   }
   const path = join(await realpath(dirname(inputPath)), basename(inputPath));
   const file = await open(
@@ -130,7 +136,7 @@ export async function importScan(
     join(await realpath(tmpdir()), "codex-security-import-"),
   );
   const workbench = dependencies.runWorkbench ?? runWorkbench;
-  let activeScan: { id: string; options: WorkbenchCommandOptions } | undefined;
+  let activeScan: RegisteredScan | undefined;
   let scanDir = "";
   try {
     const pluginRoot = await resolvePluginPath(
@@ -227,6 +233,7 @@ export async function importScan(
       failureMessage: "Could not save the imported scan",
     };
     signal?.throwIfAborted();
+    const requestedScanId = randomUUID();
     const registration = await workbench(
       workbenchOptions,
       workbenchArgs("register-cli-scan", {
@@ -237,6 +244,9 @@ export async function importScan(
         parentScanId: options.parentScanId,
       }),
       JSON.stringify({
+        scanId: requestedScanId,
+        surface: "cli",
+        packageVersion: VERSION,
         recipe: {
           repository,
           target: { kind: "repository", paths: [] },
@@ -246,7 +256,10 @@ export async function importScan(
           import: { format: options.format, sourcePath },
         },
       }),
-    );
+    ).catch((error: unknown) => {
+      activeScan = recoverScanRegistration(workbenchOptions, requestedScanId);
+      throw error;
+    });
     const scanId = registration["scanId"];
     const targetId = registration["targetId"];
     if (
@@ -278,6 +291,22 @@ export async function importScan(
             runtimeStatus: "imported",
             limitations: [IMPORT_DESCRIPTION],
           },
+          mode: "repository",
+          reviewState: {
+            surfaces: findings.length
+              ? [
+                  {
+                    id: "import",
+                    label: basename(inputPath),
+                    disposition: "reported",
+                    receiptRefs: [sourceRef],
+                    notes: IMPORT_DESCRIPTION,
+                  },
+                ]
+              : [],
+            explicitExclusions: [],
+            deferred: [],
+          },
           extensions: {
             import: {
               format: options.format,
@@ -288,22 +317,6 @@ export async function importScan(
         },
       },
       "findings.json": { findings: bound },
-      "coverage.json": {
-        inventoryStrategy: "custom",
-        surfaces: findings.length
-          ? [
-              {
-                id: "import",
-                label: basename(inputPath),
-                disposition: "reported",
-                receiptRefs: [sourceRef],
-                notes: IMPORT_DESCRIPTION,
-              },
-            ]
-          : [],
-        explicitExclusions: [],
-        deferred: [],
-      },
     };
     for (const [name, document] of Object.entries(documents)) {
       await writeFile(
@@ -352,7 +365,7 @@ export async function importScan(
         "fail-scan",
         "--scan-id",
         activeScan.id,
-        `--message=${errorMessage(error).slice(0, 2400)}`,
+        `--message=${errorMessage(error)}`,
       ]).catch(() => undefined);
     }
     if (signal?.aborted) {
@@ -364,6 +377,14 @@ export async function importScan(
     }
     throw error;
   } finally {
-    await cleanupSdkDirectory(workspace);
+    await cleanupSdkDirectory(workspace).catch((error: unknown) => {
+      void Promise.resolve()
+        .then(() =>
+          dependencies.onWarning?.(
+            `Could not clean up after the Codex Security import: ${errorMessage(error)}`,
+          ),
+        )
+        .catch(() => {});
+    });
   }
 }

@@ -3,88 +3,69 @@ export type ComparisonFinding = { occurrenceId: string } & Record<
   unknown
 >;
 
-export interface CatalogueEntry {
-  card: ComparisonFinding;
-  occurrences: readonly ComparisonFinding[];
+export function findingIdentity(finding: ComparisonFinding) {
+  const id = finding["findingId"];
+  return typeof id === "string" && id.trim().length > 0 ? id : undefined;
 }
 
-export function groupFindings(
-  findings: readonly ComparisonFinding[],
-  knownFindingGroups: readonly (readonly string[])[] = [],
-  occurrenceGroups: readonly (readonly string[])[] = [],
-): ComparisonFinding[][] {
-  const { parents, root } = findingGroupRoots();
-  const link = (first: string, second: string): void => {
-    const previous = root(first);
-    const current = root(second);
-    if (previous !== current) parents.set(current, previous);
-  };
-  for (const [prefix, groups] of [
-    ["finding", knownFindingGroups],
-    ["occurrence", occurrenceGroups],
-  ] as const) {
-    for (const group of groups) {
-      const identities =
-        prefix === "finding"
-          ? group.filter((identity) => identity.trim().length > 0)
-          : group;
-      const first = identities[0];
-      if (first === undefined) continue;
-      for (const value of identities.slice(1)) {
-        link(`${prefix}:${first}`, `${prefix}:${value}`);
-      }
-    }
-  }
-  for (const finding of findings) {
-    const findingId = finding["findingId"];
-    if (typeof findingId === "string" && findingId.trim().length > 0) {
-      link(`finding:${findingId}`, `occurrence:${finding.occurrenceId}`);
-    }
-  }
-
-  return [
-    ...Map.groupBy(findings, (finding) =>
-      root(`occurrence:${finding.occurrenceId}`),
-    ).values(),
-  ];
-}
-
-export function findingCatalogue(
-  findings: readonly ComparisonFinding[],
-  knownFindingGroups: readonly (readonly string[])[] = [],
-): Map<string, CatalogueEntry> {
-  return new Map(
-    groupFindings(findings, knownFindingGroups).map((occurrences) => {
-      const latest = occurrences.at(-1)!;
-      const card = compactFinding(latest);
-      if (occurrences.length > 1) {
-        const current = compactFinding(latest);
-        const seen = new Set<string>();
-        const aliases = occurrences.slice(0, -1).flatMap((finding) => {
-          const value = Object.fromEntries(
-            Object.entries(compactFinding(finding)).filter(
-              ([field, value]) =>
-                field !== "occurrenceId" &&
-                field !== "findingId" &&
-                JSON.stringify(value) !== JSON.stringify(current[field]),
-            ),
-          );
-          if (Object.keys(value).length === 0) return [];
-          const key = JSON.stringify(value);
-          if (seen.has(key)) return [];
-          seen.add(key);
-          return [value];
-        });
-        card["occurrenceCount"] = occurrences.length;
-        if (aliases.length > 0) card["earlierDescriptions"] = aliases;
-      }
-      const findingId = occurrences[0]!["findingId"];
-      if (typeof findingId === "string" && findingId.trim().length > 0) {
-        card["issueId"] = findingId;
-      }
-      return [latest.occurrenceId, { card, occurrences }];
-    }),
+export function findingHistory(
+  before: readonly ComparisonFinding[],
+  after: readonly ComparisonFinding[] = [],
+  groups: readonly (readonly string[])[] = [],
+) {
+  const roots = findingGroupRoots(
+    groups.values().map((group) => group.filter((id) => id.trim().length > 0)),
   );
+  // Globally unique occurrence IDs let the first member identify each issue.
+  const firstByIssue = new Map<string, string>();
+  const aliases = new Map<string, string>();
+  for (const side of [before, after]) {
+    for (const finding of side) {
+      const id = findingIdentity(finding);
+      if (id === undefined) continue;
+      const issue = roots.get(id) ?? id;
+      const first = firstByIssue.get(issue);
+      if (first === undefined) firstByIssue.set(issue, finding.occurrenceId);
+      else aliases.set(finding.occurrenceId, first);
+    }
+  }
+  const issueKey = (id: string) => aliases.get(id) ?? id;
+  const history = Map.groupBy(before, ({ occurrenceId }) =>
+    issueKey(occurrenceId),
+  );
+  const catalogue = new Map<string, readonly ComparisonFinding[]>();
+  for (const occurrences of history.values()) {
+    catalogue.set(occurrences.at(-1)!.occurrenceId, occurrences);
+  }
+  return { issueKey, catalogue };
+}
+
+export function catalogueCard(occurrences: readonly ComparisonFinding[]) {
+  const latest = occurrences.at(-1)!;
+  const card = compactFinding(latest);
+  if (occurrences.length > 1) {
+    const seen = new Set<string>();
+    const aliases = occurrences.slice(0, -1).flatMap((finding) => {
+      const value = Object.fromEntries(
+        Object.entries(compactFinding(finding)).filter(
+          ([field, value]) =>
+            field !== "occurrenceId" &&
+            field !== "findingId" &&
+            JSON.stringify(value) !== JSON.stringify(card[field]),
+        ),
+      );
+      if (Object.keys(value).length === 0) return [];
+      const key = JSON.stringify(value);
+      if (seen.has(key)) return [];
+      seen.add(key);
+      return [value];
+    });
+    card["occurrenceCount"] = occurrences.length;
+    if (aliases.length > 0) card["earlierDescriptions"] = aliases;
+  }
+  const findingId = findingIdentity(occurrences[0]!);
+  if (findingId !== undefined) card["issueId"] = findingId;
+  return card;
 }
 
 export function compactFinding(finding: ComparisonFinding): ComparisonFinding {
@@ -171,7 +152,9 @@ function present(value: Record<string, unknown>): Record<string, unknown> {
 }
 
 /** @internal */
-export function findingGroupRoots() {
+export function findingGroupRoots(
+  groups: Iterable<readonly string[]>,
+): ReadonlyMap<string, string> {
   const parents = new Map<string, string>();
   const root = (identity: string): string => {
     if (!parents.has(identity)) parents.set(identity, identity);
@@ -184,5 +167,11 @@ export function findingGroupRoots() {
     for (const item of path) parents.set(item, current);
     return current;
   };
-  return { parents, root };
+  for (const group of groups) {
+    if (!group.length) continue;
+    const first = root(group[0]!);
+    for (let i = 1; i < group.length; i++) parents.set(root(group[i]!), first);
+  }
+  for (const id of parents.keys()) root(id);
+  return parents;
 }

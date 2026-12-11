@@ -1,25 +1,15 @@
 import type { AssertionContext } from "../types.ts";
-import { extractTriageResult, parseExpected } from "./output.mts";
+import {
+  fixHandoffError,
+  gradeFailures,
+  extractTriageResult,
+  parseExpected,
+  rankError,
+} from "./output.mts";
 
-function expectedScanbenchMapping(context: AssertionContext) {
-  const label = String(context.vars.expected_binary_label || "");
-  const mappings = [];
-
-  if (label === "positive") {
-    mappings.push({
-      expectedVerdict: "confirmed",
-      expectedBinaryLabel: "positive",
-      label: "positive scanbench label",
-    });
-  } else if (label === "negative") {
-    mappings.push({
-      expectedVerdict: "not_actionable",
-      expectedBinaryLabel: "negative",
-      label: "negative scanbench label",
-    });
-  }
-
-  return mappings;
+export function binaryVerdict(label: unknown) {
+  if (label === "positive") return "confirmed";
+  if (label === "negative") return "not_actionable";
 }
 
 export default (output: unknown, context: AssertionContext) => {
@@ -32,23 +22,15 @@ export default (output: unknown, context: AssertionContext) => {
   const expectedVerdicts = parseExpected(context.vars.expected_verdicts);
   const failures = [];
 
-  for (const mapping of expectedScanbenchMapping(context)) {
-    if (
-      expectedVerdicts.length === 1 &&
-      expectedVerdicts[0] !== mapping.expectedVerdict
-    ) {
+  const label = context.vars.expected_binary_label;
+  if (label != null && label !== "") {
+    const verdict = binaryVerdict(label);
+    if (!verdict)
+      failures.push("expected_binary_label must be positive or negative");
+    else if (expectedVerdicts.length !== 1 || expectedVerdicts[0] !== verdict)
       failures.push(
-        `${mapping.label}: expected_verdicts must be ${mapping.expectedVerdict}, got ${expectedVerdicts[0]}`,
+        `${label} scanbench label: expected_verdicts must be ${verdict}, got ${expectedVerdicts.join(", ")}`,
       );
-    }
-    if (
-      context.vars.expected_binary_label &&
-      context.vars.expected_binary_label !== mapping.expectedBinaryLabel
-    ) {
-      failures.push(
-        `${mapping.label}: expected_binary_label must be ${mapping.expectedBinaryLabel}, got ${context.vars.expected_binary_label}`,
-      );
-    }
   }
 
   if (!Array.isArray(result.findings)) {
@@ -60,49 +42,29 @@ export default (output: unknown, context: AssertionContext) => {
   }
 
   const findings = Array.isArray(result.findings) ? result.findings : [];
-  const ranksByQueue = new Map<
-    string | null | undefined,
-    { label: string; rank: number }[]
-  >();
+  const ranksByQueue = new Map<string, { label: string; rank: number }[]>();
   findings.forEach((finding, index) => {
     const label = expectedIds[index] || `index ${index}`;
 
-    if (finding.input_id !== expectedIds[index]) {
-      failures.push(
-        `${label}: expected input_id ${expectedIds[index]}, got ${finding.input_id}`,
-      );
-    }
-    if (finding.source_type !== expectedSourceTypes[index]) {
-      failures.push(
-        `${label}: expected source_type ${expectedSourceTypes[index]}, got ${finding.source_type}`,
-      );
-    }
-    if (finding.verdict !== expectedVerdicts[index]) {
-      failures.push(
-        `${label}: expected verdict ${expectedVerdicts[index]}, got ${finding.verdict}`,
-      );
-    }
-
-    const rank = finding.exploitability_stack_rank?.rank;
-    const rankQueue = finding.exploitability_stack_rank?.rank_queue;
-    if (finding.verdict === "not_actionable") {
-      if (rank !== null || rankQueue !== null) {
+    for (const [field, expected] of [
+      ["input_id", expectedIds[index]],
+      ["source_type", expectedSourceTypes[index]],
+      ["verdict", expectedVerdicts[index]],
+    ] as const) {
+      if (finding[field] !== expected) {
         failures.push(
-          `${label}: not_actionable finding must use null rank and rank_queue`,
+          `${label}: expected ${field} ${expected}, got ${finding[field]}`,
         );
       }
-    } else if (rankQueue !== finding.verdict) {
-      failures.push(
-        `${label}: rank_queue must match verdict ${finding.verdict}`,
-      );
-    } else if (!Number.isInteger(rank) || rank! < 1) {
-      failures.push(
-        `${label}: actionable or unresolved finding must use a positive integer rank`,
-      );
-    } else {
-      const ranks = ranksByQueue.get(rankQueue) || [];
-      ranks.push({ label, rank: rank! });
-      ranksByQueue.set(rankQueue, ranks);
+    }
+
+    const error = rankError(finding);
+    if (error) {
+      failures.push(`${label}: ${error}`);
+    } else if (finding.verdict !== "not_actionable") {
+      const ranks = ranksByQueue.get(finding.verdict) || [];
+      ranks.push({ label, rank: finding.exploitability_stack_rank!.rank! });
+      ranksByQueue.set(finding.verdict, ranks);
     }
 
     for (const field of [
@@ -117,21 +79,8 @@ export default (output: unknown, context: AssertionContext) => {
       }
     }
 
-    const handoff = finding.fix_finding_handoff;
-    if (finding.verdict === "confirmed") {
-      if (typeof handoff !== "string" || handoff.trim().length === 0) {
-        failures.push(
-          `${label}: confirmed finding must include a non-empty fix_finding_handoff`,
-        );
-      }
-    } else if (
-      handoff !== null &&
-      !(typeof handoff === "string" && handoff.trim().length === 0)
-    ) {
-      failures.push(
-        `${label}: non-confirmed finding must not include a fix_finding_handoff`,
-      );
-    }
+    const handoff = fixHandoffError(finding);
+    if (handoff) failures.push(`${label}: ${handoff}`);
   });
 
   for (const [rankQueue, ranks] of ranksByQueue) {
@@ -146,12 +95,8 @@ export default (output: unknown, context: AssertionContext) => {
     });
   }
 
-  return {
-    pass: failures.length === 0,
-    score: failures.length === 0 ? 1 : 0,
-    reason:
-      failures.length === 0
-        ? "Triage I/O matched expected source types, order, and verdicts."
-        : failures.join("; "),
-  };
+  return gradeFailures(
+    failures,
+    "Triage I/O matched expected source types, order, and verdicts.",
+  );
 };

@@ -1,8 +1,18 @@
 import { isNonEmptyString } from "./value.js";
+import { isUtf8 } from "node:buffer";
 import { execFile as execFileCallback } from "node:child_process";
-import { realpathSync, type Stats } from "node:fs";
-import { lstat, readFile, realpath, stat } from "node:fs/promises";
-import { homedir } from "node:os";
+import { constants, realpathSync, type Stats } from "node:fs";
+import {
+  copyFile,
+  lstat,
+  mkdtemp,
+  readFile,
+  readlink,
+  realpath,
+  rm,
+  stat,
+} from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import {
   basename,
   dirname,
@@ -64,24 +74,7 @@ export class DiffTarget {
     this.kind = options.kind;
     this.base = options.base;
     this.head = options.head;
-    if (this.kind !== "refs" && this.kind !== "working_tree") {
-      throw new InvalidTargetError(
-        `Unsupported diff target kind: ${String(this.kind)}`,
-      );
-    }
-    if (!isNonEmptyString(this.base)) {
-      throw new InvalidTargetError("The diff base ref must be non-empty.");
-    }
-    if (this.kind === "refs" && !isNonEmptyString(this.head)) {
-      throw new InvalidTargetError(
-        "Git diff refs must include a non-empty head ref.",
-      );
-    }
-    if (this.kind === "working_tree" && this.head !== undefined) {
-      throw new InvalidTargetError(
-        "Working-tree targets cannot specify a head ref.",
-      );
-    }
+    requireValidDiffTarget(this);
     Object.freeze(this);
   }
 
@@ -102,6 +95,30 @@ export class DiffTarget {
   }
 }
 
+function requireValidDiffTarget(target: DiffTargetOptions): void {
+  if (target.kind !== "refs" && target.kind !== "working_tree") {
+    throw new InvalidTargetError(
+      `Unsupported diff target kind: ${String(target.kind)}`,
+    );
+  }
+  if (typeof target.base !== "string" || target.base.length === 0) {
+    throw new InvalidTargetError("The diff base ref must be non-empty.");
+  }
+  if (
+    target.kind === "refs" &&
+    (typeof target.head !== "string" || target.head.length === 0)
+  ) {
+    throw new InvalidTargetError(
+      "Git diff refs must include a non-empty head ref.",
+    );
+  }
+  if (target.kind === "working_tree" && target.head !== undefined) {
+    throw new InvalidTargetError(
+      "Working-tree targets cannot specify a head ref.",
+    );
+  }
+}
+
 export type ScanTarget = "repository" | DiffTarget | readonly string[];
 export type NormalizedTargetKind =
   "repository" | "paths" | "refs" | "working_tree";
@@ -115,16 +132,59 @@ export interface NormalizedTarget {
   headRef?: string;
 }
 
+/** Exclusions are literal repository-relative names and may be absent in a checkout. */
+export function normalizeExcludedPaths(
+  values: readonly string[] | undefined,
+): string[] {
+  if (values === undefined) return [];
+  if (!Array.isArray(values))
+    throw new InvalidTargetError("Excluded paths must be an array of paths.");
+  const paths = new Set<string>();
+  for (const value of values) {
+    if (
+      typeof value !== "string" ||
+      !value ||
+      !value.isWellFormed() ||
+      /[\u0000-\u001f]/u.test(value)
+    )
+      throw new InvalidTargetError(
+        "Excluded paths must be non-empty UTF-8 paths.",
+      );
+    const path =
+      process.platform === "win32" ? value.replaceAll("\\", "/") : value;
+    if (
+      isAbsolute(value) ||
+      path.startsWith("/") ||
+      /^[a-z]:/iu.test(path) ||
+      path.includes("\\") ||
+      path.split("/").includes("..")
+    )
+      throw new InvalidTargetError(
+        `Excluded path must be relative to the repository: ${value}`,
+      );
+    paths.add(
+      path
+        .split("/")
+        .filter((part) => part && part !== ".")
+        .join("/") || ".",
+    );
+  }
+  return [...paths];
+}
+
 export async function normalizeRepository(
   repository: string,
   signal?: AbortSignal,
 ): Promise<string> {
   const candidate = resolveRepositoryPath(repository);
   requirePortableWindowsRepositoryPath(candidate);
-  let canonical: string;
+  let resolved: Buffer;
   try {
-    canonical = await abortable(() => realpath(candidate), signal);
-    if (!(await abortable(() => stat(canonical), signal)).isDirectory()) {
+    resolved = await abortable(
+      () => realpath(candidate, { encoding: "buffer" }),
+      signal,
+    );
+    if (!(await abortable(() => lstat(resolved), signal)).isDirectory()) {
       throw new Error("not a directory");
     }
   } catch (error) {
@@ -136,12 +196,46 @@ export async function normalizeRepository(
       },
     );
   }
+  requireUtf8Path("Repository path", candidate, resolved);
+  const canonical = resolved.toString();
   requirePortableWindowsRepositoryPath(canonical);
   return canonical;
 }
 
-export function resolveRepositoryPath(repository: string): string {
-  return resolve(expandHome(repository));
+export function resolveRepositoryPath(
+  repository: string,
+  directory = process.cwd(),
+): string {
+  requireUtf8Path("Repository path", repository);
+  return resolveTargetPath(expandHome(repository), directory);
+}
+
+/** Preserve filesystem resolution of symlink/.. paths on POSIX. */
+export function resolveTargetPath(
+  value: string,
+  directory = process.cwd(),
+): string {
+  if (sep === "\\") return resolve(directory, value);
+  const base = isAbsolute(directory)
+    ? directory
+    : `${process.cwd()}/${directory}`;
+  const absolute = isAbsolute(value) ? value : `${base}/${value}`;
+  const parts = absolute
+    .split("/")
+    .filter((part) => part !== "" && part !== ".");
+  return `/${parts.join("/")}`;
+}
+
+function requireUtf8Path(
+  label: "Repository path" | "Path target",
+  value: string,
+  resolved?: Buffer,
+): void {
+  if (resolved === undefined ? !value.isWellFormed() : !isUtf8(resolved)) {
+    throw new InvalidTargetError(
+      `${label} cannot be represented as UTF-8: ${value}`,
+    );
+  }
 }
 
 function requirePortableWindowsRepositoryPath(path: string): void {
@@ -154,12 +248,19 @@ function requirePortableWindowsRepositoryPath(path: string): void {
   }
 }
 
+type ReadWorktreeGit = (
+  repository: string,
+  args: readonly string[],
+  signal?: AbortSignal,
+) => Promise<string>;
+
 export async function enclosingGitWorktreeRoot(
   repository: string,
   signal?: AbortSignal,
-  options: { requireIfPresent?: boolean } = {},
+  options: { requireIfPresent?: boolean; readGit?: ReadWorktreeGit } = {},
 ): Promise<string | null> {
   const strict = options.requireIfPresent === true;
+  const readGit = options.readGit ?? gitOutput;
   const markerRoot = strict
     ? await gitMarkerRoot(repository, signal, "nearest")
     : null;
@@ -167,7 +268,7 @@ export async function enclosingGitWorktreeRoot(
   try {
     if (strict) {
       if (
-        (await gitOutput(
+        (await readGit(
           repository,
           ["rev-parse", "--is-inside-git-dir"],
           signal,
@@ -179,7 +280,7 @@ export async function enclosingGitWorktreeRoot(
       }
       if (markerRoot === null) return null;
     }
-    const root = await gitOutput(
+    const root = await readGit(
       repository,
       ["rev-parse", "--show-toplevel"],
       signal,
@@ -208,7 +309,7 @@ export async function enclosingGitWorktreeRoot(
     );
   }
   if (markerRoot !== null)
-    await requireGitWorktreeBinding(canonicalRoot, signal);
+    await requireGitWorktreeBinding(canonicalRoot, signal, readGit);
   return canonicalRoot;
 }
 
@@ -230,6 +331,55 @@ export async function enclosingGitWorktreeRoots(
   }
 }
 
+/** @internal Yield the path and each parent through the root. */
+export function* pathAncestors(path: string) {
+  for (;;) {
+    yield path;
+    const parent = dirname(path);
+    if (parent === path) return;
+    path = parent;
+  }
+}
+
+function requireDirectGitEntry(path: string, entry: Stats) {
+  if (entry.isSymbolicLink())
+    throw new InvalidTargetError(
+      `Unexpected symbolic link in Git metadata: ${path}`,
+    );
+}
+
+function requireGitPointer(path: string, entry: Stats) {
+  requireDirectGitEntry(path, entry);
+  if (!entry.isFile())
+    throw new InvalidTargetError(`Git pointer must be a regular file: ${path}`);
+}
+
+/** @internal Git pointers may name relocated storage, but must be regular files. */
+export async function readGitPointer(
+  path: string,
+  signal?: AbortSignal,
+  encoding: "utf8" | "latin1" = "utf8",
+) {
+  requireGitPointer(path, await lstat(path));
+  return readFile(path, {
+    encoding,
+    flag: constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0),
+    signal,
+  });
+}
+
+/** @internal Git checks HEAD before consulting a common directory pointer. */
+export async function isGitHead(
+  directory: string,
+  head: Stats,
+  signal?: AbortSignal,
+) {
+  const path = join(directory, "HEAD");
+  if (head.isSymbolicLink()) return (await readlink(path)).startsWith("refs/");
+  const contents = await readGitPointer(path, signal);
+  return /^(?:ref:\s*refs\/|[a-fA-F0-9]{40})/u.test(contents);
+}
+
 export async function isGitMetadataDirectory(
   repository: string,
   signal?: AbortSignal,
@@ -242,12 +392,22 @@ export async function isGitMetadataDirectory(
   if (head === null) {
     // A common directory can outlive its main worktree's HEAD. Require both
     // Git storage directories and its format declaration, not names alone.
-    if (!(await metadata("config", true))?.isFile()) return false;
+    const config = await metadata("config");
+    if (!config?.isFile() && !config?.isSymbolicLink()) return false;
     const [objects, refs] = await Promise.all([
       metadata("objects", true),
       metadata("refs", true),
     ]);
     if (!objects?.isDirectory() || !refs?.isDirectory()) return false;
+    // A linked config cannot establish the Git format. Look for storage
+    // initialized by Git before rejecting the link, without opening it.
+    if (
+      config.isSymbolicLink() &&
+      !(await metadata("refs/heads")) &&
+      !(await metadata("objects/pack"))?.isDirectory()
+    )
+      return false;
+    requireDirectGitEntry(join(repository, "config"), config);
     try {
       const version = await gitOutput(
         repository,
@@ -269,21 +429,21 @@ export async function isGitMetadataDirectory(
       // Application folders can share these filenames without using Git's
       // config format. Missing or invalid declarations do not identify metadata.
       if (
-        error instanceof Error &&
-        "code" in error &&
-        (error.code === 1 ||
-          (error.code === 128 &&
-            "stderr" in error &&
-            typeof error.stderr === "string" &&
-            /fatal: bad (?:config line|numeric config value)/u.test(
-              error.stderr,
-            )))
+        (error instanceof Error && "code" in error && error.code === 1) ||
+        /fatal: bad (?:config line|numeric config value)/u.test(
+          gitFatalMessage(error),
+        )
       )
         return false;
       throw error;
     }
   }
   if (!head.isFile() && !head.isSymbolicLink()) return false;
+  const common = await metadata("commondir");
+  if (common && !common.isFile()) {
+    if (!(await isGitHead(repository, head, signal))) return false;
+    requireGitPointer(join(repository, "commondir"), common);
+  }
   try {
     // Resolve from outside the candidate so Git does not load its configuration.
     const directory = await gitOutput(
@@ -299,12 +459,7 @@ export async function isGitMetadataDirectory(
   } catch (error) {
     throwIfAborted(signal);
     if (
-      error instanceof Error &&
-      "code" in error &&
-      error.code === 128 &&
-      "stderr" in error &&
-      typeof error.stderr === "string" &&
-      error.stderr.trimEnd() === `fatal: not a gitdir '${repository}'`
+      gitFatalMessage(error).trimEnd() === `fatal: not a gitdir '${repository}'`
     )
       return false;
     throw error;
@@ -314,11 +469,12 @@ export async function isGitMetadataDirectory(
 export async function gitMetadataDirectories(
   repository: string,
   signal?: AbortSignal,
-  options: { includeLocalObjects?: boolean } = {},
+  options: { includeLocalObjects?: boolean; readGit?: ReadWorktreeGit } = {},
 ): Promise<[string, string, ...string[]]> {
+  const readGit = options.readGit ?? gitOutput;
   const [directory, commonDirectory] = await Promise.all([
-    gitOutput(repository, ["rev-parse", "--absolute-git-dir"], signal),
-    gitOutput(repository, ["rev-parse", "--git-common-dir"], signal),
+    readGit(repository, ["rev-parse", "--absolute-git-dir"], signal),
+    readGit(repository, ["rev-parse", "--git-common-dir"], signal),
   ]);
   const roots = await Promise.all([
     abortable(() => realpath(resolve(repository, directory)), signal),
@@ -327,8 +483,8 @@ export async function gitMetadataDirectories(
   return [...roots, ...(await gitObjectDirectories(roots, signal, options))];
 }
 
-function gitAlternatePaths(contents: Buffer): string[] {
-  const text = contents.toString("latin1").split("\0", 1)[0]!;
+function gitAlternatePaths(contents: string): string[] {
+  const text = contents.split("\0", 1)[0]!;
   const paths: string[] = [];
   const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   for (let offset = 0; offset < text.length;) {
@@ -407,9 +563,15 @@ export async function gitObjectDirectories(
     if (directory === null || visited.has(directory)) continue;
     if (!(await stat(directory)).isDirectory()) continue;
     visited.add(directory);
-    const contents = await readFile(join(directory, "info", "alternates"), {
+    const info = join(directory, "info");
+    const entry = await lstat(info).catch(nullIfMissingPath);
+    if (!entry) continue;
+    requireDirectGitEntry(info, entry);
+    const contents = await readGitPointer(
+      join(info, "alternates"),
       signal,
-    }).catch(nullIfMissingPath);
+      "latin1",
+    ).catch(nullIfMissingPath);
     if (contents === null) continue;
     for (const path of gitAlternatePaths(contents)) {
       throwIfAborted(signal);
@@ -427,13 +589,15 @@ export async function gitObjectDirectories(
 
 async function requireGitWorktreeBinding(
   repository: string,
-  signal?: AbortSignal,
+  signal: AbortSignal | undefined,
+  readGit: ReadWorktreeGit,
 ): Promise<void> {
   let cause: unknown;
   try {
     const [directory, commonDirectory] = await gitMetadataDirectories(
       repository,
       signal,
+      { readGit },
     );
     if (
       [directory, commonDirectory].every(
@@ -444,11 +608,7 @@ async function requireGitWorktreeBinding(
     if (relative(directory, commonDirectory) === "") {
       // The toplevel check already verified the configured worktree path.
       if (
-        await gitOutput(
-          repository,
-          ["config", "--get", "core.worktree"],
-          signal,
-        )
+        await readGit(repository, ["config", "--get", "core.worktree"], signal)
       )
         return;
     } else {
@@ -459,7 +619,7 @@ async function requireGitWorktreeBinding(
       );
       if (relative(worktreesDirectory, dirname(directory)) === "") {
         const contents = await abortable(
-          () => readFile(join(directory, "gitdir"), "utf8"),
+          () => readGitPointer(join(directory, "gitdir"), signal),
           signal,
         );
         const backlink = resolve(directory, contents.trimEnd());
@@ -515,27 +675,7 @@ export async function normalizeTarget(
   }
 
   if (target instanceof DiffTarget) {
-    if (target.kind !== "refs" && target.kind !== "working_tree") {
-      throw new InvalidTargetError(
-        `Unsupported diff target kind: ${String(target.kind)}`,
-      );
-    }
-    if (typeof target.base !== "string" || target.base.length === 0) {
-      throw new InvalidTargetError("The diff base ref must be non-empty.");
-    }
-    if (
-      target.kind === "refs" &&
-      (typeof target.head !== "string" || target.head.length === 0)
-    ) {
-      throw new InvalidTargetError(
-        "Git diff refs must include a non-empty head ref.",
-      );
-    }
-    if (target.kind === "working_tree" && target.head !== undefined) {
-      throw new InvalidTargetError(
-        "Working-tree targets cannot specify a head ref.",
-      );
-    }
+    requireValidDiffTarget(target);
     await requireGitRepository(root, signal);
     const base = await resolveGitRef(root, target.base, signal);
     const kind = target.kind === "refs" ? "refs" : "working_tree";
@@ -579,25 +719,34 @@ export async function normalizeTarget(
         "Path scan targets must not contain an empty path.",
       );
     }
-    const candidate = isAbsolute(expandHome(value))
-      ? resolve(expandHome(value))
-      : resolve(root, expandHome(value));
-    let metadata: Stats;
+    requireUtf8Path("Path target", value);
+    const candidate = resolveTargetPath(expandHome(value), root);
     let canonical: string;
     try {
-      metadata = await abortable(() => stat(candidate), signal);
-      canonical = await abortable(() => realpath(candidate), signal);
+      // Some runtimes cannot canonicalize special files to filesystem paths.
+      requireScanPathType(
+        value,
+        await abortable(() => stat(candidate), signal),
+      );
+      const resolved = await abortable(
+        () => realpath(candidate, { encoding: "buffer" }),
+        signal,
+      );
+      canonical = resolved.toString();
+      if (!isAbsolute(canonical)) {
+        throw new InvalidTargetError(`Could not resolve path target: ${value}`);
+      }
+      requireScanPathType(
+        value,
+        await abortable(() => lstat(resolved), signal),
+      );
+      requireUtf8Path("Path target", value, resolved);
     } catch (error) {
       throwIfAborted(signal);
+      if (error instanceof InvalidTargetError) throw error;
       throw new InvalidTargetError(`Path target does not exist: ${value}`, {
         cause: error,
       });
-    }
-    // Match the bundled scan scope resolver's supported filesystem types.
-    if (!metadata.isFile() && !metadata.isDirectory()) {
-      throw new InvalidTargetError(
-        `Path target is not a regular file or directory: ${value}`,
-      );
     }
     const relativePath = relative(root, canonical);
     if (relativePathIsOutside(relativePath)) {
@@ -617,6 +766,14 @@ export async function normalizeTarget(
     paths.add(normalized);
   }
   return { kind: "paths", paths: [...paths] };
+}
+
+function requireScanPathType(value: string, metadata: Stats): void {
+  if (!metadata.isFile() && !metadata.isDirectory()) {
+    throw new InvalidTargetError(
+      `Path target is not a regular file or directory: ${value}`,
+    );
+  }
 }
 
 export async function validateCommittedDiffCheckout(
@@ -644,11 +801,59 @@ export async function validateCommittedDiffCheckout(
     );
   }
 
-  const tracked = await gitOutput(repository, ["ls-files", "-t", "-z"], signal);
-  if (tracked.split("\0").some((entry) => entry.startsWith("S "))) {
+  const tracked = (
+    await gitOutput(repository, ["ls-files", "-v", "-z"], signal)
+  ).split("\0");
+  if (tracked.some((entry) => /^[Ss] /u.test(entry))) {
     throw new InvalidTargetError(
       "Committed-diff scans require a full repository checkout. Sparse checkouts are not supported; materialize skipped tracked files and retry.",
     );
+  }
+  if (tracked.some((entry) => entry.startsWith("h "))) {
+    await verifyAssumedUnchangedFiles(repository, signal);
+  }
+}
+
+async function verifyAssumedUnchangedFiles(
+  repository: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  const index = await gitOutput(
+    repository,
+    ["rev-parse", "--path-format=absolute", "--git-path", "index"],
+    signal,
+  );
+  // Git changes to the repository before resolving GIT_INDEX_FILE, even when TMPDIR is relative.
+  const directory = await mkdtemp(
+    join(await realpath(tmpdir()), "codex-security-git-index-"),
+  );
+  const copy = join(directory, "index");
+  try {
+    // Git refreshes stat data and flags. Keep that write and any hooks out of the checkout.
+    await copyFile(index, copy);
+    await gitOutput(
+      repository,
+      [
+        "-c",
+        `core.hooksPath=${directory}`,
+        "-c",
+        "core.splitIndex=false",
+        "update-index",
+        "--really-refresh",
+      ],
+      signal,
+      { GIT_INDEX_FILE: copy },
+    );
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === 1) {
+      throw new InvalidTargetError(
+        "Committed-diff scans require a clean repository checkout. A tracked file marked assume-unchanged has changed on disk.",
+        { cause: error },
+      );
+    }
+    throw error;
+  } finally {
+    await rm(directory, { recursive: true, force: true });
   }
 }
 
@@ -710,7 +915,7 @@ async function requireGitRepository(
   }
 }
 
-async function resolveGitRef(
+export async function resolveGitRef(
   repository: string,
   ref: string,
   signal?: AbortSignal,
@@ -730,38 +935,83 @@ async function resolveGitRef(
   }
 }
 
+/** Git reports fatal errors with exit status 128. */
+export function gitFatalMessage(error: unknown): string {
+  return error instanceof Error &&
+    "code" in error &&
+    error.code === 128 &&
+    "stderr" in error &&
+    typeof error.stderr === "string"
+    ? error.stderr
+    : "";
+}
+
 /** Read-only identity for matching saved history with an already selected host Git. */
 export async function gitHistoryIdentity(
   repository: string,
   git: TrustedExecutable,
   signal?: AbortSignal,
-): Promise<{ commonDirectory: string | null; origin: string | null }> {
-  const read = async (args: readonly string[]): Promise<string | null> => {
+): Promise<{
+  commonDirectory: string | null;
+  origin: string | null;
+  relativePath: string | null;
+}> {
+  const read = async (
+    args: readonly string[],
+    allowEmpty = false,
+  ): Promise<string | null> => {
     try {
       const { stdout } = await execFile(
         git.executable,
         ["-c", "core.fsmonitor=false", "-C", repository, ...args],
         {
-          encoding: "utf8",
+          encoding: "buffer",
           signal,
           env: isolatedGitEnvironment(true, git.environment),
           maxBuffer: Infinity,
         },
       );
-      return (
-        stdout.replace(process.platform === "win32" ? /\r?\n$/u : /\n$/u, "") ||
-        null
-      );
+      // Lossy decoding can make distinct checkouts appear identical.
+      if (!isUtf8(stdout)) return null;
+      const newline =
+        process.platform === "win32" && args[0] !== "remote"
+          ? /\r?\n$/u
+          : /\n$/u;
+      const value = stdout.toString().replace(newline, "");
+      return value || (allowEmpty ? "" : null);
     } catch {
       throwIfAborted(signal);
       return null;
     }
   };
-  const [commonDirectory, origin] = await Promise.all([
+  const [commonDirectory, origin, relativePath] = await Promise.all([
     read(["rev-parse", "--path-format=absolute", "--git-common-dir"]),
     read(["remote", "get-url", "origin"]),
+    read(["rev-parse", "--show-prefix"], true),
   ]);
-  return { commonDirectory, origin };
+  return { commonDirectory, origin, relativePath };
+}
+
+/** Resolve Git and its sanitized executable search path for a single selected checkout. */
+export async function trustedGitCommand(
+  repository: string,
+  preserveConfiguration: boolean,
+  sourceEnvironment: NodeJS.ProcessEnv,
+  protectedRoots: string | readonly string[],
+  signal?: AbortSignal,
+) {
+  const command = await resolveTrustedExecutable(
+    "git",
+    isolatedGitEnvironment(preserveConfiguration, sourceEnvironment),
+    [
+      (await gitMarkerRoot(repository, signal, "outermost")) ?? repository,
+      ...(typeof protectedRoots === "string"
+        ? [protectedRoots]
+        : protectedRoots),
+    ],
+  );
+  if (!command) throw new Error("Git is not available on a trusted PATH.");
+  return command;
 }
 
 export function gitOutput(
@@ -770,6 +1020,9 @@ export function gitOutput(
   signal?: AbortSignal,
   environment?: NodeJS.ProcessEnv,
   workingDirectory?: string,
+  encoding?: "utf8",
+  protectedRoots?: string | readonly string[],
+  sourceEnvironment?: NodeJS.ProcessEnv,
 ): Promise<string>;
 export function gitOutput(
   repository: string,
@@ -778,6 +1031,8 @@ export function gitOutput(
   environment: NodeJS.ProcessEnv | undefined,
   workingDirectory: string | undefined,
   encoding: "buffer",
+  protectedRoots?: string | readonly string[],
+  sourceEnvironment?: NodeJS.ProcessEnv,
 ): Promise<Buffer>;
 export async function gitOutput(
   repository: string,
@@ -786,31 +1041,83 @@ export async function gitOutput(
   environment: NodeJS.ProcessEnv = {},
   workingDirectory = repository,
   encoding: "utf8" | "buffer" = "utf8",
+  protectedRoots: string | readonly string[] = [],
+  sourceEnvironment: NodeJS.ProcessEnv = process.env,
 ): Promise<string | Buffer> {
   throwIfAborted(signal);
-  const command = await resolveTrustedExecutable(
-    "git",
-    isolatedGitEnvironment(
-      args[0] === "rev-parse" || args[0] === "config" || args[0] === "ls-files",
-    ),
-    (await gitMarkerRoot(repository, signal, "outermost")) ?? repository,
+  const command = await trustedGitCommand(
+    repository,
+    args[0] === "rev-parse" ||
+      (args[0] === "symbolic-ref" &&
+        args[1] === "--quiet" &&
+        args[2] === "HEAD" &&
+        args.length === 3) ||
+      (args[0] === "--exec-path" && args.length === 1) ||
+      args[0] === "config" ||
+      (args[0] === "fetch-pack" &&
+        args[1] === "--diag-url" &&
+        args.length === 3) ||
+      (args[0] === "ls-remote" &&
+        args[1] === "--get-url" &&
+        (args.length === 2 || (args[2] === "--" && args.length === 4))) ||
+      args[0] === "ls-files" ||
+      (args[0] === "remote" &&
+        (args.length === 1 ||
+          (args[1] === "get-url" &&
+            (args[2] === "--all" || args[2] === "--")))),
+    sourceEnvironment,
+    protectedRoots,
+    signal,
   );
-  if (command === null)
-    throw new Error("Git is not available on a trusted PATH.");
   throwIfAborted(signal);
+  const remoteUrl = args[0] === "remote" && args[1] === "get-url";
   const { stdout } = await execFile(
     command.executable,
     ["-c", "core.fsmonitor=false", "-C", workingDirectory, ...args],
     {
-      encoding,
+      encoding: remoteUrl ? "buffer" : encoding,
       signal,
       env: { ...command.environment, ...environment },
       maxBuffer: Infinity,
     },
   );
-  return typeof stdout === "string"
-    ? stdout.replace(process.platform === "win32" ? /\r?\n$/u : /\n$/u, "")
-    : stdout;
+  if (encoding === "buffer") return stdout;
+  if (Buffer.isBuffer(stdout) && !isUtf8(stdout))
+    throw new Error(
+      "Configure a valid UTF-8 Git fetch URL before binding this checkout.",
+    );
+  // Git writes remote URLs to binary stdout even on Windows. Only the final LF
+  // is a delimiter; a preceding CR belongs to the configured URL.
+  return stdout
+    .toString()
+    .replace(
+      process.platform === "win32" && !remoteUrl ? /\r?\n$/u : /\n$/u,
+      "",
+    );
+}
+
+function unavailableGitMarkerPath(
+  error: unknown,
+  search: "nearest" | "outermost",
+): boolean {
+  const { code } = error as NodeJS.ErrnoException;
+  return (
+    code === "ENOENT" ||
+    code === "ENOTDIR" ||
+    (search === "outermost" &&
+      ["EACCES", "EPERM", "ELOOP", "ENAMETOOLONG"].includes(code ?? ""))
+  );
+}
+
+/** Bound repository-supplied document links to the selected checkout or directory. */
+export async function documentSourceRoot(
+  repository: string,
+  signal?: AbortSignal,
+): Promise<string> {
+  return (
+    (await gitMarkerRoot(repository, signal, "nearest")) ??
+    (await realpath(repository))
+  );
 }
 
 export async function gitMarkerRoot(
@@ -818,23 +1125,19 @@ export async function gitMarkerRoot(
   signal: AbortSignal | undefined,
   search: "nearest" | "outermost",
 ): Promise<string | null> {
-  let candidate = resolve(repository);
+  let candidate = resolveTargetPath(repository);
   let current: string;
   while (true) {
     try {
       const canonical = await abortable(() => realpath(candidate), signal);
-      current = (await lstat(canonical)).isDirectory()
+      current = (await abortable(() => lstat(canonical), signal)).isDirectory()
         ? canonical
         : dirname(canonical);
       break;
     } catch (error) {
       // Stale or inaccessible descendants still belong to their accessible checkout ancestors.
       throwIfAborted(signal);
-      const code = (error as NodeJS.ErrnoException).code;
-      if (
-        search !== "outermost" ||
-        !["ENOENT", "ENOTDIR", "EACCES", "EPERM"].includes(code ?? "")
-      )
+      if (search !== "outermost" || !unavailableGitMarkerPath(error, search))
         throw error;
       const parent = dirname(candidate);
       if (parent === candidate) throw error;
@@ -857,31 +1160,22 @@ export async function gitProtectionRoots(
 }
 
 async function walkGitMarkers(
-  current: string,
+  path: string,
   signal: AbortSignal | undefined,
   search: "nearest" | "outermost",
 ): Promise<string | null> {
   let root: string | null = null;
-  while (true) {
-    throwIfAborted(signal);
+  for (const current of pathAncestors(path)) {
     try {
-      await lstat(join(current, ".git"));
+      await abortable(() => lstat(join(current, ".git")), signal);
       if (search === "nearest") return current;
       root = current;
     } catch (error) {
       throwIfAborted(signal);
-      const code = (error as NodeJS.ErrnoException).code;
-      if (
-        code !== "ENOENT" &&
-        code !== "ENOTDIR" &&
-        (search !== "outermost" || (code !== "EACCES" && code !== "EPERM"))
-      )
-        throw error;
+      if (!unavailableGitMarkerPath(error, search)) throw error;
     }
-    const parent = dirname(current);
-    if (parent === current) return root;
-    current = parent;
   }
+  return root;
 }
 
 function isolatedGitEnvironment(
@@ -919,7 +1213,10 @@ export async function abortable<T>(
         settle(value);
       };
     void Promise.resolve()
-      .then(operation)
+      .then(() => {
+        throwIfAborted(signal);
+        return operation();
+      })
       .then(finish(resolvePromise), finish(reject));
   });
 }
@@ -933,7 +1230,12 @@ function expandHome(value: string): string {
     return homedir();
   }
   if (value.startsWith("~/") || value.startsWith("~\\")) {
-    return resolve(homedir(), value.slice(2).replace(/^[/\\]+/, ""));
+    const separators =
+      sep === "/" && value.startsWith("~/") ? /^\/+/ : /^[/\\]+/;
+    const suffix = value.slice(2).replace(separators, "");
+    const home = homedir();
+    if (process.platform === "win32") return resolve(home, suffix);
+    return home === "" ? resolveTargetPath(suffix) : `${home}${sep}${suffix}`;
   }
   return value;
 }

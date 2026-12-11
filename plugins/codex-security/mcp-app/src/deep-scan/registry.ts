@@ -16,6 +16,7 @@ export {
 export class DeepScanCoordinatorRegistry {
   private readonly coordinators = new Map<string, DeepScanCoordinator>();
   private readonly observers = new Set<DeepScanCoordinator>();
+  private closed = false;
 
   get(scanId: string): DeepScanCoordinator | undefined {
     return this.coordinators.get(scanId);
@@ -24,6 +25,7 @@ export class DeepScanCoordinatorRegistry {
   start(options: CoordinatorOptions): DeepScanCoordinator {
     const existing = this.coordinators.get(options.run.scanId);
     if (existing) return existing;
+    if (this.closed) throw new Error("Deep Scan coordinator host has closed.");
     let coordinator!: DeepScanCoordinator;
     coordinator = new DeepScanCoordinator({
       ...options,
@@ -50,6 +52,7 @@ export class DeepScanCoordinatorRegistry {
       }
     };
     void coordinator.settled().then(removeCoordinator, removeCoordinator);
+    options.onStart?.(coordinator);
     coordinator.start();
     return coordinator;
   }
@@ -71,6 +74,7 @@ export class DeepScanCoordinatorRegistry {
   }
 
   shutdown(reason: string): void {
+    this.closed = true;
     for (const coordinator of this.coordinators.values())
       coordinator.cancel(reason);
     for (const coordinator of this.observers) coordinator.cancel(reason);
@@ -190,11 +194,9 @@ export class DeepScanRemoteCoordinator {
   }
 }
 
-export async function startOrJoinDeepScanCoordinator(input: {
-  run: DeepScanRunState;
-  registry: Pick<DeepScanCoordinatorRegistry, "get" | "start">;
-  options: Omit<CoordinatorOptions, "run" | "observeReplacement">;
-}): Promise<{
+export async function startOrJoinDeepScanCoordinator(
+  input: ConstructorParameters<typeof DeepScanRemoteCoordinator>[0],
+): Promise<{
   coordinator: DeepScanCoordinator | DeepScanRemoteCoordinator;
   joined: boolean;
 }> {
@@ -221,6 +223,8 @@ export async function startOrJoinDeepScanCoordinator(input: {
       joined: true,
     };
   }
+  // A waiter that later takes over an expired lease did not initiate the scan.
+  input.options.executor.watchParentTurn?.(threadId);
   return {
     coordinator: input.registry.start({ ...input.options, run: claim.run }),
     joined: false,

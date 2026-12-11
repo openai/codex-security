@@ -10,6 +10,8 @@ import { isMain } from "./is-main.mjs";
 export const packagePath = "sdk/typescript/package.json";
 export const actionPackagePath = "github-action/package.json";
 export const actionLockPath = "github-action/package-lock.json";
+export const citationPath = "CITATION.cff";
+export const exampleWorkflowPath = "examples/github-actions/codex-security.yml";
 export const notesPath = ".github/release-notes.md";
 export const statePath = ".github/release-pr-state.json";
 const packagePaths = [packagePath, actionPackagePath, actionLockPath];
@@ -17,6 +19,10 @@ const templatePath = ".github/PULL_REQUEST_TEMPLATE.md";
 const sectionIds = ["highlights", "upgrades"];
 const releaseBranchPrefix = "release/next-";
 const conventionalTitle = /^([a-z][a-z0-9-]*)(?:\(([^)]*)\))?(!)?: (.+)$/u;
+const citationVersionPattern =
+  /^(version:[ \t]+)(["']?)[0-9]+\.[0-9]+\.[0-9]+\2(?=[ \t]*(?:#[^\r\n]*)?\r?$)/gmu;
+const exampleVersionPattern =
+  /^([ \t]*CODEX_SECURITY_VERSION:[ \t]*)(["']?)[0-9]+\.[0-9]+\.[0-9]+\2(?=[ \t]*(?:#[^\r\n]*)?\r?$)/gmu;
 
 function isReleaseTitle(title) {
   const [, type, scope] = conventionalTitle.exec(title) ?? [];
@@ -75,13 +81,21 @@ function visibleChanges(changes) {
 
 export function generateNoteSections(changes) {
   const visible = visibleChanges(changes);
+  const highlights = visible.filter((change) => !change.breaking);
   const breaking = visible.filter((change) => change.breaking);
   return {
     highlights: [
       "## Highlights",
       "",
-      visible.length > 0
-        ? visible.map(changeLine).join("\n")
+      highlights.length > 0
+        ? [
+            "<details>",
+            "<summary>Changes to review for highlights</summary>",
+            "",
+            ...highlights.map(changeLine),
+            "",
+            "</details>",
+          ].join("\n")
         : "No release highlights have been drafted yet.",
     ].join("\n"),
     upgrades: [
@@ -89,7 +103,7 @@ export function generateNoteSections(changes) {
       "",
       breaking.length > 0
         ? [
-            "Review migration steps for these breaking changes:",
+            "<!-- Replace each candidate with the affected users and the action they need to take. -->",
             "",
             ...breaking.map(changeLine),
           ].join("\n")
@@ -185,6 +199,16 @@ function updateActionLockVersion(lockText, version) {
   return `${JSON.stringify(lock, null, 2)}\n`;
 }
 
+function updateYamlVersion(text, version, pattern, field) {
+  if ([...text.matchAll(pattern)].length !== 1) {
+    throw new Error(`Unable to update only the ${field} version.`);
+  }
+  return text.replace(
+    pattern,
+    (_match, prefix, quote) => `${prefix}${quote}${version}${quote}`,
+  );
+}
+
 function packageWithoutVersion(text, path) {
   if (text === null) return null;
   const metadata = JSON.parse(text);
@@ -232,6 +256,22 @@ export function createReleasePlan(history, previous = null) {
       version,
     );
   }
+  if (history.exampleWorkflowText != null) {
+    files[exampleWorkflowPath] = updateYamlVersion(
+      history.exampleWorkflowText,
+      version,
+      exampleVersionPattern,
+      "GitHub Actions example CLI",
+    );
+  }
+  if (history.citationText != null) {
+    files[citationPath] = updateYamlVersion(
+      history.citationText,
+      version,
+      citationVersionPattern,
+      "citation",
+    );
+  }
   return {
     baseVersion,
     baseCommit,
@@ -246,9 +286,12 @@ export function createReleasePlan(history, previous = null) {
   };
 }
 
-export function createGitRepository(directory) {
-  const git = (...args) =>
-    gitText(args, { cwd: directory, stdio: ["pipe", "pipe", "pipe"] });
+export function createGitRepository(directory, env = process.env) {
+  const git = (...args) => {
+    // A release log includes the combined bodies of every commit in its window.
+    const maxBuffer = args[0] === "log" ? Infinity : undefined;
+    return gitText(args, { cwd: directory, env, stdio: "pipe", maxBuffer });
+  };
   return {
     git,
     ensureCommit(sha) {
@@ -265,7 +308,7 @@ export function createGitRepository(directory) {
   };
 }
 
-export async function readReleaseHistory(repo, mainSha, github) {
+export function readVersionHistory(repo, mainSha) {
   repo.ensureCommit(mainSha);
   const packageText = repo.readFile(mainSha, packagePath);
   const baseVersion = releaseVersion(JSON.parse(packageText));
@@ -279,18 +322,49 @@ export async function readReleaseHistory(repo, mainSha, github) {
     baseCommit = sha;
   }
 
-  const commits = repo
-    .git("rev-list", "--first-parent", "--reverse", `${baseCommit}..${mainSha}`)
-    .trim()
-    .split("\n")
-    .filter(Boolean);
+  return { baseVersion, baseCommit, packageText };
+}
+
+async function recentMergedPulls(github, commits) {
+  const found = new Map();
+  if (commits.size < 2 || !github.pages) return found;
+  const path =
+    "pulls?state=closed&base=main&sort=updated&direction=desc&per_page=100";
+  for await (const pulls of github.pages(path)) {
+    const previousCount = found.size;
+    for (const pull of pulls) {
+      const sha = pull.merge_commit_sha;
+      if (pull.merged_at && commits.has(sha))
+        found.set(sha, found.has(sha) ? null : pull);
+    }
+    if (found.size === previousCount || commits.size - found.size < 2) break;
+  }
+  return found;
+}
+
+export async function readReleaseHistory(repo, mainSha, github) {
+  const { baseVersion, baseCommit, packageText } = readVersionHistory(
+    repo,
+    mainSha,
+  );
+  // NUL delimits both fields and records, keeping multiline commit bodies intact.
+  const format = ["--no-show-signature", "-z", "--format=%H%x00%B"];
+  const range = `${baseCommit}..${mainSha}`;
+  const fields = repo
+    .git("log", "--first-parent", "--reverse", ...format, range)
+    .split("\0");
+  const commits = new Map();
+  for (let i = 0; i + 1 < fields.length; i += 2)
+    commits.set(fields[i], fields[i + 1]);
   const changes = new Map();
-  for (const sha of commits) {
-    const body = repo.git("show", "-s", "--format=%B", sha);
-    const pulls = await github.list(`commits/${sha}/pulls?per_page=100`);
-    const pull = pulls.find(
-      (candidate) => candidate.merged_at && candidate.base.ref === "main",
-    );
+  const recent = await recentMergedPulls(github, commits);
+  for (const [sha, body] of commits) {
+    // Resolve ambiguous merges, earlier commits in a rebase, and direct pushes individually.
+    const pull =
+      recent.get(sha) ??
+      (await github.list(`commits/${sha}/pulls?per_page=100`)).find(
+        (candidate) => candidate.merged_at && candidate.base.ref === "main",
+      );
     const change = {
       sha,
       number: pull?.number ?? null,
@@ -316,6 +390,8 @@ export async function readReleaseHistory(repo, mainSha, github) {
     packageText,
     actionPackageText: repo.readFile(mainSha, actionPackagePath),
     actionLockText: repo.readFile(mainSha, actionLockPath),
+    citationText: repo.readFile(mainSha, citationPath),
+    exampleWorkflowText: repo.readFile(mainSha, exampleWorkflowPath),
     changes: [...changes.values()],
   };
 }
@@ -329,7 +405,14 @@ function readReleaseBranch(repo, mainSha, headSha) {
     .filter(Boolean);
   if (
     paths.some(
-      (path) => ![...packagePaths, notesPath, statePath].includes(path),
+      (path) =>
+        ![
+          ...packagePaths,
+          citationPath,
+          exampleWorkflowPath,
+          notesPath,
+          statePath,
+        ].includes(path),
     )
   ) {
     return {
@@ -353,6 +436,22 @@ function readReleaseBranch(repo, mainSha, headSha) {
       };
     }
   }
+  for (const [path, pattern, edited] of [
+    [
+      exampleWorkflowPath,
+      exampleVersionPattern,
+      "GitHub Actions example edits beyond its CLI version",
+    ],
+    [citationPath, citationVersionPattern, "citation edits beyond its version"],
+  ]) {
+    const original = repo.readFile(mergeBase, path)?.replace(pattern, "$1$2$2");
+    const branch = repo.readFile(headSha, path)?.replace(pattern, "$1$2$2");
+    if (original !== branch) {
+      return {
+        holdReason: `The release branch has ${edited}. Preserve them before running the updater.`,
+      };
+    }
+  }
   const state = JSON.parse(repo.readFile(headSha, statePath));
   if (!state?.sections) {
     throw new Error(
@@ -368,7 +467,7 @@ function initialPullBody(template) {
     Changes:
       "Update the package version and draft release notes. The version header and PR title are maintained by automation. Edit the marked note sections in `.github/release-notes.md`; edited or deleted sections become human-owned. New suggestions appear in subsequent bot comments. The PR description is never regenerated.",
     Testing:
-      "The updater does not run package tests. Check required CI and Codex review on the current head before merging. Request a final Codex review if the last review targets an older head. Record any additional checks here.",
+      "The updater does not run package tests. Before merging, verify required CI in the **Checks** tab and Codex review on the current commit. Request a final review if Codex last reviewed an older commit. Post later manual test results in a PR comment or review with the tested commit SHA. Editing the description to update status can trigger CI.",
     "Risk and rollout":
       "Merging this PR starts the existing CI and protected release process. Review migration details and complete the public disclosure review before merging.",
   };
@@ -413,18 +512,26 @@ async function branchHead(github, branch) {
   }
 }
 
-function pullHoldReason(pull, branch) {
+const closedPullReason =
+  "The release PR was closed or retargeted during the update. Review it before continuing.";
+const pendingHeadReason =
+  "GitHub has not exposed the updated PR head yet. Rerun the updater before final review.";
+const changedHeadReason =
+  "The release head changed. Rerun before final review.";
+
+function pullHoldReason(pull, branch, repository) {
   if (
     pull?.state !== "open" ||
     pull.head.ref !== branch ||
+    pull.head.repo?.full_name?.toLowerCase() !== repository.toLowerCase() ||
     pull.base.ref !== "main"
   ) {
-    return "The release PR was closed or retargeted during the update. Review it before continuing.";
+    return closedPullReason;
   }
   return null;
 }
 
-function releaseHoldReason(openPulls, pullNumber, branch, repository) {
+function conflictingReleaseReason(openPulls, pullNumber, branch, repository) {
   const retargeted = openPulls.find(
     (candidate) =>
       candidate.head.ref === branch &&
@@ -441,10 +548,112 @@ function releaseHoldReason(openPulls, pullNumber, branch, repository) {
   );
   if (other)
     return `Another release PR is open: #${other.number}. It has not been changed.`;
+  return null;
+}
+
+function releaseHoldReason(openPulls, pullNumber, branch, repository) {
+  const conflict = conflictingReleaseReason(
+    openPulls,
+    pullNumber,
+    branch,
+    repository,
+  );
+  if (conflict) return conflict;
   const current = openPulls.find(
     (candidate) => candidate.number === pullNumber,
   );
-  return pullNumber === undefined ? null : pullHoldReason(current, branch);
+  return pullNumber === undefined
+    ? null
+    : pullHoldReason(current, branch, repository);
+}
+
+function nextCursor({ hasNextPage, endCursor }) {
+  if (!hasNextPage) return null;
+  if (!endCursor)
+    throw new Error("GitHub did not return the next page cursor.");
+  return endCursor;
+}
+
+// Only wait for a commit this run actually replaced. Read the PR, refs,
+// competing proposals and review markers together on the final page.
+async function reviewComments(github, plan, current, head, previous, wait) {
+  const { number } = current;
+  if (current.head.sha === head)
+    return {
+      comments: await github.list(`issues/${number}/comments?per_page=100`),
+    };
+  if (!previous) return { reason: pendingHeadReason };
+  const held = (reason) => ({ action: "held", reason });
+  const foreign = (sha) => sha !== head && sha !== previous;
+  if (foreign(current.head.sha)) return held(changedHeadReason);
+  for (const ms of [0, 1000, 2000, 4000]) {
+    if (ms) await wait(ms);
+    const comments = [];
+    let after = null;
+    let openAfter = null;
+    for (;;) {
+      const page = await github.releaseReviewPage(
+        number,
+        plan.branch,
+        after,
+        openAfter,
+      );
+      const pr = page?.pullRequest;
+      if (
+        pr?.state !== "OPEN" ||
+        pr.baseRefName !== "main" ||
+        pr.headRefName !== plan.branch ||
+        pr.headRepository?.nameWithOwner.toLowerCase() !==
+          github.repository.toLowerCase()
+      )
+        return held(closedPullReason);
+      if (page.main?.target?.oid !== plan.mainSha)
+        return held(
+          "main advanced after the release branch was updated. Let the next updater run, or rerun it manually before final review.",
+        );
+      if (page.branch?.target?.oid !== head || foreign(pr.headRefOid))
+        return held(changedHeadReason);
+      const open = page.open.nodes.map((p) => ({
+        number: p.number,
+        title: p.title,
+        head: {
+          ref: p.headRefName,
+          sha: p.headRefOid,
+          repo: { full_name: p.headRepository?.nameWithOwner },
+        },
+        base: { ref: p.baseRefName },
+      }));
+      const hold = conflictingReleaseReason(
+        open,
+        number,
+        plan.branch,
+        github.repository,
+      );
+      if (hold) return held(hold);
+      if (open.some((p) => p.number === number && foreign(p.head.sha)))
+        return held(changedHeadReason);
+      if (pr.headRefOid === previous) break;
+      const nextComments = nextCursor(pr.comments.pageInfo);
+      const nextOpen = nextCursor(page.open.pageInfo);
+      // Keep reading each connection's last page until both are complete.
+      // Newly opened or updated PRs are at the end of the open connection.
+      if (!nextComments && !nextOpen) {
+        comments.push(...pr.comments.nodes);
+        // Match the REST issue-comment order used for proposal marker selection.
+        return {
+          comments: comments.sort((a, b) =>
+            Number(BigInt(a.id) - BigInt(b.id)),
+          ),
+        };
+      }
+      if (nextComments) {
+        comments.push(...pr.comments.nodes);
+        after = nextComments;
+      }
+      if (nextOpen) openAfter = nextOpen;
+    }
+  }
+  return { reason: pendingHeadReason };
 }
 
 async function ensurePullRequest(
@@ -454,6 +663,8 @@ async function ensurePullRequest(
   template,
   headSha,
   currentPulls,
+  previousSha,
+  waitForHead,
 ) {
   const holdReason = releaseHoldReason(
     currentPulls ?? (await github.list("pulls?state=open&per_page=100")),
@@ -465,7 +676,7 @@ async function ensurePullRequest(
     return { action: "held", reason: holdReason, reviewRequested: false };
   if (pull) {
     pull = await github.request("GET", `pulls/${pull.number}`);
-    const reason = pullHoldReason(pull, plan.branch);
+    const reason = pullHoldReason(pull, plan.branch, github.repository);
     if (reason)
       return {
         action: "held",
@@ -488,7 +699,7 @@ async function ensurePullRequest(
     });
   }
   const current = await github.request("GET", `pulls/${pull.number}`);
-  const reason = pullHoldReason(current, plan.branch);
+  const reason = pullHoldReason(current, plan.branch, github.repository);
   if (reason)
     return {
       action: "held",
@@ -496,20 +707,19 @@ async function ensurePullRequest(
       pull: current.number,
       reviewRequested: false,
     };
-  if (current.head.sha !== headSha) {
-    return {
-      pull: current.number,
-      reviewRequested: false,
-      reason:
-        "GitHub has not exposed the updated PR head yet. Rerun the updater before final review.",
-    };
-  }
+  const { comments, ...stopped } = await reviewComments(
+    github,
+    plan,
+    current,
+    headSha,
+    previousSha,
+    waitForHead,
+  );
+  if (!comments)
+    return { pull: current.number, reviewRequested: false, ...stopped };
   const marker = `<!-- release-pr-head: ${headSha} -->`;
   const proposalMarker = `<!-- release-pr-proposal: ${hash("sha256", JSON.stringify(plan.files))} -->`;
   const suggestionsMarker = `<!-- release-pr-suggestions: ${hash("sha256", JSON.stringify(plan.generated))} -->`;
-  const comments = await github.list(
-    `issues/${current.number}/comments?per_page=100`,
-  );
   const previous = comments.findLast((comment) =>
     comment.body?.startsWith("<!-- release-pr-head: "),
   );
@@ -540,6 +750,7 @@ export async function reconcileReleasePullRequest({
   repo,
   github,
   dryRun = true,
+  waitForHead = delay,
 }) {
   // Rebuild the plan only when main or the proposal actually moves.
   for (;;) {
@@ -653,6 +864,8 @@ export async function reconcileReleasePullRequest({
       repo.readFile(mainSha, templatePath),
       commitSha,
       pull ? currentPulls : undefined,
+      pull && branchChanged ? headSha : null,
+      waitForHead,
     );
     return {
       action: !pull ? "created" : changed ? "updated" : "unchanged",
@@ -664,13 +877,43 @@ export async function reconcileReleasePullRequest({
   }
 }
 
-export function createGitHubClient(repository, token, fetcher = fetch) {
+const releaseReviewQuery = `query ReleaseReviewPage($owner: String!, $name: String!, $number: Int!, $ref: String!, $after: String, $openAfter: String) {
+  repository(owner: $owner, name: $name) {
+    branch: ref(qualifiedName: $ref) { target { oid } }
+    main: ref(qualifiedName: "refs/heads/main") { target { oid } }
+    open: pullRequests(states: OPEN, first: 100, after: $openAfter, orderBy: { field: UPDATED_AT, direction: ASC }) {
+      nodes { number title baseRefName headRefName headRefOid headRepository { nameWithOwner } }
+      pageInfo { hasNextPage endCursor }
+    }
+    pullRequest(number: $number) {
+      state baseRefName headRefName headRefOid headRepository { nameWithOwner }
+      comments(first: 100, after: $after) {
+        nodes { body id: fullDatabaseId }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+  }
+}`;
+
+export function createGitHubClient(
+  repository,
+  token,
+  fetcher = fetch,
+  sleep = delay,
+) {
   const apiRoot = `https://api.github.com/repos/${repository}/`;
-  async function responseFor(method, path, body) {
+  const [owner, name] = repository.split("/");
+  async function responseFor(method, path, body, reviewQuery = false) {
+    const read = method === "GET" || reviewQuery;
+    const url = reviewQuery
+      ? "https://api.github.com/graphql"
+      : `${apiRoot}${path}`;
     for (let retry = 0; ; retry += 1) {
+      const canRetry = read && retry < 2;
+      const retryDelay = 1000 * 2 ** retry;
       let response;
       try {
-        response = await fetcher(`${apiRoot}${path}`, {
+        response = await fetcher(url, {
           method,
           headers: {
             Accept: "application/vnd.github+json",
@@ -684,44 +927,74 @@ export function createGitHubClient(repository, token, fetcher = fetch) {
           return { data: await response.json(), headers: response.headers };
         }
       } catch (error) {
-        if (method !== "GET" || retry >= 2 || error instanceof SyntaxError)
-          throw error;
-        await delay(1000 * 2 ** retry);
+        if (!canRetry || error instanceof SyntaxError) throw error;
+        await sleep(retryDelay);
         continue;
       }
+      const retryAfter = response.headers.get("retry-after");
+      const minimumDelay = /^\d+$/u.test(retryAfter ?? "")
+        ? Number(retryAfter) * 1000
+        : Date.parse(retryAfter ?? "") - Date.now() || 0;
       if (
-        method === "GET" &&
-        retry < 2 &&
-        [500, 502, 503, 504].includes(response.status)
+        canRetry &&
+        [500, 502, 503, 504].includes(response.status) &&
+        minimumDelay <= retryDelay
       ) {
         await response.body?.cancel().catch(() => undefined);
-        await delay(1000 * 2 ** retry);
+        await sleep(retryDelay);
         continue;
       }
       const error = new Error(
-        `GitHub ${method} ${path} failed with HTTP ${response.status}.`,
+        `GitHub ${method} ${path} failed with HTTP ${response.status}.` +
+          (retryAfter ? ` Retry-After: ${retryAfter}.` : ""),
       );
       error.status = response.status;
       throw error;
     }
   }
+  async function* pages(path) {
+    const prefix = `${path}${path.includes("?") ? "&" : "?"}page=`;
+    for (let page = 1; ; page++) {
+      const { data, headers } = await responseFor("GET", prefix + page);
+      yield data;
+      if (!headers.get("link")?.includes('rel="next"')) return;
+    }
+  }
   return {
     repository,
-    owner: repository.split("/")[0],
+    owner,
     repositoryUrl: `https://github.com/${repository}`,
     async request(method, path, body) {
       return (await responseFor(method, path, body)).data;
     },
+    async releaseReviewPage(number, branch, after, openAfter) {
+      const { data: result } = await responseFor(
+        "POST",
+        "graphql",
+        {
+          query: releaseReviewQuery,
+          variables: {
+            owner,
+            name,
+            number,
+            ref: `refs/heads/${branch}`,
+            after,
+            openAfter,
+          },
+        },
+        true,
+      );
+      if (result.errors?.length)
+        throw new Error(
+          `GitHub release review query failed: ${result.errors.map((e) => e.message).join("; ")}`,
+        );
+      return result.data.repository;
+    },
+    pages,
     async list(path) {
       const items = [];
-      for (let page = 1; ; page += 1) {
-        const response = await responseFor(
-          "GET",
-          `${path}${path.includes("?") ? "&" : "?"}page=${page}`,
-        );
-        items.push(...response.data);
-        if (!response.headers.get("link")?.includes('rel="next"')) return items;
-      }
+      for await (const page of pages(path)) items.push(...page);
+      return items;
     },
   };
 }

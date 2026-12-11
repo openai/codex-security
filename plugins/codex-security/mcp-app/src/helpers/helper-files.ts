@@ -6,11 +6,13 @@ import {
   readSync,
   writeFileSync,
 } from "node:fs";
-import { windowsBinding } from "../native";
-import { widePath, windowsFileSystem } from "../../../native/windows-files.mjs";
-import { encodePosixPath } from "./posix-path";
+import { decodePosixBytes, encodePosixPath } from "./posix-path";
 import { escapeControls } from "./json";
-import { parsedPath } from "./resolve-security-md";
+import {
+  parsedPath,
+  resolvedPath,
+  windowsPathForFs,
+} from "./resolve-security-md";
 import { decodeUtf8 } from "./utf8";
 
 export function filesystemErrorMessage(error: unknown): string {
@@ -39,17 +41,67 @@ export function normalizePath(path: string): string {
   );
 }
 
-function readError(error: unknown, path: string, label?: string): never {
-  const { code, winerror } = error as NodeJS.ErrnoException & {
-    winerror?: number;
+export const fsPath = (path: string) =>
+  process.platform === "win32" ? windowsPathForFs(path) : encodePosixPath(path);
+
+export function resolvedPathText(path: string, strict = true): string {
+  if (process.platform === "win32")
+    return resolvedPath(Buffer.from(path), strict).toString();
+  return decodePosixBytes(resolvedPath(encodePosixPath(path), strict));
+}
+
+// child_process.spawnSync serializes process.env through UTF-8, which loses
+// undecodable bytes before a child can read them. Omitting envPairs from
+// Node's built-in spawn request lets the child inherit the OS environment.
+function inheritedMacValue(name: string): Buffer | undefined {
+  const node = process as NodeJS.Process & {
+    binding(name: "spawn_sync"): {
+      spawn(options: object): { status: number | null; output?: Buffer[] };
+    };
   };
+  const result = node.binding("spawn_sync").spawn({
+    file: "/usr/bin/printenv",
+    args: ["printenv", name],
+    cwd: "/",
+    stdio: [
+      { type: "ignore" },
+      { type: "pipe", readable: false, writable: true },
+      { type: "ignore" },
+    ],
+  });
+  if (result.status === 0) return result.output?.[1]?.subarray(0, -1);
+}
+
+function inheritedLinuxValue(name: string): Buffer | undefined {
+  // Latin-1 maps each byte to one character while we split the entries.
+  const prefix = Buffer.from(name + "=").toString("latin1");
+  const entry = readFileSync("/proc/self/environ", "latin1")
+    .split("\0")
+    .find((entry) => entry.startsWith(prefix));
+  if (entry !== undefined)
+    return Buffer.from(entry.slice(prefix.length), "latin1");
+}
+
+export function environmentValue(name: string): string | undefined {
+  const value = process.env[name];
+  if (!value?.includes("\ufffd")) return value;
+  // A replacement character can also be literal. Only recover bytes
+  // that decode to the value observed by this caller.
+  let original: Buffer | undefined;
+  if (process.platform === "linux") original = inheritedLinuxValue(name);
+  if (process.platform === "darwin") original = inheritedMacValue(name);
+  return original?.toString() === value ? decodePosixBytes(original) : value;
+}
+
+export function isMissingPathError(error: unknown): boolean {
+  return ["ENOENT", "ENOTDIR", "ELOOP"].includes(
+    (error as NodeJS.ErrnoException).code ?? "",
+  );
+}
+
+function readError(error: unknown, path: string, label?: string): never {
   // Preserve pathlib.exists() diagnostics only for callers with missing-file labels.
-  if (
-    label !== undefined &&
-    (["ENOENT", "ENOTDIR", "ELOOP"].includes(code ?? "") ||
-      winerror === 21 ||
-      winerror === 123)
-  )
+  if (label !== undefined && isMissingPathError(error))
     throw new Error(`${label} missing: ${path}`);
   throw error;
 }
@@ -57,24 +109,22 @@ function readError(error: unknown, path: string, label?: string): never {
 export function readFile(path: string | number, label?: string): Buffer {
   if (typeof path === "number") return readFileSync(path);
   try {
-    return process.platform === "win32"
-      ? windowsFileSystem(windowsBinding()).readFile(widePath(path))
-      : readFileSync(encodePosixPath(path));
+    return readFileSync(fsPath(path));
   } catch (error) {
     return readError(error, path, label);
   }
 }
 
-function* readChunks(path: string, label?: string): Iterable<Buffer> {
-  if (process.platform === "win32") {
-    yield readFile(path, label);
-    return;
-  }
+export function* readChunks(
+  path: string,
+  label?: string,
+  size = 64 * 1024,
+): Iterable<Buffer> {
   let descriptor: number | undefined;
   try {
-    descriptor = openSync(encodePosixPath(path), "r");
+    descriptor = openSync(fsPath(path), "r");
     while (true) {
-      const chunk = Buffer.allocUnsafe(64 * 1024);
+      const chunk = Buffer.allocUnsafe(size);
       const length = readSync(descriptor, chunk, 0, chunk.length, null);
       if (length === 0) return;
       yield chunk.subarray(0, length);
@@ -111,17 +161,19 @@ export function* readUtf8Lines(path: string, label?: string): Iterable<string> {
 }
 
 export function mkdir(path: string): void {
-  if (process.platform === "win32")
-    windowsFileSystem(windowsBinding()).mkdir(widePath(path));
-  else mkdirSync(encodePosixPath(path), { recursive: true });
+  mkdirSync(fsPath(path), { recursive: true });
 }
 
-export function writeFile(path: string, chunks: Iterable<Buffer>): void {
-  if (process.platform === "win32") {
-    windowsFileSystem(windowsBinding()).writeFile(widePath(path), chunks);
-    return;
-  }
-  const descriptor = openSync(encodePosixPath(path), "w");
+export function writeFile(
+  path: string,
+  chunks: Iterable<Buffer>,
+  exclusive = false,
+): void {
+  const descriptor = openSync(
+    fsPath(path),
+    exclusive ? "wx" : "w",
+    exclusive ? 0o600 : undefined,
+  );
   try {
     for (const chunk of chunks) writeFileSync(descriptor, chunk);
   } finally {

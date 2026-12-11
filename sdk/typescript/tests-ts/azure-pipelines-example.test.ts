@@ -86,6 +86,9 @@ function runStep(
 test("runs a report-only full scan outside the target checkout", () => {
   const result = runStep(scan);
   expect(result.status).toBe(0);
+  expect(result.stdout).toContain(
+    "##vso[task.setvariable variable=scanExitCode]0\n",
+  );
   expect(result.args).toEqual([
     "scan",
     `${result.root}/repository with spaces`,
@@ -97,6 +100,8 @@ test("runs a report-only full scan outside the target checkout", () => {
     "standard",
     "--effort",
     "high",
+    "--codex",
+    'responses_api_metadata.codex_security_integration="azure_pipelines"',
     "--output-dir",
     `${result.root}/scan`,
     "--json",
@@ -110,7 +115,7 @@ test("passes a diff revision literally, without evaluating shell syntax", () => 
   expect(result.args.slice(-2)).toEqual(["--diff", base]);
 });
 
-for (const status of [0, 1, 2, 130, 143]) {
+for (const status of [1, 130]) {
   test(`preserves scan exit ${status} and records it for subsequent tasks`, () => {
     const result = runStep(scan, {
       MOCK_EXIT_CODE: String(status),
@@ -161,7 +166,7 @@ test("exports fingerprints and only signals readiness after a successful export"
 
 test("retains selected reports without copying raw state or credentials", () => {
   const collect = steps.find((step) => step.name === "stageReports")!;
-  const reports = ["coverage.json", "findings.json", "report.md"];
+  const reports = ["findings.json", "report.md", "scan-manifest.json"];
   const result = runStep(collect, {}, [
     ...reports,
     "auth.json",

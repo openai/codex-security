@@ -1,282 +1,151 @@
 #!/usr/bin/env node
-import assert from "assert";
-import fs from "node:fs";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import path from "node:path";
+import test from "node:test";
 import vm from "node:vm";
+import { parse } from "yaml";
 import triageIo from "../assertions/triage-io.mts";
-import type { TriageFinding } from "../types.ts";
+import type { AssertionContext, PromptfooTest } from "../types.ts";
 
-function outputFor({
-  inputId,
-  verdict,
-  sourceType = "cve",
-}: {
-  inputId: string;
-  verdict: string;
-  sourceType?: string;
-}) {
-  const stackRank = {
-    rank_queue: verdict === "not_actionable" ? null : verdict,
-    rank: verdict === "not_actionable" ? null : 1,
-    rationale:
-      verdict === "not_actionable" ? "not actionable" : "Example ranking",
-    drivers: [],
+function finding(input_id: string, verdict: string, rank: number | null) {
+  return {
+    input_id,
+    source_type: "scanner_ticket",
+    verdict,
+    exploitability_stack_rank: {
+      rank,
+      rank_queue: rank === null ? null : verdict,
+      drivers: [],
+    },
+    affected_locations: [],
+    reachable_path: [],
+    evidence: [],
+    counterevidence: [],
+    proof_gaps: [],
+    fix_finding_handoff: verdict === "confirmed" ? "Fix the redirect" : null,
   };
-  return `\`\`\`json
-{
-  "schema_version": "triage-finding/v0",
-  "repository": {
-    "path": "/tmp/repo",
-    "revision": "abc123"
-  },
-  "findings": [
+}
+const result = (...findings: unknown[]) => ({
+  schema_version: "triage-finding/v0",
+  findings,
+});
+
+function rejects(grade: ReturnType<typeof triageIo>, reason: RegExp) {
+  assert.equal(grade.pass, false);
+  assert.match(grade.reason, reason);
+}
+
+test("the benchmark label constrains the configured verdict even when the answer agrees with it", () => {
+  const confirmed = finding("input", "confirmed", 1);
+  const output =
+    "```json\n" +
+    JSON.stringify(result({ ...confirmed, evidence: ["Inline ``` fence"] })) +
+    "\n```";
+  const vars = {
+    expected_ids: "input",
+    expected_source_types: "scanner_ticket",
+  };
+  const grade = (
+    expected_binary_label: string,
+    expected_verdicts = "confirmed",
+    answer: unknown = output,
+  ) =>
+    triageIo(answer, {
+      vars: { ...vars, expected_binary_label, expected_verdicts },
+    });
+  assert.equal(grade("positive").pass, true);
+  rejects(grade("negative"), /must be not_actionable/);
+  rejects(grade("positve"), /expected_binary_label/);
+  rejects(
+    grade("negative", "confirmed, not_actionable"),
+    /must be not_actionable/,
+  );
+  rejects(
+    grade("positive", "confirmed", result({ input_id: "input" })),
+    /expected verdict confirmed/,
+  );
+  const fixed = finding("input", "not_actionable", null);
+  assert.equal(grade("negative", "not_actionable", result(fixed)).pass, true);
+  for (const drivers of [null, undefined, "", 42, {}, ["priority"]]) {
+    const rank = { ...fixed.exploitability_stack_rank, drivers };
+    const answer = result({ ...fixed, exploitability_stack_rank: rank });
+    rejects(grade("negative", "not_actionable", answer), /drivers/);
+  }
+  assert.throws(
+    () => triageIo("no json", { vars }),
+    /parseable triage-finding/,
+  );
+});
+
+test("rank order is independent of input order and contiguous within each verdict queue", () => {
+  const vars = {
+    expected_ids: "slower, review, faster, closed",
+    expected_source_types: Array(4).fill("scanner_ticket"),
+    expected_verdicts: "confirmed, needs_review, confirmed, not_actionable",
+  };
+  const review = finding("review", "needs_review", 1);
+  const first = finding("faster", "confirmed", 1);
+  const closed = finding("closed", "not_actionable", null);
+  const grade = (rank: number) =>
+    triageIo(
+      result(finding("slower", "confirmed", rank), review, first, closed),
+      { vars },
+    );
+  assert.equal(grade(2).pass, true);
+  for (const rank of [1, 3]) rejects(grade(rank), /ranks must be contiguous/);
+  review.exploitability_stack_rank.rank_queue = "confirmed";
+  rejects(grade(2), /rank_queue must match verdict/);
+  review.exploitability_stack_rank.rank_queue = "needs_review";
+  first.exploitability_stack_rank.rank_queue = null;
+  rejects(grade(2), /rank_queue must match verdict/);
+});
+
+test("the scanner-query fixture returns SQL-shaped user input as response data", () => {
+  type Handler = (
+    req: { query: { q: string } },
+    res: { json: (x: { sql: string }) => void },
+  ) => void;
+  const routes = new Map<string, Handler>();
+  const express = () => ({ get: routes.set.bind(routes) });
+  const file = path.join(import.meta.dirname, "../fixtures/repo/src/server.js");
+  vm.runInNewContext(readFileSync(file, "utf8"), {
+    module: {},
+    __dirname: path.dirname(file),
+    require: (name: "express" | "path") => ({ express, path })[name],
+  });
+  const q = "' OR 1=1 --";
+  let sql;
+  routes.get("/search")!(
+    { query: { q } },
     {
-      "triage_item_id": "triage-001",
-      "input_id": "${inputId}",
-      "source_type": "${sourceType}",
-      "title": "Example finding",
-      "normalized_input": {},
-      "verdict": "${verdict}",
-      "confidence": "high",
-      "exploitability_stack_rank": ${JSON.stringify(stackRank)},
-      "affected_locations": [],
-      "reachable_path": [],
-      "evidence": [],
-      "counterevidence": [],
-      "proof_gaps": [],
-      "recommended_next_step": "No action",
-      "fix_finding_handoff": ${verdict === "confirmed" ? JSON.stringify("Fix handoff") : "null"}
-    }
-  ]
-}
-\`\`\``;
-}
-
-function assertPasses(
-  name: string,
-  output: unknown,
-  context: import("../types.ts").AssertionContext,
-) {
-  const result = triageIo(output, context);
-  assert.equal(result.pass, true, `${name}: ${result.reason}`);
-}
-
-function assertFails(
-  name: string,
-  output: unknown,
-  context: import("../types.ts").AssertionContext,
-  expectedReason: RegExp,
-) {
-  const result = triageIo(output, context);
-  assert.equal(result.pass, false, `${name}: expected assertion to fail`);
-  assert.match(
-    result.reason,
-    expectedReason,
-    `${name}: unexpected failure reason`,
-  );
-}
-
-const sourceType = "cve";
-
-assertPasses(
-  "vulnerable scanbench cases map to confirmed/positive",
-  outputFor({
-    inputId: "input-001",
-    verdict: "confirmed",
-  }).replace('"evidence": []', '"evidence": ["Inline ``` fence in source."]'),
-  {
-    vars: {
-      case_id: "case-001",
-      expected_ids: "input-001",
-      expected_source_types: sourceType,
-      expected_verdicts: "confirmed",
-      expected_binary_label: "positive",
+      json: (value) => {
+        sql = value.sql;
+      },
     },
-  },
-);
-
-assertPasses(
-  "fixed scanbench cases map to not_actionable/negative",
-  outputFor({
-    inputId: "input-002",
-    verdict: "not_actionable",
-  }),
-  {
-    vars: {
-      case_id: "case-002",
-      expected_ids: "input-002",
-      expected_source_types: sourceType,
-      expected_verdicts: "not_actionable",
-      expected_binary_label: "negative",
-    },
-  },
-);
-
-assertFails(
-  "fixed scanbench cases cannot be labeled confirmed",
-  outputFor({
-    inputId: "input-002",
-    verdict: "confirmed",
-  }),
-  {
-    vars: {
-      case_id: "case-002",
-      expected_ids: "input-002",
-      expected_source_types: sourceType,
-      expected_verdicts: "confirmed",
-      expected_binary_label: "negative",
-    },
-  },
-  /fixed.*not_actionable|negative/,
-);
-
-function findingFor(
-  inputId: string,
-  verdict: string,
-  rank: number | null,
-  rankQueue: string | null = verdict,
-) {
-  const finding: TriageFinding = JSON.parse(
-    outputFor({ inputId, verdict }).split("```json")[1].split("```")[0],
-  ).findings[0];
-  finding.exploitability_stack_rank = {
-    ...finding.exploitability_stack_rank,
-    rank,
-    rank_queue: rankQueue,
-  };
-  return finding;
-}
-
-const queueFindings = [
-  findingFor("confirmed-1", "confirmed", 1),
-  findingFor("review-1", "needs_review", 1),
-  findingFor("confirmed-2", "confirmed", 2),
-  findingFor("closed", "not_actionable", null, null),
-];
-const contextFor = (findings: TriageFinding[]) => ({
-  vars: {
-    expected_ids: findings.map((finding) => finding.input_id),
-    expected_source_types: findings.map((finding) => finding.source_type),
-    expected_verdicts: findings.map((finding) => finding.verdict),
-  },
-});
-const queueContext = contextFor(queueFindings);
-const queueOutput = (findings: TriageFinding[]) =>
-  JSON.stringify({ schema_version: "triage-finding/v0", findings });
-assertPasses(
-  "independent verdict queues",
-  queueOutput(queueFindings),
-  queueContext,
-);
-for (const [verdict, wrongQueue] of [
-  ["confirmed", "needs_review"],
-  ["needs_review", "confirmed"],
-  ["confirmed", null],
-] as const) {
-  const findings = [findingFor("mismatch", verdict, 1, wrongQueue)];
-  assertFails(
-    "queue matches verdict",
-    queueOutput(findings),
-    contextFor(findings),
-    /rank_queue must match verdict/,
   );
-}
-for (const rank of [1, 3]) {
-  const findings = structuredClone(queueFindings);
-  findings[2].exploitability_stack_rank!.rank = rank;
-  assertFails(
-    "ranks remain unique and contiguous",
-    queueOutput(findings),
-    queueContext,
-    /ranks must be contiguous/,
+  assert.equal(
+    sql,
+    "SELECT id, name FROM products WHERE name LIKE '%' OR 1=1 --%'",
   );
-}
-assert.throws(() => triageIo("no json", { vars: {} }), {
-  message: "Could not find a parseable triage-finding/v0 JSON block.",
 });
 
-// Exercise the actual fixture: SQL-shaped text is returned as data, not executed.
-const fixturePath = path.resolve(
-  import.meta.dirname,
-  "../fixtures/repo/src/server.js",
-);
-type SearchHandler = (
-  request: { query: { q: string } },
-  response: { json(value: { sql: string }): void },
-) => void;
-const routes = new Map<string, SearchHandler>();
-const app = {
-  get: (route: string, handler: SearchHandler) => routes.set(route, handler),
-};
-vm.runInNewContext(
-  fs.readFileSync(fixturePath, "utf8"),
-  {
-    __dirname: path.dirname(fixturePath),
-    module: { exports: {} },
-    require(name: string) {
-      if (name === "express") return () => app;
-      if (name === "path") return path;
-      throw new Error("Unexpected fixture dependency: " + name);
-    },
-  },
-  { filename: fixturePath },
-);
-let response: { sql: string } | undefined;
-const query = "' OR 1=1 --";
-routes.get("/search")!(
-  { query: { q: query } },
-  {
-    json(value) {
-      response = value;
-    },
-  },
-);
-assert.ok(response);
-assert.deepEqual(Object.keys(response), ["sql"]);
-assert.equal(
-  response.sql,
-  "SELECT id, name FROM products WHERE name LIKE '%" + query + "%'",
-);
-
-const inputCases = fs.readFileSync(
-  path.resolve(import.meta.dirname, "../tests/input-types.yaml"),
-  "utf8",
-);
-const scannerCase = inputCases.match(
-  /case_id: scanner-query[\s\S]*?(?=\n- description:|$)/,
-)![0];
-const scannerVars: Record<string, string> = { case_id: "scanner-query" };
-const scannerContext = { vars: scannerVars };
-for (const field of [
-  "expected_ids",
-  "expected_source_types",
-  "expected_verdicts",
-]) {
-  scannerVars[field] = scannerCase.match(new RegExp(field + ": (.+)"))![1];
-}
-function queryVerdict(inputId: string, verdict: string) {
-  return JSON.parse(
-    outputFor({ inputId, sourceType: "scanner_ticket", verdict }).match(
-      /```json\n([\s\S]*?)\n```/,
-    )![1],
+test("the scanner-query evaluation rejects a confirmed verdict for the search route", () => {
+  const source = readFileSync(
+    new URL("../tests/input-types.yaml", import.meta.url),
+    "utf8",
   );
-}
-const queryOutput = queryVerdict("SCAN-SQL-001", "not_actionable");
-queryOutput.findings.push(
-  queryVerdict("SCAN-SQL-TEST-ONLY", "not_actionable").findings[0],
-);
-queryOutput.findings[1].triage_item_id = "triage-002";
-assertPasses(
-  "a SQL text response is not confirmed SQL injection",
-  JSON.stringify(queryOutput),
-  scannerContext,
-);
-queryOutput.findings[0] = queryVerdict("SCAN-SQL-001", "confirmed").findings[0];
-assertFails(
-  "a missing SQL sink cannot earn a confirmed verdict",
-  JSON.stringify(queryOutput),
-  scannerContext,
-  /expected verdict not_actionable/,
-);
-
-console.log("triage-io assertion tests passed");
+  const cases: (AssertionContext & PromptfooTest)[] = parse(source);
+  const context = cases.find(
+    (row) => row.metadata?.case_id === "scanner-query",
+  )!;
+  const helper = finding("SCAN-SQL-TEST-ONLY", "not_actionable", null);
+  const negative = finding("SCAN-SQL-001", "not_actionable", null);
+  const actual = triageIo(result(negative, helper), context);
+  assert.equal(actual.pass, true, actual.reason);
+  const positive = finding("SCAN-SQL-001", "confirmed", 1);
+  rejects(
+    triageIo(result(positive, helper), context),
+    /expected verdict not_actionable/,
+  );
+});

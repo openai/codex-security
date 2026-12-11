@@ -1,43 +1,59 @@
 import { hash } from "node:crypto";
-import { existsSync } from "node:fs";
-import { lstat, readFile, realpath } from "node:fs/promises";
-import { join } from "node:path";
-import Ajv2020 from "ajv/dist/2020.js";
-import { z } from "incur";
-import { parse as parseToml } from "smol-toml";
-import cloudSchema from "../schemas/cloud-import-v1.schema.json" with { type: "json" };
-import { loadContract, readScanFile } from "./contract.js";
+import {
+  checkImportContent,
+  CloudImportClient,
+  type CloudImportSession,
+  type ImportContent,
+} from "./cloud-import.js";
+import type {
+  ImportDestination,
+  ImportedScanReceipt,
+  ImportArtifactDeclaration,
+} from "./cloud-import-models.js";
 import {
   requireCloudScanEligibility,
   cloudRepositoryIdentity,
 } from "./cloud-scan-eligibility.js";
-import type {
-  CreateImportedScan,
-  ImportDestination,
-  ImportDestinations,
-  ImportedScanReceipt,
-  ImportArtifactDeclaration,
-} from "./cloud-import-models.js";
+import type { SavedScan } from "./saved-scan.js";
+import { existsSync } from "node:fs";
+import { readFile, realpath } from "node:fs/promises";
+import { join } from "node:path";
+import { z } from "zod";
+import { parse as parseToml } from "smol-toml";
+import {
+  loadContractWithScanDirectory,
+  readScanFile,
+  validatedFileDigests,
+  sha256Text as sha256,
+} from "./contract.js";
 import {
   AuthenticationRequiredError,
   CodexSecurityError,
   errorMessage,
 } from "./errors.js";
-import type { Finding } from "./models.js";
-import type { SavedScan } from "./saved-scan.js";
-import { isRecord } from "./record.js";
+import type { Finding, ScanManifest } from "./models.js";
+import {
+  CSV_TARGET_ID,
+  bindImportedFindings,
+  csvRowFinding,
+  parseFindingsCsv,
+} from "./findings-import.js";
 import {
   bundledPluginRoot,
   codexSecurityCredentialAllowsAmbientImport,
   codexSecurityCredentialHome,
   codexSecurityHasStoredFileCredentials,
+  credentialHomeUsesFileStorage,
+  withCredentialHomeLock,
   expandHome,
 } from "./runtime.js";
-
-const CLOUD_PUBLISH_URL =
-  "https://chatgpt.com/backend-api/aardvark/imported-scans/v1";
+import { canonicalJson, isRecord } from "./record.js";
+import { notify } from "./value.js";
+import { VERSION } from "./version.js";
+import { cloudPublishUrl } from "./cloud-endpoint.js";
 const CHATGPT_LOGIN_REQUIRED =
-  "Cloud publication requires a ChatGPT login already available to Codex Security. Run a scan or sign in with ChatGPT using Codex file credential storage, then retry.";
+  "Cloud publication requires a ChatGPT login already available to Codex Security and saved to a file. Set cli_auth_credentials_store = \"file\" in ~/.codex/config.toml (or $CODEX_HOME/config.toml), run 'codex-security login', then retry.";
+
 const credentialsSchema = z.object({
   auth_mode: z.literal("chatgpt").optional(),
   OPENAI_API_KEY: z.null().optional(),
@@ -46,198 +62,112 @@ const credentialsSchema = z.object({
     account_id: z.string().trim().min(1),
   }),
 });
-const ajv = new Ajv2020({ strict: false, validateFormats: false });
-const validateDestinations = ajv.compile<ImportDestinations>({
-  ...cloudSchema,
-  $ref: "#/$defs/ImportDestinations",
-});
-const validateReceipt = ajv.compile<ImportedScanReceipt>({
-  ...cloudSchema,
-  $ref: "#/$defs/ImportedScanReceipt",
-});
-type ImportContent = Omit<
-  CreateImportedScan,
-  "environment_id" | "repository_id" | "connector_id"
->;
-const validateImportContent = ajv.compile<ImportContent>({
-  $defs: cloudSchema.$defs,
-  ...cloudSchema.$defs.CreateImportedScan,
-  required: cloudSchema.$defs.CreateImportedScan.required.filter(
-    (field) =>
-      !["environment_id", "repository_id", "connector_id"].includes(field),
-  ),
-});
-const validateCreate = ajv.compile<CreateImportedScan>({
-  ...cloudSchema,
-  $ref: "#/$defs/CreateImportedScan",
+
+const receiptSchema = z.object({
+  status: z.literal("accepted"),
+  finding_ids: z.array(z.string().regex(/\S/u)),
+  finding_count: z.number().int().positive(),
 });
 
 export interface CloudPublicationResult {
   scanId: string;
-  /** Native publication does not return canonical finding IDs in this response. */
   findingIds: string[];
-  /** Number of findings in the submitted local artifact. */
   findingCount: number;
-  /** Confirms retention of the original scan artifacts, not Cloud finding creation. */
   publication?: ImportedScanReceipt;
   dryRun?: true;
   findings?: Finding[];
 }
+
 export type CloudDestination = ImportDestination;
 export interface CloudPublicationDependencies {
-  environment?: NodeJS.ProcessEnv;
-  fetch?: (url: string, options: RequestInit) => Promise<Response>;
-  signal?: AbortSignal;
-  dryRun?: boolean;
+  session?: CloudImportSession;
   cloudEnvironment?: string;
-  selectEnvironment?: (destinations: ImportDestination[]) => Promise<string>;
-  /** An independently chosen repository/environment, for unregistered artifacts. */
+  /** Request the destination independently of the scan artifacts. */
   selectDestination?: (
     destinations: ImportDestination[],
   ) => Promise<ImportDestination>;
   /** Trusted completed workbench record; never derive this from imported artifacts. */
   savedScan?: SavedScan;
-}
 
-async function cloudRequest(
-  path: string,
-  dependencies: CloudPublicationDependencies,
-  method = "GET",
-  body?: BodyInit,
-  contentType = "application/json",
-  timeoutMs = 30_000,
-): Promise<unknown> {
-  dependencies.signal?.throwIfAborted();
-  const credentials = await readCloudCredentials(
-    dependencies.environment ?? process.env,
-  );
-  const base =
-    dependencies.environment?.["CODEX_SECURITY_CLOUD_PUBLISH_URL"]?.trim() ||
-    CLOUD_PUBLISH_URL;
-  const timeout = AbortSignal.timeout(timeoutMs);
-  const signal = dependencies.signal
-    ? AbortSignal.any([dependencies.signal, timeout])
-    : timeout;
-  let response: Response;
-  let payload: unknown;
-  let failure = "Cloud publication was not confirmed.";
-  let recovery =
-    "Repeat the same publication to resume its immutable upload session.";
-  try {
-    response = await (dependencies.fetch ?? globalThis.fetch)(
-      `${base.replace(/\/$/u, "")}${path}`,
-      {
-        method,
-        headers: {
-          Authorization: `Bearer ${credentials.access_token}`,
-          "ChatGPT-Account-ID": credentials.account_id,
-          "Content-Type": contentType,
-          Accept: "application/json",
-        },
-        ...(body === undefined ? {} : { body }),
-        redirect: "error",
-        signal,
-      },
-    );
-    if (!response.ok) {
-      failure = `Cloud publication failed (HTTP ${response.status}).`;
-      recovery =
-        response.status === 401
-          ? "Sign in with ChatGPT again."
-          : response.status === 403
-            ? "Current access to the selected environment and repository is required."
-            : response.status === 404 || response.status === 410
-              ? "This deployment does not support native scan imports; no legacy publication was attempted."
-              : method === "POST" && path === "" && response.status < 500
-                ? "Resolve this rejection before retrying publication."
-                : "Repeat the same publication to resume after resolving the error.";
-    }
-    payload = response.ok ? await response.json() : await response.text();
-  } catch (cause) {
-    dependencies.signal?.throwIfAborted();
-    throw new CodexSecurityError(
-      `${failure} ${errorMessage(cause)} ${recovery}`,
-      { cause },
-    );
-  }
-  if (!response.ok) {
-    dependencies.signal?.throwIfAborted();
-    throw new CodexSecurityError(
-      `${failure} ${payload}${payload ? " " : ""}${recovery}`,
-    );
-  }
-  return payload;
+  attemptedPayloads?: Set<string>;
+  environment?: NodeJS.ProcessEnv;
+  fetch?: (url: string, options: RequestInit) => Promise<Response>;
+  signal?: AbortSignal;
+  dryRun?: boolean;
 }
 
 export async function listCloudDestinations(
   dependencies: CloudPublicationDependencies = {},
 ): Promise<ImportDestination[]> {
-  const payload = await cloudRequest("/destinations", dependencies);
-  if (!validateDestinations(payload) || payload.protocol_version !== 1)
-    throw new CodexSecurityError(
-      "Cloud returned an incompatible destination discovery response.",
-    );
-  return payload.destinations;
+  return new CloudImportClient(
+    dependencies,
+    readCloudCredentials,
+  ).destinations();
 }
 
+// Selection must be independent of scan metadata, including a saved Git origin.
 export async function selectCloudDestination(
-  destinations: ImportDestination[],
-  dependencies: CloudPublicationDependencies,
-): Promise<ImportDestination> {
-  if (dependencies.cloudEnvironment !== undefined) {
-    const destination = destinations.find(
-      (item) => item.environment_id === dependencies.cloudEnvironment,
-    );
-    if (!destination)
-      throw new CodexSecurityError(
-        "The selected Cloud environment is not an authorized match for this repository.",
-      );
-    return destination;
-  }
-  if (destinations.length === 0)
-    throw new CodexSecurityError(
-      "No existing authorized Cloud environment matches this repository. No artifacts were uploaded.",
-    );
-  const environments = [
-    ...new Map(
-      destinations.map((item) => [item.environment_id, item]),
-    ).values(),
-  ];
-  if (environments.length === 1) return environments[0]!;
-  if (!dependencies.selectEnvironment)
-    throw new CodexSecurityError(
-      "Multiple Cloud environments match. Specify --cloud-environment ENV_ID or use an interactive terminal.",
-    );
-  const selected = await dependencies.selectEnvironment(environments);
-  const destination = destinations.find(
-    (item) => item.environment_id === selected,
+  destinations: CloudDestination[],
+  { cloudEnvironment, selectDestination }: CloudPublicationDependencies,
+): Promise<CloudDestination> {
+  const choices = destinations.filter(
+    (item) =>
+      cloudEnvironment === undefined ||
+      item.environment_id === cloudEnvironment,
   );
-  if (!destination)
+  if (!choices.length)
     throw new CodexSecurityError(
-      "The selected Cloud environment is not an authorized destination.",
+      "No existing authorized Cloud destination matches the selected environment.",
     );
-  return destination;
+  if (cloudEnvironment !== undefined && choices.length === 1)
+    return choices[0]!;
+  if (!selectDestination)
+    throw new CodexSecurityError(
+      "Scan publication requires an independently selected Cloud repository. Specify --cloud-environment for an environment with one repository, or use an interactive terminal.",
+    );
+
+  const selected = await selectDestination(choices);
+  const match = choices.find(
+    (item) =>
+      item.environment_id === selected.environment_id &&
+      item.repository_id === selected.repository_id &&
+      item.connector_id === selected.connector_id &&
+      cloudRepositoryIdentity(item.repository_remote) ===
+        cloudRepositoryIdentity(selected.repository_remote),
+  );
+  if (!match)
+    throw new CodexSecurityError(
+      "The selected Cloud repository is not an authorized destination.",
+    );
+  return match;
 }
 
 export async function publishScanToCloud(
   scanDirectory: string,
   dependencies: CloudPublicationDependencies & { expectedScanId?: string } = {},
 ): Promise<CloudPublicationResult> {
-  const contract = await loadContract(scanDirectory, {
-    pluginRoot: await bundledPluginRoot(),
-    signal: dependencies.signal,
-    expectedScanId: dependencies.expectedScanId,
-  });
+  const saved = dependencies.savedScan;
+  const seal = saved?.["sealManifestDigest"];
+  if (saved && typeof seal !== "string")
+    throw new CodexSecurityError(
+      "The saved scan has no sealed manifest digest. Run a new scan before publishing.",
+    );
+  const { contract, scanDirectory: directory } =
+    await loadContractWithScanDirectory(scanDirectory, {
+      pluginRoot: await bundledPluginRoot(),
+      signal: dependencies.signal,
+      expectedScanId: dependencies.expectedScanId,
+      expectedManifestDigest: typeof seal === "string" ? seal : undefined,
+    });
   const repository = requireCloudScanEligibility(contract);
   const { scan } = contract.manifest;
-  if (dependencies.savedScan !== undefined) {
-    const saved = dependencies.savedScan;
+  if (saved) {
     const provenance = saved["repositoryProvenance"];
     if (
       saved.scanId !== scan.id ||
       !isRecord(saved["progress"]) ||
       saved["progress"]["status"] !== "complete" ||
-      (await realpath(saved.scanDir)) !== (await realpath(scanDirectory)) ||
+      (await realpath(saved.scanDir)) !== directory ||
       !isRecord(provenance) ||
       provenance["remote"] !== scan.target.remote ||
       provenance["repositoryPath"] !== scan.target.repositoryPath
@@ -246,40 +176,40 @@ export async function publishScanToCloud(
         "Cloud publication artifacts do not match the completed workbench record and saved repository provenance.",
       );
   }
+
+  // Bind the exact bytes uploaded to the digests checked by the sealed-contract reader.
+  const verified = validatedFileDigests.get(contract.manifest)!;
   const names: ImportArtifactDeclaration["name"][] = [
     "scan-manifest.json",
     "findings.json",
-    "coverage.json",
   ];
-  const report = await lstat(join(scanDirectory, "report.md")).catch(
-    (error: NodeJS.ErrnoException) => {
-      if (error.code === "ENOENT") return undefined;
-      throw error;
-    },
-  );
-  if (report !== undefined) names.push("report.md");
-  const bytes = new Map<string, Buffer>();
+  if (scan.coverageRef) names.push(scan.coverageRef);
+  const reportSeal = saved?.["sealReportDigest"];
+  if (verified.has("report.md") || typeof reportSeal === "string")
+    names.push("report.md");
+  const bytes = new Map<ImportArtifactDeclaration["name"], Buffer>();
   const artifacts: ImportArtifactDeclaration[] = [];
   for (const name of names) {
     const contents = await readScanFile(
-      scanDirectory,
+      directory,
       name,
       "Cloud publication artifact",
       dependencies.signal,
     );
     const digest = hash("sha256", contents);
-    const declared = scan.artifacts.find((item) => item.path === name);
-    if (declared && declared.sha256 !== digest)
+    const expected = verified.get(name);
+    if (
+      name === "report.md" &&
+      typeof reportSeal === "string" &&
+      reportSeal !== "sha256:" + digest
+    )
+      throw new CodexSecurityError(
+        "The saved report.md changed after completion.",
+      );
+    if ((name !== "report.md" || expected !== undefined) && expected !== digest)
       throw new CodexSecurityError(
         `Scan artifact changed after validation: ${name}.`,
       );
-    if (
-      name === "scan-manifest.json" &&
-      JSON.stringify(
-        JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(contents)),
-      ) !== JSON.stringify(contract.manifest)
-    )
-      throw new CodexSecurityError("Scan manifest changed after validation.");
     bytes.set(name, contents);
     artifacts.push({ name, sha256: digest, size_bytes: contents.byteLength });
   }
@@ -300,19 +230,8 @@ export async function publishScanToCloud(
     scan_completed_at: scan.completedAt,
     artifacts,
   };
-  if (!validateImportContent(content))
-    throw new CodexSecurityError(
-      `The scan does not satisfy the Cloud import contract: ${ajv.errorsText(validateImportContent.errors)}.`,
-    );
-  const totalBytes = artifacts.reduce(
-    (total, artifact) => total + artifact.size_bytes,
-    0,
-  );
-  const maxTotalBytes = 128 * 1024 * 1024;
-  if (totalBytes > maxTotalBytes)
-    throw new CodexSecurityError(
-      `Cloud publication artifacts total ${totalBytes} bytes; the import limit is ${maxTotalBytes} bytes (128 MiB).`,
-    );
+
+  checkImportContent(content);
   if (dependencies.dryRun)
     return {
       scanId: scan.id,
@@ -321,145 +240,16 @@ export async function publishScanToCloud(
       dryRun: true,
       findings: contract.findings.findings,
     };
-  const destinations = await listCloudDestinations(dependencies);
-  // Saved provenance and artifacts describe a repository; they do not authorize selecting it.
-  const choices = destinations.filter(
-    (item) =>
-      dependencies.cloudEnvironment === undefined ||
-      item.environment_id === dependencies.cloudEnvironment,
-  );
-  if (choices.length === 0)
-    throw new CodexSecurityError(
-      "No existing authorized Cloud destination matches the selected environment.",
-    );
-  let destination: ImportDestination;
-  if (dependencies.cloudEnvironment !== undefined && choices.length === 1) {
-    destination = choices[0]!;
-  } else if (
-    dependencies.selectEnvironment !== undefined &&
-    new Set(choices.map((item) => item.environment_id)).size ===
-      choices.length &&
-    dependencies.selectDestination === undefined
-  ) {
-    const selected = await dependencies.selectEnvironment(choices);
-    const match = choices.find((item) => item.environment_id === selected);
-    if (!match)
-      throw new CodexSecurityError(
-        "The selected Cloud repository is not an authorized destination.",
-      );
-    destination = match;
-  } else if (dependencies.selectDestination !== undefined) {
-    const selected = await dependencies.selectDestination(choices);
-    const match = choices.find(
-      (item) =>
-        item.environment_id === selected.environment_id &&
-        item.repository_id === selected.repository_id &&
-        item.connector_id === selected.connector_id,
-    );
-    if (!match)
-      throw new CodexSecurityError(
-        "The selected Cloud repository is not an authorized destination.",
-      );
-    destination = match;
-  } else {
-    throw new CodexSecurityError(
-      "Scan publication requires an independently selected Cloud repository. Specify --cloud-environment for an environment with one repository, or use an interactive terminal.",
-    );
-  }
+
+  const client = new CloudImportClient(dependencies, readCloudCredentials);
+  const destinations = await client.destinations();
+  const destination = await selectCloudDestination(destinations, dependencies);
   if (cloudRepositoryIdentity(destination.repository_remote) !== repository)
     throw new CodexSecurityError(
       "The scan repository does not match the independently selected Cloud destination. No artifacts were uploaded.",
     );
-  const request: CreateImportedScan = {
-    ...content,
-    environment_id: destination.environment_id,
-    repository_id: destination.repository_id,
-    connector_id: destination.connector_id,
-  };
-  if (!validateCreate(request))
-    throw new CodexSecurityError(
-      `The scan does not satisfy the Cloud import contract: ${ajv.errorsText(validateCreate.errors)}.`,
-    );
-  let importedScanId: string | undefined;
-  const receipt = (payload: unknown): ImportedScanReceipt => {
-    if (
-      !validateReceipt(payload) ||
-      payload.protocol_version !== 1 ||
-      payload.source !== "cli" ||
-      payload.source_scan_id !== scan.id ||
-      payload.environment_id !== destination.environment_id ||
-      payload.repository_id !== destination.repository_id ||
-      (importedScanId !== undefined &&
-        payload.imported_scan_id !== importedScanId) ||
-      payload.artifacts.length !== artifacts.length ||
-      !artifacts.every((expected) =>
-        payload.artifacts.some(
-          (actual) =>
-            actual.name === expected.name &&
-            actual.sha256 === expected.sha256 &&
-            actual.size_bytes === expected.size_bytes,
-        ),
-      )
-    )
-      throw new CodexSecurityError(
-        "Cloud returned an incompatible scan import receipt. Repeat the same publication to check its status.",
-      );
-    importedScanId = payload.imported_scan_id;
-    return payload;
-  };
-  let publication = receipt(
-    await cloudRequest("", dependencies, "POST", JSON.stringify(request)),
-  );
-  if (publication.upload_status === "expired")
-    throw new CodexSecurityError(
-      "The abandoned Cloud upload session has expired.",
-    );
-  const repairRetention =
-    publication.upload_status === "finalizing" &&
-    publication.failure_code === "artifact_retention_failed";
-  if (publication.upload_status === "uploading" || repairRetention) {
-    for (const artifact of artifacts) {
-      if (
-        !repairRetention &&
-        publication.artifacts.some(
-          (item) =>
-            item.name === artifact.name &&
-            item.sha256 === artifact.sha256 &&
-            item.size_bytes === artifact.size_bytes &&
-            item.uploaded,
-        )
-      )
-        continue;
-      publication = receipt(
-        await cloudRequest(
-          `/${encodeURIComponent(publication.imported_scan_id)}/artifacts/${artifact.name}`,
-          dependencies,
-          "PUT",
-          new Uint8Array(bytes.get(artifact.name)!),
-          "application/octet-stream",
-          // Allow the server's 120-second ingress window plus response processing.
-          150_000,
-        ),
-      );
-    }
-  }
-  if (publication.upload_status !== "accepted") {
-    publication = receipt(
-      await cloudRequest(
-        `/${encodeURIComponent(publication.imported_scan_id)}/finalize`,
-        dependencies,
-        "POST",
-        undefined,
-        "application/json",
-        // Retention uses the same 120-second storage window as uploads.
-        150_000,
-      ),
-    );
-  }
-  if (publication.upload_status !== "accepted")
-    throw new CodexSecurityError(
-      "Cloud did not confirm artifact retention. Repeat the same publication to resume finalization.",
-    );
+
+  const publication = await client.publish(content, destination, bytes);
   return {
     scanId: scan.id,
     findingIds: [],
@@ -468,51 +258,243 @@ export async function publishScanToCloud(
   };
 }
 
-/** CSV lacks immutable repository provenance and is ineligible for native imports. */
 export async function publishFindingsCsvToCloud(
-  _csvPath: string,
-  _dependencies: CloudPublicationDependencies = {},
+  csvPath: string,
+  dependencies: CloudPublicationDependencies & {
+    onRetryHint?: (hint: string) => void;
+  } = {},
 ): Promise<CloudPublicationResult> {
-  throw new CodexSecurityError(
-    "Cloud publication accepts full-repository SCM scans only; CSV imports are unsupported.",
+  dependencies.signal?.throwIfAborted();
+  let source: string;
+  try {
+    source = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+      await readFile(csvPath),
+    );
+  } catch (error) {
+    throw new CodexSecurityError(
+      `Could not read findings CSV. ${errorMessage(error)}`,
+      { cause: error },
+    );
+  }
+  dependencies.signal?.throwIfAborted();
+  const rows = parseFindingsCsv(source);
+  if (rows.length === 0) {
+    throw new CodexSecurityError(
+      "Findings CSV must contain at least one finding.",
+    );
+  }
+  const digest = sha256(source);
+  const scanId = `scan_csv_${sha256(
+    ["codex-security-csv-import/v1", VERSION, source].join("\0"),
+  ).slice(0, 24)}`;
+  const findings = bindImportedFindings(
+    rows.map(csvRowFinding),
+    "csv",
+    scanId,
+    CSV_TARGET_ID,
   );
+  const timestamp = "1970-01-01T00:00:00.000Z";
+  const findingsDocument = JSON.stringify({
+    documentType: "codex-security.findings",
+    schemaVersion: "1.0",
+    scanId,
+    findings,
+  });
+  const scan: ScanManifest["scan"] = {
+    id: scanId,
+    producer: { name: "codex-security-cli", version: VERSION },
+    status: "completed",
+    startedAt: timestamp,
+    completedAt: timestamp,
+    target: {
+      kind: "directory_snapshot",
+      targetId: CSV_TARGET_ID,
+      displayName: "findings.csv",
+      snapshotDigest: `codex-security-snapshot/v1:sha256:${digest}`,
+    },
+    scope: {
+      includePaths: ["."],
+      excludePaths: [],
+      summary: "Findings imported from a Codex Security CSV export.",
+    },
+    mode: "repository",
+    review: { excludedPaths: [] },
+    findingsRef: "findings.json",
+    artifacts: [
+      {
+        path: "findings.json",
+        sha256: sha256(findingsDocument),
+        mediaType: "application/json",
+      },
+      {
+        path: "findings.csv",
+        sha256: digest,
+        mediaType: "text/csv",
+      },
+    ],
+  };
+  const retryHint = ` CSV scan ${scanId}. To keep the same scan ID on retry, use the unchanged CSV and Codex Security ${VERSION}.`;
+  notify(() => dependencies.onRetryHint?.(retryHint));
+  return publishCloudPayload(scan, findings, dependencies, retryHint);
 }
 
-async function readCloudCredentials(environment: NodeJS.ProcessEnv) {
+async function publishCloudPayload(
+  scan: ScanManifest["scan"],
+  findings: Finding[],
+  dependencies: CloudPublicationDependencies,
+  retryHint = "",
+): Promise<CloudPublicationResult> {
+  dependencies.signal?.throwIfAborted();
+  if (dependencies.dryRun) {
+    return {
+      scanId: scan.id,
+      findingIds: [],
+      findingCount: findings.length,
+      dryRun: true,
+      findings,
+    };
+  }
+  const environment = dependencies.environment ?? process.env;
+  const publishUrl = cloudPublishUrl(environment);
+  const credentials = await readCloudCredentials(
+    environment,
+    dependencies.signal,
+  );
+  const payload = {
+    schemaVersion: "1.0",
+    // The v1 publication endpoint includes this legacy member in its payload identity.
+    scan: { ...scan, sealedAt: scan.completedAt },
+    findings,
+  };
+  // Different directories can contain copies of the same sealed report.
+  // A lost response is still an attempt, so record it before sending.
+  if (dependencies.attemptedPayloads) {
+    const digest = sha256(canonicalJson(payload));
+    if (dependencies.attemptedPayloads.has(digest)) {
+      throw new CodexSecurityError(
+        `Skipped a duplicate upload for scan ${scan.id}. Check the earlier attempt in this batch before retrying.`,
+      );
+    }
+    dependencies.attemptedPayloads.add(digest);
+  }
+  const timeout = AbortSignal.timeout(30_000);
+  const signal = dependencies.signal
+    ? AbortSignal.any([dependencies.signal, timeout])
+    : timeout;
+  let response: Response;
+  try {
+    response = await (dependencies.fetch ?? globalThis.fetch)(publishUrl, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${credentials.access_token}`,
+        "ChatGPT-Account-ID": credentials.account_id,
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify(payload),
+      redirect: "error",
+      signal,
+    });
+  } catch (error) {
+    dependencies.signal?.throwIfAborted();
+    // A lost response does not establish whether the server accepted the POST.
+    throw new CodexSecurityError(
+      `Cloud publication was not confirmed: ${errorMessage(error)}. The request was not retried; check whether it was accepted before submitting again.${retryHint}`,
+      { cause: error },
+    );
+  }
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => undefined);
+    const detail =
+      response.status === 401
+        ? "Sign in with ChatGPT again before retrying."
+        : response.status === 403
+          ? "The signed-in account is not authorized to publish to Cloud."
+          : response.status === 404
+            ? "Cloud publication is not available for this account or deployment."
+            : response.status >= 500
+              ? "The request was not retried. Check whether it was accepted before submitting again."
+              : "The request was not retried.";
+    throw new CodexSecurityError(
+      `Cloud publication failed (HTTP ${response.status}). ${detail}${retryHint}`,
+    );
+  }
+  const receipt = receiptSchema.safeParse(
+    await response.json().catch(() => {
+      dependencies.signal?.throwIfAborted();
+      return undefined;
+    }),
+  );
+  // Cloud assigns opaque IDs in request order, so they cannot be compared to
+  // local finding IDs. The authenticated response must still preserve the
+  // submitted count and return one distinct observation for each finding.
+  if (
+    (response.status !== 200 && response.status !== 201) ||
+    !receipt.success ||
+    receipt.data.finding_count !== findings.length ||
+    receipt.data.finding_ids.length !== findings.length ||
+    new Set(receipt.data.finding_ids).size !== receipt.data.finding_ids.length
+  ) {
+    throw new CodexSecurityError(
+      `Cloud publication returned an invalid acceptance receipt. Check whether the request was accepted before submitting again.${retryHint}`,
+    );
+  }
+  return {
+    scanId: scan.id,
+    findingIds: receipt.data.finding_ids,
+    findingCount: receipt.data.finding_count,
+  };
+}
+
+/** @internal Shared sign-in for local Cloud publishers. */
+export async function readCloudCredentials(
+  environment: NodeJS.ProcessEnv,
+  signal?: AbortSignal,
+) {
+  const dedicatedHome = codexSecurityCredentialHome(environment);
+  if (existsSync(dedicatedHome)) {
+    const dedicated = await withCredentialHomeLock(
+      dedicatedHome,
+      async () => {
+        if (
+          !(await codexSecurityCredentialAllowsAmbientImport(dedicatedHome))
+        ) {
+          throw new AuthenticationRequiredError(CHATGPT_LOGIN_REQUIRED);
+        }
+        if (await codexSecurityHasStoredFileCredentials(dedicatedHome)) {
+          if (await credentialHomeUsesFileStorage(dedicatedHome))
+            return readCloudLoginFile(dedicatedHome);
+          throw new AuthenticationRequiredError(CHATGPT_LOGIN_REQUIRED);
+        }
+        // A dedicated configuration may point to a different account in the keyring.
+        if (existsSync(join(dedicatedHome, "config.toml")))
+          throw new AuthenticationRequiredError(CHATGPT_LOGIN_REQUIRED);
+      },
+      signal,
+    );
+    if (dedicated) return dedicated;
+  }
   const configuredHome = environment["CODEX_HOME"];
-  let home = expandHome(
+  const home = expandHome(
     configuredHome?.trim() ? configuredHome : "~/.codex",
     environment,
   );
-  let requireFileStorage = true;
-  const dedicatedHome = codexSecurityCredentialHome(environment);
-  if (existsSync(dedicatedHome)) {
-    if (!(await codexSecurityCredentialAllowsAmbientImport(dedicatedHome))) {
-      throw new AuthenticationRequiredError(CHATGPT_LOGIN_REQUIRED);
-    }
-    if (await codexSecurityHasStoredFileCredentials(dedicatedHome)) {
-      home = dedicatedHome;
-      requireFileStorage = false;
-    } else if (existsSync(join(dedicatedHome, "config.toml"))) {
-      // Do not silently switch accounts when the dedicated login may be in a keyring.
-      throw new AuthenticationRequiredError(CHATGPT_LOGIN_REQUIRED);
-    }
+  let credentialStorage: unknown;
+  try {
+    credentialStorage = parseToml(
+      await readFile(join(home, "config.toml"), "utf8"),
+      { integersAsBigInt: "asNeeded" },
+    )["cli_auth_credentials_store"];
+  } catch {
+    throw new AuthenticationRequiredError(CHATGPT_LOGIN_REQUIRED);
   }
-  if (requireFileStorage) {
-    let credentialStorage: unknown;
-    try {
-      credentialStorage = parseToml(
-        await readFile(join(home, "config.toml"), "utf8"),
-      )["cli_auth_credentials_store"];
-    } catch {
-      throw new AuthenticationRequiredError(CHATGPT_LOGIN_REQUIRED);
-    }
-    // File presence is not proof that it is the active ambient login:
-    // automatic or keyring storage can leave auth.json for another account.
-    if (credentialStorage !== "file") {
-      throw new AuthenticationRequiredError(CHATGPT_LOGIN_REQUIRED);
-    }
-  }
+  // Ambient auto storage can leave a file for another account.
+  if (credentialStorage !== "file")
+    throw new AuthenticationRequiredError(CHATGPT_LOGIN_REQUIRED);
+  return readCloudLoginFile(home);
+}
+
+async function readCloudLoginFile(home: string) {
   try {
     const credentials = credentialsSchema.safeParse(
       JSON.parse(await readFile(join(home, "auth.json"), "utf8")),

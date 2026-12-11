@@ -4,16 +4,13 @@ runs:
   using: composite
   steps:
     - name: Set up Action Node.js runtime
-      uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
       with:
         node-version: "24"
         package-manager-cache: false
     - name: Set up the Ubuntu sandbox
       shell: bash
-      run: |
-        sudo apt-get update
-        sudo apt-get install --yes bubblewrap apparmor-profiles
-        sudo apparmor_parser -r /usr/share/apparmor/extra-profiles/bwrap-userns-restrict
+      run: bash github-action/scripts/setup-ubuntu-sandbox.sh
     - name: Test Action compatibility with the packed CLI
       shell: bash
       run: |
@@ -25,3 +22,4 @@ runs:
         npm install --prefix "$consumer" --ignore-scripts --include=optional --no-audit --no-fund ./dist/*.tgz
         version="$(node -p 'require("./sdk/typescript/package.json").version')"
         npm --prefix github-action run test:cli -- "$consumer/node_modules/@openai/codex-security" "$version"
+        node github-action/scripts/scanner-canary.mjs "$consumer/node_modules"

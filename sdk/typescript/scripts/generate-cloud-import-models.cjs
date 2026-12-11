@@ -1,4 +1,4 @@
-// The checked-in versioned schema is exported from the Cloud API contract.
+// Keep the checked-in TypeScript model aligned with the scan import contract.
 const { readFileSync, writeFileSync } = require("node:fs");
 const { resolve } = require("node:path");
 const { format } = require("prettier");
@@ -33,7 +33,7 @@ const root = resolve(__dirname, "..");
   });
   const output = resolve(root, "src/cloud-import-models.ts");
   if (process.argv.includes("--check")) {
-    if (readFileSync(output, "utf8") !== source)
+    if (readFileSync(output, "utf8").replaceAll("\r\n", "\n") !== source)
       throw new Error("Cloud import models are out of date.");
   } else writeFileSync(output, source);
 })();
