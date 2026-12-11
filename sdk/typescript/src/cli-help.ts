@@ -237,13 +237,7 @@ function globalRows(
     );
   });
   const formats = visible.find((row) => rowName(row) === "format");
-  if (formats) {
-    formats.label = `--format <${choices.join("|")}>`;
-    visible.push({
-      label: "--json",
-      description: "Shorthand for --format json.",
-    });
-  }
+  if (formats) formats.label = `--format <${choices.join("|")}>`;
   return visible.map((row) =>
     optionRow(
       row.label === "--help" ? { ...row, label: "-h, --help" } : row,

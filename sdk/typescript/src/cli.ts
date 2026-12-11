@@ -85,9 +85,9 @@ import {
 } from "node:util";
 import { Cli, Errors, Formatter, Mcp, z } from "incur";
 import {
+  cliCompletion,
   cliOutputFormats,
   completeCli,
-  completionShell,
   serveIntegration,
   FRAMEWORK_VALUE_OPTIONS,
   INSPECTION_FLAGS,
@@ -2788,12 +2788,8 @@ export async function main(
   dependencies: CliDependencies = DEFAULT_DEPENDENCIES,
   onInterruptedSignIn?: () => void,
 ): Promise<number> {
-  const completion = completionShell.safeParse(process.env["COMPLETE"]);
-  const shellWords = completion.success
-    ? argv.slice(argv[0] === "--" ? 1 : 0)
-    : [];
-  // Shell words start with the executable. Select the command from its arguments.
-  if (completion.success) argv = shellWords.slice(1);
+  const completion = cliCompletion(argv);
+  if (completion) argv = completion.args;
   const separator = argv.indexOf("--");
   const literalArgs = separator < 0 ? [] : argv.slice(separator + 1);
   if (separator >= 0) argv = argv.slice(0, separator);
@@ -8607,10 +8603,10 @@ export async function main(
   // Schemas and manifests can render Markdown even for scan commands.
   const choices =
     describeInputs || argv.includes("--llms") ? formats.all : formats.result;
-  if (completion.success) {
+  if (completion) {
     await writeCliOutput(
       output,
-      completeCli(cli, cliOptions, completion.data, shellWords, choices),
+      completeCli(cli, cliOptions, completion, choices),
     );
     return 0;
   }
