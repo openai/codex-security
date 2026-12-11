@@ -9,9 +9,9 @@ import { startRpcServer } from "./support/rpc-server.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 
 test("scan startup failures reach the MCP caller", async (t) => {
-  const root = await temporaryDirectory("workbench-start-errors-");
+  const root = await temporaryDirectory("workbench-start-errors-", true);
   t.after(() => rm(root, { recursive: true, force: true }));
-  const bundle = join(root, "server.cjs");
+  const bundle = join(root, "mcp", "server.cjs");
   await buildServer(bundle);
   await mkdir(join(root, "scripts"));
   const server = startRpcServer({
@@ -21,6 +21,8 @@ test("scan startup failures reach the MCP caller", async (t) => {
       ...process.env,
       CODEX_SECURITY_PLUGIN_ROOT: root,
       CODEX_SECURITY_PYTHON_COMMAND: fixturePython,
+      CODEX_SECURITY_STATE_DIR: root,
+      CODEX_SECURITY_SCAN_ROOT: undefined,
     },
   });
   t.after(() => server.stop());
@@ -32,10 +34,8 @@ test("scan startup failures reach the MCP caller", async (t) => {
       `import os, signal, sys
 
 def main():
-    if sys.argv[1] == "resolve-scan-root":
-        print('{"scanRoot": "."}')
-        return
     assert sys.argv[1] == "start-scan"
+    assert sys.argv[sys.argv.index("--scan-root") + 1] == os.path.join(os.getcwd(), "scans")
     ${beforeExit}
     os._exit(23)
 `,
