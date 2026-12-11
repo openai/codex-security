@@ -13,6 +13,7 @@ import {
 } from "node:fs/promises";
 import { join, relative, resolve } from "node:path";
 import { createReadStream } from "node:fs";
+import { on } from "node:events";
 import { pipeline } from "node:stream";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
@@ -3852,7 +3853,9 @@ async function readSessionUsage(
     const decoder = await createZstdDecompress();
     const stream = pipeline(createReadStream(path), decoder, () => {});
     try {
-      for await (const chunk of stream) {
+      // Keep decoded data from earlier frames when a later checksum fails
+      // in the same input chunk. The stream iterator drops buffered reads.
+      for await (const [chunk] of on(stream, "data", { close: ["end"] })) {
         const bytes =
           typeof throughOffset === "number"
             ? chunk.subarray(0, Math.max(0, throughOffset - session.offset))

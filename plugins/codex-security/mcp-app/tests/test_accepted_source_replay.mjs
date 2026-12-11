@@ -3,6 +3,7 @@ import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { after, test } from "node:test";
 import { importSource } from "./import-module.ts";
+import { fakeComparison } from "./deep_scan_coordinator_fixture.ts";
 import { readJson, writeJson } from "./support/json.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 
@@ -174,7 +175,7 @@ async function replay(root, batches) {
         };
       }),
     );
-    await mergeBatch(result, inputs, root, compare, (error) => {
+    await mergeBatch(result, inputs, root, fakeComparison(compare), (error) => {
       throw error;
     });
     const checkpoint = path.join(root, `iteration-${index}.json`);
