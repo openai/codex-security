@@ -128,9 +128,9 @@ test("each auto-merge gate reports its own failed requirement", () => {
   for (const [field, change] of Object.entries(cases)) {
     const candidate = structuredClone(value);
     change(candidate);
-    expect(errors(candidate)).toContain(
-      "auto_merge_candidate gate failed: " + field,
-    );
+    const failures = errors(candidate);
+    expect(failures).toContain("auto_merge_candidate gate failed: " + field);
+    expect(failures.join()).not.toContain("strong regression protection");
   }
 });
 

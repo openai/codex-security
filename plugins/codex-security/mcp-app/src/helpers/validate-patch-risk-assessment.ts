@@ -89,24 +89,17 @@ export function validatePatchRiskAssessment(assessment: unknown): string[] {
   if (["revise", "block"].includes(recommendation) && !affirmativeFailure)
     errors.push(`${recommendation} requires affirmative failure evidence`);
 
-  if (
-    assessment.regressionProtection.rating === "strong" &&
-    (!assessment.regressionProtection.exactHeadChecksPassed ||
-      !assessment.validation.every((item) => item.status === "passed"))
-  )
-    errors.push(
-      "strong regression protection requires passed checks at the assessed head",
-    );
-
+  const { exactHeadChecksPassed, rating } = assessment.regressionProtection;
+  const validationPassed = assessment.validation.every(
+    (item) => item.status === "passed",
+  );
   if (workflowLabel === "auto_merge_candidate") {
     const requirements: Record<string, boolean> = {
       "impact.rating": assessment.impact.rating === "low",
       "regressionLikelihood.rating":
         assessment.regressionLikelihood.rating === "low",
-      "regressionProtection.rating":
-        assessment.regressionProtection.rating === "strong",
-      "regressionProtection.exactHeadChecksPassed":
-        assessment.regressionProtection.exactHeadChecksPassed,
+      "regressionProtection.rating": rating === "strong",
+      "regressionProtection.exactHeadChecksPassed": exactHeadChecksPassed,
       "recoverability.rating": assessment.recoverability.rating === "easy",
       "confidence.rating": assessment.confidence.rating === "high",
       "applicability.status": applicability === "confirmed",
@@ -114,12 +107,17 @@ export function validatePatchRiskAssessment(assessment: unknown): string[] {
       "statusQuoRisk.rating": assessment.statusQuoRisk.rating !== "unknown",
       autoMergeExclusions: assessment.autoMergeExclusions.length === 0,
       unknowns: unknowns.length === 0,
-      validation: assessment.validation.every(
-        (item) => item.status === "passed",
-      ),
+      validation: validationPassed,
     };
     for (const [field, passed] of Object.entries(requirements))
       if (!passed) errors.push(`auto_merge_candidate gate failed: ${field}`);
+  } else if (
+    rating === "strong" &&
+    (!exactHeadChecksPassed || !validationPassed)
+  ) {
+    errors.push(
+      "strong regression protection requires passed checks at the assessed head",
+    );
   }
   return errors;
 }
