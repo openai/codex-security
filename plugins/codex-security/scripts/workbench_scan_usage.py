@@ -653,33 +653,54 @@ def collect_scan_usage_safely(
 
 
 def _saved_rollout_counts(
-    stored: Mapping[str, Any], scope: set[str], roles: Mapping[str, Any]
+    stored: Mapping[str, Any], scope: set[str], workers: Mapping[str, Any], parents: set[str]
 ) -> dict[str, dict[str, int]]:
-    """Recover an omitted SDK subtotal only when a single thread accounts for the difference."""
-    times = stored.get("rolloutTimes", {})
+    """Recover an omitted SDK subtotal only when one worker accounts for the difference."""
     counts = stored.get("rolloutCounts", {})
-    threads = {key for key in scope if key.startswith("thread:")}
+    threads = {key for key in scope if key.startswith("thread:")} - parents
     missing = threads - counts.keys()
     if (
-        times
-        and len(missing) == 1
-        and times.keys() <= counts.keys() <= threads
-        and len(threads) == sum(role["threadCount"] for role in roles.values())
+        not stored.get("rolloutTimes")
+        or len(missing) != 1
+        or len(threads) != workers["threadCount"]
     ):
-        remainder = {
-            field: sum(role[field] for role in roles.values())
-            - sum(row[field] for row in counts.values())
-            for field in TOKEN_FIELDS.values()
-        }
-        if min(remainder.values()) >= 0 and _uncached_input(remainder) >= 0:
-            if any(
-                role.get("cacheWriteInputTokensReported") is False for role in roles.values()
-            ) and all(
-                row.get("cacheWriteInputTokensReported") is not False for row in counts.values()
-            ):
-                remainder["cacheWriteInputTokensReported"] = False
-            return {**counts, missing.pop(): remainder}
-    return counts
+        return counts
+    # Older records stored only timed counts. The parent can also omit
+    # writes, so subtract known workers from their own role's subtotal.
+    known = [counts[key] for key in threads & counts.keys()]
+    remainder = {
+        field: workers[field] - sum(row[field] for row in known) for field in TOKEN_FIELDS.values()
+    }
+    if min(remainder.values()) < 0 or _uncached_input(remainder) < 0:
+        return counts
+    if workers.get("cacheWriteInputTokensReported") is False and all(
+        row.get("cacheWriteInputTokensReported") is not False for row in known
+    ):
+        remainder["cacheWriteInputTokensReported"] = False
+    return {**counts, missing.pop(): remainder}
+
+
+def _sdk_cutoffs(
+    stored: Mapping[str, Any],
+    counts: Mapping[str, Any],
+    times: Mapping[str, str],
+    surviving: Mapping[str, str],
+) -> dict[str, str]:
+    """A replacement can retire the rollout that dated an SDK receipt."""
+    remaining = {_timestamp_ns(at): at for at in surviving.values()}
+    retired = {_timestamp_ns(at) for at in times.values()} - remaining.keys()
+    cutoffs = {}
+    for key in counts.keys() - times.keys():
+        cutoff = stored.get("sdkCutoffs", {}).get(key, stored["usage"]["tokensUpdatedAt"])
+        when = _timestamp_ns(cutoff)
+        if when in retired:
+            # An unrelated repeat after the original save cannot date this worker.
+            earlier = max((stamp for stamp in remaining if stamp < when), default=None)
+            if earlier is None:
+                continue
+            cutoff = remaining[earlier]
+        cutoffs[key] = cutoff
+    return cutoffs
 
 
 def collect_retry_usage(
@@ -698,11 +719,13 @@ def collect_retry_usage(
     receipts: dict[str, tuple[str, dict[str, Any]]] = {}
     replaced: dict[str, str] = {}
     events = options.setdefault("rollout_events", {})
+    parents: set[str] = set()
     current = collect_scan_usage_safely(
         connection,
         scan,
         receipts_by_attempt=receipts if legacy else None,
         replaced_rollouts=replaced,
+        parent_threads=parents,
         **options,
     )
     scope = set(stored.get("tokenScope", previous.get("coverageScope", [])))
@@ -729,27 +752,34 @@ def collect_retry_usage(
         for key, at in times.items()
         if key not in replaced or _timestamp_ns(replaced[key]) < _timestamp_ns(at)
     }
-    counts = _saved_rollout_counts(stored, scope, roles)
-    cutoffs = {
-        key: stored.get("sdkCutoffs", {}).get(key, previous["tokensUpdatedAt"])
-        for key in counts.keys() - times.keys()
-    }
-    if cutoffs:
+    counts = _saved_rollout_counts(stored, scope, roles["workers"], parents)
+    cutoffs = _sdk_cutoffs(stored, counts, times, surviving)
+    if cutoffs or "sdkCutoffs" in stored:
         stored = {**stored, "rolloutCounts": counts, "sdkCutoffs": cutoffs}
+
+    # A fresh correction for one worker cannot authorize another worker's
+    # stale rollout. Keep that worker's SDK counts in both totals.
+    newer_event = False
+    for key, cutoff in cutoffs.items():
+        if key not in events or key in parents:
+            continue
+        at, reading = events[key]
+        if at is None or reading == counts[key]:
+            continue
+        if _timestamp_ns(at) > _timestamp_ns(cutoff):
+            newer_event = True
+        elif _token_quality(reading) == _token_quality(counts[key]):
+            for field in TOKEN_FIELDS.values():
+                delta = counts[key][field] - reading[field]
+                current[field] += delta
+                current["byRole"]["workers"][field] += delta
+            events[key] = (None, counts[key])
+            current["source"] = "codex_runtime"
 
     # Check every worker even when another one is stale. A more complete
     # reading can still win on quality and needs the verified clocks.
     stale = False
     replayed = False
-    # A worker that previously contributed only an SDK receipt can now
-    # have its first timed correction. Compare it with that worker's cutoff.
-    newer_event = any(
-        key in cutoffs
-        and reading != counts[key]
-        and at is not None
-        and _timestamp_ns(at) > _timestamp_ns(cutoffs[key])
-        for key, (at, reading) in events.items()
-    )
     for key, at in surviving.items():
         if key not in events:
             stale = True
@@ -778,7 +808,8 @@ def collect_retry_usage(
             for key, (at, reading) in events.items()
             if at is not None
             and counts.get(key) == reading
-            and _timestamp_ns(at) > _timestamp_ns(times.get(key) or cutoffs[key])
+            and _timestamp_ns(at)
+            > _timestamp_ns(times.get(key) or cutoffs.get(key, previous["tokensUpdatedAt"]))
         }
         if confirmed:
             times = {**times, **confirmed}
@@ -844,6 +875,7 @@ def collect_scan_usage(
     completed_turn_id: str | None = None,
     receipts_by_attempt: dict[str, tuple[str, dict[str, Any]]] | None = None,
     replaced_rollouts: dict[str, str] | None = None,
+    parent_threads: set[str] | None = None,
     rollout_events: RolloutEvents | None = None,
 ) -> dict[str, Any]:
     """Count attributable session receipts during the scan window and report missing coverage.
@@ -860,6 +892,8 @@ def collect_scan_usage(
     if validation_thread_id:
         roots.append(validation_thread_id)
         parent_ids.add(validation_thread_id)
+    if parent_threads is not None:
+        parent_threads.update(f"thread:{key}" for key in parent_ids)
     warnings: set[str] = set()
     worker_directories = _scan_worker_directories(connection, scan, warnings)
     started_at = _timestamp(scan["started_at"])

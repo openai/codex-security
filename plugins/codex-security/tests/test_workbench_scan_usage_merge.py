@@ -865,6 +865,16 @@ def test_retry_cannot_date_an_older_receipt_with_an_unrelated_rollout(deep, repl
         assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 16
 
 
+def _omit_untimed_count(deep):
+    # Older records stored counts only for threads with a rollout.
+    with closing(sqlite3.connect(deep.state_dir / "workbench.sqlite3")) as db, db:
+        db.execute(
+            """UPDATE scans SET cost_json = json_remove(cost_json,
+                   '$.rolloutCounts."thread:second"') WHERE id = ?""",
+            (deep.scan_id,),
+        )
+
+
 @pytest.mark.parametrize("delay", [3, 7])
 @pytest.mark.parametrize("older_record", [False, True])
 @pytest.mark.parametrize("save_repeat", [None, False, True])
@@ -881,13 +891,7 @@ def test_first_worker_rollout_can_correct_a_saved_sdk_count(deep, delay, older_r
     deep.receipt("second", _tokens(150, cached_input_tokens=140), attempt=2, delay=2)
     assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 280
     if older_record:
-        # Older records stored counts only for threads with a rollout.
-        with closing(sqlite3.connect(deep.state_dir / "workbench.sqlite3")) as db, db:
-            db.execute(
-                """UPDATE scans SET cost_json = json_remove(cost_json,
-                       '$.rolloutCounts."thread:second"') WHERE id = ?""",
-                (deep.scan_id,),
-            )
+        _omit_untimed_count(deep)
     _rollout(
         deep.target.parent,
         "first",
@@ -982,3 +986,106 @@ def test_first_rollout_with_no_change_cannot_date_an_older_receipt(deep, existin
     assert deep.read_usage()["cacheWriteInputTokens"] == 7
     for _ in range(2):
         assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 16
+
+
+@pytest.mark.parametrize("save_first", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_each_worker_must_correct_its_own_sdk_count(deep, save_first, reverse):
+    def at(offset):
+        return deep.started_at + timedelta(microseconds=offset)
+
+    deep.write_parent_rollout([_token_event(at(2), 100, writes=None)])
+    deep.write_rollout(
+        "first", [_token_event(at(6), 150, cached_input_tokens=140)], parent="scan-parent"
+    )
+    deep.write_rollout("third", [_token_event(at(1), 150)], parent="scan-parent")
+    deep.receipt("second", _tokens(150, cached_input_tokens=140), attempt=2, delay=2)
+    deep.receipt("fourth", _tokens(150, cached_input_tokens=140), attempt=4, delay=5)
+    assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 420
+    _rollout(
+        deep.target.parent,
+        "first",
+        [_token_event(at(4), 150, cached_input_tokens=140)],
+        parent_thread_id="scan-parent",
+    )
+    _rollout(
+        deep.target.parent, "third", [_token_event(at(8), 150)], parent_thread_id="scan-parent"
+    )
+    assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 420
+    newer, older = ("fourth", "second") if reverse else ("second", "fourth")
+    deep.write_rollout(newer, [_token_event(at(7), 150)], parent="scan-parent")
+    if save_first:
+        assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 280
+    deep.write_rollout(older, [_token_event(at(3), 150)], parent="scan-parent")
+    for _ in range(2):
+        usage = deep.fail()["scan"]["usage"]
+        assert usage["cachedInputTokens"] == 280
+    _rollout(deep.target.parent, older, [_token_event(at(9), 150)], parent_thread_id="scan-parent")
+    assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 140
+
+
+@pytest.mark.parametrize("older_record", [True, False])
+def test_partial_sdk_count_can_be_confirmed_when_parent_also_omits_writes(deep, older_record):
+    def at(offset):
+        return deep.started_at + timedelta(microseconds=offset)
+
+    deep.write_parent_rollout([_token_event(at(2), 100, writes=None)])
+    deep.write_rollout(
+        "first", [_token_event(at(6), 150, cached_input_tokens=140)], parent="scan-parent"
+    )
+    deep.receipt("second", _tokens(150, cached_input_tokens=140, writes=None), attempt=2, delay=2)
+    assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 280
+    if older_record:
+        _omit_untimed_count(deep)
+    # The conflicting first worker blocks the retry, but the second
+    # worker still confirms its partial count at eight microseconds.
+    _rollout(
+        deep.target.parent,
+        "first",
+        [_token_event(at(4), 150, cached_input_tokens=120)],
+        parent_thread_id="scan-parent",
+    )
+    deep.write_rollout(
+        "second",
+        [_token_event(at(8), 150, cached_input_tokens=140, writes=None)],
+        parent="scan-parent",
+    )
+    saved = deep.fail()["scan"]["usage"]
+    assert saved["cachedInputTokens"] == 280
+    assert datetime.fromisoformat(saved["tokensUpdatedAt"]) == at(8)
+
+    _rollout(
+        deep.target.parent,
+        "first",
+        [_token_event(at(5), 150, cached_input_tokens=140)],
+        parent_thread_id="scan-parent",
+    )
+    _rollout(
+        deep.target.parent,
+        "second",
+        [_token_event(at(7), 150, writes=None)],
+        parent_thread_id="scan-parent",
+    )
+    assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 280
+
+
+@pytest.mark.parametrize("save_replacement", [False, True])
+def test_sdk_replacement_retires_the_old_rollout_time(deep, save_replacement):
+    def at(offset):
+        return deep.started_at + timedelta(microseconds=offset)
+
+    deep.write_parent_rollout([_token_event(at(2), 100, writes=None)])
+    deep.write_rollout(
+        "first",
+        [_token_event(at(6), 150, cached_input_tokens=140, writes=None)],
+        parent="scan-parent",
+    )
+    deep.receipt("second", _tokens(150, cached_input_tokens=140), attempt=2, delay=2)
+    assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 280
+    deep.receipt("first", _tokens(150, cached_input_tokens=140), attempt=1, delay=7)
+    if save_replacement:
+        assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 280
+    _rollout(deep.target.parent, "scan-parent", [_token_event(at(1), 100, writes=None)])
+    deep.write_rollout("second", [_token_event(at(4), 150)], parent="scan-parent")
+    for _ in range(2):
+        assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 140
