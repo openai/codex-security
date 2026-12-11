@@ -455,15 +455,15 @@ def _git_file_digest(target: Path, path: str, blob: str) -> str:
     raise SystemExit(f"Reviewed file no longer matches its registered Git blob: {path}")
 
 
-def _path_in_scopes(path: str, scopes: Iterable[str]) -> bool:
-    relative = PurePosixPath(path)
-    return any(relative.is_relative_to(scope) for scope in scopes)
-
-
-def _require_scope(scan: sqlite3.Row, paths: dict[str, None], includes: list[str]) -> None:
-    exclusions = requested_exclude_paths(scan)
+def _require_scope(scan: sqlite3.Row, paths: Iterable[str], includes: list[str]) -> None:
+    included = {PurePosixPath(scope).parts for scope in includes}
+    excluded = {PurePosixPath(scope).parts for scope in requested_exclude_paths(scan)}
+    # A declared path can be deep. Only build prefixes at registered scope depths.
+    depths = {len(scope) for scope in included | excluded}
     for path in paths:
-        if not _path_in_scopes(path, includes) or _path_in_scopes(path, exclusions):
+        parts = PurePosixPath(path).parts
+        prefixes = {parts[:depth] for depth in depths if depth <= len(parts)}
+        if prefixes.isdisjoint(included) or not prefixes.isdisjoint(excluded):
             raise SystemExit(f"Reviewed file is outside the registered scope: {path}")
 
 

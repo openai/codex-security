@@ -96,7 +96,9 @@ def test_receipt_hashes_crlf_checkout_of_lf_blob(tmp_path: Path, conversion: str
     (target / "src").mkdir(parents=True)
     path = "src/main.py"
     source = target / path
-    source.write_bytes(b"pass\n")
+    # Put the CR and LF in separate 1 MiB reads for the attributes case.
+    line = b"x" * (1024 * 1024 - 1) if conversion == "attributes" else b"pass"
+    source.write_bytes(line + b"\n")
 
     def git(*args: str) -> bytes:
         return subprocess.check_output(["git", *args], cwd=target)
@@ -107,11 +109,11 @@ def test_receipt_hashes_crlf_checkout_of_lf_blob(tmp_path: Path, conversion: str
     commit_files(target)
     source.unlink()
     git("checkout", "--", path)
-    assert git("show", f"HEAD:component/{path}") == b"pass\n"
-    assert source.read_bytes() == b"pass\r\n"
+    assert git("show", f"HEAD:component/{path}") == line + b"\n"
+    assert source.read_bytes() == line + b"\r\n"
     scan = registered_scan(tmp_path, target)
 
-    assert review(scan, [path]) == {path: hashlib.sha256(b"pass\r\n").hexdigest()}
+    assert review(scan, [path]) == {path: hashlib.sha256(line + b"\r\n").hexdigest()}
     (target / ".gitattributes").write_text(f"{path} -text\n")
     with pytest.raises(SystemExit, match="registered Git blob"):
         review(scan, [path])
