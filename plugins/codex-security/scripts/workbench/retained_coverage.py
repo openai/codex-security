@@ -2365,6 +2365,7 @@ def merge_saved_results(
                 continue
             if relative == "parent" and parent_is_canonical:
                 if valid_finding(value) and not retained_finding_scope(relative, value):
+                    warnings.append(f"Skipped out-of-scope finding from {relative}.")
                     continue
                 finding = copy.deepcopy(value)
                 group = row_groups.get((relative, index))

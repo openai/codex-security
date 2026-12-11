@@ -141,8 +141,7 @@ def test_recovered_parent_checkpoint_preserves_scope_filter(
         remove_draft(scan_dir)
     stop_draft(state, home, scan_id, retry=retry)
     scan = get_scan(state, scan_id)["scan"]
-    # Frozen replay preserves the same authoritative canonical document.
-    retained = location.startswith("src/") or parent == "canonical"
+    retained = location.startswith("src/")
     assert scan["findingCount"] == int(retained)
     if retained:
         assert scan["findings"][0]["locations"][0]["path"] == location
