@@ -34,6 +34,9 @@ test("SastBench accepts plain JSON or complete line-delimited blocks after malfo
   for (const output of [
     json,
     fenced.replaceAll("\n", "\r\n"),
+    fenced + "`",
+    fenced.replaceAll("```", "````"),
+    JSON.stringify(Array(32_000).fill({})) + "\n" + fenced,
     "Example: " + json + "\n" + fenced,
     fenced + "\n" + json + " (example)",
     "```typescript\n{}\n```\n" + fenced.replace("```json", "```"),
@@ -42,6 +45,7 @@ test("SastBench accepts plain JSON or complete line-delimited blocks after malfo
     assert.equal(verdict(output), "confirmed");
   for (const output of [
     "Summary: " + json,
+    fenced.replace("```json", "````json"),
     "```json " + json + "```",
     "```json\ninvalid\n```\n" + json,
     "```json\ntruncated output\n".repeat(16_000),
@@ -68,6 +72,10 @@ test("multiple verdict blocks earn no decision, even if identical", () => {
     fenced + "\n" + fenced,
     fenced + "\n" + closed,
     closed + "\n" + fenced,
+    fenced + "\n" + closed + "`",
+    closed + "`\n" + fenced,
+    closed + "\n" + fenced + "`",
+    fenced + "`\n" + closed,
     ...["The template starts with {.", 'The template starts with ".'].flatMap(
       (prose) => [
         prose + "\n" + dismissal + "\n" + fenced,

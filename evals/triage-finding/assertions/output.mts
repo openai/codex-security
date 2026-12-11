@@ -124,13 +124,20 @@ function parseTriageJson(candidate: string) {
   }
 }
 
+function atLineBoundary(text: string, index: number, step: -1 | 1) {
+  // Stop at the next non-space instead of rescanning a compact JSON line.
+  while (index >= 0 && index < text.length && text[index] !== "\n") {
+    if (/\S/.test(text[index])) return false;
+    index += step;
+  }
+  return true;
+}
+
 function hasStandaloneResult(text: string) {
   for (const { start, end } of objectSpans(text, true)) {
-    const lineStart = text.lastIndexOf("\n", start - 1) + 1;
-    const lineEnd = text.indexOf("\n", end);
     if (
-      !text.slice(lineStart, start).trim() &&
-      !text.slice(end, lineEnd < 0 ? undefined : lineEnd).trim() &&
+      atLineBoundary(text, start - 1, -1) &&
+      atLineBoundary(text, end, 1) &&
       parseTriageJson(text.slice(start, end))
     )
       return true;
@@ -148,9 +155,10 @@ export function extractTriageResult(
   if (plain) return plain;
   let selected: TriageResult | undefined;
   let fenceStart = -1;
+  let fenceLength = 0;
   let outsideStart = 0;
   let extraResult = false;
-  for (const match of text.matchAll(/^[\t ]*```([^\r\n]*)\r?$/gm)) {
+  for (const match of text.matchAll(/^[\t ]*(`{3,})([^\r\n]*)\r?$/gm)) {
     if (fenceStart < 0) {
       if (
         requireSingle &&
@@ -158,8 +166,9 @@ export function extractTriageResult(
       ) {
         extraResult = true;
       }
+      fenceLength = match[1].length;
       fenceStart = match.index + match[0].length;
-    } else if (/^[\t ]*$/.test(match[1])) {
+    } else if (match[1].length >= fenceLength && /^[\t ]*$/.test(match[2])) {
       const parsed = parseTriageJson(text.slice(fenceStart, match.index));
       if (parsed) {
         if (!requireSingle) return parsed;
