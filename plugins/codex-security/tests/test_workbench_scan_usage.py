@@ -2970,7 +2970,10 @@ def test_saved_partial_writes_only_break_ties_within_the_latest_breakdown(scan_u
         "observedAt": (START + timedelta(seconds=1)).isoformat(),
     }
     merge = scan_usage.merge_scan_usage_fields
-    assert merge({"usage": earlier}, {"usage": later})["usage"] == earlier
+    assert merge({"usage": earlier}, {"usage": later})["usage"] == {
+        **later,
+        "cacheWriteInputTokens": 12,
+    }
     corrected = {**later, "cachedInputTokens": 140}
     assert merge({"usage": earlier}, {"usage": corrected})["usage"] == corrected
 
@@ -3000,9 +3003,9 @@ def test_delayed_reading_cannot_replace_a_newer_breakdown_with_carried_writes(sc
     assert merge(merge(first, latest), delayed) == batch
 
 
-def _partial_usage_receipt(observed, cached, subtotal, updated=None):
+def _partial_usage_receipt(observed, cached, subtotal, updated=None, *, inputs=100):
     usage = {
-        **_counts(100, cached, 0, cache_write_input_tokens=subtotal),
+        **_counts(inputs, cached, 0, cache_write_input_tokens=subtotal),
         "cacheWriteInputTokensReported": False,
         "coverage": "complete",
         "threadCount": 1,
@@ -3073,3 +3076,37 @@ def test_partial_writes_do_not_replace_the_newer_rollout_window(scan_usage):
     assert usage["cacheWriteInputTokens"] == 8
     assert usage["window"] == latest["usage"]["window"]
     assert usage["window"]["startedAt"] <= usage["tokensUpdatedAt"] <= usage["window"]["endedAt"]
+
+
+@pytest.mark.parametrize("pairs", [((0, 12), (140, 0), (0, 0)), ((10, 8), (20, 1), (10, 2))])
+def test_partial_writes_survive_intervening_breakdowns(scan_usage, workbench_api, pairs):
+    readings = [
+        _partial_usage_receipt(index, reads, writes, inputs=150)
+        for index, (reads, writes) in enumerate(pairs, start=1)
+    ]
+    merge = scan_usage.merge_scan_usage_fields
+    for first, second, last in permutations(readings):
+        stored = workbench_api["encode_scan_cost"](merge(first, second))
+        saved = scan_usage.stored_scan_cost_fields(stored, for_merge=True)
+        result = merge(saved, last)
+        assert result == merge(first, second, last)
+        assert result["usage"]["cacheWriteInputTokens"] == pairs[0][1]
+        assert result["usage"]["cachedInputTokens"] == pairs[2][0]
+        assert result["usage"]["observedAt"] == readings[2]["usage"]["observedAt"]
+
+
+def test_stored_partial_writes_are_private_and_expire_with_the_token_total(
+    scan_usage, workbench_api
+):
+    merge = scan_usage.merge_scan_usage_fields
+    first = _partial_usage_receipt(1, 10, 8)
+    other = _partial_usage_receipt(2, 20, 1)
+    fields = merge(first, other)
+    stored = workbench_api["encode_scan_cost"](fields)
+    assert scan_usage.stored_scan_cost_fields(stored) == {"usage": fields["usage"]}
+    with pytest.raises(SystemExit, match="invalid measured token usage"):
+        workbench_api["parse_scan_cost"](stored)
+    assert "partialWrites" not in merge(fields, _partial_usage_receipt(3, 10, 0, inputs=110))
+    fields["partialWrites"][0]["cacheWriteInputTokens"] = 100
+    with pytest.raises(SystemExit, match="invalid measured token usage"):
+        workbench_api["encode_scan_cost"](fields)

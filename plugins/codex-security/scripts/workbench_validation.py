@@ -242,6 +242,19 @@ def encode_scan_cost(cost: Any, *, stored: bool = True) -> str:
         allowed = {"usage", "cost"}
         if stored and "cost" in cost and usage_timestamp(cost.get("costObservedAt")) is not None:
             allowed.add("costObservedAt")
+        partial = cost.get("partialWrites")
+        if (
+            stored
+            and isinstance(partial, list)
+            and all(
+                isinstance(row, dict)
+                and set(row) == set(SCAN_USAGE_TOKEN_KEYS)
+                and all(type(count) is int and count >= 0 for count in row.values())
+                and row["cachedInputTokens"] + row["cacheWriteInputTokens"] <= row["inputTokens"]
+                for row in partial
+            )
+        ):
+            allowed.add("partialWrites")
         if stored and _valid_measured_scan_usage(cost.get("alternateUsage")):
             allowed.add("alternateUsage")
         if (

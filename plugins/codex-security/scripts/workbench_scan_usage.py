@@ -67,6 +67,8 @@ def stored_scan_cost_fields(value: str | None, *, for_merge: bool = False) -> di
     fields = {"usage": stored["usage"]}
     if for_merge and isinstance(stored.get("alternateUsage"), dict):
         fields["alternateUsage"] = stored["alternateUsage"]
+    if for_merge and isinstance(stored.get("partialWrites"), list):
+        fields["partialWrites"] = stored["partialWrites"]
     if isinstance(stored.get("cost"), dict):
         fields["cost"] = stored["cost"]
         if for_merge:
@@ -153,14 +155,17 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
         latest_coverage = (
             usage if latest_coverage is None else _merge_usage_coverage(latest_coverage, usage)
         )
-    usage, breakdown, alternate = _best_usage(readings) if readings else (None, None, None)
+    usage = alternate = None
+    if readings:
+        saved = [row for item in observations for row in item.get("partialWrites", [])]
+        usage, alternate, remaining = _best_usage(readings, saved)
+        if remaining:
+            merged["partialWrites"] = remaining
     if alternate is not None:
         merged["alternateUsage"] = alternate
     if usage is not None and latest_coverage is not None and latest_coverage is not usage:
-        # Borrow only the write subtotal. The window and source belong to
-        # the reading that supplied the breakdown, even on a later retry.
-        token_time = breakdown.get("observedAt")
-        usage = {**breakdown, "cacheWriteInputTokens": usage["cacheWriteInputTokens"]}
+        token_time = usage.get("observedAt")
+        usage = usage.copy()
         usage.pop("tokensObservedAt", None)
         if token_time is not None and token_time != latest_coverage.get("observedAt"):
             usage["tokensObservedAt"] = token_time
@@ -305,10 +310,18 @@ def _token_quality(usage: Mapping[str, Any]) -> tuple[int, bool]:
     return usage.get("totalTokens", -1), usage.get("cacheWriteInputTokensReported") is not False
 
 
+def _breakdown(usage: Mapping[str, Any]) -> tuple[int, ...]:
+    return tuple(
+        usage[key]
+        for key in ("inputTokens", "cachedInputTokens", "outputTokens", "reasoningOutputTokens")
+    )
+
+
 def _best_usage(
     readings: list[dict[str, Any]],
-) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None]:
-    """Return compatible counts, the chosen breakdown and the competing reading for retries."""
+    saved: list[dict[str, int]],
+) -> tuple[dict[str, Any], dict[str, Any] | None, list[dict[str, int]]]:
+    """Select readings by time and retain compatible partial writes for future corrections."""
     quality = max(map(_token_quality, readings))
     tied = [item for item in reversed(readings) if _token_quality(item) == quality]
     # A fresh read of an old rollout can undo a newer token correction.
@@ -323,14 +336,29 @@ def _best_usage(
         observed = _timestamp_ns(reading.get("observedAt"))
         return observed is not None, observed
 
-    # Older events cannot choose the breakdown, but may still supply a
-    # stronger partial write count for exactly the same breakdown.
-    def strongest_writes(breakdown):
-        best = breakdown
-        for reading in tied:
-            if _prefer_usage(reading, best):
-                best = reading
-        return best
+    # Only the best token total can win again. A different breakdown of
+    # that total can recur even after both observation times have advanced.
+    writes = {}
+    if not quality[1]:
+        for row in [*tied, *saved]:
+            if row["totalTokens"] != quality[0] or not row["cacheWriteInputTokens"]:
+                continue
+            key = _breakdown(row)
+            if (
+                key not in writes
+                or row["cacheWriteInputTokens"] > writes[key]["cacheWriteInputTokens"]
+            ):
+                writes[key] = {field: row[field] for field in TOKEN_FIELDS.values()}
+
+    def strongest_writes(reading):
+        if not writes:
+            return reading
+        best = writes.get(_breakdown(reading))
+        if best is None or best["cacheWriteInputTokens"] == reading["cacheWriteInputTokens"]:
+            return reading
+        revised = {**reading, "cacheWriteInputTokens": best["cacheWriteInputTokens"]}
+        revised.pop("byRole", None)
+        return revised
 
     latest_reading = max(current, key=observation_order)
     # A delayed correction can displace the latest rollout without
@@ -341,13 +369,15 @@ def _best_usage(
         key=observation_order,
         default=None,
     )
+    best = strongest_writes(latest_reading)
     if alternate is not None:
-        strongest = strongest_writes(alternate)
-        if strongest is not alternate:
-            alternate = {**alternate, "cacheWriteInputTokens": strongest["cacheWriteInputTokens"]}
-            # The old role totals no longer add up to the revised subtotal.
-            alternate.pop("byRole", None)
-    return strongest_writes(latest_reading), latest_reading, alternate
+        alternate = strongest_writes(alternate)
+    # Both selected readings already carry their own best subtotal.
+    if writes:
+        writes.pop(_breakdown(best), None)
+        if alternate is not None:
+            writes.pop(_breakdown(alternate), None)
+    return best, alternate, [writes[key] for key in sorted(writes)]
 
 
 def _prefer_usage(candidate: Mapping[str, Any], previous: Mapping[str, Any]) -> bool:
@@ -356,8 +386,7 @@ def _prefer_usage(candidate: Mapping[str, Any], previous: Mapping[str, Any]) -> 
     if current != prior:
         return current > prior
     # Partial write counts are comparable only for the same token breakdown.
-    fields = ("inputTokens", "cachedInputTokens", "outputTokens", "reasoningOutputTokens")
-    if not current[1] and all(candidate.get(key) == previous.get(key) for key in fields):
+    if not current[1] and _breakdown(candidate) == _breakdown(previous):
         if candidate["cacheWriteInputTokens"] != previous["cacheWriteInputTokens"]:
             return candidate["cacheWriteInputTokens"] > previous["cacheWriteInputTokens"]
     return False
@@ -646,10 +675,9 @@ def _worker_usage_receipts(
                 pass
     receipts = {}
     for thread_id, candidates in readings.items():
-        best, latest, _ = _best_usage(candidates)
+        best, _, _ = _best_usage(candidates, [])
         # Reusing an older subtotal must not backdate the worker's latest correction.
-        observed = _timestamp(latest["observedAt"])
-        best.pop("observedAt")
+        observed = _timestamp(best.pop("observedAt"))
         receipts[thread_id] = RolloutUsage(best, set(), observed, {})
     return receipts, missing, scope
 
