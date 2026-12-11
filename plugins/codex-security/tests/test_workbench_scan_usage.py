@@ -3480,3 +3480,57 @@ def test_matching_thread_counts_do_not_transfer_a_coverage_limit(scan_usage, wor
         saved = scan_usage.stored_scan_cost_fields(stored, for_merge=True)
         result = merge(saved, latest)
     assert merge(saved, smaller, low, high) == expected
+
+
+def test_native_worker_can_use_an_earlier_compatible_subtotal(deep):
+    deep.write_parent_rollout([_token_event(deep.started_at, 0)])
+    deep.write_rollout(
+        "worker", [_token_event(deep.started_at, 150, writes=None)], parent="scan-parent"
+    )
+    for attempt, (reads, writes) in enumerate(((0, 12), (140, 0)), 1):
+        tokens = _tokens(150, cached_input_tokens=reads, writes=writes)
+        tokens["cache_write_input_tokens_reported"] = False
+        deep.receipt("worker", tokens, attempt=attempt, delay=attempt)
+        saved = deep.fail()["scan"]["usage"]
+    fresh = deep.read_usage()
+    assert saved["cachedInputTokens"] == fresh["cachedInputTokens"] == 0
+    assert saved["cacheWriteInputTokens"] == fresh["cacheWriteInputTokens"] == 12
+    assert saved["byRole"] == fresh["byRole"]
+
+
+def test_complete_alternate_keeps_its_matching_price(scan_usage, workbench_api):
+    merge = scan_usage.merge_scan_usage_fields
+    runtime = _priced_reading(3, 10, 8)
+    rollout = _priced_reading(4, 10, 0)
+    delayed = _priced_reading(2, 20, 0)
+    for row, event in ((runtime, None), (rollout, 1), (delayed, 2)):
+        row["usage"]["cacheWriteInputTokensReported"] = True
+        if event:
+            row["usage"]["tokensUpdatedAt"] = (START + timedelta(seconds=event)).isoformat()
+    stored = workbench_api["encode_scan_cost"](merge(runtime, rollout))
+    saved = scan_usage.stored_scan_cost_fields(stored, for_merge=True)
+    result = merge(saved, delayed)
+    assert result["cost"] == runtime["cost"]
+    assert not result["usage"].get("warnings")
+    assert result == merge(runtime, rollout, delayed)
+
+
+def test_undated_token_reading_does_not_borrow_the_coverage_timestamp(scan_usage, workbench_api):
+    merge = scan_usage.merge_scan_usage_fields
+    latest = _partial_usage_receipt(2, 10, 0, updated=2)
+    latest["usage"]["threadCount"] = 2
+    coverage = _worker_limited_receipt(updated=1)
+    delayed = _worker_limited_receipt()
+    delayed["usage"]["observedAt"] = latest["usage"].pop("observedAt")
+    smaller = _partial_usage_receipt(4, 10, 0, inputs=80)
+    low, high = ({"cost": _priced_reading(1, 10, writes)["cost"]} for writes in (5, 8))
+    expected = merge(latest, coverage, delayed, smaller, low, high)
+    assert expected["cost"] == low["cost"]
+    stored = workbench_api["encode_scan_cost"](merge(latest, coverage))
+    saved = scan_usage.stored_scan_cost_fields(stored, for_merge=True)
+    assert merge(saved, delayed, smaller, low, high) == expected
+    assert scan_usage.stored_scan_cost_fields(stored) == {"usage": saved["usage"]}
+    with pytest.raises(SystemExit, match="invalid measured token usage"):
+        workbench_api["parse_scan_cost"](stored)
+    with pytest.raises(SystemExit, match="invalid measured token usage"):
+        workbench_api["encode_scan_cost"]({**saved, "tokenTimeMissing": 1})

@@ -70,6 +70,7 @@ def stored_scan_cost_fields(value: str | None, *, for_merge: bool = False) -> di
             ("alternateUsage", dict),
             ("multiThreadAt", (str, type(None))),
             ("tokenThreadCount", int),
+            ("tokenTimeMissing", bool),
             ("tokenWrites", int),
             ("tokenRoles", dict),
             ("coverageRoles", dict),
@@ -169,12 +170,15 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
         if (
             "tokensObservedAt" in usage
             or "tokenThreadCount" in observation
+            or "tokenTimeMissing" in observation
             or "tokenWrites" in observation
             or "tokenRoles" in observation
         ):
             reading = usage.copy()
             if "tokensObservedAt" in usage:
                 reading["observedAt"] = reading.pop("tokensObservedAt")
+            elif observation.get("tokenTimeMissing"):
+                reading.pop("observedAt", None)
             if "tokenThreadCount" in observation:
                 reading["threadCount"] = observation["tokenThreadCount"]
                 reading.pop("byRole", None)
@@ -205,6 +209,9 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
         usage.pop("tokensObservedAt", None)
         if token_time is not None and token_time != latest_coverage.get("observedAt"):
             usage["tokensObservedAt"] = token_time
+        elif token_time is None and "observedAt" in latest_coverage:
+            # Undated readings must not inherit a later coverage timestamp.
+            merged["tokenTimeMissing"] = True
         for field in (
             "coverage",
             "coverageScope",
@@ -253,7 +260,8 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     if (
         cost is not None
         and usage is not None
-        and usage.get("cacheWriteInputTokensReported") is False
+        # A complete alternate can still win after a delayed correction.
+        and (usage.get("cacheWriteInputTokensReported") is False or "alternateUsage" in merged)
     ):
         extra = _partial_prices(estimates, usage["totalTokens"], cost)
         if extra:
@@ -677,11 +685,24 @@ def collect_scan_usage(
             )
 
     runtime_receipts_used = False
-    for receipt_thread_id, receipt in receipts.items():
+    for receipt_thread_id, candidates in receipts.items():
         native = measured_threads.get(receipt_thread_id)
-        extends_native = native is None or receipt.tokens["totalTokens"] > native["totalTokens"]
-        if native is None or _prefer_usage(receipt.tokens, native):
-            measured_threads[receipt_thread_id] = receipt.tokens
+        if native is not None:
+            # If the rollout wins a tie, an older receipt for that same
+            # breakdown can still supply writes that the rollout omitted.
+            candidates = [
+                row
+                for row in candidates
+                if _token_quality(row) > _token_quality(native)
+                or _breakdown(row) == _breakdown(native)
+            ]
+            if not candidates:
+                continue
+        best, _ = _best_usage(candidates, [], [])
+        observed = _timestamp(best.pop("observedAt"))
+        extends_native = native is None or best["totalTokens"] > native["totalTokens"]
+        if native is None or _prefer_usage(best, native):
+            measured_threads[receipt_thread_id] = best
             accepted_thread_ids.add(receipt_thread_id)
             runtime_receipts_used = True
             if extends_native:
@@ -690,10 +711,8 @@ def collect_scan_usage(
                 # compaction requests are present when their rollouts are absent.
                 missing_thread_ids.add(receipt_thread_id)
                 warnings.add("worker_rollout_usage_incomplete")
-            if receipt.tokens_updated_at is not None:
-                tokens_updated_at = max(
-                    tokens_updated_at or receipt.tokens_updated_at, receipt.tokens_updated_at
-                )
+            if observed is not None:
+                tokens_updated_at = max(tokens_updated_at or observed, observed)
     unresolved_receipts = missing_receipts - complete_native_thread_ids
     if unresolved_receipts:
         missing_thread_ids.update(unresolved_receipts)
@@ -758,7 +777,7 @@ def _worker_usage_receipts(
     started_at: datetime,
     completed_at: datetime,
     warnings: set[str],
-) -> tuple[dict[str, RolloutUsage], set[str], set[str]]:
+) -> tuple[dict[str, list[dict[str, Any]]], set[str], set[str]]:
     if scan["mode"] != "deep":
         return {}, set(), set()
     directory = worker_usage_directory(scan["id"])
@@ -819,13 +838,7 @@ def _worker_usage_receipts(
             except OSError:
                 # The receipt warning and missing-attempt scope are already retained.
                 pass
-    receipts = {}
-    for thread_id, candidates in readings.items():
-        best, _ = _best_usage(candidates, [], [])
-        # Reusing an older subtotal must not backdate the worker's latest correction.
-        observed = _timestamp(best.pop("observedAt"))
-        receipts[thread_id] = RolloutUsage(best, set(), observed, {})
-    return receipts, missing, scope
+    return readings, missing, scope
 
 
 def _thread_ids(*ids: str | None) -> list[str]:

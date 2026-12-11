@@ -246,6 +246,14 @@ def encode_scan_cost(cost: Any, *, stored: bool = True) -> str:
         allowed = {"usage", "cost"}
         if stored and "cost" in cost and usage_timestamp(cost.get("costObservedAt")) is not None:
             allowed.add("costObservedAt")
+        if (
+            stored
+            and cost.get("tokenTimeMissing") is True
+            and isinstance(cost["usage"], dict)
+            and "observedAt" in cost["usage"]
+            and "tokensObservedAt" not in cost["usage"]
+        ):
+            allowed.add("tokenTimeMissing")
         token_threads = cost.get("tokenThreadCount")
         if stored and type(token_threads) is int and token_threads > 0:
             allowed.add("tokenThreadCount")
