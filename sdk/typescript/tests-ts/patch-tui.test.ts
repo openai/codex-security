@@ -227,6 +227,24 @@ test("combines the high severity preset, individual selection and an optional dr
 
 test("submits the current selection when keys arrive together", async () => {
   for (const [keys, expected] of [
+    ["n" + enter, null],
+    [
+      "r" + enter,
+      {
+        severity: "low",
+        occurrenceIds: ["occ_1", "occ_2", "occ_3"],
+        createPullRequest: true,
+      },
+    ],
+    [
+      "1iUse middleware" + enter + "r" + enter,
+      {
+        severity: "critical",
+        occurrenceIds: ["occ_1"],
+        instructions: { occ_1: "Use middleware" },
+        createPullRequest: true,
+      },
+    ],
     ["n" + down + enter, null],
     ["nj" + down + enter, null],
     ["n " + down + enter, { severity: "critical", occurrenceIds: ["occ_1"] }],
@@ -283,14 +301,14 @@ test("modified keys cannot submit a patch or enable publication", async () => {
 test("bracketed paste is text only and cannot authorize a patch", async () => {
   const { app, selected } = renderSelection(findings(["high"]));
   const paste = (text: string) => "\u001b[200~" + text + "\u001b[201~";
-  await press(app, paste("p"), paste("r"));
+  await press(app, paste("p"), paste("r"), paste("r" + enter));
   expect(selected).toEqual([]);
-  await press(app, "i" + paste("p\nr"), enter, enter);
+  await press(app, "i" + paste("p\nr\rp") + enter + enter);
   expect(selected).toEqual([
     {
       severity: "high",
       occurrenceIds: ["occ_1"],
-      instructions: { occ_1: "p\nr" },
+      instructions: { occ_1: "p\nr\rp" },
     },
   ]);
 });
