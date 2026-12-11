@@ -1,6 +1,8 @@
 import { basename, relative } from "node:path";
+import { Filter } from "incur";
 import stringWidth from "string-width";
 import { cliShellLabel, quoteCliPath } from "./cli-argument.js";
+import { formatSecurityPolicyText as escapeTerminalText } from "./security-policy.js";
 import { fitCell, graphemes } from "./terminal-columns.js";
 import { asRecord } from "./record.js";
 import type { JsonObject } from "./config.js";
@@ -47,6 +49,41 @@ const KNOWN_SINCE_DATE = new Intl.DateTimeFormat("en-US", {
   year: "numeric",
   timeZone: "UTC",
 });
+
+// JSON and YAML quote strings containing controls. TOON can also emit
+// bare tokens, and the CLI formatter returns filtered scalars verbatim.
+export function escapeHistoryOutput(
+  output: string,
+  { format, data }: { format: string; data: unknown },
+  selector?: string,
+): string {
+  if (format === "md") return escapeTerminalText(output, true);
+  const controls =
+    format === "toon"
+      ? /[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/u
+      : /[\u007f-\u009f]/u;
+  if (!controls.test(output)) return output;
+  if (format === "toon") {
+    if (selector) {
+      const value = Filter.apply(data, Filter.parse(selector));
+      if (
+        typeof value === "string" &&
+        (output === value || output === value + "\n")
+      ) {
+        return (
+          '"' + escapeTerminalText(value.replace(/["\\]/gu, "\\$&")) + '"\n'
+        );
+      }
+    }
+    output = output.replace(/"(?:[^"\\]|\\.)*"|[^":,\n]+/gu, (token) => {
+      if (token.startsWith('"') || !controls.test(token)) return token;
+      return token.replace(/^( *(?:- )?)(.*)$/su, '$1"$2"');
+    });
+  }
+  return output.replace(new RegExp(controls, "gu"), (character) =>
+    escapeTerminalText(character),
+  );
+}
 
 function clean(value: unknown): string {
   return String(value)

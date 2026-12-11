@@ -1338,11 +1338,12 @@ process.stdout.write(JSON.stringify({
   });
 
   test.each([
+    [0, ["--token-count"]],
     [7, ["--full-output"]],
     [130, ["--format", "yaml", "--full-output"]],
     [143, ["--token-count"]],
   ] as const)(
-    "retains partial validation output for exit %i",
+    "retains validation output for exit %i",
     async (status, flags) => {
       const cli = createCliTest(main);
       expect(
@@ -1356,7 +1357,9 @@ process.stdout.write(JSON.stringify({
           }),
         ),
       ).toBe(status);
-      expect(cli.stdout.text()).toBe("Partial assessment.\n");
+      if (flags[0] === "--token-count")
+        expect(cli.stdout.text().trim()).toMatch(/^[1-9]\d*$/u);
+      else expect(cli.stdout.text()).toBe("Partial assessment.\n");
       expect(cli.stderr.text()).toBe("");
     },
   );

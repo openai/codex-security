@@ -421,6 +421,7 @@ import {
 } from "./scan-logs.js";
 import { sendFeedback } from "./feedback.js";
 import {
+  escapeHistoryOutput,
   renderScanHistory,
   savedScanTimestamps,
   type HistoryCommand,
@@ -2829,6 +2830,7 @@ export async function main(
   const frameworkCapture = captureOutput();
   let rawExportOutput = false;
   let escapeFrameworkOutput = false;
+  let historyOutput: { format: string; data: unknown } | undefined;
   let batchedVerification = false;
   let deferredVerificationDiagnostic: string | undefined;
   let streamedLogs: Awaited<ReturnType<typeof readSavedScanLogs>> | undefined;
@@ -3101,6 +3103,7 @@ export async function main(
     } = {},
   ): T => {
     if (result === undefined || !useInteractiveHistory(format)) {
+      historyOutput = { format, data: result };
       return result;
     }
     renderedOutput = renderScanHistory(result, command, {
@@ -3277,6 +3280,7 @@ export async function main(
             result.findings,
             output.columns || 96,
           );
+        else historyOutput = { format, data: result };
         return result;
       } catch (error) {
         if (controller.signal.aborted) {
@@ -6028,6 +6032,7 @@ export async function main(
         if (!options.dryRun && useDefaultOutput(format)) {
           return;
         }
+        historyOutput = { format, data: outcome.data };
         return outcome.data;
       },
     });
@@ -7468,7 +7473,7 @@ export async function main(
                 project.path,
                 results,
               );
-              if (isJsonFormat(format)) {
+              if (!useDefaultOutput(format)) {
                 return {
                   schemaVersion: 1,
                   scanId: selected.scanId,
@@ -7515,11 +7520,14 @@ export async function main(
             );
             knowledgeBase = await prepareKnowledgeBase(snapshot);
           }
+          const report = frameworkFlags.transformFlag
+            ? captureOutput()
+            : undefined;
           exitCode = await runSkill(
             "validation",
             positionals,
             options,
-            output,
+            report?.stream ?? output,
             errorOutput,
             dependencies,
             {
@@ -7530,6 +7538,18 @@ export async function main(
               outputSchema: options.outputSchema,
             },
           );
+          if (report) {
+            const text = report.text();
+            if (exitCode === 0) return { report: text };
+            // Preserve partial output on interruption without bypassing an
+            // explicit token limit, count or output filter.
+            if (
+              text &&
+              (frameworkFlags.tokenView || frameworkFlags.filters.length)
+            )
+              return { report: text };
+            if (text) await writeCliOutput(output, text);
+          }
         } catch (error) {
           failCommand(error);
         } finally {
@@ -9214,6 +9234,12 @@ export async function main(
         jsonFormat,
         fullOutput,
         frameworkFlags.tokenView,
+      );
+    if (historyOutput)
+      response = escapeHistoryOutput(
+        response,
+        historyOutput,
+        frameworkFlags.filters.at(-1),
       );
     await writeCliOutput(output, logOutput ?? response);
     return exitCode;

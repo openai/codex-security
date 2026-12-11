@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { Writable } from "node:stream";
 import { stripVTControlCharacters } from "node:util";
 import { describe, expect, test } from "bun:test";
+import { parse as parseYaml } from "yaml";
 import { main } from "../src/cli.js";
 import { ScanResult } from "../src/result.js";
 import type { JsonObject } from "../src/config.js";
@@ -212,6 +213,56 @@ describe("scan navigation", () => {
       await json.runCli(["scans", "show", completedId, "--json"], deps),
     ).toBe(0);
     expect(JSON.parse(json.stdout.text())).toEqual(scan);
+  });
+
+  test.each(["json", "jsonl", "yaml", "toon", "md"])(
+    "escapes terminal controls in saved %s output",
+    async (format) => {
+      const title = "before\u009d0;test\u009cafter";
+      const summary = '"quoted", \u001b]0;test\u0007 and \u009d0;test\u009c';
+      const scan = { ...completed, findings: [{ title, summary }] };
+      const deps = dependencies({ onWorkbench: () => ({ scan }) });
+      const cli = createCliTest(main, { stdout: true });
+      expect(
+        await cli.runCli(
+          ["scans", "show", completedId, "--format", format],
+          deps,
+        ),
+      ).toBe(0);
+      const text = cli.stdout.text();
+      expect(text).not.toMatch(/[\u001b\u0007\u007f-\u009f]/u);
+      if (format === "yaml") expect(parseYaml(text)).toEqual(scan);
+      else if (format === "json" || format === "jsonl")
+        expect(JSON.parse(text)).toEqual(scan);
+      else if (format === "toon")
+        expect(text).toContain('"before\\u009d0;test\\u009cafter"');
+      else expect(text).toContain("\\u009d");
+    },
+  );
+
+  test("quotes a filtered TOON field without changing its value", async () => {
+    const label = 'Sample: "\\",\u0008\u000c\u001b\u009f\n';
+    const deps = dependencies({
+      onWorkbench: () => ({ scan: { ...completed, label } }),
+    });
+    const cli = createCliTest(main, { stdout: true });
+    expect(
+      await cli.runCli(
+        [
+          "scans",
+          "show",
+          completedId,
+          "--format",
+          "toon",
+          "--filter-output",
+          "label",
+        ],
+        deps,
+      ),
+    ).toBe(0);
+    expect(cli.stdout.text()).toBe(
+      '"Sample: \\"\\\\\\",\\u0008\\u000c\\u001b\\u009f\\u000a"\n',
+    );
   });
 
   test("points to saved history when there are no completed scans", async () => {

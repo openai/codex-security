@@ -676,6 +676,30 @@ test("rejects unmetered planning and post-scan prompts under a total limit", asy
   ).rejects.toThrow("post-scan prompt");
 });
 
+test("component Markdown keeps untrusted names, titles and errors as inline text", async () => {
+  const paths = await fixture();
+  const name = "![component](https://example.invalid/test)";
+  const title = "<h1>Forged</h1>\n\n# Heading [link](https://example.invalid)";
+  const summary = await scan(paths, {
+    components: [
+      { name, paths: ["apps/api"] },
+      { name: "Web", paths: ["apps/web"] },
+    ],
+    createSecurity: client(async (repository, options) => {
+      if (scope(repository, options) === "apps/web") throw new Error(name);
+      return completed(repository, options, [{ ...finding("f1"), title }]);
+    }),
+  });
+  const report = await readFile(summary.reportPath!, "utf8");
+  expect(report).not.toContain("![component]");
+  expect(report).not.toContain("<h1>");
+  expect(report).not.toContain("\n# Heading");
+  expect(report).not.toContain("[link](");
+  expect(report).toContain("./component-1/report.md");
+  const saved = await json(summary.findingsPath!);
+  expect(saved.findings[0].finding.title).toBe(title);
+});
+
 test.each([
   { budget: ["--max-total-cost", "3"], charges: [3], expectedLimits: [1] },
   {
