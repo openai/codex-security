@@ -1868,7 +1868,9 @@ tail -n 0 -F review-batches.jsonl |
   codex-security review-events --live --batch-size 10 --max-wait-seconds 600
 ```
 
-Flush after `--batch-size` records (positive integer, default 10) or `--max-wait-seconds` seconds from the first pending record (positive number, default 600), whichever comes first. Set 900 for a 15-minute window or 1 for `--batch-size` to review each line immediately. A source or service-context change flushes the prior window. Compatible lines combine events with the same group ID, preserving source order and distinct groups. Identical event IDs with identical evidence count once within a group, and new evidence takes precedence over historical copies. Conflicting copies fail the window.
+Flush after `--batch-size` records (positive integer, default 10) or `--max-wait-seconds` seconds from the first pending record (positive number, default 600), whichever comes first. Set 900 for a 15-minute window or 1 for `--batch-size` to review each line immediately. A source or service-context change flushes the prior window.
+
+Each input line must pass validation on its own. Within one array or envelope, each group must have unique event IDs across new and historical events. Across compatible lines in the same window, the monitor combines events with the same group ID in source order. Identical copies count once, and new evidence takes precedence over historical copies. Conflicting copies fail the window.
 
 The timer starts with the first pending input, and idle input makes no model calls. The wait controls collection time. A reviewer or output consumer can add latency. EOF flushes a partial window. An invalid record or model error ends the stream with a diagnostic on stderr and a nonzero exit status. An interrupt cancels the pending review. Previously emitted windows remain available. A replayable collector can map line positions to its own cursor, persist a result before acknowledging its last line, and replay the unacknowledged suffix after a restart. Line numbering starts over on each invocation.
 

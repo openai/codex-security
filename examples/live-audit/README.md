@@ -31,10 +31,12 @@ retain earlier windows automatically. No collector is included; the caller owns
 collection, durable history, checkpoints, and delivery to a pager.
 
 Raw CEF uses source `cef` and group `events`. Use the envelope for feed names and
-related-event grouping. The monitor deduplicates byte-identical records by their
-content-derived citation ID and promotes new evidence over identical context. The
-CEF header event class ID is not used as an occurrence ID. Changed content, spacing,
-or prefixes change the citation; see [citation semantics](../audit-events/README.md).
+related-event grouping. Within one line, each group must have unique citation IDs
+across new and historical events. Across lines in the same window, the monitor
+deduplicates byte-identical records within each group by their content-derived
+citation ID and promotes new evidence over identical context. The CEF header event
+class ID identifies the type of event. Changed content, spacing, or prefixes
+change the citation. See [citation semantics](../audit-events/README.md).
 
 A JSON string, array of CEF strings, or version 1 batch can also occupy an input line.
 Existing native JSON formats remain compatible. Batch size counts input lines, not

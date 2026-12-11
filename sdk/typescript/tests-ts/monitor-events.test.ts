@@ -1,5 +1,5 @@
 import { PassThrough, Readable } from "node:stream";
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import {
   monitorSecurityEvents,
   monitorSecurityEventsInternal,
@@ -119,6 +119,51 @@ test("flushes by deadline while stdin stays open, then consumes the outstanding 
     input.destroy();
   }
 });
+
+test.each(["invalid record", "read error", "valid record", "EOF", "abort"])(
+  "resolves a read at the deadline before timer delivery (%s)",
+  async (outcome) => {
+    const controller = new AbortController();
+    const clock = spyOn(performance, "now").mockReturnValue(0);
+    async function* input() {
+      yield empty;
+      // Advance the monotonic clock during next(), without firing the timer.
+      clock.mockReturnValue(outcome === "read error" ? 1001 : 1000);
+      if (outcome === "read error") throw new Error("invalid bytes");
+      if (outcome === "abort") controller.abort(new Error("stop"));
+      if (outcome !== "EOF")
+        yield outcome === "invalid record" ? "CEF:0|truncated" : empty;
+    }
+    try {
+      const results = monitorSecurityEvents(input(), {
+        maxWaitSeconds: 1,
+        signal: controller.signal,
+      });
+      if (outcome === "abort") {
+        await expect(results.next()).rejects.toThrow("stop");
+        return;
+      }
+      expect((await results.next()).value).toMatchObject({
+        firstLine: 1,
+        lastLine: 1,
+      });
+      if (outcome === "invalid record" || outcome === "read error") {
+        await expect(results.next()).rejects.toThrow(
+          outcome === "invalid record" ? "Live input line 2" : "invalid bytes",
+        );
+        return;
+      }
+      if (outcome === "valid record")
+        expect((await results.next()).value).toMatchObject({
+          firstLine: 2,
+          lastLine: 2,
+        });
+      expect((await results.next()).done).toBe(true);
+    } finally {
+      clock.mockRestore();
+    }
+  },
+);
 
 test("flushes on source or service-context changes and at EOF", async () => {
   const records = [

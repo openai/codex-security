@@ -97,7 +97,7 @@ async function readUntil<T>(
       new Promise<typeof timeout>((resolve) => {
         timer = setTimeout(
           () => resolve(timeout),
-          Math.ceil(deadline - performance.now()),
+          Math.max(1, Math.ceil(deadline - performance.now())),
         );
       }),
     ]);
@@ -124,10 +124,11 @@ export async function* monitorSecurityEventsInternal<T>(
       options.maxWaitSeconds,
     ) ?? DEFAULT_EVENT_MAX_WAIT_SECONDS);
   const iterator = batches[Symbol.asyncIterator]();
-  const readNext = async () => ({
-    next: await abortable(() => iterator.next(), signal),
-    received: performance.now(),
-  });
+  const readNext = () =>
+    abortable(() => iterator.next(), signal).then(
+      (next) => ({ next, received: performance.now() }),
+      (error: unknown) => ({ error, received: performance.now() }),
+    );
   let pending: ReturnType<typeof readNext> | undefined;
   let records: SecurityEventBatch[] = [];
   let deadline = 0;
@@ -160,17 +161,20 @@ export async function* monitorSecurityEventsInternal<T>(
         yield await flush();
         continue;
       }
-      // A deadline can win while the next read is pending. Reuse that read after
-      // yielding the window so quiet streams neither lose records nor issue two reads.
+      // Reuse an outstanding read after the timer wins, including on quiet streams.
       pending ??= readNext();
       const read = pending;
       const item = records.length
         ? await readUntil(read, deadline)
         : await read;
-      if (item === timeout) {
+      signal?.throwIfAborted();
+      // A late read can settle before the timer runs. Emit the due window
+      // before decoding the next record or reporting its read error.
+      if (item === timeout || (records.length && item.received >= deadline)) {
         yield await flush();
         continue;
       }
+      if ("error" in item) throw item.error;
       pending = undefined;
       const { next, received } = item;
       if (next.done) {
@@ -191,8 +195,7 @@ export async function* monitorSecurityEventsInternal<T>(
       if (
         previous &&
         (record.source !== previous.source ||
-          record.serviceContext !== previous.serviceContext ||
-          received >= deadline)
+          record.serviceContext !== previous.serviceContext)
       ) {
         yield await flush();
       }
