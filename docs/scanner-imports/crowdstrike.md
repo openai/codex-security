@@ -55,6 +55,8 @@ Remove `--dry-run` and confirm to save. Run `codex-security findings imported /p
 
 ## Publish to Cloud
 
+The command below previews the upload without publishing any findings.
+
 Set `report` to the saved JSON file’s absolute path and `repository_url` to
 the connected repository’s verified HTTPS clone URL. Run from the scanned
 directory, such as `"$checkout/infra"` for `.git//infra?ref=...`. You may omit

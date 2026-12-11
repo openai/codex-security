@@ -55,6 +55,8 @@ names above when an export uses different field names.
 
 ## Publish to Cloud
 
+The command below previews the upload without publishing any findings.
+
 Set `repository_url` to the connected repository’s verified HTTPS clone URL and
 use the same source key you reviewed locally.
 
