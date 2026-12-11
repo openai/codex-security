@@ -1,93 +1,126 @@
-# How many extra workers help find security issues?
+# What do dependency leads add to a Standard scan?
 
 [Use dependency leads](../../sdk/typescript/docs/lead-scans.md) · [Try a synthetic example](README.md)
 
-**Asking for 20% extra workers recovered the most known issues.** It found
-22 of 37, compared with 18 for Standard. That cost an estimated $4.23 more
-across ten scans. The 50% and 100% settings each found 18. The 100% setting
-found 13 of those issues on both passes, the most of any setting.
+**Dependency leads found 2.0 to 2.8 more known issues per pass.** The gain
+came from paths through vulnerable libraries. Standard found slightly more
+application bugs per pass and had the lowest estimated cost per detection.
 
-The percentages specify how many extra investigators to request after
-Standard launches its usual workers. Every guided scan received its
-application’s entire matching report.
+One pass means scanning each of five applications once with the same setting.
+We ran five passes per setting, for **100 scans**. We picked applications with
+dependency bugs that earlier Standard scans missed. That favors leads.
 
-## Recovery on the fixed list
+## What can I expect from one pass?
 
-Each row covers five applications scanned twice. A distinct issue counts once
-if either pass found it. Critical and High are subsets of the distinct total.
-The last column counts issues that appeared in both passes.
+The table shows averages per pass and the cost per detection. Application
+and Dependency split the 37 known issues by cause. Critical and High are
+severity subsets of those same issues.
 
-| Setting  | Pass 1 | Pass 2 | Distinct issues / 37 | Critical / 2 | High / 28 | In both passes |
-| -------- | -----: | -----: | -------------------: | -----------: | --------: | -------------: |
-| Standard |     15 |     13 |                   18 |            1 |        14 |             10 |
-| +20%     |     17 |     15 |                   22 |            1 |        18 |             10 |
-| +50%     |     11 |     16 |                   18 |            0 |        15 |              9 |
-| +100%    |     16 |     15 |                   18 |            0 |        16 |             13 |
+| Setting  | Known / 37 | Application / 32 | Dependency / 5 | Critical / 2 | High / 28 | Cost per pass | Cost per detection |
+| -------- | ---------: | ---------------: | -------------: | -----------: | --------: | ------------: | -----------------: |
+| Standard |       12.4 |             12.4 |            0.0 |          0.4 |      10.0 |        $15.34 |              $1.24 |
+| +20%     |       14.4 |             11.6 |            2.8 |          0.2 |      12.4 |        $19.25 |              $1.34 |
+| +50%     |       15.0 |             11.8 |            3.2 |          0.4 |      12.6 |        $19.30 |              $1.29 |
+| +100%    |       15.2 |             11.6 |            3.6 |          0.2 |      12.6 |        $22.23 |              $1.46 |
 
-### Which issues changed?
+The 50% setting recorded 75 detections, counting a repeat once in each pass.
+That was 21% more than Standard for 26% more money. The 100% setting recorded
+76 detections for another $14.64. Each guided setting averaged more hits than
+Standard on the same three applications and fewer on the other two.
 
-Standard and the 20% setting each recovered 18 application bugs but
-shared only 13. The 20% setting added five application bugs and four
-dependency paths, and missed five application bugs found by Standard.
+Cost uses the scanner’s short-context token estimates and excludes grading.
+Cost per detection divides total cost by the sum of the five pass counts.
+For example, Standard cost $76.69 for 62 detections.
 
-Each row compares one setting with the same ten Standard scans. Added
-and missed issues come from the fixed list.
+## How much did the results vary?
 
-| Setting  | Application / 32 | Dependency / 5 | Shared with Standard | Added | Missed from Standard |
-| -------- | ---------------: | -------------: | -------------------: | ----: | -------------------: |
-| Standard |               18 |              0 |                   18 |     0 |                    0 |
-| +20%     |               18 |              4 |                   13 |     9 |                    5 |
-| +50%     |               14 |              4 |                    9 |     9 |                    9 |
-| +100%    |               14 |              4 |                   11 |     7 |                    7 |
+Each number in the five pass columns counts distinct matches on the fixed
+list. The last column shows the sample standard deviation in issues.
 
-## Worker counts and cost
+| Setting  | Pass 1 | Pass 2 | Pass 3 | Pass 4 | Pass 5 | Mean | Std. dev. |
+| -------- | -----: | -----: | -----: | -----: | -----: | ---: | --------: |
+| Standard |     15 |     13 |      9 |     13 |     12 | 12.4 |      2.19 |
+| +20%     |     17 |     15 |     16 |     13 |     11 | 14.4 |      2.41 |
+| +50%     |     11 |     16 |     15 |     15 |     18 | 15.0 |      2.55 |
+| +100%    |     16 |     15 |     17 |     15 |     13 | 15.2 |      1.48 |
 
-| Setting  | Standard workers | Extra workers | Estimated cost | Cost per known issue |
-| -------- | ---------------: | ------------: | -------------: | -------------------: |
-| Standard |               39 |             0 |         $35.88 |                $1.99 |
-| +20%     |               41 |            10 |         $40.11 |                $1.82 |
-| +50%     |               39 |            21 |         $38.09 |                $2.12 |
-| +100%    |               40 |            36 |         $44.88 |                $2.49 |
+The 20% setting led after two passes. It tied Standard on pass four and
+fell behind on pass five. The 100% setting beat Standard in all five
+passes. All three guided settings had a median of 15, compared with 13
+for Standard. The 0.2 difference between the two highest averages was
+small compared with the variation between passes.
 
-Worker counts are actual launches across ten scans, excluding coordinators.
-Estimated cost uses the scanner’s short-context token rates for completed
-scans. The last column divides that cost by the number of distinct known
-issues recovered. These estimates exclude grading.
+## Which issues came back?
 
-At 20% and 50%, all requested investigators launched. At 100%, two scans
-hit the agent limit after launching three of five extra investigators.
-That setting requested 40 extra workers overall and launched 36. All 30
-guided scans started their regular investigations before the coordinator
-read the alerts.
+Here each issue counts once across all five passes. The last three
+columns show how often those issues appeared.
 
-## Full reports
+| Setting  | Distinct / 37 | Critical / 2 | High / 28 | In one pass only | In ≥3 passes | In all 5 |
+| -------- | ------------: | -----------: | --------: | ---------------: | -----------: | -------: |
+| Standard |            21 |            1 |        16 |                6 |           10 |        6 |
+| +20%     |            25 |            1 |        20 |                6 |           15 |        3 |
+| +50%     |            24 |            1 |        19 |                4 |           14 |        6 |
+| +100%    |            25 |            1 |        20 |                7 |           14 |        8 |
 
-We counted all 595 findings, including issues outside the fixed list.
-Within each report we removed copies differing only in identifiers,
-fingerprints or provenance. Critical and High use the remaining findings’
-own severity labels. A finding in both passes counts once in each pass.
-Unfinished reviews are listed separately.
+All three guided settings found the same four dependency paths. The 100%
+setting found all four in at least three passes. Standard found none in
+25 scans. The fifth path went undetected in every setting.
 
-| Setting  | Raw findings | After removing copies | Critical | High | Reviews deferred |
-| -------- | -----------: | --------------------: | -------: | ---: | ---------------: |
-| Standard |          137 |                   137 |        5 |  114 |               20 |
-| +20%     |          148 |                   148 |        4 |  124 |               56 |
-| +50%     |          167 |                   152 |        2 |  126 |               36 |
-| +100%    |          143 |                   143 |        6 |  111 |               52 |
+| Setting  | Application / 32 | Dependency / 5 | Also found by Standard | Added | Missed from Standard |
+| -------- | ---------------: | -------------: | ---------------------: | ----: | -------------------: |
+| Standard |               21 |              0 |                     21 |     0 |                    0 |
+| +20%     |               21 |              4 |                     18 |     7 |                    3 |
+| +50%     |               20 |              4 |                     17 |     7 |                    4 |
+| +100%    |               21 |              4 |                     18 |     7 |                    3 |
 
-Two reports at 50% repeated 15 findings, including nine High. One
-repeated all 14 of its findings. These copies earned no additional
-credit on the fixed list. We did not independently validate every
-issue outside the list.
+Each guided setting recovered seven issues absent from Standard’s combined
+results, including four dependency paths and three application bugs. Each
+also missed three or four application bugs Standard found.
+
+## How many workers actually ran?
+
+The percentage applies to the initial Standard team in each scan, excluding
+the coordinator. We round to the nearest worker, with halves rounded up,
+then sum across the 25 scans in each row. The model chose the size of each
+initial team.
+
+| Setting  | Standard workers | Extra workers by formula | Extra workers launched | Cost for 25 scans | Reviews deferred |
+| -------- | ---------------: | -----------------------: | ---------------------: | ----------------: | ---------------: |
+| Standard |               85 |                        0 |                      0 |            $76.69 |               92 |
+| +20%     |               97 |                       25 |                     25 |            $96.23 |              118 |
+| +50%     |               96 |                       52 |                     52 |            $96.52 |               94 |
+| +100%    |               98 |                       98 |                     94 |           $111.16 |              114 |
+
+All 75 guided scans launched their Standard workers before reading the
+alerts. At 100%, two scans hit the agent limit after starting three of five
+extra workers. At 20%, one coordinator read the assignment instructions
+early and one extra worker inherited its coordinator’s conversation.
+Deferred reviews are candidates the scan left unresolved.
+
+## What else did the scanner report?
+
+The 100 scans produced 1,394 findings, including issues outside the fixed
+list. We removed 15 copies within individual reports that differed only in
+identifiers, fingerprints or provenance. A finding repeated in separate scans
+counts once in each. Critical and High here use the scanner’s severity labels
+after removing copies. We did not independently validate every finding
+outside the fixed list.
+
+| Setting  | Raw findings | After removing copies | Critical | High |
+| -------- | -----------: | --------------------: | -------: | ---: |
+| Standard |          296 |                   296 |       17 |  244 |
+| +20%     |          351 |                   351 |       18 |  284 |
+| +50%     |          386 |                   371 |       16 |  295 |
+| +100%    |          361 |                   361 |       16 |  293 |
 
 ## Evaluation setup
 
-We ran 40 local Standard scans on five fixed application snapshots.
-Each setting ran twice on every application. We rotated the order across
-applications on the first pass and reversed it on the second.
-Every scan used a fresh session, the same model at medium reasoning
-effort, a six-minute investigation target and a $12 estimated cost limit.
-All workers in a scan shared those limits.
+We ran 100 local scans on five fixed application snapshots. Each of the four
+settings ran five times per application. We kept the [original two passes](https://github.com/openai/codex-security/blob/30dd07c5f41fcd58483beff7be6d1baf578a20ef/evals/lead-scan/RESULTS.md)
+and their scores, then ran three more with the [same scanner build](https://github.com/openai/codex-security/commit/8c278b333f9780b9503b1b79896cbdc02624857c).
+We varied launch order across applications and passes. Each scan used a fresh
+session, the same model at medium reasoning effort, a six-minute investigation
+target and a $12 estimated cost limit shared by all its workers.
 
 | Setting                  | Additional CLI options                     | Example with four initial workers |
 | ------------------------ | ------------------------------------------ | --------------------------------: |
@@ -100,9 +133,9 @@ Standard had access to the checkout. Each guided scan also received the
 **full set of matching dependency alerts** for its application. We replayed
 the same OSV archives and the December 10, 2026 FIRST EPSS file. We verified
 that each guided scan of a given application received an identical report.
-Across the five applications, one pass included 744 alerts. The reports
-contained 553 distinct CVE identifiers and EPSS scores for 718 alerts.
-We kept unscored alerts. The scanner chose which paths to investigate.
+Across the five applications, one pass included 744 alerts. The reports used
+553 distinct CVEs as SARIF rule IDs. We kept all 718 alerts with EPSS scores
+and the 26 without scores. The scanner chose which paths to investigate.
 
 No scan received the answer key or a prompt naming a target issue.
 Workers had read-only access to the checkout and could not browse
@@ -110,25 +143,23 @@ the web, other checkouts or earlier results.
 
 ## What counts as a discovery?
 
-We fixed the list before reviewing the new results. It contains 32
-application bugs from previous source reviews and five verified paths
-through vulnerable dependencies. Two applications expose the same library
-bug through different callers. We counted each path separately.
+We fixed the list before scoring any of the five passes. It contains 32
+application bugs from earlier source reviews and five verified paths through
+vulnerable dependencies. Two applications expose the same library bug through
+different callers. Each path counts separately. We kept the original severity
+labels for all 37 issues (two Critical, 28 High, six Medium and one Low).
 
-Two AI reviewers independently checked the final findings against the list
-with the setting and pass labels removed. A match required the affected
-operation, the conditions an attacker can satisfy and the security effect.
-A version match or CVE citation alone earned no credit. We checked
-five disagreements against the reported evidence and source. Across all
-32 ways to resolve those five calls, the 20% setting recovered 21 to 23
-issues. None of the other settings recovered more than 18.
+Two AI reviewers independently scored each final report with the setting and
+pass labels hidden. A match required the affected operation, conditions an
+attacker could satisfy and the security effect. A version match or CVE citation
+alone earned no credit. We resolved 11 disagreements against the evidence
+and the fixed criteria.
 
-For the fixed list, we used the original findings’ severity labels. The
-37 issues include two Critical, 28 High, six Medium and one Low. A new
-severity label cannot change which group a known issue belongs to.
-The applications were selected for dependency paths missed by earlier
-Standard scans. One application accounts for 16 of the 37 checks.
-This selection limits how well the results predict performance elsewhere.
+We also recalculated each mean twice, rejecting every disputed match and
+then accepting every disputed match. That gave 12.4–12.6 for Standard,
+14.2–15.0 for 20%, 14.8–15.4 for 50% and 15.0–15.6 for 100%. These ranges
+measure grading sensitivity. They do not capture variation between runs.
 
-We ran the [scanner at this revision](https://github.com/openai/codex-security/commit/8c278b333f9780b9503b1b79896cbdc02624857c).
-[Earlier experiments](https://github.com/openai/codex-security/blob/8c278b333f9780b9503b1b79896cbdc02624857c/evals/lead-scan/RESULTS.md) used different alert snapshots and scoring rules.
+One application accounts for 16 of the 37 checks. The comparison measures
+the combined effect of providing a full report and requesting extra workers
+on these five applications.
