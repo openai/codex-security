@@ -2662,6 +2662,41 @@ def test_matching_writes_survive_a_stale_read_count(scan_usage, tmp_path, snapsh
     assert usage.tokens["cacheWriteInputTokens"] == 0
 
 
+@pytest.mark.parametrize("snapshot_first", [False, True])
+def test_replayed_parent_cannot_erase_writes_confirmed_before_a_gap(
+    scan_usage, tmp_path, snapshot_first
+):
+    first, second, third, fourth = _worker_cache_receipts(
+        [(60, 60, 0, 0), (60, 50, None, None), (10, 0, 0, None), (10, 0, 0, None)]
+    )
+    for receipt in (second, third):
+        del receipt["payload"]["thread_token_usage"]
+    del fourth["payload"]["usage"]["cached_input_tokens"]
+    fourth["payload"]["thread_token_usage"] = _tokens(80, 8, cached_input_tokens=50, writes=None)
+    parent = _token_event(START, 70, 7, cached_input_tokens=55, writes=None)
+    events = [
+        first,
+        _token_event(START, 130, 13, cached_input_tokens=115),
+        _token_event(START, 60, 6, cached_input_tokens=50, writes=5),
+        second,
+    ]
+    # The fourth receipt omits reads. Its inputs cannot explain the
+    # parent's 55 reads at the earlier total, where only 50 fit.
+    events.extend([parent, third] if snapshot_first else [third, parent])
+    events.append(fourth)
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        parent,
+        events,
+        turn="next",
+        following=_token_event(START, 90, 9, cached_input_tokens=None, writes=5),
+    )
+    assert not usage.warnings
+    assert usage.tokens["totalTokens"] == 165
+    assert usage.tokens["cacheWriteInputTokens"] == 0
+
+
 @pytest.mark.parametrize("thread_writes", [None, 0])
 def test_stale_snapshot_does_not_erase_receipt_reasoning(scan_usage, tmp_path, thread_writes):
     first, second, third = _worker_cache_receipts(
@@ -2695,15 +2730,16 @@ def test_stale_snapshot_does_not_erase_receipt_reasoning(scan_usage, tmp_path, t
 
 
 @pytest.mark.parametrize("snapshot_first", [False, True])
+@pytest.mark.parametrize(("reads", "writes"), [(None, None), (55, 5)])
 def test_stale_cache_counts_do_not_discard_reasoning_after_reset(
-    scan_usage, tmp_path, snapshot_first
+    scan_usage, tmp_path, snapshot_first, reads, writes
 ):
     first, second, third = _worker_cache_receipts(
         [(60, 55, 5, 5), (60, 60, 0, None), (10, 10, 0, None)]
     )
     del second["payload"]["thread_token_usage"]
     third["payload"]["thread_token_usage"] = _tokens(70, 7, cached_input_tokens=70, writes=None)
-    snapshot = _token_event(START, 70, 7, cached_input_tokens=None, writes=None, reasoning=1)
+    snapshot = _token_event(START, 70, 7, cached_input_tokens=reads, writes=writes, reasoning=1)
     events = [
         first,
         _token_event(START, 120, 12, cached_input_tokens=55, writes=5),
@@ -2792,14 +2828,16 @@ def test_omitted_reads_cannot_confirm_a_repeated_parent_zero(scan_usage, tmp_pat
     first, second, third = _worker_cache_receipts([(60, 0, 0, 0), (60, 0, 0, 0), (10, 0, 0, 0)])
     del second["payload"]["thread_token_usage"]
     del second["payload"]["usage"]["cached_input_tokens"]
+    second["payload"]["usage"]["reasoning_output_tokens"] = 1
     for receipt in (second, third):
+        receipt["payload"]["turn_token_usage"]["reasoning_output_tokens"] = 1
         del receipt["payload"]["turn_token_usage"]["cached_input_tokens"]
     third["payload"]["thread_token_usage"] = _tokens(70, 7, cached_input_tokens=None)
-    parent = _token_event(START, 60, 6)
+    parent = _token_event(START, 60, 6, reasoning=0)
     events = [
         first,
         _token_event(START, 120, 12),
-        _token_event(START, 60, 6, cached_input_tokens=5),
+        _token_event(START, 60, 6, cached_input_tokens=5, reasoning=1),
         second,
     ]
     if repeat_parent:
@@ -2811,10 +2849,11 @@ def test_omitted_reads_cannot_confirm_a_repeated_parent_zero(scan_usage, tmp_pat
         parent,
         events,
         turn="next",
-        following=_token_event(START, 80, 8, cached_input_tokens=5),
+        following=_token_event(START, 80, 8, cached_input_tokens=5, reasoning=1),
     )
     assert not usage.warnings
     assert usage.tokens["cachedInputTokens"] == 0
+    assert usage.tokens["reasoningOutputTokens"] == 1
 
 
 @pytest.mark.parametrize("partial", [False, True])

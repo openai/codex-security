@@ -137,12 +137,14 @@ def _reset_thread_usage(
             return None
         return None if limits.exceeded(result) else result
 
-    # Explicit thread counts can mask a stale snapshot. Check it before
-    # borrowing any other fields, including reasoning tokens.
-    if not limits.exceeded(receipts):
-        result = fill(receipts)
-        if result is not None:
-            return result
+    # An output count matched at this exact total is independent of the
+    # snapshot's cache fields. Do not borrow it from an earlier total.
+    if "reasoningOutputTokens" in matched:
+        receipts = {**receipts, "reasoningOutputTokens": matched["reasoningOutputTokens"]}
+        raw = {**raw, "reasoningOutputTokens": matched["reasoningOutputTokens"]}
+    result = fill(receipts)
+    if result is not None:
+        return result
     # A snapshot at a smaller total may belong to the previous period.
     # Retry with the raw receipts and just the fields at this thread total.
     if matched:
@@ -152,9 +154,6 @@ def _reset_thread_usage(
         result = fill(candidate)
         if result is not None:
             return result
-    # A cache conflict says nothing about a matching output count.
-    if "reasoningOutputTokens" in matched:
-        raw = {**raw, "reasoningOutputTokens": matched["reasoningOutputTokens"]}
     return fill(raw)
 
 
@@ -166,7 +165,7 @@ def _record_reset_snapshot(
     *,
     repeated: bool,
     raw: dict[str, int],
-    reads_missing: bool,
+    limits: _CacheLimits,
 ) -> None:
     if snapshot["totalTokens"] < receipts["totalTokens"]:
         return
@@ -178,13 +177,15 @@ def _record_reset_snapshot(
         # An omitted field also sums to zero, but cannot confirm a zero
         # from the parent in place of the worker's known reads or writes.
         for key, omitted in (
-            ("cachedInputTokens", reads_missing),
+            ("cachedInputTokens", limits.reads_missing),
             ("cacheWriteInputTokens", raw.get("cacheWriteInputTokensReported") is False),
         ):
             if key not in missing and snapshot[key] != raw[key]:
                 return
             if omitted and raw[key] == 0:
                 missing = missing | {key}
+        if snapshot["reasoningOutputTokens"] != raw["reasoningOutputTokens"]:
+            missing = missing | {"reasoningOutputTokens"}
     # A sparse repeat fills only the fields it reports.
     details = {
         key: snapshot[key]
@@ -194,17 +195,24 @@ def _record_reset_snapshot(
     if details:
         pair = snapshot["inputTokens"], snapshot["outputTokens"]
         snapshots.setdefault(pair, {}).update(details)
-        _match_reset_snapshot(receipts, snapshots)
+        _match_reset_snapshot(receipts, snapshots, limits)
 
 
 def _match_reset_snapshot(
-    receipts: dict[str, int], reset_snapshots: dict[tuple[int, int], dict[str, int]]
+    receipts: dict[str, int],
+    reset_snapshots: dict[tuple[int, int], dict[str, int]],
+    limits: _CacheLimits,
 ) -> dict[str, int]:
     # The continuing counter may already exceed this snapshot. Match
     # the receipts since the possible reset by input and output instead.
     pair = receipts["inputTokens"], receipts["outputTokens"]
     details = reset_snapshots.pop(pair, {})
-    if details and _uncached_input({**receipts, **details}) >= 0:
+    if not details:
+        return details
+    # Check the snapshot before replacing a valid subtotal. A later receipt
+    # cannot supply missing input for an earlier cache count.
+    candidate = {**receipts, **details}
+    if not limits.exceeded(candidate):
         receipts.update(details)
         if "cacheWriteInputTokens" in details:
             receipts.pop("cacheWriteInputTokensReported", None)

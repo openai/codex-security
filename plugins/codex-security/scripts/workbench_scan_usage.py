@@ -1559,14 +1559,12 @@ def _read_rollout_usage(
                 # until the thread total distinguishes those two histories.
                 delayed_reset = None
                 if reset_receipts is not None:
-                    # A later receipt cannot provide space for a cache count
-                    # that was already impossible at the previous total.
-                    if reset_limits.exceeded(reset_receipts):
-                        reset_receipts = raw_reset.copy()
                     reset_limits.add(usage, reads_missing)
                     _add_token_usage(raw_reset, usage)
                     _add_token_usage(reset_receipts, usage)
-                    reset_details = _match_reset_snapshot(reset_receipts, reset_snapshots)
+                    reset_details = _match_reset_snapshot(
+                        reset_receipts, reset_snapshots, reset_limits
+                    )
                     if thread_usage is not None and not extends_period:
                         if not covers_thread and _same_token_totals(thread_usage, reset_receipts):
                             delayed_reset = reset_receipts
@@ -2150,7 +2148,7 @@ def _read_rollout_usage(
                     reset_snapshots,
                     repeated=baseline is previous,
                     raw=raw_reset,
-                    reads_missing=reset_limits.reads_missing,
+                    limits=reset_limits,
                 )
             if baseline is previous:
                 missing = previous_missing | missing
