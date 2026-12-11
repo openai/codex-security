@@ -418,8 +418,8 @@ export function emptySeverityCounts(): Record<SeverityLevel, number> {
   return { critical: 0, high: 0, medium: 0, low: 0, informational: 0 };
 }
 
-function validAmount(value: number): boolean {
-  return Number.isFinite(value) && value >= 0;
+function validAmount(value: number | null | undefined): value is number {
+  return value != null && Number.isFinite(value) && value >= 0;
 }
 
 /** Read durable receipts, retaining explicit evidence of truncated/corrupt records. */
@@ -505,9 +505,7 @@ export function collectAttempts(events: readonly OperationTelemetryEvent[]) {
 
 /** @internal Nearest-rank percentiles over known nonnegative observations. */
 export function distribution(values: (number | null | undefined)[]) {
-  const samples = values
-    .filter((v): v is number => v != null && Number.isFinite(v) && v >= 0)
-    .sort((a, b) => a - b);
+  const samples = values.filter(validAmount).sort((a, b) => a - b);
   const percentile = (fraction: number) =>
     samples[Math.ceil(samples.length * fraction) - 1] ?? null;
   return {
@@ -533,12 +531,13 @@ function firstReportElapsed(
   const first = attempts
     .filter((a) => a.resumed === false)
     .reduce((min, a) => Math.min(min, start(a)), Infinity);
-  if (!Number.isFinite(first) || !ready.every((a) => start(a) >= first))
-    return null;
-  return ready.reduce(
-    (min, a) => Math.min(min, start(a) - first + a.reportReadyMs!),
-    Infinity,
-  );
+  let elapsed = Infinity;
+  for (const attempt of ready) {
+    const gap = start(attempt) - first;
+    if (!validAmount(gap)) return null;
+    elapsed = Math.min(elapsed, gap + attempt.reportReadyMs!);
+  }
+  return elapsed;
 }
 
 /** @internal Each group is one logical scan with deduplicated, non-cached attempts. */
@@ -562,7 +561,6 @@ export function summarizeScanOutcomes(
       (a) =>
         a.outcome === "completed" &&
         a.artifactComplete === true &&
-        a.reportReadyMs != null &&
         validAmount(a.reportReadyMs),
     );
     let state: keyof typeof reports = "unknown";
@@ -684,7 +682,7 @@ export function summarizeOperationTelemetry(
     );
     usageCoverage[event.measurement?.coverage ?? "unavailable"]++;
     const estimate = event.measurement?.cost?.estimatedUsd;
-    const priced = estimate !== undefined && validAmount(estimate);
+    const priced = validAmount(estimate);
     if (priced) pricedAttempts++;
     // Without the initial attempt, resumed usage may overlap another scope.
     if (origin.resumed === true) continue;
