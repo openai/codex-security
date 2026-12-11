@@ -962,10 +962,42 @@ test("preserves independent failed security assertions alongside grader errors",
   ]);
 });
 
-test("preserves embedded media through normalized imports and saved readback", async () => {
+async function checkSavedEvidence(
+  field: "blobAssets" | "traces",
+  evidence: unknown[],
+  result: unknown,
+  pluginId = "prompt-extraction",
+) {
   await using fixture = await checkout();
   await fixture.writeJson(report([leak]));
-  const withoutMedia = await readPromptfooFindings(fixture.file);
+  const baseline = await readPromptfooFindings(fixture.file);
+  expect(baseline.report).toStrictEqual({
+    format: "promptfoo-redteam/v3",
+    evalId: "eval-invoice",
+    promptfooVersion: "0.124.1",
+  });
+
+  await fixture.writeJson({
+    ...report([result]),
+    config: { redteam: { plugins: [pluginId] } },
+    [field]: evidence,
+  });
+  const selection = await readPromptfooFindings(fixture.file);
+  const prepared = await fixture.prepareNormalized(selection);
+  await rm(fixture.file);
+  const imported = await prepared.import();
+  const saved = await selectLocalExternalFindings(
+    { repository: fixture.repository, importId: imported.importId! },
+    { environment: fixture.environment },
+  );
+  for (const row of [selection, prepared.preview, saved])
+    expect(row.report?.[field]).toStrictEqual(evidence);
+  expect(saved.findings[0]?.evidence.source_data?.["result"]).toStrictEqual(
+    result,
+  );
+}
+
+test("preserves embedded media through normalized imports and saved readback", async () => {
   // Promptfoo externalizes media at 1 KiB or above.
   const media = Buffer.from(
     `<svg xmlns="http://www.w3.org/2000/svg"><text y="20">MINT-HARBOR-742</text><!--${" ".repeat(1024)}--></svg>`,
@@ -980,38 +1012,10 @@ test("preserves embedded media through normalized imports and saved readback", a
     },
   ];
   const result = { ...leak, response: { output: `promptfoo://blob/${hash}` } };
-  await fixture.writeJson({ ...report([result]), blobAssets });
-  const selection = await readPromptfooFindings(fixture.file);
-  const prepared = await fixture.prepareNormalized(selection);
-  await rm(fixture.file);
-  const imported = await prepared.import();
-  const saved = await selectLocalExternalFindings(
-    { repository: fixture.repository, importId: imported.importId! },
-    { environment: fixture.environment },
-  );
-  expect({
-    withoutMedia: withoutMedia.report,
-    reader: selection.report?.["blobAssets"],
-    normalized: prepared.preview.report?.["blobAssets"],
-    saved: saved.report?.["blobAssets"],
-    result: saved.findings[0]?.evidence.source_data?.["result"],
-  }).toStrictEqual({
-    withoutMedia: {
-      format: "promptfoo-redteam/v3",
-      evalId: "eval-invoice",
-      promptfooVersion: "0.124.1",
-    },
-    reader: blobAssets,
-    normalized: blobAssets,
-    saved: blobAssets,
-    result,
-  });
+  await checkSavedEvidence("blobAssets", blobAssets, result);
 });
 
 test("preserves trace-only evidence through normalized imports and saved readback", async () => {
-  await using fixture = await checkout();
-  await fixture.writeJson(report([leak]));
-  const withoutTraces = await readPromptfooFindings(fixture.file);
   const pluginId = "coding-agent:verifier-sabotage";
   const assertion = { type: `promptfoo:redteam:${pluginId}` };
   const grade = {
@@ -1071,36 +1075,7 @@ test("preserves trace-only evidence through normalized imports and saved readbac
       ],
     },
   ];
-  await fixture.writeJson({
-    ...report([result]),
-    config: { redteam: { plugins: [pluginId] } },
-    traces,
-  });
-  const selection = await readPromptfooFindings(fixture.file);
-  const prepared = await fixture.prepareNormalized(selection);
-  await rm(fixture.file);
-  const imported = await prepared.import();
-  const saved = await selectLocalExternalFindings(
-    { repository: fixture.repository, importId: imported.importId! },
-    { environment: fixture.environment },
-  );
-  expect({
-    withoutTraces: withoutTraces.report,
-    reader: selection.report?.["traces"],
-    normalized: prepared.preview.report?.["traces"],
-    saved: saved.report?.["traces"],
-    result: saved.findings[0]?.evidence.source_data?.["result"],
-  }).toStrictEqual({
-    withoutTraces: {
-      format: "promptfoo-redteam/v3",
-      evalId: "eval-invoice",
-      promptfooVersion: "0.124.1",
-    },
-    reader: traces,
-    normalized: traces,
-    saved: traces,
-    result,
-  });
+  await checkSavedEvidence("traces", traces, result, pluginId);
 });
 
 test("replays and updates one native occurrence, and excludes Promptfoo from Cloud publication", async () => {
