@@ -3,9 +3,48 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Mapping
 
 from workbench_target_state import _timestamp_ns
+
+
+@dataclass
+class RolloutUsage:
+    """Collect token counts, their update time, warnings, and account rate-limit observations for a rollout."""
+
+    tokens: dict[str, int]
+    warnings: set[str]
+    tokens_updated_at: datetime | None
+    rate_limits: dict[str, dict[str, Any]]
+    writes_updated_at: datetime | None = None
+
+    def record_snapshot(
+        self,
+        timestamp: datetime,
+        snapshot: dict[str, int],
+        legacy: dict[str, int],
+        delta: dict[str, int],
+    ) -> None:
+        # A cumulative zero covers earlier omissions only if it accounts for
+        # every input in this turn. A reset can leave earlier inputs unreported.
+        flag = "cacheWriteInputTokensReported"
+        reported = bool(snapshot["cacheWriteInputTokens"])
+        if (
+            not reported
+            and snapshot.get(flag) is not False
+            and not legacy["cacheWriteInputTokens"]
+            and snapshot["inputTokens"] == legacy["inputTokens"] + delta["inputTokens"]
+        ):
+            legacy.pop(flag, None)
+            delta.pop(flag, None)
+            reported = True
+        self.record_time(timestamp, reported)
+
+    def record_time(self, timestamp: datetime, reported_writes: bool) -> None:
+        self.tokens_updated_at = max(self.tokens_updated_at or timestamp, timestamp)
+        if reported_writes:
+            self.writes_updated_at = max(self.writes_updated_at or timestamp, timestamp)
 
 
 @dataclass(frozen=True)
@@ -15,6 +54,13 @@ class RolloutEvent:
     at: str | None
     counts: dict[str, int]
     writes_at: str | None = None
+
+    def confirmed(self, at: str | None) -> RolloutEvent:
+        """A matching read confirms only the writes reported alongside it."""
+        writes_at = self.writes_at
+        if at is None or writes_at is None or _timestamp_ns(writes_at) >= _timestamp_ns(at):
+            writes_at = None
+        return RolloutEvent(at, self.counts, writes_at)
 
     def supplies_writes(self, saved: Mapping[str, int], writes_at: str | None) -> bool:
         """A replay can fill missing writes or correct an earlier write report."""
@@ -56,6 +102,21 @@ def _preserves_sdk_count(current: Mapping[str, Any], saved: Mapping[str, Any]) -
         saved.get("cacheWriteInputTokensReported") is False
         and _breakdown(current) == _breakdown(saved)
         and current["cacheWriteInputTokens"] >= saved["cacheWriteInputTokens"]
+    )
+
+
+def _adds_worker_writes(
+    events: RolloutEvents, saved: Mapping[str, dict[str, int]], retired: set[str]
+) -> bool:
+    # During a replay, changing only a reporting flag must not retire the
+    # cutoff for another worker. Accept new writes if all counts survive.
+    return all(
+        key in events and _preserves_sdk_count(events[key].counts, previous)
+        for key, previous in saved.items()
+    ) and any(
+        key in saved
+        and events[key].counts["cacheWriteInputTokens"] > saved[key]["cacheWriteInputTokens"]
+        for key in retired
     )
 
 

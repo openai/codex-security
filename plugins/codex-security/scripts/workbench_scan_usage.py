@@ -24,6 +24,8 @@ from workbench.storage import archive_source_directory, worker_usage_directory
 from workbench.usage_clocks import (
     RolloutEvent,
     RolloutEvents,
+    RolloutUsage,
+    _adds_worker_writes,
     _breakdown,
     _confirmed_write_times,
     _preserves_sdk_count,
@@ -54,22 +56,6 @@ class RolloutSession:
     thread_id: str
     parent_thread_id: str | None
     path: Path
-
-
-@dataclass
-class RolloutUsage:
-    """Collect token counts, their update time, warnings, and account rate-limit observations for a rollout."""
-
-    tokens: dict[str, int]
-    warnings: set[str]
-    tokens_updated_at: datetime | None
-    rate_limits: dict[str, dict[str, Any]]
-    writes_updated_at: datetime | None = None
-
-    def record_time(self, timestamp: datetime, tokens: Mapping[str, int]) -> None:
-        self.tokens_updated_at = max(self.tokens_updated_at or timestamp, timestamp)
-        if tokens["cacheWriteInputTokens"]:
-            self.writes_updated_at = max(self.writes_updated_at or timestamp, timestamp)
 
 
 def stored_scan_cost_fields(value: str | None, *, for_merge: bool = False) -> dict[str, Any]:
@@ -796,7 +782,7 @@ def collect_retry_usage(
     # A fresh correction for one worker cannot authorize another worker's
     # stale rollout. Keep that worker's SDK counts in both totals.
     newer_event = False
-    replayed = False
+    replayed = stale_writes
     for key, cutoff in cutoffs.items():
         if key not in events or key in parents:
             continue
@@ -824,7 +810,7 @@ def collect_retry_usage(
         if reading == counts[key]:
             # An exact SDK fallback can reuse the worker's confirmation once
             # every later contributor has been replaced.
-            events[key] = RolloutEvent(confirmed_at, reading)
+            events[key] = events[key].confirmed(confirmed_at)
             continue
         if at is None:
             continue
@@ -848,7 +834,8 @@ def collect_retry_usage(
 
     # Check every worker even when another one is stale. A more complete
     # reading can still win on quality and needs the verified clocks.
-    stale = stale_writes and len(surviving) != len(times)
+    retired = times.keys() - surviving.keys()
+    stale = stale_writes and bool(retired) and not _adds_worker_writes(events, counts, retired)
     lost_writes = False
     corrected_writes = set()
     for key, at in surviving.items():
@@ -886,10 +873,7 @@ def collect_retry_usage(
     if (
         replayed
         and not newer_event
-        and all(
-            key in counts and events[key].counts == counts[key]
-            for key in times.keys() - surviving.keys()
-        )
+        and all(key in counts and events[key].counts == counts[key] for key in retired)
     ):
         # An idle worker can add coverage without changing the count.
         if any(
@@ -1111,8 +1095,10 @@ def collect_scan_usage(
         if usage.tokens_updated_at is not None:
             rollout_times[session.thread_id] = usage.tokens_updated_at
             if (
-                usage.tokens["cacheWriteInputTokens"]
-                and usage.tokens.get("cacheWriteInputTokensReported") is False
+                (
+                    usage.tokens["cacheWriteInputTokens"]
+                    or usage.tokens.get("cacheWriteInputTokensReported") is not False
+                )
                 and usage.writes_updated_at is not None
                 and usage.writes_updated_at < usage.tokens_updated_at
             ):
@@ -1920,7 +1906,7 @@ def _read_rollout_usage(
                     turn_usage[key] > observed_response_usage[key] for key in TOKEN_FIELDS.values()
                 ):
                     warnings.add("token_record_incomplete")
-                result.record_time(timestamp, usage)
+                result.record_time(timestamp, bool(usage["cacheWriteInputTokens"]))
                 _add_token_usage(response_usage, usage)
                 if (
                     resume_owner
@@ -2000,7 +1986,7 @@ def _read_rollout_usage(
                 continue
             if completed_turn_id is not None and current_turn_id == completed_turn_id:
                 completed_turn_measured = True
-            result.record_time(timestamp, snapshot)
+            result.record_snapshot(timestamp, snapshot, legacy_usage, delta)
             delta["totalTokens"] = delta["inputTokens"] + delta["outputTokens"]
             if delta["totalTokens"] <= 0 and not refines_classification:
                 continue
