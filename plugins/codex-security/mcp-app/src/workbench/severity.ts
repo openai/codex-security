@@ -37,12 +37,7 @@ export type SeverityCheckpoint =
       assessedAt: string;
       rubricSha256: string | null;
       reprocess?: boolean;
-      rubric?: {
-        sha256: string | null;
-        revision?: number;
-        reviewId?: string;
-        pending?: boolean;
-      };
+      rubric?: { sha256: string | null; revision?: number; reviewId?: string };
       knowledgeBaseSha256: string | null;
       classificationRuns?: number;
     }
@@ -109,6 +104,12 @@ export function severityCheckpoint(
         payload.rubricSha256,
         payload.knowledgeBaseSha256,
       ]);
+      const findingIds = stringifyJson(payload.findingIds, 0);
+      // Legacy callers without a review ID have no finish step.
+      const binding =
+        payload.rubric?.reviewId === undefined
+          ? payload.rubric
+          : { ...payload.rubric, pending: true };
       database
         .prepare(
           `INSERT INTO scan_severity_classifications (
@@ -124,14 +125,12 @@ export function severityCheckpoint(
         )
         .run(
           payload.scanId,
-          stringifyJson(payload.findingIds, 0),
+          findingIds,
           payload.assessedAt,
           payload.rubricSha256,
           payload.knowledgeBaseSha256,
           payload.classificationRuns ?? null,
-          payload.rubric === undefined
-            ? null
-            : stringifyJson(payload.rubric, 0),
+          binding === undefined ? null : stringifyJson(binding, 0),
         );
       // Cache hits are not saved again by the classifier. Keep each scan's own assessments.
       database
@@ -143,7 +142,7 @@ export function severityCheckpoint(
            WHERE true
            ON CONFLICT(scan_id, finding_id) DO NOTHING`,
         )
-        .run(payload.scanId, stringifyJson(payload.findingIds, 0));
+        .run(payload.scanId, findingIds);
       if (payload.reprocess) {
         // Keep a scan-local row so retries cannot re-seed a stale global vote.
         // An unrecorded run count is never a cache hit on a new review.
@@ -152,7 +151,7 @@ export function severityCheckpoint(
             `UPDATE scan_severity_assessments SET classification_runs = NULL
              WHERE scan_id = ? AND finding_id IN (SELECT value FROM json_each(?))`,
           )
-          .run(payload.scanId, stringifyJson(payload.findingIds, 0));
+          .run(payload.scanId, findingIds);
       }
       return {
         assessments: assessments(database, payload.findingIds, payload.scanId),

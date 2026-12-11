@@ -237,8 +237,15 @@ test("a late severity vote cannot replace a newer classification with different 
 });
 
 test("a superseded review cannot publish its cached export", async (t) => {
-  const database = open(t);
   const directory = await temporary.create("severity-export-");
+  const path = join(directory, "workbench.sqlite3");
+  const database = open(t, path);
+  const pending = () =>
+    (
+      readSeverityClassification(path, "scan") as {
+        rubric: { pending?: boolean };
+      }
+    ).rubric.pending;
   const output = join(directory, "severity-classification.json");
   const start = begin("scan", []);
   for (const reviewId of ["first", "second"]) {
@@ -261,7 +268,10 @@ test("a superseded review cannot publish its cached export", async (t) => {
     );
   await writeFile(join(directory, "first"), "earlier");
   await writeFile(join(directory, "second"), "current");
+  assert.throws(() => finish("first"), /superseded/);
+  assert.equal(pending(), true);
   finish("second");
+  assert.ok(!pending());
   assert.throws(() => finish("first"), /superseded/);
   assert.equal(await readFile(output, "utf8"), "current");
 });

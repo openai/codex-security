@@ -51,7 +51,6 @@ export class SeverityStore {
           rubricSha256: result.rubricCheckpointSha256,
           rubric: {
             reviewId: this.reviewId,
-            pending: true,
             sha256: result.rubricSha256,
             revision: result.rubricRevision,
           },
@@ -65,9 +64,7 @@ export class SeverityStore {
             row["inputSha256"] as string,
           );
         }
-        return reprocess
-          ? []
-          : matchingClassification(stored, result).assessments;
+        return matchingClassification(stored, result).assessments;
       },
       save: async (finding, assessment, result) => {
         await this.run("severity-classification", {
