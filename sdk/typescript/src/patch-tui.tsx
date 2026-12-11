@@ -13,9 +13,10 @@ import {
   type Key,
 } from "ink";
 import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
+import stringWidth from "string-width";
 import type { Finding, FindingCodeEvidence } from "./models.js";
 import { SCAN_SEVERITIES } from "./scan-settings.js";
-import { fitLine, graphemes } from "./terminal-columns.js";
+import { graphemes } from "./terminal-columns.js";
 
 const SEVERITY_COLORS = {
   critical: "redBright",
@@ -262,13 +263,26 @@ function wrapFindingLines(lines: readonly string[], width: number): string[] {
       : "";
     const available = Math.max(2, width - prefix.length);
     const wrapped: string[] = [];
-    let remaining = source?.[2] ?? line;
-    const ascii = /^[\x20-\x7e]*$/u.test(remaining);
+    const text = source?.[2] ?? line;
+    const segments = /^[\x20-\x7e]*$/u.test(text)
+      ? null
+      : graphemes.segment(text);
+    let remaining = text;
     do {
-      const end = ascii
-        ? available
-        : fitLine(remaining, available, "").length ||
-          graphemes.segment(remaining).containing(0)!.segment.length;
+      let end = available;
+      if (segments) {
+        // Segment a long line once, even when it wraps across many rows.
+        const start = text.length - remaining.length;
+        let columns = 0;
+        end = 0;
+        while (end < remaining.length) {
+          const { index, segment } = segments.containing(start + end)!;
+          const nextEnd = index + segment.length - start;
+          columns += stringWidth(remaining.slice(end, nextEnd));
+          if (end > 0 && columns > available) break;
+          end = nextEnd;
+        }
+      }
       const boundary =
         remaining.length <= end ? -1 : remaining.lastIndexOf(" ", end);
       const split =

@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -7,6 +7,7 @@ import { cleanup, render } from "ink-testing-library";
 import { act, createElement } from "react";
 import type { Finding, SeverityLevel } from "../src/index.js";
 import { PatchTui, type PatchSelection } from "../src/patch-tui.js";
+import { graphemes } from "../src/terminal-columns.js";
 import { fakeResult } from "./cli-fixtures.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
@@ -281,6 +282,15 @@ test("Ctrl+C while editing cancels even if submission is buffered", async () => 
   const { app, selected } = renderSelection(findings(["high"]));
   await press(app, "i", "notes", "\u0003" + down + enter);
   expect(selected).toEqual([null]);
+});
+
+test("wraps a long mixed-width line without segmenting each remaining suffix", () => {
+  const item = findings(["high"])[0]!;
+  item.summary = "a".repeat(4096) + "界";
+  using segment = spyOn(graphemes, "segment");
+  renderSelection([item]);
+  const scans = segment.mock.calls.filter(([text]) => text.endsWith("界"));
+  expect(scans).toHaveLength(1);
 });
 
 test("wraps wide details and preserves controls after a narrow resize", async () => {
