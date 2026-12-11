@@ -38,14 +38,8 @@ def iter_global_findings_pages(
     connection: sqlite3.Connection, args: argparse.Namespace
 ) -> Generator[dict[str, Any], None, None]:
     """Keep filtering and pagination on the same history, even during triage."""
-    owns_snapshot = not connection.in_transaction
-    if owns_snapshot:
-        connection.execute("BEGIN")
-    try:
+    with scan_history.read_snapshot(connection):
         yield from _finding_pages(connection, args)
-    finally:
-        if owns_snapshot:
-            connection.rollback()
 
 
 def _finding_pages(
