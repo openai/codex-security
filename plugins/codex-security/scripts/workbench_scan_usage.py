@@ -1240,7 +1240,14 @@ def _read_rollout_usage(
         nonlocal requires_reset, previous, previous_missing
         while pending_conflicts:
             snapshot, missing = pending_conflicts[0]
-            if counter is not None and counter["totalTokens"] < snapshot["totalTokens"]:
+            # The continuing counter can pass a report that is still ahead
+            # of the receipts since a possible reset.
+            if counter is not None and (
+                counter["totalTokens"] < snapshot["totalTokens"]
+                or reset_receipts is not None
+                and snapshot["inputTokens"] >= reset_receipts["inputTokens"]
+                and snapshot["outputTokens"] >= reset_receipts["outputTokens"]
+            ):
                 return
             pending_conflicts.popleft()
             if reset is not None and _same_token_totals(snapshot, reset):

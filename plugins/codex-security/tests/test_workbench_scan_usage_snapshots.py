@@ -2623,9 +2623,12 @@ def test_delayed_thread_writes_fit_only_where_receipts_omitted_them(
 
 
 @pytest.mark.parametrize("snapshot_first", [False, True])
-@pytest.mark.parametrize(("delayed", "omit_reads"), [(False, False), (True, False), (False, True)])
+@pytest.mark.parametrize(
+    "delayed, omit_reads, replay",
+    [(False, False, False), (True, False, False), (False, True, False), (False, True, True)],
+)
 def test_matching_writes_survive_a_stale_read_count(
-    scan_usage, tmp_path, snapshot_first, delayed, omit_reads
+    scan_usage, tmp_path, snapshot_first, delayed, omit_reads, replay
 ):
     rows = [(60, 60, 0, 0), (60, 50, None, None), (10, 0, 0, None)]
     if delayed:
@@ -2655,7 +2658,10 @@ def test_matching_writes_survive_a_stale_read_count(
         _token_event(START, 60, 6, cached_input_tokens=60),
         second,
     ]
-    events.extend([snapshot, third] if snapshot_first else [third, snapshot])
+    reports = [snapshot]
+    if replay:
+        reports.append(_token_event(START, 70, 7, cached_input_tokens=None, writes=15))
+    events.extend([*reports, third] if snapshot_first else [third, *reports])
     events.extend(later)
     inputs = 90 if delayed else 80
     usage = _read_worker_snapshots(
@@ -2713,13 +2719,14 @@ def test_replayed_parent_cannot_erase_writes_confirmed_before_a_gap(
 
 
 @pytest.mark.parametrize("snapshot_first", [False, True])
-@pytest.mark.parametrize("source", ["reset", "snapshot", "receipt", "reasoning"])
+@pytest.mark.parametrize("source", ["reset", "snapshot", "receipt", "reasoning", "tied"])
 def test_parent_replay_respects_confirmed_worker_counts(
     scan_usage, tmp_path, snapshot_first, source
 ):
     writes = 5 if source == "receipt" else None
     reads = 50 if source == "receipt" else 55
-    reasoning = 1 if source == "reasoning" else 0
+    reasoning = 1 if source in ("reasoning", "tied") else 0
+    parent_writes = 5 if source == "tied" else 0
     parent_reasoning = 3 * reasoning
     first, second, third = _worker_cache_receipts(
         [(60, 60, 0, 0), (60, 50, writes, None), (10, 0, 0, None)]
@@ -2731,11 +2738,18 @@ def test_parent_replay_respects_confirmed_worker_counts(
         for receipt in (second, third):
             receipt["payload"]["turn_token_usage"]["reasoning_output_tokens"] = reasoning
     parent = _token_event(
-        START, 70, 7, cached_input_tokens=reads, writes=0, reasoning=parent_reasoning
+        START, 70, 7, cached_input_tokens=reads, writes=parent_writes, reasoning=parent_reasoning
     )
     events = [
         first,
-        _token_event(START, 130, 13, cached_input_tokens=60 + reads, reasoning=parent_reasoning),
+        _token_event(
+            START,
+            130,
+            13,
+            cached_input_tokens=60 + reads,
+            writes=parent_writes,
+            reasoning=parent_reasoning,
+        ),
         _token_event(START, 60, 6, cached_input_tokens=50, writes=5 if source == "reset" else None),
         second,
     ]
@@ -2761,12 +2775,12 @@ def test_parent_replay_respects_confirmed_worker_counts(
     assert usage.tokens["reasoningOutputTokens"] == reasoning
 
 
-@pytest.mark.parametrize("snapshot_first", [False, True])
+@pytest.mark.parametrize("position", [0, 1, 2])
 @pytest.mark.parametrize(
     "reads, writes", [(55, 5), (55, 10), (50, 15), (50, 16), (55, 16), (None, 10)]
 )
 def test_filled_cache_counts_must_fit_the_same_receipts(
-    scan_usage, tmp_path, snapshot_first, reads, writes
+    scan_usage, tmp_path, position, reads, writes
 ):
     first, second, third = _worker_cache_receipts(
         [(60, 60, 0, 0), (60, 50, None, None), (10, 0, 0, None)]
@@ -2782,10 +2796,10 @@ def test_filled_cache_counts_must_fit_the_same_receipts(
         first,
         _token_event(START, 120, 12, cached_input_tokens=60),
         _token_event(START, 60, 6, cached_input_tokens=reads, writes=5),
-        second,
     ]
-    snapshot = _token_event(START, 70, 7, cached_input_tokens=None, writes=writes)
-    events.extend([snapshot, third] if snapshot_first else [third, snapshot])
+    receipts = [second, third]
+    receipts.insert(position, _token_event(START, 70, 7, cached_input_tokens=None, writes=writes))
+    events.extend(receipts)
     usage = _read_worker_snapshots(
         scan_usage,
         tmp_path,
@@ -2797,6 +2811,32 @@ def test_filled_cache_counts_must_fit_the_same_receipts(
     assert not usage.warnings
     assert usage.tokens["totalTokens"] == 154
     assert usage.tokens["cacheWriteInputTokens"] == 0
+
+
+@pytest.mark.parametrize("snapshot_first", [False, True])
+def test_pending_zero_cannot_erase_a_workers_explicit_cache_counts(
+    scan_usage, tmp_path, snapshot_first
+):
+    first, second, third = _worker_cache_receipts(
+        [(60, 0, 0, 0), (60, 50, 5, None), (10, 0, 0, None)]
+    )
+    del second["payload"]["thread_token_usage"]
+    third["payload"]["thread_token_usage"] = _tokens(70, 7, cached_input_tokens=None, writes=None)
+    parent = _token_event(START, 60, 6)
+    events = [first, _token_event(START, 120, 12), parent, second]
+    snapshot = _token_event(START, 70, 7, cached_input_tokens=None, writes=5)
+    events.extend([snapshot, third] if snapshot_first else [third, snapshot])
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        parent,
+        events,
+        turn="next",
+        following=_token_event(START, 80, 8, cached_input_tokens=None, writes=5),
+    )
+    assert not usage.warnings
+    assert usage.tokens["totalTokens"] == 154
+    assert usage.tokens["cacheWriteInputTokens"] == 5
 
 
 @pytest.mark.parametrize("replay", [False, True])
