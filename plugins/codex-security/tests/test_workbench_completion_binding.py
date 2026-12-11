@@ -1256,3 +1256,12 @@ def test_completion_recovers_malformed_hardening_portfolios(draft, hardening):
     assert warning.startswith("Skipped malformed hardening portfolio:")
     assert "../outside.md" not in warning
     assert "hardening" not in draft.manifest()
+
+
+def test_completion_includes_portfolio_saved_after_the_draft(draft):
+    portfolio = draft.directory / "hardening/hardening.md"
+    portfolio.parent.mkdir()
+    portfolio.write_text("Review the tenant boundary.", encoding="utf-8")
+    draft.run()
+    assert draft.manifest()["hardening"] == {"portfolioPath": "hardening/hardening.md"}
+    assert "(hardening/hardening.md)" in (draft.directory / "report.md").read_text("utf-8")
