@@ -2379,6 +2379,13 @@ export class CodexSecurity {
           ? ("interrupted" as const)
           : null;
     const journal = this.#operationTelemetry;
+    const observePolicy: NonNullable<ScanEventRunOptions["onTurnStatus"]> = (
+      _status,
+      _message,
+      refused,
+    ) => {
+      if (journal) journal.policyRefusalObserved ||= refused === true;
+    };
     const warn = notifyObserver(options, "onWarning");
     const incompleteBudget = () =>
       new IncompleteScanError(
@@ -4036,6 +4043,9 @@ export class CodexSecurity {
         onTurnUsage: (usage) => tracker.recordUsage(usage),
         onTurnStatus: (status, message, refused) => {
           scanTurnStatus = status;
+          // Synthetic Deep and hosted completions reveal no worker policy status.
+          if ((!directDeepScan && !hosted) || refused)
+            observePolicy(status, message, refused);
           // A later caller abort during iterator cleanup cannot undo a reported failure.
           if (
             status === "failed" &&
@@ -4114,6 +4124,7 @@ export class CodexSecurity {
                   tracker.recordUsage(null, validationThreadId);
                 const turn = await readCodexTurn({
                   thread: validationThread,
+                  onTurnStatus: observePolicy,
                   events: (
                     await validationThread.runStreamed(validationPrompt, {
                       ...turnOptions,
@@ -4245,6 +4256,7 @@ export class CodexSecurity {
           : ["--cost-json", JSON.stringify(completionCost)]),
       ]);
       stopHeadDriftMonitor?.();
+      journal?.markReportReady();
       await finalizeScanUsage(
         activeScan,
         completion["scan"],
@@ -4307,6 +4319,7 @@ export class CodexSecurity {
           );
           const followUpResult = await runScanEvents({
             thread,
+            onTurnStatus: observePolicy,
             events: (await followUp()).events,
             signal,
             scanDir,
@@ -4558,6 +4571,7 @@ export class CodexSecurity {
             budgetRecovery.modelPathOptions,
           ).catch(() => null);
           if (result) {
+            journal?.markReportReady();
             result.requestedCyberAccessProgram = cyberAccessProgram;
             reportWarnings(completion, failure.message);
             return result;
@@ -4646,7 +4660,19 @@ export class CodexSecurity {
       if (runPostScan !== null && !signal.aborted) {
         scanProgressTracker?.stop();
         try {
+          const session = journal
+            ? await codexSessionModule().catch(() => undefined)
+            : undefined;
           for await (const event of (await runPostScan()).events) {
+            if (session) {
+              const message = streamFailureMessage(event);
+              const refused =
+                message !== undefined && session.isPolicyRefusal(message);
+              if (event.type === "turn.failed" || refused)
+                observePolicy("failed", message, refused);
+              else if (event.type === "turn.completed")
+                observePolicy("completed");
+            }
             if (event.type === "turn.failed") {
               throw new CodexSecurityError(turnFailureMessage(event["error"]));
             }
@@ -5019,7 +5045,9 @@ export class CodexSecurity {
             ? {
                 validationDisposition: (result as ValidationResult).disposition,
               }
-            : {},
+            : telemetry?.command === "patch"
+              ? { patchStatus: (result as PatchResult).status }
+              : {},
       );
       return result;
     } catch (error) {
@@ -6580,6 +6608,20 @@ function codexTurnError(error: unknown): CodexSecurityError {
     : new CodexSecurityError(errorMessage(error), { cause: error });
 }
 
+async function codexSessionModule() {
+  return import(
+    pathToFileURL(
+      join(await bundledPluginRoot(), "scripts", "codex_session.mjs"),
+    ).href
+  );
+}
+
+function streamFailureMessage(event: ScanEvent): string | undefined {
+  if (event.type === "turn.failed") return turnFailureMessage(event["error"]);
+  if (event.type === "error" && typeof event["message"] === "string")
+    return event["message"];
+}
+
 async function readCodexTurn(options: {
   thread: Pick<CodexThreadLike, "id">;
   events: AsyncGenerator<ScanEvent>;
@@ -6594,11 +6636,7 @@ async function readCodexTurn(options: {
   usage: unknown;
   lastStreamError: string | null;
 }> {
-  const { readCodexSessionTurn, isPolicyRefusal } = await import(
-    pathToFileURL(
-      join(await bundledPluginRoot(), "scripts", "codex_session.mjs"),
-    ).href
-  );
+  const { readCodexSessionTurn, isPolicyRefusal } = await codexSessionModule();
   async function* transportEvents() {
     try {
       yield* options.events;
@@ -6612,7 +6650,6 @@ async function readCodexTurn(options: {
     ...options,
     events: transportEvents(),
     onEvent: async (event: ScanEvent) => {
-      let message: string | undefined;
       if (event.type === "turn.completed") {
         const usage = event["usage"];
         if (
@@ -6625,11 +6662,9 @@ async function readCodexTurn(options: {
         // Stream cleanup or cancellation can still fail after this receipt.
         options.onTurnUsage?.(usage ?? null);
         options.onTurnStatus?.("completed");
-      } else if (event.type === "turn.failed")
-        message = turnFailureMessage(event["error"]);
-      else if (event.type === "error" && typeof event["message"] === "string")
-        message = event["message"];
+      }
 
+      const message = streamFailureMessage(event);
       const refused = message !== undefined && isPolicyRefusal(message);
       const terminalFailure = event.type === "turn.failed" || refused;
       if (terminalFailure) options.onTurnStatus?.("failed", message, refused);

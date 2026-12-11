@@ -4,6 +4,8 @@ import { join } from "node:path";
 import { z } from "zod";
 import type {
   classifyConnectionFailure,
+  PatchResult,
+  ScanLifecycle,
   ScanTrustedAccessStatus,
 } from "./api.js";
 import type { ScanUsageMeasurement } from "./cost.js";
@@ -71,6 +73,8 @@ export interface OperationTelemetryEvent {
   registrationMs?: number;
   scanConfiguration?: ScanConfigurationTelemetry;
   trustedAccessStatus?: ScanTrustedAccessStatus;
+  /** Partial coverage of scan turns. Missing when no model terminal was observed. */
+  policyRefusalObserved?: boolean;
   nativeFailure?:
     "policy_refusal" | ReturnType<typeof classifyConnectionFailure>;
   budgetStop?: {
@@ -89,6 +93,14 @@ export interface OperationTelemetryEvent {
   validationDisposition?:
     "reportable" | "suppressed" | "not_applicable" | "deferred";
   artifactComplete?: boolean;
+  /** Measured from this attempt's start to a checked report, on a fresh return.
+   * Null means the attempt ended without returning one. Missing is unknown. */
+  reportReadyMs?: number | null;
+  /** Start time retained on new scan terminals for timing across resumes. */
+  attemptStartedAt?: string;
+  patchStatus?: PatchResult["status"];
+  /** Observed working-tree changes, independent of reported verification. */
+  patchApplied?: boolean;
   collection: { persisted: number; writeFailures: number };
 }
 
@@ -113,12 +125,14 @@ export class OperationTelemetry {
   measurement: Readonly<ScanUsageMeasurement> | undefined;
   budgetStop?: OperationTelemetryEvent["budgetStop"];
   nativeFailure?: OperationTelemetryEvent["nativeFailure"];
+  policyRefusalObserved?: boolean;
   trustedAccessStatus?: ScanTrustedAccessStatus;
   #scanConfiguration?: ScanConfigurationTelemetry;
   #registration?: { scanId: string; registrationMs: number };
   reusedResult = false;
   readonly #started = performance.now();
   readonly #startedAt = new Date().toISOString();
+  #reportReadyMs?: number;
   readonly #options: OperationTelemetryOptions;
   readonly #directory: string;
   readonly #collection = { persisted: 0, writeFailures: 0 };
@@ -251,6 +265,10 @@ export class OperationTelemetry {
     this.#scanConfiguration = configuration;
   }
 
+  markReportReady(): void {
+    this.#reportReadyMs ??= performance.now() - this.#started;
+  }
+
   scanOutcome(result: ScanResult) {
     const deferredCount = deferredReviewCount(result.review);
     const status = {
@@ -284,6 +302,8 @@ export class OperationTelemetry {
       | "reviewedSurfaceCount"
       | "deferredCount"
       | "validationDisposition"
+      | "patchStatus"
+      | "patchApplied"
     > = {},
   ): Promise<void> {
     if (this.#finished) return;
@@ -298,8 +318,23 @@ export class OperationTelemetry {
       outcome,
       reusedResult: this.reusedResult,
       durationMs: Math.max(0, performance.now() - this.#started),
+      ...(this.#options.command === "scan" &&
+        !this.reusedResult && {
+          attemptStartedAt: this.#startedAt,
+          ...(outcome === "completed" &&
+            details.artifactComplete === true &&
+            this.#reportReadyMs !== undefined && {
+              reportReadyMs: this.#reportReadyMs,
+            }),
+          ...((outcome === "failed" || outcome === "canceled") && {
+            reportReadyMs: null,
+          }),
+        }),
       ...this.#registration,
       ...(nativeFailure && { nativeFailure }),
+      ...(this.policyRefusalObserved !== undefined && {
+        policyRefusalObserved: this.policyRefusalObserved,
+      }),
       ...(trustedAccessStatus && { trustedAccessStatus }),
       ...(budgetStop && { budgetStop }),
       ...(measurement && { measurement }),
@@ -423,7 +458,15 @@ export async function readOperationTelemetry(stateDirectory: string): Promise<{
           (event.resumed !== undefined && typeof event.resumed !== "boolean") ||
           (event.reusedResult !== undefined &&
             typeof event.reusedResult !== "boolean") ||
+          (event.policyRefusalObserved !== undefined &&
+            typeof event.policyRefusalObserved !== "boolean") ||
           (event.durationMs !== undefined && !validAmount(event.durationMs)) ||
+          (event.reportReadyMs != null && !validAmount(event.reportReadyMs)) ||
+          (event.patchApplied !== undefined &&
+            typeof event.patchApplied !== "boolean") ||
+          (event.patchStatus !== undefined &&
+            (typeof event.patchStatus !== "string" ||
+              !Object.hasOwn(patchStatusCounts, event.patchStatus))) ||
           (event.measurement !== undefined &&
             !["complete", "partial", "unavailable"].includes(
               event.measurement?.coverage,
@@ -460,6 +503,117 @@ export function collectAttempts(events: readonly OperationTelemetryEvent[]) {
   return { attempts, duplicates };
 }
 
+/** @internal Nearest-rank percentiles over known nonnegative observations. */
+export function distribution(values: (number | null | undefined)[]) {
+  const samples = values
+    .filter((v): v is number => v != null && Number.isFinite(v) && v >= 0)
+    .sort((a, b) => a - b);
+  const percentile = (fraction: number) =>
+    samples[Math.ceil(samples.length * fraction) - 1] ?? null;
+  return {
+    samples: samples.length,
+    p50: percentile(0.5),
+    p95: percentile(0.95),
+  };
+}
+
+// A single attempt uses a monotonic clock. Resumes also need the
+// wall-clock gap from the initial attempt, which may be absent in a replay.
+function firstReportElapsed(
+  attempts: readonly OperationTelemetryEvent[],
+  ready: readonly OperationTelemetryEvent[],
+) {
+  if (attempts.length === 1 && ready[0]!.resumed === false)
+    return ready[0]!.reportReadyMs!;
+  function start(a: OperationTelemetryEvent) {
+    const time =
+      a.type === "attempt_started" ? a.occurredAt : a.attemptStartedAt;
+    return typeof time === "string" ? Date.parse(time) : NaN;
+  }
+  const first = attempts
+    .filter((a) => a.resumed === false)
+    .reduce((min, a) => Math.min(min, start(a)), Infinity);
+  if (!Number.isFinite(first) || !ready.every((a) => start(a) >= first))
+    return null;
+  return ready.reduce(
+    (min, a) => Math.min(min, start(a) - first + a.reportReadyMs!),
+    Infinity,
+  );
+}
+
+/** @internal Each group is one logical scan with deduplicated, non-cached attempts. */
+export function summarizeScanOutcomes(
+  groups: Iterable<{
+    attempts: readonly OperationTelemetryEvent[];
+    lifecycle?: ScanLifecycle;
+  }>,
+) {
+  const reports = { ready: 0, notReturned: 0, unknown: 0 };
+  const policyRefusals = {
+    observed: 0,
+    withReport: 0,
+    withoutReport: 0,
+    noneObserved: 0,
+    unknown: 0,
+  };
+  const elapsed: (number | null)[] = [];
+  for (const { attempts, lifecycle } of groups) {
+    const ready = attempts.filter(
+      (a) =>
+        a.outcome === "completed" &&
+        a.artifactComplete === true &&
+        a.reportReadyMs != null &&
+        validAmount(a.reportReadyMs),
+    );
+    let state: keyof typeof reports = "unknown";
+    if (ready.length && (!lifecycle || lifecycle.status === "completed")) {
+      state = "ready";
+      elapsed.push(firstReportElapsed(attempts, ready));
+    } else if (
+      lifecycle?.status !== "completed" &&
+      lifecycle?.status !== "running" &&
+      attempts.some((a) => a.resumed === false) &&
+      attempts.every(
+        (a) =>
+          a.reportReadyMs === null &&
+          (a.outcome === "failed" || a.outcome === "canceled"),
+      )
+    ) {
+      state = "notReturned";
+    }
+    reports[state]++;
+    if (
+      attempts.some(
+        (a) =>
+          a.policyRefusalObserved === true ||
+          a.nativeFailure === "policy_refusal",
+      )
+    ) {
+      policyRefusals.observed++;
+      if (state === "ready") policyRefusals.withReport++;
+      if (state === "notReturned") policyRefusals.withoutReport++;
+    } else if (attempts.some((a) => a.policyRefusalObserved === false)) {
+      policyRefusals.noneObserved++;
+    } else policyRefusals.unknown++;
+  }
+  const known = reports.ready + reports.notReturned;
+  return {
+    reports: {
+      ...reports,
+      readyRate: known && !reports.unknown ? reports.ready / known : null,
+      elapsedMs: distribution(elapsed),
+    },
+    policyRefusals,
+  };
+}
+
+const patchStatusCounts = {
+  verified: 0,
+  no_change: 0,
+  blocked: 0,
+  failed: 0,
+} satisfies Record<PatchResult["status"], number>;
+
 /** Attempts without a terminal receipt remain unresolved, including process loss. */
 export function summarizeOperationTelemetry(
   events: readonly OperationTelemetryEvent[],
@@ -487,6 +641,11 @@ export function summarizeOperationTelemetry(
       origins.set(event.usageScopeId, event);
   }
   const operations = new Map<string, boolean>();
+  const scans = new Map<string, OperationTelemetryEvent[]>();
+  const patches = {
+    status: { ...patchStatusCounts, unknown: 0 },
+    application: { applied: 0, unchanged: 0, unknown: 0 },
+  };
   const outcomes = { completed: 0, failed: 0, canceled: 0, unresolved: 0 };
   const usageCoverage = { complete: 0, partial: 0, unavailable: 0 };
   const durationMs: number[] = [];
@@ -505,6 +664,20 @@ export function summarizeOperationTelemetry(
     }
     const origin = origins.get(event.usageScopeId)!;
     const operationId = root(event.operationId);
+    if (event.command === "scan") {
+      const group = scans.get(operationId) ?? [];
+      group.push(event);
+      scans.set(operationId, group);
+    } else if (event.command === "patch") {
+      patches.status[event.patchStatus ?? "unknown"]++;
+      patches.application[
+        event.patchApplied === true
+          ? "applied"
+          : event.patchApplied === false
+            ? "unchanged"
+            : "unknown"
+      ]++;
+    }
     operations.set(
       operationId,
       operations.get(operationId) === true || event.outcome === "completed",
@@ -549,6 +722,10 @@ export function summarizeOperationTelemetry(
   return {
     operations: operations.size,
     successfulOperations: [...operations.values()].filter(Boolean).length,
+    scans: summarizeScanOutcomes(
+      Array.from(scans.values(), (attempts) => ({ attempts })),
+    ),
+    patches,
     attempts: attempts.size,
     outcomes,
     usageCoverage,

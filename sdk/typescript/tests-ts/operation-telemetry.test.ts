@@ -59,6 +59,7 @@ test("journals early failures without copying target paths or diagnostic text", 
     command: "scan",
     surface: "sdk",
     failureCategory: "input",
+    reportReadyMs: null,
   });
   expect(saved.events[1]!.durationMs).toBeGreaterThanOrEqual(0);
   expect(observed).toEqual(saved.events);

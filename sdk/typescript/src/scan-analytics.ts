@@ -8,7 +8,9 @@ import {
 import { pricingWarning } from "./observed-runtime.js";
 import {
   collectAttempts,
+  distribution,
   emptySeverityCounts,
+  summarizeScanOutcomes,
   type OperationTelemetryEvent,
 } from "./operation-telemetry.js";
 import { asRecord } from "./record.js";
@@ -148,19 +150,6 @@ function project(
   };
 }
 type Sample = ReturnType<typeof project>;
-
-function distribution(values: (number | null | undefined)[]) {
-  const samples = values
-    .filter((v): v is number => v != null && Number.isFinite(v) && v >= 0)
-    .sort((a, b) => a - b);
-  const percentile = (fraction: number) =>
-    samples[Math.ceil(samples.length * fraction) - 1] ?? null;
-  return {
-    samples: samples.length,
-    p50: percentile(0.5),
-    p95: percentile(0.95),
-  };
-}
 
 function summarizeUsage(rows: Sample[]) {
   const usageCoverage = { complete: 0, partial: 0, unavailable: 0 };
@@ -335,8 +324,25 @@ function aggregate(rows: Sample[]) {
     )
       budgetStops++;
   }
+  const usage = summarizeUsage(rows);
+  const { reports, policyRefusals } = summarizeScanOutcomes(rows);
+  const cost = usage.observedCostUsd;
+  const complete =
+    reports.ready > 0 &&
+    reports.unknown === 0 &&
+    cost.incompletePrices === 0 &&
+    cost.unpricedScans === 0;
   return {
     scans: rows.length,
+    reports,
+    policyRefusals,
+    estimatedUsdPerReadyReport:
+      complete && cost.min !== null
+        ? {
+            min: cost.min / reports.ready,
+            max: cost.max === null ? null : cost.max / reports.ready,
+          }
+        : null,
     outcomes,
     configuredScans,
     features,
@@ -350,7 +356,7 @@ function aggregate(rows: Sample[]) {
     ...summarizeCompleted(
       rows.filter((r) => r.lifecycle.status === "completed"),
     ),
-    ...summarizeUsage(rows),
+    ...usage,
   };
 }
 

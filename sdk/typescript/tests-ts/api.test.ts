@@ -3211,6 +3211,7 @@ if __name__ == "__main__":
             ? "policy_refusal"
             : "unknown",
       );
+      expect(telemetry.at(-1)?.policyRefusalObserved).toBe(type === "error");
       expect(JSON.stringify(telemetry)).not.toContain(message);
       if (failureFirst) expect(stopped).toContain(`--message=${message}`);
     },
@@ -3301,6 +3302,7 @@ if __name__ == "__main__":
           outcome: "completed",
           findingCount: 1,
           artifactComplete: true,
+          reportReadyMs: expect.any(Number),
           measurement: {
             coverage: enforceCostLimit ? "complete" : "partial",
             usage: { input_tokens: 10, output_tokens: 3, total_tokens: 13 },
@@ -7177,6 +7179,63 @@ if __name__ == "__main__":
       }
     },
   );
+
+  test("records a cleanup refusal separately from the primary native failure", async () => {
+    const { root, repository, codexHome, scanDir } = await scanDirectories();
+    const telemetry: Readonly<OperationTelemetryEvent>[] = [];
+    const followUp = "Summarize the failure.";
+    async function* events(prompt: string): AsyncGenerator<ThreadEvent> {
+      if (prompt === followUp) yield { type: "error", message: refusal };
+      else yield* failedEvents("Scan failed");
+    }
+    await using client = TestClient.withDependencies({
+      ...scanRuntimeDependencies(codexHome, scanDir),
+      createOperationTelemetry: testJournal(root),
+      createCodex: codexFactory(async (prompt) => ({
+        events: events(prompt),
+      })),
+    });
+    await expect(
+      client.run(repository, {
+        postScanPrompt: followUp,
+        onTelemetry: (event) => telemetry.push(event),
+      }),
+    ).rejects.toThrow("Scan failed");
+    expect(telemetry.at(-1)).toMatchObject({
+      outcome: "failed",
+      nativeFailure: "unknown",
+      policyRefusalObserved: true,
+    });
+    expect(JSON.stringify(telemetry)).not.toContain(refusal);
+  });
+
+  test("records an observed post-scan refusal without changing the completed scan outcome", async () => {
+    const { root, repository, codexHome, scanDir } = await scanDirectories();
+    const telemetry: Readonly<OperationTelemetryEvent>[] = [];
+    async function* refusedEvents(): AsyncGenerator<ThreadEvent> {
+      yield { type: "error", message: refusal };
+    }
+    const followUp = "Summarize the scan.";
+    await using client = TestClient.withDependencies({
+      ...scanRuntimeDependencies(codexHome, scanDir),
+      createOperationTelemetry: testJournal(root),
+      createCodex: codexFactory(async (prompt: string) => {
+        if (prompt === followUp) return { events: refusedEvents() };
+        await copyCompletedScan(root);
+        return { events: completedEvents() };
+      }, "thread-1"),
+    });
+    await client.run(repository, {
+      postScanPrompt: followUp,
+      onTelemetry: (event) => telemetry.push(event),
+    });
+    expect(telemetry.at(-1)).toMatchObject({
+      outcome: "completed",
+      policyRefusalObserved: true,
+    });
+    expect(telemetry.at(-1)?.nativeFailure).toBeUndefined();
+    expect(JSON.stringify(telemetry)).not.toContain(refusal);
+  });
 
   test("warns and keeps the completed scan when the rollback writer cannot start before the follow-up", async () => {
     const { root, repository, codexHome, scanDir } = await scanDirectories();
