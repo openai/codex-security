@@ -289,13 +289,48 @@ async function supportsSealedFileLookup(
   }
 }
 
+async function projectFindings(
+  format: Exclude<ExportFormat, "md">,
+  {
+    scanDir,
+    signal,
+    savedDeferredCount,
+    avitTemplate,
+  }: ArtifactExportArguments,
+) {
+  const scan = await readSealedFindingsExport(scanDir, signal, format);
+  // SARIF carries review notifications inside the report.
+  if (format === "sarif")
+    return { contents: findingsSarif(scan, savedDeferredCount), stderr: "" };
+
+  const count = scan.deferredCount ?? savedDeferredCount;
+  const stderr = count
+    ? `codex-security: warning: Deferred review items: ${count}\n`
+    : "";
+  if (format === "json") return { contents: scan.findingsBytes, stderr };
+  const rows = scan.findings.findings;
+  if (format === "csv")
+    return { contents: renderFindingsCsv(rows, scan.mode), stderr };
+
+  const path = avitTemplate!; // Required by resolveArtifactFormat.
+  const template = await readFile(path, { signal }).catch((error: Error) => {
+    signal?.throwIfAborted();
+    throw new CodexSecurityError(
+      `Could not read AVIT template ${path}: ${error.message}`,
+      { cause: error },
+    );
+  });
+  const avit = renderServiceNowAvit(rows, template, path);
+  return { contents: avit.contents, stderr: stderr + avit.stderr };
+}
+
 export async function runArtifactExport(
   arguments_: ArtifactExportArguments,
   output?: ArtifactOutput,
   diagnostics: ArtifactOutput = process.stderr,
 ): Promise<string | undefined> {
   const artifact = arguments_.artifact ?? "findings";
-  const { format, scanDir, signal } = arguments_;
+  const { format, signal } = arguments_;
   resolveArtifactFormat(artifact, format, arguments_.avitTemplate);
   if (
     artifact === "findings" &&
@@ -312,46 +347,12 @@ export async function runArtifactExport(
         "source-root is only supported for SARIF exports",
       );
     }
-    const scan = await readSealedFindingsExport(scanDir, signal, format);
-    const count = scan.deferredCount ?? arguments_.savedDeferredCount;
-    let warnings =
-      count && format !== "sarif"
-        ? `codex-security: warning: Deferred review items: ${count}\n`
-        : "";
-    let bytes: Buffer;
-    switch (format) {
-      case "json":
-        bytes = scan.findingsBytes;
-        break;
-      case "csv":
-        bytes = renderFindingsCsv(scan.findings.findings, scan.mode);
-        break;
-      case "sarif":
-        bytes = findingsSarif(scan, arguments_.savedDeferredCount);
-        break;
-      case "servicenow-avit": {
-        const path = arguments_.avitTemplate!;
-        const template = await readFile(path, { signal }).catch(
-          (error: Error) => {
-            signal?.throwIfAborted();
-            throw new CodexSecurityError(
-              `Could not read AVIT template ${path}: ${error.message}`,
-              { cause: error },
-            );
-          },
-        );
-        const rendered = renderServiceNowAvit(
-          scan.findings.findings,
-          template,
-          path,
-        );
-        bytes = rendered.contents;
-        warnings += rendered.stderr;
-        break;
-      }
-    }
+    const { contents: bytes, stderr } = await projectFindings(
+      format,
+      arguments_,
+    );
     signal?.throwIfAborted();
-    if (warnings) writeOptionalDiagnostic(diagnostics, warnings);
+    if (stderr) writeOptionalDiagnostic(diagnostics, stderr);
     if (output === undefined) return bytes.toString("utf8");
     // Let the writer handle its pending callback and any late stream error.
     await abortable(

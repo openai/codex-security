@@ -576,15 +576,11 @@ await withInstalledConsumer(installArgs, async (consumer, npm) => {
       id,
     );
     const template = join(consumer, "avit.csv");
-    await writeFile(
-      template,
-      await readFile(
-        new URL(
-          "../../../examples/servicenow-avit-template.csv",
-          import.meta.url,
-        ),
-      ),
-    );
+    // Docker excludes CSV files from the build context. Supply local defaults.
+    const columns =
+      "Application,Requested by,Purpose of application,Types of sensitive data,List of compliance programs,Technology stack details,Application team,URLs to test,Assigned to,Assignment group,Risk rating,CWE category,Vulnerability ID,Steps to reproduce,Technical details";
+    const defaults = columns.split(",").fill("Example").join(",");
+    await writeFile(template, `${columns}\n${defaults}\n`);
     assert.ok(
       project("servicenow-avit", "--avit-template", template).includes(id),
     );

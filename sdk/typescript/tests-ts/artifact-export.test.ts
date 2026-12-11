@@ -29,6 +29,7 @@ import {
   runArtifactHelper,
   writeThreatModel,
 } from "../src/artifact-export.js";
+import { reseal } from "./support/sealed-scan.js";
 import { copyCompletedScan, PLUGIN_ROOT } from "./plugin-root.js";
 import { loadContract } from "../src/contract.js";
 import { withProtectedExecutableRoots } from "../src/trusted-executable.js";
@@ -117,7 +118,18 @@ describe("offline artifact export", () => {
   test.skipIf(!native).each(formats)(
     "directory %s stdout matches Python bytes and diagnostics without invoking it",
     async (format) => {
-      const args = projection(scanDir, format);
+      const dir = await fixtures.temporaryDirectory();
+      await cp(scanDir, dir, { recursive: true });
+      const path = join(dir, "findings.json");
+      const doc = JSON.parse(await readFile(path, "utf8"));
+      // A legacy scalar step needs normalization and spreadsheet escaping.
+      doc.findings[0].attackPath.steps = "=verify";
+      await writeFile(
+        path,
+        JSON.stringify(doc).replace('"startLine":41', '"startLine":41.0'),
+      );
+      await reseal(dir);
+      const args = projection(dir, format);
       const expected = new PassThrough();
       const reference = await runArtifactExport(
         { ...args, pythonPath: PYTHON },
@@ -148,6 +160,13 @@ describe("offline artifact export", () => {
       await expect(
         runArtifactExport(projection(dir, "csv"), output),
       ).rejects.toThrow("snapshotDigest");
+      manifest.scan.target.snapshotDigest =
+        manifest.scan.target.snapshotDigest.trimEnd();
+      manifest.scan.artifacts = {};
+      await writeFile(path, JSON.stringify(manifest));
+      await expect(
+        runArtifactExport(projection(dir, "csv"), output),
+      ).rejects.toThrow("artifacts");
       manifest.scan.artifacts = [];
       await writeFile(path, JSON.stringify(manifest));
       for (const format of formats) {

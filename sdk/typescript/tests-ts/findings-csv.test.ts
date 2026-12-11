@@ -114,9 +114,11 @@ test("AVIT preserves template columns, embedded newlines, code points and Python
   const template = Buffer.from(
     "\uFEFF\r\n" +
       header.replace("Assigned to", " AßIGNED TO ") +
-      ",Extra\r\n , , \n" +
-      defaults.replace("Invoice Desk", "😀".repeat(255)) +
-      ',"hello,\r\n""world"""\r',
+      ",Extra,Literal,Blank\r\n , , \n" +
+      defaults
+        .replace("Invoice Desk", "😀".repeat(255))
+        .replace("test,,,", "test,stale steps,,") +
+      ',"hello,\r\n""world""",3" x 5",',
   );
   writeFileSync(path, template);
   const first = finding(),
@@ -131,7 +133,13 @@ test("AVIT preserves template columns, embedded newlines, code points and Python
   });
   second.summary = "🌙".repeat(1200);
   second.attackPath = { steps: ["\u0085", "=open", "😀".repeat(1200)] };
-  const rows = [first, second];
+  // Historical attacks can record a single step, including literal line endings.
+  const legacy = {
+    ...finding(),
+    attackPath: { steps: "🧭".repeat(998) + "\r\n" },
+  } as unknown as Finding;
+  const rows = [second, legacy, first];
+
   expect(renderServiceNowAvit(rows, template, path)).toEqual(
     reference(rows, "", path),
   );

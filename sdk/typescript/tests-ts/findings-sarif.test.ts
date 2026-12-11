@@ -88,6 +88,14 @@ test("SARIF matches Python bytes for shared rules, historical evidence and exact
       { id: "old", location: { path: "./src/old.py", startLine: 2 } },
       { id: "old", path: "duplicate.py", startLine: 3 },
       { id: "duplicate", path: "src/./a (😀)!.py", startLine: 999 },
+      { id: "one", path: "./a:file", startLine: 2 },
+      { id: "two", path: "./b:file", startLine: 2 },
+      {
+        id: "outer",
+        path: "src/outer.py",
+        startLine: 2,
+        location: { path: [] },
+      },
       { id: "unsafe", path: "../outside", startLine: 1 },
       { id: "float", location: { path: "ignored.py", startLine: 123 } },
     ],
@@ -115,12 +123,43 @@ test("SARIF matches Python bytes for shared rules, historical evidence and exact
 test("SARIF preserves legacy deferred reasons and interrupted status without adding saved counts", async () => {
   const { dir, manifest } = await example("legacy-completed-scan");
   manifest.scan.status = "interrupted";
-  manifest.scan.warnings = ["Pending review", "Partial scan"];
+  manifest.scan.warnings = ["Pending review", "Partial scan", "Partial scan"];
   const path = join(dir, "coverage.json");
   const coverage = await readJson<CoverageDocument>(path);
-  coverage.deferred = [{ id: "pending", reason: "Pending review" }];
+  coverage.deferred = [
+    { id: "pending", reason: "Pending review" },
+    { id: "another", reason: "Pending review" },
+  ];
   await writeJson(path, coverage);
   const output = await compareProjection(dir, manifest);
   expect(output).toContain('"executionSuccessful": false');
   expect(output).not.toContain("Deferred review items:");
+});
+
+test("SARIF orders results before scoring ties and omits zero severity", async () => {
+  const { dir, manifest } = await example("completed-scan");
+  manifest.scan.review!.deferredCount = 0;
+  const path = join(dir, "findings.json");
+  const doc = await readJson<FindingsDocument>(path);
+  const sample = doc.findings[0]!;
+  doc.findings = ["tie", "tie", "tiny", "info"].map((ruleId, index) => {
+    const entry = structuredClone(sample);
+    entry.ruleId = ruleId;
+    entry.identity.anchor += "-" + index;
+    entry.severity.level = ruleId === "info" ? "informational" : "high";
+    delete entry.severity.score;
+    if (ruleId === "tiny") entry.severity.score = 0.00001;
+    setFindingIdentity(manifest.scan, entry);
+    return entry;
+  });
+  doc.findings.sort((a, b) => (a.occurrenceId < b.occurrenceId ? 1 : -1));
+  // The earlier occurrence has an implicit score of 8.0 and wins the tie.
+  doc.findings.find((f) => f.ruleId === "tie")!.severity.score = 8;
+  await writeJson(path, doc);
+  const run = JSON.parse(await compareProjection(dir, manifest)).runs[0];
+  const [info, tie, tiny] = run.tool.driver.rules;
+  expect(info.properties["security-severity"]).toBeUndefined();
+  expect(tie.properties["security-severity"]).toBe("8.0");
+  expect(tiny.properties["security-severity"]).toBe("1e-05");
+  expect(run.invocations).toBeUndefined();
 });

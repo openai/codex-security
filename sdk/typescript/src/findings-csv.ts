@@ -139,47 +139,50 @@ const FINDING_FIELDS = [
   "Technical details",
 ];
 
-// Python's strict CSV reader accepts mixed record endings and preserves them
-// inside quoted fields. A closing quote must immediately precede a delimiter.
+// Python's csv.field_size_limit and AVIT limits count Unicode code points.
+function tooLong(value: string, limit: number): boolean {
+  return (
+    value.length > limit &&
+    (value.length > limit * 2 || [...value].length > limit)
+  );
+}
+
+// A quote opens a quoted cell only at its start. The strict reader allows
+// mixed record endings but rejects even whitespace after the closing quote.
 function* templateRows(source: string, path: string): Generator<string[]> {
   const error = (detail: string) =>
     new CodexSecurityError(`Could not read AVIT template ${path}: ${detail}`);
   const delimiter = /[,\r\n]/g;
   let i = 0;
-  while (i < source.length) {
-    const fields: string[] = [];
-    for (;;) {
-      let value: string;
-      if (source[i] === '"') {
-        const start = ++i;
-        for (;;) {
-          i = source.indexOf('"', i);
-          if (i < 0) throw error("unexpected end of data");
-          if (source[++i] !== '"') break;
-          i++;
-        }
-        value = source.slice(start, i - 1).replaceAll('""', '"');
-        if (i < source.length && !",\r\n".includes(source[i]!))
-          throw error("',' expected after '\"'");
-      } else {
-        const start = i;
-        delimiter.lastIndex = start;
-        i = delimiter.exec(source)?.index ?? source.length;
-        value = source.slice(start, i);
-      }
-      // csv.field_size_limit() counts Unicode code points, not UTF-16 units.
-      if (
-        value.length > 131072 &&
-        (value.length > 262144 || [...value].length > 131072)
-      )
-        throw error("field larger than field limit (131072)");
-      fields.push(value);
-      const end = source[i++];
-      if (end === ",") continue;
-      if (end === "\r" && source[i] === "\n") i++;
-      break;
+  let fields: string[] = [];
+  for (;;) {
+    let value: string;
+    if (source[i] === '"') {
+      const start = i + 1;
+      i = source.indexOf('"', start);
+      while (i !== -1 && source[i + 1] === '"') i = source.indexOf('"', i + 2);
+      value = source
+        .slice(start, i === -1 ? undefined : i)
+        .replaceAll('""', '"');
+      if (i !== -1) i++;
+    } else {
+      const start = i;
+      delimiter.lastIndex = i;
+      i = delimiter.exec(source)?.index ?? source.length;
+      value = source.slice(start, i);
     }
+    if (tooLong(value, 131072))
+      throw error("field larger than field limit (131072)");
+    if (i === -1) throw error("unexpected end of data");
+    fields.push(value);
+    const end = source[i++];
+    if (end === ",") continue;
+    if (end === "\r" && source[i] === "\n") i++;
+    if (end !== "\r" && end !== "\n" && end !== undefined)
+      throw error("',' expected after '\"'");
     if (fields.some(hasText)) yield fields;
+    if (end === undefined) return;
+    fields = [];
   }
 }
 
@@ -224,7 +227,7 @@ function readTemplate(template: Buffer, path: string) {
   }
   for (const [field, limit] of Object.entries(APP_FIELDS)) {
     const value = values.get(field.toLowerCase())!;
-    if (!hasText(value) || [...value].length > limit)
+    if (!hasText(value) || tooLong(value, limit))
       throw new CodexSecurityError(
         `AVIT template '${field}' requires a value of at most ${limit} characters`,
       );

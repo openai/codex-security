@@ -1,27 +1,23 @@
-import type { LoadedContract } from "./contract.js";
+import type { SealedFindingsExport } from "./contract.js";
 import {
   hasRequiredFindingText,
   normalizedScanRelativePath,
 } from "./contract-values.js";
 import { explicitCandidateId, primaryLocation } from "./findings-csv.js";
 import type { Finding, SeverityLevel } from "./models.js";
-import { isRecord, sortedJsonMembers } from "./record.js";
+import { asRecord, isRecord, sortedJsonMembers } from "./record.js";
 
-type DecimalFields = WeakMap<object, Set<string>>;
+type DecimalFields = SealedFindingsExport["decimalFields"];
 
-const levels: Record<SeverityLevel, string> = {
-  critical: "error",
-  high: "error",
-  medium: "warning",
-  low: "note",
-  informational: "note",
-};
-const scores: Record<SeverityLevel, number> = {
-  critical: 9.5,
-  high: 8,
-  medium: 5,
-  low: 2,
-  informational: 0,
+const severityDefaults: Record<
+  SeverityLevel,
+  { level: string; score: number }
+> = {
+  critical: { level: "error", score: 9.5 },
+  high: { level: "error", score: 8 },
+  medium: { level: "warning", score: 5 },
+  low: { level: "note", score: 2 },
+  informational: { level: "note", score: 0 },
 };
 const acronyms = new Set(
   "api csrf html http id rce sql ssrf url xml xss".split(" "),
@@ -52,7 +48,7 @@ function ruleScore(findings: Finding[], decimalFields: DecimalFields) {
   let max = 0;
   let decimal = false;
   for (const { severity } of findings) {
-    const score = severity.score ?? scores[severity.level];
+    const score = severity.score ?? severityDefaults[severity.level].score;
     if (score <= max) continue;
     max = score;
     decimal =
@@ -156,16 +152,24 @@ function locations(finding: Finding, decimalFields: DecimalFields) {
       ? value
       : undefined;
   }
-  function location(row: Record<string, unknown>, path: string, role?: string) {
+  function location(
+    row: Record<string, unknown>,
+    role?: string,
+    originalPath?: string,
+  ) {
+    const path =
+      typeof row["path"] === "string" &&
+      normalizedScanRelativePath(row["path"]);
+    if (!path) return;
     const startLine = lineNumber(row, "startLine");
     if (startLine === undefined || startLine < 1) return;
     const end = lineNumber(row, "endLine");
     const endLine = end !== undefined && end >= startLine ? end : startLine;
-    const key = `${startLine}:${endLine}:${normalizedScanRelativePath(path)}`;
+    const key = `${startLine}:${endLine}:${path}`;
     if (seen.has(key)) return;
     seen.add(key);
     // RFC 3986 path quoting, keeping slashes but escaping reserved characters.
-    const uri = path
+    const uri = (originalPath ?? path)
       .split("/")
       .map(encodeURIComponent)
       .join("/")
@@ -184,20 +188,21 @@ function locations(finding: Finding, decimalFields: DecimalFields) {
   // Preserve the original spelling of direct locations but deduplicate
   // equivalent paths. Put the root control first when present.
   for (const row of [primaryLocation(finding), ...finding.locations]) {
-    const item = location(row, row.path, row.role);
+    const item = location(row, row.role, row.path);
     if (item) locations.push(item);
   }
   for (const evidence of evidenceRows(finding)) {
-    const nested = evidence["location"];
-    const row = isRecord(nested) && nested["path"] ? nested : evidence;
-    const path =
-      typeof row["path"] === "string" &&
-      normalizedScanRelativePath(row["path"]);
-    if (!path) continue;
+    const nested = asRecord(evidence["location"]) ?? evidence;
+    // Historical rows with an empty nested path use the outer coordinates.
+    // Python treats empty arrays and objects as absent as well.
+    const path = nested["path"];
+    const row =
+      path && (typeof path !== "object" || Object.keys(path).length)
+        ? nested
+        : evidence;
     const id = evidence["id"];
     const item = location(
       row,
-      path,
       typeof id === "string" && id ? "evidence:" + id : "evidence",
     );
     if (item) locations.push(item);
@@ -213,7 +218,7 @@ function result(
   return {
     ruleId: finding.ruleId,
     ruleIndex,
-    level: levels[finding.severity.level],
+    level: severityDefaults[finding.severity.level].level,
     message: message(finding),
     locations: locations(finding, decimalFields),
     partialFingerprints: { "codexSecurity/v1": finding.fingerprints.primary },
@@ -236,10 +241,8 @@ export function findingsSarif(
     mode,
     decimalFields,
     deferredReasons,
-  }: Pick<LoadedContract, "manifest" | "findings" | "mode"> & {
-    decimalFields: DecimalFields;
-    deferredReasons: readonly string[];
-  },
+    deferredCount,
+  }: SealedFindingsExport,
   savedDeferredCount?: number,
 ): Buffer {
   const { scan } = manifest;
@@ -264,9 +267,7 @@ export function findingsSarif(
 
   const executionSuccessful = scan.status === "completed";
   const messages = [...deferredReasons];
-  const count = scan.coverageRef
-    ? 0
-    : (scan.review?.deferredCount ?? savedDeferredCount);
+  const count = deferredCount ?? savedDeferredCount;
   if (count) messages.push(`Deferred review items: ${count}`);
   for (const warning of scan.warnings ?? [])
     if (!messages.includes(warning)) messages.push(warning);
