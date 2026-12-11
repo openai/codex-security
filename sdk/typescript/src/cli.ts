@@ -11087,6 +11087,15 @@ async function runFindingPatches(
             "Patch verification was not reported.",
             parsed.data.files,
           );
+        } else if (
+          (parsed.data.status === "blocked" ||
+            parsed.data.status === "failed") &&
+          !parsed.data.reason?.trim()
+        ) {
+          patch = failed(
+            "The patch failure or blocker was not explained.",
+            parsed.data.files,
+          );
         } else if (parsed.data.status === "verified" && !changed) {
           patch = failed("No patch was applied; 0 files changed.");
         } else if (parsed.data.status === "no_change" && changed) {
