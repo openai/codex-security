@@ -352,6 +352,11 @@ export class DeepScanCoordinator {
 
       this.setupComplete = true;
       const loopResult = await this.runIterations();
+      // Recovery can reach publication without dispatching a worker.
+      await this.options.executor.prepareParentTurn?.(
+        this.state.scanDir,
+        this.abortController.signal,
+      );
       await this.checkParentRefusal();
       if (this.canceled || this.externallyFailed) return;
       this.abortController.signal.throwIfAborted();
@@ -878,10 +883,10 @@ export class DeepScanCoordinator {
       result,
       batch,
       this.artifacts.scanDir,
-      async (prompt, schema) => {
+      async (prompt, schema, read) => {
         if (stop) throw stop;
         try {
-          return await this.compareReports(prompt, schema);
+          return await this.compareReports(prompt, schema, read);
         } catch (error) {
           // Finish checkpointing accepted workers before stopping discovery.
           if (error instanceof DeepScanNonRetryableError) stop = error;
@@ -900,10 +905,11 @@ export class DeepScanCoordinator {
     return { counts, stop };
   }
 
-  private async compareReports(
+  private async compareReports<T>(
     prompt: string,
     schema: Record<string, unknown>,
-  ): Promise<string> {
+    read: (response: string) => T,
+  ): Promise<T> {
     const { executor } = this.options;
     if (!executor.compareFindings)
       throw new Error("No Deep Scan finding comparison executor");
@@ -962,8 +968,9 @@ export class DeepScanCoordinator {
           },
         },
       );
+      const result = read(report);
       receipt.outcome = "succeeded";
-      return report;
+      return result;
     } catch (error) {
       receipt.outcome = signal.aborted ? "canceled" : "failed";
       throw error;

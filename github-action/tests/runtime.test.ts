@@ -43,7 +43,7 @@ test('runtime installation accepts npm shell shims and uses the Action Node exec
   preserveEnvironment(t);
   const root = await testDirectory(t);
   const python = await resolveTool('python3');
-  const bin = join(root, 'tools');
+  const bin = join(root, 'checkout-tools');
   const repository = join(root, 'checkout');
   await mkdir(repository);
   await mkdir(bin);
@@ -73,11 +73,17 @@ fs.writeFileSync(path.join(packageRoot, 'dist/runtime.js'), [
 NODE
 `, {mode:0o755});
   process.env.RUNNER_ENVIRONMENT = 'self-hosted';
-  process.env.PATH = `${relative(process.cwd(), bin)}:`;
+  const binAlias = join(root, 'alias');
+  await symlink(repository, binAlias);
+  await writeFile(join(repository, 'tool'), '#!/bin/sh\nexit 18\n', {mode:0o755});
+  await symlink(join(repository, 'tool'), join(root, 'python3'));
+  process.env.PATH = [repository, binAlias, root, relative(process.cwd(), bin), ''].join(':');
   process.env.RUNNER_TRACKING_ID = 'synthetic-first-job';
   const libraryPath = (process.env.LD_LIBRARY_PATH === undefined ? '' : process.env.LD_LIBRARY_PATH + ':') + '/synthetic-first-library';
   process.env.LD_LIBRARY_PATH = libraryPath;
-  const captured = captureRunnerPath();
+  const captured = `${bin}:${process.cwd()}`;
+  assert.equal(captureRunnerPath(`:bin:${bin}`, repository, repository), bin);
+  assert.throws(() => captureRunnerPath('', repository, repository), /outside the repository/);
   const runtime = await setupRuntime({actionRoot:fileURLToPath(new URL('../', import.meta.url)), tempRoot:root, repository, provider:'openrouter', model:'example/model'});
   const invocation = JSON.parse(await readFile(join(runtime.root, 'install', 'npm-invocation.json'), 'utf8'));
   assert.equal(invocation.nodePath, process.execPath);
@@ -118,9 +124,10 @@ test('a failed CLI installation reports both npm streams and removes its partial
   await writeFile(join(root, 'npm'), '#!/bin/sh\necho "lock mismatch"\necho "install error" >&2\nexit 17\n', {mode: 0o755});
   preserveEnvironment(t);
   process.env.PATH = `${root}:${process.env.PATH}`;
+  const repository = await testDirectory(t);
   await assert.rejects(setupRuntime({
     actionRoot: fileURLToPath(new URL('../', import.meta.url)),
-    tempRoot: root, repository: root, provider: 'openai', model: '',
+    tempRoot: root, repository, provider: 'openai', model: '',
   }), /exit 17.*install error.*lock mismatch/s);
   assert.deepEqual(fs.readdirSync(root), ['npm']);
 });

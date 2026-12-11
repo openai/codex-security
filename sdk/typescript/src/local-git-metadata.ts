@@ -3,7 +3,6 @@ import {
   access,
   lstat,
   open,
-  readFile,
   readlink,
   realpath,
   stat,
@@ -16,8 +15,10 @@ import {
   abortable,
   gitMarkerRoot,
   gitProtectionRoots,
+  isGitHead,
   nullIfMissingPath,
   pathAncestors,
+  readGitPointer,
   unavailableGitMarkerPath,
 } from "./targets.js";
 
@@ -36,11 +37,15 @@ async function bareMetadataRoots(
       readIfPresent(() => lstat(join(directory, name)), signal);
     // Git also discovers bare repositories and linked metadata without .git.
     const head = await entry("HEAD");
+    if (!head?.isFile() && !head?.isSymbolicLink()) continue;
+    const common = await entry("commondir");
     if (
-      (head?.isFile() || head?.isSymbolicLink()) &&
-      ((await entry("commondir")) ||
-        ((await entry("objects")) && (await entry("refs"))))
+      common &&
+      !common.isFile() &&
+      !(await isGitHead(directory, head, signal))
     )
+      continue;
+    if (common || ((await entry("objects")) && (await entry("refs"))))
       roots.push(directory);
   }
   return roots;
@@ -68,12 +73,11 @@ async function metadataPointer(
   context: MetadataContext,
 ): Promise<string | null> {
   const { signal, fetchSources } = context;
-  const file = pathBytes(path);
-  const metadata = await readIfPresent(() => stat(file), signal);
-  if (!metadata?.isFile()) return null;
-  const text = await abortable(() => readFile(file, encoding), signal);
-  if (!text.startsWith(prefix) || (prefix === "" && text.length === 0))
-    return null;
+  const text = await readIfPresent(
+    () => readGitPointer(pathBytes(path), signal, encoding),
+    signal,
+  );
+  if (!text || !text.startsWith(prefix)) return null;
   const payload = text.slice(prefix.length).replace(/[\r\n]+$/u, "");
   if (prefix !== "" && payload.length === 0) return null;
   // Git checks emptiness before consuming the path as a NUL-terminated string.
@@ -109,6 +113,7 @@ async function metadataStorage(
     () => lstat(pathBytes(commonMarker)),
     signal,
   );
+  if (hasCommon?.isDirectory()) return null;
   const storage = hasCommon
     ? await metadataPointer(commonMarker, "", context)
     : directory;
