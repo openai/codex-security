@@ -818,9 +818,11 @@ def collect_retry_usage(
     # Once a confirmation becomes the worker's own rollout time, an older
     # replay still affects only this worker, not a sibling's correction.
     for key, at in confirmations.items():
-        if key in surviving and key not in replaced:
+        if key in surviving and (
+            key not in replaced or (key in events and events[key][1] == counts[key])
+        ):
             cutoffs[key] = at
-    if originals or "sdkCutoffs" in stored:
+    if cutoffs or "sdkCutoffs" in stored:
         stored = {
             **stored,
             "rolloutCounts": counts,
@@ -831,6 +833,7 @@ def collect_retry_usage(
     # A fresh correction for one worker cannot authorize another worker's
     # stale rollout. Keep that worker's SDK counts in both totals.
     newer_event = False
+    replayed = False
     for key, cutoff in cutoffs.items():
         if key not in events or key in parents:
             continue
@@ -848,6 +851,13 @@ def collect_retry_usage(
         ):
             confirmed_at = None
         if reading == counts[key]:
+            # Remember the original event before restoring its saved time.
+            if (
+                key in surviving
+                and at is not None
+                and _timestamp_ns(at) < _timestamp_ns(surviving[key])
+            ):
+                replayed = True
             # An exact SDK fallback can reuse the worker's confirmation once
             # every later contributor has been replaced.
             events[key] = (confirmed_at, reading)
@@ -865,14 +875,15 @@ def collect_retry_usage(
                 delta = best[field] - reading[field]
                 current[field] += delta
                 current["byRole"]["workers"][field] += delta
-            events[key] = (confirmed_at if best == counts[key] else None, best)
+            # A compatible write increase keeps the breakdown's original
+            # confirmation. The supplement cannot advance that time.
+            events[key] = (confirmed_at, best)
             if best != reading:
                 current["source"] = "codex_runtime"
 
     # Check every worker even when another one is stale. A more complete
     # reading can still win on quality and needs the verified clocks.
     stale = False
-    replayed = False
     for key, at in surviving.items():
         if key not in events:
             stale = True

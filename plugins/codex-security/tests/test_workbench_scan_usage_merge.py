@@ -1002,8 +1002,10 @@ def test_repeated_worker_advances_its_clock_even_if_the_parent_replays(deep, del
     assert datetime.fromisoformat(repeated["tokensUpdatedAt"]) == at(8)
 
 
-@pytest.mark.parametrize("existing", [False, True])
-def test_first_rollout_with_no_change_cannot_date_an_older_receipt(deep, existing):
+@pytest.mark.parametrize(
+    ("existing", "replay_sibling"), [(False, False), (True, False), (True, True)]
+)
+def test_first_rollout_with_no_change_cannot_date_an_older_receipt(deep, existing, replay_sibling):
     def at(offset):
         return deep.started_at + timedelta(microseconds=offset)
 
@@ -1014,9 +1016,20 @@ def test_first_rollout_with_no_change_cannot_date_an_older_receipt(deep, existin
     if existing:
         deep.receipt("sibling", _tokens(count), delay=3, attempt=3)
     assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 16
+    if replay_sibling:
+        deep.write_rollout("sibling", [_token_event(at(7), count)], parent="scan-parent")
+        assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 16
     recent.unlink()
-    _rollout(deep.target.parent, "scan-parent", [_token_event(at(5), 100, writes=4)])
-    deep.write_rollout("sibling", [_token_event(at(7), count)], parent="scan-parent")
+    if replay_sibling:
+        _rollout(
+            deep.target.parent,
+            "sibling",
+            [_token_event(at(5), count)],
+            parent_thread_id="scan-parent",
+        )
+    else:
+        _rollout(deep.target.parent, "scan-parent", [_token_event(at(5), 100, writes=4)])
+        deep.write_rollout("sibling", [_token_event(at(7), count)], parent="scan-parent")
     assert deep.read_usage()["cacheWriteInputTokens"] == 7
     for _ in range(2):
         assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 16
@@ -1237,7 +1250,10 @@ def test_partial_writes_keep_the_confirmed_read_count(deep, save_writes):
 
 
 @pytest.mark.parametrize("save_replacement", [False, True])
-def test_confirmed_sdk_replay_does_not_block_a_sibling_correction(deep, save_replacement):
+@pytest.mark.parametrize("replay_writes", [None, 0])
+def test_confirmed_sdk_replay_does_not_block_a_sibling_correction(
+    deep, save_replacement, replay_writes
+):
     def at(offset):
         return deep.started_at + timedelta(microseconds=offset)
 
@@ -1261,13 +1277,69 @@ def test_confirmed_sdk_replay_does_not_block_a_sibling_correction(deep, save_rep
 
     # Only the third worker's correction is newer than the saved counts.
     _rollout(
-        deep.target.parent, "second", [_token_event(at(4), 150)], parent_thread_id="scan-parent"
+        deep.target.parent,
+        "second",
+        [_token_event(at(4), 150, writes=replay_writes)],
+        parent_thread_id="scan-parent",
     )
     deep.write_rollout("third", [_token_event(at(7), 150)], parent="scan-parent")
     for _ in range(2):
         saved = deep.fail()["scan"]["usage"]
         assert saved["cachedInputTokens"] == 280
         assert datetime.fromisoformat(saved["tokensUpdatedAt"]) == at(7)
+
+
+@pytest.mark.parametrize("save_confirmation", [False, True])
+def test_confirmed_sdk_count_can_gain_partial_writes(deep, save_confirmation):
+    def at(offset):
+        return deep.started_at + timedelta(microseconds=offset)
+
+    deep.write_parent_rollout([_token_event(at(2), 100, writes=None)])
+    deep.receipt("worker", _tokens(150, writes=None), delay=1)
+    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 0
+    deep.write_rollout("worker", [_token_event(at(5), 150, writes=None)], parent="scan-parent")
+    if save_confirmation:
+        assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 0
+    partial = {**_tokens(150, writes=12), "cache_write_input_tokens_reported": False}
+    deep.receipt("worker", partial, attempt=2, delay=6)
+    for _ in range(2):
+        saved = deep.fail()["scan"]["usage"]
+        assert saved["cacheWriteInputTokens"] == 12
+        assert saved["cacheWriteInputTokensReported"] is False
+
+
+@pytest.mark.parametrize("save_first", [False, True])
+def test_repeated_sdk_confirmation_still_allows_another_worker_to_correct_reads(deep, save_first):
+    def at(offset):
+        return deep.started_at + timedelta(microseconds=offset)
+
+    deep.write_parent_rollout([_token_event(at(2), 100, writes=None)])
+    deep.write_rollout(
+        "first", [_token_event(at(6), 150, cached_input_tokens=140)], parent="scan-parent"
+    )
+    deep.receipt("second", _tokens(150, cached_input_tokens=140), attempt=2, delay=2)
+    assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 280
+    deep.write_rollout(
+        "second", [_token_event(at(7), 150, cached_input_tokens=140)], parent="scan-parent"
+    )
+    if save_first:
+        assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 280
+    _rollout(
+        deep.target.parent,
+        "second",
+        [_token_event(at(8), 150, cached_input_tokens=140)],
+        parent_thread_id="scan-parent",
+    )
+    assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 280
+    for worker, offset in [("second", 5), ("first", 9)]:
+        _rollout(
+            deep.target.parent,
+            worker,
+            [_token_event(at(offset), 150)],
+            parent_thread_id="scan-parent",
+        )
+    for _ in range(2):
+        assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 140
 
 
 @pytest.mark.parametrize(
