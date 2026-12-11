@@ -3485,7 +3485,9 @@ GITLAB_HOST=gitlab.example.com codex-security patch --scan SCAN_ID --create-pr
 Both providers return `pullRequest: { branch, url }`. Saved-finding publication
 includes files changed and verified in the same patch turn. If a selected file
 already had local edits, the CLI keeps the patch in the working tree for review.
-The risk assessment and commit use the same verified tree. If staging changed
+For both supplied issues and saved findings, the risk assessment and commit
+use the same Git tree. If a selected file changes during assessment, the CLI
+stops publication and keeps the edits for review. If staging changed
 during the run and Git cannot update the index, the CLI reports it and keeps
 the existing staging.
 Existing reviews are reused only for the same commit in the same project.

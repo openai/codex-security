@@ -768,6 +768,7 @@ describe("scan and patch workflow", () => {
       summary,
     ].join("\n");
     let pullRequestArguments: readonly string[] = [];
+    let assessedTree: string | undefined;
 
     const outcome = await runWorkflow(
       [
@@ -803,11 +804,13 @@ describe("scan and patch workflow", () => {
               "$codex-security:assess-patch-risk",
             )
           ) {
-            const { files, patch, receipt } = await readRiskArtifact(
+            const { files, head, patch, receipt } = await readRiskArtifact(
               output.appServer.prompt,
             );
             expect(files).toEqual(["src/checkout-hook.sh"]);
             expect(patch).toContain("+safe");
+            assessedTree = head;
+            await writeFile(join(repository, "unrelated.ts"), "later work\n");
             output.stdout.write(patchRiskAssessment(summary, receipt));
             return 0;
           }
@@ -839,6 +842,8 @@ describe("scan and patch workflow", () => {
     expect(git("branch", "--show-current")).toBe(
       "codex-security/patch-SEC-123",
     );
+    expect(git("rev-parse", "HEAD^{tree}")).toBe(assessedTree!);
+    expect(git("status", "--porcelain")).toBe("?? unrelated.ts");
     expect(git("show", "--format=", "--name-only", "HEAD")).toBe(
       "src/checkout-hook.sh",
     );
@@ -2198,6 +2203,33 @@ const runGitRepositoryCommand: typeof runRepositoryCommand = (
 
 describe("supplied patch integrity", () => {
   const publish = ["patch", "text:Synthetic issue", "--create-pr", "--json"];
+  test("keeps edits made during assessment out of the draft", async () => {
+    const fixture = await publicationFixtures(initialPatchFiles);
+    const parent = fixture.git("rev-parse", "HEAD");
+    const outcome = await runWorkflow([...publish, "--assess-patch-risk"], {
+      ...fixture,
+      onCodex: withAssessment(fixture.onCodex, (patch) => {
+        writeSource(
+          fixture.currentDirectory,
+          "src/finding-1.ts",
+          "later edit\n",
+        );
+        return patchRiskAssessment(summary, receipt(patch));
+      }),
+      onRepositoryCommand: runGitRepositoryCommand,
+    });
+    expect(outcome.exitCode, outcome.stderr).toBe(2);
+    expect(outcome.stderr).toContain("differs from the verified changes");
+    expect(fixture.git("rev-parse", "HEAD")).toBe(parent);
+    expect(repositoryGit(fixture.remote)("for-each-ref")).toBe("");
+    expect(
+      await readFile(
+        join(fixture.currentDirectory, "src", "finding-1.ts"),
+        "utf8",
+      ),
+    ).toBe("later edit\n");
+  });
+
   test.each([
     ["base", "other"],
     ["head", "other"],
