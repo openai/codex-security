@@ -964,10 +964,12 @@ export async function prepareLocalImport(
 ): Promise<PreparedLocalExternalImport> {
   requireIdentity(options.sourceKey, "Source key");
   const parsedSources = distinctSourceRepositories(parsedInput ?? []);
-  // File readers interpret their source option while parsing. For normalized
-  // input the caller declares one repository for the whole selection.
+  // These file readers can project evidence without consuming the manual
+  // mapping. Enforce it as a whole-selection declaration, as for SDK inputs.
   const normalizedSource =
-    parsedInput === undefined && options.sourceRepositoryUrl !== undefined
+    (parsedInput === undefined ||
+      ["endor", "snyk", "github", "wiz"].includes(options.provider)) &&
+    options.sourceRepositoryUrl !== undefined
       ? declaredScannerRepositoryUrl(
           options.sourceRepositoryUrl,
           options.provider,

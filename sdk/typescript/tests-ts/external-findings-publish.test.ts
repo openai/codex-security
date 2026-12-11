@@ -5334,6 +5334,22 @@ for (const [provider, report, normalize] of [
   ["snyk", snykSarif, normalizeSnykSarif],
   ["endor", endorSarif, normalizeEndorFindings],
 ] as const) {
+  test(`${provider} checks an explicit repository for unbound SARIF`, async () => {
+    const f = await fixture(report());
+    const selected = { ...options, provider };
+    expect(
+      (
+        await f.prepareFile({
+          ...selected,
+          sourceRepositoryUrl: exampleRepository,
+        })
+      ).preview.findings,
+    ).toHaveLength(1);
+    await expect(
+      f.prepareFile({ ...selected, sourceRepositoryUrl: otherRepository }),
+    ).rejects.toThrow(/match/u);
+    expect(f.posts).toHaveLength(0);
+  });
   test(`${provider} checks empty SARIF runs before a fresh submission`, async () => {
     const source = report();
     const run = {

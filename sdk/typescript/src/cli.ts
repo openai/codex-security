@@ -3149,7 +3149,7 @@ export async function main(
           "Use the occurrence ID from findings list and explain why it does not apply.",
       },
     ],
-    hint: "Future scans of the repository can reuse the reason while it applies. Read the occurrence’s triage.note in codex-security scans show SCAN_ID --json.",
+    hint: "Future scans of the repository can reuse the reason while it applies. Read the occurrence’s triage.note in codex-security scans show SCAN_ID --json --full-output.",
     destructive: true,
     args: z.object({
       occurrenceId: z
@@ -3352,7 +3352,7 @@ export async function main(
     })
     .command("show", {
       description: "Show the results and saved configuration for a scan.",
-      hint: historySelectionHint,
+      hint: `${historySelectionHint} Use --json --full-output to include every saved occurrence and its triage note.`,
       args: z.object({
         scanId: optionalArgument.describe(
           "Scan ID, unique prefix, or latest (default: latest completed).",
@@ -3391,6 +3391,16 @@ export async function main(
         return presentHistory(
           await history(getScan, async (value) => {
             const { scan, recipe, parentScanId } = value;
+            if (fullOutput && isJsonObject(scan) && scan["findingsTruncated"]) {
+              const findings = [];
+              for await (const finding of workbenchFindings<JsonObject>(
+                ["list-findings", "--scan-id", String(scan["scanId"])],
+                dependencies,
+              ))
+                findings.push(finding);
+              scan["findings"] = findings;
+              scan["findingsTruncated"] = false;
+            }
             await showHistoryNavigation(
               scan as ScanLogSource,
               format,
@@ -9935,10 +9945,10 @@ function resolveRemediationInputs(
   return { savedFindings, linear };
 }
 
-async function* workbenchFindings(
+async function* workbenchFindings<T = Finding & { scanId?: string }>(
   arguments_: readonly string[],
   dependencies: CliDependencies,
-): AsyncGenerator<Finding & { scanId?: string }> {
+): AsyncGenerator<T> {
   let offset: number | undefined;
   do {
     const response = await dependencies.runWorkbench([
@@ -9946,7 +9956,7 @@ async function* workbenchFindings(
       ...(offset === undefined ? [] : ["--offset", String(offset)]),
     ]);
     const page = (response["findingsPage"] ?? response) as {
-      findings?: (Finding & { scanId?: string })[];
+      findings?: T[];
       nextOffset?: unknown;
     };
     if (!Array.isArray(page.findings)) {
