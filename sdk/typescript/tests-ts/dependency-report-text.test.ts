@@ -148,7 +148,7 @@ test.each([1, 2])(
   },
 );
 
-test("trace counts alone fall back to the search identity without filtering other tools", () => {
+test("trace context alone falls back to the search identity without filtering other tools", () => {
   const trace = partialSearch({ tool: "trace-code", ...traceSearch({}, {}) });
   const text = searchSummary([
     trace,
@@ -156,7 +156,8 @@ test("trace counts alone fall back to the search identity without filtering othe
     partialSearch({ source: "", tool: "" }),
   ]);
   expect(text).toContain("Checkout trace graph / trace-code");
-  expect(text.split(trace.details[0]!)).toHaveLength(2);
+  for (const detail of trace.details)
+    expect(text.split(detail)).toHaveLength(2);
   expect(text).toContain("No reason recorded");
 });
 
