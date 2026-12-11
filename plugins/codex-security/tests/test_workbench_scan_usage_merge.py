@@ -368,10 +368,14 @@ def test_sdk_clock_marker_is_private_to_saved_usage(deep, workbench_api):
         workbench_api["parse_scan_cost"](
             json.dumps({"usage": stored["usage"], "rolloutCounts": counts})
         )
+    record = {"usage": stored["usage"], "rolloutTimes": times, "rolloutCounts": counts}
+    assert json.loads(workbench_api["encode_scan_cost"](record)) == record
     with pytest.raises(SystemExit, match="invalid measured"):
-        workbench_api["encode_scan_cost"]({**stored, "rolloutCounts": {"thread:other": {}}})
+        workbench_api["encode_scan_cost"](
+            {**record, "rolloutCounts": {"thread:other": counts["thread:scan-parent"]}}
+        )
     with pytest.raises(SystemExit, match="invalid measured"):
-        workbench_api["encode_scan_cost"]({**stored, "rolloutCounts": {"thread:scan-parent": {}}})
+        workbench_api["encode_scan_cost"]({**record, "rolloutCounts": {"thread:scan-parent": {}}})
     for key, value in [
         ("rolloutTimes", times),
         (
@@ -710,3 +714,29 @@ def test_sdk_fallback_must_match_the_same_workers_writes(deep):
         saved = deep.fail()["scan"]["usage"]
         assert saved["cacheWriteInputTokens"] == 8
         assert saved["cachedInputTokens"] == 140
+
+
+@pytest.mark.parametrize(("missing", "replayed"), [("first", "second"), ("second", "first")])
+@pytest.mark.parametrize("delay", [3, 7])
+def test_sdk_fallback_waits_for_all_worker_timestamps(deep, missing, replayed, delay):
+    def at(offset):
+        return deep.started_at + timedelta(microseconds=offset)
+
+    deep.write_parent_rollout([_token_event(at(2), 100, writes=None)])
+    original = deep.write_rollout(
+        missing, [_token_event(at(6), 150, cached_input_tokens=140)], parent="scan-parent"
+    )
+    deep.write_rollout(
+        replayed, [_token_event(at(5), 150, cached_input_tokens=140)], parent="scan-parent"
+    )
+    deep.receipt(missing, _tokens(150, cached_input_tokens=140), delay=1)
+    assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 280
+    original.unlink()
+    _rollout(
+        deep.target.parent, replayed, [_token_event(at(delay), 150)], parent_thread_id="scan-parent"
+    )
+    assert deep.read_usage()["cachedInputTokens"] == 140
+    for _ in range(2):
+        saved = deep.fail()["scan"]["usage"]
+        assert saved["cachedInputTokens"] == (280 if delay < 5 else 140)
+        assert saved["totalTokens"] == 400

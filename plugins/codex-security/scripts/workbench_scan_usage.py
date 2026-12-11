@@ -672,6 +672,7 @@ def collect_retry_usage(
         if key not in replaced or _timestamp_ns(replaced[key]) < _timestamp_ns(at)
     }
     counts = stored.get("rolloutCounts", {})
+    inherited = {}
     for key, at in surviving.items():
         if key not in events:
             return stored, current
@@ -681,12 +682,16 @@ def collect_retry_usage(
             # this worker still contributes exactly the same counts.
             if key in replaced or counts.get(key) != reading:
                 return stored, current
-            events[key] = (at, reading)
-            latest = current.get("tokensUpdatedAt")
-            if latest is None or _timestamp_ns(at) > _timestamp_ns(latest):
-                current["tokensUpdatedAt"] = at
+            inherited[key] = (at, reading)
         elif _timestamp_ns(observed) < _timestamp_ns(at):
             return stored, current
+    # An old reading from any worker invalidates the retry. Promoting a
+    # matching receipt earlier could let that stale reading win a tie.
+    for key, (at, reading) in inherited.items():
+        events[key] = (at, reading)
+        latest = current.get("tokensUpdatedAt")
+        if latest is None or _timestamp_ns(at) > _timestamp_ns(latest):
+            current["tokensUpdatedAt"] = at
     if len(surviving) != len(times):
         previous = previous.copy()
         stored = {**stored, "usage": previous, "rolloutTimes": surviving}
