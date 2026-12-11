@@ -2713,8 +2713,9 @@ def test_replayed_parent_cannot_erase_writes_confirmed_before_a_gap(
 
 
 @pytest.mark.parametrize("snapshot_first", [False, True])
+@pytest.mark.parametrize("writes_at_reset", [False, True])
 def test_parent_replay_after_thread_confirmation_keeps_worker_writes(
-    scan_usage, tmp_path, snapshot_first
+    scan_usage, tmp_path, snapshot_first, writes_at_reset
 ):
     first, second, third = _worker_cache_receipts(
         [(60, 60, 0, 0), (60, 50, None, None), (10, 0, 0, None)]
@@ -2725,10 +2726,12 @@ def test_parent_replay_after_thread_confirmation_keeps_worker_writes(
     events = [
         first,
         _token_event(START, 130, 13, cached_input_tokens=115),
-        _token_event(START, 60, 6, cached_input_tokens=50, writes=None),
+        _token_event(START, 60, 6, cached_input_tokens=50, writes=5 if writes_at_reset else None),
         second,
     ]
-    reports = [_token_event(START, 70, 7, cached_input_tokens=50, writes=5), parent]
+    reports = [parent]
+    if not writes_at_reset:
+        reports.insert(0, _token_event(START, 70, 7, cached_input_tokens=50, writes=5))
     events.extend([*reports, third] if snapshot_first else [third, *reports])
     usage = _read_worker_snapshots(
         scan_usage,
@@ -2741,6 +2744,79 @@ def test_parent_replay_after_thread_confirmation_keeps_worker_writes(
     assert not usage.warnings
     assert usage.tokens["totalTokens"] == 154
     assert usage.tokens["cacheWriteInputTokens"] == 0
+
+
+@pytest.mark.parametrize("snapshot_first", [False, True])
+@pytest.mark.parametrize("writes", [5, 10])
+def test_filled_cache_counts_must_fit_the_same_receipts(
+    scan_usage, tmp_path, snapshot_first, writes
+):
+    first, second, third = _worker_cache_receipts(
+        [(60, 60, 0, 0), (60, 50, None, None), (10, 0, 0, None)]
+    )
+    del second["payload"]["thread_token_usage"]
+    del second["payload"]["usage"]["cached_input_tokens"]
+    for receipt in (second, third):
+        del receipt["payload"]["turn_token_usage"]["cached_input_tokens"]
+    third["payload"]["thread_token_usage"] = _tokens(70, 7, cached_input_tokens=55, writes=None)
+    # Only the second response left any input unclassified. Its 55 reads
+    # and five writes already account for all 60 tokens.
+    events = [
+        first,
+        _token_event(START, 120, 12, cached_input_tokens=60),
+        _token_event(START, 60, 6, cached_input_tokens=55, writes=5),
+        second,
+    ]
+    snapshot = _token_event(START, 70, 7, cached_input_tokens=None, writes=writes)
+    events.extend([snapshot, third] if snapshot_first else [third, snapshot])
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        _token_event(START, 60, 6),
+        events,
+        turn="next",
+        following=_token_event(START, 80, 8, cached_input_tokens=None, writes=5),
+    )
+    assert not usage.warnings
+    assert usage.tokens["totalTokens"] == 154
+    assert usage.tokens["cacheWriteInputTokens"] == 0
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_parent_reasoning_must_fit_the_missing_outputs(scan_usage, tmp_path, replay):
+    first, second, third, fourth = _worker_cache_receipts(
+        [(60, 0, 0, 0), (60, 0, 0, None), (10, 0, 0, None), (10, 0, 0, 0)]
+    )
+    second["payload"]["usage"]["reasoning_output_tokens"] = 1
+    del third["payload"]["usage"]["cached_input_tokens"]
+    for receipt in (second, third):
+        del receipt["payload"]["thread_token_usage"]
+    for receipt in (second, third, fourth):
+        receipt["payload"]["turn_token_usage"]["reasoning_output_tokens"] = 1
+    fourth["payload"]["thread_token_usage"] = _tokens(80, 8, cached_input_tokens=5)
+    parent = _token_event(START, 70, 7, reasoning=3)
+    events = [
+        first,
+        _token_event(START, 130, 13, reasoning=3),
+        _token_event(START, 60, 6),
+        second,
+        third,
+        _token_event(START, 70, 7, cached_input_tokens=5, reasoning=1),
+    ]
+    if replay:
+        events.append(parent)
+    events.append(fourth)
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        parent,
+        events,
+        turn="next",
+        following=_token_event(START, 90, 9, cached_input_tokens=5, reasoning=1),
+    )
+    assert not usage.warnings
+    assert usage.tokens["totalTokens"] == 165
+    assert usage.tokens["reasoningOutputTokens"] == 1
 
 
 @pytest.mark.parametrize("thread_writes", [None, 0])

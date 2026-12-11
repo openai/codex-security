@@ -1561,8 +1561,8 @@ def _read_rollout_usage(
                 delayed_reset = None
                 if reset_receipts is not None:
                     reset_limits.add(usage, reads_missing)
-                    if usage["outputTokens"] and "reasoning_output_tokens" not in payload["usage"]:
-                        reset_limits.reasoning_missing = True
+                    if "reasoning_output_tokens" not in payload["usage"]:
+                        reset_limits.unclassified_outputs += usage["outputTokens"]
                     _add_token_usage(raw_reset, usage)
                     _add_token_usage(reset_receipts, usage)
                     reset_details = _match_reset_snapshot(
