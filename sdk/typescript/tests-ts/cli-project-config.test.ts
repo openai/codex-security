@@ -1566,3 +1566,27 @@ test.each(["dotted", "nested"])(
     }
   },
 );
+
+test("presets leave non-table provider settings for native validation", () => {
+  const projectLayers: JsonObject[] = [
+    { model_providers: false },
+    { model_providers: { openrouter: false } },
+    { "model_providers.openrouter": false },
+  ];
+  for (const project of projectLayers) {
+    const parse = (values: string[]) =>
+      parseCodexOverrides(
+        values,
+        "sample-model",
+        undefined,
+        "openrouter",
+        project,
+      );
+    expect(parse([])).not.toHaveProperty("model_providers");
+    expect(parse(["model_providers.openrouter.name='Sample'"])).toMatchObject({
+      model_providers: {
+        openrouter: { name: "Sample", wire_api: "responses" },
+      },
+    });
+  }
+});

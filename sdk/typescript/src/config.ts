@@ -445,9 +445,9 @@ function normalizeProviderTables(layer: JsonObject): void {
       const field = { [id]: { [fields.join(".")]: value } };
       validateOverrideKeys(field);
       deepMerge(providerFields, field);
-    } else if (isObject(value)) {
+    } else {
       providerTables.push({ [id]: value });
-    } else continue;
+    }
     delete layer[key];
   }
   // Expand each source first so a dotted override can replace a nested value.
@@ -870,3 +870,6 @@ function isObject(value: unknown): value is Record<string, JsonValue> {
   const prototype = Object.getPrototypeOf(value);
   return prototype === Object.prototype || prototype === null;
 }
+
+/** @internal TOML tables are plain objects. Dates and arrays are separate value types. */
+export { isObject as isConfigTable };

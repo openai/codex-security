@@ -253,6 +253,7 @@ import {
   deepMerge,
   EXTERNAL_CODEX_PROVIDERS,
   isBedrockProvider,
+  isConfigTable,
   isExternalModelProvider,
   mergeCodexOverrides,
   inlineToml,
@@ -14716,7 +14717,7 @@ async function parseScanCodexOverrides(
     defaults,
   );
   const overrides = defaults
-    ? mergeCodexOverrides(defaults, explicit)
+    ? resolveNativeConfig(defaults, explicit).codexOverrides
     : explicit;
   const selectedProvider = scanModelProvider(overrides);
   // A provider selected only in a native profile file can inherit the scan
@@ -14751,7 +14752,9 @@ export function parseCodexOverrides(
     provider,
     defaults,
   );
-  const effective = defaults ? mergeCodexOverrides(defaults, result) : result;
+  const effective = defaults
+    ? resolveNativeConfig(defaults, result).codexOverrides
+    : result;
   return completeProviderOverrides(result, provider, effective);
 }
 
@@ -14764,13 +14767,13 @@ function completeProviderOverrides(
   if (!isExternalModelProvider(provider)) return explicit;
   // Only missing fields belong in the CLI layer. Leave project and file
   // profile settings in their original layers, including command auth.
-  const providers = resolveCodexProfile(effective)["model_providers"];
-  const configured = isJsonObject(providers) ? providers[provider] : undefined;
+  const providers = resolveCodexProfile(effective)["model_providers"] ?? {};
+  if (!isConfigTable(providers)) return explicit;
+  const configured = providers[provider] ?? {};
+  if (!isConfigTable(configured)) return explicit;
   const missing: JsonObject = { ...EXTERNAL_CODEX_PROVIDERS[provider] };
-  if (isJsonObject(configured)) {
-    for (const key of Object.keys(configured)) delete missing[key];
-    if (configured["auth"] !== undefined) delete missing["env_key"];
-  }
+  for (const key of Object.keys(configured)) delete missing[key];
+  if (configured["auth"] !== undefined) delete missing["env_key"];
   return Object.keys(missing).length
     ? mergeCodexOverrides(
         { model_providers: { [provider]: missing } },
