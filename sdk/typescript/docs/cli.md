@@ -470,14 +470,55 @@ unverified with this gateway.
 The SDK has no built-in price for `grok-4.7`, so it rejects `--max-cost` for this
 model before starting a scan.
 
-### Hugging Face compatibility
+### Hugging Face Inference Providers through a local gateway
 
-In compatibility testing, Codex 0.166.0 sent its scan-completion tool inside a
-`namespace` and could request `web_search`. Hugging Face's published Responses
-implementation accepts `function` and remote `mcp` tool declarations. A named
-Hugging Face scan provider is deferred until the scanner and router can exchange
-the tools a complete scan requires. [Hugging Face's implementation notes](https://huggingface.co/docs/inference-providers/en/guides/gpt-oss#responses-api)
-and [request schema](https://github.com/huggingface/responses.js/blob/0e3e84c469a9f59ad16e2eb3a0d6f1c4de637a7b/src/schemas.ts#L219-L232).
+The [Hugging Face Responses schema](https://github.com/huggingface/responses.js/blob/8789c35b6c04021767366f09fc3031eb31cbe2ee/src/schemas.ts#L219-L232)
+rejects Codex's namespaced scan tools. [CLIProxyAPI v8.1.18](https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.1.18)
+translates them to Chat Completions functions and restores the namespace on calls.
+
+Save this YAML outside the checkout, readable only by the gateway user. Use a
+private client key and a Hub token with **Make calls to Inference Providers**
+permission. In both files, specify the same [model and provider](https://huggingface.co/docs/inference-providers/integrations/codex)
+with streaming tool support.
+
+```yaml
+config-version: 8
+server: { host: "127.0.0.1", port: 8317 }
+access:
+  api-keys: ["<gateway-client-key>"]
+api-keys:
+  openai-compatibility:
+    - name: huggingface
+      base-url: "https://router.huggingface.co/v1"
+      models: [{ name: "zai-org/GLM-5.3:novita" }]
+      keys: [{ api-key: "<hub-token>" }]
+oauth:
+  auth-dir: "~/.cli-proxy-api-huggingface"
+```
+
+Run `cli-proxy-api -config /path/to/private/config.yaml -local-model` on the
+scan host. Save this native profile in `$CODEX_HOME/huggingface.config.toml`
+(default `~/.codex/huggingface.config.toml`).
+
+```toml
+model = "zai-org/GLM-5.3:novita"
+model_provider = "huggingface"
+web_search = "disabled"
+
+[model_providers.huggingface]
+name = "Hugging Face"
+base_url = "http://127.0.0.1:8317/v1"
+env_key = "GATEWAY_API_KEY"
+```
+
+Export the gateway client key as `GATEWAY_API_KEY` and run
+`codex-security scan . --codex 'profile="huggingface"' --auth api-key --dry-run --json`.
+A missing profile can select the defaults. Check that `modelProvider` is
+`huggingface` before removing `--dry-run`. In the SDK, set
+`codexOverrides: { profile: "huggingface" }`.
+
+Standard scans completed against a synthetic upstream. Hosted inference and
+Deep Scan through the gateway remain unverified.
 
 ### Amazon Bedrock
 
