@@ -346,6 +346,14 @@ args = ["read", "op://Private/OrcaRouter/credential"]
 
 This profile was tested up to the outgoing Responses request using a local service.
 
+For another Responses API provider authorized to receive your code, copy this
+profile to `$CODEX_HOME/review.config.toml`. Use the same provider ID in
+`model_provider` and both table headers. Set the name, base URL, credential
+reference, and a model that supports streaming and tool calls. For an API key
+from the environment, replace the `auth` table with `env_key = "GATEWAY_API_KEY"`
+in the provider table and set that variable. Run
+`codex-security scan . --codex 'profile="review"'`.
+
 For other providers, set their key and select a model the provider supports:
 
 ```bash
