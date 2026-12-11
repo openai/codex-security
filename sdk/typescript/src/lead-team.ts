@@ -6,7 +6,7 @@ import {
   startInvestigationTools,
   toolRegistry,
 } from "./exploitability/investigation-session.js";
-import { prepareLeadAppend } from "./lead-findings.js";
+import { appendLeadFindings, type LeadDraft } from "./lead-findings.js";
 import { reviewLeads } from "./lead-review.js";
 import { isRecord } from "./record.js";
 import { disabledComparisonFeatures } from "./scan-comparison.js";
@@ -105,30 +105,26 @@ export async function startLeadTeam(
       )
         void launch();
     },
-    async finish(draft: Parameters<typeof prepareLeadAppend>[0]) {
+    async finish(draft: LeadDraft) {
       const proposals = await launch();
       signal.throwIfAborted();
       if (!proposals.length) return false;
-      const original = await prepareLeadAppend({ ...draft, warn });
-      if (!original) {
-        warn(
-          "Could not append lead findings to an incomplete or sealed Standard report.",
-        );
-        return false;
-      }
-      return original.append(proposals, (prompt, schema) =>
-        run(
-          { kind: "compare", schema },
-          prompt,
-          [
-            'web_search="disabled"',
-            "mcp_servers={}",
-            ...Object.keys(disabledComparisonFeatures).map(
-              (key) => `features.${key}=false`,
-            ),
-          ],
-          signal,
-        ),
+      return appendLeadFindings(
+        { ...draft, warn },
+        proposals,
+        (prompt, schema) =>
+          run(
+            { kind: "compare", schema },
+            prompt,
+            [
+              'web_search="disabled"',
+              "mcp_servers={}",
+              ...Object.keys(disabledComparisonFeatures).map(
+                (key) => `features.${key}=false`,
+              ),
+            ],
+            signal,
+          ),
       );
     },
     async close() {

@@ -91,21 +91,16 @@ async function matchLeads(
   return matches;
 }
 
-export async function prepareLeadAppend({
-  scanDir,
-  scanId,
-  customValidation,
-  warn,
-  workbench,
-  signal,
-}: {
+export interface LeadDraft {
   scanDir: string;
   scanId: string;
   customValidation?: boolean;
   warn?(message: string): void;
   workbench(args: string[], input?: string): Promise<JsonObject>;
   signal?: AbortSignal;
-}) {
+}
+
+async function readDraft({ scanDir, signal }: LeadDraft) {
   // write-scan-draft checks these original bytes under the completion lock.
   const digest = createHash("sha256");
   async function read(name: string) {
@@ -126,132 +121,144 @@ export async function prepareLeadAppend({
   const reviewState = scan.reviewState ?? (await read("coverage.json"));
   if (scan.reviewState) digest.update("coverage.json\0missing\0");
   const expectedDraftDigest = digest.digest("hex");
+  return { manifest, findings, reviewState, expectedDraftDigest };
+}
+
+async function writeDraft(
+  { scanDir, scanId, signal, workbench }: LeadDraft,
+  expectedDraftDigest: string,
+  merged: JsonObject,
+) {
+  const artifactPath = `drafts/${randomUUID()}.json`;
+  const draftPath = join(scanDir, artifactPath);
+  await workbench(
+    workbenchArgs("save-artifact", { artifactRoot: scanDir, artifactPath }),
+    JSON.stringify(merged),
+  );
+  try {
+    signal?.throwIfAborted();
+    await workbench(
+      workbenchArgs("write-scan-draft", {
+        scanId,
+        draftPath,
+        expectedDraftDigest,
+      }),
+    );
+  } finally {
+    await rm(draftPath, { force: true }).catch(() => {});
+  }
+}
+
+export async function appendLeadFindings(
+  options: LeadDraft,
+  leads: DraftFinding[],
+  compare?: CompareLeads,
+) {
+  const { scanId, signal, workbench, warn, customValidation } = options;
+  const draft = await readDraft(options);
+  if (!draft) {
+    warn?.(
+      "Could not append lead findings to an incomplete or sealed Standard report.",
+    );
+    return false;
+  }
+  const { manifest, findings, reviewState, expectedDraftDigest } = draft;
+  const { scan } = manifest;
   const helper = await contractHelper();
-  const draft: DraftFinding[] = helper.parseCanonicalScanDraft({
+  const standard: DraftFinding[] = helper.parseCanonicalScanDraft({
     scanId,
     manifest,
     findings,
     reviewState,
   }).findings;
 
-  return {
-    async append(leads: DraftFinding[], compare?: CompareLeads) {
-      let original = draft;
-      if (scan.mode !== "repository" || scan.scope?.excludePaths?.length) {
-        // Compare only in-scope findings. Keep the full Standard draft for
-        // custom validation and let the workbench apply its final filter.
-        const locations = [...draft, ...leads].map((row) => row.locations);
-        const { included } = await workbench(
-          workbenchArgs("check-finding-scope", { scanId }),
-          JSON.stringify(locations),
-        );
-        if (!Array.isArray(included) || included.length !== locations.length)
-          throw new Error("Missing finding scope decisions.");
-        const keep = (_: unknown, i: number) => included[i];
-        original = draft.filter(keep);
-        leads = leads.filter((_, i) => included[draft.length + i]);
-      }
-      const { candidates, citations } = groupLeads(original, leads);
-      let citationTargets = new Map<DraftFinding, DraftFinding[]>();
-      if (compare && candidates.length) {
-        try {
-          citationTargets = await matchLeads(
-            original,
-            candidates,
-            compare,
-            signal,
-          );
-        } catch (error) {
-          signal?.throwIfAborted();
-          warn?.(
-            `Could not check for duplicate lead findings: ${errorMessage(error)}`,
-          );
-        }
-      }
-      // Independent teams may choose the same anchor at different sites.
-      // Use the workbench's sibling IDs, leaving the original draft intact.
-      const fresh = candidates.filter((row) => !citationTargets.has(row));
-      const additions: DraftFinding[] = helper
-        .buildFindings([...draft, ...fresh], { independentWorkers: true })
-        .slice(draft.length);
-      fresh.forEach((row, i) => citationTargets.set(row, [additions[i]!]));
-      const saved: Record<string, unknown[]> =
-        scan.extensions?.corroboratingLeads ?? {};
-      let corroboratingLeads: typeof saved | undefined;
-      for (const { finding, lead } of citations) {
-        for (const kept of citationTargets.get(finding) ?? [finding]) {
-          if (
-            !kept.identity ||
-            isDeepStrictEqual(lead, kept.provenance?.["lead"])
-          )
-            continue;
-          const { findingId } = deriveFindingIdentity(
-            scanId,
-            scan.target.targetId,
-            kept.ruleId,
-            kept.identity,
-          );
-          const previous = (corroboratingLeads ?? saved)[findingId] ?? [];
-          if (previous.some((value) => isDeepStrictEqual(value, lead)))
-            continue;
-          corroboratingLeads ??= { ...saved };
-          corroboratingLeads[findingId] = [...previous, lead];
-        }
-      }
-      if (!additions.length && !corroboratingLeads) return false;
-      // Keep the original documents and host IDs, which the semantic parser omits.
-      const merged = {
-        manifest: { ...manifest, scan: { ...scan } },
-        findings: {
-          ...findings,
-          findings: [...findings.findings, ...additions],
-        },
-        reviewState,
-      };
-      if (corroboratingLeads)
-        merged.manifest.scan.extensions = {
-          ...scan.extensions,
-          corroboratingLeads,
-        };
-      if (customValidation && additions.length) {
-        const surfaces = additions.map((finding) => {
-          const id = `lead-${randomUUID()}`;
-          finding.extensions = {
-            ...finding.extensions,
-            customValidationSurfaceIds: [id],
-          };
-          return {
-            id,
-            label: finding.title,
-            disposition: "reported",
-            receiptRefs: [],
-          };
-        });
-        merged.reviewState = {
-          ...reviewState,
-          surfaces: [...reviewState.surfaces, ...surfaces],
-        };
-      }
-      helper.parseCanonicalScanDraft({ scanId, ...merged });
-      const artifactPath = `drafts/${randomUUID()}.json`;
-      const draftPath = join(scanDir, artifactPath);
-      await workbench(
-        workbenchArgs("save-artifact", { artifactRoot: scanDir, artifactPath }),
-        JSON.stringify(merged),
+  let inScope = standard;
+  if (scan.mode !== "repository" || scan.scope?.excludePaths?.length) {
+    // Compare only in-scope findings. Keep the full Standard draft for
+    // custom validation and let the workbench apply its final filter.
+    const locations = [...standard, ...leads].map((row) => row.locations);
+    const { included } = await workbench(
+      workbenchArgs("check-finding-scope", { scanId }),
+      JSON.stringify(locations),
+    );
+    if (!Array.isArray(included) || included.length !== locations.length)
+      throw new Error("Missing finding scope decisions.");
+    inScope = standard.filter((_, i) => included[i]);
+    leads = leads.filter((_, i) => included[standard.length + i]);
+  }
+  const { candidates, citations } = groupLeads(inScope, leads);
+  let citationTargets = new Map<DraftFinding, DraftFinding[]>();
+  if (compare && candidates.length) {
+    try {
+      citationTargets = await matchLeads(inScope, candidates, compare, signal);
+    } catch (error) {
+      signal?.throwIfAborted();
+      warn?.(
+        `Could not check for duplicate lead findings: ${errorMessage(error)}`,
       );
-      try {
-        signal?.throwIfAborted();
-        await workbench(
-          workbenchArgs("write-scan-draft", {
-            scanId,
-            draftPath,
-            expectedDraftDigest,
-          }),
-        );
-      } finally {
-        await rm(draftPath, { force: true }).catch(() => {});
-      }
-      return true;
+    }
+  }
+  // Independent teams may choose the same anchor at different sites.
+  // Use the workbench's sibling IDs, leaving the original draft intact.
+  const fresh = candidates.filter((row) => !citationTargets.has(row));
+  const additions: DraftFinding[] = helper
+    .buildFindings([...standard, ...fresh], { independentWorkers: true })
+    .slice(standard.length);
+  fresh.forEach((row, i) => citationTargets.set(row, [additions[i]!]));
+  const saved: Record<string, unknown[]> =
+    scan.extensions?.corroboratingLeads ?? {};
+  let corroboratingLeads: typeof saved | undefined;
+  for (const { finding, lead } of citations) {
+    for (const kept of citationTargets.get(finding) ?? [finding]) {
+      if (!kept.identity || isDeepStrictEqual(lead, kept.provenance?.["lead"]))
+        continue;
+      const { findingId } = deriveFindingIdentity(
+        scanId,
+        scan.target.targetId,
+        kept.ruleId,
+        kept.identity,
+      );
+      const previous = (corroboratingLeads ?? saved)[findingId] ?? [];
+      if (previous.some((value) => isDeepStrictEqual(value, lead))) continue;
+      corroboratingLeads ??= { ...saved };
+      corroboratingLeads[findingId] = [...previous, lead];
+    }
+  }
+  if (!additions.length && !corroboratingLeads) return false;
+  // Keep the original documents and host IDs, which the semantic parser omits.
+  const merged = {
+    manifest: { ...manifest, scan: { ...scan } },
+    findings: {
+      ...findings,
+      findings: [...findings.findings, ...additions],
     },
+    reviewState,
   };
+  if (corroboratingLeads)
+    merged.manifest.scan.extensions = {
+      ...scan.extensions,
+      corroboratingLeads,
+    };
+  if (customValidation && additions.length) {
+    const surfaces = additions.map((finding) => {
+      const id = `lead-${randomUUID()}`;
+      finding.extensions = {
+        ...finding.extensions,
+        customValidationSurfaceIds: [id],
+      };
+      return {
+        id,
+        label: finding.title,
+        disposition: "reported",
+        receiptRefs: [],
+      };
+    });
+    merged.reviewState = {
+      ...reviewState,
+      surfaces: [...reviewState.surfaces, ...surfaces],
+    };
+  }
+  helper.parseCanonicalScanDraft({ scanId, ...merged });
+  await writeDraft(options, expectedDraftDigest, merged);
+  return true;
 }

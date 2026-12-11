@@ -1,8 +1,8 @@
 import { expect, mock, test } from "bun:test";
-import { mkdir, readFile } from "node:fs/promises";
+import { appendFile, mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { deriveFindingIdentity, loadContract } from "../src/contract.js";
-import { prepareLeadAppend } from "../src/lead-findings.js";
+import { appendLeadFindings } from "../src/lead-findings.js";
 import type { FindingsDocument } from "../src/models.js";
 import { workbenchArgs } from "../src/workbench-arguments.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
@@ -90,7 +90,6 @@ async function standardDraft(
     reviewState,
   });
   await workbench(workbenchArgs("write-scan-draft", { scanId, draftPath }));
-  const { append } = (await prepareLeadAppend(options))!;
   const repeated = {
     ...finding,
     title: "Files escape the extraction root",
@@ -105,7 +104,6 @@ async function standardDraft(
   };
   return {
     ...options,
-    append,
     finding,
     standard,
     reviewState,
@@ -139,7 +137,8 @@ test("alert review appends distinct findings to Standard and seals both together
     return match();
   });
   expect(
-    await review.append(
+    await appendLeadFindings(
+      review,
       [
         { ...finding, title: lead.title },
         repeated,
@@ -150,9 +149,6 @@ test("alert review appends distinct findings to Standard and seals both together
       compare,
     ),
   ).toBe(true);
-  await expect(review.append([lead], compare)).rejects.toThrow(
-    "scan_draft_conflict",
-  );
   expect(compare).toHaveBeenCalledTimes(1);
   expect(await readReviewState(scanDir)).toEqual(review.reviewState);
   const sealed = await review.seal();
@@ -164,7 +160,24 @@ test("alert review appends distinct findings to Standard and seals both together
   expect(await readFile(join(scanDir, "report.md"), "utf8")).toContain(
     lead.title,
   );
-  expect(await prepareLeadAppend(review)).toBeUndefined();
+  expect(await appendLeadFindings(review, [distinct])).toBe(false);
+  expect(review.warn).toHaveBeenCalledTimes(1);
+});
+
+test("a concurrent checkpoint wins over an in-flight comparison", async () => {
+  await using tmp = await scopedTemporaryDirectory(
+    "codex-security-checkpoint-",
+  );
+  const review = await standardDraft(tmp.path);
+  const file = join(review.scanDir, "findings.json");
+  const compare = async () => {
+    await appendFile(file, "\n");
+    return JSON.stringify({ matches: [], uncertain: [], related: [] });
+  };
+  await expect(
+    appendLeadFindings(review, [review.distinct], compare),
+  ).rejects.toThrow("scan_draft_conflict");
+  expect((await review.seal()).findings.findings).toEqual([review.standard]);
 });
 
 test("exact and reworded alerts cite the sealed finding without adding or editing it", async () => {
@@ -178,11 +191,10 @@ test("exact and reworded alerts cite the sealed finding without adding or editin
     provenance: { source: "local_plugin", lead: first },
   };
   repeated.provenance = { source: "local_plugin", lead: second };
-  expect(await review.append([exact, repeated], async () => match())).toBe(
-    true,
-  );
-  const retry = (await prepareLeadAppend(review))!;
-  expect(await retry.append([exact])).toBe(false);
+  expect(
+    await appendLeadFindings(review, [exact, repeated], async () => match()),
+  ).toBe(true);
+  expect(await appendLeadFindings(review, [exact])).toBe(false);
   const sealed = await review.seal();
   expect(sealed.findings.findings).toEqual([standard]);
   expect(sealed.manifest.scan["extensions"]).toEqual({
@@ -208,7 +220,7 @@ test("a scoped caller survives when the original draft only cited an excluded li
       ...review.finding.locations,
     ],
   };
-  await review.append([caller]);
+  await appendLeadFindings(review, [caller]);
   // Custom validation runs before final scope filtering. Both provisional
   // surfaces must still have a candidate, even with the same semantic anchor.
   const { findings } = await readJson<FindingsDocument>(
@@ -237,7 +249,7 @@ test("independent reviewers can reuse an anchor at different sites or name disti
     locations: [{ path: "src/upload.py", startLine: 4 }],
     provenance: { source: "local_plugin", lead: { ruleId: "OTHER" } },
   };
-  await review.append([sibling, other]);
+  await appendLeadFindings(review, [sibling, other]);
   const sealed = await review.seal();
   expect(sealed.findings.findings.map((row) => row.identity)).toEqual([
     review.standard.identity,
@@ -252,7 +264,9 @@ test("independent reviewers can reuse an anchor at different sites or name disti
 test("an unsupported match keeps the candidate for custom validation on its own surface", async () => {
   await using tmp = await scopedTemporaryDirectory("codex-security-surfaces-");
   const review = await standardDraft(tmp.path, { customValidation: true });
-  await review.append([review.distinct], async () => match("unknown"));
+  await appendLeadFindings(review, [review.distinct], async () =>
+    match("unknown"),
+  );
   expect(review.warn).toHaveBeenCalledTimes(1);
   const { findings } = await readJson<FindingsDocument>(
     join(review.scanDir, "findings.json"),
