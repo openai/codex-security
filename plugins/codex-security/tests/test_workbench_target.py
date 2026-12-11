@@ -142,8 +142,10 @@ def test_recorded_checkout_distinguishes_a_replaced_parent_from_a_missing_path(
     with pytest.raises(SystemExit, match="no longer accessible"):
         workbench_target.require_remediation_target(str(checkout))
     parent.write_text("ordinary file")
-    with pytest.raises(SystemExit, match="checkout path was replaced"):
-        workbench_target.require_remediation_target(str(checkout))
+    # A missing intermediate directory must not hide a replaced ancestor.
+    for target in (checkout, checkout / "nested"):
+        with pytest.raises(SystemExit, match="checkout path was replaced"):
+            workbench_target.require_remediation_target(str(target))
 
 
 def write_reviewed_patch(
