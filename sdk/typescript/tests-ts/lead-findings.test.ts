@@ -198,7 +198,10 @@ test("exact and reworded alerts cite the sealed finding without adding or editin
 
 test("a scoped caller survives when the original draft only cited an excluded library", async () => {
   await using tmp = await scopedTemporaryDirectory("codex-security-scope-");
-  const review = await standardDraft(tmp.path, { scope: "app" });
+  const review = await standardDraft(tmp.path, {
+    scope: "app",
+    customValidation: true,
+  });
   const caller = {
     ...review.finding,
     locations: [
@@ -207,25 +210,44 @@ test("a scoped caller survives when the original draft only cited an excluded li
     ],
   };
   await review.append([caller]);
+  // Custom validation runs before final scope filtering. Both provisional
+  // surfaces must still have a candidate, even with the same semantic anchor.
+  const { findings } = await readJson<FindingsDocument>(
+    join(review.scanDir, "findings.json"),
+  );
+  const { surfaces } = await readReviewState(review.scanDir);
+  expect(findings[0]).toEqual(review.standard);
+  expect(
+    findings.flatMap((row) => row.extensions?.["customValidationSurfaceIds"]),
+  ).toEqual(surfaces.map((surface) => surface.id));
   const sealed = await review.seal();
   expect(sealed.findings.findings.map((row) => row.locations)).toEqual([
     caller.locations,
   ]);
 });
 
-test("matching titles and ranges do not collapse sibling instances", async () => {
+test("independent reviewers can reuse an anchor at different sites or name distinct siblings", async () => {
   await using tmp = await scopedTemporaryDirectory("codex-security-sibling-");
   const review = await standardDraft(tmp.path);
   const sibling = {
     ...review.finding,
     identity: { ...review.finding.identity, instance: "second-archive" },
   };
-  await review.append([sibling]);
+  const other = {
+    ...review.finding,
+    locations: [{ path: "src/upload.py", startLine: 4 }],
+    provenance: { source: "local_plugin", lead: { ruleId: "OTHER" } },
+  };
+  await review.append([sibling, other]);
   const sealed = await review.seal();
   expect(sealed.findings.findings.map((row) => row.identity)).toEqual([
     review.standard.identity,
     sibling.identity,
+    { ...review.finding.identity, instance: expect.any(String) },
   ]);
+  expect(sealed.findings.findings[2]!.provenance?.["lead"]).toEqual({
+    ruleId: "OTHER",
+  });
 });
 
 test("an unsupported match keeps the candidate for custom validation on its own surface", async () => {

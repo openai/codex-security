@@ -13,28 +13,26 @@ import { workbenchArgs } from "./workbench-arguments.js";
 export type DraftFinding = Partial<Finding> &
   Pick<Finding, "ruleId" | "title" | "locations">;
 
-function keys({ ruleId, identity, title, locations }: DraftFinding) {
+function duplicateKeys({ ruleId, identity, title, locations }: DraftFinding) {
   const ranges = locations.map(({ path, startLine, endLine }) => [
     posix.normalize(path),
     startLine,
     endLine ?? startLine,
   ]);
-  const location = JSON.stringify([title, ranges.sort(), identity?.instance]);
-  return identity
-    ? [
-        JSON.stringify([ruleId, identity.anchor, identity.instance ?? ""]),
-        location,
-      ]
-    : [location];
+  const site = [ruleId, ranges.sort(), identity?.instance];
+  const keys = [JSON.stringify([site, "title", title])];
+  if (identity) keys.push(JSON.stringify([site, "anchor", identity.anchor]));
+  return keys;
 }
 
 function groupLeads(standard: DraftFinding[], leads: DraftFinding[]) {
   const seen = new Map<string, DraftFinding>();
-  for (const row of standard) for (const key of keys(row)) seen.set(key, row);
+  for (const row of standard)
+    for (const key of duplicateKeys(row)) seen.set(key, row);
   const candidates: DraftFinding[] = [];
   const citations = [];
   for (const row of leads) {
-    const identifiers = keys(row);
+    const identifiers = duplicateKeys(row);
     const prior = identifiers.map((key) => seen.get(key)).find(Boolean);
     if (!prior) {
       candidates.push(row);
@@ -138,10 +136,9 @@ export async function prepareLeadAppend({
   return {
     async append(leads: DraftFinding[], compare?: CompareLeads) {
       let original = draft;
-      let records = findings.findings;
       if (scan.mode !== "repository" || scan.scope?.excludePaths?.length) {
-        // A library-only draft row can be outside the registered scope. It
-        // must not absorb a caller that would survive the final scope filter.
+        // Compare only in-scope findings. Keep the full Standard draft for
+        // custom validation and let the workbench apply its final filter.
         const locations = [...draft, ...leads].map((row) => row.locations);
         const { included } = await workbench(
           workbenchArgs("check-finding-scope", { scanId }),
@@ -151,14 +148,18 @@ export async function prepareLeadAppend({
           throw new Error("Missing finding scope decisions.");
         const keep = (_: unknown, i: number) => included[i];
         original = draft.filter(keep);
-        records = records.filter(keep);
         leads = leads.filter((_, i) => included[draft.length + i]);
       }
       const { candidates, citations } = groupLeads(original, leads);
-      let matches = new Map<DraftFinding, DraftFinding[]>();
+      let citationTargets = new Map<DraftFinding, DraftFinding[]>();
       if (compare && candidates.length) {
         try {
-          matches = await matchLeads(original, candidates, compare, signal);
+          citationTargets = await matchLeads(
+            original,
+            candidates,
+            compare,
+            signal,
+          );
         } catch (error) {
           signal?.throwIfAborted();
           warn?.(
@@ -166,12 +167,18 @@ export async function prepareLeadAppend({
           );
         }
       }
-      const additions = candidates.filter((row) => !matches.has(row));
+      // Independent teams may choose the same anchor at different sites.
+      // Use the workbench's sibling IDs, leaving the original draft intact.
+      const fresh = candidates.filter((row) => !citationTargets.has(row));
+      const additions: DraftFinding[] = helper
+        .buildFindings([...draft, ...fresh], { independentWorkers: true })
+        .slice(draft.length);
+      fresh.forEach((row, i) => citationTargets.set(row, [additions[i]!]));
       const saved: Record<string, unknown[]> =
         scan.extensions?.corroboratingLeads ?? {};
       let corroboratingLeads: typeof saved | undefined;
       for (const { finding, lead } of citations) {
-        for (const kept of matches.get(finding) ?? [finding]) {
+        for (const kept of citationTargets.get(finding) ?? [finding]) {
           if (
             !kept.identity ||
             isDeepStrictEqual(lead, kept.provenance?.["lead"])
@@ -196,7 +203,7 @@ export async function prepareLeadAppend({
         manifest: { ...manifest, scan: { ...scan } },
         findings: {
           ...findings,
-          findings: [...records, ...additions],
+          findings: [...findings.findings, ...additions],
         },
         reviewState,
       };
