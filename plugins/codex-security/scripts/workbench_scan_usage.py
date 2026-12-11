@@ -1009,6 +1009,10 @@ def _read_rollout_usage(
             if counter is not None and _same_token_totals(snapshot, counter):
                 matched, _ = _with_receipt_details(snapshot, missing, counter)
                 if matched is not None:
+                    # Later snapshots must fit the counts established here.
+                    # This counter is separate from the billed receipts.
+                    counter.clear()
+                    counter.update(matched)
                     requires_reset = True
                     continue
             warnings.add("token_breakdown_unavailable")
@@ -1179,13 +1183,13 @@ def _read_rollout_usage(
                     # A different legacy turn can still refine the snapshot.
                     reconcile_resumed_snapshot(native_baseline)
                 native_baseline = previous.copy()
-                continued_baseline = None
                 ambiguous_legacy_cache = False
                 legacy_usage = _empty_token_usage()
                 if new_turn:
                     if period_receipts["totalTokens"]:
                         pre_scan_baseline = False
-                    last_thread_usage = None
+                    # The thread counter can drop across turn boundaries.
+                    continued_baseline = None
                     observed_response_usage = _empty_token_usage()
                     period_receipts = _empty_token_usage()
                 response_usage = None
@@ -1306,11 +1310,19 @@ def _read_rollout_usage(
                     # A worker's legacy snapshot may keep the parent prefix
                     # after a native reset. Accept it only if both counters
                     # advance by exactly the receipts, in either event order.
-                    continued_baseline = None
                     if covers_thread and native_baseline["totalTokens"] > 0:
-                        continued_baseline = native_baseline.copy()
+                        # A worker can resume again before its next cumulative
+                        # snapshot. Keep the inherited prefix provisional.
+                        if not (
+                            first_after_resume
+                            and has_inherited_prefix
+                            and continued_baseline is not None
+                        ):
+                            continued_baseline = native_baseline.copy()
                         requires_reset = False
                         _add_token_usage(continued_baseline, thread_usage)
+                    else:
+                        continued_baseline = None
                     if continued_baseline is not None and _same_token_totals(
                         previous, continued_baseline
                     ):
@@ -1349,7 +1361,10 @@ def _read_rollout_usage(
                     if restore:
                         # Equal-sized receipts can satisfy both counters.
                         # Keep the alternative for a later, distinct snapshot.
-                        native_baseline = period_receipts.copy()
+                        if not (
+                            requires_reset and _same_token_totals(native_baseline, period_receipts)
+                        ):
+                            native_baseline = period_receipts.copy()
                     elif continued_baseline is not None and _same_token_totals(
                         previous, continued_baseline
                     ):
@@ -1365,7 +1380,12 @@ def _read_rollout_usage(
                     _add_token_usage(native_baseline, usage)
                     if continued_baseline is not None:
                         _add_token_usage(continued_baseline, usage)
-                    if restore and thread_usage.get("cacheWriteInputTokensReported") is not False:
+                    if (
+                        thread_usage is not None
+                        and (restore or pending_conflicts)
+                        and _same_token_totals(native_baseline, thread_usage)
+                        and thread_usage.get("cacheWriteInputTokensReported") is not False
+                    ):
                         native_baseline["cacheWriteInputTokens"] = thread_usage[
                             "cacheWriteInputTokens"
                         ]

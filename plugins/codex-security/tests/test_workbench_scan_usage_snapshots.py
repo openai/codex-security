@@ -860,3 +860,135 @@ def test_resumed_worker_reset_with_or_without_inherited_snapshot_counts(
     )
     assert usage.tokens == _counts(50 + extra_input, 0, 5 + extra_input // 10)
     assert not usage.warnings
+
+
+@pytest.mark.parametrize("order", ["before", "after", "missing"])
+def test_thread_counter_drop_across_completed_turns(measure, order):
+    second = _response_event(START, "scan-parent", "r2", 30, 3, turn_id="second")
+    snapshot = _token_event(START, 30, 3)
+    usage = measure(
+        _task(START, "task_started", "first"),
+        _response_event(START, "scan-parent", "r1", 60, 6, turn_id="first"),
+        _token_event(START, 60, 6),
+        _task(START, "task_complete", "first"),
+        _task(START, "task_started", "second"),
+        *([snapshot] if order == "before" else []),
+        second,
+        *([snapshot] if order == "after" else []),
+        _task(START, "task_complete", "second"),
+        _task(START, "task_started", "legacy"),
+        _token_event(START, 40, 4),
+        _task(START, "task_complete", "legacy"),
+    )
+    assert usage.tokens == _counts(100, 0, 10)
+    assert not usage.warnings
+
+
+@pytest.mark.parametrize("snapshot_first", [False, True])
+@pytest.mark.parametrize("snapshot_input", [50, 1100])
+def test_worker_resumes_twice_before_the_next_snapshot(
+    scan_usage, tmp_path, snapshot_first, snapshot_input
+):
+    second = _response_event(START, "scan-worker", "r2", 30, 3, turn_usage=(50, 5))
+    second["payload"]["thread_token_usage"] = _tokens(30, 3)
+    third = _response_event(START, "scan-worker", "r3", 50, 5, turn_usage=(100, 10))
+    third["payload"]["thread_token_usage"] = _tokens(50, 5)
+    snapshot = _token_event(START, snapshot_input, snapshot_input // 10)
+    worker = _rollout(
+        tmp_path,
+        "scan-worker",
+        [
+            _response_event(START, "scan-worker", "r1", 20, 2),
+            _token_event(START, 1020, 102),
+            _task(START, "task_started", "turn-scan-worker"),
+            second,
+            _task(START, "task_started", "turn-scan-worker"),
+            *([snapshot, third] if snapshot_first else [third, snapshot]),
+            _task(START, "task_complete", "turn-scan-worker"),
+            _task(START, "task_started", "legacy"),
+            _token_event(START, snapshot_input + 10, snapshot_input // 10 + 1),
+            _task(START, "task_complete", "legacy"),
+        ],
+        parent_thread_id="scan-parent",
+        copied_events=[_token_event(START, 1000, 100)],
+    )
+    usage = _measure_rollout(
+        scan_usage, worker, START, START, thread_id="scan-worker", parent_id="scan-parent"
+    )
+    assert usage.tokens == _counts(110, 0, 11)
+    assert not usage.warnings
+
+
+@pytest.mark.parametrize("snapshot_first", [False, True])
+@pytest.mark.parametrize("reads", [30, 31])
+def test_disputed_snapshot_carries_its_writes_into_the_next_reset_total(
+    measure, snapshot_first, reads
+):
+    first, second, _, _ = _equal_sized_receipts_after_reset()
+    third = _response_event(START, "scan-parent", "r3", 10, 1, turn_id="first")
+    fourth = _response_event(START, "scan-parent", "r4", 20, 2, turn_id="first")
+    fifth = _response_event(START, "scan-parent", "r5", 10, 1, turn_id="first")
+    for receipt, inputs, total, writes, subtotal in [
+        (third, 10, 40, 10, 30),
+        (fourth, 20, 60, None, None),
+        (fifth, 10, 70, 0, None),
+    ]:
+        receipt["payload"].update(
+            usage=_tokens(inputs, inputs // 10, writes=writes),
+            turn_token_usage=_tokens(
+                total + 30, total // 10 + 3, cached_input_tokens=25, writes=subtotal
+            ),
+            thread_token_usage=_tokens(total, total // 10, writes=subtotal),
+        )
+    snapshot = _token_event(START, 70, 7, cached_input_tokens=reads, writes=None)
+    usage = measure(
+        _task(START, "task_started", "first"),
+        first,
+        _task(START, "task_started", "first"),
+        second,
+        _token_event(START, 60, 6, cached_input_tokens=None, writes=40),
+        third,
+        *([snapshot, fourth, fifth] if snapshot_first else [fourth, fifth, snapshot]),
+        _task(START, "task_complete", "first"),
+    )
+    assert usage.warnings == ({"token_breakdown_unavailable"} if reads == 31 else set())
+    assert usage.tokens["cacheWriteInputTokens"] == 30
+    assert usage.tokens["cacheWriteInputTokensReported"] is False
+
+
+@pytest.mark.parametrize("snapshot_first", [False, True])
+@pytest.mark.parametrize("reads", [47, 48])
+def test_pending_snapshot_uses_writes_from_the_matching_thread_total(
+    measure, snapshot_first, reads
+):
+    first = _response_event(START, "scan-parent", "r1", 20, 2, turn_id="first")
+    for key in ("usage", "turn_token_usage", "thread_token_usage"):
+        first["payload"][key] = _tokens(20, 2, writes=3)
+    receipts = []
+    for index, writes in enumerate((None, None, 3, 3), start=2):
+        total = 10 * (index + 1)
+        inputs = 30 if index == 2 else 10
+        receipt = _response_event(
+            START, "scan-parent", f"r{index}", inputs, inputs // 10, turn_id="first"
+        )
+        receipt["payload"].update(
+            usage=_tokens(inputs, inputs // 10, writes=None if index == 2 else 0),
+            turn_token_usage=_tokens(total + 20, total // 10 + 2, writes=None),
+            thread_token_usage=_tokens(total, total // 10, writes=writes),
+        )
+        receipts.append(receipt)
+    second, third, fourth, fifth = receipts
+    snapshot = _token_event(START, 60, 6, cached_input_tokens=None, writes=3)
+    usage = measure(
+        _task(START, "task_started", "first"),
+        first,
+        _task(START, "task_started", "first"),
+        second,
+        _token_event(START, 50, 5, cached_input_tokens=reads, writes=None),
+        third,
+        *([snapshot, fourth] if snapshot_first else [fourth, snapshot]),
+        fifth,
+        _task(START, "task_complete", "first"),
+    )
+    assert usage.warnings == ({"token_breakdown_unavailable"} if reads == 48 else set())
+    assert usage.tokens["totalTokens"] == 88
