@@ -5,6 +5,7 @@ can use it in Codex, run scans from a terminal, or build security workflows with
 the `@openai/codex-security` TypeScript SDK.
 
 - **In Codex:** [choose a security workflow](docs/agent-workflows.md).
+- [Try the experimental container optimization skill](plugins/codex-security/skills/README.md#optimizing-a-container-image).
 - **In a terminal:** [install the CLI and scan your repository](#quick-start).
 - **In CI or your own tools:** use the [TypeScript SDK](#typescript-sdk) or
   [GitHub Action](#github-actions).
