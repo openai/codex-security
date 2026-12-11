@@ -2005,9 +2005,9 @@ def test_worker_keeps_middle_snapshot_when_an_earlier_one_matches(
 
 
 @pytest.mark.parametrize("position", [0, 1, 2, 3])
-@pytest.mark.parametrize("reported", [False, True])
+@pytest.mark.parametrize("reported_at", [None, 1, 2])
 def test_only_reported_thread_reads_can_confirm_a_late_count(
-    scan_usage, tmp_path, position, reported
+    scan_usage, tmp_path, position, reported_at
 ):
     events = []
     for index, (size, total, writes, all_writes) in enumerate(
@@ -2021,7 +2021,7 @@ def test_only_reported_thread_reads_can_confirm_a_late_count(
             thread_token_usage=_tokens(
                 total,
                 total // 10,
-                cached_input_tokens=15 if reported and index == 2 else None,
+                cached_input_tokens=15 if index == reported_at else None,
                 writes=all_writes,
             ),
             turn_token_usage=_tokens(
@@ -2041,4 +2041,28 @@ def test_only_reported_thread_reads_can_confirm_a_late_count(
     )
     assert usage.tokens["totalTokens"] == 99
     assert usage.tokens["cachedInputTokens"] == 0
+    assert not usage.warnings
+
+
+@pytest.mark.parametrize("repeat", [False, True])
+def test_worker_keeps_reported_writes_after_ruling_out_the_parent(scan_usage, tmp_path, repeat):
+    first, second = _worker_cache_receipts([(60, 0, 0, 0), (10, 0, None, None)])
+    events = [
+        _token_event(START, 60, 6),
+        first,
+        _token_event(START, 70, 7, writes=10),
+    ]
+    if repeat:
+        events.append(_token_event(START, 70, 7, writes=None))
+    events.append(second)
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        _token_event(START, 40, 4),
+        events,
+        turn="legacy",
+        following=_token_event(START, 80, 8, writes=10),
+    )
+    assert usage.tokens["totalTokens"] == 88
+    assert usage.tokens["cacheWriteInputTokens"] == 0
     assert not usage.warnings

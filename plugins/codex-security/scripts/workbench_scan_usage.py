@@ -976,7 +976,7 @@ def _read_rollout_usage(
     requires_reset = False
     unmatched_snapshot = None
     last_thread_usage = None
-    last_thread_reads = None
+    confirmed_cache: dict[str, tuple[int, int]] = {}
     pre_scan_baseline = False
     has_inherited_prefix = False
     previous_missing: set[str] = set()
@@ -1437,6 +1437,7 @@ def _read_rollout_usage(
                     period_reads_missing = False
                     worker_totals.clear()
                     worker_adjustments.clear()
+                    confirmed_cache.clear()
                     missing_since.clear()
                     worker_reports.clear()
                 # A fully classified input cannot account for a delayed read
@@ -1638,7 +1639,17 @@ def _read_rollout_usage(
                     ) and _same_token_totals(previous, native_baseline):
                         reconcile_resumed_snapshot(native_baseline)
                 last_thread_usage = thread_usage
-                last_thread_reads = thread_reads
+                if thread_usage is not None:
+                    # A later receipt can omit a count that the thread already
+                    # confirmed. Remember how far each reported subtotal extends.
+                    covered = thread_usage["totalTokens"]
+                    if thread_reads is not None:
+                        confirmed_cache["cachedInputTokens"] = covered, thread_reads
+                    if thread_usage.get("cacheWriteInputTokensReported") is not False:
+                        confirmed_cache["cacheWriteInputTokens"] = (
+                            covered,
+                            thread_usage["cacheWriteInputTokens"],
+                        )
                 _add_token_usage(observed_response_usage, usage)
                 turn_usage = _usage_counts(payload.get("turn_token_usage"))
                 if isinstance(receipt_turn_id, str):
@@ -1696,8 +1707,11 @@ def _read_rollout_usage(
             missing = _missing_cache_fields(payload)
             if "reasoning_output_tokens" not in payload["info"]["total_token_usage"]:
                 missing.add("reasoningOutputTokens")
+            # A snapshot can rule out the parent before the thread fills
+            # a gap. Keep later reports until that correction arrives.
+            track_worker = tracking_worker()
             if (
-                has_inherited_prefix
+                track_worker
                 and unmatched_snapshot is not None
                 and _same_token_totals(snapshot, unmatched_snapshot)
             ):
@@ -1710,9 +1724,6 @@ def _read_rollout_usage(
                     snapshot.pop("cacheWriteInputTokensReported", None)
                 missing -= reported
             snapshot_missing = missing.copy()
-            # A snapshot can rule out the parent before the thread fills
-            # a gap. Keep later reports until that correction arrives.
-            track_worker = tracking_worker()
             reset = snapshot["totalTokens"] < previous["totalTokens"]
             if reset:
                 check_pending_conflicts()
@@ -1796,19 +1807,10 @@ def _read_rollout_usage(
                         for key in cache_fields:
                             # A later thread total may already include this
                             # correction, even across a second missing count.
-                            reported = (
-                                key == "cachedInputTokens" and last_thread_reads is not None
-                            ) or (
-                                key == "cacheWriteInputTokens"
-                                and last_thread_usage.get("cacheWriteInputTokensReported")
-                                is not False
-                            )
-                            if (
-                                reported
-                                and worker["totalTokens"] < last_thread_usage["totalTokens"]
-                                and baseline[key] <= last_thread_usage[key]
-                            ):
-                                continue
+                            if key in confirmed_cache:
+                                covered, count = confirmed_cache[key]
+                                if worker["totalTokens"] < covered and baseline[key] <= count:
+                                    continue
                             native_baseline[key] += baseline[key] - worker[key]
                         confirm_worker_counts()
                         matches_receipts = _same_token_totals(snapshot, period_receipts)
