@@ -55,8 +55,8 @@ import type {
 } from "./src/deep-scan/types.js";
 import {
   PLUGIN_ROOT,
-  renameSavedScan,
   runWorkbench,
+  savedScanCommand,
   scanRoot,
 } from "./src/workbench-client.js";
 import {
@@ -1560,11 +1560,7 @@ export function createCodexSecurityServer(): McpServer {
       annotations: writingAnnotations,
       _meta: appMeta,
     },
-    async (input) =>
-      scanActionResult(
-        await renameSavedScan(input),
-        "Renamed Codex Security scan.",
-      ),
+    workbenchAction("rename-scan", "Renamed Codex Security scan."),
   );
 
   const updateRunningScanContext = async (input: {
@@ -2429,6 +2425,8 @@ function workbench(
   fields: WorkbenchFields,
   input?: string | Buffer,
 ) {
+  if (command === "list-scans" || command === "rename-scan")
+    return savedScanCommand(command, fields);
   return runWorkbench(workbenchArgs(command, fields), input);
 }
 

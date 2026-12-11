@@ -2789,6 +2789,11 @@ history. Inspect its saved status before choosing resume or rerun, and supply
 the original custom prompt files for reruns. Structured history and log output
 and command selection defaults are unchanged.
 
+On Linux and macOS, the bundled Node.js CLI can list scans under
+`scans list --scan-root DIR` without Python. Adding a repository uses Python
+to verify checkout identity. A fresh profile returns an empty list without
+creating a history database.
+
 Run `codex-security scans rerun` with no ID to select the latest completed scan
 in the current worktree. Omit the word `latest` for this command.
 If only a related checkout has a completed scan, rerun shows its ID, path, and

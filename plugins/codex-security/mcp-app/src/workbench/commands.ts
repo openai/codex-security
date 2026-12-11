@@ -30,6 +30,7 @@ import {
   severityCheckpoint,
   type SeverityCheckpoint,
 } from "./severity";
+import { listScans, type ScanList } from "./scan-list";
 import { readScanRecipe, renameScan } from "./scan-metadata";
 import { bindScanThread } from "./scan-thread";
 
@@ -43,6 +44,11 @@ export async function workbenchCommand(
     payload: unknown;
   };
   const { stateDirectory, payload } = request;
+  if (command === "list-scans")
+    return listScans(
+      workbenchDatabasePath(stateDirectory),
+      payload as ScanList,
+    );
   if (command === "read-severity-classification") {
     const selectedScanId = scanId ?? (payload as { scanId?: unknown })?.scanId;
     if (typeof selectedScanId !== "string")

@@ -158,7 +158,9 @@ function repairStableTargets(
 
 type CompletionTime = { second: number; fraction: string };
 
-function completionTime(value: unknown): CompletionTime | "legacy" | null {
+export function completionTime(
+  value: unknown,
+): CompletionTime | "legacy" | null {
   if (typeof value !== "string") return null;
   const match =
     /^(\d{4}-\d\d-\d\d)[Tt ](\d\d:\d\d:\d\d)(?:\.(\d+))?([Zz]|[+-]\d\d:\d\d)$/u.exec(
