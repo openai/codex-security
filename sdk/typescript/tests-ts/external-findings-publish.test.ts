@@ -5348,6 +5348,10 @@ for (const [provider, report, normalize] of [
     await expect(
       f.prepareFile({ ...selected, sourceRepositoryUrl: otherRepository }),
     ).rejects.toThrow(/match/u);
+    for (const sourceRepositoryUrl of ["", `${exampleRepository}#main`])
+      await expect(
+        f.prepareFile({ ...selected, sourceRepositoryUrl }),
+      ).rejects.toThrow(/repository/iu);
     expect(f.posts).toHaveLength(0);
   });
   test(`${provider} checks empty SARIF runs before a fresh submission`, async () => {

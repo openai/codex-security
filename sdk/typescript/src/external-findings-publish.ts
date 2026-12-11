@@ -1548,8 +1548,14 @@ async function preparePublicationInput(
     }
     if (provider === "armorcode")
       requireDestination("ArmorCode source", declaredUrl);
-    if (provider === "endor" || provider === "github" || provider === "wiz")
-      requireDestination("Declared source", declaredUrl);
+    if (
+      declaredUrl !== undefined &&
+      (provider === "endor" || provider === "github" || provider === "wiz")
+    )
+      requireDestination(
+        "Declared source",
+        declaredScannerRepositoryUrl(declaredUrl, provider),
+      );
     if (report?.["format"] === guardianSelectionFormat)
       requireDestination(
         "Guardian source",
