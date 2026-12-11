@@ -453,6 +453,80 @@ test("a conflicting rejoin blocks automatic upload by the original caller", asyn
   assert.equal(resolveProvider.mock.callCount(), 0);
 });
 
+test("a Tenzai retry requires the original API origin and organization", async (t) => {
+  const root = await validationRoot(t);
+  const { scan } = await sealedScan(root, root, "tenzai-retry");
+  const config = {
+    provider: "tenzai",
+    tenzai: {
+      application_id: "aaaaaaaa-1111-4222-8333-444444444444",
+      target_url: "https://staging.example.test/",
+    },
+  };
+  const host = {
+    TENZAI_API_URL: "https://eu.api.example.test",
+    TENZAI_ORG_ID: "bbbbbbbb-1111-4222-8333-444444444444",
+  };
+  for (const key of Object.keys(host)) {
+    const old = process.env[key];
+    t.after(() => {
+      if (old === undefined) delete process.env[key];
+      else process.env[key] = old;
+    });
+  }
+  Object.assign(process.env, host);
+  const binding = join(
+    root,
+    "state",
+    "validation-providers",
+    scan.scanId + ".json",
+  );
+  const retry = t.mock.fn(() => ({
+    name: "tenzai",
+    version: "1",
+    async validate() {
+      throw new Error("pending");
+    },
+  }));
+  await bindValidationProviderConfiguration(scan.scanId, config, true);
+  assert.deepEqual(await readJson(binding), {
+    ...config,
+    tenzaiHost: { origin: host.TENZAI_API_URL, orgId: host.TENZAI_ORG_ID },
+  });
+  assert.equal((await validateCompletedScan(scan, retry))?.retryable, true);
+  const rejoin = () =>
+    bindValidationProviderConfiguration(scan.scanId, config, false);
+  for (const changed of [
+    { TENZAI_API_URL: "https://us.api.example.test" },
+    { TENZAI_ORG_ID: "cccccccc-1111-4222-8333-444444444444" },
+    { TENZAI_ORG_ID: "" },
+  ]) {
+    Object.assign(process.env, host, changed);
+    assert.match(
+      String(await rejoin()),
+      /original API origin and organization/,
+    );
+    const refused = await validateCompletedScan(scan, retry);
+    assert.equal(refused?.status, "failed");
+    assert.match(
+      String(refused?.message),
+      /original API origin and organization/,
+    );
+    assert.equal(retry.mock.callCount(), 1);
+  }
+  process.env.TENZAI_API_URL = "https://EU.api.example.test:443/";
+  process.env.TENZAI_ORG_ID = host.TENZAI_ORG_ID.toUpperCase();
+  assert.equal(await rejoin(), undefined);
+  await validateCompletedScan(scan, retry);
+  assert.equal(retry.mock.callCount(), 2);
+
+  // An older grant does not identify the organization or API that accepted it.
+  await writeFile(binding, JSON.stringify(config));
+  assert.match(String(await rejoin()), /original API origin and organization/);
+  await rm(binding);
+  assert.match(String(await rejoin()), /original API origin and organization/);
+});
+
 test("only the selected completed scan can start a validation batch", async (t) => {
   const root = await validationRoot(t);
   const { scan } = await sealedScan(root, root, "sealed");

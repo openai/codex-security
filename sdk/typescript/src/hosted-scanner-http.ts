@@ -241,7 +241,6 @@ async function scannerHttpError(
 export function hostedScannerHttp(
   dependencies: HostedScannerHttpOptions,
   callerSignal?: AbortSignal,
-  parse = parseHostedScannerJson,
 ) {
   const { signal: transportSignal } = dependencies;
   const signal =
@@ -283,7 +282,7 @@ export function hostedScannerHttp(
     );
   }
   async function getJson(url: URL, authorization: string): Promise<unknown> {
-    return parse(await requestText(url, authorization));
+    return parseHostedScannerJson(await requestText(url, authorization));
   }
   return { signal, getJson, requestText };
 }

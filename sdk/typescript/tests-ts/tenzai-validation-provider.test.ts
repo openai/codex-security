@@ -1,4 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
+import { readdir } from "node:fs/promises";
+import { join } from "node:path";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 import { assessPluginFindings } from "../src/plugin-validation.js";
 import { ValidationProviderSettingsSchema } from "../src/scan-settings.js";
@@ -45,6 +47,8 @@ interface TestState {
   status: string;
   message?: string;
   metadata?: Record<string, unknown>;
+  leadPages?: number;
+  findingPages?: number;
   lead?: Record<string, unknown>;
   finding?: Record<string, unknown>;
 }
@@ -99,11 +103,13 @@ function tenzai(
     if (read![2] === "/leads")
       return Response.json({
         total: 1,
+        pages: state.leadPages,
         items: [{ id: leadId, testId, ...state.lead }],
       });
     if (read![2] === "/findings")
       return Response.json({
         total: state.finding ? 1 : 0,
+        pages: state.findingPages,
         items: state.finding
           ? [
               {
@@ -216,6 +222,22 @@ test("the request sends locations and omits codeEvidence", () => {
   expect(lead.description).toContain("Entry point: GET /api/records/:id");
   expect(lead.supportingEvidence).toContain("app/records.rb:12-20");
   expect(JSON.stringify(lead)).not.toContain("Record.find");
+});
+
+test("free-text root cause and reachability survive lead conversion", () => {
+  const lead = findingToTenzaiLead(
+    {
+      ...finding(),
+      rootCause: "Missing check",
+      attackPath: {
+        reachability: "Public route",
+        preconditions: ["Logged in"],
+      },
+    },
+    target,
+  );
+  for (const value of ["Missing check", "Public route", "Logged in"])
+    expect(lead.description).toContain(value);
 });
 
 test("long finding text is truncated to Tenzai's field limits", () => {
@@ -518,7 +540,13 @@ test("project settings select the Tenzai provider", () => {
     ).toThrow();
 });
 
+const profile = findingToTenzaiLead(finding(), target);
 test.each([
+  { leadPages: 0 },
+  { leadPages: 0, lead: { status: "INVALIDATED" }, finding: undefined },
+  { findingPages: 0 },
+  { metadata: { profileConfig: { ...profile, ruleId: "unrelated.rule" } } },
+  { metadata: { profileConfig: { ...profile, title: "Other claim" } } },
   { metadata: { id: appId } },
   { metadata: { applicationId: "other" } },
   { metadata: { status: null } },
@@ -558,14 +586,20 @@ test("a lost POST response blocks another paid submission", async () => {
       throw new TypeError("connection lost");
     },
   });
-  await validate();
+  const first = await validate();
+  expect(first.unavailable).toContain("connection lost");
+  expect(first.unavailable).toContain("may have accepted");
   const result = await validate();
   expect(result.unavailable).toContain("may have accepted");
   expect(started(service)).toHaveLength(1);
 });
 
 const blockedOutcome = () => ({ status: "ERROR", lead: { status: "BLOCKED" } });
-const retry = { restartFailedOccurrences: new Set([finding().occurrenceId]) };
+function retry(testId: string) {
+  return {
+    restartFailedOccurrences: new Map([[finding().occurrenceId, testId]]),
+  };
+}
 
 test("only an explicit retry can replace a paid blocked test, even with concurrent polls", async () => {
   let blocked = true;
@@ -615,18 +649,24 @@ test("only an explicit retry can replace a paid blocked test, even with concurre
       plugin.retry!,
     );
     expect(rejoin.records.items[0]).toMatchObject({ restartRequired: true });
-    const restartFailedOccurrences = new Set([finding(2).occurrenceId]);
+    const restartFailedOccurrences = new Map<string, string>();
     const poll = validate({ restartFailedOccurrences });
-    restartFailedOccurrences.add(finding().occurrenceId);
+    restartFailedOccurrences.set(
+      finding().occurrenceId,
+      plugin.records.items[0]!.findingId!,
+    );
     await poll;
     expect(started(service)).toHaveLength(1);
     const explicit = await validate({ restartFailedOccurrences });
     expect(explicit.disposition).toBe("reportable");
   } finally {
     release.resolve();
-    await reader;
   }
-  const after = await validate(retry);
+  const stale = await reader;
+  expect(stale.disposition).toBe("deferred");
+  expect(stale.record?.restartRequired).toBeUndefined();
+  expect(stale.unavailable).toContain("replaced");
+  const after = await validate();
   expect(after.disposition).toBe("reportable");
   expect(started(service)).toHaveLength(2);
 });
@@ -646,7 +686,7 @@ test.each([
       state.lead = { status };
       if (status === "MATERIALIZED") state.finding = { leadId: appId };
     }
-    const result = await validate(retry);
+    const result = await validate(retry(blocked.provenance.referenceId!));
     expect(started(service)).toHaveLength(1);
     expect(result.disposition).toBe(disposition);
     expect(result.provenance.referenceId).toBe(blocked.provenance.referenceId);
@@ -669,7 +709,7 @@ test.each(["permission", "rejection"])(
     const initial = await validate();
     reject = cause === "rejection";
     const replacement = await validate({
-      ...retry,
+      ...retry(initial.provenance.referenceId!),
       checkSubmissionTarget: async () => {
         if (cause === "permission") throw new Error("withdrawn");
       },
@@ -703,6 +743,92 @@ test("rejects an invalid console origin or application before submission", () =>
     ).toThrow();
 });
 
+test("an interrupted retry can resume, but the same approval cannot replace its successor", async () => {
+  const service = tenzai({ outcome: blockedOutcome });
+  const controller = new AbortController();
+  let interrupt = false;
+  const { validate } = await fixture(service, {
+    fetch(url, init) {
+      if (interrupt && init.method === "GET") {
+        interrupt = false;
+        controller.abort(new Error("Retry canceled"));
+        controller.signal.throwIfAborted();
+      }
+      return service.fetch(url, init);
+    },
+  });
+  const original = await validate();
+  const { restartFailedOccurrences } = retry(original.provenance.referenceId!);
+  interrupt = true;
+  await expect(
+    validate({ restartFailedOccurrences, signal: controller.signal }),
+  ).rejects.toThrow("Retry canceled");
+  expect(service.tests.size).toBe(1);
+
+  const replacement = await validate({ restartFailedOccurrences });
+  expect(replacement.record?.restartRequired).toBe(true);
+  expect(replacement.provenance.referenceId).not.toBe(
+    original.provenance.referenceId,
+  );
+  await validate({ restartFailedOccurrences });
+  expect(service.tests.size).toBe(2);
+  expect((await validate()).provenance.referenceId).toBe(
+    replacement.provenance.referenceId,
+  );
+});
+
+test.each(["organization", "state directory"])(
+  "a retry after changing the %s cannot start or poll a test",
+  async (change) => {
+    const service = tenzai({ outcome: blockedOutcome });
+    const { context, stateDirectory, validate } = await fixture(service);
+    const original = await validate();
+    const before = service.calls.length;
+    const { provider } = await fixture(
+      service,
+      change === "organization"
+        ? {
+            stateDirectory,
+            environment: {
+              TENZAI_SERVICE_ACCOUNT_TOKEN: "synthetic",
+              TENZAI_ORG_ID: "50000000-0000-4000-8000-000000000001",
+            },
+          }
+        : {},
+    );
+    const result = await provider.validate(finding(), {
+      ...context,
+      ...retry(original.provenance.referenceId!),
+    });
+    expect(result.disposition).toBe("deferred");
+    expect(service.calls).toHaveLength(before);
+  },
+);
+
+test("canceling after acceptance preserves the receipt and skips untouched claims", async () => {
+  const service = tenzai();
+  const controller = new AbortController();
+  const stateDirectory = await temporaryDirectory();
+  const { provider, context, validate } = await fixture(service, {
+    stateDirectory,
+    async fetch(url, init) {
+      const response = await service.fetch(url, init);
+      if (init.method === "POST") controller.abort(new Error("Batch canceled"));
+      return response;
+    },
+  });
+  await expect(
+    provider.validateBatch([finding(), finding(2)], {
+      ...context,
+      signal: controller.signal,
+    }),
+  ).rejects.toThrow("Batch canceled");
+  const files = await readdir(join(stateDirectory, "tenzai-submissions"));
+  expect(files.filter((name) => name.endsWith(".lock.sqlite"))).toHaveLength(1);
+  expect((await validate()).disposition).toBe("reportable");
+  expect(service.tests.size).toBe(1);
+});
+
 test("a paid batch keeps its selected claims and their identities during upload", async () => {
   const selected = [finding(1), finding(2)];
   const service = tenzai();
@@ -725,16 +851,37 @@ test("a paid batch keeps its selected claims and their identities during upload"
 test("a batch retry cannot replace a blocked test created by a concurrent retry", async () => {
   const service = tenzai({ outcome: blockedOutcome });
   const { provider, context, validate } = await fixture(service);
-  await validate();
+  const approved = retry((await validate()).provenance.referenceId!);
   let replacement: string | undefined;
   const results = await provider.validateBatch([finding(2), finding()], {
     ...context,
-    ...retry,
+    ...approved,
     async checkSubmissionTarget() {
       if (!replacement)
-        replacement = (await validate(retry)).provenance.referenceId;
+        replacement = (await validate(approved)).provenance.referenceId;
     },
   });
   expect(results[1]?.provenance.referenceId).toBe(replacement);
   expect(started(service)).toHaveLength(3);
+});
+
+test("a later poll cannot leave a replaced verdict in the batch", async () => {
+  const service = tenzai({ outcome: blockedOutcome });
+  let replace: (() => Promise<unknown>) | undefined;
+  const { provider, context, validate } = await fixture(service, {
+    async fetch(url, init) {
+      if (url.pathname.endsWith("002/leads")) await replace?.();
+      return service.fetch(url, init);
+    },
+  });
+  const approved = retry((await validate()).provenance.referenceId!);
+  replace = () => validate(approved);
+  const [first, second] = await provider.validateBatch(
+    [finding(), finding(2)],
+    context,
+  );
+  expect(first?.unavailable).toContain("replaced");
+  expect(first?.record?.restartRequired).toBeUndefined();
+  expect(second?.record?.restartRequired).toBe(true);
+  expect(service.tests.size).toBe(3);
 });

@@ -1,30 +1,21 @@
-import { hash } from "node:crypto";
-import { readFile, realpath, rm } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
-import { join } from "node:path";
 import { z } from "zod";
 import {
   ScannerHttpError,
   type HostedScannerHttpOptions,
 } from "./hosted-scanner-http.js";
-import { commandGitProtectionRoots } from "./local-git-metadata.js";
 import type { Finding } from "./models.js";
-import { withPublicationLock, writeAtomicJson } from "./publication-state.js";
 import { asRecord, isRecord } from "./record.js";
-import {
-  canonicalConfigPath,
-  codexSecurityStateDirectory,
-  requireOutputOutsideRepositories,
-} from "./runtime.js";
-import { nullIfMissingFile } from "./targets.js";
+import { tenzaiSubmissions, type TenzaiReceipt } from "./tenzai-submissions.js";
 import {
   tenzaiConnection,
   tenzaiConsoleId,
+  tenzaiId,
   tenzaiOrigin,
   tenzaiTest,
 } from "./tenzai-api.js";
 import { requiredText } from "./scanner-import.js";
-import { tenzaiId, tenzaiUUID, testScope } from "./tenzai-findings.js";
+import { testScope } from "./tenzai-findings.js";
 import {
   unavailableAssessment,
   type ValidationProvider,
@@ -61,28 +52,8 @@ export interface TenzaiValidationOptions {
   stateDirectory?: string;
 }
 
-type TenzaiLeadRequest = ReturnType<typeof findingToTenzaiLead>;
-const id = z.string().regex(tenzaiUUID).toLowerCase();
-const receipt = z.object({
-  testId: id,
-  submittedAt: z.iso.datetime(),
-  restartRequired: z.literal(true).optional(),
-});
-type Receipt = z.infer<typeof receipt>;
-type Submission = Receipt & {
-  setRestartRequired: (required?: true) => Promise<void>;
-};
-
-async function readReceipt(path: string) {
-  const saved = await readFile(path, "utf8").catch(nullIfMissingFile);
-  if (saved == null) return;
-  const data: unknown = JSON.parse(saved);
-  if (isRecord(data) && data["pending"] === true)
-    throw new Error(
-      `Tenzai may have accepted this test. Check the application before removing ${path} to authorize another paid test.`,
-    );
-  return receipt.parse(data);
-}
+const id = z.guid().toLowerCase();
+type Submission = TenzaiReceipt & { isCurrent(): Promise<boolean> };
 
 function text(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
@@ -127,7 +98,6 @@ function prepareClaim(item: AnyFinding | string, target: string) {
   }
 }
 type Claim = ReturnType<typeof prepareClaim>;
-type PreparedClaim = Extract<Claim, { lead: TenzaiLeadRequest }>;
 
 /**
  * Describe one finding as a Tenzai single-issue test request. Tenzai receives
@@ -142,7 +112,11 @@ export function findingToTenzaiLead(finding: AnyFinding, targetUrl: string) {
   const taxonomy = asRecord(fields["taxonomy"]) ?? {};
   const attackPath = asRecord(fields["attackPath"]) ?? {};
   const reachability = asRecord(attackPath["reachability"]) ?? {};
-  const rootCause = asRecord(fields["rootCause"]) ?? {};
+  const rootCause = fields["rootCause"] ?? fields["root_cause"];
+  const preconditions = [
+    attackPath["preconditions"],
+    reachability["preconditions"],
+  ].flat();
   const cwe = Array.isArray(taxonomy["cwe"])
     ? text(taxonomy["cwe"][0])
     : undefined;
@@ -151,10 +125,14 @@ export function findingToTenzaiLead(finding: AnyFinding, targetUrl: string) {
 
   const description = [
     ...lines("Summary", fields["summary"]),
-    ...lines("Root cause", rootCause["summary"]),
+    ...lines("Root cause", asRecord(rootCause)?.["summary"] ?? rootCause),
+    ...lines(
+      "Reachability",
+      reachability["summary"] ?? attackPath["reachability"],
+    ),
     ...lines("Attacker", reachability["attacker"]),
     ...lines("Entry point", reachability["entrypoint"]),
-    ...lines("Preconditions", reachability["preconditions"]),
+    ...lines("Preconditions", [...new Set(preconditions)]),
     ...lines("Attack", attackPath["summary"]),
     ...lines("Expected outcome", reachability["outcome"]),
   ].join("\n");
@@ -212,8 +190,8 @@ const page = z.object({
   pages: z.union([z.literal(0), z.literal(1)]).optional(),
 });
 function single(value: unknown) {
-  const { total, items } = page.parse(value);
-  if (total !== items.length || total > 1)
+  const { total, items, pages } = page.parse(value);
+  if (total !== items.length || total > 1 || (pages === 0 && total !== 0))
     throw new Error("Expected a complete single-issue Tenzai test.");
   return items[0];
 }
@@ -246,8 +224,6 @@ function conclusion(
 
 const waiting = "The Tenzai test is still running. Repeat validation later.";
 const deployment = "Deployment revision unverified.";
-const restart =
-  "Resolve the blocker, then use codex-security validate --scan with this occurrence ID to authorize a new paid Tenzai test.";
 
 function tenzaiTargetUrl(target: unknown): string {
   const url = typeof target === "string" ? URL.parse(target) : null;
@@ -316,40 +292,53 @@ export class TenzaiValidationProvider implements ValidationProvider {
     const deadline = now().getTime() + wait;
     const claims = items.map((item) => prepareClaim(item, this.#target));
     const results: ValidationProviderAssessment[] = [];
-    const pending = new Map<number, Submission>();
+    const submissions = new Map<number, Submission>();
     let api: Api;
     let submit;
     try {
       api = tenzaiConnection(this.#options, this.#options.token, signal);
-      submit = await this.#submitter(api, context, signal, now, claims);
+      submit = await tenzaiSubmissions(api, this.#options, context, now);
     } catch (error) {
       context.signal?.throwIfAborted();
       return claims.map((claim) => this.#pending(claim, error));
     }
     for (const [i, claim] of claims.entries()) {
+      context.signal?.throwIfAborted();
+      if (signal.aborted || now().getTime() >= deadline) {
+        results[i] = this.#pending(
+          claim,
+          "Validation timed out before submission.",
+        );
+        continue;
+      }
       if (!claim.lead) {
         results[i] = this.#pending(claim, claim.error);
         results[i]!.record!.invalidInput = true;
         continue;
       }
       try {
-        const submission = await submit(claim);
+        const submission = await submit(claim, (previous) =>
+          this.#poll(claim, previous, api).catch((error) =>
+            this.#pending(claim, error, previous),
+          ),
+        );
         if ("disposition" in submission) {
           results[i] = submission;
           continue;
         }
-        pending.set(i, submission);
+        submissions.set(i, submission);
         results[i] = this.#pending(claim, waiting, submission);
       } catch (error) {
         results[i] = this.#pending(claim, error);
       }
     }
+    const pending = new Map(submissions);
     while (pending.size && !signal.aborted && now().getTime() < deadline) {
       for (const [i, submission] of pending) {
+        if (signal.aborted) break;
         const claim = claims[i]!;
         try {
           const result = await this.#poll(claim, submission, api);
-          await submission.setRestartRequired(result?.record?.restartRequired);
           if (!result) {
             results[i] = this.#pending(claim, waiting, submission);
             continue;
@@ -375,127 +364,24 @@ export class TenzaiValidationProvider implements ValidationProvider {
         });
       }
     }
+    // An earlier result can be superseded while the batch waits for another test.
+    for (const [i, submission] of submissions) {
+      context.signal?.throwIfAborted();
+      try {
+        if (!(await submission.isCurrent()))
+          results[i] = this.#pending(
+            claims[i]!,
+            "Tenzai test was replaced. Repeat validation to poll the current test.",
+          );
+      } catch (error) {
+        results[i] = this.#pending(claims[i]!, error);
+      }
+    }
     context.signal?.throwIfAborted();
     return results;
   }
 
-  async #submitter(
-    api: Api,
-    context: ValidationProviderContext,
-    signal: AbortSignal,
-    now: () => Date,
-    claims: Claim[],
-  ) {
-    const approvedRetries = new Set(context.restartFailedOccurrences);
-    const repository = await realpath(context.repositoryPath);
-    const { applicationId, environment, stateDirectory } = this.#options;
-    const state = await canonicalConfigPath(
-      join(
-        stateDirectory ?? codexSecurityStateDirectory(environment),
-        "tenzai-submissions",
-      ),
-    );
-    const roots = await commandGitProtectionRoots(
-      repository,
-      environment ?? process.env,
-      signal,
-    );
-    requireOutputOutsideRepositories([repository, ...roots], state, "state");
-    const keyFor = ({ itemId, lead }: PreparedClaim) =>
-      hash(
-        "sha256",
-        JSON.stringify([api.origin, applicationId, repository, itemId, lead]),
-      );
-    const receiptPath = (key: string) => join(state, `${key}.receipt.json`);
-    // Bind each explicit retry to the failed test observed before the batch
-    // starts submitting. A concurrent caller can already have replaced it.
-    const replacements = new Map<string, Receipt | undefined>();
-    for (const claim of claims) {
-      if (!claim.lead || !approvedRetries.has(claim.itemId)) continue;
-      const key = keyFor(claim);
-      if (replacements.has(key)) continue;
-      // A pending or unreadable receipt is checked again under the lock.
-      const previous = await readReceipt(receiptPath(key)).catch(
-        () => undefined,
-      );
-      replacements.set(key, previous?.restartRequired ? previous : undefined);
-    }
-    return async (
-      claim: PreparedClaim,
-    ): Promise<Submission | ValidationProviderAssessment> => {
-      const key = keyFor(claim);
-      const path = receiptPath(key);
-      const locked = <T>(operation: () => Promise<T>) =>
-        withPublicationLock(state, key, signal, operation);
-      const accepted = await locked(async () => {
-        const previous = await readReceipt(path);
-        if (previous) {
-          if (
-            !previous.restartRequired ||
-            replacements.get(key)?.testId !== previous.testId
-          )
-            return previous;
-          // A delayed poll may have saved a failure after a newer result.
-          // Verify the accepted test while holding the lock for its replacement.
-          const refreshed = await this.#poll(claim, previous, api).catch(
-            (error) => this.#pending(claim, error, previous),
-          );
-          if (!refreshed?.record?.restartRequired) {
-            const { restartRequired, ...current } = previous;
-            await writeAtomicJson(path, current);
-            return refreshed ?? current;
-          }
-        }
-        const submittedAt = now().toISOString();
-        // The POST has no idempotency key. Preserve uncertainty across lost responses and crashes.
-        await writeAtomicJson(path, { pending: true, submittedAt });
-        let sending = false;
-        try {
-          await context.checkSubmissionTarget?.(signal);
-          signal.throwIfAborted();
-          sending = true;
-          const created = await api.call(
-            `/v1/applications/${applicationId}/tests`,
-            { profileConfig: claim.lead },
-          );
-          const accepted = {
-            testId: z.object({ id }).parse(created).id,
-            submittedAt,
-          };
-          await writeAtomicJson(path, accepted);
-          return accepted;
-        } catch (error) {
-          const rejected =
-            error instanceof ScannerHttpError &&
-            error.status >= 400 &&
-            error.status < 500 &&
-            error.status !== 408;
-          if (!sending || rejected) {
-            if (previous) await writeAtomicJson(path, previous);
-            else await rm(path);
-          }
-          throw error;
-        }
-      });
-      if ("disposition" in accepted) return accepted;
-      const submission: Submission = {
-        ...accepted,
-        async setRestartRequired(restartRequired) {
-          if (this.restartRequired === restartRequired) return;
-          await locked(async () => {
-            const current = await readReceipt(path);
-            if (current?.testId === this.testId) {
-              await writeAtomicJson(path, { ...current, restartRequired });
-              this.restartRequired = restartRequired;
-            }
-          });
-        },
-      };
-      return submission;
-    };
-  }
-
-  #record({ itemId, severity }: Claim, submission?: Receipt) {
+  #record({ itemId, severity }: Claim, submission?: TenzaiReceipt) {
     return {
       itemId,
       provider: this.name,
@@ -512,7 +398,7 @@ export class TenzaiValidationProvider implements ValidationProvider {
   #pending(
     claim: Claim,
     error: unknown,
-    submission?: Receipt,
+    submission?: TenzaiReceipt,
   ): ValidationProviderAssessment {
     const assessment = unavailableAssessment(this, error);
     if (submission) assessment.provenance.referenceId = submission.testId;
@@ -529,7 +415,7 @@ export class TenzaiValidationProvider implements ValidationProvider {
 
   async #poll(
     claim: Claim,
-    submission: Receipt,
+    submission: TenzaiReceipt,
     api: Api,
   ): Promise<ValidationProviderAssessment | undefined> {
     const { testId, submittedAt } = submission;
@@ -570,14 +456,16 @@ export class TenzaiValidationProvider implements ValidationProvider {
     const lead = single(await api.call(`${path}/leads?size=100`));
     const found = single(await api.call(`${path}/findings?size=100`));
     const state = text(lead?.["status"]);
-    const { alertId } = claim.lead!;
+    const { alertId, title, ruleId } = claim.lead!;
     const config = test["profileConfig"];
     if (config != null) {
       const profile = asRecord(config);
       if (
         profile?.["alertId"] !== alertId ||
         profile["profile"] !== "EXTERNAL_LEAD" ||
-        profile["target"] !== this.#target
+        profile["target"] !== this.#target ||
+        (profile["title"] != null && profile["title"] !== title) ||
+        (profile["ruleId"] != null && profile["ruleId"] !== ruleId)
       )
         throw new Error("Tenzai returned a different submitted claim.");
     }
@@ -599,7 +487,11 @@ export class TenzaiValidationProvider implements ValidationProvider {
     const closed = text(lead?.["closedReason"]);
     const reason = statusMessage ?? closed;
     if ((failed && (!lead || state === "OPEN")) || state === "BLOCKED") {
-      const pending = this.#pending(claim, restart, submission);
+      const pending = this.#pending(
+        claim,
+        `Resolve the blocker, then use codex-security validate --scan with ${claim.itemId}@${testId} to authorize a new paid Tenzai test.`,
+        submission,
+      );
       Object.assign(pending.record!, {
         verdict: "INCONCLUSIVE",
         terminalStatus,

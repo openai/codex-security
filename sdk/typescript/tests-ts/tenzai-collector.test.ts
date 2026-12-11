@@ -31,6 +31,7 @@ function service(...pages: object[]) {
       );
       expect(init).toMatchObject({
         method: "GET",
+        redirect: "error",
         headers: { authorization: "Bearer synthetic" },
       });
       return Response.json(replies[page++]);
@@ -62,15 +63,22 @@ test("collectTenzaiFindings keeps the requested selection while collecting", asy
   expect(await collect()).toEqual([]);
 });
 
-test("rejects a query before authenticating", async () => {
-  const environment = { TENZAI_API_URL: "https://example.test/?" };
-  await expect(
-    collectTenzaiFindings({ testId }, { environment }),
-  ).rejects.toThrow("HTTPS origin");
-});
+test.each(["/?", "/#", "/path"])(
+  "rejects API origin suffix %s before authenticating",
+  async (suffix) => {
+    const environment = { TENZAI_API_URL: "https://example.test" + suffix };
+    await expect(
+      collectTenzaiFindings({ testId }, { environment }),
+    ).rejects.toThrow("HTTPS origin");
+  },
+);
 
 test.each([
-  [{ items: [{ ...second, id: "different" }] }, second.id],
+  [{ items: [{ ...second, id: "different" }] }, "UUID"],
+  [
+    { items: [{ ...second, id: "cccccccc-cccc-4ccc-8ddd-eeeeeeeeeeee" }] },
+    second.id,
+  ],
   [{ items: [] }, "incomplete"],
   [{ items: [finding] }, "repeated"],
   [{ page: 3 }, "changed"],

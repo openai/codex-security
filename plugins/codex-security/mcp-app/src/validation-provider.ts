@@ -9,6 +9,7 @@ import {
   codexSecurityStateDirectory,
   validationProviderFromConfiguration,
   sameTenzaiDestination,
+  tenzaiDestination,
   assessPluginFindings,
   continuumAssessmentVersion,
   savedContinuumAssessments,
@@ -34,6 +35,15 @@ function sharingConflict(provider: string) {
   const name =
     provider.trim().toLowerCase() === "tenzai" ? "Tenzai" : "Continuum";
   return `Automatic ${name} validation is disabled for this scan because the project file selected on rejoin did not confirm the saved destination and permission to share finding details. Finish the local scan, then review the findings and use codex-security validate --scan with your chosen project file. Earlier submissions cannot be recalled.`;
+}
+
+const tenzaiHostConflict =
+  "Automatic Tenzai validation requires the original API origin and organization. Restore TENZAI_API_URL and TENZAI_ORG_ID or review the findings and use codex-security validate --scan.";
+
+function matchesTenzaiHost(configuration: ValidationProviderConfiguration) {
+  const saved = asRecord(configuration.tenzaiHost);
+  const { origin, orgId } = tenzaiDestination();
+  return saved?.origin === origin && saved.orgId === orgId;
 }
 
 function sharingBlocked(path: string) {
@@ -126,6 +136,21 @@ export async function bindValidationProviderConfiguration(
       await mkdir(dirname(path), { recursive: true, mode: 0o700 });
       await replaceArtifactText(path + ".blocked", conflict);
       return problem ? conflict + " " + String(problem) : conflict;
+    }
+  }
+  if (name === "tenzai") {
+    // Only the registering host can grant a paid submission to this API and organization.
+    try {
+      if (!created) {
+        if (!lstatSync(path, { throwIfNoEntry: false }))
+          return tenzaiHostConflict;
+        return matchesTenzaiHost(JSON.parse(await readFile(path, "utf8")))
+          ? undefined
+          : tenzaiHostConflict;
+      }
+      configuration = { ...configuration, tenzaiHost: tenzaiDestination() };
+    } catch (error) {
+      return tenzaiHostConflict + " " + String(error);
     }
   }
   // Registration may have committed before the original host wrote the binding.
@@ -300,6 +325,12 @@ async function completedScanValidation(
                 "Validation no longer matches the recorded scan.",
               );
           };
+          // Completion can be called directly, including after a host restart.
+          if (
+            configuration.provider.trim().toLowerCase() === "tenzai" &&
+            !matchesTenzaiHost(configuration)
+          )
+            throw new Error(tenzaiHostConflict);
           const {
             providerName,
             status,

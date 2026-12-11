@@ -36,6 +36,8 @@ function unavailable(): never {
   );
 }
 
+export const tenzaiDestination: () => { origin: string; orgId?: string } =
+  unavailable;
 export const sameTenzaiDestination: (
   left: Record<string, unknown>,
   right: Record<string, unknown>,

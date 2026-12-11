@@ -7374,7 +7374,7 @@ export async function main(
           .array()
           .optional()
           .describe(
-            "Finding text, a local file path or file URL. Use text:VALUE to pass path-shaped prose. With --scan, pass saved finding identifiers.",
+            "Finding text, a local file path or file URL. Use text:VALUE to pass path-shaped prose. With --scan, pass saved finding IDs. To replace a failed paid Tenzai test, pass OCCURRENCE_ID@TEST_ID.",
           ),
       }),
       options: z.object({
@@ -7429,8 +7429,25 @@ export async function main(
                 "Select a project file with scan.validation.provider using -c FILE.",
               );
             const provider = validationProviderFromConfiguration(configuration);
+            const restartFailedOccurrences = new Map<string, string>();
+            const ids = positionals.map((id) => {
+              if (provider.name !== "tenzai" || !id.includes("@")) return id;
+              const [occurrence, test, extra] = id.split("@");
+              if (
+                !occurrence?.startsWith("occ_") ||
+                !test ||
+                !z.regexes.guid.test(test) ||
+                extra !== undefined ||
+                restartFailedOccurrences.has(occurrence)
+              )
+                throw new CodexSecurityError(
+                  "Use OCCURRENCE_ID@TEST_ID once per failed Tenzai test.",
+                );
+              restartFailedOccurrences.set(occurrence, test.toLowerCase());
+              return occurrence;
+            });
             const selected = await selectSavedFindings(
-              positionals,
+              ids,
               options.scan,
               undefined,
               dependencies,
@@ -7439,7 +7456,7 @@ export async function main(
             const openIds = new Set(
               selected.findings.flatMap((f) => [f.occurrenceId, f.findingId]),
             );
-            if (positionals.some((id) => !openIds.has(id)))
+            if (ids.some((id) => !openIds.has(id)))
               throw new CodexSecurityError(
                 "Choose open findings for validation.",
               );
@@ -7447,7 +7464,7 @@ export async function main(
             const removeSignals = listenForAbort(dependencies, controller);
             try {
               const context = {
-                restartFailedOccurrences: new Set(positionals),
+                restartFailedOccurrences,
                 repositoryPath: selected.repository,
                 signal: controller.signal,
                 checkSubmissionTarget: (signal?: AbortSignal) =>
@@ -14666,12 +14683,18 @@ function showValidationRetry(
   if (!provider) return;
   const warning =
     provider === "tenzai"
-      ? "A retry after a terminal failure or a changed payload or destination can start another paid test."
+      ? "Review each failed test first. An ID with @ authorizes a paid replacement. Changing the payload or destination can start a new test."
       : "Changing the payload or destination can create a new finding.";
   const config =
     file && escapeTerminalText(file) === file ? quoteCliPath(file) : "FILE";
   const ids = pending
-    .map(({ itemId }) => quoteCliPath(diagnosticValue(itemId)))
+    .map(({ itemId, restartRequired, findingId }) =>
+      quoteCliPath(
+        diagnosticValue(
+          restartRequired && findingId ? `${itemId}@${findingId}` : itemId,
+        ),
+      ),
+    )
     .join(" ");
   stderr.write(
     `To retry pending findings, make sure the file sets scan.validation.provider to ${provider}. Keep the other settings and host state, then run${cliShellLabel(config)} codex-security validate --scan ${quoteCliPath(diagnosticValue(scanId))} -c ${config} ${ids}\n${warning}\n`,

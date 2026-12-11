@@ -1,9 +1,10 @@
-import { z } from "zod";
+import type { HostedScannerHttpOptions } from "./hosted-scanner-http.js";
 import {
-  hostedScannerHttp,
-  scannerEnvironmentValue,
-  type HostedScannerHttpOptions,
-} from "./hosted-scanner-http.js";
+  tenzaiConnection,
+  tenzaiId,
+  tenzaiTest,
+  tenzaiUUID,
+} from "./tenzai-api.js";
 import { CodexSecurityError } from "./errors.js";
 import type {
   ExternalFindings,
@@ -27,40 +28,11 @@ import {
 
 export const tenzaiReportFormat = "tenzai-test-findings/v1";
 
-const findingUuid = z.guid().toLowerCase();
-
 function findingId(finding: Record<string, unknown>) {
-  const result = findingUuid.safeParse(finding["id"]);
-  if (!result.success) throw new Error("Tenzai finding ID must be a UUID.");
-  return result.data;
-}
-
-export const tenzaiUUID =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
-const BASE62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-
-// Tenzai console links encode the API UUID as 22 base62 characters.
-export function tenzaiId(input: string, label = "Tenzai Test ID"): string {
-  const value = input.trim();
-  if (tenzaiUUID.test(value)) return value.toLowerCase();
-  if (/^[0-9A-Za-z]{22}$/u.test(value)) {
-    let number = 0n;
-    for (const character of value)
-      number = number * 62n + BigInt(BASE62.indexOf(character));
-    if (number >> 128n === 0n) {
-      const hex = number.toString(16).padStart(32, "0");
-      return [
-        hex.slice(0, 8),
-        hex.slice(8, 12),
-        hex.slice(12, 16),
-        hex.slice(16, 20),
-        hex.slice(20),
-      ].join("-");
-    }
-  }
-  throw new CodexSecurityError(
-    `${label} must be a UUID or the 22-character ID in the Tenzai console link.`,
-  );
+  const id = finding["id"];
+  if (typeof id !== "string" || !tenzaiUUID.test(id))
+    throw new CodexSecurityError("Tenzai finding ID must be a UUID.");
+  return id.toLowerCase();
 }
 
 export interface TenzaiCollectionOptions {
@@ -106,39 +78,23 @@ export async function collectTenzaiFindings(
   options: TenzaiCollectionOptions,
   dependencies: HostedScannerHttpOptions = {},
 ): Promise<Record<string, unknown>[]> {
-  const environment = dependencies.environment ?? process.env;
-  const origin = URL.parse(
-    scannerEnvironmentValue(environment, "TENZAI_API_URL") ??
-      "https://api.tenzai.io",
-  );
-  if (origin?.protocol !== "https:" || origin.href !== `${origin.origin}/`)
-    throw new CodexSecurityError("TENZAI_API_URL must be an HTTPS origin.");
-  const token = requiredText(
-    options.token ??
-      scannerEnvironmentValue(environment, "TENZAI_SERVICE_ACCOUNT_TOKEN"),
-    "TENZAI_SERVICE_ACCOUNT_TOKEN",
-  );
-  const org = scannerEnvironmentValue(environment, "TENZAI_ORG_ID");
-  const { signal, getJson } = hostedScannerHttp(
+  const { signal, call } = tenzaiConnection(
     dependencies,
+    options.token,
     options.signal,
-    JSON.parse,
   );
   const testId = tenzaiId(options.testId);
   const wanted = options.findingIds?.slice();
-  const get = async (path: string) => {
-    const url = new URL(`/v1/tests/${testId}${path}`, origin);
-    if (org) url.searchParams.set("org_id", org);
-    return record(await getJson(url, `Bearer ${token}`), "Tenzai response");
-  };
-  const test = await get("");
-  if (requiredText(test["id"], "Tenzai Test ID").toLowerCase() !== testId)
-    throw new CodexSecurityError("Tenzai returned a different Test.");
+  const path = `/v1/tests/${testId}`;
+  const test = tenzaiTest(await call(path), testId);
 
   const byId = new Map<string, Record<string, unknown>>();
   let first: Record<string, unknown> | undefined;
   for (let page = 1; ; page++) {
-    const response = await get(`/findings?page=${page}&size=100`);
+    const response = record(
+      await call(`${path}/findings?page=${page}&size=100`),
+      "Tenzai response",
+    );
     first ??= response;
     const { total, pages } = first;
     if (
@@ -154,7 +110,7 @@ export async function collectTenzaiFindings(
     const items = array(response["items"], "Tenzai findings");
     for (const value of items) {
       const row = record(value, "Tenzai finding");
-      const id = requiredText(row["id"], "Tenzai finding ID").toLowerCase();
+      const id = findingId(row);
       if (byId.has(id))
         throw new CodexSecurityError("Tenzai repeated a finding ID.");
       byId.set(id, row);
@@ -179,7 +135,7 @@ export async function collectTenzaiFindings(
   for (const id of wanted) {
     const matches = new Set(byDisplayId.get(id));
     const native = byId.get(id.toLowerCase());
-    if (native && sameTenzaiId(native["id"], id)) matches.add(native);
+    if (native) matches.add(native);
     const [match] = matches;
     if (!match || matches.size > 1)
       throw new CodexSecurityError(

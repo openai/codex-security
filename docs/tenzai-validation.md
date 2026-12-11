@@ -53,9 +53,10 @@ codex-security validate --scan SCAN_ID -c codex-security.yaml OCCURRENCE_ID --fo
 **Omitting IDs selects all open findings.** To validate automatically after
 sealing, run `codex-security scan . --validate -c codex-security.yaml`.
 Plugin scans with this project file also submit automatically. If you rejoin
-with a project file that no longer confirms this application and target,
-automatic validation is disabled for the scan. Earlier submissions cannot be
-recalled. Scan cost limits cannot be combined with `scan --validate`.
+with a different application or target, automatic validation is disabled
+for the scan. The plugin also requires the original API origin and organization.
+If the host has no saved destination, review the findings and use
+`validate --scan` explicitly. Earlier submissions cannot be recalled. Scan cost limits cannot be combined with `scan --validate`.
 
 ## Results and retries
 
@@ -72,13 +73,19 @@ Scan completion writes `validation.md` and `validation.json`.
 - A pending test can be polled with the same command. Preserve private host
   state, checkout path, occurrence, submitted details and destination across
   CI jobs. Losing state or changing those inputs can start a new paid test.
-- When `restartRequired` is true, inspect the test in Tenzai and resolve the
-  blocker. Automatic validation, plugin rejoins and commands without finding
-  IDs reuse the saved test. To authorize a **new paid test** for that finding,
-  include its occurrence ID in the `validate --scan` command above. Codex
-  checks the original test again before submitting its replacement. If the
-  current result is definitive, Codex reports it. If the result is unknown
-  or conflicting, Codex keeps the original receipt for another poll.
+- When `restartRequired` is true, inspect the failed test and resolve its
+  blocker. Plain occurrence IDs and automatic validation only poll the saved
+  test. To authorize a **new paid test**, use the pair printed by the CLI.
+  In JSON, the occurrence is `itemId` and the Tenzai test UUID is `findingId`.
+
+  ```sh
+  codex-security validate --scan SCAN_ID -c codex-security.yaml OCCURRENCE_ID@TEST_ID
+  ```
+
+  Codex rechecks that exact test before replacing it. If it has already been
+  replaced, the same command polls the successor. If the receipt is missing
+  or the organization changed, restore the original host state and settings.
+
 - If a submission loses its response, the service may still have accepted it.
   Codex blocks automatic resubmission. Check the application before removing
   the indicated pending receipt. Remove it only to authorize a new test.
