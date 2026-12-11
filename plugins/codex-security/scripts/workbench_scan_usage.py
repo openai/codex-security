@@ -1696,12 +1696,16 @@ def _read_rollout_usage(
                             # A leading snapshot can match the parent and the
                             # worker. Retain its explicit counts for open gaps.
                             report, missing = ambiguous
-                            for key in missing_since.keys() - missing:
-                                worker_adjustments[key] = (
-                                    report["totalTokens"],
-                                    report[key],
-                                    report[key] - period_receipts[key],
-                                )
+                            matched, _ = _with_receipt_details(
+                                report, missing, worker_counter(period_receipts)
+                            )
+                            if matched is not None:
+                                for key in missing_since.keys() - missing:
+                                    worker_adjustments[key] = (
+                                        matched["totalTokens"],
+                                        matched[key],
+                                        matched[key] - period_receipts[key],
+                                    )
                 if (
                     resume_owner
                     and receipt_turn_id == current_turn_id
@@ -1869,6 +1873,16 @@ def _read_rollout_usage(
                 continue
             if matches_receipts:
                 native_baseline = baseline.copy()
+                if (
+                    requires_reset
+                    and missing_since
+                    and _same_token_totals(period_receipts, baseline)
+                ):
+                    # A repeat may arrive after another receipt. Keep its
+                    # lookup subtotal in sync with the current worker count.
+                    confirm_worker_counts()
+                    pair = baseline["inputTokens"], baseline["outputTokens"]
+                    worker_totals[pair] = period_receipts.copy()
             if reset:
                 drop_inherited_prefix()
                 # A pre-resume receipt can match the reset by coincidence.
