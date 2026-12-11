@@ -974,6 +974,7 @@ def _read_rollout_usage(
     continued_baseline = None
     pending_conflicts: deque[tuple[dict[str, int], set[str]]] = deque()
     requires_reset = False
+    unmatched_snapshot = False
     last_thread_usage = None
     pre_scan_baseline = False
     has_inherited_prefix = False
@@ -1022,13 +1023,14 @@ def _read_rollout_usage(
     ) -> None:
         # Both totals have matched. Use the snapshot's explicit values as
         # the starting point for later receipts, even when a value is zero.
-        nonlocal previous, previous_missing, native_baseline, continued_baseline
+        nonlocal previous, previous_missing, native_baseline, continued_baseline, unmatched_snapshot
         matched, missing = _with_receipt_details(previous, previous_missing, receipts)
         if defer_conflict:
             if matched is None:
                 pending_conflicts.append((previous, previous_missing))
             if pending_conflicts or requires_reset:
                 return
+        unmatched_snapshot = False
         previous_missing = missing
         if matched is None:
             warnings.add("token_breakdown_unavailable")
@@ -1149,27 +1151,32 @@ def _read_rollout_usage(
                         warnings.add("token_breakdown_unavailable")
                 new_turn = payload.get("turn_id") != current_turn_id
                 finish_segment()
-                # If the reset snapshot never arrives, the thread total can
-                # confirm that the receipts exclude the pre-scan counters.
-                carry = None
-                if (
-                    new_turn
-                    and pre_scan_baseline
-                    and last_thread_usage is not None
+                thread_matches_period = (
+                    last_thread_usage is not None
                     and period_receipts["totalTokens"] > 0
-                    and all(
-                        last_thread_usage[key] == period_receipts[key]
-                        for key in ("inputTokens", "outputTokens")
-                    )
-                ):
+                    and _same_token_totals(last_thread_usage, period_receipts)
+                )
+                carry = None
+                if new_turn and pre_scan_baseline and thread_matches_period:
+                    # The thread excludes the pre-scan counters even without a reset snapshot.
                     prefix_unclassified = 0
                     carry = period_receipts
                 elif (
                     response_usage is not None
                     and native_baseline["totalTokens"] > previous["totalTokens"]
                 ):
-                    # Include receipts newer than the snapshot and any inherited worker prefix.
-                    carry = native_baseline
+                    if (
+                        unmatched_snapshot
+                        and thread_matches_period
+                        and _same_token_totals(previous, period_receipts)
+                    ):
+                        # An early snapshot may have matched the continuing counter
+                        # by coincidence. The final snapshot confirms the reset.
+                        reconcile_resumed_snapshot(period_receipts)
+                        has_inherited_prefix = False
+                    else:
+                        # Include newer receipts and any inherited worker prefix.
+                        carry = native_baseline
                 if carry is not None:
                     previous = carry
                     previous_missing = set()
@@ -1183,6 +1190,7 @@ def _read_rollout_usage(
                     # A different legacy turn can still refine the snapshot.
                     reconcile_resumed_snapshot(native_baseline)
                 native_baseline = previous.copy()
+                unmatched_snapshot = False
                 ambiguous_legacy_cache = False
                 legacy_usage = _empty_token_usage()
                 if new_turn:
@@ -1330,7 +1338,10 @@ def _read_rollout_usage(
                     if continued_baseline is not None and _same_token_totals(
                         previous, continued_baseline
                     ):
-                        reconcile_resumed_snapshot(continued_baseline)
+                        # A conflicting breakdown may fit the reset counter once
+                        # the next receipt arrives. Keep both until then.
+                        native_baseline = thread_usage.copy()
+                        reconcile_resumed_snapshot(continued_baseline, defer_conflict=True)
                     elif snapshot_ahead and _same_token_totals(previous, thread_usage):
                         has_inherited_prefix = False
                         continued_baseline = None
@@ -1544,6 +1555,7 @@ def _read_rollout_usage(
             ):
                 delta["cacheWriteInputTokensReported"] = False
             previous = baseline
+            unmatched_snapshot = not matches_receipts and not reset
             pre_scan_baseline = timestamp < started_at
             if isinstance(current_turn_id, str):
                 measured_turns.add(current_turn_id)

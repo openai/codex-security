@@ -1019,3 +1019,79 @@ def test_pending_snapshot_uses_writes_from_the_matching_thread_total(
     )
     assert usage.warnings == ({"token_breakdown_unavailable"} if reads == 48 else set())
     assert usage.tokens["totalTokens"] == 88
+
+
+@pytest.mark.parametrize("leading", [False, True])
+def test_later_snapshot_confirms_reset_after_a_continuation_match(measure, leading):
+    receipts = [
+        _response_event(
+            START,
+            "scan-parent",
+            f"b{index}",
+            amount,
+            amount // 10,
+            turn_id="second",
+            turn_usage=(total, total // 10),
+        )
+        for index, (amount, total) in enumerate([(30, 30), (20, 50), (60, 110), (10, 120)])
+    ]
+    confirmation = _token_event(START, 120, 12)
+    usage = measure(
+        _task(START, "task_started", "first"),
+        _response_event(START, "scan-parent", "a", 60, 6, turn_id="first"),
+        _token_event(START, 60, 6),
+        _task(START, "task_complete", "first"),
+        _task(START, "task_started", "second"),
+        _token_event(START, 110, 11),
+        *receipts[:3],
+        *([confirmation, receipts[3]] if leading else [receipts[3], confirmation]),
+        _task(START, "task_complete", "second"),
+        _task(START, "task_started", "legacy"),
+        _token_event(START, 130, 13),
+        _task(START, "task_complete", "legacy"),
+    )
+    assert usage.tokens == _counts(190, 0, 19)
+    assert not usage.warnings
+
+
+@pytest.mark.parametrize("snapshot_first", [False, True])
+def test_resumed_worker_can_confirm_cache_counts_with_the_following_receipt(
+    scan_usage, tmp_path, snapshot_first
+):
+    second = _response_event(START, "scan-worker", "r2", 30, 3, cached_input_tokens=25)
+    second["payload"]["turn_token_usage"] = _tokens(50, 5, cached_input_tokens=25)
+    third = _response_event(START, "scan-worker", "r3", 50, 5)
+    third["payload"].update(
+        usage=_tokens(50, 5, writes=40),
+        thread_token_usage=_tokens(50, 5, writes=40),
+        turn_token_usage=_tokens(100, 10, cached_input_tokens=25, writes=40),
+    )
+    fourth = _response_event(START, "scan-worker", "r4", 30, 3)
+    fourth["payload"].update(
+        usage=_tokens(30, 3, writes=20),
+        thread_token_usage=_tokens(80, 8, writes=60),
+        turn_token_usage=_tokens(130, 13, cached_input_tokens=25, writes=60),
+    )
+    # This can only cover r3 + r4. The reads from r2 and 60 writes cannot fit.
+    snapshot = _token_event(START, 80, 8, cached_input_tokens=None, writes=60)
+    worker = _rollout(
+        tmp_path,
+        "scan-worker",
+        [
+            _response_event(START, "scan-worker", "r1", 20, 2),
+            _token_event(START, 1020, 102),
+            _task(START, "task_started", "turn-scan-worker"),
+            second,
+            _task(START, "task_started", "turn-scan-worker"),
+            *([snapshot, third] if snapshot_first else [third, snapshot]),
+            fourth,
+            _task(START, "task_complete", "turn-scan-worker"),
+        ],
+        parent_thread_id="scan-parent",
+        copied_events=[_token_event(START, 1000, 100)],
+    )
+    usage = _measure_rollout(
+        scan_usage, worker, START, START, thread_id="scan-worker", parent_id="scan-parent"
+    )
+    assert usage.tokens == _counts(130, 25, 13, cache_write_input_tokens=60)
+    assert not usage.warnings
