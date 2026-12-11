@@ -36,7 +36,13 @@ export type SeverityCheckpoint =
       findingIds: string[];
       assessedAt: string;
       rubricSha256: string | null;
-      rubric?: { sha256: string | null; revision?: number; reviewId?: string };
+      reprocess?: boolean;
+      rubric?: {
+        sha256: string | null;
+        revision?: number;
+        reviewId?: string;
+        pending?: boolean;
+      };
       knowledgeBaseSha256: string | null;
       classificationRuns?: number;
     }
@@ -138,6 +144,16 @@ export function severityCheckpoint(
            ON CONFLICT(scan_id, finding_id) DO NOTHING`,
         )
         .run(payload.scanId, stringifyJson(payload.findingIds, 0));
+      if (payload.reprocess) {
+        // Keep a scan-local row so retries cannot re-seed a stale global vote.
+        // An unrecorded run count is never a cache hit on a new review.
+        database
+          .prepare(
+            `UPDATE scan_severity_assessments SET classification_runs = NULL
+             WHERE scan_id = ? AND finding_id IN (SELECT value FROM json_each(?))`,
+          )
+          .run(payload.scanId, stringifyJson(payload.findingIds, 0));
+      }
       return {
         assessments: assessments(database, payload.findingIds, payload.scanId),
       };
@@ -160,6 +176,13 @@ export function severityCheckpoint(
       // Hold the same write transaction as begin through the atomic replacement.
       // Even a cache-only review can be superseded before exporting its result.
       requireCurrentReview();
+      database
+        .prepare(
+          `UPDATE scan_severity_classifications
+           SET rubric_binding_json = json_remove(rubric_binding_json, '$.pending')
+           WHERE scan_id = ?`,
+        )
+        .run(payload.scanId);
       renameSync(
         payload.temporary,
         join(dirname(payload.temporary), "severity-classification.json"),

@@ -2569,7 +2569,9 @@ Use `--reprocess` to replace assessments, including when changing only model
 or effort. If classifications overlap for the same scan, the last one to begin
 checkpointing owns the selection. An earlier review cannot save further votes or
 replace the JSON export and returns an error if it tries. A successful run
-writes `severity-classification.json`. Publication reads the database.
+writes `severity-classification.json`. Publication reads completed reviews from
+the database. If a review is interrupted, repeat the same command without
+`--reprocess` to reuse the findings already assessed in that review.
 Original findings and sealed artifacts remain unchanged.
 
 Repeat `--finding-id ID` for a subset from the selected scan. Dedupe returns
