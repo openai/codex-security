@@ -557,3 +557,25 @@ describe("project configuration resolution", () => {
     },
   );
 });
+
+test("provider settings and their sources use the same precedence", () => {
+  const directory = process.cwd();
+  const defaults = { name: "Sample", request_max_retries: 3 };
+  const result = resolveScanSettings(
+    { directory, input: { codex: { "model_providers.sample": defaults } } },
+    {
+      codexOverrides: {
+        model_providers: { sample: { request_max_retries: 1 } },
+      },
+    },
+    directory,
+  );
+  expect(result.config.codexOverrides).toEqual({
+    model_providers: { sample: { name: "Sample", request_max_retries: 1 } },
+  });
+  expect(result.sources).toMatchObject({
+    "codex.model_providers.sample.name": "project",
+    "codex.model_providers.sample.request_max_retries": "cli",
+  });
+  expect(defaults.request_max_retries).toBe(3);
+});

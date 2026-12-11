@@ -255,6 +255,7 @@ import {
   isBedrockProvider,
   isExternalModelProvider,
   mergeCodexOverrides,
+  providerOverrideLayer,
   inlineToml,
   quoteTomlString,
   modelProviderConfigOverride,
@@ -14706,6 +14707,7 @@ async function parseScanCodexOverrides(
 ): Promise<JsonObject> {
   const { codex: values, model, effort, provider } = options;
   const profileHome = scanCodexHome(environment);
+  if (defaults) defaults = providerOverrideLayer(defaults);
   const explicit = parseCodexOverrideValues(values, model, effort);
   const overrides = defaults
     ? mergeCodexOverrides(defaults, explicit)

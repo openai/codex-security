@@ -423,6 +423,10 @@ function normalizeCyberSettings(layer: JsonObject): void {
     layer["features"] = features;
     delete layer[key];
   }
+  normalizeProviderTables(layer);
+}
+
+function normalizeProviderTables(layer: JsonObject): void {
   // Literal SDK overrides and nested provider tables must share the same
   // private profile. Merge provider tables last so they win over sibling fields.
   const providerFields: JsonObject = {};
@@ -822,6 +826,14 @@ function validateNativeMultiAgentV2Overrides(overrides: JsonObject): void {
           : "features.multi_agent_v2 must remain a table with enabled = true.";
     throw new ConfigurationError(required + message);
   }
+}
+
+// Resolve provider tables within one configuration source.
+export function providerOverrideLayer(source: JsonObject = {}): JsonObject {
+  validateOverrideKeys(source);
+  const layer = structuredClone(source);
+  for (const [table] of overrideTables(layer)) normalizeProviderTables(table);
+  return layer;
 }
 
 export function mergeCodexOverrides(

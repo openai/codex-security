@@ -14,7 +14,8 @@ import { pathToFileURL } from "node:url";
 import Ajv from "ajv";
 import {
   DEFAULT_CODEX_CONFIG,
-  mergeCodexOverrides,
+  deepMerge,
+  providerOverrideLayer,
   type JsonObject,
 } from "./config.js";
 import { ConfigurationError, errorMessage } from "./errors.js";
@@ -399,14 +400,10 @@ export function resolveScanSettings(
     }
   }
 
-  const codexOverrides = mergeCodexOverrides(
-    file?.codex ?? {},
-    overrides.codexOverrides ?? {},
-  );
-  Object.assign(
-    sources,
-    nativeConfigSources(file?.codex, overrides.codexOverrides),
-  );
+  const projectLayer = providerOverrideLayer(file?.codex);
+  const cliLayer = providerOverrideLayer(overrides.codexOverrides);
+  Object.assign(sources, nativeConfigSources(projectLayer, cliLayer));
+  const codexOverrides = deepMerge(projectLayer, cliLayer);
   const knowledgeBasePaths =
     pathSetting("knowledgeBasePaths", scan?.knowledge_base, (paths, base) =>
       paths.map((path) => resolveInputPath(path, base)),
