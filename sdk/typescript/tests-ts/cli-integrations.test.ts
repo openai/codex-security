@@ -442,6 +442,31 @@ command = "other"
     expect(await readFile(config, "utf8")).toBe(unchanged);
   });
 
+  test.each([
+    ["sample-server", 'command = "sample-server"\nenv = { MODE = "test" }'],
+    ["https://mcp.example.invalid", 'url = "https://mcp.example.invalid"'],
+  ])(
+    "Codex keeps the existing config for %s with implicit launcher defaults",
+    async (command, settings) => {
+      await using temp = await scopedTemporaryDirectory("mcp-defaults-");
+      const { env, run } = await isolatedCli(temp.path);
+      await mkdir(env.CODEX_HOME);
+      const path = join(env.CODEX_HOME, "config.toml");
+      const original = `# Server settings\n[mcp_servers.codex-security]\n${settings}\n`;
+      await writeFile(path, original);
+      const result = await run(
+        "mcp",
+        "add",
+        "--agent=codex",
+        "--command",
+        command,
+        "--json",
+      );
+      expect(result.status, result.stderr).toBe(0);
+      expect(await readFile(path, "utf8")).toBe(original);
+    },
+  );
+
   const grouping = "lists installed guidance at the selected grouping depth";
   test(grouping, async () => {
     await using temp = await scopedTemporaryDirectory("cli-skill-grouping-");

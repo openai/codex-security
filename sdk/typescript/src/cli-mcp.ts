@@ -16,6 +16,7 @@ import { dirname, join } from "node:path";
 import { splitCommand } from "./command-words.js";
 import { parseCodexSettings } from "./config.js";
 import { isRecord } from "./record.js";
+import { nullIfMissingFile } from "./targets.js";
 import { isWithin } from "./trusted-executable.js";
 
 // These CLI aliases are accepted by add-mcp in addition to its exported agent IDs.
@@ -131,24 +132,22 @@ async function refreshCodexServer(
   name: string,
   launcher: unknown,
 ) {
-  const text = await readFile(path, "utf8").catch(
-    (error: NodeJS.ErrnoException) => {
-      if (error.code !== "ENOENT") throw error;
-      return "";
-    },
-  );
+  const text = await readFile(path, "utf8").catch(nullIfMissingFile);
+  if (text === null) return false;
   const settings = parseCodexSettings(text);
   const servers = settings["mcp_servers"];
   if (!isRecord(servers) || !Object.hasOwn(servers, name)) return false;
   const previous = servers[name];
   if (!isRecord(previous) || !isRecord(launcher))
     throw new Error(`Invalid Codex MCP server in ${path}.`);
-  if (
-    ["url", "command", "args", "type"].every((key) =>
-      isDeepStrictEqual(previous[key], launcher[key]),
-    )
-  )
-    return true;
+  // Codex infers the transport and allows an empty argument list to be omitted.
+  const transport = (server: Record<string, unknown>) => ({
+    type: server["type"] ?? (server["url"] ? "http" : "stdio"),
+    url: server["url"],
+    command: server["command"],
+    args: server["args"] ?? [],
+  });
+  if (isDeepStrictEqual(transport(previous), transport(launcher))) return true;
   const retained = Object.fromEntries(
     [
       "enabled",
@@ -277,7 +276,7 @@ export async function registerMcp(
       if (!result.success)
         throw new Error(`${agent.displayName}: ${result.error}`);
     }
-    installed.push(agents[type].displayName);
+    installed.push(agent.displayName);
   }
   if (settings !== undefined) {
     await mkdir(ampDir, { recursive: true });
