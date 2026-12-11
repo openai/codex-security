@@ -7908,7 +7908,7 @@ export async function main(
             );
             const publication =
               options.createPr && selected.findings.length > 0
-                ? await preparePatchPublication(
+                ? await prepareSavedPatchPublication(
                     selected.repository,
                     dependencies,
                   )
@@ -8026,7 +8026,7 @@ export async function main(
               ? undefined
               : withoutLinearCredentials(dependencies.environment);
           const publication = options.createPr
-            ? await preparePatchPublication(repository, dependencies)
+            ? await prepareSavedPatchPublication(repository, dependencies)
             : undefined;
           if (publication && publication.worktree !== publication.tree)
             throw new CodexSecurityError(
@@ -10350,9 +10350,11 @@ function verifiedPatchFiles(
   });
 }
 
-type PatchPublication = Awaited<ReturnType<typeof preparePatchPublication>>;
+type PatchPublication = Awaited<
+  ReturnType<typeof prepareSavedPatchPublication>
+>;
 
-async function preparePatchPublication(
+async function prepareSavedPatchPublication(
   repository: string,
   dependencies: CliDependencies,
 ) {
@@ -10477,7 +10479,7 @@ async function preparePatchPublication(
       );
       if ([...verified.keys()].some((path) => later.has(path)))
         throw new CodexSecurityError(
-          "The working tree differs from the verified changes. Local edits were kept for review.",
+          `The working tree differs from the verified changes. Local edits were kept for review on branch ${branch}. No patch was committed or published.`,
         );
       await withPatchIndex(repository, dependencies, async (run) => {
         await run(["read-tree", tree]);
@@ -13853,7 +13855,10 @@ async function executeScan(
       const publication =
         (arguments_.createPr || patchSelection?.createPullRequest) &&
         selected.findings.length > 0
-          ? await preparePatchPublication(selected.repository, dependencies)
+          ? await prepareSavedPatchPublication(
+              selected.repository,
+              dependencies,
+            )
           : undefined;
       const cyberAccessProgram =
         arguments_.cyberAccessProgram ?? result.requestedCyberAccessProgram;

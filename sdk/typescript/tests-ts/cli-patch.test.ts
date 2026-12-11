@@ -2220,6 +2220,9 @@ describe("supplied patch integrity", () => {
     });
     expect(outcome.exitCode, outcome.stderr).toBe(2);
     expect(outcome.stderr).toContain("differs from the verified changes");
+    const branch = fixture.git("branch", "--show-current");
+    expect(branch).toStartWith("codex-security/patch-");
+    expect(outcome.stderr).toContain(branch);
     expect(fixture.git("rev-parse", "HEAD")).toBe(parent);
     expect(repositoryGit(fixture.remote)("for-each-ref")).toBe("");
     expect(
