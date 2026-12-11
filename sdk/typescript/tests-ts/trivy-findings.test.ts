@@ -20,6 +20,41 @@ function normalizeAtRoot(input: unknown) {
 const origin = trivyReport().Metadata.RepoURL;
 const schemeLess = origin.replace("https://", "");
 
+test.each(["local", "cloud"] as const)(
+  "Trivy validates primary links in %s imports",
+  (target) => {
+    const cases = [
+      ["https://example.invalid/advisories/CVE-2099-0001", true],
+      ["https://bad host/1", false],
+      ["https://host:bad/1", false],
+      ["https://[2001:db8::1]:8443/finding", true],
+      ["https://[fe80::1%25eth0]:8443/finding", true],
+      ["https://[vF.example]:service/finding", true],
+      ["https://[2001:db8::1]:bad/finding", false],
+      ["https://[2001:db8::1]:65536/finding", false],
+      ["https://[fe80::1%25eth0]:bad/finding", false],
+      ["https://[fe80::1%25eth0]:65536/finding", false],
+    ] as const;
+    for (const [url, valid] of cases) {
+      const report = trivyReport();
+      report.Results[0]!.Vulnerabilities[0]!.PrimaryURL = url;
+      const output = normalizeTrivyFindings(report, target, ".");
+      if (valid) {
+        expect(output.findings[0]!.evidence.url).toBe(url);
+        expect(output.excluded).toEqual([]);
+      } else {
+        expect(output.findings).toEqual([]);
+        expect(output.excluded).toMatchObject([
+          {
+            position: 1,
+            reason: "Invalid Trivy finding URL.",
+          },
+        ]);
+      }
+    }
+  },
+);
+
 test("filesystem labels and uncorroborated repository targets require a scan root", () => {
   for (const report of [
     trivyReport(),
