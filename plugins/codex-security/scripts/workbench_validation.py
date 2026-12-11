@@ -306,6 +306,19 @@ def encode_scan_cost(cost: Any, *, stored: bool = True) -> str:
                     and all(_valid_rollout_counts(row) for row in counts.values())
                 ):
                     allowed.add("rolloutCounts")
+                    write_times = cost.get("rolloutWriteTimes")
+                    if (
+                        isinstance(write_times, dict)
+                        and write_times
+                        and write_times.keys() <= times.keys()
+                        and all(
+                            usage_timestamp(at) is not None
+                            and usage_timestamp(at) < usage_timestamp(times[key])
+                            and counts[key].get("cacheWriteInputTokensReported") is not False
+                            for key, at in write_times.items()
+                        )
+                    ):
+                        allowed.add("rolloutWriteTimes")
                     confirmations = cost.get("sdkConfirmations")
                     if (
                         isinstance(confirmations, dict)

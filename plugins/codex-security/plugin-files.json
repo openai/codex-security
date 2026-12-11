@@ -85,6 +85,7 @@
     "scripts/workbench/saved_outputs.py",
     "scripts/workbench/saved_sources.py",
     "scripts/workbench/storage.py",
+    "scripts/workbench/usage_clocks.py",
     "scripts/workbench_cli.py",
     "scripts/workbench_constants.py",
     "scripts/workbench_coverage_receipts.py",
