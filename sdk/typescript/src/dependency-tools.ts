@@ -1,4 +1,4 @@
-import { mkdtemp, realpath, writeFile } from "node:fs/promises";
+import { mkdtemp, open, realpath } from "node:fs/promises";
 import { basename, join, relative, sep } from "node:path";
 import { z } from "zod";
 import { inlineToml } from "./config.js";
@@ -91,30 +91,32 @@ async function localSource(
 export async function resolveDependencies(options: DependencyResolution) {
   const { scanDir, signal, request, warn, run } = options;
   const directory = await mkdtemp(join(scanDir, "dependency-leads-"));
+  // The agent can rename its scratch directory during the OSV lookup.
+  // Open the destination before handing over the workspace.
+  const output = await open(join(directory, "matches.json"), "wx", 0o600);
   const read = async (file: string) =>
     JSON.parse(await readRegularInputFile(join(directory, file), scanDir));
   const stop = new AbortController();
   const inputSchema = z.toJSONSchema(z.strictObject({}));
+  let started = false;
   let matched: Matches | undefined;
   let sources: Map<PackagePin, string> | undefined;
 
   async function match() {
-    if (matched) throw new Error("Already matched. Use matches.json.");
     const pins = z.array(packagePin).parse(await read("packages.json"));
+    if (started) throw new Error("Already matching. Use matches.json.");
+    started = true;
     try {
-      matched = await matchDependencies(pins, signal, request);
+      const result = await matchDependencies(pins, signal, request);
+      const rows = result.matches.map((pin) => ({ ...pin, source: null }));
+      await output.writeFile(JSON.stringify(rows), { signal });
+      matched = result;
+      return { submitted: pins.length, matched: rows.length };
     } catch (error) {
       // A tool error by itself would let the agent continue after an OSV failure.
       stop.abort(error);
       throw error;
     }
-    const rows = matched.matches.map((pin) => ({ ...pin, source: null }));
-    await writeFile(join(directory, "matches.json"), JSON.stringify(rows), {
-      flag: "wx",
-      mode: 0o600,
-      signal,
-    });
-    return { submitted: pins.length, matched: rows.length };
   }
 
   async function check() {
@@ -220,6 +222,7 @@ export async function resolveDependencies(options: DependencyResolution) {
     }
     return matched.alerts(sources ?? new Map());
   } finally {
+    await output.close();
     await cleanupSdkDirectory(directory);
   }
 }

@@ -1,6 +1,11 @@
 import { expect, test } from "bun:test";
+import { mkdir, readdir, rename, symlink } from "node:fs/promises";
+import { join } from "node:path";
 import { matchDependencies, type PackagePin } from "../src/dependency-leads.js";
-import { osvArchive } from "./support/lead-tools.js";
+import { resolveDependencies } from "../src/dependency-tools.js";
+import { writeJson } from "./support/json.js";
+import { osvArchive, toolServer } from "./support/lead-tools.js";
+import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
 test("keeps eligible OSV ranges and symbols for the affected version only", async () => {
   const pin: PackagePin = {
@@ -96,4 +101,35 @@ test("deduplicates pins and groups aliases only for the same resolved versions",
   });
   sources.set(next, "vendor/v2/test_dep/main.py");
   expect(alerts(sources)).toHaveLength(3);
+});
+
+test("an inventory directory swap cannot redirect the OSV output", async () => {
+  await using tmp = await scopedTemporaryDirectory("codex-security-pins-");
+  const scanDir = join(tmp.path, "work");
+  const repository = join(tmp.path, "repo");
+  await mkdir(scanDir);
+  await mkdir(repository);
+
+  const inventory = async () => join(scanDir, (await readdir(scanDir))[0]!);
+  await resolveDependencies({
+    scanDir,
+    repository,
+    paths: [],
+    excludePaths: [],
+    signal: new AbortController().signal,
+    onSources() {},
+    async run(_, overrides) {
+      await writeJson(join(await inventory(), "packages.json"), [
+        { ecosystem: "npm", name: "example", version: "1.0.0" },
+      ]);
+      expect(await toolServer(overrides)!("match_dependencies")).toBe(true);
+    },
+    async request() {
+      const directory = await inventory();
+      await rename(directory, directory + "-original");
+      await symlink(repository, directory, "junction");
+      return osvArchive({ id: "TEST-1", affected: [] });
+    },
+  });
+  expect(await readdir(repository)).toEqual([]);
 });

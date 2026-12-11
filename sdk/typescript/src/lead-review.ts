@@ -87,8 +87,13 @@ function bindLead(
     ...alert,
     ...("sha256" in input && { sha256: input.sha256 }),
   };
-  const id = alert.ruleId ?? `${report} runs[${run}].results[${alert.result}]`;
-  const summary = requiredText(finding.summary, "Finding summary");
+  // Keep arbitrary SARIF IDs in provenance. Published summaries can render Markdown.
+  const id =
+    ruleId && /^[\w./-]+$/u.test(ruleId)
+      ? ruleId
+      : `${report} runs[${run}].results[${alert.result}]`;
+  let summary = requiredText(finding.summary, "Finding summary");
+  if (ruleId && ruleId !== id) summary = summary.replaceAll(ruleId, id);
   return {
     ...finding,
     identity: semanticIdentity.parse(finding.identity),

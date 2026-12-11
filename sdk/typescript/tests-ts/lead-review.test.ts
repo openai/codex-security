@@ -13,6 +13,7 @@ test("lead reviewer can correct invalid submissions and cite original filtered a
   await mkdir(repository);
   const file = join(tmp.path, "input.sarif");
   const ruleId = "CVE-2099-1234";
+  const markup = "![alert](https://example.invalid/image)";
   const tool = { driver: { name: "example", rules: [{ id: ruleId }] } };
   const message = { text: "Unsafe archive extraction" };
   await writeJson(file, {
@@ -21,7 +22,12 @@ test("lead reviewer can correct invalid submissions and cite original filtered a
       { tool },
       {
         tool,
-        results: [{ kind: "pass" }, { message, ruleIndex: 0 }, { message }],
+        results: [
+          { kind: "pass" },
+          { message, ruleIndex: 0 },
+          { message },
+          { message, ruleId: markup },
+        ],
       },
     ],
   });
@@ -70,9 +76,18 @@ test("lead reviewer can correct invalid submissions and cite original filtered a
         },
       ])
         expect(await submit(row)).toBe(false);
-      expect(await submit(first, { ...first, result: 1, ruleId: null })).toBe(
-        true,
-      );
+      expect(
+        await submit(
+          first,
+          { ...first, result: 1, ruleId: null },
+          {
+            ...first,
+            result: 2,
+            ruleId: markup,
+            finding: { ...finding, summary: `Unsafe extraction per ${markup}` },
+          },
+        ),
+      ).toBe(true);
     },
   });
   expect(rows[0]).toMatchObject({
@@ -86,5 +101,9 @@ test("lead reviewer can correct invalid submissions and cite original filtered a
   expect(rows[1]).toMatchObject({
     summary: expect.stringContaining("runs[1].results[2]"),
     provenance: { lead: { run: 1, result: 2, ruleId: null } },
+  });
+  expect(rows[2]).toMatchObject({
+    summary: "Unsafe extraction per report.sarif runs[1].results[3]",
+    provenance: { lead: { run: 1, result: 3, ruleId: markup } },
   });
 });
