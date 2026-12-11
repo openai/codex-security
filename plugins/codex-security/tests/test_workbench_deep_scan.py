@@ -921,19 +921,60 @@ def test_default_deep_config_with_limited_parallelism(tmp_path):
     }
 
 
+@pytest.mark.cross_platform
+@pytest.mark.parametrize("delivered", [False, True])
+def test_unsafe_saved_count_fails_before_registration(tmp_path: Path, delivered: bool) -> None:
+    state, target = empty_target_paths(tmp_path)
+    workspace = save_app_workspace(state, target, "owner")
+    args = (state, workspace, "--scan-root", str(tmp_path / "scans"))
+    if delivered:
+        scan = start_delivered_scan(*args)
+        start = partial(resume_deep_scan, state, scan["scanId"], "owner")
+    else:
+        start = partial(start_scan_command, *args)
+    with workbench_transaction(state) as db:
+        db.execute(
+            "UPDATE workspaces SET deep_scan_config_json = "
+            "json_set(deep_scan_config_json, '$.settings.maxDiscoveryRuns', ?)",
+            (2**53,),
+        )
+    reject(f"deep_scan.max_discovery_runs must be no greater than {2**53 - 1}", start)
+    with workbench_transaction(state) as db:
+        assert db.execute("SELECT count(*) FROM scans").fetchone()[0] == int(delivered)
+        assert not db.execute("SELECT 1 FROM deep_scan_runs").fetchone()
+
+
+@pytest.mark.cross_platform
+def test_v53_workspace_remains_editable_after_unsafe_count(tmp_path: Path) -> None:
+    state, target = empty_target_paths(tmp_path)
+    workspace = save_app_workspace(state, target, "owner")
+    restore_v53_schema(state)
+    conf = write_deep_config(tmp_path, f"[deep_scan]\nmax_discovery_runs = {2**53}\n")
+    env = deep_environment(tmp_path)
+    reject("deep_scan.max_discovery_runs", start_scan_command, state, workspace, environment=env)
+    conf.unlink()
+    save_workspace(state, workspace, str(target), ".", "deep", environment=env)
+
+
+@pytest.mark.cross_platform
 def test_explicit_config_allows_retry_after_invalid_home_config(tmp_path, monkeypatch):
     begin = target_request(tmp_path)
-    write_deep_config(tmp_path / "codex-home", "[deep_scan]\nsubagents = -1\n")
+    home = write_deep_config(tmp_path / "codex-home", "[deep_scan]\nsubagents = -1\n")
     reject("deep_scan.subagents must be a non-negative integer", begin)
+    home.write_text("[deep_scan]\nmax_discovery_runs = 1e30\n")
+    reject(f"deep_scan.max_discovery_runs must be no greater than {2**53 - 1}", begin)
     with workbench_transaction(tmp_path / "state") as db:
         assert not db.execute("SELECT 1 FROM scans").fetchone()
 
     config = tmp_path / "explicit.toml"
-    config.write_text("[deep_scan]\nworkers = 7\nstop_after_consecutive_errors = 2\n")
+    config.write_text(
+        f"[deep_scan]\nworkers = 7\nstop_after_consecutive_errors = 2\nmax_discovery_runs = {2**53 - 1}.0\n"
+    )
     monkeypatch.setenv("CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH", str(config))
     retry = begin("--available-parallelism", "1")
     assert retry["startDisposition"] == "created"
     assert retry["deepScan"]["config"]["workers"] == 7
+    assert retry["deepScan"]["config"]["maxDiscoveryRuns"] == 2**53 - 1
     assert retry["deepScan"]["config"]["stopAfterConsecutiveErrors"] == 2
     assert retry["deepScan"]["consecutiveErrors"] == 0
 

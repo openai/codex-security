@@ -546,15 +546,6 @@ def deep_scan_result(
     return result
 
 
-def effective_deep_scan_config(
-    args: argparse.Namespace, workspace: sqlite3.Row | None = None
-) -> dict[str, Any]:
-    """Use persisted workspace settings when available, otherwise resolve the current launch configuration."""
-    if workspace is not None and workspace["deep_scan_config_json"] is not None:
-        return json.loads(workspace["deep_scan_config_json"])
-    return resolve_deep_scan_setup(project_json=args.deep_scan_project_json)
-
-
 def ensure_deep_scan_run(
     connection: sqlite3.Connection,
     scan: sqlite3.Row,
@@ -775,7 +766,9 @@ def begin_deep_scan_for_scan(
     if existing is not None:
         return deep_scan_result(connection, scan_id, start_disposition="joined")
     workspace = dependencies().require_workspace(connection, scan["workspace_id"])
-    configuration = effective_deep_scan_config(args, workspace)
+    configuration = resolve_deep_scan_setup(
+        project_json=args.deep_scan_project_json, snapshot=workspace["deep_scan_config_json"]
+    )
     config = configuration["settings"]
     workflow_version = optional_text(args.workflow_version, maximum=256)
     if workflow_version is None:
@@ -894,7 +887,7 @@ def begin_deep_scan_for_target(
             (revision, target_snapshot_digest, target_device, target_inode),
             [scope],
         )
-        configuration = effective_deep_scan_config(args)
+        configuration = resolve_deep_scan_setup(project_json=args.deep_scan_project_json)
         config = configuration["settings"]
         workflow_version = optional_text(args.workflow_version, maximum=256)
         if workflow_version is None:
