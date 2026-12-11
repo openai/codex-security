@@ -1155,7 +1155,72 @@ def test_untimed_write_cannot_date_another_workers_older_receipt(deep):
     assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 17
 
 
-@pytest.mark.parametrize("confirmation", [None, 4, 5, 9])
+@pytest.mark.parametrize("save_complete", [False, True])
+@pytest.mark.parametrize("correction", [5, 6, 8])
+@pytest.mark.parametrize("parent_writes", [None, 0])
+def test_older_complete_report_cannot_backdate_known_writes(
+    deep, save_complete, correction, parent_writes
+):
+    deep.write_parent_rollout([_token_event(deep.at(2), 100, writes=parent_writes)])
+    deep.write_rollout(
+        "worker",
+        [_token_event(deep.at(6), 100, writes=12), _token_event(deep.at(7), 150, writes=None)],
+        parent="scan-parent",
+    )
+    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 12
+    if save_complete:
+        _rollout(
+            deep.target.parent,
+            "worker",
+            [_token_event(deep.at(4), 150, writes=12)],
+            parent_thread_id="scan-parent",
+        )
+        assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 12
+
+    _rollout(
+        deep.target.parent,
+        "worker",
+        [_token_event(deep.at(correction), 150, writes=0)],
+        parent_thread_id="scan-parent",
+    )
+    for _ in range(2):
+        assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == (
+            12 if correction <= 6 else 0
+        )
+
+
+@pytest.mark.parametrize("save_first", [False, True])
+@pytest.mark.parametrize("parent_writes", [None, 0])
+def test_missing_sibling_flag_does_not_block_a_write_correction(deep, save_first, parent_writes):
+    deep.write_parent_rollout([_token_event(deep.at(2), 100, writes=parent_writes)])
+    deep.write_rollout(
+        "sibling", [_token_event(deep.at(3), 150, cached_input_tokens=140)], parent="scan-parent"
+    )
+    deep.write_rollout("worker", [_token_event(deep.at(7), 150, writes=None)], parent="scan-parent")
+    assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 140
+    _rollout(
+        deep.target.parent,
+        "worker",
+        [_token_event(deep.at(6), 150, writes=12)],
+        parent_thread_id="scan-parent",
+    )
+    if save_first:
+        assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 12
+    _rollout(
+        deep.target.parent,
+        "sibling",
+        [_token_event(deep.at(8), 150, cached_input_tokens=140, writes=None)],
+        parent_thread_id="scan-parent",
+    )
+    for _ in range(2):
+        saved = deep.fail()["scan"]["usage"]
+        assert saved["cacheWriteInputTokens"] == 12
+        assert saved["cachedInputTokens"] == 140
+        assert saved["byRole"]["workers"].get("cacheWriteInputTokensReported", True)
+        assert saved.get("cacheWriteInputTokensReported", True) is (parent_writes is not None)
+
+
+@pytest.mark.parametrize("confirmation", [None, 4, 6, 9])
 def test_write_correction_uses_the_time_of_the_write_report(deep, confirmation):
     deep.write_parent_rollout([_token_event(deep.at(2), 100)])
     deep.write_rollout(
@@ -1175,7 +1240,7 @@ def test_write_correction_uses_the_time_of_the_write_report(deep, confirmation):
     if confirmation is not None:
         update("worker", 4, writes=0)
         assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 0
-    if confirmation in (5, 9):
+    if confirmation in (6, 9):
         # The sibling's older event blocks the retry, but the worker
         # has still confirmed its zero writes.
         update("sibling", 1)
@@ -1183,7 +1248,7 @@ def test_write_correction_uses_the_time_of_the_write_report(deep, confirmation):
         assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 140
     update("worker", 6, writes=12)
     update("sibling", 8)
-    if confirmation == 9:
+    if confirmation in (6, 9):
         assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 0
         return
     for _ in range(2):

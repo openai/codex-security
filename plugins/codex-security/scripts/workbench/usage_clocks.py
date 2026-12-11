@@ -16,6 +16,20 @@ class RolloutEvent:
     counts: dict[str, int]
     writes_at: str | None = None
 
+    def supplies_writes(self, saved: Mapping[str, int], writes_at: str | None) -> bool:
+        """A replay can fill missing writes or correct an earlier write report."""
+        if self.at is None or self.counts.get("cacheWriteInputTokensReported") is False:
+            return False
+        if _breakdown(self.counts) != _breakdown(saved):
+            return False
+        if writes_at is not None:
+            return _timestamp_ns(self.at) > _timestamp_ns(writes_at)
+        # An older saved count may have known writes without a separate timestamp.
+        return (
+            saved.get("cacheWriteInputTokensReported") is False
+            and not saved["cacheWriteInputTokens"]
+        )
+
 
 RolloutEvents = dict[str, RolloutEvent]
 
@@ -97,3 +111,37 @@ def _sdk_cutoffs(
         key: default if clocks is times else _sdk_cutoff(clocks, surviving)
         for key, clocks in originals.items()
     }
+
+
+def _retain_reported_writes(
+    usage: dict[str, Any],
+    events: RolloutEvents,
+    saved: Mapping[str, dict[str, int]],
+    times: Mapping[str, str],
+    write_times: Mapping[str, str],
+    parents: set[str],
+) -> None:
+    """Keep a worker's complete count when only its reporting flag disappears."""
+    restored = False
+    for key, event in events.items():
+        if key in parents or event.counts.get("cacheWriteInputTokensReported") is not False:
+            continue
+        previous = saved.get(key)
+        if previous is None or previous.get("cacheWriteInputTokensReported") is False:
+            continue
+        if event.counts != {**previous, "cacheWriteInputTokensReported": False}:
+            continue
+        # The repeated count confirms reads, not when the writes were reported.
+        at = write_times.get(key, times.get(key))
+        if event.at is None or at is None or _timestamp_ns(at) >= _timestamp_ns(event.at):
+            at = None
+        events[key] = RolloutEvent(event.at, previous, at)
+        restored = True
+    if restored and all(
+        event.counts.get("cacheWriteInputTokensReported") is not False
+        for key, event in events.items()
+        if key not in parents
+    ):
+        usage["byRole"]["workers"].pop("cacheWriteInputTokensReported", None)
+        if usage["byRole"]["parent"].get("cacheWriteInputTokensReported") is not False:
+            usage.pop("cacheWriteInputTokensReported", None)

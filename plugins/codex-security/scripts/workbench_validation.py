@@ -314,7 +314,10 @@ def encode_scan_cost(cost: Any, *, stored: bool = True) -> str:
                         and all(
                             usage_timestamp(at) is not None
                             and usage_timestamp(at) < usage_timestamp(times[key])
-                            and counts[key].get("cacheWriteInputTokensReported") is not False
+                            and (
+                                counts[key].get("cacheWriteInputTokensReported") is not False
+                                or counts[key]["cacheWriteInputTokens"] > 0
+                            )
                             for key, at in write_times.items()
                         )
                     ):

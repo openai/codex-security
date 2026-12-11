@@ -26,6 +26,7 @@ from workbench.usage_clocks import (
     RolloutEvents,
     _breakdown,
     _preserves_sdk_count,
+    _retain_reported_writes,
     _same_sdk_count,
     _sdk_clocks,
     _sdk_confirmations,
@@ -62,6 +63,12 @@ class RolloutUsage:
     warnings: set[str]
     tokens_updated_at: datetime | None
     rate_limits: dict[str, dict[str, Any]]
+    writes_updated_at: datetime | None = None
+
+    def record_time(self, timestamp: datetime, tokens: Mapping[str, int]) -> None:
+        self.tokens_updated_at = max(self.tokens_updated_at or timestamp, timestamp)
+        if tokens["cacheWriteInputTokens"]:
+            self.writes_updated_at = max(self.writes_updated_at or timestamp, timestamp)
 
 
 def stored_scan_cost_fields(value: str | None, *, for_merge: bool = False) -> dict[str, Any]:
@@ -747,11 +754,7 @@ def collect_retry_usage(
     same_parent = roles["parent"] == parent or (
         parent is not None and roles["parent"]["totalTokens"] == parent["totalTokens"] == 0
     )
-    if (
-        not scope.issubset(current.get("coverageScope", []))
-        or not same_parent
-        or _token_quality(current) < _token_quality(previous)
-    ):
+    if not scope.issubset(current.get("coverageScope", [])) or not same_parent:
         return stored, current, False
 
     # A different worker can report the same time. Remove only the
@@ -765,6 +768,10 @@ def collect_retry_usage(
         if key not in replaced or _timestamp_ns(replaced[key]) < _timestamp_ns(at)
     }
     counts = _saved_rollout_counts(stored, scope, roles["workers"], parents)
+    write_times = stored.get("rolloutWriteTimes", {})
+    _retain_reported_writes(current, events, counts, times, write_times, parents)
+    if _token_quality(current) < _token_quality(previous):
+        return stored, current, False
     originals = _sdk_clocks(stored, counts, times)
     cutoffs = _sdk_cutoffs(originals, times, surviving)
     # A worker can confirm a count before a different worker's cutoff.
@@ -841,7 +848,7 @@ def collect_retry_usage(
     # Check every worker even when another one is stale. A more complete
     # reading can still win on quality and needs the verified clocks.
     stale = False
-    write_times = stored.get("rolloutWriteTimes", {})
+    lost_writes = False
     corrected_writes = set()
     for key, at in surviving.items():
         if key not in events:
@@ -856,17 +863,14 @@ def collect_retry_usage(
                 continue
             saved = counts[key]
             writes_at = write_times.get(key)
-            if (
-                observed is not None
-                and (writes_at is not None or saved.get("cacheWriteInputTokensReported") is False)
-                and reading.get("cacheWriteInputTokensReported") is not False
-                and _breakdown(reading) == _breakdown(saved)
-                and (writes_at is None or _timestamp_ns(observed) > _timestamp_ns(writes_at))
-            ):
+            if events[key].supplies_writes(saved, writes_at):
                 if writes_at is not None:
                     corrected_writes.add(key)
                 writes_at = observed
             if key not in corrected_writes and not _preserves_sdk_count(reading, saved):
+                # A complete report cannot overrule a newer lower bound.
+                if writes_at and reading["cacheWriteInputTokens"] < saved["cacheWriteInputTokens"]:
+                    lost_writes = True
                 stale = True
                 continue
             events[key] = RolloutEvent(at, reading, writes_at)
@@ -895,7 +899,7 @@ def collect_retry_usage(
             if key not in corrected_writes
         ):
             stale = True
-    if stale and _token_quality(current) == _token_quality(previous):
+    if stale and (lost_writes or _token_quality(current) == _token_quality(previous)):
         # Rejecting a replacement also restores the clock it would retire.
         if len(surviving) != len(times):
             cutoffs = _sdk_cutoffs(originals, times, times)
@@ -1057,6 +1061,7 @@ def collect_scan_usage(
 
     rate_limits: dict[str, dict[str, Any]] = {}
     rollout_times: dict[str, datetime] = {}
+    write_times: dict[str, str] = {}
     accepted_thread_ids: set[str] = set()
     measured_threads: dict[str, dict[str, int]] = {}
     complete_native_thread_ids: set[str] = set()
@@ -1114,6 +1119,13 @@ def collect_scan_usage(
             complete_native_thread_ids.add(session.thread_id)
         if usage.tokens_updated_at is not None:
             rollout_times[session.thread_id] = usage.tokens_updated_at
+            if (
+                usage.tokens["cacheWriteInputTokens"]
+                and usage.tokens.get("cacheWriteInputTokensReported") is False
+                and usage.writes_updated_at is not None
+                and usage.writes_updated_at < usage.tokens_updated_at
+            ):
+                write_times[session.thread_id] = usage.writes_updated_at.isoformat()
 
     runtime_receipts_used = False
     for receipt_thread_id, candidates in receipts.items():
@@ -1134,6 +1146,7 @@ def collect_scan_usage(
         extends_native = native is None or best["totalTokens"] > native["totalTokens"]
         if native is None or _prefer_usage(best, native):
             measured_threads[receipt_thread_id] = best
+            write_times.pop(receipt_thread_id, None)
             accepted_thread_ids.add(receipt_thread_id)
             runtime_receipts_used = True
             if native is not None and _token_quality(best) > _token_quality(native):
@@ -1190,7 +1203,7 @@ def collect_scan_usage(
             if reading.get("cacheWriteInputTokensReported") is False:
                 counts["cacheWriteInputTokensReported"] = False
             rollout_events[f"thread:{identity}"] = RolloutEvent(
-                at.isoformat() if at else None, counts
+                at.isoformat() if at else None, counts, write_times.get(identity)
             )
     tokens_updated_at = max(rollout_times.values(), default=None)
     if (completed_turn_id is not None or runtime_receipts_used) and tokens_updated_at is not None:
@@ -1916,7 +1929,7 @@ def _read_rollout_usage(
                     turn_usage[key] > observed_response_usage[key] for key in TOKEN_FIELDS.values()
                 ):
                     warnings.add("token_record_incomplete")
-                result.tokens_updated_at = max(result.tokens_updated_at or timestamp, timestamp)
+                result.record_time(timestamp, usage)
                 _add_token_usage(response_usage, usage)
                 if (
                     resume_owner
@@ -1996,7 +2009,7 @@ def _read_rollout_usage(
                 continue
             if completed_turn_id is not None and current_turn_id == completed_turn_id:
                 completed_turn_measured = True
-            result.tokens_updated_at = max(result.tokens_updated_at or timestamp, timestamp)
+            result.record_time(timestamp, delta)
             delta["totalTokens"] = delta["inputTokens"] + delta["outputTokens"]
             if delta["totalTokens"] <= 0 and not refines_classification:
                 continue
