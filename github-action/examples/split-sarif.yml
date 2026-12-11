@@ -1,0 +1,104 @@
+name: Codex Security split SARIF publishing
+on:
+  push:
+
+# The two jobs grant their own permissions; neither inherits write access.
+permissions: {}
+
+jobs:
+  scan:
+    if: >-
+      github.event.deleted == false &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    env:
+      SARIF_NAME: &sarif-name codex-security-sarif-${{ github.run_id }}-${{ github.run_attempt }}.sarif
+    outputs:
+      artifact-id: ${{ steps.sarif.outputs.artifact-id }}
+      sarif-name: *sarif-name
+      transfer-outcome: ${{ steps.sarif.outcome }}
+      scanned-sha: ${{ steps.security.outputs.scanned-sha }}
+      analysis-ref: ${{ steps.security.outputs.analysis-ref }}
+    steps:
+      # GitHub expression comparisons ignore case, but Git branch names are case-sensitive.
+      - name: Verify the exact default branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: test "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Scan the default branch
+        id: security
+        # Replace with a reviewed Action distribution commit from its release notes.
+        uses: openai/codex-security@REPLACE_WITH_REVIEWED_COMMIT
+        with:
+          scope: repository
+          max-cost: "5"
+          fail-on-severity: none
+        env:
+          OPENAI_API_KEY: ${{ secrets.CODEX_SECURITY_API_KEY }}
+      - name: Stage publishable SARIF
+        id: stage
+        if: ${{ !cancelled() && steps.security.outputs.sarif-upload-ready == 'true' }}
+        env:
+          SARIF_PATH: ${{ steps.security.outputs.sarif-path }}
+        run: cp -- "$SARIF_PATH" "$RUNNER_TEMP/$SARIF_NAME"
+      - name: Transfer only validated SARIF
+        id: sarif
+        if: ${{ !cancelled() && steps.stage.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ runner.temp }}/${{ env.SARIF_NAME }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: scan
+    if: ${{ !cancelled() && needs.scan.outputs.transfer-outcome == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    steps:
+      - name: Verify the scan revision and artifact selection
+        env:
+          SCANNED_SHA: ${{ needs.scan.outputs.scanned-sha }}
+          ANALYSIS_REF: ${{ needs.scan.outputs.analysis-ref }}
+          ARTIFACT_ID: ${{ needs.scan.outputs.artifact-id }}
+        run: |
+          test "$SCANNED_SHA" = "$GITHUB_SHA"
+          test "$ANALYSIS_REF" = "$GITHUB_REF"
+          case "$ARTIFACT_ID" in ''|*[!0-9]*) exit 1 ;; esac
+      - name: Download this run's immutable SARIF artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.scan.outputs.artifact-id }}
+          path: &sarif-directory ${{ runner.temp }}/codex-security-sarif
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Require exactly one regular SARIF file
+        working-directory: *sarif-directory
+        env:
+          SARIF_NAME: ${{ needs.scan.outputs.sarif-name }}
+        run: |
+          [[ "$SARIF_NAME" =~ ^codex-security-sarif-$GITHUB_RUN_ID-[0-9]+\.sarif$ ]]
+          shopt -s nullglob dotglob
+          files=(*)
+          test "${#files[@]}" -eq 1
+          test -f "$SARIF_NAME"
+          test ! -L "$SARIF_NAME"
+      - name: Publish SARIF for the triggering revision
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: *sarif-directory
+          sha: ${{ github.sha }}
+          ref: ${{ github.ref }}
+          category: codex-security-repository

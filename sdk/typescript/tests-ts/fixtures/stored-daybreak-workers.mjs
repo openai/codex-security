@@ -1,5 +1,7 @@
 import childProcess from "node:child_process";
 import { once } from "node:events";
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { mock } from "bun:test";
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
@@ -28,10 +30,11 @@ const server = Bun.serve({
   hostname: "127.0.0.1",
   port: 0,
   async fetch(request) {
-    if (new URL(request.url).pathname !== "/v1/responses")
+    const path = new URL(request.url).pathname;
+    if (path !== "/v1/responses" && path !== "/worker/v1/responses")
       return Response.json({});
     if (request.method !== "POST") return new Response(null, { status: 426 });
-    requests.push(await request.json());
+    requests.push({ path, body: await request.json() });
     return new Response(
       'event: response.completed\ndata: {"type":"response.completed","response":{"id":"synthetic-response","output":[],"usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}}\n\n',
       { headers: { "content-type": "text/event-stream" } },
@@ -39,6 +42,12 @@ const server = Bun.serve({
   },
 });
 process.env.OPENAI_BASE_URL = `${server.url}v1`;
+if (process.argv[4] === "--local-provider") {
+  await writeFile(
+    join(process.env.CODEX_HOME, "config.toml"),
+    `openai_base_url = "${server.url}v1"\nchatgpt_base_url = "${server.url}"\n`,
+  );
+}
 const executor = new CodexSdkWorkerExecutor({
   model: "gpt-test",
   parentSandbox: { filesystemDenies: [] },
@@ -46,19 +55,39 @@ const executor = new CodexSdkWorkerExecutor({
 process.stdout.write(
   JSON.stringify({ baseUrl: process.env.OPENAI_BASE_URL }) + "\n",
 );
+let previousThreadId;
 try {
   for await (const line of createInterface({ input: process.stdin })) {
     const request = JSON.parse(line);
+    if (request.resumePrevious) request.resumeThreadId = previousThreadId;
     const requestCount = requests.length;
     workerArgs = undefined;
     workerProcess = undefined;
-    const result = await executor.run({
-      ...request,
-      promptPath: process.argv[3],
-      workingDirectory: process.cwd(),
-      subagents: 0,
-      signal: new AbortController().signal,
-    });
+    const signal = new AbortController().signal;
+    let threadId;
+    if (request.kind === "compare") {
+      await executor.compareFindings(
+        "Compare the reports.",
+        process.cwd(),
+        signal,
+        {
+          type: "object",
+          properties: {},
+          required: [],
+          additionalProperties: false,
+        },
+      );
+    } else {
+      const result = await executor.run({
+        ...request,
+        promptPath: process.argv[3],
+        workingDirectory: process.cwd(),
+        subagents: 0,
+        signal,
+      });
+      threadId = result.threadId;
+      previousThreadId = threadId;
+    }
     if (!workerArgs)
       throw new Error("Native worker arguments were not captured");
     if (requests.length === requestCount)
@@ -78,15 +107,24 @@ try {
     });
     process.stdout.write(
       JSON.stringify({
-        threadId: result.threadId,
+        threadId,
+        requestPath: requests.at(-1).path,
         resumed: workerArgs.includes("resume"),
-        program: requests.at(-1)?.access_programs?.cyber,
+        tools: (requests.at(-1).body.tools ?? []).map((tool) => tool.name),
+        program: requests.at(-1).body.access_programs?.cyber,
+        workspaceUrl: config.chatgpt_base_url,
         daybreak: config.daybreak ?? null,
+        telemetry: {
+          analyticsEnabled: config.analytics?.enabled ?? null,
+          environment: config.otel?.environment ?? null,
+          metadataTag: config.responses_api_metadata?.["synthetic.tag"] ?? null,
+        },
         daybreakFeatures: Object.fromEntries(
           [
             "cli_daybreak",
             "api_key_cyber_access_programs",
             "api_key_model_discovery",
+            "respect_system_proxy",
           ].map((key) => [key, config.features?.[key] ?? null]),
         ),
       }) + "\n",

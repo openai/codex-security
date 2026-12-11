@@ -1,4 +1,25 @@
+import { Octokit } from "@octokit/core";
 import type { ImportedGitHubCodeScanningAlert } from "../../src/github.js";
+
+export function githubClient(respond: (url: URL) => Response) {
+  return new Octokit({
+    auth: "SYNTHETIC_GITHUB_TOKEN",
+    request: {
+      fetch: async (
+        resource: Parameters<typeof fetch>[0],
+        init?: Parameters<typeof fetch>[1],
+      ) => {
+        if (init?.method !== "GET" || init?.redirect !== "error")
+          throw new Error(
+            "Collector must only issue GET requests with redirects disabled.",
+          );
+        return respond(
+          new URL(resource instanceof Request ? resource.url : resource),
+        );
+      },
+    },
+  });
+}
 
 export function importedAlert(
   ref = "refs/heads/main",

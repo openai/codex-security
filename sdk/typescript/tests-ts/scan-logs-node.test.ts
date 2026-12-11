@@ -15,17 +15,13 @@ afterEach(cleanup);
 
 let moduleSource: string;
 beforeAll(async () => {
-  const { stdout } = await promisify(execFile)(
-    process.execPath,
-    [
-      "build",
-      fileURLToPath(new URL("../src/scan-logs.ts", import.meta.url)),
-      "--target=node",
-      "--format=esm",
-    ],
-    { encoding: "utf8" },
-  );
-  moduleSource = stdout;
+  const source = new URL("../src/scan-logs.ts", import.meta.url);
+  const built = await Bun.build({
+    entrypoints: [fileURLToPath(source)],
+    target: "node",
+    define: { "import.meta.url": JSON.stringify(source.href) },
+  });
+  moduleSource = await built.outputs[0]!.text();
 });
 
 test.each(["native", "without zstd"])(
@@ -69,7 +65,6 @@ test.each(["native", "without zstd"])(
           const { findScanSession, readScanLogs } = await import(${JSON.stringify(pathToFileURL(module).href)});
           const home = ${JSON.stringify(home)};
           console.log(JSON.stringify({
-            compressed: typeof zlib.createZstdDecompress === "function",
             parent: await findScanSession(home, "parent"),
             worker: await findScanSession(home, "worker"),
             logs: await readScanLogs({ scanId: "scan-1", threadId: "parent", codexHome: home }),
@@ -79,24 +74,17 @@ test.each(["native", "without zstd"])(
       { encoding: "utf8" },
     );
     const result = JSON.parse(stdout);
-    if (capabilities === "without zstd") {
-      expect(result.compressed).toBe(false);
-    }
     expect(result.parent).toMatchObject({
       threadId: "parent",
       workingDirectory: root,
     });
-    expect(result.worker).toEqual(
-      result.compressed
-        ? expect.objectContaining({
-            threadId: "worker",
-            workingDirectory: root,
-          })
-        : null,
-    );
+    expect(result.worker).toMatchObject({
+      threadId: "worker",
+      workingDirectory: root,
+    });
     expect(result.logs.events).toEqual([
       { threadId: "parent", event: parent },
-      ...(result.compressed ? [{ threadId: "worker", event: worker }] : []),
+      { threadId: "worker", event: worker },
     ]);
   },
 );

@@ -6,7 +6,13 @@ import { abortable } from "../targets.js";
 import type { CodexReview } from "./codex-review.js";
 import { FindingDeduplicator } from "./deduplication.js";
 import { CodexDeduplicationReviewer } from "./deduplication-reviewer.js";
-import { findingSchema, requireFinding } from "./finding-schema.js";
+import {
+  findingSchema,
+  importedFindingSchema,
+  requireFinding,
+  requireImportedFinding,
+  type ImportedFinding,
+} from "./finding-schema.js";
 import {
   sourceReviewInstructions,
   screeningInstructions,
@@ -16,47 +22,9 @@ import {
 } from "./deduplication-prompts.js";
 import type {
   DeduplicationReviewAttribution,
+  DeduplicationReviewRequest,
   DeduplicationReviewRunner,
 } from "./review.js";
-
-class RecordsReviewRefusal extends Error {
-  constructor(readonly refusal: DeduplicationReviewError) {
-    super(refusal.message, { cause: refusal });
-  }
-}
-
-function reviewValidation<T>(
-  validator: CodexReview<T>["validate"] | undefined,
-  signal: AbortSignal | undefined,
-  detailedErrors?: () => boolean | undefined,
-) {
-  let cancellation: { reason: unknown } | undefined;
-  const check = (value: unknown, final: boolean): T => {
-    if (cancellation) throw cancellation.reason;
-    const currentSignal = signal;
-    currentSignal?.throwIfAborted();
-    const validate = validator;
-    if (!validate) throw new Error("The review has already ended.");
-    if (final) validator = undefined;
-    try {
-      return validate(value, final ? detailedErrors?.() : true);
-    } finally {
-      currentSignal?.throwIfAborted();
-    }
-  };
-  return {
-    result: (value: unknown) => check(value, true),
-    preflight: (value: unknown): void => {
-      check(value, false);
-    },
-    close: () => {
-      if (signal?.aborted) cancellation = { reason: signal.reason };
-      validator = undefined;
-      detailedErrors = undefined;
-      signal = undefined;
-    },
-  };
-}
 
 export function recordsReviewAttribution(
   findingIds: readonly string[] | undefined,
@@ -85,11 +53,37 @@ export function recordsReviewAttribution(
   };
 }
 
+function reviewFindingSchema(
+  ids: readonly string[],
+  importedIds: ReadonlySet<string>,
+): object {
+  const imported = ids.filter((id) => importedIds.has(id));
+  if (!imported.length) return findingSchema();
+  if (imported.length === ids.length) return importedFindingSchema();
+  const native = findingSchema();
+  return {
+    ...importedFindingSchema(),
+    if: { properties: { findingId: { enum: imported } } },
+    else: {
+      required: native.required,
+      properties: { locations: native.properties.locations },
+    },
+  };
+}
+
 const id = z.string().min(1);
-const record = z.strictObject({
-  id,
-  finding: z.unknown().transform((value) => requireFinding(value)),
-});
+const record = z.discriminatedUnion("kind", [
+  z.strictObject({
+    id,
+    kind: z.undefined().optional(),
+    finding: z.unknown().transform(requireFinding),
+  }),
+  z.strictObject({
+    id,
+    kind: z.literal("imported"),
+    finding: z.unknown().transform(requireImportedFinding),
+  }),
+]);
 
 const deduplicateRecordsInputSchema = z.strictObject({
   version: z.literal(1),
@@ -108,8 +102,6 @@ export interface DeduplicateRecordsInput extends z.infer<
 export interface DeduplicateRecordsOptions {
   reviewRunner: DeduplicationReviewRunner;
   signal?: AbortSignal;
-  /** Opt in to typed failures instead of the legacy unresolved result. */
-  throwReviewErrors?: boolean;
 }
 export interface DeduplicateRecordsResult {
   version: 1;
@@ -126,32 +118,44 @@ export interface DeduplicateRecordsResult {
 }
 
 /** Pure records workflow: no retrieval, local model execution, or persistence. */
-export function deduplicateRecords(
+export async function deduplicateRecords(
   input: DeduplicateRecordsInput,
   options: DeduplicateRecordsOptions,
 ): Promise<DeduplicateRecordsResult> {
-  return runDeduplicateRecords(input, options);
+  return await runRecords(
+    input,
+    (request) => options.reviewRunner.run(request, { signal: options.signal }),
+    options.signal,
+  );
 }
 
-/** The hosted CLI can negotiate detailed failures during its first review. */
-export async function runDeduplicateRecords(
+/** The records transport can check a pending submission before releasing its host. */
+export async function runRecords(
   input: DeduplicateRecordsInput,
-  options: DeduplicateRecordsOptions,
-  hostFeedback?: () => boolean,
+  runReview: (
+    request: DeduplicationReviewRequest,
+    validate: (value: unknown) => void,
+  ) => Promise<unknown>,
+  signal?: AbortSignal,
+  feedback?: { readonly enabled: boolean },
 ): Promise<DeduplicateRecordsResult> {
-  const { signal } = options;
   signal?.throwIfAborted();
-  const { throwReviewErrors } = options;
-  const detailedErrors = hostFeedback ?? (() => throwReviewErrors);
   // Snapshot before yielding: a host cannot mutate evidence during the review.
   const data = deduplicateRecordsInputSchema.parse(structuredClone(input));
   const references = new Map<string, string>();
-  const observations = new Map<string, Finding>();
+  const observations = new Map<string, Finding | ImportedFinding>();
+  const importedIds = new Set<string>();
   for (const entry of data.observations) {
     if (observations.has(entry.id))
       throw new Error(`Duplicate observation ID: ${entry.id}`);
     // Original finding IDs can repeat across scans; host IDs identify observations.
-    const findingId = `csf_${hash("sha256", entry.id).slice(0, 24)}`;
+    // UTF-8 replaces lone surrogates with U+FFFD. Keep existing hashes for valid
+    // Unicode and prefix raw UTF-16 code units with a byte impossible in UTF-8.
+    const identity = entry.id.isWellFormed()
+      ? entry.id
+      : Buffer.concat([Buffer.of(0xff), Buffer.from(entry.id, "utf16le")]);
+    const findingId = `csf_${hash("sha256", identity).slice(0, 24)}`;
+    if (entry.kind === "imported") importedIds.add(findingId);
     observations.set(entry.id, { ...entry.finding, findingId });
     references.set(findingId, entry.id);
   }
@@ -185,48 +189,41 @@ export async function runDeduplicateRecords(
   const sourceFindingIds = [...relationships.keys()].map(
     (id) => observations.get(id)!.findingId,
   );
-  const reviewer = new CodexDeduplicationReviewer({
+  const runner = {
     async run<T>({
       validate,
       findingIds,
       ...review
     }: CodexReview<T>): Promise<T> {
-      const validation = reviewValidation(validate, signal, detailedErrors);
       try {
         return await abortable(async () => {
-          try {
-            signal?.throwIfAborted();
-            return validation.result(
-              await options.reviewRunner.run(
-                {
-                  ...review,
-                  requestId: randomUUID(),
-                  attribution: recordsReviewAttribution(
-                    findingIds,
-                    references,
-                    relationships,
-                  ),
-                  trustedInstructions: [
-                    sourceReviewInstructions,
-                    review.stage === "screening"
-                      ? screeningInstructions
-                      : pairReviewInstructions,
-                    review.stage === "screening"
-                      ? screeningFindingFormatInstructions
-                      : pairFindingFormatInstructions,
-                  ].join("\n\n"),
-                  findingSchema: structuredClone(findingSchema()),
-                },
-                Object.defineProperty({ signal }, "validate", {
-                  value: validation.preflight,
-                  writable: true,
-                  configurable: true,
-                }),
-              ),
-            );
-          } finally {
-            validation.close();
-          }
+          signal?.throwIfAborted();
+          return validate(
+            await runReview(
+              {
+                ...review,
+                requestId: randomUUID(),
+                attribution: recordsReviewAttribution(
+                  findingIds,
+                  references,
+                  relationships,
+                ),
+                trustedInstructions: [
+                  sourceReviewInstructions,
+                  review.stage === "screening"
+                    ? screeningInstructions
+                    : pairReviewInstructions,
+                  review.stage === "screening"
+                    ? screeningFindingFormatInstructions
+                    : pairFindingFormatInstructions,
+                ].join("\n\n"),
+                findingSchema: structuredClone(
+                  reviewFindingSchema(findingIds ?? [], importedIds),
+                ),
+              },
+              validate,
+            ),
+          );
         }, signal);
       } catch (error) {
         // Records mode discards the batch after any failed review.
@@ -234,13 +231,12 @@ export async function runDeduplicateRecords(
           error instanceof DeduplicationReviewError &&
           error.metadata.category === "refusal"
         )
-          throw new RecordsReviewRefusal(error);
+          throw new Error(error.message, { cause: error });
         throw error;
-      } finally {
-        validation.close();
       }
     },
-  });
+  };
+  const reviewer = new CodexDeduplicationReviewer(runner, {}, importedIds);
   const algorithm = new FindingDeduplicator(
     {
       async potentialDuplicates(findingId) {
@@ -264,8 +260,7 @@ export async function runDeduplicateRecords(
     groups = decisions.duplicateGroups;
   } catch (error) {
     signal?.throwIfAborted();
-    if (detailedErrors())
-      throw error instanceof RecordsReviewRefusal ? error.refusal : error;
+    if (feedback?.enabled) throw error;
     result.status = "unresolved";
     result.unresolved = [...relationships.keys()].map((id) => ({
       observationId: id,

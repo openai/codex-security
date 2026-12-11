@@ -1,56 +1,11 @@
-import { constants as bufferLimits } from "node:buffer";
-import { StringDecoder } from "node:string_decoder";
 import { type Readable, Writable } from "node:stream";
 import { z } from "zod";
-
-function guardLateDestroyError(stream: Readable | Writable | undefined) {
-  if (!stream?.destroyed) return;
-  // A destroyed stream can deliver its final error after protocol cleanup.
-  const protect = () => {};
-  stream.once("error", protect);
-  observeDestroyed(stream, (closed) => closed.off("error", protect));
-}
-
-// A silent destroy may become observable as Node's last referenced handle closes.
-const idleChecks = new Set<WeakRef<() => void>>();
-let idleTimer: NodeJS.Timeout | undefined;
-const checkIdle = () => {
-  for (const observer of idleChecks) {
-    const check = observer.deref();
-    if (check) check();
-    else idleChecks.delete(observer);
-  }
-  if (!idleChecks.size) {
-    clearInterval(idleTimer);
-    idleTimer = undefined;
-    process.off("beforeExit", checkIdle);
-  }
-};
-function observeDestroyed<T extends Readable | Writable>(
-  input: T,
-  settled: (stream: T) => void,
-  onDestroy = false,
-) {
-  const stop = () => {
-    input.off("close", check);
-    const active = idleChecks.delete(observer);
-    if (!idleChecks.size) checkIdle();
-    return active;
-  };
-  const check = () => {
-    if (!input.closed && !(onDestroy && input.destroyed)) return;
-    if (stop()) settled(input);
-  };
-  const observer = new WeakRef(check);
-  input.once("close", check);
-  idleChecks.add(observer);
-  if (!idleTimer) {
-    idleTimer = setInterval(checkIdle, 1_000).unref();
-    process.on("beforeExit", checkIdle);
-  }
-  setImmediate(checkIdle).unref();
-  return stop;
-}
+import type { ReviewFeedback } from "./review-feedback.js";
+import {
+  guardLateDestroyError,
+  observeDestroyed,
+  hostFrames,
+} from "./host-streams.js";
 
 const rpcId = z.union([z.string(), z.number().int()]);
 const envelope = z.strictObject({ jsonrpc: z.literal("2.0") });
@@ -67,8 +22,13 @@ const progress = envelope.extend({
   method: z.literal("execution.progress"),
   params: z.strictObject({ requestId: z.string(), event: z.unknown() }),
 });
+const success = envelope.extend({ id: rpcId, result: z.unknown() });
+const acceptsPendingReview = z.object({
+  supportsSubmissionValidation: z.literal(true),
+});
 const response = z.union([
-  envelope.extend({ id: rpcId, result: z.unknown() }),
+  success,
+  success.extend({ reviewPending: z.literal(true) }),
   envelope.extend({
     id: rpcId,
     error: z.strictObject({
@@ -92,26 +52,27 @@ const validationRequestEnvelope = validationRequest.extend({
   params: z.unknown().optional(),
 });
 
-/** A peer rejection, including the original machine-readable diagnostics. */
-export class HostResponseError extends Error {
-  constructor(
-    public readonly code: number,
-    message: string,
-    public readonly data?: unknown,
-  ) {
-    super(message);
-    this.name = "HostResponseError";
-  }
+/** Only the host can mark the RPC envelope. Model-controlled results remain plain JSON. */
+export class PendingReviewSubmission {
+  constructor(readonly submission: unknown) {}
 }
 type Output = Pick<NodeJS.WriteStream, "write"> & {
   on?(event: "error", listener: (error: Error) => void): unknown;
   off?(event: "error", listener: (error: Error) => void): unknown;
 };
-type Execute = (
+export interface HostDiagnosticBatch {
+  records: string[];
+  dropped: number;
+}
+export type TakeHostDiagnostics = (
+  message: object,
+) => HostDiagnosticBatch | undefined;
+
+export type HostExecute = (
   id: string,
   request: unknown,
   onProgress?: (event: unknown) => void,
-  validate?: (value: unknown) => unknown,
+  review?: { method?: string; validate?: (value: unknown) => void },
 ) => Promise<unknown>;
 
 /** One bidirectional run, shared with dedupe. This transport never replays. */
@@ -121,33 +82,23 @@ export async function runHostProtocol(
   operation: {
     label: string;
     requestMethod: string;
+    takeDiagnostics?: TakeHostDiagnostics;
     progressMethod?: string;
-    lineFeedOnly?: boolean;
+    feedback?: ReviewFeedback;
     /** Scan cancellation must retain the host's eventual receipt and usage. */
     awaitCancellationReceipt?: boolean;
     errorData?: (error: unknown) => object | undefined;
-    errorCode?: (error: unknown) => number;
-    serializationErrorData?: (
-      data: object | undefined,
-      brief?: boolean,
-    ) => object | undefined;
-    flushError?: () => boolean;
-    transportErrorData?: (
-      code: number,
-      message: string,
-      outstanding: boolean,
-    ) => object | undefined;
-    onFeedback?: () => void;
-    isFeedbackError?: (data: unknown) => boolean;
     run(
       params: unknown,
-      execute: Execute,
+      execute: HostExecute,
       signal: AbortSignal,
       onProgress: (event: unknown) => void,
     ): Promise<{ status: string }>;
   },
   signal?: AbortSignal,
 ): Promise<number> {
+  const { feedback } = operation;
+  const lineFeedOnly = feedback?.lineFeedOnly ?? false;
   const writeStream = output instanceof Writable ? output : undefined;
   const controller = new AbortController();
   let runId: string | number | undefined;
@@ -156,24 +107,16 @@ export async function runHostProtocol(
   let preserveTerminalOnEof = false;
   let preserveTerminalOnCancel = false;
   let completed = false;
-  let validationAvailable = false;
+  let validationAdvertised = false;
   let validationWriting = false;
-  const flushFeedback = () => operation.flushError?.() || validationWriting;
-  const feedbackOutput = () => operation.lineFeedOnly || flushFeedback();
+  const flushFeedback = () => feedback?.enabled || validationWriting;
+  const feedbackOutput = () => lineFeedOnly || flushFeedback();
   const validationIds = new Set<string | number>();
   let validationFlush: Promise<void> | undefined;
   let queuedValidation: z.infer<typeof validationRequest> | undefined;
   let inputClosed = false;
-  let buffered: string[] = [];
-  let bufferedLength = 0;
-  let waitingForLF = false;
-  let negotiatedLF = false;
-  const requiresLF = () =>
-    operation.lineFeedOnly || waitingForLF || negotiatedLF;
   let peerReadReview = false;
   let inputFailure: Error | undefined;
-  let destroyObserver: (() => void) | undefined;
-  let outputObserver: (() => void) | undefined;
   const pendingOutputWrites = new Set<() => void>();
   let inputEvents: (() => void)[] | undefined;
   const receive = (event: () => void) => {
@@ -198,19 +141,10 @@ export async function runHostProtocol(
         resolve(value: unknown): void;
         reject(error: Error): void;
         onProgress?: (event: unknown) => void;
-        validate?: (value: unknown) => unknown;
+        acceptsPendingReview: boolean;
+        validate?: (value: unknown) => void;
       }
     | undefined;
-  type Ending = "lf" | "cr" | "eof";
-  function feedbackFrame(ending: Ending, id: unknown, acceptCR = false) {
-    if (pending && id === pending.id) peerReadReview = true;
-    if (ending === "lf") negotiatedLF = true;
-    const terminated =
-      ending === "lf" || (acceptCR && ending === "cr" && !requiresLF());
-    if (terminated) operation.onFeedback?.();
-    else waitingForLF = true;
-    return terminated;
-  }
   const { promise: completion, resolve: resolveCompletion } =
     Promise.withResolvers<number>();
   const complete = (code: number) => {
@@ -225,7 +159,20 @@ export async function runHostProtocol(
     if (completed) return;
     complete(code);
     // Native stdout can emit close again when destroyed from its close listener.
-    writeStream?.off("close", outputClosed).destroy();
+    outputObserver?.();
+    writeStream?.destroy();
+  };
+  const encode = (message: object) => {
+    // Optional diagnostics ride the required write and never hold the stream open.
+    let diagnostics: HostDiagnosticBatch | undefined;
+    try {
+      diagnostics = operation.takeDiagnostics?.(message);
+    } catch {}
+    return (
+      JSON.stringify(
+        diagnostics ? { ...message, cliDiagnostics: diagnostics } : message,
+      ) + "\n"
+    );
   };
   const write = async (
     frame: string | object,
@@ -233,15 +180,13 @@ export async function runHostProtocol(
     nonterminal = false,
   ) => {
     if (completed) return;
-    const line =
-      typeof frame === "string" ? frame : `${JSON.stringify(frame)}\n`;
-    destroyObserver ??= observeDestroyed(input, inputClose);
+    const line = typeof frame === "string" ? frame : encode(frame);
     if (!writeStream) {
       output.write(line);
       onFlushed?.();
       return;
     }
-    if (writeStream?.destroyed) throw new Error("Host output is closed.");
+    if (writeStream.destroyed) throw new Error("Host output is closed.");
     const { promise, resolve, reject } = Promise.withResolvers<void>();
     const settle = (error?: Error | null) => {
       if (!pendingOutputWrites.delete(closed)) return;
@@ -257,7 +202,6 @@ export async function runHostProtocol(
     const closed = () => settle(new Error("Host output closed during write."));
     pendingOutputWrites.add(closed);
     if (nonterminal) nonterminalWrites.add(promise);
-    outputObserver ??= observeDestroyed(writeStream, outputClosed, true);
     try {
       writeStream.write(line, settle);
     } catch (cause) {
@@ -289,11 +233,7 @@ export async function runHostProtocol(
     terminalCode = 2;
     const receiptIds = new Set([queuedValidation?.id, validationId]);
     queuedValidation = undefined;
-    data ??= operation.transportErrorData?.(
-      code,
-      message,
-      pending !== undefined,
-    );
+    data ??= feedback?.transportError(code, message, pending !== undefined);
     controller.abort(new Error(message));
     pending?.reject(new Error(message));
     pending = undefined;
@@ -304,25 +244,25 @@ export async function runHostProtocol(
     void (async () => {
       const terminal = (id: string | number | null) => {
         const error = { code, message, data };
-        const encode = () =>
-          JSON.stringify({ jsonrpc: "2.0", id, error }) + "\n";
-        for (const brief of [false, true]) {
+        try {
+          return encode({ jsonrpc: "2.0", id, error });
+        } catch {
+          const message = "Host could not serialize error data.";
+          const safe = feedback?.withoutDiagnostics(data);
+          const fallback = {
+            code: -32603,
+            message,
+            data: safe ?? feedback?.transportError(-32603, message, false),
+          };
+          const compact = () => encode({ jsonrpc: "2.0", id, error: fallback });
           try {
-            return encode();
-          } catch (cause) {
-            error.data = operation.serializationErrorData?.(data, brief);
-            error.message = brief
-              ? "Host could not serialize error data."
-              : `${error.data ? "Host" : message}: could not serialize error data (${String(cause)}).`;
-            error.data ??= operation.transportErrorData?.(
-              -32603,
-              error.message,
-              false,
-            );
-            error.code = -32603;
+            return compact();
+          } catch {
+            // The host message itself may exceed the runtime's string limit.
+            if (safe) safe.message = message;
+            return compact();
           }
         }
-        return encode();
       };
       preserveTerminalOnCancel =
         peerReadReview || validationWriting || settlingReply || code === -32800;
@@ -346,41 +286,20 @@ export async function runHostProtocol(
     observed = false,
   ) => {
     inputClosed = true;
-    if (
-      operation.onFeedback &&
-      pending &&
-      buffered.length &&
-      !waitingForLF &&
-      (!requiresLF() || hasBlockedWrite())
-    ) {
+    if (lineFeedOnly && pending && hasBlockedWrite()) {
+      // An unterminated response never counts as accepted. A matching ID
+      // still tells us whether the peer read the blocked request.
       try {
-        const frame: unknown = JSON.parse(buffered.join(""));
-        const check = validationEnvelope.safeParse(frame).data;
-        const reply = response.safeParse(frame).data;
-        if (check && validationAvailable)
-          feedbackFrame("eof", check.params?.requestId);
-        else if (
-          reply?.id === pending.id &&
-          (requiresLF() ||
-            ("error" in reply && operation.isFeedbackError?.(reply.error.data)))
-        )
-          feedbackFrame("eof", reply.id);
-      } catch {
-        /* An unfinished frame cannot establish that the peer read this request. */
-      }
+        const frame: unknown = JSON.parse(frames.remaining() ?? "");
+        const id =
+          validationEnvelope.safeParse(frame).data?.params?.requestId ??
+          response.safeParse(frame).data?.id;
+        peerReadReview ||= id === pending.id;
+      } catch {}
     }
-    buffered = [];
-    bufferedLength = 0;
-    if (waitingForLF) operation.onFeedback?.();
     flushBuffered ||= peerReadReview;
     if (!observed && input.destroyed && !input.closed && !input.errored) {
-      if (runId !== undefined) {
-        destroyObserver ??= observeDestroyed(
-          input,
-          () => void disconnected(flushBuffered, true),
-        );
-        return void (await completion);
-      }
+      if (runId !== undefined) return void (await completion);
       await new Promise<void>((resolve) => setImmediate(resolve));
     }
     if (terminalCode === undefined && !settlingReply && !preserveTerminalOnEof)
@@ -445,27 +364,21 @@ export async function runHostProtocol(
   input.prependListener("error", inputError);
   const inputClose = () =>
     receive(() => void disconnected(validationWriting, true));
-  input.on("close", inputClose);
-  writeStream?.on("close", outputClosed);
+  const inputObserver = observeDestroyed(input, inputClose);
+  const outputObserver =
+    writeStream && observeDestroyed(writeStream, outputClosed, true);
   output.on?.("error", outputError);
   signal?.addEventListener("abort", interrupted, { once: true });
-  const onLine = (suffix: string, ending: Ending) => {
-    if (bufferedLength + suffix.length > bufferLimits.MAX_STRING_LENGTH)
-      return fail(-32700, "Invalid JSON.");
+  const frames = hostFrames(lineFeedOnly, (line) => {
     let message: unknown;
     try {
-      const line = buffered.join("") + suffix;
-      if (!line && ending === "eof") return;
-      message = JSON.parse(line);
+      message = JSON.parse(line ?? "");
     } catch {
-      fail(-32700, "Invalid JSON.");
-      return;
+      return fail(-32700, "Invalid JSON.");
     }
-    if (input.readableEnded && ending !== "eof")
-      return failDisconnected(validationWriting);
-    return onMessage(message, ending);
-  };
-  const onMessage = (message: unknown, ending: Ending = "lf"): false | void => {
+    onMessage(message);
+  });
+  const onMessage = (message: unknown) => {
     const cancel = cancellation.safeParse(message);
     if (cancel.success) {
       if (runId === undefined || cancel.data.params.id !== runId)
@@ -485,7 +398,8 @@ export async function runHostProtocol(
       void operation
         .run(
           run.data.params,
-          async (id, params, onProgress, validate) => {
+          async (id, params, onProgress, review) => {
+            const { method = operation.requestMethod, validate } = review ?? {};
             if (validationFlush) await validationFlush;
             if (terminalCode !== undefined || controller.signal.aborted)
               throw controller.signal.reason;
@@ -498,16 +412,26 @@ export async function runHostProtocol(
             return new Promise((resolve, reject) => {
               settlingReply = false;
               peerReadReview = false;
-              pending = { id, resolve, reject, onProgress, validate };
+              pending = {
+                id,
+                resolve,
+                reject,
+                onProgress,
+                validate,
+                acceptsPendingReview:
+                  method === "review.run" &&
+                  acceptsPendingReview.safeParse(params).success,
+              };
               validationIds.clear();
-              validationAvailable ||= validate !== undefined;
+              const advertise = lineFeedOnly && validate !== undefined;
+              validationAdvertised ||= advertise;
               void write(
                 {
                   jsonrpc: "2.0",
                   id,
-                  method: operation.requestMethod,
+                  method,
                   params,
-                  ...(validate && operation.lineFeedOnly
+                  ...(advertise
                     ? { capabilities: { reviewValidation: 1 } }
                     : {}),
                 },
@@ -546,14 +470,19 @@ export async function runHostProtocol(
               complete(2);
             }
           },
-          (error: unknown) =>
+          (error: unknown) => {
+            const failure = feedback?.enabled
+              ? feedback.failure(error)
+              : undefined;
             fail(
-              operation.errorCode?.(error) ?? -32602,
-              error instanceof Error
-                ? error.message
-                : "Invalid run parameters.",
-              { data: operation.errorData?.(error) },
-            ),
+              failure?.code ?? -32602,
+              failure?.data.message ??
+                (error instanceof Error
+                  ? error.message
+                  : "Invalid run parameters."),
+              { data: failure?.data ?? operation.errorData?.(error) },
+            );
+          },
         );
       return;
     }
@@ -571,24 +500,37 @@ export async function runHostProtocol(
       } catch {}
       return;
     }
-    const validationHeader = validationEnvelope.safeParse(message);
-    if (validationHeader.success && validationAvailable) {
-      const { id: validationId, params } = validationHeader.data;
+    const validationHeader =
+      runId !== undefined &&
+      feedback &&
+      validationEnvelope.safeParse(message).data;
+    if (validationHeader && feedback) {
+      const { id: validationId, params } = validationHeader;
       const reject = (message: string, code = -32600) =>
         fail(code, message, { validationId, flushBuffered: true });
-      const wellFormed = validationRequestEnvelope.safeParse(message).success;
-      if (ending === "cr" && !wellFormed)
-        return reject("Malformed validation request.");
-      if (!feedbackFrame(ending, params?.requestId)) return false;
+      if (validationAdvertised) feedback.enabled = true;
       if (validationId === runId)
         return reject("Validation ID conflicts with the active run.");
+      if (pending && pending.id === params?.requestId) peerReadReview = true;
       const validation = validationRequest.safeParse(message);
       if (!validation.success)
-        return wellFormed
+        return validationRequestEnvelope.safeParse(message).success
           ? reject("Invalid validation parameters.", -32602)
           : reject("Malformed validation request.");
       if (!pending?.validate || validation.data.params.requestId !== pending.id)
         return reject("Validation does not match the active review.");
+      if (!validationAdvertised) {
+        // An unsolicited preflight must not change a legacy session.
+        void write({
+          jsonrpc: "2.0",
+          id: validationId,
+          error: {
+            code: -32601,
+            message: "Review validation was not advertised.",
+          },
+        }).catch(outputError);
+        return;
+      }
       if (validationIds.has(validationId))
         return reject("Validation ID was already used.");
       if (validationWriting) {
@@ -600,7 +542,10 @@ export async function runHostProtocol(
         return;
       }
       try {
-        const result = pending.validate(validation.data.params.result);
+        const result = feedback.validate(
+          pending.validate,
+          validation.data.params.result,
+        );
         const receipt =
           JSON.stringify({ jsonrpc: "2.0", id: validationId, result }) + "\n";
         validationWriting = true;
@@ -624,7 +569,7 @@ export async function runHostProtocol(
             ? error
             : new Error("Review validation failed.");
         fail(-32603, failure.message, {
-          data: operation.errorData?.(failure),
+          data: feedback.failure(failure).data,
           validationId,
           flushBuffered: true,
         });
@@ -632,7 +577,12 @@ export async function runHostProtocol(
       return;
     }
     const reply = response.safeParse(message);
-    if (!reply.success || !pending || reply.data.id !== pending.id) {
+    if (
+      !reply.success ||
+      !pending ||
+      reply.data.id !== pending.id ||
+      ("reviewPending" in reply.data && !pending.acceptsPendingReview)
+    ) {
       fail(
         -32600,
         `Malformed, unexpected, or mismatched ${operation.requestMethod === "review.run" ? "review" : "execution"} response.`,
@@ -643,69 +593,30 @@ export async function runHostProtocol(
       return fail(-32600, "Final response overtook pending validation.", {
         flushBuffered: true,
       });
-    if (
-      "error" in reply.data &&
-      operation.isFeedbackError?.(reply.data.error.data) &&
-      !feedbackFrame(ending, reply.data.id, true)
-    )
-      return false;
     const execution = pending;
-    settlingReply = operation.flushError?.() === true;
     pending = undefined;
     if ("error" in reply.data) {
-      const error = new HostResponseError(
-        reply.data.error.code,
-        reply.data.error.message,
-        reply.data.error.data,
-      );
-      execution.reject(error);
-      if (settlingReply || queuedValidation !== undefined)
-        fail(operation.errorCode?.(error) ?? -32602, error.message, {
-          data: operation.errorData?.(error),
-          flushBuffered: true,
-        });
-    } else execution.resolve(reply.data.result);
-  };
-  const decoder = new StringDecoder("utf8");
-  let lastWasCR = false;
-  const readLines = (text: string) => {
-    let start = lastWasCR && text.startsWith("\n") ? 1 : 0;
-    lastWasCR = false;
-    for (const { 0: delimiter, index } of text.matchAll(/\r\n|[\r\n]/g)) {
-      // Legacy readline accepts bare CR. Negotiated JSONL requires an LF.
-      if (index < start || (delimiter === "\r" && requiresLF())) continue;
-      if (
-        onLine(text.slice(start, index), delimiter === "\r" ? "cr" : "lf") ===
-        false
-      )
-        continue;
-      waitingForLF = false;
-      buffered = [];
-      bufferedLength = 0;
-      start = index + delimiter.length;
-      lastWasCR = delimiter === "\r" && start === text.length;
+      const { error } = reply.data;
+      const data = feedback?.rejection(error);
+      execution.reject(new Error(error.message));
+      if (data) {
+        peerReadReview = true;
+        fail(error.code, error.message, { data, flushBuffered: true });
+      }
+      return;
     }
-    if (
-      start < text.length &&
-      bufferedLength <= bufferLimits.MAX_STRING_LENGTH
-    ) {
-      bufferedLength += text.length - start;
-      if (bufferedLength <= bufferLimits.MAX_STRING_LENGTH)
-        buffered.push(text.slice(start));
-      else buffered = [];
-    }
+    settlingReply = feedback?.enabled === true;
+    if ("reviewPending" in reply.data)
+      execution.resolve(new PendingReviewSubmission(reply.data.result));
+    else execution.resolve(reply.data.result);
   };
-  const onData = (chunk: Buffer | string) => {
-    const text = typeof chunk === "string" ? chunk : decoder.write(chunk);
-    if (text)
-      receive(() => {
-        if (!inputClosed) readLines(text);
-      });
-  };
+  const onData = (chunk: Buffer | string) =>
+    receive(() => {
+      if (!inputClosed) frames.push(chunk);
+    });
   const onEnd = () =>
     receive(() => {
-      if (requiresLF()) inputClosed = true;
-      if (!inputClosed && !settlingReply) onLine(decoder.end(), "eof");
+      if (!inputClosed && !settlingReply) frames.end();
       void disconnected(validationWriting, true);
     });
   input.on("data", onData).on("end", onEnd);
@@ -715,7 +626,7 @@ export async function runHostProtocol(
   try {
     return await completion;
   } finally {
-    destroyObserver?.();
+    inputObserver();
     outputObserver?.();
     for (const close of pendingOutputWrites) close();
     input.off("data", onData).off("end", onEnd);
@@ -723,8 +634,6 @@ export async function runHostProtocol(
     if (!inputFailure) guardLateDestroyError(input);
     guardLateDestroyError(writeStream);
     input.removeListener("error", inputError);
-    input.removeListener("close", inputClose);
-    writeStream?.off("close", outputClosed);
     output.off?.("error", outputError);
     signal?.removeEventListener("abort", interrupted);
   }

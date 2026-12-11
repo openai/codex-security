@@ -38,15 +38,12 @@ const repositoryPath = pattern(
   "^(?:\\./)?(?!/)(?![A-Za-z]:)(?![\\s\\S]*\\\\)(?![\\s\\S]*(?:^|/)\\.\\.?(/|$))(?![\\s\\S]*//)(?![\\s\\S]*[\\u0000-\\u001f\\u007f])(?![\\s\\S]*\\/$)[\\s\\S]+$",
 );
 
+// Reject blank IDs in both runtimes, including Python’s NEL and JavaScript’s BOM.
 const candidateId = z
   .string()
   .min(1)
   .max(512)
-  .regex(
-    new RegExp(
-      "^(?!\\.{1,2}$)(?!.*[\\u0000-\\u001f\\u007f])(?=.*\\S)[^/\\\\]+$",
-    ),
-  );
+  .regex(/^(?!\.{1,2}$)(?![\s\u0085\ufeff]+$)[^/\\\u0000-\u001f\u007f]+$/);
 
 const page = z.strictObject({
   cursor: z.string().regex(new RegExp("^(?:0|[1-9][0-9]*)$")).optional(),
@@ -269,15 +266,13 @@ const draft_finding = z.looseObject({
           .array(nonEmptyText)
           .meta({ uniqueItems: true })
           .describe(
-            "Host-provided source finding references represented by this Deep reduction. Preserve every assigned reference exactly once.",
+            "IDs of the Standard scan findings grouped into this Deep scan finding.",
           ),
       )
       .optional(),
     sourceFindings: z
       .array(z.strictObject({ id: nonEmptyText, finding: z.looseObject({}) }))
-      .describe(
-        "Original source payloads retained by the host for lossless semantic merges.",
-      )
+      .describe("Original Standard scan findings retained by the host.")
       .optional(),
     source: nonEmptyText.describe(
       "The actual finding producer. Use local_plugin only for a finding discovered by this plugin.",
@@ -297,7 +292,11 @@ const draft_scope = z.looseObject({
   limitations: draft_textList.optional(),
 });
 
-const { schema: draft_threatModel } = threatModelSchemas(draft_textList);
+// Authored Markdown follows the scan manifest's \S rule, including for drafts.
+const { schema: draft_threatModel } = threatModelSchemas(
+  draft_textList,
+  z.string().regex(/\S/u),
+);
 
 export const surfaceDispositionSchema = z.enum([
   "reported",
@@ -386,15 +385,6 @@ const draft_scanDraftInput = z.strictObject({
   findings: z.array(draft_finding),
   reviewState: draft_coverage,
 });
-
-const deep_reductionInput = draft_scanDraftInput
-  .omit({ reviewState: true })
-  .extend({
-    complete: z
-      .boolean()
-      .describe("Omit or set true when submitting the finished aggregate.")
-      .optional(),
-  });
 
 /** Native tool contracts; JSON resources are generated compatibility exports. */
 export const artifactSchemaDocuments = {
@@ -493,37 +483,6 @@ export const artifactSchemaDocuments = {
       completedScanInput: z.strictObject({
         scanId: scanId,
         handoffClaimToken: draft_handoffClaimToken.optional(),
-      }),
-    },
-  },
-  "tools/deep-reducer": {
-    title: "Codex Security Deep Scan semantic reducer operations",
-    $ref: "#/$defs/reductionSubmission",
-    $defs: {
-      reducerInputs: z.strictObject({
-        cursor: z
-          .string()
-          .regex(new RegExp("^(0|[1-9][0-9]*)$"))
-          .describe("Continue the same document from its returned nextCursor.")
-          .optional(),
-        maxBytes: integer(1, 9007199254740991).describe(
-          "Caller-selected byte budget for the serialized MCP response. Choose below the transport and output budgets; reduce it if transport reports an oversized response.",
-        ),
-        findingRef: z
-          .string()
-          .describe(
-            "Omit to page assigned findings and the previous aggregate without retained provenance bodies. Use source:<sourceFindingId> to fetch a complete original, or previous:<zero-based index> to fetch a complete previous aggregate finding, including its retained history.",
-          )
-          .optional(),
-      }),
-      reductionInput: deep_reductionInput,
-      reductionSubmission: deep_reductionInput.extend({
-        retainedFindingRefs: z
-          .array(z.string().regex(/^previous:(0|[1-9][0-9]*)$/))
-          .describe(
-            "Copy unchanged previous aggregate findings by previous:<zero-based index>. The host preserves their complete bodies, identities, and source references; do not also submit them in findings.",
-          )
-          .optional(),
       }),
     },
   },

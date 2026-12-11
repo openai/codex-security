@@ -1,14 +1,16 @@
-import { notify } from "./value.js";
+import { randomUUID } from "node:crypto";
+import { isNonEmptyString, notify } from "./value.js";
 import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join, relative, resolve, sep } from "node:path";
 import {
   CodexSecurity,
   DEFAULT_DEPENDENCIES,
-  scanAuthentication,
-  selectedScanEnvironment,
+  scanCodexHome,
+  scanHelperEnvironment,
   type CodexSecuritySurface,
   type ScanAuthentication,
+  type ScanLifecycle,
   type ScanOptions,
 } from "./api.js";
 import {
@@ -17,31 +19,44 @@ import {
   type ComponentPlan,
   type ComponentPlanningOptions,
 } from "./component-plan.js";
-import {
-  hasCommandAuth,
-  mergedCodexConfig,
-  scanModelProvider,
-  type CodexSecurityConfig,
-} from "./config.js";
+import { mergedCodexConfig, type CodexSecurityConfig } from "./config.js";
 import type {
   ScanCost,
   ScanSessionEvent,
+  ScanUsageMeasurement,
   ScanUsageObservation,
 } from "./cost.js";
 import type { ScanTokenUsage } from "./cost-model.js";
 import { readThreatModelPath } from "./artifact-export.js";
-import { errorMessage } from "./errors.js";
+import {
+  ConfigurationError,
+  errorMessage,
+  OutputDirectoryNotEmptyError,
+  ScanCostLimitExceededError,
+} from "./errors.js";
+import { findingIdentity } from "./finding-catalogue.js";
 import type { Finding } from "./models.js";
-import type { ScanResult } from "./result.js";
+import { deferredReviewCount, type ScanResult } from "./result.js";
 import type { ScanActivity } from "./scan-activity.js";
-import type { ScanSettings } from "./scan-settings.js";
+import { explicitlyCanceled } from "./scan-executor.js";
+import {
+  formatComponentFailures,
+  formatItemCount,
+  type DeepScanProgress,
+} from "./scan-progress.js";
+import { SCAN_SEVERITIES, type ScanSettings } from "./scan-settings.js";
+import {
+  BATCH_COST_EXHAUSTED,
+  BatchCostPool,
+  batchScanBudget,
+} from "./batch-cost.js";
 import type { ScanProgress, ScanWorkerStatus } from "./worker-progress.js";
 import {
   matchScanFindingsInternal,
   type ScanComparisonResult,
 } from "./scan-comparison.js";
 import { prepareOutputDir, requireOutputOutsideRepository } from "./runtime.js";
-import { enclosingGitWorktreeRoot, normalizeRepository } from "./targets.js";
+import { gitMarkerRoot, normalizeRepository } from "./targets.js";
 
 export interface ComponentScanOptions {
   /** @internal Calling surface, inherited by planning, scans, and matching. */
@@ -52,8 +67,10 @@ export interface ComponentScanOptions {
   auto?: boolean;
   planOnly?: boolean;
   workers?: number;
+  maxTotalCostUsd?: number;
   config?: CodexSecurityConfig;
-  scanOptions?: Omit<ScanSettings, "target" | "outputDir">;
+  scanOptions?: Omit<ScanSettings, "target" | "outputDir"> &
+    Pick<ScanOptions, "onMeasurement">;
   signal?: AbortSignal;
   createSecurity?: (
     config: CodexSecurityConfig,
@@ -67,6 +84,7 @@ export interface ComponentScanOptions {
   matchFindings?: typeof matchScanFindingsInternal;
   onPlan?: (components: ComponentReceipt[]) => void;
   onScanEvent?: (event: ComponentScanEvent) => void;
+  onWarning?: (message: string) => void;
   onComplete?: (result: ComponentScanResult) => void;
   onDeduplicationStarted?: () => void;
   onProgress?: (component: ComponentReceipt) => void;
@@ -76,22 +94,32 @@ export interface ComponentReceipt {
   id: string;
   name: string;
   paths: string[];
+  maxCostUsd?: number;
   status: "pending" | "started" | "completed" | "failed";
   outputDir: string;
   scanId?: string;
+  operationId?: string;
   threatModelPath?: string;
   findingCount?: number;
+  deferredCount?: number;
   cost?: Readonly<ScanCost>;
+  measurement?: Readonly<ScanUsageMeasurement>;
+  /** The component was still queued when it failed or was canceled. */
+  notStarted?: true;
+  outcome?: "completed" | "failed" | "canceled";
   error?: string;
 }
 
 type ComponentScanUpdate =
   | { type: "authentication"; value: ScanAuthentication }
+  | { type: "lifecycle"; value: ScanLifecycle }
   | { type: "progress"; value: ScanProgress }
+  | { type: "deep-progress"; value: DeepScanProgress }
   | { type: "activity"; value: ScanActivity }
   | { type: "session"; value: ScanSessionEvent }
   | { type: "cost"; value: Readonly<ScanCost> }
   | { type: "usage"; value: Readonly<ScanTokenUsage> }
+  | { type: "measurement"; value: Readonly<ScanUsageMeasurement> }
   | { type: "usage-observation"; value: Readonly<ScanUsageObservation> }
   | { type: "workers"; value: ScanWorkerStatus }
   | { type: "warning"; value: string };
@@ -111,7 +139,8 @@ interface CombinedFinding {
 }
 
 export interface ComponentDeduplicationSummary {
-  status: "completed" | "failed";
+  status: "completed" | "failed" | "skipped";
+  /** Distinct finding groups with more than one source occurrence. */
   confirmedGroups: number;
   uncertainPairs: number;
   error?: string;
@@ -121,6 +150,8 @@ export interface ComponentScanResult {
   total: number;
   completed: number;
   failed: number;
+  /** Subset of failed components that never reached the scan client. */
+  notStarted?: number;
   planPath: string;
   summaryPath?: string;
   findingsPath?: string;
@@ -139,28 +170,43 @@ export async function runComponentScans(
   if (!Number.isSafeInteger(workers) || workers < 1)
     throw new Error("Component workers must be a positive integer.");
   if (Boolean(options.auto) === (options.components !== undefined))
-    throw new Error("Choose components or automatic planning, not both.");
+    throw new Error("Choose exactly one of components or automatic planning.");
+  if (options.auto && options.maxTotalCostUsd !== undefined)
+    throw new Error(
+      "--max-total-cost requires --component or --components-file because automatic planning calls an unmetered model.",
+    );
+  const pool =
+    options.planOnly || options.maxTotalCostUsd === undefined
+      ? undefined
+      : new BatchCostPool(
+          options.maxTotalCostUsd,
+          options.components?.length ?? 1,
+        );
+  const budget = batchScanBudget(pool?.share, options.scanOptions ?? {});
   const auth = options.scanOptions?.auth;
-  let environment = options.environment;
-  if (auth !== undefined && auth !== "auto") {
-    const source = environment ?? process.env;
-    const configuration = await mergedCodexConfig(options.config ?? {});
-    const provider = scanModelProvider(configuration);
-    scanAuthentication(source, auth, provider, hasCommandAuth(configuration));
-    environment = selectedScanEnvironment(source, auth, provider);
-  }
+  const environment =
+    options.planOnly && !options.auto
+      ? options.environment
+      : await matchingEnvironment(options);
   const repository = await normalizeRepository(
     options.repository,
     options.signal,
   );
   const protectedRoot =
-    (await enclosingGitWorktreeRoot(repository, options.signal)) ?? repository;
+    (await gitMarkerRoot(repository, options.signal, "outermost")) ??
+    repository;
   const output = await prepareOutputDir(
     options.outputDir,
     basename(repository),
     undefined,
     (path) => requireOutputOutsideRepository(protectedRoot, path),
-  );
+  ).catch((error: unknown) => {
+    if (error instanceof OutputDirectoryNotEmptyError)
+      throw new OutputDirectoryNotEmptyError(error.directory, "component");
+    throw error;
+  });
+  const onWarning = (message: string): void =>
+    notify(() => options.onWarning?.(message));
   const plan = await normalizeComponentPlan(
     repository,
     options.auto
@@ -170,6 +216,7 @@ export async function runComponentScans(
           cyberAccessProgram: options.scanOptions?.cyberAccessProgram,
           config: options.config,
           environment,
+          onWarning,
           signal: options.signal,
         })
       : { components: options.components },
@@ -185,16 +232,20 @@ export async function runComponentScans(
   };
   if (options.planOnly) return base;
 
+  const { maxCostUsd } = budget;
   const receipts: ComponentReceipt[] = plan.components.map(
     (component, index) => ({
       ...component,
       id: `component-${index + 1}`,
+      operationId: randomUUID(),
+      ...(maxCostUsd === undefined ? {} : { maxCostUsd }),
       status: "pending",
       outputDir: join(output, `component-${index + 1}`),
     }),
   );
   notify(() => options.onPlan?.(receipts.map(copyReceipt)));
   const results = new Map<string, ScanResult>();
+  const parentAttemptId = randomUUID();
   let next = 0;
   const settled = await Promise.allSettled(
     Array.from({ length: Math.min(workers, receipts.length) }, async () => {
@@ -214,8 +265,6 @@ export async function runComponentScans(
         while (!options.signal?.aborted) {
           const receipt = receipts[next++];
           if (receipt === undefined) return;
-          receipt.status = "started";
-          notify(() => options.onProgress?.(copyReceipt(receipt)));
           const emit = (event: ComponentScanUpdate): void =>
             notify(() =>
               options.onScanEvent?.({ ...event, componentId: receipt.id }),
@@ -227,6 +276,8 @@ export async function runComponentScans(
                   onAuthentication: (value) =>
                     emit({ type: "authentication", value }),
                   onProgress: (value) => emit({ type: "progress", value }),
+                  onDeepProgress: (value) =>
+                    emit({ type: "deep-progress", value }),
                   onActivity: (value) => emit({ type: "activity", value }),
                   onSessionEvent: (value) => emit({ type: "session", value }),
                   onCost: (value) => emit({ type: "cost", value }),
@@ -236,28 +287,73 @@ export async function runComponentScans(
                   onWorkerStatus: (value) => emit({ type: "workers", value }),
                   onWarning: (value) => emit({ type: "warning", value }),
                 };
+          const reservation = pool?.tryReserve(maxCostUsd);
+          let cost: Readonly<ScanCost> | null = null;
           try {
+            if (pool && !reservation)
+              throw new ConfigurationError(BATCH_COST_EXHAUSTED);
+            if (reservation !== undefined)
+              receipt.maxCostUsd = reservation.maxCostUsd;
+            receipt.status = "started";
+            notify(() => options.onProgress?.(copyReceipt(receipt)));
             const result = await security.run(repository, {
               ...options.scanOptions,
+              ...budget,
+              maxCostUsd: receipt.maxCostUsd,
               ...observers,
+              // Older workbenches can store canceled scans as failed to retain cost.
+              onTelemetry: ({ outcome }) => {
+                if (outcome === "failed" || outcome === "canceled")
+                  receipt.outcome ??= outcome;
+              },
+              onLifecycle: (value) => {
+                if (value.status === "canceled") receipt.outcome = value.status;
+                emit({ type: "lifecycle", value });
+              },
+              onScanRegistered: ({ scanId }) => {
+                receipt.scanId = scanId;
+              },
               mode: options.scanOptions?.mode ?? "standard",
               target: receipt.paths.map((path) => resolve(repository, path)),
               outputDir: receipt.outputDir,
               signal: options.signal,
+              telemetryContext: {
+                operationId: receipt.operationId!,
+                parentAttemptId,
+              },
+              onMeasurement: (measurement) => {
+                reservation?.record(measurement.cost);
+                receipt.measurement = measurement;
+                cost = measurement.cost;
+                notify(() => options.scanOptions?.onMeasurement?.(measurement));
+                emit({ type: "measurement", value: measurement });
+              },
             });
+            reservation?.record(result.cost);
             if (result.manifest.scan.status !== "completed")
               throw new Error(`Component scan ${result.manifest.scan.status}.`);
+            const deferred = deferredReviewCount(result.review);
+            if (deferred !== undefined) receipt.deferredCount = deferred;
             results.set(receipt.id, result);
+            cost = result.cost ?? cost;
             receipt.scanId = result.manifest.scan.id;
             receipt.findingCount = result.findings.findings.length;
-            if (result.cost !== null) receipt.cost = result.cost;
             receipt.status = "completed";
+            receipt.outcome = "completed";
             if (result.threatModelPath !== null)
               receipt.threatModelPath = result.threatModelPath;
           } catch (error) {
+            if (error instanceof ScanCostLimitExceededError) {
+              reservation?.record(error.cost);
+              cost = error.costComplete ? error.cost : null;
+            }
+            if (receipt.status === "pending") receipt.notStarted = true;
             receipt.status = "failed";
+            receipt.outcome ??= explicitlyCanceled(options.signal)
+              ? "canceled"
+              : "failed";
             receipt.error = errorMessage(error);
-            if (!options.signal?.aborted) {
+            if (!receipt.notStarted && !options.signal?.aborted) {
               const path = await readThreatModelPath(receipt.outputDir, {
                 pythonPath: options.config?.pythonPath,
                 protectedRoot,
@@ -266,6 +362,9 @@ export async function runComponentScans(
               if (path !== null) receipt.threatModelPath = path;
             }
           }
+          const { measurement } = receipt;
+          if (cost && (!measurement || measurement.coverage === "complete"))
+            receipt.cost = cost;
           notify(() => options.onProgress?.(copyReceipt(receipt)));
         }
       } finally {
@@ -276,24 +375,33 @@ export async function runComponentScans(
   const failed = settled.find((result) => result.status === "rejected");
   for (const receipt of receipts) {
     if (receipt.status === "pending" || receipt.status === "started") {
+      if (receipt.status === "pending") receipt.notStarted = true;
       receipt.status = "failed";
-      receipt.error = options.signal?.aborted
+      const canceled = explicitlyCanceled(options.signal);
+      receipt.outcome = canceled ? "canceled" : "failed";
+      receipt.error = canceled
         ? "Scan canceled."
         : "Component scan did not finish.";
       notify(() => options.onProgress?.(copyReceipt(receipt)));
     }
   }
-  const { findings, matches, uncertain, related, error } =
-    await deduplicateFindings(receipts, results, { ...options, environment });
+  const { findings, matches, uncertain, related, error, skipped } =
+    await matchComponents(
+      unmatchedFindings(receipts, results),
+      { ...options, repository, environment, onWarning },
+      options.maxTotalCostUsd !== undefined,
+    );
   const deduplication: ComponentDeduplicationSummary = {
-    status: error === undefined ? "completed" : "failed",
-    confirmedGroups: matches.length,
+    status: skipped ? "skipped" : error === undefined ? "completed" : "failed",
+    confirmedGroups: findings.filter(({ sources }) => sources.length > 1)
+      .length,
     uncertainPairs: uncertain.length,
     ...(error === undefined ? {} : { error }),
   };
   const retryComponents = receipts
     .filter(({ status }) => status === "failed")
     .map(({ name, paths }) => ({ name, paths }));
+  const notStarted = receipts.filter((receipt) => receipt.notStarted).length;
   const retryPlanPath =
     retryComponents.length === 0
       ? undefined
@@ -304,7 +412,8 @@ export async function runComponentScans(
   const summary = {
     ...base,
     completed: receipts.filter(({ status }) => status === "completed").length,
-    failed: receipts.filter(({ status }) => status === "failed").length,
+    failed: retryComponents.length,
+    ...(notStarted ? { notStarted } : {}),
     summaryPath: join(output, "summary.json"),
     findingsPath: join(output, "findings.json"),
     reportPath: join(output, "report.md"),
@@ -332,6 +441,7 @@ export async function runComponentScans(
   await writeJson(summary.summaryPath, {
     ...summary,
     repository,
+    attemptId: parentAttemptId,
     components: receipts,
   });
   await writeFile(
@@ -345,19 +455,12 @@ export async function runComponentScans(
   return summary;
 }
 
-async function deduplicateFindings(
+function unmatchedFindings(
   receipts: ComponentReceipt[],
   results: Map<string, ScanResult>,
-  options: ComponentScanOptions,
-): Promise<
-  ScanComparisonResult & { findings: CombinedFinding[]; error?: string }
-> {
-  const scans = receipts.flatMap((receipt) => {
-    const findings = results.get(receipt.id)?.findings.findings ?? [];
-    return findings.length ? [{ receipt, findings }] : [];
-  });
-  let findings: CombinedFinding[] = scans.flatMap(({ receipt, findings }) =>
-    findings.map((finding) => ({
+): CombinedFinding[] {
+  return receipts.flatMap((receipt) =>
+    (results.get(receipt.id)?.findings.findings ?? []).map((finding) => ({
       finding,
       sources: [
         {
@@ -369,33 +472,147 @@ async function deduplicateFindings(
       ],
     })),
   );
+}
+
+type MatchingOptions = Pick<
+  ComponentScanOptions,
+  | "repository"
+  | "config"
+  | "environment"
+  | "signal"
+  | "onWarning"
+  | "onDeduplicationStarted"
+> & {
+  /** @internal */
+  matchFindings?: typeof matchScanFindingsInternal;
+  /** @internal */
+  surface?: CodexSecuritySurface;
+  scanOptions?: Pick<ScanOptions, "auth" | "cyberAccessProgram">;
+};
+
+/** Match a skipped component findings document in memory, outside the scan budget. */
+export async function resumeComponentMatching(
+  saved: {
+    documentType: string;
+    schemaVersion: string;
+    findings: CombinedFinding[];
+    deduplication: ComponentDeduplicationSummary;
+  },
+  options: MatchingOptions,
+): Promise<ScanComparisonResult & { findings: CombinedFinding[] }> {
+  options.signal?.throwIfAborted();
+  if (
+    saved?.documentType !== "codex-security.component-findings" ||
+    saved.schemaVersion !== "1.0" ||
+    saved.deduplication?.status !== "skipped" ||
+    !Array.isArray(saved.findings)
+  )
+    throw new Error(
+      "Expected findings.json from a component scan that skipped matching.",
+    );
+  const seen = new Set<string>();
+  for (const entry of saved.findings) {
+    const sources = entry?.sources;
+    const source =
+      Array.isArray(sources) && sources.length === 1 ? sources[0] : undefined;
+    const occurrenceId = entry?.finding?.occurrenceId;
+    if (
+      !isNonEmptyString(source?.componentId) ||
+      !isNonEmptyString(source?.scanId) ||
+      !isNonEmptyString(source?.scanDir) ||
+      !isNonEmptyString(occurrenceId) ||
+      source?.occurrenceId !== occurrenceId ||
+      seen.has(occurrenceId)
+    )
+      throw new Error("Expected one distinct source per unmatched finding.");
+    seen.add(occurrenceId);
+  }
+  if (
+    saved.findings.some(
+      ({ finding }) =>
+        !findingIdentity(finding) ||
+        !SCAN_SEVERITIES.includes(finding.severity?.level),
+    )
+  )
+    throw new Error("Expected a finding ID and a known severity level.");
+  const repository = await normalizeRepository(
+    options.repository,
+    options.signal,
+  );
+  const environment = await matchingEnvironment(options);
+  const result = await matchComponents(saved.findings, {
+    ...options,
+    repository,
+    environment,
+  });
+  options.signal?.throwIfAborted();
+  if (result.error !== undefined) throw new Error(result.error);
+  return result;
+}
+
+async function matchingEnvironment(options: MatchingOptions) {
+  const auth = options.scanOptions?.auth;
+  let environment = options.environment;
+  if (auth !== undefined && auth !== "auto") {
+    const source = environment ?? process.env;
+    const configuration = await mergedCodexConfig(
+      options.config ?? {},
+      scanCodexHome(source),
+    );
+    environment = scanHelperEnvironment(source, auth, configuration);
+  }
+  return environment;
+}
+
+async function matchComponents(
+  findings: CombinedFinding[],
+  options: MatchingOptions,
+  capped = false,
+): Promise<
+  ScanComparisonResult & {
+    findings: CombinedFinding[];
+    error?: string;
+    skipped?: boolean;
+  }
+> {
   const matching: ScanComparisonResult = { matches: [], uncertain: [] };
-  const [first, ...remaining] = scans;
-  const componentFindings = ({
-    receipt,
+  const components = Map.groupBy(
     findings,
-  }: (typeof scans)[number]): Finding[] =>
-    findings.map((finding) => ({
+    ({ sources }) => sources[0]!.componentId,
+  );
+  if (capped && components.size > 1)
+    return { ...matching, findings, skipped: true };
+  const [first, ...remaining] = components.values();
+  // Only confirmed matches link components. Occurrence IDs are unique across
+  // the document, even when finding IDs repeat or contain separators.
+  const componentFindings = (group: CombinedFinding[]): Finding[] =>
+    group.map(({ finding }) => ({
       ...finding,
-      findingId: `${receipt.id}:${finding.findingId}`,
+      findingId: finding.occurrenceId,
     }));
   const previous = first === undefined ? [] : componentFindings(first);
+  const groups = new Map<string, string[]>();
   let error: string | undefined;
   try {
     options.signal?.throwIfAborted();
     if (remaining.length) notify(() => options.onDeduplicationStarted?.());
     for (const component of remaining) {
       const current = componentFindings(component);
+      // Present each confirmed group as one catalogue entry while keeping
+      // every occurrence available for evidence requests.
+      const knownFindingGroups = [...new Set(groups.values())];
       const comparison = await (
         options.matchFindings ?? matchScanFindingsInternal
       )(
-        { before: [...previous], after: current },
+        { before: [...previous], after: current, knownFindingGroups },
         {
+          componentRepository: options.repository,
           allowHistoricalUncertainty: true,
           auth: options.scanOptions?.auth,
           cyberAccessProgram: options.scanOptions?.cyberAccessProgram,
           config: options.config ?? {},
           environment: options.environment,
+          onWarning: options.onWarning,
           signal: options.signal,
           workingDirectory: tmpdir(),
         },
@@ -407,11 +624,13 @@ async function deduplicateFindings(
         matching.related ??= [];
         matching.related.push(...comparison.related);
       }
+      // Reconciliation expands prior groups, so all members get the same list.
       for (const match of comparison.matches) {
-        findings = mergeFindingGroups(
-          findings,
-          new Set([...match.beforeOccurrenceIds, ...match.afterOccurrenceIds]),
-        );
+        const occurrences = [
+          ...match.beforeOccurrenceIds,
+          ...match.afterOccurrenceIds,
+        ];
+        for (const id of occurrences) groups.set(id, occurrences);
       }
       previous.push(...current);
     }
@@ -420,47 +639,43 @@ async function deduplicateFindings(
       ? "Cross-component matching was canceled."
       : errorMessage(failure);
   }
+  // A later comparison can join an earlier pair transitively.
   const remainSeparate = ({
     beforeOccurrenceId,
     afterOccurrenceId,
-  }: ScanComparisonResult["uncertain"][number]): boolean =>
-    !findings.some(
-      ({ sources }) =>
-        sources.some(
-          ({ occurrenceId }) => occurrenceId === beforeOccurrenceId,
-        ) &&
-        sources.some(({ occurrenceId }) => occurrenceId === afterOccurrenceId),
-    );
+  }: ScanComparisonResult["uncertain"][number]): boolean => {
+    const group = groups.get(beforeOccurrenceId);
+    return group === undefined || group !== groups.get(afterOccurrenceId);
+  };
   matching.uncertain = matching.uncertain.filter(remainSeparate);
-  if (matching.related !== undefined) {
+  if (matching.related)
     matching.related = matching.related.filter(remainSeparate);
-  }
-  return { findings, ...matching, ...(error === undefined ? {} : { error }) };
+  return {
+    findings: mergeFindingGroups(findings, groups),
+    ...matching,
+    ...(error === undefined ? {} : { error }),
+  };
 }
 
 function mergeFindingGroups(
   findings: CombinedFinding[],
-  occurrenceIds: Set<string>,
+  groups: ReadonlyMap<string, string[]>,
 ): CombinedFinding[] {
-  const selected = findings.filter(({ sources }) =>
-    sources.some(({ occurrenceId }) => occurrenceIds.has(occurrenceId)),
+  if (!groups.size) return findings;
+  // Only materialize groups once, preserving input order for sources and ties.
+  const members = Map.groupBy(
+    findings,
+    (entry) => groups.get(entry.finding.occurrenceId) ?? entry,
   );
-  if (selected.length < 2) return findings;
-  const merged = {
-    finding: selected.map(({ finding }) => finding).reduce(strongerFinding),
-    sources: selected.flatMap(({ sources }) => sources),
-  };
-  return findings.flatMap((group) =>
-    group === selected[0] ? [merged] : selected.includes(group) ? [] : [group],
-  );
-}
-
-function strongerFinding(first: Finding, second: Finding): Finding {
-  const levels = ["critical", "high", "medium", "low", "informational"];
-  return levels.indexOf(second.severity.level) <
-    levels.indexOf(first.severity.level)
-    ? second
-    : first;
+  return Array.from(members.values(), (group) => ({
+    finding: group.reduce((first, next) =>
+      SCAN_SEVERITIES.indexOf(next.finding.severity.level) <
+      SCAN_SEVERITIES.indexOf(first.finding.severity.level)
+        ? next
+        : first,
+    ).finding,
+    sources: group.flatMap(({ sources }) => sources),
+  }));
 }
 
 function renderReport(
@@ -471,29 +686,44 @@ function renderReport(
   return [
     "# Component scan report",
     "",
-    `${summary.completed} complete, ${summary.failed} failed. ${findings.length} finding groups.`,
+    `${summary.completed} complete, ${formatComponentFailures(summary.failed, summary.notStarted)}. ${formatItemCount(findings.length, "finding group")}.`,
+    ...(summary.deduplication?.status === "skipped"
+      ? [
+          "",
+          "Cross-component matching skipped under the total cost limit. Findings are listed separately. To match them later at additional cost, use resumeComponentMatching() in the SDK with the saved findings.json.",
+        ]
+      : []),
     ...(summary.deduplication?.status === "failed"
       ? ["", `Cross-component matching failed: ${summary.deduplication.error}`]
       : []),
     ...(summary.deduplication?.uncertainPairs
       ? [
           "",
-          `${summary.deduplication.uncertainPairs} possible duplicate pairs remain separate. See findings.json.`,
+          `Kept ${formatItemCount(summary.deduplication.uncertainPairs, "possible duplicate pair")} separate. See findings.json.`,
         ]
       : []),
     "",
     "Coverage applies only to the selected components. See each scan for exclusions and deferred work.",
     ...(summary.retryPlanPath === undefined
       ? []
-      : ["", "[Retry plan for failed components](./retry-components.json)"]),
+      : [
+          "",
+          "[Retry plan for unfinished components](./retry-components.json)",
+        ]),
     "",
     "## Components",
     "",
     ...receipts.map((receipt) => {
+      if (receipt.notStarted)
+        return `- ${JSON.stringify(receipt.name)}: not started — ${receipt.error}`;
       const modelLink = receipt.threatModelPath
         ? ` · [Threat model](./${receipt.id}/${relative(receipt.outputDir, receipt.threatModelPath).split(sep).join("/")})`
         : "";
-      return `- ${JSON.stringify(receipt.name)}: ${receipt.status}. [Scan files](./${receipt.id}/)${modelLink}${receipt.error ? ` — ${receipt.error}` : ""}`;
+      const deferred =
+        receipt.deferredCount === undefined
+          ? ""
+          : ` ${formatItemCount(receipt.deferredCount, "deferred review item")}.`;
+      return `- ${JSON.stringify(receipt.name)}: ${receipt.status}.${deferred} [Scan files](./${receipt.id}/)${modelLink}${receipt.error ? ` — ${receipt.error}` : ""}`;
     }),
     "",
     "## Findings",

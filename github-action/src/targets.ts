@@ -1,8 +1,8 @@
 import { lstat, realpath } from 'node:fs/promises';
 import { resolve, relative, sep, isAbsolute } from 'node:path';
-import { runProcess, safeLogLines, type ProcessResult } from './process.js';
-import type { Inputs } from './inputs.js';
-import { parseGitRemote } from '../../sdk/typescript/src/git-remote.js';
+import { runProcess, safeLogLines, type ProcessResult } from './process.ts';
+import type { Inputs } from './inputs.ts';
+import { parseGitRemote } from '../../sdk/typescript/src/git-remote.ts';
 
 export interface EventContext {
   eventName: string;
@@ -45,7 +45,7 @@ export function gitEnvironment(): NodeJS.ProcessEnv {
 }
 async function gitResult(repository: string, args: string[], acceptedExitCodes = [0]): Promise<ProcessResult> {
   const result = await runProcess('/usr/bin/git', [
-    '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false',
+    '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false', '-c', 'core.warnAmbiguousRefs=true',
     '-c', 'credential.helper=', '-c', 'core.askPass=/bin/false', ...args,
   ], { cwd: repository, env: gitEnvironment(), timeoutMs: 30_000 });
   if (!acceptedExitCodes.includes(result.exitCode) || result.timedOut || result.interrupted || result.signal)
@@ -56,7 +56,11 @@ export async function git(repository: string, args: string[]): Promise<string> {
   return (await gitResult(repository, args)).stdout;
 }
 async function commit(repository: string, value: string): Promise<string> {
-  const sha = (await git(repository, ['rev-parse', '--verify', '--end-of-options', `${value}^{commit}`])).trim();
+  const result = await gitResult(repository, ['rev-parse', '--verify', '--end-of-options', `${value}^{commit}`]);
+  // Git can exit successfully after choosing a tag over a branch of the same name.
+  if (/\bis ambiguous\b/.test(result.stderr))
+    throw new Error('Git revision is ambiguous. Use a full ref name or commit ID.');
+  const sha = result.stdout.trim();
   if (!SHA.test(sha)) throw new Error('Git revision did not resolve to a commit ID.');
   return sha;
 }
@@ -121,7 +125,7 @@ export async function resolveTarget(inputs: Inputs, event: EventContext): Promis
     else if (pr) diffBase = (await git(repository, ['merge-base', pr.base.sha, diffHead])).trim();
     else throw new Error('diff-base is required for diff scans outside pull_request events.');
     if (!SHA.test(diffBase)) throw new Error('Could not resolve the diff base. Fetch full history.');
-    emptyDiff = (await gitResult(repository, ['diff', '--no-ext-diff', '--no-textconv', '--quiet', diffBase, diffHead, '--'], [0, 1])).exitCode === 0;
+    emptyDiff = (await gitResult(repository, ['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none', '--quiet', diffBase, diffHead, '--'], [0, 1])).exitCode === 0;
   }
   const analysisRef = pr ? `refs/pull/${pr.number ?? event.payload.number}/head` : event.ref;
   const publishable = /^refs\/(heads|tags|pull)\//.test(analysisRef);

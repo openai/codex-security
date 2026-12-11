@@ -1,7 +1,14 @@
 import type { Octokit } from "@octokit/core";
-import { CodexSecurityError, errorMessage } from "./errors.js";
-import { requireExternalImports } from "./external-imports-feature.js";
-import { createAuthenticatedGitHub } from "./github.js";
+import { CANONICAL_GHSA_ID } from "./github-identifiers.js";
+import { CodexSecurityError } from "./errors.js";
+import {
+  connectGitHubImport,
+  githubImportRepository,
+  type GitHubRepositoryParams,
+  githubImportError,
+  type GitHubImportConnectionOptions,
+  type GitHubImportDependencies,
+} from "./github.js";
 
 export const GITHUB_ADVISORY_STATES = [
   "published",
@@ -10,7 +17,7 @@ export const GITHUB_ADVISORY_STATES = [
   "closed",
 ] as const;
 
-export interface GitHubAdvisoryImportOptions {
+export interface GitHubAdvisoryImportOptions extends GitHubImportConnectionOptions {
   /** Source repository, or the selected target for explicit global advisory IDs. */
   repository: string;
   /** Exact GHSA IDs. Required for the global advisory API. */
@@ -19,15 +26,9 @@ export interface GitHubAdvisoryImportOptions {
   source?: "repository" | "global";
   /** Repository list state (default: published). Exact IDs ignore state. */
   state?: (typeof GITHUB_ADVISORY_STATES)[number];
-  /** Defaults to GH_HOST or github.com. */
-  githubHost?: string;
-  /** Omit to use the authenticated GitHub CLI. */
-  githubToken?: string;
-  signal?: AbortSignal;
 }
 
-type RepositoryAdvisory = Awaited<ReturnType<typeof fetchRepositoryAdvisory>>;
-type GlobalAdvisory = Awaited<ReturnType<typeof fetchGlobalAdvisory>>;
+type Advisory = Awaited<ReturnType<typeof fetchAdvisory>>;
 
 export interface ImportedGitHubAdvisory {
   source: "github-security-advisory";
@@ -37,29 +38,16 @@ export interface ImportedGitHubAdvisory {
   ghsaId: string;
   url: string;
   /** Upstream disclosure, not proof that the selected repository is affected. */
-  advisory: RepositoryAdvisory | GlobalAdvisory;
-}
-
-interface GitHubAdvisoryImportDependencies {
-  environment?: NodeJS.ProcessEnv;
-  currentDirectory?: string;
-  createGitHub?: (host: string, signal?: AbortSignal) => Promise<Octokit>;
+  advisory: Advisory;
 }
 
 /** Read repository disclosures or explicitly selected public GHSA records. */
 export async function importGitHubAdvisories(
   options: GitHubAdvisoryImportOptions,
-  dependencies: GitHubAdvisoryImportDependencies = {},
+  dependencies: GitHubImportDependencies = {},
 ): Promise<ImportedGitHubAdvisory[]> {
   options.signal?.throwIfAborted();
-  const environment = dependencies.environment ?? process.env;
-  requireExternalImports(environment);
-  const repository = options.repository.trim();
-  const parts = /^([a-z0-9_.-]+)\/([a-z0-9_.-]+)$/iu.exec(repository);
-  if (!parts || parts.slice(1).some((part) => /^\.{1,2}$/u.test(part)))
-    throw new CodexSecurityError("GitHub repository must be OWNER/REPO.");
-  const owner = parts[1]!;
-  const repo = parts[2]!;
+  const { repository, requestParams } = githubImportRepository(options);
   const ids = [
     ...new Set(
       (options.advisoryIds ?? []).map((id) =>
@@ -70,7 +58,7 @@ export async function importGitHubAdvisories(
       ),
     ),
   ];
-  if (ids.some((id) => !/^GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}$/u.test(id)))
+  if (ids.some((id) => !CANONICAL_GHSA_ID.test(id)))
     throw new CodexSecurityError(
       "GitHub advisory IDs must use GHSA-xxxx-xxxx-xxxx form.",
     );
@@ -90,34 +78,14 @@ export async function importGitHubAdvisories(
     throw new CodexSecurityError(
       "--github-state only filters repository lists; omit it when selecting exact GHSA IDs.",
     );
-  const host =
-    options.githubHost?.trim() ??
-    (environment["GH_HOST"]?.trim() || "github.com");
-  if (!host) throw new CodexSecurityError("GitHub host must not be empty.");
-
   try {
-    const github = dependencies.createGitHub
-      ? await dependencies.createGitHub(host, options.signal)
-      : await createAuthenticatedGitHub(host, {
-          token: options.githubToken,
-          environment,
-          currentDirectory: dependencies.currentDirectory,
-          signal: options.signal,
-        });
-    const advisories: (RepositoryAdvisory | GlobalAdvisory)[] = [];
+    const { host, github } = await connectGitHubImport(options, dependencies);
+    const advisories: Advisory[] = [];
     if (ids.length > 0) {
       for (const id of ids) {
         options.signal?.throwIfAborted();
         advisories.push(
-          source === "global"
-            ? await fetchGlobalAdvisory(github, id, options.signal)
-            : await fetchRepositoryAdvisory(
-                github,
-                owner,
-                repo,
-                id,
-                options.signal,
-              ),
+          await fetchAdvisory(github, requestParams(), source, id),
         );
       }
     } else {
@@ -128,12 +96,10 @@ export async function importGitHubAdvisories(
         const response = await github.request(
           "GET /repos/{owner}/{repo}/security-advisories",
           {
-            owner,
-            repo,
+            ...requestParams(),
             state,
             per_page: 100,
             after,
-            request: { signal: options.signal, redirect: "error" },
           },
         );
         advisories.push(...response.data);
@@ -162,59 +128,33 @@ export async function importGitHubAdvisories(
       advisory,
     }));
   } catch (error) {
-    options.signal?.throwIfAborted();
-    if (error instanceof CodexSecurityError) throw error;
-    const status =
-      typeof error === "object" && error !== null && "status" in error
-        ? error.status
-        : undefined;
-    if (status === 401)
-      throw new CodexSecurityError("GitHub authentication failed.");
-    if (status === 403)
-      throw new CodexSecurityError(
+    throw githubImportError(error, options.signal, {
+      operation: "security advisory",
+      denied:
         "GitHub denied security advisory access. Check repository advisory permissions and API rate limits.",
-      );
-    if (status === 404)
-      throw new CodexSecurityError(
+      notFound:
         "GitHub repository or security advisory was not found or is not accessible.",
-      );
-    if (status === 429)
-      throw new CodexSecurityError(
-        "GitHub request was rate limited. Wait and retry.",
-      );
-    throw new CodexSecurityError(
-      `GitHub security advisory request failed${typeof status === "number" ? ` (HTTP ${status})` : ""}: ${errorMessage(error)}`,
-    );
+    });
   }
 }
 
-async function fetchRepositoryAdvisory(
+async function fetchAdvisory(
   github: Octokit,
-  owner: string,
-  repo: string,
-  id: string,
-  signal?: AbortSignal,
+  params: GitHubRepositoryParams,
+  source: "repository" | "global",
+  ghsaId: string,
 ) {
-  const response = await github.request(
-    "GET /repos/{owner}/{repo}/security-advisories/{ghsa_id}",
-    {
-      owner,
-      repo,
-      ghsa_id: id,
-      request: { signal, redirect: "error" },
-    },
-  );
-  return response.data;
-}
-
-async function fetchGlobalAdvisory(
-  github: Octokit,
-  id: string,
-  signal?: AbortSignal,
-) {
-  const response = await github.request("GET /advisories/{ghsa_id}", {
-    ghsa_id: id,
-    request: { signal, redirect: "error" },
-  });
+  const response =
+    source === "global"
+      ? await github.request("GET /advisories/{ghsa_id}", {
+          ghsa_id: ghsaId,
+          request: params.request,
+        })
+      : await github.request(
+          "GET /repos/{owner}/{repo}/security-advisories/{ghsa_id}",
+          { ...params, ghsa_id: ghsaId },
+        );
+  if (response.data.ghsa_id?.toLowerCase() !== ghsaId.toLowerCase())
+    throw new CodexSecurityError("GitHub returned a different advisory ID.");
   return response.data;
 }

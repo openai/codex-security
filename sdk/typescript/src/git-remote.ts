@@ -27,6 +27,37 @@ export function parseGitRemote(remote: string): GitRemote | undefined {
   };
 }
 
+export function qualifiedBranch(ref: string) {
+  return ref.startsWith("refs/") ? ref : `refs/heads/${ref}`;
+}
+
 export function isGitHubCloudHost(host: string): boolean {
   return host === "github.com" || host.endsWith(".ghe.com");
+}
+
+export function isGitSsh(protocol: string): boolean {
+  return ["ssh:", "git+ssh:", "ssh+git:"].includes(protocol);
+}
+
+export function isGitHubSshOverHttps(url: URL): boolean {
+  return (
+    isGitSsh(url.protocol) &&
+    url.hostname.toLowerCase() === "ssh.github.com" &&
+    url.port === "443"
+  );
+}
+
+/** Azure Repos uses different hosts and paths for the same SSH and HTTPS repository. */
+export function azureReposHttpsUrl(url: URL, path: string): string | undefined {
+  if (
+    !isGitSsh(url.protocol) ||
+    url.hostname.toLowerCase() !== "ssh.dev.azure.com" ||
+    url.username !== "git" ||
+    url.password ||
+    (url.port && url.port !== "22")
+  )
+    return;
+  const match = /^v3\/([^/]+)\/([^/]+)\/([^/]+)$/u.exec(path);
+  if (match)
+    return `https://dev.azure.com/${match[1]}/${match[2]}/_git/${match[3]}`;
 }

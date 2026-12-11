@@ -41,9 +41,10 @@ import {
 import {
   reviewErrorInstructions,
   reviewSubmissionInstructions,
+  missingSubmissionPrompt,
   sourceReviewInstructions,
 } from "./deduplication-prompts.js";
-import { retryDelay, waitForRetry } from "./retry.js";
+import { isRetryableHttpStatus, retryDelay, waitForRetry } from "./retry.js";
 import type { DeduplicationReviewRequest } from "./review.js";
 import { isReviewRefusal } from "./refusal.js";
 import {
@@ -59,7 +60,7 @@ export interface CodexReview<T> extends Pick<
 > {
   /** Exact comparison participants, supplied by the structured reviewer. */
   findingIds?: readonly string[];
-  validate(value: unknown, detailedErrors?: boolean): T;
+  validate(value: unknown): T;
 }
 
 class ReviewAttemptError extends Error {
@@ -105,6 +106,7 @@ function transientCodexError(info: unknown): boolean {
     info === "usageLimitExceeded" ||
     info === "rateLimitExceeded" ||
     info === "serverOverloaded" ||
+    info === "policyCapacityUnavailable" ||
     info === "internalServerError"
   )
     return true;
@@ -120,8 +122,7 @@ function transientCodexError(info: unknown): boolean {
     const status = (detail as { httpStatusCode?: unknown }).httpStatusCode;
     return (
       status === null ||
-      (typeof status === "number" &&
-        [408, 429, 500, 502, 503, 504].includes(status))
+      (typeof status === "number" && isRetryableHttpStatus(status))
     );
   }
   return false;
@@ -657,9 +658,7 @@ export class CodexReviewRunner {
                 );
               if (turns === 1) {
                 state.attempts++;
-                startTurn(
-                  `Continue the original assigned review in this conversation. No submission was accepted.${validationFailure ? ` The last submission was rejected: ${validationFailure}` : ""} ${reviewSubmissionInstructions}`,
-                );
+                startTurn(missingSubmissionPrompt(validationFailure));
                 continue;
               }
               if (validationFailure) {

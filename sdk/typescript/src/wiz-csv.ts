@@ -1,8 +1,9 @@
 import type { ExternalImportTarget } from "./external-import-contract.js";
 import Papa from "papaparse";
+import { text } from "./scanner-import.js";
 import { validateExternalEvidence } from "./external-import-contract.js";
 import type { ExternalFindingEvidence } from "./external-import-models.js";
-import type { VendorFinding } from "./wiz-findings.js";
+import type { ExternalFinding } from "./external-findings.js";
 
 const profile = "wiz-code-vulnerability-csv";
 const requiredHeaders = [
@@ -15,22 +16,10 @@ const requiredHeaders = [
   "CloudProviderURL",
 ];
 
-function text(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value : null;
-}
-
 /** Recognize the supported Wiz vulnerability CSV columns, retaining every cell. */
 export function readWizCsv(
   contents: string,
 ): Record<string, string>[] | undefined {
-  // JSONL can retain CSV column names in its evidence. Recognize the first
-  // JSON value before interpreting all of its quoted records as CSV.
-  try {
-    JSON.parse(contents.trimStart().split(/\r?\n/u, 1)[0]!);
-    return undefined;
-  } catch {
-    // A CSV header is not a JSON value.
-  }
   // Read arrays so duplicate headers cannot be silently renamed, and unknown
   // columns (including object-prototype names) remain ordinary source data.
   const parsed = Papa.parse<string[]>(contents, {
@@ -89,7 +78,7 @@ export function wizCsvFinding(
   row: Record<string, unknown>,
   sourceFindingId: string,
   target: ExternalImportTarget = "cloud",
-): VendorFinding {
+): ExternalFinding {
   repositoryUrl(row);
   const name = text(row["Name"]);
   const packageName = text(row["DetailedName"]);

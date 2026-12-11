@@ -1,424 +1,287 @@
+import { fixturePython } from "./support/python.ts";
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
-import { loadWorkbenchProcess } from "./support/workbench-process.ts";
 import { importSource } from "./import-module.ts";
-import { PassThrough } from "node:stream";
-import type { ExecFileOptionsWithStringEncoding } from "node:child_process";
 
-type WorkbenchProcessFixture = (
-  python: string,
-  args: string[],
-  options: ExecFileOptionsWithStringEncoding,
-) => Promise<{ stdout: string; stderr: string }> & {
-  child: { stdin: PassThrough };
-};
-
-declare global {
-  var workbenchProcessFixture: WorkbenchProcessFixture | undefined;
+const { workbenchArgs } = await importSource("src/workbench-arguments.ts");
+const source = path.resolve(import.meta.dirname, "../..");
+async function workbench(root = source) {
+  const { runWorkbench } = await importSource("src/workbench-client.ts", {
+    define: { "process.env.CODEX_SECURITY_PLUGIN_ROOT": JSON.stringify(root) },
+  });
+  return runWorkbench;
 }
 
-interface WorkbenchModule {
-  executeWorkbench(
-    python: string,
-    args: string[],
-    input?: string | Buffer,
-    options?: { isolatedPython?: boolean },
-  ): Promise<Record<string, unknown>>;
-}
-const invocations: {
-  args: string[];
-  options: ExecFileOptionsWithStringEncoding;
-}[] = [];
-let failure: Error | undefined;
-globalThis.workbenchProcessFixture = (_python, args, options) => {
-  invocations.push({ args, options });
-  return Object.assign(
-    failure
-      ? Promise.reject(failure)
-      : Promise.resolve({ stdout: "{}", stderr: "" }),
-    { child: { stdin: new PassThrough() } },
-  );
-};
-try {
-  const { executeWorkbench } = (await loadWorkbenchProcess((source) =>
-    source.replace(
-      "const execFileAsync = promisify(execFile);",
-      "const execFileAsync = globalThis.workbenchProcessFixture;",
-    ),
-  )) as WorkbenchModule;
-  for (const command of [
-    "cancel-scan",
-    "fail-scan",
-    "preserve-scan-results",
-    "complete-scan",
-    "finding-issues",
-    "start-prompt-only-scan",
-  ]) {
-    await executeWorkbench("fixture-python", [command, "--scan-id", "fixture"]);
-    assert.equal(
-      invocations.at(-1)!.options.timeout,
-      300_000,
-      `${command} must allow its saved-result publication to finish`,
-    );
-  }
-  await executeWorkbench("fixture-python", [
-    "inspect-target",
-    "--target-path",
-    "/fixture",
-  ]);
-  assert.equal(invocations.at(-1)!.options.timeout, 30_000);
-  failure = Object.assign(
-    new Error("Command failed: fixture-python\nfixture diagnostic"),
-    {
-      killed: true,
-      signal: "SIGTERM",
-      stderr: "fixture diagnostic",
-      stdout: "",
-    },
-  );
-  await assert.rejects(
-    executeWorkbench("fixture-python", ["cancel-scan"]),
-    (error: unknown) => {
-      assert.ok(error instanceof Error);
-      assert.match(error.message, /cancel-scan.*timed out.*300/);
-      assert.match(error.message, /fixture diagnostic/);
-      assert.equal(error.cause, failure);
-      return true;
-    },
-  );
-  await assert.rejects(
-    promisify(execFile)(
-      process.execPath,
-      ["-e", 'process.stdout.write("x".repeat(65536))'],
-      { maxBuffer: 1024 },
-    ),
-    (error: unknown) => {
-      assert.ok(error instanceof Error);
-      assert.ok("code" in error);
-      assert.equal(error.code, "ERR_CHILD_PROCESS_STDIO_MAXBUFFER");
-      failure = error;
-      return true;
-    },
-  );
-  await assert.rejects(
-    executeWorkbench("fixture-python", ["cancel-scan"]),
-    (error) => error === failure,
-  );
-} finally {
-  delete globalThis.workbenchProcessFixture;
+async function fixture(t: TestContext, python = fixturePython) {
+  const root = await temporaryDirectory("workbench-process-", true);
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const env = {
+    CODEX_SECURITY_PYTHON_COMMAND: process.env.CODEX_SECURITY_PYTHON_COMMAND,
+    CODEX_SECURITY_STATE_DIR: process.env.CODEX_SECURITY_STATE_DIR,
+    CODEX_MCP_NODE_PATH: process.env.CODEX_MCP_NODE_PATH,
+    PATH: process.env.PATH,
+    PYTHONPATH: process.env.PYTHONPATH,
+    PYTHONUSERBASE: process.env.PYTHONUSERBASE,
+  };
+  t.after(() => {
+    for (const [key, value] of Object.entries(env)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  process.env.CODEX_SECURITY_PYTHON_COMMAND = python;
+  process.env.CODEX_SECURITY_STATE_DIR = path.join(root, "state");
+  return root;
 }
 
-const { executeWorkbench, runWorkbench } = await loadWorkbenchProcess();
-const { workbenchArgs } = await importSource(
-  path.join(import.meta.dirname, "../src/workbench-arguments.ts"),
-);
 async function userSitePython(): Promise<string> {
   // A caller's virtualenv may intentionally disable user-site imports.
-  const { stdout } = await promisify(execFile)(
-    process.env.PYTHON?.trim() || "python3",
-    ["-I", "-X", "utf8", "-B", "-c", "import sys; print(sys._base_executable)"],
-  );
+  const { stdout } = await promisify(execFile)(fixturePython, [
+    "-I",
+    "-X",
+    "utf8",
+    "-B",
+    "-c",
+    "import sys; print(sys._base_executable)",
+  ]);
   return stdout.trim();
 }
 
 async function fixtureWorkbench(root: string, source: string) {
-  const script = path.join(root, "workbench_db.py");
-  await writeFile(script, source);
-  const { executeWorkbench } = await loadWorkbenchProcess((source) =>
-    source.replace(
-      'return join(PLUGIN_ROOT, "scripts", "workbench_db.py");',
-      `return ${JSON.stringify(script)};`,
-    ),
-  );
-  return executeWorkbench as WorkbenchModule["executeWorkbench"];
+  await mkdir(path.join(root, "scripts"));
+  await writeFile(path.join(root, "scripts", "workbench_db.py"), source);
+  return workbench(root);
 }
 
-await test("workbench scalar arguments reach the Python parser literally", async () => {
-  const root = await temporaryDirectory("workbench-literal-arguments-");
-  try {
-    const scripts = path.resolve(import.meta.dirname, "../../scripts");
-    const executeParser = await fixtureWorkbench(
-      root,
-      `import json, sys
+await test("Python compressed-rollout reads inherit the plugin Node without Node on PATH", async (t) => {
+  const root = await fixture(t, await userSitePython());
+  const rollout = path.join(root, "rollout.jsonl.zst");
+  await writeFile(
+    rollout,
+    Buffer.from(
+      "KLUv/SA2sQEAeyJ0eXBlIjoic2Vzc2lvbl9tZXRhIiwicGF5bG9hZCI6eyJpZCI6ImNvbXByZXNzZWQifX0K",
+      "base64",
+    ),
+  );
+  const scripts = path.resolve(
+    import.meta.dirname,
+    "../../../../sdk/typescript/_bundled_plugin/scripts",
+  );
+  const execute = await fixtureWorkbench(
+    root,
+    `import json, os, sys
+from pathlib import Path
+sys.path.insert(0, ${JSON.stringify(scripts)})
+from workbench_scan_usage import _rollout_lines
+def main():
+    with _rollout_lines(Path(sys.argv[1])) as source:
+        contents = b"".join(source).decode("utf-8")
+    print(json.dumps({"contents": contents, "node": os.environ["CODEX_MCP_NODE_PATH"]}))
+`,
+  );
+  process.env.PATH = "";
+  for (const configured of [undefined, ""]) {
+    if (configured === undefined) delete process.env.CODEX_MCP_NODE_PATH;
+    else process.env.CODEX_MCP_NODE_PATH = configured;
+    const result = await execute([rollout]);
+    assert.equal(result.node, process.execPath);
+    assert.equal(
+      result.contents,
+      '{"type":"session_meta","payload":{"id":"compressed"}}\n',
+    );
+    assert.equal(process.env.CODEX_MCP_NODE_PATH, configured);
+  }
+});
+
+await test("workbench scalar arguments reach the Python parser literally", async (t) => {
+  const root = await fixture(t);
+  const scripts = path.resolve(import.meta.dirname, "../../scripts");
+  const executeParser = await fixtureWorkbench(
+    root,
+    `import json, sys
 sys.path.insert(0, ${JSON.stringify(scripts)})
 from workbench_cli import parse_args
 def main():
     print(json.dumps(vars(parse_args("argument transport"))))
 `,
-    );
-    const workerIds = [
-      "ordinary",
-      "--help",
-      "-",
-      "",
-      "λ 日本語😀\n\0",
-      "-key=value",
-      "x".repeat(200_000),
-      "--help",
-    ];
-    const result = await executeParser(
-      process.env.PYTHON?.trim() || "python3",
-      workbenchArgs("claim-deep-scan-dedup", {
-        scanId: randomUUID(),
-        workerId: randomUUID(),
-        promptPath: "--prompt.md",
-        artifactDir: "",
-        inputWorkerId: workerIds,
-      }),
-    );
-    assert.equal(result.prompt_path, "--prompt.md");
-    assert.equal(result.artifact_dir, "");
-    assert.deepEqual(result.input_worker_id, workerIds);
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
+  );
+  const workerIds = [
+    "--help",
+    "-",
+    "",
+    "λ 日本語😀\n\0",
+    "-key=value",
+    "x".repeat(200_000),
+    "--help",
+  ];
+  const result = await executeParser(
+    workbenchArgs("record-deep-scan-iteration", {
+      scanId: randomUUID(),
+      workerId: randomUUID(),
+      resultManifestPath: "--result.json",
+      noNewStreak: 1,
+      consecutiveErrors: 0,
+      inputWorkerId: workerIds,
+    }),
+  );
+  assert.equal(result.result_manifest_path, "--result.json");
+  assert.deepEqual(result.input_worker_id, workerIds);
 });
 
-for (const variable of ["PYTHONPATH", "PYTHONUSERBASE"]) {
-  await test(`isolated workbench ignores ${variable} startup hooks and preserves its environment`, async () => {
-    const root = await temporaryDirectory("workbench-python-startup-");
-    const marker = path.join(root, "startup-ran");
-    const python = await userSitePython();
-    const original = process.env[variable];
-    try {
-      process.env[variable] = path.join(root, "startup-hooks");
-      const hooks =
-        variable === "PYTHONPATH"
-          ? process.env[variable]
-          : (
-              await promisify(execFile)(python, [
-                "-E",
-                "-X",
-                "utf8",
-                "-B",
-                "-c",
-                "import site; print(site.getusersitepackages())",
-              ])
-            ).stdout.trim();
-      await mkdir(hooks, { recursive: true });
-      await writeFile(
-        path.join(
-          hooks,
-          variable === "PYTHONPATH" ? "sitecustomize.py" : "usercustomize.py",
-        ),
-        `from pathlib import Path\nPath(${JSON.stringify(marker)}).write_text("startup hook ran")\n`,
-      );
-      await promisify(execFile)(python, ["-X", "utf8", "-B", "-c", "pass"]);
-      assert.equal(await readFile(marker, "utf8"), "startup hook ran");
-      await rm(marker);
-
-      const executeFixture = await fixtureWorkbench(
-        root,
-        'import json, sys\nassert sys.dont_write_bytecode\ndef main():\n    print(json.dumps({"scans": []}))\n',
-      );
-      const result = await executeFixture(
-        python,
-        ["list-scans", "--limit", "1"],
-        undefined,
-        { isolatedPython: true },
-      );
-      assert.deepEqual(result.scans, []);
-      await assert.rejects(stat(marker), { code: "ENOENT" });
-      assert.equal(process.env[variable], path.join(root, "startup-hooks"));
-    } finally {
-      if (original === undefined) delete process.env[variable];
-      else process.env[variable] = original;
-      await rm(root, { recursive: true, force: true });
-    }
-  });
-}
-await test("workbench can import dependencies installed in the Python user site", async () => {
-  const root = await temporaryDirectory("workbench-python-user-site-");
-  const originalUserBase = process.env.PYTHONUSERBASE;
-  try {
-    const python = await userSitePython();
-    process.env.PYTHONUSERBASE = path.join(root, "user-base");
-    const { stdout: userSite } = await promisify(execFile)(python, [
-      "-E",
-      "-X",
-      "utf8",
-      "-B",
-      "-c",
-      "import site; print(site.getusersitepackages())",
-    ]);
-    await mkdir(userSite.trim(), { recursive: true });
+await test("only isolated workbench calls bypass startup hooks and user dependencies", async (t) => {
+  const python = await userSitePython();
+  const root = await fixture(t, python);
+  const modules = path.join(root, "modules");
+  const userBase = path.join(root, "user-base");
+  process.env.PYTHONPATH = modules;
+  process.env.PYTHONUSERBASE = userBase;
+  const { stdout } = await promisify(execFile)(python, [
+    "-X",
+    "utf8",
+    "-B",
+    "-c",
+    "import site; print(site.getusersitepackages())",
+  ]);
+  const userSite = stdout.trim();
+  await mkdir(modules);
+  await mkdir(userSite, { recursive: true });
+  const hooks = path.join(root, "hooks");
+  for (const [dir, hook] of [
+    [modules, "sitecustomize"],
+    [userSite, "usercustomize"],
+  ]) {
     await writeFile(
-      path.join(userSite.trim(), "synthetic_dependency.py"),
-      'VALUE = "user-site dependency"\n',
+      path.join(dir, hook + ".py"),
+      `with open(${JSON.stringify(hooks)}, "a") as log: log.write("${hook} ")`,
     );
-    const { stdout: imported } = await promisify(execFile)(python, [
-      "-E",
-      "-X",
-      "utf8",
-      "-B",
-      "-c",
-      "from synthetic_dependency import VALUE; print(VALUE)",
-    ]);
-    assert.equal(imported.trim(), "user-site dependency");
-    const executeFixture = await fixtureWorkbench(
-      root,
-      'import json, sys\nassert sys.dont_write_bytecode\nfrom synthetic_dependency import VALUE\ndef main():\n    print(json.dumps({"dependency": VALUE}))\n',
-    );
-    assert.deepEqual(await executeFixture(python, ["list-scans"]), {
-      dependency: "user-site dependency",
-    });
-  } finally {
-    if (originalUserBase === undefined) delete process.env.PYTHONUSERBASE;
-    else process.env.PYTHONUSERBASE = originalUserBase;
-    await rm(root, { recursive: true, force: true });
   }
+  await writeFile(
+    path.join(userSite, "fixture_dependency.py"),
+    'VALUE="from user site"',
+  );
+  const execute = await fixtureWorkbench(
+    root,
+    `import json, sys
+try:
+    from fixture_dependency import VALUE
+except ModuleNotFoundError:
+    VALUE = None
+def main():
+    print(json.dumps({"value": VALUE, "bytecode": not sys.dont_write_bytecode}))
+`,
+  );
+  assert.deepEqual(await execute(["list-scans"]), {
+    value: "from user site",
+    bytecode: false,
+  });
+  assert.equal(await readFile(hooks, "utf8"), "sitecustomize usercustomize ");
+  await rm(hooks);
+  assert.deepEqual(
+    await execute(["list-scans"], undefined, { isolatedPython: true }),
+    { value: null, bytecode: false },
+  );
+  await assert.rejects(stat(hooks), { code: "ENOENT" });
+  assert.equal(process.env.PYTHONPATH, modules);
+  assert.equal(process.env.PYTHONUSERBASE, userBase);
 });
-const root = await temporaryDirectory("workbench-framing-", true);
-const stateDir = path.join(root, "state");
-const previousStateDir = process.env.CODEX_SECURITY_STATE_DIR;
-try {
-  process.env.CODEX_SECURITY_STATE_DIR = stateDir;
+
+const run = await workbench();
+
+await test("argv preserves NUL, newlines and valid Unicode while replacing lone surrogates", async (t) => {
+  const root = await fixture(t);
   const target = path.join(root, "target");
   await mkdir(target);
-  const title = "--message\0café\n日本語😀high\ud800low\udfff";
-  const input = Buffer.from(
-    "--raw context\0café\n".repeat(20_000).trim(),
-    "utf8",
-  );
-  for (const stdin of [true, false]) {
-    const result = await executeWorkbench(
-      process.env.PYTHON?.trim() || "python3",
-      workbenchArgs("create-workspace", {
-        workspaceId: randomUUID(),
-        targetPath: target,
-        targetTitle: title,
-        userContextStdin: stdin,
-        userContext: stdin ? undefined : input.toString("utf8"),
-      }),
-      stdin ? input : undefined,
-    );
-    assert.equal(result.targetTitle, Buffer.from(title).toString("utf8"));
-    assert.equal(result.userContext, input.toString("utf8"));
-  }
-  assert.equal(
-    (await stat(path.join(stateDir, "workbench.sqlite3"))).isFile(),
-    true,
-  );
-  const artifactRoot = path.join(root, "artifacts");
-  await mkdir(artifactRoot, { mode: 0o700 });
-  const binary = Buffer.from([0xff, 0x00, 0x0a, 0x0d, 0xfe]);
-  const artifactArgs = [
-    "--artifact-root",
-    artifactRoot,
-    "--artifact-path",
-    "raw.bin",
-  ];
-  await executeWorkbench(
-    process.env.PYTHON?.trim() || "python3",
-    ["save-artifact", ...artifactArgs],
-    binary,
-  );
-  const saved = await executeWorkbench(
-    process.env.PYTHON?.trim() || "python3",
-    ["read-artifact", ...artifactArgs],
-  );
-  assert.deepEqual(Buffer.from(saved.content, "base64"), binary);
-  const replacementTarget = path.join(root, "target-\ufffd");
-  await mkdir(replacementTarget);
-  for (const rawBytePath of [false, true]) {
-    await test(
-      `workbench path framing with ${rawBytePath ? "a raw-byte collision" : "a Unicode target"}`,
-      { skip: rawBytePath && ["win32", "darwin"].includes(process.platform) },
-      async () => {
-        if (rawBytePath) {
-          await mkdir(
-            Buffer.concat([
-              Buffer.from(path.join(root, "target-")),
-              Buffer.from([0xff]),
-            ]),
-          );
-        }
-        const inspected = await executeWorkbench(
-          process.env.PYTHON?.trim() || "python3",
-          ["inspect-target", "--target-path", path.join(root, "target-\udcff")],
-        );
-        assert.equal(inspected.targetPath, replacementTarget);
-      },
-    );
-  }
-} finally {
-  if (previousStateDir === undefined)
-    delete process.env.CODEX_SECURITY_STATE_DIR;
-  else process.env.CODEX_SECURITY_STATE_DIR = previousStateDir;
-  await rm(root, { recursive: true, force: true });
-}
-
-await test("large saved context retains cancellation results and diagnostics", async () => {
-  const root = await temporaryDirectory("workbench-large-context-");
-  const previousStateDir = process.env.CODEX_SECURITY_STATE_DIR;
-  try {
-    const target = path.join(root, "target");
-    await mkdir(target);
-    await writeFile(path.join(target, "example.py"), "value = 1\n");
-    const state = path.join(root, "state");
-    process.env.CODEX_SECURITY_STATE_DIR = state;
-    const python = process.env.PYTHON || "python3";
-    const userContext = "x".repeat(1_500_000);
-    const begun = (await executeWorkbench(
-      python,
-      [
-        "begin-deep-scan",
-        "--target-path",
-        target,
-        "--scope",
-        ".",
-        "--thread-id",
-        "synthetic-owner",
-        "--scan-root",
-        path.join(root, "scans"),
-        "--user-context-stdin",
-      ],
+  const userContext = "--context\0café\n".repeat(20_000).trim();
+  const workspace = await run(
+    workbenchArgs("create-workspace", {
+      workspaceId: randomUUID(),
+      targetPath: target,
+      targetTitle: "--message\0café\n日本語😀high\ud800low\udfff",
       userContext,
-    )) as { deepScan: { scanId: string } };
-    const scanId = begun.deepScan.scanId;
-    const readScan = async () =>
-      (await executeWorkbench(python, ["get-scan", "--scan-id", scanId])) as {
-        workspace: {
-          results: { userContext: string; progress: { status: string } };
-        };
-      };
-    const current = await readScan();
-    assert.equal(current.workspace.results.userContext, userContext);
-    assert.equal(current.workspace.results.progress.status, "running");
-    await executeWorkbench(python, ["cancel-scan", "--scan-id", scanId]);
-    assert.equal(
-      (await readScan()).workspace.results.progress.status,
-      "canceled",
-    );
-    await assert.rejects(
-      runWorkbench([
-        "cancel-scan",
-        "--scan-id",
-        "00000000-0000-4000-8000-000000000000",
+    }),
+  );
+  assert.equal(
+    workspace.targetTitle,
+    "--message\0café\n日本語😀high\ufffdlow\ufffd",
+  );
+  assert.equal(workspace.userContext, userContext);
+
+  const replacement = path.join(root, "target-\ufffd");
+  await mkdir(replacement);
+  if (!["win32", "darwin"].includes(process.platform)) {
+    await mkdir(
+      Buffer.concat([
+        Buffer.from(path.join(root, "target-")),
+        Buffer.from([0xff]),
       ]),
-      (error: unknown) => {
-        assert.ok(error instanceof Error);
-        assert.match(error.message, /Codex Security scan not found/);
-        assert.ok(
-          error.cause instanceof Error &&
-            "stderr" in error.cause &&
-            "code" in error.cause,
-        );
-        assert.equal(error.message, String(error.cause.stderr).trim());
-        assert.ok(typeof error.cause.code === "number" && error.cause.code > 0);
-        return true;
-      },
     );
-  } finally {
-    if (previousStateDir === undefined)
-      delete process.env.CODEX_SECURITY_STATE_DIR;
-    else process.env.CODEX_SECURITY_STATE_DIR = previousStateDir;
-    await rm(root, { recursive: true, force: true });
   }
+  const inspected = await run([
+    "inspect-target",
+    "--target-path",
+    path.join(root, "target-\udcff"),
+  ]);
+  assert.equal(inspected.targetPath, replacement);
+});
+
+await test("artifact framing preserves binary stdin and concise contract errors", async (t) => {
+  const root = await fixture(t);
+  const args = ["--artifact-root", root, "--artifact-path"];
+  const binary = Buffer.from([0xff, 0x00, 0x0a, 0x0d, 0xfe]);
+  await run(["save-artifact", ...args, "raw.bin"], binary);
+  const saved = await run(["read-artifact", ...args, "raw.bin"]);
+  assert.deepEqual(Buffer.from(saved.content, "base64"), binary);
+  await assert.rejects(
+    run(["read-artifact", ...args, "missing.bin"]),
+    (error: Error) => {
+      assert.match(
+        error.message,
+        /Saved artifact: expected a file inside the scan directory/,
+      );
+      assert.doesNotMatch(error.message, /Traceback/);
+      return true;
+    },
+  );
+});
+
+await test("large saved context retains cancellation results and diagnostics", async (t) => {
+  const root = await fixture(t);
+  const target = path.join(root, "target");
+  await mkdir(target);
+  await writeFile(path.join(target, "example.py"), "value = 1\n");
+  const userContext = "--context\0café\n" + "x".repeat(1_500_000);
+  const { deepScan } = await run(
+    workbenchArgs("begin-deep-scan", {
+      targetPath: target,
+      scope: ".",
+      threadId: "owner",
+      scanRoot: path.join(root, "scans"),
+      userContextStdin: true,
+    }),
+    Buffer.from(userContext),
+  );
+  const identity = ["--scan-id", deepScan.scanId];
+  const read = async () =>
+    (await run(["get-scan", ...identity])).workspace.results;
+  const current = await read();
+  assert.equal(current.userContext, userContext);
+  assert.equal(current.progress.status, "running");
+  await run(["cancel-scan", ...identity]);
+  assert.equal((await read()).progress.status, "canceled");
+  await assert.rejects(
+    run(["cancel-scan", "--scan-id", randomUUID()]),
+    (error: Error) => {
+      assert.match(error.message, /Codex Security scan not found/);
+      const cause = error.cause as { code: number; stderr: string };
+      assert.equal(error.message, cause.stderr.trim());
+      assert.ok(cause.code > 0);
+      return true;
+    },
+  );
 });

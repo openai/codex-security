@@ -1,8 +1,10 @@
 import { z } from "zod";
+import { dependencyScopeSchema } from "./exploitability/caller-scope.js";
 import {
   DeepScanSettingsSchema,
   FailureSeveritySchema,
   ScanSettingsSchema,
+  ValidationProviderSettingsSchema,
 } from "./scan-settings.js";
 
 const nonempty = z.string().min(1);
@@ -27,6 +29,30 @@ export const ProjectScopeSchema = z.union([
   }),
 ]);
 
+export const dependencyAnalyzersSchema = z
+  .strictObject({
+    repository: z
+      .strictObject({})
+      .optional()
+      .describe("Investigate callers and dependency copies in the checkout."),
+    stacks: z
+      .strictObject({
+        input: nonempty
+          .regex(/\S/u)
+          .optional()
+          .describe(
+            "Capture file, directory or glob, relative to this config file.",
+          ),
+      })
+      .optional()
+      .describe("Investigate a captured stack when input is supplied."),
+  })
+  .refine(
+    (value) => Object.keys(value).length > 0,
+    "Select at least one analyzer.",
+  )
+  .meta({ minProperties: 1 });
+
 export const ProjectConfigInputSchema = z.strictObject({
   $schema: nonempty
     .optional()
@@ -45,6 +71,9 @@ export const ProjectConfigInputSchema = z.strictObject({
       scope: ProjectScopeSchema.optional().describe(
         "One scope variant. Omit for the whole repository. Mode compatibility is checked after overrides.",
       ),
+      exclude_paths: ScanSettingsSchema.shape.excludePaths.describe(
+        "Literal files or directories relative to the selected repository. Exclusions take precedence over inclusions.",
+      ),
       knowledge_base: ScanSettingsSchema.shape.knowledgeBasePaths.describe(
         "Context files or directories, relative to this file. An empty list selects no additional context.",
       ),
@@ -53,6 +82,9 @@ export const ProjectConfigInputSchema = z.strictObject({
       ),
       validation_file: ScanSettingsSchema.shape.validationPromptFile.describe(
         "Custom validation instructions, relative to this file; not supported in active deep scans.",
+      ),
+      validation: ValidationProviderSettingsSchema.optional().describe(
+        "Optional host-side follow-up validation provider. Omit to use Codex static validation.",
       ),
       deep: z
         .strictObject({
@@ -67,6 +99,32 @@ export const ProjectConfigInputSchema = z.strictObject({
         .optional()
         .describe(
           "Deep defaults; a valid block may be retained while standard mode is selected.",
+        ),
+    })
+    .optional(),
+  exploitability: z
+    .strictObject({
+      scope: dependencyScopeSchema,
+      analyzers: dependencyAnalyzersSchema
+        .optional()
+        .describe(
+          "Omit to enable all analyzers. An explicit map enables only the named analyzers. Stacks runs only when given input.",
+        ),
+      evidence_sources: z
+        .array(
+          z.strictObject({
+            server: nonempty.describe("Server name in codex.mcp_servers."),
+            instructions: z
+              .string()
+              .regex(/\S/u)
+              .describe(
+                "When to use this server and what evidence its tools can provide.",
+              ),
+          }),
+        )
+        .optional()
+        .describe(
+          "MCP servers the investigator can query during a reviewed dependency check.",
         ),
     })
     .optional(),

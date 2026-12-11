@@ -4,36 +4,21 @@ from __future__ import annotations
 
 import copy
 import os
-import re
 from collections.abc import Callable, Sequence
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any
 
 from finalize_scan_contract import (
     ContractError,
+    FindingScope,
+    MissingScanLocalFileError,
     _require_portable_relative_path,
     _require_str,
     _validate_schema_node,
+    finding_within_scope,
     open_scan_local_file_descriptor,
-    path_within_scope,
 )
 from workbench.saved_coverage import _project_worker_coverage_row, _saved_coverage_id
-
-
-def _checkpoint_head_directory(relative: str) -> Path | None:
-    path = Path(relative)
-    if path.name == "checkpoint-head.json":
-        return path.parent
-    if path.parent.name == "checkpoint-heads":
-        return path.parent.parent
-    return None
-
-
-def _is_source_order_snapshot(relative: str) -> bool:
-    path = Path(relative)
-    return path.parent == Path("source-order") and bool(
-        re.fullmatch(r"[0-9a-f]{64}\.json", path.name)
-    )
 
 
 def capture_receipt_checkpoints(
@@ -74,16 +59,13 @@ def retain_recorded_receipt_ownership(
     sources: list[tuple[str, dict[str, Any], str | None]],
     digest: Callable[[Any], str],
     include_paths: Sequence[str],
-    finding_scope: Sequence[tuple[str, bool]] | None = None,
+    finding_scope: FindingScope,
 ) -> None:
     # Checkpoints are written by the host tool; direct result files can be authored
     # without it. Compare the entire payload within the same worker attempt.
     def payload_digest(draft: dict[str, Any]) -> str:
         return digest({key: value for key, value in draft.items() if key != "handoffClaimToken"})
 
-    scope = (
-        finding_scope if finding_scope is not None else [(path, False) for path in include_paths]
-    )
     recorded: dict[Path, set[str]] = {}
     for relative, draft, worker_id in sources:
         directory = Path(relative).parent
@@ -95,19 +77,7 @@ def retain_recorded_receipt_ownership(
                 scoped = [
                     finding
                     for finding in draft["findings"]
-                    if isinstance(finding, dict)
-                    and isinstance(finding.get("locations"), list)
-                    and any(
-                        isinstance(location, dict)
-                        and isinstance(location.get("path"), str)
-                        and any(
-                            PurePosixPath(location["path"]) == PurePosixPath(path)
-                            if is_file
-                            else path_within_scope(location["path"], path)
-                            for path, is_file in scope
-                        )
-                        for location in finding["locations"]
-                    )
+                    if isinstance(finding, dict) and finding_within_scope(finding, finding_scope)
                 ]
                 payloads.add(payload_digest({**draft, "findings": scoped}))
     for relative, draft, worker_id in sources:
@@ -125,6 +95,7 @@ def retain_recorded_receipt_ownership(
 def resolve_coverage_receipts(
     scan_dir: Path, item: dict[str, Any], worker: Any, relative: str
 ) -> Any:
+    """Qualify worker receipt references relative to their source checkpoint for use in parent coverage."""
     refs = item.get("receiptRefs", [])
     if not isinstance(refs, list):
         return refs
@@ -414,9 +385,7 @@ def _generic_surface_updates(
                     for ref in previous_refs if isinstance(previous_refs, list) else []:
                         if ref not in refs:
                             failure = receipt_error(ref) if repaired else None
-                            replaceable = failure is not None and isinstance(
-                                failure.__cause__, FileNotFoundError
-                            )
+                            replaceable = isinstance(failure, MissingScanLocalFileError)
                             if repaired and isinstance(ref, str):
                                 try:
                                     normalized = _require_portable_relative_path(

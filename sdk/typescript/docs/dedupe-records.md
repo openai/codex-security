@@ -6,39 +6,26 @@ Findings API. It performs no authentication, update checks, local Codex launches
 candidate retrieval, or persistence. The host owns repository authorization,
 model execution, sessions, credentials, cancellation of remote work, and cleanup.
 
-The SDK equivalent is:
+## A minimal exchange
 
-```typescript
-import { deduplicateRecords } from "@openai/codex-security";
+To check the connection before dispatching reviews, send an empty batch as
+one line on the CLI's stdin. Keep the pipe open.
 
-const result = await deduplicateRecords(input, {
-  reviewRunner: {
-    async run(request, { signal } = {}) {
-      return await hostReview(request, signal); // Return the structured answer.
-    },
-  },
-  signal: controller.signal,
-});
+```text
+{"jsonrpc":"2.0","id":"run-1","method":"run","params":{"version":1,"observations":[],"candidateRelationships":[]}}
 ```
 
-`DeduplicateRecordsInput`, `DeduplicateRecordsResult`,
-`DeduplicationReviewRequest`, and `DeduplicationReviewRunner` are exported types.
-The entry point validates the input structure, unique identities, and candidate
-references before any review.
+The CLI writes one line to stdout with the same run ID. With no candidates,
+this exchange makes zero model calls.
 
-### SDK validation feedback
+```text
+{"jsonrpc":"2.0","id":"run-1","result":{"version":1,"status":"completed","groups":[],"unresolved":[]}}
+```
 
-A custom review runner can check a proposed answer before closing its review.
-Call `options.validate(candidate)` on the original options object. Cloning or
-spreading it omits this callback. A valid candidate returns normally.
-
-When `InvalidDeduplicationDecision` is thrown, send its `message` back to the
-same open review and request a correction within the runner’s attempt and time
-budgets. Propagate other errors. Stop accepting submissions before resolving
-`run`. The SDK validates the returned answer again.
-
-By default a failed review produces an unresolved batch. Set `throwReviewErrors`
-to `true` to receive the original exception, including a typed invalid decision.
+For a populated batch, supply observations and candidate relationships as below.
+[Answer each review](#review-exchange) using its own request ID, then read the
+[terminal result](#final-response-and-persistence) using your original run ID.
+The [Python host](#runnable-python-fake-host) demonstrates the complete exchange.
 
 ## Input and identities
 
@@ -50,7 +37,8 @@ from -9007199254740991 through 9007199254740991 and are compared without coercio
 Use strings for larger numeric identifiers. Review IDs are generated strings;
 request and response ID namespaces are directional.
 
-The host sends:
+The following messages are expanded for reading. Serialize each object to a
+single line before writing it to the pipe. For a populated batch, the host sends:
 
 ```json
 {
@@ -79,6 +67,16 @@ locations, evidence, and all available source/revision information. Provenance
 must describe the actual source; it does not authorize additional repository
 access. Unknown extension fields are preserved. This does not require creating
 scan manifests or other saved-scan artifacts.
+
+For an imported observation, set `"kind": "imported"` on its entry alongside
+`id` and `finding`. Supply the actual source in `finding.provenance.source`
+and retain original source references and evidence as extensions. Imported
+findings may omit `ruleId`, `identity`, `taxonomy`, and `remediation`. If
+there is no known repository line, supply an empty `locations` array and
+preserve any file-level evidence in the original source data. All other
+Finding requirements apply. Entries without a kind use the full Finding
+schema. A SAME review must return a merged finding that satisfies the schema
+of the assigned canonical original.
 
 Observation IDs are host-owned, nonempty strings, unique within `observations`.
 Supply the pending observations and their retrieved neighbors together as original
@@ -135,8 +133,7 @@ and beneficiaries are nonempty. Candidate-only observations never become
 beneficiaries, even when selected as the final representative. An incoming
 observation participating in several reviews appears in each review's metadata.
 
-This is additive metadata: JSON-RPC remains 2.0 and input/result versions remain 1.
-Older hosts may ignore it; hosts that require attribution must validate it
+Hosts that use attribution for accounting must validate it
 and reject missing or unknown identities before executing a review. Persist the
 request UUID and attribution before provisioning remote execution. The host owns
 accounting and any partitioning of invocation anchors by origin scan; the CLI
@@ -190,14 +187,6 @@ a complete merged finding.
 Codex Security validates these contracts and all assigned ID references after
 receiving the answer. A completed remote model turn alone is insufficient.
 
-### Hosted validation feedback
-
-Verify the worker upgrade before enabling LF framing, and retain a compatible worker for rollback. Keep earlier reviews with ambiguous outcomes fenced. With either legacy peer, the host submits once over the original version-1 exchange. A feedback-capable host sets `CODEX_SECURITY_RECORDS_FRAMING=lf` and waits for `capabilities.reviewValidation: 1` on `review.run`. Send `review.validate` with a unique ID, the active `params.requestId` and the candidate in `params.result`. Terminate frames with LF or CRLF. In LF mode a bare CR is JSON whitespace and a missing final LF leaves an outstanding review uncertain.
-
-A `valid: true` reply permits final submission. For `valid: false`, a host may deliver `invalid_decisions` to the same review only when authorized by the original customer policy. Otherwise report the rejection and clean up. Wait for each reply. One validation may queue while a reply flushes. The host owns cleanup and may retry only after confirmed nonacceptance or with idempotency.
-
-Validation or a host rejection with `error.data.feedbackVersion: 1` and a string `kind` negotiates typed failures. Kinds are `cancelled`, `permanent_rejection`, `transient_rejection`, `invalid_decisions`, `internal_failure` and `uncertain_acceptance`. Unknown kinds map to `uncertain_acceptance` and validator exceptions to `internal_failure`. The CLI preserves `host.code` and serializable `host.data`. A serialization failure retains the kind and code. Send precision-sensitive numbers and IDs as strings.
-
 For failure or an inconclusive review, send an explicit error:
 
 ```json
@@ -212,18 +201,89 @@ For failure or an inconclusive review, send an explicit error:
 }
 ```
 
-The CLI never resubmits a review, including after this error. Invalid model
-answers, missing decisions, and host errors make a legacy run unresolved;
+A host error ends the review without another submission. By default, invalid final model
+answers, missing final decisions, and host errors make the whole batch unresolved;
 previous successful reviews in that run do not become persistence decisions.
-The existing algorithm treats a validated `DISTINCT` as a nonmatch, when
+The CLI treats a validated `DISTINCT` as a nonmatch, when
 supplied finding content is insufficient to establish a shared correction. If the host considers the review
 inconclusive, it must return an error rather than manufacture a `DISTINCT` answer.
 No new `INCONCLUSIVE` model decision is introduced.
 
-The existing screening, independent pair review, contradiction-aware grouping, and
-severity-based representative selection are reused. No local review checkpoints
-are read or written in records mode. Local saved-scan execution retains its
-existing tool-submission validation and workflow checkpoints.
+### Continuing a review
+
+A `review.run` request with `supportsContinuation: true` can receive the result
+`{"status":"missing_submission"}`. Send this only after verifying that the
+original turn completed without a pending decision or blocker. Keep that
+review session open. The CLI then sends one `review.continue` request with a
+fresh JSON-RPC ID and `params: {requestId, prompt}`. The request ID in the
+parameters identifies the original review. Submit the prompt in the same
+session and reply on the new JSON-RPC ID. The correction omits
+`supportsContinuation`, so the host releases the session after that turn. A second missing submission ends
+the review as unresolved. A pending tool call stays in the original turn.
+An uncertain outcome or explicit blocker follows the
+existing error path. Hosts without continuation support can ignore the field.
+
+When `review.run` also advertises `supportsSubmissionValidation: true`, a host
+can keep a pending decision tool call open by adding `reviewPending: true` to
+the JSON-RPC reply envelope, alongside `id` and `result`. Put the raw tool
+arguments in `result`; only the host sets the envelope flag. The CLI checks
+the arguments against the original assignment. If valid, it sends
+`review.release` with `{requestId}`. Release the session and reply
+`{"status":"released"}` only after cleanup succeeds. If invalid, the CLI sends
+`review.continue` with the validation error. Return that prompt to the pending
+tool call in the same session. Release the session and reply with the corrected
+decision. The CLI validates this final answer and allows no further correction.
+Either follow-up uses a fresh JSON-RPC ID. A host that has already closed the
+session returns its ordinary final answer as before.
+
+### Optional validation receipts
+
+Set `CODEX_SECURITY_RECORDS_FRAMING=lf` before starting the CLI and wait for
+`capabilities.reviewValidation: 1` on the `review.run` envelope. This setting
+requires LF or CRLF after every frame. A bare CR is JSON whitespace. An
+unterminated reply leaves an outstanding review uncertain. The default
+framing also accepts bare CR as a delimiter. Framing stays fixed for the run.
+
+To check a candidate while its tool call is still open, send the following
+request with the active review ID and a fresh ID for each validation.
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "check-1",
+  "method": "review.validate",
+  "params": {
+    "requestId": "<review UUID>",
+    "result": {
+      "decisions": {
+        "pair-1": { "decision": "DISTINCT", "rationale": "Independent fixes." }
+      }
+    }
+  }
+}
+```
+
+Wait for each receipt. The CLI can queue one check while flushing the previous
+receipt. On `result.valid: true`, submit the final answer on the original review
+ID. The CLI validates that answer again. On `result.valid: false`, return
+`result.failure.message` to the same open tool call only if the original policy
+allows correction. Otherwise reject the review and clean up. Preflight neither
+starts another turn nor releases a session. Hosts can still use the pending
+submission and continuation flow above.
+
+An unadvertised check on an active review returns `-32601` on the check ID
+and leaves the review open. Stale, late, malformed or repeated checks end the
+run. Fatal validation errors answer both the check and run IDs when distinct.
+
+A check on an advertised session or a host error with
+`error.data.feedbackVersion: 1` and a string `kind` enables typed failures for
+the run. The CLI reports `cancelled`, `permanent_rejection`, `transient_rejection`,
+`invalid_decisions`, `internal_failure` or `uncertain_acceptance` in
+`error.data.kind`. Unknown kinds and disconnects with an outstanding review
+are uncertain. Validator faults are internal failures. Host rejections preserve
+`error.data.host.code` and serializable `error.data.host.data`. Send
+precision-sensitive numbers as strings. Retry only after confirmed
+nonacceptance or with idempotency.
 
 ## Final response and persistence
 
@@ -251,7 +311,7 @@ anchor; they are not assigned singleton dispositions. Groups can join observatio
 from different scans and include a severity-selected representative from any
 member. All returned IDs identify original observations, never canonical records.
 
-A failed or inconclusive legacy review returns no groups and marks every anchor unresolved
+Without typed failures, a failed or inconclusive review returns no groups and marks every anchor unresolved
 with reason `review_failed`, an `observationId`, and a diagnostic `message`.
 Any unresolved entry makes `status` equal `unresolved`.
 
@@ -262,6 +322,30 @@ original evidence. Do not treat a failed run, absent final response, or unresolv
 observation as unique. Cross-run replay/idempotency and reconciliation of remote
 work whose acceptance is uncertain belong to the host; a new process creates
 new review IDs and does not resume earlier remote execution.
+
+## TypeScript integration
+
+The SDK accepts the same input and returns the result directly. In this host
+integration, provide an authorized `reviewRunner` that executes the request
+and returns the structured answer. Pass an `AbortSignal` to support cancellation.
+
+```ts
+import {
+  deduplicateRecords,
+  type DeduplicateRecordsInput,
+  type DeduplicationReviewRunner,
+} from "@openai/codex-security";
+
+export function reviewDuplicates(
+  input: DeduplicateRecordsInput,
+  reviewRunner: DeduplicationReviewRunner,
+  signal: AbortSignal,
+) {
+  return deduplicateRecords(input, { reviewRunner, signal });
+}
+```
+
+`DeduplicateRecordsResult` and `DeduplicationReviewRequest` are also exported.
 
 ## Cancellation and protocol failures
 
@@ -276,8 +360,10 @@ If a terminal response is already being written, cancellation closes the output
 instead of sending a second response; the host must discard an incomplete reply.
 The host must also cancel/reconcile its remote turn; terminating this CLI cannot
 cancel host-owned execution. SIGINT/SIGTERM also stop the run. EOF, pipe errors,
-or closed pipes stop scheduling; an error is returned when stdout remains usable.
-EOF preserves a selected response while stdout drains. A fatal validation error answers both request IDs. Cancellation queues behind a validation receipt but can abandon an unrelated blocked review write. Closing stdout or signaling the process interrupts blocked writes.
+or closed pipes stop scheduling. The CLI reports an error when stdout remains usable.
+EOF preserves a selected reply while it drains. Cancellation waits for validation
+receipts already being written. Closing stdout or signaling the process
+interrupts a blocked write.
 
 Malformed JSON yields `-32700`; malformed envelopes, duplicate/unknown/mismatched
 review responses, multiple runs, and mismatched cancellation yield `-32600`.
@@ -350,5 +436,3 @@ errors for incomplete/uncertain remote outcomes, and owns remote cancellation
 and persistence. Fake-host tests do not establish live Managed Agents
 compatibility; that requires an integration test with the separately implemented
 adapter.
-
-The Node records host waits for the write callback on a native Writable such as `process.stdout`. Plain `write` adapters retain synchronous delivery.

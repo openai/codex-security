@@ -1,262 +1,83 @@
+import { readJsonLines } from "./support/json.js";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import {
-  mkdir,
-  mkdtemp,
-  readFile,
-  realpath,
-  rm,
-  writeFile,
-} from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { watch } from "node:fs";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
 import { expect, test } from "bun:test";
+import { parse as parseToml } from "smol-toml";
 import { runCodexSkillCommand } from "../src/cli.js";
-import {
-  inlineToml,
-  writeCodexConfig,
-  type JsonObject,
-} from "../src/config.js";
-import {
-  prepareCodexSecurityCredentialHome,
-  resolveCodexCommand,
-} from "../src/runtime.js";
+import { writeCodexConfig, type JsonObject } from "../src/config.js";
+import { prepareCodexSecurityCredentialHome } from "../src/runtime.js";
 import { capture } from "./cli-fixtures.js";
+import { readOperationTelemetry } from "../src/operation-telemetry.js";
+import {
+  modelCatalog,
+  nativeSkillEnvironment,
+  runNativeSkill,
+  skillProxy,
+} from "./support/native-skill.js";
+import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
-test.each([
-  ["codex_security_deep_scan", true, false],
-  ["codex_security_deep_scan", true, true],
-  ["codex_security_deep_scan", false, false],
-  ["codex-security", true, false],
-] as const)(
-  "native configuration fixture owns preflight shutdown: client=%s, layers=%p, error=%p",
-  async (clientName, includeLayers, error) => {
-    const root = await mkdtemp(join(tmpdir(), "native-config-lifetime-"));
-    const exited = join(root, "native-exited");
-    const response = {
-      id: 2,
-      ...(error
-        ? { error: { code: -32603, message: "synthetic configuration error" } }
-        : {
-            result: {
-              config: { model: "synthetic-model", daybreak: true },
-              origins: { daybreak: { name: { type: "user" } } },
-              layers: [{ name: { type: "user" }, config: { daybreak: true } }],
-            },
-          }),
-    };
-    const child = spawn(
-      process.execPath,
-      [
-        fileURLToPath(
-          new URL("./fixtures/skill-native-config.mjs", import.meta.url),
-        ),
-        "-e",
-        `const { createInterface } = require("node:readline");
-         const { writeFileSync } = require("node:fs");
-         createInterface({ input: process.stdin }).on("line", line => {
-           const request = JSON.parse(line);
-           const response = request.method === "config/read"
-             ? ${JSON.stringify(response)}
-             : { id: request.id, result: {} };
-           process.stdout.write(JSON.stringify(response) + "\\n");
-         });
-         process.on("exit", () => writeFileSync(${JSON.stringify(exited)}, "exited"));`,
-      ],
-      {
-        env: { ...process.env, SYNTHETIC_NATIVE_CODEX: process.execPath },
-        stdio: ["pipe", "pipe", "pipe"],
-        windowsHide: true,
-      },
-    );
-    const closed = once(child, "close");
-    const lines = createInterface({ input: child.stdout });
-    const timeout = setTimeout(() => child.kill(), 10_000);
-    try {
-      child.stdin.write(
-        JSON.stringify({
-          id: 1,
-          method: "initialize",
-          params: { clientInfo: { name: clientName } },
-        }) + "\n",
-      );
-      await once(lines, "line");
-      child.stdin.write(
-        JSON.stringify({
-          id: 2,
-          method: "config/read",
-          params: { includeLayers },
-        }) + "\n",
-      );
-      const [line] = await once(lines, "line");
-      expect(line).toBe(JSON.stringify(response));
-      if (clientName === "codex_security_deep_scan" && includeLayers) {
-        expect(await readFile(exited, "utf8")).toBe("exited");
-        child.stdin.end();
-        child.kill("SIGTERM");
-      } else {
-        await expect(readFile(exited, "utf8")).rejects.toHaveProperty(
-          "code",
-          "ENOENT",
-        );
-        child.stdin.end();
-      }
-      await closed;
-      expect(await readFile(exited, "utf8")).toBe("exited");
-    } finally {
-      child.stdin.end();
-      await closed;
-      clearTimeout(timeout);
-      lines.close();
-      child.stderr.destroy();
-      await rm(root, { recursive: true, force: true });
-    }
-  },
-);
+function proxyProcess(source: string) {
+  return spawn(process.execPath, [skillProxy, "-e", source], {
+    env: { ...process.env, SYNTHETIC_NATIVE_CODEX: process.execPath },
+    timeout: 10_000,
+    windowsHide: true,
+  });
+}
 
-test.each([0, 23])(
-  "native configuration fixture preserves early exit %p with its input still open",
-  async (exitCode) => {
-    const child = spawn(
-      process.execPath,
-      [
-        fileURLToPath(
-          new URL("./fixtures/skill-native-config.mjs", import.meta.url),
-        ),
-        "-e",
-        `process.stderr.write("synthetic native exit\\n"); process.exitCode = ${exitCode};`,
-      ],
-      {
-        env: { ...process.env, SYNTHETIC_NATIVE_CODEX: process.execPath },
-        stdio: ["pipe", "ignore", "pipe"],
-        windowsHide: true,
-      },
-    );
-    const closed = once(child, "close");
-    let diagnostic = "";
-    child.stderr.on("data", (chunk) => {
-      diagnostic += chunk;
+// The origins reader kills the proxy after a single config response. On Windows
+// it must finish reaping the native child before sending that response.
+test("proxy closes its native child before replying to the origins reader", async () => {
+  await using temp = await scopedTemporaryDirectory("native-origins-");
+  const exited = join(temp.path, "exited");
+  const child = proxyProcess(`
+    require("node:readline").createInterface({input:process.stdin}).on("line", line=>{
+      const {id,method}=JSON.parse(line);
+      if(method==="config/read") console.log(JSON.stringify({id,result:{}}));
     });
-    const timeout = setTimeout(() => child.kill(), 10_000);
-    try {
-      const [code, signal] = await closed;
-      expect({ code, signal, diagnostic }).toEqual({
-        code: exitCode,
-        signal: null,
-        diagnostic: "synthetic native exit\n",
-      });
-    } finally {
-      clearTimeout(timeout);
-      child.stdin.destroy();
-      child.stderr.destroy();
-      child.kill();
-    }
-  },
-);
-
-test.each([
-  ["trusted", undefined, "patch", ""],
-  ["untrusted", undefined, "patch", ""],
-  [undefined, undefined, "patch", ""],
-  ["trusted", "openai", "patch", ""],
-  ["trusted", undefined, "verify-fix", ""],
-  ["trusted", undefined, "patch", "component"],
-] as const)(
-  "stored-auth commands preserve native project configuration (%s, provider: %s, command: %s, subdirectory: %s)",
-  async (trust, modelProvider, command, subdirectory) => {
-    const root = await realpath(
-      await mkdtemp(join(tmpdir(), "codex-security-native-config-")),
+    process.on("exit",()=>require("node:fs").writeFileSync(${JSON.stringify(exited)},"done"));
+  `);
+  const closed = once(child, "close");
+  const output = createInterface({ input: child.stdout });
+  try {
+    child.stdin.write(
+      JSON.stringify({
+        method: "initialize",
+        params: { clientInfo: { name: "codex_security_deep_scan" } },
+      }) + "\n",
     );
-    const repository = join(root, "repository");
-    const directory = join(repository, subdirectory);
-    const ambientHome = join(root, "ambient");
-    const environment = {
-      ...Object.fromEntries(
-        Object.entries(process.env).filter(([name]) =>
-          /^(path|systemroot|comspec|temp|tmp|tmpdir)$/iu.test(name),
-        ),
-      ),
-      CODEX_HOME: ambientHome,
-      CODEX_SECURITY_STATE_DIR: join(root, "state"),
-      SYNTHETIC_NATIVE_CODEX: resolveCodexCommand({}).command,
-    };
-    try {
-      await mkdir(directory, { recursive: true });
-      execFileSync("git", ["init", "--quiet", repository]);
-      await writeCodexConfig(join(repository, ".codex", "config.toml"), {
-        mcp_servers: {
-          synthetic: { command: "synthetic-unused-command", enabled: false },
-        },
-      });
-      await writeCodexConfig(join(ambientHome, "config.toml"), {
-        cli_auth_credentials_store: "file",
-        ...(trust === undefined
-          ? {}
-          : { projects: { [repository]: { trust_level: trust } } }),
-      });
-      const sharedHome = await prepareCodexSecurityCredentialHome(environment);
-      await writeCodexConfig(join(sharedHome, "config.toml"), {
-        projects: {
-          [repository]: {
-            trust_level: trust === "trusted" ? "untrusted" : "trusted",
-          },
-        },
-      });
-      await writeFile(
-        join(sharedHome, "auth.json"),
-        JSON.stringify({
-          auth_mode: "apikey",
-          OPENAI_API_KEY: "SYNTHETIC_KEY",
-        }),
-        { mode: 0o600 },
-      );
-      const stdout = capture();
-      const stderr = capture();
-      const status = await runCodexSkillCommand(
-        [
-          fileURLToPath(
-            new URL("./fixtures/skill-native-config.mjs", import.meta.url),
-          ),
-          "app-server",
-          "--disable",
-          "plugins",
-          "--config",
-          "analytics.enabled=false",
-        ],
-        {
-          command,
-          auth: "chatgpt",
-          modelProvider,
-          directory,
-          stdout: stdout.stream,
-          stderr: stderr.stream,
-          appServer: {
-            directory,
-            prompt: "Synthetic finding",
-            threadSource:
-              command === "patch"
-                ? "security_remediation"
-                : "security_validation",
-            ...(command === "verify-fix"
-              ? { sandbox: "read-only" as const }
-              : {}),
-          },
-        },
-        { command: process.execPath },
-        environment,
-      );
-      expect(status, stderr.text()).toBe(0);
-      expect(JSON.parse(stdout.text())).toMatchObject({
-        modelProvider: "openai",
-        projectServerConfigured: trust === "trusted",
-      });
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
-  },
-);
+    child.stdin.write(
+      JSON.stringify({
+        id: 2,
+        method: "config/read",
+        params: { includeLayers: true },
+      }) + "\n",
+    );
+    expect((await output[Symbol.asyncIterator]().next()).value).toBe(
+      '{"id":2,"result":{}}',
+    );
+    expect(await readFile(exited, "utf8")).toBe("done");
+  } finally {
+    child.stdin.end();
+    await closed;
+  }
+});
+
+test("proxy propagates early native failure while its input is still open", async () => {
+  const child = proxyProcess(
+    'console.error("synthetic failure"); process.exitCode=23',
+  );
+  let diagnostic = "";
+  child.stderr.setEncoding("utf8").on("data", (chunk) => {
+    diagnostic += chunk;
+  });
+  expect(await once(child, "close")).toEqual([23, null]);
+  expect(diagnostic).toBe("synthetic failure\n");
+});
 
 const disabledDaybreakFeatures = {
   cli_daybreak: false,
@@ -264,359 +85,477 @@ const disabledDaybreakFeatures = {
   api_key_model_discovery: false,
 };
 
-async function withStoredApiKey(
-  command: "patch" | "verify-fix",
-  check: (fixture: {
-    root: string;
-    environment: Record<string, string>;
-    ambientHome: string;
-    sharedHome: string;
-    repository: string;
-    run: (overrides?: JsonObject) => Promise<{
-      daybreak: boolean | null;
-      daybreakEnabled: boolean | null;
-      daybreakFeatures: Record<string, boolean | null>;
-    }>;
-  }) => Promise<void>,
-): Promise<void> {
-  const root = await realpath(
-    await mkdtemp(join(tmpdir(), "codex-security-stored-daybreak-")),
-  );
+async function storedApiKey(root: string) {
   const repository = join(root, "repository");
-  const ambientHome = join(root, "ambient");
-  const environment = {
-    ...Object.fromEntries(
-      Object.entries(process.env).filter(([name]) =>
-        /^(path|systemroot|comspec|temp|tmp|tmpdir)$/iu.test(name),
-      ),
-    ),
-    CODEX_HOME: ambientHome,
-    CODEX_SECURITY_STATE_DIR: join(root, "state"),
-    SYNTHETIC_NATIVE_CODEX: resolveCodexCommand({}).command,
-  };
-  try {
-    await mkdir(repository);
-    execFileSync("git", ["init", "--quiet", repository]);
-    const sharedHome = await prepareCodexSecurityCredentialHome(environment);
-    await writeFile(
-      join(sharedHome, "auth.json"),
-      JSON.stringify({
-        auth_mode: "apikey",
-        OPENAI_API_KEY: "SYNTHETIC_KEY",
-      }),
-      { mode: 0o600 },
-    );
-    await check({
-      root,
-      environment,
-      ambientHome,
-      sharedHome,
+  await mkdir(repository);
+  execFileSync("git", ["init", "--quiet", repository]);
+  const environment: Record<string, string> = nativeSkillEnvironment(root);
+  const ambientHome = environment["CODEX_HOME"]!;
+  const sharedHome = await prepareCodexSecurityCredentialHome(environment);
+  await writeFile(
+    join(sharedHome, "auth.json"),
+    JSON.stringify({ auth_mode: "apikey", OPENAI_API_KEY: "SYNTHETIC_KEY" }),
+    { mode: 0o600 },
+  );
+  async function run(
+    overrides: JsonObject = {},
+    auth: "auto" | "api-key" = "auto",
+    command: "patch" | "verify-fix" = "patch",
+  ) {
+    const env =
+      auth === "api-key"
+        ? { ...environment, OPENAI_API_KEY: "SYNTHETIC_KEY" }
+        : environment;
+    const { config, thread } = await runNativeSkill(
+      command,
       repository,
-      run: async (overrides = {}) => {
-        const stdout = capture();
-        const stderr = capture();
-        const status = await runCodexSkillCommand(
-          [
-            fileURLToPath(
-              new URL("./fixtures/skill-native-config.mjs", import.meta.url),
-            ),
-            "app-server",
-            "--disable",
-            "plugins",
-            "--config",
-            "analytics.enabled=false",
-            ...Object.entries(overrides).flatMap(([key, value]) => [
-              "--config",
-              `${key}=${inlineToml(value)}`,
-            ]),
-          ],
-          {
-            command,
-            auth: "auto",
-            codexOverrides: overrides,
-            directory: repository,
-            stdout: stdout.stream,
-            stderr: stderr.stream,
-            appServer: {
-              directory: repository,
-              prompt: "Synthetic finding",
-              threadSource:
-                command === "patch"
-                  ? "security_remediation"
-                  : "security_validation",
-              ...(command === "verify-fix"
-                ? { sandbox: "read-only" as const }
-                : {}),
-            },
-          },
-          { command: process.execPath },
-          environment,
-        );
-        expect(status, stderr.text()).toBe(0);
-        return JSON.parse(stdout.text());
-      },
-    });
-  } finally {
-    await rm(root, { recursive: true, force: true });
+      env,
+      overrides,
+      { auth },
+    );
+    return { ...config, daybreakEnabled: thread.daybreakEnabled ?? null };
   }
+  return { root, repository, environment, ambientHome, sharedHome, run };
 }
 
 test.each([
-  ["patch", true],
-  ["patch", false],
-  ["verify-fix", true],
+  ["trusted", "patch", "component"],
+  ["trusted", "verify-fix", ""],
+  ["untrusted", "patch", ""],
+  [undefined, "patch", ""],
 ] as const)(
-  "%s preserves ambient Daybreak %p with a stored API key",
-  async (command, daybreak) => {
-    await withStoredApiKey(
-      command,
-      async ({ ambientHome, sharedHome, run }) => {
-        await writeCodexConfig(join(ambientHome, "config.toml"), { daybreak });
-        await writeCodexConfig(join(sharedHome, "config.toml"), {
-          daybreak: !daybreak,
-        });
-        expect(await run()).toMatchObject({
-          daybreak,
-          daybreakEnabled: daybreak ? true : null,
-        });
+  "stored %p trust for %s takes precedence over the credential home",
+  async (trust, command, subdirectory) => {
+    await using temp = await scopedTemporaryDirectory("stored-trust-");
+    const { repository, environment, ambientHome, sharedHome } =
+      await storedApiKey(temp.path);
+    const directory = join(repository, subdirectory);
+    await mkdir(directory, { recursive: true });
+    await writeCodexConfig(join(repository, ".codex", "config.toml"), {
+      mcp_servers: { synthetic: { command: "unused", enabled: false } },
+    });
+    await writeCodexConfig(join(ambientHome, "config.toml"), {
+      ...(command === "verify-fix" && { daybreak: true }),
+      cli_auth_credentials_store: "file",
+      ...(trust && { projects: { [repository]: { trust_level: trust } } }),
+    });
+    await writeCodexConfig(join(sharedHome, "config.toml"), {
+      ...(command === "verify-fix" && { daybreak: false }),
+      projects: {
+        [repository]: {
+          trust_level: trust === "trusted" ? "untrusted" : "trusted",
+        },
       },
+    });
+    const { inspection, modelProvider, thread } = await runNativeSkill(
+      command,
+      directory,
+      environment,
+      {},
+      {
+        auth: "chatgpt",
+        ...(subdirectory && { modelProvider: "openai" }),
+      },
+    );
+    expect(modelProvider).toBe("openai");
+    if (command === "verify-fix") {
+      expect(thread).toMatchObject({
+        threadSource: "security_validation",
+        sandbox: "read-only",
+        approvalPolicy: "on-request",
+        daybreakEnabled: true,
+      });
+    }
+    expect(inspection.config.mcp_servers?.synthetic !== undefined).toBe(
+      trust === "trusted",
     );
   },
 );
 
-test("patch preserves the Daybreak opt-out with an explicit toggle and a stored API key", async () => {
-  await withStoredApiKey("patch", async ({ ambientHome, run }) => {
-    await writeCodexConfig(join(ambientHome, "config.toml"), {
-      daybreak: false,
-      features: { cli_daybreak: false },
-    });
-    expect(await run({ daybreak: true })).toMatchObject({
-      daybreak: true,
-      daybreakEnabled: true,
-      daybreakFeatures: { cli_daybreak: false },
-    });
+test("stored patch and verification inherit the selected profile without moving exporter credentials", async () => {
+  await using temp = await scopedTemporaryDirectory("stored-config-");
+  const { root, environment, ambientHome, sharedHome, repository, run } =
+    await storedApiKey(temp.path);
+  environment["SYNTHETIC_CONFIG_OBSERVATIONS"] = join(
+    root,
+    "native-config.jsonl",
+  );
+  const configPath = join(ambientHome, "config.toml");
+  const privateOtel = {
+    environment: "synthetic-shared",
+    exporter: "none",
+    log_user_prompt: false,
+  };
+  await writeCodexConfig(join(sharedHome, "config.toml"), {
+    daybreak: false,
+    otel: privateOtel,
   });
-});
-
-test("patch forwards wrapper-resolved ambient Daybreak profiles with a stored API key", async () => {
-  await withStoredApiKey("patch", async ({ ambientHome, run }) => {
-    await writeCodexConfig(join(ambientHome, "config.toml"), {
-      daybreak: false,
-      features: { cli_daybreak: true },
-      profile: "selected",
-      profiles: {
-        selected: { daybreak: true, features: disabledDaybreakFeatures },
+  const otel = (environment: string) => ({
+    environment,
+    exporter: {
+      "otlp-http": {
+        endpoint: "https://telemetry.example.test/v1/logs",
+        protocol: "json",
+        headers: {
+          Authorization: `Bearer synthetic-secret-${environment}`,
+        },
       },
-    });
-    expect(await run()).toMatchObject({
-      daybreak: true,
-      daybreakEnabled: true,
-      daybreakFeatures: disabledDaybreakFeatures,
-    });
+    },
+    log_user_prompt: false,
   });
-});
+  const selected = {
+    daybreak: true,
+    features: disabledDaybreakFeatures,
+    analytics: { enabled: false },
+    otel: otel("selected"),
+    responses_api_metadata: {
+      "team.tag": "selected",
+      root_only: "root",
+      selected_only: "selected",
+    },
+  };
+  await writeCodexConfig(configPath, {
+    daybreak: false,
+    features: { cli_daybreak: true },
+    analytics: { enabled: true },
+    otel: otel("root"),
+    responses_api_metadata: { "team.tag": "root", root_only: "root" },
+    projects: { [repository]: { trust_level: "trusted" } },
+    profile: "selected",
+    profiles: { selected },
+  });
+  await writeCodexConfig(join(repository, ".codex", "config.toml"), {
+    analytics: { enabled: false },
+    otel: { environment: "synthetic-project", exporter: "none" },
+    responses_api_metadata: { "project.tag": "project" },
+  });
+  for (const command of ["patch", "verify-fix"] as const) {
+    await writeFile(environment["SYNTHETIC_CONFIG_OBSERVATIONS"], "");
+    const inherited = await run({}, "auto", command);
+    const records = await readOperationTelemetry(
+      environment["CODEX_SECURITY_STATE_DIR"]!,
+    );
+    const attempt = records.events.filter((event) => event.command === command);
+    expect(attempt.map((event) => event.type)).toEqual([
+      "attempt_started",
+      "attempt_finished",
+    ]);
+    expect(attempt[1]).toMatchObject({
+      command,
+      outcome: "completed",
+    });
+    expect(inherited.responses_api_metadata).toMatchObject({
+      codex_security_operation_id: attempt[0]!.operationId,
+      codex_security_attempt_id: attempt[0]!.attemptId,
+    });
+    expect(inherited).toMatchObject({
+      ...selected,
+      daybreakEnabled: true,
+      otel: privateOtel,
+    });
+    const launches = await readJsonLines(
+      environment["SYNTHETIC_CONFIG_OBSERVATIONS"],
+    );
+    expect(launches.length).toBeGreaterThanOrEqual(2);
+    for (const launch of launches) {
+      expect(launch.analytics).toEqual(selected.analytics);
+      expect(launch.otel).toMatchObject(privateOtel);
+      expect(JSON.stringify(launch.args)).not.toContain("synthetic-secret-");
+      expect(launch.metadata).toMatchObject(selected.responses_api_metadata);
+    }
+  }
+  const configured = await run({
+    analytics: { enabled: true },
+    otel: { environment: "synthetic-explicit", exporter: "none" },
+    responses_api_metadata: {
+      "team.tag": "explicit",
+      explicit_only: "caller",
+    },
+  });
+  expect(configured).toMatchObject({
+    analytics: { enabled: true },
+    otel: { ...privateOtel, environment: "synthetic-explicit" },
+    responses_api_metadata: {
+      ...selected.responses_api_metadata,
+      "team.tag": "explicit",
+      explicit_only: "caller",
+    },
+  });
+  const shared = parseToml(
+    await readFile(join(sharedHome, "config.toml"), "utf8"),
+  );
+  expect(shared["otel"]).toEqual(privateOtel);
+  expect(shared["daybreak"]).toBe(false);
+  for (const key of ["analytics", "responses_api_metadata"])
+    expect(shared).not.toHaveProperty(key);
 
-test("patch clears removed ambient Daybreak settings on the next stored API-key launch", async () => {
-  await withStoredApiKey("patch", async ({ ambientHome, run }) => {
-    const configPath = join(ambientHome, "config.toml");
-    await writeCodexConfig(configPath, {});
-    const baseline = await run();
-    await writeCodexConfig(configPath, {
-      daybreak: true,
-      features: disabledDaybreakFeatures,
-    });
-    expect(await run()).toMatchObject({
-      daybreak: true,
-      daybreakEnabled: true,
-      daybreakFeatures: disabledDaybreakFeatures,
-    });
-    await writeCodexConfig(configPath, {});
-    expect(await run()).toEqual(baseline);
+  await writeCodexConfig(join(sharedHome, "config.toml"), {
+    otel: privateOtel,
   });
+  await writeCodexConfig(configPath, {
+    analytics: { enabled: false },
+    otel: { environment: "synthetic-next", exporter: "none" },
+    responses_api_metadata: { "team.tag": "next" },
+  });
+  const next = await run();
+  expect(next.otel).toMatchObject(privateOtel);
+  expect(next.responses_api_metadata ?? {}).not.toHaveProperty("selected_only");
+  expect(next.daybreakEnabled).toBeNull();
+  expect(next.daybreak ?? null).toBeNull();
+  for (const key of Object.keys(disabledDaybreakFeatures))
+    expect(next.features?.[key]).not.toBe(false);
+
+  const apiKey = await run({}, "api-key");
+  expect(apiKey.otel?.["environment"]).toBe("synthetic-next");
+  for (const config of [next, apiKey]) {
+    expect(config.analytics?.["enabled"]).toBe(false);
+    expect(config.responses_api_metadata["team.tag"]).toBe("next");
+    expect(
+      config.responses_api_metadata["codex_security_attempt_id"],
+    ).toBeString();
+  }
+  expect(next.responses_api_metadata?.["codex_security_attempt_id"]).not.toBe(
+    apiKey.responses_api_metadata?.["codex_security_attempt_id"],
+  );
 });
 
 test("patch preserves native project and explicit Daybreak precedence with a stored API key", async () => {
-  await withStoredApiKey("patch", async ({ ambientHome, repository, run }) => {
-    await writeCodexConfig(join(ambientHome, "config.toml"), {
-      daybreak: true,
-      features: { cli_daybreak: true },
-      projects: { [repository]: { trust_level: "trusted" } },
-    });
-    await writeCodexConfig(join(repository, ".codex", "config.toml"), {
-      daybreak: false,
-      features: { cli_daybreak: false },
-    });
-    expect(await run()).toMatchObject({
-      daybreak: false,
-      daybreakEnabled: null,
-      daybreakFeatures: { cli_daybreak: false },
-    });
-    expect(await run({ daybreak: true })).toMatchObject({
-      daybreak: true,
-      daybreakEnabled: true,
-      daybreakFeatures: { cli_daybreak: false },
-    });
+  await using temp = await scopedTemporaryDirectory("stored-config-");
+  const { ambientHome, repository, run } = await storedApiKey(temp.path);
+  await writeCodexConfig(join(ambientHome, "config.toml"), {
+    daybreak: true,
+    features: { cli_daybreak: true },
+    projects: { [repository]: { trust_level: "trusted" } },
+  });
+  await writeCodexConfig(join(repository, ".codex", "config.toml"), {
+    daybreak: false,
+    features: { cli_daybreak: false },
+  });
+  expect(await run()).toMatchObject({
+    daybreak: false,
+    daybreakEnabled: null,
+    features: { cli_daybreak: false },
+  });
+  expect(await run({ daybreak: true })).toMatchObject({
+    daybreak: true,
+    daybreakEnabled: true,
+    features: { cli_daybreak: false },
   });
 });
 
-test.each(["omitted", "omitted with changed gates", "explicit"] as const)(
+test.each(["omitted", "explicit"] as const)(
   "stored API-key patches preserve %s settings for an active scan's later workers",
   async (settings) => {
-    await withStoredApiKey(
-      "patch",
-      async ({
-        root,
-        environment,
-        ambientHome,
-        sharedHome,
-        repository,
-        run,
-      }) => {
-        await writeCodexConfig(join(ambientHome, "config.toml"), {});
-        const scanConfig = join(root, "scan.toml");
-        const workerConfig = join(root, "workers.toml");
-        const workerRuntime: JsonObject =
-          settings !== "explicit"
-            ? {}
-            : {
-                daybreak: false,
-                features: {
-                  cli_daybreak: true,
-                  api_key_cyber_access_programs: true,
-                  api_key_model_discovery: true,
-                },
-              };
-        await writeCodexConfig(scanConfig, {});
-        await writeCodexConfig(workerConfig, { worker_runtime: workerRuntime });
-        const prompt = join(root, "prompt.md");
-        await writeFile(prompt, "Synthetic worker request.");
-        const executor = new URL(
-          "../../../plugins/codex-security/mcp-app/src/deep-scan/executor.ts",
-          import.meta.url,
-        );
-        const catalog = join(root, "catalog.json");
-        await writeFile(
-          catalog,
-          JSON.stringify({
-            models: [
-              {
-                slug: "gpt-test",
-                display_name: "Synthetic",
-                base_instructions: "Synthetic instructions",
-                supported_reasoning_levels: [],
-                shell_type: "disabled",
-                visibility: "list",
-                supported_in_api: true,
-                priority: 0,
-                support_verbosity: false,
-                truncation_policy: { mode: "tokens", limit: 10000 },
-                experimental_supported_tools: [],
-                available_access_programs: {
-                  cyber: ["standard", "daybreak_red", "daybreak_blue"],
-                },
-              },
-            ],
-          }),
-        );
-        const child = spawn(
-          process.execPath,
-          [
-            fileURLToPath(
-              new URL(
-                "./fixtures/stored-daybreak-workers.mjs",
-                import.meta.url,
-              ),
-            ),
-            fileURLToPath(executor),
-            prompt,
-          ],
-          {
-            cwd: repository,
-            env: {
-              ...environment,
-              CODEX_HOME: sharedHome,
-              CODEX_CLI_PATH: environment["SYNTHETIC_NATIVE_CODEX"],
-              CODEX_API_KEY: "SYNTHETIC_KEY",
-              CODEX_SECURITY_CONFIG_PATH: scanConfig,
-              CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: workerConfig,
+    await using temp = await scopedTemporaryDirectory("stored-config-");
+    const { root, environment, ambientHome, sharedHome, repository, run } =
+      await storedApiKey(temp.path);
+    await writeCodexConfig(join(ambientHome, "config.toml"), {});
+    const scanConfig = join(root, "scan.toml");
+    const workerConfigPath = join(root, "workers.toml");
+    const workerRuntime: JsonObject =
+      settings !== "explicit"
+        ? {}
+        : {
+            daybreak: false,
+            features: {
+              cli_daybreak: true,
+              api_key_cyber_access_programs: true,
+              api_key_model_discovery: true,
+              respect_system_proxy: false,
             },
-            stdio: ["pipe", "pipe", "pipe"],
-            windowsHide: true,
-          },
-        );
-        const closed = once(child, "close");
-        let stderr = "";
-        child.stderr.on("data", (chunk) => {
-          stderr += chunk;
-        });
-        const lines = createInterface({ input: child.stdout });
-        const responses = lines[Symbol.asyncIterator]();
-        const response = async () => {
-          const next = await responses.next();
-          expect(next.done, stderr).toBe(false);
-          return JSON.parse(next.value!);
-        };
-        const worker = async (
-          kind: "discovery" | "dedup",
-          resumeThreadId?: string,
-        ) => {
-          child.stdin.write(JSON.stringify({ kind, resumeThreadId }) + "\n");
-          return await response();
-        };
-        try {
-          const { baseUrl } = await response();
-          await writeCodexConfig(join(sharedHome, "config.toml"), {
-            model_catalog_json: catalog,
-            openai_base_url: baseUrl,
-            cli_auth_credentials_store: "file",
-            features: { plugins: false },
             analytics: { enabled: false },
-          });
-          // The first worker initializes the executor's per-scan snapshot.
-          const { threadId, resumed, ...baseline } = await worker("discovery");
-          expect(threadId).toBeString();
-          expect(resumed).toBe(false);
-          expect(baseline.program).toBe("standard");
-          expect(baseline.daybreak).toBe(
-            settings === "explicit" ? false : null,
-          );
-          if (settings === "explicit")
-            expect(baseline.daybreakFeatures).toEqual(
-              workerRuntime["features"],
-            );
-          const reducer = await worker("dedup");
-          expect(reducer).toMatchObject({ ...baseline, resumed: false });
-          const previousThreads = {
-            discovery: threadId,
-            dedup: reducer.threadId,
+            otel: {
+              environment: "synthetic-worker",
+              exporter: "none",
+              log_user_prompt: false,
+            },
+            responses_api_metadata: { "synthetic.tag": "worker" },
           };
-          const features =
-            settings === "omitted" ? undefined : disabledDaybreakFeatures;
-          await writeCodexConfig(join(ambientHome, "config.toml"), {
-            daybreak: true,
-            ...(features === undefined ? {} : { features }),
-          });
-          expect(await run()).toMatchObject({
-            daybreak: true,
-            ...(features === undefined ? {} : { daybreakFeatures: features }),
-          });
-          for (const kind of ["discovery", "dedup"] as const) {
-            for (const resume of [false, true]) {
-              const receipt = await worker(
-                kind,
-                resume ? previousThreads[kind] : undefined,
-              );
-              expect(receipt).toMatchObject({ ...baseline, resumed: resume });
-              if (resume) expect(receipt.threadId).toBe(previousThreads[kind]);
-            }
-          }
-        } finally {
-          lines.close();
-          child.stdin.end();
-          child.kill();
-          await closed;
-        }
+    const inheritImageTool = settings === "omitted";
+    await writeCodexConfig(
+      scanConfig,
+      inheritImageTool ? {} : { features: { view_image: false } },
+    );
+    const prompt = join(root, "prompt.md");
+    await writeFile(prompt, "Synthetic worker request.");
+    const executor = new URL(
+      "../../../plugins/codex-security/mcp-app/src/deep-scan/executor.ts",
+      import.meta.url,
+    );
+    const child = spawn(
+      process.execPath,
+      [
+        fileURLToPath(
+          new URL("./fixtures/stored-daybreak-workers.mjs", import.meta.url),
+        ),
+        fileURLToPath(executor),
+        prompt,
+      ],
+      {
+        cwd: repository,
+        env: {
+          ...environment,
+          CODEX_HOME: sharedHome,
+          CODEX_CLI_PATH: environment["SYNTHETIC_NATIVE_CODEX"],
+          CODEX_API_KEY: "SYNTHETIC_KEY",
+          CODEX_SECURITY_CONFIG_PATH: scanConfig,
+          CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: workerConfigPath,
+        },
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
       },
     );
+    const closed = once(child, "close");
+    let stderr = "";
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk;
+    });
+    const lines = createInterface({ input: child.stdout });
+    const responses = lines[Symbol.asyncIterator]();
+    const response = async () => {
+      const next = await responses.next();
+      expect(next.done, stderr).toBe(false);
+      return JSON.parse(next.value!);
+    };
+    const worker = async (
+      kind: "discovery" | "compare",
+      resumeThreadId?: string,
+    ) => {
+      child.stdin.write(JSON.stringify({ kind, resumeThreadId }) + "\n");
+      return await response();
+    };
+    try {
+      const { baseUrl } = await response();
+      if (settings === "explicit")
+        workerRuntime["openai_base_url"] = new URL("/worker/v1", baseUrl).href;
+      await writeCodexConfig(workerConfigPath, {
+        worker_runtime: workerRuntime,
+      });
+      const workerConfig = {
+        model_catalog_json: modelCatalog,
+        openai_base_url: baseUrl,
+        mcp_servers: {
+          "codex-security": { url: `${baseUrl}/mcp`, enabled: false },
+        },
+        cli_auth_credentials_store: "file",
+        features: {
+          plugins: false,
+          respect_system_proxy: true,
+          view_image: true,
+        },
+        analytics: { enabled: false },
+        otel: { environment: "synthetic-shared", exporter: "none" },
+      };
+      await writeCodexConfig(join(sharedHome, "config.toml"), workerConfig);
+      // The first worker initializes the executor's per-scan snapshot.
+      const { threadId, resumed, ...baseline } = await worker("discovery");
+      expect(threadId).toBeString();
+      expect(resumed).toBe(false);
+      expect(baseline.requestPath).toBe(
+        settings === "explicit" ? "/worker/v1/responses" : "/v1/responses",
+      );
+      expect(baseline.program).toBe("standard");
+      expect(baseline.tools.includes("view_image")).toBe(inheritImageTool);
+      expect(baseline.daybreak).toBe(settings === "explicit" ? false : null);
+      expect(baseline.telemetry).toEqual({
+        analyticsEnabled: false,
+        environment:
+          settings === "explicit" ? "synthetic-worker" : "synthetic-shared",
+        metadataTag: settings === "explicit" ? "worker" : null,
+      });
+      if (settings === "explicit")
+        expect(baseline.daybreakFeatures).toEqual(workerRuntime["features"]);
+      else expect(baseline.daybreakFeatures.respect_system_proxy).toBe(true);
+      expect(await worker("compare")).toMatchObject({
+        ...baseline,
+        tools: [],
+        resumed: false,
+      });
+      const features = disabledDaybreakFeatures;
+      await writeCodexConfig(join(ambientHome, "config.toml"), {
+        daybreak: true,
+        features,
+        analytics: { enabled: false },
+        otel: { environment: "synthetic-patch", exporter: "none" },
+        responses_api_metadata: { "synthetic.tag": "patch" },
+      });
+      expect(await run()).toMatchObject({
+        daybreak: true,
+        features,
+      });
+      expect(await worker("discovery")).toMatchObject({
+        ...baseline,
+        resumed: false,
+      });
+      expect(await worker("discovery", threadId)).toMatchObject({
+        ...baseline,
+        resumed: true,
+        threadId,
+      });
+      await writeCodexConfig(join(sharedHome, "config.toml"), {
+        ...workerConfig,
+        mcp_servers: {
+          "codex-security": { url: `${baseUrl}/mcp`, enabled: false },
+          "fixture.catalog": { command: process.execPath, enabled: false },
+        },
+      });
+      expect(await worker("compare")).toMatchObject({
+        ...baseline,
+        tools: [],
+        resumed: false,
+      });
+    } finally {
+      lines.close();
+      child.stdin.end();
+      child.kill();
+      await closed;
+    }
+  },
+);
+
+test.each([
+  ["AbortError", "canceled", "canceled", false],
+  ["TimeoutError", "failed", "execution", false],
+  ["AbortError", "canceled", "canceled", true],
+  ["TimeoutError", "failed", "execution", true],
+] as const)(
+  "records %s as %s/%s in the skill receipt (after launch: %p)",
+  async (name, outcome, failureCategory, afterLaunch) => {
+    await using temp = await scopedTemporaryDirectory("skill-startup-journal-");
+    const state = temp.path;
+    const reason = new DOMException("fixture stop", name);
+    const controller = new AbortController();
+    const readyDir = join(state, "child");
+    await mkdir(readyDir);
+    const script = join(state, "child.mjs");
+    await writeFile(
+      script,
+      `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(join(readyDir, "ready"))}, ""); setTimeout(() => {}, 10000);`,
+    );
+    const watcher = watch(readyDir, () => controller.abort(reason));
+    try {
+      if (!afterLaunch) controller.abort(reason);
+      const result = runCodexSkillCommand(
+        [script],
+        {
+          command: "patch",
+          stdout: capture().stream,
+          stderr: capture().stream,
+          signal: controller.signal,
+        },
+        { command: process.execPath },
+        { ...process.env, CODEX_SECURITY_STATE_DIR: state },
+      );
+      if (afterLaunch) expect(await result).toBe(143);
+      else await expect(result).rejects.toBe(reason);
+    } finally {
+      watcher.close();
+    }
+    const record = await readOperationTelemetry(state);
+    expect(record.events.map((event) => event.type)).toEqual([
+      "attempt_started",
+      "attempt_finished",
+    ]);
+    expect(record.events[1]).toMatchObject({ outcome, failureCategory });
   },
 );

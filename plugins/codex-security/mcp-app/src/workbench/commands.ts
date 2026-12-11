@@ -1,5 +1,6 @@
 import { parseJson } from "../helpers/json";
 import { openWorkbenchDatabase, workbenchDatabasePath } from "./database";
+import { localDedupe, type LocalDedupeRequest } from "./local-dedupe";
 import {
   listStoredFindings,
   storeFindings,
@@ -10,31 +11,32 @@ import {
   listDedupeGroups,
   storeDedupeGroups,
 } from "./duplicates";
+import { workflowReview, type ReviewRequest } from "./workflow-review";
 import {
   listExternalFindings,
+  listExternalImports,
   storeExternalFindings,
+  type ExternalFindingSelection,
   type ExternalFindingsImport,
 } from "./external-findings";
+import {
+  listExternalFindingPublications,
+  recordExternalFindingPublications,
+  type ExternalPublicationLinks,
+} from "./external-finding-publications";
 
 import {
   readSeverityClassification,
   severityCheckpoint,
   type SeverityCheckpoint,
 } from "./severity";
+import { bindScanThread } from "./scan-thread";
 
 export async function workbenchCommand(
   command: string,
   input: string,
   scanId?: string,
 ): Promise<unknown> {
-  if (
-    (command === "store-external-findings" ||
-      command === "list-external-findings") &&
-    process.env.CODEX_SECURITY_ENABLE_EXTERNAL_IMPORTS !== "1"
-  )
-    throw new Error(
-      "External findings imports are disabled. Set CODEX_SECURITY_ENABLE_EXTERNAL_IMPORTS=1 to enable them.",
-    );
   const request = parseJson(input) as {
     stateDirectory: string;
     payload: unknown;
@@ -88,21 +90,47 @@ export async function workbenchCommand(
     workbenchDatabasePath(stateDirectory),
     {
       deferred:
+        (command !== "finding-workflow-review" ||
+          (payload as ReviewRequest)?.action !== "save-review") &&
+        command !== "local-dedupe" &&
         command !== "store-findings" &&
         command !== "store-external-findings" &&
+        command !== "record-external-finding-publications" &&
         command !== "store-dedupe-groups" &&
+        command !== "set-scan-thread" &&
         command !== "severity-classification",
     },
   );
   try {
+    if (command === "local-dedupe")
+      return localDedupe(
+        database,
+        payload as LocalDedupeRequest,
+        new Date().toISOString(),
+      );
     if (command === "store-external-findings")
       return storeExternalFindings(
         database,
         payload as ExternalFindingsImport,
         new Date().toISOString(),
       );
-    if (command === "list-external-findings")
+    if (command === "finding-workflow-review")
+      return workflowReview(database, payload as ReviewRequest);
+    if (command === "read-external-findings")
       return listExternalFindings(
+        database,
+        payload as ExternalFindingSelection,
+      );
+    if (command === "list-external-imports")
+      return listExternalImports(database, payload as { repository: string });
+    if (command === "record-external-finding-publications")
+      return recordExternalFindingPublications(
+        database,
+        payload as ExternalPublicationLinks,
+        new Date().toISOString(),
+      );
+    if (command === "list-external-finding-publications")
+      return listExternalFindingPublications(
         database,
         payload as { repository: string; id?: string },
       );
@@ -133,6 +161,7 @@ export async function workbenchCommand(
       );
     if (command === "list-dedupe-groups")
       return listDedupeGroups(database, selection.findingId);
+    if (command === "set-scan-thread") return bindScanThread(database, payload);
     if (command === "find-potential-duplicates")
       return findPotentialDuplicates(
         database,

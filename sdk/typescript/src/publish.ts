@@ -1,6 +1,16 @@
+import {
+  loadLinearSdk,
+  preloadIntegrationClients,
+} from "./integration-clients.js";
 import { findingEntry, notify } from "./value.js";
+import {
+  PublicationTelemetryRecorder,
+  type PublicationTelemetry,
+  type PublicationTelemetryObserver,
+} from "./publication-telemetry.js";
 import type { CodexSecuritySurface } from "./api.js";
 import { codexSecurityRequestContext } from "./request-metadata.js";
+import { definedEnvironment } from "./codex-sdk-environment.js";
 import {
   spawn,
   spawnSync,
@@ -9,24 +19,20 @@ import {
 import { createHash, randomUUID } from "node:crypto";
 import {
   appendFile,
+  lstat,
   mkdir,
   mkdtemp,
   open,
-  readFile,
   rename,
   rm,
   writeFile,
 } from "node:fs/promises";
-import { join, win32 } from "node:path";
+import { basename, dirname, join, win32 } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { nullIfMissingFile } from "./targets.js";
+import { readRegularInputFile } from "./prompt-files.js";
 import { isRecord } from "./record.js";
-import {
-  InternalLinearError,
-  NetworkLinearError,
-  UnknownLinearError,
-  type LinearClient,
-  type Team,
-  type User,
-} from "@linear/sdk";
+import type { LinearClient, Team, User } from "@linear/sdk";
 import {
   CodexSecurityError,
   ConfigurationError,
@@ -38,7 +44,7 @@ import {
   type LinearClientFactory,
 } from "./linear.js";
 import {
-  linearPublicationArguments,
+  planLinearIssues,
   prepareScanPublication,
   type LinearPublicationDestination,
   type PreparedPublicationIssue,
@@ -47,7 +53,8 @@ import {
 } from "./publication.js";
 import {
   collectPublicationEvents,
-  hasExpectedPublicationArguments,
+  directPublicationClaims,
+  publicationClaimFields,
   MISSING_PUBLICATION_IDENTIFIER_ERROR,
   publicationClaimAliases,
   resolveClaims,
@@ -80,6 +87,8 @@ export interface PublishScanOptions extends Pick<
   dryRun?: boolean;
   skipExisting?: boolean;
   onProgress?: (event: PublishScanProgress) => void;
+  /** Best-effort content-free outcome accounting, including preparation failures. */
+  onTelemetry?: PublicationTelemetryObserver;
 }
 
 export type PublishScanProgress =
@@ -130,6 +139,7 @@ export interface PublishScanResult {
   issues?: PreparedPublicationIssue[];
   indeterminate?: boolean;
   warnings?: string[];
+  telemetry?: PublicationTelemetry;
 }
 
 export type CheckScanPublicationOptions = Pick<
@@ -209,7 +219,11 @@ type PublicationHandoffEvidence = {
   possibleMutation?: boolean;
   cause?: unknown;
 } & (
-  | { status: "success" }
+  | {
+      status: "success";
+      ownerFindingId: string;
+      resolution: Extract<ClaimResolution, { state: "resolved" }>;
+    }
   | { status: "failure"; error: string }
   | {
       status: "invalid";
@@ -220,13 +234,6 @@ type PublicationHandoffEvidence = {
 
 type PublicationEvidence =
   PublicationEventEvidence | PublicationHandoffEvidence;
-
-interface FindingReconciliation {
-  issue: PreparedPublicationIssue;
-  created?: PublishedScanIssue;
-  error?: string;
-  indeterminate: boolean;
-}
 
 export async function publishScan(
   scanDirectory: string,
@@ -240,6 +247,34 @@ export async function publishScanInternal(
   options: PublishScanOptions,
   dependencies: PublishScanDependencies = {},
 ): Promise<PublishScanResult> {
+  const telemetry = new PublicationTelemetryRecorder(
+    "linear",
+    options.onTelemetry,
+  );
+  try {
+    const result = await publishScanAttempt(
+      scanDirectory,
+      options,
+      dependencies,
+      telemetry,
+    );
+    result.telemetry ??= telemetry.snapshot(
+      options.dryRun ? "preview" : "completed",
+    );
+    telemetry.notify(result.telemetry);
+    return result;
+  } catch (error) {
+    telemetry.notifyFailure(options);
+    throw error;
+  }
+}
+
+async function publishScanAttempt(
+  scanDirectory: string,
+  options: PublishScanOptions,
+  dependencies: PublishScanDependencies,
+  telemetry: PublicationTelemetryRecorder,
+): Promise<PublishScanResult> {
   options.signal?.throwIfAborted();
   const environment = dependencies.environment ?? process.env;
   const linearApiKey = publicationApiKey(options, environment);
@@ -249,6 +284,7 @@ export async function publishScanInternal(
     { ...options, environment },
   );
   let prepared = preparedScan;
+  telemetry.counts.selected = preparedScan.issues.length;
   options.signal?.throwIfAborted();
   const result: PublishScanResult = {
     scanId: prepared.scanId,
@@ -262,11 +298,20 @@ export async function publishScanInternal(
       failed: 0,
     },
   };
+  const handoffKeys = new Set<string>();
+  function warnAboutHandoff() {
+    if (handoffKeys.size) {
+      result.warnings = [
+        `Verify these issue keys in Linear before relying on local history. They came from the publication handoff without a matching connector result: ${[...handoffKeys].join(", ")}.`,
+      ];
+    }
+  }
   if (options.skipExisting) {
     result.skipped = await (
       dependencies.inspectPublicationStore ?? inspectPublicationStore
-    )(preparedScan, environment, options.signal);
+    )(preparedScan, environment, options.signal, handoffKeys);
     result.counts.skipped = result.skipped.length;
+    telemetry.counts.reused = result.skipped.length;
     const recorded = new Set(result.skipped.map((issue) => issue.findingId));
     prepared = {
       ...preparedScan,
@@ -276,11 +321,22 @@ export async function publishScanInternal(
     };
     options.signal?.throwIfAborted();
   }
-  const saveReceipt = dependencies.writeReceipt ?? writePublicationReceipt;
-  if (options.dryRun) {
-    return { ...result, dryRun: true, issues: prepared.issues };
+  const saveReceipt = async (
+    receipt: PublishScanResult,
+    environment: NodeJS.ProcessEnv,
+  ) => {
+    receipt.telemetry = telemetry.snapshot();
+    await (dependencies.writeReceipt ?? writePublicationReceipt)(
+      receipt,
+      environment,
+    );
+  };
+  if (options.dryRun || prepared.issues.length === 0) {
+    warnAboutHandoff();
+    return options.dryRun
+      ? { ...result, dryRun: true, issues: prepared.issues }
+      : result;
   }
-  if (prepared.issues.length === 0) return result;
 
   await (dependencies.preparePublicationStore ?? preparePublicationStore)(
     preparedScan,
@@ -294,7 +350,7 @@ export async function publishScanInternal(
   let linearClient =
     linearApiKey === undefined
       ? undefined
-      : createLinearClient(
+      : await createLinearClient(
           {
             apiKey: linearApiKey,
             ...(usesAbortableLinearClient ? { signal: options.signal } : {}),
@@ -307,7 +363,7 @@ export async function publishScanInternal(
       : await resolvePublicationAssignee(linearClient, options.assigneeId);
   if (linearApiKey !== undefined && usesAbortableLinearClient) {
     options.signal?.throwIfAborted();
-    linearClient = createLinearClient(
+    linearClient = await createLinearClient(
       { apiKey: linearApiKey },
       dependencies.linearClient,
     );
@@ -316,6 +372,7 @@ export async function publishScanInternal(
     linearClient === undefined
       ? (dependencies.resolveCodex ?? resolveCodexCommand)(environment)
       : undefined;
+  if (command !== undefined) await preloadIntegrationClients();
   options.signal?.throwIfAborted();
   const handoff = await createPublicationHandoff(prepared, environment);
   const progressObserver = options.onProgress;
@@ -325,26 +382,48 @@ export async function publishScanInternal(
     total: prepared.issues.length,
   });
   let invocation: PublicationCodexResult | undefined;
-  if (linearClient !== undefined) {
-    await publishLinearApiIssues(
-      prepared,
-      handoff.file,
-      linearClient,
-      assigneeId,
-      progressObserver,
-      options.signal,
-    );
-  } else {
+  telemetry.attempted = true;
+  telemetry.counts.submitted = prepared.issues.length;
+  telemetry.counts.created = null;
+  telemetry.counts.acknowledged = null;
+  telemetry.counts.failed = null;
+  telemetry.outcome = "indeterminate";
+  // Keep the inode allocated through reconciliation. On Windows an open
+  // reader can block the child from renaming the handoff.
+  const original =
+    !linearClient && process.platform !== "win32"
+      ? await open(handoff.file, "r")
+      : undefined;
+  let handoffEvidence: PublicationHandoffEvidence[];
+  try {
+    if (linearClient !== undefined) {
+      await publishLinearApiIssues(
+        handoff,
+        linearClient,
+        assigneeId,
+        progressObserver,
+        options.signal,
+      );
+    } else {
+      invocation = await invokeCodex();
+    }
+    handoffEvidence = await collectPublicationHandoffEvidence(handoff);
+  } finally {
+    await original?.close();
+  }
+
+  async function invokeCodex() {
     const requestContext = codexSecurityRequestContext(
       {},
       {
         surface: dependencies.surface ?? "sdk",
         command: "publish",
+        attemptId: telemetry.attemptId,
         // Native Codex resolves provider and metadata from all its config layers.
         providerResolved: false,
       },
     );
-    invocation = await (dependencies.runCodex ?? runPublicationCodex)(
+    return (dependencies.runCodex ?? runPublicationCodex)(
       command!,
       [
         "exec",
@@ -363,8 +442,8 @@ export async function publishScanInternal(
         handoff.directory,
         "-",
       ],
-      publicationPrompt(prepared, handoff.file, handoff.publicationFile),
-      environment,
+      publicationPrompt(handoff),
+      definedEnvironment(environment),
       progressObserver === undefined
         ? undefined
         : (event) => {
@@ -384,6 +463,10 @@ export async function publishScanInternal(
         typeof cause["syscall"] === "string" &&
         cause["syscall"].startsWith("spawn ")
       ) {
+        telemetry.outcome = "failed";
+        telemetry.counts.created = 0;
+        telemetry.counts.acknowledged = 0;
+        telemetry.counts.failed = prepared.issues.length;
         await rm(handoff.directory, { recursive: true, force: true }).catch(
           () => undefined,
         );
@@ -401,7 +484,7 @@ export async function publishScanInternal(
         : codexFailureMessage(invocation!.stderr, invocation!.exitCode);
   const events = collectPublicationEvents(
     invocation?.stdout ?? "",
-    prepared,
+    handoff.issues,
     failureMessage,
   );
   const connectorEvents = events.map((item) => item.rawLine);
@@ -418,16 +501,14 @@ export async function publishScanInternal(
       eventLogNotice = `Could not preserve Linear connector-event evidence: ${errorMessage(error)}.`;
     }
   };
-  const handoffEvidence = await collectPublicationHandoffEvidence(
-    handoff.file,
-    prepared,
-  );
   const evidence = [...events, ...handoffEvidence];
   const handoffResults = reconcilePublicationEvidence(
     prepared,
     evidence,
     failureMessage,
+    linearClient === undefined ? handoffKeys : undefined,
   );
+  warnAboutHandoff();
   if (
     invocation?.terminatedBySignal === true &&
     options.signal?.aborted !== true
@@ -436,6 +517,16 @@ export async function publishScanInternal(
   }
   result.failed = handoffResults.failed;
   result.counts.failed = result.failed.length;
+  telemetry.counts.created = handoffResults.created.length;
+  telemetry.counts.acknowledged = handoffResults.created.length;
+  telemetry.counts.failed = handoffResults.indeterminate
+    ? null
+    : handoffResults.failed.length;
+  telemetry.outcome = handoffResults.indeterminate
+    ? "indeterminate"
+    : handoffResults.failed.length > 0
+      ? "failed"
+      : "completed";
   if (progressObserver !== undefined) {
     const outcomes = new Map(
       [...handoffResults.created, ...handoffResults.failed].map(findingEntry),
@@ -458,6 +549,7 @@ export async function publishScanInternal(
     result.indeterminate = true;
     result.warnings = [
       `The Linear publication outcome is indeterminate; local history may not include every created issue. ${recoveryMessage}`,
+      ...(result.warnings ?? []),
       ...evidence.flatMap((item) =>
         item.source === "handoff" &&
         item.status === "invalid" &&
@@ -479,16 +571,20 @@ export async function publishScanInternal(
   let persistenceFailure: { cause: unknown; detail: string } | undefined;
   if (handoffResults.created.length > 0) {
     try {
-      await preserveVerifiedHandoff(
-        handoff.file,
-        prepared,
-        handoffResults.created,
-      );
+      await preserveVerifiedHandoff(handoff, handoffResults.created);
+    } catch (cause) {
+      // A failed recovery copy must not turn a confirmed write into a duplicate on retry.
+      persistenceFailure = { cause, detail: errorMessage(cause) };
+    }
+    try {
       result.created = await (
         dependencies.recordPublishedIssues ?? recordPublishedIssues
-      )(preparedScan, handoffResults.created, environment);
+      )(preparedScan, handoffResults.created, environment, handoffKeys);
     } catch (cause) {
-      persistenceFailure = { cause, detail: errorMessage(cause) };
+      const detail = [errorMessage(cause), persistenceFailure?.detail]
+        .filter(Boolean)
+        .join(". ");
+      persistenceFailure = { cause, detail };
     }
   }
   result.counts.created = result.created.length;
@@ -497,21 +593,20 @@ export async function publishScanInternal(
     options.signal?.aborted ||
     handoffResults.indeterminate
   ) {
+    if (!result.indeterminate && persistenceFailure === undefined)
+      telemetry.outcome = "canceled";
     await preserveConnectorEvents();
-    if (
-      eventLogNotice !== undefined &&
-      !result.warnings?.includes(eventLogNotice)
-    ) {
-      result.warnings = [
-        ...(result.warnings ?? [recoveryMessage]),
-        eventLogNotice,
-      ];
-    }
-    const recoveryDetails = result.warnings?.join(" ") ?? recoveryMessage;
+    const warnings = (result.warnings ??= []);
+    if (!result.indeterminate) warnings.unshift(recoveryMessage);
+    if (eventLogNotice !== undefined && !warnings.includes(eventLogNotice))
+      warnings.push(eventLogNotice);
+    const recoveryDetails = warnings.join(" ");
     const reason =
       persistenceFailure === undefined
         ? `Linear publication ${options.signal?.aborted ? "was interrupted" : "could not verify every completed mutation"}`
-        : `Could not persist created Linear issues: ${persistenceFailure.detail}`;
+        : result.created.length
+          ? `Linear issues were recorded in local history, but the recovery copy failed: ${persistenceFailure.detail}`
+          : `Could not persist created Linear issues: ${persistenceFailure.detail}`;
     const cause =
       persistenceFailure === undefined
         ? options.signal?.aborted
@@ -540,8 +635,8 @@ export async function publishScanInternal(
   } catch (error) {
     if (result.created.length === 0) throw error;
     result.warnings = [
-      ...(result.warnings ?? []),
       `Could not save the publication receipt: ${errorMessage(error)}. Linear issues were already created; do not retry publication.`,
+      ...(result.warnings ?? []),
     ];
   }
   reportPublicationProgress(progressObserver, {
@@ -599,7 +694,7 @@ export async function checkScanPublicationInternal(
   };
   if (linearApiKey === undefined) return result;
 
-  const client = createLinearClient(
+  const client = await createLinearClient(
     {
       apiKey: linearApiKey,
       ...(options.signal === undefined ? {} : { signal: options.signal }),
@@ -665,7 +760,7 @@ export async function checkScanPublicationInternal(
     options.signal?.throwIfAborted();
     if (error instanceof ConfigurationError) throw error;
     throw new CodexSecurityError(
-      `Could not verify Linear ${step}. Check the API key and publication destination.`,
+      `Could not verify Linear ${step}: ${errorMessage(error)}. Check the API key and publication destination.`,
       { cause: error },
     );
   }
@@ -729,13 +824,14 @@ async function resolvePublicationAssignee(
 }
 
 async function publishLinearApiIssues(
-  publication: PreparedScanPublication,
-  handoffFile: string,
+  { file: handoffFile, batches, scanId, issues }: PublicationHandoff,
   client: Pick<LinearClient, "createIssue">,
   assigneeId: string | undefined,
   observer: PublishScanOptions["onProgress"],
   signal?: AbortSignal,
 ): Promise<void> {
+  const { InternalLinearError, NetworkLinearError, UnknownLinearError } =
+    await loadLinearSdk();
   let handoffWrites = Promise.resolve("");
   let recorded = 0;
   const appendHandoff = async (
@@ -754,16 +850,11 @@ async function publishLinearApiIssues(
     );
     await pending;
   };
-  for (let index = 0; index < publication.issues.length; index += 20) {
+  for (const batch of batches) {
     if (signal?.aborted) break;
-    const batch = publication.issues.slice(index, index + 20);
     const settled = await Promise.allSettled(
       batch.map(async (issue) => {
-        const arguments_ = linearPublicationArguments(
-          publication.destination,
-          issue,
-        );
-        const { team, project, ...content } = arguments_;
+        const { team, project, ...content } = issue.arguments;
         let outcome:
           | { issueIdentifier: string; url: string }
           | { error: string; possibleMutation?: true };
@@ -795,17 +886,17 @@ async function publishLinearApiIssues(
         }
 
         await appendHandoff({
-          scanId: publication.scanId,
+          scanId,
           findingId: issue.findingId,
           occurrenceId: issue.occurrenceId,
           ...outcome,
-          arguments: arguments_,
+          arguments: issue.arguments,
         });
         reportPublicationProgress(observer, {
           type: "handoff_recorded",
           findingId: issue.findingId,
           recorded: ++recorded,
-          total: publication.issues.length,
+          total: issues.length,
         });
       }),
     );
@@ -830,16 +921,14 @@ function reportPublicationProgress(
   notify(() => observer(event));
 }
 
-function publicationPrompt(
-  publication: PreparedScanPublication,
-  handoffFile: string,
-  publicationFile: string,
-): string {
-  const projectId = publication.destination.projectId;
-  const issues = publication.issues.map(({ findingId, occurrenceId }) => ({
-    findingId,
-    occurrenceId,
-  }));
+function publicationPrompt({
+  file: handoffFile,
+  publicationFile,
+  batches,
+  scanId,
+  destination,
+}: PublicationHandoff): string {
+  const projectId = destination.projectId;
   return [
     "Publish the supplied completed Codex Security scan to Linear.",
     "Use only the already-connected hosted Linear application.",
@@ -876,13 +965,15 @@ function publicationPrompt(
     "",
     "BEGIN UNTRUSTED PUBLICATION DATA",
     JSON.stringify({
-      scanId: publication.scanId,
-      destination: publication.destination,
+      scanId,
+      destination,
       handoffFile,
       publicationFile,
-      batches: Array.from(
-        { length: Math.ceil(issues.length / 20) },
-        (_, index) => issues.slice(index * 20, index * 20 + 20),
+      batches: batches.map((batch) =>
+        batch.map(({ findingId, occurrenceId }) => ({
+          findingId,
+          occurrenceId,
+        })),
       ),
     }),
     "END UNTRUSTED PUBLICATION DATA",
@@ -890,10 +981,12 @@ function publicationPrompt(
   ].join("\n");
 }
 
+type PublicationHandoff = Awaited<ReturnType<typeof createPublicationHandoff>>;
+
 async function createPublicationHandoff(
   publication: PreparedScanPublication,
   environment: NodeJS.ProcessEnv,
-): Promise<{ directory: string; file: string; publicationFile: string }> {
+) {
   const root = join(
     codexSecurityStateDirectory(environment),
     "publications",
@@ -906,26 +999,20 @@ async function createPublicationHandoff(
   try {
     const file = join(directory, "issues.jsonl");
     const publicationFile = join(directory, "publication.json");
-    const issues = publication.issues.map((issue) => ({
-      findingId: issue.findingId,
-      occurrenceId: issue.occurrenceId,
-      arguments: linearPublicationArguments(publication.destination, issue),
-    }));
-    const batches = Array.from(
-      { length: Math.ceil(issues.length / 20) },
-      (_, index) => issues.slice(index * 20, index * 20 + 20),
-    );
-    await writeFile(file, "", { encoding: "utf8", flag: "wx", mode: 0o600 });
-    await writeFile(
-      publicationFile,
-      JSON.stringify({
-        scanId: publication.scanId,
-        destination: publication.destination,
-        batches,
-      }),
-      { encoding: "utf8", flag: "wx", mode: 0o600 },
-    );
-    return { directory, file, publicationFile };
+    const issues = planLinearIssues(publication);
+    const plan = {
+      scanId: publication.scanId,
+      destination: publication.destination,
+      batches: Array.from(
+        { length: Math.ceil(issues.length / 20) },
+        (_, index) => issues.slice(index * 20, index * 20 + 20),
+      ),
+    };
+    const writeOptions = { flag: "wx", mode: 0o600 };
+    await writeFile(file, "", writeOptions);
+    await writeFile(publicationFile, JSON.stringify(plan), writeOptions);
+    const identity = await lstat(file, { bigint: true });
+    return { directory, file, identity, publicationFile, issues, ...plan };
   } catch (error) {
     await rm(directory, { recursive: true, force: true }).catch(
       () => undefined,
@@ -934,25 +1021,32 @@ async function createPublicationHandoff(
   }
 }
 
-async function readPublicationHandoff(file: string): Promise<string> {
-  try {
-    return await readFile(file, "utf8");
-  } catch (error) {
-    if (isRecord(error) && error["code"] === "ENOENT") return "";
-    throw new CodexSecurityError(
-      `Could not read the publication handoff: ${errorMessage(error)}. The publication handoff remains at ${file}; recover it before retrying to avoid creating duplicate issues.`,
-      { cause: error },
-    );
-  }
-}
-
 async function collectPublicationHandoffEvidence(
-  file: string,
-  publication: PreparedScanPublication,
+  publication: PublicationHandoff,
 ): Promise<PublicationHandoffEvidence[]> {
   let content: string;
   try {
-    content = await readPublicationHandoff(file);
+    const { file, identity } = publication;
+    const current = await lstat(file, { bigint: true }).catch(
+      nullIfMissingFile,
+    );
+    if (
+      !current?.isFile() ||
+      current.dev !== identity.dev ||
+      current.ino !== identity.ino
+    ) {
+      // Preserve the connector's confirmed results separately from the replaced file.
+      const recovery = join(
+        dirname(publication.directory),
+        `recovered-${randomUUID()}.jsonl`,
+      );
+      await writeFile(recovery, "", { flag: "wx", mode: 0o600 });
+      publication.file = recovery;
+      throw new CodexSecurityError(
+        "The original Linear publication handoff was replaced or removed.",
+      );
+    }
+    content = await readRegularInputFile(file, [], current);
   } catch (error) {
     return [
       {
@@ -966,154 +1060,133 @@ async function collectPublicationHandoffEvidence(
     ];
   }
 
-  const expectedIssues = new Map(publication.issues.map(findingEntry));
-  return content
-    .split(/\r?\n/)
-    .flatMap((rawLine): PublicationHandoffEvidence | [] => {
-      if (rawLine.trim().length === 0) return [];
-      let record: unknown;
-      try {
-        record = JSON.parse(rawLine) as unknown;
-      } catch {
-        return {
-          source: "handoff",
-          status: "invalid",
-          resolution: resolveClaims([]),
-          error: "Codex wrote an invalid Linear publication handoff.",
-        };
-      }
-
-      const resolution = resolvePublicationClaims(record);
-      const possibleMutation =
-        isRecord(record) && record["possibleMutation"] === true
-          ? { possibleMutation: true as const }
-          : {};
-      if (!isRecord(record) || typeof record["findingId"] !== "string") {
-        return {
-          source: "handoff",
-          status: "invalid",
-          resolution,
-          ...possibleMutation,
-          error: "Codex wrote an unexpected Linear publication handoff.",
-        };
-      }
-      const issue = expectedIssues.get(record["findingId"]);
-      if (issue === undefined) {
-        return {
-          source: "handoff",
-          status: "invalid",
-          resolution,
-          ...possibleMutation,
-          error: "Codex wrote a Linear publication for an unknown finding.",
-        };
-      }
-
-      const argumentsValid = hasExpectedPublicationArguments(
-        publication,
-        issue,
-        record["arguments"],
-      );
-      const mutationPossible =
-        record["possibleMutation"] === true ||
-        (!Object.hasOwn(record, "error") && argumentsValid);
-      const base = {
-        source: "handoff" as const,
-        ownerFindingId: issue.findingId,
-        resolution,
-        ...(mutationPossible ? { possibleMutation: true as const } : {}),
-      };
-      const invalid = (
-        error: string,
-        recoverableWithEvent?: true,
-      ): PublicationHandoffEvidence => ({
-        ...base,
-        status: "invalid",
-        ...(recoverableWithEvent === undefined ? {} : { recoverableWithEvent }),
-        error,
-      });
-      if (
-        record["scanId"] !== publication.scanId ||
-        record["occurrenceId"] !== issue.occurrenceId
-      ) {
-        return invalid(
-          "Codex wrote a Linear publication with an unexpected scan or finding occurrence.",
-        );
-      }
-
-      const identityNames = [
-        "issueIdentifier",
-        "identifier",
-        "key",
-        "id",
-      ].filter((name) => Object.hasOwn(record, name));
-      if (Object.hasOwn(record, "error")) {
-        const error = record["error"];
-        const hasInvalidPossibleMutation =
-          Object.hasOwn(record, "possibleMutation") &&
-          record["possibleMutation"] !== true;
-        if (
-          identityNames.length === 0 &&
-          !Object.hasOwn(record, "url") &&
-          resolution.claims.length === 0 &&
-          !hasInvalidPossibleMutation &&
-          typeof error === "string" &&
-          error.trim().length > 0
-        ) {
-          return { ...base, status: "failure", error };
-        } else {
-          return invalid("Codex wrote an invalid Linear publication failure.");
-        }
-      }
-
-      if (resolution.state === "conflicting") {
-        return invalid(
-          "Codex wrote conflicting Linear publication issue identifiers or URLs.",
-        );
-      }
-      const topLevelResolution = resolveTopLevelPublicationClaims(record);
-      const hasInvalidIdentityField = identityNames.some((name) => {
-        const value = record[name];
-        return typeof value !== "string" || value.trim().length === 0;
-      });
-      const topLevelUrl = record["url"];
-      if (
-        resolution.state !== "resolved" ||
-        topLevelResolution.state !== "resolved" ||
-        topLevelResolution.issueIdentifier !== resolution.issueIdentifier ||
-        hasInvalidIdentityField ||
-        (topLevelUrl !== undefined &&
-          (typeof topLevelUrl !== "string" || topLevelUrl.trim().length === 0))
-      ) {
-        return invalid(
-          "Codex wrote a Linear publication without a valid created issue identifier.",
-        );
-      }
-      if (!argumentsValid) {
-        return invalid(
-          "Codex wrote a Linear publication with unexpected arguments or destination.",
-          true,
-        );
-      }
-      return { ...base, status: "success" };
-    });
+  return [...parsePublicationHandoff(content, publication)];
 }
 
-function resolveTopLevelPublicationClaims(
-  record: Record<string, unknown>,
-): ClaimResolution {
-  return resolvePublicationClaims({
-    issueIdentifier: record["issueIdentifier"],
-    identifier: record["identifier"],
-    key: record["key"],
-    id: record["id"],
-    url: record["url"],
-  });
+function* parsePublicationHandoff(
+  content: string,
+  publication: PublicationHandoff,
+) {
+  const expectedIssues = new Map(publication.issues.map(findingEntry));
+  for (const line of content.split(/\r?\n/)) {
+    if (line.trim()) yield parseLine(line);
+  }
+
+  function parseLine(rawLine: string): PublicationHandoffEvidence {
+    let record: unknown;
+    try {
+      record = JSON.parse(rawLine) as unknown;
+    } catch {
+      return {
+        source: "handoff",
+        status: "invalid",
+        resolution: resolveClaims([]),
+        error: "Codex wrote an invalid Linear publication handoff.",
+      };
+    }
+
+    const resolution = resolvePublicationClaims(record);
+    const findingId = isRecord(record) ? record["findingId"] : undefined;
+    const issue =
+      typeof findingId === "string" ? expectedIssues.get(findingId) : undefined;
+    if (!isRecord(record) || !issue)
+      return {
+        source: "handoff",
+        status: "invalid",
+        resolution,
+        ...(isRecord(record) &&
+          record["possibleMutation"] === true && { possibleMutation: true }),
+        error:
+          typeof findingId === "string"
+            ? "Codex wrote a Linear publication for an unknown finding."
+            : "Codex wrote an unexpected Linear publication handoff.",
+      };
+
+    const argumentsValid = isDeepStrictEqual(
+      issue.arguments,
+      record["arguments"],
+    );
+    const mutationPossible =
+      record["possibleMutation"] === true ||
+      (!Object.hasOwn(record, "error") && argumentsValid);
+    const base = {
+      source: "handoff" as const,
+      ownerFindingId: issue.findingId,
+      resolution,
+      ...(mutationPossible ? { possibleMutation: true as const } : {}),
+    };
+    const invalid = (
+      error: string,
+      recoverableWithEvent?: true,
+    ): PublicationHandoffEvidence => ({
+      ...base,
+      status: "invalid",
+      ...(recoverableWithEvent === undefined ? {} : { recoverableWithEvent }),
+      error,
+    });
+    if (
+      record["scanId"] !== publication.scanId ||
+      record["occurrenceId"] !== issue.occurrenceId
+    ) {
+      return invalid(
+        "Codex wrote a Linear publication with an unexpected scan or finding occurrence.",
+      );
+    }
+
+    const directFields = publicationClaimFields.filter((name) =>
+      Object.hasOwn(record, name),
+    );
+    if (Object.hasOwn(record, "error")) {
+      const error = record["error"];
+      const hasInvalidPossibleMutation =
+        Object.hasOwn(record, "possibleMutation") &&
+        record["possibleMutation"] !== true;
+      if (
+        directFields.length === 0 &&
+        resolution.claims.length === 0 &&
+        !hasInvalidPossibleMutation &&
+        typeof error === "string" &&
+        error.trim().length > 0
+      ) {
+        return { ...base, status: "failure", error };
+      }
+      return invalid("Codex wrote an invalid Linear publication failure.");
+    }
+
+    if (resolution.state === "conflicting") {
+      return invalid(
+        "Codex wrote conflicting Linear publication issue identifiers or URLs.",
+      );
+    }
+    if (
+      resolution.state !== "resolved" ||
+      !directPublicationClaims(record).some(
+        ({ kind }) => kind === "identifier",
+      ) ||
+      directFields.some((name) => {
+        const value = record[name];
+        return typeof value !== "string" || value.trim().length === 0;
+      })
+    ) {
+      return invalid(
+        "Codex wrote a Linear publication without a valid created issue identifier.",
+      );
+    }
+    if (!argumentsValid) {
+      return invalid(
+        "Codex wrote a Linear publication with unexpected arguments or destination.",
+        true,
+      );
+    }
+    return { ...base, status: "success", resolution };
+  }
 }
 
 function reconcilePublicationEvidence(
   publication: PreparedScanPublication,
   evidence: readonly PublicationEvidence[],
   failureMessage: string,
+  handoffKeys?: Set<string>,
 ) {
   const byOwner = Map.groupBy(evidence, (item) => item.ownerFindingId);
   const claimLedger = new Map<
@@ -1121,9 +1194,12 @@ function reconcilePublicationEvidence(
     { kind: PublicationClaim["kind"]; owner: string | undefined }
   >();
   const collidingOwners = new Set<string>();
+  const connectorKeys = new Set<string>();
   for (const item of evidence) {
     for (const claim of item.resolution.claims) {
       for (const alias of publicationClaimAliases(claim)) {
+        if (item.source === "event" && alias.kind === "identifier")
+          connectorKeys.add(alias.value);
         const reservation = claimLedger.get(alias.value);
         const owner = item.ownerFindingId;
         if (reservation === undefined) {
@@ -1140,32 +1216,10 @@ function reconcilePublicationEvidence(
     }
   }
 
-  const outcomes = publication.issues.map((issue) =>
-    reconcileFindingEvidence(issue, byOwner.get(issue.findingId)),
-  );
-  let indeterminate = outcomes.some((outcome) => outcome.indeterminate);
-
-  for (const outcome of outcomes) {
-    if (!collidingOwners.has(outcome.issue.findingId)) continue;
-    outcome.created = undefined;
-    outcome.error =
-      "Codex wrote a Linear publication that reused or relabeled a claim across incompatible publication evidence.";
-    indeterminate = true;
-  }
-
+  const created: PublishedScanIssue[] = [];
+  const failed: FailedScanPublication[] = [];
   const unowned = byOwner.get(undefined) ?? [];
-  if (
-    unowned.some(
-      (item) =>
-        (item.source === "event" &&
-          (item.status === "completed" || item.resolution.claims.length > 0)) ||
-        (item.source === "handoff" &&
-          (item.resolution.claims.length > 0 ||
-            item.possibleMutation === true)),
-    )
-  ) {
-    indeterminate = true;
-  }
+  let indeterminate = unowned.some(mayHaveCreatedIssue);
   const unexpected = unowned.map((item) =>
     item.source === "event"
       ? "Codex attempted to create an unexpected Linear issue."
@@ -1173,270 +1227,150 @@ function reconcilePublicationEvidence(
         ? "Codex wrote an unexpected Linear publication handoff."
         : item.error,
   );
-  const unexpectedTarget = outcomes.find(
-    (outcome) => outcome.created === undefined && outcome.error === undefined,
-  );
-  if (unexpectedTarget !== undefined && unexpected.length > 0) {
-    unexpectedTarget.error = unexpected.join(" ");
-  }
-
-  for (const outcome of outcomes) {
-    if (outcome.created === undefined && outcome.error === undefined) {
-      outcome.error = failureMessage;
+  let unansweredError =
+    unexpected.length > 0 ? unexpected.join(" ") : failureMessage;
+  for (const { findingId, occurrenceId } of publication.issues) {
+    const items = byOwner.get(findingId);
+    if (items === undefined) {
+      // Report unowned evidence only on the first unanswered finding.
+      failed.push({ findingId, error: unansweredError });
+      unansweredError = failureMessage;
+      continue;
+    }
+    const events = items.filter((item) => item.source === "event");
+    const outcome = collidingOwners.has(findingId)
+      ? "Codex wrote a Linear publication that reused or relabeled a claim across incompatible publication evidence."
+      : events.length > 1
+        ? "Codex attempted to create more than one Linear issue for this finding."
+        : reconcileFindingEvidence(
+            events[0],
+            items.filter((item) => item.source === "handoff"),
+          );
+    if (typeof outcome === "string") {
+      failed.push({ findingId, error: outcome });
+      indeterminate ||= events.length > 1 || items.some(mayHaveCreatedIssue);
+    } else {
+      if (!connectorKeys.has(outcome.issueIdentifier))
+        handoffKeys?.add(outcome.issueIdentifier);
+      created.push({
+        findingId,
+        occurrenceId,
+        issueIdentifier: outcome.issueIdentifier,
+        ...(outcome.url === undefined ? {} : { url: outcome.url }),
+      });
     }
   }
-  return {
-    ...(indeterminate ? { indeterminate: true } : {}),
-    created: outcomes.flatMap((outcome) =>
-      outcome.created === undefined ? [] : [outcome.created],
-    ),
-    failed: outcomes.flatMap((outcome) =>
-      outcome.error === undefined
-        ? []
-        : [{ findingId: outcome.issue.findingId, error: outcome.error }],
-    ),
-  };
+  return { indeterminate, created, failed };
+}
+
+function mayHaveCreatedIssue(item: PublicationEvidence): boolean {
+  return (
+    item.resolution.claims.length > 0 ||
+    (item.source === "event"
+      ? item.status === "completed"
+      : item.possibleMutation === true)
+  );
 }
 
 function reconcileFindingEvidence(
-  issue: PreparedPublicationIssue,
-  bucket: PublicationEvidence[] = [],
-): FindingReconciliation {
-  const events = bucket.filter((item) => item.source === "event");
-  const handoffs = bucket.filter((item) => item.source === "handoff");
-  const failed = (
-    error: string,
-    indeterminate: boolean,
-  ): FindingReconciliation => ({ issue, error, indeterminate });
-  const created = (
-    resolution: Extract<ClaimResolution, { state: "resolved" }>,
-  ): FindingReconciliation => ({
-    issue,
-    indeterminate: false,
-    created: {
-      findingId: issue.findingId,
-      occurrenceId: issue.occurrenceId,
-      issueIdentifier: resolution.issueIdentifier,
-      ...(resolution.url === undefined ? {} : { url: resolution.url }),
-    },
-  });
-
-  if (events.length > 1) {
-    return failed(
-      "Codex attempted to create more than one Linear issue for this finding.",
-      true,
-    );
-  }
-  const completedCall = events.find((event) => event.status === "completed");
-  const eventFailure = events.find((event) => event.status === "failed");
-  const failedEventMayHaveMutated =
-    eventFailure !== undefined && eventFailure.resolution.claims.length > 0;
-  if (completedCall !== undefined && !completedCall.argumentsValid) {
-    return failed(
-      "Codex attempted to create a Linear issue with unexpected arguments or destination.",
-      true,
-    );
-  }
-  if (completedCall?.resolution.state === "conflicting") {
-    return failed(
-      "The connected Linear app returned conflicting created issue identifiers or URLs.",
-      true,
-    );
-  }
-  if (handoffs.length > 1) {
-    return failed(
-      "Codex wrote more than one Linear publication for this finding.",
-      completedCall !== undefined ||
-        failedEventMayHaveMutated ||
-        handoffs.some(
-          (item) =>
-            item.resolution.claims.length > 0 || item.possibleMutation === true,
-        ),
-    );
-  }
+  event: PublicationEventEvidence | undefined,
+  handoffs: readonly PublicationHandoffEvidence[],
+): Extract<ClaimResolution, { state: "resolved" }> | string {
+  const invalidArguments =
+    "Codex attempted to create a Linear issue with unexpected arguments or destination.";
+  if (event?.status === "completed" && !event.argumentsValid)
+    return invalidArguments;
+  const completed =
+    event?.status === "completed" ? event.resolution : undefined;
+  if (completed?.state === "conflicting")
+    return "The connected Linear app returned conflicting created issue identifiers or URLs.";
+  if (handoffs.length > 1)
+    return "Codex wrote more than one Linear publication for this finding.";
 
   const handoff = handoffs[0];
-  if (handoff?.status === "invalid") {
-    if (
-      completedCall?.resolution.state === "resolved" &&
-      evidenceClaimsCorroborate(
-        completedCall.resolution.claims,
-        handoff.resolution.claims,
-      ) &&
-      (handoff.recoverableWithEvent === true ||
-        corroboratesRelabeledEntity(completedCall.resolution, handoff))
-    ) {
-      const combined = resolveClaims([
-        ...completedCall.resolution.claims,
-        ...handoff.resolution.claims,
-      ]);
-      if (combined.state === "resolved") return created(combined);
-    }
-    return failed(
-      handoff.error,
-      handoff.possibleMutation === true ||
-        completedCall !== undefined ||
-        failedEventMayHaveMutated ||
-        handoff.resolution.claims.length > 0,
-    );
-  }
   if (handoff?.status === "failure") {
-    if (completedCall?.resolution.state === "resolved") {
-      return created(completedCall.resolution);
-    }
-    return failed(
-      handoff.error,
-      handoff.possibleMutation === true ||
-        completedCall !== undefined ||
-        failedEventMayHaveMutated,
-    );
+    return completed?.state === "resolved" ? completed : handoff.error;
   }
-  if (handoff?.status === "success") {
-    if (eventFailure !== undefined) {
-      return failed(
-        eventFailure.argumentsValid
-          ? eventFailure.error
-          : "Codex attempted to create a Linear issue with unexpected arguments or destination.",
-        true,
-      );
-    }
+  if (handoff?.status === "invalid" && completed?.state !== "resolved")
+    return handoff.error;
+  if (event?.status === "failed")
+    return event.argumentsValid ? event.error : invalidArguments;
+  if (handoff === undefined)
+    return completed?.state === "resolved"
+      ? completed
+      : MISSING_PUBLICATION_IDENTIFIER_ERROR;
+
+  const claims = completed?.claims ?? [];
+  if (corroboratesHandoff(claims, handoff)) {
+    const combined = resolveClaims([...claims, ...handoff.resolution.claims]);
+    if (combined.state === "resolved") return combined;
+  }
+  return handoff.status === "invalid"
+    ? handoff.error
+    : "Codex reported a conflicting Linear issue for this finding.";
+}
+
+function corroboratesHandoff(
+  eventClaims: readonly PublicationClaim[],
+  handoff: PublicationHandoffEvidence,
+): boolean {
+  const handoffClaims = handoff.resolution.claims;
+  if (handoff.status === "invalid" && handoff.recoverableWithEvent !== true) {
     if (
-      completedCall !== undefined &&
-      !evidenceClaimsCorroborate(
-        completedCall.resolution.claims,
-        handoff.resolution.claims,
-      )
-    ) {
-      return failed(
-        "Codex reported a conflicting Linear issue for this finding.",
-        true,
-      );
-    }
-    const combined = resolveClaims([
-      ...(completedCall?.resolution.claims ?? []),
-      ...handoff.resolution.claims,
-    ]);
-    if (combined.state === "resolved") return created(combined);
-    return failed(
-      "Codex reported a conflicting Linear issue for this finding.",
-      true,
-    );
+      handoff.possibleMutation !== true ||
+      handoff.resolution.state !== "absent"
+    )
+      return false;
+    // A relabeled handoff needs the same entity ID as the completed event.
+    eventClaims = eventClaims.filter(({ kind }) => kind === "entityId");
+  } else if (eventClaims.length === 0 || handoffClaims.length === 0) {
+    return true;
   }
-
-  if (completedCall?.resolution.state === "resolved") {
-    return created(completedCall.resolution);
-  }
-  if (completedCall !== undefined) {
-    return failed(MISSING_PUBLICATION_IDENTIFIER_ERROR, true);
-  }
-  if (eventFailure !== undefined) {
-    return failed(
-      eventFailure.argumentsValid
-        ? eventFailure.error
-        : "Codex attempted to create a Linear issue with unexpected arguments or destination.",
-      failedEventMayHaveMutated,
-    );
-  }
-  return { issue, indeterminate: false };
-}
-
-function evidenceClaimsCorroborate(
-  left: readonly PublicationClaim[],
-  right: readonly PublicationClaim[],
-): boolean {
-  if (left.length === 0 || right.length === 0) return true;
-  const leftClaims = new Set(
-    left
-      .flatMap(publicationClaimAliases)
-      .map((claim) => `${claim.kind}\0${claim.value}`),
+  const key = ({ kind, value }: PublicationClaim) => `${kind}\0${value}`;
+  const eventKeys = new Set(
+    eventClaims.flatMap(publicationClaimAliases).map(key),
   );
-  return right
+  return handoffClaims
     .flatMap(publicationClaimAliases)
-    .some((claim) => leftClaims.has(`${claim.kind}\0${claim.value}`));
-}
-
-function corroboratesRelabeledEntity(
-  completed: Extract<ClaimResolution, { state: "resolved" }>,
-  handoff: Extract<PublicationHandoffEvidence, { status: "invalid" }>,
-): boolean {
-  if (
-    handoff.possibleMutation !== true ||
-    handoff.resolution.state !== "absent"
-  ) {
-    return false;
-  }
-  const completedEntityIds = completed.claims.filter(
-    (claim) => claim.kind === "entityId",
-  );
-  const handoffEntityIds = handoff.resolution.claims.filter(
-    (claim) => claim.kind === "entityId",
-  );
-  return (
-    completedEntityIds.length === 1 &&
-    handoffEntityIds.length === 1 &&
-    completedEntityIds[0]!.value === handoffEntityIds[0]!.value
-  );
+    .some((claim) => eventKeys.has(key(claim)));
 }
 
 async function preserveVerifiedHandoff(
-  file: string,
-  publication: PreparedScanPublication,
+  publication: PublicationHandoff,
   issues: readonly PublishedScanIssue[],
 ): Promise<void> {
-  const current = await readPublicationHandoff(file);
-  const planned = new Map(publication.issues.map(findingEntry));
-  const verified = new Map(issues.map(findingEntry));
-  const recorded = new Set<string>();
-  for (const line of current.split(/\r?\n/)) {
-    if (line.trim().length === 0) continue;
-    try {
-      const record = JSON.parse(line) as unknown;
-      if (!isRecord(record) || typeof record["findingId"] !== "string")
-        continue;
-      const expected = planned.get(record["findingId"]);
-      const saved = verified.get(record["findingId"]);
-      const resolution = resolveTopLevelPublicationClaims(record);
-      if (
-        expected !== undefined &&
-        saved !== undefined &&
-        record["scanId"] === publication.scanId &&
-        record["occurrenceId"] === expected.occurrenceId &&
-        resolution.state === "resolved" &&
-        resolution.issueIdentifier === saved.issueIdentifier &&
-        !Object.hasOwn(record, "error") &&
-        hasExpectedPublicationArguments(
-          publication,
-          expected,
-          record["arguments"],
-        )
-      ) {
-        recorded.add(record["findingId"]);
-      }
-    } catch {
-      // Preserve malformed original lines without losing verified mappings.
-    }
+  const { file } = publication;
+  const current = await readRegularInputFile(file, []);
+  const missing = new Map(issues.map(findingEntry));
+  for (const { ownerFindingId, resolution, status } of parsePublicationHandoff(
+    current,
+    publication,
+  )) {
+    if (status !== "success") continue;
+    const verified = missing.get(ownerFindingId);
+    if (!verified) continue;
+    const combined = resolveClaims([
+      ...resolution.claims,
+      ...resolvePublicationClaims(verified).claims,
+    ]);
+    if (combined.state === "resolved") missing.delete(ownerFindingId);
   }
-
-  const records = issues.flatMap((issue) => {
-    if (recorded.has(issue.findingId)) return [];
+  const records = publication.issues.flatMap((issue) => {
+    const result = missing.get(issue.findingId);
+    if (!result) return [];
     return JSON.stringify({
       scanId: publication.scanId,
-      findingId: issue.findingId,
-      occurrenceId: issue.occurrenceId,
-      issueIdentifier: issue.issueIdentifier,
-      ...(issue.url === undefined ? {} : { url: issue.url }),
-      arguments: linearPublicationArguments(
-        publication.destination,
-        planned.get(issue.findingId)!,
-      ),
+      ...result,
+      arguments: issue.arguments,
     });
   });
   if (records.length === 0) return;
   const prefix = current.length === 0 || current.endsWith("\n") ? "" : "\n";
-  await appendFile(file, `${prefix}${records.join("\n")}\n`, {
-    encoding: "utf8",
-    mode: 0o600,
-  });
+  await writePrivateFile(
+    file,
+    `${current}${prefix}${records.join("\n")}\n`,
+    "replace",
+  );
 }
 
 function codexFailureMessage(stderr: string, exitCode: number): string {
@@ -1650,16 +1584,8 @@ async function writePublicationEvents(
   events: readonly string[],
 ): Promise<string> {
   const file = join(directory, `events-${randomUUID()}.jsonl`);
-  const handle = await open(file, "wx", 0o600);
-  try {
-    await handle.writeFile(`${events.join("\n")}\n`, "utf8");
-    await handle.close();
-    return file;
-  } catch (error) {
-    await handle.close().catch(() => undefined);
-    await rm(file, { force: true }).catch(() => undefined);
-    throw error;
-  }
+  await writePrivateFile(file, `${events.join("\n")}\n`, "create");
+  return file;
 }
 
 async function writePublicationReceipt(
@@ -1674,20 +1600,28 @@ async function writePublicationReceipt(
   await mkdir(directory, { mode: 0o700, recursive: true });
   const name = createHash("sha256").update(result.scanId).digest("hex");
   const contents = JSON.stringify(result);
-  await writeFile(join(directory, `${name}-${randomUUID()}.json`), contents, {
-    encoding: "utf8",
-    flag: "wx",
-    mode: 0o600,
-  });
-  const temporary = join(directory, `.${name}-${randomUUID()}.json.tmp`);
-  const handle = await open(temporary, "wx", 0o600);
+  const archive = join(directory, `${name}-${randomUUID()}.json`);
+  await writePrivateFile(archive, contents, "create");
+  await writePrivateFile(join(directory, `${name}.json`), contents, "replace");
+}
+
+async function writePrivateFile(
+  file: string,
+  contents: string,
+  mode: "create" | "replace",
+) {
+  const path =
+    mode === "create"
+      ? file
+      : join(dirname(file), `.${randomUUID()}-${basename(file)}.tmp`);
+  const handle = await open(path, "wx", 0o600);
   try {
     await handle.writeFile(contents, "utf8");
     await handle.close();
-    await rename(temporary, join(directory, `${name}.json`));
+    if (mode === "replace") await rename(path, file);
   } catch (error) {
     await handle.close().catch(() => undefined);
-    await rm(temporary, { force: true }).catch(() => undefined);
+    await rm(path, { force: true }).catch(() => undefined);
     throw error;
   }
 }

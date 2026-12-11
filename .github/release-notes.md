@@ -1,15 +1,15 @@
-<!-- release-version: 0.7.0 -->
+<!-- release-version: 0.13.0 -->
 
 <!-- release-section: highlights:start -->
 
 ## Highlights
 
-Codex Security 0.7.0 adds optional post-scan validation and improves Deep Scan recovery, usage reporting, and saved results. Review the upgrade notes for changes to external imports, hosted verification, and direct helper integrations.
+**Daybreak Blue is now the default when available.** With bundled Codex and the built-in OpenAI provider, Codex Security 0.13.0 automatically selects Daybreak Blue when your model and credentials support it. Standard is the fallback when available. You can still [choose a program explicitly](https://github.com/openai/codex-security/blob/npm-v0.13.0/sdk/typescript/docs/cli.md#select-a-cyber-access-program).
 
-- **Post-scan validation.** Add `--validate` to run a supplemental validation pass after a scan and save a separate `validation.md` report. This pass makes additional model calls, leaves the saved findings and `--fail-on-severity` decision unchanged, and cannot be combined with `--max-cost`, a configured cost cap, `--dry-run`, or `--mock`. See [validation options](https://github.com/openai/codex-security/blob/npm-v0.7.0/sdk/typescript/docs/cli.md#follow-up-finding-validation).
-- **Deep Scan recovery.** Deadline recovery retains unfinished checkpoints and worker coverage, retries keep selected results stable, and the CLI waits for the coordinator to finish before returning. Scan finalization preserves findings and honors project budgets.
-- **Clearer usage and progress.** Scan output distinguishes file inventory from review progress and reports usage timestamps and account allowance. Large usage receipts, policy files, checkpoints, failure diagnostics, and reviewed feedback are retained.
-- **Owner reports and saved results.** Scan owner reports are finalized without an extra model call. Saved findings remain consistent through recovery, SARIF exports retain run warnings, and report rendering preserves literal source paths and text.
+- **Dependency investigations (experimental).** Can your application reach vulnerable code in a dependency? [Investigate a CVE or package](https://github.com/openai/codex-security/blob/npm-v0.13.0/sdk/typescript/docs/dependency-exploitability.md#quickstart) with `cs exploitability check` after setting `CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1`. Trace calls from your code to the affected function and add runtime stack captures to see which workloads made those calls. The report brings together the verdict, supporting evidence and open questions for each vulnerability.
+- **Container migration (experimental).** Test a replacement image before switching. [Compare two images](https://github.com/openai/codex-security/blob/npm-v0.13.0/sdk/typescript/docs/cli.md#experimental-container-migration) in a disposable Linux Docker environment to check startup, verify that data survives replacement and confirm the service runs with the expected non-root user and group. Run `codex-security optimize-container --experimental --skill` to get started.
+
+This release also fixes issues with scan recovery, cost estimates, patch verification and GitHub Actions. Scan summaries now show deferred reviews when available. Findings must cite a location in scope, and diff scans must cite a changed file.
 
 <!-- release-section: highlights:end -->
 
@@ -17,23 +17,20 @@ Codex Security 0.7.0 adds optional post-scan validation and improves Deep Scan r
 
 ## Upgrade notes
 
-- **External imports require opt-in.** Set `CODEX_SECURITY_ENABLE_EXTERNAL_IMPORTS=1` before using `publish findings`, `findings imported`, `import github-advisories`, or the corresponding SDK operations. Only the literal value `1` enables these features. SDK callers that supply `dependencies.environment` must include the flag there. Previously imported records are retained. See [external import setup](https://github.com/openai/codex-security/blob/npm-v0.7.0/sdk/typescript/docs/cli.md#import-vendor-findings-locally).
-- **Hosted verification uses the CLI verdict contract.** Remove imports of `FindingVerificationCheck` and replace reads of `verification.checks` with `verification.status` and `verification.evidence`. The original executor report, when supplied, remains available in `execution.finalResponse`. Update custom executors to return the matching finding `id`, a status of `fixed`, `still_vulnerable`, or `inconclusive`, and nonempty evidence. See [the hosted remediation contract](https://github.com/openai/codex-security/blob/npm-v0.7.0/sdk/typescript/docs/hosted-remediation.md).
-- **Direct inventory helper calls move to Node.** Integrations that invoke the removed Python inventory and ranking scripts must use the bundled launcher and its `--helper` commands below. SDK and MCP callers use the new implementation automatically; the inventory and ranking artifact formats are unchanged.
-- **Committed-diff scans require a clean, full checkout.** Check out the requested head revision and commit or stash local changes before running a committed-diff scan, including with `--validate`. A mismatched checkout or local changes now fail before scanning. See [scan options](https://github.com/openai/codex-security/blob/npm-v0.7.0/sdk/typescript/docs/cli.md#scan-options-and-output).
+- **Cyber access programs.** To keep using Standard, pass `--cyber-access-program standard` to `scan` or `scan-components`. For `bulk-scan`, set `scan.cyber_access_program` to `standard`. In the SDK, set `cyberAccessProgram` to `"standard"`. If catalog metadata is missing, automatic selection warns and requests Standard. If only Red is available, the scan stops before inference.
+- **Patch model.** With the built-in OpenAI provider, the CLI now prefers `gpt-6.2-astra` for compatible patch tasks. Discovery and validation keep their usual models. Use `--model` to [pin a model](https://github.com/openai/codex-security/blob/npm-v0.13.0/sdk/typescript/docs/cli.md#choose-a-patch-model).
+- **Working-tree scans.** `--working-tree` now includes untracked nested Git repositories. Use `--exclude-path` to omit directories. Keep scan state and output outside enclosing Git worktrees.
+- **GitHub Actions and SARIF.** Install [runner tools](https://github.com/openai/codex-security/blob/npm-v0.13.0/github-action/README.md#runtime) outside the checkout. Read scan IDs from `runs[].properties.codexSecurityScanId` so workflows can set their own upload category. Fall back to `runs[].automationDetails.id` for older, unmodified exports.
+- **Experimental dependency investigations.** Finish or export existing investigations with the CLI that created them. Start new investigations with a fresh `--state` path. Update [version 4 report readers](https://github.com/openai/codex-security/blob/npm-v0.13.0/sdk/typescript/docs/dependency-exploitability.md#find-results-in-json) and [hosted integrations](https://github.com/openai/codex-security/blob/npm-v0.13.0/sdk/typescript/docs/dependency-exploitability.md#integrate-with-a-hosted-agent-platform) as described below.
 
 <details>
-<summary>Direct helper migration</summary>
+<summary>Dependency report and hosted integration changes</summary>
 
-Use `launch_codex_security_mcp` from the bundled plugin's `scripts` directory, or `launch_codex_security_mcp.cmd` on Windows, with the existing arguments after the helper name:
-
-| Removed Python invocation | Launcher arguments |
-| --- | --- |
-| `generate_in_scope_files.py` | `--helper generate-in-scope-files` |
-| `generate_rank_input.py make-repo-scope-input` | `--helper make-repo-scope-input` |
-| `generate_rank_input.py make-diff-rank-input` | `--helper make-diff-rank-input` |
-
-The removed `rank_preview.py` implementation is incorporated into these helpers. See [diff helper examples and Windows quoting](https://github.com/openai/codex-security/blob/npm-v0.7.0/plugins/codex-security/skills/security-scan/references/scan-artifacts-and-ledger.md).
+- Replace `analyses[].coverage.observations[].assessmentId` lookups with `analyses[].coverage.observations.ids[]`. Match each ID to `observationId` on a finding or coverage disposition.
+- When `audit.usage.cache_write_input_tokens_reported` is `false`, treat `cache_write_input_tokens` as a lower bound.
+- Pass a CVE ID to `run init <subject>` or supply a package such as `npm:sample-codec` with `--vuln-description`. Remove `cve` and `hypothesis` from JSON input.
+- Read `report` from `run draft` and `run finalize` JSON responses. These no longer include `attributions`. Use the `receiptId` from `run record-evidence` with `run read-evidence` to retrieve evidence.
+- For `--progress-events`, consume `stage`, `reviewed`, `report_ready` and `finished`. The CLI no longer emits `activity_started` or `activity_finished`.
 
 </details>
 

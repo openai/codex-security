@@ -1,12 +1,13 @@
 import { SCAN_SEVERITIES } from "./scan-settings.js";
-import { defaultSeverityRubric } from "./default-severity-rubric.js";
-import { createHash, randomUUID } from "node:crypto";
+import { bundledSeverityRubric } from "./severity-rubric.js";
+import { hash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { abortable } from "./targets.js";
+import { notify } from "./value.js";
 import {
   parseSeverityDecision,
   reviewSeverity,
-  classificationRunsSchema,
+  reviewRunsOption,
   severityDecisionSchema,
   severityReviewInstructions,
   type SeverityDecision,
@@ -17,6 +18,12 @@ const text = z
   .refine((value) => value.trim().length > 0, "Must not be blank.");
 const digest = z.string().regex(/^[a-f0-9]{64}$/u);
 const revision = z.number().int().nonnegative();
+export const severityRubricSnapshotSchema = z.strictObject({
+  revision: revision.positive(),
+  markdown: text,
+  sha256: digest,
+});
+
 const reportSchema = z
   .object({
     findingId: text,
@@ -38,24 +45,9 @@ const reportSchema = z
 export const classifySeverityRecordsInputSchema = z
   .object({
     version: z.literal(1),
-    rubric: z
-      .object({
-        revision: revision.positive(),
-        markdown: text,
-        sha256: digest,
-      })
-      .strict()
-      .optional(),
+    rubric: severityRubricSnapshotSchema.optional(),
     model: text,
-    effort: z.enum([
-      "minimal",
-      "low",
-      "medium",
-      "high",
-      "xhigh",
-      "max",
-      "ultra",
-    ]),
+    effort: z.string(),
     records: z.array(
       z
         .object({
@@ -83,7 +75,26 @@ export interface SeverityClassificationReviewRequest {
   schema: unknown;
 }
 
+export type SeverityRecordDiagnosticCode =
+  | "input_validated"
+  | "input_rejected"
+  | "review_requested"
+  | "review_accepted"
+  | "review_failed"
+  | "invalid_assessment"
+  | "vote_resolved";
+
+export type SeverityDiagnosticCode =
+  | SeverityRecordDiagnosticCode
+  | "invocation_started"
+  | "exit_completed"
+  | "exit_unresolved"
+  | "exit_error"
+  | "exit_cancelled";
+
 export interface ClassifySeverityRecordsOptions {
+  /** Content-free operational events; omitted for ordinary SDK calls. */
+  onDiagnostic?: (code: SeverityRecordDiagnosticCode, ordinal?: number) => void;
   /** Independent reviews per record: integer 1–10, default 3. */
   classificationRuns?: number;
   reviewRunner: {
@@ -124,8 +135,29 @@ export type ClassifySeverityRecordsResult = RecordsResultBinding &
       }
   );
 
-function sha256(value: string): string {
-  return createHash("sha256").update(value, "utf8").digest("hex");
+function validateRecords(
+  input: ClassifySeverityRecordsInput,
+  requestedRuns?: number,
+) {
+  const classificationRuns = reviewRunsOption.parse(requestedRuns);
+  const data = classifySeverityRecordsInputSchema.parse(structuredClone(input));
+  const rubric = data.rubric ?? bundledSeverityRubric;
+  if (hash("sha256", rubric.markdown) !== rubric.sha256)
+    throw new Error("Rubric SHA-256 does not match its exact UTF-8 Markdown.");
+  const ids = new Set<string>();
+  for (const record of data.records) {
+    if (ids.has(record.id))
+      throw new Error("Canonical record IDs must be unique.");
+    ids.add(record.id);
+    if (hash("sha256", record.findingJson) !== record.inputSha256)
+      throw new Error("Finding SHA-256 does not match its exact UTF-8 JSON.");
+    const report = reportSchema.parse(JSON.parse(record.findingJson));
+    if (report.findingId !== record.id)
+      throw new Error(
+        "The report findingId must equal its canonical record ID.",
+      );
+  }
+  return { classificationRuns, data, rubric };
 }
 
 /**
@@ -137,30 +169,20 @@ export async function classifySeverityRecords(
   options: ClassifySeverityRecordsOptions,
 ): Promise<ClassifySeverityRecordsResult> {
   options.signal?.throwIfAborted();
-  const classificationRuns = classificationRunsSchema
-    .default(3)
-    .parse(options.classificationRuns);
-  const data = classifySeverityRecordsInputSchema.parse(structuredClone(input));
-  const rubric = data.rubric ?? {
-    revision: 1,
-    markdown: defaultSeverityRubric,
-    sha256: sha256(defaultSeverityRubric),
+  const emit = (code: SeverityRecordDiagnosticCode, ordinal?: number) => {
+    if ("onDiagnostic" in options)
+      notify(() => options.onDiagnostic?.(code, ordinal));
+    options.signal?.throwIfAborted();
   };
-  if (sha256(rubric.markdown) !== rubric.sha256)
-    throw new Error("Rubric SHA-256 does not match its exact UTF-8 Markdown.");
-  const ids = new Set<string>();
-  for (const record of data.records) {
-    if (ids.has(record.id))
-      throw new Error("Canonical record IDs must be unique.");
-    ids.add(record.id);
-    if (sha256(record.findingJson) !== record.inputSha256)
-      throw new Error("Finding SHA-256 does not match its exact UTF-8 JSON.");
-    const report = reportSchema.parse(JSON.parse(record.findingJson));
-    if (report.findingId !== record.id)
-      throw new Error(
-        "The report findingId must equal its canonical record ID.",
-      );
+  let validated: ReturnType<typeof validateRecords>;
+  try {
+    validated = validateRecords(input, options.classificationRuns);
+  } catch (error) {
+    emit("input_rejected");
+    throw error;
   }
+  const { classificationRuns, data, rubric } = validated;
+  emit("input_validated");
   const binding: RecordsResultBinding = {
     classificationRuns,
     version: 1,
@@ -169,12 +191,16 @@ export async function classifySeverityRecords(
   const assessments: CanonicalSeverityAssessment[] = [];
   for (const record of data.records) {
     options.signal?.throwIfAborted();
+    let ordinal = 0;
     let code: "review_failed" | "invalid_assessment" = "review_failed";
     try {
       const { findingId: _findingId, ...decision } = await reviewSeverity(
         async () => {
           code = "review_failed";
           const response = await abortable(() => {
+            options.signal?.throwIfAborted();
+            ordinal++;
+            emit("review_requested", ordinal);
             options.signal?.throwIfAborted();
             return options.reviewRunner.run(
               {
@@ -191,11 +217,14 @@ export async function classifySeverityRecords(
           }, options.signal);
           options.signal?.throwIfAborted();
           code = "invalid_assessment";
-          return parseSeverityDecision(response, record.id);
+          const decision = parseSeverityDecision(response, record.id);
+          emit("review_accepted", ordinal);
+          return decision;
         },
         classificationRuns,
       );
       options.signal?.throwIfAborted();
+      emit("vote_resolved");
       assessments.push({
         ...decision,
         id: record.id,
@@ -204,6 +233,7 @@ export async function classifySeverityRecords(
       });
     } catch (error) {
       options.signal?.throwIfAborted();
+      emit(code, ordinal);
       return {
         ...binding,
         status: "unresolved",

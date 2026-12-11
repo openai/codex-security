@@ -1,21 +1,31 @@
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { afterEach, expect, mock, spyOn, test } from "bun:test";
+import type { ScanOptions } from "../src/index.js";
+import {
+  OperationTelemetry,
+  readOperationTelemetry,
+  summarizeOperationTelemetry,
+} from "../src/operation-telemetry.js";
 import { runWorkbench } from "../src/runtime.js";
 import * as runtime from "../src/runtime.js";
 import * as ownerArtifacts from "../src/scan-owner-suggestions.js";
 import { copyCompletedScan } from "./plugin-root.js";
-import {
-  mockScanRegistration,
-  mockWorkbench,
-  TestClient,
-} from "./support/api-client.js";
+import { TestClient } from "./support/api-client.js";
+import { BUNDLED_PLUGIN_VERSION } from "../src/version.js";
+import { readJson, writeJson } from "./support/json.js";
 import {
   codexFactory,
   completedEvents,
-  scanRuntimeDependencies,
+  preparedRuntime,
 } from "./support/api-events.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { writePublicationFindings } from "./support/sealed-scan.js";
+import {
+  scanRegistrationArguments,
+  workbenchCommand,
+} from "./support/workbench-command.js";
 import { FindingWorkflow } from "../src/finding-workflow.js";
 import { readKnowledgeBaseSnapshot } from "../src/knowledge-base.js";
 import { DEFAULT_DEEP_SCAN_SETTINGS } from "../src/deep-scan-defaults.js";
@@ -23,24 +33,18 @@ import { DEFAULT_DEEP_SCAN_SETTINGS } from "../src/deep-scan-defaults.js";
 const { cleanup, temporaryDirectory } = createApiTestFixtures();
 afterEach(cleanup);
 
-test.each([
-  "completed",
-  "receipt-lost",
-  "scan-interrupted",
-  "prompt-files",
-  "knowledge-snapshot",
-  "legacy-knowledge",
-  "owner-success",
-  "owner-failure",
-  "owner-success-receipt-lost",
-  "owner-failure-receipt-lost",
-])(
-  "durable scan workflow resumes after %s without rerunning completed work",
+test.each(["model interruption", "lost receipt"] as const)(
+  "recovers a workflow across clients after %s",
   async (scenario) => {
+    const lostReceipt = scenario === "lost receipt";
+    const program = lostReceipt ? undefined : "daybreak_blue";
+    const resolveProgram = mock(async () => program);
     const root = await temporaryDirectory();
     const repository = join(root, "repository");
+    const home = join(root, "codex-home");
     const scanDir = join(root, "scan");
     await mkdir(repository);
+    await mkdir(home, { mode: 0o700 });
     await mkdir(scanDir, { mode: 0o700 });
     const environment = {
       PATH: process.env["PATH"],
@@ -49,194 +53,388 @@ test.each([
       TMP: process.env["TMP"],
       CODEX_SECURITY_STATE_DIR: join(root, "state"),
     };
+    const config = lostReceipt
+      ? { pythonPath: await runtime.resolvePluginPython({ environment }) }
+      : {};
     const workflowId = "durable-scan";
     const scanPrompt = "Review synthetic authentication boundaries.";
-    const promptFile = join(root, "instructions.md");
-    const knowledge =
-      scenario === "knowledge-snapshot" || scenario === "legacy-knowledge";
-    if (scenario === "prompt-files" || knowledge)
-      await writeFile(promptFile, scanPrompt);
-    const knowledgeOptions = knowledge
-      ? {
-          knowledgeBasePaths: [promptFile],
-          ...(scenario === "knowledge-snapshot"
-            ? {
-                knowledgeBaseSnapshot: await readKnowledgeBaseSnapshot([
-                  promptFile,
-                ]),
-              }
-            : {}),
-        }
-      : {};
-    const ownerScenario = scenario.startsWith("owner-");
-    const ownerFailure = scenario.startsWith("owner-failure");
-    const receiptLost = scenario.endsWith("receipt-lost");
+    const document = join(root, "guidance.md");
+    await writeFile(document, "Synthetic guidance");
+    const options: ScanOptions = {
+      workflowId,
+      ownerSuggestions: true,
+      knowledgeBasePaths: [document],
+    };
+    const snapshot = () => readKnowledgeBaseSnapshot([document]);
+    if (!lostReceipt) options.knowledgeBaseSnapshot = await snapshot();
+
     const ownerPath = join(scanDir, "owner-suggestions.json");
-    const ownerSpy = ownerScenario
-      ? spyOn(ownerArtifacts, "writeScanOwnerSuggestions").mockImplementation(
-          async () => {
-            if (ownerFailure) throw new Error("Synthetic owner failure");
-            await writeFile(ownerPath, "{}\n");
-            return ownerPath;
-          },
-        )
-      : undefined;
+    const ownerError = "Synthetic owner failure";
+    using owner = spyOn(
+      ownerArtifacts,
+      "writeScanOwnerSuggestions",
+    ).mockImplementation(async () => {
+      if (lostReceipt) throw new Error(ownerError);
+      return ownerPath;
+    });
+    const lostReply = new Error("Receipt unavailable");
+    const modelFailure = new Error("Scan stopped before writing findings");
+    const registrations: string[] = [];
     let modelCalls = 0;
-    let completed = false;
-    let loseReceipt = receiptLost;
-    const makeClient = async (attempt: number) => {
-      const codexHome = join(root, `codex-home-${attempt}`);
-      await mkdir(codexHome);
-      return TestClient.withDependencies({
+    const prepared = preparedRuntime(home);
+    prepared.plugin.version = BUNDLED_PLUGIN_VERSION;
+    async function run(
+      phase: "interrupt" | "scan" | "reload",
+      overrides: ScanOptions = {},
+    ) {
+      const promptFile = join(root, phase + ".md");
+      await writeFile(promptFile, scanPrompt);
+      await using client = new TestClient(config, {
         environment,
-        ...scanRuntimeDependencies(codexHome, scanDir),
+        prepareRuntime: async () => prepared,
+        resolveScanCyberAccessProgram: resolveProgram,
+        prepareOutputDir: async () =>
+          phase === "interrupt" ? temporaryDirectory() : scanDir,
+        createOperationTelemetry: (config) => new OperationTelemetry(config),
         runWorkbench: async (options, args, input) => {
           if (args[0] === "finding-workflow") {
-            const payload = JSON.parse(input!);
+            const { action, stage } = JSON.parse(input!);
+            if (action === "begin") await rm(promptFile);
             if (
-              loseReceipt &&
-              payload.action === "complete" &&
-              payload.stage === "scan"
-            ) {
-              loseReceipt = false;
-              throw new Error("Synthetic receipt write failure");
-            }
-            const state = await runWorkbench(options, args, input);
-            if (scenario === "prompt-files" && payload.action === "begin")
-              await rm(promptFile);
-            return state;
+              action === "complete" &&
+              stage === "scan" &&
+              phase === "scan" &&
+              lostReceipt
+            )
+              throw lostReply;
           }
-          if (args[0] === "get-scan")
-            return {
-              scan: {
-                progress: { status: completed ? "complete" : "failed" },
-                continuationThreadId: "thread-1",
-              },
-            };
+          if (args[0] === "get-scan" && phase === "reload" && !lostReceipt)
+            throw new Error("Scan history unavailable");
+          const result = await runWorkbench(options, args, input);
           if (args[0] === "register-cli-scan") {
-            expect(JSON.parse(input!).workflowId).toBe(workflowId);
-            expect(JSON.parse(input!).recipe.ownerSuggestions).toBe(
-              ownerScenario || undefined,
-            );
-            const registration = mockScanRegistration(args, input);
-            await new FindingWorkflow(workflowId, environment).bind({
-              scanId: registration["scanId"] as string,
-              scanDir,
+            expect(JSON.parse(input!)).toMatchObject({
+              workflowId,
+              recipe: { ownerSuggestions: true },
             });
-            return registration;
+            registrations.push(result["scanId"] as string);
           }
-          if (args[0] === "complete-scan") completed = true;
-          return mockWorkbench(args, input);
+          return result;
         },
-        createCodex: codexFactory(async (input: string) => {
+        createCodex: codexFactory(async (prompt: string) => {
           modelCalls++;
-          if (scenario === "prompt-files") expect(input).toContain(scanPrompt);
-          if (scenario === "scan-interrupted" && modelCalls === 1)
-            throw new Error("Synthetic interrupted scan");
+          expect(prompt).toContain(scanPrompt);
+          if (phase === "interrupt") throw modelFailure;
           await copyCompletedScan(root);
+          const path = join(scanDir, "scan-manifest.json");
+          const { scan } = await readJson<{
+            scan: { scope: unknown; coverageRef: string };
+          }>(path);
+          await writeJson(path, {
+            scan: { scope: scan.scope, coverageRef: scan.coverageRef },
+          });
           return { events: completedEvents() };
         }, "thread-1"),
       });
-    };
-    const first = await makeClient(1);
-    let original: Record<string, unknown> | undefined;
-    try {
-      const options = {
-        workflowId,
-        ...knowledgeOptions,
-        ownerSuggestions: ownerScenario || undefined,
-        ...(scenario === "prompt-files" ? { scanPromptFile: promptFile } : {}),
-      };
-      if (receiptLost || scenario === "scan-interrupted")
-        await expect(first.run(repository, options)).rejects.toThrow(
-          "Synthetic",
-        );
-      else original = (await first.run(repository, options)).toJSON();
-    } finally {
-      await first.close();
-    }
-    const resumed = await makeClient(2);
-    const python = spyOn(runtime, "resolvePluginPython");
-    try {
-      const replacement = join(root, "replacement-instructions.md");
-      if (scenario === "prompt-files") await writeFile(replacement, scanPrompt);
-      const result = await resumed.run(repository, {
-        workflowId,
-        ...knowledgeOptions,
-        ...(scenario === "knowledge-snapshot"
-          ? {
-              knowledgeBaseSnapshot: await readKnowledgeBaseSnapshot([
-                promptFile,
-              ]),
-            }
-          : {}),
-        ownerSuggestions: ownerScenario || undefined,
-        ...(scenario === "prompt-files" ? { scanPromptFile: replacement } : {}),
+      return await client.run(repository, {
+        ...options,
+        scanPromptFile: promptFile,
+        ...overrides,
       });
-      expect(result.manifest.scan.id).toBe("scan_example_001");
-      expect(python).toHaveBeenCalledWith(
-        expect.objectContaining({ protectedRoot: repository }),
+    }
+
+    let original;
+    if (lostReceipt) {
+      await expect(run("scan")).rejects.toBe(lostReply);
+    } else {
+      await expect(run("interrupt")).rejects.toThrow(modelFailure.message);
+      original = (await run("scan")).toJSON();
+      options.knowledgeBaseSnapshot = await snapshot();
+    }
+    using python = spyOn(runtime, "resolvePluginPython");
+    const result = await run("reload");
+    expect(resolveProgram).toHaveBeenCalledTimes(1);
+    expect(result.requestedCyberAccessProgram).toBe(program);
+    expect(result.threatModelPath).toBeNull();
+    const lookup = expect.objectContaining({ protectedRoot: repository });
+    if (config.pythonPath) expect(python).toHaveBeenCalledWith(lookup);
+    else expect(python).not.toHaveBeenCalledWith(lookup);
+    const scanId = registrations.at(-1)!;
+    expect(result.manifest.scan.id).toBe(scanId);
+    if (original) expect(result.toJSON()).toEqual(original);
+    expect(result.ownerSuggestionsPath).toBe(
+      lostReceipt ? undefined : ownerPath,
+    );
+    expect(result.ownerSuggestionsError).toBe(
+      lostReceipt ? ownerError : undefined,
+    );
+    expect(owner).toHaveBeenCalledTimes(1);
+    expect(
+      await new FindingWorkflow(workflowId, environment).get(),
+    ).toMatchObject({
+      scanId,
+      stages: { scan: { status: "completed" } },
+    });
+
+    const { events } = await readOperationTelemetry(
+      environment.CODEX_SECURITY_STATE_DIR,
+    );
+    const started = events.filter((e) => e.type === "attempt_started");
+    const finished = events.filter((e) => e.type === "attempt_finished");
+    expect(
+      finished.map(({ operationId, attemptId }) => [operationId, attemptId]),
+    ).toEqual(
+      started.map(({ operationId, attemptId }) => [operationId, attemptId]),
+    );
+    const fresh = finished.filter((event) => event.reusedResult === false);
+    expect(fresh.map((event) => event.outcome).sort()).toEqual(
+      lostReceipt ? ["failed"] : ["completed", "failed"],
+    );
+    const reused = finished.find((event) => event.reusedResult);
+    expect(reused).toMatchObject({ outcome: "completed", findingCount: 1 });
+    expect(reused?.measurement).toBeUndefined();
+    expect(summarizeOperationTelemetry(events).reusedAttempts).toBe(1);
+
+    if (!lostReceipt) {
+      await expect(run("reload", { mode: "deep" })).rejects.toThrow(
+        "already bound to a different",
       );
-      if (original) expect(result.toJSON()).toEqual(original);
-      if (ownerScenario) {
-        expect(ownerSpy).toHaveBeenCalledTimes(1);
-        expect(result.ownerSuggestionsPath).toBe(
-          ownerFailure ? undefined : ownerPath,
+      await writeFile(document, "Changed synthetic project guidance.");
+    }
+    await expect(
+      run("reload", { knowledgeBaseSnapshot: await snapshot() }),
+    ).rejects.toThrow("Use another --workflow-id.");
+    expect(modelCalls).toBe(lostReceipt ? 1 : 2);
+    expect(new Set(registrations).size).toBe(modelCalls);
+  },
+);
+
+async function registeredWorkflow(differentDirectory = false) {
+  const root = await temporaryDirectory();
+  const repository = join(root, "repository");
+  await mkdir(repository);
+  const scanDir = join(root, "scan");
+  const localDir = differentDirectory ? join(root, "local") : scanDir;
+  await mkdir(localDir, { mode: 0o700 });
+  const environment = {
+    PATH: process.env["PATH"],
+    SystemRoot: process.env["SystemRoot"],
+    CODEX_SECURITY_STATE_DIR: join(root, "state"),
+  };
+  const workbench = workbenchCommand(
+    await runtime.resolvePluginPython({ environment }),
+    () => environment,
+  );
+  const registration = await workbench(
+    scanRegistrationArguments(repository, localDir),
+  );
+  const scanId = registration["scanId"] as string;
+
+  const workflow = new FindingWorkflow("workflow", environment);
+  await workflow.bind({ repositoryPath: repository, scanId, scanDir });
+  await workflow.begin("scan");
+  return {
+    root,
+    repository,
+    scanDir,
+    scanId,
+    environment,
+    workflow,
+    workbench,
+  };
+}
+
+const historicalRange = { min: 0.001, max: 0.002, context: "unknown" } as const;
+const historicalCost = {
+  model: "retired-test-model",
+  inputTokens: 10,
+  cachedInputTokens: 2,
+  cacheWriteInputTokens: 0,
+  outputTokens: 3,
+  estimatedUsd: 0.001,
+};
+const historicalPricing = {
+  source: "https://example.test/pricing",
+  asOf: "2026-01-01",
+  serviceTier: "standard",
+  context: "short",
+  usdPerMillionTokens: { input: 4, cacheRead: 0.4, cacheWrite: 5, output: 20 },
+} as const;
+const fullCost = {
+  ...historicalCost,
+  cacheWriteInputTokensReported: false,
+  estimatedUsdRange: historicalRange,
+  pricing: {
+    ...historicalPricing,
+    longContextUsdPerMillionTokens: {
+      input: 8,
+      cacheRead: 0.8,
+      cacheWrite: 10,
+      output: 30,
+    },
+  },
+};
+const openRangeCost = {
+  ...historicalCost,
+  estimatedUsdRange: { ...historicalRange, max: null },
+  pricing: historicalPricing,
+};
+const measuredUsage = {
+  source: "codex_runtime",
+  coverage: "complete",
+  threadCount: 1,
+  inputTokens: 10,
+  cachedInputTokens: 2,
+  cacheWriteInputTokens: 0,
+  outputTokens: 3,
+  reasoningOutputTokens: 0,
+  totalTokens: 13,
+};
+const fallbackModel = "gpt-5.6-sol";
+const turnUsage = {
+  input_tokens: 10,
+  cached_input_tokens: 2,
+  output_tokens: 3,
+};
+test.each([
+  ["completed receipt", fullCost, fullCost],
+  [
+    "unknown upper bound",
+    {
+      ...openRangeCost,
+      pricing: { ...historicalPricing, longContextUsdPerMillionTokens: {} },
+    },
+    openRangeCost,
+  ],
+  [
+    "lost receipt",
+    { ...historicalCost, estimatedUsdRange: null },
+    historicalCost,
+  ],
+  [
+    "malformed optional fields",
+    {
+      ...historicalCost,
+      estimatedUsdRange: { min: 0.001, context: "unknown" },
+      pricing: {},
+      cacheWriteInputTokensReported: "false",
+    },
+    historicalCost,
+  ],
+  [
+    "partial worker usage",
+    {
+      usage: { ...measuredUsage, coverage: "partial", missingThreadCount: 1 },
+      cost: fullCost,
+    },
+    null,
+  ],
+  [
+    "earlier cost estimate",
+    {
+      usage: {
+        ...measuredUsage,
+        inputTokens: 23,
+        warnings: ["cost_estimate_covers_earlier_usage"],
+        totalTokens: 26,
+      },
+      cost: fullCost,
+    },
+    null,
+  ],
+  [
+    "complete measured usage",
+    { usage: measuredUsage, cost: fullCost },
+    fullCost,
+  ],
+  ["different scan directory", fullCost, null],
+  [
+    "unreadable cost",
+    "{",
+    expect.objectContaining({ model: fallbackModel, estimatedUsd: 0.000131 }),
+  ],
+] as const)(
+  "replays historical cost only for the bound scan: %s",
+  async (scenario, saved, expected) => {
+    const { root, repository, scanDir, scanId, environment, workflow } =
+      await registeredWorkflow(scenario === "different scan directory");
+    await copyCompletedScan(root);
+    await writePublicationFindings(scanDir, scanId, 1);
+    const storedCost =
+      scenario === "lost receipt"
+        ? {
+            usage: {
+              coverage: "unavailable",
+              source: "codex_rollout",
+              threadCount: 0,
+            },
+            cost: saved,
+          }
+        : saved;
+    using database = new Database(
+      join(environment.CODEX_SECURITY_STATE_DIR, "workbench.sqlite3"),
+    );
+    database.run("UPDATE scans SET status='complete', cost_json=? WHERE id=?", [
+      typeof storedCost === "string" ? storedCost : JSON.stringify(storedCost),
+      scanId,
+    ]);
+    if (scenario !== "lost receipt") {
+      await workflow.complete("scan", {
+        threadId: "thread-1",
+        turnResult: {
+          status: "completed",
+          model:
+            scenario === "unreadable cost" ||
+            (typeof saved === "object" && "usage" in saved)
+              ? fallbackModel
+              : historicalCost.model,
+          usage: turnUsage,
+        },
+      });
+    }
+    const client = TestClient.withDependencies({
+      environment,
+      runWorkbench: async (options, args, input) => {
+        if (args[0] === "get-scan") expect(scenario).toBe("lost receipt");
+        return runWorkbench(options, args, input);
+      },
+    });
+    try {
+      const onLifecycle = mock<NonNullable<ScanOptions["onLifecycle"]>>();
+      const options = { workflowId: workflow.id, onLifecycle };
+      const result = await client.run(repository, options);
+      expect(result.cost).toEqual(expected);
+      expect(result.toJSON()["cost"]).toEqual(expected);
+      if (scenario === "lost receipt") {
+        expect(onLifecycle).toHaveBeenCalledWith(
+          expect.objectContaining({ scanId, status: "completed" }),
         );
-        expect(result.ownerSuggestionsError).toBe(
-          ownerFailure ? "Synthetic owner failure" : undefined,
-        );
-        if (!ownerFailure)
-          expect(await readFile(ownerPath, "utf8")).toBe("{}\n");
+        await client.run(repository, options);
       }
-      expect(modelCalls).toBe(scenario === "scan-interrupted" ? 2 : 1);
-      expect(
-        (await new FindingWorkflow(workflowId, environment).get())?.stages.scan
-          .status,
-      ).toBe("completed");
-      if (scenario === "completed") {
-        await expect(
-          resumed.run(repository, { workflowId, mode: "deep" }),
-        ).rejects.toThrow("already bound to a different");
-      }
-      if (knowledge) {
-        if (scenario === "knowledge-snapshot")
-          await writeFile(promptFile, "Changed synthetic project guidance.");
-        await expect(
-          resumed.run(repository, {
-            workflowId,
-            knowledgeBasePaths: [promptFile],
-            knowledgeBaseSnapshot: await readKnowledgeBaseSnapshot([
-              promptFile,
-            ]),
-          }),
-        ).rejects.toThrow("Use another --workflow-id.");
-        expect(modelCalls).toBe(1);
-      }
+      expect(onLifecycle).toHaveBeenCalledTimes(
+        scenario === "lost receipt" ? 1 : 0,
+      );
     } finally {
-      python.mockRestore();
-      await resumed.close();
-      ownerSpy?.mockRestore();
+      await client.close();
     }
   },
 );
 
-test.each(["ambient settings", "shipped defaults"])(
-  "a deep workflow can resume after changing %s but rejects a different request",
-  async (change) => {
-    const root = await temporaryDirectory();
-    const repository = join(root, "repository");
-    const codexHome = join(root, "codex-home");
-    const source = join(codexHome, "codex-security", "config.toml");
-    await mkdir(repository);
-    await mkdir(dirname(source), { recursive: true });
-    await writeFile(source, "[deep_scan]\nsubagents = 1\n");
-    const environment = {
-      PATH: process.env["PATH"],
-      SystemRoot: process.env["SystemRoot"],
-      CODEX_HOME: codexHome,
-      CODEX_SECURITY_STATE_DIR: join(root, "state"),
-    };
+test.each(["failed", "canceled", "running"] as const)(
+  "workflow recovery observes the previous %s scan before retry",
+  async (status) => {
+    const { repository, scanId, environment, workflow, workbench } =
+      await registeredWorkflow();
+    if (status === "failed")
+      await workbench([
+        "fail-scan",
+        "--scan-id",
+        scanId,
+        "--message",
+        "Synthetic failure",
+      ]);
+    if (status === "canceled")
+      await workbench(["cancel-scan", "--scan-id", scanId]);
+    const onLifecycle = mock<NonNullable<ScanOptions["onLifecycle"]>>();
     const client = TestClient.withDependencies({
       environment,
       runWorkbench: async (options, args, input) => {
@@ -244,30 +442,70 @@ test.each(["ambient settings", "shipped defaults"])(
           args[0] === "finding-workflow" &&
           JSON.parse(input!).action === "begin"
         ) {
-          throw new Error("Synthetic stop before scan");
+          expect(
+            onLifecycle.mock.calls.map(([snapshot]) => [
+              snapshot.scanId,
+              snapshot.status,
+            ]),
+          ).toEqual(status === "running" ? [] : [[scanId, status]]);
+          throw new Error("Synthetic stop before retry");
         }
         return runWorkbench(options, args, input);
       },
     });
-    const defaults = DEFAULT_DEEP_SCAN_SETTINGS as { workers: number };
-    const originalWorkers = defaults.workers;
-    const request = { workflowId: "deep-resume", mode: "deep" } as const;
     try {
-      await expect(client.run(repository, request)).rejects.toThrow(
-        "Synthetic stop before scan",
-      );
-      if (change === "ambient settings")
-        await writeFile(source, "[deep_scan]\nworkers = 9\nsubagents = 2\n");
-      else defaults.workers = originalWorkers + 1;
-      await expect(client.run(repository, request)).rejects.toThrow(
-        "Synthetic stop before scan",
-      );
       await expect(
-        client.run(repository, { ...request, workers: 2 }),
-      ).rejects.toThrow("already bound to a different");
+        client.run(repository, { workflowId: workflow.id, onLifecycle }),
+      ).rejects.toThrow("Synthetic stop before retry");
     } finally {
-      defaults.workers = originalWorkers;
       await client.close();
     }
   },
 );
+
+test("a deep workflow ignores ambient and shipped default changes when checking the requested settings", async () => {
+  const root = await temporaryDirectory();
+  const repository = join(root, "repository");
+  const codexHome = join(root, "codex-home");
+  const source = join(codexHome, "codex-security", "config.toml");
+  await mkdir(repository);
+  await mkdir(dirname(source), { recursive: true });
+  await writeFile(source, "[deep_scan]\nsubagents = 1\n");
+  const environment = {
+    PATH: process.env["PATH"],
+    SystemRoot: process.env["SystemRoot"],
+    CODEX_HOME: codexHome,
+    CODEX_SECURITY_STATE_DIR: join(root, "state"),
+  };
+  const client = TestClient.withDependencies({
+    environment,
+    runWorkbench: async (options, args, input) => {
+      if (
+        args[0] === "finding-workflow" &&
+        JSON.parse(input!).action === "begin"
+      ) {
+        throw new Error("Synthetic stop before scan");
+      }
+      return runWorkbench(options, args, input);
+    },
+  });
+  const defaults = DEFAULT_DEEP_SCAN_SETTINGS as { workers: number };
+  const originalWorkers = defaults.workers;
+  const request = { workflowId: "deep-resume", mode: "deep" } as const;
+  try {
+    await expect(client.run(repository, request)).rejects.toThrow(
+      "Synthetic stop before scan",
+    );
+    await writeFile(source, "[deep_scan]\nsubagents = 2\n");
+    defaults.workers = originalWorkers + 1;
+    await expect(client.run(repository, request)).rejects.toThrow(
+      "Synthetic stop before scan",
+    );
+    await expect(
+      client.run(repository, { ...request, workers: 2 }),
+    ).rejects.toThrow("already bound to a different");
+  } finally {
+    defaults.workers = originalWorkers;
+    await client.close();
+  }
+});

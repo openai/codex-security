@@ -1,11 +1,43 @@
 import { readFileSync } from "node:fs";
 import Ajv2020, { type ValidateFunction } from "ajv/dist/2020.js";
+import { InvalidSubmission } from "./review.js";
 import type { Finding } from "../models.js";
-import { InvalidDeduplicationDecision } from "../errors.js";
-let schema: object | undefined;
+
+type FindingSchema = {
+  type: string;
+  properties: Record<string, object> & { locations: object };
+  required: string[];
+  $defs: Record<string, object>;
+};
+
+const scannerFields = [
+  "ruleId",
+  "identity",
+  "taxonomy",
+  "remediation",
+] as const;
+type ScannerField = (typeof scannerFields)[number];
+export type ImportedFinding = Pick<
+  Finding,
+  | "findingId"
+  | "occurrenceId"
+  | "fingerprints"
+  | "title"
+  | "summary"
+  | "severity"
+  | "confidence"
+  | "provenance"
+> &
+  Partial<Pick<Finding, ScannerField>> & {
+    locations: Finding["locations"][number][];
+    [extension: string]: unknown;
+  };
+
+let schema: FindingSchema | undefined;
+let importedValidator: ValidateFunction<ImportedFinding> | undefined;
 let validator: ValidateFunction<Finding> | undefined;
 
-export function findingSchema(): object {
+export function findingSchema(): FindingSchema {
   if (schema) return schema;
   const document = JSON.parse(
     readFileSync(
@@ -22,32 +54,51 @@ export function findingSchema(): object {
   });
 }
 
-export function requireFinding(
-  value: unknown,
-  detailedErrors = false,
-  failureKind: "record" | "decision" = "record",
-): Finding {
+// Snapshot the current errors before the cached validator checks another finding.
+function validationDetail(check: ValidateFunction) {
+  return check.errors
+    ?.map(
+      ({ instancePath, message }) =>
+        `${instancePath || "/"}: ${message ?? "invalid value"}`,
+    )
+    .join("; ");
+}
+
+export function requireFinding(value: unknown): Finding {
   validator ??= new Ajv2020({ strict: false }).compile<Finding>(
     findingSchema(),
   );
-  if (!validator(value)) {
-    const failure = new Error(
-      "Record must satisfy the Finding schema, including provenance." +
-        (detailedErrors
-          ? " " +
-            (validator.errors ?? [])
-              .map(
-                ({ instancePath, message }) =>
-                  `${instancePath || "/"}: ${message ?? "invalid value"}`,
-              )
-              .join("; ")
-          : ""),
+  if (!validator(value))
+    throw new InvalidSubmission(
+      "Record must satisfy the Finding schema, including provenance.",
+      validationDetail(validator),
     );
-    if (failureKind === "decision")
-      throw new InvalidDeduplicationDecision(failure.message, {
-        cause: failure,
-      });
-    throw failure;
-  }
+  return value;
+}
+
+/** Imports retain their source evidence even when no scanner classified or located it. */
+export function importedFindingSchema(): FindingSchema {
+  const native = findingSchema();
+  return {
+    ...native,
+    required: native.required.filter(
+      (name) => !scannerFields.some((field) => field === name),
+    ),
+    properties: {
+      ...native.properties,
+      locations: { ...native.properties.locations, minItems: 0 },
+    },
+  };
+}
+
+export function requireImportedFinding(value: unknown): ImportedFinding {
+  importedValidator ??= new Ajv2020({ strict: false }).compile<ImportedFinding>(
+    importedFindingSchema(),
+  );
+  if (!importedValidator(value))
+    throw new InvalidSubmission(
+      "Record must satisfy the imported finding schema, including source provenance.",
+      validationDetail(importedValidator),
+    );
   return value;
 }

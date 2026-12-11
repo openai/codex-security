@@ -1,227 +1,214 @@
+import { normalizeSnykSarif, readSnykFindings } from "../src/snyk-findings.js";
 import { expect, test } from "bun:test";
-import { writeFile } from "node:fs/promises";
-import { join } from "node:path";
-import { prepareLocalExternalImport } from "../src/external-findings-import.js";
-import { listLocalExternalFindings } from "../src/external-findings-local.js";
-import { localFindingsFixture } from "./external-findings-local-helpers.js";
+import { localReportFixture } from "./external-findings-local-helpers.js";
 import {
   snykJson,
   snykPluginExport,
   snykSarif,
 } from "./support/snyk-import-fixtures.js";
 
-test.each(["plugin", "JSON", "SARIF"] as const)(
-  "Snyk %s findings persist locally and update without duplicating their identities",
-  async (format) => {
-    const fixture = await localFindingsFixture({
-      remote: "https://github.com/example/project",
+const project = "https://github.com/example/project";
+const other = "https://github.com/example/other";
+const checkout = (remote: string) =>
+  localReportFixture(
+    "snyk.json",
+    { provider: "snyk", sourceKey: "snyk-sca" },
+    { remote },
+  );
+
+async function save(
+  fixture: Awaited<ReturnType<typeof checkout>>,
+  input: unknown,
+) {
+  await fixture.writeJson(input);
+  return (await (await fixture.prepare()).import()).counts;
+}
+
+test("plugin imports version collection evidence without changing occurrence identities", async () => {
+  const bundle = snykPluginExport();
+  const first = bundle.findings[0]!;
+  for (const advisory of ["SNYK-EXAMPLE-2", "SNYK-EXAMPLE-3"]) {
+    const other = structuredClone(first);
+    other.id.value = other.id.value.replace(other.rule.id, advisory);
+    other.rule.id = advisory;
+    other.nativeRecord.id = advisory;
+    bundle.findings.push(other);
+  }
+  const scan = bundle.collection.scans[0]!;
+  scan.issueCount = 3;
+  await using fixture = await checkout(bundle.collection.target.repository);
+  expect((await save(fixture, bundle)).created).toBe(3);
+  const { findings, ...context } = bundle;
+  const omitted = structuredClone({ ...context, finding: findings.pop()! });
+  first.nativeRecord.unknownField = "Revised vendor detail";
+  expect(await save(fixture, bundle)).toEqual({
+    created: 0,
+    updated: 1,
+    unchanged: 1,
+  });
+  scan.issueCount = 2;
+  expect((await save(fixture, bundle)).updated).toBe(2);
+  const rows = [...(await fixture.read())].sort(
+    (left, right) => right.version - left.version,
+  );
+  expect(rows.map((row) => [row.version, row.evidence.source_data])).toEqual([
+    [3, { ...context, finding: first }],
+    [2, { ...context, finding: findings[1] }],
+    [1, omitted],
+  ]);
+});
+
+test("three Snyk exports of one advisory keep their stored identities in a shared namespace", async () => {
+  await using fixture = await checkout(project);
+  const plugin = snykPluginExport();
+  const json = snykJson();
+  const sarif = snykSarif();
+  json.path = "/work/example/services/api";
+  plugin.collection.target.path = json.path;
+  plugin.findings[0]!.nativeRecord.filePath =
+    "/work/example/services/api/package.json";
+  for (const report of [plugin, json, sarif])
+    expect((await save(fixture, report)).created).toBe(1);
+  expect((await save(fixture, sarif)).unchanged).toBe(1);
+  const finding = plugin.findings[0]!;
+  finding.nativeRecord.isIgnored = false;
+  finding.severity.value = "medium";
+  const vulnerability = json.vulnerabilities[0]!;
+  vulnerability.description = "Updated dependency evidence";
+  vulnerability.severity = "critical";
+  const rule = sarif.runs[0]!.tool.driver.rules[0]!;
+  rule.shortDescription.text = "Low severity - remaining alert";
+  for (const report of [json, sarif, plugin]) {
+    await fixture.writeJson(report);
+    const normalized = await readSnykFindings(fixture.file, "local");
+    const input = {
+      ...normalized,
+      snykRestContext: normalized.snykRestContext,
+    };
+    const prepared = await fixture.prepareNormalized(input);
+    expect((await prepared.import()).counts.updated).toBe(1);
+  }
+  const records = await fixture.read();
+  expect(records).toHaveLength(3);
+  const stored = (id: string) => {
+    const record = records.find((row) => row.sourceFindingId === id)!;
+    expect(record).toMatchObject({
+      provider: "snyk",
+      version: 2,
+      assessment: { state: "not_assessed" },
+      evidence: {
+        advisory_ids: ["SNYK-EXAMPLE-1", "CVE-2099-0001"],
+        packages: [
+          {
+            name: "@example/package",
+            ecosystem: "npm",
+            installed_version: "1.0.0",
+            manifest_path: null,
+          },
+        ],
+        locations: [],
+        source_updated_at: null,
+      },
     });
-    try {
-      const input =
-        format === "plugin"
-          ? snykPluginExport()
-          : format === "JSON"
-            ? snykJson()
-            : snykSarif();
-      const path = join(fixture.root, "snyk.json");
-      const options = {
-        repository: fixture.repository,
-        provider: "snyk" as const,
-        sourceKey: `snyk-${format.toLowerCase()}`,
-      };
-      const dependencies = { environment: fixture.environment };
-      await writeFile(path, JSON.stringify(input));
+    return record.evidence;
+  };
+  expect(
+    stored(
+      "snyk-plugin:af3849faabb2a69b8a0de1c34fd22bc930d3480724967391bc4915215c54cfc5",
+    ),
+  ).toMatchObject({
+    title: "Synthetic vulnerability",
+    description: "Partial scanner description",
+    severity: "medium",
+    code_revision: "synthetic-revision",
+    packages: [{ fixed_versions: ["1.0.1"] }],
+    source_data: {
+      format: plugin.format,
+      collection: plugin.collection,
+      finding,
+    },
+  });
+  const { vulnerabilities: _rows, ...context } = json;
+  expect(
+    stored(
+      "snyk-json:1c8768bda0ae02bec7076a5062619f38a0d67d080ec78dddfb473804515a7113",
+    ),
+  ).toMatchObject({
+    title: "Synthetic vulnerability",
+    description: "Updated dependency evidence",
+    severity: "critical",
+    code_revision: null,
+    packages: [{ fixed_versions: ["1.0.1"] }],
+    source_data: { project: context, vulnerability },
+  });
+  const run = sarif.runs[0]!;
+  expect(
+    stored(
+      "snyk-sarif:7d12850848c312631808859df807665c02b11b97e22536ca30f369aa80701f11",
+    ),
+  ).toMatchObject({
+    title: rule.shortDescription.text,
+    description: `${run.results[0]!.message.text}\n\n${rule.help.markdown}`,
+    severity: "low",
+    packages: [{ fixed_versions: [] }],
+    source_data: {
+      rule,
+      result: run.results[0],
+      run: { automationDetails: run.automationDetails },
+      driver: { name: "Snyk Open Source", semanticVersion: "1.0.0" },
+    },
+  });
+});
 
-      const prepared = await prepareLocalExternalImport(
-        path,
-        options,
-        dependencies,
-      );
-      expect(prepared.preview.excluded).toEqual([]);
-      expect(prepared.preview.findings).toHaveLength(1);
-      expect(await listLocalExternalFindings(options, dependencies)).toEqual(
-        [],
-      );
-      expect((await prepared.import()).counts).toEqual({
-        created: 1,
-        updated: 0,
-        unchanged: 0,
-      });
+test("Snyk checks clean reports and every project against the local checkout", async () => {
+  await using fixture = await checkout(project);
+  const vulnerable = { ...snykJson(), path: project };
+  const clean = { ...vulnerable, ok: true, vulnerabilities: [] };
+  const plugin = snykPluginExport();
+  plugin.collection.target.repository = other;
+  plugin.collection.scans[0]!.issueCount = 0;
+  plugin.findings = [];
+  const report = snykSarif();
+  const foreign = {
+    ...report.runs[0],
+    versionControlProvenance: [{ repositoryUri: other }],
+  };
+  for (const input of [
+    { ...vulnerable, path: other + "#release" },
+    [vulnerable, { ...clean, path: other + "#release" }],
+    plugin,
+    { ...report, runs: [{ ...foreign, results: [] }] },
+  ]) {
+    await fixture.writeJson(input);
+    await expect(fixture.prepare()).rejects.toThrow(/repository/i);
+  }
+  const selected = normalizeSnykSarif({ ...report, runs: [foreign] });
+  const prepare = (sourceRepositoryUrl: string) =>
+    fixture.prepareNormalized(selected, { sourceRepositoryUrl });
+  fixture.git("remote", "add", "upstream", other);
+  expect((await prepare(other)).matchesRepositoryRemote).toBe(true);
+  await expect(prepare(project)).rejects.toThrow(
+    "does not match the normalized finding source",
+  );
+  expect(await fixture.read()).toEqual([]);
+  await fixture.writeJson([
+    vulnerable,
+    { ...clean, path: project + "#release" },
+  ]);
+  expect((await fixture.prepare()).preview.findings).toHaveLength(1);
+});
 
-      const [stored] = await listLocalExternalFindings(options, dependencies);
-      expect(stored).toMatchObject({
-        repository: fixture.repository,
-        provider: "snyk",
-        sourceKey: options.sourceKey,
-        sourceFindingId: prepared.preview.findings[0]!.source_finding_id,
-        version: 1,
-      });
-      expect(stored!.evidence).toEqual(prepared.preview.findings[0]!.evidence);
-      expect(stored!.assessment).toEqual({ state: "not_assessed" });
-      expect(stored!.evidence).not.toHaveProperty("confidence");
-      if ("findings" in input) {
-        expect(stored!.evidence.locations).toEqual([]);
-        expect(stored!.evidence.packages![0]!.manifest_path).toBeNull();
-        expect(stored!.evidence.source_data).toMatchObject({
-          collection: input.collection,
-          finding: input.findings[0],
-        });
-      } else if ("vulnerabilities" in input) {
-        expect(stored!.evidence.locations).toEqual([]);
-        expect(stored!.evidence.packages![0]!.manifest_path).toBeNull();
-        expect(stored!.evidence.source_data).toMatchObject({
-          vulnerability: input.vulnerabilities[0],
-        });
-      } else {
-        expect(stored!.evidence.locations).toEqual([]);
-        expect(stored!.evidence.packages![0]!.manifest_path).toBeNull();
-        expect(stored!.evidence.source_data).toMatchObject({
-          result: input.runs[0]!.results[0],
-          rule: input.runs[0]!.tool.driver.rules[0],
-        });
-      }
-
-      const repeated = await prepareLocalExternalImport(
-        path,
-        options,
-        dependencies,
-      );
-      expect((await repeated.import()).counts).toEqual({
-        created: 0,
-        updated: 0,
-        unchanged: 1,
-      });
-      expect(await listLocalExternalFindings(options, dependencies)).toEqual([
-        stored!,
-      ]);
-
-      if ("findings" in input) {
-        input.findings[0]!.severity.value = "low";
-        input.findings[0]!.nativeRecord.isIgnored = false;
-      } else if ("vulnerabilities" in input) {
-        input.vulnerabilities[0]!.severity = "low";
-        input.vulnerabilities[0]!.description = "Updated dependency evidence";
-      } else {
-        input.runs[0]!.tool.driver.rules[0]!.shortDescription.text =
-          "Low severity - synthetic vulnerability in @example/package";
-        input.runs[0]!.results[0]!.message.text = "Updated dependency evidence";
-      }
-      await writeFile(path, JSON.stringify(input));
-      const changed = await prepareLocalExternalImport(
-        path,
-        options,
-        dependencies,
-      );
-      expect((await changed.import()).counts).toEqual({
-        created: 0,
-        updated: 1,
-        unchanged: 0,
-      });
-      const updated = await listLocalExternalFindings(options, dependencies);
-      expect(updated).toHaveLength(1);
-      expect(updated[0]).toMatchObject({
-        id: stored!.id,
-        sourceFindingId: stored!.sourceFindingId,
-        createdAt: stored!.createdAt,
-        version: 2,
-      });
-      expect(updated[0]!.assessment).toEqual({ state: "not_assessed" });
-      expect(updated[0]!.evidence).toEqual(
-        changed.preview.findings[0]!.evidence,
-      );
-      expect(updated[0]!.evidence.severity).toBe("low");
-      expect(updated[0]!.evidence.source_data).not.toEqual(
-        stored!.evidence.source_data,
-      );
-    } finally {
-      await fixture.dispose();
-    }
-  },
-);
-
-test.each(["plugin", "SARIF"] as const)(
-  "Snyk %s repository provenance cannot be imported into a different local checkout",
-  async (format) => {
-    const fixture = await localFindingsFixture({
-      remote: "https://github.com/example/other",
-    });
-    try {
-      const sarif = snykSarif();
-      const input =
-        format === "plugin"
-          ? snykPluginExport()
-          : {
-              ...sarif,
-              runs: sarif.runs.map((run) => ({
-                ...run,
-                versionControlProvenance: [
-                  { repositoryUri: "https://github.com/example/project" },
-                ],
-              })),
-            };
-      const path = join(fixture.root, "snyk.json");
-      await writeFile(path, JSON.stringify(input));
-      const options = {
-        repository: fixture.repository,
-        provider: "snyk" as const,
-        sourceKey: "snyk-sca",
-      };
-      const dependencies = { environment: fixture.environment };
-      await expect(
-        prepareLocalExternalImport(path, options, dependencies),
-      ).rejects.toThrow(/repository/iu);
-      expect(await listLocalExternalFindings(options, dependencies)).toEqual(
-        [],
-      );
-    } finally {
-      await fixture.dispose();
-    }
-  },
-);
-
-test.each([2222, 2223])(
-  "Snyk plugin repository matching preserves the SSH port (checkout port %i)",
-  async (port) => {
-    const fixture = await localFindingsFixture({
-      remote: `ssh://git@github.example.test:${port}/example/project.git`,
-    });
-    try {
-      const input = snykPluginExport();
-      input.collection.target.repository =
-        "ssh://git@github.example.test:2222/example/project.git";
-      const path = join(fixture.root, "snyk.json");
-      await writeFile(path, JSON.stringify(input));
-      const options = {
-        repository: fixture.repository,
-        provider: "snyk" as const,
-        sourceKey: "snyk-sca",
-      };
-      const dependencies = { environment: fixture.environment };
-      if (port !== 2222) {
-        await expect(
-          prepareLocalExternalImport(path, options, dependencies),
-        ).rejects.toThrow(/repository/iu);
-        expect(await listLocalExternalFindings(options, dependencies)).toEqual(
-          [],
-        );
-        return;
-      }
-
-      const prepared = await prepareLocalExternalImport(
-        path,
-        options,
-        dependencies,
-      );
-      expect((await prepared.import()).counts.created).toBe(1);
-      const records = await listLocalExternalFindings(options, dependencies);
-      expect(records).toHaveLength(1);
-      expect(records[0]!.evidence.source_data).toMatchObject({
-        collection: {
-          target: { repository: input.collection.target.repository },
-        },
-      });
-    } finally {
-      await fixture.dispose();
-    }
-  },
-);
+test("a Snyk plugin export requires its original SSH port", async () => {
+  const remote = (port: number) =>
+    `ssh://git@github.example.test:${port}/example/project.git`;
+  await using fixture = await checkout(remote(2223));
+  const input = snykPluginExport();
+  input.collection.target.repository = remote(2222);
+  await fixture.writeJson(input);
+  await expect(fixture.prepare()).rejects.toThrow(/repository/i);
+  fixture.git("remote", "set-url", "origin", remote(2222));
+  const { preview } = await fixture.prepare();
+  expect(preview.findings[0]?.evidence.source_data).toMatchObject({
+    collection: { target: { repository: remote(2222) } },
+  });
+});

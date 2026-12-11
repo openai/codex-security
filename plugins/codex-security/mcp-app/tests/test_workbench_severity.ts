@@ -1,32 +1,16 @@
 import assert from "node:assert/strict";
-import { readFile, stat } from "node:fs/promises";
+import { readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
-import { after, test, type TestContext } from "node:test";
+import { after, test } from "node:test";
 import { importSource } from "./import-module.ts";
+import { migrationsThrough, open } from "./workbench-database-fixture.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 import type * as Severity from "../src/workbench/severity.ts";
-import type * as Migrations from "../src/workbench/migrations.ts";
 
 const { assessments, severityCheckpoint, readSeverityClassification } =
   (await importSource("src/workbench/severity.ts")) as typeof Severity;
-const { applyMigrations, migrations } = (await importSource(
-  "src/workbench/migrations.ts",
-)) as typeof Migrations;
 const temporary = createTemporaryDirectories(true);
 after(() => temporary.cleanup());
-
-function open(t: TestContext, path = ":memory:", version?: number) {
-  const database = new DatabaseSync(path);
-  t.after(() => database.close());
-  applyMigrations(
-    database,
-    migrations.filter(
-      (item) => version === undefined || item.version <= version,
-    ),
-  );
-  return database;
-}
 
 function save(
   findingId: string,
@@ -64,7 +48,7 @@ function save(
 function begin(
   scanId: string,
   findingIds: string[],
-): Severity.SeverityCheckpoint {
+): Extract<Severity.SeverityCheckpoint, { action: "begin" }> {
   return {
     action: "begin",
     scanId,
@@ -131,6 +115,17 @@ test("severity checkpoints retain external findings and each scan's cached asses
       .get(payload.finding.findingId)!.details_json,
     details,
   );
+  severityCheckpoint(database, save("unselected", "scan-a"), "other");
+  const later = save("later", "scan-a");
+  severityCheckpoint(database, later, "later");
+  const ids = [later.finding.findingId, payload.finding.findingId];
+  assert.deepEqual(assessments(database, ids, "scan-a"), [
+    { ...later.assessment, assessedAt: "later" },
+    first,
+  ]);
+  assert.deepEqual(assessments(database, ids, "scan-b"), [
+    { ...payload.assessment, assessedAt: "second" },
+  ]);
 });
 
 test("failed assessment writes roll back external finding insertion and preserve the cache", (t) => {
@@ -159,39 +154,10 @@ test("failed assessment writes roll back external finding insertion and preserve
   );
 });
 
-test("severity reads retain requested order and scan scope in a larger assessment cache", (t) => {
-  const database = open(t);
-  const ids = Array.from({ length: 250 }, (_, index) => `finding-${index}`);
-  for (const scanId of ["scan-a", "scan-b"])
-    severityCheckpoint(database, begin(scanId, ids), "started");
-  for (let index = 0; index < 250; index++) {
-    const id = `finding-${index}`;
-    severityCheckpoint(database, save(id, "scan-a"), "first");
-    const other = save(id, "scan-b");
-    other.assessment.level = "medium";
-    severityCheckpoint(database, other, "second");
-  }
-  const selected = ["finding-249", "finding-17", "finding-0"];
-  assert.deepEqual(
-    assessments(database, selected, "scan-a").map(({ findingId, level }) => ({
-      findingId,
-      level,
-    })),
-    selected.map((findingId) => ({ findingId, level: "high" })),
-  );
-  assert.deepEqual(
-    assessments(database, selected, "scan-b").map(({ findingId, level }) => ({
-      findingId,
-      level,
-    })),
-    selected.map((findingId) => ({ findingId, level: "medium" })),
-  );
-});
-
 test("old database reads use legacy assessments without migrating or changing the file", async (t) => {
   const directory = await temporary.create("severity-legacy-");
   const path = join(directory, "workbench.sqlite3");
-  const database = open(t, path, 42);
+  const database = open(t, path, migrationsThrough(42));
   database.exec(`INSERT INTO scan_severity_classifications (scan_id, finding_ids_json, assessed_at)
     VALUES ('scan', '["finding"]', 'started');
     INSERT INTO findings (id, fingerprint, rule_id, identity_anchor, created_at, updated_at)
@@ -234,4 +200,68 @@ test("old database reads use legacy assessments without migrating or changing th
   const missing = join(directory, "missing.sqlite3");
   assert.throws(() => readSeverityClassification(missing, "scan"));
   await assert.rejects(stat(missing), { code: "ENOENT" });
+});
+
+test("a late severity vote cannot replace a newer classification with different settings", (t) => {
+  const database = open(t);
+  const start = begin("scan", ["finding"]);
+  const earlier = save("finding");
+  earlier.assessment.classificationRuns = 1;
+  severityCheckpoint(database, { ...start, classificationRuns: 1 }, "first");
+
+  const current = save("finding");
+  current.assessment.classificationRuns = 3;
+  current.assessment.level = "critical";
+  const settings = { ...start, classificationRuns: 3 };
+  severityCheckpoint(database, settings, "second");
+  severityCheckpoint(database, current, "completed");
+
+  assert.throws(
+    () => severityCheckpoint(database, earlier, "late"),
+    /Severity classification settings changed/,
+  );
+  for (const field of ["rubricSha256", "knowledgeBaseSha256"] as const) {
+    const stale = save("finding");
+    stale.assessment.classificationRuns = 3;
+    stale.assessment[field] = "different";
+    assert.throws(
+      () => severityCheckpoint(database, stale, "late"),
+      /Severity classification settings changed/,
+    );
+  }
+  const expected = [{ ...current.assessment, assessedAt: "completed" }];
+  assert.deepEqual(assessments(database, ["finding"]), expected);
+  assert.deepEqual(severityCheckpoint(database, settings, "resume"), {
+    assessments: expected,
+  });
+});
+
+test("a superseded review cannot publish its cached export", async (t) => {
+  const database = open(t);
+  const directory = await temporary.create("severity-export-");
+  const output = join(directory, "severity-classification.json");
+  const start = begin("scan", []);
+  for (const reviewId of ["first", "second"]) {
+    severityCheckpoint(
+      database,
+      { ...start, rubric: { sha256: null, reviewId } },
+      "started",
+    );
+  }
+  const finish = (reviewId: string) =>
+    severityCheckpoint(
+      database,
+      {
+        action: "finish",
+        scanId: "scan",
+        reviewId,
+        temporary: join(directory, reviewId),
+      },
+      "completed",
+    );
+  await writeFile(join(directory, "first"), "earlier");
+  await writeFile(join(directory, "second"), "current");
+  finish("second");
+  assert.throws(() => finish("first"), /superseded/);
+  assert.equal(await readFile(output, "utf8"), "current");
 });

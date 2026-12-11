@@ -1,5 +1,8 @@
 import { basename, relative } from "node:path";
 import stringWidth from "string-width";
+import { cliShellLabel, quoteCliPath } from "./cli-argument.js";
+import { fitCell, graphemes } from "./terminal-columns.js";
+import { asRecord } from "./record.js";
 import type { JsonObject } from "./config.js";
 import {
   formatCoverageScopeParts,
@@ -15,12 +18,10 @@ type RendererOptions = {
   repository?: string;
   scanRoot?: string;
   showLinkedFindings?: boolean;
+  missingRepositoryHistory?: boolean;
 };
 
 const STALE_SCAN_MILLISECONDS = 24 * 60 * 60 * 1_000;
-const GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, {
-  granularity: "grapheme",
-});
 
 const STATUS_STYLES: Record<string, { color: number; icon: string }> = {
   resolved: { color: 32, icon: "✓" },
@@ -58,6 +59,18 @@ function findingSeverity(finding: JsonObject): string {
   return clean(
     typeof severity === "string" ? severity : (severity as JsonObject)["level"],
   ).toUpperCase();
+}
+
+export function savedScanTimestamps(scan: JsonObject) {
+  const { startedAt, finishedAt: finish } = asRecord(scan["lifecycle"]) ?? {};
+  const start = typeof startedAt === "string" ? startedAt : scan["startedAt"];
+  const updated = scan["updatedAt"];
+  const times: [string, string][] = [];
+  if (typeof start === "string") times.push(["started", start]);
+  if (typeof finish === "string") times.push(["finished", finish]);
+  if (typeof updated === "string" && updated !== start && updated !== finish)
+    times.push(["updated", updated]);
+  return times;
 }
 
 export function renderScanHistory(
@@ -106,7 +119,7 @@ export function renderScanHistory(
         line += " ";
         lineWidth += 1;
       }
-      for (const { segment } of GRAPHEME_SEGMENTER.segment(word)) {
+      for (const { segment } of graphemes.segment(word)) {
         const segmentWidth = stringWidth(segment);
         if (lineWidth + segmentWidth > available) {
           lines.push(`${prefix || " ".repeat(indent)}${line}`);
@@ -126,7 +139,8 @@ export function renderScanHistory(
   const finding = (entry: JsonObject, includeReason = true): void => {
     const severity = findingSeverity(entry);
     const title = clean(entry["title"]);
-    const badge = paint(severity.padEnd(8), SEVERITY_COLORS[severity] ?? 37);
+    const label = severity === "INFORMATIONAL" ? "INFO" : severity;
+    const badge = paint(label.padEnd(8), SEVERITY_COLORS[severity] ?? 37);
     wrap(title, 14, `    ${badge}  `);
     const before = entry["beforeOccurrenceIds"] as string[] | undefined;
     const after = entry["afterOccurrenceIds"] as string[] | undefined;
@@ -195,35 +209,29 @@ export function renderScanHistory(
   };
 
   if (command === "list") {
-    const scans = (result["scans"] as JsonObject[]).filter((scan) => {
-      if ((scan["progress"] as JsonObject)["status"] !== "running") {
-        return true;
-      }
-      const updated = Date.parse(scan["updatedAt"] as string);
-      return (
-        !Number.isFinite(updated) ||
-        (options.now ?? Date.now()) - updated < STALE_SCAN_MILLISECONDS
-      );
-    });
-    const repository = basename(
-      String(
-        options.scanRoot ??
-          options.repository ??
-          scans[0]?.["targetPath"] ??
-          "",
-      ),
-    );
+    const scans = result["scans"] as JsonObject[];
     const latest = scans.find(
       (scan) => (scan["progress"] as JsonObject)["status"] === "complete",
     )?.["findingCount"];
-    const multipleRepositories =
-      options.repository === undefined &&
-      new Set(scans.map((scan) => scan["targetPath"])).size > 1;
-    const wide = width >= (multipleRepositories ? 96 : 80);
-    lines.push(
-      `  ${strong(clean(repository))}  ${accent("·")}  ${scans.length} ${scans.length === 1 ? "scan" : "scans"}${latest === undefined ? "" : `  ${accent("·")}  latest: ${clean(latest)} findings`}`,
-      "",
+    const repositoryPaths = new Set(
+      scans.map((scan) => String(scan["targetPath"])),
     );
+    const [target] = repositoryPaths;
+    const root = options.scanRoot ?? options.repository ?? target ?? "";
+    const multipleRepositories = repositoryPaths.size > 1;
+    if (multipleRepositories && options.repository)
+      repositoryPaths.add(options.repository);
+    const wide = width >= (multipleRepositories ? 97 : 80);
+    const repositoryLabel = (path: string): string => {
+      const name = basename(clean(path));
+      return wide && multipleRepositories ? fitCell(name, 18, "") : name;
+    };
+    const repositoriesByLabel = Map.groupBy(repositoryPaths, repositoryLabel);
+    lines.push(
+      `  ${strong(clean(basename(root)))}  ${accent("·")}  ${scans.length} ${scans.length === 1 ? "scan" : "scans"}${latest === undefined ? "" : `  ${accent("·")}  latest: ${clean(latest)} finding${latest === 1 ? "" : "s"}`}`,
+    );
+    if (!multipleRepositories && target && target !== root) wrap([target], 4);
+    lines.push("");
     if (wide) {
       lines.push(
         `  ${strong("SCAN".padEnd(36))} ${strong("DATE".padEnd(10))} ${strong("MODE".padEnd(8))}${multipleRepositories ? ` ${strong("REPOSITORY".padEnd(18))}` : ""} ${strong("FINDINGS")} ${strong("STATUS")}`,
@@ -239,29 +247,69 @@ export function renderScanHistory(
       );
       const started = clean(scan["startedAt"]).slice(0, 10);
       const findings = clean(scan["findingCount"]);
-      const scanRepository = basename(clean(scan["targetPath"]));
+      const repositoryPath = String(scan["targetPath"]);
+      const label = repositoryLabel(repositoryPath);
+      const ambiguous = repositoriesByLabel.get(label)!.length > 1;
       if (wide) {
         lines.push(
-          `  ${clean(scan["scanId"]).padEnd(36)} ${started.padEnd(10)} ${clean(scan["mode"]).padEnd(8)}${multipleRepositories ? ` ${scanRepository.slice(0, 18).padEnd(18)}` : ""} ${findings.padEnd(8)} ${statusLabel}`,
+          `  ${clean(scan["scanId"]).padEnd(36)} ${started.padEnd(10)} ${clean(scan["mode"]).padEnd(8)}${multipleRepositories ? ` ${label}` : ""} ${findings.padEnd(8)} ${statusLabel}`,
         );
+        if (ambiguous) wrap([repositoryPath], 4);
       } else {
-        lines.push(
-          `  ${clean(scan["scanId"])}`,
-          `    ${started}${multipleRepositories ? `  ${accent("·")}  ${clean(scanRepository)}` : ""}  ${accent("·")}  ${findings} findings  ${accent("·")}  ${statusLabel}`,
-        );
+        lines.push(`  ${clean(scan["scanId"])}`);
+        const separator = `  ${accent("·")}  `;
+        const summary = `${findings} finding${scan["findingCount"] === 1 ? "" : "s"}${separator}${statusLabel}`;
+        const scanRepository = ambiguous ? clean(repositoryPath) : label;
+        const location = multipleRepositories ? scanRepository + separator : "";
+        const line = `    ${started}${separator}${location}${summary}`;
+        if (location && stringWidth(line) > width) {
+          lines.push(`    ${started}${separator}${summary}`);
+          wrap([scanRepository], 4);
+        } else {
+          lines.push(line);
+        }
+      }
+      const updatedAt = scan["updatedAt"];
+      if (
+        status === "running" &&
+        typeof updatedAt === "string" &&
+        (options.now ?? Date.now()) - Date.parse(updatedAt) >=
+          STALE_SCAN_MILLISECONDS
+      ) {
+        lines.push(`    ${dim(`Last activity: ${clean(updatedAt)}`)}`);
+        if (
+          (scan["mode"] === "deep" || scan["mode"] === "standard") &&
+          scan["recipeAvailable"] === true &&
+          scan["handoffStatus"] === "delivered" &&
+          scan["continuationThreadId"]
+        ) {
+          const id = quoteCliPath(clean(scan["scanId"]));
+          lines.push(
+            `    If interrupted${cliShellLabel(id)}: codex-security scans resume ${id}`,
+          );
+        }
       }
     }
   } else if (command === "findings") {
     const findings = result["findings"] as JsonObject[];
-    lines.push(
-      `  ${strong(clean(basename(result["repository"] as string)))}  ${accent("·")}  ${findings.length} open finding${findings.length === 1 ? "" : "s"}`,
-    );
+    const repository = clean(result["repository"]);
+    if (options.missingRepositoryHistory) {
+      lines.push(`  No saved scan for ${repository}`);
+    } else {
+      lines.push(
+        `  ${strong(basename(repository))}  ${accent("·")}  ${findings.length} open finding${findings.length === 1 ? "" : "s"}`,
+      );
+    }
     for (const entry of findings) {
       lines.push(
         "",
         `  ${strong(entry["confirmedInLatestScan"] ? "Seen this scan" : "Not confirmed in latest scan")}`,
       );
       finding(entry);
+      if (typeof entry["occurrenceId"] === "string")
+        lines.push(
+          `              ${dim("Occurrence")} ${clean(entry["occurrenceId"])}`,
+        );
     }
   } else if (command === "show") {
     const status = clean((result["progress"] as JsonObject)["status"]);
@@ -271,12 +319,14 @@ export function renderScanHistory(
       `  ${strong(clean(basename(result["targetPath"] as string)))}  ${accent("·")}  ${clean(result["scanId"])}`,
       `  ${paint(`${status === "complete" ? "✓" : "●"} ${status.toUpperCase()}`, statusColor)}  ${accent("·")}  ${clean(result["mode"])}`,
     );
-    if (typeof result["startedAt"] === "string") {
-      lines.push(`  ${strong("STARTED")}  ${clean(result["startedAt"])}`);
-    } else if (typeof result["updatedAt"] === "string") {
-      lines.push(`  ${strong("UPDATED")}  ${clean(result["updatedAt"])}`);
-    }
-    const canonicalCoverage = result["coverage"] as CoverageSummary | undefined;
+    for (const [label, time] of savedScanTimestamps(result))
+      lines.push(`  ${strong(label.toUpperCase())}  ${clean(time)}`);
+    const canonicalCoverage = result["coverage"] as
+      | (CoverageSummary & {
+          deferredCount?: number;
+          deferredReview?: { reason: string; paths: string[] }[];
+        })
+      | undefined;
     if (canonicalCoverage) {
       wrap(
         formatCoverageScopeParts(canonicalCoverage),
@@ -311,7 +361,7 @@ export function renderScanHistory(
               Object.keys(SEVERITY_COLORS).indexOf(right.toUpperCase()),
           )
           .map(([severity, count]) => {
-            const label = severity.toUpperCase();
+            const label = clean(severity).toUpperCase();
             return paint(
               `${clean(count)} ${label}`,
               SEVERITY_COLORS[label] ?? 37,
@@ -345,7 +395,44 @@ export function renderScanHistory(
     }
     const coverage = (result["progress"] as JsonObject)["coverage"] as
       JsonObject | undefined;
-    if (coverage) {
+    if (status === "complete") {
+      if (coverage?.["filesTotal"] != null) {
+        const estimate =
+          result["sourceFileCountEstimated"] === true ? " (estimated)" : "";
+        lines.push(
+          `  ${strong("SOURCE FILES")}  ${clean(coverage["filesTotal"])} in scope${estimate}`,
+        );
+      }
+      if (
+        coverage?.["closedRows"] != null &&
+        coverage["worklistRows"] != null
+      ) {
+        lines.push(
+          `  ${strong("SOURCE REVIEW TASKS")}  ${clean(coverage["closedRows"])} of ${clean(coverage["worklistRows"])} closed`,
+        );
+      }
+      const deferred = canonicalCoverage?.deferredReview;
+      lines.push(`  ${strong("DEFERRED REVIEW")}`);
+      const count = canonicalCoverage?.deferredCount;
+      if (!deferred && count !== undefined && count > 0) {
+        wrap(
+          `${count} ${count === 1 ? "item" : "items"} deferred. Details unavailable.`,
+          4,
+        );
+      } else if (!deferred?.length) {
+        wrap(
+          deferred || count === 0
+            ? "None recorded in saved review state"
+            : "Saved review state unavailable or unverifiable",
+          4,
+        );
+      } else {
+        for (const { reason, paths } of deferred) {
+          wrap(reason, 6, "    • ");
+          for (const path of paths) wrap([path], 6);
+        }
+      }
+    } else if (coverage) {
       const parts = [
         ...(coverage["worklistRows"] == null
           ? []
@@ -354,7 +441,9 @@ export function renderScanHistory(
             ]),
         ...(coverage["filesTotal"] == null
           ? []
-          : [`${clean(coverage["filesTotal"])} files`]),
+          : [
+              `${clean(coverage["filesTotal"])} file${coverage["filesTotal"] === 1 ? "" : "s"}`,
+            ]),
       ];
       if (parts.length > 0) {
         lines.push(
@@ -429,32 +518,18 @@ export function renderScanHistory(
     lines.push(
       `  ${clean(result["beforeScanId"]).slice(0, 8)} → ${clean(result["afterScanId"]).slice(0, 8)}`,
     );
-    const findings = (result["findings"] as JsonObject[]).map((entry) =>
+    const groups = Map.groupBy(result["findings"] as JsonObject[], (entry) =>
       entry["status"] === "unknown" &&
       entry["reason"] ===
         "The affected path was excluded or outside the later scope."
-        ? { ...entry, status: "not_rescanned" }
-        : entry,
+        ? "not_rescanned"
+        : String(entry["status"]).toLowerCase(),
     );
-    const notRescanned = findings.filter(
-      (entry) => entry["status"] === "not_rescanned",
-    ).length;
-    const summary: JsonObject = {
-      ...(result["summary"] as JsonObject),
-      ...(notRescanned
-        ? {
-            unknown:
-              Number((result["summary"] as JsonObject)["unknown"] ?? 0) -
-              notRescanned,
-            not_rescanned: notRescanned,
-          }
-        : {}),
-    };
     lines.push("");
     let summaryLine = "  ";
     let summaryLength = 2;
     for (const [status, style] of Object.entries(STATUS_STYLES)) {
-      const value = summary[status];
+      const value = groups.get(status)?.length;
       if (!value) continue;
       const label = `${style.icon} ${clean(value)} ${status.replaceAll("_", " ")}`;
       if (summaryLength > 2 && summaryLength + label.length + 4 > width - 2) {
@@ -468,10 +543,8 @@ export function renderScanHistory(
     if (summaryLength > 2) lines.push(summaryLine);
 
     for (const status of Object.keys(STATUS_STYLES)) {
-      const group = findings.filter(
-        (entry) => String(entry["status"]).toLowerCase() === status,
-      );
-      if (group.length === 0) continue;
+      const group = groups.get(status);
+      if (!group) continue;
       group.sort(
         (first, second) =>
           Object.keys(SEVERITY_COLORS).indexOf(findingSeverity(first)) -
@@ -505,7 +578,7 @@ export function renderScanHistory(
     lines.push(
       `  ${strong(clean(basename(result["repository"] as string)))}`,
       "",
-      `  ${paint("●", 36)} ${clean(result["scanCount"])} scans    ${paint("↔", 36)} ${clean(result["matchedPairs"])} comparisons    ${paint("◆", 32)} ${clean(result["findingMatches"])} root-cause matches`,
+      `  ${paint("●", 36)} ${clean(result["scanCount"])} scan${result["scanCount"] === 1 ? "" : "s"}    ${paint("↔", 36)} ${clean(result["matchedPairs"])} comparison${result["matchedPairs"] === 1 ? "" : "s"}    ${paint("◆", 32)} ${clean(result["findingMatches"])} root-cause match${result["findingMatches"] === 1 ? "" : "es"}`,
     );
     if (result["relatedPairs"] || result["uncertainPairs"]) {
       const related = result["relatedPairs"] ?? 0;
@@ -516,7 +589,7 @@ export function renderScanHistory(
     }
     if (result["unavailableScans"]) {
       lines.push(
-        `  ${paint(`${clean(result["unavailableScans"])} scans unavailable`, 33)}`,
+        `  ${paint(`${clean(result["unavailableScans"])} scan${result["unavailableScans"] === 1 ? "" : "s"} unavailable`, 33)}`,
       );
     }
   }

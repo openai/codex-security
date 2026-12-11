@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import path from "node:path";
-import { readJson, writeJson } from "./support/json.ts";
+import { writeJson } from "./support/json.ts";
 import {
-  claimDedupInputs,
+  iterationInputs,
   coordinatorFixture,
+  captureDrafts,
   FakeExecutor,
   runCoordinator,
+  standardScanDraft,
+  workerIdFromPrompt,
   temporaryDirectories,
 } from "./deep_scan_coordinator_fixture.ts";
 
@@ -15,56 +18,37 @@ try {
     stopAfterNoNew: 2,
     maxDiscoveryRuns: 4,
   });
-  const executor = new FakeExecutor({
-    discoveryCandidates: {
-      "discovery-0001": "root-a",
-      "discovery-0002": "alias-b",
-      "discovery-0003": "root-a",
-      "discovery-0004": "root-a",
+  const anchors = ["root-a", "alias-b", "root-a", "root-a"];
+  const { drafts, onComplete } = captureDrafts();
+  const terminal = await runCoordinator(
+    fixture,
+    store,
+    {
+      async run({ promptPath, workingDirectory }) {
+        const anchor = anchors.shift()!;
+        const workerId = await workerIdFromPrompt(promptPath);
+        const draft = standardScanDraft(fixture.run.scanId, anchor, workerId);
+        draft.findings[0].identity = { anchor };
+        await writeJson(path.join(workingDirectory, "result.json"), draft);
+        return {};
+      },
     },
-  });
-  const run = executor.run.bind(executor);
-  executor.run = async (request) => {
-    const outcome = await run(request);
-    const resultPath = path.join(request.artifactContext!.root, "result.json");
-    const result = await readJson(resultPath);
-    if (request.kind === "discovery") {
-      for (const finding of result.findings) {
-        finding.identity = { anchor: finding.provenance.candidateId };
-      }
-    } else if (executor.dedupCalls > 1) {
-      // The semantic reducer identifies the two prior identities as aliases.
-      // Later observations add evidence to that same root issue.
-      const [finding] = result.findings;
-      result.findings = [
-        {
-          ...finding,
-          identity: { anchor: "merged-root" },
-          provenance: {
-            ...finding.provenance,
-            sourceFindingIds: result.findings.flatMap(
-              (item: { provenance: { sourceFindingIds: string[] } }) =>
-                item.provenance.sourceFindingIds,
-            ),
-          },
-        },
-      ];
-    }
-    await writeJson(resultPath, result);
-    return outcome;
-  };
-  const terminal = await runCoordinator(fixture, store, executor);
+    { onComplete },
+  );
   assert.equal(terminal?.status, "succeeded", terminal?.error);
   assert.equal(terminal.terminalReason, "saturated");
-  assert.equal(store.dedupCommits[0].newFindings, 2);
-  assert.ok(
-    store.dedupCommits.slice(1).every((commit) => commit.newFindings === 0),
-  );
   assert.equal(store.run.noNewStreak, 2);
-  const manifest = await readJson(terminal.manifestPath);
-  assert.equal(manifest.findings.length, 1);
-  assert.equal(manifest.findings[0].identity.anchor, "merged-root");
-  assert.equal(manifest.findings[0].provenance.sourceFindingIds.length, 4);
+  assert.equal(drafts.length, 1);
+  assert.deepEqual(
+    drafts[0].findings.map((f) => [
+      f.identity?.anchor,
+      f.provenance.sourceFindingIds?.length,
+    ]),
+    [
+      ["root-a", 3],
+      ["alias-b", 1],
+    ],
+  );
 
   store.run = {
     ...store.run,
@@ -72,20 +56,19 @@ try {
     terminalReason: undefined,
     manifestPath: undefined,
     persistedWorkers: structuredClone([...store.workers.values()]),
-    persistedDedupInputs: store.dedupClaims.flatMap(claimDedupInputs),
+    persistedDedupInputs: store.iterations.flatMap(iterationInputs),
   };
   const replacement = new FakeExecutor();
   const resumed = await runCoordinator(fixture, store, replacement, {
     run: store.run,
+    onComplete,
   });
   assert.equal(resumed?.status, "succeeded", resumed?.error);
   assert.equal(resumed.terminalReason, "saturated");
   assert.equal(store.run.noNewStreak, 2);
-  assert.equal(replacement.discoveryCalls + replacement.dedupCalls, 0);
-  assert.deepEqual(
-    (await readJson(resumed.manifestPath)).findings,
-    manifest.findings,
-  );
+  assert.equal(replacement.discoveryCalls, 0);
+  assert.equal(drafts.length, 2);
+  assert.deepEqual(drafts[1].findings, drafts[0].findings);
 } finally {
   await temporaryDirectories.cleanup();
 }

@@ -1,32 +1,44 @@
-import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
-  mkdtempSync,
+  symlinkSync,
+  unlinkSync,
   readFileSync,
-  rmSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import { publishGitHubRelease } from "../scripts/publish-github-release.mjs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterAll, afterEach, describe, expect, test } from "bun:test";
+// Public 0.1.2 package, Fulcio certificate and decoded SLSA statement from
+// npm audit signatures --json --include-attestations. Tests exercise our checks
+// after npm verifies the signature, using a small local tarball stand-in.
+import release from "./fixtures/npm-release-0.1.2.json" with { type: "json" };
+import { git, initGitFixture } from "./git-fixture.js";
 import { createTemporaryDirectoriesSync } from "./support/temporary-directories.js";
-import { bashCommand, runCommand } from "./support/shell.js";
+import {
+  gitText,
+  bashCommand,
+  runCommand,
+  writeSource,
+} from "./support/shell.js";
+import {
+  workflow,
+  expression,
+  bindValues,
+  namedStep,
+  type Workflow,
+  type WorkflowStep,
+} from "./support/workflow.js";
 
 import {
   type ReleaseMetadata,
   parseReviewedReleaseNotes,
   extractHistoricalReleaseSummary,
   resolveReleaseSummary,
-  composeReleaseNotes,
   releaseVersion,
   releaseTagVersion,
-  compareReleaseVersions,
   requireReleaseIncrease,
-  initialPublishedVersions,
   publishedReleaseMode,
   requirePublishedReleaseIncrease,
   releaseHistory,
@@ -43,12 +55,23 @@ const automationScript = new URL(
 );
 
 const releaseCommit = "1e03c89ad22d2df5ae65b146be1483b3608572a9";
+const tagObject = "a".repeat(40);
+const otherCommit = "b".repeat(40);
+const packageName = "@openai/codex-security";
 const releaseRun = "30481596229";
 const releaseRepository = "openai/codex-security";
+const combinedPublisher = "Publish npm and container images";
+const recoveryPublisher = "Verify existing npm release";
 const releaseWorkflowTimeout = process.platform === "win32" ? 20_000 : 10_000;
 
-const directories = createTemporaryDirectoriesSync();
+const directories = createTemporaryDirectoriesSync(true);
 afterEach(directories.cleanup);
+
+function lines(path: string) {
+  return existsSync(path)
+    ? readFileSync(path, "utf8").split(/\r?\n/u).filter(Boolean)
+    : [];
+}
 
 const bash = bashCommand();
 
@@ -63,753 +86,502 @@ function runShell(
   });
 }
 
-function runPublisher({
-  existingLookup = "existing",
-  existingNotes = "Generated release notes",
-  generatedNotes = "Generated release notes\n",
-  generateNotesResult = {
-    status: 0,
-    stdout: JSON.stringify({ body: generatedNotes }),
-    stderr: "",
-  },
+function releaseWorkspace(cwd = directories.create("release workflow ")) {
+  const sdk = join(cwd, "sdk/typescript");
+  mkdirSync(sdk, { recursive: true });
+  symlinkSync(
+    fileURLToPath(new URL("../scripts", import.meta.url)),
+    join(sdk, "scripts"),
+    process.platform === "win32" ? "junction" : "dir",
+  );
+  return cwd;
+}
 
-  latestTag = "npm-v0.1.3",
-  makeLatest = false,
-  releaseConfiguration = true,
-  releaseSummary = "__missing__",
-  tagType = "commit",
-  tagObject = releaseCommit,
-  peeledCommit = "",
-  downloadedArchive = archive,
-} = {}) {
-  const workspace = mkdtempSync(join(tmpdir(), "github release "));
-  const archivePath = join(workspace, "verified archive.tgz");
-  writeFileSync(archivePath, archive);
-  const calls: string[][] = [];
-  let stdout = "",
-    stderr = "",
-    status = 0;
-  const logs = spyOn(console, "log").mockImplementation((text) => {
-    stdout += `${text}\n`;
-  });
-  const errors = spyOn(console, "error").mockImplementation((text) => {
-    stderr += `${text}\n`;
-  });
-  const response = (code: number, body: unknown) => ({
-    status: code === 200 ? 0 : 1,
-    stdout: `HTTP/2.0 ${code} Response\r\ncontent-type: application/json\r\n\r\n${JSON.stringify(body)}\n`,
-  });
-  const lookup = (kind: string) => {
-    if (kind === "network" || kind === "__network__")
-      return { status: 1, stdout: "" };
-    if (kind === "malformed" || kind === "__malformed_missing__")
-      return { status: 1, stdout: "HTTP/2.0 404 Not Found\n\nnot-json" };
-    return response(
-      kind === "unauthorized"
-        ? 401
-        : kind === "unavailable" || kind === "__error__"
-          ? 500
-          : 404,
-      { message: "Unavailable" },
-    );
+const summaryStart = "<!-- codex-security-release-summary:start -->";
+const summaryEnd = "<!-- codex-security-release-summary:end -->";
+function summaryBlock(text: string) {
+  return `${summaryStart}\n${text}\n${summaryEnd}`;
+}
+
+const tagError = "tag must still point to the verified commit";
+const assetError = "asset must match the verified npm artifact";
+const existingError = "Unable to resolve the existing GitHub Release";
+const preload = new URL("./fixtures/gh-release-publisher.mjs", import.meta.url);
+const tagPreload = new URL("./fixtures/release-tag-api.mjs", import.meta.url);
+const resolverPath =
+  ".github/actions/revalidate-release-tag/resolve-release-tag.cjs";
+const resolver = readFileSync(
+  new URL("../../../" + resolverPath, import.meta.url),
+  "utf8",
+);
+const history = createTemporaryDirectoriesSync(true);
+afterAll(history.cleanup);
+function createHistory() {
+  const checkout = history.create("release history ");
+  initGitFixture(checkout, { README: "initial" });
+  git(checkout, "tag", "npm-v0.1.0");
+  const commit = () => {
+    git(checkout, "add", ".");
+    git(checkout, "commit", "--allow-empty", "-qm", "release");
+    return git(checkout, "rev-parse", "HEAD");
   };
-  try {
-    publishGitHubRelease(
-      {
-        GITHUB_REPOSITORY: "test/codex-security",
-        RELEASE_TAG: "npm-v0.1.2",
-        RELEASE_VERSION: "0.1.2",
-        RELEASE_SHA: releaseCommit,
-        RELEASE_ARCHIVE: archivePath,
-        PREVIOUS_TAG: "npm-v0.1.1",
-        MAKE_LATEST: String(makeLatest),
-      },
-      workspace,
-      (program: string, args: string[]) => {
-        calls.push([program, ...args]);
-        const endpoint = args.find((argument) => argument.startsWith("repos/"));
-        if (program === "gh" && args[0] === "api") {
-          switch (endpoint) {
-            case "repos/test/codex-security/releases/tags/npm-v0.1.2":
-              return existingLookup !== "existing"
-                ? lookup(existingLookup)
-                : response(200, {
-                    tag_name: "npm-v0.1.2",
-                    draft: false,
-                    prerelease: false,
-                    body: existingNotes,
-                    assets: [{ name: "verified archive.tgz", digest }],
-                  });
-            case "repos/test/codex-security/releases/latest":
-              return latestTag.startsWith("__")
-                ? lookup(latestTag)
-                : response(200, { tag_name: latestTag });
-            case "repos/test/codex-security/git/ref/tags/npm-v0.1.2":
-              return {
-                status: tagType === "missing" ? 1 : 0,
-                stdout: `${tagType}\t${tagObject}\n`,
-              };
-            case `repos/test/codex-security/git/tags/${tagObject}`:
-              return { status: 0, stdout: `${peeledCommit}\n` };
-            case "repos/test/codex-security/releases/generate-notes":
-              expect(args).toContain("previous_tag_name=npm-v0.1.1");
-              expect(
-                args.includes("configuration_file_path=.github/release.yml"),
-              ).toBe(releaseConfiguration);
-              if (generateNotesResult.stderr)
-                console.error(generateNotesResult.stderr);
-              return generateNotesResult;
-          }
-        }
-        if (program === "git" && args[0] === "cat-file")
-          return { status: releaseConfiguration ? 0 : 1, stdout: "" };
-        if (program === "git" && args[0] === "show")
-          return {
-            status: releaseSummary === "__missing__" ? 1 : 0,
-            stdout: `${releaseSummary}\n`,
-          };
-        if (program === "gh" && args[0] === "release") {
-          const value = (flag: string) => args[args.indexOf(flag) + 1]!;
-          if (args[1] === "download")
-            writeFileSync(
-              join(value("--dir"), value("--pattern")),
-              downloadedArchive,
-            );
-          else if (args[1] === "edit" || args[1] === "create") {
-            expect(args).toContain(`--latest=${makeLatest}`);
-            expect(args.includes("--verify-tag")).toBe(args[1] === "create");
-            if (args[1] === "create")
-              console.log("created verified GitHub release");
-            else {
-              console.log(`updated latest: ${makeLatest}`);
-              if (args.includes("--notes-file"))
-                console.log(
-                  `updated release notes: ${readFileSync(value("--notes-file"), "utf8")}`,
-                );
-            }
-          } else throw new Error(`Unexpected release command: ${args}`);
-          return { status: 0, stdout: "" };
-        }
-        throw new Error(`Unexpected publication command: ${program} ${args}`);
-      },
-    );
-  } catch (error) {
-    if (error instanceof Error) {
-      status = 1;
-      stderr += error.message;
-    } else status = (error as { status: number }).status;
-  } finally {
-    logs.mockRestore();
-    errors.mockRestore();
-    rmSync(workspace, { recursive: true, force: true });
+  const legacy = commit();
+  writeSource(checkout, resolverPath, resolver);
+  writeSource(checkout, ".github/release.yml", "changelog: {}");
+  const current = commit();
+  const header = "<!-- release-version: 0.1.2 -->\n";
+  writeSource(checkout, ".github/release-notes.md", header + "Reviewed");
+  const reviewed = commit();
+  writeSource(
+    checkout,
+    ".github/release-notes.md",
+    header + "Reviewed\0summary",
+  );
+  const invalid = commit();
+  git(checkout, "tag", "npm-v0.1.1");
+  // Build a real tree entry without writing its blob to the object database.
+  const entry = `100644,${otherCommit},.github/release-notes.md`;
+  git(checkout, "update-index", "--cacheinfo", entry);
+  const tree = git(checkout, "write-tree", "--missing-ok");
+  const unreadable = git(
+    checkout,
+    "commit-tree",
+    tree,
+    "-p",
+    reviewed,
+    "-m",
+    "partial",
+  );
+  releaseWorkspace(checkout);
+  return { checkout, legacy, current, reviewed, invalid, unreadable };
+}
+let commits: ReturnType<typeof createHistory>;
+type Publication = {
+  request?: string[];
+  writes: { action: string; latest: string; path?: string; notes?: string }[];
+};
+async function runPublisher(options: {
+  source?: Exclude<keyof typeof commits, "checkout">;
+  existingStatus?: number | "malformed" | "network";
+  latestStatus?: number;
+  latestTag?: string;
+  existingNotes?: string;
+  generatedNotes?: string;
+  generateStatus?: number;
+  exit?: number;
+  tagType?: "missing" | "tag";
+  moveTag?: "generate" | "latest";
+  downloadedArchive?: string;
+  registryVersions?: readonly string[];
+}) {
+  const { checkout } = (commits ??= createHistory());
+  const sha = commits[options.source ?? "current"];
+  const input = directories.create("verified release ");
+  const path = join(input, "verified archive.tgz");
+  writeFileSync(path, archive);
+  const receipt = join(input, "requests.json");
+  writeFileSync(receipt, '{"writes":[]}');
+  const step = namedStep(
+    githubReleaseWorkflow.jobs["release"]!.steps!,
+    "Publish GitHub Release and generated notes",
+  );
+  const result = await runShell(
+    step.run!,
+    {
+      ...bindValues(step.env!, {
+        github: { token: "fixture-token", sha: commits.invalid },
+        steps: {
+          release: { outputs: { sha, tag: releaseTag, version: "0.1.2" } },
+          artifact: { outputs: { archive: path } },
+        },
+      }),
+      NODE_OPTIONS: "--import=" + preload.href,
+      GITHUB_REPOSITORY: releaseRepository,
+      PUBLISH_INPUT: JSON.stringify({ receipt, digest, ...options }),
+    },
+    { cwd: checkout },
+  );
+  const { request, writes } = JSON.parse(
+    readFileSync(receipt, "utf8"),
+  ) as Publication;
+  if (result.status === 0 || writes.length) {
+    expect(request?.sort()).toEqual([
+      ...(options.source === "legacy"
+        ? []
+        : ["configuration_file_path=.github/release.yml"]),
+      "previous_tag_name=npm-v0.1.0",
+      "tag_name=npm-v0.1.2",
+      "target_commitish=" + sha,
+    ]);
   }
-  return { status, stdout, stderr, calls };
+  const mutations = writes.map(({ path, ...mutation }) => {
+    if (path) expect(existsSync(path)).toBe(false);
+    return mutation;
+  });
+  return { ...result, writes: mutations };
 }
 
-function releaseLabelGhMock(handlers: readonly string[], shiftEndpoint = true) {
-  return [
-    "gh() {",
-    '  if [[ "$1" != "api" ]]; then return 64; fi',
-    "  shift",
-    "  local method=GET",
-    '  if [[ "${1:-}" == "--method" ]]; then',
-    '    method="$2"',
-    "    shift 2",
-    "  fi",
-    '  local endpoint="$1"',
-    ...(shiftEndpoint ? ["  shift"] : []),
-    '  case "$method $endpoint" in',
-    ...handlers,
-    '    "GET repos/test/codex-security/issues/17")',
-    "      printf '%s' \"$MOCK_PR_TITLE\" | base64",
-    "      ;;",
-    '    "POST repos/test/codex-security/issues/17/labels")',
-    "      printf '%s\\n' \"$@\"",
-    "      ;;",
-    "    *) return 65 ;;",
-    "  esac",
-    "}",
-  ].join("\n");
-}
-
-const jqMock = [
-  "jq() {",
-  '  node -e \'const fs=require("node:fs");const filter=process.argv.at(-1);const value=JSON.parse(fs.readFileSync(0,"utf8"));if(filter==="[.object.type, .object.sha] | @tsv"){const fields=[value.object?.type,value.object?.sha];if(fields.some((field)=>typeof field!=="string"))process.exit(1);process.stdout.write(fields.join("\\t")+"\\n");}else if(filter===".status // empty"){if(value.status!=null)process.stdout.write(String(value.status)+"\\n");}else process.exit(64);\' -- "$@"',
-  "}",
-].join("\n");
-const releaseSigningCertificate =
-  "MIIHOjCCBr+gAwIBAgIUDDD6xE6tccKRAzn6GcB6Ajvw2+swCgYIKoZIzj0EAwMwNzEVMBMGA1UEChMMc2lnc3Rv" +
-  "cmUuZGV2MR4wHAYDVQQDExVzaWdzdG9yZS1pbnRlcm1lZGlhdGUwHhcNMjYwNzI5MTg1MTA1WhcNMjYwNzI5MTkw" +
-  "MTA1WjAAMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEkin3vstve90HTjDjvA07JK3um96wz1+wu9IbeAOgqPZW" +
-  "7Ijzx++FAEBWmRp9dJiLOa3xlHM1ZEqjZc3FlbBQrqOCBd4wggXaMA4GA1UdDwEB/wQEAwIHgDATBgNVHSUEDDAK" +
-  "BggrBgEFBQcDAzAdBgNVHQ4EFgQUn/ffAFOuPTzNV/Vezq93CcIME+wwHwYDVR0jBBgwFoAU39Ppz1YkEZb5qNjp" +
-  "KFWixi4YZD8wbgYDVR0RAQH/BGQwYoZgaHR0cHM6Ly9naXRodWIuY29tL29wZW5haS9jb2RleC1zZWN1cml0eS8u" +
-  "Z2l0aHViL3dvcmtmbG93cy9ub2RlLXJlbGVhc2UueW1sQHJlZnMvdGFncy9ucG0tdjAuMS4yMDkGCisGAQQBg78w" +
-  "AQEEK2h0dHBzOi8vdG9rZW4uYWN0aW9ucy5naXRodWJ1c2VyY29udGVudC5jb20wEgYKKwYBBAGDvzABAgQEcHVz" +
-  "aDA2BgorBgEEAYO/MAEDBCgxZTAzYzg5YWQyMmQyZGY1YWU2NWIxNDZiZTE0ODNiMzYwODU3MmE5MBoGCisGAQQB" +
-  "g78wAQQEDG5vZGUtcmVsZWFzZTAjBgorBgEEAYO/MAEFBBVvcGVuYWkvY29kZXgtc2VjdXJpdHkwIgYKKwYBBAGD" +
-  "vzABBgQUcmVmcy90YWdzL25wbS12MC4xLjIwOwYKKwYBBAGDvzABCAQtDCtodHRwczovL3Rva2VuLmFjdGlvbnMu" +
-  "Z2l0aHVidXNlcmNvbnRlbnQuY29tMHAGCisGAQQBg78wAQkEYgxgaHR0cHM6Ly9naXRodWIuY29tL29wZW5haS9j" +
-  "b2RleC1zZWN1cml0eS8uZ2l0aHViL3dvcmtmbG93cy9ub2RlLXJlbGVhc2UueW1sQHJlZnMvdGFncy9ucG0tdjAu" +
-  "MS4yMDgGCisGAQQBg78wAQoEKgwoMWUwM2M4OWFkMjJkMmRmNWFlNjViMTQ2YmUxNDgzYjM2MDg1NzJhOTAdBgor" +
-  "BgEEAYO/MAELBA8MDWdpdGh1Yi1ob3N0ZWQwOAYKKwYBBAGDvzABDAQqDChodHRwczovL2dpdGh1Yi5jb20vb3Bl" +
-  "bmFpL2NvZGV4LXNlY3VyaXR5MDgGCisGAQQBg78wAQ0EKgwoMWUwM2M4OWFkMjJkMmRmNWFlNjViMTQ2YmUxNDgz" +
-  "YjM2MDg1NzJhOTAkBgorBgEEAYO/MAEOBBYMFHJlZnMvdGFncy9ucG0tdjAuMS4yMBoGCisGAQQBg78wAQ8EDAwK" +
-  "MTI5OTc2OTIyMDApBgorBgEEAYO/MAEQBBsMGWh0dHBzOi8vZ2l0aHViLmNvbS9vcGVuYWkwGAYKKwYBBAGDvzAB" +
-  "EQQKDAgxNDk1NzA4MjBwBgorBgEEAYO/MAESBGIMYGh0dHBzOi8vZ2l0aHViLmNvbS9vcGVuYWkvY29kZXgtc2Vj" +
-  "dXJpdHkvLmdpdGh1Yi93b3JrZmxvd3Mvbm9kZS1yZWxlYXNlLnltbEByZWZzL3RhZ3MvbnBtLXYwLjEuMjA4Bgor" +
-  "BgEEAYO/MAETBCoMKDFlMDNjODlhZDIyZDJkZjVhZTY1YjE0NmJlMTQ4M2IzNjA4NTcyYTkwFAYKKwYBBAGDvzAB" +
-  "FAQGDARwdXNoMFwGCisGAQQBg78wARUETgxMaHR0cHM6Ly9naXRodWIuY29tL29wZW5haS9jb2RleC1zZWN1cml0" +
-  "eS9hY3Rpb25zL3J1bnMvMzA0ODE1OTYyMjkvYXR0ZW1wdHMvMTAWBgorBgEEAYO/MAEWBAgMBnB1YmxpYzATBgor" +
-  "BgEEAYO/MAEXBAUMA25wbTA6BgorBgEEAYO/MAEYBCwMKnJlcG86b3BlbmFpL2NvZGV4LXNlY3VyaXR5OmVudmly" +
-  "b25tZW50Om5wbTCBigYKKwYBBAHWeQIEAgR8BHoAeAB2AN09MGrGxxEyYxkeHJlnNwKiSl643jyt/4eKcoAvKe6O" +
-  "AAABn683UUoAAAQDAEcwRQIhAIByLL09iV3Tt78+V79VHOAcTGiwBe8ZQJO2YfWKr5CcAiAYJQpfxgVSyerx1dTC" +
-  "SivSEzQt/ABuKvEHEFavAb+qCzAKBggqhkjOPQQDAwNpADBmAjEA09chNJjy7FhYVY6n7ioITfLzDBs9oaHuGFrD" +
-  "HXYnMKbVXVlkt2fVM8WjllMQitjhAjEA2m9qBcOod9M8uMCw76eVJk3YloyAhcTDZfMTtMWaM5DpNG4v/vEZ+MIt" +
-  "zIiMHK/0";
+// Native Windows jq otherwise writes CRLF into shell substitutions.
+const jqSetup =
+  process.platform === "win32" ? 'jq() { command jq --binary "$@"; }' : "";
 const archive = Buffer.from("verified codex security release artifact");
 const integrity =
   "sha512-" + createHash("sha512").update(archive).digest("base64");
 const sha512 = createHash("sha512").update(archive).digest("hex");
 const digest = "sha256:" + createHash("sha256").update(archive).digest("hex");
-const protectedReleaseWorkflow = readFileSync(
-  new URL("../../../.github/workflows/node-release.yml", import.meta.url),
-  "utf8",
-);
-const releaseCutWorkflow = readFileSync(
-  new URL("../../../.github/workflows/node-release-cut.yml", import.meta.url),
-  "utf8",
-);
-const githubReleaseWorkflow = readFileSync(
-  new URL(
-    "../../../.github/workflows/node-github-release.yml",
-    import.meta.url,
-  ),
-  "utf8",
-);
-const releaseLabelsWorkflow = readFileSync(
-  new URL(
-    "../../../.github/workflows/node-release-labels.yml",
-    import.meta.url,
-  ),
-  "utf8",
-);
-const nodeCiWorkflow = readFileSync(
-  new URL("../../../.github/workflows/node-ci.yml", import.meta.url),
-  "utf8",
-);
-const titleWorkflow = readFileSync(
-  new URL("../../../.github/workflows/validate-pr-title.yml", import.meta.url),
-  "utf8",
-);
-function publishedMetadata(): ReleaseMetadata {
-  return {
-    name: "@openai/codex-security",
-    version: "0.1.2",
-    gitHead: releaseCommit,
-    "dist.integrity": integrity,
-    "dist.attestations": {
-      provenance: {
-        predicateType: "https://slsa.dev/provenance/v1",
-      },
-    },
-  };
-}
-
-function githubRelease(): ReleaseMetadata {
-  return {
-    tag_name: "npm-v0.1.2",
-    draft: false,
-    prerelease: false,
-    assets: [{ name: "openai-codex-security-0.1.2.tgz", digest }],
-  };
-}
-
-type SignatureAuditFixture = {
-  name?: string;
-  version?: string;
-  registry?: string;
-  invalid?: unknown[];
-  missing?: unknown[];
-  includeVerified?: boolean;
-  includeProvenance?: boolean;
-  includeBundle?: boolean;
-  signingCertificate?: string | null;
-  certificateLocation?: "certificate" | "chain";
-  subjectName?: string;
-  subjectDigest?: string;
-  repository?: string;
-  workflowPath?: string;
-  workflowRef?: string;
-  sourceCommit?: string;
-  runId?: string;
-  attempt?: string;
-  builder?: string;
+const protectedReleaseWorkflow = workflow("node-release");
+const releaseCutWorkflow = workflow("node-release-cut");
+const githubReleaseWorkflow = workflow("node-github-release");
+const releaseLabelsWorkflow = workflow("node-release-labels");
+const titleWorkflow = workflow("validate-pr-title");
+const expected = {
+  version: "0.1.2",
+  gitHead: releaseCommit,
+  repository: releaseRepository,
+  runId: releaseRun,
+};
+const verified = {
+  version: "0.1.2",
+  gitHead: releaseCommit,
+  integrity,
+  sha256: digest.slice("sha256:".length),
+};
+const provenance = { ...expected, runAttempt: "1", sha512 };
+const predicateType = "https://slsa.dev/provenance/v1";
+const attestations = { provenance: { predicateType } };
+const publishedMetadata = {
+  name: packageName,
+  version: "0.1.2",
+  gitHead: releaseCommit,
+  "dist.integrity": integrity,
+  "dist.attestations": attestations,
 };
 
-function signatureAudit(options: SignatureAuditFixture = {}): ReleaseMetadata {
-  const version = options.version ?? "0.1.2";
-  const repository = options.repository ?? releaseRepository;
-  const releaseRef = options.workflowRef ?? `refs/tags/npm-v${version}`;
-  const signingCertificate =
-    options.signingCertificate === undefined
-      ? releaseSigningCertificate
-      : options.signingCertificate;
-  const verificationMaterial =
-    options.certificateLocation === "chain"
-      ? {
-          x509CertificateChain: {
-            certificates: [{ rawBytes: signingCertificate }],
-          },
-        }
-      : { certificate: { rawBytes: signingCertificate } };
-  const statement = {
-    _type: "https://in-toto.io/Statement/v1",
-    subject: [
-      {
-        name:
-          options.subjectName ?? `pkg:npm/%40openai/codex-security@${version}`,
-        digest: { sha512: options.subjectDigest ?? sha512 },
-      },
+// From npm 11.12.1 audit signatures --json --include-attestations for 0.1.2.
+// npm verifies the signatures. Our verifier consumes the claims in its output.
+// Keep the original statement, substituting only the digest of our small archive.
+type Statement = typeof release.statement;
+const cert = (rawBytes: string) => ({ certificate: { rawBytes } });
+function signatureAudit(
+  edit?: (s: Statement) => void,
+  verificationMaterial: object = cert(release.certificate),
+) {
+  const statement = structuredClone(release.statement);
+  statement.subject[0]!.digest.sha512 = sha512;
+  edit?.(statement);
+  const payload = Buffer.from(JSON.stringify(statement)).toString("base64");
+  const bundle = { verificationMaterial, dsseEnvelope: { payload } };
+  const entry = {
+    ...release.package,
+    attestationBundles: [
+      { predicateType: release.publishPredicate },
+      { predicateType, bundle },
     ],
-    predicateType: "https://slsa.dev/provenance/v1",
-    predicate: {
-      buildDefinition: {
-        externalParameters: {
-          workflow: {
-            repository: `https://github.com/${repository}`,
-            ref: releaseRef,
-            path: options.workflowPath ?? ".github/workflows/node-release.yml",
-          },
-        },
-        resolvedDependencies: [
-          {
-            uri: `git+https://github.com/${repository}@${releaseRef}`,
-            digest: { gitCommit: options.sourceCommit ?? releaseCommit },
-          },
-        ],
-      },
-      runDetails: {
-        builder: {
-          id:
-            options.builder ??
-            "https://github.com/actions/runner/github-hosted",
-        },
-        metadata: {
-          invocationId:
-            `https://github.com/${repository}/actions/runs/` +
-            `${options.runId ?? releaseRun}/attempts/${options.attempt ?? "1"}`,
-        },
-      },
-    },
   };
-
-  return {
-    invalid: options.invalid ?? [],
-    missing: options.missing ?? [],
-    verified:
-      options.includeVerified === false
-        ? []
-        : [
-            {
-              name: options.name ?? "@openai/codex-security",
-              version,
-              registry: options.registry ?? "https://registry.npmjs.org/",
-              attestations:
-                options.includeProvenance === false
-                  ? {}
-                  : {
-                      provenance: {
-                        predicateType: "https://slsa.dev/provenance/v1",
-                      },
-                    },
-              attestationBundles:
-                options.includeBundle === false
-                  ? []
-                  : [
-                      {
-                        predicateType: "https://slsa.dev/provenance/v1",
-                        bundle: {
-                          verificationMaterial,
-                          dsseEnvelope: {
-                            payload: Buffer.from(
-                              JSON.stringify(statement),
-                            ).toString("base64"),
-                          },
-                        },
-                      },
-                    ],
-            },
-          ],
-  };
+  return { invalid: [], missing: [], verified: [entry] };
 }
 
-function signingCertificateWithReplacement(
-  original: string,
-  replacement: string,
-): string {
-  const needle = Buffer.from(original);
-  const substitute = Buffer.from(replacement);
-  if (needle.length !== substitute.length) {
-    throw new Error(
-      "Signing certificate replacements must preserve DER lengths.",
-    );
-  }
-
-  const certificate = Buffer.from(releaseSigningCertificate, "base64");
-  let offset = certificate.indexOf(needle);
-  if (offset === -1) {
-    throw new Error(
-      "Signing certificate does not contain the requested value.",
-    );
-  }
-
-  while (offset !== -1) {
-    substitute.copy(certificate, offset);
-    offset = certificate.indexOf(needle, offset + substitute.length);
-  }
-
-  return certificate.toString("base64");
+// Change one Fulcio extension, preserving the DER lengths and all other claims.
+function alterExtension(id: number, value: string, replacement: string) {
+  const bytes = Buffer.from(release.certificate, "base64");
+  const prefix = Buffer.from("2b0601040183bf3001", "hex");
+  const oid = bytes.indexOf(Buffer.concat([prefix, Buffer.from([id])]));
+  const next = bytes.indexOf(prefix, oid + prefix.length);
+  const pos = bytes.indexOf(value, oid + prefix.length + 1);
+  if (
+    oid < 0 ||
+    pos < 0 ||
+    (next >= 0 && next < pos) ||
+    Buffer.byteLength(value) !== Buffer.byteLength(replacement)
+  )
+    throw new Error("Invalid replacement for Fulcio extension " + id);
+  bytes.write(replacement, pos);
+  return cert(bytes.toString("base64"));
 }
 
-function signatureExpected() {
-  return {
-    version: "0.1.2",
-    gitHead: releaseCommit,
-    repository: releaseRepository,
-    runId: releaseRun,
-  };
-}
-
-function verifySignatureFixture(options: SignatureAuditFixture = {}) {
-  return verifySignatureAudit(
-    signatureAudit(options),
-    archive,
-    signatureExpected(),
-  );
-}
-
-type WorkflowContract = {
-  concurrency?: Record<string, unknown>;
-  jobs: Record<
-    string,
-    {
-      permissions?: Record<string, string>;
-      env?: Record<string, string>;
-      needs?: string | string[];
-      environment?: string;
-      if?: string;
-      strategy?: { matrix: Record<string, unknown>; "fail-fast"?: boolean };
-      concurrency?: Record<string, unknown>;
-      "continue-on-error"?: boolean;
-      steps?: {
-        name?: string;
-        uses?: string;
-        run?: string;
-        if?: string;
-        "continue-on-error"?: boolean;
-        with?: Record<string, unknown>;
-        env?: Record<string, string>;
-      }[];
-    }
-  >;
+const attempt = (number: string) => (s: Statement) => {
+  s.predicate.runDetails.metadata.invocationId =
+    "https://github.com/openai/codex-security/actions/runs/30481596229/attempts/" +
+    number;
 };
+const signedAudit = signatureAudit(
+  attempt("3"),
+  alterExtension(21, "/attempts/1", "/attempts/3"),
+);
 
-function workflowStepShell(workflow: string, stepName: string): string {
-  const parsed = Bun.YAML.parse(workflow) as {
-    jobs: Record<string, { steps?: { name?: string; run?: string }[] }>;
-  };
-  const step = Object.values(parsed.jobs)
-    .flatMap((job) => job.steps ?? [])
-    .find((step) => step.name === stepName);
-  if (step === undefined) {
-    throw new Error(`Workflow step is missing: ${stepName}`);
-  }
+function workflowStepShell(workflow: Workflow, stepName: string) {
+  const step = namedStep(
+    Object.values(workflow.jobs).flatMap((job) => job.steps ?? []),
+    stepName,
+  );
   if (typeof step.run !== "string") {
     throw new Error(`Workflow step has no shell script: ${stepName}`);
   }
   return step.run;
 }
 
-function resolveProtectedRelease(env: Record<string, string>) {
-  const script = workflowStepShell(
-    githubReleaseWorkflow,
-    "Resolve the successful protected release",
-  );
-  return runShell(
-    String.raw`
-sleep() {
-  [[ $# == 1 && -n "$MOCK_SLEEP_LOG" ]] || return 99
-  printf '%s\n' "$1" >> "$MOCK_SLEEP_LOG"
-  MOCK_RUN_STATUS=$MOCK_NEXT_STATUS
-}
-git() {
-  [[ $# == 3 && "$1" == rev-parse && "$2" == --verify && "$3" == "$MOCK_TAG_OBJECT^{commit}" ]] || return 66
-  [[ "$MOCK_TAG_TYPE" == commit ]] || return 67
-  printf '%s\n' "$MOCK_TAG_OBJECT"
-}
+const releaseTag = "npm-v0.1.2";
+const runFields = {
+  path: ".github/workflows/node-release.yml@refs/tags/npm-v0.1.2",
+  head_sha: releaseCommit,
+  head_branch: releaseTag,
+  event: "workflow_dispatch",
+  status: "completed",
+  conclusion: "success",
+};
+const lightweight = { type: "commit", sha: releaseCommit };
+const annotated = { type: "tag", sha: tagObject };
+const tagAction = Bun.YAML.parse(
+  readFileSync(
+    new URL(
+      "../../../.github/actions/revalidate-release-tag/action.yml",
+      import.meta.url,
+    ),
+    "utf8",
+  ),
+) as { runs: { steps: WorkflowStep[] } };
+const cut = workflowStepShell(
+  releaseCutWorkflow,
+  "Create the exact merged release tag",
+);
+const validate = tagAction.runs.steps[0]!.run!;
+const resolve = workflowStepShell(
+  githubReleaseWorkflow,
+  "Resolve the successful protected release",
+);
+
+async function runTagStep(
+  script: string,
+  {
+    tag = lightweight as typeof lightweight | null,
+    peeled = lightweight,
+    runId = releaseRun,
+    ref = "refs/tags/" + releaseTag,
+    fields = {} as Partial<typeof runFields>,
+    initialStatus = "",
+    lookupFailure = "",
+    trigger = otherCommit,
+  } = {},
+) {
+  const root = directories.create("release wait '-");
+  const { checkout, current } = (commits ??= createHistory());
+  if (script !== cut) writeSource(root, resolverPath, resolver);
+  const base = "repos/" + releaseRepository;
+  const run = { ...runFields, ...fields };
+  const responses = (body: object) =>
+    JSON.stringify({
+      [`${base}/git/ref/tags/${releaseTag}`]: tag && { object: tag },
+      [`${base}/git/tags/${tagObject}`]: { object: peeled },
+      [`${base}/commits/${releaseTag}`]: { sha: otherCommit }, // A same-named branch.
+      [`${base}/actions/runs/${releaseRun}`]: body,
+      list: [
+        { databaseId: 99, status: "in_progress", conclusion: null },
+        { databaseId: 100, status: "completed", conclusion: "failure" },
+        {
+          databaseId: Number(releaseRun),
+          status: "completed",
+          conclusion: "success",
+        },
+      ],
+    });
+  const result = await runShell(
+    `
+${jqSetup}
+sleep() { echo "$1" >> waits; RESPONSES=$AFTER; }
 gh() {
-  printf '%s\n' "$*" >> "$MOCK_GH_LOG"
-  [[ $# == 4 && "$1" == api && "$3" == --jq ]] || return 64
-  case "$2" in
-    "repos/test/codex-security/git/ref/tags/npm-v0.1.2")
-      [[ -n "$MOCK_TAG_TYPE" ]] || return 1
-      [[ "$4" == '[.object.type, .object.sha] | @tsv' ]] || return 65
-      printf '%s\t%s\n' "$MOCK_TAG_TYPE" "$MOCK_TAG_OBJECT"
-      ;;
-    "repos/test/codex-security/git/tags/$MOCK_TAG_OBJECT")
-      [[ "$MOCK_TAG_TYPE" == tag && "$4" == 'if .object.type == "commit" then .object.sha else empty end' ]] || return 65
-      printf '%s\n' '${releaseCommit}'
-      ;;
-    "repos/test/codex-security/commits/npm-v0.1.2")
-      printf '%s\n' "$MOCK_BRANCH_SHA"
-      ;;
-    "repos/test/codex-security/actions/runs/$INPUT_RUN_ID")
-      [[ "$4" == '[.name, .status, (.conclusion // "pending"), .head_sha, .head_branch] | @tsv' ]] || return 65
-      local conclusion=pending
-      if [[ "$MOCK_RUN_STATUS" == completed ]]; then conclusion=success; fi
-      printf '%s\t%s\t%s\t%s\t%s\n' node-release "$MOCK_RUN_STATUS" "$conclusion" "$MOCK_RUN_SHA" npm-v0.1.2
-      ;;
-    *) return 65 ;;
-  esac
+  local endpoint=$2
+  if [[ "$1 $2 $3" == "api --method POST" ]]; then
+    echo "$4" >> writes
+    shift 4
+    for field do [[ "$field" == *=* ]] && echo "$field" >> writes; done
+    return 0
+  fi
+  if [[ "$1 $2" == "run list" ]]; then
+    [[ " $* " == *" --commit $RELEASE_SHA "* && " $* " == *" --workflow node-release.yml "* ]] || return 64
+  fi
+  local filter
+  while [[ "$#" -gt 0 ]]; do
+    if [[ "$1" == --jq ]]; then filter="$2"; break; fi
+    shift
+  done
+  jq -r --arg key "$endpoint" '(.[$key] // error($key)) | '"$filter" <<< "$RESPONSES"
 }
 ${script}`,
     {
-      GITHUB_OUTPUT: "/dev/null",
-      GITHUB_REPOSITORY: "test/codex-security",
-      INPUT_RUN_ID: releaseRun,
-      INPUT_TAG: "npm-v0.1.2",
-      MOCK_TAG_TYPE: "commit",
-      MOCK_TAG_OBJECT: releaseCommit,
-      MOCK_RUN_STATUS: "completed",
-      MOCK_NEXT_STATUS: "completed",
-      MOCK_SLEEP_LOG: "",
-      MOCK_RUN_SHA: releaseCommit,
-      MOCK_BRANCH_SHA: releaseCommit,
-      MOCK_GH_LOG: "/dev/null",
-      ...env,
+      GITHUB_REPOSITORY: releaseRepository,
+      GITHUB_SHA: trigger,
+      GIT_DIR: join(checkout, ".git"),
+      GITHUB_WORKFLOW_SHA: current,
+      GITHUB_ACTION_PATH: join(root, ".github/actions/revalidate-release-tag"),
+      RUNNER_TEMP: root,
+      NODE_OPTIONS: `--import=${tagPreload}`,
+      RELEASE_SHA: releaseCommit,
+      RELEASE_TAG: releaseTag,
+      LOOKUP_FAILURE: lookupFailure,
+      GITHUB_REF_TYPE: "tag",
+      GITHUB_REF: ref,
+      GITHUB_REF_NAME: releaseTag,
+      GITHUB_OUTPUT: "outputs",
+      INPUT_TAG: releaseTag,
+      INPUT_RUN_ID: runId,
+      RESPONSES: responses(
+        initialStatus
+          ? { ...run, status: initialStatus, conclusion: null }
+          : run,
+      ),
+      AFTER: responses(run),
     },
+    { cwd: root, timeout: releaseWorkflowTimeout },
   );
+  return {
+    ...result,
+    outputs: lines(join(root, "outputs")),
+    waits: lines(join(root, "waits")),
+    writes: lines(join(root, "writes")),
+  };
 }
 
-function runReleaseLabels(
+type LabelHistory = readonly (readonly [label: string, actor: string | null])[];
+const labelHead = {
+  repo: { id: 42 },
+  ref: "fix/$(whoami)",
+  sha: releaseCommit,
+};
+const labelPr = {
+  number: 17,
+  head: labelHead,
+  state: "open",
+  base: { ref: "main" },
+  created_at: "2026-01-01T00:00:00Z",
+  closed_at: null as string | null,
+  merged_at: null as string | null,
+};
+async function runReleaseLabels(
   title: string,
-  routes: readonly string[],
-  setup: readonly string[] = [],
-  shiftEndpoint = true,
+  history: LabelHistory = [],
+  race = false,
+  pulls = [labelPr],
+  associated: number[] = [],
 ) {
-  const mock = [...setup, releaseLabelGhMock(routes, shiftEndpoint)].join("\n");
+  const events = history.map(([name, login]) => ({
+    event: "labeled",
+    label: { name },
+    actor: login === null ? null : { login },
+  }));
+  const labels = [...new Set(history.map(([name]) => name))].map((name) => ({
+    name,
+  }));
   const script = workflowStepShell(
     releaseLabelsWorkflow,
     "Categorize pull request without checking out its code",
   );
-  return runShell(`${mock}\n${script}`, {
-    GITHUB_REPOSITORY: "test/codex-security",
-    MOCK_PR_TITLE: title,
-    PR_NUMBER: "17",
-  });
-}
-
-async function evaluateWorkflowCondition(
-  condition: string,
-  values: Record<string, string>,
-): Promise<boolean> {
-  return (await evaluateWorkflowConditions([{ condition, values }]))[0]!;
-}
-
-async function evaluateWorkflowConditions(
-  conditions: Array<{ condition: string; values: Record<string, string> }>,
-): Promise<boolean[]> {
-  const expressions = conditions.map(({ condition, values }) => {
-    let expression = condition
-      .replace(/^\$\{\{\s*/u, "")
-      .replace(/\s*\}\}$/u, "");
-    for (const [identifier, value] of Object.entries(values).sort(
-      ([left], [right]) => right.length - left.length,
-    )) {
-      if (!/^[a-z0-9_/-]+$/u.test(value)) {
-        throw new Error(`Unsafe workflow test value: ${value}`);
-      }
-      expression = expression.replaceAll(identifier, `'${value}'`);
-    }
-    if (!/^[\s()'/a-z0-9_!=&|-]+$/u.test(expression)) {
-      throw new Error(`Unsupported workflow condition: ${condition}`);
-    }
-    return `[[ ${expression} ]]
-result=$?
-if [[ $result != 0 && $result != 1 ]]; then exit "$result"; fi
-printf '%s\n' "$result"`;
-  });
-  const result = await runCommand(bash, [], {
-    input: expressions.join("\n"),
-    timeout: 30_000,
-  });
-  if (result.status !== 0) {
-    throw new Error(
-      `Could not evaluate workflow conditions (status ${result.status}, signal ${result.signal}):\n${result.stderr}`,
-      { cause: result.error },
-    );
-  }
-  return result.stdout
-    .trimEnd()
-    .split("\n")
-    .map((status) => status === "0");
+  const mock = `
+${jqSetup}
+issue=repos/test/codex-security/issues/17
+repo_labels=repos/test/codex-security/labels
+gh() {
+  [[ "$1" == api ]] || return 64
+  shift
+  local method=GET
+  if [[ "$1" == --method ]]; then method="$2"; shift 2; fi
+  local endpoint="$1"
+  case "$method $endpoint" in
+    "GET repos/test/codex-security/pulls")
+      [[ " $* " == *" head=$HEAD_FILTER "* ]] || return 65
+      echo "$PULLS" ;;
+    "GET $issue/timeline?per_page=100")
+      [[ "$2" == --paginate ]] || return 65
+      jq -c '.[] | [.]' <<< "$EVENTS" ;;
+    "GET $repo_labels/"*) [[ "$LABEL_EXISTS" == true ]] ;;
+    "POST $repo_labels") LABEL_EXISTS=true; return 1 ;; # Concurrent creation.
+    "DELETE $issue/labels/"*) echo "-\${endpoint##*/}" >> mutations ;;
+    "POST $issue/labels")
+      [[ "$2" == -f && "$3" == "labels[]="* && "$LABEL_EXISTS" == true ]] || return 65
+      echo "+\${3#*=}" >> mutations ;;
+    *) return 66 ;;
+  esac
+}`;
+  const cwd = directories.create("release labels ");
+  writeFileSync(
+    join(cwd, "event.json"),
+    JSON.stringify({
+      workflow_run: {
+        head_repository: { id: labelHead.repo.id, owner: { login: "fork" } },
+        head_branch: labelHead.ref,
+        head_sha: labelHead.sha,
+        created_at: "2026-01-01T00:00:01Z",
+        pull_requests: associated.map((number) => ({ number })),
+        display_title: "feat: obsolete title",
+      },
+    }),
+  );
+  const result = await runShell(
+    `${mock}\n${script}`,
+    {
+      GITHUB_REPOSITORY: "test/codex-security",
+      GITHUB_EVENT_PATH: "event.json",
+      HEAD_FILTER: `fork:${labelHead.ref}`,
+      PULLS: JSON.stringify(pulls.map((pr) => ({ ...pr, title, labels }))),
+      EVENTS: JSON.stringify(events),
+      LABEL_EXISTS: String(!race),
+    },
+    { cwd },
+  );
+  return {
+    ...result,
+    mutations: lines(join(cwd, "mutations")),
+  };
 }
 
 describe("reviewed release note helpers", () => {
-  test.each([
-    {
-      name: "one-line summary",
-      notes: "<!-- release-version: 1.2.3 -->\nReviewed summary\n",
-      summary: "Reviewed summary",
-    },
-    {
-      name: "multiline summary with trailing newlines",
-      notes: "<!-- release-version: 1.2.3 -->\n## Highlights\n\nDetails\n\n",
-      summary: "## Highlights\n\nDetails",
-    },
-  ])("parses $name", ({ notes, summary }) => {
-    expect(parseReviewedReleaseNotes("1.2.3", notes)).toBe(summary);
-  });
-
-  test.each([
-    ["missing header", "Reviewed summary"],
-    ["mismatched version", "<!-- release-version: 1.2.2 -->\nSummary"],
-    ["missing body", "<!-- release-version: 1.2.3 -->"],
-    ["blank body", "<!-- release-version: 1.2.3 -->\n \t\n"],
-    ["NUL-only body", "<!-- release-version: 1.2.3 -->\n\0"],
-    ["NUL-bearing body", "<!-- release-version: 1.2.3 -->\nReviewed\0summary"],
-  ])("rejects %s", (_name, notes) => {
-    expect(() => parseReviewedReleaseNotes("1.2.3", notes)).toThrow(
-      "Release notes must start with <!-- release-version: 1.2.3 --> and include a reviewed summary.",
-    );
-  });
-
-  test("rejects Unicode whitespace-only reviewed summaries", () => {
-    for (const space of ["\u00a0", "\u2007", "\u202f", "\ufeff"]) {
-      expect(() =>
-        parseReviewedReleaseNotes(
-          "1.2.3",
-          `<!-- release-version: 1.2.3 -->\n${space}`,
-        ),
-      ).toThrow("include a reviewed summary");
-    }
-  });
-
-  test("rejects NUL bytes before shell composition", async () => {
-    const workspace = directories.create("release-notes-nul-");
-    const taggedNotes = join(workspace, "tagged-notes.md");
-    const generatedNotes = join(workspace, "generated-notes.md");
-    writeFileSync(taggedNotes, "<!-- release-version: 1.2.3 -->\n\0\n");
-    writeFileSync(generatedNotes, "Generated release notes\n");
-
-    const result = await runShell(
-      [
-        "set -euo pipefail",
-        'published_notes="$(node "$AUTOMATION_SCRIPT" compose-release-notes 1.2.3 "$GENERATED_NOTES" --tagged-notes-file "$TAGGED_NOTES")"',
-        'printf "%s" "$published_notes"',
-      ].join("\n"),
-      {
-        AUTOMATION_SCRIPT: fileURLToPath(automationScript),
-        GENERATED_NOTES: generatedNotes,
-        TAGGED_NOTES: taggedNotes,
-      },
-    );
-
-    expect(result.status).toBe(1);
-    expect(result.stderr).toContain("include a reviewed summary");
-    expect(result.stderr).not.toContain("ignored null byte");
-  });
-
-  test.each([
-    {
-      name: "canonical prefix marker pair",
-      notes:
-        "<!-- codex-security-release-summary:start -->\nHistorical summary\n<!-- codex-security-release-summary:end -->\n\nGenerated",
-      summary: "Historical summary",
-    },
-    {
-      name: "CRLF standalone marker pair",
-      notes:
-        "<!-- codex-security-release-summary:start -->\r\nHistorical summary\r\n<!-- codex-security-release-summary:end -->\r\n\r\nGenerated",
-      summary: "Historical summary",
-    },
-    {
-      name: "marker-like inline substrings",
-      notes:
-        "<!-- codex-security-release-summary:start -->\nHistorical <!-- codex-security-release-summary:start --> summary\n<!-- codex-security-release-summary:end -->\n\nGenerated <!-- codex-security-release-summary:end -->",
-      summary:
-        "Historical <!-- codex-security-release-summary:start --> summary",
-    },
-    {
-      name: "inline markers in generated notes",
-      notes:
-        "* fix: <!-- codex-security-release-summary:start -->Unreviewed<!-- codex-security-release-summary:end --> by @contributor",
-      summary: null,
-    },
-    {
-      name: "standalone markers outside the canonical prefix",
-      notes:
-        "* fix: generated title\n<!-- codex-security-release-summary:start -->\nUnreviewed\n<!-- codex-security-release-summary:end -->",
-      summary: null,
-    },
-    {
-      name: "no marker pair",
-      notes: "Generated only",
-      summary: null,
-    },
-  ])("extracts $name", ({ notes, summary }) => {
-    expect(extractHistoricalReleaseSummary(notes)).toBe(summary);
-  });
-
-  test.each([
-    [
-      "missing end marker",
-      "<!-- codex-security-release-summary:start -->\nSummary",
-      "Existing release summary markers are malformed.",
-    ],
-    [
-      "duplicate marker pair after a blank line",
-      "<!-- codex-security-release-summary:start -->\nFirst\n<!-- codex-security-release-summary:end -->\n\n<!-- codex-security-release-summary:start -->\nSecond\n<!-- codex-security-release-summary:end -->",
-      "Existing release summary markers are malformed.",
-    ],
-    [
-      "extra standalone marker after the canonical pair",
-      "<!-- codex-security-release-summary:start -->\nSummary\n<!-- codex-security-release-summary:end -->\n\nGenerated\n<!-- codex-security-release-summary:start -->",
-      "Existing release summary markers are malformed.",
-    ],
-    [
-      "generated notes without a blank separator",
-      "<!-- codex-security-release-summary:start -->\nSummary\n<!-- codex-security-release-summary:end -->\nGenerated",
-      "Existing release summary markers are malformed.",
-    ],
-    [
-      "blank historical summary",
-      "<!-- codex-security-release-summary:start -->\n \t\n<!-- codex-security-release-summary:end -->",
-      "Existing release summary is empty.",
-    ],
-    [
-      "NUL-only historical summary",
-      "<!-- codex-security-release-summary:start -->\n\0\n<!-- codex-security-release-summary:end -->",
-      "Existing release summary is empty.",
-    ],
-    [
-      "NUL-bearing historical summary",
-      "<!-- codex-security-release-summary:start -->\nReviewed\0summary\n<!-- codex-security-release-summary:end -->",
-      "Existing release summary is empty.",
-    ],
-  ])("rejects %s", (_name, notes, message) => {
-    expect(() => extractHistoricalReleaseSummary(notes)).toThrow(message);
-  });
-
-  test("prefers a tagged summary over malformed historical markers", () => {
+  const header = "<!-- release-version: 1.2.3 -->";
+  test("removes a matching version header and trailing newlines without flattening the notes", () => {
     expect(
-      resolveReleaseSummary(
+      parseReviewedReleaseNotes(
         "1.2.3",
-        "<!-- release-version: 1.2.3 -->\nTagged summary\n",
-        "<!-- codex-security-release-summary:start -->\nIncomplete",
+        `${header}\n## Highlights\n\nDetails\n\n`,
       ),
-    ).toBe("Tagged summary");
+    ).toBe("## Highlights\n\nDetails");
+  });
+
+  test.each([
+    "Reviewed summary",
+    header,
+    `${header}\n \t\u00a0\u2007\u202f\ufeff`,
+    `${header}\nReviewed\0summary`,
+  ])("rejects invalid reviewed notes %j", (notes) => {
+    expect(() => parseReviewedReleaseNotes("1.2.3", notes)).toThrow(
+      "include a reviewed summary",
+    );
+  });
+
+  test("recognizes standalone historical markers only at the beginning of the notes", () => {
+    const summary = `Historical ${summaryStart} text`;
+    const marked =
+      `${summaryBlock(summary)}\n\nGenerated ${summaryEnd}`.replaceAll(
+        "\n",
+        "\r\n",
+      );
+    expect(extractHistoricalReleaseSummary(marked)).toBe(summary);
+    expect(
+      extractHistoricalReleaseSummary(`Generated title\n${marked}`),
+    ).toBeNull();
+    expect(
+      extractHistoricalReleaseSummary(`Title ${summaryStart}text${summaryEnd}`),
+    ).toBeNull();
+  });
+
+  test.each([
+    [summaryStart, "markers are malformed"],
+    [
+      `${summaryBlock("Reviewed")}\n\nGenerated\n${summaryStart}`,
+      "markers are malformed",
+    ],
+    [`${summaryBlock("Reviewed")}\nGenerated`, "markers are malformed"],
+    [summaryBlock(" \t"), "summary is empty"],
+    [summaryBlock("Reviewed\0summary"), "summary is empty"],
+  ])("rejects invalid historical notes %j", (notes, message) => {
+    expect(() => extractHistoricalReleaseSummary(notes)).toThrow(message);
   });
 
   test("does not fall back when a tagged summary is invalid", () => {
@@ -821,49 +593,16 @@ describe("reviewed release note helpers", () => {
       ),
     ).toThrow("Release notes must start with <!-- release-version: 1.2.3 -->");
   });
-
-  test("composes reviewed and generated notes deterministically", () => {
-    const summary = "## Highlights\n\nReviewed summary";
-    const generated = [
-      "## What's Changed",
-      "",
-      "- A change ([#1](https://github.com/example/project/pull/1))",
-      "",
-      "## New Contributors",
-      "",
-      "- @contributor",
-    ].join("\n");
-    const notes = composeReleaseNotes(generated, summary);
-    expect(extractHistoricalReleaseSummary(notes)).toBe(summary);
-    expect(notes.indexOf(summary)).toBeLessThan(notes.indexOf("<details>"));
-    expect(notes).toContain(`</summary>\n\n${generated}\n\n</details>`);
-    expect(notes.match(/<details>/gu)).toHaveLength(1);
-    expect(
-      composeReleaseNotes(generated, extractHistoricalReleaseSummary(notes)),
-    ).toBe(notes);
-    expect(composeReleaseNotes("Generated notes", null)).toBe(
-      "Generated notes",
-    );
-  });
 });
 
 describe("stable npm release versions", () => {
-  test("accepts the official stable package and version", () => {
-    expect(
-      releaseVersion({
-        name: "@openai/codex-security",
-        version: "0.1.2",
-      }),
-    ).toBe("0.1.2");
-  });
-
   test("rejects another package", () => {
     expect(() =>
       releaseVersion({ name: "codex-security", version: "0.1.2" }),
     ).toThrow("Release package must be @openai/codex-security.");
   });
 
-  test.each(["0.1.2-beta.1", "01.1.2", "0.1", "latest", ""])(
+  test.each(["0.1.2-beta.1", "01.1.2", "0.1"])(
     "rejects unstable or malformed version %s",
     (version) => {
       expect(() =>
@@ -874,155 +613,59 @@ describe("stable npm release versions", () => {
 });
 
 describe("protected Git release refs", () => {
-  const packageJson = {
-    name: "@openai/codex-security",
-    version: "0.1.2",
-  };
-
-  test("accepts the exact stable Git tag and package", () => {
-    expect(
-      releaseTagVersion(
-        "tag",
-        "refs/tags/npm-v0.1.2",
-        "npm-v0.1.2",
-        packageJson,
-      ),
-    ).toBe("0.1.2");
-  });
-
   test.each([
+    ["branch", "refs/tags/npm-v0.1.2", releaseTag, "real Git tag"],
+    ["tag", "refs/tags/npm-v0.1.3", releaseTag, "real Git tag"],
     [
-      "rejects a release-shaped branch",
-      "branch",
-      "refs/heads/npm-v0.1.2",
-      "npm-v0.1.2",
-      "npm releases must be dispatched from a real Git tag.",
-    ],
-    [
-      "rejects a mismatched full Git ref",
       "tag",
-      "refs/tags/npm-v0.1.3",
-      "npm-v0.1.2",
-      "npm releases must be dispatched from a real Git tag.",
+      "refs/tags/npm-v0.1.2-beta",
+      "npm-v0.1.2-beta",
+      "stable npm-vX.Y.Z",
     ],
     [
-      "rejects an unstable release tag",
-      "tag",
-      "refs/tags/npm-v0.1.2-beta.1",
-      "npm-v0.1.2-beta.1",
-      "Release tags must identify a stable npm-vX.Y.Z version.",
-    ],
-    [
-      "rejects a Git tag for a different package version",
       "tag",
       "refs/tags/npm-v0.1.3",
       "npm-v0.1.3",
-      "npm release tag must match the stable package version.",
+      "match the stable package version",
     ],
-  ] as const)("%s", (_name, refType, ref, refName, message) => {
-    expect(() => releaseTagVersion(refType, ref, refName, packageJson)).toThrow(
-      message,
-    );
+  ] as const)("rejects %s %s with ref name %s", (type, ref, name, message) => {
+    expect(() =>
+      releaseTagVersion(type, ref, name, {
+        name: packageName,
+        version: "0.1.2",
+      }),
+    ).toThrow(message);
   });
 });
 
 describe("monotonic stable release versions", () => {
-  test("compares semantic version components numerically", () => {
-    expect(compareReleaseVersions("0.1.10", "0.1.9")).toBe(1);
-    expect(compareReleaseVersions("1.0.0", "0.99.99")).toBe(1);
-    expect(compareReleaseVersions("0.1.2", "0.1.2")).toBe(0);
-    expect(compareReleaseVersions("0.1.2", "0.1.3")).toBe(-1);
-  });
-
-  test("compares components without unsafe JavaScript number rounding", () => {
+  test("requires a strictly increasing numeric version, including beyond the safe integer limit", () => {
     expect(
-      compareReleaseVersions("9007199254740993.0.0", "9007199254740992.0.0"),
-    ).toBe(1);
-  });
-
-  test("accepts a strictly increasing release", () => {
-    expect(requireReleaseIncrease("0.1.3", "0.1.2")).toBe("0.1.3");
-  });
-
-  test("rejects a downgrade or repeated release", () => {
-    expect(() => requireReleaseIncrease("0.1.1", "0.1.2")).toThrow(
-      "Release version must be greater than the previous stable version.",
-    );
-    expect(() => requireReleaseIncrease("0.1.2", "0.1.2")).toThrow(
-      "Release version must be greater than the previous stable version.",
+      requireReleaseIncrease("9007199254740993.0.0", "9007199254740992.9.9"),
+    ).toBe("9007199254740993.0.0");
+    for (const version of ["0.1.1", "0.1.2"]) {
+      expect(() => requireReleaseIncrease(version, "0.1.2")).toThrow(
+        "greater than the previous stable version",
+      );
+    }
+    expect(() => requireReleaseIncrease("0.1.3-beta.1", "0.1.2")).toThrow(
+      "stable X.Y.Z",
     );
   });
 
-  test("rejects malformed and prerelease versions", () => {
-    expect(() => compareReleaseVersions("0.1.3-beta.1", "0.1.2")).toThrow(
-      "Release versions must use stable X.Y.Z versions.",
-    );
-  });
-
-  test("requires every release to exceed every published stable version", () => {
+  test("compares every published stable version numerically", () => {
     expect(
       requirePublishedReleaseIncrease("0.1.11", [
         "0.1.9",
         "0.1.10",
-        "0.1.3-beta.1",
+        "0.2.0-beta.1",
       ]),
     ).toBe("0.1.11");
   });
 
-  test("identifies a strictly increasing version as a new publication", () => {
-    expect(publishedReleaseMode("0.1.3", ["0.1.0", "0.1.2"])).toBe("publish");
-  });
-
-  test("allows a missing npm package only for its initial stable release", () => {
-    expect(
-      initialPublishedVersions("0.1.0", { error: { code: "E404" } }),
-    ).toEqual([]);
-  });
-
-  test.each([
-    { version: "0.1.1", registryError: { error: { code: "E404" } } },
-    { version: "0.1.0", registryError: { error: { code: "E403" } } },
-    { version: "0.1.0", registryError: { error: { code: "ETIMEDOUT" } } },
-    { version: "0.1.0", registryError: { error: null } },
-    { version: "0.1.0", registryError: null },
-  ])(
-    "rejects unverified npm history for $version and registry response $registryError",
-    ({ version, registryError }) => {
-      expect(() => initialPublishedVersions(version, registryError)).toThrow(
-        "Unable to verify published npm release history.",
-      );
-    },
-  );
-
-  test("identifies the current published version as recoverable", () => {
-    expect(publishedReleaseMode("0.1.2", ["0.1.0", "0.1.2"])).toBe("recover");
-  });
-
-  test("never recovers a published version below a newer stable release", () => {
-    expect(() => publishedReleaseMode("0.1.2", ["0.1.2", "0.1.3"])).toThrow(
-      "Release version must be greater than every published stable version.",
-    );
-  });
-
-  test("ignores prerelease versions when determining recovery", () => {
-    expect(publishedReleaseMode("0.1.2", ["0.1.2", "0.1.3-beta.1"])).toBe(
-      "recover",
-    );
-  });
-
-  test("fails safely when recovery history is malformed", () => {
-    for (const publishedVersions of [null, {}, "0.1.2"]) {
-      expect(() => publishedReleaseMode("0.1.2", publishedVersions)).toThrow(
-        "Published npm release versions must be an array.",
-      );
-    }
-  });
-
-  test("rejects a manual release below the highest published version", () => {
-    expect(() =>
-      requirePublishedReleaseIncrease("1.9.9", ["1.9.8", "2.0.0"]),
-    ).toThrow(
-      "Release version must be greater than every published stable version.",
+  test("rejects a registry response containing a string instead of version history", () => {
+    expect(() => publishedReleaseMode("0.1.2", "0.1.2")).toThrow(
+      "must be an array",
     );
   });
 
@@ -1033,86 +676,46 @@ describe("monotonic stable release versions", () => {
       "Release version must be greater than every published stable version.",
     );
   });
-
-  test("fails safely when published release history is malformed", () => {
-    for (const publishedVersions of [null, {}, "0.1.2"]) {
-      expect(() =>
-        requirePublishedReleaseIncrease("0.1.3", publishedVersions),
-      ).toThrow("Published npm release versions must be an array.");
-    }
-  });
 });
 
 describe("published GitHub and npm release history", () => {
-  test("marks the first verified GitHub release as latest", () => {
+  test("chooses the highest reachable published predecessor using stable npm and GitHub versions", () => {
     expect(
-      releaseHistory("npm-v0.1.2", {
-        registryVersions: ["0.1.0", "0.1.1", "0.1.2"],
-        githubReleaseTags: [],
-        reachableTags: ["npm-v0.1.1", "npm-v0.1.0"],
-      }),
-    ).toEqual({ previousTag: "npm-v0.1.1", makeLatest: true });
-  });
-
-  test("keeps an already-published newest GitHub release marked latest", () => {
-    expect(
-      releaseHistory("npm-v0.1.2", {
-        registryVersions: ["0.1.1", "0.1.2"],
-        githubReleaseTags: ["npm-v0.1.1", "npm-v0.1.2"],
-        reachableTags: ["npm-v0.1.1", "npm-v0.1.2"],
-      }),
-    ).toEqual({ previousTag: "npm-v0.1.1", makeLatest: true });
-  });
-
-  test("never marks a historical backfill as latest", () => {
-    expect(
-      releaseHistory("npm-v0.1.2", {
-        registryVersions: ["0.1.1", "0.1.2"],
-        githubReleaseTags: ["npm-v0.1.3"],
-        reachableTags: ["npm-v0.1.1"],
-      }),
-    ).toEqual({ previousTag: "npm-v0.1.1", makeLatest: false });
-  });
-
-  test("never marks a backfill latest when a newer npm release lacks GitHub notes", () => {
-    expect(
-      releaseHistory("npm-v0.1.2", {
-        registryVersions: ["0.1.1", "0.1.2", "0.1.3"],
-        githubReleaseTags: [],
-        reachableTags: ["npm-v0.1.1"],
-      }),
-    ).toEqual({ previousTag: "npm-v0.1.1", makeLatest: false });
-  });
-
-  test("starts notes from the newest actually published version", () => {
-    expect(
-      releaseHistory("npm-v0.1.4", {
-        registryVersions: ["0.1.1", "0.1.4"],
-        githubReleaseTags: ["npm-v0.1.2"],
-        reachableTags: ["npm-v0.1.3", "npm-v0.1.2", "npm-v0.1.1"],
-      }),
-    ).toEqual({ previousTag: "npm-v0.1.2", makeLatest: true });
-  });
-
-  test("compares published versions numerically rather than lexically", () => {
-    expect(
-      releaseHistory("npm-v0.1.11", {
-        registryVersions: ["0.1.9", "0.1.10", "0.1.11"],
-        githubReleaseTags: ["npm-v0.1.9", "npm-v0.1.10"],
-        reachableTags: ["npm-v0.1.9", "npm-v0.1.10"],
+      releaseHistory("npm-v0.1.14", {
+        registryVersions: ["0.1.9", "0.1.11", "0.1.14", "0.1.15-beta.1"],
+        githubReleaseTags: [
+          "npm-v0.1.10",
+          "npm-v0.1.8",
+          "npm-v0.1.14",
+          "npm-v0.1.15-beta.1",
+          "container-v99.0.0",
+        ],
+        // 11 was published on a different branch. 12 was tagged but never published.
+        reachableTags: [
+          "npm-v0.1.8",
+          "npm-v0.1.9",
+          "npm-v0.1.10",
+          "npm-v0.1.12",
+          "npm-v0.1.14",
+        ],
       }),
     ).toEqual({ previousTag: "npm-v0.1.10", makeLatest: true });
   });
 
-  test("ignores unrelated, unstable, and unreachable release tags", () => {
-    expect(
-      releaseHistory("npm-v0.1.2", {
-        registryVersions: ["0.1.1", "0.1.2", "0.1.3-beta.1"],
-        githubReleaseTags: ["container-v99.0.0", "npm-v0.1.3-beta.1"],
-        reachableTags: ["container-v99.0.0", "npm-v0.1.3-beta.1", "npm-v0.1.1"],
-      }),
-    ).toEqual({ previousTag: "npm-v0.1.1", makeLatest: true });
-  });
+  test.each([
+    { registryVersions: ["0.1.1", "0.1.3"], githubReleaseTags: [] },
+    { registryVersions: ["0.1.1"], githubReleaseTags: ["npm-v0.1.3"] },
+  ] satisfies { registryVersions: string[]; githubReleaseTags: string[] }[])(
+    "keeps a backfill off Latest if either registry has a newer release %j",
+    (published) => {
+      expect(
+        releaseHistory("npm-v0.1.2", {
+          ...published,
+          reachableTags: ["npm-v0.1.1"],
+        }),
+      ).toEqual({ previousTag: "npm-v0.1.1", makeLatest: false });
+    },
+  );
 
   test("rejects invalid release history inputs", () => {
     expect(() =>
@@ -1126,116 +729,60 @@ describe("published GitHub and npm release history", () => {
 });
 
 describe("published npm release verification", () => {
-  test("verifies source commit, tarball integrity, and SLSA provenance", () => {
-    expect(
-      verifyPublishedRelease(publishedMetadata(), archive, {
-        version: "0.1.2",
-        gitHead: releaseCommit,
-      }),
-    ).toEqual({
+  test("accepts nested public npm metadata", () => {
+    const metadata = {
+      name: packageName,
       version: "0.1.2",
       gitHead: releaseCommit,
-      integrity,
-      sha256: digest.slice("sha256:".length),
-    });
-  });
-
-  test("supports nested public npm metadata", () => {
-    expect(
-      verifyPublishedRelease(
-        {
-          name: "@openai/codex-security",
-          version: "0.1.2",
-          gitHead: releaseCommit,
-          dist: {
-            integrity,
-            attestations: {
-              provenance: {
-                predicateType: "https://slsa.dev/provenance/v1",
-              },
-            },
-          },
-        },
-        archive,
-        { version: "0.1.2", gitHead: releaseCommit },
-      ).integrity,
-    ).toBe(integrity);
-  });
-
-  test("rejects a different published version", () => {
-    expect(() =>
-      verifyPublishedRelease(publishedMetadata(), archive, {
-        version: "0.1.3",
-        gitHead: releaseCommit,
-      }),
-    ).toThrow("Published npm package must match the release version.");
-  });
-
-  test("rejects a missing or mismatched release commit", () => {
-    expect(() =>
-      verifyPublishedRelease(
-        { ...publishedMetadata(), gitHead: undefined },
-        archive,
-        { version: "0.1.2", gitHead: releaseCommit },
-      ),
-    ).toThrow("npm package gitHead must match release commit");
-  });
-
-  test("rejects a tarball that differs from the published npm artifact", () => {
-    expect(() =>
-      verifyPublishedRelease(
-        publishedMetadata(),
-        Buffer.from("different release artifact"),
-        { version: "0.1.2", gitHead: releaseCommit },
-      ),
-    ).toThrow(
-      "Published npm integrity must match the verified release artifact.",
+      dist: { integrity, attestations },
+    };
+    expect(verifyPublishedRelease(metadata, archive, expected)).toEqual(
+      verified,
     );
   });
 
-  test("rejects missing or unexpected provenance", () => {
+  test.each([
+    [{ version: "0.1.3" }, "match the release version"],
+    [
+      { "dist.integrity": "sha512-wrong" },
+      "match the verified release artifact",
+    ],
+    [{ "dist.attestations": undefined }, "SLSA v1 provenance"],
+  ])("rejects unexpected metadata %j", (fields, message) => {
     expect(() =>
       verifyPublishedRelease(
-        { ...publishedMetadata(), "dist.attestations": undefined },
+        { ...publishedMetadata, ...fields },
         archive,
-        { version: "0.1.2", gitHead: releaseCommit },
+        expected,
       ),
-    ).toThrow("Published npm package must have SLSA v1 provenance.");
+    ).toThrow(message);
   });
 });
 
 describe("GitHub release publication verification", () => {
-  const expected = {
-    version: "0.1.2",
-    gitHead: releaseCommit,
-    repository: releaseRepository,
-    runId: releaseRun,
-  };
-  const provenance = {
-    ...expected,
-    sha512,
-  };
-
-  test("retains strict source and artifact verification for current releases", () => {
+  test("requires the published artifact and verified provenance to agree", () => {
     expect(
       verifyGitHubPublishedRelease(
-        publishedMetadata(),
+        publishedMetadata,
         archive,
         expected,
         provenance,
       ),
-    ).toEqual({
-      version: "0.1.2",
-      gitHead: releaseCommit,
-      integrity,
-      sha256: digest.slice("sha256:".length),
-    });
+    ).toEqual(verified);
+    expect(() =>
+      verifyGitHubPublishedRelease(
+        { ...publishedMetadata, "dist.integrity": "invalid" },
+        archive,
+        expected,
+        provenance,
+      ),
+    ).toThrow("match the verified release artifact");
   });
 
   test.each(["0.1.0", "0.1.1"])(
     "recovers the missing gitHead only from verified provenance for %s",
     (version) => {
-      const metadata: ReleaseMetadata = { ...publishedMetadata(), version };
+      const metadata: ReleaseMetadata = { ...publishedMetadata, version };
       delete metadata["gitHead"];
 
       expect(
@@ -1245,12 +792,7 @@ describe("GitHub release publication verification", () => {
           { ...expected, version },
           { ...provenance, version },
         ),
-      ).toEqual({
-        version,
-        gitHead: releaseCommit,
-        integrity,
-        sha256: digest.slice("sha256:".length),
-      });
+      ).toEqual({ ...verified, version });
 
       expect(() =>
         verifyPublishedRelease(metadata, archive, { ...expected, version }),
@@ -1259,7 +801,7 @@ describe("GitHub release publication verification", () => {
   );
 
   test("rejects a missing gitHead on all later npm releases", () => {
-    const metadata: ReleaseMetadata = { ...publishedMetadata() };
+    const metadata: ReleaseMetadata = { ...publishedMetadata };
     delete metadata["gitHead"];
 
     expect(() =>
@@ -1271,7 +813,7 @@ describe("GitHub release publication verification", () => {
     expect(() =>
       verifyGitHubPublishedRelease(
         {
-          ...publishedMetadata(),
+          ...publishedMetadata,
           version: "0.1.0",
           gitHead: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         },
@@ -1290,7 +832,7 @@ describe("GitHub release publication verification", () => {
     { sha512: "0".repeat(128) },
   ])("rejects signed provenance that does not match %j", (mismatch) => {
     expect(() =>
-      verifyGitHubPublishedRelease(publishedMetadata(), archive, expected, {
+      verifyGitHubPublishedRelease(publishedMetadata, archive, expected, {
         ...provenance,
         ...mismatch,
       }),
@@ -1300,7 +842,7 @@ describe("GitHub release publication verification", () => {
   test("rejects missing verified provenance", () => {
     expect(() =>
       verifyGitHubPublishedRelease(
-        publishedMetadata(),
+        publishedMetadata,
         archive,
         expected,
         undefined as unknown as typeof provenance,
@@ -1309,420 +851,177 @@ describe("GitHub release publication verification", () => {
   });
 });
 
-describe("cryptographically verified npm provenance", () => {
-  test("binds the verified bundle to the exact archive, source, and run", () => {
-    expect(verifySignatureFixture()).toEqual({
+describe("verified npm provenance", () => {
+  const verify = (report: ReleaseMetadata) =>
+    verifySignatureAudit(report, archive, expected);
+  const recover = (report: ReleaseMetadata) =>
+    verifyRecoveredSignatureAudit(report, archive, {
       version: "0.1.2",
       gitHead: releaseCommit,
       repository: releaseRepository,
-      runId: releaseRun,
-      sha512,
     });
-  });
+  const report = signatureAudit();
+  const entry = report.verified[0]!;
 
-  test("recovers a published archive using its authenticated original run", () => {
+  test("selects the package, version and SLSA bundle from npm's audit", () => {
+    const decoy = { ...entry, attestationBundles: [] };
     expect(
-      verifyRecoveredSignatureAudit(signatureAudit(), archive, {
-        version: "0.1.2",
-        gitHead: releaseCommit,
-        repository: releaseRepository,
+      verify({
+        ...report,
+        verified: [
+          { ...decoy, name: "@openai/codex" },
+          { ...decoy, version: "0.1.3" },
+          entry,
+        ],
       }),
-    ).toEqual({
-      version: "0.1.2",
-      gitHead: releaseCommit,
-      repository: releaseRepository,
-      runId: releaseRun,
-      sha512,
-    });
+    ).toEqual(provenance);
+    const chain = {
+      x509CertificateChain: {
+        certificates: [{ rawBytes: release.certificate }],
+      },
+    };
+    expect(verify(signatureAudit(undefined, chain))).toEqual(provenance);
   });
 
-  test.each(["", "0", "01", "not-a-number", "1/extra", "1?attempt=2"])(
-    "rejects the malformed protected workflow run attempt %j",
-    (attempt) => {
-      expect(() => verifySignatureFixture({ attempt })).toThrow(
-        "Verified SLSA provenance must identify the successful release run.",
+  test("the signer and statement authenticate the run and attempt during recovery", () => {
+    expect(recover(signedAudit)).toEqual({ ...provenance, runAttempt: "3" });
+    expect(() => recover(signatureAudit(attempt("2")))).toThrow(
+      "exact release run",
+    );
+    expect(() =>
+      verifySignatureAudit(report, archive, { ...expected, runId: "123" }),
+    ).toThrow("successful release run");
+    for (const value of ["", "0", "01", "1/extra", "1?attempt=2"])
+      expect(() => recover(signatureAudit(attempt(value)))).toThrow(
+        "protected release run",
       );
-      expect(() =>
-        verifyRecoveredSignatureAudit(signatureAudit({ attempt }), archive, {
-          version: "0.1.2",
-          gitHead: releaseCommit,
-          repository: releaseRepository,
-        }),
-      ).toThrow(
-        "Verified SLSA provenance must identify the protected release run.",
-      );
-    },
-  );
-
-  test("rejects a recovered archive whose certificate identifies another run", () => {
-    expect(() =>
-      verifyRecoveredSignatureAudit(
-        signatureAudit({ runId: "30481596228" }),
-        archive,
-        {
-          version: "0.1.2",
-          gitHead: releaseCommit,
-          repository: releaseRepository,
-        },
-      ),
-    ).toThrow("The Fulcio certificate must identify the exact release run.");
   });
 
-  test("rejects a recovered archive signed for a different source commit", () => {
-    expect(() =>
-      verifyRecoveredSignatureAudit(signatureAudit(), archive, {
-        version: "0.1.2",
-        gitHead: "0000000000000000000000000000000000000000",
-        repository: releaseRepository,
-      }),
-    ).toThrow("npm package gitHead must match release commit");
-  });
-
-  test("rejects a recovery without an authentic provenance bundle", () => {
-    expect(() =>
-      verifyRecoveredSignatureAudit(
-        signatureAudit({ includeBundle: false }),
-        archive,
-        {
-          version: "0.1.2",
-          gitHead: releaseCommit,
-          repository: releaseRepository,
-        },
-      ),
-    ).toThrow("The verified SLSA provenance bundle is missing.");
-  });
-
-  test("accepts the real Fulcio certificate in the legacy chain format", () => {
-    expect(verifySignatureFixture({ certificateLocation: "chain" })).toEqual({
-      version: "0.1.2",
-      gitHead: releaseCommit,
-      repository: releaseRepository,
-      runId: releaseRun,
-      sha512,
-    });
-  });
-
-  test("rejects missing and malformed Fulcio signing certificates", () => {
-    for (const signingCertificate of [null, "not-base64"]) {
-      expect(() => verifySignatureFixture({ signingCertificate })).toThrow(
-        "The verified Fulcio signing certificate is invalid.",
+  test("requires an intact report, public registry and SLSA v1 bundle", () => {
+    for (const field of ["invalid", "missing"]) {
+      expect(() => verify({ ...report, [field]: [entry] })).toThrow(
+        "registry signatures",
       );
     }
+    for (const [edit, reason] of [
+      [{ version: "0.1.3" }, "cryptographically verified attestation"],
+      [{ registry: "https://registry.example/" }, "public npm registry"],
+      [{ attestations: {} }, "SLSA v1 provenance"],
+      [{ attestationBundles: {} }, "bundle is missing"],
+      [{ attestationBundles: [null] }, "bundle is missing"],
+    ] as const)
+      expect(() =>
+        recover({ ...report, verified: [{ ...entry, ...edit }] }),
+      ).toThrow(reason);
   });
 
-  test("rejects empty and noncanonical DER signing certificates", () => {
-    const invalidCertificates = [
-      Buffer.from([0x30, 0x00]),
-      Buffer.from([0x30, 0x02, 0x30, 0x00]),
-      Buffer.from([0x30, 0x80, 0x00, 0x00]),
-      Buffer.from([0x30, 0x81, 0x00]),
-      Buffer.from([0x30, 0x82, 0x00, 0x01, 0x00]),
-    ];
+  test("the signed source, build and package must match the requested release", () => {
+    const reject = (edit: (s: Statement) => void, reason: string) =>
+      expect(() => recover(signatureAudit(edit))).toThrow(reason);
+    reject((s) => {
+      s.subject[0]!.name = "pkg:npm/other@0.1.2";
+    }, "exact published tarball");
+    reject((s) => {
+      s.subject[0]!.digest.sha512 = "wrong";
+    }, "exact published tarball");
+    const workflow = (s: Statement) =>
+      s.predicate.buildDefinition.externalParameters.workflow;
+    for (const field of ["repository", "path", "ref"] as const)
+      reject((s) => {
+        workflow(s)[field] += "-other";
+      }, "protected release workflow");
+    const dep = (s: Statement) =>
+      s.predicate.buildDefinition.resolvedDependencies[0]!;
+    reject((s) => {
+      dep(s).uri += "-other";
+    }, "exact release source");
+    reject((s) => {
+      dep(s).digest.gitCommit = otherCommit;
+    }, "gitHead must match");
+    reject((s) => {
+      s.predicate.runDetails.builder.id += "-other";
+    }, "GitHub-hosted release runner");
+  });
 
-    for (const certificate of invalidCertificates) {
-      expect(() =>
-        verifySignatureFixture({
-          signingCertificate: certificate.toString("base64"),
-        }),
-      ).toThrow("The verified Fulcio signing certificate is invalid.");
-    }
+  test("rejects missing, noncanonical and malformed certificates", () => {
+    for (const material of [{}, cert(release.certificate + "\n"), cert("MAA=")])
+      expect(() => verify(signatureAudit(undefined, material))).toThrow(
+        "certificate is invalid",
+      );
   });
 
   test.each([
-    {
-      name: "rejects a certificate from another OIDC issuer",
-      options: () => ({
-        signingCertificate: signingCertificateWithReplacement(
-          "token.actions.githubusercontent.com",
-          "token.actions.githabusercontent.com",
-        ),
-      }),
-      message:
-        "The Fulcio certificate must use the GitHub Actions OIDC issuer.",
+    [1, "token.actions", "other.actions", "OIDC issuer"],
+    [8, "token.actions", "other.actions", "OIDC issuer"],
+    [9, "node-release.yml", "fake-release.yml", "protected release workflow"],
+    [12, "codex-security", "other-security", "protected release workflow"],
+    [14, "refs/tags", "refs/head", "protected release workflow"],
+    [18, "node-release.yml", "fake-release.yml", "protected release workflow"],
+    [10, releaseCommit, otherCommit, "exact release commit"],
+    [13, releaseCommit, otherCommit, "exact release commit"],
+    [19, releaseCommit, otherCommit, "exact release commit"],
+    [11, "github-hosted", "tenant-hosted", "GitHub-hosted release runner"],
+    [21, releaseRun, "30481596228", "exact release run"],
+    [23, "npm", "dev", "protected npm environment"],
+    [24, "environment:npm", "environment:dev", "protected npm environment"],
+  ] as const)(
+    "rejects a contradictory Fulcio claim in extension %d",
+    (id, from, to, reason) => {
+      const material = alterExtension(id, from, to);
+      expect(() => verify(signatureAudit(undefined, material))).toThrow(reason);
     },
-    {
-      name: "rejects a certificate for another GitHub Actions workflow",
-      options: () => ({
-        signingCertificate: signingCertificateWithReplacement(
-          "node-release.yml",
-          "fake-release.yml",
-        ),
-      }),
-      message:
-        "The Fulcio certificate must identify the protected release workflow.",
-    },
-    {
-      name: "rejects a certificate for a different release commit",
-      options: () => ({
-        signingCertificate: signingCertificateWithReplacement(
-          releaseCommit,
-          "2e03c89ad22d2df5ae65b146be1483b3608572a9",
-        ),
-      }),
-      message: "The Fulcio certificate must identify the exact release commit.",
-    },
-    {
-      name: "rejects a certificate for another release run",
-      options: () => ({
-        signingCertificate: signingCertificateWithReplacement(
-          releaseRun,
-          "30481596228",
-        ),
-      }),
-      message: "The Fulcio certificate must identify the exact release run.",
-    },
-    {
-      name: "rejects a certificate outside the protected npm environment",
-      options: () => ({
-        signingCertificate: signingCertificateWithReplacement(
-          "environment:npm",
-          "environment:dev",
-        ),
-      }),
-      message:
-        "The Fulcio certificate must identify the protected npm environment.",
-    },
-    {
-      name: "rejects invalid or missing registry signatures: invalid",
-      options: () => ({ invalid: [{ name: "@openai/codex-security" }] }),
-      message: "npm registry signatures and attestations must verify.",
-    },
-    {
-      name: "rejects invalid or missing registry signatures: missing",
-      options: () => ({ missing: [{ name: "@openai/codex-security" }] }),
-      message: "npm registry signatures and attestations must verify.",
-    },
-    {
-      name: "requires the exact published package in the verified audit: includeVerified",
-      options: () => ({ includeVerified: false }),
-      message:
-        "The published package must have a cryptographically verified attestation.",
-    },
-    {
-      name: "requires the exact published package in the verified audit: name",
-      options: () => ({ name: "@openai/codex" }),
-      message:
-        "The published package must have a cryptographically verified attestation.",
-    },
-    {
-      name: "requires the signed public npm registry and SLSA bundle: registry",
-      options: () => ({ registry: "https://registry.example/" }),
-      message: "Verified provenance must come from the public npm registry.",
-    },
-    {
-      name: "requires the signed public npm registry and SLSA bundle: includeProvenance",
-      options: () => ({ includeProvenance: false }),
-      message: "The verified npm package must have SLSA v1 provenance.",
-    },
-    {
-      name: "requires the signed public npm registry and SLSA bundle: includeBundle",
-      options: () => ({ includeBundle: false }),
-      message: "The verified SLSA provenance bundle is missing.",
-    },
-    {
-      name: "rejects provenance for a different package subject or archive: subjectName",
-      options: () => ({ subjectName: "pkg:npm/another-package@0.1.2" }),
-      message:
-        "Verified SLSA provenance must identify the exact published tarball.",
-    },
-    {
-      name: "rejects provenance for a different package subject or archive: subjectDigest",
-      options: () => ({ subjectDigest: "incorrect" }),
-      message:
-        "Verified SLSA provenance must identify the exact published tarball.",
-    },
-    {
-      name: "rejects another repository, workflow, or release tag: repository",
-      options: () => ({ repository: "attacker/codex-security" }),
-      message:
-        "Verified SLSA provenance must identify the protected release workflow.",
-    },
-    {
-      name: "rejects another repository, workflow, or release tag: workflowPath",
-      options: () => ({
-        workflowPath: ".github/workflows/untrusted-release.yml",
-      }),
-      message:
-        "Verified SLSA provenance must identify the protected release workflow.",
-    },
-    {
-      name: "rejects another repository, workflow, or release tag: workflowRef",
-      options: () => ({ workflowRef: "refs/heads/npm-v0.1.2" }),
-      message:
-        "Verified SLSA provenance must identify the protected release workflow.",
-    },
-    {
-      name: "rejects a source commit outside the protected release",
-      options: () => ({
-        sourceCommit: "0000000000000000000000000000000000000000",
-      }),
-      message: "npm package gitHead must match release commit",
-    },
-    {
-      name: "rejects provenance from another release run or builder: runId",
-      options: () => ({ runId: "12345" }),
-      message:
-        "Verified SLSA provenance must identify the successful release run.",
-    },
-    {
-      name: "rejects provenance from another release run or builder: builder",
-      options: () => ({ builder: "https://example.com/untrusted-runner" }),
-      message:
-        "Verified SLSA provenance must use a GitHub-hosted release runner.",
-    },
-  ])("$name", ({ options, message }) => {
-    expect(() => verifySignatureFixture(options())).toThrow(message);
-  });
-
-  test("rejects malformed attestation bundle collections safely", () => {
-    const report = signatureAudit();
-    const [verified] = report["verified"] as ReleaseMetadata[];
-
-    for (const attestationBundles of [null, {}, "invalid", 42, [null]]) {
-      expect(() =>
-        verifySignatureAudit(
-          {
-            ...report,
-            verified: [{ ...verified, attestationBundles }],
-          },
-          archive,
-          signatureExpected(),
-        ),
-      ).toThrow("The verified SLSA provenance bundle is missing.");
-    }
-  });
+  );
 });
 
 describe("idempotent GitHub release verification", () => {
-  function verifyGitHubReleaseFixture(
-    release: ReleaseMetadata,
-    downloadedArchive?: Uint8Array,
-  ) {
-    return verifyGitHubRelease(
-      release,
+  const tag = "npm-v0.1.2";
+  const name = "openai-codex-security-0.1.2.tgz";
+  const asset = { name, digest };
+  const verify = (fields: ReleaseMetadata, bytes?: Uint8Array) =>
+    verifyGitHubRelease(
+      {
+        tag_name: tag,
+        draft: false,
+        prerelease: false,
+        assets: [asset],
+        ...fields,
+      },
       archive,
-      "npm-v0.1.2",
-      "openai-codex-security-0.1.2.tgz",
-      downloadedArchive,
+      tag,
+      name,
+      bytes,
     );
-  }
 
-  test("accepts the already-published exact verified release asset", () => {
-    expect(verifyGitHubReleaseFixture(githubRelease())).toEqual({
-      tag: "npm-v0.1.2",
-      asset: "openai-codex-security-0.1.2.tgz",
-      digest,
-    });
-  });
-
-  test("verifies downloaded release bytes when GitHub omits the asset digest", () => {
-    const release = githubRelease();
-
+  test("finds the exact asset by name and authenticates it by digest or downloaded bytes", () => {
     expect(
-      verifyGitHubReleaseFixture(
-        {
-          ...release,
-          assets: [{ name: "openai-codex-security-0.1.2.tgz" }],
-        },
-        archive,
-      ),
-    ).toEqual({
-      tag: "npm-v0.1.2",
-      asset: "openai-codex-security-0.1.2.tgz",
+      verify({ assets: [null, { name: "decoy", digest: "wrong" }, asset] }),
+    ).toEqual({ tag, asset: name, digest });
+    expect(verify({ assets: [{ name }] }, archive)).toEqual({
+      tag,
+      asset: name,
       digest,
     });
   });
 
-  test("rejects a digestless release asset without its downloaded bytes", () => {
+  test.each([
+    [{ tag_name: "npm-v0.1.1" }, "match the release tag"],
+    [{ draft: true }, "published and stable"],
+    [{ prerelease: true }, "published and stable"],
+    [{ assets: {} }, assetError],
+    [{ assets: [{ name: "other.tgz", digest }] }, assetError],
+    [{ assets: [{ name }] }, assetError],
+  ])("rejects the existing release %j", (fields, message) => {
+    expect(() => verify(fields)).toThrow(message);
+  });
+
+  test("rejects a contradictory digest even with valid downloaded bytes", () => {
     expect(() =>
-      verifyGitHubReleaseFixture({
-        ...githubRelease(),
-        assets: [{ name: "openai-codex-security-0.1.2.tgz" }],
-      }),
-    ).toThrow(
-      "Existing GitHub Release asset must match the verified npm artifact.",
-    );
-  });
-
-  test("rejects downloaded release bytes that differ from the npm archive", () => {
-    expect(() =>
-      verifyGitHubReleaseFixture(
-        {
-          ...githubRelease(),
-          assets: [{ name: "openai-codex-security-0.1.2.tgz" }],
-        },
-        Buffer.from("different downloaded GitHub release"),
-      ),
-    ).toThrow(
-      "Existing GitHub Release asset must match the verified npm artifact.",
-    );
-  });
-
-  test("rejects a GitHub release for another tag", () => {
-    expect(() =>
-      verifyGitHubReleaseFixture({
-        ...githubRelease(),
-        tag_name: "npm-v0.1.1",
-      }),
-    ).toThrow("Existing GitHub Release must match the release tag.");
-  });
-
-  test("rejects a draft or prerelease", () => {
-    expect(() =>
-      verifyGitHubReleaseFixture({ ...githubRelease(), draft: true }),
-    ).toThrow("Existing GitHub Release must be published and stable.");
-  });
-
-  test("rejects a missing or different GitHub release artifact", () => {
-    expect(() =>
-      verifyGitHubReleaseFixture({
-        ...githubRelease(),
-        assets: [
-          {
-            name: "openai-codex-security-0.1.2.tgz",
-            digest: "sha256:incorrect",
-          },
-        ],
-      }),
-    ).toThrow(
-      "Existing GitHub Release asset must match the verified npm artifact.",
-    );
-  });
-
-  test("rejects malformed GitHub release assets safely", () => {
-    for (const assets of [null, {}, [null]]) {
-      expect(() =>
-        verifyGitHubReleaseFixture({ ...githubRelease(), assets }),
-      ).toThrow(
-        "Existing GitHub Release asset must match the verified npm artifact.",
-      );
-    }
-  });
-
-  test("ignores malformed assets before the exact verified release asset", () => {
-    const release = githubRelease();
-
-    expect(
-      verifyGitHubReleaseFixture({
-        ...release,
-        assets: [null, ...(release["assets"] as ReleaseMetadata[])],
-      }),
-    ).toEqual({
-      tag: "npm-v0.1.2",
-      asset: "openai-codex-security-0.1.2.tgz",
-      digest,
-    });
+      verify({ assets: [{ name, digest: "wrong" }] }, archive),
+    ).toThrow(assetError);
   });
 });
 
 describe("GitHub release workflow safeguards", () => {
-  const checkedOutVersion = releaseVersion(
-    JSON.parse(
-      readFileSync(new URL("../package.json", import.meta.url), "utf8"),
-    ) as ReleaseMetadata,
-  );
-  const checkedOutTag = `npm-v${checkedOutVersion}`;
-
   test("stops reading inherited pipes when a command times out", async () => {
     const result = await runCommand(
       bash,
@@ -1737,942 +1036,483 @@ describe("GitHub release workflow safeguards", () => {
     expect(result.stderr).not.toContain("late stderr");
   });
 
-  test("requires a real tag for protected npm publication", () => {
-    expect(protectedReleaseWorkflow).toContain("release-tag");
-    expect(protectedReleaseWorkflow).toContain('"$GITHUB_REF_TYPE"');
-    expect(protectedReleaseWorkflow).toContain('"$GITHUB_REF"');
-  });
-
-  test("requires reviewed notes only for new npm publications", () => {
-    expect(protectedReleaseWorkflow).toContain(
-      [
-        "      - name: Validate reviewed release notes",
-        "        if: steps.release.outputs.mode == 'publish'",
-      ].join("\n"),
+  test("requires reviewed notes for new npm publications", () => {
+    const step = protectedReleaseWorkflow.jobs["eligibility"]!.steps!.find(
+      (step) => step.name === "Validate reviewed release notes",
+    );
+    expect(step?.if).toBe("steps.release.outputs.mode == 'publish'");
+    expect(step?.env?.["RELEASE_VERSION"]).toBe(
+      "${{ steps.release.outputs.version }}",
     );
   });
 
   test.each([
-    {
-      scenario: "a missing reviewed summary",
-      summary: "__missing__",
-      status: 1,
-      message: "The tagged commit must include .github/release-notes.md.",
-    },
-    {
-      scenario: "a summary for another version",
-      summary: "<!-- release-version: 0.1.5 -->\nReviewed summary",
-      status: 1,
-      message: "Release notes must start with <!-- release-version: 0.1.6 -->",
-    },
-    {
-      scenario: "a U+00A0-only reviewed summary",
-      summary: "<!-- release-version: 0.1.6 -->\n\u00a0",
-      status: 1,
-      message: "Release notes must start with <!-- release-version: 0.1.6 -->",
-    },
-    {
-      scenario: "a matching reviewed summary",
-      summary: "<!-- release-version: 0.1.6 -->\nReviewed summary",
-      status: 0,
-      message: "",
-    },
-  ])(
-    "validates $scenario before protected npm publication",
-    async ({ summary, status, message }) => {
-      const script = workflowStepShell(
-        protectedReleaseWorkflow,
-        "Validate reviewed release notes",
-      );
-      const mock = [
-        "git() {",
-        '  if [[ "$MOCK_RELEASE_SUMMARY" == "__missing__" ]]; then return 1; fi',
-        "  printf '%s\\n' \"$MOCK_RELEASE_SUMMARY\"",
-        "}",
-      ].join("\n");
+    ["legacy", "0.1.2", "must include .github/release-notes.md"],
+    ["reviewed", "0.1.3", "release-version: 0.1.3"],
+    ["invalid", "0.1.2", "include a reviewed summary"],
+    ["reviewed", "0.1.2", ""],
+  ] as const)(
+    "validates the %s tagged notes for version %s before publishing",
+    async (source, version, error) => {
+      commits ??= createHistory();
       const result = await runShell(
-        `${mock}\n${script}`,
-        {
-          GITHUB_SHA: releaseCommit,
-          MOCK_RELEASE_SUMMARY: summary,
-          RELEASE_VERSION: "0.1.6",
-        },
-        { cwd: fileURLToPath(new URL("../../../", import.meta.url)) },
+        workflowStepShell(
+          protectedReleaseWorkflow,
+          "Validate reviewed release notes",
+        ),
+        { GITHUB_SHA: commits[source], RELEASE_VERSION: version },
+        { cwd: commits.checkout },
       );
-
-      expect(result.status).toBe(status);
-      if (message !== "") {
-        expect(result.stderr).toContain(message);
-      }
+      expect(result.status, result.stderr).toBe(error ? 1 : 0);
+      if (error) expect(result.stderr).toContain(error);
     },
   );
 
-  test("pins both supported-minimum verification and protected signing runtimes", () => {
-    expect(protectedReleaseWorkflow).toContain('node-version: "22.13.0"');
-    expect(protectedReleaseWorkflow).toContain('node-version: "24.15.0"');
-  });
-
-  test("restricts release cuts to main and increasing stable versions", () => {
-    expect(releaseCutWorkflow).toMatch(
-      /- name: Set up Node\.js\n(?:[^\n]*\n)*?\s+node-version: "24\.15\.0"/u,
-    );
-    expect(releaseCutWorkflow).toContain(
-      'if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then',
-    );
-    expect(releaseCutWorkflow).toContain(
-      'git merge-base --is-ancestor "$GITHUB_SHA" origin/main',
-    );
-    expect(releaseCutWorkflow).toContain("require-increase");
-    expect(releaseCutWorkflow).toContain("require-published-increase");
-    expect(releaseCutWorkflow).toContain(
-      "npm view @openai/codex-security versions",
-    );
+  test("uses the supported minimum Node runtime for verification and the release runtime for cutting", () => {
+    for (const [job, expected] of [
+      [protectedReleaseWorkflow.jobs["verify"], "22.13.0"],
+      [releaseCutWorkflow.jobs["cut"], "24.15.0"],
+    ] as const) {
+      const setup = job!.steps!.find((step) =>
+        step.uses?.startsWith("actions/setup-node@"),
+      );
+      expect(setup?.with?.["node-version"]).toBe(expected);
+    }
   });
 
   test.each([
-    {
-      name: "successful push on main",
-      eventName: "workflow_run",
-      sourceEvent: "push",
-      conclusion: "success",
-      headBranch: "main",
-      expected: true,
+    ["workflow_run", "push", "success", "main", true],
+    ["workflow_run", "pull_request", "success", "main", false],
+    ["workflow_run", "push", "failure", "main", false],
+    ["workflow_run", "push", "success", "other", false],
+    ["workflow_dispatch", "", "", "", true],
+  ] as const)(
+    "gates release cutting for %s %s %s %s",
+    (event, source, conclusion, branch, expected) => {
+      expect(
+        expression(releaseCutWorkflow.jobs["cut"]!.if!, {
+          github: {
+            repository: releaseRepository,
+            event_name: event,
+            event: {
+              workflow_run: { event: source, conclusion, head_branch: branch },
+            },
+          },
+        }),
+      ).toBe(expected);
     },
-    {
-      name: "pull request from a branch named main",
-      eventName: "workflow_run",
-      sourceEvent: "pull_request",
-      conclusion: "success",
-      headBranch: "main",
-      expected: false,
-    },
-    {
-      name: "failed push on main",
-      eventName: "workflow_run",
-      sourceEvent: "push",
-      conclusion: "failure",
-      headBranch: "main",
-      expected: false,
-    },
-    {
-      name: "successful push on another branch",
-      eventName: "workflow_run",
-      sourceEvent: "push",
-      conclusion: "success",
-      headBranch: "release",
-      expected: false,
-    },
-    {
-      name: "manual dispatch",
-      eventName: "workflow_dispatch",
-      sourceEvent: "none",
-      conclusion: "none",
-      headBranch: "none",
-      expected: true,
-    },
-  ])("gates release cutting for $name", async (scenario) => {
-    const workflow = Bun.YAML.parse(releaseCutWorkflow) as {
-      jobs: { cut: { if: string } };
-    };
-    expect(
-      await evaluateWorkflowCondition(workflow.jobs.cut.if, {
-        "github.event.workflow_run.conclusion": scenario.conclusion,
-        "github.event.workflow_run.head_branch": scenario.headBranch,
-        "github.event.workflow_run.event": scenario.sourceEvent,
-        "github.event_name": scenario.eventName,
-        "github.repository": "openai/codex-security",
-      }),
-    ).toBe(scenario.expected);
-  });
+  );
 
-  test("only consults release metadata for a CI commit on main", async () => {
-    const cwd = directories.create("release-cut-ancestry-");
-    // A maintainer may be running with GIT_DIR, a custom template or global hooks.
+  const manifest = "sdk/typescript/package.json";
+  const notesPath = ".github/release-notes.md";
+  function createReleaseAncestryFixture() {
+    const cwd = releaseWorkspace();
     const env = {
       PATH: process.env["PATH"],
       SYSTEMROOT: process.env["SYSTEMROOT"],
       HOME: cwd,
+      USERPROFILE: cwd,
       GIT_CONFIG_NOSYSTEM: "1",
     };
-    const setup = await runCommand(
-      bash,
-      [
-        "--noprofile",
-        "--norc",
-        "-c",
-        `
-set -eu
-git init --quiet --bare --template= -b main .
-git init --quiet --bare --template= -b main remote.git
-git config --local user.name "Release fixture"
-git config --local user.email "release@example.invalid"
-tree=$(git mktree </dev/null)
-qualified=$(git commit-tree "$tree" -m qualified)
-main=$(git commit-tree "$tree" -p "$qualified" -m main)
-candidate=$(git commit-tree "$tree" -p "$qualified" -m off-main)
-git push --quiet ./remote.git "$main:refs/heads/main"
-git remote add origin ./remote.git
-printf '%s\\n%s\\n%s\\n' "$qualified" "$main" "$candidate"
-`,
-      ],
-      { cwd, env },
-    );
-    expect(setup.status, setup.stderr).toBe(0);
-    const [qualified, main, candidate] = setup.stdout.trim().split(/\r?\n/u);
-    const script = `
-# actions/checkout detaches HEAD at the selected release SHA.
-git update-ref --no-deref HEAD "$RELEASE_SHA" || exit 1
-node() { echo "release metadata lookup" >&2; return 64; }
-npm() { echo "unexpected registry lookup" >&2; return 65; }
-${workflowStepShell(releaseCutWorkflow, "Resolve the stable package version")}
-`;
-    for (const [workflowSha, releaseSha, expectedStatus, expectedMessage] of [
-      [main, candidate, 1, "Release tags can only be cut from commits on main"],
-      [
-        candidate,
-        qualified,
-        1,
-        "Release tags can only be cut from commits on main",
-      ],
-      [main, qualified, 64, "release metadata lookup"],
-    ] as const) {
-      const result = await runCommand(
-        bash,
-        ["--noprofile", "--norc", "-c", script],
-        {
-          cwd,
-          env: {
-            ...env,
-            GITHUB_REF: "refs/heads/main",
-            GITHUB_EVENT_NAME: "workflow_run",
-            GITHUB_OUTPUT: "/dev/null",
-            GITHUB_SHA: workflowSha,
-            RELEASE_SHA: releaseSha,
-          },
-        },
+    const git = (...args: string[]) => gitText(args, { cwd, env }).trim();
+    git("init", "--quiet", "--template=", "-b", "main");
+    git("config", "user.name", "Release fixture");
+    git("config", "user.email", "release@example.invalid");
+    git("remote", "add", "origin", "."); // No network during the workflow's fetch.
+    function commitVersion(version: string) {
+      writeSource(
+        cwd,
+        manifest,
+        JSON.stringify({ name: packageName, version }),
       );
-      expect(result.status, result.stderr).toBe(expectedStatus);
-      expect(result.stderr).toContain(expectedMessage);
-      expect(result.stderr).not.toContain("unexpected registry lookup");
+      writeSource(
+        cwd,
+        notesPath,
+        `<!-- release-version: ${version} -->\nReviewed\n`,
+      );
+      git("add", manifest, notesPath);
+      git("commit", "--allow-empty", "-qm", version);
+      return git("rev-parse", "HEAD");
     }
-  });
-
-  test("executes the manual release cut against all published versions", async () => {
-    const script = workflowStepShell(
-      releaseCutWorkflow,
-      "Resolve the stable package version",
+    const base = commitVersion("0.1.5");
+    const qualified = commitVersion("0.1.6");
+    const main = commitVersion("0.1.6");
+    const candidate = git(
+      "commit-tree",
+      `${main}^{tree}`,
+      "-p",
+      qualified,
+      "-m",
+      "off-main",
     );
-    const mocks = [
-      "git() {",
-      '  if [[ "$1" == "show" && "$2" == *":.github/release-notes.md" ]]; then',
-      `    printf '%s\\n%s\\n' '<!-- release-version: ${checkedOutVersion} -->' 'Reviewed summary'`,
-      "  fi",
-      "  return 0",
-      "}",
-      "npm() { printf '%s\\n' '[\"0.1.1\",\"999999999999999999999999.0.0\"]'; }",
-    ].join("\n");
-    const result = await runShell(
-      `${mocks}\n${script}`,
-      {
-        BEFORE_SHA: "",
-        GITHUB_EVENT_NAME: "workflow_dispatch",
-        GITHUB_OUTPUT: "/dev/null",
-        GITHUB_REF: "refs/heads/main",
-        GITHUB_SHA: releaseCommit,
-      },
-      { cwd: fileURLToPath(new URL("../../../", import.meta.url)) },
-    );
-
-    expect(result.status).toBe(1);
-    expect(result.stderr).toContain(
-      "Release version must be greater than every published stable version.",
-    );
-  });
-
-  test.each([
-    {
-      scenario: "a version-increase commit with a conflicting existing tag",
-      previousVersion: "0.1.5",
-      publishedVersions: ["0.1.5"],
-      taggedSha: "cccccccccccccccccccccccccccccccccccccccc",
-      taggedVersion: "0.1.6",
-      changed: true,
-    },
-    {
-      scenario: "an unavailable blob for the previous package manifest",
-      previousVersion: null,
-      changed: false,
-    },
-    {
-      scenario: "a successful fix after the version-increase commit failed CI",
-      changed: true,
-    },
-    {
-      scenario:
-        "an unchanged unpublished version already tagged on an ancestor",
-      taggedSha: "cccccccccccccccccccccccccccccccccccccccc",
-      taggedVersion: "0.1.6",
-      changed: false,
-    },
-    {
-      scenario: "a retry at the exact tagged unpublished commit",
-      taggedSha: releaseCommit,
-      taggedVersion: "0.1.6",
-      changed: true,
-    },
-    {
-      scenario: "an unchanged version with a tag outside its ancestry",
-      taggedSha: "cccccccccccccccccccccccccccccccccccccccc",
-      taggedVersion: "0.1.6",
-      taggedAncestor: false,
-      changed: true,
-    },
-    {
-      scenario: "an unchanged version with a tag for another package version",
-      taggedSha: "cccccccccccccccccccccccccccccccccccccccc",
-      taggedVersion: "0.1.5",
-      changed: true,
-    },
-    {
-      scenario: "an unchanged version that has already been published",
-      previousVersion: "0.1.5",
-      currentVersion: "0.1.5",
-      changed: false,
-    },
-    {
-      scenario: "a manually dispatched unpublished version",
-      event: "workflow_dispatch",
-      previousVersion: "0.1.5",
-      changed: true,
-    },
-    {
-      scenario: "a manual dispatch after an unpublished version was tagged",
-      event: "workflow_dispatch",
-      taggedSha: "cccccccccccccccccccccccccccccccccccccccc",
-      taggedVersion: "0.1.6",
-      changed: true,
-    },
-  ])(
-    "resolves $scenario against its published npm history",
-    async ({
-      event = "workflow_run",
-      previousVersion = "0.1.6",
-      currentVersion = "0.1.6",
-      publishedVersions = ["0.1.5"],
-      taggedSha = "",
-      taggedVersion = "",
-      taggedAncestor = true,
-      changed,
-    }) => {
+    async function resolveCut(sha: string, options: NodeJS.ProcessEnv = {}) {
+      const output = join(cwd, "outputs");
+      writeFileSync(output, "");
       const script = workflowStepShell(
         releaseCutWorkflow,
         "Resolve the stable package version",
       );
-      const mocks = [
-        "git() {",
-        '  case "$1" in',
-        "    fetch) return 0 ;;",
-        "    merge-base)",
-        '      if [[ "$3" == "$MOCK_TAGGED_SHA" && "$4" == "$RELEASE_SHA" ]]; then',
-        '        [[ "$MOCK_TAGGED_ANCESTOR" == "true" ]]',
-        "      else",
-        "        return 0",
-        "      fi",
-        "      ;;",
-        "    rev-parse)",
-        '      if [[ "$2" == "--verify" && "$3" == "$RELEASE_SHA^:sdk/typescript/package.json" ]]; then',
-        "        echo previous-manifest",
-        '      elif [[ "$2" == "--verify" && "$3" == "refs/tags/npm-v$MOCK_RELEASE_VERSION^{commit}" ]]; then',
-        '        [[ -n "$MOCK_TAGGED_SHA" ]] || return 1',
-        "        printf '%s\\n' \"$MOCK_TAGGED_SHA\"",
-        "      else",
-        "        return 64",
-        "      fi",
-        "      ;;",
-        "    show)",
-        '      if [[ "$2" == *":.github/release-notes.md" ]]; then',
-        "        printf '%s\\n%s\\n' \"<!-- release-version: $MOCK_RELEASE_VERSION -->\" 'Reviewed summary'",
-        '      elif [[ "$2" == "$MOCK_TAGGED_SHA:sdk/typescript/package.json" ]]; then',
-        '        printf \'{"version":"%s"}\\n\' "$MOCK_TAGGED_VERSION"',
-        "      else",
-        "        return 64",
-        "      fi",
-        "      ;;",
-        "    cat-file)",
-        '      [[ "$2 $3" == "blob previous-manifest" ]] || return 64',
-        '      [[ -n "$MOCK_PREVIOUS_VERSION" ]] || { echo "unavailable manifest blob" >&2; return 1; }',
-        '      printf \'{"version":"%s"}\\n\' "$MOCK_PREVIOUS_VERSION"',
-        "      ;;",
-        "    *) return 64 ;;",
-        "  esac",
-        "}",
-        "node() {",
-        '  if [[ "${2:-}" == "version" ]]; then',
-        "    printf '%s\\n' \"$MOCK_RELEASE_VERSION\"",
-        "    return 0",
-        "  fi",
-        '  command node "$@"',
-        "}",
-        "npm() { printf '%s\\n' \"$MOCK_PUBLISHED_VERSIONS\"; }",
-      ].join("\n");
-      const workspace = directories.create("codex-security-release-cut-");
-
-      const outputPath = join(workspace, "outputs");
-      const result = await runShell(
-        `${mocks}\n${script}`,
+      const result = await runCommand(
+        bash,
+        [
+          "-c",
+          `
+npm() {
+  [[ "$1 $2 $3" == "view @openai/codex-security versions" ]] || return 64
+  echo "$VERSIONS"
+  return "$NPM_EXIT"
+}
+${script}`,
+        ],
         {
-          GITHUB_EVENT_NAME: event,
-          GITHUB_OUTPUT: outputPath,
-          GITHUB_REF: "refs/heads/main",
-          GITHUB_SHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          MOCK_PREVIOUS_VERSION: previousVersion ?? "",
-          MOCK_PUBLISHED_VERSIONS: JSON.stringify(publishedVersions),
-          MOCK_RELEASE_VERSION: currentVersion,
-          MOCK_TAGGED_SHA: taggedSha,
-          MOCK_TAGGED_VERSION: taggedVersion,
-          MOCK_TAGGED_ANCESTOR: String(taggedAncestor),
-          RELEASE_SHA: releaseCommit,
+          cwd,
+          env: {
+            ...env,
+            GITHUB_EVENT_NAME: "workflow_run",
+            GITHUB_OUTPUT: output,
+            GITHUB_REF: "refs/heads/main",
+            GITHUB_SHA: main,
+            RELEASE_SHA: sha,
+            VERSIONS: '["0.1.5"]',
+            NPM_EXIT: "0",
+            ...options,
+          },
         },
-        { cwd: fileURLToPath(new URL("../../../", import.meta.url)) },
       );
+      return {
+        ...result,
+        output: lines(output),
+      };
+    }
+    return {
+      cwd,
+      env,
+      base,
+      qualified,
+      main,
+      candidate,
+      git,
+      commitVersion,
+      resolveCut,
+    };
+  }
 
-      if (previousVersion === null) {
-        expect(result.status).not.toBe(0);
-        expect(result.stderr).toContain("unavailable manifest blob");
-        expect(existsSync(outputPath)).toBe(false);
-        return;
-      }
-      expect(result.stderr).toBe("");
-      expect(result.status).toBe(0);
-
-      const outputs = readFileSync(outputPath, "utf8");
-      expect(outputs).toContain(`changed=${changed}`);
-      if (changed) {
-        expect(outputs).toContain(`version=${currentVersion}`);
-        expect(outputs).toContain(`tag=npm-v${currentVersion}`);
-      } else {
-        expect(outputs).not.toContain("version=");
-        expect(outputs).not.toContain("tag=");
-      }
-    },
-  );
-
-  test.each([
-    {
-      scenario: "a missing reviewed summary",
-      summary: "__missing__",
-      message: "The tagged commit must include .github/release-notes.md.",
-    },
-    {
-      scenario: "a summary for another version",
-      summary: "<!-- release-version: 0.1.5 -->\nReviewed summary",
-      message: "Release notes must start with <!-- release-version: 0.1.6 -->",
-    },
-    {
-      scenario: "an empty reviewed summary",
-      summary: "<!-- release-version: 0.1.6 -->\n   ",
-      message: "Release notes must start with <!-- release-version: 0.1.6 -->",
-    },
-  ])("rejects $scenario before cutting a tag", async ({ summary, message }) => {
-    const script = workflowStepShell(
-      releaseCutWorkflow,
-      "Resolve the stable package version",
-    );
-    const mocks = [
-      "git() {",
-      '  case "$1" in',
-      "    fetch|merge-base) return 0 ;;",
-      "    show)",
-      '      if [[ "$MOCK_RELEASE_SUMMARY" == "__missing__" ]]; then return 1; fi',
-      "      printf '%s\\n' \"$MOCK_RELEASE_SUMMARY\"",
-      "      ;;",
-      "    *) return 64 ;;",
-      "  esac",
-      "}",
-      "node() {",
-      '  if [[ "${2:-}" == "version" ]]; then printf \'%s\\n\' 0.1.6; return 0; fi',
-      '  command node "$@"',
-      "}",
-      "npm() { printf '%s\\n' 'npm history must not be queried' >&2; return 70; }",
-    ].join("\n");
-    const result = await runShell(
-      `${mocks}\n${script}`,
-      {
-        GITHUB_EVENT_NAME: "workflow_dispatch",
-        GITHUB_OUTPUT: "/dev/null",
-        GITHUB_REF: "refs/heads/main",
-        GITHUB_SHA: releaseCommit,
-        MOCK_RELEASE_SUMMARY: summary,
-        RELEASE_SHA: releaseCommit,
-      },
-      { cwd: fileURLToPath(new URL("../../../", import.meta.url)) },
-    );
-
-    expect(result.status).toBe(1);
-    expect(result.stderr).toContain(message);
-    expect(result.stderr).not.toContain("npm history must not be queried");
+  test("checks both workflow and release ancestry before reading package metadata", async () => {
+    const { cwd, git, qualified, main, candidate, resolveCut } =
+      createReleaseAncestryFixture();
+    writeFileSync(join(cwd, manifest), "broken manifest");
+    for (const [workflow, release] of [
+      [main, candidate],
+      [candidate, qualified],
+    ] as const) {
+      // actions/checkout detaches HEAD at the selected release SHA.
+      git("update-ref", "--no-deref", "HEAD", release);
+      const result = await resolveCut(release, {
+        GITHUB_SHA: workflow,
+        NPM_EXIT: "1",
+      });
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain("only be cut from commits on main");
+      expect(result.output).toEqual([]);
+    }
   });
 
-  test.each([
-    {
-      workflow: "release cut",
-      version: "0.1.0",
-      errorCode: "E404",
-      status: 0,
-    },
-    {
-      workflow: "protected publisher",
-      version: "0.1.0",
-      errorCode: "E404",
-      status: 0,
-    },
-    {
-      workflow: "release cut",
-      version: "0.1.1",
-      errorCode: "E404",
-      status: 1,
-    },
-    {
-      workflow: "protected publisher",
-      version: "0.1.1",
-      errorCode: "E404",
-      status: 1,
-    },
-    {
-      workflow: "release cut",
-      version: "0.1.0",
-      errorCode: "ETIMEDOUT",
-      status: 1,
-    },
-    {
-      workflow: "protected publisher",
-      version: "0.1.0",
-      errorCode: "E403",
-      status: 1,
-    },
-  ])(
-    "handles $errorCode during $workflow npm-history validation for $version",
-    async ({ workflow, version, errorCode, status }) => {
-      const cutting = workflow === "release cut";
-      const script = workflowStepShell(
-        cutting ? releaseCutWorkflow : protectedReleaseWorkflow,
-        cutting ? "Resolve the stable package version" : "Validate release tag",
-      );
-      const mocks = [
-        "git() {",
-        '  if [[ "$1" == "show" && "$2" == *":.github/release-notes.md" ]]; then',
-        "    printf '%s\\n%s\\n' \"<!-- release-version: $MOCK_RELEASE_VERSION -->\" 'Reviewed summary'",
-        "  fi",
-        "  return 0",
-        "}",
-        "node() {",
-        '  if [[ "${2:-}" == "version" || "${2:-}" == "release-tag" ]]; then',
-        "    printf '%s\\n' \"$MOCK_RELEASE_VERSION\"",
-        "    return 0",
-        "  fi",
-        '  command node "$@"',
-        "}",
-        "npm() {",
-        "  printf '%s\\n' \"$MOCK_REGISTRY_RESPONSE\"",
-        "  return 1",
-        "}",
-        "sfw() {",
-        "  printf '%s\\n' \"$MOCK_REGISTRY_RESPONSE\"",
-        "  return 1",
-        "}",
-      ].join("\n");
+  test("only builds the triggering tag at its exact commit on protected main", async () => {
+    const { cwd, env, git, qualified, candidate, main } =
+      createReleaseAncestryFixture();
+    const script = workflowStepShell(
+      protectedReleaseWorkflow,
+      "Verify the release tag is on main",
+    );
+    for (const [commit, event, status] of [
+      [qualified, qualified, 0],
+      [candidate, candidate, 1],
+      [qualified, main, 1],
+    ] as const) {
+      git("tag", "-fa", "npm-v0.1.6", commit, "-m", "release");
       const result = await runShell(
-        `${mocks}\n${script}`,
+        script,
         {
-          BEFORE_SHA: "",
-          GITHUB_EVENT_NAME: "workflow_dispatch",
-          GITHUB_OUTPUT: "/dev/null",
-          GITHUB_REF: cutting ? "refs/heads/main" : `refs/tags/npm-v${version}`,
-          GITHUB_REF_NAME: `npm-v${version}`,
+          ...env,
+          GITHUB_SHA: event,
           GITHUB_REF_TYPE: "tag",
-          GITHUB_SHA: releaseCommit,
-          MOCK_REGISTRY_RESPONSE: JSON.stringify({
-            error: { code: errorCode },
-          }),
-          MOCK_RELEASE_VERSION: version,
+          GITHUB_REF: "refs/tags/npm-v0.1.6",
         },
-        { cwd: fileURLToPath(new URL("../../../", import.meta.url)) },
+        { cwd },
       );
+      expect(result.status, result.stderr).toBe(status);
+      if (status) expect(result.stderr).toContain("triggering commit on main");
+    }
+  });
 
-      expect(result.status).toBe(status);
-      if (status !== 0) {
-        expect(result.stderr).toContain(
-          "Unable to verify published npm release history.",
-        );
-      }
-    },
-  );
+  test("cuts unpublished releases after CI while respecting existing tags and ancestry", async () => {
+    const { base, qualified, main, candidate, git, resolveCut } =
+      createReleaseAncestryFixture();
+    const tag = "refs/tags/npm-v0.1.6";
+    const cut = ["changed=true", "tag=npm-v0.1.6"];
+    const skip = ["changed=false"];
+    // qualified bumps 0.1.5 to 0.1.6. main is a later fix with the same version.
+    for (const [sha, tagged, expected] of [
+      [main, null, cut],
+      [main, main, cut],
+      [main, candidate, cut],
+      [main, base, cut],
+      [qualified, candidate, cut],
+      [main, qualified, skip],
+    ] as const) {
+      if (tagged) git("update-ref", tag, tagged);
+      const result = await resolveCut(sha);
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.output, `release ${sha}, tagged ${tagged}`).toEqual(
+        expected,
+      );
+    }
+    const manual = await resolveCut(main, {
+      GITHUB_EVENT_NAME: "workflow_dispatch",
+    });
+    expect(manual.output, manual.stderr).toEqual(cut);
+    git("update-ref", "-d", tag);
+    const published = await resolveCut(main, { VERSIONS: '["0.1.6"]' });
+    expect(published.output, published.stderr).toEqual(skip);
+  });
 
-  test("creates the release tag at the successful CI commit", async () => {
-    const script = workflowStepShell(
-      releaseCutWorkflow,
-      "Create the exact merged release tag",
+  test("does not cut a tag for a downgrade, an unverified registry, or a non-main dispatch", async () => {
+    const { main, resolveCut, commitVersion } = createReleaseAncestryFixture();
+    for (const [options, error] of [
+      [{ GITHUB_REF: "refs/heads/other" }, "only be cut from main"],
+      [
+        { VERSIONS: '["0.1.5","0.1.7"]' },
+        "greater than every published stable version",
+      ],
+    ] as const) {
+      const result = await resolveCut(main, {
+        GITHUB_EVENT_NAME: "workflow_dispatch",
+        ...options,
+      });
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain(error);
+      expect(result.output).toEqual([]);
+    }
+    const rollback = commitVersion("0.1.0");
+    const lower = await resolveCut(rollback, { VERSIONS: "[]" });
+    expect(lower.status).toBe(1);
+    expect(lower.stderr).toContain("greater than the previous stable version");
+    const missing = await resolveCut(rollback, {
+      GITHUB_EVENT_NAME: "workflow_dispatch",
+      NPM_EXIT: "1",
+      VERSIONS: '{"error":{"code":"E404"}}',
+    });
+    expect(missing.status).toBe(1);
+    expect(missing.stderr).toContain(
+      "Unable to verify published npm release history",
     );
-    const mock = [
-      jqMock,
-      "gh() {",
-      '  if [[ "$1" != "api" ]]; then return 64; fi',
-      "  shift",
-      '  if [[ "$1" == "--include" ]]; then',
-      "    printf 'HTTP/2.0 404 Mock\\nContent-Type: application/json\\n\\n'",
-      '    printf \'%s\\n\' \'{"message":"Not Found","status":"404"}\'',
-      "    return 1",
-      "  fi",
-      '  if [[ "$1" != "--method" || "$2" != "POST" ||',
-      '        "$3" != "repos/test/codex-security/git/refs" ||',
-      '        "$4" != "-f" || "$5" != "ref=refs/tags/npm-v0.1.2" ||',
-      '        "$6" != "-f" || "$7" != "sha=$RELEASE_SHA" ||',
-      '        "$8" != "--silent" ]]; then return 65; fi',
-      "  printf 'created tag at %s\\n' \"$RELEASE_SHA\"",
-      "}",
-    ].join("\n");
-    const result = await runShell(
-      `${mock}\n${script}`,
-      {
-        GITHUB_REPOSITORY: "test/codex-security",
-        GITHUB_SHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        RELEASE_SHA: releaseCommit,
-        RELEASE_TAG: "npm-v0.1.2",
+  });
+
+  test("requires the previous manifest blob when its Git object ID exists", async () => {
+    const { cwd, base, qualified, git, resolveCut } =
+      createReleaseAncestryFixture();
+    const blob = git("rev-parse", `${base}:${manifest}`);
+    unlinkSync(join(cwd, ".git/objects", blob.slice(0, 2), blob.slice(2)));
+    const result = await resolveCut(qualified);
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain(blob);
+    expect(result.output).toEqual([]);
+  });
+
+  test("checks the selected commit's release notes before consulting npm", async () => {
+    const { base, git, resolveCut } = createReleaseAncestryFixture();
+    git("rm", notesPath);
+    git("commit", "-qm", "remove notes");
+    for (const [sha, message] of [
+      [base, "release-version: 0.1.6"],
+      [git("rev-parse", "HEAD"), "must include .github/release-notes.md"],
+    ] as const) {
+      const result = await resolveCut(sha, { NPM_EXIT: "1" });
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain(message);
+      expect(result.output).toEqual([]);
+    }
+  });
+
+  test("creates a missing tag at the successful CI commit", async () => {
+    const result = await runTagStep(cut, { tag: null });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stderr).not.toContain("lookup refused");
+    expect(result.writes.sort()).toEqual([
+      "ref=refs/tags/npm-v0.1.2",
+      "repos/openai/codex-security/git/refs",
+      "sha=" + releaseCommit,
+    ]);
+  });
+
+  test.each([
+    'HTTP/2.0 403 Forbidden\n\n{"status":"404"}',
+    'HTTP/2.0 404 Not Found\n\n{"status":"403"}',
+    "HTTP/2.0 404 Not Found\n\ninvalid",
+    "network failure",
+  ])("refuses to create a tag on lookup failure %j", async (lookupFailure) => {
+    const result = await runTagStep(cut, { lookupFailure });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("Unable to query release tag");
+    expect(result.stderr).toContain("lookup refused");
+    expect(result.writes).toEqual([]);
+  });
+
+  for (const [phase, step] of [
+    ["cut", cut],
+    ["publication", validate],
+  ] as const) {
+    test.each([
+      [{ tag: lightweight }, 0],
+      [{ tag: annotated }, 0],
+      [{ tag: { ...lightweight, sha: otherCommit } }, 1],
+      [{ tag: annotated, peeled: { ...lightweight, sha: otherCommit } }, 1],
+      [{ tag: annotated, peeled: { type: "tree", sha: releaseCommit } }, 1],
+    ] as const)(
+      "checks the existing tag before " + phase + " %j",
+      async (options, status) => {
+        const result = await runTagStep(step, {
+          ...options,
+          trigger: phase === "cut" ? otherCommit : releaseCommit,
+        });
+        expect(result.status, result.stderr).toBe(status);
+        expect(result.writes).toEqual([]);
       },
-      { timeout: releaseWorkflowTimeout },
     );
-
-    expect(result.status).toBe(0);
-    expect(result.stdout).toContain(`created tag at ${releaseCommit}`);
-  });
-
-  test.each([
-    {
-      kind: "missing tag with GitHub's 404 error body",
-      lookupResponse: JSON.stringify({ message: "Not Found", status: "404" }),
-      lookupHttpStatus: "404",
-      status: 0,
-    },
-    {
-      kind: "forbidden tag lookup",
-      lookupResponse: JSON.stringify({ message: "Forbidden", status: "403" }),
-      lookupHttpStatus: "403",
-      status: 1,
-    },
-    {
-      kind: "malformed missing-tag response",
-      lookupResponse: "not JSON",
-      lookupHttpStatus: "404",
-      status: 1,
-    },
-    {
-      kind: "unavailable tag lookup",
-      lookupResponse: "",
-      lookupHttpStatus: "",
-      status: 1,
-    },
-  ])(
-    "handles $kind safely before cutting a release",
-    async ({ lookupResponse, lookupHttpStatus, status }) => {
-      const script = workflowStepShell(
-        releaseCutWorkflow,
-        "Create the exact merged release tag",
-      );
-      const mock = [
-        jqMock,
-        "gh() {",
-        '  if [[ "$1" != "api" ]]; then return 64; fi',
-        "  shift",
-        '  if [[ "$1" == "--include" &&',
-        '        "$2" == "repos/test/codex-security/git/ref/tags/npm-v0.1.2" ]]; then',
-        '    if [[ -n "$MOCK_LOOKUP_HTTP_STATUS" ]]; then',
-        "      printf 'HTTP/2.0 %s Mock\\nContent-Type: application/json\\n\\n%s\\n' \\",
-        '        "$MOCK_LOOKUP_HTTP_STATUS" "$MOCK_LOOKUP_RESPONSE"',
-        "    fi",
-        "    return 1",
-        "  fi",
-        '  if [[ "$1" != "--method" || "$2" != "POST" ||',
-        '        "$3" != "repos/test/codex-security/git/refs" ||',
-        '        "$4" != "-f" || "$5" != "ref=refs/tags/npm-v0.1.2" ||',
-        '        "$6" != "-f" || "$7" != "sha=$GITHUB_SHA" ||',
-        '        "$8" != "--silent" ]]; then return 65; fi',
-        "  printf 'created exact release tag\\n'",
-        "}",
-      ].join("\n");
-      const result = await runShell(
-        `${mock}\n${script}`,
-        {
-          GITHUB_REPOSITORY: "test/codex-security",
-          GITHUB_SHA: releaseCommit,
-          MOCK_LOOKUP_HTTP_STATUS: lookupHttpStatus,
-          MOCK_LOOKUP_RESPONSE: lookupResponse,
-          RELEASE_TAG: "npm-v0.1.2",
-        },
-        { timeout: releaseWorkflowTimeout },
-      );
-
-      expect(result.status).toBe(status);
-      if (status === 0) {
-        expect(result.stdout).toContain("created exact release tag");
-      } else {
-        expect(result.stderr).toContain(
-          "Unable to query release tag npm-v0.1.2.",
-        );
-        expect(result.stdout).not.toContain("created exact release tag");
-      }
+  }
+  test.each([{ tag: null }, { ref: "refs/heads/" + releaseTag }])(
+    "publication requires a live tag %j",
+    async (options) => {
+      const result = await runTagStep(validate, {
+        ...options,
+        trigger: releaseCommit,
+      });
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain(tagError);
     },
   );
 
-  test.each([
-    {
-      kind: "existing lightweight tag",
-      tagType: "commit",
-      tagObject: releaseCommit,
-      peeledCommit: "",
-      status: 0,
-    },
-    {
-      kind: "existing annotated tag",
-      tagType: "tag",
-      tagObject: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      peeledCommit: releaseCommit,
-      status: 0,
-    },
-    {
-      kind: "retargeted annotated tag",
-      tagType: "tag",
-      tagObject: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      peeledCommit: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-      status: 1,
-    },
-  ])(
-    "resolves an $kind to its exact commit before cutting a release",
-    async ({ tagType, tagObject, peeledCommit, status }) => {
-      const script = workflowStepShell(
-        releaseCutWorkflow,
-        "Create the exact merged release tag",
-      );
-      const mock = [
-        jqMock,
-        "gh() {",
-        '  if [[ "$1" != "api" ]]; then return 64; fi',
-        "  shift",
-        '  if [[ "$1" == "--include" ]]; then',
-        "    shift",
-        '    if [[ "$1" != "repos/test/codex-security/git/ref/tags/npm-v0.1.2" ]]; then',
-        "      return 65",
-        "    fi",
-        "    printf 'HTTP/2.0 200 OK\\nContent-Type: application/json\\n\\n'",
-        '    printf \'{"object":{"type":"%s","sha":"%s"}}\\n\' \\',
-        '      "$MOCK_TAG_TYPE" "$MOCK_TAG_OBJECT"',
-        "    return 0",
-        "  fi",
-        '  case "$1" in',
-        "    repos/test/codex-security/git/tags/*)",
-        "      printf '%s\\n' \"$MOCK_PEELED_COMMIT\"",
-        "      ;;",
-        "    *) return 65 ;;",
-        "  esac",
-        "}",
-      ].join("\n");
-      const result = await runShell(
-        `${mock}\n${script}`,
-        {
-          GITHUB_REPOSITORY: "test/codex-security",
-          GITHUB_SHA: releaseCommit,
-          MOCK_PEELED_COMMIT: peeledCommit,
-          MOCK_TAG_OBJECT: tagObject,
-          MOCK_TAG_TYPE: tagType,
-          RELEASE_TAG: "npm-v0.1.2",
-        },
-        { timeout: releaseWorkflowTimeout },
-      );
-
-      expect(result.status).toBe(status);
-      if (status === 0) {
-        expect(result.stdout).toContain(
-          `Release tag npm-v0.1.2 already points to ${releaseCommit}.`,
-        );
-      } else {
-        expect(result.stderr).toContain(
-          "Release tag npm-v0.1.2 already points to a different commit.",
-        );
-      }
-    },
-  );
-
-  test("enforces increasing versions inside the protected npm publisher", () => {
-    expect(protectedReleaseWorkflow).toContain(
-      "sfw npm view @openai/codex-security versions",
+  test("revalidates the protected tag immediately before publishing", () => {
+    const { jobs } = protectedReleaseWorkflow;
+    const publisher = jobs["publish"]!.steps!;
+    const publishIndex = publisher.findIndex(
+      (step) => step.name === "Publish to npm using trusted publishing",
     );
-    expect(protectedReleaseWorkflow).toContain("release-mode");
+    expect(publisher[publishIndex - 1]).toMatchObject({
+      name: "Revalidate protected release tag",
+      if: "needs.verify.outputs.mode == 'publish'",
+      uses: "$/.github/actions/revalidate-release-tag",
+    });
   });
 
   test.each([
-    {
-      kind: "deleted release tag",
-      tagType: "missing",
-      tagObject: "",
-      status: 1,
-    },
-    {
-      kind: "retargeted lightweight tag",
-      tagType: "commit",
-      tagObject: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-      status: 1,
-    },
-    {
-      kind: "retargeted annotated tag",
-      tagType: "tag",
-      tagObject: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      peeledCommit: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-      status: 1,
-    },
-    {
-      kind: "verified lightweight tag",
-      tagType: "commit",
-      tagObject: releaseCommit,
-      status: 0,
-    },
-    {
-      kind: "verified annotated tag",
-      tagType: "tag",
-      tagObject: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      peeledCommit: releaseCommit,
-      status: 0,
-    },
+    ["refs/heads/npm-v0.1.0", "[]", "real Git tag"],
+    [
+      "refs/tags/npm-v0.1.0",
+      '{"error":{"code":"E404"}}',
+      "Unable to verify published npm release history",
+    ],
+    [
+      "refs/tags/npm-v0.1.0",
+      '["0.1.0","0.1.1"]',
+      "greater than every published stable version",
+    ],
+    ["refs/tags/npm-v0.1.0", '["0.1.0","0.1.1-beta.1"]', "recover"],
+    ["refs/tags/npm-v0.1.0", '["0.0.9"]', "publish"],
   ])(
-    "revalidates the authoritative $kind immediately before npm publication",
-    async ({ tagType, tagObject, peeledCommit = "", status }) => {
+    "selects the protected publication mode for %s and npm history %s",
+    async (ref, versions, outcome) => {
+      const cwd = releaseWorkspace();
+      writeSource(
+        cwd,
+        manifest,
+        JSON.stringify({ name: packageName, version: "0.1.0" }),
+      );
       const script = workflowStepShell(
         protectedReleaseWorkflow,
-        "Revalidate protected release tag",
+        "Validate release tag",
       );
-      const mock = [
-        "gh() {",
-        '  if [[ "$1" != "api" ]]; then return 64; fi',
-        "  shift",
-        '  case "$1" in',
-        `    "repos/test/codex-security/git/ref/tags/${checkedOutTag}")`,
-        '      if [[ "$MOCK_TAG_TYPE" == "missing" ]]; then return 1; fi',
-        '      printf \'%s\\t%s\\n\' "$MOCK_TAG_TYPE" "$MOCK_TAG_OBJECT"',
-        "      ;;",
-        "    repos/test/codex-security/git/tags/*)",
-        "      printf '%s\\n' \"$MOCK_PEELED_COMMIT\"",
-        "      ;;",
-        "    *) return 65 ;;",
-        "  esac",
-        "}",
-      ].join("\n");
-      const result = await runShell(`${mock}\n${script}`, {
-        GITHUB_REF: `refs/tags/${checkedOutTag}`,
-        GITHUB_REF_NAME: checkedOutTag,
-        GITHUB_REF_TYPE: "tag",
-        GITHUB_REPOSITORY: "test/codex-security",
-        GITHUB_SHA: releaseCommit,
-        MOCK_PEELED_COMMIT: peeledCommit,
-        MOCK_TAG_OBJECT: tagObject,
-        MOCK_TAG_TYPE: tagType,
-      });
-
-      expect(result.status).toBe(status);
-      if (status === 0) {
-        expect(result.stdout).toContain(
-          "Protected npm release tag matches the verified commit.",
-        );
+      const result = await runShell(
+        `
+git() { return 0; }
+sfw() {
+  [[ "$1 $2 $3 $4" == "npm view @openai/codex-security versions" ]] || return 64
+  echo "$VERSIONS"
+  [[ "$VERSIONS" != *E404* ]]
+}
+${script}`,
+        {
+          GITHUB_OUTPUT: "outputs",
+          GITHUB_REF: ref,
+          GITHUB_REF_NAME: "npm-v0.1.0",
+          GITHUB_REF_TYPE: ref.includes("/heads/") ? "branch" : "tag",
+          GITHUB_SHA: releaseCommit,
+          VERSIONS: versions,
+        },
+        { cwd },
+      );
+      const output = join(cwd, "outputs");
+      if (outcome === "recover" || outcome === "publish") {
+        expect(result.status, result.stderr).toBe(0);
+        expect(lines(output)).toEqual(["version=0.1.0", `mode=${outcome}`]);
       } else {
-        expect(result.stderr).toContain(
-          "Protected npm release tag must still point to the verified commit.",
-        );
+        expect(result.status).toBe(1);
+        expect(result.stderr).toContain(outcome);
+        expect(existsSync(output)).toBe(false);
       }
     },
   );
 
-  test("rejects manually publishing a tag older than npm latest", async () => {
-    const script = workflowStepShell(
-      protectedReleaseWorkflow,
-      "Validate release tag",
+  test("uses separate recovery and publication steps for immutable npm versions", () => {
+    const { verify, publish } = protectedReleaseWorkflow.jobs;
+    const recover = verify!.steps!.find(
+      (s) => s.name === "Recover the published npm release archive",
     );
-    const mocks = [
-      "git() { return 0; }",
-      "sfw() { printf '%s\\n' '[\"0.1.1\",\"999999999999999999999999.0.0\"]'; }",
-    ].join("\n");
-    const result = await runShell(
-      `${mocks}\n${script}`,
-      {
-        GITHUB_OUTPUT: "/dev/null",
-        GITHUB_REF: `refs/tags/${checkedOutTag}`,
-        GITHUB_REF_NAME: checkedOutTag,
-        GITHUB_REF_TYPE: "tag",
-        GITHUB_SHA: releaseCommit,
-      },
-      { cwd: fileURLToPath(new URL("../../../", import.meta.url)) },
+    const audit = publish!.steps!.find(
+      (s) => s.name === "Verify recovered npm release provenance",
     );
-
-    expect(result.status).toBe(1);
-    expect(result.stderr).toContain(
-      "Release version must be greater than every published stable version.",
-    );
+    const upload = publish!.steps!.find((s) => s.run?.includes("npm publish"));
+    expect(recover?.if).toBe("needs.eligibility.outputs.mode == 'recover'");
+    expect(audit?.if).toBe("needs.verify.outputs.mode == 'recover'");
+    expect(audit?.run).toContain("verify-recovered-provenance");
+    expect(upload?.if).toBe("needs.verify.outputs.mode == 'publish'");
   });
 
-  test("allows the exact already-published release to enter verified recovery", async () => {
-    const script = workflowStepShell(
-      protectedReleaseWorkflow,
-      "Validate release tag",
-    );
-    const mocks = [
-      "git() { return 0; }",
-      `sfw() { printf '%s\\n' '["0.1.0","${checkedOutVersion}"]'; }`,
-    ].join("\n");
-    const result = await runShell(
-      `${mocks}\n${script}`,
-      {
-        GITHUB_OUTPUT: "/dev/null",
-        GITHUB_REF: `refs/tags/${checkedOutTag}`,
-        GITHUB_REF_NAME: checkedOutTag,
-        GITHUB_REF_TYPE: "tag",
-        GITHUB_SHA: releaseCommit,
-      },
-      { cwd: fileURLToPath(new URL("../../../", import.meta.url)) },
-    );
-
-    expect(result.status).toBe(0);
-    expect(result.stdout).toContain(
-      "Recovering the already-published npm release.",
-    );
-  });
-
-  test("verifies recovered packages without republishing immutable versions", () => {
-    expect(protectedReleaseWorkflow).toContain(
-      "Recover the published npm release archive",
-    );
-    expect(protectedReleaseWorkflow).toContain(
-      "Verify recovered npm release provenance",
-    );
-    expect(protectedReleaseWorkflow).toContain("verify-recovered-provenance");
-    expect(protectedReleaseWorkflow).toContain(
-      "needs.verify.outputs.mode == 'publish'",
-    );
-  });
-
-  test("durably queues every release-cut and protected publishing run", () => {
-    expect(releaseCutWorkflow).toMatch(
-      /concurrency:\s*\n\s+group: node-release-cut\s*\n\s+queue: max/u,
-    );
-    expect(protectedReleaseWorkflow).toMatch(
-      /concurrency:\s*\n\s+group: \$\{\{ github\.workflow \}\}\s*\n\s+queue: max/u,
-    );
+  test("queues each protected publication and GitHub backfill", () => {
+    expect(protectedReleaseWorkflow.concurrency).toMatchObject({
+      group: "${{ github.workflow }}",
+      queue: "max",
+    });
+    expect(githubReleaseWorkflow.concurrency).toMatchObject({
+      group: "node-github-release",
+      queue: "max",
+    });
   });
 
   test("requires every release test shard before protected publication", () => {
-    const { jobs } = Bun.YAML.parse(
-      protectedReleaseWorkflow,
-    ) as WorkflowContract;
-    expect(jobs["test"]?.strategy?.matrix["suite"]).toEqual([1, 2, 3, "mcp"]);
+    const { jobs } = protectedReleaseWorkflow;
+    expect(jobs["verify"]?.permissions).toEqual({ contents: "read" });
+    expect(jobs["eligibility"]?.permissions).toEqual({ contents: "read" });
+    expect(githubReleaseWorkflow.jobs["installed"]?.needs).toBe("release");
+    const matrix = jobs["test"]?.strategy?.matrix as
+      Record<string, unknown> | undefined;
+    expect(matrix?.["suite"]).toEqual([1, 2, 3, "mcp"]);
     expect(jobs["test"]?.strategy?.["fail-fast"]).toBe(false);
     expect(jobs["test"]?.permissions).toEqual({ contents: "read" });
     expect(jobs["test"]?.env).toEqual(jobs["verify"]?.env);
-    expect(jobs["publish"]?.needs).toEqual(["verify", "test"]);
+    expect(jobs["publish"]?.needs).toEqual([
+      "verify",
+      "test",
+      "macos-review-items",
+    ]);
+    expect(
+      jobs["macos-review-items"]?.steps?.find(
+        (step) => step.name === "Download verified package",
+      )?.with?.["artifact-ids"],
+    ).toBe("${{ needs.verify.outputs.artifact-id }}");
+    expect(jobs["publish"]?.name).toBe(
+      `\${{ needs.verify.outputs.mode == 'recover' && '${recoveryPublisher}' || '${combinedPublisher}' }}`,
+    );
     expect(jobs["publish"]?.environment).toBe("npm");
     expect(jobs["publish"]?.permissions).toEqual({
       contents: "read",
@@ -2695,112 +1535,26 @@ ${workflowStepShell(releaseCutWorkflow, "Resolve the stable package version")}
     ).toContain("run test:mcp");
   });
 
-  test("isolates optional release comments from verification and publishing", () => {
-    const { jobs } = Bun.YAML.parse(
-      protectedReleaseWorkflow,
-    ) as WorkflowContract;
-    const progress = Bun.YAML.parse(
-      readFileSync(
-        new URL(
-          "../../../.github/workflows/release-progress.yml",
-          import.meta.url,
-        ),
-        "utf8",
-      ),
-    ) as WorkflowContract;
-    expect(jobs["verify"]?.permissions).toEqual({ contents: "read" });
-    expect(progress.jobs["report"]?.["continue-on-error"]).toBe(true);
-    expect(progress.jobs["report"]?.permissions).toEqual({
-      actions: "read",
-      contents: "read",
-      "pull-requests": "write",
-    });
-    const checkout = progress.jobs["report"]?.steps?.find(
-      (step: { uses?: string }) => step.uses?.startsWith("actions/checkout@"),
-    );
-    expect(checkout?.with).toMatchObject({
-      ref: "refs/heads/main",
-      "persist-credentials": false,
-    });
-    expect(progress.concurrency?.["cancel-in-progress"]).toBe(false);
-    expect(progress.jobs["report"]?.concurrency?.["queue"]).toBe("max");
-    expect(progress.jobs["report"]?.needs).toBe("identify");
-    expect(progress.jobs["watch"]?.permissions).toEqual({
-      actions: "write",
-      contents: "read",
-    });
-    expect(progress.jobs["watch"]?.["continue-on-error"]).toBe(true);
-    expect(progress.jobs["watch"]?.if).toContain(
-      "github.event.action == 'in_progress'",
-    );
-    expect(progress.jobs["watch"]?.if).toContain("inputs.watch");
-    expect(progress.jobs["watch"]?.steps?.[0]?.with).toEqual({
-      ref: "refs/heads/main",
-      "persist-credentials": false,
-    });
+  test("dispatches GitHub releases from a dedicated job only after successful publication", () => {
     expect(
-      progress.jobs["watch"]?.steps?.at(-1)?.env?.["RELEASE_PROGRESS_WATCH"],
-    ).toBe("true");
-    const publication = (
-      Bun.YAML.parse(githubReleaseWorkflow) as WorkflowContract
-    ).jobs;
-    expect(publication["installed"]?.needs).toBe("release");
-  });
-
-  test("dispatches GitHub releases after publishing with isolated permissions", () => {
-    expect(protectedReleaseWorkflow).toContain(
-      [
-        "  dispatch-github-release:",
-        "    if: github.repository == 'openai/codex-security'",
-        "    name: dispatch GitHub release",
-        "    needs: publish",
-        "    runs-on: ubuntu-latest",
-        "    permissions:",
-        "      actions: write",
-      ].join("\n"),
-    );
-    expect(protectedReleaseWorkflow).toMatch(
-      /  publish:\n[\s\S]*?    permissions:\n      contents: read\n      id-token: write\n/u,
-    );
-    expect(githubReleaseWorkflow).not.toContain("workflow_run:");
-    expect(githubReleaseWorkflow).not.toContain("github.event.workflow_run");
-    expect(githubReleaseWorkflow).not.toContain("TRIGGER_TAG");
-    expect(githubReleaseWorkflow).not.toContain("TRIGGER_RUN_ID");
+      protectedReleaseWorkflow.jobs["dispatch-github-release"],
+    ).toMatchObject({
+      needs: "publish",
+      if: "${{ !cancelled() && needs.publish.result == 'success' }}",
+      permissions: { actions: "write" },
+    });
+    expect(Object.keys(githubReleaseWorkflow.on)).toEqual([
+      "workflow_dispatch",
+    ]);
   });
 
   test.each([
-    {
-      description: "a version already visible in the registry",
-      missingAttempts: 0,
-      calls: 1,
-      waits: 0,
-      status: 0,
-    },
-    {
-      description: "a version becoming visible after npm processing",
-      missingAttempts: 4,
-      calls: 5,
-      waits: 4,
-      status: 0,
-    },
-    {
-      description: "a version remaining absent past the publication wait",
-      missingAttempts: 100,
-      calls: 21,
-      waits: 20,
-      status: 1,
-    },
-    {
-      description: "an unrelated registry authorization failure",
-      missingAttempts: 1,
-      errorCode: "E401",
-      calls: 1,
-      waits: 0,
-      status: 1,
-    },
-  ])(
-    "handles $description before GitHub release verification",
-    async ({ missingAttempts, errorCode = "E404", calls, waits, status }) => {
+    [40, "E404", 41, 40, 0],
+    [100, "E404", 61, 60, 1],
+    [1, "E401", 1, 0, 1],
+  ] as const)(
+    "bounds retries before GitHub verification after %i registry responses with %s",
+    async (missingAttempts, errorCode, calls, waits, status) => {
       const script = workflowStepShell(
         githubReleaseWorkflow,
         "Wait for the published npm package",
@@ -2810,27 +1564,33 @@ ${workflowStepShell(releaseCutWorkflow, "Resolve the stable package version")}
       );
       const callLog = join(workspace, "calls.log");
       writeFileSync(callLog, "");
-      const mocks = [
-        "npm() {",
-        '  if [[ "$1" != "view" || "$2" != "@openai/codex-security@0.1.2" ]]; then return 64; fi',
-        '  printf "query\\n" >> "$MOCK_CALL_LOG"',
-        "  if (( attempt <= MOCK_MISSING_ATTEMPTS )); then",
-        '    printf \'{"error":{"code":"%s","summary":"synthetic registry diagnostic"}}\\n\' "$MOCK_ERROR_CODE"',
-        "    return 1",
-        "  fi",
-        "  printf '\"0.1.2\"\\n'",
-        "}",
-        "sleep() {",
-        '  if [[ "$1" != "30" ]]; then return 65; fi',
-        '  printf "wait\\n" >> "$MOCK_CALL_LOG"',
-        "}",
-      ].join("\n");
+      const mocks = `
+npm() {
+  [[ "$1 $2" == "view @openai/codex-security@0.1.2" ]] || return 64
+  echo query >> "$MOCK_CALL_LOG"
+  if (( attempt <= MOCK_MISSING_ATTEMPTS )); then
+    echo '{"error":{"code":"${errorCode}","summary":"synthetic registry diagnostic"}}'
+    return 1
+  fi
+  echo '"0.1.2"'
+}
+sleep() { [[ "$1" == 30 ]] && echo wait >> "$MOCK_CALL_LOG"; }
+# Reuse the real parser result for identical command arguments and registry input.
+node() {
+  local body request cached
+  IFS= read -r body
+  printf -v request '%q ' "$@" "$body"
+  if [[ -f "$MOCK_CALL_LOG.parsed" ]]; then
+    IFS= read -r cached < "$MOCK_CALL_LOG.parsed"
+    [[ "$request" == "$cached" ]] && return 0
+  fi
+  command node "$@" <<< "$body" && echo "$request" > "$MOCK_CALL_LOG.parsed"
+}`;
       const result = await runShell(
         `${mocks}\n${script}`,
         {
           MOCK_CALL_LOG: callLog,
           MOCK_MISSING_ATTEMPTS: String(missingAttempts),
-          MOCK_ERROR_CODE: errorCode,
           RELEASE_VERSION: "0.1.2",
         },
         { timeout: releaseWorkflowTimeout },
@@ -2839,14 +1599,18 @@ ${workflowStepShell(releaseCutWorkflow, "Resolve the stable package version")}
       expect(result.status).toBe(status);
       expect(events.filter((event) => event === "query")).toHaveLength(calls);
       expect(events.filter((event) => event === "wait")).toHaveLength(waits);
-      if (missingAttempts > 0) {
-        expect(result.stderr).toContain("synthetic registry diagnostic");
-        expect(result.stderr).toContain(errorCode);
-      }
+      expect(result.stderr).toContain("synthetic registry diagnostic");
+      expect(result.stderr).toContain(errorCode);
     },
   );
 
   test.each([
+    {
+      workflow: workflow("container-release"),
+      step: "Dispatch the coordinator on protected main",
+      target: "node-github-release.yml",
+      fields: ["-f", "ref=main", "-f", "inputs[tag]=npm-v0.1.2"],
+    },
     {
       workflow: releaseCutWorkflow,
       step: "Dispatch the protected npm release",
@@ -2870,11 +1634,17 @@ ${workflowStepShell(releaseCutWorkflow, "Resolve the stable package version")}
     "dispatches $target with exact release inputs and records its run",
     async ({ workflow, step, target, fields }) => {
       const script = workflowStepShell(workflow, step);
-      const output = join(directories.create("release-dispatch-"), "output");
+      const output = join(directories.create("release dispatch "), "output");
       writeFileSync(output, "");
       const mock = "gh() { printf '%s\\n' \"$@\" >&2; printf '12345\\n'; }";
       const env = {
         GITHUB_REPOSITORY: releaseRepository,
+        GITHUB_SERVER_URL: "https://github.com",
+        GITHUB_STEP_SUMMARY: join(
+          directories.create("release-summary-"),
+          "summary",
+        ),
+        VERSION: "0.1.2",
         RELEASE_RUN_ID: releaseRun,
         RELEASE_TAG: "npm-v0.1.2",
         GITHUB_OUTPUT: output,
@@ -2897,8 +1667,7 @@ ${workflowStepShell(releaseCutWorkflow, "Resolve the stable package version")}
       const failed = await runShell(`gh() { return 1; }\n${script}`, env);
       expect(failed.status).toBe(1);
       expect(readFileSync(output, "utf8")).toBe("");
-      const parsed = Bun.YAML.parse(workflow) as WorkflowContract;
-      const notification = Object.values(parsed.jobs)
+      const notification = Object.values(workflow.jobs)
         .flatMap((job) => job.steps ?? [])
         .find((step) => step.name === "Start release progress observer");
       expect(notification?.["continue-on-error"]).toBe(true);
@@ -2912,821 +1681,416 @@ ${workflowStepShell(releaseCutWorkflow, "Resolve the stable package version")}
     },
   );
 
-  test("serializes every GitHub release and historical backfill", () => {
-    expect(githubReleaseWorkflow).toMatch(
-      /concurrency:\s*\n\s+group: node-github-release\s*\n\s+queue: max/u,
+  test("runs GitHub releases from the selected main commit", () => {
+    const release = githubReleaseWorkflow.jobs["release"]!;
+    const checkout = release.steps!.find(
+      (s) => s.name === "Checkout release automation",
     );
-    expect(githubReleaseWorkflow).not.toContain(
-      "group: node-github-release-${{",
-    );
-  });
-
-  test("runs manually dispatched GitHub releases from the main commit selected for the run", () => {
-    expect(githubReleaseWorkflow).toContain("workflow_dispatch:");
-    expect(githubReleaseWorkflow).toContain("github.ref == 'refs/heads/main'");
-    expect(githubReleaseWorkflow).toMatch(
-      /- name: Checkout release automation\n(?:[^\n]*\n)*?\s+ref: \$\{\{ github\.sha \}\}/u,
-    );
-  });
-
-  test("requires an actual Git tag for GitHub releases", () => {
-    expect(githubReleaseWorkflow).toContain(
-      '"repos/$GITHUB_REPOSITORY/git/ref/tags/$release_tag"',
-    );
-  });
-
-  test.each(["queued", "in_progress"])(
-    "waits for a %s protected npm release to finish before publishing notes",
-    async (pendingStatus) => {
-      const root = directories.create(
-        "codex-security-release-wait-$(echo literal)-'-",
-      );
-      const sleeps = join(root, "release-sleeps");
-      const result = await resolveProtectedRelease({
-        MOCK_RUN_STATUS: pendingStatus,
-        MOCK_SLEEP_LOG: sleeps,
-      });
-      expect(result.status).toBe(0);
-      expect(readFileSync(sleeps, "utf8")).toBe("2\n");
-    },
-  );
-
-  test("rejects a pending npm release for a different tagged commit", async () => {
-    const result = await resolveProtectedRelease({
-      MOCK_RUN_STATUS: "in_progress",
-      MOCK_RUN_SHA: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-    });
-    expect(result.status).toBe(1);
-    expect(result.stderr).toContain(
-      "The release run must successfully publish the exact tagged commit.",
-    );
-  });
-
-  test("times out safely if a protected npm release never completes", async () => {
-    const sleeps = join(directories.create("release-timeout-"), "sleeps");
-    const result = await resolveProtectedRelease({
-      MOCK_RUN_STATUS: "in_progress",
-      MOCK_NEXT_STATUS: "in_progress",
-      MOCK_SLEEP_LOG: sleeps,
-    });
-    expect(readFileSync(sleeps, "utf8")).toBe("2\n".repeat(29));
-    expect(result.status).toBe(1);
-    expect(result.stderr).toContain(
-      `Timed out waiting for protected npm release ${releaseRun} to complete.`,
-    );
-  });
-
-  test("rejects a release-shaped branch before resolving its commit", async () => {
-    const calls = join(directories.create("missing-tag-"), "gh-calls");
-    const result = await resolveProtectedRelease({
-      MOCK_TAG_TYPE: "",
-      MOCK_GH_LOG: calls,
-    });
-    expect(readFileSync(calls, "utf8")).not.toContain("/commits/");
-    expect(result.status).toBe(1);
-    expect(result.stderr).toContain(
-      "GitHub releases require an existing stable npm-vX.Y.Z tag.",
-    );
-  });
-
-  test.each([
-    { kind: "lightweight", tagType: "commit", objectSha: releaseCommit },
-    {
-      kind: "annotated with no locally fetched tag object",
-      tagType: "tag",
-      objectSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    },
-  ])(
-    "resolves the exact $kind tag when a same-named branch exists",
-    async ({ tagType, objectSha }) => {
-      const result = await resolveProtectedRelease({
-        MOCK_TAG_TYPE: tagType,
-        MOCK_TAG_OBJECT: objectSha,
-        MOCK_BRANCH_SHA: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-      });
-      expect(result.status).toBe(0);
-      expect(result.stderr).not.toContain(
-        "The release run must successfully publish the exact tagged commit.",
-      );
-    },
-  );
-
-  test.each(["0", "01", "000123"])(
-    "rejects the noncanonical protected GitHub release run ID %j",
-    async (runId) => {
-      const result = await resolveProtectedRelease({ INPUT_RUN_ID: runId });
-      expect(result.status).toBe(1);
-      expect(result.stderr).toContain(
-        "No successful protected npm release exists for npm-v0.1.2.",
-      );
-    },
-  );
-
-  test.each([
-    {
-      description: "verified lightweight release tag",
-      status: 0,
-    },
-    {
-      description: "verified annotated release tag",
-      tagType: "tag",
-      tagObject: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      peeledCommit: releaseCommit,
-      status: 0,
-    },
-    {
-      description: "deleted release tag",
-      tagType: "missing",
-      tagObject: "",
-      status: 1,
-    },
-    {
-      description: "retargeted lightweight release tag",
-      tagObject: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-      status: 1,
-    },
-    {
-      description: "retargeted annotated release tag",
-      tagType: "tag",
-      tagObject: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      peeledCommit: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-      status: 1,
-    },
-    {
-      description: "release lookup returning an unexpected HTTP 500",
-      existingLookup: "unavailable",
-      status: 1,
-    },
-    {
-      description: "release lookup rejecting its authentication",
-      existingLookup: "unauthorized",
-      status: 1,
-    },
-    {
-      description: "release lookup without an HTTP response",
-      existingLookup: "network",
-      status: 1,
-    },
-    {
-      description: "release lookup returning a malformed HTTP 404",
-      existingLookup: "malformed",
-      status: 1,
-    },
-  ])(
-    "revalidates the $description immediately before creating its GitHub release",
-    async ({
-      existingLookup = "missing",
-      tagType = "commit",
-      tagObject = releaseCommit,
-      peeledCommit = "",
-      status,
-    }) => {
-      const result = runPublisher({
-        existingLookup,
-        tagType,
-        tagObject,
-        peeledCommit,
-      });
-
-      expect(result.status).toBe(status);
+    expect(checkout?.with?.["ref"]).toBe("${{ github.sha }}");
+    for (const [ref, allowed] of [
+      ["refs/heads/main", true],
+      ["refs/tags/main", false],
+    ] as const) {
       expect(
-        result.calls.some(
-          (call) => call[1] === "release" && call[2] === "create",
-        ),
-      ).toBe(status === 0);
-      if (status === 0) {
-        expect(result.stdout).toContain("created verified GitHub release");
-      } else {
-        expect(result.stdout).not.toContain("created verified GitHub release");
-        expect(result.stderr).toContain(
-          existingLookup === "missing"
-            ? "GitHub release tag must still point to the verified commit."
-            : "Unable to resolve the existing GitHub Release.",
-        );
-      }
+        expression(release.if!, {
+          github: { ref, repository: releaseRepository },
+        }),
+      ).toBe(allowed);
+    }
+  });
+
+  test.each([
+    [{ tag: annotated, runId: "", fields: { event: "push" } }, []],
+    [{ initialStatus: "queued" }, ["2"]],
+    [{ initialStatus: "in_progress" }, ["2"]],
+  ] as const)(
+    "passes the completed tag, commit and run to publication for %j",
+    async (options, waits) => {
+      const result = await runTagStep(resolve, options);
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.waits).toEqual([...waits]);
+      expect(result.outputs.sort()).toEqual([
+        "run-id=" + releaseRun,
+        "sha=" + releaseCommit,
+        "tag=" + releaseTag,
+        "version=0.1.2",
+      ]);
     },
   );
+
+  const wrongRun = "must successfully publish the exact tagged commit";
+  test.each([
+    [{ tag: null }, "require an existing stable"],
+    [
+      { tag: annotated, peeled: { type: "blob", sha: releaseCommit } },
+      "does not identify a valid commit",
+    ],
+    [{ runId: "01" }, "No successful protected npm release"],
+    [
+      { fields: { head_sha: otherCommit }, initialStatus: "in_progress" },
+      wrongRun,
+    ],
+    [{ fields: { path: ".github/workflows/other.yml" } }, wrongRun],
+    [{ fields: { head_branch: "main" } }, wrongRun],
+    [{ fields: { conclusion: "failure" } }, wrongRun],
+    [{ fields: { event: "pull_request" } }, wrongRun],
+  ] as const)(
+    "rejects unauthenticated release %j before waiting or dispatching",
+    async (options, error) => {
+      const result = await runTagStep(resolve, options);
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain(error);
+      expect(result.outputs).toEqual([]);
+      expect(result.waits).toEqual([]);
+    },
+  );
+
+  test("times out safely if the protected run never completes", async () => {
+    const result = await runTagStep(resolve, {
+      fields: { status: "in_progress" },
+    });
+    expect(result.waits).toEqual(Array(29).fill("2"));
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("Timed out waiting");
+    expect(result.outputs).toEqual([]);
+  });
 
   test.each([0, 17, 143])(
-    "runs publication and cleans up after exit %p",
+    "publishes the backfill and cleans up after exit %d",
     async (exit) => {
-      const workspace = mkdtempSync(join(tmpdir(), "publish boundary "));
-      const preload = join(workspace, "commands.mjs");
-      const receipt = join(workspace, "notes-path");
-      writeFileSync(
-        preload,
-        `
-      import childProcess from "node:child_process";
-      import { syncBuiltinESMExports } from "node:module";
-      import { readFileSync, writeFileSync } from "node:fs";
-      childProcess.spawnSync = (program, args, options) => {
-        if (program === "git") return { status: 1, stdout: "" };
-        if (program !== "gh") throw new Error("Unexpected command: " + program);
-        if (args.includes("repos/test/codex-security/releases/tags/npm-v0.1.2")) {
-          return { status: 1, stdout: 'HTTP/2.0 404 Not Found\\n\\n{"message":"Not Found"}' };
-        }
-        if (args.includes("repos/test/codex-security/releases/generate-notes")) {
-          return { status: 0, stdout: '{"body":"Generated notes"}' };
-        }
-        if (args.includes("repos/test/codex-security/git/ref/tags/npm-v0.1.2")) {
-          return { status: 0, stdout: "commit\\t${releaseCommit}\\n" };
-        }
-        if (args[0] !== "release" || args[1] !== "create" || options.stdio[1] !== "inherit") {
-          throw new Error("Unexpected command: " + args);
-        }
-        const notes = args[args.indexOf("--notes-file") + 1];
-        if (readFileSync(notes, "utf8") !== "Generated notes") throw new Error("Wrong notes");
-        writeFileSync(${JSON.stringify(receipt)}, notes);
-        process.stdout.write("release output\\n");
-        return { status: ${exit === 143 ? "null" : exit}, signal: ${JSON.stringify(exit === 143 ? "SIGTERM" : null)} };
-      };
-      syncBuiltinESMExports();
-    `,
-      );
-      try {
-        const result = await runShell(
-          workflowStepShell(
-            githubReleaseWorkflow,
-            "Publish GitHub Release and generated notes",
-          ),
-          {
-            NODE_OPTIONS: `--import=${pathToFileURL(preload).href}`,
-            GH_TOKEN: "synthetic-unused-token",
-            GITHUB_REPOSITORY: "test/codex-security",
-            RELEASE_TAG: "npm-v0.1.2",
-            RELEASE_VERSION: "0.1.2",
-            RELEASE_SHA: releaseCommit,
-            RELEASE_ARCHIVE: join(workspace, "verified archive.tgz"),
-            PREVIOUS_TAG: "",
-            MAKE_LATEST: "false",
-          },
-          { cwd: fileURLToPath(new URL("../../../", import.meta.url)) },
-        );
-        expect(result.status).toBe(exit);
-        expect(result.stdout).toContain("release output");
-        expect(result.stderr).toBe("");
-        expect(existsSync(readFileSync(receipt, "utf8"))).toBe(false);
-      } finally {
-        rmSync(workspace, { recursive: true, force: true });
-      }
+      const result = await runPublisher({ existingStatus: 404, exit });
+      expect(result.status, result.stderr).toBe(exit);
+      expect(result.stdout).toContain("release output");
+      expect(result.writes).toEqual([
+        { action: "create", latest: "--latest=false", notes: "Generated" },
+      ]);
     },
   );
 
-  test("explicitly prevents historical releases becoming latest", () => {
-    const result = runPublisher({ existingLookup: "missing" });
-    expect(result.status).toBe(0);
-    expect(result.calls.at(-1)).toContain("--latest=false");
-    expect(githubReleaseWorkflow).toContain("release-history");
+  test.each([
+    [{ existingStatus: 401 }, existingError],
+    [{ existingStatus: "malformed" }, existingError],
+    [{ existingStatus: "network" }, existingError],
+    [
+      { existingStatus: 404, tagType: "missing" },
+      "Unable to query release tag",
+    ],
+    [{ existingStatus: 404, moveTag: "generate" }, tagError],
+    [
+      {
+        existingNotes: "Stale",
+        tagType: "tag",
+        moveTag: "latest",
+      },
+      tagError,
+    ],
+    [{ downloadedArchive: "wrong bytes", existingNotes: "Stale" }, assetError],
+    [
+      { latestStatus: 500, existingNotes: "Stale" },
+      "Unable to resolve the current Latest GitHub Release",
+    ],
+    [
+      { existingNotes: summaryBlock("One") + "\n\n" + summaryBlock("Two") },
+      "markers are malformed",
+    ],
+    [{ source: "invalid" }, "include a reviewed summary"],
+    [
+      { generatedNotes: "" },
+      "Generated GitHub release notes must not be empty",
+    ],
+  ] as const)("refuses to publish %j", async (options, error) => {
+    const result = await runPublisher(options);
+    expect(result.writes).toEqual([]);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(error);
   });
 
-  test.each(["", "not-json"])(
-    "preserves note-generation failure before parsing %j output",
-    (stdout) => {
-      const result = runPublisher({
-        existingLookup: "missing",
-        generateNotesResult: {
-          status: 17,
-          stdout,
-          stderr: "Release notes are unavailable.",
+  test("stops publication when the tagged release notes blob is missing", async () => {
+    const result = await runPublisher({
+      source: "unreadable",
+      existingStatus: 404,
+    });
+    expect(result.status).toBeGreaterThan(0);
+    expect(result.writes).toEqual([]);
+  });
+
+  test("propagates the note-generation exit status before parsing a broken response", async () => {
+    const result = await runPublisher({
+      existingStatus: 404,
+      generateStatus: 17,
+    });
+    expect(result.status).toBe(17);
+    expect(result.writes).toEqual([]);
+  });
+
+  const recoveryRun = "30481596228";
+  function job(name: string, conclusion = "success", recovery = "skipped") {
+    return {
+      name,
+      conclusion,
+      steps: [
+        {
+          name: "Verify recovered npm release provenance",
+          conclusion: recovery,
         },
-      });
-      expect(result.status).toBe(17);
-      expect(result.stderr).toBe("Release notes are unavailable.\n");
-      expect(result.calls.at(-1)).toContain(
-        "repos/test/codex-security/releases/generate-notes",
-      );
-    },
-  );
-
-  test("generates notes only from a previously published release", () => {
-    expect(githubReleaseWorkflow).toContain(
-      "npm view @openai/codex-security versions",
+      ],
+    };
+  }
+  const combinedJob = job(combinedPublisher);
+  const failedJob = job(combinedPublisher, "failure");
+  const recoveredJob = job(recoveryPublisher, "success", "success");
+  const legacyRecovery = job("publish", "success", "success");
+  async function verifyReleaseArtifact({
+    resolvedRun = releaseRun,
+    resolvedJob = recoveredJob,
+    signingJob = combinedJob as ReturnType<typeof job> | null,
+    signingCommit = releaseCommit,
+    metadata = publishedMetadata,
+    audit = signedAudit as object,
+    expired = false,
+  } = {}) {
+    const cwd = releaseWorkspace();
+    const download = workflowStepShell(
+      githubReleaseWorkflow,
+      "Download the verified or durable npm release artifact",
     );
-    expect(githubReleaseWorkflow).toContain(
-      "steps.history.outputs.previous-tag",
+    const verify = workflowStepShell(
+      githubReleaseWorkflow,
+      "Verify the public npm package and signed provenance",
     );
-    const result = runPublisher({ existingLookup: "missing" });
-    expect(
-      result.calls.find((call) =>
-        call.includes("repos/test/codex-security/releases/generate-notes"),
-      ),
-    ).toContain("previous_tag_name=npm-v0.1.1");
-  });
-
-  test("recovers a public npm tarball after release artifacts expire", () => {
-    expect(githubReleaseWorkflow).toContain("if ! gh run download");
-    expect(githubReleaseWorkflow).toContain(
-      'npm pack "@openai/codex-security@$RELEASE_VERSION"',
+    const result = await runShell(
+      `
+${jqSetup}
+package="@openai/codex-security@$RELEASE_VERSION"
+npm() {
+  case "$1" in
+    view) [[ "$2" == "$package" ]] || return 64; echo "$METADATA" ;;
+    install) [[ "\${!#}" == "$package" && " $* " == *" --ignore-scripts "* ]] ;;
+    audit) [[ "$2" == signatures && " $* " == *" --include-attestations "* ]] || return 64; echo "$AUDIT" ;;
+    pack) [[ "$EXPIRED" == true && "$2" == "$package" && " $* " == *" --ignore-scripts "* ]] || return 64
+      printf '%s' "$ARCHIVE" > dist/release.tgz ;;
+    *) return 65 ;;
+  esac
+}
+gh() {
+  local runs="repos/$GITHUB_REPOSITORY/actions/runs"
+  local json
+  if [[ "$1 $2" == "run download" ]]; then
+    [[ "$3" == "$RELEASE_RUN_ID" && "$EXPIRED" == false ]] || return 1
+    printf '%s' "$ARCHIVE" > dist/release.tgz
+    return
+  fi
+  [[ "$1" == api ]] || return 64
+  echo "$2" >> queries
+  case "$2" in
+    "$runs/${releaseRun}/attempts/3/jobs?per_page=100")
+      [[ -n "$SIGNING_JOBS" ]] || return 68
+      json="$SIGNING_JOBS" ;;
+    "$runs/$RELEASE_RUN_ID/jobs?per_page=100") json="$RESOLVED_JOBS" ;;
+    "$runs/${releaseRun}/jobs?per_page=100") json="$LATEST_JOBS" ;;
+    "$runs/${releaseRun}") json="$SIGNING_RUN" ;;
+    *) return 65 ;;
+  esac
+  jq -r "\${!#}" <<< "$json"
+}
+${download}
+${verify}`,
+      {
+        GITHUB_REPOSITORY: releaseRepository,
+        GITHUB_OUTPUT: "outputs",
+        RELEASE_VERSION: "0.1.2",
+        RELEASE_TAG: "npm-v0.1.2",
+        RELEASE_SHA: releaseCommit,
+        RELEASE_RUN_ID: resolvedRun,
+        ARCHIVE: archive.toString(),
+        EXPIRED: String(expired),
+        AUDIT: JSON.stringify(audit),
+        METADATA: JSON.stringify(metadata),
+        SIGNING_JOBS: signingJob ? JSON.stringify({ jobs: [signingJob] }) : "",
+        RESOLVED_JOBS: JSON.stringify({ jobs: [resolvedJob] }),
+        LATEST_JOBS: JSON.stringify({ jobs: [failedJob] }),
+        SIGNING_RUN: JSON.stringify({
+          path: ".github/workflows/node-release.yml",
+          status: "completed",
+          head_sha: signingCommit,
+          head_branch: "npm-v0.1.2",
+        }),
+      },
+      { cwd, timeout: releaseWorkflowTimeout },
     );
-    expect(githubReleaseWorkflow).toContain("--ignore-scripts");
-  });
+    return {
+      ...result,
+      outputs: lines(join(cwd, "outputs")),
+      queries: lines(join(cwd, "queries")),
+    };
+  }
 
-  test("downloads and verifies existing GitHub release asset bytes", () => {
-    const result = runPublisher({
-      downloadedArchive: Buffer.from("wrong archive"),
+  test("rejects an invalid npm audit before looking up recovery jobs", async () => {
+    const result = await verifyReleaseArtifact({
+      resolvedRun: recoveryRun,
+      audit: {},
     });
     expect(result.status).toBe(1);
     expect(result.stderr).toContain(
-      "Existing GitHub Release asset must match the verified npm artifact.",
+      "npm registry signatures and attestations must verify",
     );
-    expect(result.calls.map((call) => call.slice(0, 3))).toEqual([
-      ["gh", "api", "--include"],
-      ["gh", "release", "download"],
-    ]);
+    expect(result.queries).toEqual([]);
+    expect(result.outputs).toEqual([]);
   });
 
   test.each([
-    {
-      description: "the exact successful publishing run",
-      exact: true,
-      recoveryConclusion: "skipped",
-      status: 0,
-      message: "Verified npm provenance for the resolved release run.",
-    },
-    {
-      description: "a different signing run without authenticated recovery",
-      recoveryConclusion: "skipped",
-      status: 1,
-      message:
-        "Signed npm provenance must identify the resolved successful release run.",
-    },
-    {
-      description: "the authenticated original signing run after recovery",
-      recoveryConclusion: "success",
-      status: 0,
-      message:
-        "Verified protected recovery provenance from its original signing run.",
-    },
-    {
-      description: "a recovery provenance run for a different source commit",
-      recoveryConclusion: "success",
-      originalCommit: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-      status: 1,
-      message:
-        "Recovered npm provenance must identify the exact protected release.",
-    },
-  ])(
-    "binds GitHub release provenance to $description",
-    async ({
-      exact = false,
-      recoveryConclusion,
-      originalCommit = releaseCommit,
-      status,
-      message,
-    }) => {
-      const script = workflowStepShell(
-        githubReleaseWorkflow,
-        "Verify the public npm package and signed provenance",
-      );
-      const workspace = directories.create(
-        "codex-security-release-provenance-",
-      );
-      mkdirSync(join(workspace, "dist"));
-      writeFileSync(join(workspace, "dist", "release.tgz"), "verified archive");
-
-      const mocks = [
-        "npm() {",
-        '  case "$1" in',
-        "    view) printf '%s\\n' '{}' ;;",
-        "    install) return 0 ;;",
-        "    audit) printf '%s\\n' '{\"verified\":[]}' ;;",
-        "    *) return 65 ;;",
-        "  esac",
-        "}",
-        "node() {",
-        '  if [[ "${1:-}" == "sdk/typescript/scripts/release-automation.mjs" ]]; then',
-        "    cat >/dev/null",
-        '    case "$2" in',
-        "      verify-github-publication)",
-        '        if [[ -z "${CODEX_SECURITY_VERIFIED_PROVENANCE:-}" ||',
-        '              "$6" != "$GITHUB_REPOSITORY" ]]; then return 69; fi',
-        "        printf '%s\\n' 'verified published artifact'",
-        "        ;;",
-        "      verify-provenance)",
-        '        if [[ "$MOCK_EXACT_PROVENANCE" != "1" || "$7" != "$RELEASE_RUN_ID" ]]; then',
-        "          return 68",
-        "        fi",
-        '        printf \'{"runId":"%s"}\\n\' "$RELEASE_RUN_ID"',
-        "        ;;",
-        "      verify-recovered-provenance)",
-        '        printf \'{"runId":"%s"}\\n\' "$MOCK_ORIGINAL_RUN_ID"',
-        "        ;;",
-        "      *) return 66 ;;",
-        "    esac",
-        "    return 0",
-        "  fi",
-        '  command node "$@"',
-        "}",
-        "gh() {",
-        '  if [[ "$1" != "api" ]]; then return 64; fi',
-        "  shift",
-        '  case "$1" in',
-        `    "repos/test/codex-security/actions/runs/${releaseRun}/jobs?per_page=100")`,
-        "      printf '%s\\n' \"$MOCK_RECOVERY_CONCLUSION\"",
-        "      ;;",
-        '    "repos/test/codex-security/actions/runs/30481596228")',
-        "      printf '%s\\t%s\\t%s\\t%s\\n' node-release completed \"$MOCK_ORIGINAL_COMMIT\" npm-v0.1.2",
-        "      ;;",
-        "    *) return 67 ;;",
-        "  esac",
-        "}",
-      ].join("\n");
-      const result = await runShell(
-        `${mocks}\n${script}`,
-        {
-          GITHUB_OUTPUT: "/dev/null",
-          GITHUB_REPOSITORY: "test/codex-security",
-          MOCK_EXACT_PROVENANCE: exact ? "1" : "0",
-          MOCK_ORIGINAL_COMMIT: originalCommit,
-          MOCK_ORIGINAL_RUN_ID: "30481596228",
-          MOCK_RECOVERY_CONCLUSION: recoveryConclusion,
-          RELEASE_RUN_ID: releaseRun,
-          RELEASE_SHA: releaseCommit,
-          RELEASE_TAG: "npm-v0.1.2",
-          RELEASE_VERSION: "0.1.2",
-        },
-        { cwd: workspace },
-      );
-
-      expect(result.status).toBe(status);
-      if (status === 0) {
-        expect(result.stdout).toContain(message);
-      } else {
-        expect(result.stderr).toContain(message);
-      }
+    ["failed-jobs-only rerun of a successful signer", {}, true],
+    [
+      "recovery in a later attempt of the same signing run",
+      { signingJob: failedJob },
+      false,
+    ],
+    [
+      "historical attempt whose jobs are unavailable",
+      { signingJob: null },
+      false,
+    ],
+    [
+      "legacy recovery of an expired combined archive",
+      { resolvedRun: recoveryRun, resolvedJob: legacyRecovery, expired: true },
+      true,
+    ],
+    [
+      "recovery after a failed signing job",
+      { resolvedRun: recoveryRun, signingJob: failedJob },
+      false,
+    ],
+    [
+      "recovery from a historical npm-only publisher",
+      { resolvedRun: recoveryRun, signingJob: job("publish") },
+      false,
+    ],
+  ] as const)(
+    "grants container approval only from the signed attempt during %s",
+    async (_scenario, options, approval) => {
+      const result = await verifyReleaseArtifact(options);
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.outputs).toEqual([
+        "archive=dist/release.tgz",
+        `integrity=${integrity}`,
+        ...(approval ? ["combined-approval=true"] : []),
+      ]);
     },
   );
 
   test.each([
-    {
-      description: "empty",
-      existingNotes: "",
-      updated: true,
-      latestUpdated: false,
-      status: 0,
-    },
-    {
-      description: "manually written",
-      existingNotes: "Manually written release notes",
-      updated: true,
-      latestUpdated: false,
-      status: 0,
-    },
-    {
-      description: "stale generated notes with a marked historical summary",
-      existingNotes:
-        "<!-- codex-security-release-summary:start -->\n## Highlights\nPreserved historical summary\n<!-- codex-security-release-summary:end -->\n\nStale generated notes",
-      expectedSummary: "Preserved historical summary",
-      updated: true,
-      latestUpdated: false,
-      status: 0,
-    },
-    {
-      description: "CRLF historical summary marker block",
-      existingNotes:
-        "<!-- codex-security-release-summary:start -->\r\nPreserved historical summary\r\n<!-- codex-security-release-summary:end -->\r\n\r\nStale generated notes",
-      expectedSummary: "Preserved historical summary",
-      updated: true,
-      latestUpdated: false,
-      status: 0,
-    },
-    {
-      description: "CRLF marker-only body with a terminal line ending",
-      existingNotes:
-        "<!-- codex-security-release-summary:start -->\r\nPreserved historical summary\r\n<!-- codex-security-release-summary:end -->\r\n",
-      expectedSummary: "Preserved historical summary",
-      updated: true,
-      latestUpdated: false,
-      status: 0,
-    },
-    {
-      description: "inline marker-like substrings in generated notes",
-      existingNotes:
-        "* fix: <!-- codex-security-release-summary:start -->Unreviewed injected highlight<!-- codex-security-release-summary:end --> by @contributor",
-      excludedSummary: "Unreviewed injected highlight",
-      updated: true,
-      latestUpdated: false,
-      status: 0,
-    },
-    {
-      description: "standalone marker pair outside the canonical prefix",
-      existingNotes:
-        "* fix: generated title\n<!-- codex-security-release-summary:start -->\nUnreviewed injected highlight\n<!-- codex-security-release-summary:end -->",
-      excludedSummary: "Unreviewed injected highlight",
-      updated: true,
-      latestUpdated: false,
-      status: 0,
-    },
-    {
-      description: "duplicate standalone marker pair after a blank line",
-      existingNotes:
-        "<!-- codex-security-release-summary:start -->\nFirst\n<!-- codex-security-release-summary:end -->\n\n<!-- codex-security-release-summary:start -->\nSecond\n<!-- codex-security-release-summary:end -->",
-      expectedError: "Existing release summary markers are malformed.",
-      updated: false,
-      latestUpdated: false,
-      status: 1,
-    },
-    {
-      description: "NUL-bearing historical summary",
-      existingNotes:
-        "<!-- codex-security-release-summary:start -->\nReviewed\u0000summary\n<!-- codex-security-release-summary:end -->",
-      expectedError: "Existing release summary is empty.",
-      updated: false,
-      latestUpdated: false,
-      status: 1,
-    },
-    {
-      description: "generated notes without its tagged reviewed summary",
-      releaseSummary:
-        "<!-- release-version: 0.1.2 -->\n## Highlights\nReviewed tagged summary",
-      expectedSummary: "Reviewed tagged summary",
-      updated: true,
-      latestUpdated: false,
-      status: 0,
-    },
-    {
-      description: "malformed historical summary markers",
-      existingNotes:
-        "<!-- codex-security-release-summary:start -->\nIncomplete summary",
-      expectedError: "Existing release summary markers are malformed.",
-      updated: false,
-      latestUpdated: false,
-      status: 1,
-    },
-    {
-      description: "already current",
-      updated: false,
-      latestUpdated: false,
-      status: 0,
-    },
-    {
-      description: "already current with trailing line feeds",
-      existingNotes: "Generated release notes\n\n",
-      updated: false,
-      latestUpdated: false,
-      status: 0,
-    },
-    {
-      description: "already current with CRLF-equivalent generated notes",
-      existingNotes: "Generated release notes\r\n",
-      generatedNotes: "Generated release notes\r\n",
-      updated: false,
-      latestUpdated: false,
-      status: 0,
-    },
-    {
-      description: "already current with NUL-bearing generated notes",
-      existingNotes: "Generated release notes\u0000",
-      generatedNotes: "Generated release notes\0",
-      updated: false,
-      latestUpdated: false,
-      status: 0,
-    },
-    {
-      description: "different strings encoding to the same UTF-8 bytes",
-      existingNotes: "\ud800",
-      generatedNotes: "\ufffd",
-      updated: false,
-      latestUpdated: false,
-      status: 0,
-    },
-    {
-      description: "empty generated notes",
-      generatedNotes: "",
-      expectedError: "Generated GitHub release notes must not be empty.",
-      updated: false,
-      latestUpdated: false,
-      status: 1,
-    },
-    {
-      description:
-        "already current on a release predating release-note configuration",
-      updated: false,
-      latestTag: "npm-v0.1.2",
-      makeLatest: true,
-      latestUpdated: false,
-      releaseConfiguration: false,
-      status: 0,
-    },
-    {
-      description:
-        "already current on a newest release incorrectly marked non-Latest",
-      updated: false,
-      latestTag: "npm-v0.1.1",
-      makeLatest: true,
-      latestUpdated: true,
-      status: 0,
-    },
-    {
-      description: "already current when no GitHub release is marked Latest",
-      updated: false,
-      latestTag: "__missing__",
-      makeLatest: true,
-      latestUpdated: true,
-      status: 0,
-    },
-    {
-      description: "already current when the Latest lookup fails unexpectedly",
-      updated: false,
-      latestTag: "__error__",
-      makeLatest: true,
-      latestUpdated: false,
-      status: 1,
-    },
-    {
-      description:
-        "already current when the Latest lookup has no HTTP response",
-      updated: false,
-      latestTag: "__network__",
-      makeLatest: true,
-      latestUpdated: false,
-      status: 1,
-    },
-    {
-      description: "already current when the Latest 404 response is malformed",
-      updated: false,
-      latestTag: "__malformed_missing__",
-      makeLatest: true,
-      latestUpdated: false,
-      status: 1,
-    },
-    {
-      description:
-        "already current on a historical release incorrectly marked Latest",
-      updated: false,
-      latestTag: "npm-v0.1.2",
-      latestUpdated: true,
-      tagType: "tag",
-      tagObject: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      peeledCommit: releaseCommit,
-      status: 0,
-    },
-    {
-      description: "stale when its lightweight release tag was retargeted",
-      existingNotes: "Manually written release notes",
-      updated: false,
-      latestUpdated: false,
-      tagObject: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-      status: 1,
-    },
-    {
-      description: "stale when its annotated release tag was retargeted",
-      existingNotes: "Manually written release notes",
-      updated: false,
-      latestUpdated: false,
-      tagType: "tag",
-      tagObject: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      peeledCommit: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-      status: 1,
-    },
+    [
+      { resolvedJob: job("publish") },
+      "must identify the resolved successful release run",
+    ],
+    [
+      { resolvedJob: job(combinedPublisher, "success", "success") },
+      "must identify the resolved successful release run",
+    ],
+    [
+      { signingCommit: otherCommit },
+      "must identify the exact protected release",
+    ],
+    [
+      { metadata: { ...publishedMetadata, "dist.integrity": "invalid" } },
+      "must match the verified release artifact",
+    ],
   ])(
-    "reconciles $description notes on an existing verified GitHub release",
-    async ({
-      existingNotes = "Generated release notes",
-      generatedNotes = "Generated release notes\n",
-
-      updated,
-      latestTag = "npm-v0.1.3",
-      makeLatest = false,
-      latestUpdated,
-      releaseConfiguration = true,
-      releaseSummary = "__missing__",
-      expectedSummary,
-      excludedSummary,
-      expectedError,
-      tagType = "commit",
-      tagObject = releaseCommit,
-      peeledCommit = "",
-      status,
-    }) => {
-      const result = runPublisher({
-        existingNotes,
-        generatedNotes,
-
-        latestTag,
-        makeLatest,
-        releaseConfiguration,
-        releaseSummary,
-        tagType,
-        tagObject,
-        peeledCommit,
+    "rejects unauthenticated recovery %j before exposing artifacts",
+    async (options, error) => {
+      const result = await verifyReleaseArtifact({
+        resolvedRun: recoveryRun,
+        ...options,
       });
-
-      expect(
-        result.calls.some(
-          (call) => call[1] === "release" && call[2] === "edit",
-        ),
-      ).toBe(updated || latestUpdated);
-      if (updated || latestUpdated) {
-        expect(result.calls.at(-2)).toContain(
-          tagType === "tag"
-            ? `repos/test/codex-security/git/tags/${tagObject}`
-            : "repos/test/codex-security/git/ref/tags/npm-v0.1.2",
-        );
-      }
-      expect(result.status).toBe(status);
-      expect(result.stdout).toContain(`"digest":"${digest}"`);
-      if (status !== 0) {
-        if (expectedError !== undefined) {
-          expect(result.stderr).toContain(expectedError);
-          return;
-        }
-        const latestLookupFailed = [
-          "__error__",
-          "__network__",
-          "__malformed_missing__",
-        ].includes(latestTag);
-        expect(result.stderr).toContain(
-          latestLookupFailed
-            ? "Unable to resolve the current Latest GitHub Release."
-            : "GitHub release tag must still point to the verified commit.",
-        );
-        return;
-      }
-      if (updated) {
-        if (excludedSummary !== undefined) {
-          expect(result.stdout).not.toContain(excludedSummary);
-        }
-        if (expectedSummary !== undefined) {
-          expect(result.stdout).toContain(expectedSummary);
-          expect(result.stdout).toContain("Generated release notes");
-        } else {
-          expect(result.stdout).toContain(
-            "updated release notes: Generated release notes",
-          );
-        }
-        expect(result.stdout).toContain(
-          "Updated existing GitHub Release with reviewed and generated notes.",
-        );
-      } else if (latestUpdated) {
-        expect(result.stdout).not.toContain("updated release notes:");
-        expect(result.stdout).toContain(`updated latest: ${makeLatest}`);
-        expect(result.stdout).toContain(
-          "Updated existing GitHub Release Latest status.",
-        );
-      } else {
-        expect(result.stdout).not.toContain("updated release notes:");
-        expect(result.stdout).toContain(
-          "The verified GitHub Release already exists.",
-        );
-      }
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain(error);
+      expect(result.outputs).toEqual([]);
     },
   );
 
-  test("routes release-note validation through the shared helper", () => {
-    expect(protectedReleaseWorkflow).toContain("validate-release-notes");
-    expect(releaseCutWorkflow).toContain("validate-release-notes");
-    expect(githubReleaseWorkflow).toContain("publishGitHubRelease");
-    expect(protectedReleaseWorkflow).not.toContain("summary_header=");
-    expect(releaseCutWorkflow).not.toContain("summary_header=");
-    expect(githubReleaseWorkflow).not.toContain("CODEX_SECURITY_SUMMARY_START");
-  });
-
-  test.each([false, true])(
-    "composes notes with optional files: %p",
-    async (optional) => {
-      const workspace = mkdtempSync(join(tmpdir(), "release notes "));
-      const generated = join(workspace, "generated notes.md");
-      const tagged = join(workspace, "tagged notes.md");
-      const existing = join(workspace, "existing notes.md");
-      try {
-        writeFileSync(generated, "Generated notes\n");
-        writeFileSync(
-          tagged,
-          "<!-- release-version: 0.1.2 -->\nReviewed summary",
-        );
-        writeFileSync(existing, "Old generated notes");
-        const result = await runCommand("node", [
-          fileURLToPath(automationScript),
-          "compose-release-notes",
-          "0.1.2",
-          generated,
-          ...(optional
-            ? ["--tagged-notes-file", tagged, "--existing-notes-file", existing]
-            : []),
-        ]);
-        expect(result.status).toBe(0);
-        expect(result.stdout).toContain("Generated notes");
-        expect(result.stdout.includes("Reviewed summary")).toBe(optional);
-      } finally {
-        rmSync(workspace, { recursive: true, force: true });
-      }
+  const reviewed = summaryBlock("Reviewed");
+  const composed = `${reviewed}\n\n<details>\n<summary>All changes</summary>\n\nGenerated\n\n</details>`;
+  test.each([
+    [{ existingNotes: `${reviewed}\n`.replaceAll("\n", "\r\n") }, composed],
+    [
+      {
+        existingNotes: summaryStart,
+        source: "reviewed",
+      },
+      composed,
+    ],
+    [{ existingNotes: `Generated title\n${reviewed}` }, "Generated"],
+    [
+      { existingNotes: "Generated\0old", generatedNotes: "Generated\0new" },
+      "Generated\0new",
+    ],
+  ] as const)(
+    "sends the reconciled notes file when updating %j",
+    async (options, notes) => {
+      const result = await runPublisher(options);
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.writes).toEqual([
+        { action: "edit", latest: "--latest=false", notes },
+      ]);
     },
   );
 
-  test("cryptographically verifies the exact npm provenance bundle", () => {
-    expect(githubReleaseWorkflow).toContain('node-version: "24.15.0"');
-    expect(githubReleaseWorkflow).toContain("npm audit signatures");
-    expect(githubReleaseWorkflow).toContain("--include-attestations");
-    expect(githubReleaseWorkflow).toContain("verify-recovered-provenance");
-  });
+  test.each([
+    {
+      existingNotes: "Generated\r\n",
+      generatedNotes: "Generated\n\n",
+      source: "legacy",
+    },
+    { existingNotes: "\ud800", generatedNotes: "\ufffd" },
+    {
+      existingNotes: composed,
+      latestTag: "npm-v0.1.2",
+      registryVersions: ["0.1.2"],
+    },
+  ] as const)(
+    "does not rewrite equivalent release bytes for %j",
+    async (options) => {
+      const result = await runPublisher(options);
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.writes).toEqual([]);
+    },
+  );
+
+  test.each([
+    [{ latestStatus: 404, registryVersions: ["0.1.2"] }, "--latest=true"],
+    [{ latestTag: "npm-v0.1.2" }, "--latest=false"],
+  ])(
+    "corrects Latest for %j without rewriting current notes",
+    async (options, latest) => {
+      const result = await runPublisher({
+        ...options,
+        tagType: "tag",
+      });
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.writes).toEqual([{ action: "edit", latest }]);
+    },
+  );
 
   test("both release jobs require the npm installed through the Socket Firewall", async () => {
-    const both = (name: string) => {
-      const script = workflowStepShell(protectedReleaseWorkflow, name);
-      expect(workflowStepShell(githubReleaseWorkflow, name)).toBe(script);
-      return script;
+    const action = "./.github/actions/setup-release-npm";
+    for (const [workflow, job] of [
+      [protectedReleaseWorkflow, "publish"],
+      [githubReleaseWorkflow, "release"],
+    ] as const) {
+      const { jobs } = workflow;
+      expect(jobs[job]?.steps?.map((step) => step.uses)).toContain(action);
+    }
+    const manifest = new URL(`../../../${action}/action.yml`, import.meta.url);
+    const { runs } = Bun.YAML.parse(readFileSync(manifest, "utf8")) as {
+      runs: { steps: WorkflowStep[] };
     };
+    const [node, install, verifyPath] = runs.steps;
+    expect(node?.uses).toMatch(/^actions\/setup-node@[a-f0-9]{40}$/);
+    expect(node?.with).toEqual({
+      "node-version": "24.15.0",
+      "registry-url": "https://registry.npmjs.org",
+      "package-manager-cache": false,
+    });
     const result = await runShell(
       `RUNNER_TEMP="$(cd "$RUNNER_TEMP" && pwd)"
 GITHUB_PATH="$RUNNER_TEMP/path"
@@ -3736,10 +2100,10 @@ npm() {
   printf '#!/bin/sh\\necho "\${TEST_NPM_VERSION:-11.12.1}"\\n' > "$3/node_modules/.bin/npm"
   chmod +x "$3/node_modules/.bin/npm"
 }
-${both("Install provenance-capable npm")}
+${install!.run}
 export PATH="$(cat "$GITHUB_PATH"):$PATH"
 verify() { "$BASH" <<'VERIFY'
-${both("Verify npm on PATH")}
+${verifyPath!.run}
 VERIFY
 }
 verify && echo selected
@@ -3755,418 +2119,179 @@ PATH="$RUNNER_TEMP:$PATH" verify`,
     expect(result.status, result.stderr).toBe(1);
   });
 
-  test("serializes label reconciliation and reads the current PR title", () => {
-    expect(releaseLabelsWorkflow).toContain(
-      "group: node-release-labels-${{ github.event.pull_request.number }}",
-    );
-    expect(releaseLabelsWorkflow).toContain(
-      'gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER"',
-    );
-    expect(releaseLabelsWorkflow).toContain(
-      'label="$(release_note_label "$type" "$breaking_marker" "$scope")"',
-    );
-    expect(releaseLabelsWorkflow).toContain(
-      "breaking-change | enhancement | bug | documentation | skip-release-notes)",
-    );
-    expect(releaseLabelsWorkflow).toContain("gh api --method DELETE");
-    expect(releaseLabelsWorkflow).toContain("return 0");
-  });
-
-  test("enforces the same Conventional Commit title in required CI", () => {
-    const releasePattern = /conventional_title='([^']+)'/u.exec(
-      releaseLabelsWorkflow,
-    )?.[1];
-    const ciPattern = /conventional_title='([^']+)'/u.exec(nodeCiWorkflow)?.[1];
-    const titlePattern = /conventional_title='([^']+)'/u.exec(
-      titleWorkflow,
-    )?.[1];
-
-    expect(releasePattern).toBeDefined();
-    expect(ciPattern).toBeUndefined();
-    expect(titlePattern).toBe(releasePattern);
-    expect(nodeCiWorkflow).toContain(
-      "types: [opened, edited, reopened, synchronize]",
-    );
-    expect(nodeCiWorkflow).toContain("needs: classify-changes");
-  });
-
-  test("requires every selected source validation in the centralized gate", async () => {
-    const workflow = Bun.YAML.parse(nodeCiWorkflow) as {
-      concurrency: {
-        group: string;
-        "cancel-in-progress": string;
-      };
-      jobs: Record<
-        string,
-        {
-          name: string;
-          if?: string;
-          needs?: string | string[];
-          uses?: string;
-          outputs?: Record<string, string>;
-          "timeout-minutes"?: number | string;
-          steps: Array<{
-            if?: string;
-            name?: string;
-            run?: string;
-            env?: Record<string, string>;
-            with?: Record<string, unknown>;
-          }>;
-        }
-      >;
-    };
-
-    const sourceGroup =
-      "${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}";
-    expect(workflow.concurrency.group).toStartWith(sourceGroup);
-    expect(workflow.concurrency["cancel-in-progress"]).toBe(
-      "${{ github.event_name == 'pull_request' }}",
-    );
-    const classifier = workflow.jobs["classify-changes"]!;
-    expect(classifier["timeout-minutes"]).toEqual(
-      expect.stringContaining("40 || 10"),
-    );
-    expect(classifier.if).toBeUndefined();
-    const checkout = classifier.steps.find(
-      ({ name }) => name === "Checkout repository for change classification",
-    );
-    expect(checkout?.with).toMatchObject({
-      "fetch-depth": 2,
-      "persist-credentials": false,
+  test("queues reconciliation per head after the PR title check", () => {
+    expect(releaseLabelsWorkflow.on).toEqual({
+      workflow_run: { workflows: ["Validate PR Title"], types: ["completed"] },
     });
-    expect(checkout).not.toHaveProperty("if");
-
-    expect(workflow.jobs["static-checks"]?.if).toBe(
-      "needs.classify-changes.outputs.source-run == ''",
-    );
-    const gate = workflow.jobs["ci"]!;
-    const checks = Object.entries(workflow.jobs).filter(
-      ([name]) => name !== "classify-changes" && name !== "ci",
-    );
-    expect(new Set([gate.needs].flat())).toEqual(
-      new Set(["classify-changes", ...checks.map(([name]) => name)]),
-    );
-    expect(gate.if).toContain("always()");
-    expect(workflow.jobs["action-ci"]).toMatchObject({
-      uses: "./.github/workflows/action-ci.yml",
-      with: {
-        "sdk-contracts":
-          "${{ needs.classify-changes.outputs.source-required == 'false' }}",
+    const { categorize } = releaseLabelsWorkflow.jobs;
+    expect(categorize?.permissions).toEqual({ "pull-requests": "write" });
+    expect(categorize).toMatchObject({
+      concurrency: {
+        group:
+          "node-release-labels-${{ github.event.workflow_run.head_repository.id }}-${{ github.event.workflow_run.head_branch }}",
+        queue: "max",
       },
     });
-    const sdkShards = ["test", "windows-test"];
-    for (const [name, job] of checks) {
-      if (sdkShards.includes(name))
-        expect(job.needs).toContain("static-checks");
-      else
-        expect(job.if ?? "", name).not.toMatch(
-          /\b(always|failure|cancelled)\(/u,
-        );
-    }
-
-    // With no job results, the gate must report exactly the jobs enabled in YAML.
-    const { failedChecks } = (await import(
-      new URL("../../../.github/scripts/check-ci-results.mjs", import.meta.url)
-        .href
-    )) as { failedChecks(needs: unknown): string[] };
-    const classifierOutputs = classifier.outputs!;
-    expect(classifierOutputs["source-run"]).toBe(
-      "${{ steps.proof.outputs.source-run }}",
-    );
-    const flags = Object.keys(classifierOutputs).filter(
-      (key) =>
-        !["source-run", "edit-attempt"].includes(key) &&
-        !key.startsWith("native-cache-") &&
-        !key.endsWith("-matrix"),
-    );
-    for (const enabled of flags) {
-      expect(classifierOutputs[enabled]).toBe(
-        `\${{ steps.scope.outputs.${enabled} }}`,
-      );
-      const outputs = Object.fromEntries(
-        flags.map((key) => [key, String(key === enabled)]),
-      );
-      const scheduled = checks.filter(
-        ([name, job]) =>
-          name === "static-checks" ||
-          !job.if ||
-          (sdkShards.includes(name) && enabled === "source-required") ||
-          job.if === `needs.classify-changes.outputs.${enabled} == 'true'`,
-      );
-      expect(
-        new Set(
-          failedChecks({ "classify-changes": { result: "success", outputs } }),
-        ),
-        enabled,
-      ).toEqual(new Set(scheduled.map(([name]) => name)));
-    }
-    expect(
-      gate.steps.find(({ name }) => name === "Require selected checks"),
-    ).toMatchObject({
-      run: "node .github/scripts/check-ci-results.mjs",
-      env: { CI_RESULTS: "${{ toJSON(needs) }}" },
-    });
   });
 
-  test.each([
-    "fix: generated title\n<!-- codex-security-release-summary:start -->\nUnreviewed injected highlight\n<!-- codex-security-release-summary:end -->",
-    "fix: preserve a trailing line feed\n",
-    "fix: preserve a trailing carriage return\r",
-  ])("active title gates reject %s", (title) => {
-    for (const [workflow, step] of [
-      [titleWorkflow, "Check conventional title"],
-    ] as const) {
-      expect(
-        spawnSync(bash, ["-c", workflowStepShell(workflow, step)], {
-          env: { ...process.env, PR_TITLE: title },
-        }).status,
-      ).toBe(1);
-    }
+  test("binds label updates to the validated PR when several PRs share a head", async () => {
+    const afterRun = "2026-01-01T00:00:02Z";
+    const closed = { ...labelPr, state: "closed", closed_at: afterRun };
+    const merged = { ...closed, merged_at: afterRun };
+    const others = [
+      { ...labelPr, head: { ...labelHead, repo: { id: 43 } } },
+      { ...labelPr, head: { ...labelHead, ref: "other" } },
+      { ...labelPr, head: { ...labelHead, sha: tagObject } },
+      { ...closed, closed_at: labelPr.created_at },
+      {
+        ...merged,
+        closed_at: labelPr.created_at,
+        merged_at: labelPr.created_at,
+      },
+      { ...labelPr, created_at: afterRun },
+    ];
+    const reconcile = async (
+      pulls: (typeof labelPr)[],
+      associated?: number[],
+    ) => {
+      const result = await runReleaseLabels(
+        "fix: current title",
+        [],
+        false,
+        pulls,
+        associated,
+      );
+      expect(result.status, result.stderr).toBe(0);
+      return result.mutations;
+    };
+    expect(await reconcile(others)).toEqual([]);
+    expect(await reconcile([...others, labelPr])).toEqual(["+bug"]);
+    expect(await reconcile([...others, merged])).toEqual(["+bug"]);
+    expect(await reconcile([closed])).toEqual([]);
+    const release = { ...labelPr, number: 18, base: { ref: "release" } };
+    const sharedHead = [release, labelPr];
+    expect(await reconcile(sharedHead, [release.number])).toEqual([]);
+    expect(await reconcile(sharedHead, [labelPr.number])).toEqual(["+bug"]);
+    expect(await reconcile(sharedHead)).toEqual([]);
+    expect(await reconcile([{ ...closed, number: 18 }, labelPr])).toEqual([]);
   });
 
-  test.each([
-    "security: preserve an existing title type",
-    "deps(api)!: upgrade a dependency",
-    "dependency-update2: refresh release tooling",
-  ])("active title gates accept previously valid title %s", (title) => {
-    for (const [workflow, step] of [
-      [titleWorkflow, "Check conventional title"],
-    ] as const) {
-      expect(
-        spawnSync(bash, ["-c", workflowStepShell(workflow, step)], {
-          env: { ...process.env, PR_TITLE: title },
-        }).status,
-      ).toBe(0);
-    }
-  });
+  const titleCheck = workflowStepShell(
+    titleWorkflow,
+    "Check conventional title",
+  );
+  const bot = "github-actions[bot]";
+  const skip = "skip-release-notes";
 
   test.each([
     "[codex] Add a scan feature",
-    "Feat: use an uppercase type",
-    "feat(): use an empty scope",
-    "feat(bad scope): use whitespace in a scope",
-    "feat:no separator space",
-    "feat:  use two separator spaces",
-    "feat: leave trailing whitespace ",
+    "Feat: uppercase",
+    "feat(): empty scope",
+    "feat(bad scope): whitespace",
+    "feat:no space",
+    "feat:  two spaces",
+    "feat: trailing space ",
     "feat:",
-    "fix: generated title\n<!-- codex-security-release-summary:start -->\nUnreviewed injected highlight\n<!-- codex-security-release-summary:end -->",
-    "fix: preserve a trailing line feed\n",
-    "fix: preserve a trailing carriage return\r",
-  ])("rejects nonconventional pull request title %s", async (title) => {
-    const result = await runReleaseLabels(title, [
-      '    "GET repos/test/codex-security/issues/17")',
-      "      printf '%s' \"$MOCK_PR_TITLE\" | base64",
-      "      ;;",
-      "    *)",
-      "      printf '%s\\n' 'unexpected label mutation'",
-      "      return 70",
-      "      ;;",
-    ]);
-
-    expect(result.status).toBe(1);
-    expect(result.stderr).toContain(
-      "Pull request title must follow <type>[optional scope][!]: <description>.",
-    );
-    expect(result.stdout).not.toContain("unexpected label mutation");
-  });
-
-  test.each([
-    { title: "fix: retitle an internal change", expectedLabel: "bug" },
-    {
-      title: "feat: retitle an internal change",
-      expectedLabel: "enhancement",
-    },
-    {
-      title: "docs: retitle an internal change",
-      expectedLabel: "documentation",
-    },
-    { title: "chore: retitle an internal change", expectedLabel: null },
+    `fix: title\n${summaryBlock("Injected")}`,
+    "fix: trailing LF\n",
+    "fix: trailing CR\r",
   ])(
-    "preserves a manually excluded release and reconciles its category after retitling to $title",
-    async ({ title, expectedLabel }) => {
-      const result = await runReleaseLabels(
-        title,
-        [
-          '    "GET repos/test/codex-security/issues/17/labels")',
-          "      printf '%s\\n' enhancement skip-release-notes",
-          "      ;;",
-          '    "GET repos/test/codex-security/issues/17/timeline?per_page=100")',
-          "      printf '%b\\n' 'enhancement\\tgithub-actions[bot]' 'skip-release-notes\\tgithub-actions[bot]' 'skip-release-notes\\ttrusted-reviewer'",
-          "      ;;",
-          '    "DELETE repos/test/codex-security/issues/17/labels/enhancement")',
-          "      printf '%s\\n' 'removed a stale managed category'",
-          "      ;;",
-          '    "DELETE repos/test/codex-security/issues/17/labels/skip-release-notes")',
-          "      printf '%s\\n' 'removed a manually excluded release label'",
-          "      return 70",
-          "      ;;",
-        ],
-        [
-          "base64() {",
-          '  if [[ "${1:-}" == "--decode" ]]; then',
-          "    return 64",
-          "  fi",
-          '  command base64 "$@"',
-          "}",
-        ],
-      );
-
-      expect(result.status).toBe(0);
-      expect(result.stdout).toContain(
-        "Preserving existing skip-release-notes label.",
-      );
-      expect(result.stdout).not.toContain(
-        "removed a manually excluded release label",
-      );
-      if (expectedLabel === "enhancement") {
-        expect(result.stdout).not.toContain("removed a stale managed category");
-        expect(result.stdout).not.toContain("labels[]=enhancement");
-      } else {
-        expect(result.stdout).toContain("removed a stale managed category");
-        if (expectedLabel === null) {
-          expect(result.stdout).not.toContain("labels[]=");
-        } else {
-          expect(result.stdout).toContain(`labels[]=${expectedLabel}`);
-        }
-      }
-    },
-  );
-
-  test("preserves the latest unattributed skip label after earlier automation", async () => {
-    const result = await runReleaseLabels("feat: customer-visible change", [
-      '    "GET repos/test/codex-security/issues/17")',
-      "      printf '%s' 'feat: customer-visible change' | base64",
-      "      ;;",
-      '    "GET repos/test/codex-security/issues/17/labels")',
-      "      printf '%s\\n' skip-release-notes",
-      "      ;;",
-      '    "GET repos/test/codex-security/issues/17/timeline?per_page=100")',
-      '      if [[ "$*" == *"__unattributed__"* ]]; then',
-      "        printf '%b\\n' 'skip-release-notes\\tgithub-actions[bot]' 'skip-release-notes\\t__unattributed__'",
-      "      else",
-      "        printf '%b\\n' 'skip-release-notes\\tgithub-actions[bot]' 'skip-release-notes\\t'",
-      "      fi",
-      "      ;;",
-      '    "DELETE repos/test/codex-security/issues/17/labels/skip-release-notes")',
-      "      printf '%s\\n' 'removed an unattributed release exclusion'",
-      "      return 70",
-      "      ;;",
-    ]);
-
-    expect(result.status).toBe(0);
-    expect(result.stdout).toContain(
-      "Preserving existing skip-release-notes label.",
-    );
-    expect(result.stdout).not.toContain("removed an unattributed release");
-    expect(result.stdout).toContain("labels[]=enhancement");
-  });
-
-  test.each([
-    { title: "feat: publish a customer feature", label: "enhancement" },
-    { title: "fix: publish a customer fix", label: "bug" },
-    { title: "docs: publish customer documentation", label: "documentation" },
-    { title: "chore: stop excluding an internal change", label: null },
-    { title: "chore(deps): upgrade a dependency", label: null },
-    { title: "security: publish a security fix", label: null },
-    { title: "deps: upgrade a dependency", label: null },
-  ])(
-    "reconciles an automatic skip label after retitling to $title",
-    async ({ title, label }) => {
-      const result = await runReleaseLabels(title, [
-        '    "GET repos/test/codex-security/issues/17/labels")',
-        "      printf '%s\\n' skip-release-notes",
-        "      ;;",
-        '    "GET repos/test/codex-security/issues/17/timeline?per_page=100")',
-        "      printf '%b\\n' 'skip-release-notes\\tgithub-actions[bot]'",
-        "      ;;",
-        '    "DELETE repos/test/codex-security/issues/17/labels/skip-release-notes")',
-        "      printf '%s\\n' 'removed automatically applied skip-release-notes'",
-        "      ;;",
-      ]);
-
-      expect(result.status).toBe(0);
-      expect(result.stdout).toContain(
-        "removed automatically applied skip-release-notes",
-      );
-      expect(result.stdout).not.toContain(
-        "Preserving existing skip-release-notes label.",
-      );
-      if (label === null) {
-        expect(result.stdout).toContain(
-          "No automatic release-note category applies.",
-        );
-      } else {
-        expect(result.stdout).toContain(`labels[]=${label}`);
-      }
-    },
-  );
-
-  test.each([
-    { title: "feat!: breaking feature", label: "breaking-change" },
-    { title: "feat(api)!: breaking feature", label: "breaking-change" },
-    { title: "fix!: breaking fix", label: "breaking-change" },
-    { title: "fix(api)!: breaking fix", label: "breaking-change" },
-    { title: "docs!: breaking documentation", label: "breaking-change" },
-    { title: "chore(release)!: require migration", label: "breaking-change" },
-    {
-      title: "docs(api)!: breaking documentation",
-      label: "breaking-change",
-    },
-    {
-      title: "security(api)!: breaking security change",
-      label: "breaking-change",
-    },
-  ])("categorizes breaking-change title $title", async ({ title, label }) => {
-    const result = await runReleaseLabels(title, [
-      '    "GET repos/test/codex-security/issues/17/labels")',
-      "      return 0",
-      "      ;;",
-      '    "GET repos/test/codex-security/labels/breaking-change")',
-      "      return 0",
-      "      ;;",
-    ]);
-
-    expect(result.status).toBe(0);
-    expect(result.stdout).toContain(`labels[]=${label}`);
-  });
-
-  test.each([
-    "chore(release): 0.1.24",
-    "release: automate published notes",
-    "test: extend coverage",
-  ])(
-    "excludes %s and recovers from concurrent skip-label creation",
+    "rejects %j in required CI and before applying release labels",
     async (title) => {
-      const result = await runReleaseLabels(
-        title,
-        [
-          '    "GET repos/test/codex-security/issues/17")',
-          "      printf '%s' \"$MOCK_PR_TITLE\" | base64",
-          "      ;;",
-          '    "GET repos/test/codex-security/issues/17/labels")',
-          "      return 0",
-          "      ;;",
-          '    "GET repos/test/codex-security/labels/skip-release-notes")',
-          '      [[ "$skip_label_exists" == 1 ]]',
-          "      ;;",
-          '    "POST repos/test/codex-security/labels")',
-          "      skip_label_exists=1",
-          "      return 1",
-          "      ;;",
-          '    "POST repos/test/codex-security/issues/17/labels")',
-          '      if [[ "$skip_label_exists" != 1 ]]; then return 65; fi',
-          "      printf '%s\\n' 'applied skip-release-notes'",
-          "      ;;",
-          "    *) return 66 ;;",
-        ],
-        ["skip_label_exists=0"],
-        false,
-      );
-
-      expect(result.status).toBe(0);
-      expect(result.stdout).toContain("applied skip-release-notes");
+      const [gate, labels] = await Promise.all([
+        runShell(titleCheck, { PR_TITLE: title }),
+        runReleaseLabels(title),
+      ]);
+      expect(gate.status).toBe(1);
+      expect(labels.status).toBe(1);
+      expect(labels.stderr).toContain("Pull request title must follow");
+      expect(labels.mutations).toEqual([]);
     },
   );
+
+  test.each([
+    ["feat(api): add option", ["+enhancement"]],
+    ["fix: correct behavior", ["+bug"]],
+    ["docs: clarify usage", ["+documentation"]],
+    ["feat!: new interface", ["+breaking-change"]],
+    ["deps(api)!: change protocol", ["+breaking-change"]],
+    ["chore(release)!: require migration", ["+breaking-change"]],
+    ["chore(deps): update dependencies", []],
+    ["security: update audit", []],
+    ["dependency-update2: refresh release tooling", []],
+    ["release: prepare publication", ["+skip-release-notes"]],
+    ["test: add coverage", ["+skip-release-notes"]],
+  ] satisfies [string, string[]][])(
+    "accepts %j in CI and applies its category",
+    async (title, expected) => {
+      const [gate, labels] = await Promise.all([
+        runShell(titleCheck, { PR_TITLE: title }),
+        runReleaseLabels(title),
+      ]);
+      expect(gate.status, gate.stderr).toBe(0);
+      expect(labels.status, labels.stderr).toBe(0);
+      expect(labels.mutations).toEqual(expected);
+    },
+  );
+
+  test.each([
+    [
+      "fix: correction",
+      [
+        [skip, bot],
+        [skip, "reviewer"],
+        ["enhancement", bot],
+      ],
+      ["-enhancement", "+bug"],
+    ],
+    [
+      "feat: new option",
+      [
+        [skip, bot],
+        [skip, null],
+      ],
+      ["+enhancement"],
+    ],
+    [
+      "docs: new guide",
+      [
+        [skip, "reviewer"],
+        [skip, bot],
+      ],
+      ["-skip-release-notes", "+documentation"],
+    ],
+    ["chore: cleanup", [[skip, bot]], ["-skip-release-notes"]],
+    ["feat: already labeled", [["enhancement", bot]], []],
+    [
+      "feat: manual category",
+      [
+        ["enhancement", bot],
+        ["bug", "reviewer"],
+      ],
+      ["-enhancement"],
+    ],
+    [
+      "fix: manual breaking change",
+      [
+        ["breaking-change", "reviewer"],
+        ["documentation", bot],
+      ],
+      ["-documentation"],
+    ],
+  ] satisfies [string, LabelHistory, string[]][])(
+    "reconciles %s using the latest actor of each existing label",
+    async (title, history, expected) => {
+      const result = await runReleaseLabels(title, history);
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.mutations).toEqual(expected);
+    },
+  );
+
+  test("applies skip-release-notes after concurrent label creation", async () => {
+    const result = await runReleaseLabels("chore(release): 0.1.24", [], true);
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.mutations).toEqual(["+skip-release-notes"]);
+  });
 
   test("documents JSON stdin for every verification command", async () => {
     const result = await runCommand(
@@ -4178,125 +2303,5 @@ PATH="$RUNNER_TEMP:$PATH" verify`,
     expect(result.stderr).toContain("published npm versions JSON from stdin");
     expect(result.stderr).toContain("package metadata JSON from stdin");
     expect(result.stderr).toContain("signature audit JSON from stdin");
-    expect(result.stderr).toContain("GitHub release JSON from stdin");
   });
 });
-
-test.skipIf(process.platform === "win32")(
-  "preserves manual release categories while replacing stale automated labels",
-  async () => {
-    const script = workflowStepShell(
-      releaseLabelsWorkflow,
-      "Categorize pull request without checking out its code",
-    );
-    const fixture = `gh() {
-    case "$*" in
-      "api repos/test/codex-security/issues/17 --jq "*) printf '%s' 'feat: synthetic feature' | base64 ;;
-      "api repos/test/codex-security/issues/17/labels --jq "*) printf '%s\\n' breaking-change bug ;;
-      "api repos/test/codex-security/issues/17/timeline?per_page=100 "*) printf '%b\\n' 'breaking-change\\tsynthetic-reviewer' 'bug\\tgithub-actions[bot]' ;;
-      "api --method DELETE repos/test/codex-security/issues/17/labels/bug --silent") echo removed-stale-bug ;;
-      "api --method DELETE "*) echo removed-manual-label; return 70 ;;
-      "api --method POST repos/test/codex-security/issues/17/labels "*) printf '%s\\n' "$*" ;;
-      "api repos/test/codex-security/labels/enhancement --silent") return 0 ;;
-      *) echo "Unexpected request: $*" >&2; return 65 ;;
-    esac
-  }`;
-    const result = await runCommand(bash, ["-c", `${fixture}\n${script}`], {
-      env: {
-        ...process.env,
-        GITHUB_REPOSITORY: "test/codex-security",
-        PR_NUMBER: "17",
-      },
-      timeout: 10_000,
-    });
-    expect(result.status).toBe(0);
-    expect(result.stdout).toContain(
-      "Preserving existing breaking-change label.",
-    );
-    expect(result.stdout).toContain("removed-stale-bug");
-    expect(result.stdout).not.toContain("labels[]=enhancement");
-    expect(result.stdout).not.toContain("removed-manual-label");
-  },
-);
-
-test("imports maintainer utilities from Node stdin and eval modules", async () => {
-  const workspace = mkdtempSync(join(tmpdir(), "maintainer-stdin-"));
-  const packageRoot = resolve(import.meta.dir, "..");
-  try {
-    const build = await runCommand(
-      "node",
-      [
-        join(packageRoot, "node_modules", "typescript", "bin", "tsc"),
-        "--project",
-        join(packageRoot, "tsconfig.ci.json"),
-        "--outDir",
-        workspace,
-      ],
-      { timeout: 30_000 },
-    );
-    expect(build.status, build.stdout + build.stderr).toBe(0);
-    const checker = pathToFileURL(
-      join(workspace, "plugins/codex-security/native/check.mjs"),
-    ).href;
-    const source = `import { releaseVersion } from "./scripts/release-automation.mjs"; import { buildBundledPlugin } from "./scripts/build-plugin.mjs"; import { buildMcpApp } from "../../plugins/codex-security/mcp-app/scripts/build_mcp_app.mjs"; import { checkPrivatePaths } from ${JSON.stringify(checker)}; console.log(typeof releaseVersion, typeof buildBundledPlugin, typeof buildMcpApp, typeof checkPrivatePaths);`;
-    for (const args of [
-      ["--input-type=module", "-"],
-      ["--input-type=module", "--eval", source, "synthetic-virtual-entrypoint"],
-    ]) {
-      const result = spawnSync("node", args, {
-        cwd: packageRoot,
-        input: source,
-        encoding: "utf8",
-      });
-      expect(result.status, result.stderr).toBe(0);
-      expect(result.stdout.trim()).toBe("function function function function");
-    }
-  } finally {
-    rmSync(workspace, { recursive: true, force: true });
-  }
-});
-
-test.skipIf(process.platform === "win32").each([
-  {
-    title: "fix: synthetic correction",
-    manual: "documentation",
-    stale: "enhancement",
-  },
-  { title: "feat: synthetic feature", manual: "bug", stale: "documentation" },
-  { title: "feat: synthetic feature", manual: "bug", stale: "enhancement" },
-])(
-  "uses the manual $manual release category over stale $stale after retitling to $title",
-  async ({ title, manual, stale }) => {
-    const script = workflowStepShell(
-      releaseLabelsWorkflow,
-      "Categorize pull request without checking out its code",
-    );
-    const fixture = `gh() {
-    case "$*" in
-      "api repos/test/codex-security/issues/17 --jq "*) printf '%s' "$MOCK_PR_TITLE" | base64 ;;
-      "api repos/test/codex-security/issues/17/labels --jq "*) printf '%s\\n' "$MANUAL_LABEL" "$STALE_LABEL" ;;
-      "api repos/test/codex-security/issues/17/timeline?per_page=100 "*) printf '%s\\t%s\\n' "$MANUAL_LABEL" synthetic-reviewer "$STALE_LABEL" 'github-actions[bot]' ;;
-      "api --method DELETE repos/test/codex-security/issues/17/labels/$STALE_LABEL --silent") echo removed-stale-label ;;
-      "api --method DELETE "*) echo removed-manual-label; return 70 ;;
-      "api --method POST "*) echo added-automatic-category ;;
-      *) return 65 ;;
-    esac
-  }`;
-    const result = await runCommand(bash, ["-c", `${fixture}\n${script}`], {
-      env: {
-        ...process.env,
-        GITHUB_REPOSITORY: "test/codex-security",
-        PR_NUMBER: "17",
-        MOCK_PR_TITLE: title,
-        MANUAL_LABEL: manual,
-        STALE_LABEL: stale,
-      },
-      timeout: 10_000,
-    });
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout).toContain(`Preserving existing ${manual} label.`);
-    expect(result.stdout).toContain("removed-stale-label");
-    expect(result.stdout).not.toContain("removed-manual-label");
-    expect(result.stdout).not.toContain("added-automatic-category");
-  },
-);

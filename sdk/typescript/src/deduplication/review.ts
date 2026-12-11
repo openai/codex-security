@@ -1,5 +1,15 @@
 import type { DeduplicationReviewStage } from "../errors.js";
 
+/** Invalid model data can be corrected. Validator failures must propagate. */
+export class InvalidSubmission extends Error {
+  constructor(
+    message: string,
+    readonly detail?: string,
+  ) {
+    super(message);
+  }
+}
+
 export interface DeduplicationReviewAttribution {
   version: 1;
   beneficiaryObservationIds: string[];
@@ -26,10 +36,6 @@ export interface DeduplicationReviewRequest {
 export interface DeduplicationReviewRunner {
   run(
     request: DeduplicationReviewRequest,
-    options?: {
-      signal?: AbortSignal;
-      /** Validate a candidate before ending its live review. Does not commit it. */
-      validate?: (value: unknown) => void;
-    },
+    options?: { signal?: AbortSignal },
   ): Promise<unknown>;
 }
