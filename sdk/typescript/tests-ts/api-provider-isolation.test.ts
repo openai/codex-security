@@ -3,6 +3,7 @@ import { writeSession } from "./support/usage-rollout.js";
 import { DEFAULT_DEPENDENCIES } from "../src/api.js";
 import { planComponents } from "../src/component-plan.js";
 import { matchScanFindings } from "../src/scan-comparison.js";
+import { resolveNativeConfig } from "../src/project-config.js";
 import { resolveCodexCommand } from "../src/runtime.js";
 import { nativeRequest } from "./support/native-request.js";
 import { modelCatalog } from "./support/native-skill.js";
@@ -994,18 +995,20 @@ test("fresh and resumed discovery use native provider headers without OpenAI acc
     { mode: 0o600 },
   );
   const inference: (string | null)[] = [];
+  const modes: (string | null)[] = [];
   const accountRequests: string[] = [];
   using server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     fetch(request) {
-      const path = new URL(request.url).pathname;
+      const { pathname: path, searchParams } = new URL(request.url);
       const hasAccount =
         request.headers.has("authorization") ||
         request.headers.has("chatgpt-account-id");
       if (hasAccount) accountRequests.push(path);
       if (path !== "/v1/responses") return Response.json({});
       inference.push(request.headers.get("x-api-key"));
+      modes.push(searchParams.get("mode"));
       return new Response(
         'data: {"type":"response.completed","response":{"id":"synthetic","output":[]}}\n\n',
         { headers: { "content-type": "text/event-stream" } },
@@ -1022,16 +1025,24 @@ test("fresh and resumed discovery use native provider headers without OpenAI acc
   const { CodexSdkWorkerExecutor } = await import(workerExecutorUrl);
   const promptPath = join(repository, "prompt");
   await writeFile(promptPath, "Inspect the synthetic source.");
+  const project = {
+    profiles: {
+      selected: {
+        "model_providers.gateway": { query_params: { mode: "project" } },
+      },
+    },
+  };
   await using client = new TestClient(
     {
       pluginPath: PLUGIN_ROOT,
-      codexOverrides: {
+      codexOverrides: resolveNativeConfig(project, {
         model: "gpt-test",
         model_catalog_json: modelCatalog,
         profile: "selected",
         profiles: {
           selected: {
             model_provider: "gateway",
+            model_providers: { gateway: { query_params: { mode: "cli" } } },
             chatgpt_base_url: new URL("/project", server.url).href,
           },
         },
@@ -1049,7 +1060,7 @@ test("fresh and resumed discovery use native provider headers without OpenAI acc
             env_http_headers: { "X-Other": "OPENAI_API_KEY" },
           },
         },
-      },
+      }).codexOverrides,
     },
     {
       environment: {
@@ -1099,6 +1110,7 @@ test("fresh and resumed discovery use native provider headers without OpenAI acc
         process.env[header] = "synthetic-other";
         expect((await run(first.threadId)).threadId).toBe(first.threadId);
         expect(inference).toEqual(["synthetic-codex", "synthetic-codex"]);
+        expect(modes).toEqual(["cli", "cli"]);
         expect(options.env).not.toHaveProperty("CODEX_API_KEY");
         expect(Object.values(options.env!)).not.toContain("synthetic-openai");
         expect(accountRequests.length).toBeGreaterThan(0);

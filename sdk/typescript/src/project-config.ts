@@ -294,7 +294,7 @@ function outputPath(value: string, directory: string): AbsolutePath {
   return resolve(requested) as AbsolutePath;
 }
 
-function nativeConfigSources(project?: JsonObject, cli?: JsonObject) {
+export function resolveNativeConfig(project?: JsonObject, cli?: JsonObject) {
   type Table = Record<string, unknown>;
   type Layer = "default" | "project" | "cli";
   const sources: Record<Layer, Record<string, Layer>> = {
@@ -329,17 +329,21 @@ function nativeConfigSources(project?: JsonObject, cli?: JsonObject) {
     }
   }
 
-  visit("codex", DEFAULT_CODEX_CONFIG, project, cli);
-  // Literal dotted keys can share a flattened name. Apply higher layers last.
-  return { ...sources.default, ...sources.project, ...sources.cli };
+  const projectLayer = providerOverrideLayer(project);
+  const cliLayer = providerOverrideLayer(cli);
+  visit("codex", DEFAULT_CODEX_CONFIG, projectLayer, cliLayer);
+  return {
+    codexOverrides: deepMerge(projectLayer, cliLayer),
+    // Literal dotted keys can share a flattened name. Apply higher layers last.
+    sources: { ...sources.default, ...sources.project, ...sources.cli },
+  };
 }
 
-export function resolveScanSettings(
+export function resolveScanOptions(
   project: ProjectConfigSource | undefined,
-  overrides: Partial<ScanSettings> & { codexOverrides?: JsonObject },
+  overrides: Partial<ScanSettings>,
   directory: string,
-  scopeSources: Partial<Record<ScopeProvenanceKey, ConfigurationSource>> = {},
-): ResolvedProjectConfig {
+) {
   const file = project?.input;
   const scan = file?.scan;
   const sources: Partial<Record<ProvenanceKey, ConfigurationSource>> = {};
@@ -400,10 +404,6 @@ export function resolveScanSettings(
     }
   }
 
-  const projectLayer = providerOverrideLayer(file?.codex);
-  const cliLayer = providerOverrideLayer(overrides.codexOverrides);
-  Object.assign(sources, nativeConfigSources(projectLayer, cliLayer));
-  const codexOverrides = deepMerge(projectLayer, cliLayer);
   const knowledgeBasePaths =
     pathSetting("knowledgeBasePaths", scan?.knowledge_base, (paths, base) =>
       paths.map((path) => resolveInputPath(path, base)),
@@ -441,10 +441,26 @@ export function resolveScanSettings(
     maxCostUsd: setting("maxCostUsd", file?.limits?.max_cost_usd_per_scan),
     ...deep,
   };
-  const resolvedSources = configurationSources({ ...sources, ...scopeSources });
+  return { options: settings, sources };
+}
+
+export function resolveScanSettings(
+  project: ProjectConfigSource | undefined,
+  overrides: Partial<ScanSettings> & { codexOverrides?: JsonObject },
+  directory: string,
+  scopeSources: Partial<Record<ScopeProvenanceKey, ConfigurationSource>> = {},
+): ResolvedProjectConfig {
+  const file = project?.input;
+  const scan = resolveScanOptions(project, overrides, directory);
+  const native = resolveNativeConfig(file?.codex, overrides.codexOverrides);
+  const resolvedSources = configurationSources({
+    ...scan.sources,
+    ...native.sources,
+    ...scopeSources,
+  });
   return {
-    config: { codexOverrides },
-    options: settings,
+    config: { codexOverrides: native.codexOverrides },
+    options: scan.options,
     sources: resolvedSources,
     ...(file?.exploitability === undefined
       ? {}

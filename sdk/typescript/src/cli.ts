@@ -255,7 +255,6 @@ import {
   isBedrockProvider,
   isExternalModelProvider,
   mergeCodexOverrides,
-  providerOverrideLayer,
   inlineToml,
   quoteTomlString,
   modelProviderConfigOverride,
@@ -487,6 +486,8 @@ import {
 
 import {
   readProjectConfig,
+  resolveNativeConfig,
+  resolveScanOptions,
   resolveScanSettings,
   projectScopeTarget,
   configurationSources,
@@ -6910,12 +6911,11 @@ export async function main(
             knowledgeBasePaths: options.knowledgeBase,
             maxCostUsd: options.maxCost,
           };
-          const resolved = resolveScanSettings(
+          const { options: settings } = resolveScanOptions(
             project,
             overrides,
             currentDirectory,
           );
-          const settings = resolved.options;
           let inputPath: string;
           let outputDir: string;
           let githubHost: string | undefined;
@@ -6949,22 +6949,15 @@ export async function main(
               : Object.fromEntries(
                   SCAN_MODES.map((mode) => [
                     mode,
-                    resolveScanSettings(
-                      project,
-                      { ...overrides, mode },
-                      currentDirectory,
-                    ).options,
+                    mode === settings.mode
+                      ? settings
+                      : resolveScanOptions(
+                          project,
+                          { ...overrides, mode },
+                          currentDirectory,
+                        ).options,
                   ]),
                 );
-          // Validate provider options after repository selection, including
-          // the wizard's terminal check. The project layer is already normalized.
-          const cliLayer = providerOverrideLayer(
-            await parseScanCodexOverrides(
-              options,
-              dependencies.environment,
-              project?.input.codex,
-            ),
-          );
           let matchingNoticePending = options.maxTotalCost !== undefined;
           const result = await runMultiscan({
             inputPath,
@@ -6983,10 +6976,14 @@ export async function main(
             validationPromptFile: settings.validationPromptFile,
             postScanPromptFile: settings.postScanPromptFile,
             config: {
-              codexOverrides: mergeCodexOverrides(
-                resolved.config.codexOverrides,
-                cliLayer,
-              ),
+              codexOverrides: resolveNativeConfig(
+                project?.input.codex,
+                await parseScanCodexOverrides(
+                  options,
+                  dependencies.environment,
+                  project?.input.codex,
+                ),
+              ).codexOverrides,
               pluginPath: options.pluginPath,
               pythonPath: options.python,
             },
