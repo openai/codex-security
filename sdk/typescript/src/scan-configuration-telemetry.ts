@@ -1,5 +1,4 @@
 import type { ScanAuthentication, ScanOptions } from "./api.js";
-import type { ScanProgramSelection } from "./scan-cyber-access.js";
 import type { JsonObject } from "./config.js";
 import { publicModelLabel, type ScanPricingContext } from "./cost-model.js";
 import type { ResolvedDeepScanConfig } from "./deep-config.js";
@@ -12,6 +11,14 @@ import {
   ScanSettingsSchema,
 } from "./scan-settings.js";
 import { DiffTarget } from "./targets.js";
+
+// Keep public telemetry types independent of the native client's declarations.
+export interface ScanProgramSelection {
+  source: "discovery" | "fallback" | "disabled" | "rejected";
+  advertisedCyberAccessPrograms?: readonly NonNullable<
+    ScanOptions["cyberAccessProgram"]
+  >[];
+}
 
 // Keep CLI context out of saved recipes, JSON and workflow request digests.
 export const scanLaunch = Symbol("scan launch");

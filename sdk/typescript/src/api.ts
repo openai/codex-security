@@ -56,10 +56,7 @@ import {
   type ModelPathOptions,
 } from "./artifact-export.js";
 import { scanSkillConfig } from "./scan-skill-paths.js";
-import {
-  resolveScanCyberAccessProgram,
-  type ScanProgramSelection,
-} from "./scan-cyber-access.js";
+import { resolveScanCyberAccessProgram } from "./scan-cyber-access.js";
 import { isRecord } from "./record.js";
 import {
   STANDALONE_REMEDIATION_EVIDENCE,
@@ -293,6 +290,7 @@ import {
   scanConfigurationTelemetry,
   scanLaunch,
   type ScanLaunch,
+  type ScanProgramSelection,
 } from "./scan-configuration-telemetry.js";
 import {
   CODEX_EXECUTABLE_VERSION,

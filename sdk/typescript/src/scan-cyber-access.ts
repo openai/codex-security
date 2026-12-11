@@ -1,6 +1,7 @@
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { CyberAccessProgram } from "@openai/codex-sdk";
+import type { ScanProgramSelection } from "./scan-configuration-telemetry.js";
 import {
   configuredCodexHome,
   environmentEntry,
@@ -40,11 +41,6 @@ import {
   type CodexCommand,
 } from "./runtime.js";
 import { notify } from "./value.js";
-
-export interface ScanProgramSelection {
-  source: "discovery" | "fallback" | "disabled" | "rejected";
-  advertisedCyberAccessPrograms?: readonly CyberAccessProgram[];
-}
 
 interface ScanCyberAccessOptions {
   onSelection?: (selection: ScanProgramSelection) => void;
