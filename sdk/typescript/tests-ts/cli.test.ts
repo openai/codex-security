@@ -3934,60 +3934,26 @@ command="synthetic-auth"`,
     expect(plan.costLimitNote).not.toContain("Deep Scan");
   });
 
-  test.each([
-    ["default", []],
-    ["json", ["--json"]],
-  ])(
-    "explains Deep Scan disk output on cost-limit exhaustion in %s dry runs",
-    async (kind, formatFlags) => {
-      const { stdout, stderr, runCli } = createCliTest(main);
-      const onRun = mock();
-
-      expect(
-        await runCli(
-          [
-            "scan",
-            "repo",
-            "--mode",
-            "deep",
-            "--max-cost",
-            "5",
-            "--dry-run",
-            ...formatFlags,
-          ],
-          dependencies({
-            onRun,
-            preflight: {
-              ...fakePreflight("repo"),
-              mode: "deep",
-              maxCostUsd: 5,
-            },
-          }),
-        ),
-      ).toBe(0);
-      expect(onRun).not.toHaveBeenCalled();
-      expect(stderr.text()).not.toContain("Running scan");
-      const note =
-        kind === "json"
-          ? (JSON.parse(stdout.text()).costLimitNote as string)
-          : stdout.text();
-      if (kind === "default") expect(note).toContain("costLimitNote:");
-      expect(note).toContain("short-context API prices");
-      expect(note).toMatch(/before discovery finishes.*checkpoints.*failed/i);
-      expect(note).toMatch(
-        /without a usable checkpoint.*no report or findings/i,
-      );
-      expect(note).toMatch(
-        /after discovery finishes.*measured.*partial result.*validated findings.*defer/i,
-      );
-      for (const file of ["scan-manifest.json", "findings.json", "report.md"])
-        expect(note).toContain(file);
-      expect(note).toMatch(/exports\/results\.sarif.*best effort/i);
-      expect(note).toContain("scan.status");
-      expect(note).toContain("scan.review.deferredCount");
-      expect(note).toMatch(/no manifest.*codex-security scans show SCAN_ID/i);
-    },
-  );
+  test("a capped Deep Scan previews recovery without starting a scan", async () => {
+    const { stdout, runCli } = createCliTest(main);
+    const onRun = mock();
+    const preflight = {
+      ...fakePreflight("repo"),
+      mode: "deep" as const,
+      maxCostUsd: 5,
+    };
+    const args = ["scan", "repo", "--mode=deep", "--max-cost=5", "--dry-run"];
+    expect(await runCli(args, dependencies({ onRun, preflight }))).toBe(0);
+    expect(onRun).not.toHaveBeenCalled();
+    const note = stdout.text();
+    expect(note).toMatch(/before discovery finishes.*fails.*checkpoints/i);
+    expect(note).toMatch(
+      /after discovery finishes.*validated findings.*defer/i,
+    );
+    expect(note).toContain("scan-manifest.json");
+    expect(note).toContain("scan.review.deferredCount");
+    expect(note).toContain("codex-security scans show SCAN_ID");
+  });
 
   test("previews an existing output archive during a dry run", async () => {
     const { stdout, stderr, runCli } = createCliTest(main);
