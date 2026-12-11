@@ -995,11 +995,19 @@ def _read_rollout_usage(
     failed_turns: set[str] = set()
     measured_turns: set[str] = set()
 
-    def reconcile_resumed_snapshot(receipts: dict[str, int]) -> None:
+    def reconcile_resumed_snapshot(
+        receipts: dict[str, int], *, defer_conflict: bool = False
+    ) -> None:
         # Both totals have matched. Use the snapshot's explicit values as
         # the starting point for later receipts, even when a value is zero.
         nonlocal previous, previous_missing, native_baseline, continued_baseline
-        matched, previous_missing = _with_receipt_details(previous, previous_missing, receipts)
+        nonlocal continued_cache_conflict
+        matched, missing = _with_receipt_details(previous, previous_missing, receipts)
+        if defer_conflict and (matched is None or continued_cache_conflict):
+            # A later receipt can still claim this snapshot on the reset counter.
+            continued_cache_conflict = True
+            return
+        previous_missing = missing
         if matched is None:
             warnings.add("token_breakdown_unavailable")
             previous = receipts.copy()
@@ -1340,7 +1348,7 @@ def _read_rollout_usage(
                         previous, continued_baseline
                     ):
                         # A second snapshot may have advanced before this receipt.
-                        reconcile_resumed_snapshot(continued_baseline)
+                        reconcile_resumed_snapshot(continued_baseline, defer_conflict=True)
                     elif (
                         first_after_resume
                         or (snapshot_ahead and period_receipts["totalTokens"] > 0)

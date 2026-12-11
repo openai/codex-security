@@ -709,14 +709,14 @@ def test_snapshot_after_resume_can_include_the_next_receipt(measure):
     assert not usage.warnings
 
 
-@pytest.mark.parametrize("snapshot_first", [True, False])
-def test_snapshot_includes_an_equal_sized_receipt_after_reset(measure, snapshot_first):
+def _equal_sized_receipts_after_reset():
     first = _response_event(
         START, "scan-parent", "r1", 30, 3, turn_id="first", cached_input_tokens=25
     )
     second = _response_event(START, "scan-parent", "r2", 30, 3, turn_id="first")
     third = _response_event(START, "scan-parent", "r3", 30, 3, turn_id="first")
-    for index, receipt in enumerate((second, third), 1):
+    fourth = _response_event(START, "scan-parent", "r4", 30, 3, turn_id="first")
+    for index, receipt in enumerate((second, third, fourth), 1):
         receipt["payload"].update(
             usage=_tokens(30, 3, writes=20),
             turn_token_usage=_tokens(
@@ -724,6 +724,12 @@ def test_snapshot_includes_an_equal_sized_receipt_after_reset(measure, snapshot_
             ),
             thread_token_usage=_tokens(30 * index, 3 * index, writes=20 * index),
         )
+    return first, second, third, fourth
+
+
+@pytest.mark.parametrize("snapshot_first", [True, False])
+def test_snapshot_includes_an_equal_sized_receipt_after_reset(measure, snapshot_first):
+    first, second, third, _ = _equal_sized_receipts_after_reset()
     # This snapshot covers r2 and r3. Borrowing r1's reads would classify 65 of 60 inputs.
     snapshot = _token_event(START, 60, 6, cached_input_tokens=None, writes=40)
     usage = measure(
@@ -738,6 +744,53 @@ def test_snapshot_includes_an_equal_sized_receipt_after_reset(measure, snapshot_
         _task(START, "task_complete", "second"),
     )
     assert usage.tokens == _counts(100, 25, 10, cache_write_input_tokens=40)
+    assert not usage.warnings
+
+
+@pytest.mark.parametrize("snapshot_first", [True, False])
+@pytest.mark.parametrize("final_receipt", [True, False])
+def test_two_snapshots_can_lead_the_receipts_after_reset(measure, snapshot_first, final_receipt):
+    first, second, third, fourth = _equal_sized_receipts_after_reset()
+    # Both snapshots omit reads. Only the counter that still includes r1
+    # would put 25 reads and 40 writes into the first 60 inputs.
+    snapshot = _token_event(START, 90, 9, cached_input_tokens=None, writes=60)
+    usage = measure(
+        _task(START, "task_started", "first"),
+        first,
+        _task(START, "task_started", "first"),
+        second,
+        _token_event(START, 60, 6, cached_input_tokens=None, writes=40),
+        *([snapshot, third] if snapshot_first else [third, snapshot]),
+        *([fourth] if final_receipt else []),
+        _task(START, "task_complete", "first"),
+    )
+    if final_receipt:
+        assert usage.tokens == _counts(120, 25, 12, cache_write_input_tokens=60)
+        assert not usage.warnings
+    else:
+        assert usage.tokens == _counts(90, 25, 9, cache_write_input_tokens=40)
+        assert usage.warnings == {"token_breakdown_unavailable"}
+
+
+def test_consistent_snapshots_keep_the_last_receipt_before_a_legacy_turn(measure):
+    first, second, third, fourth = _equal_sized_receipts_after_reset()
+    # Here the snapshots include r1. The fourth receipt has no snapshot,
+    # so the next turn starts at 120 inputs and adds only ten.
+    usage = measure(
+        _task(START, "task_started", "first"),
+        first,
+        _task(START, "task_started", "first"),
+        second,
+        _token_event(START, 60, 6, cached_input_tokens=None, writes=20),
+        _token_event(START, 90, 9, cached_input_tokens=None, writes=40),
+        third,
+        fourth,
+        _task(START, "task_complete", "first"),
+        _task(START, "task_started", "second"),
+        _token_event(START, 130, 13, cached_input_tokens=25, writes=60),
+        _task(START, "task_complete", "second"),
+    )
+    assert usage.tokens == _counts(130, 25, 13, cache_write_input_tokens=60)
     assert not usage.warnings
 
 
