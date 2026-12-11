@@ -1949,6 +1949,13 @@ the original traversal. Use a new output directory to scan the corrected target.
 
 ### Recovering failed or interrupted bulk scans
 
+One supervisor at a time can run a campaign. If it stalls, stop that process
+before retrying. A crashed supervisor’s directory lease can take up to 30
+seconds to expire. Keep `.supervisor/lock.sqlite3` in the output directory
+on a filesystem that supports SQLite locking. On Unix, `.supervisor` must
+be private to the owner (mode 0700). Upgrade all supervisors sharing an
+output directory so they respect the SQLite lock.
+
 Use the original CSV, output directory, and options:
 
 ```bash
