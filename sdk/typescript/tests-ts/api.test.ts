@@ -440,6 +440,9 @@ describe("CodexSecurity orchestration", () => {
     ["never", undefined, "never"],
     ["on-request", "never", "never"],
     ["never", "on-request", "on-request"],
+    ["nevre", undefined, "on-request"],
+    ["nevre", "never", "never"],
+    [Infinity, undefined, "on-request"],
   ] as const)(
     "preserves approvals from root %s and profile %s in the thread and recipe",
     async (root, selected, expected) => {
@@ -448,13 +451,22 @@ describe("CodexSecurity orchestration", () => {
         codexOverrides["profile"] = "review";
         codexOverrides["profiles"] = { review: { approval_policy: selected } };
       }
-      await using start = captureScanStart(await scanDirectories(), {
-        codexOverrides,
-      });
-      const { thread, recipe, codex } = await start.run();
+      const dirs = await scanDirectories();
+      await using start = captureScanStart(dirs, { codexOverrides });
+      const warnings: string[] = [];
+      const onWarning = (message: string) => {
+        if (message.includes("approval_policy")) warnings.push(message);
+      };
+      await start.client.preflight(dirs.repository, { onWarning });
+      const preview = warnings.splice(0);
+      const { thread, recipe, codex } = await start.run({ onWarning });
       expect(thread.approvalPolicy).toBe(expected);
       expect(codex.config?.["approval_policy"]).toBe(expected);
       expect(recipe?.["config"]).toMatchObject({ approval_policy: expected });
+      expect(warnings).toHaveLength((selected ?? root) === expected ? 0 : 1);
+      if (warnings.length)
+        expect(warnings[0]).toContain(String(selected ?? root));
+      expect(preview).toEqual(warnings);
     },
   );
 

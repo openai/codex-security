@@ -423,7 +423,6 @@ interface PreparedSession {
   scanEnvironment: ProcessEnvironment;
   authentication: ScanAuthentication;
   nativeChatGptLogin?: boolean;
-  approvalPolicy: "never" | "on-request";
   python: string;
 }
 
@@ -1802,12 +1801,18 @@ export class CodexSecurity {
         ? basename(inputs.repository)
         : undefined,
     );
-    return await this.#preflightInputs(inputs, options);
+    return await this.#preflightInputs(inputs, options, "scan");
+  }
+
+  #scanApprovalPolicy(config: JsonObject, options: ScanOptions) {
+    if (this.#dependencies.hostedScan !== undefined) return "never";
+    return scanApprovalPolicy(config, notifyObserver(options, "onWarning"));
   }
 
   async #preflightInputs(
     inputs: LocalScanInputs,
     options: ScanOptions,
+    command: "scan" | "policy",
   ): Promise<ScanPreflight> {
     requireOutputOutsideRepositories(
       inputs.protectedRoots,
@@ -1839,6 +1844,7 @@ export class CodexSecurity {
       this.config,
       scanCodexHome(this.#dependencies.environment),
     );
+    if (command === "scan") this.#scanApprovalPolicy(configuration, options);
     const model = scanModelConfiguration(configuration);
     const providerAuth = scanProviderAuth(configuration);
     const { modelProvider } = providerAuth;
@@ -1912,7 +1918,7 @@ export class CodexSecurity {
       options.signal,
       inputs.gitMetadataPaths,
     );
-    const preflight = await this.#preflightInputs(inputs, options);
+    const preflight = await this.#preflightInputs(inputs, options, "policy");
     return {
       ...target,
       outputDir: preflight.outputDir,
@@ -2455,9 +2461,9 @@ export class CodexSecurity {
         modelProvider,
         pricingContext,
         authentication,
-        approvalPolicy,
         python,
       } = session;
+      const approvalPolicy = this.#scanApprovalPolicy(effectiveConfig, options);
       let git: InspectedExecutable = {
         executable: null,
         environment: withoutProviderKey(
@@ -5269,7 +5275,6 @@ export class CodexSecurity {
         apiKey: null,
         scanEnvironment: environment,
         authentication: { method: "host", verified: false },
-        approvalPolicy: "never",
         python,
       };
     }
@@ -5360,7 +5365,6 @@ export class CodexSecurity {
         runtime.plugin,
         runtime.codexHome,
       );
-      const approvalPolicy = scanApprovalPolicy(effectiveConfig);
       const resolvedConfig = resolveCodexProfile(effectiveConfig);
       const preflightConfig = scanPreflightCodexConfig(
         effectiveConfig,
@@ -5495,7 +5499,6 @@ export class CodexSecurity {
         scanEnvironment: helperEnvironment,
         authentication,
         nativeChatGptLogin,
-        approvalPolicy,
         python,
       };
     } catch (error) {

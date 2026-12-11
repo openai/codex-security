@@ -2,6 +2,7 @@ import type { ScanPricingContext } from "./cost-model.js";
 import { randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
+import { inspect } from "node:util";
 import type { CyberAccessProgram } from "@openai/codex-sdk";
 import { parse, stringify } from "smol-toml";
 import { ConfigurationError, errorMessage } from "./errors.js";
@@ -360,9 +361,18 @@ export function inlineToml(value: JsonValue): string {
 
 export function scanApprovalPolicy(
   config: Readonly<JsonObject>,
+  onWarning?: (warning: string) => void,
 ): "never" | "on-request" {
   const configured = selectedSetting(config, "approval_policy");
-  return configured === "never" ? "never" : "on-request";
+  const policy = configured === "never" ? "never" : "on-request";
+  if (onWarning && configured != null && configured !== policy) {
+    const profile = config["profile"];
+    const context = profile == null ? "" : ` with profile ${inspect(profile)}`;
+    onWarning(
+      `Ignoring approval_policy=${inspect(configured)}${context}. Local scans use ${policy} unless you select never.`,
+    );
+  }
+  return policy;
 }
 
 /** @internal */
