@@ -34,6 +34,7 @@ import {
   type ScanTokenUsage,
 } from "./cost-model.js";
 import {
+  formatComponentFailures,
   formatComponentSummary,
   formatDeepScanReviews,
   formatItemCount,
@@ -499,7 +500,9 @@ export class ScanDashboard {
         dashboard.#startedAt = this.#options.clock.now();
         dashboard.setStage("Preparing scan");
       } else if (receipt.status !== "pending") {
-        const status = COMPONENT_STATUS[receipt.status];
+        const status = receipt.notStarted
+          ? "Not started"
+          : COMPONENT_STATUS[receipt.status];
         dashboard.#componentReviews = null;
         dashboard.#finishedAt = this.#options.clock.now();
         dashboard.setStage(status);
@@ -981,7 +984,9 @@ export class ScanDashboard {
         const status =
           receipt.status === "started"
             ? dashboard.#stage
-            : COMPONENT_STATUS[receipt.status];
+            : receipt.notStarted
+              ? "Not started"
+              : COMPONENT_STATUS[receipt.status];
         return { receipt, status, progress };
       });
     const progressWidth = Math.max(
@@ -1030,6 +1035,9 @@ export class ScanDashboard {
     const count = (status: ComponentReceipt["status"]) =>
       this.#components.filter(({ receipt }) => receipt.status === status)
         .length;
+    const notStarted = this.#components.filter(
+      ({ receipt }) => receipt.notStarted,
+    ).length;
     const selected = this.#components[this.#selectedComponent]?.receipt;
     const findings =
       this.#componentSummary ??
@@ -1043,7 +1051,7 @@ export class ScanDashboard {
     return this.#formatFrame([
       `  CODEX SECURITY  ·  COMPONENTS  ·  ${basename(this.#options.repository)}`,
       divider,
-      `  ${count("completed")} complete · ${count("started")} running · ${count("pending")} queued · ${count("failed")} failed`,
+      `  ${count("completed")} complete · ${count("started")} running · ${count("pending")} queued · ${formatComponentFailures(count("failed"), notStarted)}`,
       "",
       row(" ", "Component", "Status", "Progress", "Findings", "Cost"),
       ...table,
@@ -1079,8 +1087,9 @@ export class ScanDashboard {
     let summary: string;
     if (costs.length) {
       const partial = this.#components.some(
-        ({ dashboard }) =>
-          dashboard.#cost === null || dashboard.#usageCoverage !== "complete",
+        ({ dashboard, receipt }) =>
+          !receipt.notStarted &&
+          (dashboard.#cost === null || dashboard.#usageCoverage !== "complete"),
       );
       summary = formatScanCosts(costs) + (partial ? " (partial)" : "");
     } else {
@@ -1171,23 +1180,30 @@ export class ScanDashboard {
 
   #costLines(prefix: string): string[] {
     if (!this.#showCost) return [];
-    if (
-      this.#cost === null &&
-      this.#options.maxCostUsd === undefined &&
-      estimateScanCost(
-        this.#options.model?.model,
-        { input_tokens: 0, output_tokens: 0 },
-        this.#options.pricingContext,
-      ) === null
-    ) {
-      return [];
+    const limit = this.#options.maxCostUsd;
+    let cost: string;
+    if (this.#cost === null) {
+      if (limit === undefined) {
+        if (
+          estimateScanCost(
+            this.#options.model?.model,
+            { input_tokens: 0, output_tokens: 0 },
+            this.#options.pricingContext,
+          ) === null
+        )
+          return [];
+        return wrapActivity(
+          "  COST     ",
+          this.#usageCoverage === null ? "waiting for usage" : "unavailable",
+          this.#width(),
+        );
+      }
+      cost = `— / ${formatUsd(limit)}`;
+    } else {
+      cost = formatScanCost(this.#cost);
+      if (limit !== undefined)
+        cost += `; short-context budget baseline: ${formatUsd(this.#cost.estimatedUsd)} / ${formatUsd(limit)} · ${budgetBar(this.#cost.estimatedUsd, limit)}`;
     }
-    const cost =
-      this.#cost === null
-        ? this.#options.maxCostUsd === undefined
-          ? "waiting for usage"
-          : `— / ${formatUsd(this.#options.maxCostUsd)}`
-        : `${formatScanCost(this.#cost)}${this.#options.maxCostUsd === undefined ? "" : `; short-context budget baseline: ${formatUsd(this.#cost.estimatedUsd)} / ${formatUsd(this.#options.maxCostUsd)} · ${budgetBar(this.#cost.estimatedUsd, this.#options.maxCostUsd)}`}`;
     return wrapActivity(
       "  COST     ",
       `${prefix}${cost}${this.#usageCoverage === "unavailable" ? " (usage unavailable)" : ""}`,
