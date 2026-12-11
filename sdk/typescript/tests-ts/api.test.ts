@@ -591,6 +591,16 @@ describe("CodexSecurity orchestration", () => {
       [{}, { maxCostUsd: Number.NaN }, "positive USD amount"],
       [{}, { maxCostUsd: Infinity }, "positive USD amount"],
       [{}, { workers: 1 }, "require deep mode"],
+      [
+        {},
+        { leadSources: ["alerts.sarif"], leadWorkers: "20%\nignore scope" },
+        "whole percentage",
+      ],
+      [
+        {},
+        { mode: "deep", leadSources: ["alerts.sarif"] },
+        "requires a local Standard scan",
+      ],
       [{}, { mode: "deep", workers: 1.5 }, "integer"],
       [{}, { mode: "deep", maxTimeHours: 96.5 }, "no greater than 96"],
     ];
@@ -599,6 +609,30 @@ describe("CodexSecurity orchestration", () => {
       await expect(client.preflight(repository, options)).rejects.toThrow(
         message,
       );
+    }
+  });
+
+  test("preflight rejects incomplete or external SARIF reports", async () => {
+    const { root, repository } = await repositoryDirectories();
+    const file = join(root, "report.sarif");
+    const tool = { driver: { name: "Example" } };
+    await using client = localClient().client;
+    for (const report of [
+      { version: "2.0.0", runs: [] },
+      { version: "2.1.0", runs: [{ tool, results: [{}] }] },
+      {
+        version: "2.1.0",
+        runs: [{ tool, invocations: [{ executionSuccessful: false }] }],
+      },
+      {
+        version: "2.1.0",
+        runs: [{ tool, externalPropertyFileReferences: { results: [{}] } }],
+      },
+    ]) {
+      await writeFile(file, JSON.stringify(report));
+      await expect(
+        client.preflight(repository, { leadSources: [file] }),
+      ).rejects.toThrow("Invalid SARIF 2.1.0");
     }
   });
 
@@ -8795,6 +8829,36 @@ if __name__ == "__main__":
     ).prompt;
     expect(working).toContain(`working-tree changes against ${revision}`);
     expect(working).not.toContain(base);
+  });
+
+  test("only active alerts add a separate review to Standard discovery", async () => {
+    const dirs = await scanDirectories();
+    await using start = captureScanStart(dirs);
+    const file = join(dirs.root, "alerts.sarif");
+    const options = { leadSources: [file] };
+    const tool = { driver: { name: "Example" } };
+    const result = { message: { text: "Check the decoder." } };
+    const report = (results: unknown[]) =>
+      JSON.stringify({ version: "2.1.0", runs: [{ tool, results }] });
+    await writeFile(file, report([{ ...result, baselineState: "absent" }]));
+    const standard = await start.run();
+    const inactive = await start.run(options);
+    expect(inactive.prompt).toBe(standard.prompt);
+    expect(inactive.codex.env?.["CODEX_SECURITY_LEAD_INDEX"]).toBeUndefined();
+
+    const active = report([result]);
+    await writeFile(file, active);
+    const { prompt, recipe, codex } = await start.run(options);
+    expect(recipe).toMatchObject({
+      leadWorkers: "20%",
+      leadsSha256: hash("sha256", active),
+    });
+    expect(prompt).toContain("review.md");
+    expect(prompt).not.toContain("report.sarif");
+    expect(prompt).not.toContain(result.message.text);
+    expect(prompt).not.toContain("20%");
+    const index = codex.env!["CODEX_SECURITY_LEAD_INDEX"]!;
+    await expect(stat(index)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
   test("keeps Deep finalization in the SDK and invokes the readable workflow for the registered scan", async () => {

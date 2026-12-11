@@ -20,6 +20,7 @@ import { readProjectConfig } from "../src/project-config.js";
 import { git } from "./git-fixture.js";
 import { dependencies, fakeResult, fakeSecurity } from "./cli-fixtures.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { snykSarif } from "./support/snyk-import-fixtures.js";
 import { completeRun } from "./support/multiscan.js";
 import { rejecting, throwing } from "./support/errors.js";
 import {
@@ -240,81 +241,48 @@ test.each(["yaml", "json"])(
   },
 );
 
-const sarif = JSON.stringify({
-  version: "2.1.0",
-  runs: [
-    {
-      tool: { driver: { name: "Example" } },
-      results: [{ message: { text: "Check ownership." } }],
-    },
-  ],
-});
-
-test("--leads keeps Standard discovery and resolves SARIF relative to the caller", async () => {
-  const input = await fixture({});
-  const file = join(input.repository, "my alerts.sarif");
-  await writeFile(file, sarif);
-  const preview = await dryRun(input, ["--leads", "my alerts.sarif"]);
-  expect(preview).toMatchObject({
-    mode: "standard",
-    leadSources: [{ source: file, alerts: 1 }],
-    leadWorkers: "20%",
-  });
-  expect(preview.leadSources[0].sha256).toMatch(/^[a-f0-9]{64}$/);
-  expect(preview.knowledgeBasePaths).toBeUndefined();
-  expect(JSON.stringify(preview)).not.toContain("Check ownership.");
-});
-
 test("--lead-workers requires inputs and a whole percentage", async () => {
   const input = await fixture({});
-  expect((await dryRun(input)).leadWorkers).toBeUndefined();
   await dryRun(input, ["--lead-workers", "20%"], {}, "requires --leads");
-  for (const value of ["20", "0.5%", "-10%"]) {
-    await dryRun(input, ["--lead-workers", value], {}, "whole percentage");
-  }
+  await dryRun(input, ["--lead-workers", "0.5%"], {}, "whole percentage");
 });
 
-test("configured inputs match repeated --leads and explicit flags replace the list", async () => {
+test("CLI leads replace configured inputs and resolve relative to the caller", async () => {
   const input = await fixture({
     scan: { inputs: ["dependencies", "report.sarif"], lead_workers: "100%" },
   });
-  const report = join(input.configDirectory, "report.sarif");
-  await writeFile(report, sarif);
-  await writeFile(
-    join(input.repository, "requirements.txt"),
-    "example==1.0.0\n",
-  );
+  const report = JSON.stringify(snykSarif());
+  const configured = join(input.configDirectory, "report.sarif");
+  await writeFile(configured, report);
   await dryRun(input, [], {}, "require a local advisory cache");
+
   const state = join(input.root, "state");
   await mkdir(state, { recursive: true });
-  const record = {
-    id: "CVE-2099-1234",
-    database_specific: { severity: "HIGH" },
-    affected: [
-      { package: { ecosystem: "PyPI", name: "example" }, versions: ["1.0.0"] },
+  const cache = join(state, "advisories.jsonl");
+  await writeFile(cache, "");
+  expect(await dryRun(input)).toMatchObject({
+    leadWorkers: "100%",
+    leadSources: [
+      { source: "dependencies", alerts: 0 },
+      { source: configured, alerts: 1 },
     ],
-  };
-  await writeFile(join(state, "advisories.jsonl"), JSON.stringify(record));
-  const combined = await dryRun(input);
-  expect(combined.leadWorkers).toBe("100%");
-  expect(combined.leadSources).toMatchObject([
-    { source: "dependencies", alerts: 1, dependencies: { versions: 1 } },
-    { source: report, alerts: 1 },
-  ]);
-  const cli = await dryRun(input, [
-    "--leads=dependencies",
+  });
+
+  await writeFile(cache, "\ninvalid\n");
+  await dryRun(input, [], {}, "line 2");
+  const file = join(input.repository, "report.sarif");
+  await writeFile(file, report);
+  const preview = await dryRun(input, [
     "--leads",
-    report,
-    "--lead-workers=200%",
+    "report.sarif",
+    "--lead-workers=0%",
   ]);
-  expect(cli.leadWorkers).toBe("200%");
-  expect(cli.leadSources).toEqual(combined.leadSources);
-  expect((await dryRun(input, ["--lead-workers", "0%"])).leadWorkers).toBe(
-    "0%",
-  );
-  expect((await dryRun(input, ["--leads", report])).leadSources).toEqual(
-    combined.leadSources.slice(1),
-  );
+  expect(preview).toMatchObject({
+    mode: "standard",
+    leadWorkers: "0%",
+    leadSources: [{ source: file, alerts: 1 }],
+  });
+  expect(JSON.stringify(preview)).not.toContain("SNYK-EXAMPLE-1");
 });
 
 test("info resolves a config and its sources without a target, prompt reads, or runtime", async () => {

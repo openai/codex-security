@@ -5,13 +5,13 @@ import { fetchEpss } from "../src/epss.js";
 const cves = new Set(["CVE-2099-1000", "CVE-2099-1001", "CVE-2099-1002"]);
 
 test("matches the daily FIRST archive locally without disclosing the CVE list", async () => {
-  const requests: string[] = [];
+  const requests: { url: string; body: RequestInit["body"] }[] = [];
   let date = "";
   const scores = await fetchEpss(
     cves,
     new AbortController().signal,
-    async (url) => {
-      requests.push(url);
+    async (url, { body }) => {
+      requests.push({ url, body });
       date = /epss_scores-(\d{4}-\d{2}-\d{2})/.exec(url)![1]!;
       const csv = [
         `#model_version:v4,score_date:${date}T00:00:00+0000`,
@@ -25,7 +25,10 @@ test("matches the daily FIRST archive locally without disclosing the CVE list", 
     },
   );
   expect(requests).toEqual([
-    `https://raw.githubusercontent.com/empiricalsec/epss_scores/main/${date.slice(0, 4)}/epss_scores-${date}.csv.gz`,
+    {
+      url: `https://raw.githubusercontent.com/empiricalsec/epss_scores/main/${date.slice(0, 4)}/epss_scores-${date}.csv.gz`,
+      body: undefined,
+    },
   ]);
   expect(scores).toEqual({
     "CVE-2099-1000": { date, score: 0, percentile: 0 },

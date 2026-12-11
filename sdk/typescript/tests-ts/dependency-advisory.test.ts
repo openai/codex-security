@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import {
   affectedByFrozenVersion,
+  affectedByOsvEntry,
   sinkCatalogSchema,
   frozenDependencyAdvisorySchema,
   lookupDependencyAdvisory,
@@ -347,25 +348,12 @@ test("frozen advisories match Python distribution aliases only in their ecosyste
 });
 
 test("compares numeric Maven releases and ordered prereleases conservatively", () => {
-  const pkg = { ecosystem: "Maven", name: "example:codec" };
   const affected = (version: string, fixed: string) =>
-    affectedByFrozenVersion(pkg, version, [
-      {
-        id: "example",
-        url: "https://example.invalid/advisory",
-        affected: [
-          {
-            package: pkg,
-            ranges: [
-              {
-                type: "ECOSYSTEM",
-                events: [{ introduced: "1.0-beta2" }, { fixed }],
-              },
-            ],
-          },
-        ],
-      },
-    ]);
+    affectedByOsvEntry("Maven", version, {
+      ranges: [
+        { type: "ECOSYSTEM", events: [{ introduced: "1.0-beta2" }, { fixed }] },
+      ],
+    });
   expect(affected("1.0-alpha3", "1.1.0")).toBe(false);
   expect(affected("1.0-M2", "1.0-M10")).toBe(true);
   expect(affected("1.0-rc1", "1")).toBe(true);

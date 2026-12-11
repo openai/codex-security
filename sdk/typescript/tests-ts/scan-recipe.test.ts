@@ -1,4 +1,4 @@
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, expect, test } from "bun:test";
 import { parse, stringify } from "smol-toml";
@@ -17,6 +17,7 @@ import {
 import { createCliTest } from "./support/cli-run.js";
 import { useTestPython } from "./support/python.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { semgrepSarif } from "./support/semgrep-import-fixtures.js";
 import { writeSession } from "./support/usage-rollout.js";
 import { workbenchCommand } from "./support/workbench-command.js";
 
@@ -111,9 +112,20 @@ type Launch = {
   providers: unknown;
   profile?: string;
   prompt: string;
-  leadReview?: string;
-  leadReport?: string;
+  leads?: Awaited<ReturnType<typeof readLeads>>;
 };
+
+async function readLeads(directory: string) {
+  const names = (await readdir(directory)).filter((name) =>
+    name.endsWith(".sarif"),
+  );
+  const read = (name: string) => readFile(join(directory, name), "utf8");
+  const files = await Promise.all(names.sort().map(read));
+  return {
+    review: await read("review.md"),
+    reports: files.map((text) => JSON.parse(text)),
+  };
+}
 
 // Use the real recipe producer, workbench and CLI replay. Stop at inference
 // after recording the public settings and native provider file for the turn.
@@ -127,7 +139,7 @@ async function campaign(
   const command = workbenchCommand(python()!, () => environment);
   let threads = 0;
   async function attempt(args: string[], overrides?: JsonObject) {
-    const { runCli, stderr } = createCliTest(main);
+    const { runCli, stdout, stderr } = createCliTest(main);
     let launch!: Launch;
     const status = await runCli([...args, "--json"], {
       ...dependencies({ environment, currentDirectory: root }),
@@ -168,16 +180,7 @@ async function campaign(
                     providers,
                     profile,
                     prompt,
-                    ...(index && {
-                      leadReview: await readFile(
-                        join(index, "review.md"),
-                        "utf8",
-                      ),
-                      leadReport: await readFile(
-                        join(index, "report.sarif"),
-                        "utf8",
-                      ),
-                    }),
+                    leads: index ? await readLeads(index) : undefined,
                   };
                   await writeSession(home, id, {}, { cwd });
                   return {
@@ -198,7 +201,7 @@ async function campaign(
           },
         ),
     });
-    return { status, stderr: stderr.text(), launch };
+    return { status, stdout: stdout.text(), stderr: stderr.text(), launch };
   }
   async function run(args: string[], overrides?: JsonObject) {
     const { status, stderr, launch } = await attempt(args, overrides);
@@ -234,88 +237,118 @@ async function campaign(
   return { ...dirs, command, start, attempt };
 }
 
-test("Standard resumes with the same --leads file and rejects a changed report", async () => {
-  const { root, start, attempt } = await campaign("standard", true);
-  const file = join(root, "alerts.sarif");
+function mixedSarif() {
+  const run = semgrepSarif().runs[0]!;
+  const result = run.results[0]!;
+  const active = [
+    { ...result, kind: "review", suppressions: [{ status: "underReview" }] },
+    { ...result, suppressions: [{ status: "rejected" }] },
+  ];
+  const inactive = [
+    { ...result, suppressions: [{ status: "accepted" }] },
+    { ...result, kind: "pass", suppressions: [] },
+  ];
   const document = JSON.stringify({
     version: "2.1.0",
     runs: [
-      {
-        tool: { driver: { name: "Example" } },
-        results: [{ message: { text: "Check ownership." } }],
-      },
+      { ...run, results: [...active, result] },
+      { ...run, results: inactive },
     ],
   });
-  await writeFile(file, document);
-  const { id, recipe, replay } = await start({}, [
-    "--leads",
-    file,
-    "--lead-workers",
-    "200%",
-  ]);
-  expect(recipe).toMatchObject({
-    mode: "standard",
-    leadSources: [file],
-    leadWorkers: "200%",
-  });
-  expect(recipe["leadsSha256"]).toMatch(/^[a-f0-9]{64}$/);
-  await writeFile(file, document + " ");
-  const changed = await attempt(["scans", "resume", id]);
-  expect(changed.stderr).toContain("original lead inputs");
-  expect(changed.launch).toBeUndefined();
-  await writeFile(file, document);
-  for (const action of ["resume", "rerun"] as const) {
-    const { prompt, leadReview } = await replay(action);
-    expect(prompt).toContain("review.md");
-    expect(prompt).not.toContain("report.sarif");
-    expect(prompt).not.toContain("200%");
-    expect(leadReview).toContain("200% of N");
-  }
-});
+  const filtered = {
+    version: "2.1.0",
+    runs: [
+      { ...run, results: active },
+      { ...run, results: [] },
+    ],
+  };
+  return { document, filtered };
+}
 
-test("dependency scans fetch scores once, resume with the original scores and refresh on rerun", async () => {
-  const score = { date: "2026-10-05", score: 0.9, percentile: 0.99 };
+function dependencyAlert(scan: Launch) {
+  const { results } = scan
+    .leads!.reports.flatMap((report) => report.runs)
+    .find((run) => run.tool.driver.name === "OSV");
+  expect(results).toHaveLength(1);
+  return results[0].properties;
+}
+
+test("mixed leads preserve SARIF evidence, pin scores on resume and refresh them on rerun", async () => {
   const requests: string[][] = [];
-  const { repository, environment, start, attempt } = await campaign(
+  const cve = "CVE-2099-1234";
+  const snapshot = { date: "2026-10-05", percentile: 0.99 };
+  const { root, repository, environment, start, attempt } = await campaign(
     "standard",
     true,
     async (cves) => {
       requests.push([...cves]);
-      return { "CVE-2099-1234": score };
+      return { [cve]: { ...snapshot, score: requests.length / 10 } };
     },
   );
   const state = environment.CODEX_SECURITY_STATE_DIR;
   await mkdir(state, { recursive: true });
   await writeFile(join(repository, "requirements.txt"), "codec==1.2.0\n");
-  await writeFile(
-    join(state, "advisories.jsonl"),
+  const records = ["GHSA-a", "GHSA-b"].map((id) =>
     JSON.stringify({
-      id: "GHSA-example",
-      aliases: ["CVE-2099-1234"],
+      id,
+      aliases: [cve],
       database_specific: { severity: "HIGH" },
       affected: [
         { package: { ecosystem: "PyPI", name: "codec" }, versions: ["1.2.0"] },
       ],
     }),
   );
-  const preview = await attempt([
-    "scan",
-    repository,
+  await writeFile(join(state, "advisories.jsonl"), records.join("\n"));
+
+  const file = join(root, "alerts.sarif");
+  const { document, filtered } = mixedSarif();
+  await writeFile(file, document);
+  const flags = [
     "--leads=dependencies",
-    "--dry-run",
-  ]);
+    "--leads",
+    file,
+    "--leads",
+    file,
+    "--lead-workers=200%",
+  ];
+  const preview = await attempt(["scan", repository, ...flags, "--dry-run"]);
   expect(preview.status, preview.stderr).toBe(0);
+  expect(JSON.parse(preview.stdout).leadSources).toMatchObject([
+    { alerts: 1, dependencies: { versions: 1 } },
+    { alerts: 2 },
+  ]);
   expect(requests).toHaveLength(0);
-  const { launch, replay, recipe } = await start({}, ["--leads=dependencies"]);
-  expect(requests).toEqual([["CVE-2099-1234"]]);
-  expect(launch.prompt).not.toContain("CVE-2099-1234");
-  expect(launch.leadReview).toContain("properties.epss");
-  expect(recipe["epss"]).toEqual({ "CVE-2099-1234": score });
-  const alert = JSON.parse(launch.leadReport!).runs[0].results[0];
-  expect(alert.properties.epss).toEqual(score);
-  expect((await replay("resume")).leadReport).toBe(launch.leadReport);
+
+  const { id, launch, recipe, replay } = await start({}, flags);
+  expect(recipe).toMatchObject({
+    leadSources: ["dependencies", file],
+    leadWorkers: "200%",
+  });
+  expect(requests).toEqual([[cve]]);
+  expect(launch.prompt).not.toContain(cve);
+  expect(launch.prompt).not.toContain("200%");
+  const { reports, review } = launch.leads!;
+  expect(review).toContain("200%");
+  expect(review).toContain("properties.epss");
+  expect(reports).toHaveLength(2);
+  expect(reports).toContainEqual(filtered);
+  const alert = dependencyAlert(launch);
+  expect(alert.advisories).toHaveLength(2);
+  expect(alert.epss).toEqual({ ...snapshot, score: 0.1 });
+
+  await writeFile(file, document + " ");
+  const changed = await attempt(["scans", "resume", id]);
+  expect(changed.stderr).toContain("original lead inputs");
+  expect(changed.launch).toBeUndefined();
+  await writeFile(file, document);
+  expect((await replay("resume")).leads?.reports).toEqual(reports);
   expect(requests).toHaveLength(1);
-  await replay("rerun");
+
+  // Rerun reads the current inputs. Only the dependency alert is still active.
+  await writeFile(file, JSON.stringify(semgrepSarif()));
+  const rerun = await replay("rerun");
+  expect(rerun.leads?.review).toContain("report.sarif");
+  expect(dependencyAlert(rerun).epss.score).toBe(0.2);
   expect(requests).toHaveLength(2);
 });
 
