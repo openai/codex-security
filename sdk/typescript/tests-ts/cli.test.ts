@@ -3931,7 +3931,7 @@ command="synthetic-auth"`,
     expect(plan.costLimitNote).toContain("short-context API prices");
     expect(plan.costLimitNote).toContain("In-flight requests");
     expect(plan.costLimitNote).toContain("ChatGPT allowance");
-    expect(plan.costLimitNote).not.toContain("before discovery finishes");
+    expect(plan.costLimitNote).not.toContain("Deep Scan");
   });
 
   test.each([
@@ -3975,10 +3975,17 @@ command="synthetic-auth"`,
       expect(note).toContain("short-context API prices");
       expect(note).toMatch(/before discovery finishes.*checkpoints.*failed/i);
       expect(note).toMatch(
-        /after discovery finishes.*partial result.*validated findings.*deferring unfinished validation/i,
+        /without a usable checkpoint.*no report or findings/i,
       );
-      expect(note).toContain("report.md");
-      expect(note).toContain("See scan-manifest.json for the scan status.");
+      expect(note).toMatch(
+        /after discovery finishes.*measured.*partial result.*validated findings.*defer/i,
+      );
+      for (const file of ["scan-manifest.json", "findings.json", "report.md"])
+        expect(note).toContain(file);
+      expect(note).toMatch(/exports\/results\.sarif.*best effort/i);
+      expect(note).toContain("scan.status");
+      expect(note).toContain("scan.review.deferredCount");
+      expect(note).toMatch(/no manifest.*codex-security scans show SCAN_ID/i);
     },
   );
 

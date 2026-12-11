@@ -1380,9 +1380,7 @@ test("reports Deep Scan cost-limit disk output only when a cost limit is set", a
   expect(capped).toMatchObject({
     mode: "deep",
     maxCostUsd: 12,
-    costLimitNote: expect.stringMatching(
-      /before discovery finishes.*after discovery finishes.*deferring unfinished validation/i,
-    ),
+    costLimitNote: expect.stringContaining("codex-security scans show SCAN_ID"),
   });
 });
 

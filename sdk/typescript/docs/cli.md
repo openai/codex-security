@@ -746,9 +746,9 @@ Pass boolean scan options as bare flags or use lowercase `=true` or `=false`.
 
 When a cost limit is configured, `scan --dry-run` shows the resolved
 `maxCostUsd` and a `costLimitNote` explaining how the scan measures usage
-against the limit and why in-flight requests can exceed it. For Deep scans,
-`costLimitNote` also explains what remains on disk if the limit is reached
-before or after discovery finishes.
+against the limit and why in-flight requests can exceed it. For Deep Scans,
+the note also explains what can remain on disk if the scan exceeds the limit
+before or after discovery finishes and how to check the status without a manifest.
 
 Whole-codebase and path scans also accept ordinary directories, including SVN
 working copies. Their source inventories exclude `.git` and `.svn` metadata.
@@ -1764,16 +1764,22 @@ The workbench reads compressed `.jsonl.zst` sessions with `compression.zstd`
 Node.js decoder bundled with the plugin.
 Without a limit, usage reporting remains best effort.
 
+If a Deep Scan exceeds the limit before discovery finishes, it fails.
+The workbench can merge saved worker or parent checkpoints and seal the
+results with `scan.status` set to `failed`. Without a usable checkpoint, no
+results are sealed. If there is no manifest, run `codex-security scans show SCAN_ID`
+with the ID from the failure summary.
+
 If Deep Scan completes discovery and the measured cost already exceeds the
 limit, it can return a sealed report even with missing worker usage. When
 usage is incomplete, the SDK returns `cost: null` and warns that the estimate
 is partial.
 
-A report sealed at the cost limit retains unvalidated candidates as
-follow-up work. The saved report and the manifest's `scan.scope.limitations`
-record that validation was deferred.
-Reaching a configured limit with a valid finalized report returns `0` by default,
-or `1` if findings meet a configured failure threshold.
+Such a report keeps validated findings and defers unfinished validation.
+Even when `scan.status` is `completed`, check the manifest's
+`scan.review.deferredCount` and `scan.scope.limitations` for unfinished work.
+A completed scan returns `0` by default or `1` if findings meet a configured
+failure threshold.
 
 When a worker turn fails with a known policy refusal or an
 exhausted usage limit, Deep Scan stops retries and replacements, cancels active
