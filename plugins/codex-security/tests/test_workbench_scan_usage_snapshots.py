@@ -1172,42 +1172,177 @@ def test_worker_snapshot_checks_missing_reads_against_the_thread_total(
     assert usage.tokens["cacheWriteInputTokensReported"] is False
 
 
-def _worker_cache_reset(scan_usage, tmp_path, position, next_turn=None, thread_reads=None):
+@pytest.mark.parametrize("position", [0, 1, 2])
+def test_worker_reset_advances_before_a_later_receipt(scan_usage, tmp_path, position):
+    first, second = _sparse_worker_responses(20)
+    third = _response_event(START, "scan-worker", "third", 10, 1)
+    third["payload"].update(
+        thread_token_usage=_tokens(60, 6, cached_input_tokens=20, writes=None),
+        turn_token_usage=_tokens(60, 6, cached_input_tokens=None, writes=None),
+    )
+    events = [first, second, third]
+    events.insert(position, _token_event(START, 50, 5, cached_input_tokens=None, writes=25))
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        _token_event(START, 30, 3, cached_input_tokens=30),
+        events,
+        turn="legacy",
+        following=_token_event(START, 70, 7, cached_input_tokens=20, writes=25),
+    )
+    assert usage.tokens["totalTokens"] == 77
+    assert not usage.warnings
+
+
+@pytest.mark.parametrize("position", [0, 1, 2])
+def test_worker_snapshot_can_still_include_the_parent(scan_usage, tmp_path, position):
+    events = _sparse_worker_responses(21)
+    events.insert(position, _token_event(START, 50, 5, cached_input_tokens=None, writes=30))
+    # The worker alone would need 51 inputs. The parent and first receipt
+    # have only 15 reads, so their 30 writes still fit.
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        _token_event(START, 30, 3, writes=30),
+        events,
+    )
+    assert usage.tokens["totalTokens"] == 55
+    assert not usage.warnings
+
+
+@pytest.mark.parametrize("position", [0, 1, 2])
+def test_worker_reset_drops_the_parents_unclassified_input(scan_usage, tmp_path, position):
+    events = _worker_responses()
+    events.insert(position, _token_event(START, 50, 5, cached_input_tokens=None, writes=30))
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        _token_event(START, 30, 3, cached_input_tokens=20, writes=None),
+        events,
+        turn="turn-scan-worker",
+        following=_token_event(START, 60, 6, cached_input_tokens=15, writes=40),
+    )
+    assert usage.tokens == _counts(60, 15, 6, cache_write_input_tokens=40)
+    assert not usage.warnings
+
+
+@pytest.mark.parametrize("position", [0, 1, 2])
+def test_missing_reads_on_an_earlier_receipt_still_need_the_thread_total(
+    scan_usage, tmp_path, position
+):
+    first, second = _sparse_worker_responses(21)
+    first["payload"].update(
+        usage=_tokens(20, 2, cached_input_tokens=None, writes=None),
+        thread_token_usage=_tokens(20, 2, cached_input_tokens=20, writes=None),
+        turn_token_usage=_tokens(20, 2, cached_input_tokens=None, writes=None),
+    )
+    second["payload"]["usage"] = _tokens(30, 3, cached_input_tokens=1, writes=None)
+    events = [first, second]
+    events.insert(position, _token_event(START, 50, 5, cached_input_tokens=None, writes=30))
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        _token_event(START, 30, 3, cached_input_tokens=25),
+        events,
+    )
+    assert usage.warnings == {"token_breakdown_unavailable"}
+    assert usage.tokens["cachedInputTokens"] == 1
+
+
+@pytest.mark.parametrize("position", [0, 1, 2])
+def test_worker_checks_omitted_writes_before_retaining_the_parent(scan_usage, tmp_path, position):
+    first, second = _worker_responses()
+    first["payload"].update(
+        usage=_tokens(20, 2, writes=None),
+        thread_token_usage=_tokens(20, 2, writes=12),
+        turn_token_usage=_tokens(20, 2, writes=None),
+    )
+    second["payload"].update(
+        usage=_tokens(30, 3, writes=None),
+        thread_token_usage=_tokens(50, 5, writes=15),
+        turn_token_usage=_tokens(50, 5, writes=None),
+    )
+    events = [first, second]
+    # The parent's ten writes plus the first twelve cannot fit alongside
+    # thirty reads. The worker's fifteen writes can.
+    events.insert(position, _token_event(START, 50, 5, cached_input_tokens=30, writes=None))
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        _token_event(START, 30, 3, writes=10),
+        events,
+        turn="legacy",
+        following=_token_event(START, 60, 6, cached_input_tokens=30, writes=15),
+    )
+    assert usage.tokens["totalTokens"] == 66
+    assert usage.tokens["cacheWriteInputTokens"] == 0
+    assert not usage.warnings
+
+
+@pytest.mark.parametrize("copies", [1, 2])
+def test_late_worker_snapshot_keeps_newer_receipts(scan_usage, tmp_path, copies):
+    events = _sparse_worker_responses(21)
+    events.extend([_token_event(START, 50, 5, cached_input_tokens=None, writes=30)] * copies)
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        _token_event(START, 30, 3),
+        events,
+        turn="legacy",
+        following=_token_event(START, 90, 9, cached_input_tokens=21, writes=35),
+    )
+    assert usage.tokens["totalTokens"] == 66
+    assert usage.tokens["cacheWriteInputTokens"] == 5
+    assert not usage.warnings
+
+
+def _worker_responses():
     first = _response_event(START, "scan-worker", "first", 20, 2, cached_input_tokens=15)
     second = _response_event(START, "scan-worker", "second", 30, 3)
-    if thread_reads is None:
-        total = _tokens(50, 5, cached_input_tokens=15, writes=30)
-        second["payload"].update(
-            usage=_tokens(30, 3, writes=30),
-            thread_token_usage=total,
-            turn_token_usage=total,
-        )
-    else:
-        second["payload"].update(
-            usage=_tokens(30, 3, cached_input_tokens=None, writes=None),
-            thread_token_usage=_tokens(50, 5, cached_input_tokens=thread_reads, writes=None),
-            turn_token_usage=_tokens(50, 5, cached_input_tokens=None, writes=None),
-        )
-    # The parent and first receipt also add up to 50 inputs, but their
-    # 30 reads cannot fit alongside the snapshot's 30 writes.
-    snapshot = _token_event(START, 50, 5, cached_input_tokens=None, writes=30)
-    events = [first, second]
-    events.insert(position, snapshot)
+    total = _tokens(50, 5, cached_input_tokens=15, writes=30)
+    second["payload"].update(
+        usage=_tokens(30, 3, writes=30),
+        thread_token_usage=total,
+        turn_token_usage=total,
+    )
+    return [first, second]
+
+
+def _sparse_worker_responses(thread_reads):
+    first, second = _worker_responses()
+    second["payload"].update(
+        usage=_tokens(30, 3, cached_input_tokens=None, writes=None),
+        thread_token_usage=_tokens(50, 5, cached_input_tokens=thread_reads, writes=None),
+        turn_token_usage=_tokens(50, 5, cached_input_tokens=None, writes=None),
+    )
+    return [first, second]
+
+
+def _worker_cache_reset(scan_usage, tmp_path, position, next_turn=None, thread_reads=None):
+    events = _worker_responses() if thread_reads is None else _sparse_worker_responses(thread_reads)
+    events.insert(position, _token_event(START, 50, 5, cached_input_tokens=None, writes=30))
+    return _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        _token_event(START, 30, 3, cached_input_tokens=15),
+        events,
+        turn=next_turn,
+        following=_token_event(START, 60, 6, cached_input_tokens=15, writes=30),
+    )
+
+
+def _read_worker_snapshots(scan_usage, tmp_path, parent, events, *, turn=None, following=None):
     events.append(_task(START, "task_complete", "turn-scan-worker"))
-    if next_turn is not None:
+    if turn is not None:
         events.extend(
-            [
-                _task(START, "task_started", next_turn),
-                _token_event(START, 60, 6, cached_input_tokens=15, writes=30),
-                _task(START, "task_complete", next_turn),
-            ]
+            [_task(START, "task_started", turn), following, _task(START, "task_complete", turn)]
         )
     worker = _rollout(
         tmp_path,
         "scan-worker",
         events,
         parent_thread_id="scan-parent",
-        copied_events=[_token_event(START, 30, 3, cached_input_tokens=15)],
+        copied_events=[parent],
     )
     return _measure_rollout(
         scan_usage, worker, START, START, thread_id="scan-worker", parent_id="scan-parent"
