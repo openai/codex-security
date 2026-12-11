@@ -1,3 +1,4 @@
+import { withoutTenzaiToken } from "./tenzai-environment.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 import { isUtf8 } from "node:buffer";
 import { execFile } from "node:child_process";
@@ -751,7 +752,12 @@ export async function resolveSecurityPolicyGuidance(
         out: "-",
       }),
     ],
-    { encoding: "utf8", maxBuffer: Infinity, env: environment, signal },
+    {
+      encoding: "utf8",
+      maxBuffer: Infinity,
+      env: withoutTenzaiToken(environment ?? process.env),
+      signal,
+    },
   );
   return stdout;
 }

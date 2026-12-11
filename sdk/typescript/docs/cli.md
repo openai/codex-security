@@ -975,6 +975,15 @@ An inconclusive assessment can return `incomplete` with exit code 0. JSON
 also includes the AWS finding ID and ARN after acceptance and the issue ID
 and ARN when found.
 
+Tenzai starts a paid test per selected finding on the authorized
+`scan.validation.tenzai.target_url` in the existing `application_id`.
+Set `TENZAI_SERVICE_ACCOUNT_TOKEN` in the host environment. For a tenant
+with multiple organizations, set `TENZAI_ORG_ID` to the application's
+organization UUID. A plain occurrence ID starts a test or polls the existing
+one, including a blocked test. To authorize a paid replacement after fixing
+a blocker, pass `OCCURRENCE_ID@TEST_ID` to `validate --scan`. Use the exact
+pair from the failed test. See [Tenzai validation](https://github.com/openai/codex-security/blob/main/docs/tenzai-validation.md).
+
 To resume, use the original scan ID, pending occurrence IDs, configuration
 and private host state. New uploads and retries without receipts require
 the original checkout and scan snapshot. With a receipt, the host can poll
@@ -2115,7 +2124,7 @@ on stderr to verify that every finding belongs to the repository you specify.
 
 For Tenable One Code Repository findings, use `--provider tenable --to local` and set `--source-repository-url` to the checkout’s verified HTTPS remote. [Tenable export and import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/tenable.md)
 
-For Tenzai Test findings, export all pages with `tenzai --output json finding list --test-id UUID --paginate`, then use `--provider tenzai --to local` and `--source-repository-url` for the verified source repository. The URL must match a Git fetch remote of the selected checkout. Native code references and runtime evidence are retained without guessing checkout locations. [Tenzai export and import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/tenzai.md)
+Use `codex-security import tenzai TEST_ID --format json` with `TENZAI_SERVICE_ACCOUNT_TOKEN` to collect all findings from a Tenzai Test. For a Test covering multiple repositories, select the findings verified for this checkout with the SDK's `collectTenzaiFindings`. Save the JSON array in a private directory outside the checkout, then use `--provider tenzai --to local` and `--source-repository-url` for the verified source repository. The URL must match a Git fetch remote of the selected checkout. [Tenzai export and import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/tenzai.md)
 
 For CrowdStrike FCS CLI 4.x IaC reports, use `--provider crowdstrike --to local` and select the directory where FCS ran with `--repository`. It does not need to be a Git checkout, but each scanned file must be unchanged since the scan. Add `--source-repository-url` to record the repository; it must match a fetch remote when the directory is a Git checkout. A `git::https://` report names its repository, and a different `--source-repository-url` stops the import. [CrowdStrike import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/crowdstrike.md)
 

@@ -1,3 +1,4 @@
+import { withoutTenzaiToken } from "./tenzai-environment.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { constants } from "node:fs";
 import { pathToFileURL } from "node:url";
@@ -286,7 +287,7 @@ export async function inspectTrustedExecutable(
     }
   }
 
-  const sanitizedEnvironment = { ...environment };
+  const sanitizedEnvironment = withoutTenzaiToken(environment);
   for (const name of Object.keys(sanitizedEnvironment)) {
     if (name.toUpperCase() === "PATH") delete sanitizedEnvironment[name];
   }

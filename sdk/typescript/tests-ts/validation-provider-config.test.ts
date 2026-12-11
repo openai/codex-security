@@ -2,6 +2,7 @@ import { expect, test, spyOn } from "bun:test";
 import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { ContinuumValidationProvider } from "../src/continuum-validation-provider.js";
+import { TenzaiValidationProvider } from "../src/tenzai-validation-provider.js";
 import { ScanResult } from "../src/index.js";
 import { resolveProjectConfig } from "../src/project-config.js";
 import type {
@@ -73,14 +74,12 @@ test("project settings preserve the configured Continuum AWS profile", () => {
   expect(options.validationProvider?.continuum?.aws_profile).toBe(profile);
 });
 
-test("saved validation rejects a stopped scan and limits retry guidance to the pending occurrence", async () => {
-  await using dir = await scopedTemporaryDirectory("saved-validation-");
-  const file = await configuration(dir.path);
-  const findings = scanResult(dir.path).findings.findings;
+function savedValidation(directory: string) {
+  const findings = scanResult(directory).findings.findings;
   const scan = {
     scanId: "scan",
-    targetPath: dir.path,
-    progress: { status: "failed" },
+    targetPath: directory,
+    progress: { status: "complete" },
     sealManifestDigest: "sha256:" + "a".repeat(64),
     findings: findings.map(({ occurrenceId, findingId }) => ({
       occurrenceId,
@@ -88,10 +87,63 @@ test("saved validation rejects a stopped scan and limits retry guidance to the p
     })),
   };
   const deps = dependencies({
-    currentDirectory: dir.path,
+    currentDirectory: directory,
     onWorkbench: () => ({ scan }),
     readSavedFindings: async () => findings,
   });
+  return { scan, findings, deps };
+}
+
+test("Tenzai replacement approval names one occurrence and its failed test", async () => {
+  await using dir = await scopedTemporaryDirectory("saved-tenzai-");
+  const file = join(dir.path, "config.json");
+  const testId = "00000000-0000-4000-8000-000000000001";
+  await writeJson(file, {
+    scan: {
+      validation: {
+        provider: "tenzai",
+        tenzai: { target_url: "https://example.test", application_id: testId },
+      },
+    },
+  });
+  const { deps, findings } = savedValidation(dir.path);
+  const args = ["validate", "--scan", "scan", "-c", file, "--json"];
+  using provider = spyOn(
+    TenzaiValidationProvider.prototype,
+    "validateBatch",
+  ).mockResolvedValue([
+    assessment("occ_1", {
+      provider: "tenzai",
+      findingId: testId,
+      restartRequired: true,
+      unavailable: "blocked",
+    }),
+  ]);
+  const poll = createCliTest(main);
+  expect(await poll.runCli([...args, "occ_1"], deps)).toBe(1);
+  expect(provider.mock.calls[0]?.[1].restartFailedOccurrences?.size).toBe(0);
+  const approval = `occ_1@${testId}`;
+  expect(poll.stderr.text()).toContain(approval);
+  provider.mockResolvedValue([
+    assessment("occ_1", { provider: "tenzai", unavailable: "missing receipt" }),
+  ]);
+  const missing = createCliTest(main);
+  expect(await missing.runCli([...args, approval], deps)).toBe(1);
+  expect(missing.stderr.text()).toContain(approval);
+  expect(provider.mock.calls[1]?.[0]).toEqual([findings[1]!]);
+  expect(
+    provider.mock.calls[1]?.[1].restartFailedOccurrences?.get("occ_1"),
+  ).toBe(testId);
+  for (const bad of ["occ_1@bad", `csf_1@${testId}`, approval + "@extra"])
+    expect(await createCliTest(main).runCli([...args, bad], deps)).toBe(2);
+  expect(provider).toHaveBeenCalledTimes(2);
+});
+
+test("saved validation rejects a stopped scan and limits retry guidance to the pending occurrence", async () => {
+  await using dir = await scopedTemporaryDirectory("saved-validation-");
+  const file = await configuration(dir.path);
+  const { findings, scan, deps } = savedValidation(dir.path);
+  scan.progress.status = "failed";
   const args = ["validate", "--scan", "scan", "-c", file, "occ_1"];
   const pending = assessment("occ_1", {
     findingId: "accepted",

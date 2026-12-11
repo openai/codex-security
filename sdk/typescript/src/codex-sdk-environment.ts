@@ -2,17 +2,24 @@ import { existsSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { delimiter, dirname, join } from "node:path";
 import { PluginBootstrapError } from "./errors.js";
+import { TENZAI_TOKEN_ENV } from "./tenzai-environment.js";
 import { campaignExecutable } from "./trusted-executable.js";
 
-/** Build a Codex environment without the local embeddings credential. */
+function isHostCredential(name: string): boolean {
+  const key = name.toUpperCase();
+  return (
+    key === "CODEX_SECURITY_EMBEDDINGS_API_KEY" || key === TENZAI_TOKEN_ENV
+  );
+}
+
+/** Keep host integration credentials out of Codex child processes. */
 export function definedEnvironment(
   environment: Readonly<NodeJS.ProcessEnv>,
 ): Record<string, string> {
   return Object.fromEntries(
     Object.entries(environment).filter(
       (entry): entry is [string, string] =>
-        entry[1] !== undefined &&
-        entry[0].toUpperCase() !== "CODEX_SECURITY_EMBEDDINGS_API_KEY",
+        entry[1] !== undefined && !isHostCredential(entry[0]),
     ),
   );
 }
@@ -22,8 +29,11 @@ export async function nativeCodexLaunch(
   command: string,
   inherited?: Record<string, string>,
 ) {
+  const source =
+    inherited ??
+    (Object.keys(process.env).some(isHostCredential) ? process.env : undefined);
   const environment =
-    inherited && bundledCodexSdkEnvironment(command, inherited);
+    source && bundledCodexSdkEnvironment(command, definedEnvironment(source));
   const campaign = campaignExecutable(command, environment ?? process.env);
   if (!campaign) return { command, environment };
   const selected = await campaign;

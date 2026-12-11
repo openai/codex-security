@@ -20,7 +20,10 @@ import {
   PLUGIN_PYTHON_PROBE_TIMEOUT_MS,
   PLUGIN_PYTHON_READY,
 } from "./plugin-python-probe.js";
-import { resolveBundledCodexExecutable } from "./codex-sdk-environment.js";
+import {
+  definedEnvironment,
+  resolveBundledCodexExecutable,
+} from "./codex-sdk-environment.js";
 import {
   abortable,
   gitProtectionRoots,
@@ -169,7 +172,6 @@ const SANDBOX_PROBE_TIMEOUT_MILLISECONDS = 10_000;
 const PLUGIN_HELPER_SECRET_ENVIRONMENT_VARIABLES = new Set([
   "OPENAI_API_KEY",
   "CODEX_API_KEY",
-  "CODEX_SECURITY_EMBEDDINGS_API_KEY",
   "OPENROUTER_API_KEY",
   "FIREWORKS_API_KEY",
   // Existing installations may still export the retired provider's key.
@@ -3211,7 +3213,7 @@ export function environmentWithGit(
 export function pythonUtf8Environment(
   environment: ProcessEnvironment,
 ): ProcessEnvironment {
-  const normalized = { ...environment };
+  const normalized = definedEnvironment(environment);
   for (const name of Object.keys(normalized)) {
     if (name.toUpperCase() === "PYTHONUTF8") delete normalized[name];
   }
@@ -3222,14 +3224,13 @@ export function pythonUtf8Environment(
 function pluginHelperEnvironment(
   environment: ProcessEnvironment,
 ): ProcessEnvironment {
-  return pythonUtf8Environment(
-    Object.fromEntries(
-      Object.entries(environment).filter(
-        ([name]) =>
-          !PLUGIN_HELPER_SECRET_ENVIRONMENT_VARIABLES.has(name.toUpperCase()),
-      ),
-    ),
-  );
+  const normalized = pythonUtf8Environment(environment);
+  for (const name of Object.keys(normalized)) {
+    if (PLUGIN_HELPER_SECRET_ENVIRONMENT_VARIABLES.has(name.toUpperCase())) {
+      delete normalized[name];
+    }
+  }
+  return normalized;
 }
 
 export async function cleanupSdkDirectory(path: string): Promise<void> {
@@ -3281,7 +3282,7 @@ export async function runCodexCommand(
     [...(command.args ?? []), ...commandArgs],
     {
       cwd,
-      env: selected?.environment ?? environment,
+      env: definedEnvironment(selected?.environment ?? environment),
       stdio: registrationHandshake
         ? ["pipe", "pipe", "pipe", "pipe"]
         : ["pipe", "pipe", "pipe"],

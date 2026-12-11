@@ -1,3 +1,4 @@
+import { withoutTenzaiToken } from "./tenzai-environment.js";
 import { isNonEmptyString } from "./value.js";
 import { isUtf8 } from "node:buffer";
 import { execFile as execFileCallback } from "node:child_process";
@@ -1077,7 +1078,7 @@ export async function gitOutput(
     {
       encoding: remoteUrl ? "buffer" : encoding,
       signal,
-      env: { ...command.environment, ...environment },
+      env: { ...command.environment, ...withoutTenzaiToken(environment) },
       maxBuffer: Infinity,
     },
   );

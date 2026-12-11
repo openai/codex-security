@@ -393,7 +393,11 @@ export {
 } from "./stored-findings-publication.js";
 export { readTenableFindings } from "./tenable-findings.js";
 export { readCrowdStrikeFindings } from "./crowdstrike-findings.js";
-export { readTenzaiFindings } from "./tenzai-findings.js";
+export {
+  collectTenzaiFindings,
+  readTenzaiFindings,
+  type TenzaiCollectionOptions,
+} from "./tenzai-findings.js";
 export {
   normalizeOpenGrepFindings,
   readOpenGrepFindings,
