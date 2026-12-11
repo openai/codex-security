@@ -1681,12 +1681,13 @@ _TARGET_DRIFT_WARNINGS = {
 _TARGET_UNVERIFIABLE = "Could not verify the scan target after scanning: "
 
 
-def saved_scan_target_warning(scan: sqlite3.Row) -> str | None:
+def saved_target_warnings(warnings: list[str]) -> list[str]:
     """Completion warnings, including those in older records, are stored as text."""
-    for warning in json.loads(scan["completion_warnings_json"]):
-        if warning in _TARGET_DRIFT_WARNINGS.values() or warning.startswith(_TARGET_UNVERIFIABLE):
-            return warning
-    return None
+    return [
+        warning
+        for warning in warnings
+        if warning in _TARGET_DRIFT_WARNINGS.values() or warning.startswith(_TARGET_UNVERIFIABLE)
+    ]
 
 
 def scan_target_warning(scan: sqlite3.Row) -> str | None:

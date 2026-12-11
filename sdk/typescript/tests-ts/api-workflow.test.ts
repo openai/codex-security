@@ -145,6 +145,11 @@ test.each(["model interruption", "lost receipt"] as const)(
     let original;
     if (lostReceipt) {
       await expect(run("scan")).rejects.toBe(lostReply);
+      const interrupted = await new FindingWorkflow(
+        workflowId,
+        environment,
+      ).get();
+      expect(interrupted?.artifactDigest).toBeUndefined();
     } else {
       await expect(run("interrupt")).rejects.toThrow(modelFailure.message);
       original = (await run("scan")).toJSON();

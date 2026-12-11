@@ -228,11 +228,7 @@ import {
   type KnowledgeBaseSnapshot,
 } from "./knowledge-base.js";
 import { scanInputIdentity, saveScanKnowledge } from "./scan-inputs.js";
-import {
-  FindingWorkflow,
-  scanArtifactDigest,
-  workflowDigest,
-} from "./finding-workflow.js";
+import { FindingWorkflow, workflowDigest } from "./finding-workflow.js";
 import { reviewSqliteHome } from "./deduplication/codex-review.js";
 import {
   deferredReviewCount,
@@ -1036,12 +1032,13 @@ export class CodexSecurity {
           throw new CodexSecurityError(
             "The diff revisions changed. Use a new workflow ID.",
           );
-        const verified = await workflow.verifyScan(
-          state.scanId,
-          scanArtifactDigest(contract),
-        );
         metadata ??= { threadId: "", turnResult: { status: "completed" } };
-        await workflow.complete("scan", metadata);
+        const verified = await workflow.completeScan(
+          contract,
+          state.scanDir,
+          metadata,
+          "replay",
+        );
         const result = new ScanResult({
           ...contract,
           scanDir: state.scanDir,
@@ -1072,12 +1069,7 @@ export class CodexSecurity {
         ownerSuggestionsError: result.ownerSuggestionsError,
       };
       await workflow.protectArtifacts(result.scanDir);
-      await workflow.bind({
-        scanId: result.manifest.scan.id,
-        scanDir: result.scanDir,
-        artifactDigest: scanArtifactDigest(result),
-      });
-      await workflow.complete("scan", metadata);
+      await workflow.completeScan(result, result.scanDir, metadata, "fresh");
       return result;
     } catch (error) {
       await workflow.fail("scan", error, metadata);
