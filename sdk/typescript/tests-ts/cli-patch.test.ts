@@ -49,12 +49,20 @@ const STATE_DIRECTORY = resolve("/tmp/codex-security-state");
 const summary = "### Recommendation: human review required\n\n/close";
 const receipt = (patch: unknown) =>
   "\n\n```json\n" + JSON.stringify({ ...riskReceipt(), patch }) + "\n```";
-function patchRiskAssessment(
-  text = summary,
-  suffix = receipt(riskReceipt().patch),
-) {
-  return {
-    report: `<!-- codex-security:patch-risk-summary:start -->\n${text}\n<!-- codex-security:patch-risk-summary:end -->${suffix}`,
+function patchRiskAssessment(text: string, suffix: string) {
+  return `<!-- codex-security:patch-risk-summary:start -->\n${text}\n<!-- codex-security:patch-risk-summary:end -->${suffix}`;
+}
+
+function withAssessment(
+  patch: OnCodex,
+  assess: (identity: Record<string, unknown>) => string,
+): OnCodex {
+  return async (...args) => {
+    const output = args[1];
+    if (output?.telemetryCommand !== "assess-patch-risk") return patch(...args);
+    const { identity } = await readRiskArtifact(output.appServer!.prompt);
+    output.stdout.write(assess(identity));
+    return 0;
   };
 }
 
@@ -67,6 +75,7 @@ async function readRiskArtifact(prompt: string) {
   expect(hash("sha256", bytes)).toBe(file.sha256);
   const { path: _path, ...identity } = file;
   return {
+    identity,
     receipt: receipt(identity),
     base: file.base,
     head: file.head,
@@ -692,7 +701,7 @@ describe("scan and patch workflow", () => {
             );
             expect(patch.includes("+" + large)).toBe(true);
             expect(patch.includes("+user change")).toBe(false);
-            output.stdout.write(patchRiskAssessment(summary, receipt).report);
+            output.stdout.write(patchRiskAssessment(summary, receipt));
             return 0;
           }
           await writeFile(
@@ -723,12 +732,12 @@ describe("scan and patch workflow", () => {
         : "";
       const outcome = await runWorkflow(
         [...savedPatch, "--assess-patch-risk", "--create-pr"],
-        { ...fixtures, onRepositoryCommand: runGitRepositoryCommand },
         {
-          configure(deps) {
-            deps.assessPatchRisk = async () =>
-              patchRiskAssessment(summary, suffix);
-          },
+          ...fixtures,
+          onRepositoryCommand: runGitRepositoryCommand,
+          onCodex: withAssessment(fixtures.onCodex, () =>
+            patchRiskAssessment(summary, suffix),
+          ),
         },
       );
       expect(outcome.exitCode, outcome.stderr).toBe(2);
@@ -799,7 +808,7 @@ describe("scan and patch workflow", () => {
             );
             expect(files).toEqual(["src/checkout-hook.sh"]);
             expect(patch).toContain("+safe");
-            output.stdout.write(patchRiskAssessment(summary, receipt).report);
+            output.stdout.write(patchRiskAssessment(summary, receipt));
             return 0;
           }
           expect(output?.appServer?.prompt).toContain("SEC-123");
@@ -1115,9 +1124,7 @@ describe("scan and patch workflow", () => {
             gitText(["show", tree + ":src/finding-1.ts"], { cwd, env }).trim();
           expect(source(risk.base)).toBe("user edit");
           expect(source(risk.head)).toBe("fixed");
-          output.stdout.write(
-            patchRiskAssessment(summary, risk.receipt).report,
-          );
+          output.stdout.write(patchRiskAssessment(summary, risk.receipt));
           return 0;
         }
         if (calls === 2) {
@@ -1233,9 +1240,7 @@ describe("scan and patch workflow", () => {
               );
               expect(patch).toEndWith("+fixed  \n");
               expectedReceipt = receipt;
-              output.stdout.write(
-                patchRiskAssessment(recommendation, receipt).report,
-              );
+              output.stdout.write(patchRiskAssessment(recommendation, receipt));
               return 0;
             }
             await writeFile(
@@ -1434,7 +1439,11 @@ describe("scan and patch workflow", () => {
         const markdown =
           "### Regression\n\n>>> Quote\n  >>>>>\n/label ~reviewed\n\n```js\n/close\n```";
         const savedBodyKey = `branch.${branch}.codexSecurityPatchPullRequestBody`;
-        const model = mock(checkout.onCodex);
+        const model = mock(
+          withAssessment(checkout.onCodex, (patch) =>
+            patchRiskAssessment(markdown, receipt(patch)),
+          ),
+        );
         let firstAttempt = true;
         let existing = "";
         let pushes = 0;
@@ -1500,12 +1509,6 @@ describe("scan and patch workflow", () => {
         const first = await runWorkflow(
           [...savedPatch, "--create-pr", "--assess-patch-risk"],
           fixtures,
-          {
-            configure: (current) => {
-              current.assessPatchRisk = async (_request, patch) =>
-                patchRiskAssessment(markdown, receipt(patch));
-            },
-          },
         );
         expect(first.exitCode).toBe(2);
         expect(first.stderr).toContain(`patch --resume-pr ${branch}`);
@@ -1551,7 +1554,7 @@ describe("scan and patch workflow", () => {
         expect(repeated.stderr).toContain(url);
         expect(descriptions).toHaveLength(failure === "create" ? 2 : 1);
         expect(pushes).toBe(failure === "missing client" ? 1 : 2);
-        expect(model).toHaveBeenCalledTimes(1);
+        expect(model).toHaveBeenCalledTimes(2);
       },
     );
   });
@@ -2066,7 +2069,6 @@ describe("scan and patch workflow", () => {
     let patched = 0;
     const file = join(directory, "validation.md");
     await writeFile(file, validation);
-    const assessment = mock(async () => patchRiskAssessment());
     const outcome = await runWorkflow(
       [
         "patch",
@@ -2156,14 +2158,9 @@ describe("scan and patch workflow", () => {
           }
         },
       },
-      {
-        configure: (deps) => {
-          deps.assessPatchRisk = assessment;
-        },
-      },
     );
     expect(outcome.exitCode, outcome.stderr).toBe(1);
-    expect(assessment).not.toHaveBeenCalled();
+    expect(patched).toBe(2);
     const value = JSON.parse(outcome.stdout);
     expect(value.patchRisk).toBeUndefined();
     expect(value).toMatchObject({
@@ -2212,29 +2209,21 @@ describe("supplied patch integrity", () => {
     "refuses to publish a receipt with mismatched %s",
     async (field, value) => {
       const fixture = await publicationFixtures(initialPatchFiles);
-      const outcome = await runWorkflow(
-        [...publish, "--assess-patch-risk"],
-        {
-          currentDirectory: fixture.currentDirectory,
-          onCodex: async () => {
+      const outcome = await runWorkflow([...publish, "--assess-patch-risk"], {
+        currentDirectory: fixture.currentDirectory,
+        onCodex: withAssessment(
+          async () => {
             await writeFile(
               join(fixture.currentDirectory, "src", "finding-1.ts"),
               "fixed",
             );
             return 0;
           },
-          onRepositoryCommand: runGitRepositoryCommand,
-        },
-        {
-          configure(deps) {
-            deps.assessPatchRisk = async (_request, patch) =>
-              patchRiskAssessment(
-                summary,
-                receipt({ ...patch, [field]: value }),
-              );
-          },
-        },
-      );
+          (patch) =>
+            patchRiskAssessment(summary, receipt({ ...patch, [field]: value })),
+        ),
+        onRepositoryCommand: runGitRepositoryCommand,
+      });
       expect(outcome.exitCode, outcome.stderr).toBe(2);
       expect(outcome.stderr).toContain(`patch.${field}`);
       expect(outcome.stderr).not.toContain(summary);
@@ -2245,7 +2234,8 @@ describe("supplied patch integrity", () => {
 });
 
 test.each([
-  { flags: ["--token-count"] },
+  { flags: [] },
+  { flags: ["--token-count", "--filter-output", "report"] },
   { flags: ["--format", "yaml", "--filter-output", "filesChanged"] },
   { flags: ["--full-output"] },
 ])("formats the patch report once for %p", async ({ flags }) => {
@@ -2260,13 +2250,14 @@ test.each([
       onRepositoryCommand: runGitRepositoryCommand,
       onCodex: async (_args, output) => {
         await writeFile(join(currentDirectory, "app.ts"), "fixed");
-        output!.stdout.write(marker);
+        output!.stdout.write(`${marker}\u001b`);
         return 0;
       },
     },
   );
   expect(outcome.exitCode, outcome.stderr).toBe(0);
-  if (flags[0] === "--token-count")
+  if (!flags.length) expect(outcome.stdout).toBe(marker + "\\u001b");
+  else if (flags[0] === "--token-count")
     expect(outcome.stdout.trim()).toMatch(/^[1-9]\d*$/u);
   else if (flags[0] === "--format") expect(outcome.stdout.trim()).toBe("1");
   else {

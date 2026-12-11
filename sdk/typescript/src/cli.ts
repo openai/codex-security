@@ -1569,11 +1569,8 @@ interface PatchRiskRequest {
   configuration: SkillConfiguration;
 }
 
-interface PatchRiskReport {
+interface PatchRiskAssessment {
   report: string;
-}
-
-interface PatchRiskAssessment extends PatchRiskReport {
   summary: string;
 }
 
@@ -1643,10 +1640,6 @@ interface CliDependencies {
       input?: string;
     },
   ): Promise<string>;
-  assessPatchRisk?: (
-    request: PatchRiskRequest,
-    patch: PatchIdentity,
-  ) => Promise<PatchRiskReport>;
   bulkScan?: BulkScanDiscoveryDependencies;
   planComponents?: typeof planComponents;
   linearClient?: LinearClientFactory;
@@ -8062,7 +8055,11 @@ export async function main(
               verificationMode: options.verificationMode,
             },
           );
-          if (!structuredOutput) await writeCliOutput(output, report.text());
+          if (!structuredOutput)
+            await writeCliOutput(
+              output,
+              escapeTerminalText(report.text(), true),
+            );
           const files = await changedPatchFiles(
             repository,
             patchBase,
@@ -10780,32 +10777,27 @@ async function runPatchRiskAssessment(
       changedFiles,
       sha256: digest.digest("hex"),
     };
-    let text: string;
-    if (dependencies.assessPatchRisk) {
-      text = (await dependencies.assessPatchRisk(request, patch)).report;
-    } else {
-      const report = captureOutput();
-      const status = await runSkill(
-        "assess-patch-risk",
-        [],
-        request.configuration,
-        report.stream,
-        stderr,
-        dependencies,
-        {
-          directory: request.repository,
-          auth: request.auth,
-          environment: request.environment,
-          patchArtifact: { path: patchPath, ...patch },
-        },
+    const report = captureOutput();
+    const status = await runSkill(
+      "assess-patch-risk",
+      [],
+      request.configuration,
+      report.stream,
+      stderr,
+      dependencies,
+      {
+        directory: request.repository,
+        auth: request.auth,
+        environment: request.environment,
+        patchArtifact: { path: patchPath, ...patch },
+      },
+    );
+    if (status !== 0) {
+      throw new CodexSecurityError(
+        `Patch risk assessment exited with status ${status}.`,
       );
-      if (status !== 0) {
-        throw new CodexSecurityError(
-          `Patch risk assessment exited with status ${status}.`,
-        );
-      }
-      text = report.text();
     }
+    const text = report.text();
     if (!text.trim())
       throw new CodexSecurityError("Patch risk assessment returned no report.");
     const assessment = await parsePatchRiskReport(text, patch);
