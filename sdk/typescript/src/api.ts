@@ -2333,7 +2333,7 @@ export class CodexSecurity {
       pricingContext?: ScanPricingContext;
       threadId: string | null;
     } | null = null;
-    let preparedTargetWarnings: string[] = [];
+    let preparedTargetWarnings: unknown;
     let runPostScan: (() => ReturnType<CodexThreadLike["runStreamed"]>) | null =
       null;
     let activeScan: RegisteredScan | null = null;
@@ -4031,11 +4031,7 @@ export class CodexSecurity {
             }
             throw error;
           }
-          preparedTargetWarnings = Array.isArray(preparation["targetWarnings"])
-            ? preparation["targetWarnings"].filter(
-                (warning): warning is string => typeof warning === "string",
-              )
-            : [];
+          preparedTargetWarnings = preparation["targetWarnings"];
           return snapshot.usage;
         },
         onScanStarted: options.onScanStarted,
@@ -4082,26 +4078,7 @@ export class CodexSecurity {
           },
         });
       }
-      if (isRecord(completedScan) && Array.isArray(completedScan["warnings"])) {
-        const targetWarnings = new Set([
-          ...preparedTargetWarnings,
-          ...(Array.isArray(completion["targetWarnings"])
-            ? completion["targetWarnings"].filter(
-                (warning): warning is string => typeof warning === "string",
-              )
-            : []),
-        ]);
-        for (const warning of completedScan["warnings"]) {
-          if (typeof warning === "string") {
-            notifyObserver(options, "onWarning")(
-              warning,
-              targetWarnings.has(warning)
-                ? { kind: "target_changed" }
-                : undefined,
-            );
-          }
-        }
-      }
+      notifyCompletionWarnings(options, completion, preparedTargetWarnings);
       scanProgressTracker?.stop();
       if (runPostScan !== null) {
         // Error cleanup must not refresh scan usage with follow-up events.
@@ -4389,30 +4366,12 @@ export class CodexSecurity {
             budgetRecovery.modelPathOptions,
           );
           result.requestedCyberAccessProgram = cyberAccessProgram;
-          const completedScan = completion["scan"];
-          const targetWarnings = new Set(
-            Array.isArray(completion["targetWarnings"])
-              ? completion["targetWarnings"].filter(
-                  (warning): warning is string => typeof warning === "string",
-                )
-              : [],
+          notifyCompletionWarnings(
+            options,
+            completion,
+            preparedTargetWarnings,
+            failure.message,
           );
-          const warnings =
-            isRecord(completedScan) && Array.isArray(completedScan["warnings"])
-              ? completedScan["warnings"].filter(
-                  (warning): warning is string => typeof warning === "string",
-                )
-              : [];
-          for (const warning of warnings.length > 0
-            ? warnings
-            : [failure.message]) {
-            notifyObserver(options, "onWarning")(
-              warning,
-              targetWarnings.has(warning)
-                ? { kind: "target_changed" }
-                : undefined,
-            );
-          }
           return result;
         } catch {}
       }
@@ -5795,7 +5754,7 @@ export class CodexSecurity {
         output_tokens: 0,
       };
       const cost = estimateScanCost(model, usage, pricingContext);
-      await workbench(
+      const preparation = await workbench(
         workbenchOptions,
         workbenchArgs("prepare-scan-completion", { scanId }),
       );
@@ -5808,18 +5767,11 @@ export class CodexSecurity {
       activeScan = undefined;
       const completedScan = completion["scan"];
       notifyScanLifecycle(options, completedScan);
-      if (isRecord(completedScan) && Array.isArray(completedScan["warnings"])) {
-        for (const warning of completedScan["warnings"]) {
-          if (typeof warning === "string")
-            notifyObserver(options, "onWarning")(
-              warning,
-              Array.isArray(completion["targetWarnings"]) &&
-                completion["targetWarnings"].includes(warning)
-                ? { kind: "target_changed" }
-                : undefined,
-            );
-        }
-      }
+      notifyCompletionWarnings(
+        options,
+        completion,
+        preparation["targetWarnings"],
+      );
       const result = await collectResult(
         {
           status: "completed",
@@ -7197,6 +7149,31 @@ export function selectedScanEnvironment(
     );
   }
   return selected;
+}
+
+function notifyCompletionWarnings(
+  options: ScanOptions,
+  completion: JsonObject,
+  preparedTargetWarnings: unknown,
+  fallback?: string,
+): void {
+  const messages = (value: unknown): string[] =>
+    Array.isArray(value)
+      ? value.filter((item): item is string => typeof item === "string")
+      : [];
+  const scan = completion["scan"];
+  const warnings = isRecord(scan) ? messages(scan["warnings"]) : [];
+  if (!warnings.length && fallback !== undefined) warnings.push(fallback);
+  // Older workbenches may only classify a restored target during preparation.
+  const targetWarnings = new Set([
+    ...messages(preparedTargetWarnings),
+    ...messages(completion["targetWarnings"]),
+  ]);
+  for (const warning of warnings)
+    notifyObserver(options, "onWarning")(
+      warning,
+      targetWarnings.has(warning) ? { kind: "target_changed" } : undefined,
+    );
 }
 
 function notifyScanLifecycle(
