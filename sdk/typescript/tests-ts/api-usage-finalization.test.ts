@@ -4,7 +4,11 @@ import type { ThreadEvent } from "@openai/codex-sdk";
 import { afterEach, expect, test } from "bun:test";
 import type { JsonObject } from "../src/config.js";
 import { copyCompletedScan } from "./plugin-root.js";
-import { mockWorkbench, TestClient } from "./support/api-client.js";
+import {
+  measuredScanUsage,
+  mockWorkbench,
+  TestClient,
+} from "./support/api-client.js";
 import {
   codexFactory,
   completedEvents,
@@ -36,7 +40,14 @@ function finalizationCommand(status: string) {
   ];
 }
 
-test.each(["pending", "finalized", "unavailable", "standard"] as const)(
+test.each([
+  "pending",
+  "finalized",
+  "unavailable",
+  "standard",
+  "late tokens",
+  "late USD",
+] as const)(
   "finalizes saved completion-turn usage when accounting is %s",
   async (scenario) => {
     const mode = scenario === "standard" ? "standard" : "deep";
@@ -78,6 +89,8 @@ test.each(["pending", "finalized", "unavailable", "standard"] as const)(
         if (args[0] === "finalize-scan-usage") {
           expect(turnFinished).toBe(true);
           if (scenario === "unavailable") throw new Error(accountingFailure);
+          if (scenario === "late tokens" || scenario === "late USD")
+            return { scan: { usage: measuredScanUsage(1000, 0, 3) } };
           return {};
         }
         return mockWorkbench(args, input);
@@ -91,6 +104,22 @@ test.each(["pending", "finalized", "unavailable", "standard"] as const)(
         return { events: events() };
       }),
     });
+    if (scenario === "late tokens" || scenario === "late USD") {
+      const limits =
+        scenario === "late tokens"
+          ? { maxTokens: 100 }
+          : { costLimitBasis: "upper" as const, maxCostUsd: 0.001 };
+      await expect(
+        client.run(repository, { mode, ...limits }),
+      ).rejects.toMatchObject({
+        name:
+          scenario === "late tokens"
+            ? "ScanTokenLimitExceededError"
+            : "ScanCostLimitExceededError",
+      });
+      expect(commands.map((args) => args[0])).not.toContain("fail-scan");
+      return;
+    }
     const result = await client.run(repository, {
       mode,
       onWarning: (warning) => {

@@ -48,14 +48,23 @@ for (const [filename, source] of [
 
 // The project schema uses the generated Deep Scan defaults.
 const bundled = await build({
-  entryPoints: [fileURLToPath(new URL("src/project-config-schema.ts", sdk))],
+  stdin: {
+    contents: `export {projectConfigJsonSchema} from "./project-config-schema.ts";
+      export {runtimeLabels} from "./runtime-labels.ts";`,
+    resolveDir: fileURLToPath(new URL("src/", sdk)),
+  },
   bundle: true,
   platform: "node",
   format: "esm",
   write: false,
 });
-const { projectConfigJsonSchema } = await import(
+const { projectConfigJsonSchema, runtimeLabels } = await import(
   `data:text/javascript;base64,${Buffer.from(bundled.outputFiles[0].contents).toString("base64")}`
+);
+await generate(
+  "json",
+  JSON.stringify(runtimeLabels),
+  new URL("shared/workbench-runtime-labels.json", plugin),
 );
 await generate(
   "json",

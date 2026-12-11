@@ -41,7 +41,13 @@ import {
 } from "./runtime.js";
 import { notify } from "./value.js";
 
+export interface ScanProgramSelection {
+  source: "discovery" | "fallback" | "disabled" | "rejected";
+  advertisedCyberAccessPrograms?: readonly CyberAccessProgram[];
+}
+
 interface ScanCyberAccessOptions {
+  onSelection?: (selection: ScanProgramSelection) => void;
   command: CodexCommand;
   cwd: string;
   environment: Record<string, string>;
@@ -154,35 +160,59 @@ function hasManagedRoute(policy: JsonObject, layers: ConfigLayer[]) {
 // because it also overrides server-side Blue defaults on some models.
 function fallbackProgram(
   model: string,
-  warn: ScanCyberAccessOptions["onWarning"],
+  options: ScanCyberAccessOptions,
+  advertisedCyberAccessPrograms?: readonly CyberAccessProgram[],
 ): CyberAccessProgram {
+  notify(() =>
+    options.onSelection?.({
+      source: "fallback",
+      advertisedCyberAccessPrograms,
+    }),
+  );
   const message = `Could not verify Cyber access programs for ${model}. Requesting Standard. To require Daybreak Blue, select it explicitly.`;
-  notify(() => warn?.(message));
+  notify(() => options.onWarning?.(message));
   return "standard";
 }
 
 async function catalogProgram(
   model: string,
   request: AppServerRequest,
-  warn: ScanCyberAccessOptions["onWarning"],
+  options: ScanCyberAccessOptions,
 ): Promise<CyberAccessProgram> {
   const programs = await modelCyberAccessPrograms(model, request);
-  if (programs?.includes("daybreakBlue")) return "daybreak_blue";
-  if (programs?.includes("standard")) return "standard";
-  if (programs?.includes("daybreakRed"))
+  if (programs === undefined) return fallbackProgram(model, options);
+  const advertised: CyberAccessProgram[] = [];
+  if (programs.includes("standard")) advertised.push("standard");
+  if (programs.includes("daybreakBlue")) advertised.push("daybreak_blue");
+  if (programs.includes("daybreakRed")) advertised.push("daybreak_red");
+  if (!advertised.length)
+    return fallbackProgram(model, options, programs.length ? undefined : []);
+  const program = advertised.includes("daybreak_blue")
+    ? "daybreak_blue"
+    : advertised.includes("standard")
+      ? "standard"
+      : "daybreak_red";
+  notify(() =>
+    options.onSelection?.({
+      source: program === "daybreak_red" ? "rejected" : "discovery",
+      advertisedCyberAccessPrograms: advertised,
+    }),
+  );
+  if (program === "daybreak_red")
     throw new ConfigurationError(
       `Model ${model} requires Daybreak Red. Choose a model that supports Standard or Daybreak Blue, or explicitly select --cyber-access-program daybreak_red.`,
     );
-  return fallbackProgram(model, warn);
+  return program;
 }
 
 // Finish selection here when possible. Otherwise return only the settings needed
 // to reopen the catalog after the workspace policy client has closed.
 async function readWorkspaceCatalog(
   request: AppServerRequest,
-  { cwd, model, onWarning, environment, config }: ScanCyberAccessOptions,
+  options: ScanCyberAccessOptions,
   route: { apiKey?: string; url?: string; masked: boolean },
 ) {
+  const { cwd, environment, config } = options;
   const { apiKey, masked } = route;
   const response = await request("config/read", { cwd, includeLayers: masked });
   const settings = response["config"];
@@ -215,11 +245,14 @@ async function readWorkspaceCatalog(
       );
   } else if (accountType !== "chatgpt") return { program: undefined };
 
-  if (settings["daybreak"] === false || enabled("cli_daybreak") === false)
+  if (settings["daybreak"] === false || enabled("cli_daybreak") === false) {
+    notify(() => options.onSelection?.({ source: "disabled" }));
     return { program: "standard" as const };
-  if (typeof settings["model"] === "string") model = settings["model"];
+  }
+  const model =
+    typeof settings["model"] === "string" ? settings["model"] : options.model;
   if (!apiKey && !masked)
-    return { program: await catalogProgram(model, request, onWarning) };
+    return { program: await catalogProgram(model, request, options) };
 
   const layers = ((response["layers"] ?? []) as ConfigLayer[]).filter(
     ({ config, disabledReason }) => !disabledReason && isRecord(config),
@@ -245,7 +278,7 @@ async function readWorkspaceCatalog(
   if (!apiKey) {
     // A private provider URL cannot be passed through app-server argv.
     if (!catalogFile && catalogUrl !== nativeUrl)
-      return { program: fallbackProgram(model, onWarning) };
+      return { program: fallbackProgram(model, options) };
     return { model, catalogFile };
   }
   const store = policy["cliAuthCredentialsStore"];
@@ -255,7 +288,7 @@ async function readWorkspaceCatalog(
       (enabled("api_key_model_discovery") === false ||
         hasManagedRoute(policy, layers)))
   )
-    return { program: fallbackProgram(model, onWarning) };
+    return { program: fallbackProgram(model, options) };
 
   const projectConfig: JsonObject = {
     ...pickSettings(settings, [
@@ -382,7 +415,7 @@ export async function resolveScanCyberAccessProgram(
     );
     if ("program" in workspace) return workspace.program;
     const readProgram = (request: AppServerRequest) =>
-      catalogProgram(workspace.model, request, options.onWarning);
+      catalogProgram(workspace.model, request, options);
     if ("catalogFile" in workspace) {
       if (workspace.catalogFile)
         policyOverrides.push(

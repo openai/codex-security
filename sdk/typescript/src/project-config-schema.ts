@@ -141,6 +141,8 @@ export const ProjectConfigInputSchema = z.strictObject({
     ),
   limits: z
     .strictObject({
+      max_tokens_per_scan: ScanSettingsSchema.shape.maxTokens,
+      cost_limit_basis: ScanSettingsSchema.shape.costLimitBasis,
       max_cost_usd_per_scan: ScanSettingsSchema.shape.maxCostUsd.describe(
         "Estimated USD limit per launched scan attempt, not a total batch budget. Omit for no limit.",
       ),

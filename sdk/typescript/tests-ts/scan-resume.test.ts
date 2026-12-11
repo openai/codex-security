@@ -68,6 +68,8 @@ type ResumeOptions = {
     ScanOptions,
     | "safetyIdentifier"
     | "maxCostUsd"
+    | "maxTokens"
+    | "costLimitBasis"
     | "maxTimeMinutes"
     | "ownerSuggestions"
     | "postScanPrompt"
@@ -1041,7 +1043,12 @@ test.each([
   async (savedLimit, expected) => {
     const f = await interruptedScan({
       bulk: true,
-      settings: { maxCostUsd: savedLimit, ownerSuggestions: true },
+      settings: {
+        maxCostUsd: savedLimit,
+        costLimitBasis: "upper",
+        maxTokens: 100,
+        ownerSuggestions: true,
+      },
     });
     const seen: ScanOptions[] = [];
     const deps = dependencies({
@@ -1066,6 +1073,8 @@ test.each([
       {
         resumeScanId: f.scanId,
         maxCostUsd: expected,
+        costLimitBasis: "upper",
+        maxTokens: 100,
         skipFindingMatching: true,
         ownerSuggestions: false,
       },

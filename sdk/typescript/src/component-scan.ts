@@ -1,3 +1,4 @@
+import { scanLaunch } from "./scan-configuration-telemetry.js";
 import { randomUUID } from "node:crypto";
 import { isNonEmptyString, notify } from "./value.js";
 import { writeFile } from "node:fs/promises";
@@ -287,7 +288,10 @@ export async function runComponentScans(
                   onWorkerStatus: (value) => emit({ type: "workers", value }),
                   onWarning: (value) => emit({ type: "warning", value }),
                 };
-          const reservation = pool?.tryReserve(maxCostUsd);
+          const reservation = pool?.tryReserve(
+            maxCostUsd,
+            options.scanOptions?.costLimitBasis,
+          );
           let cost: Readonly<ScanCost> | null = null;
           try {
             if (pool && !reservation)
@@ -317,6 +321,7 @@ export async function runComponentScans(
               target: receipt.paths.map((path) => resolve(repository, path)),
               outputDir: receipt.outputDir,
               signal: options.signal,
+              [scanLaunch]: { origin: "scan-components" },
               telemetryContext: {
                 operationId: receipt.operationId!,
                 parentAttemptId,

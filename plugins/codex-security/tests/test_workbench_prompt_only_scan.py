@@ -189,6 +189,51 @@ def test_prompt_only_rejoin_and_next_phase_follow_the_attached_continuation(tmp_
     assert next_phase["userContext"] == context
 
 
+def test_lifecycle_keeps_first_observed_phase_and_reportable_offsets(registration, monkeypatch):
+    state, _, db, start, api = registration
+    scan = start(db)["scan"]
+    scan_id = scan["scanId"]
+    lifecycle = scan["lifecycle"]
+    assert lifecycle["phaseStartedMs"] == {"threat_model": 0}
+    assert lifecycle["firstReportableMs"] is None
+    started = datetime.fromisoformat(lifecycle["startedAt"].replace("Z", "+00:00"))
+    wb = api["_WORKBENCH_DB_CONTEXT"]
+
+    def observe(ms, phase, count):
+        timestamp = (started + timedelta(milliseconds=ms)).isoformat()
+        monkeypatch.setattr(wb, "now", lambda: timestamp)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "workbench",
+                "update-progress",
+                "--scan-id",
+                scan_id,
+                "--phase",
+                phase,
+                "--reportable-findings-count",
+                str(count),
+            ],
+        )
+        api["progress"].update_progress(wb, db, api["parse_args"](""))
+
+    observe(123, "discovery", 0)
+    observe(456, "validation", 1)
+    observe(789, "validation", 2)
+    observe(1234, "reporting", 0)
+    saved = get_scan(state, scan_id)["scan"]["lifecycle"]
+    assert saved["phaseStartedMs"] == {
+        "threat_model": 0,
+        "discovery": 123,
+        "validation": 456,
+        "reporting": 1234,
+    }
+    # A positive progress counter can be revised before the scan is sealed.
+    assert saved["firstReportableMs"] == 456
+    assert saved["hasReportableFindings"] is None
+
+
 @pytest.mark.parametrize("mode", ["standard", "diff"])
 def test_native_investigation_policy_survives_retries_and_rejoin(tmp_path: Path, mode: str) -> None:
     state, target = tmp_path / "state", tmp_path / "target"

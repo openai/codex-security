@@ -149,7 +149,7 @@ when the project file is explicitly selected.
 
 This integration supports `scan.mode: deep`, `scan.max_time_minutes`,
 `scan.validation`, and all `scan.deep` fields listed below. Other configured fields, including `codex`,
-`auth`, scope, context files, cost limits, output, and exit policy, are rejected
+`auth`, scope, context files, token and cost limits, output, and exit policy, are rejected
 with their names before model work starts. Use CLI/SDK configuration for those
 settings. If both minute and hour limits are present, they must agree.
 
@@ -194,6 +194,8 @@ when `$CODEX_HOME` is unset.
 | `scan.owner_suggestions`       | Generate an owner-suggestions report after a committed Git scan                      | `false`                            |
 | `scan.deep`                    | Deep discovery settings shown below                                                  | Existing deep defaults             |
 | `codex`                        | Native Codex settings and profiles                                                   | Existing isolated configuration    |
+| `limits.max_tokens_per_scan`   | Measured input and output token limit for one scan attempt                           | No limit                           |
+| `limits.cost_limit_basis`      | USD estimate used for enforcement (`baseline` or `upper`)                            | `baseline`                         |
 | `limits.max_cost_usd_per_scan` | Estimated USD limit for one scan attempt                                             | No limit                           |
 | `policy.fail_on_severity`      | Exit threshold: `critical`, `high`, `medium`, or `low`                               | Report-only                        |
 | `output.directory`             | Artifact directory outside the scanned Git worktree                                  | Existing private artifact location |
@@ -285,6 +287,8 @@ The resolver maps file keys to the existing SDK options:
 | `scan.deep.max_discovery_runs`            | `maxDiscoveryRuns`                    | `--max-discovery-runs`                               |
 | `scan.deep.max_time_hours`                | `maxTimeHours`                        | Legacy `--max-time-hours` (hours)                    |
 | `scan.max_time_minutes`                   | `maxTimeMinutes`                      | `--max-time` (minutes, preferred)                    |
+| `limits.max_tokens_per_scan`              | `maxTokens`                           | Project configuration                                |
+| `limits.cost_limit_basis`                 | `costLimitBasis`                      | Project configuration                                |
 | `limits.max_cost_usd_per_scan`            | `maxCostUsd`                          | `--max-cost`                                         |
 | `policy.fail_on_severity`                 | `failureSeverity`                     | `--fail-on-severity`                                 |
 | `output.directory`                        | `outputDir`                           | `--output-dir`                                       |
@@ -447,6 +451,41 @@ scan attempt. In-flight work may exceed it. It is not a total budget for a batch
 follow-up actions. There is no built-in cost limit. `fail_on_severity` changes the exit status without filtering the
 retained findings. A bounded scan cannot run `--patch` or `--validate`. Select a
 finding from the saved scan to patch or validate separately.
+
+### Token limits and conservative cost estimates
+
+```yaml
+limits:
+  max_tokens_per_scan: 500000
+  max_cost_usd_per_scan: 10
+  cost_limit_basis: upper
+```
+
+Use `codex-security scan . -c codex-security.yaml --dry-run --json` to check
+the configuration. The SDK equivalents are `maxTokens`, `maxCostUsd` and
+`costLimitBasis`. These limits apply to individual scan attempts, including
+those in bulk and component scans. A resumed scan retains its limits and
+cumulative usage.
+
+For an unpriced model or provider, set only `max_tokens_per_scan`. Supply a
+positive whole number. The count includes input and output tokens across
+tracked scan threads. Cache and reasoning counts are subsets and are counted
+once. A token overrun stops the attempt with `ScanTokenLimitExceededError`
+in the SDK. The error includes the limit and observed count. Successful
+verification requires complete usage from the discovered threads.
+
+USD budgets use the short-context estimate by default. With `upper`, the scan
+uses the maximum of the published price range for the configured model and
+billing route. Preflight rejects a USD limit if the required rate is
+unavailable. The basis also applies to budget increase prompts and batch
+overruns. It has no effect without a USD limit.
+
+When both limits are set, exceeding either stops work. A partial subtotal
+can already exceed a limit, and in-flight work can push usage higher.
+If additional usage reported during finalization crosses a limit, the SDK
+reports the overrun and preserves any already sealed scan.
+Post-scan instructions and history matching can make separate requests
+outside these limits. Use provider-side controls for a hard cap.
 
 ## Batch and component scans
 

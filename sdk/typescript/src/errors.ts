@@ -1,4 +1,10 @@
-import { formatScanCost, formatUsd, type ScanCost } from "./cost-model.js";
+import type { CostLimitBasis } from "./scan-settings.js";
+import {
+  formatBudgetUsd,
+  formatScanCost,
+  formatUsd,
+  type ScanCost,
+} from "./cost-model.js";
 
 /** Returns the original error message without altering its contents. */
 export function errorMessage(error: unknown): string {
@@ -98,6 +104,19 @@ export class ScanInterruptedError extends CodexSecurityError {
   }
 }
 
+export class ScanTokenLimitExceededError extends ScanInterruptedError {
+  public constructor(
+    public readonly maxTokens: number,
+    public readonly observedTokens: number,
+    scanDir: string,
+  ) {
+    super(
+      `Scan stopped after ${observedTokens} observed tokens exceeded the ${maxTokens} token limit. Scan output directory: ${scanDir}.`,
+      scanDir,
+    );
+  }
+}
+
 export class ScanCostLimitExceededError extends ScanInterruptedError {
   public readonly maxCostUsd: number;
   public readonly cost: Readonly<ScanCost>;
@@ -109,13 +128,23 @@ export class ScanCostLimitExceededError extends ScanInterruptedError {
     cost: Readonly<ScanCost>,
     scanDir: string,
     complete = true,
+    public readonly costLimitBasis: CostLimitBasis = "baseline",
   ) {
     super(
-      `Scan stopped: short-context budget baseline ${formatUsd(cost.estimatedUsd)} exceeded the ${formatUsd(maxCostUsd)} limit; estimated cost ${formatScanCost(cost)}${complete ? "" : " (partial, total unknown)"}; scan output directory: ${scanDir}.`,
+      `Scan stopped: ${formatBudgetUsd(cost, costLimitBasis, " ")} exceeded the ${formatUsd(maxCostUsd)} limit; estimated cost ${formatScanCost(cost)}${complete ? "" : " (partial, total unknown)"}; scan output directory: ${scanDir}.`,
       scanDir,
     );
     this.maxCostUsd = maxCostUsd;
     this.cost = cost;
     this.costComplete = complete;
   }
+}
+
+export function isScanBudgetExceeded(
+  error: unknown,
+): error is ScanCostLimitExceededError | ScanTokenLimitExceededError {
+  return (
+    error instanceof ScanCostLimitExceededError ||
+    error instanceof ScanTokenLimitExceededError
+  );
 }

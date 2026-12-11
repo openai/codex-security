@@ -54,10 +54,14 @@ const regions: Readonly<Record<string, ModelRates>> = {
   "sa-east-1": tokyo,
 };
 
+const govProfiles = [
+  "us-gov.openai.gpt-oss-20b-1:0",
+  "us-gov.openai.gpt-oss-120b-1:0",
+];
+export const bedrockOssModelNames = [...Object.keys(us), ...govProfiles];
+
 export function bedrockOssPricing(model: string, region?: string | null) {
-  const govProfile =
-    model === "us-gov.openai.gpt-oss-20b-1:0" ||
-    model === "us-gov.openai.gpt-oss-120b-1:0";
+  const govProfile = govProfiles.includes(model);
   // Both possible source regions of these inference profiles have the same
   // rates. A bare model ID requires the billing region to resolve its price.
   const origin = region ?? (govProfile ? "us-gov-east-1" : undefined);

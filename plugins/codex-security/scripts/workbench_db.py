@@ -56,6 +56,7 @@ from finalize_scan_contract import (
 )
 from finding_preview import bounded_finding_details
 from report_projection import WRITEUP_REPORT_PATH_RE
+from review_state import deferred_review_count
 from windows_scan_local_files import pin_replay_metadata
 from workbench import handoff
 from workbench.storage import (
@@ -75,6 +76,7 @@ from workbench_constants import (
     FINDING_LOCATION_ROLE_BYTES,
     FINDING_LOCATIONS_LIMIT,
     FINDING_REMEDIATION_BYTES,
+    FINDING_SEVERITIES,
     FINDING_SUMMARY_BYTES,
     FINDING_TITLE_BYTES,
     FINDINGS_RESULT_LIMIT,
@@ -1213,11 +1215,20 @@ def complete_budget_exhausted_scan(
         cost = json.loads(cost_json)
         measured = cost.get("cost", cost)
         limit = recipe.get("maxCostUsd")
+        amount = None
+        if isinstance(measured, dict):
+            if recipe.get("costLimitBasis") == "upper":
+                bounds = measured.get("estimatedUsdRange")
+                if isinstance(bounds, dict):
+                    amount = bounds.get("max")
+            else:
+                amount = measured.get("estimatedUsd")
         if (
             not isinstance(limit, (int, float))
             or isinstance(limit, bool)
-            or not isinstance(measured, dict)
-            or measured.get("estimatedUsd", 0) <= limit
+            or not isinstance(amount, (int, float))
+            or isinstance(amount, bool)
+            or amount <= limit
         ):
             raise SystemExit("Deep Scan has not exceeded its configured cost limit.")
         run = connection.execute(
@@ -1242,18 +1253,21 @@ def complete_budget_exhausted_scan(
         )
         warning = optional_text(args.message)
         if warning is None:
+            basis = "upper estimate" if recipe.get("costLimitBasis") == "upper" else "estimate"
             warning = (
-                f"Deep Scan reached its cost limit after an estimated "
-                f"${measured['estimatedUsd']:.6g}; completed discovery was preserved."
+                f"The {basis} of ${amount:.6g} exceeded the Deep Scan cost limit of ${limit:.6g}. "
+                "Completed discovery was preserved."
             )
         budget_exhausted_draft(scan, scan_dir, candidates, warning)
         warnings = json.loads(scan["completion_warnings_json"])
         if warning not in warnings:
-            connection.execute(
-                "UPDATE scans SET completion_warnings_json = ? WHERE id = ? AND status = 'running'",
-                (json.dumps([*warnings, warning]), scan_id),
-            )
-            connection.commit()
+            warnings.append(warning)
+        connection.execute(
+            "UPDATE scans SET completion_warnings_json = ?, stop_reason = 'cost_limit' "
+            "WHERE id = ? AND status = 'running'",
+            (json.dumps(warnings), scan_id),
+        )
+        connection.commit()
         return complete_scan_locked(connection, scan_id, None, cost_json)
 
 
@@ -1499,6 +1513,16 @@ def complete_scan_locked(
         connection.execute("DELETE FROM finding_occurrences WHERE scan_id = ?", (scan["id"],))
         index_findings(connection, scan["id"], findings, timestamp)
         finding_count = len(findings.get("findings", []))
+        severity_counts = dict.fromkeys(FINDING_SEVERITIES, 0)
+        for finding in findings["findings"]:
+            severity_counts[finding["severity"]["level"]] += 1
+        limitations = manifest["scan"]["scope"].get("limitations")
+        outcome_counts = {
+            "findingCount": finding_count,
+            "severityCounts": severity_counts,
+            "limitationCount": len(limitations) if limitations is not None else None,
+            "deferredCount": deferred_review_count(manifest["scan"], prepared.coverage),
+        }
         connection.execute(
             """
             UPDATE scan_progress
@@ -1523,7 +1547,7 @@ def complete_scan_locked(
                 log_completed_at = ?, seal_manifest_digest = ?, cost_json = ?,
                 completion_warnings_json = ?,
                 finalized_review_json = COALESCE(?, finalized_review_json),
-                completed_scope_file_count = ?
+                completed_scope_file_count = ?, outcome_counts_json = ?
             WHERE id = ? AND status = 'running'
             """,
             (
@@ -1535,6 +1559,7 @@ def complete_scan_locked(
                 json.dumps(warnings),
                 finalized_review_json,
                 reported_count,
+                json.dumps(outcome_counts),
                 scan["id"],
             ),
         )
@@ -3311,7 +3336,7 @@ def main(*, before_archive: Callable[[], None] | None = None) -> None:
             "finish-deep-scan": deep_scan.finish_deep_scan,
             "fail-deep-scan": deep_scan.fail_deep_scan,
             "record-deep-scan-publication-failure": deep_scan.record_deep_scan_publication_failure,
-            "list-scans": scan_history.list_scans,
+            "list-scans": native_indexes.list_scans,
             "register-cli-scan": partial(register_cli_scan, before_archive=before_archive),
             "restore-cli-scan-archive": partial(
                 restore_cli_scan_archive, canonical_directory=require_canonical_scan_directory

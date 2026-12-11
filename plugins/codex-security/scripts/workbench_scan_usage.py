@@ -13,7 +13,7 @@ import sys
 import tempfile
 import uuid
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
@@ -34,6 +34,47 @@ TOKEN_FIELDS = {
 STATE_DATABASE_NAME = re.compile(r"state_(\d+)\.sqlite")
 STATE_DATABASE_TIMEOUT_SECONDS = 1.0
 
+# Reporting vocabulary only. Native models, providers and efforts remain open strings.
+# Never persist a private deployment name, endpoint or arbitrary native setting here.
+_LABELS_PATH = Path(__file__).resolve().parent.parent / "shared" / "workbench-runtime-labels.json"
+RUNTIME_LABELS = {
+    key: frozenset(labels)
+    for key, labels in json.loads(_LABELS_PATH.read_text(encoding="utf-8")).items()
+}
+
+
+def valid_observed_runtime(value: object) -> bool:
+    if not isinstance(value, dict) or not value or set(value) - {"parent", "workers"}:
+        return False
+    for role in value.values():
+        if not isinstance(role, dict) or role.keys() != RUNTIME_LABELS.keys():
+            return False
+        for key, labels in role.items():
+            if (
+                not isinstance(labels, list)
+                or not labels
+                or not all(isinstance(label, str) for label in labels)
+                or len(set(labels)) != len(labels)
+                or set(labels) - RUNTIME_LABELS[key] - {"unknown", "custom"}
+            ):
+                return False
+    return True
+
+
+def _runtime_label(key: str, value: object) -> str:
+    if not isinstance(value, str) or not value:
+        return "unknown"
+    if key == "providers" and value == "amazon-bedrock-runtime":
+        return "amazon-bedrock"
+    return value if value in RUNTIME_LABELS[key] else "custom"
+
+
+def _merge_runtime(target: dict, evidence: dict) -> None:
+    for role, observed in evidence.items():
+        values = target.setdefault(role, {})
+        for key, labels in observed.items():
+            values[key] = sorted(set(values.get(key, [])).union(labels))
+
 
 @dataclass(frozen=True)
 class RolloutSession:
@@ -52,6 +93,7 @@ class RolloutUsage:
     warnings: set[str]
     tokens_updated_at: datetime | None
     rate_limits: dict[str, dict[str, Any]]
+    runtime: dict[str, set[str]] = field(default_factory=dict)
 
 
 def stored_scan_cost_fields(value: str | None, *, for_merge: bool = False) -> dict[str, Any]:
@@ -127,6 +169,7 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     rate_limits: dict[str, dict[str, Any]] = {}
     estimates = []
     readings = []
+    runtime: dict = {}
     for observation in observations:
         usage = observation.get("usage")
         if isinstance(observation.get("cost"), dict):
@@ -135,6 +178,8 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
             estimates.append((observation["cost"], observation.get("costObservedAt", observed)))
         if not isinstance(usage, dict):
             continue
+        if "observedRuntime" in usage:
+            _merge_runtime(runtime, usage["observedRuntime"])
         for snapshot in usage.get("accountRateLimits", []):
             _retain_rate_limit(rate_limits, snapshot)
         # Rank the token counts by their own observation time, separately from coverage.
@@ -176,6 +221,10 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
         ):
             usage.pop("byRole")
     if usage is not None:
+        # A later SDK subtotal may lack native turn metadata, or only cover a
+        # subset of the threads. Retain previous selections across resumes.
+        if runtime:
+            usage = {**usage, "observedRuntime": runtime}
         merged["usage"] = usage
     # Match complete usage first. For partial readings keep the fullest estimate.
     # Compare equally applicable prices by observation time. For legacy
@@ -195,6 +244,35 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
             continue
         cost, quality, cost_time = estimate, candidate, observed
         cost_observed_at = timestamp
+    # A later native reading can disprove the single-model assumption in
+    # an earlier SDK estimate. Preserve measured tokens and their coverage.
+    mismatch = "pricing_model_mismatch"
+    if usage is not None:
+        models = {model for role in runtime.values() for model in role["models"]} - {"unknown"}
+        priced_model = _runtime_label("models", cost.get("model")) if cost else "unknown"
+        unpriced = {
+            reason
+            for item in readings
+            for reason in item.get("warnings", [])
+            if reason in (mismatch, "pricing_route_unknown")
+        }
+        if len(models) > 1 or (models and priced_model != "unknown" and priced_model not in models):
+            unpriced.add(mismatch)
+        providers = {p for role in runtime.values() for p in role["providers"]} - {"unknown"}
+        assumed = {item["pricedProvider"] for item in readings if "pricedProvider" in item}
+        if len(providers | assumed) > 1:
+            unpriced.add("pricing_route_unknown")
+        if assumed:
+            usage = {**usage}
+            usage.pop("pricedProvider", None)
+            if cost is not None and not unpriced:
+                usage["pricedProvider"] = next(iter(assumed))
+            merged["usage"] = usage
+        if unpriced:
+            cost = None
+            warnings = set(usage.get("warnings", []))
+            warnings.discard("cost_estimate_covers_earlier_usage")
+            merged["usage"] = {**usage, "warnings": sorted(warnings | unpriced)}
     if cost is not None:
         merged["cost"] = cost
         if cost_time is not None:
@@ -400,6 +478,7 @@ def collect_scan_usage(
     tokens_updated_at = None
     accepted_thread_ids: set[str] = set()
     measured_threads: dict[str, dict[str, int]] = {}
+    runtime: dict = {}
     complete_native_thread_ids: set[str] = set()
     excluded_thread_ids: set[str] = set()
     for session in sessions:
@@ -451,6 +530,9 @@ def collect_scan_usage(
             missing_thread_ids.add(session.thread_id)
             continue
         measured_threads[session.thread_id] = usage.tokens
+        if usage.runtime:
+            role_name = "parent" if session.thread_id in parent_ids else "workers"
+            _merge_runtime(runtime, {role_name: usage.runtime})
         if not usage.warnings:
             complete_native_thread_ids.add(session.thread_id)
         if usage.tokens_updated_at is not None:
@@ -467,6 +549,11 @@ def collect_scan_usage(
             accepted_thread_ids.add(receipt_thread_id)
             runtime_receipts_used = True
             if extends_native:
+                if receipt.tokens["totalTokens"]:
+                    role_name = "parent" if receipt_thread_id in parent_ids else "workers"
+                    _merge_runtime(
+                        runtime, {role_name: {key: ["unknown"] for key in RUNTIME_LABELS}}
+                    )
                 complete_native_thread_ids.discard(receipt_thread_id)
                 # Numeric SDK subtotals cannot establish that descendants and
                 # compaction requests are present when their rollouts are absent.
@@ -526,6 +613,8 @@ def collect_scan_usage(
     }
     for role in by_role.values():
         _add_token_usage(result, role)
+    if any(labels != ["unknown"] for role in runtime.values() for labels in role.values()):
+        result["observedRuntime"] = runtime
     if tokens_updated_at is not None:
         result["tokensUpdatedAt"] = tokens_updated_at.isoformat()
     if missing_thread_ids:
@@ -1023,6 +1112,30 @@ def _read_rollout_usage(
     closed_turns: set[str] = set()
     failed_turns: set[str] = set()
     measured_turns: set[str] = set()
+    provider = "unknown"
+    contexts: dict[str, dict[str, str]] = {}
+    legacy_runtime: dict[str, set[str]] = {}
+
+    def observe_runtime(
+        target: dict[str, set[str]], turn_id: object, request_model: object = None
+    ) -> None:
+        # A turn may have begun before scan registration. Use its context
+        # only when attributable, positive usage is observed in the scan window.
+        selected = contexts.get(turn_id, {}) if isinstance(turn_id, str) else {}
+        for key in RUNTIME_LABELS:
+            label = provider if key == "providers" else selected.get(key, "unknown")
+            if key == "models" and request_model is not None:
+                label = _runtime_label(key, request_model)
+            target.setdefault(key, set()).add(label)
+
+    def finish_turn_usage() -> None:
+        if response_usage is not None:
+            _add_token_usage(total, response_usage)
+        else:
+            _add_token_usage(total, legacy_usage)
+            for key, labels in legacy_runtime.items():
+                result.runtime.setdefault(key, set()).update(labels)
+        legacy_runtime.clear()
 
     def past_scan_end(timestamp: datetime, turn_id: object) -> bool:
         # The requested completion turn may finish after the scan was marked complete.
@@ -1058,6 +1171,7 @@ def _read_rollout_usage(
                 if recorded_id != session.thread_id:
                     warnings.add("thread_identity_mismatch")
                     return result
+                provider = _runtime_label("providers", payload.get("model_provider"))
                 recorded_parent = _session_parent_thread_id(payload)
                 if session.parent_thread_id is not None:
                     if recorded_parent != session.parent_thread_id:
@@ -1113,6 +1227,20 @@ def _read_rollout_usage(
                             prefix_missing_cache = missing_cache
                 if not boundary_reached:
                     continue
+            if event.get("type") == "turn_context":
+                # Client selections only. No backend authorization or actual
+                # served-model claim follows from native turn context.
+                turn_id = payload.get("turn_id")
+                if not isinstance(turn_id, str) or not turn_id:
+                    continue
+                contexts[turn_id] = {
+                    "models": _runtime_label("models", payload.get("model")),
+                    "efforts": _runtime_label("efforts", payload.get("effort")),
+                    "cyberAccessPrograms": _runtime_label(
+                        "cyberAccessPrograms", payload.get("cyber_access_program")
+                    ),
+                }
+                continue
             if event.get("type") == "event_msg" and payload.get("type") == "task_started":
                 # The same owner can resume as a model-backed coordinator. Only
                 # a provably post-scan turn leaves the original control zero intact.
@@ -1125,9 +1253,7 @@ def _read_rollout_usage(
                     and payload.get("turn_id") != completed_turn_id
                 ):
                     break
-                _add_token_usage(
-                    total, response_usage if response_usage is not None else legacy_usage
-                )
+                finish_turn_usage()
                 if response_usage is None:
                     _add_token_usage(completed_legacy_usage, legacy_usage)
                     if ambiguous_legacy_cache:
@@ -1221,6 +1347,8 @@ def _read_rollout_usage(
                     if turn_usage is not None:
                         observed_response_usage = turn_usage
                     continue
+                if usage["totalTokens"]:
+                    observe_runtime(result.runtime, receipt_turn_id, payload.get("model"))
                 if completed_turn_id is not None and receipt_turn_id == completed_turn_id:
                     completed_turn_measured = True
                 if turn_usage is not None and any(
@@ -1309,6 +1437,8 @@ def _read_rollout_usage(
                 completed_turn_measured = True
             result.tokens_updated_at = max(result.tokens_updated_at or timestamp, timestamp)
             delta["totalTokens"] = delta["inputTokens"] + delta["outputTokens"]
+            if delta["totalTokens"] > 0 and response_usage is None:
+                observe_runtime(legacy_runtime, current_turn_id)
             if delta["totalTokens"] <= 0 and not refines_classification:
                 continue
             cache_write_capacity = (
@@ -1350,7 +1480,7 @@ def _read_rollout_usage(
             )
             _add_token_usage(legacy_usage, delta)
 
-    _add_token_usage(total, response_usage if response_usage is not None else legacy_usage)
+    finish_turn_usage()
     if response_usage is None and ambiguous_legacy_cache:
         warnings.add("token_breakdown_unavailable")
     if not boundary_reached:

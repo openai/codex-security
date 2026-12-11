@@ -273,6 +273,17 @@
     "limits": {
       "type": "object",
       "properties": {
+        "max_tokens_per_scan": {
+          "description": "Stop after observed input plus output tokens exceed this per-scan limit. Omit for no limit.",
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
+        },
+        "cost_limit_basis": {
+          "description": "USD limit basis. Defaults to the short-context baseline. Upper requires a known upper estimate.",
+          "type": "string",
+          "enum": ["baseline", "upper"]
+        },
         "max_cost_usd_per_scan": {
           "description": "Estimated USD limit per launched scan attempt, not a total batch budget. Omit for no limit.",
           "type": "number",

@@ -186,7 +186,7 @@ function bedrockPricingRegion(
   const baseUrl = isObject(provider) ? provider["base_url"] : undefined;
   if (typeof baseUrl === "string") {
     // Codex sends inference to an explicit endpoint even when aws.region differs.
-    const host = URL.parse(baseUrl)?.hostname ?? "";
+    const host = billingHost(URL.parse(baseUrl));
     return (
       /^bedrock-(?:mantle|runtime)(?:-fips)?\.([a-z0-9-]+)\.(?:api\.aws|amazonaws\.com(?:\.cn)?)$/.exec(
         host,
@@ -203,23 +203,36 @@ function bedrockPricingRegion(
   );
 }
 
+function billingHost(url: URL | null): string {
+  return url?.protocol === "https:" &&
+    !url.port &&
+    !url.username &&
+    !url.password
+    ? url.hostname.replace(/\.$/, "")
+    : "";
+}
+
 /** @internal Keep billing selection separate from model names shared by providers. */
 export function scanPricingContext(
   config: Readonly<JsonObject>,
   environment: Readonly<Record<string, string | undefined>>,
-): ScanPricingContext | undefined {
+): ScanPricingContext {
   const selected = scanModelProvider(config) ?? "openai";
-  if (typeof selected !== "string") return undefined;
+  if (typeof selected !== "string") return { provider: "unknown" };
   const resolved = selectedScanProfile(config)
     ? resolveCodexProfile(config)
     : config;
   const providers = resolved["model_providers"];
   const provider = isObject(providers) ? providers[selected] : undefined;
   if (isBedrockProvider(selected)) {
-    return {
-      provider: "amazon-bedrock",
-      region: bedrockPricingRegion(provider, environment),
-    };
+    const region = bedrockPricingRegion(provider, environment);
+    if (
+      isObject(provider) &&
+      provider["base_url"] != null &&
+      (region === null || typeof provider["base_url"] !== "string")
+    )
+      return { provider: "unknown" };
+    return { provider: "amazon-bedrock", region };
   }
   // Native Codex only accepts inference routing for the built-in OpenAI
   // provider through the top-level openai_base_url setting.
@@ -230,17 +243,26 @@ export function scanPricingContext(
         ? provider["base_url"]
         : undefined;
   if (baseUrl == null)
-    return selected === "gcp" ? { provider: "gcp" } : undefined;
+    return {
+      provider:
+        selected === "openai" || selected === "gcp" ? selected : "unknown",
+    };
 
   const url = typeof baseUrl === "string" ? URL.parse(baseUrl) : null;
-  const host = url?.hostname.replace(/\.$/, "") ?? "";
+  const host = billingHost(url);
+  if (
+    url &&
+    /^(?:[a-z0-9-]+\.)?api\.openai\.com$/.test(host) &&
+    /^\/v1\/?$/.test(url.pathname)
+  )
+    return { provider: "openai" };
   if (host.endsWith(".prediction.vertexai.goog")) {
     return { provider: "gcp", managedEndpoint: false };
   }
   const vertexHost =
     url &&
     /^(?:[a-z0-9-]+-)?aiplatform(?:\.mtls)?\.googleapis\.com$/.test(host);
-  if (selected !== "gcp" && !vertexHost) return undefined;
+  if (selected !== "gcp" && !vertexHost) return { provider: "unknown" };
   // A dedicated endpoint bills the serving infrastructure. Only publisher and
   // shared OpenAPI endpoints identify the managed token-based service.
   const managedEndpoint =

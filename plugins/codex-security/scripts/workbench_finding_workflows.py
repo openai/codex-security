@@ -63,7 +63,15 @@ def _recorded_cost_fields(value: str | None) -> dict[str, Any]:
     if isinstance(usage, dict):
         warnings = usage.get("warnings")
         if usage.get("coverage") == "partial" or (
-            isinstance(warnings, list) and "cost_estimate_covers_earlier_usage" in warnings
+            isinstance(warnings, list)
+            and any(
+                reason in warnings
+                for reason in (
+                    "cost_estimate_covers_earlier_usage",
+                    "pricing_model_mismatch",
+                    "pricing_route_unknown",
+                )
+            )
         ):
             # A saved turn cannot fill in missing workers or price later usage.
             return {"recordedCost": None}

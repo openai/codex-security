@@ -956,7 +956,7 @@ def write_parent_contract(scan_dir: Path, scan_id: str, target: Path) -> dict:
 def deep_scan_fixture(
     tmp_path: Path,
     *,
-    budget: bool = False,
+    budget: str | None = None,
     workers: int = 1,
     include_paths: list[str] | None = None,
     run=run_workbench,
@@ -987,7 +987,7 @@ def deep_scan_fixture(
             json.dumps(
                 {
                     **repository_recipe(target, "deep", include_paths),
-                    **({"maxCostUsd": 0.005} if budget else {}),
+                    **({"maxCostUsd": 0.005, "costLimitBasis": budget} if budget else {}),
                 }
             ),
         )
@@ -1133,7 +1133,7 @@ def committed_standard_reducer(
 
 
 def standard_parent_results_fixture(
-    tmp_path: Path, *, budget: bool = False
+    tmp_path: Path, *, budget: str | None = None
 ) -> tuple[Path, Path, Path, Path, str]:
     state_dir, codex_home, target, scan_dir, scan_id = deep_scan_fixture(tmp_path, budget=budget)
     worker_id, worker_result = accepted_standard_worker(state_dir, codex_home, scan_dir, scan_id)
@@ -1753,6 +1753,10 @@ def test_standard_worker_results_are_independent_of_discovery_ledgers(tmp_path, 
 
     assert finished["status"] == "succeeded"
     assert finished["manifestPath"] == str(manifest_path)
+    with workbench_transaction(state_dir) as db:
+        assert db.execute("SELECT stop_reason FROM scans WHERE id=?", (scan_id,)).fetchone() == (
+            "run_limit",
+        )
     assert finished["canonicalArtifacts"] is None
     inspected = get_deep_scan(
         state_dir, scan_id, "standard-worker-thread", environment=environment
@@ -1802,15 +1806,20 @@ def test_standard_worker_deadline_can_finish_without_any_completed_worker(
 
     assert finished["status"] == "succeeded"
     assert finished["completionSequence"] == 0
+    with workbench_transaction(state_dir) as db:
+        assert db.execute("SELECT stop_reason FROM scans WHERE id=?", (scan_id,)).fetchone() == (
+            "time_limit",
+        )
     assert finished["canonicalArtifacts"] is None
     assert not (scan_dir / "artifacts" / "02_discovery").exists()
 
 
+@pytest.mark.parametrize("basis", ["baseline", "upper"])
 def test_budget_exhaustion_preserves_validated_standard_results_without_candidate_ledgers(
-    tmp_path: Path,
+    tmp_path: Path, basis: str
 ) -> None:
     state_dir, codex_home, target, scan_dir, scan_id = standard_parent_results_fixture(
-        tmp_path, budget=True
+        tmp_path, budget=basis
     )
     manifest_path = scan_dir / "scan-manifest.json"
     finish_args = (state_dir, scan_id, "capped", str(manifest_path))
@@ -1835,19 +1844,39 @@ def test_budget_exhaustion_preserves_validated_standard_results_without_candidat
         "complete-budget-exhausted-scan",
         scan_id,
         "--cost-json",
-        json.dumps(BUDGET_COST),
+        json.dumps(
+            BUDGET_COST
+            if basis == "baseline"
+            else {
+                **BUDGET_COST,
+                "estimatedUsd": 0.003,
+                "estimatedUsdRange": {"min": 0.003, "max": 0.00625, "context": "unknown"},
+            }
+        ),
     )
+    if basis == "upper":
+        missing = scan_command(*args[:-1], json.dumps(BUDGET_COST), check=False)
+        assert missing["returncode"] != 0
+        assert "has not exceeded" in missing["stderr"]
     rejected = scan_command(*args, check=False)
     assert rejected["returncode"] != 0
     assert "incomplete canonical scan draft" in rejected["stderr"]
     findings.write_bytes(raw)
     warning = "Scan stopped: estimated cost $0.00625 exceeded the $0.005 cost limit."
 
-    completed = scan_command(*args, "--message", warning)["scan"]
+    if basis == "upper":
+        completed = scan_command(*args)["scan"]
+        (warning,) = completed["warnings"]
+        assert "upper estimate" in warning and "$0.00625" in warning
+    else:
+        completed = scan_command(*args, "--message", warning)["scan"]
     assert completed["progress"]["status"] == "complete"
     assert completed["findingCount"] == 1
     assert "Unsafe archive extraction" in completed["findings"][0]["title"]
     assert completed["warnings"] == [warning]
+    assert completed["lifecycle"]["stopReason"] == "cost_limit"
+    assert completed["lifecycle"]["deferredCount"] == 1
+    assert completed["lifecycle"]["limitationCount"] >= 1
     coverage = read_review_state(state_dir, scan_dir)
 
     assert coverage["deferred"] == [

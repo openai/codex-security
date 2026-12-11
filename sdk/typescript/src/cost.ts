@@ -19,6 +19,14 @@ import { isRecord } from "./record.js";
 import { errorMessage } from "./errors.js";
 import { sessionLines } from "./session-lines.js";
 import {
+  observedRuntime,
+  type ObservedRuntime,
+  unpricedReason,
+  pricingWarning,
+  SessionRuntime,
+} from "./observed-runtime.js";
+import { providerFamily } from "./runtime-labels.js";
+import {
   estimateScanCost,
   subtractTokenUsage,
   tokenUsage,
@@ -57,6 +65,14 @@ export async function readScanBudgetUsage(
   const result = await workbench(
     workbenchArgs("read-scan-usage", { scanId, threadId, validationThreadId }),
   );
+  return savedScanMeasurement(result, requireWorkerUsage);
+}
+
+/** Decode the same workbench accounting envelope in live and saved reports. */
+export function savedScanMeasurement(
+  result: Record<string, unknown>,
+  requireWorkerUsage = false,
+) {
   const counts = {
     input_tokens: result["inputTokens"],
     cached_input_tokens: result["cachedInputTokens"],
@@ -74,7 +90,9 @@ export async function readScanBudgetUsage(
     : null;
   const scope = result["coverageScope"];
   const warnings = result["warnings"];
+  const runtime = observedRuntime(result["observedRuntime"]);
   const ownership = {
+    ...(runtime && { observedRuntime: runtime }),
     ...(Array.isArray(warnings) &&
     warnings.length > 0 &&
     warnings.every((item): item is string => typeof item === "string")
@@ -340,6 +358,8 @@ type MeasuredUsage = Awaited<ReturnType<typeof readScanBudgetUsage>>;
 
 interface ScanCostTrackerOptions {
   codexHome: string;
+  /** Selected native provider, which can differ from the endpoint's billing family. */
+  provider?: string;
   pricingContext?: ScanPricingContext;
   model: string;
   repository?: string;
@@ -365,6 +385,10 @@ interface ScanCostTrackerOptions {
 }
 
 export interface ScanUsageMeasurement {
+  /** Configured native provider family assumed by a local estimate. */
+  pricedProvider?: string;
+  /** Client selections attached to measured native usage, when observable. */
+  observedRuntime?: ObservedRuntime;
   usage: Readonly<ScanTokenUsage> | null;
   cost: Readonly<ScanCost> | null;
   coverage: "complete" | "partial" | "unavailable";
@@ -397,6 +421,7 @@ function createMessageProjections() {
 
 function createSessionUsage(observeUsage: boolean) {
   return {
+    runtime: new SessionRuntime(),
     offset: 0,
     decoder: new StringDecoder("utf8"),
     pendingLine: [] as string[],
@@ -2731,6 +2756,17 @@ export class ScanCostTracker {
     }
     let usage: ScanTokenUsage | null = null;
     let missingThreadCount = workerReceipts.unknownAttempts;
+    const selections: ObservedRuntime[] = [];
+    for (const session of this.#sessions.values()) {
+      if (
+        session.threadId === null ||
+        !usages.has(session.threadId) ||
+        !session.runtime.selection
+      )
+        continue;
+      const role = session.threadId === this.#threadId ? "parent" : "workers";
+      selections.push({ [role]: session.runtime.selection });
+    }
     let threadCount = 0;
     for (const [threadId, value] of usages) {
       if (value === null) {
@@ -2752,6 +2788,7 @@ export class ScanCostTracker {
           complete,
           threadCount,
           missingThreadCount,
+          observedRuntime: observedRuntime(...selections),
           ...(interrupted && { warnings: ["turn_interrupted"] }),
           coverageScope:
             collectionErrors.length === 0
@@ -2780,12 +2817,30 @@ export class ScanCostTracker {
 
   #updateCost(measured: MeasuredUsage, reportCost = true): void {
     const { usage, complete } = measured;
-    const cost = estimateScanCost(
-      this.#options.model,
-      usage,
-      this.#options.pricingContext,
+    const runtime = observedRuntime(
+      this.#snapshot.measurement.observedRuntime,
+      measured.observedRuntime,
     );
-    this.#setSnapshot(measured, cost);
+    const warning =
+      pricingWarning(measured.warnings) ??
+      unpricedReason(this.#options, runtime);
+    const cost = warning
+      ? null
+      : estimateScanCost(
+          this.#options.model,
+          usage,
+          this.#options.pricingContext,
+        );
+    this.#setSnapshot(
+      {
+        ...measured,
+        ...(runtime && { observedRuntime: runtime }),
+        ...(warning && {
+          warnings: [...new Set([warning, ...(measured.warnings ?? [])])],
+        }),
+      },
+      cost,
+    );
     if (complete && usage !== null) {
       const signature = JSON.stringify(usage);
       if (signature !== this.#lastUsage) {
@@ -2807,6 +2862,13 @@ export class ScanCostTracker {
     const data = {
       usage,
       cost,
+      ...(cost &&
+        this.#options.provider !== undefined && {
+          pricedProvider: providerFamily(this.#options.provider),
+        }),
+      ...(measured.observedRuntime && {
+        observedRuntime: measured.observedRuntime,
+      }),
       coverage:
         usage === null ? "unavailable" : complete ? "complete" : "partial",
       threadCount: measured.threadCount ?? (usage === null ? 0 : 1),
@@ -3361,6 +3423,8 @@ function readSessionEvent(
     if (typeof payload["id"] === "string") {
       session.threadId = payload["id"];
     }
+    if (typeof payload["model_provider"] === "string")
+      session.runtime.provider = providerFamily(payload["model_provider"]);
     if (typeof payload["cwd"] === "string") {
       session.workingDirectory = payload["cwd"];
     }
@@ -3396,6 +3460,7 @@ function readSessionEvent(
   }
   session.events?.push(sessionObservation(session, event));
   const position = ++session.position;
+  if (event["type"] === "turn_context") session.runtime.context(payload);
   if (event["type"] === "token_usage_record") {
     const responseId = payload["response_id"];
     if (
@@ -3407,6 +3472,7 @@ function readSessionEvent(
     }
     const usage = tokenUsage(payload["usage"]);
     if (usage === null) return;
+    if (usage.total_tokens > 0) session.runtime.observe(payload);
     session.responseIds.add(responseId);
     session.responseUsage = addTokenUsage(session.responseUsage, usage);
     // Native thread totals include compaction and any earlier turns. They are

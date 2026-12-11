@@ -1,6 +1,7 @@
 """Read-only native findings and repository indexes for the Security workbench."""
 
 import argparse
+import json
 import os
 import sqlite3
 import sys
@@ -22,6 +23,56 @@ from workbench_constants import (
 )
 from workbench_target_state import RepositoryIdentityCache, RepositoryScanScope
 from workbench_validation import bounded_output_text, timestamp_key
+
+
+def list_scans(connection: sqlite3.Connection, args: argparse.Namespace) -> dict[str, Any]:
+    if not getattr(args, "analytics", False):
+        return scan_history.list_scans(connection, args)
+    with scan_history.read_snapshot(connection):
+        result = scan_history.list_scans(connection, args)
+        scan_counts = {
+            scan["scanId"]: scan["findingCount"]
+            for scan in result["scans"]
+            if scan["lifecycle"]["status"] == "completed"
+            and scan["lifecycle"]["mode"] != "import"
+            and scan["lifecycle"]["mock"] is not True
+        }
+        result["findingHistory"] = _finding_history_counts(connection, scan_counts)
+        return result
+
+
+def _finding_history_counts(
+    connection: sqlite3.Connection, scan_counts: dict[str, int]
+) -> dict[str, Any]:
+    """Project indexed identities and decisions within this scan selection only."""
+    selection = json.dumps(list(scan_counts))
+    occurrences = sum(scan_counts.values())
+    triage = dict.fromkeys(("unreviewed", "open", "false_positive", "already_fixed", "wont_fix"), 0)
+    grouped = repeated = 0
+    for finding in _indexed_findings(connection, scan_ids_json=selection, status_only=True):
+        triage[finding["triage"]] += 1
+        grouped += finding["occurrences"]
+        repeated += finding["repeated"]
+    attempts = connection.execute(
+        """
+        SELECT COUNT(*) AS total,
+               COUNT(CASE WHEN attempts.state = 'verified' THEN 1 END) AS verified,
+               COUNT(CASE WHEN attempts.state = 'failed' THEN 1 END) AS failed
+        FROM finding_remediation_attempts AS attempts
+        JOIN finding_occurrences ON finding_occurrences.id = attempts.occurrence_id
+        WHERE finding_occurrences.scan_id IN (SELECT value FROM json_each(?))
+        """,
+        (selection,),
+    ).fetchone()
+    return {
+        "scans": len(scan_counts),
+        "occurrences": occurrences,
+        "ungroupedOccurrences": occurrences - grouped,
+        "uniqueFindings": sum(triage.values()),
+        "seenInMultipleScans": repeated,
+        "triage": triage,
+        "remediationAttempts": dict(attempts),
+    }
 
 
 def list_global_findings(
@@ -117,12 +168,15 @@ def _indexed_findings(
     *,
     identities: RepositoryIdentityCache | None = None,
     scan_scope: RepositoryScanScope | None = None,
+    scan_ids_json: str | None = None,
     legacy_generations: dict[str, str] | None = None,
     status_only: bool = False,
 ) -> Iterator[dict[str, Any]]:
     identities = identities or RepositoryIdentityCache(connection)
 
     def scope_sql(alias: str) -> tuple[str, tuple[str, ...]]:
+        if scan_ids_json is not None:
+            return f"{alias}.id IN (SELECT value FROM json_each(?))", (scan_ids_json,)
         return (
             scan_scope.sql(alias, supports_generation=identities.supports_generation)
             if scan_scope is not None
@@ -292,7 +346,15 @@ def _indexed_findings(
                 timestamp_key(row["scan_started_at"])
             if decision is not None:
                 timestamp_key(latest["updated_at"])
-            yield {"status": status}
+            counts: dict[str, Any] = {"status": status}
+            if scan_ids_json is not None:
+                disposition = decision["close_reason"] if status == "closed" else status
+                counts.update(
+                    triage="unreviewed" if decision is None else disposition,
+                    occurrences=len(occurrences),
+                    repeated=any(row["scan_id"] != latest["scan_id"] for row in occurrences),
+                )
+            yield counts
             continue
         scans = sorted(
             {(row["scan_started_at"], row["scan_id"]) for row in occurrences},

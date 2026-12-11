@@ -1725,7 +1725,24 @@ models on Bedrock use [AWS pricing for the model, inference route, and region](h
 For managed OpenAI models on Vertex AI, see [Google Cloud Vertex AI cost estimates](#google-cloud-vertex-ai-cost-estimates).
 The short/long-context range estimates usage at published rates. Other service
 tiers, account discounts, and ChatGPT subscription allowance are outside that
-estimate. Models without known prices have no estimate.
+estimate. An unfamiliar provider or proxy endpoint has no price even if it
+accepts the same model name as a priced provider. Unknown routes and unpriced
+models retain token counts and cannot use `--max-cost`. The
+`pricing_route_unknown` warning prevents a saved scan from reusing a stale
+price. Hosted executors own billing. An SDK estimate based on a hosted model
+name alone is a benchmark when the billing route is unknown. The standalone
+`estimateScanCost(model, usage)` also preserves model-only lookup. Pass
+`{ provider: "unknown" }` as the third argument to disable that lookup.
+
+Pricing assumes one model for the scan. When native usage observations
+contradict that assumption, `pricing_model_mismatch` suppresses the estimate
+and prevents verification of a USD limit. Token coverage is independent of
+pricing. New local estimates record the configured native provider family in
+`usage.pricedProvider`. A conflicting native provider observation invalidates
+the price even if the model name matches. Later evidence can invalidate an
+earlier saved estimate. Observed
+settings describe client selections. Backend rerouting, missing observations
+and distinct deployments grouped as `custom` may remain undetectable.
 The component dashboard marks the subtotal as partial if any component lacks
 a price or complete usage. If no component has an estimate, it shows
 `unavailable` once a measurement arrives or a component finishes.
@@ -1739,7 +1756,13 @@ and `context: "unknown"`). A null maximum means no upper estimate is available.
 keep their legacy estimates. When a component total combines legacy estimates
 and ranges, it shows the sum of the baselines and marks the upper estimate
 unavailable. `cost.estimatedUsd` is the short-context baseline
-used for spending limits; use the range for reporting. Missing cache-write usage
+used for spending limits by default. For more conservative enforcement,
+set `limits.cost_limit_basis: upper` in the selected project file. Preflight
+requires prices with an upper estimate. Use `limits.max_tokens_per_scan`
+to stop after observed input plus output tokens exceed a chosen limit, even
+when prices are unavailable. Both settings apply to resumed scans. See
+[token and cost limits](https://github.com/openai/codex-security/blob/main/docs/project-configuration.md#token-limits-and-conservative-cost-estimates).
+Use the price range for reporting. Missing cache-write usage
 is recorded by `cacheWriteInputTokensReported: false`.
 
 `--max-cost USD` stops the scan and workers after estimated cost exceeds the
@@ -1770,8 +1793,9 @@ is partial.
 A report sealed at the cost limit retains unvalidated candidates as
 follow-up work. The saved report and the manifest's `scan.scope.limitations`
 record that validation was deferred.
-Reaching a configured limit with a valid finalized report returns `0` by default,
-or `1` if findings meet a configured failure threshold.
+This USD recovery path returns `0` by default, or `1` if findings meet a
+configured failure threshold. A token overrun stops the attempt with an error.
+Late accounting can also fail verification after a report has been saved.
 
 When a worker turn fails with a known policy refusal or an
 exhausted usage limit, Deep Scan stops retries and replacements, cancels active
@@ -2741,18 +2765,19 @@ but their finding histories remain separate.
 Finding confirmation and automatic post-scan matching follow completion order
 in the workbench, without changing sealed report timestamps.
 
-| Command                                               | Purpose                                                                          |
-| ----------------------------------------------------- | -------------------------------------------------------------------------------- |
-| `scans list [REPOSITORY]`                             | List scans; `--scan-root DIR` filters artifact roots.                            |
-| `scans show [SCAN_ID]`                                | Show a scan; defaults to latest completed.                                       |
-| `scans logs [SCAN_ID]`                                | Show session events; defaults to latest, including active.                       |
-| `scans resume SCAN_ID`                                | Continue an interrupted Standard or Deep Scan.                                   |
-| `scans rerun [SCAN_ID]`                               | Rerun a saved recipe in its checkout.                                            |
-| `scans match --all`                                   | Match completed scans in this repository generation, including linked worktrees. |
-| `scans compare [BEFORE] [AFTER]`                      | Compare scans; defaults to latest two completed.                                 |
-| `findings list [REPOSITORY]`                          | List open findings.                                                              |
-| `findings imported [REPOSITORY]`                      | Read locally imported, unassessed vendor evidence.                               |
-| `findings false-positive OCCURRENCE_ID --reason TEXT` | Dismiss a finding while the reason applies.                                      |
+| Command                                               | Purpose                                                                              |
+| ----------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| `scans list [REPOSITORY]`                             | List scans; `--scan-root DIR` filters artifact roots.                                |
+| `scans list [REPOSITORY] --analytics --json`          | Compare local outcomes, severities, duration, token usage and cost by configuration. |
+| `scans show [SCAN_ID]`                                | Show a scan; defaults to latest completed.                                           |
+| `scans logs [SCAN_ID]`                                | Show session events; defaults to latest, including active.                           |
+| `scans resume SCAN_ID`                                | Continue an interrupted Standard or Deep Scan.                                       |
+| `scans rerun [SCAN_ID]`                               | Rerun a saved recipe in its checkout.                                                |
+| `scans match --all`                                   | Match completed scans in this repository generation, including linked worktrees.     |
+| `scans compare [BEFORE] [AFTER]`                      | Compare scans; defaults to latest two completed.                                     |
+| `findings list [REPOSITORY]`                          | List open findings.                                                                  |
+| `findings imported [REPOSITORY]`                      | Read locally imported, unassessed vendor evidence.                                   |
+| `findings false-positive OCCURRENCE_ID --reason TEXT` | Dismiss a finding while the reason applies.                                          |
 
 In the terminal, `findings list` shows the occurrence ID for each open finding.
 Copy that ID into `findings false-positive` with your reason. Subsequent scans can

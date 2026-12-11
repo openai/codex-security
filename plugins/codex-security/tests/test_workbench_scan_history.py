@@ -607,7 +607,15 @@ def test_cli_scan_lifecycle_persists_recipes_lineage_and_filtered_history(tmp_pa
     detail = get_scan(state_dir, failed["scanId"])["scan"]
     assert detail["continuationThreadId"] == "thread-1"
     assert detail["threadIds"] == detail["executionThreadIds"] == ["thread-1"]
-    fail_scan(state_dir, failed["scanId"], "interrupted")
+    scan_command(
+        state_dir,
+        "fail-scan",
+        failed["scanId"],
+        "--message",
+        "interrupted",
+        "--stop-reason",
+        "token_limit",
+    )
     stopped = get_scan(state_dir, failed["scanId"])["scan"]
     for scan in (initial, stopped):
         assert scan["model"] == "gpt-5.6-sol"
@@ -659,17 +667,41 @@ def test_cli_scan_lifecycle_persists_recipes_lineage_and_filtered_history(tmp_pa
             "status": "running",
             "finishedAt": None,
             "hasReportableFindings": None,
+            "elapsedMs": None,
+            "phaseStartedMs": {"threat_model": 0},
+            "firstReportableMs": None,
+            "findingCount": None,
+            "severityCounts": None,
+            "deferredCount": None,
+            "limitationCount": None,
+            "stopReason": None,
             "surface": surface,
             "packageVersion": "1.2.3",
             "pluginVersion": source_plugin_version(),
             "mock": False,
         }
         assert row["completedAt"]
+        elapsed = row["lifecycle"]["elapsedMs"]
+        if row["completedAt"] < row["startedAt"]:
+            assert elapsed is None
+        else:
+            assert elapsed >= 0
+        count = None if has_findings is None else int(has_findings)
         assert row["lifecycle"] == {
             **launch["lifecycle"],
             "status": status,
             "finishedAt": row["completedAt"],
             "hasReportableFindings": has_findings,
+            "elapsedMs": elapsed,
+            "firstReportableMs": elapsed if has_findings else None,
+            "findingCount": count,
+            "severityCounts": (
+                {"critical": 0, "high": count, "medium": 0, "low": 0, "informational": 0}
+                if count is not None
+                else None
+            ),
+            "deferredCount": 0 if count is not None else None,
+            "stopReason": "token_limit" if status == "failed" else None,
         }
         snapshot = snapshots[launch["scanId"]]
         assert snapshot == row["lifecycle"]

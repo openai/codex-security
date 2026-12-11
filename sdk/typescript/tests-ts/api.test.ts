@@ -1023,6 +1023,27 @@ describe("CodexSecurity orchestration", () => {
     },
   );
 
+  test("rejects a proxy's USD budget before inference even for a known slug", async () => {
+    const { repository } = await repositoryDirectories();
+    const fixture = localClient(
+      {
+        codexOverrides: {
+          model: "gpt-6-sol",
+          openai_base_url: "https://relay.example.test/v1",
+        },
+      },
+      { OPENAI_API_KEY: "synthetic" },
+    );
+    await using client = fixture.client;
+    await expect(
+      client.preflight(repository, { maxCostUsd: 1 }),
+    ).rejects.toThrow("unpriced inference route");
+    await expect(client.preflight(repository)).resolves.toMatchObject({
+      model: "gpt-6-sol",
+    });
+    expect(fixture.prepareRuntime).not.toHaveBeenCalled();
+  });
+
   test("keeps ChatGPT access checks out of standard and deep Bedrock prompts", async () => {
     const f = await scanDirectories();
     await writeFile(join(f.codexHome, "auth.json"), '{"auth_mode":"chatgpt"}');
@@ -3186,6 +3207,14 @@ if __name__ == "__main__":
       ]);
       expect(controller.signal.aborted).toBe(true);
       expect(stopped?.[0]).toBe(failureFirst ? "fail-scan" : "cancel-scan");
+      expect(telemetry.at(-1)?.nativeFailure).toBe(
+        !failureFirst
+          ? undefined
+          : type === "error"
+            ? "policy_refusal"
+            : "unknown",
+      );
+      expect(JSON.stringify(telemetry)).not.toContain(message);
       if (failureFirst) expect(stopped).toContain(`--message=${message}`);
     },
   );
@@ -7001,6 +7030,49 @@ if __name__ == "__main__":
     }
   });
 
+  test("a late pricing conflict clears the result and terminal receipt without losing tokens", async () => {
+    const { root, repository, codexHome, scanDir } = await scanDirectories();
+    const telemetry: Readonly<OperationTelemetryEvent>[] = [];
+    const onMeasurement = mock();
+    await using client = new TestClient(
+      { codexOverrides: { model: "gpt-6-sol" } },
+      {
+        ...scanRuntimeDependencies(codexHome, scanDir),
+        createCodex: completedCodex(root),
+        createOperationTelemetry: (options) =>
+          new OperationTelemetry({
+            ...options,
+            directory: join(root, "journal"),
+          }),
+        runWorkbench: async (_options, args, input) => {
+          const response = await mockWorkbench(args, input);
+          if (args[0] === "complete-scan")
+            return {
+              ...response,
+              scan: {
+                ...(response["scan"] as JsonObject),
+                usage: { warnings: ["pricing_route_unknown"] },
+              },
+            };
+          return response;
+        },
+      },
+    );
+    const result = await client.run(repository, {
+      onTelemetry: (event) => telemetry.push(event),
+      onMeasurement,
+    });
+    expect(result.cost).toBeNull();
+    expect(onMeasurement.mock.lastCall?.[0]).toMatchObject({
+      cost: null,
+      usage: { total_tokens: 13 },
+    });
+    expect(telemetry.at(-1)?.measurement).toMatchObject({
+      cost: null,
+      warnings: ["pricing_route_unknown"],
+    });
+  });
+
   const prices = [
     {
       model: "gpt-6.2-sol",
@@ -7164,61 +7236,85 @@ if __name__ == "__main__":
     },
   );
 
-  test("checks the resumed budget before routing a Deep Scan failure follow-up", async () => {
-    const { repository, codexHome, scanDir } = await scanDirectories();
-    const scanId = "scan_example_001";
-    const threadId = "thread-1";
-    await writeUsageSession(
-      codexHome,
-      threadId,
-      {
-        input_tokens: 2_000,
-        output_tokens: 0,
-        total_tokens: 2_000,
-      },
-      { cwd: scanDir },
-    );
-    const readConfig = mock(rejecting("native configuration failed"));
-    const runStreamed = mock(async () => ({
-      events: completedEvents(threadId),
-    }));
-    const thread = { id: threadId, runStreamed };
-    await using client = TestClient.withDependencies({
-      ...scanRuntimeDependencies(codexHome, scanDir),
-      canRunDirectDeepScan: () => false,
-      readDeepScanParentConfig: readConfig,
-      createCodex: () => ({
-        startThread: () => thread,
-        resumeThread: () => thread,
-      }),
-      runWorkbench: async (_options, args, input): Promise<JsonObject> => {
-        if (args[0] === "read-scan-usage")
-          return measuredScanUsage(2_000, 0, 0);
-        if (args[0] === "get-cli-scan-resume")
-          return {
-            scanId,
-            scanDir,
-            threadId,
-            targetId: "target_sha256_example",
-            targetRevision: "deadbeef",
-            recipe: { repository, target: { kind: "repository", paths: [] } },
-            contract: { target: { allowedKinds: ["git_revision"] } },
-          };
-        return mockWorkbench(args, input);
-      },
-    });
-    await expect(
-      client.run(repository, {
-        mode: "deep",
-        resumeScanId: scanId,
-        outputDir: scanDir,
-        maxCostUsd: 0.005,
-        postScanPrompt: "Summarize the failed scan.",
-      }),
-    ).rejects.toBeInstanceOf(ScanCostLimitExceededError);
-    expect(readConfig).not.toHaveBeenCalled();
-    expect(runStreamed).not.toHaveBeenCalled();
-  });
+  test.each([
+    "cost",
+    "tokens",
+    "missing token limit",
+    "missing upper basis",
+  ] as const)(
+    "checks the resumed budget before routing a Deep Scan failure follow-up (%s)",
+    async (basis) => {
+      const { repository, codexHome, scanDir } = await scanDirectories();
+      const scanId = "scan_example_001";
+      const threadId = "thread-1";
+      await writeUsageSession(
+        codexHome,
+        threadId,
+        {
+          input_tokens: 2_000,
+          output_tokens: 0,
+          total_tokens: 2_000,
+        },
+        { cwd: scanDir },
+      );
+      const readConfig = mock(rejecting("native configuration failed"));
+      const runStreamed = mock(async () => ({
+        events: completedEvents(threadId),
+      }));
+      const thread = { id: threadId, runStreamed };
+      await using client = TestClient.withDependencies({
+        ...scanRuntimeDependencies(codexHome, scanDir),
+        canRunDirectDeepScan: () => false,
+        readDeepScanParentConfig: readConfig,
+        createCodex: () => ({
+          startThread: () => thread,
+          resumeThread: () => thread,
+        }),
+        runWorkbench: async (_options, args, input): Promise<JsonObject> => {
+          if (args[0] === "read-scan-usage")
+            return measuredScanUsage(2_000, 0, 0);
+          if (args[0] === "get-cli-scan-resume")
+            return {
+              scanId,
+              scanDir,
+              threadId,
+              targetId: "target_sha256_example",
+              targetRevision: "deadbeef",
+              recipe: {
+                repository,
+                target: { kind: "repository", paths: [] },
+                ...(basis === "missing upper basis"
+                  ? { costLimitBasis: "upper", maxCostUsd: 0.005 }
+                  : {}),
+                ...(basis === "tokens" || basis === "missing token limit"
+                  ? { maxTokens: 100 }
+                  : {}),
+              },
+              contract: { target: { allowedKinds: ["git_revision"] } },
+            };
+          return mockWorkbench(args, input);
+        },
+      });
+      await expect(
+        client.run(repository, {
+          mode: "deep",
+          resumeScanId: scanId,
+          outputDir: scanDir,
+          ...(basis === "tokens" ? { maxTokens: 100 } : { maxCostUsd: 0.005 }),
+          postScanPrompt: "Summarize the failed scan.",
+        }),
+      ).rejects.toMatchObject({
+        name:
+          basis === "tokens"
+            ? "ScanTokenLimitExceededError"
+            : basis === "cost"
+              ? "ScanCostLimitExceededError"
+              : "ConfigurationError",
+      });
+      expect(readConfig).not.toHaveBeenCalled();
+      expect(runStreamed).not.toHaveBeenCalled();
+    },
+  );
 
   test.each([
     ["turn.failed", "Scan failed", 2],
@@ -7642,6 +7738,57 @@ if __name__ == "__main__":
       totalTokens: 1280,
     };
     const postScanPrompt = "Summarize the failure.";
+
+    test.each(["tokens", "upper"] as const)(
+      "stops a partial scan using the %s budget",
+      async (basis) => {
+        using f = await overrun(true);
+        const onTelemetry = mock();
+        const dependencies = {
+          ...f.dependencies,
+          createOperationTelemetry: (
+            options: ConstructorParameters<typeof OperationTelemetry>[0],
+          ) => new OperationTelemetry({ ...options, directory: f.root }),
+        };
+        await using client =
+          basis === "tokens"
+            ? new TestClient(
+                { codexOverrides: { model: "synthetic-unpriced" } },
+                dependencies,
+              )
+            : TestClient.withDependencies(dependencies);
+        const limits =
+          basis === "tokens"
+            ? { maxTokens: 1279 }
+            : { maxCostUsd: 0.01, costLimitBasis: basis };
+        await expect(
+          client.run(f.repository, { ...limits, onTelemetry }),
+        ).rejects.toMatchObject(
+          basis === "tokens"
+            ? { name: "ScanTokenLimitExceededError", observedTokens: 1280 }
+            : {
+                name: "ScanCostLimitExceededError",
+                costLimitBasis: "upper",
+                costComplete: false,
+              },
+        );
+        const failed = f.commands.find((args) => args[0] === "fail-scan");
+        expect(flag(failed!, "--stop-reason")).toBe(
+          basis === "tokens" ? "token_limit" : "cost_limit",
+        );
+        expect(onTelemetry.mock.lastCall?.[0]).toMatchObject({
+          outcome: "failed",
+          failureCategory: "budget",
+          budgetStop:
+            basis === "tokens"
+              ? { basis, limit: 1279, observed: 1280 }
+              : { basis, limit: 0.01, observed: 0.014675 },
+        });
+        expect(f.commands.some((args) => args[0] === "complete-scan")).toBe(
+          false,
+        );
+      },
+    );
 
     test("a final usage refresh can stop a retry after a turn failure", async () => {
       using f = await budgetFixture();

@@ -122,6 +122,20 @@ export const ScanSettingsSchema = DeepScanSettingsSchema.extend({
   postScanPromptFile: inputPath.optional(),
   outputDir: inputPath.optional(),
   failureSeverity: z.enum(SCAN_SEVERITIES).optional(),
+  maxTokens: z
+    .number()
+    .int()
+    .positive()
+    .optional()
+    .describe(
+      "Stop after observed input plus output tokens exceed this per-scan limit. Omit for no limit.",
+    ),
+  costLimitBasis: z
+    .enum(["baseline", "upper"])
+    .optional()
+    .describe(
+      "USD limit basis. Defaults to the short-context baseline. Upper requires a known upper estimate.",
+    ),
   maxCostUsd: z.number().positive().optional(),
   ownerSuggestions: z
     .boolean()
@@ -130,6 +144,8 @@ export const ScanSettingsSchema = DeepScanSettingsSchema.extend({
       "Generate optional owner-suggestions.json after a committed scan (default: false).",
     ),
 });
+
+export type CostLimitBasis = NonNullable<ScanSettings["costLimitBasis"]>;
 
 /** Scan settings shared by SDK calls, CLI flags, and project files. */
 export interface ScanSettings extends z.infer<typeof ScanSettingsSchema> {

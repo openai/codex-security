@@ -1,8 +1,16 @@
 import { createHash, randomUUID } from "node:crypto";
 import { appendFile, mkdir, readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
+import { z } from "zod";
+import type {
+  classifyConnectionFailure,
+  ScanTrustedAccessStatus,
+} from "./api.js";
 import type { ScanUsageMeasurement } from "./cost.js";
+import type { SeverityLevel } from "./models.js";
 import { writeAtomicJson } from "./publication-state.js";
+import type { ScanResult } from "./result.js";
+import type { ScanConfigurationTelemetry } from "./scan-configuration-telemetry.js";
 import {
   canonicalConfigPath,
   requireOutputOutsideRepositories,
@@ -56,8 +64,22 @@ export interface OperationTelemetryEvent {
   outcome?: OperationOutcome;
   failureCategory?: OperationFailureCategory;
   durationMs?: number;
+  /** Present after local registration. Join to the workbench lifecycle by scanId. */
+  scanId?: string;
+  registrationMs?: number;
+  scanConfiguration?: ScanConfigurationTelemetry;
+  trustedAccessStatus?: ScanTrustedAccessStatus;
+  nativeFailure?:
+    "policy_refusal" | ReturnType<typeof classifyConnectionFailure>;
+  budgetStop?: {
+    basis: "tokens" | "baseline" | "upper";
+    limit: number;
+    observed: number;
+  };
   measurement?: Readonly<ScanUsageMeasurement>;
   findingCount?: number;
+  severityCounts?: Record<SeverityLevel, number>;
+  severityThresholdMet?: boolean;
   reviewedSurfaceCount?: number;
   deferredCount?: number;
   pluginVersion?: string;
@@ -87,6 +109,11 @@ export class OperationTelemetry {
   readonly attemptId = randomUUID();
   operationId: string;
   measurement: Readonly<ScanUsageMeasurement> | undefined;
+  budgetStop?: OperationTelemetryEvent["budgetStop"];
+  nativeFailure?: OperationTelemetryEvent["nativeFailure"];
+  trustedAccessStatus?: ScanTrustedAccessStatus;
+  #scanConfiguration?: ScanConfigurationTelemetry;
+  #registration?: { scanId: string; registrationMs: number };
   reusedResult = false;
   readonly #started = performance.now();
   readonly #startedAt = new Date().toISOString();
@@ -194,6 +221,11 @@ export class OperationTelemetry {
   }
 
   async bindScan(scanId: string): Promise<void> {
+    if (z.uuid().safeParse(scanId).success)
+      this.#registration = {
+        scanId,
+        registrationMs: performance.now() - this.#started,
+      };
     if (!this.#ready) return;
     try {
       // A concurrent resume must never read a truncated cumulative usage scope.
@@ -213,12 +245,35 @@ export class OperationTelemetry {
     };
   }
 
+  configure(configuration: ScanConfigurationTelemetry): void {
+    this.#scanConfiguration = configuration;
+  }
+
+  scanOutcome(result: ScanResult) {
+    if (result.manifest.scan.status !== "completed")
+      return { artifactComplete: false };
+    const severityCounts = emptySeverityCounts();
+    for (const finding of result.findings.findings)
+      severityCounts[finding.severity.level]++;
+    const threshold = this.#scanConfiguration?.failureSeverity;
+    return {
+      artifactComplete: true,
+      findingCount: result.findings.findings.length,
+      severityCounts,
+      ...(threshold === undefined
+        ? {}
+        : { severityThresholdMet: result.hasFindingsAtOrAbove(threshold) }),
+    };
+  }
+
   async finish(
     outcome: OperationOutcome,
     details: Pick<
       OperationTelemetryEvent,
       | "failureCategory"
       | "findingCount"
+      | "severityCounts"
+      | "severityThresholdMet"
       | "artifactComplete"
       | "reviewedSurfaceCount"
       | "deferredCount"
@@ -235,6 +290,14 @@ export class OperationTelemetry {
       outcome,
       reusedResult: this.reusedResult,
       durationMs: Math.max(0, performance.now() - this.#started),
+      ...this.#registration,
+      ...(this.nativeFailure === undefined
+        ? {}
+        : { nativeFailure: this.nativeFailure }),
+      ...(this.trustedAccessStatus === undefined
+        ? {}
+        : { trustedAccessStatus: this.trustedAccessStatus }),
+      ...(this.budgetStop === undefined ? {} : { budgetStop: this.budgetStop }),
       ...(this.measurement === undefined
         ? {}
         : { measurement: this.measurement }),
@@ -289,8 +352,13 @@ export class OperationTelemetry {
       command: this.#options.command,
       surface: this.#options.surface,
       packageVersion: VERSION,
-      ...(this.#options.mode === undefined ? {} : { mode: this.#options.mode }),
+      ...(this.#options.mode === "standard" || this.#options.mode === "deep"
+        ? { mode: this.#options.mode }
+        : {}),
       resumed: this.#options.resumeScanId !== undefined,
+      ...(this.#scanConfiguration === undefined
+        ? {}
+        : { scanConfiguration: this.#scanConfiguration }),
       ...details,
       collection: { ...this.#collection },
     };
@@ -309,6 +377,10 @@ export class OperationTelemetry {
       .then(() => this.#options.onEvent?.(event))
       .catch(() => {});
   }
+}
+
+export function emptySeverityCounts(): Record<SeverityLevel, number> {
+  return { critical: 0, high: 0, medium: 0, low: 0, informational: 0 };
 }
 
 function validAmount(value: number): boolean {

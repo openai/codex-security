@@ -392,6 +392,22 @@ test("starting or finishing a budget discards buffered input at the boundary", a
   expect(t.input.listenerCount("data")).toBe(0);
 });
 
+test("token and upper limits show the amounts used for enforcement", () => {
+  using t = terminal({
+    maxCostUsd: 20,
+    costLimitBasis: "upper",
+    maxTokens: 12345,
+  });
+  t.dashboard.setCost({
+    ...fakeCost(),
+    estimatedUsd: 8,
+    estimatedUsdRange: { min: 8, max: 17, context: "unknown" },
+  });
+  const frame = t.frame().replace(/\s+/gu, " ");
+  expect(frame).toContain("12,345 token limit");
+  expect(frame).toContain("upper cost estimate: $17.00 / $20.00");
+});
+
 test("a live cost increase raises the minimum editable budget", async () => {
   using t = terminal({ maxCostUsd: 20 });
   const cost = (min: number) => ({

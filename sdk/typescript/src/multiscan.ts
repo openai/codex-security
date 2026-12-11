@@ -21,6 +21,7 @@ import { hostname } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import Papa from "papaparse";
+import { scanLaunch } from "./scan-configuration-telemetry.js";
 import type { CodexSecurity, ScanOptions } from "./api.js";
 import type { CodexSecurityConfig, JsonObject } from "./config.js";
 import {
@@ -43,6 +44,7 @@ import {
   OutputDirectoryNotEmptyError,
   errorMessage,
   ScanCostLimitExceededError,
+  ScanTokenLimitExceededError,
 } from "./errors.js";
 import {
   readKnowledgeBaseSnapshot,
@@ -607,7 +609,10 @@ async function runCampaign(
       }
       for (let retry = 0; retry < options.maxAttempts; retry += 1) {
         options.signal?.throwIfAborted();
-        const reservation = pool?.tryReserve(budget.maxCostUsd);
+        const reservation = pool?.tryReserve(
+          budget.maxCostUsd,
+          scanSettings?.costLimitBasis,
+        );
         if (pool && !reservation) {
           // A denied retry still leaves a real failure from the prior attempt.
           if (retry > 0) failed += 1;
@@ -792,6 +797,7 @@ async function runCampaign(
                 ? { knowledgeBasePaths: options.knowledgeBasePaths }
                 : {}),
               mode: task.mode,
+              [scanLaunch]: { origin: "bulk-scan" },
               telemetryContext: { operationId },
               outputDir: scanDir,
               ...(scanPrompt ? { scanPrompt } : {}),
@@ -842,6 +848,8 @@ async function runCampaign(
           failureOutcome ??= explicitlyCanceled(options.signal)
             ? "canceled"
             : "failed";
+          if (error instanceof ScanTokenLimitExceededError)
+            exhaustedBudget = true;
           if (error instanceof ScanCostLimitExceededError) {
             // The last measurement may cover every session but price less usage
             // than the estimate that stopped the scan.

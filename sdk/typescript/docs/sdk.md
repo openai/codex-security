@@ -449,6 +449,32 @@ reported window. An allowance can arrive before any token measurement. See
 [telemetry and measurement](telemetry.md) for operation receipts, collection
 controls, replay, and reporting definitions.
 
+Scan attempts expose `event.scanConfiguration` through `onTelemetry` and the
+local journal. At start, `requested` describes the root Codex overrides,
+requested authentication and Cyber program. `origin` distinguishes direct,
+resumed, repeated, hosted and batch scans. The snapshot includes scope kind,
+path counts, limits, severity threshold and feature flags. For a direct CLI
+scan, `sources` identifies which layer supplied selected settings before
+profile resolution. Follow-up flags record requests for validation, patching and
+PR creation. They do not establish whether those steps ran.
+
+After Cyber program selection, the terminal receipt adds the wrapper's
+profile-resolved `runtime` settings and fills in Deep Scan limits.
+`runtime.programSource` identifies an explicit choice, catalog discovery,
+saved settings, or a request left to the runtime default. Standard can also
+come from a disabled toggle or feature (`disabled`) or unverified access
+(`fallback`). A Red-only catalog prevents automatic selection (`rejected`).
+When the existing catalog lookup returns a list, `runtime.advertisedCyberAccessPrograms`
+records the recognized programs. An empty list means none were advertised.
+An absent list means unknown. Explicit choices and resumed scans need no new
+lookup. A cached result or early failure can lack runtime information.
+
+Missing Daybreak settings mean unspecified. Neither the catalog nor the selection
+confirms entitlement or server treatment. Telemetry labels unrecognized models,
+providers, service tiers and reasoning efforts as `custom`. Execution still
+receives the original values. Snapshots exclude raw arguments, profile names,
+paths, refs, prompt text, provider addresses and credential sources.
+
 Follow scans with `onWorkerEvent` and `onReconnect`. `onWorkerEvent` reports
 persisted worker sessions discovered by the SDK's existing session tracker,
 independently of model-emitted status markers:
@@ -491,7 +517,11 @@ completes, fails, or is canceled.
 
 Costs estimate API-equivalent model usage, not your bill or ChatGPT subscription
 allowance. Use `cost.estimatedUsdRange` for reporting. `maxCostUsd` uses the
-short-context estimate; in-flight requests can exceed it. Post-scan prompts run
+short-context estimate by default. Set `costLimitBasis: "upper"` to use the
+upper estimate, or set `maxTokens` to limit total observed tokens even on
+unpriced models. You can use both limits. A token overrun interrupts the scan
+with `ScanTokenLimitExceededError`. In-flight requests can exceed either
+limit. Post-scan prompts run
 outside that limit. Matching earlier findings can also make model calls.
 
 Verifying the limit requires complete usage for the scan and its workers.

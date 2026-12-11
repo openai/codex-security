@@ -3777,3 +3777,131 @@ describe("live scan cost tracking", () => {
     });
   });
 });
+
+test("owned worker evidence invalidates a single-model price without hiding complete tokens", async () => {
+  const { home, parent, worker, usage } = await workerSessionFixture();
+  const record = (threadId: string, model: string) => ({
+    type: "token_usage_record",
+    payload: {
+      thread_id: threadId,
+      turn_id: "t",
+      response_id: threadId,
+      model,
+      usage,
+    },
+  });
+  await appendRecords(parent, [
+    {
+      type: "turn_context",
+      payload: {
+        turn_id: "t",
+        model: "private-context",
+        effort: "high",
+        cyber_access_program: "daybreak_blue",
+      },
+    },
+    record("unrelated", "gpt-6-luna"),
+    record("scan-thread", "gpt-5.6-sol"),
+  ]);
+  const tracker = costTracker(home);
+  tracker.start("scan-thread");
+  expect((await tracker.refresh()).cost).not.toBeNull();
+  await appendRecords(worker, [
+    {
+      type: "turn_context",
+      payload: {
+        turn_id: "t",
+        effort: "private-effort",
+        cyber_access_program: "private-access",
+      },
+    },
+    record("worker-thread", "gpt-6-luna"),
+  ]);
+  const snapshot = await tracker.stop();
+  expect(snapshot.cost).toBeNull();
+  expect(snapshot.measurement).toMatchObject({
+    coverage: "complete",
+    warnings: ["pricing_model_mismatch"],
+    usage: { total_tokens: 220 },
+    observedRuntime: {
+      parent: {
+        models: ["gpt-5.6-sol"],
+        efforts: ["high"],
+        cyberAccessPrograms: ["daybreak_blue"],
+      },
+      workers: {
+        models: ["gpt-6-luna"],
+        efforts: ["custom"],
+        cyberAccessPrograms: ["custom"],
+      },
+    },
+  });
+  expect(JSON.stringify(snapshot)).not.toContain("private-");
+});
+
+test("indexed budget readings invalidate pricing on a model mismatch", async () => {
+  const tracker = costTracker(await codexHome(), {
+    maxCostUsd: 1,
+    readBudgetUsage: (thread) =>
+      readScanBudgetUsage(
+        async () => ({
+          coverage: "complete",
+          inputTokens: 1,
+          outputTokens: 1,
+          totalTokens: 2,
+          reasoningOutputTokens: 0,
+          cachedInputTokens: 0,
+          cacheWriteInputTokens: 0,
+          observedRuntime: { parent: { models: ["private-deployment"] } },
+        }),
+        "scan",
+        thread,
+      ),
+  });
+  tracker.start("scan-thread");
+  const snapshot = await tracker.stop();
+  expect(snapshot.measurement).toMatchObject({
+    coverage: "complete",
+    cost: null,
+    warnings: ["pricing_model_mismatch"],
+  });
+  expect(JSON.stringify(snapshot)).not.toContain("private-deployment");
+});
+
+test.each([
+  ["openai", "openai", true],
+  ["openai", "gcp", false],
+  ["private-provider", "custom", true],
+] as const)(
+  "compares native provider %s with observed %s separately from the billing route",
+  async (provider, observed, priced) => {
+    const tracker = costTracker(await codexHome(), {
+      pricingContext: { provider: "openai" },
+      provider,
+      readBudgetUsage: (thread) =>
+        readScanBudgetUsage(
+          async () => ({
+            coverage: "complete",
+            inputTokens: 1,
+            outputTokens: 1,
+            totalTokens: 2,
+            reasoningOutputTokens: 0,
+            cachedInputTokens: 0,
+            cacheWriteInputTokens: 0,
+            observedRuntime: {
+              parent: { models: ["gpt-5.6-sol"], providers: [observed] },
+            },
+          }),
+          "scan",
+          thread,
+        ),
+    });
+    tracker.start("scan-thread");
+    const { measurement } = await tracker.stop();
+    expect(measurement.coverage).toBe("complete");
+    expect(measurement.cost !== null).toBe(priced);
+    expect(measurement.warnings).toEqual(
+      priced ? undefined : ["pricing_route_unknown"],
+    );
+  },
+);

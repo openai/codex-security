@@ -14,6 +14,11 @@ const rates = new Map<
   ["gpt-oss-120b-maas", [90, 90, 90, 360]],
 ]);
 
+export const vertexModelNames = Array.from(rates.keys()).flatMap((model) => [
+  model,
+  `openai/${model}`,
+]);
+
 export function vertexModelPricing(model: string) {
   const price = rates.get(model.replace(/^openai\//, ""));
   if (!price) return undefined;

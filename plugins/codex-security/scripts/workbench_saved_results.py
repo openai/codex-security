@@ -1257,6 +1257,10 @@ def fail_scan_locked(db: Any, connection: Any, args: Any) -> dict[str, Any]:
         message = db.optional_text(args.message)
         if not mark_running_scan_failed(connection, scan_id, message, timestamp):
             raise SystemExit("Only a running scan can be marked failed.")
+        if stop_reason := getattr(args, "stop_reason", None):
+            connection.execute(
+                "UPDATE scans SET stop_reason = ? WHERE id = ?", (stop_reason, scan_id)
+            )
         db.deep_scan.fail_from_parent_scan(connection, scan["id"], message, timestamp)
         if not touch_scan_progress(
             connection,

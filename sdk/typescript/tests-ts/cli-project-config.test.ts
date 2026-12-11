@@ -7,6 +7,7 @@ import {
   type ScanOptions,
   type ValidationOptions,
 } from "../src/api.js";
+import { scanConfigurationTelemetry } from "../src/scan-configuration-telemetry.js";
 import { ScanResult } from "../src/result.js";
 import { main, parseCodexOverrides } from "../src/cli.js";
 import {
@@ -492,6 +493,21 @@ test.each([123, "   "])(
   },
 );
 
+test.each(["--patch", "--validate"])(
+  "a project token budget excludes %s",
+  async (flag) => {
+    const input = await fixture({ limits: { max_tokens_per_scan: 100 } });
+    const stderr = captureCli(main, "stderr");
+    expect(
+      await stderr.run(
+        ["scan", input.repository, "-c", input.config, flag, "--json"],
+        dependencies({}),
+      ),
+    ).toBe(2);
+    expect(stderr.text()).toContain("token limit");
+  },
+);
+
 test.each(["project", "flag"])(
   "rejects patching before starting a scan with a %s budget",
   async (source) => {
@@ -908,6 +924,18 @@ test("CLI values override matching file values, including native objects and lis
     subagents: 0,
     maxCostUsd: 3,
     failureSeverity: "low",
+  });
+  expect(
+    scanConfigurationTelemetry(selected!, native?.codexOverrides),
+  ).toMatchObject({
+    origin: "scan",
+    outputFormat: "json",
+    target: "paths",
+    pathCount: 1,
+    excludedPathCount: 2,
+    failureSeverity: "low",
+    sources: { model: "cli", mode: "project", workers: "cli" },
+    requested: { model: "gpt-5.6-terra" },
   });
   expect(native?.codexOverrides).toMatchObject({
     model: "gpt-5.6-terra",

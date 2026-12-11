@@ -282,6 +282,8 @@ import { formatUsd, type ScanCost, type ScanUsageMeasurement } from "./cost.js";
 import { batchScanBudget } from "./batch-cost.js";
 import {
   formatScanCost,
+  budgetUsd,
+  formatBudgetUsd,
   formatScanCostTokens,
   formatTokenUsage,
   tokenUsage,
@@ -312,6 +314,7 @@ import {
   SandboxUnavailableError,
   errorMessage,
   ScanCostLimitExceededError,
+  ScanTokenLimitExceededError,
   ScanInterruptedError,
 } from "./errors.js";
 import { GHSA_ID } from "./github-identifiers.js";
@@ -406,7 +409,12 @@ import {
 } from "./scan-comparison.js";
 import { scanActivitiesFromEvent } from "./scan-activity.js";
 import {
+  summarizeScanAnalytics,
+  type ScanAnalyticsSnapshot,
+} from "./scan-analytics.js";
+import {
   OperationTelemetry,
+  readOperationTelemetry,
   type OperationTelemetryEvent,
 } from "./operation-telemetry.js";
 import { codexSecurityRequestContext } from "./request-metadata.js";
@@ -492,9 +500,11 @@ import {
   projectConfigStarter,
   resolveConfigParent,
   type ConfigurationSource,
+  type ConfigurationSources,
   type ScopeProvenanceKey,
   type ProjectConfigProvenance,
 } from "./project-config.js";
+import { scanLaunch } from "./scan-configuration-telemetry.js";
 import type { ProjectScope } from "./project-config-schema.js";
 import {
   saveCliContinuumAssessments,
@@ -1296,6 +1306,9 @@ export function resolveCliPath(directory: string, value: string): AbsolutePath {
 }
 
 interface ScanArguments extends ResolvedScanSettings {
+  outputFormat?: string;
+  fullOutput?: boolean;
+  sources?: ConfigurationSources;
   rubricPath?: string;
   severityRubric?: ScanOptions["severityRubric"];
   rerunInputIdentity?: JsonValue;
@@ -1404,6 +1417,8 @@ const scanPreflightOutput = z.looseObject({
   }),
   maxTimeMinutes: ScanSettingsSchema.shape.maxTimeMinutes,
   maxCostUsd: ScanSettingsSchema.shape.maxCostUsd,
+  costLimitBasis: ScanSettingsSchema.shape.costLimitBasis,
+  maxTokens: ScanSettingsSchema.shape.maxTokens,
   costLimitNote: z.string().optional(),
   timeLimitNote: z.string().optional(),
   knowledgeBasePaths: ScanSettingsSchema.shape.knowledgeBasePaths,
@@ -2897,7 +2912,11 @@ export async function main(
   const runScan = (format: string, args: ScanArguments) =>
     withTerminalErrorsHandled(errorOutput, () =>
       executeScan(
-        args,
+        {
+          ...args,
+          outputFormat: useDefaultOutput(format) ? "default" : format,
+          fullOutput,
+        },
         errorOutput,
         dependencies,
         format !== "json" && format !== "jsonl",
@@ -3311,6 +3330,9 @@ export async function main(
           .describe("Repository to inspect (default: current directory)."),
       }),
       options: z.object({
+        analytics: optInFlag(
+          "Summarize local scan outcomes, time, tokens and pricing by configuration. Omits paths and finding details.",
+        ),
         scanRoot: z
           .string()
           .optional()
@@ -3334,20 +3356,30 @@ export async function main(
           scanRoot !== undefined && args.repository === undefined
             ? undefined
             : resolveInputPath(args.repository ?? directory, directory);
-        return presentHistory(
-          await history(
-            workbenchArgs("list-scans", {
-              repository,
-              scanRoot,
-            }),
-          ),
-          "list",
-          format,
-          {
+        const result = await history(
+          workbenchArgs("list-scans", {
             repository,
             scanRoot,
-          },
+            analytics: options.analytics,
+          }),
         );
+        if (options.analytics) {
+          const { events, parseFailures } = await readOperationTelemetry(
+            codexSecurityStateDirectory(dependencies.environment),
+          );
+          return {
+            ...summarizeScanAnalytics(
+              result["scans"] as unknown as ScanAnalyticsSnapshot[],
+              events,
+            ),
+            journalParseFailures: parseFailures,
+            findingHistory: result["findingHistory"] ?? null,
+          };
+        }
+        return presentHistory(result, "list", format, {
+          repository,
+          scanRoot,
+        });
       },
     })
     .command("show", {
@@ -5881,6 +5913,7 @@ export async function main(
             config,
             options: settings,
             projectConfig: provenance,
+            sources,
           } = resolveScanSettings(
             project,
             {
@@ -5918,9 +5951,13 @@ export async function main(
               "--archive-existing requires --output-dir.",
             );
           }
-          if (options.validate && settings.maxCostUsd !== undefined) {
+          if (
+            options.validate &&
+            (settings.maxTokens !== undefined ||
+              settings.maxCostUsd !== undefined)
+          ) {
             throw new CodexSecurityError(
-              "--validate cannot be combined with a scan cost limit because standalone validation is not cost-tracked.",
+              `--validate cannot be combined with a scan ${settings.maxTokens === undefined ? "cost" : "token"} limit because standalone validation is not cost-tracked.`,
             );
           }
           outcome = await runScan(format, {
@@ -5931,6 +5968,7 @@ export async function main(
                 : resolveCliPath(directory, options.rubric),
             codexOverrides: config.codexOverrides,
             projectConfig: provenance,
+            sources,
             workflowId: options.workflowId,
             safetyIdentifier: options.safetyIdentifier,
             verbose: options.verbose,
@@ -6647,6 +6685,8 @@ export async function main(
               ),
               mode: settings.mode,
               maxCostUsd: settings.maxCostUsd,
+              maxTokens: settings.maxTokens,
+              costLimitBasis: settings.costLimitBasis,
               maxTotalCostUsd: options.maxTotalCost,
               showCost: options.showCost,
               clock: dependencies,
@@ -7074,6 +7114,7 @@ export async function main(
                         ...pickScanSettings(recipe),
                         ...budget,
                         knowledgeBaseSnapshot: prompts.knowledgeBaseSnapshot,
+                        [scanLaunch]: { origin: "bulk-scan" },
                         telemetryContext: prompts.telemetryContext,
                         onTelemetry: prompts.onTelemetry,
                         onMeasurement: prompts.onMeasurement,
@@ -9469,6 +9510,8 @@ async function prepareScanArgumentsFromRecipe(
       : { ...replayConfig, approval_policy: "never" },
     failureSeverity,
     maxCostUsd,
+    maxTokens: read("maxTokens", "an invalid token limit"),
+    costLimitBasis: read("costLimitBasis", "an invalid cost limit basis"),
     maxTimeMinutes,
     dryRun: false,
     ...(recipe["mock"] === true ? { mock: true } : {}),
@@ -12509,7 +12552,13 @@ async function incurErrorMessage(
   return message;
 }
 
-type VerboseDiagnosticValue = string | number | boolean | null | undefined;
+type VerboseDiagnosticValue =
+  | string
+  | number
+  | boolean
+  | Readonly<Record<string, number>>
+  | null
+  | undefined;
 
 function diagnosticLines(value: unknown): string {
   return errorMessage(value).split("\n").map(diagnosticValue).join("\n");
@@ -12638,9 +12687,11 @@ async function executeScan(
   let usageFreshness: string | null = null;
   let accountLimits: string | null = null;
   let maxCostUsd = arguments_.maxCostUsd;
-  if (maxCostUsd !== undefined && arguments_.patch)
+  const budgeted =
+    arguments_.maxTokens !== undefined || maxCostUsd !== undefined;
+  if (budgeted && arguments_.patch)
     throw new CodexSecurityError(
-      "--patch cannot be combined with a scan cost limit. Run the bounded scan first, then use `codex-security patch --scan SCAN_ID` separately.",
+      `--patch cannot be combined with a scan ${arguments_.maxTokens === undefined ? "cost" : "token"} limit. Run the bounded scan first, then use \`codex-security patch --scan SCAN_ID\` separately.`,
     );
   const showCost = arguments_.showCost === true || maxCostUsd !== undefined;
   let phase: string | null = null;
@@ -12859,6 +12910,8 @@ async function executeScan(
           effectiveConfiguration,
           dependencies.environment,
         ),
+        costLimitBasis: arguments_.costLimitBasis,
+        maxTokens: arguments_.maxTokens,
         ...(arguments_.maxCostUsd === undefined
           ? {}
           : { maxCostUsd: arguments_.maxCostUsd }),
@@ -12941,6 +12994,22 @@ async function executeScan(
     }
     const options: ScanOptions = {
       ...pickScanSettings(arguments_),
+      [scanLaunch]: {
+        origin: arguments_.resumeScanId
+          ? "scans resume"
+          : arguments_.parentScanId
+            ? "scans rerun"
+            : "scan",
+        sources: arguments_.sources,
+        auth: arguments_.auth,
+        patch: arguments_.patch,
+        patchSeverity: arguments_.patchSeverity,
+        validate: arguments_.validate,
+        createPr: arguments_.createPr,
+        headless: arguments_.headless,
+        outputFormat: arguments_.outputFormat,
+        fullOutput: arguments_.fullOutput,
+      },
       ...(arguments_.rubricPath === undefined
         ? {}
         : { rubricPath: arguments_.rubricPath }),
@@ -13053,8 +13122,10 @@ async function executeScan(
         refreshProgress(
           maxCostUsd === undefined
             ? `Tokens: ${formatScanCostTokens(cost)}.${showCost ? ` Estimated cost: ${formatScanCost(cost)}.` : ""}`
-            : `Estimated cost: ${formatScanCost(cost)}; short-context budget baseline: ${formatUsd(cost.estimatedUsd)} of ${formatUsd(maxCostUsd)} limit`,
-          maxCostUsd === undefined || cost.estimatedUsd <= maxCostUsd,
+            : `Estimated cost: ${formatScanCost(cost)}; ${formatBudgetUsd(cost, arguments_.costLimitBasis)} of ${formatUsd(maxCostUsd)} limit`,
+          maxCostUsd === undefined ||
+            (budgetUsd(cost, arguments_.costLimitBasis) ?? Infinity) <=
+              maxCostUsd,
         );
       },
       onBudgetApproaching:
@@ -13096,6 +13167,14 @@ async function executeScan(
               started_at: scan.startedAt,
               finished_at: scan.finishedAt,
               has_reportable_findings: scan.hasReportableFindings,
+              elapsed_ms: scan.elapsedMs,
+              first_reportable_ms: scan.firstReportableMs,
+              phase_started_ms: scan.phaseStartedMs,
+              finding_count: scan.findingCount,
+              severity_counts: scan.severityCounts,
+              limitation_count: scan.limitationCount,
+              deferred_count: scan.deferredCount,
+              stop_reason: scan.stopReason,
               surface: scan.surface,
               package_version: scan.packageVersion,
               plugin_version: scan.pluginVersion,
@@ -13638,7 +13717,11 @@ async function executeScan(
           );
     diagnostic("scan.failed", {
       classification:
-        costLimitFailure !== undefined ? "cost_limit_exceeded" : classification,
+        failure instanceof ScanTokenLimitExceededError
+          ? "token_limit_exceeded"
+          : costLimitFailure !== undefined
+            ? "cost_limit_exceeded"
+            : classification,
       max_cost_usd: costLimitFailure?.maxCostUsd,
       estimated_usd: costLimitFailure?.cost.estimatedUsd,
       cost_estimate:
@@ -13689,8 +13772,7 @@ async function executeScan(
         ...(effectivePreflight.maxCostUsd === undefined
           ? {}
           : {
-              costLimitNote:
-                "The limit uses reported token usage at short-context API prices. In-flight requests can push the estimate above the limit. Actual charges and ChatGPT allowance depend on your account.",
+              costLimitNote: `The limit uses reported token usage at ${effectivePreflight.costLimitBasis === "upper" ? "the upper price estimate" : "short-context API prices"}. In-flight requests can push the estimate above the limit. Actual charges and ChatGPT allowance depend on your account.`,
             }),
         ...(effectivePreflight.maxTimeMinutes !== undefined && {
           timeLimitNote:
@@ -13740,6 +13822,7 @@ async function executeScan(
     deepScanStop = (await readDeepScanStop(
       result,
       maxCostUsd,
+      arguments_.costLimitBasis,
       latestMeasurement,
       dependencies.runWorkbench,
     ).catch(() => undefined)) ?? {
@@ -13805,7 +13888,7 @@ async function executeScan(
   try {
     if (
       !arguments_.mock &&
-      maxCostUsd === undefined &&
+      !budgeted &&
       actionableFindings.length > 0 &&
       arguments_.patchSeverity === undefined &&
       progress?.interactive === true &&
@@ -14204,11 +14287,16 @@ interface DeepScanStop {
 async function readDeepScanStop(
   result: ScanResult,
   maxCostUsd: number | undefined,
+  basis: ScanArguments["costLimitBasis"],
   measurement: Readonly<ScanUsageMeasurement> | null,
   runWorkbench: CliDependencies["runWorkbench"],
 ): Promise<DeepScanStop | undefined> {
   const cost = result.cost ?? measurement?.cost;
-  if (maxCostUsd !== undefined && cost && cost.estimatedUsd > maxCostUsd) {
+  if (
+    maxCostUsd !== undefined &&
+    cost &&
+    (budgetUsd(cost, basis) ?? 0) > maxCostUsd
+  ) {
     return {
       reason: `Reached the ${formatUsd(maxCostUsd)} cost limit. More issues may remain.`,
       nextStep: "To scan further, rerun with a higher --max-cost.",

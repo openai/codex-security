@@ -212,6 +212,9 @@ def test_workbench_cancels_running_scan_and_rejects_late_updates(tmp_path: Path)
     assert lifecycle["status"] == "canceled"
     assert lifecycle["finishedAt"] == canceled["results"]["canceledAt"]
     assert lifecycle["hasReportableFindings"] is None
+    assert lifecycle["findingCount"] is None
+    assert lifecycle["severityCounts"] is None
+    assert lifecycle["elapsedMs"] >= 0
     assert previous_scan["scan"]["scanId"] == scan_id
     assert previous_scan["workspace"]["results"]["scanId"] == scan_id
     assert previous_scan["workspace"]["results"]["progress"]["status"] == "canceled"
