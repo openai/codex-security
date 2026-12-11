@@ -70,6 +70,9 @@ export class BatchCostPool {
     let charged = maxCostUsd;
     return {
       maxCostUsd,
+      setCostLimitBasis: (effective: ScanSettings["costLimitBasis"]) => {
+        basis = effective;
+      },
       record: (cost: Readonly<ScanCost> | null | undefined) => {
         const amount = cost && budgetUsd(cost, basis);
         if (amount != null && amount > charged) {

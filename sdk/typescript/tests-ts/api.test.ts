@@ -47,6 +47,7 @@ import {
   AuthenticationRequiredError,
   CodexSecurity,
   DiffTarget,
+  IncompleteScanError,
   InvalidTargetError,
   OutputDirectoryError,
   OutputInsideProtectedRootError,
@@ -7028,6 +7029,43 @@ if __name__ == "__main__":
         "invalid false-positive feedback",
       );
     }
+  });
+
+  test("a pricing conflict during a USD-limited scan fails verification instead of canceling", async () => {
+    const { root, repository, codexHome, scanDir } = await scanDirectories();
+    const telemetry: Readonly<OperationTelemetryEvent>[] = [];
+    const commands: Array<readonly string[]> = [];
+    await using client = new TestClient(
+      { codexOverrides: { model: "gpt-6-sol" } },
+      {
+        ...scanRuntimeDependencies(codexHome, scanDir),
+        createCodex: completedCodex(root),
+        createOperationTelemetry: (options) =>
+          new OperationTelemetry({
+            ...options,
+            directory: join(root, "journal"),
+          }),
+        runWorkbench: recordingWorkbench(commands, {
+          ...measuredScanUsage(10, 2, 3),
+          observedRuntime: { parent: { models: ["gpt-6-luna"] } },
+        }),
+      },
+    );
+    const error = await client
+      .run(repository, {
+        maxCostUsd: 1,
+        onTelemetry: (event) => telemetry.push(event),
+      })
+      .catch((failure: unknown) => failure);
+    expect(error).toBeInstanceOf(IncompleteScanError);
+    expect(error).toMatchObject({
+      message: expect.stringContaining("Cannot verify the scan cost limit"),
+    });
+    expect(commands.map((args) => args[0])).toContain("fail-scan");
+    expect(telemetry.at(-1)).toMatchObject({
+      outcome: "failed",
+      measurement: { cost: null, warnings: ["pricing_model_mismatch"] },
+    });
   });
 
   test("a late pricing conflict clears the result and terminal receipt without losing tokens", async () => {

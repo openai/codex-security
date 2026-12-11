@@ -146,7 +146,10 @@ export interface MultiscanOptions extends ScanPromptSettings {
     prompts: ScanPromptSettings &
       Pick<ScanOptions, "onMeasurement" | "onTelemetry" | "onWarning"> & {
         maxTotalCostShareUsd?: number;
-        onResume(maxCostUsd: number | undefined): void;
+        onResume(
+          maxCostUsd: number | undefined,
+          costLimitBasis?: ScanSettings["costLimitBasis"],
+        ): void;
         pluginRoot?: string;
         knowledgeBaseSnapshot?: KnowledgeBaseSnapshot;
         /** @internal Preserve correlation when the resumed SDK has no saved binding. */
@@ -703,7 +706,11 @@ async function runCampaign(
               }
               result = await options.recoverScan(scanDir, {
                 ...options,
-                onResume: notifyStarted,
+                onResume: (limit, basis) => {
+                  // A saved recipe can use a different basis from a fresh attempt.
+                  reservation?.setCostLimitBasis(basis);
+                  notifyStarted(limit);
+                },
                 pluginRoot:
                   options.config.pluginPath === undefined
                     ? undefined

@@ -7109,7 +7109,10 @@ export async function main(
                         prompts.maxTotalCostShareUsd,
                         recipe,
                       );
-                      prompts.onResume(budget.maxCostUsd);
+                      prompts.onResume(
+                        budget.maxCostUsd,
+                        recipe.costLimitBasis,
+                      );
                       return await security.run(recipe.repository!, {
                         ...pickScanSettings(recipe),
                         ...budget,

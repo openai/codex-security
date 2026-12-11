@@ -4786,7 +4786,15 @@ export class CodexSecurity {
         !(failure instanceof ScanExecutionError)
       ) {
         // Final usage can still trigger a budget stop during cleanup.
-        throwIfAborted(aborted ? signal : costAbortController.signal, scanDir);
+        const stopped = aborted ? signal : costAbortController.signal;
+        // A failed price check stops inference internally. Only caller-supplied
+        // cancellations should wrap this reason as an interruption.
+        if (
+          callerCancellation === undefined &&
+          stopped.reason instanceof IncompleteScanError
+        )
+          throw stopped.reason;
+        throwIfAborted(stopped, scanDir);
       }
       throw failure;
     } finally {
