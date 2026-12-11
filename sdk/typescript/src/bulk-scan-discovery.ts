@@ -64,7 +64,12 @@ export interface BulkScanPrompt {
   ): Promise<string>;
   select<Value extends string>(
     question: string,
-    options: readonly { label: string; value: Value; short?: string }[],
+    options: readonly {
+      label: string;
+      value: Value;
+      short?: string;
+      searchText?: string;
+    }[],
     presentation?: { header?: string },
     signal?: AbortSignal,
   ): Promise<Value>;
@@ -397,9 +402,13 @@ export function createTerminalPrompt(output: PromptOutput): BulkScanPrompt {
               }),
           source: (term) =>
             options
-              .filter(({ label }) =>
-                label.toLowerCase().includes(term?.toLowerCase() ?? ""),
-              )
+              .filter(({ label, searchText }) => {
+                const query = term?.toLowerCase() ?? "";
+                return (
+                  label.toLowerCase().includes(query) ||
+                  searchText?.toLowerCase().includes(query)
+                );
+              })
               .map(({ label, value, short }) => ({
                 name: label,
                 value,

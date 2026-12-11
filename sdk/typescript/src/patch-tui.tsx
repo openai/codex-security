@@ -2,11 +2,20 @@ import { readFileSync, realpathSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import { isWithin } from "./trusted-executable.js";
 import { stripVTControlCharacters } from "node:util";
-import { Box, Text, render, useApp, useInput, useStdout } from "ink";
+import {
+  Box,
+  Text,
+  render,
+  useApp,
+  useInput,
+  usePaste,
+  useStdout,
+  type Key,
+} from "ink";
 import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import type { Finding, FindingCodeEvidence } from "./models.js";
 import { SCAN_SEVERITIES } from "./scan-settings.js";
-import { graphemes } from "./terminal-columns.js";
+import { fitLine, graphemes } from "./terminal-columns.js";
 
 const SEVERITY_COLORS = {
   critical: "redBright",
@@ -56,6 +65,7 @@ interface PatchTuiProps {
   findings: readonly Finding[];
   onComplete(selection: PatchSelection | null): void;
   color?: boolean;
+  createPullRequest?: boolean;
 }
 
 function safeText(value: unknown): string {
@@ -250,18 +260,21 @@ function wrapFindingLines(lines: readonly string[], width: number): string[] {
     const continuation = source
       ? `${prefix[0]}${" ".repeat(prefix.length - 3)}│ `
       : "";
-    const available = Math.max(1, width - prefix.length);
+    const available = Math.max(2, width - prefix.length);
     const wrapped: string[] = [];
     let remaining = source?.[2] ?? line;
+    const ascii = /^[\x20-\x7e]*$/u.test(remaining);
     do {
+      const end = ascii
+        ? available
+        : fitLine(remaining, available, "").length ||
+          graphemes.segment(remaining).containing(0)!.segment.length;
       const boundary =
-        remaining.length <= available
-          ? -1
-          : remaining.lastIndexOf(" ", available);
+        remaining.length <= end ? -1 : remaining.lastIndexOf(" ", end);
       const split =
         boundary > 0 && remaining.slice(0, boundary).trim().length > 0
           ? boundary
-          : available;
+          : end;
       wrapped.push(
         `${wrapped.length === 0 ? prefix : continuation}${remaining.slice(0, split)}`,
       );
@@ -356,6 +369,7 @@ export function PatchTui({
   repository,
   findings: inputFindings,
   onComplete,
+  createPullRequest: initialCreatePullRequest = false,
   color = process.env["NO_COLOR"] === undefined,
 }: PatchTuiProps): React.JSX.Element {
   const { exit } = useApp();
@@ -369,26 +383,35 @@ export function PatchTui({
       ),
     [inputFindings],
   );
-  const [navigation, setNavigation] = useState({
+  const [state, setState] = useState(() => ({
     detailsActive: false,
     focused: 0,
     offset: 0,
-  });
+    preset: "low" as PatchSeverity,
+    instructions: {} as Record<string, string>,
+    createPullRequest: initialCreatePullRequest,
+    editing: null as string | null,
+    draft: "",
+    selected: new Set(findings.map(({ occurrenceId }) => occurrenceId)),
+  }));
   // Ink can deliver several keys before React commits the next frame.
-  const cursor = useRef(navigation);
-  const navigate = (change: Partial<typeof navigation>) => {
-    cursor.current = { ...cursor.current, ...change };
-    setNavigation(cursor.current);
+  // Every key, including submission, must see the preceding key's changes.
+  const latest = useRef(state);
+  const finished = useRef(false);
+  const update = (change: Partial<typeof state>) => {
+    latest.current = { ...latest.current, ...change };
+    setState(latest.current);
   };
-  const { detailsActive, focused } = navigation;
-  const [preset, setPreset] = useState<PatchSeverity>("low");
-  const [instructions, setInstructions] = useState<Record<string, string>>({});
-  const [createPullRequest, setCreatePullRequest] = useState(false);
-  const [editing, setEditing] = useState<string | null>(null);
-  const [draft, setDraft] = useState("");
-  const [selected, setSelected] = useState(
-    () => new Set(findings.map(({ occurrenceId }) => occurrenceId)),
-  );
+  const {
+    detailsActive,
+    focused,
+    preset,
+    instructions,
+    createPullRequest,
+    editing,
+    draft,
+    selected,
+  } = state;
   const terminal = stdout as NodeJS.WritableStream & {
     rows?: number;
     columns?: number;
@@ -399,9 +422,12 @@ export function PatchTui({
       | undefined;
     return (finding: Finding) => {
       const rows = terminal.rows ?? 28;
+      const columns = terminal.columns ?? 100;
+      const compact = rows < 19 || columns < 74;
+      const single = columns < 48;
       const width = Math.max(
-        18,
-        Math.floor((terminal.columns ?? 100) * 0.58) - 7,
+        2,
+        single ? columns - 2 : Math.floor(columns * 0.58) - 7,
       );
       if (cached?.finding !== finding || cached.width !== width) {
         const lines =
@@ -415,9 +441,11 @@ export function PatchTui({
           details: wrapFindingLines(lines, width),
         };
       }
-      const visibleRows = Math.max(4, rows - 15);
+      const visibleRows = Math.max(1, rows - (compact ? (single ? 7 : 9) : 15));
       return {
         rows,
+        compact,
+        single,
         visibleRows,
         details: cached.details,
         maximumOffset: Math.max(0, cached.details.length - visibleRows),
@@ -425,8 +453,9 @@ export function PatchTui({
     };
   }, [repository, terminal]);
   const current = findings[focused]!;
-  const { rows, visibleRows, details, maximumOffset } = viewportFor(current);
-  const offset = Math.min(navigation.offset, maximumOffset);
+  const { rows, compact, single, visibleRows, details, maximumOffset } =
+    viewportFor(current);
+  const offset = Math.min(state.offset, maximumOffset);
   const listStart = Math.max(
     0,
     Math.min(focused - visibleRows + 1, findings.length - visibleRows),
@@ -434,14 +463,14 @@ export function PatchTui({
   const scroll = (direction: number, page = false) => {
     try {
       const { maximumOffset, visibleRows } = viewportFor(
-        findings[cursor.current.focused]!,
+        findings[latest.current.focused]!,
       );
-      const previous = Math.min(cursor.current.offset, maximumOffset);
+      const previous = Math.min(latest.current.offset, maximumOffset);
       const next = previous + direction * (page ? visibleRows : 1);
       const offset = Math.max(0, Math.min(maximumOffset, next));
       // A resize must repaint even if the same row stays at the top.
-      if (direction === 0 || offset !== cursor.current.offset)
-        navigate({ offset });
+      if (direction === 0 || offset !== latest.current.offset)
+        update({ offset });
     } catch (error) {
       exit(error instanceof Error ? error : new Error(String(error)));
     }
@@ -462,41 +491,52 @@ export function PatchTui({
   const findingsColor = !detailsActive && editing === null ? accent : muted;
   const detailsColor = detailsActive && editing === null ? accent : muted;
   const currentInstructions = instructions[current.occurrenceId];
-  const selectedFindings = findings.filter(({ occurrenceId }) =>
-    selected.has(occurrenceId),
-  );
   const presetMatches = findings.every(
     (finding) =>
       selected.has(finding.occurrenceId) === matchesSeverity(finding, preset),
   );
 
-  useInput((input, key) => {
+  function handleKey(input: string, key: Key) {
+    if (finished.current) return;
+    const {
+      editing,
+      draft,
+      instructions,
+      selected,
+      createPullRequest,
+      focused,
+      detailsActive,
+    } = latest.current;
+    if (
+      (key.ctrl && input === "c") ||
+      (editing === null && (key.escape || input === "q"))
+    ) {
+      finished.current = true;
+      onComplete(null);
+      exit();
+      return;
+    }
     if (editing !== null) {
       if (key.escape) {
-        setEditing(null);
+        update({ editing: null });
       } else if (key.return) {
-        setInstructions((previous) => {
-          const next = { ...previous };
-          if (draft.trim().length === 0) delete next[editing];
-          else next[editing] = draft.trim();
-          return next;
-        });
-        setEditing(null);
+        const next = { ...instructions };
+        if (draft.trim().length === 0) delete next[editing];
+        else next[editing] = draft.trim();
+        update({ instructions: next, editing: null });
       } else if (key.backspace || key.delete) {
-        setDraft((text) => {
-          const last = graphemes.segment(text).containing(text.length - 1);
-          return text.slice(0, last?.index ?? 0);
-        });
+        const last = graphemes.segment(draft).containing(draft.length - 1);
+        update({ draft: draft.slice(0, last?.index ?? 0) });
       } else if (!key.ctrl && !key.meta && input.length > 0) {
-        setDraft((previous) => previous + input);
+        update({ draft: draft + input });
       }
       return;
     }
-
-    if (key.escape || input === "q" || (key.ctrl && input === "c")) {
-      onComplete(null);
-      exit();
-    } else if (key.return || input === "p") {
+    if (key.return || input === "p") {
+      finished.current = true;
+      const selectedFindings = findings.filter(({ occurrenceId }) =>
+        selected.has(occurrenceId),
+      );
       if (selectedFindings.length === 0) {
         onComplete(null);
       } else {
@@ -525,199 +565,275 @@ export function PatchTui({
       }
       exit();
     } else if (input === "r") {
-      setCreatePullRequest((previous) => !previous);
+      update({ createPullRequest: !createPullRequest });
     } else if (input === "i") {
-      const occurrenceId = findings[cursor.current.focused]!.occurrenceId;
-      setDraft(instructions[occurrenceId] ?? "");
-      setEditing(occurrenceId);
+      const occurrenceId = findings[focused]!.occurrenceId;
+      update({
+        draft: instructions[occurrenceId] ?? "",
+        editing: occurrenceId,
+      });
     } else if (key.tab || key.leftArrow || key.rightArrow || input === "d") {
-      navigate({ detailsActive: !cursor.current.detailsActive });
+      update({ detailsActive: !detailsActive });
     } else if (key.upArrow || key.downArrow || input === "j" || input === "k") {
       const direction = key.downArrow || input === "j" ? 1 : -1;
-      if (!cursor.current.detailsActive) {
-        const focused = Math.max(
+      if (!detailsActive) {
+        const next = Math.max(
           0,
-          Math.min(findings.length - 1, cursor.current.focused + direction),
+          Math.min(findings.length - 1, focused + direction),
         );
-        if (focused !== cursor.current.focused || cursor.current.offset !== 0) {
-          navigate({ focused, offset: 0 });
+        if (next !== focused || latest.current.offset !== 0) {
+          update({ focused: next, offset: 0 });
         }
       } else scroll(direction);
     } else if (key.pageUp || key.pageDown) {
       scroll(key.pageDown ? 1 : -1, true);
     } else if (input === " ") {
       const next = new Set(selected);
-      const occurrenceId = findings[cursor.current.focused]!.occurrenceId;
+      const occurrenceId = findings[focused]!.occurrenceId;
       if (next.has(occurrenceId)) next.delete(occurrenceId);
       else next.add(occurrenceId);
-      setSelected(next);
+      update({ selected: next });
     } else if (input === "a" || input === "n") {
-      setSelected(
-        new Set(
+      update({
+        selected: new Set(
           input === "a" ? findings.map(({ occurrenceId }) => occurrenceId) : [],
         ),
-      );
+      });
     } else {
       const severity = SEVERITIES[Number(input) - 1];
       if (severity !== undefined) {
-        setPreset(severity);
-        setSelected(
-          new Set(
+        update({
+          preset: severity,
+          selected: new Set(
             findings
               .filter((finding) => matchesSeverity(finding, severity))
               .map(({ occurrenceId }) => occurrenceId),
           ),
-        );
+        });
       }
+    }
+  }
+
+  usePaste((text) => {
+    if (!finished.current && latest.current.editing !== null)
+      update({ draft: latest.current.draft + text });
+  });
+
+  useInput((input, key) => {
+    if (
+      input.length <= 1 ||
+      key.ctrl ||
+      key.meta ||
+      latest.current.editing !== null
+    ) {
+      handleKey(input, key);
+      return;
+    }
+    // Ink can also group printable shortcuts in a single event. Apply
+    // selection changes in order, but require a separate key to submit.
+    for (let i = 0; i < input.length && !finished.current; i++) {
+      if (latest.current.editing !== null) {
+        update({ draft: latest.current.draft + input.slice(i) });
+        break;
+      }
+      const shortcut = input[i]!;
+      if (!" an1234dijkrq".includes(shortcut)) break;
+      handleKey(shortcut, key);
     }
   });
 
   return (
-    <Box flexDirection="column" height={Math.max(15, rows - 1)} paddingX={1}>
-      <Box justifyContent="space-between" marginBottom={1}>
-        <Text bold>
-          <Text color={accent}>CODEX SECURITY</Text>
-          {"  "}
+    <Box flexDirection="column" height={rows - 1} paddingX={1}>
+      {compact ? (
+        <Text bold wrap="truncate-end">
+          {selected.size}/{findings.length} selected ·{" "}
           {safeLine(basename(repository))}
         </Text>
-        <Text>
-          <Text bold color={selected.size === 0 ? muted : success}>
-            {selected.size}/{findings.length}
+      ) : (
+        <Box justifyContent="space-between" marginBottom={1}>
+          <Text bold wrap="truncate-end">
+            <Text color={accent}>CODEX SECURITY</Text>
+            {"  "}
+            {safeLine(basename(repository))}
           </Text>
-          <Text dimColor> selected · </Text>
-          <Text color={presetMatches ? severityColor(preset) : accent}>
-            {presetMatches ? `${preset} and above` : "custom"}
-          </Text>
-        </Text>
-      </Box>
-
-      <Box height={visibleRows + 3}>
-        <Box
-          borderStyle="round"
-          borderColor={findingsColor}
-          flexDirection="column"
-          overflow="hidden"
-          paddingX={1}
-          width="40%"
-        >
-          <Text bold color={findingsColor}>
-            FINDINGS
-          </Text>
-          {findings
-            .slice(listStart, listStart + visibleRows)
-            .map((finding, index) => {
-              const active = listStart + index === focused;
-              const checked = selected.has(finding.occurrenceId);
-              return (
-                <Text key={finding.occurrenceId} wrap="truncate-end">
-                  <Text color={active ? accent : muted}>
-                    {active ? "› " : "  "}
-                  </Text>
-                  <Text color={checked ? success : muted}>
-                    {checked ? "[✓] " : "[ ] "}
-                  </Text>
-                  <Text
-                    bold
-                    color={severityColor(
-                      finding.severity.level as PatchSeverity,
-                    )}
-                  >
-                    {finding.severity.level.toUpperCase()}
-                  </Text>{" "}
-                  {instructions[finding.occurrenceId] !== undefined ? (
-                    <Text color={instructionColor}>✎ </Text>
-                  ) : null}
-                  <Text color={active && color ? "whiteBright" : undefined}>
-                    {safeLine(finding.title)}
-                  </Text>
-                </Text>
-              );
-            })}
-        </Box>
-
-        <Box
-          borderStyle="round"
-          borderColor={detailsColor}
-          flexDirection="column"
-          flexGrow={1}
-          marginLeft={1}
-          overflow="hidden"
-          paddingX={1}
-        >
-          <Text bold color={detailsColor}>
-            DETAILS
-            {details.length > visibleRows
-              ? `  ${offset + 1}–${Math.min(details.length, offset + visibleRows)}/${details.length}`
-              : ""}
-          </Text>
-          {details.slice(offset, offset + visibleRows).map((line, index) => (
-            <FindingDetailLine
-              key={offset + index}
-              line={line}
-              section={details
-                .slice(0, offset + index + 1)
-                .findLast((entry) => HEADING.test(entry))}
-              title={offset + index === 0}
-              severity={current.severity.level as PatchSeverity}
-              color={color}
-            />
-          ))}
-        </Box>
-      </Box>
-
-      <Box
-        borderStyle="round"
-        borderColor={editing === null ? muted : instructionColor}
-        flexDirection="column"
-        height={5}
-        overflow="hidden"
-        paddingX={1}
-      >
-        <Box justifyContent="space-between">
-          <Text bold color={instructionColor}>
-            PATCH INSTRUCTIONS
-          </Text>
-          <Text dimColor>
-            {editing === null ? "i edit" : "Enter save · Esc cancel"}
+          <Text>
+            <Text bold color={selected.size === 0 ? muted : success}>
+              {selected.size}/{findings.length}
+            </Text>
+            <Text dimColor> selected · </Text>
+            <Text color={presetMatches ? severityColor(preset) : accent}>
+              {presetMatches ? `${preset} and above` : "custom"}
+            </Text>
           </Text>
         </Box>
-        {editing === null ? (
-          <Text
-            color={currentInstructions ? instructionColor : muted}
-            wrap="wrap"
+      )}
+
+      <Box height={visibleRows + (single ? 1 : 3)}>
+        {(!single || !detailsActive) && (
+          <Box
+            borderStyle={single ? undefined : "round"}
+            borderColor={findingsColor}
+            flexDirection="column"
+            overflow="hidden"
+            paddingX={single ? 0 : 1}
+            width={single ? "100%" : "40%"}
           >
-            {currentInstructions === undefined
-              ? "Add instructions for this finding."
-              : safeText(currentInstructions)}
-          </Text>
-        ) : (
-          <Text wrap="truncate-start">
-            <Text color={instructionColor}>{safeLine(draft)}</Text>
-            <Text inverse> </Text>
-          </Text>
+            <Text bold color={findingsColor}>
+              FINDINGS
+            </Text>
+            {findings
+              .slice(listStart, listStart + visibleRows)
+              .map((finding, index) => {
+                const active = listStart + index === focused;
+                const checked = selected.has(finding.occurrenceId);
+                return (
+                  <Text key={finding.occurrenceId} wrap="truncate-end">
+                    <Text color={active ? accent : muted}>
+                      {active ? "› " : "  "}
+                    </Text>
+                    <Text color={checked ? success : muted}>
+                      {checked ? "[✓] " : "[ ] "}
+                    </Text>
+                    <Text
+                      bold
+                      color={severityColor(
+                        finding.severity.level as PatchSeverity,
+                      )}
+                    >
+                      {finding.severity.level.toUpperCase()}
+                    </Text>{" "}
+                    {instructions[finding.occurrenceId] !== undefined ? (
+                      <Text color={instructionColor}>✎ </Text>
+                    ) : null}
+                    <Text color={active && color ? "whiteBright" : undefined}>
+                      {safeLine(finding.title)}
+                    </Text>
+                  </Text>
+                );
+              })}
+          </Box>
+        )}
+
+        {(!single || detailsActive) && (
+          <Box
+            borderStyle={single ? undefined : "round"}
+            borderColor={detailsColor}
+            flexDirection="column"
+            flexGrow={1}
+            marginLeft={single ? 0 : 1}
+            overflow="hidden"
+            paddingX={single ? 0 : 1}
+          >
+            <Text bold color={detailsColor} wrap="truncate-end">
+              DETAILS
+              {details.length > visibleRows
+                ? `  ${offset + 1}–${Math.min(details.length, offset + visibleRows)}/${details.length}`
+                : ""}
+            </Text>
+            {details.slice(offset, offset + visibleRows).map((line, index) => (
+              <FindingDetailLine
+                key={offset + index}
+                line={line}
+                section={details
+                  .slice(0, offset + index + 1)
+                  .findLast((entry) => HEADING.test(entry))}
+                title={offset + index === 0}
+                severity={current.severity.level as PatchSeverity}
+                color={color}
+              />
+            ))}
+          </Box>
         )}
       </Box>
 
-      <Text wrap="truncate-end">
-        <Text color={createPullRequest ? success : muted}>
-          {createPullRequest ? "[✓]" : "[ ]"}
-        </Text>
-        {" Create draft pull request or merge request after patching "}
-        <Text dimColor>(r toggle)</Text>
-      </Text>
+      {compact ? (
+        <>
+          {editing === null ? (
+            <Text wrap="truncate-end">
+              i edit · {safeLine(currentInstructions ?? "Patch instructions")}
+            </Text>
+          ) : (
+            <Text wrap="truncate-start">
+              {safeLine(draft)}
+              <Text inverse> </Text>
+            </Text>
+          )}
+          <Text color={createPullRequest ? success : muted} wrap="truncate-end">
+            {createPullRequest ? "[✓]" : "[ ]"} Draft PR/MR (r toggle)
+          </Text>
+          <Text wrap="truncate-end">
+            {editing !== null
+              ? "Enter save · Esc cancel"
+              : single
+                ? "Tab view · Space toggle · a/n"
+                : "Tab details · Space toggle · a/n all/none"}
+          </Text>
+          <Text wrap="truncate-end">
+            {editing !== null
+              ? "Ctrl+C skip"
+              : single
+                ? "Enter patch · q skip · 1–4"
+                : "Enter patch · q skip · 1–4 critical to low"}
+          </Text>
+        </>
+      ) : (
+        <>
+          <Box
+            borderStyle="round"
+            borderColor={editing === null ? muted : instructionColor}
+            flexDirection="column"
+            height={5}
+            overflow="hidden"
+            paddingX={1}
+          >
+            <Box justifyContent="space-between">
+              <Text bold color={instructionColor}>
+                PATCH INSTRUCTIONS
+              </Text>
+              <Text dimColor>
+                {editing === null ? "i edit" : "Enter save · Esc cancel"}
+              </Text>
+            </Box>
+            {editing === null ? (
+              <Text
+                color={currentInstructions ? instructionColor : muted}
+                wrap="wrap"
+              >
+                {currentInstructions === undefined
+                  ? "Add instructions for this finding."
+                  : safeText(currentInstructions)}
+              </Text>
+            ) : (
+              <Text wrap="truncate-start">
+                <Text color={instructionColor}>{safeLine(draft)}</Text>
+                <Text inverse> </Text>
+              </Text>
+            )}
+          </Box>
 
-      <Text dimColor wrap="truncate-end">
-        <Text color={accent}>↑↓</Text> browse · <Text color={accent}>Tab</Text>{" "}
-        details · <Text color={accent}>Space</Text> select ·{" "}
-        <Text color={instructionColor}>i</Text> instructions · a/n all/none
-      </Text>
-      <Text dimColor wrap="truncate-end">
-        <Text color={severityColor("critical")}>1</Text> critical ·{" "}
-        <Text color={severityColor("high")}>2</Text> high ·{" "}
-        <Text color={severityColor("medium")}>3</Text> medium ·{" "}
-        <Text color={severityColor("low")}>4</Text> low ·{" "}
-        <Text color={success}>Enter</Text> patch · q skip
-      </Text>
+          <Text wrap="truncate-end">
+            <Text color={createPullRequest ? success : muted}>
+              {createPullRequest ? "[✓]" : "[ ]"}
+            </Text>
+            {" Create draft pull request or merge request after patching "}
+            <Text dimColor>(r toggle)</Text>
+          </Text>
+
+          <Text dimColor wrap="truncate-end">
+            <Text color={accent}>↑↓</Text> browse ·{" "}
+            <Text color={accent}>Tab</Text> details ·{" "}
+            <Text color={accent}>Space</Text> select ·{" "}
+            <Text color={instructionColor}>i</Text> instructions · a/n all/none
+          </Text>
+          <Text dimColor wrap="truncate-end">
+            <Text color={severityColor("critical")}>1</Text> critical ·{" "}
+            <Text color={severityColor("high")}>2</Text> high ·{" "}
+            <Text color={severityColor("medium")}>3</Text> medium ·{" "}
+            <Text color={severityColor("low")}>4</Text> low ·{" "}
+            <Text color={success}>Enter</Text> patch · q skip
+          </Text>
+        </>
+      )}
     </Box>
   );
 }
@@ -729,9 +845,11 @@ export async function runPatchTui(
     stdin = process.stdin,
     stdout = process.stderr,
     color,
+    createPullRequest,
   }: {
     stdin?: NodeJS.ReadStream;
     stdout?: NodeJS.WriteStream;
+    createPullRequest?: boolean;
     color?: boolean;
   } = {},
 ): Promise<PatchSelection | null> {
@@ -747,6 +865,7 @@ export async function runPatchTui(
       <PatchTui
         repository={repository}
         findings={findings}
+        createPullRequest={createPullRequest}
         color={color}
         onComplete={(value) => {
           selection = value;

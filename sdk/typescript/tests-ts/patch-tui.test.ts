@@ -25,7 +25,7 @@ function findings(severities: readonly SeverityLevel[]): Finding[] {
 function renderSelection(
   inputFindings: Finding[],
   repository = "/work/example",
-  options: { color?: boolean } = { color: false },
+  options: { color?: boolean; createPullRequest?: boolean } = { color: false },
 ) {
   const selected: (PatchSelection | null)[] = [];
   const app = render(
@@ -222,6 +222,95 @@ test("combines the high severity preset, individual selection and an optional dr
       createPullRequest: true,
     },
   ]);
+});
+
+test("submits the current selection when keys arrive together", async () => {
+  for (const [keys, expected] of [
+    ["n" + down + enter, null],
+    ["nj" + down + enter, null],
+    ["n " + down + enter, { severity: "critical", occurrenceIds: ["occ_1"] }],
+    ["1" + down + enter, { severity: "critical", occurrenceIds: ["occ_1"] }],
+    [
+      "n" + down + " " + down + enter,
+      { severity: "high", occurrenceIds: ["occ_2"] },
+    ],
+  ] satisfies [string, PatchSelection | null][]) {
+    const { app, selected } = renderSelection(
+      findings(["critical", "high", "low"]),
+    );
+    await press(app, keys);
+    expect(selected).toEqual([expected]);
+  }
+});
+
+test("buffered editing and PR toggles cannot submit stale instructions or consent", async () => {
+  const { app, selected } = renderSelection(
+    findings(["high"]),
+    "/work/example",
+    { createPullRequest: true, color: false },
+  );
+  expect(app.lastFrame()).toContain("[✓] Create draft pull request");
+  await press(app, "i" + down + "p");
+  expect(selected).toEqual([]);
+  await press(app, enter + down + "r" + down + enter);
+  expect(selected).toEqual([
+    {
+      severity: "high",
+      occurrenceIds: ["occ_1"],
+      instructions: { occ_1: "p" },
+    },
+  ]);
+});
+
+test("bracketed paste is text only and cannot authorize a patch", async () => {
+  const { app, selected } = renderSelection(findings(["high"]));
+  const paste = (text: string) => "\u001b[200~" + text + "\u001b[201~";
+  await press(app, paste("p"), paste("r"));
+  expect(selected).toEqual([]);
+  await press(app, "i" + paste("p\nr"), enter, enter);
+  expect(selected).toEqual([
+    {
+      severity: "high",
+      occurrenceIds: ["occ_1"],
+      instructions: { occ_1: "p\nr" },
+    },
+  ]);
+});
+
+test("Ctrl+C while editing cancels even if submission is buffered", async () => {
+  const { app, selected } = renderSelection(findings(["high"]));
+  await press(app, "i", "notes", "\u0003" + down + enter);
+  expect(selected).toEqual([null]);
+});
+
+test("wraps wide details and preserves controls after a narrow resize", async () => {
+  const item = findings(["high"])[0]!;
+  item.title = "日".repeat(24) + "TAIL";
+  item.summary = "漢".repeat(25) + "IMPORTANT-END";
+  const { app } = renderSelection([item]);
+  for (const [columns, rows] of [
+    [80, 24],
+    [60, 15],
+    [32, 10],
+  ]) {
+    Object.defineProperties(app.stdout, {
+      columns: { configurable: true, value: columns },
+      rows: { configurable: true, value: rows },
+    });
+    await update(() => app.stdout.emit("resize"));
+    const frame = app.lastFrame()!;
+    expect(frame).toContain("q skip");
+    expect(frame).toContain("r toggle");
+    expect(frame.split("\n").length).toBeLessThan(rows!);
+    if (columns === 80) {
+      expect(frame).toContain("TAIL");
+      expect(frame).toContain("IMPORTANT-END");
+    } else if (columns === 60) expect(frame).toContain("DETAILS");
+    else {
+      await press(app, "\t");
+      expect(app.lastFrame()).toContain("DETAILS");
+    }
+  }
 });
 
 test("returns only saved instructions for selected occurrences", async () => {
