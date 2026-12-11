@@ -145,6 +145,9 @@ class ScanFixture:
     def receipts(self):
         return self.state_dir / "codex-home" / "worker-usage" / self.scan_id
 
+    def at(self, offset: int) -> datetime:
+        return self.started_at + timedelta(microseconds=offset)
+
     def receipt(self, thread, tokens, *, attempt=1, delay=0, directory=None, scan_id=None):
         attempt_id = str(uuid.UUID(int=attempt))
         path = (directory or self.receipts) / f"{attempt_id}.json"
@@ -160,7 +163,7 @@ class ScanFixture:
                     "attemptId": attempt_id,
                     "threadId": thread,
                     "startedAt": self.started_at.isoformat(),
-                    "observedAt": (self.started_at + timedelta(microseconds=delay)).isoformat(),
+                    "observedAt": self.at(delay).isoformat(),
                     "usage": tokens,
                 }
             ),

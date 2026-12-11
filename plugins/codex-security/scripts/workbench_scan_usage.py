@@ -720,6 +720,12 @@ def _preserves_sdk_count(current: Mapping[str, Any], saved: Mapping[str, Any]) -
     )
 
 
+def _corrects_count(current: Mapping[str, Any], saved: Mapping[str, Any]) -> bool:
+    # Completing a partial count only describes this worker. It cannot
+    # date a change in another worker's receipt.
+    return not (_same_sdk_count(current, saved) or _preserves_sdk_count(current, saved))
+
+
 def _sdk_confirmations(stored: Mapping[str, Any]) -> dict[str, str]:
     """Read confirmation times from both current and older saved counts."""
     confirmations = dict(stored.get("sdkConfirmations", {}))
@@ -881,7 +887,8 @@ def collect_retry_usage(
             continue
         cutoff = confirmed_at or cutoff
         if cutoff is None or _timestamp_ns(at) > _timestamp_ns(cutoff):
-            newer_event = True
+            if _corrects_count(reading, counts[key]):
+                newer_event = True
         elif _token_quality(reading) == _token_quality(counts[key]):
             # Matching partial counts can still supply known writes.
             # Retain the larger subtotal without dating it with an old event.
@@ -905,24 +912,30 @@ def collect_retry_usage(
             continue
         observed, reading = events[key]
         if observed is None or _timestamp_ns(observed) < _timestamp_ns(at):
-            # An identical replay and an SDK fallback both preserve the
-            # saved event time. Another worker may have a newer correction.
-            if key in replaced or counts.get(key) != reading:
+            # A replay can fill in missing writes at the saved time, even
+            # if the first observation came from a native rollout.
+            if (
+                key in replaced
+                or key not in counts
+                or not _preserves_sdk_count(reading, counts[key])
+            ):
                 stale = True
                 continue
             events[key] = (at, reading)
             if observed is not None:
                 replayed = True
         elif _timestamp_ns(observed) > _timestamp_ns(at) and (
-            key not in counts or not _same_sdk_count(reading, counts[key])
+            key not in counts or _corrects_count(reading, counts[key])
         ):
             newer_event = True
     # A repeated subtotal cannot date an untimed change. A replacement
     # matters only when it displaced a rollout used for the saved counts.
     if replayed and not newer_event and len(surviving) == len(times):
-        # Accept extra partial writes only if no other count regresses.
+        # An idle worker can add coverage without changing the count.
         if any(
-            key not in counts or not _preserves_sdk_count(reading, counts[key])
+            not _preserves_sdk_count(reading, counts[key])
+            if key in counts
+            else reading["totalTokens"] != 0
             for key, (_, reading) in events.items()
         ):
             stale = True
