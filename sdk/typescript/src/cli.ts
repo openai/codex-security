@@ -14708,51 +14708,33 @@ async function parseScanCodexOverrides(
   defaults?: JsonObject,
 ): Promise<JsonObject> {
   const { codex: values, model, effort, provider } = options;
-  const profileHome = scanCodexHome(environment);
-  const explicit = parseCodexOverrideValues(values, model, effort);
+  const explicit = parseCodexOverrideValues(
+    values,
+    model,
+    effort,
+    provider,
+    defaults,
+  );
   const overrides = defaults
     ? mergeCodexOverrides(defaults, explicit)
     : explicit;
-  const selectedProvider = provider ?? scanModelProvider(overrides);
+  const selectedProvider = scanModelProvider(overrides);
   // A provider selected only in a native profile file can inherit the scan
   // model default. Validate providers selected by CLI or project settings.
   if (
     !isExternalModelProvider(selectedProvider) &&
     !isBedrockProvider(selectedProvider)
-  ) {
-    return parseCodexOverrides(values, model, effort, provider, defaults);
-  }
-  const profile = await readCodexFileProfile(overrides, profileHome);
-  const result = parseCodexOverrides(
-    values,
-    model,
-    effort,
-    provider,
-    mergeCodexOverrides(profile, defaults ?? {}),
+  )
+    return explicit;
+  const profile = await readCodexFileProfile(
+    overrides,
+    scanCodexHome(environment),
   );
-  const providers = profile["model_providers"];
-  if (
-    isExternalModelProvider(provider) &&
-    isJsonObject(providers) &&
-    isJsonObject(providers[provider])
-  ) {
-    // Fill missing defaults without replacing file settings or combining
-    // native command auth with the generated env-key definition.
-    const generated: JsonObject = { ...EXTERNAL_CODEX_PROVIDERS[provider] };
-    for (const key of Object.keys(providers[provider])) delete generated[key];
-    if (providers[provider]["auth"] !== undefined) delete generated["env_key"];
-    delete result["model_providers"];
-    if (Object.keys(generated).length > 0) {
-      result["model_providers"] = { [provider]: generated };
-    }
-    if (explicit["model_providers"] !== undefined) {
-      result["model_providers"] = mergeCodexOverrides(
-        (result["model_providers"] as JsonObject | undefined) ?? {},
-        explicit["model_providers"] as JsonObject,
-      );
-    }
-  }
-  return result;
+  return completeProviderOverrides(
+    explicit,
+    provider,
+    mergeCodexOverrides(profile, overrides),
+  );
 }
 
 export function parseCodexOverrides(
@@ -14770,8 +14752,31 @@ export function parseCodexOverrides(
     defaults,
   );
   const effective = defaults ? mergeCodexOverrides(defaults, result) : result;
+  return completeProviderOverrides(result, provider, effective);
+}
+
+function completeProviderOverrides(
+  explicit: JsonObject,
+  provider: z.infer<typeof PROVIDER_OPTION>,
+  effective: JsonObject,
+): JsonObject {
   requireExternalProviderModel(effective, scanModelProvider(effective));
-  return result;
+  if (!isExternalModelProvider(provider)) return explicit;
+  // Only missing fields belong in the CLI layer. Leave project and file
+  // profile settings in their original layers, including command auth.
+  const providers = resolveCodexProfile(effective)["model_providers"];
+  const configured = isJsonObject(providers) ? providers[provider] : undefined;
+  const missing: JsonObject = { ...EXTERNAL_CODEX_PROVIDERS[provider] };
+  if (isJsonObject(configured)) {
+    for (const key of Object.keys(configured)) delete missing[key];
+    if (configured["auth"] !== undefined) delete missing["env_key"];
+  }
+  return Object.keys(missing).length
+    ? mergeCodexOverrides(
+        { model_providers: { [provider]: missing } },
+        explicit,
+      )
+    : explicit;
 }
 
 function parseCodexOverrideValues(
@@ -14784,14 +14789,7 @@ function parseCodexOverrideValues(
   const result = Object.create(null) as JsonObject;
   if (model !== undefined) result["model"] = model;
   if (effort !== undefined) result["model_reasoning_effort"] = effort;
-  if (isExternalModelProvider(provider)) {
-    result["model_provider"] = provider;
-    result["model_providers"] = {
-      [provider]: { ...EXTERNAL_CODEX_PROVIDERS[provider] },
-    };
-  } else if (provider !== undefined) {
-    result["model_provider"] = provider;
-  }
+  if (provider !== undefined) result["model_provider"] = provider;
   for (const value of values) {
     const separator = value.indexOf("=");
     const key = separator < 0 ? "" : value.slice(0, separator).trim();

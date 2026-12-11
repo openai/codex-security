@@ -1514,3 +1514,55 @@ test.each(["yaml", "toon", "json"])(
     expect(message).toContain(missing);
   },
 );
+
+test.each(["dotted", "nested"])(
+  "a provider preset fills gaps in %s project settings and accepts explicit refinements",
+  async (form) => {
+    const provider = {
+      base_url: "https://provider.example.test/v1",
+      env_key: "PROJECT_KEY",
+    };
+    const input = await fixture({
+      codex: {
+        model: "sample-model",
+        ...(form === "dotted"
+          ? { "model_providers.openrouter": provider }
+          : { model_providers: { openrouter: provider } }),
+      },
+    });
+    for (const explicit of [false, true]) {
+      const envKey = explicit ? "CLI_KEY" : provider.env_key;
+      const onConfig = mock<(_config: CodexSecurityConfig) => void>();
+      const cli = createCliTest(main);
+      expect(
+        await cli.runCli(
+          [
+            "scan",
+            "-c",
+            input.config,
+            "--provider",
+            "openrouter",
+            ...(explicit
+              ? ["--codex", "model_providers.openrouter.env_key='CLI_KEY'"]
+              : []),
+          ],
+          input.dependencies({
+            onConfig,
+            environment: { [envKey]: "synthetic" },
+          }),
+        ),
+        cli.stderr.text(),
+      ).toBe(0);
+      expect(onConfig.mock.lastCall?.[0].codexOverrides).toMatchObject({
+        model_providers: {
+          openrouter: {
+            name: "OpenRouter",
+            wire_api: "responses",
+            base_url: provider.base_url,
+            env_key: envKey,
+          },
+        },
+      });
+    }
+  },
+);
