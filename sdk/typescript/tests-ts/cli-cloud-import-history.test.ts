@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
+import { join } from "node:path";
 import { main } from "../src/cli.js";
 import { SCANNER_IMPORT_MEDIA_TYPE } from "../src/external-import-contract.js";
 import {
@@ -7,11 +8,20 @@ import {
 } from "../src/external-findings-local.js";
 import { localFindingsFixture } from "./external-findings-local-helpers.js";
 import { createCliTest } from "./support/cli-run.js";
-import { createPublicationFixture } from "./support/publication-fixture.js";
+import { dependencies } from "./cli-fixtures.js";
+import { login, writeCloudLogin } from "./support/cloud-publication.js";
+import { createApiTestFixtures } from "./support/temporary-directories.js";
 
-const fixture = createPublicationFixture();
+const { temporaryDirectory, cleanup } = createApiTestFixtures();
+afterEach(cleanup);
 const base = "https://cloud.example.test";
 const repository = "repo-example";
+const destination = {
+  id: repository,
+  repo_connector_id: "github",
+  url: "https://github.com/example/project",
+  reset_marker: "generation-1",
+};
 const source = { provider: "wiz", source_key: "example/main" };
 const context = {
   object: "security.finding_import_context",
@@ -53,25 +63,22 @@ function response(body: unknown, scope?: string) {
     },
   });
 }
-async function setup() {
-  const f = await fixture();
-  const requests: URL[] = [];
-  let handle: (url: URL) => Response = () => {
-    throw new Error("Unexpected request");
+async function setup(handle: (url: URL) => Response) {
+  const root = await temporaryDirectory();
+  const environment = {
+    ...process.env,
+    CODEX_HOME: join(root, "credentials"),
+    CODEX_SECURITY_STATE_DIR: join(root, "state"),
+    CODEX_SECURITY_CLOUD_BASE_URL: base,
   };
-  async function run(
-    args: string[],
-    code = 0,
-    directory = f.root,
-    tty = false,
-  ) {
+  await writeCloudLogin(environment.CODEX_HOME);
+  const requests: URL[] = [];
+  async function run(args: string[], code = 0, directory = root, tty = false) {
     const cli = createCliTest(main, { stdout: tty });
     const exit = await cli.runCli(
       ["findings", "imports", ...args, ...(tty ? [] : ["--json"])],
       {
-        ...f.cliDeps,
-        currentDirectory: () => directory,
-        environment: { ...f.environment, CODEX_SECURITY_CLOUD_BASE_URL: base },
+        ...dependencies({ currentDirectory: directory, environment }),
         cloudFetch: async (url, init) => {
           const location = new URL(url);
           requests.push(location);
@@ -79,7 +86,9 @@ async function setup() {
           expect(init.method).toBe("GET");
           expect(init.redirect).toBe("error");
           const headers = new Headers(init.headers);
-          expect(headers.get("Authorization")).toBe("Bearer synthetic-token");
+          expect(headers.get("Authorization")).toBe(
+            `Bearer ${login.tokens.access_token}`,
+          );
           expect(headers.get("ChatGPT-Account-ID")).toBe("synthetic-account");
           return handle(location);
         },
@@ -88,21 +97,10 @@ async function setup() {
     expect(exit, cli.stderr.text()).toBe(code);
     return cli.stdout.text() + cli.stderr.text();
   }
-  return {
-    f,
-    run,
-    requests,
-    serve: (handler: typeof handle) => {
-      handle = handler;
-    },
-  };
+  return { root, environment, run, requests };
 }
 test("history stays offline by default and reads the signed-in inbox across empty pages without exposing private input", async () => {
-  const { requests, run, serve } = await setup();
-  expect(JSON.parse(await run([])).imports).toEqual([]);
-  await run(["--repository", repository], 2);
-  expect(requests).toHaveLength(0);
-  serve((url) => {
+  const { requests, run } = await setup((url) => {
     if (url.pathname === "/finding-imports/context") {
       expect(url.searchParams.get("include_native_capabilities")).toBe("true");
       return Response.json(context);
@@ -116,6 +114,9 @@ test("history stays offline by default and reads the signed-in inbox across empt
     expect(cursor).toBe("next/+");
     return response(page([job("a")]));
   });
+  expect(JSON.parse(await run([])).imports).toEqual([]);
+  await run(["--repository", repository], 2);
+  expect(requests).toHaveLength(0);
   const result = await run(["--cloud"]);
   expect(JSON.parse(result).cloud).toMatchObject({
     kind: "inbox",
@@ -129,7 +130,13 @@ test("history stays offline by default and reads the signed-in inbox across empt
   expect(rendered).toContain(job("a").id);
 });
 test("Cloud receipts are scoped to the approved account, host and exact repository connector", async () => {
-  const { f, run, serve } = await setup();
+  const { root, environment, run } = await setup((url) => {
+    if (url.pathname === "/external/repositories")
+      return response(page([destination]), "workspace");
+    if (url.pathname === "/finding-imports/context")
+      return Response.json(context);
+    return response(page([job("a"), job("b", "other")]));
+  });
   await using local = await localFindingsFixture();
   const saved = await (
     await prepareNormalizedLocalImport(
@@ -148,7 +155,7 @@ test("Cloud receipts are scoped to the approved account, host and exact reposito
         provider: "example",
         sourceKey: source.source_key,
       },
-      { environment: f.environment },
+      { environment },
     )
   ).import();
   const inbox = base + "/finding-imports";
@@ -175,15 +182,8 @@ test("Cloud receipts are scoped to the approved account, host and exact reposito
           },
         ],
       },
-      { environment: f.environment },
+      { environment },
     );
-  serve((url) => {
-    if (url.pathname === "/external/repositories")
-      return response(page([f.destination()]), "workspace");
-    if (url.pathname === "/finding-imports/context")
-      return Response.json(context);
-    return response(page([job("a"), job("b", "other")]));
-  });
   const result = JSON.parse(
     await run(["--cloud", "--repository", repository], 0, local.repository),
   );
@@ -203,10 +203,9 @@ test("Cloud receipts are scoped to the approved account, host and exact reposito
   expect(fromHome.imports).toEqual([]);
   expect(fromHome.cloud).toEqual(result.cloud);
   expect(await run([], 2)).toContain("protected scan root");
-  expect(await run([f.root, "--cloud"], 2)).toContain("protected scan root");
+  expect(await run([root, "--cloud"], 2)).toContain("protected scan root");
 });
 test("personal Cloud history returns current source records and rejects mismatched connectors", async () => {
-  const { f, run, serve } = await setup();
   const record = {
     object: "security.source_report_summary",
     id: "aif_" + "1".repeat(64),
@@ -224,15 +223,15 @@ test("personal Cloud history returns current source records and rejects mismatch
     created_at: 1,
     updated_at: 2,
   };
-  serve((url) => {
+  const { run } = await setup((url) => {
     if (url.pathname === "/external/repositories")
-      return response(page([f.destination()]), "personal");
+      return response(page([destination]), "personal");
     expect(url.pathname).toBe(
       "/external/repository_connectors/github/repositories/repo-example/source_reports",
     );
     return response(page([record]));
   });
-  const args = ["--cloud", "--repository", f.destination().url];
+  const args = ["--cloud", "--repository", destination.url];
   expect(JSON.parse(await run(args)).cloud).toMatchObject({
     kind: "repository",
     records: [{ id: record.id, version: 2 }],
@@ -240,12 +239,16 @@ test("personal Cloud history returns current source records and rejects mismatch
   record.repo_connector_id = "other";
   expect(await run(args, 2)).toContain("another repository or connector");
 });
-test("cloud activity fails closed when disabled or pagination loops", async () => {
-  const { serve, run, requests } = await setup();
-  serve(() => Response.json({ ...context, can_read: false }));
+test("cloud activity fails closed when disabled", async () => {
+  const { run, requests } = await setup(() =>
+    Response.json({ ...context, can_read: false }),
+  );
   expect(await run(["--cloud"], 2)).toContain("does not advertise");
   expect(requests).toHaveLength(1);
-  serve((url) =>
+});
+
+test("cloud activity stops when pagination loops", async () => {
+  const { run, requests } = await setup((url) =>
     url.pathname.endsWith("/context")
       ? Response.json(context)
       : response(page([], "repeated")),
@@ -253,14 +256,13 @@ test("cloud activity fails closed when disabled or pagination loops", async () =
   expect(await run(["--cloud"], 2)).toContain(
     "invalid import history pagination",
   );
-  expect(requests).toHaveLength(4);
+  expect(requests).toHaveLength(3);
 });
 
 test("a scope change between catalog pages stops before loading activity", async () => {
-  const { f, run, serve, requests } = await setup();
-  serve((url) =>
+  const { run, requests } = await setup((url) =>
     url.searchParams.has("page")
-      ? response(page([f.destination()]), "personal")
+      ? response(page([destination]), "personal")
       : response(page([], "next"), "workspace"),
   );
   expect(await run(["--cloud", "--repository", repository], 2)).toContain(

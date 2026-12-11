@@ -134,6 +134,7 @@ import {
   validateExternalEvidence,
   validateExternalReport,
   validateImportReceipt,
+  matchesImportRepository,
   selectImportRepository,
   sourcePath,
   scannerImportScope,
@@ -1984,8 +1985,7 @@ async function preparePublicationInput(
           (previous.source_finding_id !== finding.source_finding_id ||
             previous.source.provider !== source.provider ||
             previous.source.source_key !== source.source_key ||
-            previous.repo_id !== destination.id ||
-            previous.repo_connector_id !== destination.repo_connector_id)
+            !matchesImportRepository(previous, destination))
         )
           throw new CodexSecurityError(
             "Cloud returned a different source identity.",
@@ -2264,8 +2264,7 @@ async function preparePublicationInput(
                     report.evidence,
                   ))) ||
               report.source_finding_id !== expected.source_finding_id ||
-              report.repo_id !== destination.id ||
-              report.repo_connector_id !== destination.repo_connector_id ||
+              !matchesImportRepository(report, destination) ||
               report.environment_id !== batch.repository.environment_id ||
               canonicalJson(report.source) !== canonicalJson(source)
             )

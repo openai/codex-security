@@ -8,13 +8,23 @@ import { CodexSecurityError } from "./errors.js";
 import {
   checkScannerImportMedia,
   importRows,
+  matchesImportRepository,
   scannerImportScope,
   SCANNER_IMPORT_MEDIA_TYPE,
   selectImportRepository,
   sourcePath,
   validateSourceReports,
 } from "./external-import-contract.js";
+import type { ImportRepository } from "./external-import-models.js";
 import { activityContext, jobPage } from "./private-finding-import.js";
+
+function repositorySummary({
+  id,
+  repo_connector_id: connectorId,
+  url,
+}: ImportRepository) {
+  return { id, connectorId, url };
+}
 
 export async function readCloudImportHistory(
   repository: string | undefined,
@@ -42,25 +52,20 @@ export async function readCloudImportHistory(
   }
 
   const getJson = async (path: string) => (await get(path)).json();
-  let selected: { id: string; connectorId: string; url: string } | undefined;
+  let selected: ImportRepository | undefined;
   if (repository !== undefined) {
     let scope: string | undefined;
-    const destination = await selectImportRepository(
-      repository,
-      async (path) => {
-        const response = await get(`/external${path}`);
-        scope = scannerImportScope(response, scope);
-        return response.json();
-      },
-    );
-    const { id, repo_connector_id: connectorId, url } = destination;
-    selected = { id, connectorId, url };
+    selected = await selectImportRepository(repository, async (path) => {
+      const response = await get(`/external${path}`);
+      scope = scannerImportScope(response, scope);
+      return response.json();
+    });
     if (scope === "personal") {
-      const path = `/external${sourcePath(destination)}?limit=100`;
+      const path = `/external${sourcePath(selected)}?limit=100`;
       const reports = importRows(path, getJson, validateSourceReports);
       const records = [];
       for await (const row of reports) {
-        if (row.repo_id !== id || row.repo_connector_id !== connectorId)
+        if (!matchesImportRepository(row, selected))
           throw new CodexSecurityError(
             "Cloud returned a report for another repository or connector.",
           );
@@ -76,7 +81,7 @@ export async function readCloudImportHistory(
         kind: "repository" as const,
         accountId,
         cloudApiUrl: `${base}/external`,
-        repository: selected,
+        repository: repositorySummary(selected),
         records,
       };
     }
@@ -106,8 +111,7 @@ export async function readCloudImportHistory(
       !job.default_targets.some(
         (target) =>
           target.type === "repository" &&
-          target.repo_id === selected.id &&
-          target.repo_connector_id === selected.connectorId,
+          matchesImportRepository(target, selected),
       )
     )
       continue;
@@ -118,7 +122,7 @@ export async function readCloudImportHistory(
     kind: "inbox" as const,
     accountId,
     cloudApiUrl: `${base}/finding-imports`,
-    repository: selected,
+    repository: selected && repositorySummary(selected),
     jobs: matching,
   };
 }

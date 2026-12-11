@@ -1,5 +1,8 @@
 import { type cloudImportTransport } from "./cloud-endpoint.js";
-import { checkScannerImportMedia } from "./external-import-contract.js";
+import {
+  checkScannerImportMedia,
+  matchesImportRepository,
+} from "./external-import-contract.js";
 import { hash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
@@ -279,8 +282,8 @@ function matchesJobScope(
     job.source.provider === scope.source.provider &&
     job.source.source_key === scope.source.source_key &&
     job.default_targets.length === 1 &&
-    target?.repo_id === scope.repository.id &&
-    target.repo_connector_id === scope.repository.repo_connector_id
+    target != null &&
+    matchesImportRepository(target, scope.repository)
   );
 }
 

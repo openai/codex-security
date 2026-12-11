@@ -268,6 +268,16 @@ export const validateSourceReports =
   validator<SourceReportPage>("SourceReportPage");
 export const validateSourceReport = validator<SourceReport>("SourceReport");
 
+export function matchesImportRepository(
+  target: { repo_id?: string; repo_connector_id?: string },
+  repository: Pick<ImportRepository, "id" | "repo_connector_id">,
+) {
+  return (
+    target.repo_id === repository.id &&
+    target.repo_connector_id === repository.repo_connector_id
+  );
+}
+
 export function sourcePath(repository: ImportRepository): string {
   return `/repository_connectors/${encodeURIComponent(repository.repo_connector_id)}/repositories/${encodeURIComponent(repository.id)}/source_reports`;
 }
