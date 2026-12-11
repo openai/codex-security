@@ -1932,3 +1932,19 @@ def test_large_patch_preview_preserves_digest_checks(
     captured = capfd.readouterr()
     assert captured.out.removeprefix("\ufeff").strip(" \t\r\n") == ""
     assert captured.err.removeprefix("\ufeff") == ""
+
+
+@pytest.mark.cross_platform
+def test_saved_patch_stats_count_header_like_source_lines(tmp_path, workbench_api):
+    patch = (
+        b"From " + b"0" * 40 + b" Mon Sep 17 00:00:00 2001\nSubject: [PATCH] Increment\n\n"
+        b"diff --git a/tool b/tool\n- Old behavior\n+ New behavior\n\n---\n 3 files changed\n\n"
+        b"diff --git a/tool b/tool\n--- a/tool\n+++ b/tool\nold mode 100644\nnew mode 100755\n\n"
+        b"diff --git a/first b/first\nindex 2df..4ad 100644\n@@ -1 +1 @@\n-old\n+new\n"
+        b"--- a/counter.c\n+++ b/counter.c\n@@ -1,2 +1,2 @@\n int count;\n--- count;\n+++ count;\n-- \n"
+    )
+    workbench_api["remediation_state"].require_valid_patch(tmp_path, patch)
+    (tmp_path / "remediation.patch").write_bytes(patch)
+    digest = f"sha256:{hashlib.sha256(patch).hexdigest()}"
+    _, stats = workbench_api["patch_artifact_preview"](tmp_path, "remediation.patch", digest)
+    assert stats == {"additions": 2, "deletions": 2, "fileCount": 3, "previewTruncated": False}
