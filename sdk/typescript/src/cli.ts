@@ -142,11 +142,12 @@ import {
   isChatGPTLogin,
   nativeLogoutArgs,
   prepareLoginConfig,
-  validateApiKey,
+  parseApiKey,
   NO_CREDENTIALS_MESSAGE,
   configuredCodexHome,
   environmentEntry,
   readCodexHomeConfig,
+  OPENAI_KEY_VARIABLES,
   withoutOpenAiApiKeys,
 } from "./auth.js";
 import { definedEnvironment } from "./codex-sdk-environment.js";
@@ -1878,10 +1879,7 @@ export async function runCodexSkillCommand(
       const { text } = await import("node:stream/consumers");
       input = await text(process.stdin);
     }
-    if (input !== undefined) {
-      input = input.trim();
-      validateApiKey(input);
-    }
+    if (input !== undefined) input = parseApiKey(input);
   }
   let journal: OperationTelemetry | null = null;
   if (output !== undefined) {
@@ -5502,7 +5500,7 @@ export async function main(
   const configuredApiKeyVariables = () =>
     Object.keys(dependencies.environment).filter(
       (name) =>
-        ["OPENAI_API_KEY", "CODEX_API_KEY"].includes(name.toUpperCase()) &&
+        OPENAI_KEY_VARIABLES.includes(name.toUpperCase()) &&
         dependencies.environment[name]?.trim(),
     );
 
@@ -8840,7 +8838,7 @@ export async function main(
     const beforeDelimiter = positionals.length;
     positionals.push(...literalArgs);
     if (command === "login" && !subcommand && positionals.length)
-      return "Use login to sign in or login status to inspect authentication.";
+      return "Use login to sign in or login status to inspect authentication. Pipe credentials on stdin with --with-api-key or --with-access-token.";
     // Incur's global flag extractor doesn't recognize --. Supply literal
     // arguments to the positional schema as inputs so its normal validation
     // still applies and no layer can reinterpret a value as a framework flag.
@@ -14090,8 +14088,7 @@ function authenticationFailureMessage(
     return (
       `Authentication failed using ${authentication.source}. ` +
       (provider === "openai" &&
-      (authentication.source.toUpperCase() === "OPENAI_API_KEY" ||
-        authentication.source.toUpperCase() === "CODEX_API_KEY")
+      OPENAI_KEY_VARIABLES.includes(authentication.source.toUpperCase())
         ? "Retry with '--auth chatgpt' or provide a valid API key."
         : `Provide a valid ${authentication.source} for the selected provider.`)
     );

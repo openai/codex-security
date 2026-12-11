@@ -83,6 +83,7 @@ import {
   loginApiKey as persistApiKey,
   prepareLoginConfig,
   logout as codexLogout,
+  OPENAI_KEY_VARIABLES,
   withoutOpenAiApiKeys,
   type AccountStatus,
 } from "./auth.js";
@@ -6552,8 +6553,7 @@ function trustedAccessWarning(
 ): string {
   const apiOrganization =
     (authentication?.method === "api_key" &&
-      (authentication.source.toUpperCase() === "OPENAI_API_KEY" ||
-        authentication.source.toUpperCase() === "CODEX_API_KEY")) ||
+      OPENAI_KEY_VARIABLES.includes(authentication.source.toUpperCase())) ||
     (authentication?.method === "stored_credentials" &&
       authentication.credentialType === "api_key");
   const applicationUrl = apiOrganization
@@ -7297,9 +7297,7 @@ function environmentApiKeyEntry(
     return value?.trim() ? { source: providerEnvKey, value } : null;
   }
   const keys =
-    providerEnvKey === undefined
-      ? ["OPENAI_API_KEY", "CODEX_API_KEY"]
-      : [providerEnvKey];
+    providerEnvKey === undefined ? OPENAI_KEY_VARIABLES : [providerEnvKey];
   for (const requested of keys) {
     const entry = configuredEnvironmentEntry(environment, requested);
     if (entry) return { source: entry.source, value: entry.value.trim() };

@@ -2144,9 +2144,11 @@ test("invalid sign-in options point to stdin", async () => {
     "--no-with-api-key",
     "--no-with-access-token",
   ]) {
-    const { runCli, stderr } = createCliTest(main);
-    expect(await runCli(["login", flag + "=invalid"], deps)).toBe(2);
-    expect(stderr.text()).toContain("stdin");
+    for (const args of [[flag + "=invalid"], [flag, "invalid"]]) {
+      const { runCli, stderr } = createCliTest(main);
+      expect(await runCli(["login", ...args], deps)).toBe(2);
+      expect(stderr.text()).toContain("stdin");
+    }
   }
 });
 

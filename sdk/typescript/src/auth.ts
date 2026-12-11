@@ -35,14 +35,19 @@ export function environmentEntry(
   )?.[1];
 }
 
+/** Standard API key variables in lookup order. */
+export const OPENAI_KEY_VARIABLES: readonly string[] = [
+  "OPENAI_API_KEY",
+  "CODEX_API_KEY",
+];
+
 /** @internal */
 export function withoutOpenAiApiKeys<Value>(
   environment: Record<string, Value>,
 ): Record<string, Value> {
   return Object.fromEntries(
     Object.entries(environment).filter(
-      ([name]) =>
-        !["OPENAI_API_KEY", "CODEX_API_KEY"].includes(name.toUpperCase()),
+      ([name]) => !OPENAI_KEY_VARIABLES.includes(name.toUpperCase()),
     ),
   );
 }
@@ -69,10 +74,7 @@ export function configuredCodexHome(environment: ProcessEnvironment): string {
     "CODEX_HOME",
   )?.value;
   return resolve(
-    expandHome(
-      configured?.trim() ? configured : join(homedir(), ".codex"),
-      environment,
-    ),
+    expandHome(configured ?? join(homedir(), ".codex"), environment),
   );
 }
 
@@ -279,14 +281,15 @@ export class CodexLoginHandle {
   }
 }
 
-/** Validate the text format accepted by API key sign-in. */
-export function validateApiKey(key: string): void {
-  if (!key.trim())
-    throw new PluginBootstrapError("The API key must be non-empty.");
+/** Normalize and validate the text accepted by API key sign-in. */
+export function parseApiKey(input: string): string {
+  const key = input.trim();
+  if (!key) throw new PluginBootstrapError("The API key must be non-empty.");
   if (!/^[\x21-\x7e]+$/.test(key))
     throw new PluginBootstrapError(
       "The API key must contain only visible ASCII characters. Check the pasted value.",
     );
+  return key;
 }
 
 export async function loginApiKey(
@@ -295,13 +298,11 @@ export async function loginApiKey(
   apiKey: string,
   signal?: AbortSignal,
 ): Promise<LoginResult> {
-  apiKey = apiKey.trim();
-  validateApiKey(apiKey);
   return await runCodexCommand(
     command,
     ["login", "--with-api-key"],
     environment,
-    `${apiKey}\n`,
+    `${parseApiKey(apiKey)}\n`,
     signal,
   );
 }
