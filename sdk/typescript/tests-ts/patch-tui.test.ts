@@ -252,6 +252,8 @@ test("buffered editing and PR toggles cannot submit stale instructions or consen
   );
   expect(app.lastFrame()).toContain("[✓] Create draft pull request");
   await press(app, "i" + down + "p");
+  expect(app.lastFrame()).toContain("Enter save");
+  expect(app.lastFrame()).not.toContain("Enter patch");
   expect(selected).toEqual([]);
   await press(app, enter + down + "r" + down + enter);
   expect(selected).toEqual([
@@ -261,6 +263,20 @@ test("buffered editing and PR toggles cannot submit stale instructions or consen
       instructions: { occ_1: "p" },
     },
   ]);
+});
+
+test("modified keys cannot submit a patch or enable publication", async () => {
+  // Ctrl+P / Ctrl+R and Alt+P / Alt+R.
+  for (const keys of [
+    ["\u0010", "\u0012"],
+    ["\u001bp", "\u001br"],
+  ]) {
+    const { app, selected } = renderSelection(findings(["high"]));
+    await press(app, ...keys);
+    expect(selected).toEqual([]);
+    await press(app, enter);
+    expect(selected).toEqual([{ severity: "high", occurrenceIds: ["occ_1"] }]);
+  }
 });
 
 test("bracketed paste is text only and cannot authorize a patch", async () => {
