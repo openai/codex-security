@@ -708,14 +708,11 @@ def collect_scan_usage(
                 # compaction requests are present when their rollouts are absent.
                 missing_thread_ids.add(receipt_thread_id)
                 warnings.add("worker_rollout_usage_incomplete")
-            # A partial SDK count can arrive before the corresponding
-            # rollout. Its observation extends the collection window, but
-            # using it as the event time would hide the rollout on retry.
+            # An SDK receipt can extend the collection window. Its observation
+            # time is not a rollout event, even when it reports all writes.
+            # Otherwise one worker can hide a correction from another on retry.
             if observed is not None:
-                if best.get("cacheWriteInputTokensReported") is not False:
-                    tokens_updated_at = max(tokens_updated_at or observed, observed)
-                elif extends_native:
-                    stopped_at = max(stopped_at, observed)
+                stopped_at = max(stopped_at, observed)
     unresolved_receipts = missing_receipts - complete_native_thread_ids
     if unresolved_receipts:
         missing_thread_ids.update(unresolved_receipts)

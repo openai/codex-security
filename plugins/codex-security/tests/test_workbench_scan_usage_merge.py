@@ -189,3 +189,33 @@ def test_worker_keeps_sdk_writes_when_the_rollout_catches_up(deep, worker_exists
     assert fresh["cacheWriteInputTokens"] == retried["cacheWriteInputTokens"] == 12
     assert retried["byRole"] == fresh["byRole"]
     assert datetime.fromisoformat(retried["tokensUpdatedAt"]) == at
+
+
+@pytest.mark.parametrize("reported", [True, False])
+def test_another_worker_rollout_cannot_hide_a_cache_correction(deep, reported):
+    deep.write_parent_rollout([_token_event(deep.started_at, 0)])
+    first = {**_tokens(150, writes=12), "cache_write_input_tokens_reported": False}
+    second = _tokens(150, cached_input_tokens=140)
+    deep.receipt("worker-a", first, attempt=1, delay=1)
+    deep.receipt(
+        "worker-b", {**second, "cache_write_input_tokens_reported": reported}, attempt=2, delay=2
+    )
+    saved = deep.fail()["scan"]["usage"]
+    assert saved["cacheWriteInputTokens"] == 12
+
+    # B's rollout arrives after the save but predates its SDK receipt.
+    # Its timestamp must not make the new reading for A look stale.
+    at = deep.started_at + timedelta(microseconds=1)
+    deep.write_rollout(
+        "worker-b", [_token_event(at, 150, cached_input_tokens=140)], parent="scan-parent"
+    )
+    deep.receipt(
+        "worker-a", {**second, "cache_write_input_tokens_reported": False}, attempt=3, delay=3
+    )
+    fresh = deep.read_usage()
+    retried = deep.fail()["scan"]["usage"]
+    assert fresh["cachedInputTokens"] == retried["cachedInputTokens"] == 280
+    assert fresh["cacheWriteInputTokens"] == retried["cacheWriteInputTokens"] == 0
+    assert retried["byRole"] == fresh["byRole"]
+    assert datetime.fromisoformat(saved["tokensUpdatedAt"]) == deep.started_at
+    assert datetime.fromisoformat(retried["tokensUpdatedAt"]) == at
