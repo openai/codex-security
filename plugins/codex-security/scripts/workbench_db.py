@@ -1178,7 +1178,9 @@ def finalize_scan_usage(connection: sqlite3.Connection, args: argparse.Namespace
             if usage["coverage"] == "unavailable":
                 if not usage.get("accountRateLimits"):
                     return scan_context(connection, scan_id)
-                usage = {**stored["usage"], "accountRateLimits": usage["accountRateLimits"]}
+                # The new observation contributes limits only. Copying the saved
+                # counts here would give them a second reading without their timestamps.
+                usage["completion"] = completion
                 fields = scan_usage.merge_scan_usage_fields(stored, {"usage": usage})
             else:
                 if args.turn_status != "completed":

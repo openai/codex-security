@@ -22,6 +22,7 @@ from workbench_scan_usage import (
     _reject_nonstandard_json_number as reject_nonstandard_json_number,
 )
 from workbench_scan_usage import _timestamp as usage_timestamp
+from workbench_target_state import _timestamp_ns
 
 reject_non_finite_json = finalizer._reject_non_finite_json
 
@@ -191,7 +192,10 @@ def _valid_measured_scan_usage(usage: object) -> bool:
         return False
     if coverage == "partial" and not (warnings or missing):
         return False
-    for field in ("observedAt", "tokensObservedAt", "tokensUpdatedAt"):
+    # Stored event times can have finer precision than Python 3.10 can parse.
+    if "tokensUpdatedAt" in usage and _timestamp_ns(usage["tokensUpdatedAt"]) is None:
+        return False
+    for field in ("observedAt", "tokensObservedAt"):
         if field in usage and usage_timestamp(usage[field]) is None:
             return False
     if "window" in usage:

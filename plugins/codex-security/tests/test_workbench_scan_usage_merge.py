@@ -8,7 +8,14 @@ from contextlib import closing
 from datetime import datetime, timedelta
 
 import pytest
-from test_workbench_scan_usage import _append, _rollout, _token_event, _tokens
+from test_workbench_scan_usage import (
+    COMPLETION,
+    _allowance_event,
+    _append,
+    _rollout,
+    _token_event,
+    _tokens,
+)
 from test_workbench_scan_usage import deep as deep
 from workbench_test_support import usage_counts as _counts
 
@@ -387,11 +394,14 @@ def test_sdk_clock_marker_is_private_to_saved_usage(deep, workbench_api):
 
 
 @pytest.mark.parametrize("stale_parent", [False, True])
-def test_partial_parent_does_not_hide_a_new_worker_write_count(deep, stale_parent):
+@pytest.mark.parametrize("repeat", ["none", "newer", "older"])
+def test_partial_parent_does_not_hide_a_new_worker_write_count(deep, stale_parent, repeat):
     parent = deep.started_at + timedelta(microseconds=1)
     deep.write_parent_rollout([_token_event(parent, 100, cached_input_tokens=10, writes=None)])
     at = parent + timedelta(microseconds=1)
-    deep.write_rollout("worker", [_token_event(at, 150, writes=None)], parent="scan-parent")
+    worker = deep.write_rollout(
+        "worker", [_token_event(at, 150, writes=None)], parent="scan-parent"
+    )
     saved = deep.fail()["scan"]["usage"]
     assert saved["cacheWriteInputTokens"] == 0
     assert datetime.fromisoformat(saved["tokensUpdatedAt"]) == at
@@ -399,16 +409,51 @@ def test_partial_parent_does_not_hide_a_new_worker_write_count(deep, stale_paren
         _rollout(
             deep.target.parent, "scan-parent", [_token_event(deep.started_at, 100, writes=None)]
         )
-    deep.receipt("worker", _tokens(150, writes=12), delay=3)
+    if repeat == "newer":
+        _append(worker, _token_event(at + timedelta(microseconds=1), 150, writes=None))
+    elif repeat == "older":
+        _rollout(
+            deep.target.parent,
+            "worker",
+            [_token_event(parent, 150, writes=None)],
+            parent_thread_id="scan-parent",
+        )
+    deep.receipt("worker", _tokens(150, writes=12), delay=4)
     assert deep.read_usage()["cacheWriteInputTokens"] == 12
     for _ in range(2):
         retried = deep.fail()["scan"]["usage"]
         assert retried["cachedInputTokens"] == 10
-        if stale_parent:
+        if stale_parent or repeat == "older":
             assert datetime.fromisoformat(retried["tokensUpdatedAt"]) == at
         else:
             assert retried["cacheWriteInputTokens"] == 12
             assert datetime.fromisoformat(retried["tokensUpdatedAt"]) == parent
+
+
+def test_allowance_only_finalization_keeps_worker_timestamp(deep):
+    parent = deep.started_at + timedelta(microseconds=1)
+    at = parent + timedelta(microseconds=1)
+    original = deep.write_parent_rollout(
+        [_token_event(parent, 100, cached_input_tokens=10, writes=None)]
+    )
+    worker = deep.write_rollout(
+        "worker", [_token_event(at, 150, writes=None)], parent="scan-parent"
+    )
+    saved = deep.complete(*COMPLETION)["scan"]["usage"]
+    assert saved["cacheWriteInputTokens"] == 0
+    saved_parent, saved_worker = original.read_bytes(), worker.read_bytes()
+    worker.unlink()
+    _rollout(deep.target.parent, "scan-parent", [_allowance_event(at, 6)])
+    pending = deep.finalize(*COMPLETION)
+    assert pending["completion"]["finalized"] is False
+    assert pending["accountRateLimits"][0]["primary"]["usedPercent"] == 6
+    original.write_bytes(saved_parent)
+    worker.write_bytes(saved_worker)
+    deep.receipt("worker", _tokens(150, writes=12), delay=3)
+    final = deep.finalize(*COMPLETION)
+    assert final["completion"]["finalized"] is True
+    assert final["cacheWriteInputTokens"] == 12
+    assert final["accountRateLimits"] == pending["accountRateLimits"]
 
 
 @pytest.mark.parametrize("tied", [False, True])

@@ -296,6 +296,12 @@ def merge_scan_usage_fields(
     priced_usage = usage
     if usage is not None:
         merged["usage"] = usage
+        # An unresolved partial report can leave the merged coverage unscoped.
+        # Keep the aggregate even when we can no longer attribute its events.
+        scope = set(usage.get("coverageScope", []))
+        for key in ("rolloutTimes", "tokenAttempts"):
+            if key in merged and not scope.issuperset(merged[key]):
+                del merged[key]
         # A newer, smaller coverage report cannot relax the workers' write limit.
         if "tokenRoles" in merged and "tokenWrites" not in merged:
             priced_usage = {**usage, "byRole": merged["tokenRoles"]}
@@ -634,7 +640,13 @@ def collect_retry_usage(
     # A different worker can report the same time. Remove only the
     # superseded thread's event from the original set of rollout clocks.
     times = stored.get("rolloutTimes", {})
-    surviving = {key: at for key, at in times.items() if replaced.get(key) != at}
+    # A repeated snapshot can advance the same worker's clock. An older
+    # replay cannot displace a later event from the saved count.
+    surviving = {
+        key: at
+        for key, at in times.items()
+        if key not in replaced or _timestamp_ns(replaced[key]) < _timestamp_ns(at)
+    }
     if len(surviving) != len(times):
         previous = previous.copy()
         if surviving:

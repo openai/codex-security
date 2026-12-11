@@ -1564,7 +1564,8 @@ def test_cli_completion_refresh_preserves_native_detail_and_sdk_subtotal(tmp_pat
     assert finalized["accountRateLimits"] == initial["accountRateLimits"]
 
 
-def test_finalized_completion_identity_survives_unknown_usage_scope(scan) -> None:
+@pytest.mark.parametrize("with_worker", [False, True])
+def test_finalized_completion_identity_survives_unknown_usage_scope(scan, with_worker) -> None:
     counted = scan.started_at
     turn_id = "completion-turn"
     scan.write_parent_rollout(
@@ -1574,6 +1575,8 @@ def test_finalized_completion_identity_survives_unknown_usage_scope(scan) -> Non
             _task(counted, "task_complete", turn_id),
         ]
     )
+    if with_worker:
+        scan.write_rollout("worker", [_token_event(counted, 30)], parent="scan-parent")
     supplied = {
         "source": "codex_runtime",
         "coverage": "partial",
@@ -1586,7 +1589,7 @@ def test_finalized_completion_identity_survives_unknown_usage_scope(scan) -> Non
     arguments = ["--thread-id", "scan-parent", "--turn-id", turn_id]
     scan.complete(*arguments, "--cost-json", json.dumps({"usage": supplied}))
     finalized = scan.finalize(*arguments)
-    assert finalized["totalTokens"] == 46
+    assert finalized["totalTokens"] == (51 if with_worker else 46)
     assert finalized["coverage"] == "partial"
     assert finalized["missingThreadCount"] == 1
     assert "worker_usage_unavailable" in finalized["warnings"]
