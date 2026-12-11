@@ -770,7 +770,7 @@ def collect_retry_usage(
     }
     counts = _saved_rollout_counts(stored, scope, roles["workers"], parents)
     write_times = stored.get("rolloutWriteTimes", {})
-    _retain_reported_writes(current, events, counts, surviving, write_times, parents)
+    stale_writes = _retain_reported_writes(current, events, counts, surviving, write_times, parents)
     if _token_quality(current) < _token_quality(previous):
         return stored, current, False
     originals = _sdk_clocks(stored, counts, times)
@@ -848,7 +848,7 @@ def collect_retry_usage(
 
     # Check every worker even when another one is stale. A more complete
     # reading can still win on quality and needs the verified clocks.
-    stale = False
+    stale = stale_writes and len(surviving) != len(times)
     lost_writes = False
     corrected_writes = set()
     for key, at in surviving.items():

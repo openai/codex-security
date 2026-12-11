@@ -120,49 +120,41 @@ def _retain_reported_writes(
     times: Mapping[str, str],
     write_times: Mapping[str, str],
     parents: set[str],
-) -> None:
-    """Reconcile each worker's writes without discarding other workers' input."""
+) -> bool:
+    """Retain confirmed writes and report any stale reductions to the caller."""
     restored = False
+    stale = False
     workers = usage["byRole"]["workers"]
     for key, event in events.items():
         previous = saved.get(key)
         if key in parents or previous is None or _breakdown(event.counts) != _breakdown(previous):
             continue
         at = write_times.get(key, times.get(key))
+        partial = event.counts.get("cacheWriteInputTokensReported") is False
         reported = event.writes_at or event.at
         difference = previous["cacheWriteInputTokens"] - event.counts["cacheWriteInputTokens"]
         if difference:
-            # Keep a partial subtotal and its clocks when an older report
-            # omits known writes. Full counts with a single clock still go
-            # through the normal checks for stale replacements.
-            if (
-                difference < 0
-                or (
-                    key not in write_times
-                    and previous.get("cacheWriteInputTokensReported") is not False
-                )
-                or key not in times
-                or reported is None
-                or _timestamp_ns(reported) > _timestamp_ns(at)
-            ):
+            if difference < 0 or key not in times or event.at is None:
                 continue
+            # A partial zero omits writes. Only a later explicit report
+            # can lower the saved count for the same input and output.
+            if not partial or event.counts["cacheWriteInputTokens"]:
+                if _timestamp_ns(reported) > _timestamp_ns(at):
+                    continue
+                stale = True
             usage["cacheWriteInputTokens"] += difference
             workers["cacheWriteInputTokens"] += difference
-            events[key] = RolloutEvent(times[key], previous, write_times.get(key))
         else:
-            if (
-                event.counts.get("cacheWriteInputTokensReported") is not False
-                or previous.get("cacheWriteInputTokensReported") is False
-            ):
+            if not partial or previous.get("cacheWriteInputTokensReported") is False:
                 continue
-            # An unchanged positive subtotal can confirm writes separately
-            # from reads. Omitting the write field cannot confirm a zero.
             if event.counts["cacheWriteInputTokens"] and reported is not None:
                 if at is None or _timestamp_ns(reported) > _timestamp_ns(at):
                     at = reported
-            if event.at is None or at is None or _timestamp_ns(at) >= _timestamp_ns(event.at):
-                at = None
-            events[key] = RolloutEvent(event.at, previous, at)
+        # Leave the read time intact. The caller needs the original time
+        # both to detect a replay and to recognize a later confirmation.
+        if event.at is None or at is None or _timestamp_ns(at) >= _timestamp_ns(event.at):
+            at = None
+        events[key] = RolloutEvent(event.at, previous, at)
         restored = True
     if restored:
         flag = "cacheWriteInputTokensReported"
@@ -172,6 +164,7 @@ def _retain_reported_writes(
             workers.pop(flag, None)
             if usage["byRole"]["parent"].get(flag) is not False:
                 usage.pop(flag, None)
+    return stale
 
 
 def _confirmed_write_times(
