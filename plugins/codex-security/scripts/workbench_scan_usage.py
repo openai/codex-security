@@ -297,11 +297,11 @@ def merge_scan_usage_fields(
     priced_usage = usage
     if usage is not None:
         merged["usage"] = usage
-        # Coverage can lose its scope when a partial report has no thread IDs.
-        # Keep the winning reading's IDs privately for the next retry.
-        if ("rolloutTimes" in merged or "tokenAttempts" in merged) and not set(
+        # Coverage may omit a worker or include a missing worker that
+        # contributed no tokens. Retry only against the winning count's IDs.
+        if ("rolloutTimes" in merged or "tokenAttempts" in merged) and set(
             usage.get("coverageScope", [])
-        ).issuperset(token_scope):
+        ) != set(token_scope):
             merged["tokenScope"] = token_scope
         # A newer, smaller coverage report cannot relax the workers' write limit.
         if "tokenRoles" in merged and "tokenWrites" not in merged:
@@ -622,12 +622,14 @@ def collect_retry_usage(
     legacy = previous.get("source") == "codex_runtime" and not stored.get("rolloutTokenTime")
     receipts: dict[str, tuple[str, dict[str, Any]]] = {}
     replaced: dict[str, str] = {}
+    retry_workers: dict[str, dict[str, int]] = {}
     current_times = options.setdefault("event_times", {})
     current = collect_scan_usage_safely(
         connection,
         scan,
         receipts_by_attempt=receipts if legacy else None,
         replaced_rollouts=replaced,
+        retry_workers=retry_workers,
         **options,
     )
     scope = set(stored.get("tokenScope", previous.get("coverageScope", [])))
@@ -653,10 +655,24 @@ def collect_retry_usage(
         # Lowering the aggregate timestamp could let an old reading from a
         # different worker win, even when the parent has not changed.
         if any(
-            key not in current_times or _timestamp_ns(current_times[key]) < _timestamp_ns(at)
+            _timestamp_ns(current_times[key]) < _timestamp_ns(at)
             for key, at in surviving.items()
+            if key in current_times
         ):
             return stored, current
+        missing = surviving.keys() - current_times.keys()
+        if missing:
+            # An SDK receipt can stand in for a missing rollout only if the
+            # worker subtotal before applying the corrections still matches.
+            if missing.intersection(replaced) or not missing.issubset(retry_workers):
+                return stored, current
+            subtotal = {**_empty_token_usage(), "threadCount": len(retry_workers)}
+            for reading in retry_workers.values():
+                _add_token_usage(subtotal, reading)
+            if subtotal != roles["workers"]:
+                return stored, current
+            for key in missing:
+                del surviving[key]
         previous = previous.copy()
         if surviving:
             previous["tokensUpdatedAt"] = max(surviving.values(), key=_timestamp_ns)
@@ -705,6 +721,7 @@ def collect_scan_usage(
     completed_turn_id: str | None = None,
     receipts_by_attempt: dict[str, tuple[str, dict[str, Any]]] | None = None,
     replaced_rollouts: dict[str, str] | None = None,
+    retry_workers: dict[str, dict[str, int]] | None = None,
     event_times: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Count attributable session receipts during the scan window and report missing coverage.
@@ -819,6 +836,8 @@ def collect_scan_usage(
             complete_native_thread_ids.add(session.thread_id)
         if usage.tokens_updated_at is not None:
             rollout_times[session.thread_id] = usage.tokens_updated_at
+            if retry_workers is not None and session.thread_id not in parent_ids:
+                retry_workers[f"thread:{session.thread_id}"] = usage.tokens
 
     runtime_receipts_used = False
     for receipt_thread_id, candidates in receipts.items():
@@ -838,6 +857,8 @@ def collect_scan_usage(
         observed = _timestamp(best["observedAt"])
         extends_native = native is None or best["totalTokens"] > native["totalTokens"]
         if native is None or _prefer_usage(best, native):
+            if retry_workers is not None and native is None and receipt_thread_id not in parent_ids:
+                retry_workers[f"thread:{receipt_thread_id}"] = best
             measured_threads[receipt_thread_id] = best
             accepted_thread_ids.add(receipt_thread_id)
             runtime_receipts_used = True

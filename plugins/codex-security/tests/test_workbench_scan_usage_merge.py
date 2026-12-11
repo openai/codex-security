@@ -541,12 +541,13 @@ def test_worker_clock_survives_a_smaller_reading(deep):
     assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 10
 
 
-def test_partial_usage_keeps_worker_times_when_coverage_loses_its_scope(deep, workbench_api):
+@pytest.mark.parametrize("scoped", [True, False])
+def test_partial_usage_keeps_the_scope_of_the_winning_count(deep, workbench_api, scoped):
     parent = deep.started_at + timedelta(microseconds=1)
     worker = parent + timedelta(microseconds=1)
     deep.write_parent_rollout([_token_event(parent, 100, cached_input_tokens=10, writes=None)])
     deep.write_rollout("worker", [_token_event(worker, 150, writes=None)], parent="scan-parent")
-    unscoped = {
+    partial = {
         "source": "codex_runtime",
         "coverage": "partial",
         "threadCount": 1,
@@ -555,17 +556,24 @@ def test_partial_usage_keeps_worker_times_when_coverage_loses_its_scope(deep, wo
         "observedAt": deep.started_at.isoformat(),
         **_counts(40, 0, 6),
     }
-    saved = deep.fail("--cost-json", json.dumps({"usage": unscoped}))["scan"]["usage"]
+    if scoped:
+        partial["coverageScope"] = ["thread:scan-parent", "thread:missing-worker"]
+    saved = deep.fail("--cost-json", json.dumps({"usage": partial}))["scan"]["usage"]
     assert saved["totalTokens"] == 250
     assert saved["coverage"] == "partial"
-    assert "coverageScope" not in saved
+    if scoped:
+        assert "thread:missing-worker" in saved["coverageScope"]
+    else:
+        assert "coverageScope" not in saved
     assert "tokenScope" not in deep.saved() and "tokenScope" not in saved
     with closing(sqlite3.connect(deep.state_dir / "workbench.sqlite3")) as db:
         (raw,) = db.execute("SELECT cost_json FROM scans WHERE id = ?", (deep.scan_id,)).fetchone()
     record = json.loads(raw)
     assert set(record["tokenScope"]) == {"thread:scan-parent", "thread:worker"}
     with pytest.raises(SystemExit, match="invalid measured"):
-        workbench_api["parse_scan_cost"](raw)
+        workbench_api["parse_scan_cost"](
+            json.dumps({"usage": record["usage"], "tokenScope": record["tokenScope"]})
+        )
     with pytest.raises(SystemExit, match="invalid measured"):
         workbench_api["encode_scan_cost"]({**record, "tokenScope": ["thread:scan-parent"]})
     deep.receipt("worker", _tokens(150, writes=12), delay=3)
@@ -574,7 +582,10 @@ def test_partial_usage_keeps_worker_times_when_coverage_loses_its_scope(deep, wo
         assert retried["cacheWriteInputTokens"] == 12
         assert retried["totalTokens"] == 250
         assert retried["coverage"] == "partial"
-        assert "coverageScope" not in retried
+        if scoped:
+            assert "thread:missing-worker" in retried["coverageScope"]
+        else:
+            assert "coverageScope" not in retried
 
 
 @pytest.mark.parametrize("stale", [True, False])
@@ -614,3 +625,33 @@ def test_multithread_restriction_retains_nanosecond_precision(workbench_api):
     saved = api.stored_scan_cost_fields(workbench_api["encode_scan_cost"](merged), for_merge=True)
     assert saved["multiThreadAt"] == stamp
     assert api.merge_scan_usage_fields(saved) == merged
+
+
+@pytest.mark.parametrize("second_time", [1, 6])
+@pytest.mark.parametrize("receipt_reads", [140, 120])
+def test_retry_checks_sdk_counts_when_another_worker_loses_its_rollout(
+    deep, receipt_reads, second_time
+):
+    def at(delay):
+        return deep.started_at + timedelta(microseconds=delay)
+
+    deep.write_parent_rollout([_token_event(at(2), 100, writes=None)])
+    first = deep.write_rollout(
+        "first", [_token_event(at(3), 150, writes=None)], parent="scan-parent"
+    )
+    second = deep.write_rollout(
+        "second",
+        [_token_event(at(second_time), 150, cached_input_tokens=140)],
+        parent="scan-parent",
+    )
+    deep.receipt("second", _tokens(150, cached_input_tokens=receipt_reads), delay=1)
+    assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 140
+    _append(first, _token_event(at(4), 150, writes=None))
+    second.unlink()
+    deep.receipt("first", _tokens(150, writes=12), attempt=2, delay=5)
+    assert deep.read_usage()["cacheWriteInputTokens"] == 12
+    for _ in range(2):
+        saved = deep.fail()["scan"]["usage"]
+        assert saved["cachedInputTokens"] == 140
+        assert saved["cacheWriteInputTokens"] == (12 if receipt_reads == 140 else 0)
+        assert saved["coverage"] == "partial"
