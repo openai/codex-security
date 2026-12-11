@@ -2493,6 +2493,54 @@ def test_missing_thread_count_can_continue_the_worker_counter(scan_usage, tmp_pa
     assert usage.tokens["cacheWriteInputTokens"] == 5
 
 
+def test_delayed_thread_total_includes_receipts_after_a_reset(scan_usage, tmp_path):
+    first, second, third = _worker_cache_receipts([(60, 0, 0, 0), (60, 55, 5, 5), (60, 0, 10, 15)])
+    del second["payload"]["thread_token_usage"]
+    third["payload"]["thread_token_usage"] = _tokens(120, 12, cached_input_tokens=55, writes=15)
+    events = [
+        first,
+        _token_event(START, 120, 12, writes=0),
+        _token_event(START, 60, 6, cached_input_tokens=55, writes=5),
+        second,
+        third,
+        _token_event(START, 60, 6, cached_input_tokens=55, writes=None),
+        _token_event(START, 120, 12, cached_input_tokens=55, writes=15),
+    ]
+    usage = _read_worker_snapshots(scan_usage, tmp_path, _token_event(START, 60, 6), events)
+    assert not usage.warnings
+    assert usage.tokens["totalTokens"] == 198
+    assert usage.tokens["cacheWriteInputTokens"] == 15
+
+
+@pytest.mark.parametrize("snapshot_first", [False, True])
+@pytest.mark.parametrize(("last_inputs", "last_writes", "expected"), [(10, 0, 154), (60, 10, 209)])
+def test_same_turn_resume_keeps_a_pending_reset(
+    scan_usage, tmp_path, snapshot_first, last_inputs, last_writes, expected
+):
+    first, second, third = _worker_cache_receipts(
+        [(60, 0, 0, 0), (60, 0, 5, 5), (last_inputs, 0, last_writes, 5 + last_writes)]
+    )
+    del second["payload"]["thread_token_usage"]
+    inputs = 60 + last_inputs
+    writes = 5 + last_writes
+    third["payload"]["thread_token_usage"] = _tokens(inputs, inputs // 10, writes=writes)
+    snapshot = _token_event(START, 60, 6, writes=5)
+    events = [first, _token_event(START, 120, 12)]
+    events.extend([snapshot, second] if snapshot_first else [second, snapshot])
+    events.extend([_task(START, "task_started", "turn-scan-worker"), third])
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        _token_event(START, 60, 6),
+        events,
+        turn="next",
+        following=_token_event(START, inputs + 10, inputs // 10 + 1, writes=writes),
+    )
+    assert not usage.warnings
+    assert usage.tokens["totalTokens"] == expected
+    assert usage.tokens["cacheWriteInputTokens"] == writes
+
+
 @pytest.mark.parametrize("position", [4, 5])
 def test_repeating_parent_cannot_erase_receipt_writes(scan_usage, tmp_path, position):
     parent = _token_event(START, 60, 6)
@@ -2517,11 +2565,16 @@ def test_repeating_parent_cannot_erase_receipt_writes(scan_usage, tmp_path, posi
 
 @pytest.mark.parametrize("position", [2, 3])
 @pytest.mark.parametrize(
-    ("receipt_writes", "snapshot_writes", "thread_writes", "resume"),
-    [(5, None, 5, False), (5, 10, 10, False), (0, None, 5, True)],
+    ("receipt_writes", "snapshot_writes", "thread_writes", "resume", "confirm"),
+    [
+        (5, None, 5, False, False),
+        (5, 10, 10, False, False),
+        (0, None, 5, True, False),
+        (0, None, 5, True, True),
+    ],
 )
 def test_complete_thread_report_can_rule_out_tentative_parent_writes(
-    scan_usage, tmp_path, position, receipt_writes, snapshot_writes, thread_writes, resume
+    scan_usage, tmp_path, position, receipt_writes, snapshot_writes, thread_writes, resume, confirm
 ):
     parent = _token_event(START, 60, 6, cached_input_tokens=50, writes=5)
     first, second, third = _worker_cache_receipts(
@@ -2538,6 +2591,10 @@ def test_complete_thread_report_can_rule_out_tentative_parent_writes(
     events.insert(
         position, _token_event(START, 70, 7, cached_input_tokens=55, writes=snapshot_writes)
     )
+    if confirm:
+        events.insert(
+            events.index(third), _token_event(START, 70, 7, cached_input_tokens=55, writes=5)
+        )
     if resume:
         events.insert(events.index(third), _task(START, "task_started", "turn-scan-worker"))
     usage = _read_worker_snapshots(

@@ -989,7 +989,7 @@ def _read_rollout_usage(
     response_usage: dict[str, int] | None = None
     period_receipts = _empty_token_usage()
     period_reads_missing = False
-    provisional_reset = False
+    reset_receipts = None
     tentative_writes = False
     leading_snapshots: dict[tuple[int, int], tuple[dict[str, int], set[str]]] = {}
     worker_totals: dict[tuple[int, int], dict[str, int]] = {}
@@ -1394,7 +1394,6 @@ def _read_rollout_usage(
                     if ambiguous_legacy_cache:
                         warnings.add("token_breakdown_unavailable")
                 new_turn = payload.get("turn_id") != current_turn_id
-                provisional_reset = False
                 finish_segment()
                 thread_matches_period = (
                     last_thread_usage is not None
@@ -1442,6 +1441,7 @@ def _read_rollout_usage(
                 if new_turn:
                     if period_receipts["totalTokens"]:
                         pre_scan_baseline = False
+                    reset_receipts = None
                     tentative_writes = False
                     # The thread counter can drop across turn boundaries.
                     continued_baseline = None
@@ -1545,17 +1545,25 @@ def _read_rollout_usage(
                     thread_usage[key] == period_receipts[key] + usage[key]
                     for key in ("inputTokens", "outputTokens")
                 )
-                # A new receipt can match the old period by size alone.
-                # A missing thread total leaves the continuation possible.
-                if provisional_reset and thread_usage is not None:
-                    if not extends_period:
-                        native_baseline = _empty_token_usage()
-                    provisional_reset = False
+                # A leading snapshot can be a restart or the same worker
+                # dropping its parent. Count subsequent receipts separately
+                # until the thread total distinguishes those two histories.
+                delayed_reset = None
+                if reset_receipts is not None:
+                    _add_token_usage(reset_receipts, usage)
+                    if thread_usage is not None and not extends_period:
+                        if not covers_thread and _same_token_totals(thread_usage, reset_receipts):
+                            delayed_reset = reset_receipts
+                        else:
+                            native_baseline = _empty_token_usage()
+                    if thread_usage is not None:
+                        reset_receipts = None
                 snapshot_ahead = previous["totalTokens"] > native_baseline["totalTokens"]
                 # A resumed response can exceed the old counter even when
                 # the thread restarted. Both counters must match the receipt.
                 thread_reset = thread_usage is not None and (
-                    (first_after_resume and covers_thread)
+                    delayed_reset is not None
+                    or (first_after_resume and covers_thread)
                     or (
                         last_thread_usage is not None
                         and thread_usage["totalTokens"] < last_thread_usage["totalTokens"]
@@ -1591,9 +1599,10 @@ def _read_rollout_usage(
                 if thread_reset:
                     leading_snapshots.clear()
                     check_pending_conflicts()
-                    # When the response covers the reset period, fill only
-                    # omitted counters. An explicit zero is authoritative.
-                    if covers_thread:
+                    # When receipts cover the reset period, fill only omitted
+                    # counters. An explicit zero is authoritative.
+                    if covers_thread or delayed_reset is not None:
+                        reset_usage = delayed_reset or usage
                         counters = payload["thread_token_usage"]
                         missing = set()
                         if "cached_input_tokens" not in counters:
@@ -1602,10 +1611,10 @@ def _read_rollout_usage(
                             missing.add("cacheWriteInputTokens")
                         if "reasoning_output_tokens" not in counters:
                             missing.add("reasoningOutputTokens")
-                        thread_usage, _ = _with_receipt_details(thread_usage, missing, usage)
+                        thread_usage, _ = _with_receipt_details(thread_usage, missing, reset_usage)
                         if thread_usage is None:
                             warnings.add("token_breakdown_unavailable")
-                            thread_usage = usage.copy()
+                            thread_usage = reset_usage.copy()
                         # The comparison period starts with the same counts
                         # as the reset thread. Only the receipt is billed.
                         comparison = thread_usage
@@ -2059,6 +2068,8 @@ def _read_rollout_usage(
                 warnings.add("token_breakdown_unavailable")
                 continue
             if matches_receipts:
+                if "cacheWriteInputTokens" not in snapshot_missing:
+                    tentative_writes = False
                 native_baseline = baseline.copy()
                 if (
                     requires_reset
@@ -2086,7 +2097,7 @@ def _read_rollout_usage(
                 received = native_baseline["totalTokens"] > previous["totalTokens"]
                 # A receipt without its own snapshot can make either
                 # counter larger even when the next receipt restarts.
-                provisional_reset = worker_reset
+                reset_receipts = _empty_token_usage() if worker_reset else None
                 received = received or worker_reset
                 if received and last_thread_usage is not None:
                     received = _same_token_totals(last_thread_usage, snapshot)
