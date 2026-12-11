@@ -202,23 +202,27 @@ def _valid_measured_scan_usage(usage: object) -> bool:
         if start is None or end is None or start > end:
             return False
     if "byRole" in usage:
-        roles = usage["byRole"]
-        keys = {*SCAN_USAGE_TOKEN_KEYS, "threadCount"}
-        if not isinstance(roles, dict) or set(roles) != {"parent", "workers"}:
-            return False
-        if any(
-            not isinstance(role, dict)
-            or not keys.issubset(role)
-            or not set(role).issubset({*keys, "cacheWriteInputTokensReported"})
-            or any(type(role[key]) is not int or role[key] < 0 for key in keys)
-            or "cacheWriteInputTokensReported" in role
-            and type(role["cacheWriteInputTokensReported"]) is not bool
-            for role in roles.values()
-        ):
-            return False
-        if any(sum(role[key] for role in roles.values()) != usage[key] for key in keys):
+        totals = _role_totals(usage["byRole"])
+        if totals is None or any(usage[key] != total for key, total in totals.items()):
             return False
     return True
+
+
+def _role_totals(roles: Any) -> dict[str, int] | None:
+    keys = {*SCAN_USAGE_TOKEN_KEYS, "threadCount"}
+    if not isinstance(roles, dict) or set(roles) != {"parent", "workers"}:
+        return None
+    if any(
+        not isinstance(role, dict)
+        or not keys.issubset(role)
+        or not set(role).issubset({*keys, "cacheWriteInputTokensReported"})
+        or any(type(role[key]) is not int or role[key] < 0 for key in keys)
+        or "cacheWriteInputTokensReported" in role
+        and type(role["cacheWriteInputTokensReported"]) is not bool
+        for role in roles.values()
+    ):
+        return None
+    return {key: sum(role[key] for role in roles.values()) for key in keys}
 
 
 def parse_scan_cost(value: str | None) -> str | None:
@@ -263,6 +267,17 @@ def encode_scan_cost(cost: Any, *, stored: bool = True) -> str:
                 original["threadCount"] = token_threads
             if _valid_measured_scan_usage(original):
                 allowed.add("tokenRoles")
+        if stored and "coverageRoles" in cost and isinstance(cost["usage"], dict):
+            usage = cost["usage"]
+            totals = _role_totals(cost["coverageRoles"])
+            if (
+                totals is not None
+                and usage.get("cacheWriteInputTokensReported") is False
+                and totals["threadCount"] == usage.get("threadCount")
+                and totals["totalTokens"] == usage.get("totalTokens")
+                and _valid_measured_scan_usage({**usage, **totals})
+            ):
+                allowed.add("coverageRoles")
         prices = cost.get("partialPrices")
         if (
             stored

@@ -72,6 +72,7 @@ def stored_scan_cost_fields(value: str | None, *, for_merge: bool = False) -> di
             ("tokenThreadCount", int),
             ("tokenWrites", int),
             ("tokenRoles", dict),
+            ("coverageRoles", dict),
             ("partialWrites", list),
             ("partialPrices", list),
         ):
@@ -183,13 +184,8 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
             if "tokenRoles" in observation:
                 reading["byRole"] = observation["tokenRoles"]
         readings.append(reading)
-        if (
-            "tokenWrites" in observation
-            and "tokensObservedAt" not in usage
-            and "tokenThreadCount" not in observation
-        ):
-            # The display subtotal hid the original coverage breakdown too.
-            usage = reading
+        if "coverageRoles" in observation:
+            usage = {**usage, "byRole": observation["coverageRoles"]}
         if usage.get("coverage") not in ("complete", "partial"):
             continue
         latest_coverage = (
@@ -204,12 +200,7 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     if usage is not None and latest_coverage is not None and latest_coverage is not usage:
         token_time = usage.get("observedAt")
         token_roles = usage.get("byRole")
-        if (
-            usage.get("cacheWriteInputTokensReported") is False
-            and "threadCount" in usage
-            and usage["threadCount"] != latest_coverage.get("threadCount")
-        ):
-            merged["tokenThreadCount"] = usage["threadCount"]
+        token_threads = usage.get("threadCount")
         usage = usage.copy()
         usage.pop("tokensObservedAt", None)
         if token_time is not None and token_time != latest_coverage.get("observedAt"):
@@ -228,18 +219,30 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
                 usage[field] = latest_coverage[field]
             else:
                 usage.pop(field, None)
-        # Counts describe the coverage observation, even when its scope narrows.
-        # Its whole role breakdown must still sum to the retained token subtotal.
-        if "byRole" in usage and any(
-            usage.get(field) != latest_coverage.get(field) for field in TOKEN_FIELDS.values()
+        # A borrowed subtotal can temporarily hide the coverage split.
+        # Restore it only when the role counts add up to the displayed tokens.
+        partial = usage.get("cacheWriteInputTokensReported") is False
+        roles = usage.get("byRole")
+        if roles is not None and any(
+            sum(role[field] for role in roles.values()) != usage[field]
+            for field in TOKEN_FIELDS.values()
         ):
             usage.pop("byRole")
-        if (
-            usage.get("cacheWriteInputTokensReported") is False
-            and token_roles is not None
-            and token_roles != usage.get("byRole")
-        ):
-            merged["tokenRoles"] = token_roles
+            if (
+                partial
+                and sum(role["totalTokens"] for role in roles.values()) == usage["totalTokens"]
+            ):
+                merged["coverageRoles"] = roles
+        if partial:
+            # Even with the same thread count, coverage alone can have roles.
+            # On reload the token reading must still have none in that case.
+            if token_threads is not None and (
+                token_threads != usage.get("threadCount")
+                or (token_roles is None and "byRole" in usage)
+            ):
+                merged["tokenThreadCount"] = token_threads
+            if token_roles is not None and token_roles != usage.get("byRole"):
+                merged["tokenRoles"] = token_roles
     priced_usage = usage
     if usage is not None:
         merged["usage"] = usage

@@ -3435,3 +3435,48 @@ def test_saved_write_subtotal_restores_the_original_roles(scan_usage, workbench_
     restored = merge(saved, worker)
     assert restored["usage"]["byRole"] == latest["usage"]["byRole"]
     assert restored == merge(first, latest, worker)
+
+
+def test_saved_worker_limit_returns_when_borrowed_writes_are_removed(scan_usage, workbench_api):
+    merge = scan_usage.merge_scan_usage_fields
+    first = _partial_usage_receipt(1, 10, 8, updated=1)
+    latest = _partial_usage_receipt(2, 10, 0, updated=2)
+    coverage = _worker_limited_receipt(updated=1)
+    worker = _partial_usage_receipt(1, 10, 9)
+    worker["usage"]["threadCount"] = 2
+    price = {"cost": _priced_reading(1, 10, 6)["cost"]}
+    expected = merge(first, latest, coverage, worker, price)
+    assert expected["usage"]["warnings"] == ["cost_estimate_covers_earlier_usage"]
+
+    result = merge(first, latest, coverage)
+    for _ in range(2):
+        assert result["usage"]["cacheWriteInputTokens"] == 8
+        assert "byRole" not in result["usage"]
+        stored = workbench_api["encode_scan_cost"](result)
+        saved = scan_usage.stored_scan_cost_fields(stored, for_merge=True)
+        result = merge(saved, latest)
+    restored = merge(saved, worker, price)
+    assert restored["usage"]["cacheWriteInputTokens"] == 0
+    assert restored == expected
+    assert scan_usage.stored_scan_cost_fields(stored) == {"usage": saved["usage"]}
+    with pytest.raises(SystemExit, match="invalid measured token usage"):
+        workbench_api["parse_scan_cost"](stored)
+    with pytest.raises(SystemExit, match="invalid measured token usage"):
+        workbench_api["encode_scan_cost"]({**saved, "coverageRoles": {"workers": {}}})
+
+
+def test_matching_thread_counts_do_not_transfer_a_coverage_limit(scan_usage, workbench_api):
+    merge = scan_usage.merge_scan_usage_fields
+    latest = _partial_usage_receipt(2, 10, 0, updated=2)
+    latest["usage"]["threadCount"] = 2
+    coverage = _worker_limited_receipt(updated=1)
+    smaller = _partial_usage_receipt(4, 10, 0, inputs=80)
+    low, high = ({"cost": _priced_reading(1, 10, writes)["cost"]} for writes in (5, 8))
+    expected = merge(latest, coverage, smaller, low, high)
+    assert expected["cost"] == high["cost"]
+    result = merge(latest, coverage)
+    for _ in range(2):
+        stored = workbench_api["encode_scan_cost"](result)
+        saved = scan_usage.stored_scan_cost_fields(stored, for_merge=True)
+        result = merge(saved, latest)
+    assert merge(saved, smaller, low, high) == expected
