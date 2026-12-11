@@ -31,31 +31,44 @@ function sarifReferences<T>(
   key: "id" | "name",
   first = 0,
 ) {
-  const refs = new Map<string | number, T>();
+  type Match = { aliases: string[]; item: T };
+  const refs = new Map<string | number, Match | null>();
+  function aliases(entry: SarifObject) {
+    const names: string[] = [];
+    const guid = entry["guid"];
+    if (typeof guid === "string") names.push("guid:" + guid.toLowerCase());
+    if (typeof entry[key] === "string") names.push(key + ":" + entry[key]);
+    return names;
+  }
   entries.forEach((entry, index) => {
     if (!isRecord(entry)) return;
-    const item = select(entry);
-    refs.set(index + first, item);
-    if (typeof entry["guid"] === "string")
-      refs.set("guid:" + entry["guid"].toLowerCase(), item);
-    if (typeof entry[key] === "string") refs.set("key:" + entry[key], item);
+    const match = { aliases: aliases(entry), item: select(entry) };
+    refs.set(index + first, match);
+    for (const name of match.aliases)
+      refs.set(name, refs.has(name) ? null : match);
   });
   return (ref: unknown) => {
-    const { index, guid, [key]: name } = asRecord(ref) ?? {};
-    if (typeof index === "number" && index >= 0) return refs.get(index);
-    if (typeof guid === "string") return refs.get("guid:" + guid.toLowerCase());
-    return typeof name === "string" ? refs.get("key:" + name) : refs.get(-1);
+    if (ref === undefined) return refs.get(-1)?.item;
+    if (!isRecord(ref)) return;
+    const index = ref["index"];
+    if (index !== undefined && typeof index !== "number") return;
+    const names = aliases(ref);
+    // An index or GUID can disambiguate a name. All supplied identifiers must agree.
+    const lookup =
+      index !== undefined && index !== -1 ? index : (names[0] ?? index);
+    if (lookup === undefined) return;
+    const match = refs.get(lookup);
+    if (match && names.every((name) => match.aliases.includes(name)))
+      return match.item;
   };
 }
 
 function notificationDescriptors(value: unknown) {
   const tool = asRecord(value);
+  const driver = asRecord(tool?.["driver"]);
   // The driver is the default component (-1); extension indexes start at 0.
   const component = sarifReferences(
-    [
-      tool?.["driver"],
-      ...optionalArray(tool?.["extensions"], "SARIF tool extensions"),
-    ],
+    [driver, ...optionalArray(tool?.["extensions"], "SARIF tool extensions")],
     (owner) =>
       sarifReferences(
         optionalArray(owner["notifications"], "SARIF notification descriptors"),
@@ -65,7 +78,17 @@ function notificationDescriptors(value: unknown) {
     "name",
     -1,
   );
-  return (ref: unknown) => component(asRecord(ref)?.["toolComponent"])?.(ref);
+  return (ref: SarifObject) => {
+    // Some reports include a bare notification ID without a driver catalog.
+    if (
+      ref["toolComponent"] === undefined &&
+      ref["guid"] === undefined &&
+      ref["index"] === undefined &&
+      driver?.["notifications"] === undefined
+    )
+      return;
+    return component(ref["toolComponent"])?.(ref) ?? null;
+  };
 }
 
 export function validateSarifRun(
@@ -80,10 +103,16 @@ export function validateSarifRun(
     strictExecution: boolean,
   ) {
     let descriptors: ReturnType<typeof notificationDescriptors> | undefined;
-    const resolve = (ref: unknown) =>
-      isRecord(ref)
-        ? (descriptors ??= notificationDescriptors(tool))(ref)
-        : undefined;
+    const resolve = (value: SarifObject) => {
+      const ref = asRecord(value["descriptor"]);
+      if (!ref) return;
+      const descriptor = (descriptors ??= notificationDescriptors(tool))(ref);
+      if (descriptor === null)
+        throw new Error(
+          `${producer} SARIF cannot resolve notification descriptor: ${JSON.stringify(value)}`,
+        );
+      return descriptor;
+    };
     for (const value of values) {
       const invocation = record(value, `${producer} invocation`);
       const successful = invocation["executionSuccessful"];
@@ -111,20 +140,29 @@ export function validateSarifRun(
         throw new Error(
           `${producer} SARIF contains scan error notifications: ${JSON.stringify(execution)}`,
         );
-      const levels = new Map<Record<string, unknown>, unknown>();
-      for (const value of list("notificationConfigurationOverrides")) {
-        const override = asRecord(value);
-        const descriptor = resolve(override?.["descriptor"]);
-        const level = asRecord(override?.["configuration"])?.["level"];
-        if (descriptor && level !== undefined) levels.set(descriptor, level);
+      const overrides = list("notificationConfigurationOverrides");
+      let levels: Map<SarifObject, unknown> | undefined;
+      function inferredLevel(notice: SarifObject) {
+        const descriptor = resolve(notice);
+        if (!descriptor) return;
+        if (!levels) {
+          levels = new Map();
+          for (const value of overrides) {
+            const override = asRecord(value);
+            const level = asRecord(override?.["configuration"])?.["level"];
+            if (!override || level === undefined) continue;
+            const target = resolve(override);
+            if (target) levels.set(target, level);
+          }
+        }
+        return (
+          levels.get(descriptor) ??
+          asRecord(descriptor["defaultConfiguration"])?.["level"]
+        );
       }
       for (const value of notices) {
         const notice = record(value, `${producer} notification`);
-        const descriptor = resolve(notice["descriptor"]);
-        const level =
-          notice["level"] ??
-          (descriptor && levels.get(descriptor)) ??
-          asRecord(descriptor?.["defaultConfiguration"])?.["level"];
+        const level = notice["level"] ?? inferredLevel(notice);
         if (level === "error")
           throw new Error(
             `${producer} SARIF contains scan error notifications: ${JSON.stringify(notice)}`,
