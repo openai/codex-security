@@ -68,12 +68,13 @@ def stored_scan_cost_fields(value: str | None, *, for_merge: bool = False) -> di
     if for_merge:
         for key, expected in (
             ("alternateUsage", dict),
+            ("multiThreadAt", (str, type(None))),
             ("tokenThreadCount", int),
             ("tokenRoles", dict),
             ("partialWrites", list),
             ("partialPrices", list),
         ):
-            if isinstance(stored.get(key), expected):
+            if key in stored and isinstance(stored[key], expected):
                 fields[key] = stored[key]
     if isinstance(stored.get("cost"), dict):
         fields["cost"] = stored["cost"]
@@ -136,23 +137,28 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     latest_coverage: dict[str, Any] | None = None
     rate_limits: dict[str, dict[str, Any]] = {}
     estimates = []
-    saved_prices = []
     saved = []
+    restrictions = []
     readings = []
     for observation in observations:
         usage = observation.get("usage")
-        if isinstance(observation.get("cost"), dict):
-            # Only a fresh receipt derives the price time from its own usage.
+        # An unpriced retry can change which estimate fits. Replay the
+        # original order, including the price that was displayed last time.
+        prices = observation.get("partialPrices", [])
+        estimates.extend((row["cost"], row.get("costObservedAt")) for row in prices)
+        if isinstance(observation.get("cost"), dict) and not any(
+            row["cost"] == observation["cost"] for row in prices
+        ):
+            # Older records kept the displayed price separate.
             observed = usage.get("observedAt") if isinstance(usage, dict) else None
             estimates.append((observation["cost"], observation.get("costObservedAt", observed)))
         if not isinstance(usage, dict):
             continue
         saved.extend(observation.get("partialWrites", []))
-        saved_prices.extend(
-            (row["cost"], row.get("costObservedAt")) for row in observation.get("partialPrices", [])
-        )
         for snapshot in usage.get("accountRateLimits", []):
             _retain_rate_limit(rate_limits, snapshot)
+        if "multiThreadAt" in observation:
+            restrictions.append((usage["totalTokens"], observation["multiThreadAt"]))
         # The saved alternative contributes counts only, never coverage or price.
         if isinstance(observation.get("alternateUsage"), dict):
             readings.append(observation["alternateUsage"])
@@ -177,20 +183,12 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
         latest_coverage = (
             usage if latest_coverage is None else _merge_usage_coverage(latest_coverage, usage)
         )
-    usage = alternate = None
+    usage = None
     if readings:
-        usage, alternate, remaining = _best_usage(readings, saved)
-        if remaining:
-            merged["partialWrites"] = remaining
+        usage, retained = _best_usage(readings, saved, restrictions)
+        merged.update(retained)
         # Older records kept a single price alongside the write subtotal.
-        saved_prices.extend(
-            (row["cost"], row.get("costObservedAt")) for row in saved if "cost" in row
-        )
-        # The last untimed estimate wins a tie. A saved alternative must
-        # never displace the displayed price or a fresh correction on retry.
-        estimates = saved_prices + estimates
-    if alternate is not None:
-        merged["alternateUsage"] = alternate
+        estimates[:0] = [(row["cost"], row.get("costObservedAt")) for row in saved if "cost" in row]
     if usage is not None and latest_coverage is not None and latest_coverage is not usage:
         token_time = usage.get("observedAt")
         token_roles = usage.get("byRole")
@@ -294,17 +292,26 @@ def _partial_prices(
         )
 
     groups = {}
-    displayed = counts(selected)
     for cost, observed in estimates:
-        if cost["inputTokens"] + cost["outputTokens"] == total and counts(cost) != displayed:
+        if cost["inputTokens"] + cost["outputTokens"] == total:
             groups.setdefault(counts(cost), []).append((cost, observed))
+    if len(groups) == 1 and counts(selected) in groups:
+        return []
+
+    # Keep the winning correction at its original position. Sorting by
+    # token counts would change the tie breaker for untimed estimates.
+    winners = {key: _select_cost(group, None) for key, group in groups.items()}
     prices = []
-    for key in sorted(groups):
-        cost, observed = _select_cost(groups[key], None)
+    for cost, observed in reversed(estimates):
+        key = counts(cost)
+        if winners.get(key) != (cost, observed):
+            continue
+        del winners[key]
         row = {"cost": cost}
         if observed is not None:
             row["costObservedAt"] = observed
         prices.append(row)
+    prices.reverse()
     return prices
 
 
@@ -420,7 +427,8 @@ def _breakdown(usage: Mapping[str, Any]) -> tuple[int, ...]:
 def _best_usage(
     readings: list[dict[str, Any]],
     saved: list[dict[str, Any]],
-) -> tuple[dict[str, Any], dict[str, Any] | None, list[dict[str, Any]]]:
+    restrictions: list[tuple[int, str | None]],
+) -> tuple[dict[str, Any], dict[str, Any]]:
     """Select readings by time and retain compatible partial writes for future corrections."""
     quality = max(map(_token_quality, readings))
     tied = [item for item in reversed(readings) if _token_quality(item) == quality]
@@ -454,9 +462,17 @@ def _best_usage(
             ):
                 writes[key] = {field: row[field] for field in TOKEN_FIELDS.values()}
 
-    # A later correction may displace a multi-thread reading. Save the
-    # single-thread subtotals even while they cannot explain the current total.
-    can_reuse = all(item.get("threadCount", 1) == 1 for item in current)
+    # A later reading of the same event can hide a multi-thread observation.
+    # Keep its restriction until a newer event or token total displaces it.
+    blocked_at = [
+        when
+        for total, when in restrictions
+        if total == quality[0] and _timestamp_ns(when) in (None, latest)
+    ]
+    blocked_at.extend(
+        item.get("tokensUpdatedAt") for item in current if item.get("threadCount", 1) > 1
+    )
+    can_reuse = not blocked_at
 
     def strongest_writes(reading):
         if not can_reuse or not writes:
@@ -478,11 +494,17 @@ def _best_usage(
         default=None,
     )
     best = strongest_writes(latest_reading)
+    retained = {}
     if alternate is not None:
-        alternate = strongest_writes(alternate)
+        retained["alternateUsage"] = strongest_writes(alternate)
+    if blocked_at and not quality[1]:
+        # Runtime readings have no event timestamp and survive rollout updates.
+        retained["multiThreadAt"] = None if None in blocked_at else blocked_at[0]
     if can_reuse and writes:
         writes.pop(_breakdown(best), None)
-    return best, alternate, [writes[key] for key in sorted(writes)]
+    if writes:
+        retained["partialWrites"] = [writes[key] for key in sorted(writes)]
+    return best, retained
 
 
 def _prefer_usage(candidate: Mapping[str, Any], previous: Mapping[str, Any]) -> bool:
@@ -780,7 +802,7 @@ def _worker_usage_receipts(
                 pass
     receipts = {}
     for thread_id, candidates in readings.items():
-        best, _, _ = _best_usage(candidates, [])
+        best, _ = _best_usage(candidates, [], [])
         # Reusing an older subtotal must not backdate the worker's latest correction.
         observed = _timestamp(best.pop("observedAt"))
         receipts[thread_id] = RolloutUsage(best, set(), observed, {})

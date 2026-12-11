@@ -290,6 +290,16 @@ def encode_scan_cost(cost: Any, *, stored: bool = True) -> str:
         if stored and _valid_measured_scan_usage(cost.get("alternateUsage")):
             allowed.add("alternateUsage")
         if (
+            stored
+            and isinstance(cost["usage"], dict)
+            and cost["usage"].get("cacheWriteInputTokensReported") is False
+            and (
+                cost.get("multiThreadAt") is None
+                or usage_timestamp(cost["multiThreadAt"]) is not None
+            )
+        ):
+            allowed.add("multiThreadAt")
+        if (
             not set(cost).issubset(allowed)
             or not _valid_measured_scan_usage(cost["usage"])
             or "cost" in cost

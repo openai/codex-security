@@ -3317,3 +3317,52 @@ def test_new_worker_limit_can_select_an_earlier_price_for_the_same_reads(scan_us
     with pytest.raises(SystemExit, match="invalid measured token usage"):
         workbench_api["parse_scan_cost"](stored)
     assert "partialPrices" not in merge(saved, _partial_usage_receipt(5, 10, 0, inputs=110))
+
+
+def test_same_rollout_update_preserves_the_worker_restriction_across_retries(
+    scan_usage, workbench_api
+):
+    merge = scan_usage.merge_scan_usage_fields
+    first = _partial_usage_receipt(2, 10, 8, updated=1)
+    worker = _partial_usage_receipt(3, 10, 9, updated=2)
+    worker["usage"]["threadCount"] = 2
+    latest = _partial_usage_receipt(4, 10, 2, updated=2)
+    result = merge(first, worker, latest)
+    for _ in range(2):
+        assert result["usage"]["cacheWriteInputTokens"] == 2
+        stored = workbench_api["encode_scan_cost"](result)
+        assert scan_usage.stored_scan_cost_fields(stored) == {"usage": result["usage"]}
+        saved = scan_usage.stored_scan_cost_fields(stored, for_merge=True)
+        result = merge(saved, latest)
+        assert result == merge(first, worker, latest, latest)
+    with pytest.raises(SystemExit, match="invalid measured token usage"):
+        workbench_api["parse_scan_cost"](stored)
+    with pytest.raises(SystemExit, match="invalid measured token usage"):
+        workbench_api["encode_scan_cost"]({**saved, "multiThreadAt": "invalid"})
+    newer = _partial_usage_receipt(5, 10, 3, updated=3)
+    updated = merge(result, newer)
+    assert updated == merge(first, worker, latest, newer)
+    assert updated["usage"]["cacheWriteInputTokens"] == 8
+
+
+@pytest.mark.parametrize("order", [(5, 8), (8, 5), (5, 8, 6), (8, 5, 8)])
+def test_untimed_prices_keep_their_order_when_the_worker_limit_changes(
+    scan_usage, workbench_api, order
+):
+    merge = scan_usage.merge_scan_usage_fields
+    limited = _worker_limited_receipt()
+    estimates = [
+        {"cost": _priced_reading(index, 10, writes)["cost"]}
+        for index, writes in enumerate(order, start=1)
+    ]
+    result = merge(limited, *estimates)
+    assert result["cost"]["cacheWriteInputTokens"] == 5
+    for _ in range(2):
+        stored = workbench_api["encode_scan_cost"](result)
+        saved = scan_usage.stored_scan_cost_fields(stored, for_merge=True)
+        result = merge(saved, limited)
+        assert result["cost"]["cacheWriteInputTokens"] == 5
+    relaxed = _partial_usage_receipt(4, 10, 0)
+    replay = merge(result, relaxed)
+    assert replay["cost"] == estimates[-1]["cost"]
+    assert replay == merge(limited, *estimates, relaxed)
