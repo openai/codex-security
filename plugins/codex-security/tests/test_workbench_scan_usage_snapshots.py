@@ -2713,25 +2713,37 @@ def test_replayed_parent_cannot_erase_writes_confirmed_before_a_gap(
 
 
 @pytest.mark.parametrize("snapshot_first", [False, True])
-@pytest.mark.parametrize("writes_at_reset", [False, True])
-def test_parent_replay_after_thread_confirmation_keeps_worker_writes(
-    scan_usage, tmp_path, snapshot_first, writes_at_reset
+@pytest.mark.parametrize("source", ["reset", "snapshot", "receipt", "reasoning"])
+def test_parent_replay_respects_confirmed_worker_counts(
+    scan_usage, tmp_path, snapshot_first, source
 ):
+    writes = 5 if source == "receipt" else None
+    reads = 50 if source == "receipt" else 55
+    reasoning = 1 if source == "reasoning" else 0
+    parent_reasoning = 3 * reasoning
     first, second, third = _worker_cache_receipts(
-        [(60, 60, 0, 0), (60, 50, None, None), (10, 0, 0, None)]
+        [(60, 60, 0, 0), (60, 50, writes, None), (10, 0, 0, None)]
     )
     del second["payload"]["thread_token_usage"]
-    third["payload"]["thread_token_usage"] = _tokens(70, 7, cached_input_tokens=50, writes=None)
-    parent = _token_event(START, 70, 7, cached_input_tokens=55, writes=0)
+    third["payload"]["thread_token_usage"] = _tokens(70, 7, cached_input_tokens=50, writes=writes)
+    if reasoning:
+        second["payload"]["usage"]["reasoning_output_tokens"] = reasoning
+        for receipt in (second, third):
+            receipt["payload"]["turn_token_usage"]["reasoning_output_tokens"] = reasoning
+    parent = _token_event(
+        START, 70, 7, cached_input_tokens=reads, writes=0, reasoning=parent_reasoning
+    )
     events = [
         first,
-        _token_event(START, 130, 13, cached_input_tokens=115),
-        _token_event(START, 60, 6, cached_input_tokens=50, writes=5 if writes_at_reset else None),
+        _token_event(START, 130, 13, cached_input_tokens=60 + reads, reasoning=parent_reasoning),
+        _token_event(START, 60, 6, cached_input_tokens=50, writes=5 if source == "reset" else None),
         second,
     ]
     reports = [parent]
-    if not writes_at_reset:
-        reports.insert(0, _token_event(START, 70, 7, cached_input_tokens=50, writes=5))
+    if source != "reset":
+        reports.insert(
+            0, _token_event(START, 70, 7, cached_input_tokens=50, writes=5, reasoning=reasoning)
+        )
     events.extend([*reports, third] if snapshot_first else [third, *reports])
     usage = _read_worker_snapshots(
         scan_usage,
@@ -2739,17 +2751,22 @@ def test_parent_replay_after_thread_confirmation_keeps_worker_writes(
         parent,
         events,
         turn="next",
-        following=_token_event(START, 80, 8, cached_input_tokens=None, writes=5),
+        following=_token_event(
+            START, 80, 8, cached_input_tokens=None, writes=5, reasoning=reasoning
+        ),
     )
     assert not usage.warnings
     assert usage.tokens["totalTokens"] == 154
-    assert usage.tokens["cacheWriteInputTokens"] == 0
+    assert usage.tokens["cacheWriteInputTokens"] == (writes or 0)
+    assert usage.tokens["reasoningOutputTokens"] == reasoning
 
 
 @pytest.mark.parametrize("snapshot_first", [False, True])
-@pytest.mark.parametrize("writes", [5, 10])
+@pytest.mark.parametrize(
+    "reads, writes", [(55, 5), (55, 10), (50, 15), (50, 16), (55, 16), (None, 10)]
+)
 def test_filled_cache_counts_must_fit_the_same_receipts(
-    scan_usage, tmp_path, snapshot_first, writes
+    scan_usage, tmp_path, snapshot_first, reads, writes
 ):
     first, second, third = _worker_cache_receipts(
         [(60, 60, 0, 0), (60, 50, None, None), (10, 0, 0, None)]
@@ -2764,7 +2781,7 @@ def test_filled_cache_counts_must_fit_the_same_receipts(
     events = [
         first,
         _token_event(START, 120, 12, cached_input_tokens=60),
-        _token_event(START, 60, 6, cached_input_tokens=55, writes=5),
+        _token_event(START, 60, 6, cached_input_tokens=reads, writes=5),
         second,
     ]
     snapshot = _token_event(START, 70, 7, cached_input_tokens=None, writes=writes)

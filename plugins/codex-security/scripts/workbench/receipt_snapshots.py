@@ -29,15 +29,23 @@ def _same_token_totals(left: Mapping[str, int], right: Mapping[str, int]) -> boo
 
 @dataclass
 class _CacheLimits:
-    """Maximum cache counts that fit the receipts in one possible thread."""
+    """Bounds on the counts that a single thread’s receipts can explain."""
 
     reads: int = 0
     writes: int = 0
     combined: int = 0
     reads_missing: bool = False
+    known_reads: int = 0
+    known_writes: int = 0
+    known_reasoning: int = 0
     unclassified_outputs: int = 0
 
-    def add(self, usage: dict[str, int], reads_missing: bool) -> None:
+    def add(self, usage: dict[str, int], reads_missing: bool, reasoning_missing: bool) -> None:
+        self.known_reads += usage["cachedInputTokens"]
+        self.known_writes += usage["cacheWriteInputTokens"]
+        self.known_reasoning += usage["reasoningOutputTokens"]
+        if reasoning_missing:
+            self.unclassified_outputs += usage["outputTokens"]
         # A delayed count can use free input only from responses that omitted it.
         writes_missing = usage.get("cacheWriteInputTokensReported") is False
         self.reads_missing |= reads_missing
@@ -46,6 +54,9 @@ class _CacheLimits:
         self.writes += usage["cacheWriteInputTokens"] + (free if writes_missing else 0)
         # Reads and writes can draw on the same missing input only once.
         self.combined += usage["inputTokens"] - (0 if reads_missing or writes_missing else free)
+
+    def fits_reasoning(self, count: int) -> bool:
+        return self.known_reasoning <= count <= self.known_reasoning + self.unclassified_outputs
 
     def exceeded(self, thread: dict[str, int]) -> bool:
         reads = thread.get("cachedInputTokens", 0)
@@ -104,12 +115,19 @@ def _match_thread_snapshot(
     thread: dict[str, int] | None,
     limits: _CacheLimits | None,
 ) -> tuple[dict[str, int] | None, set[str]]:
-    filled, remaining = _with_receipt_details(snapshot, missing, baseline)
     if limits is None or thread is None or not _same_token_totals(thread, snapshot):
-        return filled, remaining
-    # Filling omitted reads can put otherwise plausible writes over the
-    # combined limit. Keep the confirmed cache counts and any new reasoning.
-    if limits.exceeded(snapshot) or (filled is not None and limits.exceeded(filled)):
+        return _with_receipt_details(snapshot, missing, baseline)
+    # A parent can have the same totals. Check reasoning separately so a
+    # conflicting cache count cannot discard a valid output count, or vice versa.
+    if not limits.fits_reasoning(snapshot["reasoningOutputTokens"]):
+        missing = missing | {"reasoningOutputTokens"}
+    filled, remaining = _with_receipt_details(snapshot, missing, baseline)
+    if (
+        filled is None
+        or filled["cachedInputTokens"] < limits.known_reads
+        or filled["cacheWriteInputTokens"] < limits.known_writes
+        or limits.exceeded(filled)
+    ):
         missing = missing | {"cachedInputTokens", "cacheWriteInputTokens"}
         snapshot = {**snapshot, "cachedInputTokens": 0, "cacheWriteInputTokens": 0}
         return _with_receipt_details(snapshot, missing, baseline)
@@ -214,8 +232,7 @@ def _record_reset_snapshot(
             if omitted and raw[key] == 0:
                 missing = missing | {key}
         # Only responses that omitted reasoning can explain extra tokens.
-        known = raw["reasoningOutputTokens"]
-        if not known <= snapshot["reasoningOutputTokens"] <= known + limits.unclassified_outputs:
+        if not limits.fits_reasoning(snapshot["reasoningOutputTokens"]):
             missing = missing | {"reasoningOutputTokens"}
     # A sparse repeat fills only the fields it reports.
     details = {
@@ -233,6 +250,7 @@ def _match_reset_snapshot(
     receipts: dict[str, int],
     reset_snapshots: dict[tuple[int, int], list[dict[str, int]]],
     limits: _CacheLimits,
+    thread: dict[str, int] | None = None,
 ) -> dict[str, int]:
     # The continuing counter may already exceed this snapshot. Match
     # the receipts since the possible reset by input and output instead.
@@ -248,6 +266,14 @@ def _match_reset_snapshot(
                 matched["reasoningOutputTokens"] = details["reasoningOutputTokens"]
             continue
         matched.update(details)
+        # Preserve the earlier subtotal if the pending writes cannot fit
+        # alongside the reads confirmed by this same receipt.
+        if (
+            thread is not None
+            and _same_token_totals(thread, receipts)
+            and limits.exceeded({**details, "cachedInputTokens": thread["cachedInputTokens"]})
+        ):
+            continue
         if limits.exceeded({**receipts, **details}):
             continue
         receipts.update(details)
