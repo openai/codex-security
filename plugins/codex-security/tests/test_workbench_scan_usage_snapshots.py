@@ -2372,3 +2372,76 @@ def test_missing_reads_can_limit_writes_from_a_repeated_parent(
     # Only the ten writes on the second receipt are billable. A later
     # snapshot must not bill the earlier writes a second time.
     assert usage.tokens["cacheWriteInputTokens"] == 10
+
+
+@pytest.mark.parametrize("position", [0, 1, 2])
+def test_receipts_extend_a_worker_reset_after_two_parent_snapshots(scan_usage, tmp_path, position):
+    parent = _token_event(START, 60, 6, cached_input_tokens=60)
+    first, second, third, fourth = _worker_cache_receipts(
+        [(10, 0, 10, 10), (50, 0, 50, 60), (20, 0, 0, 60), (20, 0, 0, 60)]
+    )
+    after_reset = [third, fourth]
+    after_reset.insert(position, _token_event(START, 80, 8, writes=60))
+    events = [
+        _token_event(START, 70, 7, cached_input_tokens=60, writes=10),
+        _token_event(START, 120, 12, cached_input_tokens=60, writes=60),
+        first,
+        second,
+        _token_event(START, 60, 6, writes=60),
+        *after_reset,
+    ]
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        parent,
+        events,
+        turn="next",
+        following=_token_event(START, 110, 11, writes=60),
+    )
+    assert not usage.warnings
+    assert usage.tokens["totalTokens"] == 121
+    assert usage.tokens["cacheWriteInputTokens"] == 60
+
+
+@pytest.mark.parametrize("position", [2, 3])
+def test_partial_writes_from_one_response_leave_earlier_snapshot_intact(
+    scan_usage, tmp_path, position
+):
+    parent = _token_event(START, 60, 6, cached_input_tokens=45, writes=15)
+    first, second = _worker_cache_receipts([(60, 50, None, None), (10, 5, 5, 5)])
+    second["payload"]["thread_token_usage"]["cache_write_input_tokens_reported"] = False
+    events = [first, _token_event(START, 60, 6, cached_input_tokens=50, writes=10), second]
+    events.insert(position, _token_event(START, 70, 7, cached_input_tokens=55, writes=None))
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        parent,
+        events,
+        turn="next",
+        following=_token_event(START, 80, 8, cached_input_tokens=55, writes=15),
+    )
+    assert not usage.warnings
+    assert usage.tokens["totalTokens"] == 88
+    assert usage.tokens["cacheWriteInputTokens"] == 5
+
+
+@pytest.mark.parametrize("position", [2, 3, 4])
+def test_partial_writes_can_grow_before_the_thread_confirms_them(scan_usage, tmp_path, position):
+    parent = _token_event(START, 40, 4)
+    first, second, third = _worker_cache_receipts(
+        [(60, 0, None, None), (10, 0, 0, 5), (10, 0, 0, 10)]
+    )
+    second["payload"]["thread_token_usage"]["cache_write_input_tokens_reported"] = False
+    events = [first, _token_event(START, 60, 6, writes=None), second, third]
+    events.insert(position, _token_event(START, 70, 7, writes=10))
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        parent,
+        events,
+        turn="next",
+        following=_token_event(START, 90, 9, writes=10),
+    )
+    assert not usage.warnings
+    assert usage.tokens["totalTokens"] == 99
+    assert usage.tokens["cacheWriteInputTokens"] == 0
