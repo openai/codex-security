@@ -271,7 +271,11 @@ def merge_scan_usage_fields(
                             if isinstance(clocks, str):
                                 cutoffs[key] = clocks
                             elif clocks != times:
-                                kept = {owner: at for owner, at in clocks.items() if owner in times}
+                                kept = {
+                                    owner: at
+                                    for owner, at in clocks.items()
+                                    if owner == key or owner in times
+                                }
                                 if kept != times:
                                     cutoffs[key] = kept
                     if cutoffs:
@@ -709,13 +713,15 @@ def _sdk_clocks(
     return originals
 
 
-def _sdk_cutoff(clocks: str | Mapping[str, str], surviving: Mapping[str, str]) -> str | None:
+def _sdk_cutoff(
+    clocks: str | Mapping[str, str], surviving: Mapping[str, str], worker: str | None = None
+) -> str | None:
     if isinstance(clocks, str):
         return clocks
     # An empty set means all contributors were replaced. A later
     # repeat by another worker must not supply a new cutoff.
     return max(
-        (at for owner, at in clocks.items() if owner in surviving),
+        (at for owner, at in clocks.items() if owner == worker or owner in surviving),
         key=_timestamp_ns,
         default=None,
     )
@@ -729,7 +735,7 @@ def _sdk_cutoffs(
     # Workers without overrides all share the same set of contributors.
     default = _sdk_cutoff(times, surviving) if originals else None
     return {
-        key: default if clocks is times else _sdk_cutoff(clocks, surviving)
+        key: default if clocks is times else _sdk_cutoff(clocks, surviving, key)
         for key, clocks in originals.items()
     }
 
@@ -809,9 +815,22 @@ def collect_retry_usage(
                 delta = best[field] - reading[field]
                 current[field] += delta
                 current["byRole"]["workers"][field] += delta
-            events[key] = (None, best)
-            # A matching native report can confirm coverage without
-            # changing the cutoff for future corrections.
+            # A matching rollout confirms the worker's count even when
+            # another thread sets a later cutoff. Keep that confirmation
+            # if the other thread's rollout is replaced on a later retry.
+            clocks = originals[key]
+            confirmed_at = None
+            if not isinstance(clocks, str):
+                confirmed_at = clocks.get(key)
+                if reading == counts[key] and (
+                    confirmed_at is None or _timestamp_ns(at) > _timestamp_ns(confirmed_at)
+                ):
+                    originals[key] = {**clocks, key: at}
+                    confirmed_at = at
+            # Once the later contributor retires, the worker's own time
+            # can stand on its own. Never date a different write count.
+            event_time = confirmed_at if confirmed_at == cutoff and best == counts[key] else None
+            events[key] = (event_time, best)
             if best != reading:
                 current["source"] = "codex_runtime"
 
@@ -861,7 +880,8 @@ def collect_retry_usage(
             previous = {**previous, "tokensUpdatedAt": max(times.values(), key=_timestamp_ns)}
             stored = {**stored, "usage": previous, "rolloutTimes": times}
         return stored, current, True
-    if surviving:
+    # A worker's confirmation can outlive every original contributor.
+    if times:
         latest = max(
             (at for at, _ in events.values() if at is not None), key=_timestamp_ns, default=None
         )

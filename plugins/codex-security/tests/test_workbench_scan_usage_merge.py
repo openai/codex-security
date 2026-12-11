@@ -376,6 +376,8 @@ def test_sdk_clock_marker_is_private_to_saved_usage(deep, workbench_api):
     cutoffs = {"thread:worker": {"thread:scan-parent": at}}
     saved = {**record, "sdkCutoffs": cutoffs}
     assert json.loads(workbench_api["encode_scan_cost"](saved)) == saved
+    confirmed = {**record, "sdkCutoffs": {"thread:worker": {**times, "thread:worker": at}}}
+    assert json.loads(workbench_api["encode_scan_cost"](confirmed)) == confirmed
     earlier = {**record, "sdkCutoffs": {"thread:worker": at}}
     assert json.loads(workbench_api["encode_scan_cost"](earlier)) == earlier
     with pytest.raises(SystemExit, match="invalid measured"):
@@ -1114,6 +1116,46 @@ def test_sdk_replacement_retires_the_old_rollout_time(deep, save_replacement, re
         assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == (
             280 if repeat == "tied" else 140
         )
+
+
+@pytest.mark.parametrize("save_replacement", [False, True])
+@pytest.mark.parametrize(
+    ("has_parent_count", "correction", "expected"),
+    [(True, 4, 280), (False, 4, 280), (True, 6, 140)],
+)
+def test_matching_rollout_keeps_its_time_after_another_worker_is_replaced(
+    deep, save_replacement, has_parent_count, correction, expected
+):
+    def at(offset):
+        return deep.started_at + timedelta(microseconds=offset)
+
+    deep.write_parent_rollout([_token_event(at(2), 100, writes=None)] if has_parent_count else [])
+    deep.write_rollout(
+        "first",
+        [_token_event(at(6), 150, cached_input_tokens=140, writes=None)],
+        parent="scan-parent",
+    )
+    deep.receipt("second", _tokens(150, cached_input_tokens=140), attempt=2, delay=2)
+    assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 280
+
+    # The second worker confirms its own count before the first worker's cutoff.
+    deep.write_rollout(
+        "second", [_token_event(at(5), 150, cached_input_tokens=140)], parent="scan-parent"
+    )
+    assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 280
+    deep.receipt("first", _tokens(150, cached_input_tokens=140), attempt=1, delay=9)
+    if save_replacement:
+        assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 280
+    _rollout(
+        deep.target.parent,
+        "second",
+        [_token_event(at(correction), 150)],
+        parent_thread_id="scan-parent",
+    )
+    for _ in range(2):
+        saved = deep.fail()["scan"]["usage"]
+        assert saved["cachedInputTokens"] == expected
+        assert datetime.fromisoformat(saved["tokensUpdatedAt"]) == at(max(5, correction))
 
 
 @pytest.mark.parametrize("confirm", [False, True])

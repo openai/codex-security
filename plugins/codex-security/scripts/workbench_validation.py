@@ -316,10 +316,10 @@ def encode_scan_cost(cost: Any, *, stored: bool = True) -> str:
                             if isinstance(clocks, str)
                             else (
                                 isinstance(clocks, dict)
-                                and clocks.keys() <= times.keys()
+                                and all(owner == worker or owner in times for owner in clocks)
                                 and all(usage_timestamp(at) is not None for at in clocks.values())
                             )
-                            for clocks in cutoffs.values()
+                            for worker, clocks in cutoffs.items()
                         )
                     ):
                         allowed.add("sdkCutoffs")
