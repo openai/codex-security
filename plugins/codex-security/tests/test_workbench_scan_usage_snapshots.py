@@ -2541,6 +2541,76 @@ def test_same_turn_resume_keeps_a_pending_reset(
     assert usage.tokens["cacheWriteInputTokens"] == writes
 
 
+@pytest.mark.parametrize("snapshot_first", [False, True])
+@pytest.mark.parametrize("report_at", [60, 70])
+def test_reset_snapshot_writes_are_not_charged_to_the_next_turn(
+    scan_usage, tmp_path, snapshot_first, report_at
+):
+    first, second, third = _worker_cache_receipts(
+        [(60, 0, 0, 0), (60, 0, None, None), (10, 0, 0, None)]
+    )
+    del second["payload"]["thread_token_usage"]
+    third["payload"]["thread_token_usage"] = _tokens(70, 7, writes=None)
+    events = [first, _token_event(START, 120, 12, writes=0)]
+    if report_at == 60:
+        snapshot = _token_event(START, 60, 6, writes=5)
+        events.extend([snapshot, second] if snapshot_first else [second, snapshot])
+        events.append(third)
+    else:
+        events.extend([_token_event(START, 60, 6, writes=None), second])
+        snapshot = _token_event(START, 70, 7, writes=5)
+        events.extend([snapshot, third] if snapshot_first else [third, snapshot])
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        _token_event(START, 60, 6, writes=0),
+        events,
+        turn="next",
+        following=_token_event(START, 80, 8, writes=5),
+    )
+    assert not usage.warnings
+    assert usage.tokens["totalTokens"] == 154
+    assert usage.tokens["cacheWriteInputTokens"] == 0
+
+
+@pytest.mark.parametrize("resume", [None, "before_receipt", "after_receipt"])
+def test_sparse_snapshots_keep_earlier_writes_until_the_thread_confirms_a_reset(
+    scan_usage, tmp_path, resume
+):
+    first, second, third = _worker_cache_receipts(
+        [(60, 0, 0, 0), (60, 0, None, None), (10, 0, 5, None)]
+    )
+    del second["payload"]["thread_token_usage"]
+    third["payload"]["thread_token_usage"] = _tokens(70, 7, writes=None)
+    events = [
+        first,
+        _token_event(START, 120, 12, writes=0),
+        _token_event(START, 60, 6, writes=5),
+        _token_event(START, 60, 6, writes=None),
+    ]
+    snapshot = _token_event(START, 70, 7, writes=None)
+    restart = _task(START, "task_started", "turn-scan-worker")
+    if resume == "before_receipt":
+        events.extend([restart, snapshot, restart, second])
+    elif resume == "after_receipt":
+        events.extend([second, restart, snapshot, restart])
+    else:
+        events.extend([snapshot, second])
+    events.append(third)
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        _token_event(START, 60, 6, writes=0),
+        events,
+        turn="next",
+        following=_token_event(START, 80, 8, writes=12),
+    )
+    assert not usage.warnings
+    assert usage.tokens["totalTokens"] == 154
+    # Five writes on the last receipt and two more on the next turn.
+    assert usage.tokens["cacheWriteInputTokens"] == 7
+
+
 @pytest.mark.parametrize("position", [4, 5])
 def test_repeating_parent_cannot_erase_receipt_writes(scan_usage, tmp_path, position):
     parent = _token_event(START, 60, 6)

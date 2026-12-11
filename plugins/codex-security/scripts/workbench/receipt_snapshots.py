@@ -1,0 +1,107 @@
+"""Match worker token snapshots with response receipts."""
+
+from __future__ import annotations
+
+from typing import Any, Mapping
+
+
+def _missing_cache_fields(payload: Mapping[str, Any]) -> set[str]:
+    usage = payload["info"]["total_token_usage"]
+    missing: set[str] = set()
+    if "cached_input_tokens" not in usage:
+        missing.add("cachedInputTokens")
+    if "cache_write_input_tokens" not in usage and "cache_write_tokens" not in usage:
+        missing.add("cacheWriteInputTokens")
+    return missing
+
+
+def _uncached_input(usage: dict[str, int]) -> int:
+    return usage["inputTokens"] - usage["cachedInputTokens"] - usage["cacheWriteInputTokens"]
+
+
+def _same_token_totals(left: Mapping[str, int], right: Mapping[str, int]) -> bool:
+    return (
+        left["inputTokens"] == right["inputTokens"]
+        and left["outputTokens"] == right["outputTokens"]
+    )
+
+
+def _worker_receipt(
+    usage: dict[str, int], period: dict[str, int], thread: dict[str, int], thread_reads: int | None
+) -> dict[str, int]:
+    # Fill gaps in either candidate from the matching thread total. Keep
+    # the receipt unchanged for billing, even when an earlier one was sparse.
+    comparison = usage.copy()
+    if thread_reads is not None:
+        comparison["cachedInputTokens"] = max(
+            usage["cachedInputTokens"], thread_reads - period["cachedInputTokens"]
+        )
+    if (
+        usage.get("cacheWriteInputTokensReported") is False
+        or period.get("cacheWriteInputTokensReported") is False
+    ):
+        comparison["cacheWriteInputTokens"] = max(
+            usage["cacheWriteInputTokens"],
+            thread["cacheWriteInputTokens"] - period["cacheWriteInputTokens"],
+        )
+        if thread.get("cacheWriteInputTokensReported") is not False:
+            comparison.pop("cacheWriteInputTokensReported", None)
+    return comparison
+
+
+def _with_receipt_details(
+    snapshot: dict[str, int], missing: set[str], receipts: dict[str, int]
+) -> tuple[dict[str, int] | None, set[str]]:
+    # Explicit zeros belong to the snapshot. Fill only omitted counters
+    # and check that reads and writes still fit in the same input total.
+    available = missing
+    if receipts.get("cacheWriteInputTokensReported") is False:
+        available = missing - {"cacheWriteInputTokens"}
+    completed = {**snapshot, **{key: receipts[key] for key in available}}
+    if "cacheWriteInputTokens" in missing and "cacheWriteInputTokens" not in available:
+        # A partial total still includes previously reported writes.
+        completed["cacheWriteInputTokens"] = max(
+            snapshot["cacheWriteInputTokens"], receipts["cacheWriteInputTokens"]
+        )
+    if _uncached_input(completed) < 0:
+        return None, set()
+    if "cacheWriteInputTokens" in available:
+        completed.pop("cacheWriteInputTokensReported", None)
+    return completed, missing - available
+
+
+def _retain_cache_baseline(
+    previous: dict[str, int], snapshot: dict[str, int], missing: set[str]
+) -> dict[str, int] | None:
+    baseline = snapshot
+    if (
+        missing
+        and snapshot["inputTokens"] >= previous["inputTokens"]
+        and snapshot["outputTokens"] >= previous["outputTokens"]
+    ):
+        baseline = {**snapshot, **{key: previous[key] for key in missing}}
+    if _uncached_input(baseline) < 0:
+        return None
+    if (
+        baseline["inputTokens"] == previous["inputTokens"]
+        and baseline["outputTokens"] == previous["outputTokens"]
+        and (
+            baseline["cachedInputTokens"] < previous["cachedInputTokens"]
+            or baseline["cacheWriteInputTokens"] < previous["cacheWriteInputTokens"]
+        )
+    ):
+        return previous
+    return baseline
+
+
+def _match_reset_snapshot(
+    receipts: dict[str, int], reset_snapshots: dict[tuple[int, int], dict[str, int]]
+) -> None:
+    # The continuing counter may already exceed this snapshot. Match
+    # the receipts since the possible reset by input and output instead.
+    pair = receipts["inputTokens"], receipts["outputTokens"]
+    details = reset_snapshots.pop(pair, None)
+    if details and _uncached_input({**receipts, **details}) >= 0:
+        receipts.update(details)
+        if "cacheWriteInputTokens" in details:
+            receipts.pop("cacheWriteInputTokensReported", None)

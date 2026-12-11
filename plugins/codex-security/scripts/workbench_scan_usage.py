@@ -21,6 +21,15 @@ from typing import Any, Mapping
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from snapshot_sqlite import readonly_sqlite_uri
+from workbench.receipt_snapshots import (
+    _match_reset_snapshot,
+    _missing_cache_fields,
+    _retain_cache_baseline,
+    _same_token_totals,
+    _uncached_input,
+    _with_receipt_details,
+    _worker_receipt,
+)
 from workbench.storage import archive_source_directory, worker_usage_directory
 
 TOKEN_FIELDS = {
@@ -990,6 +999,7 @@ def _read_rollout_usage(
     period_receipts = _empty_token_usage()
     period_reads_missing = False
     reset_receipts = None
+    reset_snapshots: dict[tuple[int, int], dict[str, int]] = {}
     tentative_writes = False
     leading_snapshots: dict[tuple[int, int], tuple[dict[str, int], set[str]]] = {}
     worker_totals: dict[tuple[int, int], dict[str, int]] = {}
@@ -1386,6 +1396,16 @@ def _read_rollout_usage(
                     and payload.get("turn_id") != completed_turn_id
                 ):
                     break
+                if (
+                    reset_receipts is not None
+                    and response_usage is None
+                    and timestamp is not None
+                    and payload.get("turn_id") == current_turn_id
+                    and current_turn_id in open_turns
+                ):
+                    # Another start before the next receipt does not make a
+                    # leading snapshot a separate legacy turn.
+                    continue
                 _add_token_usage(
                     total, response_usage if response_usage is not None else legacy_usage
                 )
@@ -1442,6 +1462,7 @@ def _read_rollout_usage(
                     if period_receipts["totalTokens"]:
                         pre_scan_baseline = False
                     reset_receipts = None
+                    reset_snapshots.clear()
                     tentative_writes = False
                     # The thread counter can drop across turn boundaries.
                     continued_baseline = None
@@ -1551,6 +1572,7 @@ def _read_rollout_usage(
                 delayed_reset = None
                 if reset_receipts is not None:
                     _add_token_usage(reset_receipts, usage)
+                    _match_reset_snapshot(reset_receipts, reset_snapshots)
                     if thread_usage is not None and not extends_period:
                         if not covers_thread and _same_token_totals(thread_usage, reset_receipts):
                             delayed_reset = reset_receipts
@@ -1558,6 +1580,7 @@ def _read_rollout_usage(
                             native_baseline = _empty_token_usage()
                     if thread_usage is not None:
                         reset_receipts = None
+                        reset_snapshots.clear()
                 snapshot_ahead = previous["totalTokens"] > native_baseline["totalTokens"]
                 # A resumed response can exceed the old counter even when
                 # the thread restarted. Both counters must match the receipt.
@@ -2097,12 +2120,33 @@ def _read_rollout_usage(
                 received = native_baseline["totalTokens"] > previous["totalTokens"]
                 # A receipt without its own snapshot can make either
                 # counter larger even when the next receipt restarts.
-                reset_receipts = _empty_token_usage() if worker_reset else None
+                # After a resume the provisional counter can exceed a
+                # snapshot that still extends the pending reset.
+                if (
+                    reset_receipts is None
+                    or response_usage is not None
+                    or snapshot["inputTokens"] < reset_receipts["inputTokens"]
+                    or snapshot["outputTokens"] < reset_receipts["outputTokens"]
+                ):
+                    reset_snapshots.clear()
+                    reset_receipts = _empty_token_usage() if worker_reset else None
                 received = received or worker_reset
                 if received and last_thread_usage is not None:
                     received = _same_token_totals(last_thread_usage, snapshot)
                 native_baseline = snapshot.copy() if received else _empty_token_usage()
                 prefix_unclassified = 0
+            if (
+                reset_receipts is not None
+                and snapshot["totalTokens"] >= reset_receipts["totalTokens"]
+            ):
+                # Sparse repeats should keep the counts already reported at
+                # this total, without borrowing any from the parent.
+                pair = snapshot["inputTokens"], snapshot["outputTokens"]
+                details = reset_snapshots.setdefault(pair, {})
+                for key in ("cachedInputTokens", "cacheWriteInputTokens", "reasoningOutputTokens"):
+                    if key not in snapshot_missing:
+                        details[key] = snapshot[key]
+                _match_reset_snapshot(reset_receipts, reset_snapshots)
             if baseline is previous:
                 missing = previous_missing | missing
             refines_classification = (
@@ -2263,95 +2307,6 @@ def valid_account_rate_limit(value: object) -> bool:
         ):
             return False
     return True
-
-
-def _missing_cache_fields(payload: Mapping[str, Any]) -> set[str]:
-    usage = payload["info"]["total_token_usage"]
-    missing: set[str] = set()
-    if "cached_input_tokens" not in usage:
-        missing.add("cachedInputTokens")
-    if "cache_write_input_tokens" not in usage and "cache_write_tokens" not in usage:
-        missing.add("cacheWriteInputTokens")
-    return missing
-
-
-def _uncached_input(usage: dict[str, int]) -> int:
-    return usage["inputTokens"] - usage["cachedInputTokens"] - usage["cacheWriteInputTokens"]
-
-
-def _same_token_totals(left: Mapping[str, int], right: Mapping[str, int]) -> bool:
-    return (
-        left["inputTokens"] == right["inputTokens"]
-        and left["outputTokens"] == right["outputTokens"]
-    )
-
-
-def _worker_receipt(
-    usage: dict[str, int], period: dict[str, int], thread: dict[str, int], thread_reads: int | None
-) -> dict[str, int]:
-    # Fill gaps in either candidate from the matching thread total. Keep
-    # the receipt unchanged for billing, even when an earlier one was sparse.
-    comparison = usage.copy()
-    if thread_reads is not None:
-        comparison["cachedInputTokens"] = max(
-            usage["cachedInputTokens"], thread_reads - period["cachedInputTokens"]
-        )
-    if (
-        usage.get("cacheWriteInputTokensReported") is False
-        or period.get("cacheWriteInputTokensReported") is False
-    ):
-        comparison["cacheWriteInputTokens"] = max(
-            usage["cacheWriteInputTokens"],
-            thread["cacheWriteInputTokens"] - period["cacheWriteInputTokens"],
-        )
-        if thread.get("cacheWriteInputTokensReported") is not False:
-            comparison.pop("cacheWriteInputTokensReported", None)
-    return comparison
-
-
-def _with_receipt_details(
-    snapshot: dict[str, int], missing: set[str], receipts: dict[str, int]
-) -> tuple[dict[str, int] | None, set[str]]:
-    # Explicit zeros belong to the snapshot. Fill only omitted counters
-    # and check that reads and writes still fit in the same input total.
-    available = missing
-    if receipts.get("cacheWriteInputTokensReported") is False:
-        available = missing - {"cacheWriteInputTokens"}
-    completed = {**snapshot, **{key: receipts[key] for key in available}}
-    if "cacheWriteInputTokens" in missing and "cacheWriteInputTokens" not in available:
-        # A partial total still includes previously reported writes.
-        completed["cacheWriteInputTokens"] = max(
-            snapshot["cacheWriteInputTokens"], receipts["cacheWriteInputTokens"]
-        )
-    if _uncached_input(completed) < 0:
-        return None, set()
-    if "cacheWriteInputTokens" in available:
-        completed.pop("cacheWriteInputTokensReported", None)
-    return completed, missing - available
-
-
-def _retain_cache_baseline(
-    previous: dict[str, int], snapshot: dict[str, int], missing: set[str]
-) -> dict[str, int] | None:
-    baseline = snapshot
-    if (
-        missing
-        and snapshot["inputTokens"] >= previous["inputTokens"]
-        and snapshot["outputTokens"] >= previous["outputTokens"]
-    ):
-        baseline = {**snapshot, **{key: previous[key] for key in missing}}
-    if _uncached_input(baseline) < 0:
-        return None
-    if (
-        baseline["inputTokens"] == previous["inputTokens"]
-        and baseline["outputTokens"] == previous["outputTokens"]
-        and (
-            baseline["cachedInputTokens"] < previous["cachedInputTokens"]
-            or baseline["cacheWriteInputTokens"] < previous["cacheWriteInputTokens"]
-        )
-    ):
-        return previous
-    return baseline
 
 
 def _session_parent_thread_id(payload: Mapping[str, Any]) -> str | None:
