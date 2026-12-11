@@ -63,7 +63,7 @@ function sarifReferences<T>(
   };
 }
 
-function notificationDescriptors(value: unknown) {
+function notificationDescriptors(value: unknown, producer: string) {
   const tool = asRecord(value);
   const driver = asRecord(tool?.["driver"]);
   // The driver is the default component (-1); extension indexes start at 0.
@@ -78,7 +78,8 @@ function notificationDescriptors(value: unknown) {
     "name",
     -1,
   );
-  return (ref: SarifObject) => {
+  return (notice: SarifObject) => {
+    const ref = record(notice["descriptor"], "SARIF notification descriptor");
     // Some reports include a bare notification ID without a driver catalog.
     if (
       ref["toolComponent"] === undefined &&
@@ -87,7 +88,12 @@ function notificationDescriptors(value: unknown) {
       driver?.["notifications"] === undefined
     )
       return;
-    return component(ref["toolComponent"])?.(ref) ?? null;
+    const descriptor = component(ref["toolComponent"])?.(ref);
+    if (!descriptor)
+      throw new Error(
+        `${producer} SARIF cannot resolve notification descriptor: ${JSON.stringify(notice)}`,
+      );
+    return descriptor;
   };
 }
 
@@ -103,16 +109,10 @@ export function validateSarifRun(
     strictExecution: boolean,
   ) {
     let descriptors: ReturnType<typeof notificationDescriptors> | undefined;
-    const resolve = (value: SarifObject) => {
-      const ref = asRecord(value["descriptor"]);
-      if (!ref) return;
-      const descriptor = (descriptors ??= notificationDescriptors(tool))(ref);
-      if (descriptor === null)
-        throw new Error(
-          `${producer} SARIF cannot resolve notification descriptor: ${JSON.stringify(value)}`,
-        );
-      return descriptor;
-    };
+    const resolve = (value: SarifObject) =>
+      value["descriptor"] === undefined
+        ? undefined
+        : (descriptors ??= notificationDescriptors(tool, producer))(value);
     for (const value of values) {
       const invocation = record(value, `${producer} invocation`);
       const successful = invocation["executionSuccessful"];

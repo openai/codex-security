@@ -214,6 +214,9 @@ test("malformed SARIF invocations cannot hide a scanner error", () => {
   expect(() => check("false")).toThrow("executionSuccessful must be a boolean");
   expect(() => check(true, { level: "error" })).toThrow("must be an array");
   expect(() => check(true, [null])).toThrow("must be an object");
+  expect(() => check(true, [{ descriptor: "coverage" }])).toThrow(
+    "must be an object",
+  );
 });
 
 test("SARIF validates converter failures separately from scanner invocations", () => {
