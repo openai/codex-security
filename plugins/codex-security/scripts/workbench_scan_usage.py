@@ -1064,25 +1064,34 @@ def _read_rollout_usage(
                 key, worker["totalTokens"], count
             ):
                 counter[key] += correction
-        return counter
+        # Discard tentative counts from the parent if they conflict
+        # with an earlier worker receipt.
+        return counter if fits_worker_inputs(counter, receipts) else receipts.copy()
+
+    def fits_worker_inputs(counter: dict[str, int], receipts: dict[str, int]) -> bool:
+        # A repeated parent snapshot can match a worker's input and output
+        # totals even when its cache counts cannot fit the earlier gap.
+        gaps = [
+            (start, counter[key] - receipts[key])
+            for key, start in missing_since.items()
+            if counter[key] > receipts[key]
+        ]
+        if not gaps:
+            return True
+        for worker in worker_totals.values():
+            total = worker["totalTokens"]
+            if total >= receipts["totalTokens"]:
+                break
+            extra = sum(count for start, count in gaps if start < total)
+            if extra > _uncached_input(worker):
+                return False
+        return True
 
     def confirm_worker_counts() -> None:
-        # A repeated parent snapshot can match the worker's input and
-        # output totals but have entirely different cache counts. Once we
-        # rule out the parent, use the worker's own subtotals for each gap.
-        if has_inherited_prefix and missing_since:
-            for worker in worker_totals.values():
-                total = worker["totalTokens"]
-                if total >= period_receipts["totalTokens"]:
-                    break
-                extra = sum(
-                    max(0, native_baseline[key] - period_receipts[key])
-                    for key, start in missing_since.items()
-                    if start < total
-                )
-                if extra > _uncached_input(worker):
-                    warnings.add("token_breakdown_unavailable")
-                    break
+        # A leading snapshot can fill a gap after the parent is ruled out.
+        # Its explicit counts must still fit the retained worker subtotals.
+        if not fits_worker_inputs(native_baseline, period_receipts):
+            warnings.add("token_breakdown_unavailable")
         for key, start in missing_since.items():
             extra = native_baseline[key] - period_receipts[key]
             if extra <= 0:
@@ -1592,7 +1601,6 @@ def _read_rollout_usage(
                             leading = None
                         else:
                             native_baseline = worker_counter(period_receipts)
-                            confirm_worker_counts()
                             requires_reset = True
                             # Pending snapshots still belong to this worker.
                             # Discard any cache fields borrowed from the parent.
@@ -1792,6 +1800,19 @@ def _read_rollout_usage(
                 missing -= reported
             snapshot_missing = missing.copy()
             reset = snapshot["totalTokens"] < previous["totalTokens"]
+            if (
+                reset
+                and has_inherited_prefix
+                and leading_snapshots
+                and (
+                    not period_receipts["totalTokens"]
+                    or _same_token_totals(snapshot, period_receipts)
+                )
+                and parent_match(snapshot) is not None
+            ):
+                # A repeated parent can arrive between a leading worker
+                # snapshot and its receipt. Keep the pending comparison.
+                reset = False
             if reset:
                 check_pending_conflicts()
                 # A drop from the last snapshot can still exceed the native counter.
