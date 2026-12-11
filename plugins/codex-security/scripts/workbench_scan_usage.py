@@ -267,11 +267,7 @@ def merge_scan_usage_fields(
                             old = prior_counts.get(key)
                             if key not in counts or old is None:
                                 continue
-                            if counts[key] != old and not (
-                                counts[key].get("cacheWriteInputTokensReported") is False
-                                and old.get("cacheWriteInputTokensReported") is False
-                                and _breakdown(counts[key]) == _breakdown(old)
-                            ):
+                            if not _same_sdk_count(counts[key], old):
                                 continue
                             # The confirmation dates the breakdown, even when
                             # a partial reading supplies more known writes.
@@ -706,6 +702,15 @@ def _saved_rollout_counts(
     return {**counts, missing.pop(): remainder}
 
 
+def _same_sdk_count(current: Mapping[str, Any], saved: Mapping[str, Any]) -> bool:
+    """Partial writes can supplement a rollout without changing the breakdown it confirms."""
+    return current == saved or (
+        current.get("cacheWriteInputTokensReported") is False
+        and saved.get("cacheWriteInputTokensReported") is False
+        and _breakdown(current) == _breakdown(saved)
+    )
+
+
 def _sdk_confirmations(stored: Mapping[str, Any]) -> dict[str, str]:
     """Read confirmation times from both current and older saved counts."""
     confirmations = dict(stored.get("sdkConfirmations", {}))
@@ -838,9 +843,17 @@ def collect_retry_usage(
         if key not in events or key in parents:
             continue
         at, reading = events[key]
+        # Both an SDK fallback and a partial write can hide the original time.
+        original = replaced.get(key, at)
+        if (
+            key in surviving
+            and original is not None
+            and _timestamp_ns(original) < _timestamp_ns(surviving[key])
+        ):
+            replayed = True
         confirmed_at = confirmations.get(key)
         if (
-            reading == counts[key]
+            _same_sdk_count(reading, counts[key])
             and at is not None
             and (confirmed_at is None or _timestamp_ns(at) > _timestamp_ns(confirmed_at))
         ):
@@ -851,13 +864,6 @@ def collect_retry_usage(
         ):
             confirmed_at = None
         if reading == counts[key]:
-            # Remember the original event before restoring its saved time.
-            if (
-                key in surviving
-                and at is not None
-                and _timestamp_ns(at) < _timestamp_ns(surviving[key])
-            ):
-                replayed = True
             # An exact SDK fallback can reuse the worker's confirmation once
             # every later contributor has been replaced.
             events[key] = (confirmed_at, reading)
@@ -903,7 +909,14 @@ def collect_retry_usage(
     # A repeated subtotal cannot date an untimed change. A replacement
     # matters only when it displaced a rollout used for the saved counts.
     if replayed and not newer_event and len(surviving) == len(times):
-        stale = True
+        # Accept extra partial writes only if no other count regresses.
+        if any(
+            key not in counts
+            or not _same_sdk_count(reading, counts[key])
+            or reading["cacheWriteInputTokens"] < counts[key]["cacheWriteInputTokens"]
+            for key, (_, reading) in events.items()
+        ):
+            stale = True
     if stale and _token_quality(current) == _token_quality(previous):
         # Rejecting a replacement also restores the clock it would retire.
         if len(surviving) != len(times):

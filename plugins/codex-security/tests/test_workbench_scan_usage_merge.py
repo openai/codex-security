@@ -1003,36 +1003,59 @@ def test_repeated_worker_advances_its_clock_even_if_the_parent_replays(deep, del
 
 
 @pytest.mark.parametrize(
-    ("existing", "replay_sibling"), [(False, False), (True, False), (True, True)]
+    ("existing", "replay"),
+    [(False, None), (True, None), (True, "same"), (True, "fallback"), (True, "partial")],
 )
-def test_first_rollout_with_no_change_cannot_date_an_older_receipt(deep, existing, replay_sibling):
+@pytest.mark.parametrize("partial_receipt", [False, True])
+def test_first_rollout_with_no_change_cannot_date_an_older_receipt(
+    deep, existing, replay, partial_receipt
+):
     def at(offset):
         return deep.started_at + timedelta(microseconds=offset)
 
+    def worker(writes):
+        tokens = _tokens(150, writes=writes)
+        if partial_receipt:
+            tokens["cache_write_input_tokens_reported"] = False
+        return tokens
+
     deep.write_parent_rollout([_token_event(at(6), 100, writes=4)])
-    deep.receipt("worker", _tokens(150, writes=3), delay=2)
-    recent = deep.receipt("worker", _tokens(150, writes=12), delay=8, attempt=2)
+    deep.receipt("worker", worker(3), delay=2)
+    recent = deep.receipt("worker", worker(12), delay=8, attempt=2)
     count = 150 if existing else 0
+    writes = None if replay == "partial" else 0
     if existing:
-        deep.receipt("sibling", _tokens(count), delay=3, attempt=3)
+        deep.receipt("sibling", _tokens(count, writes=writes), delay=3, attempt=3)
     assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 16
-    if replay_sibling:
-        deep.write_rollout("sibling", [_token_event(at(7), count)], parent="scan-parent")
+    if replay:
+        deep.write_rollout(
+            "sibling", [_token_event(at(7), count, writes=writes)], parent="scan-parent"
+        )
         assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 16
     recent.unlink()
-    if replay_sibling:
+    if replay:
+        events = [_token_event(at(5), count, writes=0 if replay == "same" else None)]
+        if replay == "partial":
+            events.insert(0, _token_event(at(4), 100, writes=1))
         _rollout(
             deep.target.parent,
             "sibling",
-            [_token_event(at(5), count)],
+            events,
             parent_thread_id="scan-parent",
         )
     else:
         _rollout(deep.target.parent, "scan-parent", [_token_event(at(5), 100, writes=4)])
-        deep.write_rollout("sibling", [_token_event(at(7), count)], parent="scan-parent")
-    assert deep.read_usage()["cacheWriteInputTokens"] == 7
+        deep.write_rollout(
+            "sibling", [_token_event(at(7), count, writes=writes)], parent="scan-parent"
+        )
+    assert deep.read_usage()["cacheWriteInputTokens"] == (8 if replay == "partial" else 7)
     for _ in range(2):
         assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 16
+
+    if replay == "partial":
+        # The extra write is usable once the other receipt agrees again.
+        deep.receipt("worker", worker(12), delay=8, attempt=2)
+        assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 17
 
 
 @pytest.mark.parametrize("save_first", [False, True])
@@ -1290,11 +1313,16 @@ def test_confirmed_sdk_replay_does_not_block_a_sibling_correction(
 
 
 @pytest.mark.parametrize("save_confirmation", [False, True])
-def test_confirmed_sdk_count_can_gain_partial_writes(deep, save_confirmation):
+@pytest.mark.parametrize("sibling", [False, True])
+def test_confirmed_sdk_count_can_gain_partial_writes(deep, save_confirmation, sibling):
     def at(offset):
         return deep.started_at + timedelta(microseconds=offset)
 
     deep.write_parent_rollout([_token_event(at(2), 100, writes=None)])
+    if sibling:
+        deep.write_rollout(
+            "sibling", [_token_event(at(3), 150, cached_input_tokens=140)], parent="scan-parent"
+        )
     deep.receipt("worker", _tokens(150, writes=None), delay=1)
     assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 0
     deep.write_rollout("worker", [_token_event(at(5), 150, writes=None)], parent="scan-parent")
@@ -1306,6 +1334,25 @@ def test_confirmed_sdk_count_can_gain_partial_writes(deep, save_confirmation):
         saved = deep.fail()["scan"]["usage"]
         assert saved["cacheWriteInputTokens"] == 12
         assert saved["cacheWriteInputTokensReported"] is False
+
+    if sibling:
+        # Saving the confirmation separately must not affect the later correction.
+        _rollout(
+            deep.target.parent,
+            "worker",
+            [_token_event(at(4), 150, cached_input_tokens=140, writes=None)],
+            parent_thread_id="scan-parent",
+        )
+        _rollout(
+            deep.target.parent,
+            "sibling",
+            [_token_event(at(7), 150)],
+            parent_thread_id="scan-parent",
+        )
+        for _ in range(2):
+            saved = deep.fail()["scan"]["usage"]
+            assert saved["cachedInputTokens"] == 0
+            assert saved["cacheWriteInputTokens"] == 12
 
 
 @pytest.mark.parametrize("save_first", [False, True])
