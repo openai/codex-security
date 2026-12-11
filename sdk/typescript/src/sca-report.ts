@@ -175,30 +175,33 @@ export function prioritizedDependencyMatches(
   );
 }
 
-export function dependencyAssessmentCounts(result: ScaResult) {
+function assessmentOverview(result: ScaResult) {
   const counts = {
     confirmed: 0,
     notActionable: 0,
     inconclusive: 0,
     failed: 0,
-    unfinished: 0,
+    completed: 0,
+    cancelled: 0,
+    not_started: 0,
   };
   const assessments = firstBy(result.assessments, (item) => item.matchId);
   for (const match of result.matches) {
     const assessment = assessments.get(match.id);
+    counts[assessment?.status ?? "not_started"]++;
     if (assessment?.status === "completed") {
       if (assessment.verdict === "confirmed") counts.confirmed++;
       else if (assessment.verdict === "not_actionable") counts.notActionable++;
       else counts.inconclusive++;
-    } else if (assessment?.status === "failed") counts.failed++;
-    else counts.unfinished++;
+    }
   }
-  return counts;
+  const unfinished = counts.cancelled + counts.not_started;
+  const summary = `${counts.confirmed} confirmed, ${counts.notActionable} not actionable, ${counts.inconclusive} inconclusive, ${counts.failed} failed, ${unfinished} unfinished`;
+  return { assessments, counts, summary };
 }
 
 export function dependencyAssessmentSummary(result: ScaResult): string {
-  const counts = dependencyAssessmentCounts(result);
-  return `${counts.confirmed} confirmed, ${counts.notActionable} not actionable, ${counts.inconclusive} inconclusive, ${counts.failed} failed, ${counts.unfinished} unfinished`;
+  return assessmentOverview(result).summary;
 }
 
 function packageContexts(result: ScaResult) {
@@ -253,25 +256,15 @@ export function dependencyCostSummary(result: ScaResult): string {
 /** Render all scanner matches, including unavailable and not-actionable assessments. */
 export function renderScaReport(result: ScaResult): string {
   const inventory = reportInventory(result);
-  const assessments = new Map(
-    result.assessments.map((item) => [item.matchId, item]),
-  );
-  const assessmentCounts = {
-    completed: 0,
-    failed: 0,
-    cancelled: 0,
-    not_started: 0,
-  };
-  for (const match of result.matches)
-    assessmentCounts[assessments.get(match.id)?.status ?? "not_started"]++;
+  const { assessments, counts, summary } = assessmentOverview(result);
   const sections = [
     "# Dependency assessment",
     `Run: **${result.status}**. Matching coverage: **${result.coverage.status}**.`,
     `Observed components: **${result.components.length}**. Advisory matches: **${result.matches.length}**. Unresolved packages: **${result.coverage.unresolvedPackages}**.`,
     result.matches.length === 0
       ? "Model assessment: **not run** (no advisory matches to assess)."
-      : `Model assessments: **${assessmentCounts.completed} completed**, **${assessmentCounts.failed} failed**, **${assessmentCounts.cancelled} cancelled**, **${assessmentCounts.not_started} not started**.`,
-    `Assessment outcomes: **${dependencyAssessmentSummary(result)}**.`,
+      : `Model assessments: **${counts.completed} completed**, **${counts.failed} failed**, **${counts.cancelled} cancelled**, **${counts.not_started} not started**.`,
+    `Assessment outcomes: **${summary}**.`,
     `Estimated model cost: **${dependencyCostSummary(result)}**. This is a token-cost estimate, not a billing total.`,
     "## Affected packages",
     bullets(

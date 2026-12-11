@@ -454,7 +454,12 @@ describe("SCA report", () => {
         error: "Assessment unavailable",
       })),
     ];
+    // A later duplicate must not change the first saved assessment.
+    result.assessments.push({ ...result.assessments[1]!, matchId: "match-1" });
     const report = renderScaReport(result);
+    expect(report).toContain(
+      "Application assessment: **completed**; **needs_review**",
+    );
     for (const outcome of ["completed", "failed", "cancelled", "not started"])
       expect(report).toContain(`1 ${outcome}`);
   });
