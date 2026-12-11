@@ -1338,6 +1338,7 @@ process.stdout.write(JSON.stringify({
   });
 
   test.each([
+    [0, []],
     [0, ["--token-count"]],
     [7, ["--full-output"]],
     [130, ["--format", "yaml", "--full-output"]],
@@ -1351,7 +1352,7 @@ process.stdout.write(JSON.stringify({
           ["validate", "issue", ...flags],
           dependencies({
             onCodex: (_args, output) => {
-              output!.stdout.write("Partial assessment.\n");
+              output!.stdout.write("Partial\u001b assessment.\n");
               return status;
             },
           }),
@@ -1359,7 +1360,7 @@ process.stdout.write(JSON.stringify({
       ).toBe(status);
       if (flags[0] === "--token-count")
         expect(cli.stdout.text().trim()).toMatch(/^[1-9]\d*$/u);
-      else expect(cli.stdout.text()).toBe("Partial assessment.\n");
+      else expect(cli.stdout.text()).toBe("Partial\\u001b assessment.\n");
       expect(cli.stderr.text()).toBe("");
     },
   );
@@ -1380,6 +1381,32 @@ process.stdout.write(JSON.stringify({
     ).toBe(0);
     expect(cli.stdout.text()).not.toMatch(/[\u001b\u009f]/u);
     expect(JSON.parse(cli.stdout.text())).toBe(report);
+  });
+
+  test("applies token limits to filtered, interrupted validation output", async () => {
+    const cli = createCliTest(main);
+    const report = "Start\u009f words here followed by more text at the end.";
+    expect(
+      await cli.runCli(
+        [
+          "validate",
+          "issue",
+          "--filter-output",
+          "report",
+          "--token-limit",
+          "4",
+        ],
+        dependencies({
+          onCodex: (_args, output) => {
+            output!.stdout.write(report);
+            return 130;
+          },
+        }),
+      ),
+    ).toBe(130);
+    expect(cli.stdout.text()).toStartWith("Start\\u009f");
+    expect(cli.stdout.text()).toContain("[truncated:");
+    expect(cli.stdout.text()).not.toContain("at the end.");
   });
 
   test("escapes native validation launch failures at the CLI boundary", async () => {

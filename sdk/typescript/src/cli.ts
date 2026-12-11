@@ -97,6 +97,7 @@ import {
 import stringWidth from "string-width";
 import Ajv2020, { type ValidateFunction } from "ajv/dist/2020.js";
 import { formatCliHelp } from "./cli-help.js";
+import { escapeReportOutput } from "./cli-report-output.js";
 import { formatJsonTokenView, type TokenView } from "./cli-token-view.js";
 import {
   formatCoverageScope,
@@ -421,7 +422,6 @@ import {
 } from "./scan-logs.js";
 import { sendFeedback } from "./feedback.js";
 import {
-  escapeReportOutput,
   renderScanHistory,
   savedScanTimestamps,
   type HistoryCommand,
@@ -7521,14 +7521,12 @@ export async function main(
             );
             knowledgeBase = await prepareKnowledgeBase(snapshot);
           }
-          const report = frameworkFlags.transformFlag
-            ? captureOutput()
-            : undefined;
+          const report = captureOutput();
           exitCode = await runSkill(
             "validation",
             positionals,
             options,
-            report?.stream ?? output,
+            report.stream,
             errorOutput,
             dependencies,
             {
@@ -7539,18 +7537,17 @@ export async function main(
               outputSchema: options.outputSchema,
             },
           );
-          if (report) {
-            const text = report.text();
-            // Preserve partial output on interruption without bypassing an
-            // explicit token limit, count or output filter.
-            if (
-              exitCode === 0 ||
-              (text &&
-                (frameworkFlags.tokenView || frameworkFlags.filters.length))
-            )
-              return structuredReport(format, { report: text });
-            if (text) await writeCliOutput(output, text);
-          }
+          const text = report.text();
+          if (exitCode !== 0 && !text) return;
+          // Partial reports stay in prose unless a filter or token window
+          // requires a structured value.
+          if (
+            frameworkFlags.tokenView ||
+            frameworkFlags.filters.length ||
+            (fullOutput && exitCode === 0)
+          )
+            return structuredReport(format, { report: text });
+          await writeCliOutput(output, escapeTerminalText(text, true));
         } catch (error) {
           failCommand(error);
         } finally {
@@ -8147,6 +8144,7 @@ export async function main(
           errorOutput.write(`codex-security: ${diagnosticValue(message)}\n`);
           if (!structuredOutput) throw error;
           structuredError = true;
+          reportOutput = { format, data: undefined };
           const failure = {
             code:
               error instanceof PatchCommandError ? error.code : "PATCH_FAILED",
@@ -9240,7 +9238,7 @@ export async function main(
       response = escapeReportOutput(
         response,
         reportOutput,
-        frameworkFlags.filters.at(-1),
+        fullOutput ? undefined : frameworkFlags.filters.at(-1),
       );
     await writeCliOutput(output, logOutput ?? response);
     return exitCode;

@@ -3195,8 +3195,9 @@ execution. Both `validate` and `patch` accept files or literal text in the
 current directory. Patching by saved finding or occurrence ID selects the
 original repository.
 
-For standalone validation, `--token-count`, `--full-output` and `--filter-output`
-apply to a result with the model text in `report`.
+For standalone validation, `--token-count`, `--token-limit`, `--token-offset`,
+`--full-output` and `--filter-output` apply to a result with the model text
+in `report`.
 
 Basic patching also works in ordinary directories and Git worktrees before their
 first commit. Directory change tracking excludes `.git` and `.svn` metadata.
