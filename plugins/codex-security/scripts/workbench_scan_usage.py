@@ -991,7 +991,7 @@ def _read_rollout_usage(
     period_reads_missing = False
     leading_snapshots: dict[tuple[int, int], tuple[dict[str, int], set[str]]] = {}
     worker_totals: dict[tuple[int, int], dict[str, int]] = {}
-    worker_adjustments: dict[str, int] = {}
+    worker_adjustments: dict[str, tuple[int, int, int]] = {}
     missing_since: dict[str, int] = {}
     snapshot_missing: set[str] = set()
     worker_reports: dict[str, list[tuple[dict[str, int], set[str]]]] = {}
@@ -1014,7 +1014,8 @@ def _read_rollout_usage(
             prefix_missing_cache = set()
             if not keep_pending:
                 leading_snapshots.clear()
-            worker_totals.clear()
+            if not (requires_reset and missing_since):
+                worker_totals.clear()
             worker_adjustments.clear()
             worker_reports.clear()
 
@@ -1038,10 +1039,17 @@ def _read_rollout_usage(
             return _empty_token_usage()
         return worker_totals.get((inputs, outputs))
 
+    def uncovered(key: str, total: int, count: int) -> bool:
+        # A later thread subtotal can include this snapshot, even when
+        # intervening receipts omitted the field.
+        covered, confirmed = confirmed_cache.get(key, (0, 0))
+        return total >= covered or count > confirmed
+
     def worker_counter(receipts: dict[str, int]) -> dict[str, int]:
         counter = receipts.copy()
-        for key, correction in worker_adjustments.items():
-            counter[key] += correction
+        for key, (total, count, correction) in worker_adjustments.items():
+            if uncovered(key, total, count):
+                counter[key] += correction
         return counter
 
     def confirm_worker_counts() -> None:
@@ -1080,6 +1088,15 @@ def _read_rollout_usage(
         counter[key] += extra
         return True
 
+    def correct_worker_totals(key: str, start: int, extra: int) -> None:
+        # Later subtotals include the same gap. A second snapshot must not
+        # apply the correction again when it matches one of those totals.
+        if extra:
+            for subtotal in reversed(worker_totals.values()):
+                if subtotal["totalTokens"] < start:
+                    break
+                subtotal[key] += extra
+
     def backfill_worker_counts(receipt: dict[str, int], comparison: dict[str, int]) -> None:
         # An explicit receipt splits a delayed thread total into the current
         # response and a correction to an earlier, incomplete response.
@@ -1094,10 +1111,7 @@ def _read_rollout_usage(
             comparison[key] = receipt[key]
             period_receipts[key] += extra
             worker_adjustments.pop(key, None)
-            for earlier in reversed(worker_totals.values()):
-                if earlier["totalTokens"] <= start:
-                    break
-                earlier[key] += extra
+            correct_worker_totals(key, start + 1, extra)
             checked = {}
             if not correct_counter(native_baseline, key, start, extra, checked):
                 native_baseline = period_receipts.copy()
@@ -1425,6 +1439,7 @@ def _read_rollout_usage(
                         and thread_usage["totalTokens"] < last_thread_usage["totalTokens"]
                     )
                 )
+                ambiguous = None
                 comparison = usage
                 thread_reads = (
                     thread_usage["cachedInputTokens"]
@@ -1531,6 +1546,7 @@ def _read_rollout_usage(
                         leading = leading_snapshots.pop(pair, None)
                     if leading is not None and has_inherited_prefix:
                         if parent_match(thread_usage) is not None:
+                            ambiguous = leading
                             leading = None
                         else:
                             native_baseline = worker_counter(period_receipts)
@@ -1673,9 +1689,19 @@ def _read_rollout_usage(
                     if (
                         has_inherited_prefix
                         and native_baseline["totalTokens"] > period_receipts["totalTokens"]
-                    ):
+                    ) or (requires_reset and missing_since):
                         pair = period_receipts["inputTokens"], period_receipts["outputTokens"]
                         worker_totals[pair] = period_receipts.copy()
+                        if ambiguous is not None:
+                            # A leading snapshot can match the parent and the
+                            # worker. Retain its explicit counts for open gaps.
+                            report, missing = ambiguous
+                            for key in missing_since.keys() - missing:
+                                worker_adjustments[key] = (
+                                    report["totalTokens"],
+                                    report[key],
+                                    report[key] - period_receipts[key],
+                                )
                 if (
                     resume_owner
                     and receipt_turn_id == current_turn_id
@@ -1769,7 +1795,7 @@ def _read_rollout_usage(
                     continue
                 snapshot, missing = baseline, filled
             elif (
-                has_inherited_prefix
+                (has_inherited_prefix or (requires_reset and missing_since))
                 and not reset
                 and last_thread_usage is not None
                 and _same_token_totals(last_thread_usage, period_receipts)
@@ -1781,7 +1807,7 @@ def _read_rollout_usage(
                 worker_match, worker_missing = _with_receipt_details(
                     snapshot, missing, worker_counter(worker)
                 )
-                earlier = parent_match(snapshot)
+                earlier = parent_match(snapshot) if has_inherited_prefix else None
                 baseline = None
                 if earlier is not None:
                     candidate = native_baseline.copy()
@@ -1798,20 +1824,22 @@ def _read_rollout_usage(
                     for key in cache_fields:
                         native_baseline[key] += baseline[key] - candidate[key]
                         if worker_match is not None:
-                            worker_adjustments[key] = worker_match[key] - worker[key]
+                            worker_adjustments[key] = (
+                                worker["totalTokens"],
+                                worker_match[key],
+                                worker_match[key] - worker[key],
+                            )
                 else:
                     baseline, filled = worker_match, worker_missing
                     if baseline is not None:
                         # Keep responses that arrived after this worker total.
                         native_baseline = period_receipts.copy()
                         for key in cache_fields:
-                            # A later thread total may already include this
-                            # correction, even across a second missing count.
-                            if key in confirmed_cache:
-                                covered, count = confirmed_cache[key]
-                                if worker["totalTokens"] < covered and baseline[key] <= count:
-                                    continue
-                            native_baseline[key] += baseline[key] - worker[key]
+                            if not uncovered(key, worker["totalTokens"], baseline[key]):
+                                continue
+                            correction = baseline[key] - worker[key]
+                            native_baseline[key] += correction
+                            correct_worker_totals(key, worker["totalTokens"], correction)
                         confirm_worker_counts()
                         matches_receipts = _same_token_totals(snapshot, period_receipts)
                         matched_earlier = not matches_receipts

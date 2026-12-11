@@ -2006,8 +2006,9 @@ def test_worker_keeps_middle_snapshot_when_an_earlier_one_matches(
 
 @pytest.mark.parametrize("position", [0, 1, 2, 3])
 @pytest.mark.parametrize("reported_at", [None, 1, 2])
+@pytest.mark.parametrize("same_parent", [False, True])
 def test_only_reported_thread_reads_can_confirm_a_late_count(
-    scan_usage, tmp_path, position, reported_at
+    scan_usage, tmp_path, position, reported_at, same_parent
 ):
     events = []
     for index, (size, total, writes, all_writes) in enumerate(
@@ -2031,10 +2032,15 @@ def test_only_reported_thread_reads_can_confirm_a_late_count(
         events.append(event)
     events.insert(position, _token_event(START, 60, 6, cached_input_tokens=15, writes=40))
     events.append(_token_event(START, 80, 8, cached_input_tokens=None, writes=55))
+    parent = (
+        _token_event(START, 60, 6, cached_input_tokens=15, writes=40)
+        if same_parent
+        else _token_event(START, 40, 4)
+    )
     usage = _read_worker_snapshots(
         scan_usage,
         tmp_path,
-        _token_event(START, 40, 4),
+        parent,
         events,
         turn="legacy",
         following=_token_event(START, 90, 9, cached_input_tokens=15, writes=55),
@@ -2064,5 +2070,33 @@ def test_worker_keeps_reported_writes_after_ruling_out_the_parent(scan_usage, tm
         following=_token_event(START, 80, 8, writes=10),
     )
     assert usage.tokens["totalTokens"] == 88
+    assert usage.tokens["cacheWriteInputTokens"] == 0
+    assert not usage.warnings
+
+
+@pytest.mark.parametrize("position", [0, 1, 2])
+@pytest.mark.parametrize("next_report", [False, True])
+def test_late_worker_snapshot_fills_an_earlier_gap_once(
+    scan_usage, tmp_path, position, next_report
+):
+    rows = [(60, 0, None, None), (10, 0, 0, None)]
+    if next_report:
+        rows.append((10, 0, 0, None))
+    events = list(_worker_cache_receipts(rows))
+    events.insert(position, _token_event(START, 60, 6, writes=10))
+    events.insert(0, _token_event(START, 60, 6, writes=None))
+    if next_report:
+        events.append(_token_event(START, 70, 7, writes=10))
+    total = 80 if next_report else 70
+    events.append(_token_event(START, total, total // 10, writes=None))
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        _token_event(START, 40, 4),
+        events,
+        turn="legacy",
+        following=_token_event(START, total + 10, total // 10 + 1, writes=10),
+    )
+    assert usage.tokens["totalTokens"] == (99 if next_report else 88)
     assert usage.tokens["cacheWriteInputTokens"] == 0
     assert not usage.warnings
