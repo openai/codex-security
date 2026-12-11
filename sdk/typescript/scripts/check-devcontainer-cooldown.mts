@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import JSON5 from "json5";
 import { parse } from "yaml";
+import { isRecord } from "../src/record.ts";
 import { isMain } from "./is-main.mjs";
 
 const configurationDirectories = [".devcontainer", ".ona"];
@@ -22,11 +23,17 @@ type Lockfile = { features: Record<string, Feature> };
 type PackageVersion = { name: string; created_at?: string };
 type Request = (url: string, init: RequestInit) => Promise<Response>;
 
+function featureConfig<T>(config: { features?: Record<string, T> }) {
+  if (!isRecord(config))
+    throw new SyntaxError("expected a configuration object.");
+  const { features = {} } = config;
+  if (!isRecord(features)) throw new SyntaxError("features must be an object.");
+  return { features };
+}
+
 export function configuredFeatures(source: string): string[] {
-  const manifest = JSON5.parse(source) as {
-    features?: Record<string, unknown>;
-  };
-  return Object.keys(manifest.features ?? {}).filter(
+  const { features } = featureConfig(JSON5.parse(source));
+  return Object.keys(features).filter(
     (name) =>
       !name.startsWith("./") &&
       !name.startsWith("../") &&
@@ -89,7 +96,12 @@ export function featuresToCheck(
         `${name}: the configured feature needs a matching lockfile entry before its cooldown can be verified.`,
       );
     featurePackage(name, feature);
-    if (all || previous.features[name]?.integrity !== feature.integrity)
+    const prior = previous.features[name];
+    if (
+      all ||
+      prior?.integrity !== feature.integrity ||
+      prior.resolved !== feature.resolved
+    )
       selected.push([name, feature]);
   }
   return selected;
@@ -108,25 +120,34 @@ export async function configuredFeatureChanges(
     features: Array<[string, Feature]>;
   }> = [];
   if (days === 0) return changes;
+  async function readConfig<T>(path: string, decode: (source: string) => T) {
+    try {
+      return decode(await readFile(join(root, path), "utf8"));
+    } catch (cause) {
+      if (isRecord(cause) && cause["code"] === "ENOENT") return decode("{}");
+      if (cause instanceof SyntaxError)
+        throw new SyntaxError(`${path}: ${cause.message}`, { cause });
+      throw cause;
+    }
+  }
   for (const directory of configurationDirectories) {
     const manifestPath = `${directory}/devcontainer.json`;
     const lockPath = `${directory}/devcontainer-lock.json`;
-    const current: Lockfile = await readFile(join(root, lockPath), "utf8")
-      .then((source) => JSON.parse(source))
-      .catch((error: NodeJS.ErrnoException) => {
-        if (error.code === "ENOENT") return { features: {} };
-        throw error;
-      });
-    const source = await readFile(join(root, manifestPath), "utf8").catch(
-      (error: NodeJS.ErrnoException) => {
-        if (error.code === "ENOENT") return "{}";
-        throw error;
-      },
+    const configured = await readConfig(manifestPath, configuredFeatures);
+    const current = await readConfig(lockPath, (source) =>
+      featureConfig<Feature>(JSON.parse(source)),
     );
+    let previous: Lockfile;
+    try {
+      previous = featureConfig(previousLock(lockPath));
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      previous = { features: {} };
+    }
     const features = featuresToCheck(
-      previousLock(lockPath),
+      previous,
       current,
-      configuredFeatures(source),
+      configured,
       changedPaths,
     );
     if (features.length > 0) changes.push({ manifestPath, features });

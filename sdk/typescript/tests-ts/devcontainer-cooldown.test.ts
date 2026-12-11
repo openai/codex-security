@@ -44,6 +44,21 @@ const previous = {
 };
 const current = { features: { [name]: feature } };
 const published = new Date("2026-01-01T12:00:00.000Z");
+test.each([
+  ["devcontainer.json", "{"],
+  ["devcontainer.json", '{"features":null}'],
+  ["devcontainer-lock.json", "[]"],
+  ["devcontainer-lock.json", "{features:{}}"],
+])("identifies %s containing %s", async (file, source) => {
+  await using root = await scopedTemporaryDirectory("cooldown-");
+  await mkdir(join(root.path, ".ona"));
+  const path = `.ona/${file}`;
+  await writeFile(join(root.path, path), source);
+  await expect(
+    configuredFeatureChanges(root.path, 7, () => previous, []),
+  ).rejects.toThrow(path);
+});
+
 test("selects a changed Ona pin against its own previous lock and enforces the cooldown boundary", async () => {
   await using root = await scopedTemporaryDirectory("cooldown-");
   for (const dir of [".devcontainer", ".ona"]) {
@@ -71,6 +86,13 @@ test("selects a changed Ona pin against its own previous lock and enforces the c
   expect(changes).toEqual([
     { manifestPath: ".ona/devcontainer.json", features: pins },
   ]);
+  const repaired = await configuredFeatureChanges(
+    root.path,
+    7,
+    (path) => (path.startsWith(".ona/") ? JSON.parse("{") : current),
+    [],
+  );
+  expect(repaired).toEqual(changes);
   const check = (now: Date) =>
     checkCooldown(changes[0]!.features, 7, async () => published, now);
   const eligible = new Date("2026-01-08T12:00:00.000Z");
@@ -140,6 +162,12 @@ test("checks new and changed digests, including rollback pins, and skips unchang
     [name, previous.features[name]],
   ]);
   expect(featuresToCheck(previous, current, [], [])).toEqual([]);
+  const mismatched = {
+    features: { [name]: { ...feature, resolved: "other" } },
+  };
+  expect(featuresToCheck(mismatched, current, [name], [])).toEqual([
+    [name, feature],
+  ]);
 });
 
 test.each([
