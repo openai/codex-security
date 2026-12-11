@@ -17,6 +17,8 @@ import { parse as parseToml } from "smol-toml";
 import {
   OutputInsideProtectedRootError,
   ScanInterruptedError,
+  type ScanCost,
+  type ScanUsageMeasurement,
 } from "../src/index.js";
 
 import { PLUGIN_ROOT } from "./plugin-root.js";
@@ -162,6 +164,32 @@ describe("CodexSecurity finding validation", () => {
       );
     },
   );
+
+  test("reports validation usage through the cost and measurement observers", async () => {
+    const { client: security, options } = await validationClient(
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      "gpt-5.6-sol",
+    );
+    await using client = security;
+    const costs: Readonly<ScanCost>[] = [];
+    const measurements: Readonly<ScanUsageMeasurement>[] = [];
+    await client.validate({
+      ...options,
+      onCost: (cost) => costs.push(cost),
+      onMeasurement: (measurement) => measurements.push(measurement),
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(measurements.at(-1)).toMatchObject({
+      coverage: "complete",
+      usage: { input_tokens: 10, output_tokens: 3 },
+    });
+    expect(costs).toEqual([measurements.at(-1)!.cost!]);
+    expect(costs[0]).toMatchObject({ model: "gpt-5.6-sol" });
+  });
 
   test("validates a literal path without a scan or implicit file reads", async () => {
     const {
