@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import uuid
+from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -971,7 +972,8 @@ def _read_rollout_usage(
     previous = _empty_token_usage()
     native_baseline = previous.copy()
     continued_baseline = None
-    continued_cache_conflict = False
+    pending_conflicts: deque[tuple[dict[str, int], set[str]]] = deque()
+    requires_reset = False
     last_thread_usage = None
     pre_scan_baseline = False
     has_inherited_prefix = False
@@ -995,18 +997,34 @@ def _read_rollout_usage(
     failed_turns: set[str] = set()
     measured_turns: set[str] = set()
 
+    def check_pending_conflicts(counter: dict[str, int] | None = None) -> None:
+        # A snapshot that conflicts with the continuing counter must fit
+        # the reset counter at that exact input and output total.
+        nonlocal requires_reset
+        while pending_conflicts:
+            snapshot, missing = pending_conflicts[0]
+            if counter is not None and counter["totalTokens"] < snapshot["totalTokens"]:
+                return
+            pending_conflicts.popleft()
+            if counter is not None and _same_token_totals(snapshot, counter):
+                matched, _ = _with_receipt_details(snapshot, missing, counter)
+                if matched is not None:
+                    requires_reset = True
+                    continue
+            warnings.add("token_breakdown_unavailable")
+
     def reconcile_resumed_snapshot(
         receipts: dict[str, int], *, defer_conflict: bool = False
     ) -> None:
         # Both totals have matched. Use the snapshot's explicit values as
         # the starting point for later receipts, even when a value is zero.
         nonlocal previous, previous_missing, native_baseline, continued_baseline
-        nonlocal continued_cache_conflict
         matched, missing = _with_receipt_details(previous, previous_missing, receipts)
-        if defer_conflict and (matched is None or continued_cache_conflict):
-            # A later receipt can still claim this snapshot on the reset counter.
-            continued_cache_conflict = True
-            return
+        if defer_conflict:
+            if matched is None:
+                pending_conflicts.append((previous, previous_missing))
+            if pending_conflicts or requires_reset:
+                return
         previous_missing = missing
         if matched is None:
             warnings.add("token_breakdown_unavailable")
@@ -1014,12 +1032,13 @@ def _read_rollout_usage(
         else:
             previous = matched
         if receipts is continued_baseline:
-            if continued_cache_conflict:
+            if pending_conflicts or requires_reset:
                 warnings.add("token_breakdown_unavailable")
             continued_baseline = None
         native_baseline = previous.copy()
 
     def finish_segment() -> None:
+        check_pending_conflicts()
         # No later receipt in this segment claimed the snapshot.
         if continued_baseline is not None and _same_token_totals(previous, continued_baseline):
             reconcile_resumed_snapshot(continued_baseline)
@@ -1268,6 +1287,7 @@ def _read_rollout_usage(
                     )
                 )
                 if thread_reset:
+                    check_pending_conflicts()
                     # When the response covers the reset period, fill only
                     # omitted counters. An explicit zero is authoritative.
                     if covers_thread:
@@ -1289,7 +1309,7 @@ def _read_rollout_usage(
                     continued_baseline = None
                     if covers_thread and native_baseline["totalTokens"] > 0:
                         continued_baseline = native_baseline.copy()
-                        continued_cache_conflict = False
+                        requires_reset = False
                         _add_token_usage(continued_baseline, thread_usage)
                     if continued_baseline is not None and _same_token_totals(
                         previous, continued_baseline
@@ -1333,7 +1353,13 @@ def _read_rollout_usage(
                     elif continued_baseline is not None and _same_token_totals(
                         previous, continued_baseline
                     ):
-                        reconcile_resumed_snapshot(continued_baseline)
+                        # Several receipts can arrive after the snapshot they explain.
+                        next_total = native_baseline["totalTokens"] + usage["totalTokens"]
+                        if (
+                            not (pending_conflicts or requires_reset)
+                            or next_total > previous["totalTokens"]
+                        ):
+                            reconcile_resumed_snapshot(continued_baseline)
                     elif native_baseline["totalTokens"] == 0:
                         period_receipts = _empty_token_usage()
                     _add_token_usage(native_baseline, usage)
@@ -1344,6 +1370,8 @@ def _read_rollout_usage(
                             "cacheWriteInputTokens"
                         ]
                         native_baseline.pop("cacheWriteInputTokensReported", None)
+                    if pending_conflicts:
+                        check_pending_conflicts(native_baseline)
                     if continued_baseline is not None and _same_token_totals(
                         previous, continued_baseline
                     ):
@@ -1406,6 +1434,7 @@ def _read_rollout_usage(
                 missing.add("reasoningOutputTokens")
             reset = snapshot["totalTokens"] < previous["totalTokens"]
             if reset:
+                check_pending_conflicts()
                 # A drop from the last snapshot can still exceed the native counter.
                 continued_baseline = None
             elif continued_baseline is not None:
@@ -1424,7 +1453,7 @@ def _read_rollout_usage(
                         # snapshot arrives first. Report conflicts only if chosen.
                         candidate, _ = _with_receipt_details(snapshot, missing, continued_baseline)
                         if candidate is None:
-                            continued_cache_conflict = True
+                            pending_conflicts.append((snapshot, missing))
                         else:
                             continued_baseline = candidate
                     previous = snapshot
