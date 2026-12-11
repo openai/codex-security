@@ -378,6 +378,18 @@ def test_sdk_clock_marker_is_private_to_saved_usage(deep, workbench_api):
     assert json.loads(workbench_api["encode_scan_cost"](saved)) == saved
     confirmed = {**record, "sdkCutoffs": {"thread:worker": {**times, "thread:worker": at}}}
     assert json.loads(workbench_api["encode_scan_cost"](confirmed)) == confirmed
+    compact = {**record, "sdkConfirmations": {"thread:worker": at}}
+    assert json.loads(workbench_api["encode_scan_cost"](compact)) == compact
+    merge = workbench_api["_WORKBENCH_DB_CONTEXT"].scan_usage.merge_scan_usage_fields
+    for previous in (confirmed, compact):
+        merged = merge(previous)
+        assert merged["sdkConfirmations"] == compact["sdkConfirmations"]
+        assert "sdkCutoffs" not in merged
+    with pytest.raises(SystemExit, match="invalid measured"):
+        workbench_api["parse_scan_cost"](json.dumps(compact))
+    for invalid in [{"thread:scan-parent": at}, {"thread:other": at}, {"thread:worker": "bad"}]:
+        with pytest.raises(SystemExit, match="invalid measured"):
+            workbench_api["encode_scan_cost"]({**record, "sdkConfirmations": invalid})
     earlier = {**record, "sdkCutoffs": {"thread:worker": at}}
     assert json.loads(workbench_api["encode_scan_cost"](earlier)) == earlier
     with pytest.raises(SystemExit, match="invalid measured"):
@@ -1120,11 +1132,16 @@ def test_sdk_replacement_retires_the_old_rollout_time(deep, save_replacement, re
 
 @pytest.mark.parametrize("save_replacement", [False, True])
 @pytest.mark.parametrize(
-    ("has_parent_count", "correction", "expected"),
-    [(True, 4, 280), (False, 4, 280), (True, 6, 140)],
+    ("has_parent_count", "fallback", "correction", "expected"),
+    [
+        (True, False, 4, 280),
+        (False, False, 4, 280),
+        (False, True, 4, 280),
+        (True, False, 6, 140),
+    ],
 )
 def test_matching_rollout_keeps_its_time_after_another_worker_is_replaced(
-    deep, save_replacement, has_parent_count, correction, expected
+    deep, save_replacement, has_parent_count, fallback, correction, expected
 ):
     def at(offset):
         return deep.started_at + timedelta(microseconds=offset)
@@ -1139,10 +1156,19 @@ def test_matching_rollout_keeps_its_time_after_another_worker_is_replaced(
     assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 280
 
     # The second worker confirms its own count before the first worker's cutoff.
-    deep.write_rollout(
+    matching = deep.write_rollout(
         "second", [_token_event(at(5), 150, cached_input_tokens=140)], parent="scan-parent"
     )
-    assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 280
+    scan = deep.fail()["scan"]
+    assert scan["usage"]["cachedInputTokens"] == 280
+    assert "sdkConfirmations" not in scan and "sdkConfirmations" not in scan["usage"]
+    with closing(sqlite3.connect(deep.state_dir / "workbench.sqlite3")) as db:
+        (raw,) = db.execute("SELECT cost_json FROM scans WHERE id = ?", (deep.scan_id,)).fetchone()
+    stored = json.loads(raw)
+    assert stored["sdkConfirmations"] == {"thread:second": at(5).isoformat()}
+    assert "sdkCutoffs" not in stored
+    if fallback:
+        matching.unlink()
     deep.receipt("first", _tokens(150, cached_input_tokens=140), attempt=1, delay=9)
     if save_replacement:
         assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 280
@@ -1158,8 +1184,13 @@ def test_matching_rollout_keeps_its_time_after_another_worker_is_replaced(
         assert datetime.fromisoformat(saved["tokensUpdatedAt"]) == at(max(5, correction))
 
 
-@pytest.mark.parametrize("confirm", [False, True])
-def test_rejected_sdk_replacement_keeps_the_original_cutoff(deep, confirm):
+@pytest.mark.parametrize(
+    ("confirmation", "replacement", "correction"),
+    [(None, "remove", 4), (4, "remove", 5), (5, "keep", 4), (5, "defer", 4)],
+)
+def test_rejected_sdk_replacement_keeps_the_original_cutoff(
+    deep, confirmation, replacement, correction
+):
     def at(offset):
         return deep.started_at + timedelta(microseconds=offset)
 
@@ -1172,7 +1203,7 @@ def test_rejected_sdk_replacement_keeps_the_original_cutoff(deep, confirm):
     deep.write_rollout("third", [_token_event(at(3), 150, writes=1)], parent="scan-parent")
     deep.receipt("second", _tokens(150, cached_input_tokens=140), attempt=2, delay=2)
     assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 280
-    if confirm:
+    if confirmation is not None:
         _rollout(
             deep.target.parent,
             "first",
@@ -1181,27 +1212,40 @@ def test_rejected_sdk_replacement_keeps_the_original_cutoff(deep, confirm):
         )
         assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 280
         deep.write_rollout(
-            "second", [_token_event(at(4), 150, cached_input_tokens=140)], parent="scan-parent"
+            "second",
+            [_token_event(at(confirmation), 150, cached_input_tokens=140)],
+            parent="scan-parent",
         )
-    replacement = deep.receipt("first", _tokens(150, cached_input_tokens=140), attempt=1, delay=9)
+
+    def replace_first():
+        return deep.receipt("first", _tokens(150, cached_input_tokens=140), attempt=1, delay=9)
+
+    receipt = None if replacement == "defer" else replace_first()
     _rollout(
         deep.target.parent, "third", [_token_event(at(1), 150)], parent_thread_id="scan-parent"
     )
     assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 1
-    replacement.unlink()
+    if replacement == "remove":
+        assert receipt is not None
+        receipt.unlink()
+    elif replacement == "defer":
+        replace_first()
     _rollout(
         deep.target.parent,
         "third",
         [_token_event(at(3), 150, writes=1)],
         parent_thread_id="scan-parent",
     )
-    if confirm:
+    if confirmation is not None:
         _rollout(
-            deep.target.parent, "second", [_token_event(at(5), 150)], parent_thread_id="scan-parent"
+            deep.target.parent,
+            "second",
+            [_token_event(at(correction), 150)],
+            parent_thread_id="scan-parent",
         )
     else:
         _rollout(deep.target.parent, "scan-parent", [_token_event(at(1), 100, writes=None)])
-        deep.write_rollout("second", [_token_event(at(4), 150)], parent="scan-parent")
+        deep.write_rollout("second", [_token_event(at(correction), 150)], parent="scan-parent")
     assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 280
 
 
