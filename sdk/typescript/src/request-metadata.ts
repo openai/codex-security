@@ -65,6 +65,7 @@ function providerFamily(provider: unknown): string {
       return "amazon-bedrock";
     case "openai":
     case "amazon-bedrock":
+    case "gcp":
     case "openrouter":
     case "fireworks":
     case "ollama":

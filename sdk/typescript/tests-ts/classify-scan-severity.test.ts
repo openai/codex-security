@@ -875,3 +875,58 @@ test("saved assessments bind their run count and invalidate changed or unrecorde
   });
   expect(calls).toEqual([findings[1]!.findingId]);
 });
+
+test("a late review cannot replace a saved assessment of changed evidence", async () => {
+  const { scanDirectory, findings, classify, preparePublication } =
+    await fixture();
+  const finding = findings[0]!;
+  const path = join(scanDirectory, "findings.json");
+  const options = { classificationRuns: 1, codex: recordingClassifier().codex };
+  const late = codexWithRun(async () => {
+    const document = await readJson<FindingsDocument>(path);
+    document.findings[0]!.summary = "Updated evidence for the same finding.";
+    await writeJson(path, document);
+    await reseal(scanDirectory);
+    await classify(options);
+    return { finalResponse: JSON.stringify(assessment(finding, true)) };
+  });
+
+  await expect(
+    classify({ ...options, findingIds: [finding.findingId], codex: late }),
+  ).rejects.toThrow("Severity evidence changed");
+  await preparePublication();
+  const retry = recordingClassifier();
+  await classify({ ...options, codex: retry.codex });
+  expect(retry.calls).toEqual([]);
+});
+
+test.each([0, 1])(
+  "a late refresh cannot replace a newer review selecting finding %i",
+  async (selection) => {
+    const { findings, classify, scanDirectory, preparePublication } =
+      await fixture();
+    const first = findings[0]!;
+    const selected = findings[selection]!;
+    const options = { classificationRuns: 1, reprocess: true };
+    const late = codexWithRun(async () => {
+      await classify({
+        ...options,
+        findingIds: [selected.findingId],
+        codex: classifier(selected),
+      });
+      return { finalResponse: JSON.stringify(assessment(first, true)) };
+    });
+    await expect(
+      classify({ ...options, findingIds: [first.findingId], codex: late }),
+    ).rejects.toThrow("superseded");
+    const saved = await readJson(
+      join(scanDirectory, "severity-classification.json"),
+    );
+    expect(saved).toMatchObject({
+      assessments: [{ findingId: selected.findingId, decision: "assessed" }],
+    });
+    expect((await preparePublication()).issues).toMatchObject([
+      { findingId: selected.findingId, priority: 3 },
+    ]);
+  },
+);

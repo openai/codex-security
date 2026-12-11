@@ -12,6 +12,14 @@ def uses_legacy_review(scan: dict[str, Any]) -> bool:
     return "coverageRef" in scan or ("reviewState" not in scan and "review" not in scan)
 
 
+def deferred_review_count(
+    scan: dict[str, Any], coverage: dict[str, Any], saved_count: int | None = None
+) -> int | None:
+    if "coverageRef" in scan:
+        return len(coverage.get("deferred", []))
+    return scan.get("review", {}).get("deferredCount", saved_count)
+
+
 def review_summary(state: dict[str, Any]) -> dict[str, Any]:
     """Return the excluded path patterns in the compact form stored on the scan manifest."""
     return {
