@@ -1347,3 +1347,95 @@ def _read_worker_snapshots(scan_usage, tmp_path, parent, events, *, turn=None, f
     return _measure_rollout(
         scan_usage, worker, START, START, thread_id="scan-worker", parent_id="scan-parent"
     )
+
+
+@pytest.mark.parametrize("position", [0, 1, 2])
+def test_later_thread_total_can_fill_an_earlier_receipts_writes(scan_usage, tmp_path, position):
+    first, second = _worker_responses()
+    first["payload"].update(
+        usage=_tokens(20, 2, writes=None),
+        thread_token_usage=_tokens(20, 2, writes=None),
+        turn_token_usage=_tokens(20, 2, writes=None),
+    )
+    second["payload"].update(
+        usage=_tokens(30, 3, writes=3),
+        thread_token_usage=_tokens(50, 5, writes=15),
+        turn_token_usage=_tokens(50, 5, writes=None),
+    )
+    # Twelve writes belong to the first response. They cannot fit alongside
+    # the parent's ten writes and the snapshot's thirty reads.
+    events = [first, second]
+    events.insert(position, _token_event(START, 50, 5, cached_input_tokens=30, writes=None))
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        _token_event(START, 30, 3, writes=10),
+        events,
+        turn="legacy",
+        following=_token_event(START, 60, 6, cached_input_tokens=30, writes=15),
+    )
+    assert usage.tokens["totalTokens"] == 66
+    assert usage.tokens["cacheWriteInputTokens"] == 3
+    assert not usage.warnings
+
+
+def test_late_cache_correction_reaches_the_next_snapshot_once(scan_usage, tmp_path):
+    events = []
+    for index, size in enumerate((20, 30, 30)):
+        total = 20 + 30 * index
+        response = _response_event(
+            START, "scan-worker", str(index), size, size // 10, cached_input_tokens=size
+        )
+        cumulative = _tokens(total, total // 10, cached_input_tokens=total)
+        response["payload"].update(thread_token_usage=cumulative, turn_token_usage=cumulative)
+        events.append(response)
+        if index:
+            events.append(
+                _token_event(START, total, total // 10, cached_input_tokens=None, writes=20)
+            )
+    events.append(_token_event(START, 110, 11, cached_input_tokens=80, writes=None))
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        _token_event(START, 30, 3, writes=None),
+        events,
+    )
+    assert usage.tokens == _counts(80, 80, 8)
+    assert not usage.warnings
+
+
+@pytest.mark.parametrize("position", [0, 1, 2, 3])
+@pytest.mark.parametrize("first_report", [1, 2])
+def test_thread_and_snapshot_can_supply_the_same_missing_reads(
+    scan_usage, tmp_path, position, first_report
+):
+    events = []
+    for index, (size, total) in enumerate(((20, 20), (30, 50), (10, 60))):
+        writes = total - 20
+        response = _response_event(START, "scan-worker", str(index), size, size // 10)
+        response["payload"].update(
+            usage=_tokens(
+                size,
+                size // 10,
+                cached_input_tokens=0 if index else None,
+                writes=size if index else 0,
+            ),
+            thread_token_usage=_tokens(
+                total,
+                total // 10,
+                cached_input_tokens=20 if index >= first_report else None,
+                writes=writes,
+            ),
+            turn_token_usage=_tokens(total, total // 10, cached_input_tokens=None, writes=writes),
+        )
+        events.append(response)
+    events.insert(position, _token_event(START, 50, 5, cached_input_tokens=25, writes=None))
+    events.append(_token_event(START, 90, 9, cached_input_tokens=None, writes=50))
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        _token_event(START, 30, 3, cached_input_tokens=5, writes=10),
+        events,
+    )
+    assert usage.tokens == _counts(60, 0, 6, cache_write_input_tokens=40)
+    assert not usage.warnings
