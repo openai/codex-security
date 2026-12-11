@@ -1877,12 +1877,17 @@ Supply the validation prompt again when rerunning.
 
 ## Import vendor findings locally
 
-Use `cs findings import FILE` to save evidence offline in this checkout.
-Use `cs findings upload FILE` to send the file directly to Cloud, or
-`cs findings upload --import-id ID` to upload a previous local import.
-These commands replace `publish findings --to local` and
-`publish findings --to cloud` respectively. Remove `--to` from existing scripts.
-The command now determines the destination.
+To update scripts that use `cs publish findings`, remove `--to` and choose
+the command by destination. Keep the file’s reader options and source key.
+
+- Replace `cs publish findings FILE --to local` with `cs findings import FILE`.
+  Here `--repository` selects a local checkout.
+- Replace `cs publish findings FILE --to cloud` with `cs findings upload FILE`.
+  Here `--repository` selects a connected Cloud repository by URL or ID.
+
+To upload a saved batch, run `cs findings imports` from the original checkout.
+Preview it with `cs findings upload --import-id ID --repository REPO --dry-run`.
+The batch supplies its own reader and source key. `cs publish scan` is unchanged.
 
 Choose the command by what you want to keep. [Scanner guides](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/README.md) list the accepted vendor formats.
 
