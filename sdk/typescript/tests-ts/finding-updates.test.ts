@@ -3,6 +3,7 @@ import {
   FindingUpdateTracker,
   type FindingUpdate,
 } from "../src/finding-updates.js";
+import { PROGRESS_POLL_INTERVAL_MS } from "../src/scan-progress.js";
 
 const scanId = "standard-test";
 
@@ -71,7 +72,7 @@ test("resamples progress during a long finding backlog", async () => {
   const reads: string[] = [];
   const read = (kind: "feed" | "combined", after: number) => {
     reads.push(`${kind} ${after}`);
-    if (after === 1) elapsed += 5_001;
+    if (after === 1) elapsed += PROGRESS_POLL_INTERVAL_MS;
     return page([row(after + 1, "updated")], after < 3);
   };
   const tracker = new FindingUpdateTracker({
@@ -86,7 +87,7 @@ test("resamples progress during a long finding backlog", async () => {
     tracker.start(async (after) => read("combined", after));
     await drained.promise;
   } finally {
-    elapsed += 5_001;
+    elapsed += PROGRESS_POLL_INTERVAL_MS;
     await tracker
       .finish(new AbortController().signal)
       .finally(() => clock.mockRestore());
