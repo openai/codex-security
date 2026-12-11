@@ -89,6 +89,15 @@ export function validatePatchRiskAssessment(assessment: unknown): string[] {
   if (["revise", "block"].includes(recommendation) && !affirmativeFailure)
     errors.push(`${recommendation} requires affirmative failure evidence`);
 
+  if (
+    assessment.regressionProtection.rating === "strong" &&
+    (!assessment.regressionProtection.exactHeadChecksPassed ||
+      !assessment.validation.every((item) => item.status === "passed"))
+  )
+    errors.push(
+      "strong regression protection requires passed checks at the assessed head",
+    );
+
   if (workflowLabel === "auto_merge_candidate") {
     const requirements: Record<string, boolean> = {
       "impact.rating": assessment.impact.rating === "low",

@@ -1540,15 +1540,16 @@ interface SkillRunOptions {
   environment?: NodeJS.ProcessEnv;
   requestMetadata?: JsonObject;
   otel?: JsonObject;
-  patchArtifact?: {
-    path: string;
-    repository: string;
-    sourceType: "patch_file";
-    base: string;
-    head: string;
-    changedFiles: readonly string[];
-    sha256: string;
-  };
+  patchArtifact?: PatchIdentity & { path: string };
+}
+
+interface PatchIdentity {
+  repository: string;
+  sourceType: "patch_file";
+  base: string;
+  head: string;
+  changedFiles: readonly string[];
+  sha256: string;
 }
 
 interface SelectedFindings {
@@ -1642,7 +1643,10 @@ interface CliDependencies {
       input?: string;
     },
   ): Promise<string>;
-  assessPatchRisk?: (request: PatchRiskRequest) => Promise<PatchRiskReport>;
+  assessPatchRisk?: (
+    request: PatchRiskRequest,
+    patch: PatchIdentity,
+  ) => Promise<PatchRiskReport>;
   bulkScan?: BulkScanDiscoveryDependencies;
   planComponents?: typeof planComponents;
   linearClient?: LinearClientFactory;
@@ -7843,7 +7847,7 @@ export async function main(
       output: z.record(z.string(), z.unknown()).optional(),
       async run({ format, options, error: commandError }) {
         const jsonOutput = format === "json" || format === "jsonl";
-        const structuredOutput = jsonOutput || fullOutput;
+        const structuredOutput = !useDefaultOutput(format);
         let patchResult: Record<string, unknown> = {
           applied: false,
           filesChanged: 0,
@@ -7883,9 +7887,7 @@ export async function main(
               errorOutput,
               dependencies,
             );
-            if (format === "json" || format === "jsonl") {
-              return { pullRequest };
-            }
+            if (structuredOutput) return { pullRequest };
             return;
           }
           const { savedFindings, linear } = resolveRemediationInputs(
@@ -8060,7 +8062,7 @@ export async function main(
               verificationMode: options.verificationMode,
             },
           );
-          if (!jsonOutput) await writeCliOutput(output, report.text());
+          if (!structuredOutput) await writeCliOutput(output, report.text());
           const files = await changedPatchFiles(
             repository,
             patchBase,
@@ -8117,21 +8119,21 @@ export async function main(
           if (structuredOutput)
             return {
               ...patchResult,
-              ...(jsonOutput ? { report: report.text() } : {}),
+              report: report.text(),
               ...(pullRequest === undefined ? {} : { pullRequest }),
             };
         } catch (error) {
           if (exitCode === 0) exitCode = 2;
           const message = errorMessage(error);
           errorOutput.write(`codex-security: ${diagnosticValue(message)}\n`);
-          if (!structuredOutput) throw error;
+          if (!jsonOutput && !fullOutput) throw error;
           structuredError = true;
           const failure = {
             code:
               error instanceof PatchCommandError ? error.code : "PATCH_FAILED",
             message,
           };
-          if (!fullOutput) {
+          if (jsonOutput && !fullOutput) {
             renderedOutput =
               JSON.stringify({
                 ok: false,
@@ -10244,6 +10246,7 @@ async function publishPatchBranch(
     );
     const url = await publishPatchReview({
       branch,
+      commit,
       title: PATCH_PR_TITLE,
       body,
       publisher,
@@ -10667,6 +10670,7 @@ function safePatchReport(value: string): string {
 
 async function parsePatchRiskReport(
   report: string,
+  expected: PatchIdentity,
 ): Promise<PatchRiskAssessment> {
   const start = report.indexOf(PATCH_RISK_SUMMARY_START);
   const end = report.indexOf(
@@ -10689,13 +10693,25 @@ async function parsePatchRiskReport(
   const receipt = report.slice(end + PATCH_RISK_SUMMARY_END.length).trim();
   const fenced = /^```(?:json)?\s*\n([\s\S]*?)\n```$/iu.exec(receipt);
   const helper = await contractHelper();
-  const errors = await helper.validatePatchRiskAssessment(
-    parseJson(() => fenced?.[1] ?? receipt),
-  );
+  const value = parseJson(() => fenced?.[1] ?? receipt);
+  const errors = await helper.validatePatchRiskAssessment(value);
   if (errors.length) {
     throw new CodexSecurityError(
       `Invalid patch risk assessment: ${errors.join("\n")}`,
     );
+  }
+  const patch = asRecord(asRecord(value)?.["patch"]);
+  for (const [field, expectedValue] of Object.entries(expected)) {
+    const actual = patch?.[field];
+    const matches =
+      field === "changedFiles"
+        ? Array.isArray(actual) &&
+          isDeepStrictEqual(new Set(actual), new Set(expected.changedFiles))
+        : actual === expectedValue;
+    if (!matches)
+      throw new CodexSecurityError(
+        `Invalid patch risk assessment: patch.${field} does not match the assessed patch.`,
+      );
   }
   const cleanReport = [
     report.slice(0, start).trim(),
@@ -10713,25 +10729,6 @@ async function runPatchRiskAssessment(
   dependencies: CliDependencies,
 ): Promise<PatchRiskAssessment> {
   stderr.write("\nAssessing the completed patch...\n");
-  const result = await (
-    dependencies.assessPatchRisk ??
-    ((input) => assessPatchRisk(input, stderr, dependencies))
-  )(request);
-  if (!result.report.trim()) {
-    throw new CodexSecurityError("Patch risk assessment returned no report.");
-  }
-  const assessment = await parsePatchRiskReport(result.report);
-  stderr.write(
-    `Patch risk assessment:\n${safePatchReport(assessment.report)}\n`,
-  );
-  return assessment;
-}
-
-async function assessPatchRisk(
-  request: PatchRiskRequest,
-  stderr: Writable,
-  dependencies: CliDependencies,
-): Promise<PatchRiskReport> {
   const run = (
     args: string[],
     options?: { trim?: boolean; environment?: NodeJS.ProcessEnv },
@@ -10775,43 +10772,53 @@ async function assessPatchRisk(
     for await (const chunk of createReadStream(patchPath)) {
       digest.update(chunk);
     }
-    const report = captureOutput();
-    const status = await runSkill(
-      "assess-patch-risk",
-      [],
-      request.configuration,
-      report.stream,
-      stderr,
-      dependencies,
-      {
-        directory: request.repository,
-        auth: request.auth,
-        environment: request.environment,
-        patchArtifact: {
-          path: patchPath,
-          repository: basename(resolve(request.repository)),
-          sourceType: "patch_file",
-          base: request.base,
-          head,
-          changedFiles,
-          sha256: digest.digest("hex"),
+    const patch: PatchIdentity = {
+      repository: basename(resolve(request.repository)),
+      sourceType: "patch_file",
+      base: request.base,
+      head,
+      changedFiles,
+      sha256: digest.digest("hex"),
+    };
+    let text: string;
+    if (dependencies.assessPatchRisk) {
+      text = (await dependencies.assessPatchRisk(request, patch)).report;
+    } else {
+      const report = captureOutput();
+      const status = await runSkill(
+        "assess-patch-risk",
+        [],
+        request.configuration,
+        report.stream,
+        stderr,
+        dependencies,
+        {
+          directory: request.repository,
+          auth: request.auth,
+          environment: request.environment,
+          patchArtifact: { path: patchPath, ...patch },
         },
-      },
-    );
-    if (status !== 0) {
-      throw new CodexSecurityError(
-        `Patch risk assessment exited with status ${status}.`,
       );
+      if (status !== 0) {
+        throw new CodexSecurityError(
+          `Patch risk assessment exited with status ${status}.`,
+        );
+      }
+      text = report.text();
     }
-    const text = report.text().trim();
+    if (!text.trim())
+      throw new CodexSecurityError("Patch risk assessment returned no report.");
+    const assessment = await parsePatchRiskReport(text, patch);
     const assessed = new Set(changedFiles);
     const omitted = request.observedFiles?.filter(
       (file) => !assessed.has(file),
     ).length;
-    if (!text || !omitted) return { report: text };
-    return {
-      report: `Review ${formatItemCount(omitted, "changed file")} outside this assessment separately.\n\n${text}`,
-    };
+    if (omitted)
+      assessment.report = `Review ${formatItemCount(omitted, "changed file")} outside this assessment separately.\n\n${assessment.report}`;
+    stderr.write(
+      `Patch risk assessment:\n${safePatchReport(assessment.report)}\n`,
+    );
+    return assessment;
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -11660,7 +11667,7 @@ async function runSkill(
             join(plugin, "skills", skill, "references", "risk-rubric.md"),
             "utf8",
           ),
-          "Assess the immutable patch artifact described by this JSON object:",
+          "Assess the immutable patch artifact described by this JSON object. Copy every field except path into the assessment’s patch identity:",
           JSON.stringify(options.patchArtifact),
           `Use the following validation instructions. The literal <plugin-root> path is this JSON string: ${JSON.stringify(plugin)}.`,
           await readSkillRuntimeInstructions(plugin, "patch-risk-validation"),

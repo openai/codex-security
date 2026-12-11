@@ -91,6 +91,17 @@ test("human review can accept critical impact up to high regression likelihood",
   }
 });
 
+test("strong protection requires successful checks even with human review", () => {
+  const value = assessment();
+  value.regressionProtection.exactHeadChecksPassed = false;
+  expect(errors(value).join()).toContain("strong regression protection");
+  value.regressionProtection.exactHeadChecksPassed = true;
+  value.validation.push({ ...value.validation[0]!, status: "skipped" });
+  expect(errors(value).join()).toContain("strong regression protection");
+  value.regressionProtection.rating = "partial";
+  expect(errors(value)).toEqual([]);
+});
+
 test("each auto-merge gate reports its own failed requirement", () => {
   const value = assessment();
   value.workflowLabel = "auto_merge_candidate";
@@ -179,6 +190,10 @@ test("established defects require a revision or block", () => {
       ],
     },
     {
+      regressionProtection: {
+        ...failure.regressionProtection,
+        rating: "partial",
+      },
       validation: [
         ...failure.validation,
         { ...failure.validation[0], status: "failed" },
@@ -212,6 +227,7 @@ test("keeps all merge errors in their established order", () => {
   payload.unknowns = [unknown];
   payload.materialBoundaries[0]!.result = "unresolved";
   payload.validation[0]!.status = "failed";
+  payload.regressionProtection.rating = "partial";
   payload.evidencePlan = [step];
   const result = validateText(JSON.stringify(payload));
   expect(result.status).toBe(1);
