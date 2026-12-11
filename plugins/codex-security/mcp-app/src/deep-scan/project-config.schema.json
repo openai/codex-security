@@ -22,7 +22,7 @@
           "enum": ["standard", "deep"]
         },
         "inputs": {
-          "description": "Use dependencies for local advisory matching with automatic EPSS bulk downloads, or supply a SARIF 2.1.0 file. Repeat to combine sources.",
+          "description": "Use dependencies to match OSV advisories locally and add EPSS scores, or supply a SARIF 2.1.0 file. Repeat to combine sources.",
           "type": "array",
           "items": { "type": "string", "minLength": 1 }
         },

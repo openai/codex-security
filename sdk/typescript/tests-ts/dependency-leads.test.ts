@@ -1,13 +1,26 @@
 import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { expect, test } from "bun:test";
-import { dependencyReport } from "../src/dependency-leads.js";
+import { expect, mock, test } from "bun:test";
+import { zipSync } from "fflate";
+import { main } from "../src/cli.js";
+import {
+  dependencyInventory,
+  dependencyAlerts,
+} from "../src/dependency-leads.js";
+import { dependencies } from "./cli-fixtures.js";
+import { TestClient } from "./support/api-client.js";
+import { createCliTest } from "./support/cli-run.js";
+import { rejecting, throwing } from "./support/errors.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
-function advisories(...records: unknown[]) {
-  return Buffer.from(
-    records.map((record) => JSON.stringify(record)).join("\n"),
+function archive(...records: unknown[]) {
+  const files = Object.fromEntries(
+    records.map((record, i) => [
+      i + ".json",
+      Buffer.from(JSON.stringify(record)),
+    ]),
   );
+  return new Response(Buffer.from(zipSync(files)));
 }
 
 function advisory(ecosystem: string, name: string, versions = ["1.2.0"]) {
@@ -52,17 +65,23 @@ test("keeps only affected Go versions and symbols, skipping withdrawn, moderate 
       { ...entry("Encode"), versions: ["v3.0.0"] },
     ],
   };
-  const records = advisories(
-    selected,
-    { ...selected, id: "withdrawn", withdrawn: "2024-01-01" },
-    { ...selected, id: "low", database_specific: { severity: "MODERATE" } },
-    advisory("Go", "example.org/other", ["v1.2.0"]),
-  );
-  const { alerts, dependencies } = await dependencyReport(records, repo, {
+  const request = async () =>
+    archive(
+      selected,
+      { ...selected, id: "withdrawn", withdrawn: "2024-01-01" },
+      { ...selected, id: "low", database_specific: { severity: "MODERATE" } },
+      advisory("Go", "example.org/other", ["v1.2.0"]),
+    );
+  const inventory = await dependencyInventory(repo, {
     paths: [],
     excludePaths: [],
   });
-  expect(dependencies).toMatchObject({ versions: 2, unresolved: 0 });
+  const alerts = await dependencyAlerts(
+    inventory,
+    new AbortController().signal,
+    request,
+  );
+  expect(inventory.summary).toMatchObject({ versions: 2 });
   expect(alerts).toHaveLength(1);
   const { ruleId, properties } = alerts[0]!;
   expect(ruleId).toBe(selected.aliases[0]!);
@@ -112,21 +131,27 @@ test("reads supported manifests only in scope, ignoring links and skipping unpar
     await writeFile(path, text);
   }
   await symlink(join(repo, "outside"), join(repo, "api", "link"), "junction");
-  const records = advisories(
-    advisory("npm", "@scope/test"),
-    advisory("PyPI", "test-dep"),
-    advisory("npm", "codec"),
-    advisory("npm", "dev-only"),
-    advisory("Maven", "example:core"),
-    advisory("crates.io", "demo"),
-    advisory("PyPI", "excluded"),
-    advisory("PyPI", "outside"),
-  );
-  const { alerts, dependencies } = await dependencyReport(records, repo, {
+  const request = async () =>
+    archive(
+      advisory("npm", "@scope/test"),
+      advisory("PyPI", "test-dep"),
+      advisory("npm", "codec"),
+      advisory("npm", "dev-only"),
+      advisory("Maven", "example:core"),
+      advisory("crates.io", "demo"),
+      advisory("PyPI", "excluded"),
+      advisory("PyPI", "outside"),
+    );
+  const inventory = await dependencyInventory(repo, {
     paths: ["api"],
     excludePaths: ["api/skip"],
   });
-  expect(dependencies).toMatchObject({
+  const alerts = await dependencyAlerts(
+    inventory,
+    new AbortController().signal,
+    request,
+  );
+  expect(inventory.summary).toMatchObject({
     manifests: 7,
     versions: 6,
     unparsed: 1,
@@ -143,4 +168,41 @@ test("reads supported manifests only in scope, ignoring links and skipping unpar
     "npm:@scope/test",
     "npm:codec",
   ]);
+});
+
+test("an OSV failure stops the scan before runtime setup, even after another ecosystem matched", async () => {
+  await using root = await scopedTemporaryDirectory("leads-osv-");
+  const repo = join(root.path, "repo");
+  await mkdir(repo);
+  await writeFile(join(repo, "go.mod"), "require example.org/codec v1.2.0\n");
+  await writeFile(join(repo, "requirements.txt"), "private-package==1.2.0\n");
+  const environment = { CODEX_SECURITY_STATE_DIR: join(root.path, "state") };
+  const prepareRuntime = mock(rejecting("OSV failed before runtime setup"));
+  for (const fail of [
+    throwing("Network unavailable"),
+    () => new Response(null, { status: 403 }),
+    () => new Response(null, { status: 503 }),
+    () => new Response("bad ZIP"),
+    () => archive(),
+    () => archive({}),
+  ]) {
+    const { runCli, stderr } = createCliTest(main);
+    const status = await runCli(["scan", repo, "--leads=dependencies"], {
+      ...dependencies({ environment, currentDirectory: root.path }),
+      createSecurity: (config) =>
+        new TestClient(config, {
+          environment,
+          prepareRuntime,
+          requestLeadData: async (url) =>
+            url.endsWith("/Go/all.zip")
+              ? archive(advisory("Go", "example.org/codec", ["v1.2.0"]))
+              : fail(),
+        }),
+    });
+    expect(status).toBe(2);
+    expect(stderr.text()).toContain("OSV advisories for PyPI");
+    expect(stderr.text()).toContain("--leads ./advisories.sarif");
+    expect(stderr.text()).not.toMatch(/credentials|API key/);
+  }
+  expect(prepareRuntime).not.toHaveBeenCalled();
 });

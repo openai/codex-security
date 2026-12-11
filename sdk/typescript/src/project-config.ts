@@ -230,7 +230,7 @@ export function projectConfigStarter(
     "#     paths: [src] # Relative to each selected repository.",
     "#   exclude_paths: [examples] # Relative to each selected repository.",
     "#   knowledge_base: [] # Paths relative to this file.",
-    "#   inputs: [dependencies, results.sarif] # Local advisory cache and SARIF file, either or both.",
+    "#   inputs: [dependencies, results.sarif] # Automatic OSV lookup, SARIF file, or both.",
     "#   instructions_file: instructions.md",
     "#   validation_file: validation.md # Standard mode only.",
     "#   max_time_minutes: 15 # Advisory in Standard; enforced discovery limit in Deep.",

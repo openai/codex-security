@@ -1,10 +1,12 @@
 import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { gzipSync } from "node:zlib";
+import { zipSync } from "fflate";
 import { afterEach, expect, test } from "bun:test";
 import { parse, stringify } from "smol-toml";
 import { main } from "../src/cli.js";
 import { resolveCodexProfile, type JsonObject } from "../src/config.js";
-import type { fetchEpss as fetchScores } from "../src/epss.js";
+import type { LeadRequest } from "../src/dependency-leads.js";
 import { codexSecurityCredentialHome } from "../src/runtime.js";
 import { dependencies } from "./cli-fixtures.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
@@ -132,7 +134,7 @@ async function readLeads(directory: string) {
 async function campaign(
   mode: Mode,
   resumable = mode !== "standard",
-  fetchEpss?: typeof fetchScores,
+  requestLeadData?: LeadRequest,
 ) {
   const dirs = await directories();
   const { root, repository, home, scanDir, environment } = dirs;
@@ -149,7 +151,7 @@ async function campaign(
           overrides ? { ...config, codexOverrides: overrides } : config,
           {
             environment,
-            fetchEpss,
+            requestLeadData,
             prepareRuntime: async () => ({
               ...preparedRuntime(home),
               deepScanConfigPath: join(home, "deep.toml"),
@@ -273,32 +275,48 @@ function dependencyAlert(scan: Launch) {
   return results[0].properties;
 }
 
-test("mixed leads preserve SARIF evidence, pin scores on resume and refresh them on rerun", async () => {
-  const requests: string[][] = [];
+test("mixed leads use live OSV, verify the same evidence on resume and refresh on rerun", async () => {
   const cve = "CVE-2099-1234";
-  const snapshot = { date: "2026-10-05", percentile: 0.99 };
-  const { root, repository, environment, start, attempt } = await campaign(
+  const osvURL =
+    "https://osv-vulnerabilities.storage.googleapis.com/PyPI/all.zip";
+  const requests: string[] = [];
+  let details = "Requires an untrusted input.";
+  let score = 0.1;
+  const { root, repository, start, attempt } = await campaign(
     "standard",
     true,
-    async (cves) => {
-      requests.push([...cves]);
-      return { [cve]: { ...snapshot, score: requests.length / 10 } };
+    async (url, init) => {
+      requests.push(url);
+      expect(init.body).toBeUndefined();
+      if (url === osvURL) {
+        const files = ["GHSA-a", "GHSA-b"].map((id) => [
+          id + ".json",
+          Buffer.from(
+            JSON.stringify({
+              id,
+              aliases: [cve],
+              details,
+              database_specific: { severity: "HIGH" },
+              affected: [
+                {
+                  package: { ecosystem: "PyPI", name: "codec" },
+                  versions: ["1.2.0"],
+                },
+              ],
+            }),
+          ),
+        ]);
+        return new Response(Buffer.from(zipSync(Object.fromEntries(files))));
+      }
+      const date = /epss_scores-(\d{4}-\d{2}-\d{2})/.exec(url)![1]!;
+      return new Response(
+        gzipSync(
+          `#score_date:${date}\ncve,epss,percentile\n${cve},${score},0.99`,
+        ),
+      );
     },
   );
-  const state = environment.CODEX_SECURITY_STATE_DIR;
-  await mkdir(state, { recursive: true });
   await writeFile(join(repository, "requirements.txt"), "codec==1.2.0\n");
-  const records = ["GHSA-a", "GHSA-b"].map((id) =>
-    JSON.stringify({
-      id,
-      aliases: [cve],
-      database_specific: { severity: "HIGH" },
-      affected: [
-        { package: { ecosystem: "PyPI", name: "codec" }, versions: ["1.2.0"] },
-      ],
-    }),
-  );
-  await writeFile(join(state, "advisories.jsonl"), records.join("\n"));
 
   const file = join(root, "alerts.sarif");
   const { document, filtered } = mixedSarif();
@@ -314,7 +332,7 @@ test("mixed leads preserve SARIF evidence, pin scores on resume and refresh them
   const preview = await attempt(["scan", repository, ...flags, "--dry-run"]);
   expect(preview.status, preview.stderr).toBe(0);
   expect(JSON.parse(preview.stdout).leadSources).toMatchObject([
-    { alerts: 1, dependencies: { versions: 1 } },
+    { dependencies: { versions: 1 } },
     { alerts: 2 },
   ]);
   expect(requests).toHaveLength(0);
@@ -324,7 +342,8 @@ test("mixed leads preserve SARIF evidence, pin scores on resume and refresh them
     leadSources: ["dependencies", file],
     leadWorkers: "200%",
   });
-  expect(requests).toEqual([[cve]]);
+  expect(requests).toEqual([osvURL, expect.stringContaining("epss_scores-")]);
+  expect(JSON.stringify(recipe)).not.toContain(cve);
   expect(launch.prompt).not.toContain(cve);
   expect(launch.prompt).not.toContain("200%");
   const { reports, review } = launch.leads!;
@@ -334,22 +353,27 @@ test("mixed leads preserve SARIF evidence, pin scores on resume and refresh them
   expect(reports).toContainEqual(filtered);
   const alert = dependencyAlert(launch);
   expect(alert.advisories).toHaveLength(2);
-  expect(alert.epss).toEqual({ ...snapshot, score: 0.1 });
+  expect(alert.epss).toMatchObject({ score: 0.1, percentile: 0.99 });
 
   await writeFile(file, document + " ");
   const changed = await attempt(["scans", "resume", id]);
   expect(changed.stderr).toContain("original lead inputs");
   expect(changed.launch).toBeUndefined();
   await writeFile(file, document);
+  const original = details;
+  details = "Only affects the streaming decoder.";
+  const updated = await attempt(["scans", "resume", id]);
+  expect(updated.stderr).toContain("original lead inputs");
+  expect(updated.launch).toBeUndefined();
+  details = original;
   expect((await replay("resume")).leads?.reports).toEqual(reports);
-  expect(requests).toHaveLength(1);
 
   // Rerun reads the current inputs. Only the dependency alert is still active.
   await writeFile(file, JSON.stringify(semgrepSarif()));
+  score = 0.2;
   const rerun = await replay("rerun");
   expect(rerun.leads?.review).toContain("report.sarif");
   expect(dependencyAlert(rerun).epss.score).toBe(0.2);
-  expect(requests).toHaveLength(2);
 });
 
 test.each([

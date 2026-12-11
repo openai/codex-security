@@ -226,8 +226,12 @@ import {
   type KnowledgeBaseSnapshot,
 } from "./knowledge-base.js";
 import { scanInputIdentity, saveScanKnowledge } from "./scan-inputs.js";
-import { prepareScanLeads, type LeadSourcePreview } from "./scan-leads.js";
-import { epssScores, fetchEpss } from "./epss.js";
+import {
+  prepareScanLeads,
+  resolveScanLeads,
+  type LeadSourcePreview,
+} from "./scan-leads.js";
+import type { LeadRequest } from "./dependency-leads.js";
 import {
   FindingWorkflow,
   scanArtifactDigest,
@@ -489,7 +493,6 @@ export interface ScanOptions extends ScanSettings {
     scanId: string;
     scanDir: string;
     startedAt?: string;
-    leadsSha256?: string;
     cyberAccessProgram?: ScanSettings["cyberAccessProgram"];
   }) => void;
   onAuthentication?: (authentication: ScanAuthentication) => void;
@@ -834,7 +837,7 @@ interface ClientDependencies {
   preparePolicyOutputDirectory?: typeof preparePolicyOutputDirectory;
   prepareScanArtifactRestorer?: typeof prepareScanArtifactRestorer;
   repositoryRevision?: typeof repositoryRevision;
-  fetchEpss?: typeof fetchEpss;
+  requestLeadData?: LeadRequest;
   resolveCodexCommand?: () => CodexCommand;
   resolveScanCyberAccessProgram?: typeof resolveScanCyberAccessProgram;
   probeCodexSandbox?: typeof probeCodexSandbox;
@@ -852,7 +855,6 @@ export const DEFAULT_DEPENDENCIES: ClientDependencies = {
       ? new Codex(options)
       : createProfileCodex(options, nativeProfile),
   resolveScanCyberAccessProgram,
-  fetchEpss,
   environment: process.env,
 };
 
@@ -2420,11 +2422,18 @@ export class CodexSecurity {
       } = inputs;
       options = { ...options, ...prompts, excludePaths: inputs.excludePaths };
       checkOpen();
+      const review =
+        leads &&
+        (await resolveScanLeads(
+          leads,
+          signal,
+          this.#dependencies.requestLeadData,
+        ));
       let temporaryRoot: string | undefined;
       if (
         requestedOutput === null ||
         this.#runtime === null ||
-        leads?.hasAlerts ||
+        review?.hasAlerts ||
         options.knowledgeBasePaths?.length
       ) {
         temporaryRoot = await checkedTemporaryRoot(inputs.protectedRoots);
@@ -2935,12 +2944,12 @@ export class CodexSecurity {
         options.scanPrompt,
         scanKnowledge,
       );
-      if (leads) {
-        recipe["leadSources"] = leads.preview.leadSources.map(
+      if (review) {
+        recipe["leadSources"] = review.preview.leadSources.map(
           ({ source }) => source,
         );
-        recipe["leadWorkers"] = leads.preview.leadWorkers;
-        recipe["leadsSha256"] = leads.sha256;
+        recipe["leadWorkers"] = review.preview.leadWorkers;
+        recipe["leadsSha256"] = review.sha256;
       }
       if (options.safetyIdentifier !== undefined)
         recipe["safetyIdentifier"] = options.safetyIdentifier;
@@ -2971,16 +2980,11 @@ export class CodexSecurity {
           : undefined;
       const previousRecipe =
         resumeRegistration?.["recipe"] ?? inputs.retryRecipe;
-      if (leads?.hasAlerts) {
-        // Resume with the original scores, including when none were available.
-        const scores = isRecord(previousRecipe)
-          ? epssScores.optional().parse(previousRecipe["epss"])
-          : await this.#dependencies.fetchEpss?.(leads.cves, signal);
-        if (scores) recipe["epss"] = scores;
+      if (review?.hasAlerts) {
         leadsDirectory = await mkdtemp(
           join(temporaryRoot!, "codex-security-leads-"),
         );
-        await leads.stage(leadsDirectory, signal, scores);
+        await review.stage(leadsDirectory);
       }
       const discover = this.#dependencies.resolveScanCyberAccessProgram;
       if (resumeRegistration || inputs.retryRecipe) {
@@ -3416,7 +3420,6 @@ export class CodexSecurity {
       )({
         scanId,
         scanDir,
-        ...(leads && { leadsSha256: leads.sha256 }),
         ...(cyberAccessProgram === undefined ? {} : { cyberAccessProgram }),
         ...(typeof registration["startedAt"] === "string"
           ? { startedAt: registration["startedAt"] }
@@ -6034,7 +6037,6 @@ export class CodexSecurity {
     const leads = await prepareScanLeads(
       options,
       repo,
-      canonicalStateDirectory,
       { paths: normalized.paths, excludePaths, signal },
       Boolean(this.#dependencies.hostedScan),
     );

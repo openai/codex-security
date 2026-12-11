@@ -5,9 +5,10 @@
 ## What did the extra investigators find?
 
 We selected five applications with known dependency paths that earlier
-Standard scans had missed. We checked each path twice. With
-`--leads=dependencies` and the default 20% extra workers, the scanner
-found the target in **6 of 10 attempts** with EPSS scores available.
+Standard scans had missed. We checked each path twice using a fixed
+snapshot of OSV advisories. With EPSS scores and the default 20% extra
+workers, the scanner found the target in **6 of 10 attempts**.
+Live OSV downloads can produce a different set of alerts.
 We saw no clear gain from adding the scores themselves.
 
 | Standard scan                         | Target hits | Distinct first-party issues | Found on both passes | Estimated USD |
@@ -17,7 +18,7 @@ We saw no clear gain from adding the scores themselves.
 | Dependency alerts with EPSS           |        6/10 |                       20/32 |                   11 |        $36.95 |
 
 Both alert conditions included all 732 matching alerts per pass. EPSS
-covered 681. The advisory file lacked one target, so only eight of ten
+covered 681. The snapshot lacked one target, so only eight of ten
 attempts in each alert condition had a matching clue. A hit required the
 caller, trigger and security effect. Two applications shared a CVE.
 

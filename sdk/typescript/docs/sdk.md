@@ -216,9 +216,11 @@ CLI behavior, see [scan options and output](cli.md#scan-options-and-output).
 
 For a local Standard scan, use `preflight()` to preview the
 [alert sources](lead-scans.md) and worker percentage. The `"dependencies"`
-source requires a local `advisories.jsonl`. If dependency alerts match
-CVEs, `run()` [downloads EPSS scores](lead-scans.md#prioritize-dependency-alerts-with-epss)
-and matches them locally.
+source lists pinned versions by count and identifies their ecosystems.
+`run()` downloads the OSV archives and matches versions locally before
+starting the scan. If an archive fails to load, pass a SARIF 2.1.0 path in
+`leadSources` in place of `"dependencies"`. Matching CVEs receive
+[EPSS scores](lead-scans.md#prioritize-dependency-alerts-with-epss) when available.
 
 ```ts
 const options = { leadSources: ["dependencies", "../results.sarif"] };

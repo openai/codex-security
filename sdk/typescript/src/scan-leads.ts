@@ -4,11 +4,12 @@ import { join } from "node:path";
 import { z } from "zod";
 import { shellEnvironmentReference } from "./codex-prompt.js";
 import {
-  dependencyReport,
-  type DependencyAlert,
+  dependencyInventory,
+  dependencyAlerts,
+  type LeadRequest,
   type DependencyScope,
 } from "./dependency-leads.js";
-import type { EpssScores } from "./epss.js";
+import { fetchEpss } from "./epss.js";
 import { ConfigurationError, errorMessage } from "./errors.js";
 import { readRegularInputFileBytes } from "./prompt-files.js";
 import { resolveInputPath } from "./runtime.js";
@@ -26,18 +27,17 @@ import {
   requiredText,
   validateSarifRun,
 } from "./scanner-import.js";
-import { nullIfMissingFile } from "./targets.js";
 
 export const leadSourcePreview = z.object({
   source: z.string(),
   sha256: z.string(),
-  alerts: z.int(),
+  alerts: z.int().optional(),
   dependencies: z
     .object({
       manifests: z.int(),
       versions: z.int(),
       unparsed: z.int(),
-      unresolved: z.int(),
+      ecosystems: z.array(z.string()),
     })
     .optional(),
 });
@@ -52,7 +52,6 @@ export function resolveLeadSources(sources: string[], directory: string) {
 export async function prepareScanLeads(
   { mode = DEFAULT_SCAN_MODE, leadSources, leadWorkers }: ScanSettings,
   repository: string,
-  stateDirectory: string,
   scope: DependencyScope,
   hosted = false,
 ) {
@@ -74,65 +73,92 @@ export async function prepareScanLeads(
 
   const sources = new Set(resolveLeadSources(leadSources, process.cwd()));
   const inputs: LeadSourcePreview[] = [];
-  const reports = new Map<string, Buffer | DependencyAlert[]>();
-  const cves = new Set<string>();
+  const supplied = new Map<string, Buffer>();
+  let inventory: Awaited<ReturnType<typeof dependencyInventory>> | undefined;
   for (const source of sources) {
     if (source === "dependencies") {
-      const bytes = await readAdvisories(stateDirectory, repository);
-      const sha256 = hash("sha256", bytes);
-      const { alerts, dependencies } = await dependencyReport(
-        bytes,
-        repository,
-        scope,
-      );
-      inputs.push({ source, sha256, alerts: alerts.length, dependencies });
-      if (alerts.length) reports.set(sha256, alerts);
-      for (const { ruleId } of alerts) {
-        if (ruleId.startsWith("CVE-")) cves.add(ruleId);
-      }
+      inventory = await dependencyInventory(repository, scope);
+      inputs.push({
+        source,
+        sha256: inventory.sha256,
+        dependencies: inventory.summary,
+      });
     } else {
       const bytes = await readRegularInputFileBytes(source, repository);
       const sha256 = hash("sha256", bytes);
       const { alerts, content } = activeReport(bytes);
       inputs.push({ source, sha256, alerts });
-      if (alerts) reports.set(sha256, content);
+      if (alerts) supplied.set(sha256, content);
     }
   }
 
-  // A preview never fetches scores or writes files. Stage these same inputs at launch.
   const workers = leadWorkers ?? DEFAULT_LEAD_WORKERS;
-  async function stage(
-    directory: string,
-    signal: AbortSignal,
-    scores?: EpssScores,
-  ) {
-    if (!reports.size) return;
+  return {
+    preview: { leadSources: inputs, leadWorkers: workers },
+    sha256: inputDigest(inputs),
+    inventory,
+    supplied,
+  };
+}
+
+// Preflight only reads the checkout and supplied reports. Resolve public data at launch.
+export async function resolveScanLeads(
+  inputs: NonNullable<Awaited<ReturnType<typeof prepareScanLeads>>>,
+  signal: AbortSignal,
+  request: LeadRequest = fetch,
+) {
+  const { inventory, supplied, preview } = inputs;
+  const alerts = inventory
+    ? await dependencyAlerts(inventory, signal, request)
+    : [];
+  // Only matched advisories affect replay. Unrelated OSV updates and daily
+  // prioritization scores do not change the evidence being investigated.
+  const sha256 = alerts.length
+    ? hash("sha256", JSON.stringify([inputs.sha256, alerts]))
+    : inputs.sha256;
+
+  async function stage(directory: string) {
+    const reports = [...supplied.values()];
+    const cves = new Set(
+      alerts.map((a) => a.ruleId).filter((id) => id.startsWith("CVE-")),
+    );
+    const scores = await fetchEpss(cves, signal, request);
+    if (alerts.length) {
+      const results = alerts.map(({ ruleId, message, properties }) => ({
+        ruleId,
+        message,
+        properties: { ...properties, epss: scores?.[ruleId] },
+      }));
+      reports.push(
+        Buffer.from(
+          JSON.stringify({
+            version: "2.1.0",
+            runs: [{ tool: { driver: { name: "OSV" } }, results }],
+          }),
+        ),
+      );
+    }
     const write = (name: string, data: Buffer | string) =>
       writeFile(join(directory, name), data, {
         flag: "wx",
         mode: 0o600,
         signal,
       });
-    let number = 1;
-    for (const report of reports.values()) {
-      const name = number === 1 ? "report.sarif" : `report-${number}.sarif`;
-      const sarif = Buffer.isBuffer(report)
-        ? report
-        : dependencySarif(report, scores);
-      await write(name, sarif);
-      number++;
+    for (const [index, report] of reports.entries()) {
+      await write(
+        index === 0 ? "report.sarif" : `report-${index + 1}.sarif`,
+        report,
+      );
     }
     await write(
       "review.md",
-      reviewInstructions(workers, reports.size, Boolean(scores)),
+      reviewInstructions(preview.leadWorkers, reports.length, Boolean(scores)),
     );
   }
-
   return {
-    preview: { leadSources: inputs, leadWorkers: workers },
-    sha256: inputDigest(inputs),
-    hasAlerts: reports.size > 0,
-    cves,
+    preview,
+    sha256,
+    hasAlerts: supplied.size > 0 || alerts.length > 0,
     stage,
   };
 }
@@ -141,30 +167,6 @@ function inputDigest(inputs: LeadSourcePreview[]) {
   if (inputs.length === 1) return inputs[0]!.sha256;
   const identities = inputs.map(({ source, sha256 }) => [source, sha256]);
   return hash("sha256", JSON.stringify(identities));
-}
-
-async function readAdvisories(directory: string, repository: string) {
-  const path = join(directory, "advisories.jsonl");
-  const bytes = await readRegularInputFileBytes(path, repository).catch(
-    nullIfMissingFile,
-  );
-  if (!bytes)
-    throw new ConfigurationError(
-      `Dependency checks require a local advisory cache at ${path}. Supply a SARIF file or omit dependencies.`,
-    );
-  return bytes;
-}
-
-function dependencySarif(alerts: DependencyAlert[], scores?: EpssScores) {
-  const results = alerts.map(({ ruleId, message, properties }) => ({
-    ruleId,
-    message,
-    properties: { ...properties, epss: scores?.[ruleId] },
-  }));
-  return JSON.stringify({
-    version: "2.1.0",
-    runs: [{ tool: { driver: { name: "OSV" } }, results }],
-  });
 }
 
 // Keep complete runs together. Rules, artifacts and flow locations are referenced by index.

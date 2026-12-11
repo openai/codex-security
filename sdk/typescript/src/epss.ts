@@ -9,8 +9,7 @@ const epss = z.object({
   score: fraction,
   percentile: fraction,
 });
-export const epssScores = z.record(z.string(), epss);
-export type EpssScores = z.infer<typeof epssScores>;
+type EpssScores = Record<string, z.infer<typeof epss>>;
 type EpssFetch = (url: string, init: RequestInit) => Promise<Response>;
 
 // Use FIRST's previous complete UTC day. The bulk URL reveals no package or CVE IDs.

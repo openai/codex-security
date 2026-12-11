@@ -1,4 +1,6 @@
+import { createHash } from "node:crypto";
 import { basename, join } from "node:path";
+import { unzipSync } from "fflate";
 import { SaxesParser } from "saxes";
 import semverValid from "semver/functions/valid.js";
 import { parse as toml } from "smol-toml";
@@ -203,7 +205,7 @@ export interface DependencyScope {
   signal?: AbortSignal;
 }
 
-async function dependencyInventory(
+export async function dependencyInventory(
   repository: string,
   { paths, excludePaths, signal }: DependencyScope,
 ) {
@@ -220,7 +222,9 @@ async function dependencyInventory(
   const manifests = await inventoryFiles(repository, signal, include);
   const releases = new Map<string, Map<string, Set<string>>>();
   const via = new Map<string, Importer>();
-  const summary = { manifests: 0, versions: 0, unparsed: 0, unresolved: 0 };
+  const ecosystems = new Set<string>();
+  const digest = createHash("sha256");
+  const summary = { manifests: 0, versions: 0, unparsed: 0 };
 
   for (const path of manifests) {
     signal?.throwIfAborted();
@@ -229,7 +233,9 @@ async function dependencyInventory(
     summary.manifests++;
     const parse = parsers.get(basename(path))!;
     const text = await readRegularInputFile(join(repository, path), repository);
+    digest.update(JSON.stringify([path, text]));
     const add: Add = (ecosystem, name, version, importer) => {
+      ecosystems.add(ecosystem);
       const key = packageKey(ecosystem, name);
       if (importer && (!via.has(key) || path === basename(path))) {
         via.set(key, { manifest: path, importer });
@@ -254,73 +260,105 @@ async function dependencyInventory(
       summary.unparsed++;
     }
   }
-  return { releases, via, summary };
+  return {
+    releases,
+    via,
+    sha256: digest.digest("hex"),
+    summary: { ...summary, ecosystems: [...ecosystems].sort() },
+  };
 }
 
-// Decode one line at a time so large databases need no second copy in memory.
-function* advisoryLines(bytes: Buffer) {
-  const decoder = new TextDecoder("utf-8", { fatal: true });
-  let start = 0;
-  let line = 0;
-  while (start < bytes.length) {
-    line++;
-    const newline = bytes.indexOf(10, start);
-    const end = newline < 0 ? bytes.length : newline;
-    const row = decoder.decode(bytes.subarray(start, end)).trim();
-    start = end + 1;
-    if (!row) continue;
-    try {
-      yield osvLeadRecord.parse(JSON.parse(row));
-    } catch (cause) {
-      throw new ConfigurationError(
-        `Invalid OSV record on line ${line}: ${errorMessage(cause)}`,
-        { cause },
-      );
-    }
-  }
-}
+type Inventory = Awaited<ReturnType<typeof dependencyInventory>>;
+export type LeadRequest = (url: string, init: RequestInit) => Promise<Response>;
 
-function* dependencyMatches(
-  bytes: Buffer,
-  { releases, summary }: Awaited<ReturnType<typeof dependencyInventory>>,
+// Download by ecosystem so private package names and versions stay local.
+async function* fetchAdvisories(
+  ecosystem: string,
+  signal: AbortSignal,
+  request: LeadRequest,
 ) {
-  for (const record of advisoryLines(bytes)) {
-    if (record.withdrawn) continue;
-    const selected = [];
-    for (const entry of record.affected ?? []) {
-      if (!entry.package) continue;
-      const { ecosystem, name } = entry.package;
-      const key = packageKey(ecosystem, name);
-      const versions = releases.get(key);
-      if (!versions) continue;
-      const severity = (
-        entry.database_specific?.severity ??
-        record.database_specific?.severity ??
-        "UNRATED"
-      ).toUpperCase();
-      const symbols = affectedSymbols(entry);
-      if (
-        severity !== "CRITICAL" &&
-        severity !== "HIGH" &&
-        !(severity === "UNRATED" && symbols.length)
-      )
-        continue;
-      const matches = [];
-      for (const [version, manifests] of versions) {
-        const hit = affectedByOsvEntry(ecosystem, version, entry);
-        if (hit) matches.push({ version, manifests: [...manifests] });
-        if (hit === undefined) summary.unresolved++;
-      }
-      if (matches.length)
-        selected.push({ key, affected: { severity, matches, symbols } });
+  const url = `https://osv-vulnerabilities.storage.googleapis.com/${ecosystem}/all.zip`;
+  try {
+    const response = await request(url, {
+      redirect: "error",
+      signal: AbortSignal.any([signal, AbortSignal.timeout(120_000)]),
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new Error(`HTTP ${response.status}`);
     }
-    for (const [key, entries] of Map.groupBy(selected, (entry) => entry.key)) {
-      yield { key, record, affected: entries.map((entry) => entry.affected) };
+    // MAL records describe malicious packages, outside the CVE review.
+    const files = unzipSync(new Uint8Array(await response.arrayBuffer()), {
+      filter: ({ name }) => name.endsWith(".json") && !name.startsWith("MAL-"),
+    });
+    const names = Object.keys(files).sort();
+    if (!names.length) throw new Error("Empty vulnerability archive.");
+    // ZIP entry order can change between downloads of the same advisories.
+    const decoder = new TextDecoder("utf-8", { fatal: true });
+    for (const name of names) {
+      signal.throwIfAborted();
+      const record = osvLeadRecord.parse(
+        JSON.parse(decoder.decode(files[name]!)),
+      );
+      if (!record.withdrawn) yield record;
+    }
+  } catch (error) {
+    signal.throwIfAborted();
+    // An OSV 401 or 403 is a lead input failure, not a model authentication error.
+    throw new ConfigurationError(
+      `Could not load OSV advisories for ${ecosystem} (${errorMessage(error)}). ` +
+        "To use a SARIF 2.1.0 report, replace --leads=dependencies with --leads ./advisories.sarif",
+      { cause: error },
+    );
+  }
+}
+
+async function* dependencyMatches(
+  { releases, summary }: Inventory,
+  signal: AbortSignal,
+  request: LeadRequest,
+) {
+  for (const source of summary.ecosystems) {
+    for await (const record of fetchAdvisories(source, signal, request)) {
+      const selected = [];
+      for (const entry of record.affected ?? []) {
+        // One advisory can appear in more than one ecosystem archive.
+        if (entry.package?.ecosystem !== source) continue;
+        const { ecosystem, name } = entry.package;
+        const key = packageKey(ecosystem, name);
+        const versions = releases.get(key);
+        if (!versions) continue;
+        const severity = (
+          entry.database_specific?.severity ??
+          record.database_specific?.severity ??
+          "UNRATED"
+        ).toUpperCase();
+        const symbols = affectedSymbols(entry);
+        if (
+          severity !== "CRITICAL" &&
+          severity !== "HIGH" &&
+          !(severity === "UNRATED" && symbols.length)
+        )
+          continue;
+        const matches = [];
+        for (const [version, manifests] of versions) {
+          const hit = affectedByOsvEntry(ecosystem, version, entry);
+          if (hit) matches.push({ version, manifests: [...manifests] });
+        }
+        if (matches.length)
+          selected.push({ key, affected: { severity, matches, symbols } });
+      }
+      for (const [key, entries] of Map.groupBy(
+        selected,
+        (entry) => entry.key,
+      )) {
+        yield { key, record, affected: entries.map((entry) => entry.affected) };
+      }
     }
   }
 }
 
-export interface DependencyAlert {
+interface DependencyAlert {
   ruleId: string;
   message: { text: string };
   properties: {
@@ -330,15 +368,18 @@ export interface DependencyAlert {
   };
 }
 
-export async function dependencyReport(
-  bytes: Buffer,
-  repository: string,
-  scope: DependencyScope,
+export async function dependencyAlerts(
+  inventory: Inventory,
+  signal: AbortSignal,
+  request: LeadRequest = fetch,
 ) {
-  const inventory = await dependencyInventory(repository, scope);
   // Group aliases only when they affect the same package and versions.
   const results = new Map<string, DependencyAlert>();
-  for (const { key, record, affected } of dependencyMatches(bytes, inventory)) {
+  for await (const { key, record, affected } of dependencyMatches(
+    inventory,
+    signal,
+    request,
+  )) {
     const ids = [record.id, ...record.aliases].sort();
     const ruleId =
       ids.find((id) => id.startsWith("CVE-")) ??
@@ -362,8 +403,5 @@ export async function dependencyReport(
     });
     results.set(group, result);
   }
-  return {
-    alerts: [...results.values()],
-    dependencies: inventory.summary,
-  };
+  return [...results.values()];
 }

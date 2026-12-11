@@ -205,8 +205,8 @@ supported scan types, cost-limit behavior, and the saved report.
 
 To reuse [alert sources](../sdk/typescript/docs/lead-scans.md) in local
 Standard scans, list them in a trusted project file. The `dependencies`
-source requires a local `advisories.jsonl` and downloads public EPSS
-scores when dependencies match CVEs.
+source downloads OSV advisories by ecosystem and matches pinned versions
+locally. Matching CVEs receive EPSS scores when available.
 
 ```yaml
 scan:

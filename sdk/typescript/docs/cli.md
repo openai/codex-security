@@ -1349,8 +1349,8 @@ not to planning, result matching, or the total campaign.
 ### Review alerts in Standard
 
 Use [`--leads`](lead-scans.md) to add alerts to a local Standard scan.
-Pass a SARIF 2.1.0 file or use `dependencies` with an existing local
-`advisories.jsonl`. Repeat the flag to combine sources. Command-line
+Pass a SARIF 2.1.0 file or use `dependencies` to check pinned versions
+against OSV. Repeat the flag to combine sources. Command-line
 sources replace the [`scan.inputs` list](../../../docs/project-configuration.md#settings).
 
 ```sh
@@ -1363,9 +1363,11 @@ cs scan . --leads=dependencies --leads ../results.sarif --dry-run --json
 as a percentage of the initial Standard workers. The default is `20%`
 across all sources. Use `0%` for the coordinator to review alerts itself.
 
-A dry run previews alert counts and the worker percentage. A fresh scan
-with matching dependency CVEs [downloads EPSS scores](lead-scans.md#prioritize-dependency-alerts-with-epss)
-and matches them locally.
+A dry run previews the dependency inventory, supplied SARIF alert counts
+and worker percentage offline. If an OSV archive fails to load, the scan
+stops before any workers start. To use a report you already have, replace
+`--leads=dependencies` with `--leads ./advisories.sarif`.
+[EPSS scores](lead-scans.md#prioritize-dependency-alerts-with-epss) are optional.
 
 ### Configure deep scans
 
@@ -2817,10 +2819,8 @@ Saved path scopes remain relative to the repository. Names such as `~` and
 `~/source.ts` are replayed literally; they do not select the home directory.
 
 A rerun creates a new scan. When the original has saved input identities, the
-rerun reports changes to the scan instructions, knowledge base or lead files.
-For [dependency alerts](lead-scans.md), a rerun fetches fresh EPSS scores
-when a CVE matches. Resume uses the original scores. `scans show`
-includes the saved scope, runtime and Deep Scan settings, instruction digest,
+rerun reports changes to the scan instructions or knowledge base.
+`scans show` includes the saved scope, runtime and Deep Scan settings, instruction digest,
 and knowledge snapshot/document digests. JSON includes these identities under
 `recipe.scanInputs`. The instruction digest covers the exact UTF-8 prompt text;
 document digests cover the extracted text workers receive. These identities
@@ -2888,6 +2888,8 @@ prints the resume command. Work since the last checkpoint may need to be repeate
 Use `scans rerun` for canceled or failed scans, including authentication failures.
 For custom validation, rerun with the original validation instructions.
 To resume a scan that used `--leads`, keep the original input files.
+If [matched OSV advisories](lead-scans.md#match-dependency-advisories) change,
+use `scans rerun` to start a new scan.
 
 Knowledge-bearing scans save their extracted documents in
 the private `.scan-knowledge.json` continuation file beside the scan artifacts.

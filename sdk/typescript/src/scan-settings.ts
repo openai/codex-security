@@ -109,7 +109,7 @@ export const ScanSettingsSchema = DeepScanSettingsSchema.extend({
     .array(inputPath)
     .optional()
     .describe(
-      "Use dependencies for local advisory matching with automatic EPSS bulk downloads, or supply a SARIF 2.1.0 file. Repeat to combine sources.",
+      "Use dependencies to match OSV advisories locally and add EPSS scores, or supply a SARIF 2.1.0 file. Repeat to combine sources.",
     ),
   leadWorkers: z
     .string()

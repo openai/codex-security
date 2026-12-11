@@ -69,7 +69,7 @@ For a headless machine, see [device or SSH login](sdk/typescript/docs/cli.md#aut
 
 Use [`--leads`](sdk/typescript/docs/lead-scans.md) to check alerts during a
 local Standard scan. Pass a SARIF report or use `--leads=dependencies`
-with an existing local advisory file.
+to check pinned dependencies against OSV.
 
 ```bash
 # Scan selected paths.

@@ -254,22 +254,18 @@ test("CLI leads replace configured inputs and resolve relative to the caller", a
   const report = JSON.stringify(snykSarif());
   const configured = join(input.configDirectory, "report.sarif");
   await writeFile(configured, report);
-  await dryRun(input, [], {}, "require a local advisory cache");
-
-  const state = join(input.root, "state");
-  await mkdir(state, { recursive: true });
-  const cache = join(state, "advisories.jsonl");
-  await writeFile(cache, "");
+  await writeFile(join(input.repository, "requirements.txt"), "codec==1.2.0\n");
   expect(await dryRun(input)).toMatchObject({
     leadWorkers: "100%",
     leadSources: [
-      { source: "dependencies", alerts: 0 },
+      {
+        source: "dependencies",
+        dependencies: { versions: 1, ecosystems: ["PyPI"] },
+      },
       { source: configured, alerts: 1 },
     ],
   });
 
-  await writeFile(cache, "\ninvalid\n");
-  await dryRun(input, [], {}, "line 2");
   const file = join(input.repository, "report.sarif");
   await writeFile(file, report);
   const preview = await dryRun(input, [

@@ -1294,7 +1294,6 @@ interface ScanArguments extends ResolvedScanSettings {
   rubricPath?: string;
   severityRubric?: ScanOptions["severityRubric"];
   rerunInputIdentity?: JsonValue;
-  rerunLeadsSha256?: string;
   knowledgeBaseSnapshot?: KnowledgeBaseSnapshot;
   codexOverrides: JsonObject;
   projectConfig?: ProjectConfigProvenance;
@@ -9472,12 +9471,7 @@ async function prepareScanArgumentsFromRecipe(
     dryRun: false,
     ...(recipe["mock"] === true ? { mock: true } : {}),
     ...(operation === "rerun"
-      ? {
-          rerunInputIdentity: recipe["scanInputs"] ?? null,
-          ...(typeof recipe["leadsSha256"] === "string" && {
-            rerunLeadsSha256: recipe["leadsSha256"],
-          }),
-        }
+      ? { rerunInputIdentity: recipe["scanInputs"] ?? null }
       : {}),
     // Resumes use the installed engine with the saved checkpoints.
     expectedPluginVersion:
@@ -12972,16 +12966,6 @@ async function executeScan(
       onScanRegistered: (scan) => {
         registeredScan = scan;
         scanDir = scan.scanDir;
-        if (
-          arguments_.rerunInputIdentity !== undefined &&
-          arguments_.rerunLeadsSha256 !== scan.leadsSha256
-        ) {
-          writeAboveProgress(() =>
-            errorOutput.write(
-              "codex-security: The lead input changed since the original scan.\n",
-            ),
-          );
-        }
         if (
           arguments_.cyberAccessProgram === undefined &&
           scan.cyberAccessProgram === "daybreak_blue"

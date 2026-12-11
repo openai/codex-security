@@ -50,8 +50,9 @@ even when it finds vulnerabilities. Add `--fail-on-severity high` to exit with
 code `1` for high or critical findings.
 
 To [check alerts during a local Standard scan](docs/lead-scans.md), use
-a local `advisories.jsonl` or a SARIF report. Add `--dry-run --json` to
-preview the alert count without calling the model.
+OSV to check pinned dependencies or supply a SARIF report. Add
+`--dry-run --json` to preview local inputs without downloading advisories
+or calling the model.
 
 ```sh
 cs scan . --leads=dependencies
