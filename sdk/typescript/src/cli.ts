@@ -8028,9 +8028,9 @@ export async function main(
           const publication = options.createPr
             ? await prepareSavedPatchPublication(repository, dependencies)
             : undefined;
-          if (publication && publication.worktree !== publication.tree)
+          if (publication && !publication.isClean)
             throw new CodexSecurityError(
-              "Pull request creation for supplied issues requires a clean working tree.",
+              "Pull request creation for supplied issues requires a clean working tree and index.",
             );
           const patchBase =
             publication?.worktree ??
@@ -10424,6 +10424,7 @@ async function prepareSavedPatchPublication(
   return {
     parent,
     worktree,
+    isClean: dirty.size === 0,
     get tree() {
       return tree;
     },
@@ -10717,8 +10718,19 @@ async function runPatchRiskAssessment(
   try {
     const { head } = request;
     await writeFile(patchPath, "", { encoding: "utf8", mode: 0o600 });
-    const diff = ["--literal-pathspecs", "diff"];
-    if (request.files === undefined) diff.push("--ignore-submodules=none");
+    // Assess stored blobs and gitlinks regardless of local diff display settings.
+    const diff = [
+      "--literal-pathspecs",
+      "diff",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--no-color",
+      "--no-relative",
+      "--src-prefix=a/",
+      "--dst-prefix=b/",
+      "--ignore-submodules=none",
+      "--submodule=short",
+    ];
     const [, changedFilesOutput] = await Promise.all([
       run([
         ...diff,

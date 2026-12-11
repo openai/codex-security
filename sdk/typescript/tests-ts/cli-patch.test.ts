@@ -648,7 +648,7 @@ describe("scan and patch workflow", () => {
     );
     expect(literal.exitCode).toBe(2);
     expect(literal.stderr).toContain(
-      "Pull request creation for supplied issues requires a clean working tree.",
+      "Pull request creation for supplied issues requires a clean working tree and index.",
     );
     expect(onCodex).not.toHaveBeenCalled();
 
@@ -754,8 +754,13 @@ describe("scan and patch workflow", () => {
 
   test("creates a draft pull request with the Linear patch-risk summary", async () => {
     const { currentDirectory: repository, git } = await publicationFixtures({
+      ".gitattributes": "*.sh diff=summary\n",
       "src/checkout-hook.sh": "unsafe\n",
     });
+    git("config", "diff.summary.textconv", "git hash-object");
+    git("config", "diff.external", "git --version");
+    git("config", "color.diff", "always");
+    git("config", "diff.noprefix", "true");
     const validation = "Check the module resolution from a linked checkout.\n";
     const promptPath = join(dirname(repository), "validate.md");
     await writeFile(promptPath, validation);
@@ -808,7 +813,13 @@ describe("scan and patch workflow", () => {
               output.appServer.prompt,
             );
             expect(files).toEqual(["src/checkout-hook.sh"]);
-            expect(patch).toContain("+safe");
+            expect(patch.split(/\r?\n/u)).toEqual(
+              expect.arrayContaining([
+                "+++ b/src/checkout-hook.sh",
+                "-unsafe",
+                "+safe",
+              ]),
+            );
             assessedTree = head;
             await writeFile(join(repository, "unrelated.ts"), "later work\n");
             output.stdout.write(patchRiskAssessment(summary, receipt));
@@ -2203,6 +2214,24 @@ const runGitRepositoryCommand: typeof runRepositoryCommand = (
 
 describe("supplied patch integrity", () => {
   const publish = ["patch", "text:Synthetic issue", "--create-pr", "--json"];
+  test("requires a clean index before patching a supplied issue for publication", async () => {
+    const f = await publicationFixtures(initialPatchFiles);
+    const path = join(f.currentDirectory, "unrelated.ts");
+    await writeFile(path, "staged\n");
+    f.git("add", "unrelated.ts");
+    await writeFile(path, initialPatchFiles["unrelated.ts"]);
+    const onCodex = mock(f.onCodex);
+    const outcome = await runWorkflow(publish, {
+      ...f,
+      onCodex,
+      onRepositoryCommand: runGitRepositoryCommand,
+    });
+    expect(outcome.exitCode).toBe(2);
+    expect(outcome.stderr).toContain("clean working tree and index");
+    expect(onCodex).not.toHaveBeenCalled();
+    expect(f.git("show", ":unrelated.ts")).toBe("staged");
+  });
+
   test("keeps edits made during assessment out of the draft", async () => {
     const fixture = await publicationFixtures(initialPatchFiles);
     const parent = fixture.git("rev-parse", "HEAD");
