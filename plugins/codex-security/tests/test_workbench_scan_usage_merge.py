@@ -1058,6 +1058,56 @@ def test_first_rollout_with_no_change_cannot_date_an_older_receipt(
         assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 17
 
 
+@pytest.mark.parametrize("save_upgrade", [False, True])
+def test_replay_accepts_a_complete_write_count_for_the_same_inputs(deep, save_upgrade):
+    def at(offset):
+        return deep.started_at + timedelta(microseconds=offset)
+
+    deep.write_parent_rollout([_token_event(at(6), 100, writes=4)])
+    partial = {**_tokens(150, writes=3), "cache_write_input_tokens_reported": False}
+    deep.receipt("worker", partial, delay=2)
+    deep.receipt("sibling", _tokens(150, writes=None), delay=3, attempt=3)
+    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 7
+    deep.write_rollout("sibling", [_token_event(at(7), 150, writes=None)], parent="scan-parent")
+    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 7
+    deep.receipt("worker", _tokens(150, writes=12), delay=8, attempt=2)
+    if save_upgrade:
+        assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 16
+    _rollout(
+        deep.target.parent,
+        "sibling",
+        [_token_event(at(4), 100, writes=1), _token_event(at(5), 150, writes=None)],
+        parent_thread_id="scan-parent",
+    )
+    for _ in range(2):
+        assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 17
+
+
+@pytest.mark.parametrize("save_sibling", [False, True])
+def test_partial_write_cannot_date_another_workers_older_receipt(deep, save_sibling):
+    def at(offset):
+        return deep.started_at + timedelta(microseconds=offset)
+
+    deep.write_parent_rollout([_token_event(at(6), 100, writes=4)])
+    deep.receipt("worker", _tokens(150, writes=3), delay=2)
+    recent = deep.receipt("worker", _tokens(150, writes=12), delay=8, attempt=2)
+    deep.receipt("sibling", _tokens(150, writes=None), delay=3, attempt=3)
+    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 16
+    if save_sibling:
+        deep.write_rollout("sibling", [_token_event(at(7), 150, writes=None)], parent="scan-parent")
+        assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 16
+    recent.unlink()
+    _rollout(deep.target.parent, "scan-parent", [_token_event(at(5), 100, writes=4)])
+    _rollout(
+        deep.target.parent,
+        "sibling",
+        [_token_event(at(4), 100, writes=1), _token_event(at(8), 150, writes=None)],
+        parent_thread_id="scan-parent",
+    )
+    for _ in range(2):
+        assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 16
+
+
 @pytest.mark.parametrize("save_first", [False, True])
 @pytest.mark.parametrize("reverse", [False, True])
 def test_each_worker_must_correct_its_own_sdk_count(deep, save_first, reverse):
@@ -1353,6 +1403,34 @@ def test_confirmed_sdk_count_can_gain_partial_writes(deep, save_confirmation, si
             saved = deep.fail()["scan"]["usage"]
             assert saved["cachedInputTokens"] == 0
             assert saved["cacheWriteInputTokens"] == 12
+
+
+@pytest.mark.parametrize("reject_retry", [False, True])
+def test_partial_write_confirms_reads_even_when_the_retry_is_rejected(deep, reject_retry):
+    def at(offset):
+        return deep.started_at + timedelta(microseconds=offset)
+
+    def update(name, event):
+        _rollout(deep.target.parent, name, [event], parent_thread_id="scan-parent")
+
+    deep.write_parent_rollout([_token_event(at(2), 100, writes=None)])
+    deep.write_rollout(
+        "sibling", [_token_event(at(3), 150, cached_input_tokens=140)], parent="scan-parent"
+    )
+    deep.receipt("worker", _tokens(150, writes=None), delay=1)
+    assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 140
+    deep.write_rollout("worker", [_token_event(at(5), 150, writes=None)], parent="scan-parent")
+    assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 140
+    partial = {**_tokens(150, writes=12), "cache_write_input_tokens_reported": False}
+    deep.receipt("worker", partial, attempt=2, delay=6)
+    if reject_retry:
+        update("worker", _token_event(at(6), 150, writes=None))
+        update("sibling", _token_event(at(1), 150))
+        assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 140
+    update("worker", _token_event(at(4), 150, cached_input_tokens=140, writes=None))
+    update("sibling", _token_event(at(7), 150))
+    for _ in range(2):
+        assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 0
 
 
 @pytest.mark.parametrize("save_first", [False, True])

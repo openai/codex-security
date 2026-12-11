@@ -711,6 +711,15 @@ def _same_sdk_count(current: Mapping[str, Any], saved: Mapping[str, Any]) -> boo
     )
 
 
+def _preserves_sdk_count(current: Mapping[str, Any], saved: Mapping[str, Any]) -> bool:
+    """A complete count can replace a partial one without losing any known writes."""
+    return current == saved or (
+        saved.get("cacheWriteInputTokensReported") is False
+        and _breakdown(current) == _breakdown(saved)
+        and current["cacheWriteInputTokens"] >= saved["cacheWriteInputTokens"]
+    )
+
+
 def _sdk_confirmations(stored: Mapping[str, Any]) -> dict[str, str]:
     """Read confirmation times from both current and older saved counts."""
     confirmations = dict(stored.get("sdkConfirmations", {}))
@@ -904,16 +913,16 @@ def collect_retry_usage(
             events[key] = (at, reading)
             if observed is not None:
                 replayed = True
-        elif _timestamp_ns(observed) > _timestamp_ns(at) and counts.get(key) != reading:
+        elif _timestamp_ns(observed) > _timestamp_ns(at) and (
+            key not in counts or not _same_sdk_count(reading, counts[key])
+        ):
             newer_event = True
     # A repeated subtotal cannot date an untimed change. A replacement
     # matters only when it displaced a rollout used for the saved counts.
     if replayed and not newer_event and len(surviving) == len(times):
         # Accept extra partial writes only if no other count regresses.
         if any(
-            key not in counts
-            or not _same_sdk_count(reading, counts[key])
-            or reading["cacheWriteInputTokens"] < counts[key]["cacheWriteInputTokens"]
+            key not in counts or not _preserves_sdk_count(reading, counts[key])
             for key, (_, reading) in events.items()
         ):
             stale = True
@@ -927,7 +936,8 @@ def collect_retry_usage(
             key: at
             for key, (at, reading) in events.items()
             if at is not None
-            and counts.get(key) == reading
+            and key in counts
+            and _same_sdk_count(reading, counts[key])
             and (
                 key in cutoffs
                 and cutoffs[key] is None
