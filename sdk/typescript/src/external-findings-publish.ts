@@ -39,6 +39,7 @@ import {
 } from "./runtime.js";
 import {
   EXTERNAL_FINDINGS_PROVIDERS,
+  fileSourceDeclaration,
   readExternalFindings,
   requireCloudReader,
   localOnlyReaders,
@@ -1001,6 +1002,11 @@ async function preparePublicationInput(
   declaredUrl?: string,
   fileRepositories?: () => readonly ExternalSourceRepository[],
 ): Promise<PreparedExternalPublication> {
+  const fileSource = fileSourceDeclaration(
+    options.provider,
+    declaredUrl,
+    "cloud",
+  );
   const record = workbench !== "preview" && workbench?.record;
   function withReceipts(
     scope: ExternalPublicationPreview,
@@ -1548,14 +1554,7 @@ async function preparePublicationInput(
     }
     if (provider === "armorcode")
       requireDestination("ArmorCode source", declaredUrl);
-    if (
-      declaredUrl !== undefined &&
-      (provider === "endor" || provider === "github" || provider === "wiz")
-    )
-      requireDestination(
-        "Declared source",
-        declaredScannerRepositoryUrl(declaredUrl, provider),
-      );
+    requireDestination("Declared source", fileSource);
     if (report?.["format"] === guardianSelectionFormat)
       requireDestination(
         "Guardian source",

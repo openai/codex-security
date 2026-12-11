@@ -3390,15 +3390,18 @@ export async function main(
           getScan.push("--include-coverage-details");
         return presentHistory(
           await history(getScan, async (value) => {
-            const { scan, recipe, parentScanId } = value;
-            if (fullOutput && isJsonObject(scan) && scan["findingsTruncated"]) {
-              const findings = [];
-              for await (const finding of workbenchFindings<JsonObject>(
-                ["list-findings", "--scan-id", String(scan["scanId"])],
-                dependencies,
-              ))
-                findings.push(finding);
-              scan["findings"] = findings;
+            const { recipe, parentScanId } = value;
+            const scan = { ...(value["scan"] as JsonObject) };
+            if (fullOutput && scan["findingsTruncated"]) {
+              scan["findings"] = await Array.fromAsync(
+                workbenchFindings<JsonObject>(
+                  workbenchArgs("list-findings", {
+                    scanId: scan["scanId"] as string,
+                    limit: scan["findingCount"] as number,
+                  }),
+                  dependencies,
+                ),
+              );
               scan["findingsTruncated"] = false;
             }
             await showHistoryNavigation(
@@ -3407,7 +3410,7 @@ export async function main(
               requestedId === "latest" ? "latest completed scan" : undefined,
             );
             return {
-              ...(scan as JsonObject),
+              ...scan,
               ...(recipe === undefined ? {} : { recipe }),
               ...(parentScanId === undefined ? {} : { parentScanId }),
             };

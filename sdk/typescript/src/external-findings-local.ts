@@ -49,6 +49,7 @@ import type {
 import {
   EXTERNAL_FINDINGS_PROVIDERS,
   EXTERNAL_FINDINGS_READERS,
+  fileSourceDeclaration,
   localFindingRepositories,
   semgrepSarifRepositories,
   LOCAL_ONLY_PROVIDERS,
@@ -964,18 +965,14 @@ export async function prepareLocalImport(
 ): Promise<PreparedLocalExternalImport> {
   requireIdentity(options.sourceKey, "Source key");
   const parsedSources = distinctSourceRepositories(parsedInput ?? []);
-  // These file readers can project evidence without consuming the manual
-  // mapping. Enforce it as a whole-selection declaration, as for SDK inputs.
+  const { provider, sourceRepositoryUrl } = options;
+  // Snyk REST binds declarations with its own SCM rules below.
   const normalizedSource =
+    sourceRepositoryUrl !== undefined &&
     (parsedInput === undefined ||
-      ["endor", "snyk", "github", "wiz"].includes(options.provider)) &&
-    options.sourceRepositoryUrl !== undefined
-      ? declaredScannerRepositoryUrl(
-          options.sourceRepositoryUrl,
-          options.provider,
-          "local",
-        )
-      : undefined;
+      (provider === "snyk" && !input.snykRestContext))
+      ? declaredScannerRepositoryUrl(sourceRepositoryUrl, provider, "local")
+      : fileSourceDeclaration(provider, sourceRepositoryUrl, "local");
   const current = snapshotNormalizedFindings(
     input,
     checkStoredNumber,
@@ -1007,7 +1004,6 @@ export async function prepareLocalImport(
   if (parsedInput === undefined) validateSourceRecords(current, "reader");
   const context = await localContext(options.repository, dependencies);
   const references = [...readerSources, ...parsedSources];
-  const { provider } = options;
   if (isLocalOnly(provider)) {
     const local = LOCAL_ONLY_PROVIDERS[provider];
     const source = await local.checkout(
