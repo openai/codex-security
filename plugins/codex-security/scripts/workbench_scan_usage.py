@@ -1008,6 +1008,11 @@ def _read_rollout_usage(
             continued_baseline = None
         native_baseline = previous.copy()
 
+    def finish_segment() -> None:
+        # No later receipt in this segment claimed the snapshot.
+        if continued_baseline is not None and _same_token_totals(previous, continued_baseline):
+            reconcile_resumed_snapshot(continued_baseline)
+
     def past_scan_end(timestamp: datetime, turn_id: object) -> bool:
         # The requested completion turn may finish after the scan was marked complete.
         return (
@@ -1109,11 +1114,7 @@ def _read_rollout_usage(
                     if ambiguous_legacy_cache:
                         warnings.add("token_breakdown_unavailable")
                 new_turn = payload.get("turn_id") != current_turn_id
-                # No later receipt in this segment claimed the snapshot.
-                if continued_baseline is not None and _same_token_totals(
-                    previous, continued_baseline
-                ):
-                    reconcile_resumed_snapshot(continued_baseline)
+                finish_segment()
                 # If the reset snapshot never arrives, the thread total can
                 # confirm that the receipts exclude the pre-scan counters.
                 carry = None
@@ -1394,7 +1395,11 @@ def _read_rollout_usage(
             missing = _missing_cache_fields(payload)
             if "reasoning_output_tokens" not in payload["info"]["total_token_usage"]:
                 missing.add("reasoningOutputTokens")
-            if continued_baseline is not None:
+            reset = snapshot["totalTokens"] < previous["totalTokens"]
+            if reset:
+                # A drop from the last snapshot can still exceed the native counter.
+                continued_baseline = None
+            elif continued_baseline is not None:
                 # The old counter plus this receipt can also match the new
                 # counter plus the next receipt. Keep the alternatives separate
                 # until a receipt or the end of the segment resolves the match.
@@ -1405,6 +1410,12 @@ def _read_rollout_usage(
                     native_baseline = continued_baseline
                     continued_baseline = None
                 elif snapshot["totalTokens"] > native_baseline["totalTokens"]:
+                    if _same_token_totals(snapshot, continued_baseline):
+                        # Keep explicit counts on this candidate even if a newer
+                        # snapshot arrives first. Report conflicts only if chosen.
+                        candidate, _ = _with_receipt_details(snapshot, missing, continued_baseline)
+                        if candidate is not None:
+                            continued_baseline = candidate
                     previous = snapshot
                     previous_missing = missing
                     continue
@@ -1426,7 +1437,6 @@ def _read_rollout_usage(
                 continue
             if matches_receipts:
                 native_baseline = baseline.copy()
-            reset = snapshot["totalTokens"] < previous["totalTokens"]
             if reset:
                 has_inherited_prefix = False
                 # A pre-resume receipt can match the reset by coincidence.
@@ -1519,6 +1529,7 @@ def _read_rollout_usage(
             )
             _add_token_usage(legacy_usage, delta)
 
+    finish_segment()
     _add_token_usage(total, response_usage if response_usage is not None else legacy_usage)
     if response_usage is None and ambiguous_legacy_cache:
         warnings.add("token_breakdown_unavailable")
@@ -1622,6 +1633,11 @@ def _with_receipt_details(
     if receipts.get("cacheWriteInputTokensReported") is False:
         available = missing - {"cacheWriteInputTokens"}
     completed = {**snapshot, **{key: receipts[key] for key in available}}
+    if "cacheWriteInputTokens" in missing and "cacheWriteInputTokens" not in available:
+        # A partial total still includes previously reported writes.
+        completed["cacheWriteInputTokens"] = max(
+            snapshot["cacheWriteInputTokens"], receipts["cacheWriteInputTokens"]
+        )
     if _uncached_input(completed) < 0:
         return None, set()
     if "cacheWriteInputTokens" in available:

@@ -790,6 +790,109 @@ def test_continuing_snapshots_survive_a_missing_final_snapshot(
     assert not usage.warnings
 
 
+@pytest.mark.parametrize("snapshot_first", [False, True])
+def test_snapshot_drop_after_resume_resets_the_next_receipt(measure, snapshot_first):
+    second = _response_event(START, "scan-parent", "r2", 30, 3, turn_id="first", turn_usage=(50, 5))
+    second["payload"]["thread_token_usage"] = _tokens(30, 3)
+    third = _response_event(START, "scan-parent", "r3", 40, 4, turn_id="first", turn_usage=(90, 9))
+    third["payload"]["thread_token_usage"] = _tokens(40, 4)
+    # 40 exceeds the native count of 30 but drops from the last snapshot of 50.
+    reset = _token_event(START, 40, 4)
+    usage = measure(
+        _task(START, "task_started", "first"),
+        _response_event(START, "scan-parent", "r1", 20, 2, turn_id="first"),
+        _token_event(START, 20, 2),
+        _task(START, "task_started", "first"),
+        second,
+        _token_event(START, 50, 5),
+        *([reset, third] if snapshot_first else [third, reset]),
+        _task(START, "task_complete", "first"),
+        _task(START, "task_started", "second"),
+        _token_event(START, 50, 5),
+        _task(START, "task_complete", "second"),
+    )
+    assert usage.tokens == _counts(100, 0, 10)
+    assert not usage.warnings
+
+
+@pytest.mark.parametrize("snapshot_first", [False, True])
+@pytest.mark.parametrize("reads", [47, 48])
+def test_final_continuation_validates_omitted_writes(measure, snapshot_first, reads):
+    receipt = _response_event(START, "scan-parent", "r2", 30, 3, turn_id="first")
+    receipt["payload"].update(
+        usage=_tokens(30, 3, writes=3),
+        turn_token_usage=_tokens(50, 5, writes=3),
+        thread_token_usage=_tokens(30, 3, writes=3),
+    )
+    snapshot = _token_event(START, 50, 5, cached_input_tokens=reads, writes=None)
+    usage = measure(
+        _task(START, "task_started", "first"),
+        _response_event(START, "scan-parent", "r1", 20, 2, turn_id="first"),
+        _task(START, "task_started", "first"),
+        *([snapshot, receipt] if snapshot_first else [receipt, snapshot]),
+        _task(START, "task_complete", "first"),
+    )
+    assert usage.warnings == ({"token_breakdown_unavailable"} if reads == 48 else set())
+    assert usage.tokens == _counts(50, 0, 5, cache_write_input_tokens=3)
+
+
+@pytest.mark.parametrize("snapshot_first", [False, True])
+def test_unreported_writes_keep_the_known_receipt_subtotal(measure, scan_usage, snapshot_first):
+    first = _response_event(START, "scan-parent", "r1", 20, 2, turn_id="first")
+    first["payload"].update(
+        usage=_tokens(20, 2, writes=5),
+        turn_token_usage=_tokens(20, 2, writes=5),
+        thread_token_usage=_tokens(20, 2, writes=5),
+    )
+    second = _response_event(START, "scan-parent", "r2", 30, 3, turn_id="first")
+    second["payload"].update(
+        usage=_tokens(30, 3, writes=None),
+        turn_token_usage=_tokens(50, 5, writes=None),
+        thread_token_usage=_tokens(50, 5, writes=None),
+    )
+    snapshot = _token_event(START, 50, 5, writes=None)
+    usage = measure(
+        _task(START, "task_started", "first"),
+        first,
+        _token_event(START, 20, 2, writes=5),
+        *([snapshot, second] if snapshot_first else [second, snapshot]),
+        _task(START, "task_complete", "first"),
+        _task(START, "task_started", "second"),
+        _token_event(START, 60, 6, writes=5),
+        _task(START, "task_complete", "second"),
+    )
+    estimate = _counts(60, 0, 6, cache_write_input_tokens=5)
+    assert scan_usage._cost_matches_usage(estimate, usage.tokens)
+    assert usage.tokens == {**estimate, "cacheWriteInputTokensReported": False}
+    assert not usage.warnings
+
+
+@pytest.mark.parametrize("snapshot_first", [False, True])
+@pytest.mark.parametrize(("initial_reads", "expected_reads"), [(0, 10), (None, 5)])
+def test_continuation_preserves_explicit_reads(
+    measure, snapshot_first, initial_reads, expected_reads
+):
+    second = _response_event(START, "scan-parent", "r2", 30, 3, turn_id="first", turn_usage=(50, 5))
+    second["payload"]["thread_token_usage"] = _tokens(30, 3)
+    third = _response_event(START, "scan-parent", "r3", 40, 4, turn_id="first", turn_usage=(90, 9))
+    third["payload"]["thread_token_usage"] = _tokens(70, 7)
+    snapshot = _token_event(START, 90, 9, cached_input_tokens=None)
+    usage = measure(
+        _task(START, "task_started", "first"),
+        _response_event(START, "scan-parent", "r1", 20, 2, turn_id="first", cached_input_tokens=5),
+        _task(START, "task_started", "first"),
+        second,
+        _token_event(START, 50, 5, cached_input_tokens=initial_reads),
+        *([snapshot, third] if snapshot_first else [third, snapshot]),
+        _task(START, "task_complete", "first"),
+        _task(START, "task_started", "second"),
+        _token_event(START, 100, 10, cached_input_tokens=5),
+        _task(START, "task_complete", "second"),
+    )
+    assert usage.tokens == _counts(100, expected_reads, 10)
+    assert not usage.warnings
+
+
 def test_uncounted_snapshot_is_not_a_receipt_from_before_resume(measure):
     receipt = _response_event(START, "scan-parent", "only", 30, 3, turn_id="second")
     receipt["payload"]["thread_token_usage"] = _tokens(50, 5)
