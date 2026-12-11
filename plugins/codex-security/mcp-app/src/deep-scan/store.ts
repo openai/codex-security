@@ -132,6 +132,7 @@ export class WorkbenchDeepScanStore {
     {
       input: DeepScanCoordinatorLeaseInput;
       run: DeepScanRunState;
+      adoptedAtBegin: boolean;
     }
   >();
 
@@ -200,7 +201,8 @@ export class WorkbenchDeepScanStore {
       Array.isArray(result.otherRunningDeepScans)
     )
       throw new ConcurrentDeepScanConfirmation(result.otherRunningDeepScans);
-    const run = parseDeepScan(result);
+    const run: DeepScanRunState & { validationNotice?: string } =
+      parseDeepScan(result);
     const startDisposition = result.startDisposition;
     if (startDisposition !== "created" && startDisposition !== "joined") {
       throw new Error(
@@ -208,10 +210,12 @@ export class WorkbenchDeepScanStore {
       );
     }
     if (result.coordinatorDisposition === "adopted") {
-      this.coordinatorLeases.set(run.scanId, {
-        input: { ...input, scanId: run.scanId },
+      const { threadId, handoffClaimToken } = input;
+      this.rememberLease(
+        { scanId: run.scanId, threadId, handoffClaimToken },
         run,
-      });
+        true,
+      );
     }
     if (result.validationProviderConfiguration !== undefined) {
       const validationNotice = await bindValidationProviderConfiguration(
@@ -226,7 +230,7 @@ export class WorkbenchDeepScanStore {
               mode: "deep",
             },
       );
-      if (validationNotice) return { ...run, validationNotice };
+      if (validationNotice) run.validationNotice = validationNotice;
     }
     return run;
   }
@@ -252,7 +256,16 @@ export class WorkbenchDeepScanStore {
 
   async claimCoordinator(
     input: DeepScanCoordinatorLeaseInput,
+    begun?: DeepScanRunState,
   ): Promise<DeepScanCoordinatorClaim> {
+    const lease = this.coordinatorLeases.get(input.scanId);
+    // Resuming a paused scan already acquired the lease in begin-deep-scan.
+    // Only that invocation can consume it. Observers still claim through SQLite.
+    if (lease?.adoptedAtBegin && lease.run === begun) {
+      requireSameContinuation(lease.input, input);
+      lease.adoptedAtBegin = false;
+      return { run: begun, acquired: true };
+    }
     const result = await this.enqueueWrite(
       workbenchArgs("claim-deep-scan-coordinator", {
         scanId: input.scanId,
@@ -273,15 +286,21 @@ export class WorkbenchDeepScanStore {
       );
     }
     const acquired = disposition !== "observing";
-    if (acquired) {
-      if (!run.coordinatorGeneration || run.coordinatorGeneration <= 1) {
-        throw new Error(
-          "Codex Security workbench returned an invalid coordinator lease.",
-        );
-      }
-      this.coordinatorLeases.set(input.scanId, { input, run });
-    }
+    if (acquired) this.rememberLease(input, run);
     return { run, acquired };
+  }
+
+  private rememberLease(
+    input: DeepScanCoordinatorLeaseInput,
+    run: DeepScanRunState,
+    adoptedAtBegin = false,
+  ): void {
+    if (!run.coordinatorGeneration || run.coordinatorGeneration <= 1) {
+      throw new Error(
+        "Codex Security workbench returned an invalid coordinator lease.",
+      );
+    }
+    this.coordinatorLeases.set(input.scanId, { input, run, adoptedAtBegin });
   }
 
   async heartbeatCoordinator(
@@ -293,14 +312,7 @@ export class WorkbenchDeepScanStore {
         "A coordinator heartbeat requires a claimed Deep Scan lease.",
       );
     }
-    if (
-      input.threadId !== lease.input.threadId ||
-      input.handoffClaimToken !== lease.input.handoffClaimToken
-    ) {
-      throw new Error(
-        "Deep Scan coordinator lease belongs to another continuation.",
-      );
-    }
+    requireSameContinuation(lease.input, input);
     const updatedAt = new Date().toISOString();
     await writeJsonAtomic(
       join(
@@ -541,6 +553,20 @@ export class WorkbenchDeepScanStore {
         await delay(delayMs);
       }
     }
+  }
+}
+
+function requireSameContinuation(
+  owner: DeepScanCoordinatorLeaseInput,
+  input: DeepScanCoordinatorLeaseInput,
+): void {
+  if (
+    input.threadId !== owner.threadId ||
+    input.handoffClaimToken !== owner.handoffClaimToken
+  ) {
+    throw new Error(
+      "Deep Scan coordinator lease belongs to another continuation.",
+    );
   }
 }
 

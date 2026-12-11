@@ -4,12 +4,40 @@ import json
 import sqlite3
 from pathlib import Path
 
+import pytest
+from test_workbench_deep_scan import start_target_scan
 from workbench_test_support import (
     create_saved_workspace,
     empty_target_paths,
+    run_workbench,
     start_delivered_scan,
     update_progress,
 )
+
+
+@pytest.mark.cross_platform
+def test_quota_pause_is_visible_in_scan_progress_and_history(tmp_path: Path) -> None:
+    deep = start_target_scan(tmp_path)
+
+    def check(paused):
+        scan = deep.command("get-scan")["scan"]
+        (summary,) = run_workbench(deep.state_dir, "list-scans")["scans"]
+        assert scan["scanId"] == summary["scanId"] == deep.id
+        assert deep.command("get-scan", "--progress-only")["scan"]["progress"] == scan["progress"]
+        for progress in (scan["progress"], summary["progress"]):
+            assert progress["status"] == "running"
+            if paused:
+                assert progress["resumeAvailable"] is True
+                assert progress["pauseReason"] == "usage_limit"
+            else:
+                assert "resumeAvailable" not in progress
+                assert "pauseReason" not in progress
+
+    check(False)
+    deep.pause_for_quota("usage limit")
+    check(True)
+    deep.resume()
+    check(False)
 
 
 def test_progress_preserves_phase_receipts_until_validation(tmp_path: Path) -> None:

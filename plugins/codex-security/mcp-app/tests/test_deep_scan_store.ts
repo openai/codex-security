@@ -161,6 +161,32 @@ test("a failed write releases queued progress and begin calls with the original 
   );
 });
 
+test("only the adopting continuation can use the lease returned by begin, once", async () => {
+  const calls: string[] = [];
+  const store = new WorkbenchDeepScanStore(async ([command]: string[]) => {
+    calls.push(command);
+    return {
+      ...state({ coordinatorGeneration: 3 }),
+      startDisposition: "joined",
+      coordinatorDisposition:
+        command === "begin-deep-scan" ? "adopted" : "claimed",
+    };
+  });
+  const run = await store.begin(begin);
+  for (const other of [{ threadId: "other" }, { handoffClaimToken: "other" }])
+    await assert.rejects(
+      store.claimCoordinator({ ...lease, ...other }, run),
+      /another continuation/,
+    );
+  assert.deepEqual(await store.claimCoordinator(lease, run), {
+    run,
+    acquired: true,
+  });
+  assert.deepEqual(calls, ["begin-deep-scan"]);
+  await store.claimCoordinator(lease, run);
+  assert.deepEqual(calls, ["begin-deep-scan", "claim-deep-scan-coordinator"]);
+});
+
 test(
   "an owner can renew its file lease while a store mutation is blocked",
   { timeout: 5_000 },

@@ -18,6 +18,7 @@ import workbench_saved_results as saved_results
 from deep_scan_config import MAX_TIME_HOURS, resolve_deep_scan_setup
 from finalize_scan_contract import _read_scan_local_json, open_scan_local_file_descriptor
 from workbench.handoff import require_current_continuation, require_tokenless_scan_owner
+from workbench.saved_sources import has_worker_checkpoints
 from workbench.storage import (
     archived_deep_path,
     create_private_directory,
@@ -25,7 +26,11 @@ from workbench.storage import (
     worker_usage_directory,
 )
 from workbench_constants import PHASES
-from workbench_scan_history import require_resume_target
+from workbench_scan_history import (
+    can_pause_for_quota,
+    require_resume_target,
+    resumable_interruption,
+)
 from workbench_source_scopes import capture_source_scopes
 from workbench_target_state import require_scan_checkout_owner
 from workbench_validation import (
@@ -37,6 +42,7 @@ from workbench_validation import (
 
 DEEP_SCAN_COORDINATOR_LEASE_SECONDS = 30
 DEEP_SCAN_LEGACY_COORDINATOR_GRACE_SECONDS = 120
+_REPLACED_ATTEMPT = "coordinator_shutdown_recovered: replacement attempt required"
 DEEP_SCAN_PUBLICATION_ERROR_SEPARATOR = "\nOriginal Deep Scan failure:\n"
 
 
@@ -374,18 +380,6 @@ def budget_exhausted_candidates(scan: sqlite3.Row, scan_dir: Path) -> list[dict[
     return candidates
 
 
-def can_pause_for_quota(scan: sqlite3.Row) -> bool:
-    return (
-        scan["recipe_json"] is None
-        and scan["status"] == "running"
-        and scan["seal_manifest_digest"] is None
-    )
-
-
-def resumable_interruption(run: sqlite3.Row, scan: sqlite3.Row) -> bool:
-    return run["status"] == "interrupted" and can_pause_for_quota(scan)
-
-
 def deep_scan_state(connection: sqlite3.Connection, scan_id: str) -> dict[str, Any]:
     """Return persisted orchestration state including settings, workers, artifacts, and deduplication inputs.
 
@@ -448,7 +442,7 @@ def deep_scan_state(connection: sqlite3.Connection, scan_id: str) -> dict[str, A
         "workflowVersion": run["workflow_version"],
         "coordinatorGeneration": run["coordinator_generation"],
         "status": run["status"],
-        **({"resumeAvailable": True} if resumable_interruption(run, scan) else {}),
+        **({"resumeAvailable": True} if resumable_interruption(run["status"], scan) else {}),
         "phase": run["phase"],
         # Older coordinators could persist discovery on the parent before dispatching.
         "discoveryStarted": (
@@ -516,6 +510,7 @@ def independent_review_progress(
         "completed": int(run["completion_sequence"]),
         "maximum": int(run["max_discovery_runs"]),
         "consolidating": parent_running and consolidating and run["status"] != "interrupted",
+        "runStatus": run["status"],
         "updatedAt": str(run["updated_at"]),
     }
 
@@ -777,10 +772,10 @@ def begin_deep_scan_for_scan(
     if args.join_only and existing is None and workspace["deep_scan_config_json"] is None:
         return {"newScanTarget": scan["target_path"]}
     if existing is not None:
-        if args.scan_id and resumable_interruption(existing, scan):
-            # Verify the checkout before taking the writer locks, then recheck the pause.
-            require_resume_target(scan)
+        if args.scan_id and resumable_interruption(existing["status"], scan):
             with dependencies().scan_completion_lock(scan_id):
+                # Check after waiting for this scan, before taking SQLite's writer lock.
+                require_resume_target(scan)
                 return claim_deep_scan_coordinator_locked(
                     connection, args, scan_id, resume=existing["coordinator_generation"]
                 )
@@ -1101,7 +1096,9 @@ def claim_deep_scan_coordinator_locked(
             require_running_deep_scan(run, scan)
         if resume is not None:
             require_scan_checkout_owner(connection, scan)
-            if run["coordinator_generation"] != resume or not resumable_interruption(run, scan):
+            if run["coordinator_generation"] != resume or not resumable_interruption(
+                run["status"], scan
+            ):
                 return deep_scan_result(connection, scan_id, start_disposition="joined")
             pending = concurrent_launch_confirmation(connection, args.confirmed_concurrent_scan_id)
             if pending:
@@ -1198,15 +1195,14 @@ def recover_expired_coordinator(
     connection.execute(
         """
         UPDATE deep_scan_workers
-        SET error_message = 'coordinator_shutdown_recovered: replacement attempt required',
-            updated_at = ?
+        SET error_message = ?, updated_at = ?
         WHERE scan_id = ? AND status = 'canceled'
             AND (
                 error_message LIKE 'coordinator_shutdown:%'
                 OR (? = 1 AND error_message IS NULL)
             )
         """,
-        (timestamp, scan_id, legacy_generation),
+        (_REPLACED_ATTEMPT, timestamp, scan_id, legacy_generation),
     )
     connection.execute(
         """
@@ -1616,6 +1612,32 @@ def finish_deep_scan(connection: sqlite3.Connection, args: argparse.Namespace) -
         return finish_deep_scan_locked(connection, args, scan_id)
 
 
+def warn_about_unfinished_reviews(connection: sqlite3.Connection, scan: sqlite3.Row) -> None:
+    workers = connection.execute(
+        """
+        SELECT artifact_dir, attempt, kind FROM deep_scan_workers
+        WHERE scan_id = ? AND kind = 'discovery' AND status = 'canceled'
+            AND error_message = ?
+        """,
+        (scan["id"], _REPLACED_ATTEMPT),
+    )
+    try:
+        if not any(has_worker_checkpoints(Path(scan["scan_dir"]), worker) for worker in workers):
+            return
+        warning = (
+            "Unfinished reviews saved checkpoints before the scan resumed. "
+            "Check the saved drafts for leads that still need verification."
+        )
+    except (OSError, ValueError, TypeError):
+        warning = "Could not check for unfinished review checkpoints after resuming the scan."
+    warnings = json.loads(scan["completion_warnings_json"])
+    if warning not in warnings:
+        connection.execute(
+            "UPDATE scans SET completion_warnings_json = ? WHERE id = ?",
+            (json.dumps([*warnings, warning]), scan["id"]),
+        )
+
+
 def finish_deep_scan_locked(
     connection: sqlite3.Connection, args: argparse.Namespace, scan_id: str
 ) -> dict[str, Any]:
@@ -1755,6 +1777,9 @@ def finish_deep_scan_locked(
                 preserve_reduction=not zero_discovery_deadline,
                 allow_empty=not standard_scan_manifest,
             )
+        elif run["coordinator_generation"] > 1:
+            # Deadline recovery already incorporates unfinished evidence.
+            warn_about_unfinished_reviews(connection, scan)
         timestamp = dependencies().now()
         connection.execute(
             """

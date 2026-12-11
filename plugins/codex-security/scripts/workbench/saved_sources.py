@@ -623,6 +623,8 @@ def _require_current_deep_publication(
     run = connection.execute(
         "SELECT * FROM deep_scan_runs WHERE scan_id = ?", (scan_id,)
     ).fetchone()
+    if run is not None and run["status"] == "interrupted":
+        raise SystemExit("Resume the paused Deep Scan before writing a draft.")
     publication = draft.get("deepScanPublication")
     if (
         publication is None
@@ -699,6 +701,14 @@ def _worker_outputs(scan_dir: Path, worker: Any) -> list[tuple[str, int]]:
     if worker["kind"] == "discovery" and not attempt:
         attempt = max((attempt for _, attempt in archived), default=0) + 1
     return [(output.as_posix(), attempt), *archived]
+
+
+def has_worker_checkpoints(scan_dir: Path, worker: Any) -> bool:
+    """Include archived attempts, without reading unaccepted findings into the report."""
+    return any(
+        _checkpoint_paths(scan_dir, f"{directory}/checkpoints")
+        for directory, _ in _worker_outputs(scan_dir, worker)
+    )
 
 
 def _saved_result_paths(scan_dir: Path, workers: list[Any]) -> Iterator[tuple[str, str | None]]:

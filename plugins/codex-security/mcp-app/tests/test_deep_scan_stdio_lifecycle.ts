@@ -756,13 +756,45 @@ lifecycle(
       later,
     );
     assert.match(toolError(progress), /Resume the paused Deep Scan/);
+    const beforeResume = (await fixture.helpers()).length;
     const resumed = await next.success(startTool, { scanId }, later);
+    const resumeCalls = (await fixture.helpers()).slice(beforeResume);
+    assert.ok(
+      !resumeCalls.some((c) => c.command === "claim-deep-scan-coordinator"),
+    );
     assert.equal(resumed.scanId, scanId);
     assert.equal(resumed.completion.scan.reportAvailable, true);
     assert.equal(resumed.completedAudits, 2);
+    const scan = await fixture.scan(scanId);
+    assert.deepEqual(scan.findings, []);
+    assert.match(
+      scan.warnings.join(" "),
+      /Unfinished reviews saved checkpoints/,
+    );
+    const finished = await fixture.deep(scanId);
+    assert.equal(finished.model, model);
+    assert.equal(finished.reasoningEffort, "high");
     const workers = await fixture.starts();
     assert.equal(workers.length, 3);
     checkWorker(fixture, workers[2], scanId, model, "high");
+  },
+);
+
+lifecycle(
+  "a lost usage-limit pause reply returns the persisted interruption",
+  async (fixture) => {
+    await fixture.workerMode("quota");
+    await fixture.failNext("lose-reply:fail-deep-scan");
+    const client = await fixture.connect();
+    const pause = await client.success(startTool, {
+      targetPath: fixture.targetPath,
+    });
+    assert.equal(pause.status, "interrupted");
+    assert.equal(pause.resumeAvailable, true);
+    const calls = await fixture.helpers();
+    assert.equal(calls.filter((c) => c.command === "fail-deep-scan").length, 1);
+    assert.equal((await fixture.deep(pause.scanId)).status, "interrupted");
+    assert.equal((await fixture.starts()).length, 2);
   },
 );
 
@@ -1419,6 +1451,7 @@ log(process.env.FAKE_CODEX_START_LOG, {
   readReference: readFileSync(path.join(context.pluginRoot, 'references/core-scan.md')).length > 0,
 });
 if (mode === 'quota' && context.workerLabel === 'discovery-0002') {
+  checkpoint(${JSON.stringify(earlyFinding)});
   event({ type: 'turn.failed', error: { message: 'You’ve hit your usage limit. Try again later.' } });
   process.exit(1);
 }
@@ -1446,19 +1479,24 @@ const input = Buffer.concat(await process.stdin.toArray());
 const workbenchArgs = args.at(-1).endsWith('workbench_db.py')
   ? JSON.parse(input.subarray(0, input.indexOf(10)).toString('utf8'))
   : [];
+let loseReply = false;
 if (workbenchArgs.length) {
   const command = workbenchArgs[0];
   const launch = { command, flags: args.slice(0, -2), script: args.at(-1), cwd: process.cwd() };
   appendFileSync(process.env.FAKE_WORKBENCH_LAUNCH_LOG, JSON.stringify(launch) + '\\n');
   const control = process.env.FAKE_WORKBENCH_FAILURE;
-  if (existsSync(control) && readFileSync(control, 'utf8') === command) {
+  const failure = existsSync(control) && readFileSync(control, 'utf8');
+  if (failure === command) {
     unlinkSync(control);
     console.error('injected ' + command + ' failure');
     process.exit(1);
   }
+  loseReply = failure === 'lose-reply:' + command;
+  if (loseReply) unlinkSync(control);
 }
-const result = spawnSync(process.env.REAL_PYTHON || 'python3', args, { input, stdio: ['pipe', 'inherit', 'inherit'] });
+const result = spawnSync(process.env.REAL_PYTHON || 'python3', args, { input, stdio: ['pipe', loseReply ? 'ignore' : 'inherit', 'inherit'] });
 if (result.error) throw result.error;
+if (loseReply && result.status === 0) process.stdout.write('{');
 process.exit(result.status ?? 1);
 `,
   );

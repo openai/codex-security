@@ -19,6 +19,7 @@ from workbench.handoff import (
     require_tokenless_scan_owner,
 )
 from workbench_constants import PHASES
+from workbench_scan_history import scan_progress_status
 from workbench_validation import optional_text, require_uuid, user_context_argument
 
 
@@ -128,6 +129,7 @@ def scan_progress_result(
         if scan["mode"] == "deep"
         else None
     )
+    run_status = str(independent_reviews.pop("runStatus")) if independent_reviews else None
     progress_result = {
         "candidates": {"reportable": scan["reportable_findings_count"]},
         "coverage": {
@@ -147,7 +149,7 @@ def scan_progress_result(
         },
         "preflightIssues": json.loads(scan["preflight_issues_json"]),
         "reviewPass": scan["deep_review_pass"],
-        "status": "canceled" if scan["canceled_at"] else scan["status"],
+        **scan_progress_status(scan, run_status),
         "updatedAt": scan["progress_updated_at"],
     }
     review_updated_at = ""
