@@ -145,8 +145,10 @@ from workbench_target import (
     require_scan_target_identity,
     require_scan_target_unchanged,
     restore_directory_junctions,
+    saved_repository_provenance,
     scan_target_warning,
     scoped_git_discovery,
+    verify_repository_provenance,
     worktree_content_digest,
     worktree_content_digest_for_context,
 )
@@ -415,6 +417,8 @@ def workbench_completion_binding(
         "targetId": target_contract["targetId"],
         "displayName": target_contract["displayName"],
     }
+    provenance = saved_repository_provenance(scan)
+    target.update(provenance or {})
     if scan["mode"] == "diff":
         target["baseRevision"] = scan["diff_base_revision"]
         target["headRevision"] = scan["diff_head_revision"]
@@ -440,6 +444,7 @@ def workbench_completion_binding(
         "allowedTargetKinds": target_contract["allowedKinds"],
         "scope": scope,
         "coverageMode": expected_coverage_mode(scan),
+        "repositoryProvenanceRecorded": provenance is not None,
     }
     return scan_history.preserve_sealed_completion(binding, manifest)
 
@@ -460,6 +465,7 @@ def verify_manifest_binding(scan: sqlite3.Row, manifest: dict[str, Any]) -> None
         raise SystemExit("scan-manifest.json targetId must match the workbench target.")
     if target.get("displayName") != expected_target["displayName"]:
         raise SystemExit("scan-manifest.json target displayName must match the workbench target.")
+    verify_repository_provenance(scan, target)
     if target.get("kind") not in expected_target["allowedKinds"]:
         raise SystemExit("scan-manifest.json target kind must match the workbench target.")
     if (
@@ -1471,6 +1477,11 @@ def complete_scan_locked(
             {*measured_usage.get("warnings", []), "turn_in_progress"}
         )
     cost_json = encode_scan_cost(cost_fields)
+    # The manifest already binds a declared report. Pin generated projections
+    # directly from the bytes the finalizer wrote, without reopening the path.
+    report_digest = None
+    if not any(artifact["path"] == "report.md" for artifact in prepared_scan["artifacts"]):
+        report_digest = f"sha256:{hashlib.sha256(prepared.report_markdown_bytes).hexdigest()}"
     connection.execute("BEGIN IMMEDIATE")
     with connection:
         timestamp = manifest["scan"]["completedAt"]
@@ -1520,7 +1531,7 @@ def complete_scan_locked(
             """
             UPDATE scans
             SET status = 'complete', phase = 'reporting', completed_at = ?, updated_at = ?,
-                log_completed_at = ?, seal_manifest_digest = ?, cost_json = ?,
+                log_completed_at = ?, seal_manifest_digest = ?, seal_report_digest = ?, cost_json = ?,
                 completion_warnings_json = ?,
                 finalized_review_json = COALESCE(?, finalized_review_json),
                 completed_scope_file_count = ?
@@ -1531,6 +1542,7 @@ def complete_scan_locked(
                 timestamp,
                 now(),
                 manifest_digest,
+                report_digest,
                 cost_json,
                 json.dumps(warnings),
                 finalized_review_json,
@@ -2833,6 +2845,7 @@ def _scan_result(
         "findingCount": finding_count,
         "findingsTruncated": finding_count > len(occurrence_rows),
         "sealManifestDigest": scan["seal_manifest_digest"],
+        "sealReportDigest": scan["seal_report_digest"],
         "severityCounts": severity_counts,
         "handoffClaimedAt": scan["handoff_claimed_at"],
         "handoffClaimToken": scan["handoff_claim_token"],
@@ -2854,6 +2867,7 @@ def _scan_result(
         "scope": scan["scope"],
         "targetPath": scan["target_path"],
         "targetRevision": scan["target_revision"],
+        "repositoryProvenance": saved_repository_provenance(scan),
         "targetSummary": scan["target_summary"],
         "updatedAt": max(
             scan["updated_at"],

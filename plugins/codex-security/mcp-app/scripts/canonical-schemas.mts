@@ -142,6 +142,11 @@ const target = z
     targetId: text,
     displayName: text,
     remote: pattern("^(?![^:/?#]+://[^/?#]*@)[^?#]+$").optional(),
+    repositoryPath: text
+      .describe(
+        "Path from the repository root to the scan target at scan start. A dot denotes the root.",
+      )
+      .optional(),
     revision: z.string().optional(),
     baseRevision: z.string().optional(),
     headRevision: z.string().optional(),

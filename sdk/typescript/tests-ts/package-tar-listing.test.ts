@@ -69,6 +69,7 @@ function packageTar({
       .filter((path) => path.startsWith("docs/"))
       .map((path) => `package/${path}`),
     "package/schemas/hosted-scan-v2.fixture.json",
+    "package/schemas/cloud-import-v1.schema.json",
     "package/schemas/project-config.schema.json",
     "package/schemas/external-findings.schema.json",
     "package/schemas/dependency-stack-inputs-v2.schema.json",

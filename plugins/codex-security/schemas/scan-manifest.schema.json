@@ -41,6 +41,11 @@
               "type": "string",
               "pattern": "^(?![^:/?#]+://[^/?#]*@)[^?#]+$"
             },
+            "repositoryPath": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Path from the repository root to the scan target at scan start. A dot denotes the root."
+            },
             "revision": { "type": "string" },
             "baseRevision": { "type": "string" },
             "headRevision": { "type": "string" },

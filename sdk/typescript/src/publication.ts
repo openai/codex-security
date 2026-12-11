@@ -509,7 +509,12 @@ function immutableSourceUrl(
   const repository = remote.pathname
     .replace(/\.git\/?$/, "")
     .replace(/\/$/, "");
+  const prefix = target.repositoryPath;
   const segments = location.path.split("/");
+  if (prefix !== undefined && prefix !== ".") {
+    if (!isSafeRepositoryPath(prefix)) return undefined;
+    segments.unshift(...prefix.split("/"));
+  }
   const path = segments.map(encodeURIComponent).join("/");
   remote.pathname = `${repository}/blob/${target.revision}/${path}`;
   // GitHub renders Markdown previews without source line anchors.

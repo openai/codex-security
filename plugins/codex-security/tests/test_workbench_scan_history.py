@@ -248,6 +248,9 @@ def create_cli_scan(
         inventory_strategy="scoped_path" if paths else "repository",
         target_kind="git_revision" if target_revision is not None else "directory_snapshot",
         target_revision=target_revision,
+        target_provenance=get_scan(state_dir, launched["scanId"])["scan"]["repositoryProvenance"]
+        if target_revision
+        else None,
         snapshot_digest=snapshot_digest,
     )
     if current_timestamps:
@@ -781,6 +784,7 @@ def test_cli_scan_preserves_original_revision_when_head_moves(tmp_path: Path) ->
         relative_path="README.md",
         target_kind="git_revision",
         target_revision=revision,
+        target_provenance=get_scan(state_dir, launched["scanId"])["scan"]["repositoryProvenance"],
     )
     finalize_scan(scan_dir)
 

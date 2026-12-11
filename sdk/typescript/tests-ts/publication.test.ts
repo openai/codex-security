@@ -406,6 +406,34 @@ test("keeps top-level duplicates and every distinct embedded snippet from histor
   ]);
 });
 
+test.each([
+  [".", ""],
+  ["packages/api v1", "packages/api%20v1/"],
+  ["../outside", null],
+  ["/outside", null],
+  ["packages\\outside", null],
+  ["packages/%2e%2e/outside", null],
+] as const)(
+  "links source only under a safe repository prefix %s",
+  async (prefix, expected) => {
+    const { directory, prepare } = await example();
+    const manifest = await readJson<ScanManifest>(
+      join(directory, "scan-manifest.json"),
+    );
+    Object.assign(manifest.scan.target, {
+      kind: "git_revision",
+      revision,
+      repositoryPath: prefix,
+    });
+    delete manifest.scan.target.snapshotDigest;
+    await reseal(directory, manifest);
+    const { description } = (await prepare()).issues[0]!;
+    if (expected === null) expect(description).not.toContain("/blob/");
+    else
+      expect(description).toContain(blob + expected + "src/extract.py#L41-L44");
+  },
+);
+
 test("links nested coordinates at the immutable revision, using plain Markdown source", async () => {
   const nested = (path: string, startLine?: unknown, endLine?: number) => ({
     id: path,

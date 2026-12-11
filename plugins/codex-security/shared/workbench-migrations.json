@@ -608,5 +608,19 @@
     "statements": [
       "ALTER TABLE finding_issue_receipts ADD COLUMN handoff_only INTEGER NOT NULL DEFAULT 0;"
     ]
+  },
+  {
+    "version": 84,
+    "name": "freeze scan repository provenance",
+    "statements": [
+      "ALTER TABLE scans ADD COLUMN target_remote TEXT;",
+      "ALTER TABLE scans ADD COLUMN target_repository_path TEXT;",
+      "ALTER TABLE scans ADD COLUMN target_provenance_recorded INTEGER NOT NULL DEFAULT 0;"
+    ]
+  },
+  {
+    "version": 85,
+    "name": "retain generated report digest at completion",
+    "statements": ["ALTER TABLE scans ADD COLUMN seal_report_digest TEXT;"]
   }
 ]

@@ -71,3 +71,12 @@ export function cloudPublishUrl(environment: NodeJS.ProcessEnv): string {
   if (configured?.trim()) return parseCloudApiUrl(configured, variable);
   return `${cloudBaseUrl(environment)}/cli/findings`;
 }
+
+/** Never treat a legacy findings endpoint as a base URL for scan artifacts. */
+export function cloudImportUrl(environment: NodeJS.ProcessEnv): string {
+  if (environment["CODEX_SECURITY_CLOUD_PUBLISH_URL"]?.trim())
+    throw new CodexSecurityError(
+      "CODEX_SECURITY_CLOUD_PUBLISH_URL selects a findings endpoint. For native scan imports, unset it and configure CODEX_SECURITY_CLOUD_BASE_URL for your deployment.",
+    );
+  return `${cloudBaseUrl(environment)}/imported-scans/v1`;
+}

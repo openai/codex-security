@@ -32,6 +32,7 @@ from workbench_feedback import FALSE_POSITIVE_FEEDBACK_PATH, get_scan_feedback
 from workbench_setup import require_target
 from workbench_target import (
     directory_content_digest,
+    git_repository_provenance,
     git_revision,
     worktree_content_digest,
 )
@@ -452,6 +453,7 @@ def insert_running_scan(
             target_root,
             prefix=f"{safe_segment(revision)}_{compact_timestamp()}_",
         )
+    remote, repository_path = git_repository_provenance(target)
     connection.execute(
         """
         INSERT INTO scans (
@@ -461,9 +463,10 @@ def insert_running_scan(
             deep_scan_owner_thread_id, diff_target_kind, diff_base_revision,
             diff_head_revision, diff_content_digest, target_summary, scan_dir, model,
             reasoning_effort, status, phase, handoff_status, started_at, created_at, updated_at,
-            launch_surface, launch_package_version, launch_plugin_version, launch_kind
+            launch_surface, launch_package_version, launch_plugin_version, launch_kind,
+            target_remote, target_repository_path, target_provenance_recorded
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-            'running', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            'running', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
         """,
         (
             scan_id,
@@ -496,6 +499,8 @@ def insert_running_scan(
             package_version,
             plugin_version,
             launch_kind,
+            remote,
+            repository_path,
         ),
     )
     connection.execute(

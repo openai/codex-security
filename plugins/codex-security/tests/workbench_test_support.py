@@ -1162,6 +1162,7 @@ def make_draft_contract(
     diff_base_revision: str | None = None,
     diff_head_revision: str | None = None,
     snapshot_digest: str | None = None,
+    target_provenance: dict[str, str] | None = None,
     coverage_mode: str = "repository",
     inventory_strategy: str = "repository",
 ) -> dict:
@@ -1177,6 +1178,7 @@ def make_draft_contract(
             else f"codex-security-snapshot/v1:sha256:{'a' * 64}"
         ),
     }
+    target_contract.update(target_provenance or {})
     if target_revision is not None:
         target_contract["revision"] = target_revision
     if diff_base_revision is not None:

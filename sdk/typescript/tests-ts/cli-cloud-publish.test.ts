@@ -1,3 +1,8 @@
+import {
+  saveCloudProvenance,
+  nativeCloudServer,
+  nativeCloudDestination,
+} from "./support/cloud-import.js";
 import { setImmediate } from "node:timers/promises";
 import { writePublicationFindings } from "./support/sealed-scan.js";
 import {
@@ -60,6 +65,7 @@ async function savedScansFixture(signals = new FakeSignals()) {
       const scanDir = await copyCompletedScan(join(root, `batch ${index}`));
       await writePublicationFindings(scanDir, scanId, 1);
       return {
+        ...(await saveCloudProvenance(scanDir)),
         scanId,
         scanDir,
         targetSummary: `example/repo-${index}`,
@@ -104,7 +110,13 @@ async function signedIn() {
   };
   const cli = createCliTest(main);
   const run = async (...selectors: string[]) => {
-    const code = await cli.runCli(cloud(...selectors, "--json"), deps);
+    const environment = selectors.includes("--csv")
+      ? []
+      : ["--cloud-environment", "env-1"];
+    const code = await cli.runCli(
+      cloud(...selectors, ...environment, "--json"),
+      deps,
+    );
     expect(forceExit).not.toHaveBeenCalled();
     expect(
       [...signals.listeners.values()].every(
@@ -114,6 +126,23 @@ async function signedIn() {
     return { code, stdout: cli.stdout.text(), stderr: cli.stderr.text() };
   };
   return { scans, deps, interrupt, run, root, workbenchCalls };
+}
+
+// Return a fresh, immutable receipt for each create in a batch.
+function nativeUploads(
+  onCreate: (
+    id: string,
+    response: Response,
+    request: RequestInit,
+  ) => Response | Promise<Response>,
+) {
+  return async (url: string, request: RequestInit) => {
+    const server = nativeCloudServer({ accepted: true });
+    const response = await server.fetch(url, request);
+    return request.method === "GET"
+      ? response
+      : onCreate(server.create!.source_scan_id, response, request);
+  };
 }
 
 function accepted(id: string) {
@@ -199,6 +228,8 @@ describe("publish scan to Cloud", () => {
       "scan-one --scan-dir scan-two --to linear --linear-team team",
       "Multiple scan directories",
     ],
+    ["--cloud-environment env-1 --to linear", "--cloud-environment"],
+    ["--to cloud --csv file --cloud-environment env-1", "--cloud-environment"],
     ["--scan --json --to cloud", "--scan"],
     ["--scan= --to cloud", "--scan"],
     ["--scan-dir --json --to cloud", "--scan-dir"],
@@ -240,30 +271,41 @@ describe("publish scan to Cloud", () => {
     const { scans, deps, run } = await signedIn();
     const original = scans[0]!;
     const requests: string[] = [];
-    deps.cloudFetch = async (_, request) => {
+    deps.cloudFetch = nativeUploads((_, response, request) => {
       requests.push(String(request.body));
-      if (requests.length === 1) return new Response(null, { status: 502 });
-      return accepted("accepted-finding");
-    };
+      return requests.length === 1
+        ? new Response(null, { status: 502 })
+        : response;
+    });
 
     const failed = await run("--scan", "latest");
     expect(failed.code).toBe(2);
     expect(failed.stdout).toBe("");
     expect(failed.stderr).toContain(original.scanId);
-    expect(failed.stderr).toMatch(/502.*check.*accepted/i);
+    expect(failed.stderr).toMatch(/502.*resume/i);
     expect(requests).toHaveLength(1);
 
     scans.reverse();
     const retry = createCliTest(main);
     expect(
-      await retry.runCli(cloud("--scan", original.scanId, "--json"), deps),
+      await retry.runCli(
+        cloud(
+          "--scan",
+          original.scanId,
+          "--cloud-environment",
+          "env-1",
+          "--json",
+        ),
+        deps,
+      ),
     ).toBe(0);
     expect(requests).toHaveLength(2);
     expect(requests[1]).toBe(requests[0]);
-    expect(JSON.parse(retry.stdout.text())).toEqual({
+    expect(JSON.parse(retry.stdout.text())).toMatchObject({
       scanId: original.scanId,
       findingCount: 1,
-      findingIds: ["accepted-finding"],
+      findingIds: [],
+      publication: { upload_status: "accepted" },
     });
   });
 
@@ -307,9 +349,7 @@ describe("publish scan to Cloud", () => {
         {
           scanDir: third!.scanDir,
           scanId: second!.scanId,
-          error: expect.stringContaining(
-            "do not match selected scan " + second!.scanId,
-          ),
+          error: expect.stringContaining("sealed scan manifest changed"),
         },
       ],
       notAttempted: [],
@@ -354,10 +394,10 @@ describe("publish scan to Cloud", () => {
       const stale = scans[1]!;
       stale.scanDir = current.scanDir;
       const uploaded: string[] = [];
-      deps.cloudFetch = async (_, request) => {
-        uploaded.push(JSON.parse(String(request.body)).scan.id);
-        return accepted("id-1");
-      };
+      deps.cloudFetch = nativeUploads((id, response) => {
+        uploaded.push(id);
+        return response;
+      });
       const order = first === "stale" ? [stale, current] : [current, stale];
       const { code, stdout } = await run(
         ...order.flatMap(({ scanId }) => ["--scan", scanId]),
@@ -369,7 +409,7 @@ describe("publish scan to Cloud", () => {
         failed: [
           {
             scanId: stale.scanId,
-            error: expect.stringContaining("do not match selected scan"),
+            error: expect.stringContaining("sealed scan manifest changed"),
           },
         ],
         notAttempted: [],
@@ -398,10 +438,10 @@ describe("publish scan to Cloud", () => {
       },
     };
     const uploaded: string[] = [];
-    deps.cloudFetch = async (_, request) => {
-      uploaded.push(JSON.parse(String(request.body)).scan.id);
-      return accepted("id-" + uploaded.length);
-    };
+    deps.cloudFetch = nativeUploads((id, response) => {
+      uploaded.push(id);
+      return response;
+    });
     const { code, stderr } = await run();
     expect(code, stderr).toBe(0);
     expect(selections).toBe(1);
@@ -428,7 +468,8 @@ describe("publish scan to Cloud", () => {
     const publishScanToCloud = mock(rejecting("unexpected publication"));
     deps.publishScanToCloud = publishScanToCloud;
     const { stderr, runCli } = createCliTest(main);
-    expect(await runCli(cloud(), deps)).toBe(130);
+    deps.listCloudDestinations = async () => [nativeCloudDestination];
+    expect(await runCli(cloud("--cloud-environment", "env-1"), deps)).toBe(130);
     expect(publishScanToCloud).toHaveBeenCalledTimes(0);
     expect(stderr.text()).toContain("Publication canceled");
     expect(stderr.text()).not.toMatch(/accepted|retry/i);
@@ -449,10 +490,8 @@ describe("publish scan to Cloud", () => {
       const { scans, deps, run, interrupt } = await signedIn();
       const ids = scans.slice(0, count).map((scan) => scan.scanId);
       const attempts: string[] = [];
-      deps.cloudFetch = async (_url, request) => {
-        const { scan } = JSON.parse(String(request.body));
-        attempts.push(scan.id);
-        const response = accepted(`finding-${attempts.length}`);
+      deps.cloudFetch = nativeUploads((id, response) => {
+        attempts.push(id);
         if (attempts.length === interruptAt) {
           const read = response.json.bind(response);
           response.json = async () => {
@@ -462,15 +501,19 @@ describe("publish scan to Cloud", () => {
           };
         }
         return response;
-      };
+      });
       const { code, stdout, stderr } = await run(
         ...ids.flatMap((id) => ["--scan", id]),
       );
       expect(code, stderr).toBe(expectedCode);
       expect(attempts).toEqual(ids.slice(0, interruptAt));
-      const receipts = attempts.map((scanId, i) => ({
+      const receipts = attempts.map((scanId) => ({
         scanId,
-        findingIds: [`finding-${i + 1}`],
+        findingIds: [],
+        publication: expect.objectContaining({
+          upload_status: "accepted",
+          source_scan_id: scanId,
+        }),
         findingCount: 1,
       }));
       if (count === 1) expect(JSON.parse(stdout)).toEqual(receipts[0]);
@@ -609,12 +652,12 @@ describe("publish scan to Cloud", () => {
         await writeFile(path, JSON.stringify(manifest));
       }
       const attempts: string[] = [];
-      deps.cloudFetch = async (_, request) => {
-        attempts.push(JSON.parse(String(request.body)).scan.id);
+      deps.cloudFetch = nativeUploads((id, response) => {
+        attempts.push(id);
         if (attempts.length === 1 && outcome === "lost receipt")
           throw new Error("connection lost");
-        return accepted("accepted-finding");
-      };
+        return response;
+      });
       const { code, stdout } = await run(
         ...[first!.scanDir, copy, other!.scanDir].flatMap((dir) => [
           "--scan-dir",
@@ -645,9 +688,9 @@ describe("publish scan to Cloud", () => {
       const beforeSend = stage === "preflight";
       const [first, second, third] = scans;
       const attempts: string[] = [];
-      deps.cloudFetch = async (_, request) => {
-        attempts.push(JSON.parse(String(request.body)).scan.id);
-        if (attempts.length === 1) return accepted("accepted-finding");
+      deps.cloudFetch = nativeUploads((id, response, request) => {
+        attempts.push(id);
+        if (attempts.length === 1) return response;
         if (stage === "denied") {
           interrupt("SIGTERM");
           return new Response(null, { status: 403 });
@@ -661,7 +704,7 @@ describe("publish scan to Cloud", () => {
           }),
           { status: 201 },
         );
-      };
+      });
       if (beforeSend)
         deps.publishScanToCloud = (directory, options) => {
           const result = publishScanToCloud(directory, options);
@@ -678,7 +721,7 @@ describe("publish scan to Cloud", () => {
       );
       const errors = {
         preflight: "SIGINT",
-        "lost receipt": expect.stringMatching(/accepted.*check.*retry/i),
+        "lost receipt": expect.stringMatching(/not confirmed.*resume/i),
         denied: expect.stringMatching(/403.*not authorized/i),
       };
       expect(JSON.parse(stdout)).toEqual({
@@ -687,7 +730,8 @@ describe("publish scan to Cloud", () => {
             scanDir: first!.scanDir,
             scanId: first!.scanId,
             findingCount: 1,
-            findingIds: ["accepted-finding"],
+            findingIds: [],
+            publication: expect.objectContaining({ upload_status: "accepted" }),
           },
         ],
         failed: [
@@ -707,19 +751,121 @@ describe("publish scan to Cloud", () => {
     },
   );
 
-  test("warns about acceptance only when a canceled single upload reached the network", async () => {
-    const { scans, deps, run, interrupt } = await signedIn();
-    const send = mock(async (_url: string, request: RequestInit) => {
-      interrupt("SIGTERM");
-      request.signal!.throwIfAborted();
-      throw new Error("Request still active");
+  test.each(["GET", "POST"])(
+    "cancellation during %s reports only a possible upload",
+    async (method) => {
+      const { scans, deps, run, interrupt } = await signedIn();
+      const server = nativeCloudServer();
+      deps.cloudFetch = async (url, request) => {
+        if (request.method === method) {
+          interrupt("SIGTERM");
+          request.signal!.throwIfAborted();
+        }
+        return server.fetch(url, request);
+      };
+      const { code, stdout, stderr } = await run("--scan", scans[0]!.scanId);
+      expect(code).toBe(143);
+      expect(stdout).toBe("");
+      expect(stderr).toContain("terminated");
+      if (method === "GET") {
+        expect(stderr).not.toMatch(/resume|accepted|Selected scan/i);
+      } else {
+        expect(stderr).toContain(scans[0]!.scanId);
+        expect(stderr).toMatch(/not confirmed.*resume/i);
+      }
+    },
+  );
+
+  test("selects an authorized repository before listing scans and checks the selection again", async () => {
+    const { deps, workbenchCalls, scans } = await signedIn();
+    const other = {
+      ...nativeCloudDestination,
+      repository_id: "other",
+      repository_remote: "https://github.com/example/other",
+      repository_full_name: "example/other",
+    };
+    const server = nativeCloudServer({
+      destinations: [other, nativeCloudDestination],
+      accepted: true,
     });
+    deps.cloudFetch = server.fetch;
+    deps.publishPrompt = {
+      isInteractive: () => true,
+      select: async (_question, choices) => {
+        expect(workbenchCalls).toEqual([]);
+        expect(choices[1]!.label).toContain("example/repo");
+        return choices[1]!.value;
+      },
+      checkbox: async (_question, choices) => [choices[0]!.value],
+    };
+    const { runCli, stderr } = createCliTest(main);
+    expect(await runCli(cloud("--json"), deps), stderr.text()).toBe(0);
+    expect(server.create?.repository_id).toBe("repo-1");
+    expect(server.create?.source_scan_id).toBe(scans[0]!.scanId);
+  });
+
+  test("a changed destination after scan selection stops before creation", async () => {
+    const { deps, run } = await signedIn();
+    deps.listCloudDestinations = async () => [nativeCloudDestination];
+    const server = nativeCloudServer({
+      destinations: [
+        { ...nativeCloudDestination, connector_id: "replacement" },
+      ],
+    });
+    deps.cloudFetch = server.fetch;
+    deps.publishPrompt = {
+      isInteractive: () => true,
+      select: unexpectedSingleSelect,
+      checkbox: async (_question, choices) => [choices[0]!.value],
+    };
+    const { code, stderr } = await run();
+    expect(code).toBe(2);
+    expect(stderr).toContain("not an authorized destination");
+    expect(server.calls.map((call) => call.method)).toEqual(["GET"]);
+  });
+
+  test("previews checked scans offline without asking for Cloud credentials", async () => {
+    const { deps, scans } = await savedScansFixture();
+    const send = mock(rejecting("unexpected Cloud request"));
     deps.cloudFetch = send;
-    const { code, stdout, stderr } = await run(scans[0]!.scanDir);
-    expect(code).toBe(143);
-    expect(send).toHaveBeenCalledTimes(1);
-    expect(stdout).toBe("");
-    expect(stderr).toMatch(/terminated.*accepted.*check.*retry/i);
+    deps.publishPrompt = {
+      isInteractive: () => true,
+      select: unexpectedSingleSelect,
+      checkbox: async (_question, choices) => [choices[0]!.value],
+    };
+    const { runCli, stdout, stderr } = createCliTest(main);
+    expect(
+      await runCli(cloud("--dry-run", "--json"), deps),
+      stderr.text(),
+    ).toBe(0);
+    expect(JSON.parse(stdout.text())).toMatchObject({
+      scanId: scans[0]!.scanId,
+      dryRun: true,
+    });
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  test("external scan evidence cannot select one of multiple authorized repositories", async () => {
+    const { scans, deps, run } = await signedIn();
+    const server = nativeCloudServer({
+      destinations: [
+        nativeCloudDestination,
+        {
+          ...nativeCloudDestination,
+          repository_id: "other",
+          repository_remote: "https://github.com/example/other",
+        },
+      ],
+    });
+    deps.cloudFetch = server.fetch;
+    deps.publishPrompt = {
+      isInteractive: () => false,
+      select: unexpectedSingleSelect,
+    };
+    const { code, stderr } = await run(scans[0]!.scanDir);
+    expect(code).toBe(2);
+    expect(stderr).toContain("independently selected");
+    expect(server.calls.map((call) => call.method)).toEqual(["GET"]);
   });
 
   test.each([
@@ -801,14 +947,15 @@ describe("publish scan to Cloud", () => {
     expect(stderr.text()).not.toContain("--linear-team");
   });
 
-  test("keeps the internal Cloud destination out of help and discovery", async () => {
+  test("documents Cloud environment selection and keeps legacy CSV internal", async () => {
     for (const flag of ["--help", "--schema", "--llms", "--llms-full"]) {
       const stdout = captureCli(main, "stdout");
       const deps = dependencies();
       deps.publishScanToCloud = rejecting("unexpected publication");
       expect(await stdout.run(["publish", "scan", flag], deps)).toBe(0);
-      expect(stdout.text().toLowerCase()).not.toContain("cloud");
+      expect(stdout.text().toLowerCase()).toContain("cloud");
       if (flag === "--help") {
+        expect(stdout.text()).toContain("--cloud-environment");
         expect(stdout.text()).not.toContain("--csv");
         expect(stdout.text()).not.toContain("Findings CSV");
       }

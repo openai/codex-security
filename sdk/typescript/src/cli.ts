@@ -237,9 +237,16 @@ import {
 } from "./saved-scan.js";
 import {
   publishFindingsCsvToCloud,
+  listCloudDestinations,
+  selectCloudDestination,
+  type CloudDestination,
   publishScanToCloud,
   type CloudPublicationResult,
 } from "./cloud-publish.js";
+import {
+  cloudRepositoryIdentity,
+  requireCloudScanEligibility,
+} from "./cloud-scan-eligibility.js";
 import {
   createBulkScanDiscoveryDependencies,
   createTerminalPrompt,
@@ -1603,6 +1610,7 @@ interface CliDependencies {
   suggestOwners?: typeof suggestOwnersInternal;
   recordsInput?: Readable;
   publishFindingsCsvToCloud?: typeof publishFindingsCsvToCloud;
+  listCloudDestinations?: typeof listCloudDestinations;
   publishScanToCloud?: typeof publishScanToCloud;
   cloudFetch?: (url: string, options: RequestInit) => Promise<Response>;
   publishScanToCustom?: typeof publishScanToCustom;
@@ -3767,8 +3775,12 @@ export async function main(
   const publication = Cli.create("publish", {
     description: "Publish Codex Security findings.",
   }).command("scan", {
-    description: "Publish findings from a completed scan.",
+    description:
+      "Publish a completed scan to Cloud or its findings to Linear or a custom destination.",
     examples: [
+      {
+        options: { to: "cloud", scan: ["SCAN_ID"], cloudEnvironment: "ENV_ID" },
+      },
       {
         args: { scanDir: "../scan-results" },
         options: {
@@ -3806,18 +3818,12 @@ export async function main(
       scanDir: repeatedValue("--scan-dir").describe(
         "Use the positional directory for one scan. Repeat this flag for destinations that accept multiple scans.",
       ),
-      // Cloud remains an internal destination, omitted from public discovery.
+      cloudEnvironment: optionalValue("--cloud-environment").describe(
+        "Authorized Cloud environment ID. For unattended uploads, it must identify a single repository.",
+      ),
       to: z
-        .string()
-        .refine(
-          (value) =>
-            value === "linear" || value === "cloud" || value === "custom",
-          {
-            message:
-              "Unsupported publication destination. Use --to linear or --to custom.",
-          },
-        )
-        .describe("Required publication destination: linear or custom."),
+        .enum(["linear", "cloud", "custom"])
+        .describe("Required publication destination."),
       findingsUrl: optionValue("--findings-url")
         .url()
         .optional()
@@ -3844,14 +3850,17 @@ export async function main(
           options: RequestInit,
         ): Promise<Response> => {
           options.signal?.throwIfAborted();
-          cloudRequestStarted = true;
+          if (options.method === "POST" || options.method === "PUT")
+            cloudRequestStarted = true;
           return (dependencies.cloudFetch ?? globalThis.fetch)(url, options);
         };
         const publicationErrorMessage = (error: unknown): string =>
           cloudRequestStarted &&
           controller.signal.aborted &&
           error === controller.signal.reason
-            ? `Any upload already in flight may have been accepted. Check Cloud before retrying.${csvRetryHint}`
+            ? options.csv !== undefined
+              ? `Any upload already in flight may have been accepted. Check Cloud before retrying.${csvRetryHint}`
+              : "Cloud publication was not confirmed. Repeat the same publication to resume its upload session."
             : errorMessage(error);
         let presentation: PublicationProgressPresenter | undefined;
         let firstSignalAt = 0;
@@ -3911,6 +3920,14 @@ export async function main(
           if (options.findingId.length > 0 && options.to !== "linear") {
             throw new CodexSecurityError(
               "--finding-id is only supported with --to linear.",
+            );
+          }
+          if (
+            options.cloudEnvironment !== undefined &&
+            (options.to !== "cloud" || options.csv !== undefined)
+          ) {
+            throw new CodexSecurityError(
+              "--cloud-environment requires --to cloud with a scan, not CSV.",
             );
           }
           const csvPath =
@@ -4027,13 +4044,55 @@ export async function main(
               ),
             ),
           );
-          let selectedScans: { scanDir: string; scanId?: string }[] =
-            directories.map((scanDir) => ({ scanDir }));
+          const prompt =
+            dependencies.publishPrompt ?? createTerminalPrompt(errorOutput);
+          const chooseRepository = async (destinations: CloudDestination[]) => {
+            const selected = await prompt.select(
+              "Which Cloud repository would you like to publish to?",
+              destinations.map((item, index) => ({
+                label: safePatchText(
+                  `${item.repository_full_name} · ${item.environment_name} · ${item.environment_id}`,
+                ),
+                value: String(index),
+              })),
+              undefined,
+              controller.signal,
+            );
+            controller.signal.throwIfAborted();
+            const destination = destinations.find(
+              (_, index) => String(index) === selected,
+            );
+            if (!destination)
+              throw new CodexSecurityError("No Cloud repository was selected.");
+            return destination;
+          };
+          const cloudOptions = {
+            environment: dependencies.environment,
+            signal: controller.signal,
+            fetch: cloudFetch,
+            session: {},
+            cloudEnvironment: options.cloudEnvironment,
+            selectDestination:
+              options.to === "cloud" && prompt.isInteractive()
+                ? chooseRepository
+                : undefined,
+          };
+          let selectedScans: {
+            scanDir: string;
+            scanId?: string;
+            savedScan?: SavedScan;
+          }[] = directories.map((scanDir) => ({ scanDir }));
           for (const requestedId of new Set(options.scan)) {
             controller.signal.throwIfAborted();
-            selectedScans.push(
-              await resolveCompletedScan(requestedId, scanDependencies),
+            const savedScan = await resolveCompletedScan(
+              requestedId,
+              scanDependencies,
             );
+            selectedScans.push({
+              scanId: savedScan.scanId,
+              scanDir: savedScan.scanDir,
+              savedScan,
+            });
           }
           if (options.workflowId !== undefined && selectedScans.length === 0) {
             selectedScans.push(
@@ -4044,12 +4103,24 @@ export async function main(
           let publicationRepository =
             scanDir === undefined ? "scan" : basename(scanDir);
           if (scanDir === undefined) {
-            const prompt =
-              dependencies.publishPrompt ?? createTerminalPrompt(errorOutput);
             if (!prompt.isInteractive()) {
               throw new CodexSecurityError(
                 `Interactive scan selection requires a terminal. Select a saved scan: codex-security publish scan --scan SCAN_ID --to ${options.to}${options.to === "linear" ? " --linear-team TEAM_ID" : ""}.`,
               );
+            }
+            let repository: string | undefined;
+            if (options.to === "cloud" && !options.dryRun) {
+              const destinations = await (
+                dependencies.listCloudDestinations ?? listCloudDestinations
+              )(cloudOptions);
+              const selected = await selectCloudDestination(
+                destinations,
+                cloudOptions,
+              );
+              repository = cloudRepositoryIdentity(selected.repository_remote);
+              // Revalidate this exact choice against current permissions for every scan.
+              cloudOptions.cloudEnvironment = undefined;
+              cloudOptions.selectDestination = async () => selected;
             }
             const saved = await scanDependencies.runWorkbench(
               workbenchArgs("list-scans", { status: "complete" }),
@@ -4060,21 +4131,38 @@ export async function main(
                 "Could not read completed Codex Security scans.",
               );
             }
-            const scans = (
-              await Promise.all(
-                listedScans.map(async (scan) => {
-                  if (!isJsonObject(scan)) return undefined;
-                  const directory = scan["scanDir"];
-                  if (!isNonEmptyString(directory)) {
-                    return undefined;
-                  }
-                  const metadata = await lstat(
-                    resolveCliPath(currentDirectory, directory),
-                  ).catch(() => undefined);
-                  return metadata?.isDirectory() === true ? scan : undefined;
-                }),
+            const scans: JsonObject[] = [];
+            // Read at most one large scan contract at a time. Recheck the selected ID before upload.
+            for (const scan of listedScans) {
+              controller.signal.throwIfAborted();
+              if (!isJsonObject(scan) || !isNonEmptyString(scan["scanDir"]))
+                continue;
+              const directory = resolveCliPath(
+                currentDirectory,
+                scan["scanDir"],
+              );
+              if (
+                !(await lstat(directory).catch(() => undefined))?.isDirectory()
               )
-            ).filter((scan): scan is JsonObject => scan !== undefined);
+                continue;
+              if (options.to === "cloud") {
+                const digest = scan["sealManifestDigest"];
+                try {
+                  const contract = await loadContract(directory, {
+                    pluginRoot: await bundledPluginRoot(),
+                    signal: controller.signal,
+                    expectedManifestDigest:
+                      typeof digest === "string" ? digest : undefined,
+                  });
+                  const identity = requireCloudScanEligibility(contract);
+                  if (repository && identity !== repository) continue;
+                } catch {
+                  controller.signal.throwIfAborted();
+                  continue;
+                }
+              }
+              scans.push(scan);
+            }
             const now = dependencies.now();
             const emphasizeRepository =
               errorOutput.isTTY === true &&
@@ -4149,7 +4237,9 @@ export async function main(
             });
             if (rows.length === 0) {
               throw new CodexSecurityError(
-                "No completed Codex Security scans are available to publish.",
+                options.to === "cloud" && listedScans.length
+                  ? "No eligible completed scans match. Choose a matching repository or run a full-repository SCM scan."
+                  : "No completed Codex Security scans are available to publish.",
               );
             }
             const columnWidth = (
@@ -4199,9 +4289,25 @@ export async function main(
                 controller.signal,
               );
               controller.signal.throwIfAborted();
-              selectedScans.push(
-                ...selected.map((scanId) => scansById.get(scanId)!),
-              );
+              if (!selected.length)
+                throw new CodexSecurityError("No completed scan was selected.");
+              for (const scanId of selected) {
+                const listed = scansById.get(scanId);
+                const savedScan = await resolveCompletedScan(
+                  scanId,
+                  scanDependencies,
+                );
+                if (
+                  !listed ||
+                  savedScan.scanId !== scanId ||
+                  (await realpath(savedScan.scanDir)) !==
+                    (await realpath(listed.scanDir))
+                )
+                  throw new CodexSecurityError(
+                    "The selected scan changed. Select the scan again.",
+                  );
+                selectedScans.push({ ...listed, savedScan });
+              }
               scanDir = selectedScans[0]!.scanDir;
             } else {
               controller.signal.throwIfAborted();
@@ -4236,8 +4342,23 @@ export async function main(
                 unique.set(identity, { ...selected, scanDir: canonical });
             }
             selectedScans = [...unique.values()];
-            scanDir = selectedScans[0]!.scanDir;
             controller.signal.throwIfAborted();
+            const attemptedPayloads = new Set<string>();
+            const publish = ({
+              scanDir: directory,
+              scanId,
+              savedScan,
+            }: (typeof selectedScans)[number]) =>
+              (dependencies.publishScanToCloud ?? publishScanToCloud)(
+                directory,
+                {
+                  ...cloudOptions,
+                  attemptedPayloads,
+                  dryRun: options.dryRun,
+                  expectedScanId: scanId,
+                  savedScan,
+                },
+              );
             if (selectedScans.length > 1) {
               cloudBatch = {
                 results: [],
@@ -4246,10 +4367,8 @@ export async function main(
                   ({ scanId, scanDir }) => scanId ?? scanDir,
                 ),
               };
-              const attemptedPayloads = new Set<string>();
-              // Keep each scan's provenance and acceptance receipt separate. Never
-              // retry a failed POST: a lost response may still have been accepted.
-              for (const { scanDir: directory, scanId } of selectedScans) {
+              for (const selected of selectedScans) {
+                const { scanDir: directory, scanId } = selected;
                 if (controller.signal.aborted) {
                   finishCancellation();
                   break;
@@ -4257,16 +4376,7 @@ export async function main(
                 cloudBatch.notAttempted.shift();
                 cloudRequestStarted = false;
                 try {
-                  const result = await (
-                    dependencies.publishScanToCloud ?? publishScanToCloud
-                  )(directory, {
-                    attemptedPayloads,
-                    environment: dependencies.environment,
-                    dryRun: options.dryRun,
-                    signal: controller.signal,
-                    fetch: cloudFetch,
-                    ...(scanId === undefined ? {} : { expectedScanId: scanId }),
-                  });
+                  const result = await publish(selected);
                   cloudBatch.results.push({ scanDir: directory, ...result });
                 } catch (error) {
                   const message = publicationErrorMessage(error);
@@ -4287,18 +4397,7 @@ export async function main(
               return cloudBatch;
             }
             singleCloudScanId = selectedScans[0]?.scanId;
-            const result = await (
-              dependencies.publishScanToCloud ?? publishScanToCloud
-            )(resolveCliPath(currentDirectory, scanDir), {
-              environment: dependencies.environment,
-              dryRun: options.dryRun,
-              signal: controller.signal,
-              fetch: cloudFetch,
-              ...(singleCloudScanId === undefined
-                ? {}
-                : { expectedScanId: singleCloudScanId }),
-            });
-            return { ...result };
+            return { ...(await publish(selectedScans[0]!)) };
           }
 
           if (options.to === "custom") {

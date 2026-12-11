@@ -2273,10 +2273,12 @@ HTTP on `localhost`, `127.0.0.0/8`, or `::1`. An empty or invalid setting
 stops preparation before authentication or network requests. Leaving it unset
 selects production. For testing, use an isolated `CODEX_SECURITY_STATE_DIR`.
 
-For `publish scan --to cloud`, the legacy `CODEX_SECURITY_CLOUD_PUBLISH_URL`
+For `publish scan --to cloud --csv`, the legacy `CODEX_SECURITY_CLOUD_PUBLISH_URL`
 overrides the API root with a complete endpoint under the same HTTPS and loopback
 rules. Only the override accepts a routing query. Both settings reject embedded
-credentials and fragments before authentication.
+credentials and fragments before authentication. For native scan uploads, unset
+`CODEX_SECURITY_CLOUD_PUBLISH_URL` and use `CODEX_SECURITY_CLOUD_BASE_URL`.
+The CLI rejects a legacy findings endpoint before sending scan artifacts.
 
 For a separately hosted Cloud UI, set `CODEX_SECURITY_CLOUD_WEB_URL` to the
 full app URL. The preview and result can then supply a repository-specific
@@ -2375,60 +2377,76 @@ The provider guide describes [package JSON and CSV](https://github.com/openai/co
 
 ### Publish completed scans
 
-The public `publish scan --help` menu describes Linear and custom publication
-from saved scans. The CSV input below belongs to Cloud publication.
-The following workflow is available to installations with Cloud publication access.
-Preview selected completed scans locally before uploading them.
+Use `publish scan --to cloud` to retain the original artifacts from a completed,
+full-repository Git scan. The selected deployment must support native scan
+imports for your artifact format. Preview a saved scan locally before uploading.
 
 ```bash
-codex-security publish scan --to cloud --dry-run --json
-codex-security publish scan --scan SCAN_ID_A --scan SCAN_ID_B \
-  --to cloud --dry-run --json
+codex-security publish scan --scan SCAN_ID --to cloud --dry-run --json
+codex-security publish scan --scan SCAN_ID --to cloud --cloud-environment ENV_ID --json
 ```
 
-The interactive picker starts with nothing selected; press Space to select and
-Enter to submit. Find IDs with `scans list --json`. Select by full ID, unique
-prefix of at least eight characters, or `latest` for the current repository.
-Local sealed artifacts are required. If two saved IDs point to the same
-directory, the CLI checks each ID against the sealed scan and reports any
-mismatch in the batch failures. Dry runs need no login or network access.
+Find IDs with `scans list --json`. Use a full ID, a unique prefix of at least
+eight characters, or `latest` for the current repository. A dry run checks the
+local evidence without a login or a network request. It cannot confirm access
+to the destination.
 
 Uploads require ChatGPT credentials saved to a file. Set
 `cli_auth_credentials_store = "file"` in Codex `config.toml`, then run
-`codex-security login` again. Login, scans and other commands use that setting
-for the Codex Security sign-in.
-A dedicated login using automatic storage can publish if Codex Security
-recorded the native file fallback. An unverified file can belong to another
-account, so Cloud publication requires an explicit file store for an ambient login.
+`codex-security login` again. A dedicated login using automatic storage can
+publish if Codex Security recorded the native file fallback. An ambient login
+requires an explicit file store because an unverified file can belong to
+another account.
 
-Use `publish scan DIR --to cloud` for one directory outside history. For
-multiple directories, repeat `--scan-dir PATH`. Each must contain one completed sealed scan, not a bulk-run
-directory or `results.jsonl`. Do not mix directories with `--scan`.
-If separate directories produce identical uploads, the CLI sends the first
-once and lists later copies in `failed`, even if the first receipt was lost.
-Check the first attempt before retrying. Dry runs still preview each copy.
-Cloud also accepts exported CSV:
+For interactive publication, omit the scan selector to choose a Cloud
+repository and then select matching scans with Space and Enter. For unattended
+publication, `--cloud-environment` must identify one authorized repository.
+For environments with multiple repositories, choose the destination in a
+terminal. The captured Git origin must match that choice. Switching the
+account or deployment during publication requires a new selection.
+
+The CLI checks the workbench's saved manifest digest for each selected ID.
+Use `publish scan DIR --to cloud` for an independently supplied scan directory.
+The publisher checks the sealed artifacts in that directory without a workbench
+record. Only publish directories you trust. A saved scan or directory without
+the original repository path and revision requires a new scan. Scoped scans,
+diffs and directory snapshots are ineligible.
+
+The upload includes the original manifest and findings. Current manifests
+contain the review summary. Older scans can include a sealed `coverage.json`.
+A Markdown report must have a recorded digest to be included. Review these
+files for sensitive content before uploading. The total upload limit is 128 MiB.
+
+For multiple scans, repeat either `--scan` or `--scan-dir`. Each directory must
+contain one completed scan. The CLI checks each saved ID even if two IDs point
+to the same directory. Within a batch, a second submission of the same scan ID
+to the same destination is reported in `failed`. Dry runs preview each copy.
+
+One scan returns a receipt directly. Multiple scans return `results`, `failed`
+and `notAttempted`. Uploads run sequentially and continue after individual
+failures. Exit code 2 indicates failure. Cancellation preserves confirmed
+receipts and returns 130 (Ctrl-C) or 143 (SIGTERM) unless every upload was
+already confirmed.
+
+Save the returned `publication` receipt. `upload_status: accepted` confirms
+artifact retention. `findingCount` describes the local findings, and
+`findingIds` is empty. This operation does not create Cloud findings or
+scan-history entries. After an interruption, repeat the same publication
+with identical artifacts and destination to resume the session. Use the
+full scan ID printed on stderr because `latest` can select a newer scan.
+
+#### Existing CSV uploads
+
+The separate CSV workflow still sends exported findings to the findings API.
 
 ```bash
 codex-security publish scan --to cloud --csv /path/outside/repository/findings.csv
 ```
 
-CSV cannot combine with scan selectors. Use the
-[CSV template](https://github.com/openai/codex-security/blob/main/examples/findings.csv)
-or `export --export-format csv` output.
-
-One scan returns a receipt directly. Multiple scans return `results`, `failed`,
-and `notAttempted` arrays. Uploads run sequentially and continue after individual
-failures, returning `2` if any fail. Cancellation returns results so far with
-`130` (Ctrl-C) or `143` (SIGTERM), unless every upload was already confirmed.
-
-Save receipts: Cloud does not store them in local history. IDs are Cloud finding
-IDs in request order. Uploads are not retried automatically. A missing receipt
-can still mean the upload succeeded; check Cloud before retrying and do not
-resend a confirmed upload. If a single upload from history fails after the
-request starts, the CLI prints the selected scan ID on stderr. Once you confirm
-the upload was rejected, run `codex-security publish scan --scan SCAN_ID --to cloud`
-with that full ID. Reusing `latest` could select a newer scan.
+Use the [CSV template](https://github.com/openai/codex-security/blob/main/examples/findings.csv)
+or `export --export-format csv` output. Omit scan selectors and
+`--cloud-environment`. CSV receipts contain Cloud finding IDs in request
+order. Check Cloud before retrying a CSV upload whose receipt was lost.
 
 ## Publish completed scans to Linear
 

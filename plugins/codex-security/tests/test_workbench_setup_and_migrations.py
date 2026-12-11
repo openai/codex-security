@@ -2107,3 +2107,33 @@ def test_current_database_does_not_inspect_historical_git_paths(monkeypatch):
         db.execute("PRAGMA query_only=ON")
         apply_migrations(db)
         assert db.execute("SELECT target_id FROM workspaces").fetchone()[0] == "bound"
+
+
+@pytest.mark.parametrize("preview", [False, True])
+def test_repository_provenance_upgrade_preserves_both_migration_histories(preview):
+    provenance = next(m for m in SCHEMA.MIGRATIONS if m[0] == 84)
+    extra = ((48, *provenance[1:]),) if preview else ()
+    with historical_database(48 if preview else 84, extra) as db:
+        insert_historical_row(db, "workspaces", "then", id="legacy-workspace")
+        insert_legacy_scan(db, "then")
+        remote = "https://github.com/example/original.git"
+        if preview:
+            db.execute(
+                "UPDATE scans SET target_remote = ?, target_repository_path = '.', "
+                "target_provenance_recorded = 1",
+                (remote,),
+            )
+        for _ in range(2):
+            apply_migrations(db)
+            assert [
+                tuple(r)
+                for r in db.execute("SELECT version, name FROM schema_migrations ORDER BY version")
+            ] == EXPECTED_MIGRATIONS
+            assert tuple(
+                db.execute(
+                    "SELECT target_remote, target_repository_path, target_provenance_recorded, "
+                    "seal_report_digest FROM scans"
+                ).fetchone()
+            ) == ((remote, ".", 1, None) if preview else (None, None, 0, None))
+            assert db.execute("SELECT handoff_only FROM finding_issue_receipts").fetchall() == []
+            assert db.execute("PRAGMA foreign_key_check").fetchall() == []

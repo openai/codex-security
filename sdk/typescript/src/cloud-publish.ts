@@ -1,9 +1,31 @@
+import { hash } from "node:crypto";
+import {
+  checkImportContent,
+  CloudImportClient,
+  type CloudImportSession,
+  type ImportContent,
+} from "./cloud-import.js";
+import type {
+  ImportDestination,
+  ImportedScanReceipt,
+  ImportArtifactDeclaration,
+} from "./cloud-import-models.js";
+import {
+  requireCloudScanEligibility,
+  cloudRepositoryIdentity,
+} from "./cloud-scan-eligibility.js";
+import type { SavedScan } from "./saved-scan.js";
 import { existsSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { readFile, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import { parse as parseToml } from "smol-toml";
-import { loadContract, sha256Text as sha256 } from "./contract.js";
+import {
+  loadContractWithScanDirectory,
+  readScanFile,
+  validatedFileDigests,
+  sha256Text as sha256,
+} from "./contract.js";
 import {
   AuthenticationRequiredError,
   CodexSecurityError,
@@ -25,7 +47,7 @@ import {
   withCredentialHomeLock,
   expandHome,
 } from "./runtime.js";
-import { canonicalJson } from "./record.js";
+import { canonicalJson, isRecord } from "./record.js";
 import { notify } from "./value.js";
 import { VERSION } from "./version.js";
 import { cloudPublishUrl } from "./cloud-endpoint.js";
@@ -51,11 +73,22 @@ export interface CloudPublicationResult {
   scanId: string;
   findingIds: string[];
   findingCount: number;
+  publication?: ImportedScanReceipt;
   dryRun?: true;
   findings?: Finding[];
 }
 
-interface CloudPublicationDependencies {
+export type CloudDestination = ImportDestination;
+export interface CloudPublicationDependencies {
+  session?: CloudImportSession;
+  cloudEnvironment?: string;
+  /** Request the destination independently of the scan artifacts. */
+  selectDestination?: (
+    destinations: ImportDestination[],
+  ) => Promise<ImportDestination>;
+  /** Trusted completed workbench record; never derive this from imported artifacts. */
+  savedScan?: SavedScan;
+
   attemptedPayloads?: Set<string>;
   environment?: NodeJS.ProcessEnv;
   fetch?: (url: string, options: RequestInit) => Promise<Response>;
@@ -63,23 +96,166 @@ interface CloudPublicationDependencies {
   dryRun?: boolean;
 }
 
+export async function listCloudDestinations(
+  dependencies: CloudPublicationDependencies = {},
+): Promise<ImportDestination[]> {
+  return new CloudImportClient(
+    dependencies,
+    readCloudCredentials,
+  ).destinations();
+}
+
+// Selection must be independent of scan metadata, including a saved Git origin.
+export async function selectCloudDestination(
+  destinations: CloudDestination[],
+  { cloudEnvironment, selectDestination }: CloudPublicationDependencies,
+): Promise<CloudDestination> {
+  const choices = destinations.filter(
+    (item) =>
+      cloudEnvironment === undefined ||
+      item.environment_id === cloudEnvironment,
+  );
+  if (!choices.length)
+    throw new CodexSecurityError(
+      "No existing authorized Cloud destination matches the selected environment.",
+    );
+  if (cloudEnvironment !== undefined && choices.length === 1)
+    return choices[0]!;
+  if (!selectDestination)
+    throw new CodexSecurityError(
+      "Scan publication requires an independently selected Cloud repository. Specify --cloud-environment for an environment with one repository, or use an interactive terminal.",
+    );
+
+  const selected = await selectDestination(choices);
+  const match = choices.find(
+    (item) =>
+      item.environment_id === selected.environment_id &&
+      item.repository_id === selected.repository_id &&
+      item.connector_id === selected.connector_id &&
+      cloudRepositoryIdentity(item.repository_remote) ===
+        cloudRepositoryIdentity(selected.repository_remote),
+  );
+  if (!match)
+    throw new CodexSecurityError(
+      "The selected Cloud repository is not an authorized destination.",
+    );
+  return match;
+}
+
 export async function publishScanToCloud(
   scanDirectory: string,
-  dependencies: CloudPublicationDependencies & {
-    expectedScanId?: string;
-  } = {},
+  dependencies: CloudPublicationDependencies & { expectedScanId?: string } = {},
 ): Promise<CloudPublicationResult> {
-  const { manifest, findings } = await loadContract(scanDirectory, {
-    pluginRoot: await bundledPluginRoot(),
-    signal: dependencies.signal,
-    expectedScanId: dependencies.expectedScanId,
-  });
-  if (findings.findings.length === 0) {
+  const saved = dependencies.savedScan;
+  const seal = saved?.["sealManifestDigest"];
+  if (saved && typeof seal !== "string")
     throw new CodexSecurityError(
-      "The completed scan has no findings to publish.",
+      "The saved scan has no sealed manifest digest. Run a new scan before publishing.",
     );
+  const { contract, scanDirectory: directory } =
+    await loadContractWithScanDirectory(scanDirectory, {
+      pluginRoot: await bundledPluginRoot(),
+      signal: dependencies.signal,
+      expectedScanId: dependencies.expectedScanId,
+      expectedManifestDigest: typeof seal === "string" ? seal : undefined,
+    });
+  const repository = requireCloudScanEligibility(contract);
+  const { scan } = contract.manifest;
+  if (saved) {
+    const provenance = saved["repositoryProvenance"];
+    if (
+      saved.scanId !== scan.id ||
+      !isRecord(saved["progress"]) ||
+      saved["progress"]["status"] !== "complete" ||
+      (await realpath(saved.scanDir)) !== directory ||
+      !isRecord(provenance) ||
+      provenance["remote"] !== scan.target.remote ||
+      provenance["repositoryPath"] !== scan.target.repositoryPath
+    )
+      throw new CodexSecurityError(
+        "Cloud publication artifacts do not match the completed workbench record and saved repository provenance.",
+      );
   }
-  return publishCloudPayload(manifest.scan, findings.findings, dependencies);
+
+  // Bind the exact bytes uploaded to the digests checked by the sealed-contract reader.
+  const verified = validatedFileDigests.get(contract.manifest)!;
+  const names: ImportArtifactDeclaration["name"][] = [
+    "scan-manifest.json",
+    "findings.json",
+  ];
+  if (scan.coverageRef) names.push(scan.coverageRef);
+  const reportSeal = saved?.["sealReportDigest"];
+  if (verified.has("report.md") || typeof reportSeal === "string")
+    names.push("report.md");
+  const bytes = new Map<ImportArtifactDeclaration["name"], Buffer>();
+  const artifacts: ImportArtifactDeclaration[] = [];
+  for (const name of names) {
+    const contents = await readScanFile(
+      directory,
+      name,
+      "Cloud publication artifact",
+      dependencies.signal,
+    );
+    const digest = hash("sha256", contents);
+    const expected = verified.get(name);
+    if (
+      name === "report.md" &&
+      typeof reportSeal === "string" &&
+      reportSeal !== "sha256:" + digest
+    )
+      throw new CodexSecurityError(
+        "The saved report.md changed after completion.",
+      );
+    if ((name !== "report.md" || expected !== undefined) && expected !== digest)
+      throw new CodexSecurityError(
+        `Scan artifact changed after validation: ${name}.`,
+      );
+    bytes.set(name, contents);
+    artifacts.push({ name, sha256: digest, size_bytes: contents.byteLength });
+  }
+  const content: ImportContent = {
+    protocol_version: 1,
+    source_scan_id: scan.id,
+    repository_remote: scan.target.remote!,
+    repository_path: ".",
+    target_kind: scan.target.kind as "git_revision" | "git_worktree",
+    coverage_mode: "full_repository",
+    base_commit: scan.target.revision!,
+    snapshot_digest:
+      scan.target.snapshotDigest?.replace(
+        /^codex-security-snapshot\/v1:sha256:/u,
+        "",
+      ) ?? null,
+    scan_started_at: scan.startedAt,
+    scan_completed_at: scan.completedAt,
+    artifacts,
+  };
+
+  checkImportContent(content);
+  if (dependencies.dryRun)
+    return {
+      scanId: scan.id,
+      findingIds: [],
+      findingCount: contract.findings.findings.length,
+      dryRun: true,
+      findings: contract.findings.findings,
+    };
+
+  const client = new CloudImportClient(dependencies, readCloudCredentials);
+  const destinations = await client.destinations();
+  const destination = await selectCloudDestination(destinations, dependencies);
+  if (cloudRepositoryIdentity(destination.repository_remote) !== repository)
+    throw new CodexSecurityError(
+      "The scan repository does not match the independently selected Cloud destination. No artifacts were uploaded.",
+    );
+
+  const publication = await client.publish(content, destination, bytes);
+  return {
+    scanId: scan.id,
+    findingIds: [],
+    findingCount: contract.findings.findings.length,
+    publication,
+  };
 }
 
 export async function publishFindingsCsvToCloud(

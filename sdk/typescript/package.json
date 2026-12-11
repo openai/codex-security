@@ -82,6 +82,8 @@
     "format": "prettier --check --ignore-path .gitignore --ignore-path .prettierignore \"**/*.{cjs,mjs,js,ts,mts,tsx,json}\" \"../../.github/scripts/*.mts\" \"../../docker/wolfi/*.mts\" \"../../examples/custom-validation/*.mts\" \"../../evals/{secret-discovery,standard-time-budget,workflow-routing}/*.mts\" \"../../evals/triage-finding/{assertions,scripts,sastbench/assertions,sastbench/scripts}/*.mts\" \"../../evals/triage-finding/types.ts\" \"../../evals/tsconfig.json\" && node scripts/check-markdown.mjs",
     "generate:models": "node scripts/generate-models.cjs",
     "generate:models:check": "node scripts/generate-models.cjs --check",
+    "generate:cloud-models": "node scripts/generate-cloud-import-models.cjs",
+    "generate:cloud-models:check": "node scripts/generate-cloud-import-models.cjs --check",
     "generate:external-import-models": "node scripts/generate-external-import-models.cjs",
     "generate:external-import-models:check": "node scripts/generate-external-import-models.cjs --check",
     "lint": "tsc --noEmit",
@@ -91,7 +93,7 @@
     "test:mcp": "node --run build:plugin && pnpm --dir ../../plugins/codex-security/mcp-app run test:mcp",
     "test:mutation": "pnpm --dir ../mutation install --frozen-lockfile && pnpm --dir ../mutation run test:sdk",
     "test:package": "node scripts/smoke-package.mjs",
-    "types": "node scripts/generate-plugin-defaults.mjs --check && pnpm run generate:models:check && pnpm run generate:external-import-models:check && pnpm --dir ../../plugins/codex-security/mcp-app run typecheck && tsc --noEmit"
+    "types": "node scripts/generate-plugin-defaults.mjs --check && pnpm run generate:models:check && pnpm run generate:cloud-models:check && pnpm run generate:external-import-models:check && pnpm --dir ../../plugins/codex-security/mcp-app run typecheck && tsc --noEmit"
   },
   "dependencies": {
     "@inquirer/checkbox": "5.3.1",

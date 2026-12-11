@@ -19,6 +19,10 @@ export interface ScanManifest {
       targetId: string;
       displayName: string;
       remote?: string;
+      /**
+       * Path from the repository root to the scan target at scan start. A dot denotes the root.
+       */
+      repositoryPath?: string;
       revision?: string;
       baseRevision?: string;
       headRevision?: string;
