@@ -1028,6 +1028,7 @@ describe("multiscan", () => {
       const [legacy] = await results(first.resultsPath);
       delete legacy!["targetId"];
       delete legacy!["resolvedScope"];
+      delete legacy!["resolvedPaths"];
       const ledger = `${JSON.stringify(legacy)}\n`;
       await writeFile(first.resultsPath, ledger);
       expect(await runMultiscan(options(paths, security))).toMatchObject({
@@ -1083,6 +1084,7 @@ describe("multiscan", () => {
 
       const [legacy] = await results(first.resultsPath);
       delete legacy!["resolvedScope"];
+      delete legacy!["resolvedPaths"];
       await writeFile(first.resultsPath, `${JSON.stringify(legacy)}\n`);
       expect(await runMultiscan(options(paths, security))).toMatchObject({
         completed: 1,
