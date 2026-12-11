@@ -24,6 +24,7 @@ from snapshot_sqlite import readonly_sqlite_uri
 from workbench.receipt_snapshots import (
     _CacheLimits,
     _match_reset_snapshot,
+    _match_thread_snapshot,
     _missing_cache_fields,
     _record_reset_snapshot,
     _reset_thread_usage,
@@ -1003,7 +1004,7 @@ def _read_rollout_usage(
     period_reads_missing = False
     reset_receipts = None
     raw_reset = _empty_token_usage()
-    reset_snapshots: dict[tuple[int, int], dict[str, int]] = {}
+    reset_snapshots: dict[tuple[int, int], list[dict[str, int]]] = {}
     tentative_writes = False
     leading_snapshots: dict[tuple[int, int], tuple[dict[str, int], set[str]]] = {}
     worker_totals: dict[tuple[int, int], dict[str, int]] = {}
@@ -1560,6 +1561,8 @@ def _read_rollout_usage(
                 delayed_reset = None
                 if reset_receipts is not None:
                     reset_limits.add(usage, reads_missing)
+                    if usage["outputTokens"] and "reasoning_output_tokens" not in payload["usage"]:
+                        reset_limits.reasoning_missing = True
                     _add_token_usage(raw_reset, usage)
                     _add_token_usage(reset_receipts, usage)
                     reset_details = _match_reset_snapshot(
@@ -2002,7 +2005,9 @@ def _read_rollout_usage(
             )
             matched_earlier = False
             if matches_receipts:
-                baseline, filled = _with_receipt_details(snapshot, missing, native_baseline)
+                baseline, filled = _match_thread_snapshot(
+                    snapshot, missing, native_baseline, last_thread_usage, cache_limits
+                )
                 if baseline is None and has_inherited_prefix and not reset:
                     # As with a leading snapshot, the worker alone may still
                     # reach this total on a later receipt.

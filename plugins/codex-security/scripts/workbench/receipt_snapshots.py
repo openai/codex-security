@@ -35,6 +35,7 @@ class _CacheLimits:
     writes: int = 0
     combined: int = 0
     reads_missing: bool = False
+    reasoning_missing: bool = False
 
     def add(self, usage: dict[str, int], reads_missing: bool) -> None:
         # A delayed count can use free input only from responses that omitted it.
@@ -95,6 +96,26 @@ def _with_receipt_details(
     return completed, missing - available
 
 
+def _match_thread_snapshot(
+    snapshot: dict[str, int],
+    missing: set[str],
+    baseline: dict[str, int],
+    thread: dict[str, int] | None,
+    limits: _CacheLimits | None,
+) -> tuple[dict[str, int] | None, set[str]]:
+    # A parent replay can also arrive after the thread confirmed a reset.
+    # Ignore impossible cache counts without dropping independent reasoning.
+    if (
+        limits is not None
+        and thread is not None
+        and _same_token_totals(thread, snapshot)
+        and limits.exceeded(snapshot)
+    ):
+        missing = missing | {"cachedInputTokens", "cacheWriteInputTokens"}
+        snapshot = {**snapshot, "cachedInputTokens": 0, "cacheWriteInputTokens": 0}
+    return _with_receipt_details(snapshot, missing, baseline)
+
+
 def _retain_cache_baseline(
     previous: dict[str, int], snapshot: dict[str, int], missing: set[str]
 ) -> dict[str, int] | None:
@@ -142,6 +163,14 @@ def _reset_thread_usage(
     if "reasoningOutputTokens" in matched:
         receipts = {**receipts, "reasoningOutputTokens": matched["reasoningOutputTokens"]}
         raw = {**raw, "reasoningOutputTokens": matched["reasoningOutputTokens"]}
+    # An earlier read subtotal can rule out the matching writes. Try them
+    # against the thread's own read count before falling back to that subtotal.
+    if "cacheWriteInputTokens" in matched and "cachedInputTokens" not in missing:
+        exact = {**receipts, "cacheWriteInputTokens": matched["cacheWriteInputTokens"]}
+        exact.pop("cacheWriteInputTokensReported", None)
+        result = fill(exact)
+        if result is not None:
+            return result
     result = fill(receipts)
     if result is not None:
         return result
@@ -161,7 +190,7 @@ def _record_reset_snapshot(
     snapshot: dict[str, int],
     missing: set[str],
     receipts: dict[str, int],
-    snapshots: dict[tuple[int, int], dict[str, int]],
+    snapshots: dict[tuple[int, int], list[dict[str, int]]],
     *,
     repeated: bool,
     raw: dict[str, int],
@@ -184,7 +213,11 @@ def _record_reset_snapshot(
                 return
             if omitted and raw[key] == 0:
                 missing = missing | {key}
-        if snapshot["reasoningOutputTokens"] != raw["reasoningOutputTokens"]:
+        # A missing reasoning count is a lower bound, not an explicit zero.
+        reasoning = raw["reasoningOutputTokens"]
+        if snapshot["reasoningOutputTokens"] < reasoning or (
+            not limits.reasoning_missing and snapshot["reasoningOutputTokens"] != reasoning
+        ):
             missing = missing | {"reasoningOutputTokens"}
     # A sparse repeat fills only the fields it reports.
     details = {
@@ -194,26 +227,26 @@ def _record_reset_snapshot(
     }
     if details:
         pair = snapshot["inputTokens"], snapshot["outputTokens"]
-        snapshots.setdefault(pair, {}).update(details)
+        snapshots.setdefault(pair, []).append(details)
         _match_reset_snapshot(receipts, snapshots, limits)
 
 
 def _match_reset_snapshot(
     receipts: dict[str, int],
-    reset_snapshots: dict[tuple[int, int], dict[str, int]],
+    reset_snapshots: dict[tuple[int, int], list[dict[str, int]]],
     limits: _CacheLimits,
 ) -> dict[str, int]:
     # The continuing counter may already exceed this snapshot. Match
     # the receipts since the possible reset by input and output instead.
     pair = receipts["inputTokens"], receipts["outputTokens"]
-    details = reset_snapshots.pop(pair, {})
-    if not details:
-        return details
-    # Check the snapshot before replacing a valid subtotal. A later receipt
-    # cannot supply missing input for an earlier cache count.
-    candidate = {**receipts, **details}
-    if not limits.exceeded(candidate):
+    matched: dict[str, int] = {}
+    # Apply reports in order, just as when the receipt arrives first. A
+    # replay that exceeds the limits must not erase an earlier valid report.
+    for details in reset_snapshots.pop(pair, []):
+        matched.update(details)
+        if limits.exceeded({**receipts, **details}):
+            continue
         receipts.update(details)
         if "cacheWriteInputTokens" in details:
             receipts.pop("cacheWriteInputTokensReported", None)
-    return details
+    return matched
