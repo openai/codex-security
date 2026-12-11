@@ -127,10 +127,9 @@ function repairStableTargets(
     const validated = workspaceColumns.has("target_path_unvalidated")
       ? "target_path_unvalidated = 0 AND "
       : "";
-    return Boolean(
-      database
-        .prepare(
-          `
+    const missing = database
+      .prepare(
+        `
           SELECT EXISTS (
             SELECT 1 FROM workspaces
             WHERE (target_id IS NOT NULL OR (${validated}target_path IS NOT NULL))
@@ -139,21 +138,21 @@ function repairStableTargets(
             SELECT 1 FROM (SELECT DISTINCT target_id FROM scans) AS scans
             WHERE NOT EXISTS (SELECT 1 FROM security_targets WHERE id = scans.target_id)
           ) AS missing`,
-        )
-        .get()!.missing,
-    );
+      )
+      .get()!.missing;
+    if (!missing) return false;
+  } else if (recordedRepository) {
+    // Keep a missing workspace column or index visible to Python until we
+    // know whether we can finish the backfill for the recorded migration 67.
+    const [table, , scanColumn] = migration(16).statements;
+    applyRepairStatement(database, table);
+    addColumn(database, scanColumn);
+  } else {
+    repairSchema(database, 16);
   }
-  for (const statement of migration(16).statements) {
-    // A missing index or workspace column may be Python's only signal to
-    // backfill an already recorded 67. Restore just what later SQL needs.
-    if (
-      recordedRepository &&
-      !statement.startsWith("CREATE TABLE ") &&
-      !statement.startsWith("ALTER TABLE scans")
-    )
-      continue;
-    applyRepairStatement(database, statement);
-  }
+  // Migration 34 copies scan target IDs into finding_repositories.
+  database.exec(`UPDATE scans SET target_id = NULL WHERE target_id IS NOT NULL
+    AND NOT EXISTS (SELECT 1 FROM security_targets WHERE id = scans.target_id)`);
   return true;
 }
 
@@ -208,51 +207,59 @@ function completionOrder(database: DatabaseSync): string[] | undefined {
   const sequence = columns(database, "scans").has("completion_sequence");
   const select =
     "SELECT id, started_at, completed_at FROM scans WHERE status='complete'";
-  const pending = database
-    .prepare(select + (sequence ? " AND completion_sequence IS NULL" : ""))
-    .all();
-  if (!pending.length) return [];
-  const recorded = sequence
-    ? database
-        .prepare(
-          select +
-            " AND completion_sequence IS NOT NULL ORDER BY completion_sequence",
-        )
-        .all()
-    : [];
-  const times = (rows: typeof pending) => {
+  function completions(filter: string) {
     const result: Completion[] = [];
-    for (const row of rows) {
+    for (const row of database.prepare(select + filter).all()) {
       const time = completionTime(row.completed_at) ??
         completionTime(row.started_at) ?? { second: 0, fraction: "" };
       if (time === "legacy") return;
       result.push({ ...time, id: String(row.id) });
     }
     return result;
-  };
-  const sorted = times(pending)?.sort(compareCompletion);
-  const ordered = times(recorded);
-  if (!sorted || !ordered) return;
+  }
+  const pending = completions(
+    sequence ? " AND completion_sequence IS NULL" : "",
+  );
+  if (!pending) return;
+  if (!pending.length) return [];
+  const recorded = sequence
+    ? completions(
+        " AND completion_sequence IS NOT NULL ORDER BY completion_sequence",
+      )
+    : [];
+  if (!recorded) return;
+  pending.sort(compareCompletion);
   // Preserve recorded order even across a clock rollback. Merge unsequenced
   // completions before the first recorded scan with a later completion time.
   const ids: string[] = [];
   let at = 0;
-  for (const row of ordered) {
-    while (at < sorted.length && compareCompletion(sorted[at], row) <= 0)
-      ids.push(sorted[at++].id);
+  for (const row of recorded) {
+    while (at < pending.length && compareCompletion(pending[at], row) <= 0)
+      ids.push(pending[at++].id);
     ids.push(row.id);
   }
-  while (at < sorted.length) ids.push(sorted[at++].id);
+  while (at < pending.length) ids.push(pending[at++].id);
   return ids;
 }
 
+type RepositoryRepair = "ready" | "backfill" | "deferred";
+
 function repairRepositorySchema(
   database: DatabaseSync,
-  backfill: boolean,
-): boolean {
-  if (!canRepairRepositoryIdentities(database, backfill)) return false;
+  needsTargets: boolean,
+): RepositoryRepair {
+  const backfill =
+    needsTargets ||
+    !columns(database, "security_targets").has("repository_identity") ||
+    !database
+      .prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'security_targets_by_repository_identity'",
+      )
+      .get();
+  // Preserve missing columns, indexes and receipts when Python must finish the repair.
+  if (!canRepairRepositoryIdentities(database, backfill)) return "deferred";
   const order = completionOrder(database);
-  if (!order) return false;
+  if (!order) return "deferred";
   repairSchema(database, 67);
   if (order.length) {
     database.exec(
@@ -269,7 +276,7 @@ function repairRepositorySchema(
     update.setReadBigInts(true);
     for (const id of order) update.run(++sequence, id);
   }
-  return true;
+  return backfill ? "backfill" : "ready";
 }
 
 function migrateWorkflowResults(database: DatabaseSync): void {
@@ -332,38 +339,34 @@ export function applyMigrations(
           .run(item.version, item.name, new Date().toISOString());
       }
     };
-    let deferredTargets: Migration | undefined;
-    let backfill = false;
-    let repositoryReady = applied.has(67);
+    const recordedRepository = applied.has(67);
+    let targets: Migration | undefined;
+    let repository: RepositoryRepair | undefined = recordedRepository
+      ? "ready"
+      : undefined;
     for (const item of selected) {
       if (item.version === 6) {
         // Preserve the original one-line index declaration in sqlite_schema.
         for (const statement of migration(6).statements)
           applyRepairStatement(database, statement.replaceAll("\n", " "));
       } else if (item.version === 16) {
-        backfill = repairStableTargets(database, applied.has(67));
-        if (backfill && applied.has(67)) {
-          deferredTargets = item;
-          continue;
+        if (repairStableTargets(database, recordedRepository)) {
+          targets = item;
+          if (recordedRepository) continue;
         }
       } else if (item.version === 67) {
-        backfill ||=
-          !applied.has(67) ||
-          !columns(database, "security_targets").has("repository_identity") ||
-          !database
-            .prepare(
-              "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'security_targets_by_repository_identity'",
-            )
-            .get();
-        repositoryReady = repairRepositorySchema(database, backfill);
-        if (!repositoryReady) {
-          // A missing receipt, column or dangling target tells Python which
-          // historical state still requires its repository discovery.
-          backfill = false;
-          continue;
-        }
+        repository = repairRepositorySchema(
+          database,
+          !!targets || !recordedRepository,
+        );
+        if (repository === "deferred") continue;
       } else if (item.version === 68 && !applied.has(68)) {
-        if (!repositoryReady || !canUpgradeLinuxGenerations(database)) continue;
+        if (
+          !repository ||
+          repository === "deferred" ||
+          !canUpgradeLinuxGenerations(database)
+        )
+          continue;
       } else if ([69, 70, 71, 81, 82, 83].includes(item.version)) {
         // These releases only add columns. Keep partially recorded previews.
         repairSchema(database, item.version);
@@ -386,15 +389,14 @@ export function applyMigrations(
       if (addColumn(database, threshold)) database.exec(backfillThreshold);
       addColumn(database, count);
     }
-    if (backfill) {
-      if (deferredTargets) {
+    if (repository === "deferred") return;
+    if (targets || repository === "backfill") {
+      if (targets && recordedRepository) {
         repairSchema(database, 16);
-        record(deferredTargets);
+        record(targets);
       }
-      for (const table of ["workspaces", "scans"]) {
-        database.exec(`UPDATE ${table} SET target_id = NULL WHERE target_id IS NOT NULL
-          AND NOT EXISTS (SELECT 1 FROM security_targets WHERE id = ${table}.target_id)`);
-      }
+      database.exec(`UPDATE workspaces SET target_id = NULL WHERE target_id IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM security_targets WHERE id = workspaces.target_id)`);
       backfillTargets(database);
     }
   });

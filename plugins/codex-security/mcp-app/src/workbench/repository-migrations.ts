@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
-import { basename, parse, sep } from "node:path";
+import { hash } from "node:crypto";
+import { parse, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 
 function hasColumn(database: DatabaseSync, table: string, column: string) {
@@ -43,16 +43,13 @@ export function canRepairRepositoryIdentities(
   database: DatabaseSync,
   backfill: boolean,
 ): boolean {
-  const hasIdentity = hasColumn(
-    database,
-    "security_targets",
-    "repository_identity",
-  );
   if (
-    hasIdentity &&
     !hasColumn(database, "scans", "repository_generation") &&
+    hasColumn(database, "security_targets", "repository_identity") &&
     database
-      .prepare("SELECT 1 FROM schema_migrations WHERE version = 67")
+      .prepare(
+        "SELECT 1 FROM schema_migrations WHERE version = 67 AND name = 'persist repository identities'",
+      )
       .get() &&
     database
       .prepare(
@@ -65,16 +62,16 @@ export function canRepairRepositoryIdentities(
   // Registration during backfill can also upgrade generations.
   if (!canUpgradeLinuxGenerations(database)) return false;
 
-  // Historical scans cannot acquire a live checkout's identity. Unscanned
-  // targets can, so leave them to Python's scoped Git discovery. No filesystem
-  // probe or Git executable is needed for the scan-only upgrade.
+  // Python can bind or replace an unscanned target's identity, even when
+  // registering a scan under another spelling of its current_path. Only
+  // history by exact path or target ID prevents that checkout discovery.
   return !database
     .prepare(
       `
     WITH candidates(path) AS (
       SELECT target_path FROM workspaces WHERE target_path IS NOT NULL${validatedWorkspace(database)}
-      UNION
-      SELECT current_path FROM security_targets ${hasIdentity ? "WHERE repository_identity IS NULL" : ""}
+      UNION ALL
+      SELECT current_path FROM security_targets
     )
     SELECT 1 FROM candidates
     LEFT JOIN security_targets AS target ON target.current_path = candidates.path
@@ -87,12 +84,7 @@ export function canRepairRepositoryIdentities(
 }
 
 export function stableTargetId(path: string): string {
-  return (
-    "target_sha256_" +
-    createHash("sha256")
-      .update("local-workspace\0" + path)
-      .digest("hex")
-  );
+  return "target_sha256_" + hash("sha256", "local-workspace\0" + path);
 }
 
 // Match str(Path(path)) when hashing old rows. Resolving '..' could silently
@@ -105,7 +97,17 @@ function targetPath(path: string): string {
     .slice(root.length)
     .split(sep)
     .filter((part) => part && part !== ".");
+  // pathlib gives a UNC share root a trailing separator even when omitted.
+  if (root.startsWith("\\\\") && !root.endsWith(sep)) return root + sep;
   return root + parts.join(sep) || ".";
+}
+
+// WindowsPath equality is case-insensitive, but the stable ID hashes the
+// original spelling. Use this comparison only after a primary-key conflict.
+function samePath(left: string, right: string): boolean {
+  return sep === "\\"
+    ? left.toLowerCase() === right.toLowerCase()
+    : left === right;
 }
 
 export function backfillTargets(database: DatabaseSync): void {
@@ -137,14 +139,14 @@ export function backfillTargets(database: DatabaseSync): void {
       const canonical = targetPath(path);
       id = stableTargetId(canonical);
       const timestamp = new Date().toISOString();
-      const name = canonical === "." ? "" : basename(canonical);
+      const name = canonical === "." ? "" : parse(canonical).base;
       if (!insert.run(id, path, name, timestamp, timestamp).changes) {
         const existing = database
           .prepare("SELECT current_path FROM security_targets WHERE id = ?")
           .get(id);
         if (
           !existing ||
-          targetPath(String(existing.current_path)) !== canonical
+          !samePath(targetPath(String(existing.current_path)), canonical)
         )
           throw new Error(
             "The repository target changed while it was being registered.",

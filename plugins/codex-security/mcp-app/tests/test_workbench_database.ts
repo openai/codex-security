@@ -856,9 +856,23 @@ test("repairs recorded Deep Scan and target migrations and restores missing stab
   );
   insertScan(database);
   database.exec(
-    "UPDATE workspaces SET thread_id = 'owner'; UPDATE scans SET continuation_thread_id = 'continuation', target_id = 'obsolete-id'",
+    `UPDATE workspaces SET thread_id = 'owner';
+     UPDATE scans SET continuation_thread_id = 'continuation', target_id = 'obsolete-id';
+     INSERT INTO findings (id, fingerprint, rule_id, identity_anchor, created_at, updated_at)
+       VALUES ('finding', 'fingerprint', 'rule', 'anchor', 'created', 'updated');
+     INSERT INTO finding_occurrences
+       (id, finding_id, scan_id, title, summary, severity, confidence, remediation, created_at)
+       VALUES ('occurrence', 'finding', 'scan', 'title', 'summary', 'high', 'high', 'fix', 'created');`,
   );
   applyMigrations(database);
+  assert.deepEqual(
+    database
+      .prepare(
+        "SELECT * FROM finding_repositories WHERE repository_id='obsolete-id'",
+      )
+      .all(),
+    [],
+  );
   const targetId =
     "target_sha256_" +
     createHash("sha256")
