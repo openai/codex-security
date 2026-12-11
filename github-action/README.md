@@ -3,6 +3,8 @@
 Run Codex Security scans in GitHub Actions. Scan a repository or pull request,
 check findings against a severity threshold, and export JSON and SARIF reports.
 
+[Quick start](#quick-start) · [Pull requests](#scan-pull-requests) · [Inputs](#inputs) · [Outputs](#outputs) · [Troubleshooting](#troubleshooting)
+
 ## Quick start
 
 Use a GitHub-hosted Ubuntu 24.04 x64 runner on GitHub.com or GitHub Enterprise
@@ -12,10 +14,12 @@ with access to the selected model. OpenAI is the default provider. See
 
 Add your API key as a repository secret named `CODEX_SECURITY_API_KEY`, then
 save this workflow in `.github/workflows/codex-security.yml`.
-Replace `REPLACE_WITH_REVIEWED_COMMIT` with the full distribution SHA from an
-`action-vX.Y.Z` release that includes automatic Ubuntu sandbox setup.
-For older pins, including `action-v0.6.0`, keep the [manual sandbox setup](https://github.com/openai/codex-security/blob/action-v0.6.0/github-action/README.md#ubuntu-sandbox-setup).
-When using a fork, replace `openai` with the fork owner.
+Open the [GitHub releases](https://github.com/openai/codex-security/releases) and
+select the `action-vX.Y.Z` release you have reviewed. Copy the **full distribution
+commit SHA** from its release notes into `REPLACE_WITH_REVIEWED_COMMIT`. The
+distribution commit contains the Action bundles and CLI dependency lock.
+When updating the SHA, review the new release and run the workflow manually
+before relying on its scheduled runs. For a fork, use its owner and release.
 
 The [repository workflow](examples/repository.yml) below uses `gpt-5.6-sol` and
 an estimated $5 cost limit. Change `max-cost` to adjust the budget, or remove it
@@ -44,6 +48,7 @@ jobs:
           persist-credentials: false
       - name: Scan the repository
         id: security
+        # Choose the distribution SHA as described at https://github.com/openai/codex-security/tree/main/github-action#quick-start
         uses: openai/codex-security@REPLACE_WITH_REVIEWED_COMMIT
         with:
           scope: repository
@@ -114,8 +119,8 @@ sandbox requirements apply on both supported GitHub Cloud hosts.
 ## Inference providers
 
 `provider` and `model` map to `codex-security scan --provider` and `--model`.
-The CLI configures the provider and validates its model requirements. The Action
-uses the same provider names and forwards only the selected provider's credentials:
+The Action supports the four providers below and forwards credentials for the one
+you select. The pinned CLI configures the provider and validates the model.
 
 | `provider`         | Step environment                                       |
 | ------------------ | ------------------------------------------------------ |
@@ -124,9 +129,11 @@ uses the same provider names and forwards only the selected provider's credentia
 | `openrouter`       | `OPENROUTER_API_KEY`                                   |
 | `fireworks`        | `FIREWORKS_API_KEY`                                    |
 
-OpenAI retains the `gpt-5.6-sol` default. Other providers require an explicit
-model ID your credentials can access. For example, replace the scan step in the
-quick start with:
+OpenAI scans in the Action require an API key in the step environment. The
+standalone CLI can also use a saved ChatGPT login. The Action supplies
+`gpt-5.6-sol` when you omit the OpenAI model. For other providers, pass a model
+ID your credentials can access. For example, replace the quick-start scan step
+with:
 
 ```yaml
 - name: Scan with OpenRouter
@@ -138,11 +145,10 @@ quick start with:
     OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
 ```
 
-Use `provider: fireworks` and `FIREWORKS_API_KEY` for Fireworks. These providers
-require a reviewed Action revision containing the `provider` input;
-`action-v0.3.0` supports OpenAI only. Installation and dry runs receive no provider
-credentials. For CLI settings beyond the Action's named inputs, use the
-[CLI workflow](../examples/github-actions/README.md).
+Use `provider: fireworks` and `FIREWORKS_API_KEY` for Fireworks. Installation and
+dry runs receive no provider credentials. For providers or settings outside the
+Action's inputs, use the [direct CLI workflow](../examples/github-actions/README.md)
+and check the options in your pinned CLI's `scan --help`.
 
 ## Scan with Amazon Bedrock
 
@@ -199,11 +205,9 @@ jobs:
           AWS_SESSION_TOKEN: ${{ steps.aws.outputs.aws-session-token }}
 ```
 
-Replace the Action placeholder with a reviewed commit that includes Bedrock
-support and [automatic Ubuntu sandbox setup](#ubuntu-sandbox-setup). For older
-pins, keep the [manual setup step](https://github.com/openai/codex-security/blob/action-v0.6.0/github-action/README.md#ubuntu-sandbox-setup).
-This example is report-only; the usual severity thresholds, summaries,
-annotations, artifacts, and SARIF outputs also work with Bedrock.
+Follow the [quick start](#quick-start) to pin the Action. By default, the job
+reports Bedrock findings in its summary. You can also configure a severity
+threshold, annotations, artifacts, and SARIF uploads.
 
 Both `mode: standard` and `mode: deep` use the selected AWS credentials. Allow
 enough time in the AWS role session and job timeout for the scan to finish;
@@ -263,20 +267,20 @@ only for branches that do not use a merge queue. The Action
 does not support `merge_group` events, so this workflow cannot provide the required
 check for a merge queue.
 
-When migrating from the previous example, let the new target-specific check run,
-then replace the old **Codex Security** required check with the matching
-**Codex Security / <target-branch>** check. Keeping the old requirement leaves a
-check pending that this workflow no longer produces.
+If branch protection requires a check named **Codex Security**, let the
+target-specific check run once, then replace the old requirement with
+**Codex Security / <target-branch>**. Otherwise GitHub waits for the old check
+before allowing a merge.
 
 The check name includes the target branch because GitHub can evaluate checks on
 the shared head commit when a test merge commit has no status. The workflow uses
 read-only pull request and Git-ref access on the triggering GitHub host to verify
 the event's head, target branch, and live base SHA before the scan and before
 accepting its result. The pull record's base SHA alone can lag the branch tip.
-Retargeted PRs get a new review. During a run, a changed snapshot fails verification;
-a stale rerun cannot cancel another event's scan.
-The concurrency group also includes the run ID because GitHub compares group
-names without case sensitivity. Separate workflow events can run concurrently.
+Retargeted PRs get a new review. During a run, a changed snapshot fails verification.
+Each push gets its own concurrency group through `github.run_id`. A new push
+can therefore start a scan while the previous one finishes. A rerun of an old
+event cannot cancel a newer review, even if the target branch changed only in case.
 Run the workflow from the current PR event after retargeting. If the target has
 advanced since that event, update the PR branch to trigger a fresh review.
 See GitHub's [required-check evaluation](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks)
@@ -294,7 +298,8 @@ substitute for the protected-ref workflow requirement.
 <!-- action-workflow:pull-request:start -->
 
 ```yaml
-# Required-check policy prerequisites, including merge-time freshness, are in the README.
+# Configure branch protection and merge-time freshness before requiring this check.
+# https://github.com/openai/codex-security/tree/main/github-action#scan-pull-requests
 name: Codex Security PR
 on:
   pull_request:
@@ -305,7 +310,8 @@ permissions:
   pull-requests: read
 
 concurrency:
-  # Group names are case-insensitive; the run ID also separates case-only retargets.
+  # Each push gets its own group. A rerun cannot cancel a newer scan, even
+  # when the target branch changed only in case.
   group: codex-security-pr-${{ github.event.pull_request.number }}-${{ github.run_id }}
   cancel-in-progress: true
 
@@ -425,7 +431,9 @@ Keep unrelated credentials and deployment steps in separate jobs.
 - Set `paths` to newline-separated files or folders to scan part of a repository.
   Names such as `src/[slug]/page.tsx` are literal paths; glob characters are not expanded.
   This requires repository scope.
-- For diff scans outside PR events, set `diff-base`.
+- For diff scans outside PR events, set `diff-base`. Use a full ref such as
+  `refs/heads/release` or a commit ID if a branch and tag share a name.
+  The Action checks that the scan identifies the requested base and head.
 - Set `dry-run: 'true'` with `fail-on-severity: none` to check configuration and
   sandbox startup without an API key or model calls. Use a separate setup job;
   dry-run does not assess code or verify model access.
@@ -438,7 +446,7 @@ with:
   max-time-hours: "1"
 ```
 
-Deep mode does not support diff scans. `max-time-hours` limits Deep discovery;
+Deep mode does not support diff scans. `max-time-hours` limits Deep discovery (the Action converts hours to CLI minutes);
 finalization can take additional time. It is unset by default, which uses the
 CLI's default of 96 hours. Set an explicit budget for Deep scans that leaves
 room for finalization within your job timeout. The one-hour discovery budget
@@ -454,8 +462,20 @@ Anyone signed in to GitHub with read access to the repository can download the
 reports, which can contain source code and vulnerability details. Set
 `retention-days` to change the default of seven days.
 
+The job summary and log show how many review items the scan deferred, even
+when it reported no findings. If the CLI omitted that information, the Action
+shows `unavailable`. Deferred items do not change the severity policy.
+
+The summary shows scope limitations before up to 10 diagnostics and 30
+findings, highest severity first. If a finding does not fit, the summary omits
+it and the remaining findings. The summary counts entries omitted because
+of the display limits or the 58,000-byte budget. Check the reports for full
+findings and the logs for diagnostics.
+
 The job summary includes the configured provider, reported input/cached/output
-token usage, and estimated USD cost, including a range when supplied by the CLI.
+token usage, and estimated USD cost. Both the summary and the log show the
+CLI's cost range or indicate when the upper estimate is unavailable.
+The numeric `estimated-cost` output keeps the CLI's baseline estimate.
 Missing measurements or pricing appear as `unavailable`; measured zeros remain
 zero. Cost estimates are not billing totals.
 
@@ -483,16 +503,26 @@ A dry run checks local setup and requires `fail-on-severity: none`.
 Use the [required PR check](#scan-pull-requests) to handle skipped scan jobs as
 well as the Action's own results.
 
+The Action checks that required JSON reports identify the same scan as the CLI
+result. It verifies the saved manifest's target and status and checks that the
+saved finding count matches the CLI result.
+
 After an execution failure, the Action returns paths to usable reports and sets
 `sarif-upload-ready: false`. Invalid or missing required reports, a changed
 checkout, and requested artifact-upload or runtime-cleanup failures also fail
 the step. Empty diffs and dry runs use `scan-status: skipped`.
 
-SARIF is optional. If it cannot be produced, the Action warns and sets
+SARIF is optional. Before enabling upload, the Action checks for UTF-8 JSON
+with unique object keys, a SARIF 2.1.0 report with at least one run and a
+driver name for each run, and supported source references. If the CLI cannot
+produce the report or these checks fail, the Action warns and sets
 `report-status: partial` and `sarif-upload-ready: false`. Summaries, annotations,
 and JSON reports remain available, and the scan outcome is preserved. This report
 availability status does not describe scan coverage. A requested
 artifact upload that fails still fails the job.
+
+The Action also withholds SARIF if a run's scan ID differs from the scan
+manifest. This check applies to both current and legacy CLI exports.
 
 ### GitHub code scanning
 
@@ -521,6 +551,34 @@ uploader can apply that category.
 See [GitHub's SARIF upload requirements](https://docs.github.com/en/code-security/how-tos/find-and-fix-code-vulnerabilities/integrate-with-existing-tools/upload-sarif-file)
 for code scanning availability and permissions.
 
+### Publish SARIF from a separate job
+
+For trusted default-branch pushes, copy the [split SARIF workflow](examples/split-sarif.yml)
+into `.github/workflows`, pin a reviewed Action distribution commit as in
+[Quick start](#quick-start), and configure `CODEX_SECURITY_API_KEY`.
+
+The scan job checks out the triggering SHA with `contents: read` and receives the
+inference key. It stages eligible SARIF as one unarchived file with one-day
+retention. A severity threshold can fail the scan and the overall workflow while
+still allowing publication. SARIF can contain source and vulnerability details,
+so restrict artifact access.
+
+Only the publisher has `security-events: write`. It runs on a fresh hosted
+runner without a checkout or inference key. It checks the scan SHA and ref
+against the push, downloads the immutable artifact by ID from the same run,
+verifies its digest and requires exactly one regular file from the producing
+attempt. You can retry the publisher until the artifact expires, then rerun the
+full workflow. Without source, the uploader relies on the CLI for fingerprints
+and source-line hashes. The publisher still parses scanner-controlled SARIF.
+A compromised scanner can falsify findings and use its inference key and
+artifact-service credentials.
+
+For pull requests, use the [PR workflow's](examples/pull-request.yml)
+same-repository and current head/base checks, define how to handle forks and
+secrets, bind uploads to the verified PR head/ref, and preserve the required
+review gate. Never execute untrusted PR code with scan or publishing credentials
+under `pull_request_target`.
+
 ## Runtime
 
 The Action installs a pinned CLI release from npm using a committed dependency
@@ -530,10 +588,12 @@ Bubblewrap from `PATH`; see [Ubuntu sandbox setup](#ubuntu-sandbox-setup) for VM
 setup and requirements for self-hosted runners and job containers.
 
 npm and Python are found on the runner's `PATH`; `actions/setup-node` and `actions/setup-python` can select installations.
-Python helpers preserve the selected virtual environment and library settings.
+Install runner tools and virtual environments outside the checkout. The Action
+skips search directories inside the checkout and those that link npm or Python
+back into it. Python helpers preserve the selected virtual environment and library settings.
 The runner's process tracking marker is retained by the scan coordinator and Deep Scan workers.
-OpenAI authentication uses `OPENAI_API_KEY`. With `provider: amazon-bedrock`,
-only the selected AWS credential and region settings are forwarded to the scan.
+See [inference providers](#inference-providers) for the environment variables
+to pass to the scan step.
 Temporary runtime files are removed after the job; reports remain available to
 downstream steps.
 
@@ -560,6 +620,9 @@ and artifact uploads retain their existing controls.
 
 - **Checkout or history errors:** use the triggering revision, `fetch-depth: 0`
   for PRs, and `persist-credentials: false`.
+- **CLI installation errors:** Even dry runs need direct HTTPS access to
+  `registry.npmjs.org` with a certificate chain Node trusts. The installer
+  isolates npm configuration and ignores runner proxy settings and `NODE_EXTRA_CA_CERTS`.
 - **Authentication errors:** for OpenAI, check the repository secret and model access.
   For Bedrock, check the AWS identity, session expiry, region, and permission to
   invoke the exact model ID.
@@ -576,17 +639,20 @@ and artifact uploads retain their existing controls.
 CLI diagnostics stream by default. Set `verbose: 'false'` for lifecycle and
 elapsed-time messages only.
 
-## Upgrading from Action 0.2.0
+<a id="upgrading-from-action-020"></a>
 
-`dry-run: 'true'` now requires `fail-on-severity: none`; put configuration checks
-in a separate job. A dry run does not perform the security review required
-by a severity-enforcing job.
+## Update a pinned Action
 
-Once your Action pin includes automatic sandbox setup, remove the manual
-Bubblewrap/AppArmor step from jobs running directly on GitHub-hosted Ubuntu
-24.04 VMs. Self-hosted runners and job containers still require a preconfigured sandbox.
+Use the [quick start](#quick-start) to choose a new distribution SHA. Keep
+`dry-run: 'true'` in a separate setup job with `fail-on-severity: none`.
+Run a manual scan with the model, cost limit, and reporting options your
+production workflow uses. Confirm that the summary and any expected artifacts
+appear before using the new pin for a required check.
 
-The workflow examples use a model and cost limit supported by the pinned CLI.
+For GitHub-hosted Ubuntu VMs, check the sandbox instructions shipped with the
+release you pin. Remove a manual Bubblewrap setup step once your pin includes
+[automatic sandbox setup](#ubuntu-sandbox-setup). Self-hosted runners and job
+containers supply their own sandbox.
 
 ## Development
 
@@ -600,7 +666,8 @@ npm --prefix github-action audit --audit-level=high
 npm --prefix github-action/runtime audit --omit=dev --audit-level=high
 ```
 
-After editing Action inputs, outputs, or the workflows in `examples/*.yml`, run
+After editing `action.yml` inputs or outputs, or workflows in
+`github-action/examples/`, run
 `npm --prefix github-action run docs` to regenerate the README. After changing
 bundled source or the runtime lock, run `npm --prefix github-action run build`.
 Review the generated README and `dist/*.cjs` changes, rerun validation, and
@@ -626,12 +693,8 @@ the next product version. This development pin does not necessarily track the
 latest CLI release. To upgrade it, update it and regenerate
 `runtime/package-lock.json`, rebuild the bundles, and run validation.
 
-The `action-vX.Y.Z` release uses the same version as the corresponding
-`npm-vX.Y.Z` CLI release. Its distribution commit includes the built bundles and
-final runtime lock and differs from the CLI source commit. Pin the full Action
-distribution SHA listed in the Action release, which also includes its manifest,
-SBOM, and a link to the product changelog. See [the release process](../RELEASING.md)
-for publication, verification, and recovery instructions.
+See [the release process](../RELEASING.md) for publication, verification, and
+recovery. The [quick start](#quick-start) explains which commit consumers pin.
 
 <!-- prettier-ignore-start -->
 
@@ -641,53 +704,55 @@ for publication, verification, and recovery instructions.
 
 Inputs are strings. Quote booleans and use newline-separated literal paths for lists.
 
-| Input                  | Default                   | Meaning                                                                                                                                                                                                                      |
-| ---------------------- | ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `repository`           | `${{ github.workspace }}` | Checkout root. Use paths to select folders within the checkout.                                                                                                                                                              |
-| `scope`                | `repository`              | repository or diff. Select diff for PR changes only; repository scans the full checkout.                                                                                                                                     |
-| `paths`                | Unset                     | Newline-delimited literal repository-relative files or folders. Only for repository scope; no glob expansion.                                                                                                                |
-| `diff-base`            | Unset                     | Diff base revision. Defaults to the PR merge base; required outside PRs when scope is diff.                                                                                                                                  |
-| `mode`                 | `standard`                | standard or deep. Deep supports repository scans, including selected paths; not diff scans.                                                                                                                                  |
-| `provider`             | `openai`                  | Inference provider, matching scan --provider: openai, openrouter, fireworks, or amazon-bedrock. Supply the selected provider's credentials to the step.                                                                      |
-| `model`                | Unset                     | Model to scan with, passed to scan --model. Defaults to gpt-5.6-sol for OpenAI; other providers require an explicit model ID. Cost limits require CLI pricing support for the model.                                         |
-| `cyber-access-program` | Unset                     | Optional Cyber access program: standard, daybreak_blue, or daybreak_red. Unset preserves CLI defaults. Daybreak selections require approved organization and enabled API project access; model access is checked separately. |
-| `effort`               | `xhigh`                   | Reasoning effort passed to Codex; supported values depend on the model and provider.                                                                                                                                         |
-| `max-cost`             | Unset                     | Positive estimated USD stop threshold per invocation. In-flight requests can exceed it; unset means no cost limit.                                                                                                           |
-| `max-time-hours`       | Unset                     | Positive Deep discovery duration in hours, up to 96. Unset uses the CLI default. Finalization and job timeout are separate.                                                                                                  |
-| `fail-on-severity`     | `none`                    | none, low, medium, high, or critical. Fails on reported findings at or above the selected severity. Scanner and required reporting errors also fail.                                                                         |
-| `verbose`              | `true`                    | Stream CLI diagnostics to the job log. Set false for lifecycle and elapsed-time messages only.                                                                                                                               |
-| `dry-run`              | `false`                   | Validate local configuration without a scan or API key. Does not verify authentication or model access. Requires fail-on-severity: none; use a separate non-required job.                                                    |
-| `summary`              | `true`                    | Write a human-readable job summary.                                                                                                                                                                                          |
-| `annotations`          | `true`                    | Emit up to 50 source finding annotations; complete findings remain in reports.                                                                                                                                               |
-| `upload-artifacts`     | `false`                   | Upload an allowlist of validated reports and link the artifact in the job summary. Reports may contain source and vulnerability details.                                                                                     |
-| `artifact-name`        | `codex-security`          | Report artifact name; choose distinct names for matrix jobs and multiple invocations.                                                                                                                                        |
-| `retention-days`       | `7`                       | Artifact retention, 1–90 days (subject to repository limits).                                                                                                                                                                |
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `repository` | `${{ github.workspace }}` | Checkout root. Use paths to select folders within the checkout. |
+| `scope` | `repository` | repository or diff. Select diff for PR changes only; repository scans the full checkout. |
+| `paths` | Unset | Newline-delimited literal repository-relative files or folders. Only for repository scope; no glob expansion. |
+| `diff-base` | Unset | Diff base revision. Defaults to the PR merge base; required outside PRs when scope is diff. |
+| `mode` | `standard` | standard or deep. Deep supports repository scans, including selected paths; not diff scans. |
+| `provider` | `openai` | Providers supported by the Action: openai, openrouter, fireworks, or amazon-bedrock. Pass the selected provider's credentials to the scan step. |
+| `model` | Unset | Model to scan with, passed to scan --model. Defaults to gpt-5.6-sol for OpenAI; other providers require an explicit model ID. Cost limits require CLI pricing support for the model. |
+| `cyber-access-program` | Unset | Optional Cyber access program: standard, daybreak_blue, or daybreak_red. Unset preserves CLI defaults. Daybreak selections require approved organization and enabled API project access; model access is checked separately. |
+| `effort` | `xhigh` | Reasoning effort passed to Codex; supported values depend on the model and provider. |
+| `max-cost` | Unset | Positive estimated USD stop threshold per invocation. In-flight requests can exceed it; unset means no cost limit. |
+| `max-time-hours` | Unset | Positive Deep discovery duration in hours, up to 96. Unset uses the CLI default. Finalization and job timeout are separate. |
+| `fail-on-severity` | `none` | none, low, medium, high, or critical. Fails on reported findings at or above the selected severity. Scanner and required reporting errors also fail. |
+| `verbose` | `true` | Stream CLI diagnostics to the job log. Set false for lifecycle and elapsed-time messages only. |
+| `dry-run` | `false` | Validate local configuration without a scan or API key. Does not verify authentication or model access. Requires fail-on-severity: none; use a separate non-required job. |
+| `summary` | `true` | Write a human-readable job summary. |
+| `annotations` | `true` | Emit up to 50 source finding annotations; complete findings remain in reports. |
+| `upload-artifacts` | `false` | Upload an allowlist of validated reports and link the artifact in the job summary. Reports may contain source and vulnerability details. |
+| `artifact-name` | `codex-security` | Report artifact name; choose distinct names for matrix jobs and multiple invocations. |
+| `retention-days` | `7` | Artifact retention, 1–90 days (subject to repository limits). |
 
 ## Outputs
 
 All outputs are strings. An empty cost or count means unavailable, not zero.
 
-| Output                | Meaning                                                                                                                                |
-| --------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| `sarif-path`          | Absolute validated SARIF file path, or empty when unavailable or withheld.                                                             |
-| `json-path`           | Absolute canonical findings JSON path, or empty when unavailable or withheld.                                                          |
-| `manifest-path`       | Absolute scan manifest path, including scan status and scope, or empty when unavailable or withheld.                                   |
-| `coverage-path`       | Legacy coverage JSON path. Empty for current CLI results.                                                                              |
-| `results-directory`   | Runner-local reports directory; do not upload it recursively.                                                                          |
-| `scan-status`         | completed, failed, or skipped. Completed means analysis produced a valid result. Skipped is reserved for empty diffs or dry-run.       |
-| `skip-reason`         | empty-diff or dry-run when no scan ran; otherwise empty.                                                                               |
-| `policy-status`       | passed, failed, or not-evaluated. Failed or skipped scans are not-evaluated.                                                           |
-| `report-status`       | ready, partial, or failed. Missing optional SARIF yields partial without failing the scan; required reporting failures yield failed.   |
-| `exit-code`           | CLI exit code, or empty if the CLI was not started. 0 means success, 1 means findings policy failed, and 2 means execution failed.     |
-| `scanned-sha`         | Verified checkout commit SHA.                                                                                                          |
-| `analysis-ref`        | GitHub ref matching the scanned revision.                                                                                              |
-| `sarif-upload-ready`  | true only for validated SARIF from a completed scan with a publishable immutable revision. Remains true after severity-policy failure. |
-| `critical-count`      | Available critical findings, or empty before results are available.                                                                    |
-| `high-count`          | Available high findings, or empty before results are available.                                                                        |
-| `medium-count`        | Available medium findings, or empty before results are available.                                                                      |
-| `low-count`           | Available low findings, or empty before results are available.                                                                         |
-| `informational-count` | Available informational findings, or empty before results are available.                                                               |
-| `estimated-cost`      | Estimated USD cost reported by the CLI. Empty means unavailable, not zero.                                                             |
+| Output | Meaning |
+| --- | --- |
+| `sarif-path` | Absolute validated SARIF file path, or empty when unavailable or withheld. |
+| `json-path` | Absolute canonical findings JSON path, or empty when unavailable or withheld. |
+| `manifest-path` | Absolute scan manifest path, including scan status and scope, or empty when unavailable or withheld. |
+| `coverage-path` | Legacy coverage JSON path. Empty for current CLI results. |
+| `results-directory` | Runner-local reports directory; do not upload it recursively. |
+| `scan-status` | completed, failed, or skipped. Completed means analysis produced a valid result. Skipped is reserved for empty diffs or dry-run. |
+| `skip-reason` | empty-diff or dry-run when no scan ran; otherwise empty. |
+| `policy-status` | passed, failed, or not-evaluated. Failed or skipped scans are not-evaluated. |
+| `report-status` | ready, partial, or failed. Missing optional SARIF yields partial without failing the scan; required reporting failures yield failed. |
+| `exit-code` | CLI exit code, or empty if the CLI was not started. 0 means success, 1 means findings policy failed, and 2 means execution failed. |
+| `cli-version` | Installed Codex Security CLI version, or empty if runtime setup was skipped or failed. |
+| `scanned-sha` | Verified checkout commit SHA. |
+| `analysis-ref` | GitHub ref matching the scanned revision. |
+| `sarif-upload-ready` | true only for validated SARIF from a completed scan with a publishable immutable revision. Remains true after severity-policy failure. |
+| `critical-count` | Available critical findings, or empty before results are available. |
+| `high-count` | Available high findings, or empty before results are available. |
+| `medium-count` | Available medium findings, or empty before results are available. |
+| `low-count` | Available low findings, or empty before results are available. |
+| `informational-count` | Available informational findings, or empty before results are available. |
+| `deferred-count` | Number of review items deferred by the scan, or empty if unavailable. |
+| `estimated-cost` | Estimated USD cost reported by the CLI. Empty means unavailable, not zero. |
 
 <!-- action-reference:end -->
 

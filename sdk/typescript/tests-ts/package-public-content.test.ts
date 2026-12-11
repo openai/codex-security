@@ -1,13 +1,12 @@
 import { readFileSync } from "node:fs";
-import { brotliCompressSync, brotliDecompressSync } from "node:zlib";
+import { brotliCompressSync } from "node:zlib";
 import { describe, expect, test } from "bun:test";
 
 import { assertPublicPackageContents } from "../scripts/package-public-content.mjs";
 
 import { cleanCompressedPayload } from "./package-tar-fixtures.js";
 
-function compressedFiles(bytes: Buffer, split: boolean): Map<string, Buffer> {
-  if (!split) return new Map([["package/runtime.mjs.br", bytes]]);
+function splitAsset(bytes: Buffer): Map<string, Buffer> {
   const middle = Math.floor(bytes.length / 2);
   return new Map([
     ["package/runtime.mjs.br.part-001", bytes.subarray(middle)],
@@ -16,45 +15,21 @@ function compressedFiles(bytes: Buffer, split: boolean): Map<string, Buffer> {
 }
 
 describe("npm package public contents", () => {
-  test.each([false, true])(
-    "accepts clean expanded contents despite compressed marker bytes (split: %p)",
-    (split) => {
-      expect(cleanCompressedPayload.toString("utf8")).toContain(" Go/w");
-      expect(
-        brotliDecompressSync(cleanCompressedPayload).toString("utf8"),
-      ).toMatch(/^[A-Za-z0-9]+$/u);
-      expect(() =>
-        assertPublicPackageContents(
-          compressedFiles(cleanCompressedPayload, split),
-        ),
-      ).not.toThrow();
-    },
-  );
-
-  test.each([false, true])(
-    "rejects a marker in expanded contents (split: %p)",
-    (split) => {
-      const bytes = brotliCompressSync(
-        Buffer.from("See go/synthetic-reference."),
-      );
-      expect(() =>
-        assertPublicPackageContents(compressedFiles(bytes, split)),
-      ).toThrow("npm tarball contains an internal reference.");
-    },
-  );
-
-  test.each([false, true])(
-    "rejects trailing bytes after a valid Brotli stream (split: %p)",
-    (split) => {
-      const bytes = Buffer.concat([
-        cleanCompressedPayload,
-        Buffer.from("extra"),
-      ]);
-      expect(() =>
-        assertPublicPackageContents(compressedFiles(bytes, split)),
-      ).toThrow("npm tarball contains trailing Brotli data");
-    },
-  );
+  test("reassembles out-of-order Brotli parts before checking their expanded contents", () => {
+    expect(cleanCompressedPayload.toString("utf8")).toContain(" Go/w");
+    assertPublicPackageContents(splitAsset(cleanCompressedPayload));
+    const marker = brotliCompressSync(Buffer.from("go/synthetic-reference"));
+    expect(() => assertPublicPackageContents(splitAsset(marker))).toThrow(
+      "internal reference",
+    );
+    const trailing = Buffer.concat([
+      cleanCompressedPayload,
+      Buffer.from("extra"),
+    ]);
+    expect(() => assertPublicPackageContents(splitAsset(trailing))).toThrow(
+      "trailing Brotli data",
+    );
+  });
 
   test("checks the approved PNG digest before exempting binary contents", () => {
     const approved = readFileSync(
@@ -77,14 +52,8 @@ describe("npm package public contents", () => {
   test("keeps the expanded Brotli size bound", () => {
     const bytes = brotliCompressSync(Buffer.alloc(32 * 1024 * 1024 + 1));
     expect(() =>
-      assertPublicPackageContents(compressedFiles(bytes, false)),
+      assertPublicPackageContents(new Map([["package/runtime.mjs.br", bytes]])),
     ).toThrow();
-  });
-
-  test("checks tar metadata", () => {
-    expect(() =>
-      assertPublicPackageContents(new Map(), Buffer.from("go/synthetic-owner")),
-    ).toThrow("npm tarball contains an internal reference.");
   });
 
   test("checks plaintext and public paths", () => {

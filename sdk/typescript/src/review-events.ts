@@ -18,6 +18,30 @@ import type { ScanSettings } from "./scan-settings.js";
 import { CODEX_SECURITY_THREAD_SOURCES } from "./thread-source.js";
 
 const text = z.string().min(1);
+
+// Check the original JSON before Zod copies the records. Object parsers omit
+// __proto__, and adjacent unsafe integers can already be equal in JavaScript.
+function checkEvidence(value: unknown, ctx: z.RefinementCtx): unknown {
+  if (
+    typeof value === "number" &&
+    Number.isInteger(value) &&
+    !Number.isSafeInteger(value)
+  ) {
+    ctx.addIssue({
+      code: "custom",
+      message: "Supply integers outside JavaScript's safe range as strings.",
+    });
+  } else if (value !== null && typeof value === "object") {
+    if (Object.hasOwn(value, "__proto__"))
+      ctx.addIssue({
+        code: "custom",
+        message: "Event evidence cannot contain an own __proto__ field.",
+      });
+    for (const child of Object.values(value)) checkEvidence(child, ctx);
+  }
+  return value;
+}
+
 const legacyEventSchema = z.strictObject({
   id: text,
   timestamp: z.iso.datetime({ offset: true }),
@@ -30,15 +54,14 @@ const legacyEventSchema = z.strictObject({
 
 // Validate the fields needed for review, not the entire upstream standard.
 // Catchalls preserve native fields, extensions, and nested evidence.
-const cloudTrailEventSchema = z
-  .object({
-    eventVersion: z.string().regex(/^1\.\d+$/),
-    eventID: text,
-    eventTime: z.iso.datetime({ offset: true }),
-    eventSource: text,
-    eventName: text,
-  })
-  .catchall(z.json());
+const cloudTrailHeader = z.object({
+  eventVersion: z.string().regex(/^1\.\d+$/),
+  eventID: text,
+  eventTime: z.iso.datetime({ offset: true }),
+  eventSource: text,
+  eventName: text,
+});
+const cloudTrailEventSchema = cloudTrailHeader.catchall(z.json());
 const ocsfEventSchema = z
   .object({
     metadata: z
@@ -53,7 +76,7 @@ const ocsfEventSchema = z
     time: z.number().int(),
   })
   .catchall(z.json());
-const eventSchema = z.union([
+const eventSchema = z.xor([
   cefEventSchema,
   cloudTrailEventSchema,
   ocsfEventSchema,
@@ -68,7 +91,7 @@ export function securityEventId(event: SecurityEvent): string {
   if (
     "eventID" in event &&
     typeof event.eventID === "string" &&
-    (!("metadata" in event) || cloudTrailEventSchema.safeParse(event).success)
+    (!("metadata" in event) || cloudTrailHeader.safeParse(event).success)
   )
     return event.eventID;
   if ("metadata" in event && isRecord(event.metadata)) {
@@ -85,12 +108,16 @@ const groupSchema = z.strictObject({
   contextEvents: z.array(eventSchema).optional(),
 });
 
-export const securityEventBatchSchema = z.strictObject({
+const batchSchema = z.strictObject({
   schemaVersion: z.literal(1),
   source: text,
   serviceContext: text.optional(),
   groups: z.array(groupSchema),
 });
+export const securityEventBatchSchema = z.preprocess(
+  checkEvidence,
+  batchSchema,
+);
 
 function nativeBatch(
   source: string,
@@ -100,8 +127,8 @@ function nativeBatch(
   return { schemaVersion: 1, source, groups: [{ id: "events", events }] };
 }
 
-// Normalize in the matching schema: native extensions can have names like
-// "groups" or "Records" without turning a single event into an envelope.
+// Only a standalone Records wrapper is an export. Valid native events may
+// carry arbitrary extensions named Records or groups.
 const nativeBatchSchemas = [
   z
     .union([cefEventSchema, z.array(cefEventSchema)])
@@ -111,20 +138,26 @@ const nativeBatchSchemas = [
   ),
   ocsfEventSchema.transform((event) => nativeBatch("ocsf", event)),
   z
-    .object({ Records: z.array(cloudTrailEventSchema) })
-    .catchall(z.json())
+    .strictObject({
+      Records: z.array(
+        cloudTrailEventSchema.refine(
+          (event) => !ocsfEventSchema.safeParse(event).success,
+          "Ambiguous CloudTrail and OCSF event.",
+        ),
+      ),
+    })
     .transform(({ Records }) => nativeBatch("aws.cloudtrail", Records)),
 ];
-const normalizedBatchSchema = z.union([
-  securityEventBatchSchema,
-  ...nativeBatchSchemas,
-]);
+const normalizedBatchSchema = z.preprocess(
+  checkEvidence,
+  z.xor([batchSchema, ...nativeBatchSchemas]),
+);
 
 /** Native records or the optional grouping/history envelope, unchanged. */
-export const securityEventInputSchema = z.union([
-  securityEventBatchSchema,
-  ...nativeBatchSchemas.map((schema) => schema.in),
-]);
+export const securityEventInputSchema = z.preprocess(
+  checkEvidence,
+  z.xor([batchSchema, ...nativeBatchSchemas.map((schema) => schema.in)]),
+);
 export type SecurityEventInput = z.infer<typeof securityEventInputSchema>;
 
 /** @internal Decode JSON input or newline-delimited native CEF without translating records. */
@@ -137,22 +170,31 @@ export function parseSecurityEventInputText(input: string): unknown {
 
 /** @internal */
 export function parseSecurityEventBatch(input: unknown): SecurityEventBatch {
+  return prepareEventBatch(input).batch;
+}
+
+function prepareEventBatch(input: unknown) {
   const batch = normalizedBatchSchema.parse(input);
-  const { groups } = batch;
+  const { groups, ...context } = batch;
   if (new Set(groups.map(({ id }) => id)).size !== groups.length) {
     throw new CodexSecurityError(
       "Event group IDs must be unique within the source batch.",
     );
   }
-  for (const group of groups) {
-    const events = [...group.events, ...(group.contextEvents ?? [])];
-    if (new Set(events.map(securityEventId)).size !== events.length) {
+  const prepared = groups.map((group) => {
+    const eventReferences = {
+      events: group.events.map(securityEventId),
+      contextEvents: (group.contextEvents ?? []).map(securityEventId),
+    };
+    const ids = [...eventReferences.events, ...eventReferences.contextEvents];
+    if (new Set(ids).size !== ids.length) {
       throw new CodexSecurityError(
         `Event IDs must be unique within group ${group.id}.`,
       );
     }
-  }
-  return batch;
+    return { ...context, group, eventReferences };
+  });
+  return { batch, prepared };
 }
 
 const observationsSchema = z.strictObject({
@@ -304,15 +346,15 @@ export async function reviewSecurityEventsInternal(
     ReviewEventSettingsSchema.shape.decisions_cutoff.parse(
       options.decisionsCutoff,
     ) ?? DEFAULT_DECISIONS_CUTOFF;
-  const { groups, ...batch } = parseSecurityEventBatch(input);
+  const { batch, prepared } = prepareEventBatch(input);
   const result: SecurityEventReview = {
     schemaVersion: 1,
     source: batch.source,
     groups: [],
   };
-  for (const group of groups) {
+  for (const evidence of prepared) {
     options.signal?.throwIfAborted();
-    const { id, events } = group;
+    const { id, events } = evidence.group;
     if (!events.length) {
       result.groups.push({
         id,
@@ -322,14 +364,6 @@ export async function reviewSecurityEventsInternal(
       });
       continue;
     }
-    const evidence = {
-      ...batch,
-      group,
-      eventReferences: {
-        events: events.map(securityEventId),
-        contextEvents: (group.contextEvents ?? []).map(securityEventId),
-      },
-    };
     const screening =
       options.screenWithDecisions === true
         ? await screenEvents(evidence, options, request)

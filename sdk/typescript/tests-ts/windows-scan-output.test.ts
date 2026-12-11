@@ -3,54 +3,122 @@ import {
   cp,
   lstat,
   mkdir,
+  readdir,
   readFile,
   realpath,
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, expect, test } from "bun:test";
 import { loadContract } from "../src/contract.js";
+import { runMultiscan } from "../src/multiscan.js";
 import * as runtime from "../src/runtime.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import {
+  client,
+  completeRun,
+  createMultiscanFixtures,
+  options,
+} from "./support/multiscan.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
-  "codex-security-output-acl-",
-);
+const { temporaryDirectory, repositoryFixture, cleanup } =
+  createMultiscanFixtures();
 afterEach(cleanup);
 const exec = promisify(execFile);
 const windowsTest = test.skipIf(process.platform !== "win32");
 const example = join(PLUGIN_ROOT, "examples", "completed-scan");
 
+const system = join(process.env["SystemRoot"] ?? "C:\\Windows", "System32");
+const powershell = join(system, "WindowsPowerShell", "v1.0");
+
+windowsTest(
+  "a selected registration script keeps its ordinary entrypoint and stdin",
+  async () => {
+    const pluginRoot = await temporaryDirectory();
+    const scripts = join(pluginRoot, "scripts");
+    await mkdir(scripts);
+    await writeFile(
+      join(scripts, "workbench_db.py"),
+      [
+        "import json, sys",
+        "if __name__ == '__main__':",
+        "    print(json.dumps({'args': sys.argv[1:], 'fd': sys.stdin.fileno(), 'input': sys.stdin.buffer.read().decode('utf-8')}))",
+      ].join("\n"),
+    );
+    const args = ["register-cli-scan", "--plugin-option", "出力\0line\ntwo"];
+    const input = "\ncafé\r\nlast";
+    expect(
+      await runtime.runWorkbench(
+        {
+          python: await runtime.resolvePluginPython(),
+          pluginRoot,
+          environment: { SystemRoot: process.env["SystemRoot"] },
+          signal: new AbortController().signal,
+        },
+        args,
+        input,
+      ),
+    ).toEqual({ args, fd: 0, input });
+  },
+);
+
 async function icacls(path: string, ...args: string[]): Promise<void> {
-  await exec(
-    join(process.env["SystemRoot"] ?? "C:\\Windows", "System32", "icacls.exe"),
-    [path, ...args],
-  );
+  await exec(join(system, "icacls.exe"), [path, ...args]);
 }
 
-async function inspectAcl(path: string, expression: string): Promise<string> {
-  const system = join(process.env["SystemRoot"] ?? "C:\\Windows", "System32");
-  const result = await exec(
-    join(system, "WindowsPowerShell", "v1.0", "powershell.exe"),
+async function sharedRoot(): Promise<string> {
+  const root = await temporaryDirectory();
+  await icacls(root, "/grant", "*S-1-1-0:(OI)(CI)R");
+  return root;
+}
+
+async function runPowerShell(script: string, environment: NodeJS.ProcessEnv) {
+  const { stdout } = await exec(
+    join(powershell, "powershell.exe"),
     [
       "-NoLogo",
       "-NoProfile",
       "-NonInteractive",
-      "-Command",
-      `$ErrorActionPreference = 'Stop'; $acl = Microsoft.PowerShell.Security\\Get-Acl -LiteralPath $env:CODEX_SECURITY_TEST_ACL_PATH; ${expression}`,
+      "-EncodedCommand",
+      Buffer.from(script, "utf16le").toString("base64"),
     ],
     {
       env: {
-        ...process.env,
-        CODEX_SECURITY_TEST_ACL_PATH: path,
-        PSModulePath: join(system, "WindowsPowerShell", "v1.0", "Modules"),
+        ...Object.fromEntries(
+          Object.entries({ ...process.env, ...environment }).filter(
+            ([name]) => name.toUpperCase() !== "PSMODULEPATH",
+          ),
+        ),
+        PSModulePath: join(powershell, "Modules"),
       },
     },
   );
-  return result.stdout.trim();
+  return stdout.trim();
+}
+
+windowsTest(
+  "pins the system PowerShell modules for case-variant environment keys",
+  async () => {
+    const alternate = await temporaryDirectory();
+    const result = await runPowerShell(
+      [
+        "$ErrorActionPreference = 'Stop'",
+        "$null = Microsoft.PowerShell.Security\\Get-Acl -LiteralPath $env:CODEX_SECURITY_TEST_MODULES",
+        "($env:PSModulePath -split ';') -notcontains $env:CODEX_SECURITY_TEST_MODULES",
+      ].join("; "),
+      { PSMODULEPATH: alternate, CODEX_SECURITY_TEST_MODULES: alternate },
+    );
+    expect(result).toBe("True");
+  },
+);
+
+function inspectAcl(path: string, expression: string): Promise<string> {
+  return runPowerShell(
+    `$ErrorActionPreference = 'Stop'; $acl = Microsoft.PowerShell.Security\\Get-Acl -LiteralPath $env:CODEX_SECURITY_TEST_ACL_PATH; ${expression}`,
+    { CODEX_SECURITY_TEST_ACL_PATH: path },
+  );
 }
 
 async function descriptor(path: string): Promise<string> {
@@ -62,6 +130,71 @@ async function accessRules(path: string): Promise<string> {
     path,
     "[pscustomobject]@{ protected = $acl.AreAccessRulesProtected; entries = @($acl.Access | Select-Object FileSystemRights, AccessControlType, IdentityReference, IsInherited, InheritanceFlags, PropagationFlags) } | ConvertTo-Json -Depth 4 -Compress",
   );
+}
+
+async function createMultiscanCampaign(output: string): Promise<void> {
+  const { paths } = await repositoryFixture("campaign-source");
+  const result = await runMultiscan(
+    options({ ...paths, output }, client(completeRun), { maxAttempts: 1 }),
+  );
+  expect(result).toMatchObject({ completed: 1, failed: 0 });
+}
+
+async function createDirectPluginOutput(scanRoot: string): Promise<{
+  scanDir: string;
+  targetRoot: string;
+  targetRootAcl: string;
+  stateDir: string;
+}> {
+  const { source } = await repositoryFixture("direct-plugin-source");
+  const stateDir = join(await temporaryDirectory(), "state");
+  const targetRoot = join(scanRoot, basename(source.path));
+  await mkdir(targetRoot);
+  const targetRootAcl = await descriptor(targetRoot);
+  const result = await runtime.runWorkbench(
+    {
+      python: await runtime.resolvePluginPython(),
+      pluginRoot: PLUGIN_ROOT,
+      environment: {
+        PATH: process.env["PATH"],
+        SystemRoot: process.env["SystemRoot"],
+        CODEX_SECURITY_STATE_DIR: stateDir,
+      },
+    },
+    [
+      "start-headless-standard-scan",
+      "--thread-id",
+      "windows-acl-test-thread",
+      "--target-path",
+      source.path,
+      "--scope",
+      ".",
+      "--scan-root",
+      scanRoot,
+    ],
+  );
+  const scan = result["scan"] as { scanDir?: unknown } | undefined;
+  const scanDir = scan?.scanDir;
+  expect(typeof scanDir).toBe("string");
+  const resolvedScanDir = await realpath(scanDir as string);
+  expect(dirname(resolvedScanDir)).toBe(await realpath(targetRoot));
+  return { scanDir: resolvedScanDir, targetRoot, targetRootAcl, stateDir };
+}
+
+async function archiveSdkOutput(output: string, root: string): Promise<string> {
+  let archive: string | undefined;
+  await runtime.prepareOutputDir(
+    output,
+    "fixture",
+    root,
+    undefined,
+    true,
+    (path) => {
+      archive = path;
+    },
+  );
+  expect(archive).toBeDefined();
+  return archive!;
 }
 
 async function archiveWorkbenchOutput(
@@ -101,10 +234,42 @@ async function archiveWorkbenchOutput(
 }
 
 windowsTest(
-  "new Windows scan roots start private beneath a shared parent",
+  "Windows homes inherit permissions and credentials remain accessible with an unreadable plugin cache",
   async () => {
-    const root = await temporaryDirectory();
-    await icacls(root, "/grant", "*S-1-1-0:(OI)(CI)R");
+    const state = await sharedRoot();
+    const environment = { CODEX_SECURITY_STATE_DIR: state };
+    const home = await runtime.prepareCodexSecurityCredentialHome(environment);
+    const auth = join(home, "auth.json");
+    await writeFile(auth, '{"token":"synthetic"}\n');
+    const workspace = await runtime.createIsolatedHome(state);
+    for (const path of [home, auth, workspace]) {
+      expect(await descriptor(path)).toContain(";;;WD)");
+    }
+
+    const initial = await descriptor(auth);
+    const cache = join(home, "plugins", "cache");
+    await mkdir(cache, { recursive: true });
+    await writeFile(join(cache, "entry"), "cached\n");
+    await icacls(cache, "/deny", "*S-1-1-0:(RD)");
+    try {
+      await expect(readdir(cache)).rejects.toThrow();
+      expect(
+        await runtime.prepareCodexSecurityCredentialHome(environment),
+      ).toBe(home);
+      expect(await runtime.codexSecurityHasStoredFileCredentials(home)).toBe(
+        true,
+      );
+      expect(await descriptor(auth)).toBe(initial);
+    } finally {
+      await icacls(cache, "/remove:d", "*S-1-1-0");
+    }
+  },
+);
+
+windowsTest(
+  "new Windows SDK outputs inherit permissions from their parent",
+  async () => {
+    const root = await sharedRoot();
     const before = await descriptor(root);
     expect(before).toContain(";;;WD)");
     const explicit = join(root, "new parent", "scan");
@@ -116,10 +281,25 @@ windowsTest(
       "fixture",
       root,
     );
-    for (const output of [join(root, "new parent"), explicit, generated]) {
+    const campaign = join(root, "campaign");
+    await createMultiscanCampaign(campaign);
+    const direct = await createDirectPluginOutput(root);
+    const home = await runtime.prepareCodexSecurityCredentialHome({
+      CODEX_SECURITY_STATE_DIR: direct.stateDir,
+    });
+    expect(home).toBe(await realpath(join(direct.stateDir, "codex-home")));
+    expect(direct.targetRootAcl).toContain(";;;WD)");
+    expect(await descriptor(direct.targetRoot)).toBe(direct.targetRootAcl);
+    for (const output of [
+      join(root, "new parent"),
+      explicit,
+      generated,
+      campaign,
+      join(campaign, "artifacts"),
+      join(campaign, "checkouts"),
+    ]) {
       const acl = await descriptor(output);
-      expect(acl).toContain("D:P");
-      expect(acl).not.toContain(";;;WD)");
+      expect(acl).toContain(";;;WD)");
     }
     expect(await descriptor(root)).toBe(before);
   },
@@ -128,8 +308,7 @@ windowsTest(
 windowsTest.each([204, 233])(
   "generated Windows output supports a %i-character repository name",
   async (length) => {
-    const root = await temporaryDirectory();
-    await icacls(root, "/grant", "*S-1-1-0:(OI)(CI)R");
+    const root = await sharedRoot();
     const output = await runtime.prepareOutputDir(
       undefined,
       "r".repeat(length),
@@ -140,17 +319,13 @@ windowsTest.each([204, 233])(
     expect(basename(output)).toMatch(
       /-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u,
     );
-    const acl = await descriptor(output);
-    expect(acl).toContain("D:P");
-    expect(acl).not.toContain(";;;WD)");
   },
 );
 
 windowsTest(
-  "fresh SDK output keeps its private identity through workbench registration",
+  "fresh SDK output keeps its identity through workbench registration",
   async () => {
-    const root = await temporaryDirectory();
-    await icacls(root, "/grant", "*S-1-1-0:(OI)(CI)R");
+    const root = await sharedRoot();
     const repository = join(root, "repository");
     await mkdir(repository);
     await writeFile(join(repository, "source.txt"), "Synthetic repository");
@@ -191,7 +366,7 @@ windowsTest(
     expect(registered["scanDir"]).toBe(await realpath(output));
     const after = await lstat(output, { bigint: true });
     expect([after.dev, after.ino]).toEqual([before.dev, before.ino]);
-    expect(originalAcl).not.toContain(";;;WD)");
+    expect(originalAcl).toContain(";;;WD)");
     expect(await descriptor(output)).toBe(originalAcl);
   },
 );
@@ -203,8 +378,7 @@ windowsTest.each(
 )(
   "generated Windows output remains archivable through %s for a %i-character repository name",
   async (archiver, length) => {
-    const root = await temporaryDirectory();
-    await icacls(root, "/grant", "*S-1-1-0:(OI)(CI)R");
+    const root = await sharedRoot();
     const output = await runtime.prepareOutputDir(
       undefined,
       "r".repeat(length),
@@ -215,28 +389,15 @@ windowsTest.each(
       "Synthetic retained scan data",
     );
     const original = await descriptor(output);
-    let archive: string | undefined;
-    if (archiver === "SDK") {
-      await runtime.prepareOutputDir(
-        output,
-        "fixture",
-        root,
-        undefined,
-        true,
-        (path) => {
-          archive = path;
-        },
-      );
-    } else {
-      archive = await archiveWorkbenchOutput(output, root);
-    }
-    expect(await descriptor(output)).toBe(original);
-    expect(archive).toBeDefined();
-    expect(basename(archive!).length).toBeLessThanOrEqual(255);
-    expect(await readFile(join(archive!, "retained.txt"), "utf8")).toBe(
+    const archive =
+      archiver === "SDK"
+        ? await archiveSdkOutput(output, root)
+        : await archiveWorkbenchOutput(output, root);
+    expect(basename(archive).length).toBeLessThanOrEqual(255);
+    expect(await readFile(join(archive, "retained.txt"), "utf8")).toBe(
       "Synthetic retained scan data",
     );
-    expect(await descriptor(archive!)).toBe(original);
+    expect(await descriptor(archive)).toBe(original);
   },
 );
 
@@ -245,7 +406,12 @@ windowsTest("existing Windows scan ACLs are preserved", async () => {
   const output = join(root, "scan");
   await mkdir(output);
   // Built-in Users exists on every Windows host; only this fixture gets the grant.
-  await icacls(output, "/grant", "*S-1-5-32-545:(OI)(CI)M");
+  await icacls(
+    output,
+    "/grant",
+    "*S-1-5-32-545:(AD)",
+    "*S-1-5-32-545:(OI)(CI)(IO)M",
+  );
   const before = await descriptor(output);
   const permissions = await accessRules(output);
   expect(before).toContain(";;;BU)");
@@ -267,44 +433,69 @@ windowsTest("existing Windows scan ACLs are preserved", async () => {
   expect(await descriptor(output)).toBe(before);
   const archive = await archiveWorkbenchOutput(output, root);
   expect(await descriptor(archive)).toBe(before);
-  // Creation can change the auto-inheritance marker without changing the rules.
-  expect(await accessRules(output)).toBe(permissions);
+  const sibling = join(root, "fresh");
+  await mkdir(sibling);
+  const inheritedPermissions = await accessRules(sibling);
+  expect(await accessRules(output)).toBe(inheritedPermissions);
   await icacls(root, "/grant", "*S-1-1-0:(OI)(CI)R");
   for (const path of [archive, output]) {
     expect(await descriptor(path)).toContain(";;;WD)");
   }
   await icacls(root, "/remove:g", "*S-1-1-0");
-  for (const path of [archive, output]) {
-    expect(await accessRules(path)).toBe(permissions);
-  }
+  expect(await accessRules(archive)).toBe(permissions);
+  expect(await accessRules(output)).toBe(inheritedPermissions);
 });
 
 windowsTest(
-  "archiving Windows output preserves old ACLs and privately creates the replacement",
+  "existing Windows multiscan campaign ACLs are preserved",
   async () => {
     const root = await temporaryDirectory();
-    await icacls(root, "/grant", "*S-1-1-0:(OI)(CI)R");
+    const output = join(root, "campaign");
+    await mkdir(output);
+    await icacls(
+      output,
+      "/grant",
+      "*S-1-5-32-545:(AD)",
+      "*S-1-5-32-545:(OI)(CI)(IO)M",
+    );
+    const permissions = await accessRules(output);
+    await createMultiscanCampaign(output);
+    expect(await accessRules(output)).toBe(permissions);
+  },
+);
+
+windowsTest(
+  "resumes a campaign whose retained artifacts keep it nonempty",
+  async () => {
+    const { paths } = await repositoryFixture("retained-campaign-source");
+    const configured = options(paths, client(completeRun), { maxAttempts: 1 });
+    await expect(runMultiscan(configured)).resolves.toMatchObject({
+      completed: 1,
+    });
+    await icacls(paths.output, "/grant", "*S-1-1-0:(WA)");
+    const before = await descriptor(paths.output);
+    await expect(runMultiscan(configured)).resolves.toMatchObject({
+      skipped: 1,
+      failed: 0,
+    });
+    expect(await descriptor(paths.output)).toBe(before);
+  },
+);
+
+windowsTest(
+  "archiving Windows output preserves old ACLs and inherits permissions for the replacement",
+  async () => {
+    const root = await sharedRoot();
     const output = join(root, "scan");
     await mkdir(output);
     await writeFile(join(output, "retained.txt"), "Synthetic retained data");
     const original = await descriptor(output);
-    let archive: string | undefined;
-    await runtime.prepareOutputDir(
-      output,
-      "fixture",
-      root,
-      undefined,
-      true,
-      (path) => {
-        archive = path;
-      },
-    );
-    expect(archive).toBeDefined();
-    expect(await descriptor(archive!)).toBe(original);
-    expect(await readFile(join(archive!, "retained.txt"), "utf8")).toBe(
+    const archive = await archiveSdkOutput(output, root);
+    expect(await descriptor(archive)).toBe(original);
+    expect(await readFile(join(archive, "retained.txt"), "utf8")).toBe(
       "Synthetic retained data",
     );
-    expect(await descriptor(output)).not.toContain(";;;WD)");
+    expect(await descriptor(output)).toContain(";;;WD)");
   },
 );
 
@@ -330,69 +521,4 @@ windowsTest(
     ).rejects.toBe(failure);
     await expect(lstat(rejected)).rejects.toMatchObject({ code: "ENOENT" });
   },
-);
-
-// Creating a separate local account requires administrator rights and belongs on
-// the disposable hosted Windows runners, not a developer's workstation.
-test.skipIf(
-  process.platform !== "win32" || process.env["GITHUB_ACTIONS"] !== "true",
-)(
-  "another local user cannot read or change new and archived scan output",
-  async () => {
-    const root = await temporaryDirectory();
-    await icacls(root, "/grant", "*S-1-1-0:(OI)(CI)R");
-    const shared = join(root, "shared.txt");
-    await writeFile(shared, "synthetic shared data");
-    await icacls(shared, "/grant", "*S-1-1-0:M");
-    const explicit = await runtime.prepareOutputDir(
-      join(root, "explicit"),
-      "fixture",
-    );
-    const generated = await runtime.prepareOutputDir(
-      undefined,
-      "fixture",
-      root,
-    );
-    for (const output of [explicit, generated]) {
-      await writeFile(join(output, "probe.txt"), "synthetic private data");
-    }
-    const archive = await archiveWorkbenchOutput(generated, root);
-    await writeFile(join(generated, "probe.txt"), "synthetic private data");
-    const paths = [
-      shared,
-      ...[explicit, generated, archive].map((path) => join(path, "probe.txt")),
-    ];
-    const script = await readFile(
-      join(import.meta.dir, "support", "windows-other-user-access.ps1"),
-      "utf8",
-    );
-    const system = join(process.env["SystemRoot"] ?? "C:\\Windows", "System32");
-    const result = await exec(
-      join(system, "WindowsPowerShell", "v1.0", "powershell.exe"),
-      [
-        "-NoLogo",
-        "-NoProfile",
-        "-NonInteractive",
-        "-EncodedCommand",
-        Buffer.from(script, "utf16le").toString("base64"),
-      ],
-      {
-        env: {
-          ...process.env,
-          CODEX_SECURITY_TEST_ACCESS_PATHS: JSON.stringify(paths),
-          PSModulePath: join(system, "WindowsPowerShell", "v1.0", "Modules"),
-        },
-      },
-    );
-    expect(JSON.parse(result.stdout)).toEqual([
-      { read: true, write: true },
-      { read: false, write: false },
-      { read: false, write: false },
-      { read: false, write: false },
-    ]);
-    for (const path of paths.slice(1)) {
-      expect(await readFile(path, "utf8")).toBe("synthetic private data");
-    }
-  },
-  60_000,
 );

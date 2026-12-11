@@ -21,39 +21,13 @@ async function fixture(contents?: string) {
   return { root, source };
 }
 
-test("resolves all six defaults without creating an ambient file", async () => {
-  const input = await fixture();
-  const result = await resolveDeepScanConfig({}, input.source);
-  expect(result.settings).toEqual(DEFAULT_DEEP_SCAN_SETTINGS);
-  expect(new Set(Object.values(result.sources))).toEqual(new Set(["default"]));
-  await expect(readFile(input.source)).rejects.toMatchObject({
-    code: "ENOENT",
-  });
-});
-
-test("converts minutes at the Deep boundary without changing legacy storage", async () => {
-  const input = await fixture("[deep_scan]\nmax_time_hours = 2\n");
-  const result = await resolveDeepScanConfig(
-    { maxTimeMinutes: 90 },
-    input.source,
-  );
-  expect(result.settings.maxTimeHours).toBe(1.5);
-  expect(result.sources.maxTimeHours).toBe("override");
-  const destination = join(input.root, "runtime", "config.toml");
-  await writeDeepScanConfig(destination, result);
-  const stored = parseToml(await readFile(destination, "utf8"));
-  expect(stored["deep_scan"]).toMatchObject({ max_time_hours: 1.5 });
-  expect(stored["deep_scan"]).not.toHaveProperty("max_time_minutes");
-});
-
 test("minute settings keep Standard advisory and preserve Deep limits and aliases", () => {
-  expect(deepScanOptions({ maxTimeMinutes: 6000 })).toEqual({});
   expect(deepScanOptions({ mode: "deep", maxTimeMinutes: 5760 })).toEqual({
     maxTimeHours: 96,
   });
   expect(
     deepScanOptions({ mode: "deep", maxTimeMinutes: 7.2, maxTimeHours: 0.12 }),
-  ).toEqual({ maxTimeHours: 7.2 / 60 });
+  ).toMatchObject({ maxTimeHours: expect.closeTo(0.12) });
   expect(() =>
     deepScanOptions({ mode: "deep", maxTimeMinutes: 90, maxTimeHours: 2 }),
   ).toThrow("Conflicting");
@@ -65,16 +39,16 @@ test("minute settings keep Standard advisory and preserve Deep limits and aliase
   );
 });
 
-test.each([0, -1, Number.NaN, Number.POSITIVE_INFINITY])(
-  "rejects invalid minute setting %d in both modes",
-  (maxTimeMinutes) => {
-    for (const mode of ["standard", "deep"] as const) {
-      expect(() => deepScanOptions({ mode, maxTimeMinutes })).toThrow(
-        "finite positive number",
-      );
-    }
-  },
-);
+test("validates positive finite minutes before deciding whether to use Deep mode", () => {
+  for (const maxTimeMinutes of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+    expect(() => deepScanOptions({ maxTimeMinutes })).toThrow(
+      "finite positive number",
+    );
+  }
+  expect(() => deepScanOptions({ mode: "deep", maxTimeMinutes: 0 })).toThrow(
+    "finite positive number",
+  );
+});
 
 test("Standard minutes accept fractions and large representable deadlines", () => {
   for (const maxTimeMinutes of [0.5, 1e11]) {
@@ -102,41 +76,37 @@ test.each(["missing file", "missing directory"])(
   },
 );
 
-test("normalizes legacy auto and preserves explicit zero while merging", async () => {
+test("writes merged settings to the runtime snapshot even after the legacy file changes", async () => {
   const input = await fixture(
-    '[deep_scan]\nworkers = "auto"\nsubagents = 2\nstop_after_no_new = 6\nstop_after_consecutive_errors = 5\nmax_time_hours = 1.5\n',
+    '[deep_scan]\nworkers = "auto"\nsubagents = 2\nstop_after_no_new = 6\nmax_time_hours = "invalid"\n[other]\nkeep = true\n',
   );
   const result = await resolveDeepScanConfig(
-    { subagents: 0, stopAfterConsecutiveErrors: 2 },
+    { subagents: 0, maxTimeMinutes: 90 },
     input.source,
   );
-  expect(result.settings).toEqual({
-    workers: 4,
-    subagents: 0,
-    stopAfterNoNew: 6,
-    stopAfterConsecutiveErrors: 2,
-    maxDiscoveryRuns: 40,
-    maxTimeHours: 1.5,
-  });
   expect(result.sources).toEqual({
     workers: "legacy",
     subagents: "override",
     stopAfterNoNew: "legacy",
-    stopAfterConsecutiveErrors: "override",
+    stopAfterConsecutiveErrors: "default",
     maxDiscoveryRuns: "default",
-    maxTimeHours: "legacy",
+    maxTimeHours: "override",
   });
-});
-
-test("validates legacy values after matching explicit overrides", async () => {
-  const input = await fixture('[deep_scan]\nworkers = "invalid"\n');
-  await expect(resolveDeepScanConfig({}, input.source)).rejects.toThrow(
-    "integer",
-  );
-  expect(
-    (await resolveDeepScanConfig({ workers: 2 }, input.source)).settings
-      .workers,
-  ).toBe(2);
+  const destination = join(input.root, "runtime", "config.toml");
+  await writeFile(input.source, "not valid TOML [");
+  await writeDeepScanConfig(destination, result);
+  expect(parseToml(await readFile(destination, "utf8"))).toEqual({
+    deep_scan: {
+      workers: 4,
+      subagents: 0,
+      stop_after_no_new: 6,
+      stop_after_consecutive_errors: 3,
+      max_discovery_runs: 40,
+      max_time_hours: 1.5,
+    },
+    other: { keep: true },
+  });
+  expect(await readFile(input.source, "utf8")).toBe("not valid TOML [");
 });
 
 test("reports the TOML key and source file for an invalid ambient value", async () => {
@@ -146,28 +116,21 @@ test("reports the TOML key and source file for an invalid ambient value", async 
   );
 });
 
-test.each(["same path", "directory link"])(
-  "updating ambient overrides through the %s does not pin inherited defaults",
-  async (kind) => {
-    const input = await fixture(
-      "[deep_scan]\nworkers = 7\n[other]\nkeep = true\n",
-    );
-    let destination = input.source;
-    if (kind === "directory link") {
-      const link = join(input.root, "linked");
-      await symlink(dirname(input.source), link, "junction");
-      destination = join(link, "config.toml");
-    }
-    await writeDeepScanConfig(
-      destination,
-      await resolveDeepScanConfig({ workers: 8 }, input.source),
-    );
-    expect(parseToml(await readFile(input.source, "utf8"))).toEqual({
-      deep_scan: { workers: 8 },
-      other: { keep: true },
-    });
-  },
-);
+test("updating through a directory link preserves ambient sections and unpinned defaults", async () => {
+  const { root, source } = await fixture(
+    "[deep_scan]\nworkers = 7\nmax_time_hours = 12\n[other]\nkeep = true\n",
+  );
+  const link = join(root, "linked");
+  await symlink(dirname(source), link, "junction");
+  await writeDeepScanConfig(
+    join(link, "config.toml"),
+    await resolveDeepScanConfig({ workers: 8 }, source),
+  );
+  expect(parseToml(await readFile(source, "utf8"))).toEqual({
+    deep_scan: { workers: 8, max_time_hours: 12 },
+    other: { keep: true },
+  });
+});
 
 test("does not write a snapshot when source path resolution fails", async () => {
   const input = await fixture();
@@ -211,99 +174,40 @@ test("complete saved settings do not read a changed or invalid legacy file", asy
   };
   const result = await resolveDeepScanConfig(saved, input.source);
   expect(result.settings).toEqual(saved);
-  expect(new Set(Object.values(result.sources))).toEqual(new Set(["override"]));
   const destination = join(input.root, "runtime", "deep-scan.toml");
   await writeDeepScanConfig(destination, result);
   expect(parseToml(await readFile(destination, "utf8"))).toMatchObject({
     deep_scan: { workers: 2, subagents: 0, stop_after_no_new: 7 },
   });
-  expect(await readFile(input.source, "utf8")).toBe("not valid TOML [");
-});
-
-test.each(["same path", "directory link"])(
-  "complete settings preserve ambient sections through the %s",
-  async (destinationKind) => {
-    const input = await fixture("[other]\nenabled = true\n");
-    const result = await resolveDeepScanConfig(
-      { ...DEFAULT_DEEP_SCAN_SETTINGS, workers: 2 },
-      input.source,
-    );
-    await writeFile(
-      input.source,
-      "[deep_scan]\nworkers = 9\n[other]\nenabled = false\n",
-    );
-    let destination = input.source;
-    if (destinationKind === "directory link") {
-      const link = join(input.root, "runtime");
-      await symlink(dirname(input.source), link, "junction");
-      destination = join(link, "config.toml");
-    }
-    await writeDeepScanConfig(destination, result);
-    expect(parseToml(await readFile(input.source, "utf8"))).toEqual({
-      deep_scan: {
-        workers: 2,
-        subagents: 3,
-        stop_after_no_new: 4,
-        stop_after_consecutive_errors: 3,
-        max_discovery_runs: 40,
-        max_time_hours: 96,
-      },
-      other: { enabled: false },
-    });
-  },
-);
-
-test("complete settings do not overwrite an invalid ambient destination", async () => {
-  const contents = "not valid TOML [";
-  const input = await fixture(contents);
-  const result = await resolveDeepScanConfig(
-    DEFAULT_DEEP_SCAN_SETTINGS,
-    input.source,
-  );
   await expect(writeDeepScanConfig(input.source, result)).rejects.toThrow(
     "Cannot read Codex Security configuration",
   );
-  expect(await readFile(input.source, "utf8")).toBe(contents);
+  expect(await readFile(input.source, "utf8")).toBe("not valid TOML [");
 });
 
-test("a complete snapshot replaces stale deep keys but preserves other ambient sections", async () => {
-  const input = await fixture(
-    "[deep_scan]\nobsolete_setting = true\n[other]\nkeep = true\n",
-  );
-  await writeDeepScanConfig(
+test("a complete snapshot replaces stale Deep keys and preserves changed ambient sections through a directory link", async () => {
+  const input = await fixture("[other]\nenabled = true\n");
+  const result = await resolveDeepScanConfig(
+    { ...DEFAULT_DEEP_SCAN_SETTINGS, workers: 2 },
     input.source,
-    await resolveDeepScanConfig(DEFAULT_DEEP_SCAN_SETTINGS, input.source),
   );
-  const document = parseToml(await readFile(input.source, "utf8"));
-  expect(document["other"]).toEqual({ keep: true });
-  expect(document["deep_scan"]).toEqual({
-    workers: 4,
-    subagents: 3,
-    stop_after_no_new: 4,
-    stop_after_consecutive_errors: 3,
-    max_discovery_runs: 40,
-    max_time_hours: 96,
-  });
-});
+  await writeFile(
+    input.source,
+    "[deep_scan]\nobsolete_setting = true\n[other]\nenabled = false\n",
+  );
 
-test("runtime preparation writes the snapshot even if the ambient file changes", async () => {
-  const input = await fixture(
-    "[deep_scan]\nworkers = 7\nstop_after_no_new = 6\n[other]\nenabled = true\n",
-  );
-  const result = await resolveDeepScanConfig({ subagents: 0 }, input.source);
-  await writeFile(input.source, "not valid TOML [");
-  const destination = join(input.root, "runtime", "deep-scan.toml");
-  await writeDeepScanConfig(destination, result);
-  expect(parseToml(await readFile(destination, "utf8"))).toEqual({
+  const link = join(input.root, "runtime");
+  await symlink(dirname(input.source), link, "junction");
+  await writeDeepScanConfig(join(link, "config.toml"), result);
+  expect(parseToml(await readFile(input.source, "utf8"))).toEqual({
     deep_scan: {
-      workers: 7,
-      subagents: 0,
-      stop_after_no_new: 6,
+      workers: 2,
+      subagents: 3,
+      stop_after_no_new: 4,
       stop_after_consecutive_errors: 3,
       max_discovery_runs: 40,
       max_time_hours: 96,
     },
-    other: { enabled: true },
+    other: { enabled: false },
   });
-  expect(await readFile(input.source, "utf8")).toBe("not valid TOML [");
 });

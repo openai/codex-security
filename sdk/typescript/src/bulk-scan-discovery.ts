@@ -1,12 +1,12 @@
 import { createHash } from "node:crypto";
 import { lstat, mkdir, writeFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { stdin } from "node:process";
 import { Writable } from "node:stream";
-import { Octokit } from "@octokit/core";
+import type { Octokit } from "@octokit/core";
 import Papa from "papaparse";
 import { createAuthenticatedGitHub } from "./github.js";
-import { expandHome } from "./runtime.js";
+import { resolveInputPath, resolveScanOutputPath } from "./runtime.js";
 
 const GITHUB_REPOSITORIES_QUERY = `
   query($owner: String!, $cursor: String) {
@@ -153,14 +153,14 @@ export async function runBulkScanWizard(
     signal,
   );
 
-  const outputDir = resolve(
-    dependencies.currentDirectory(),
-    expandHome(
+  const outputDir = await resolveScanOutputPath(
+    resolveInputPath(
       await prompt.input(
         "Where should scan results be saved?",
         defaultOutputDir,
         signal,
       ),
+      dependencies.currentDirectory(),
     ),
   );
   const inputPath = join(outputDir, "repositories.csv");
@@ -318,7 +318,7 @@ async function validateWizardOutput(outputDir: string): Promise<void> {
     throw new Error("The scan output must be a real directory.");
   }
 
-  for (const name of ["repositories.csv", "manifest.json"]) {
+  for (const name of ["repositories.csv", "manifest.json", "results.jsonl"]) {
     try {
       await lstat(join(outputDir, name));
     } catch (error) {
@@ -352,15 +352,16 @@ export function createTerminalPrompt(output: PromptOutput): BulkScanPrompt {
       output.write(value);
     },
     async confirm(message, defaultValue = false, signal) {
-      const { confirm } = await import("@inquirer/prompts");
+      const { default: confirm } = await import("@inquirer/confirm");
       return confirm({ message, default: defaultValue }, context(signal));
     },
     async input(message, defaultValue, signal) {
-      const { input } = await import("@inquirer/prompts");
+      const { default: input } = await import("@inquirer/input");
       return input({ message, default: defaultValue }, context(signal));
     },
     async checkbox(message, options, presentation, signal) {
-      const { checkbox, Separator } = await import("@inquirer/prompts");
+      const { default: checkbox, Separator } =
+        await import("@inquirer/checkbox");
       return checkbox(
         {
           message,
@@ -380,7 +381,7 @@ export function createTerminalPrompt(output: PromptOutput): BulkScanPrompt {
       );
     },
     async select(message, options, presentation, signal) {
-      const { search } = await import("@inquirer/prompts");
+      const { default: search } = await import("@inquirer/search");
       return search(
         {
           message,

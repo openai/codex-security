@@ -1,17 +1,19 @@
+import { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterEach, expect, mock, spyOn, test } from "bun:test";
+import { afterEach, expect, mock, test } from "bun:test";
 import { Tiktoken } from "js-tiktoken/lite";
 import cl100kBase from "js-tiktoken/ranks/cl100k_base";
-import { LocalDeduplication } from "../src/deduplication/local.js";
-import type { Finding, FindingsDocument } from "../src/models.js";
-import { resolvePluginPython, runWorkbench } from "../src/runtime.js";
 import {
-  EMBEDDING_DIMENSIONS,
-  EMBEDDING_MODEL,
-} from "../src/server/embeddings.js";
+  LocalDeduplication,
+  type FindingEmbeddingBinding,
+} from "../src/deduplication/local.js";
+import type { FindingsDocument } from "../src/models.js";
+import { resolvePluginPython, runWorkbench } from "../src/runtime.js";
+import { mockEmbeddingApi } from "./support/deduplication.js";
+import { readJson } from "./support/json.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { sha256 } from "./support/finding-identity.js";
 import { createTemporaryDirectories } from "./support/temporary-directories.js";
@@ -24,12 +26,9 @@ async function fixture() {
   const repository = join(root, "repository");
   await mkdir(repository);
   const repositoryId = `target_sha256_${sha256(`local-workspace\0${repository}`)}`;
-  const document = JSON.parse(
-    await readFile(
-      join(PLUGIN_ROOT, "examples/completed-scan/findings.json"),
-      "utf8",
-    ),
-  ) as FindingsDocument;
+  const document = await readJson<FindingsDocument>(
+    join(PLUGIN_ROOT, "examples/completed-scan/findings.json"),
+  );
   const finding = document.findings[0]!;
   const stateDirectory = join(root, "state with spaces");
   const options = {
@@ -49,27 +48,37 @@ async function fixture() {
     dimensions: 2,
     findings: [finding],
   };
-  return { options, prepare, finding, stateDirectory };
+  function local(embedding?: FindingEmbeddingBinding, state = stateDirectory) {
+    return new LocalDeduplication(
+      {
+        ...options.environment,
+        CODEX_SECURITY_STATE_DIR: state,
+        PYTHON: options.python,
+        OPENAI_API_KEY: "synthetic-key",
+      },
+      { repositoryId },
+      repository,
+      undefined,
+      undefined,
+      embedding,
+    );
+  }
+  return { options, prepare, finding, stateDirectory, local };
 }
 
 test.skipIf(process.platform === "win32")(
   "uses the configured state path when resolution exposes a trailing filename space",
   async () => {
-    const { options, prepare, stateDirectory } = await fixture();
+    const { local, prepare, stateDirectory } = await fixture();
     const selected = `${stateDirectory} `;
-    const local = new LocalDeduplication(
-      { ...options.environment, CODEX_SECURITY_STATE_DIR: `${selected}/.` },
-      { repositoryId: prepare.repositoryId },
-      prepare.repositoryPath,
-    );
-    await local.prepare([], prepare.repositoryId);
+    await local(undefined, `${selected}/.`).prepare([], prepare.repositoryId);
     expect(existsSync(join(selected, "workbench.sqlite3"))).toBe(true);
     expect(existsSync(join(stateDirectory, "workbench.sqlite3"))).toBe(false);
   },
 );
 
 test("bundled local dedupe retains raw integer bytes and SDK number values without Python", async () => {
-  const { options, prepare, finding } = await fixture();
+  const { local, options, prepare, finding } = await fixture();
   finding.extensions = {
     integer: "9007199254740993",
     text: "synthetic evidence \0 λ",
@@ -79,109 +88,46 @@ test("bundled local dedupe retains raw integer bytes and SDK number values witho
     '"integer":9007199254740993',
   );
   const prepared = await runWorkbench(options, ["local-dedupe"], input);
-  expect(prepared["findingsToEmbed"] as unknown).toEqual([
-    {
-      ...finding,
-      extensions: { ...finding.extensions, integer: 9007199254740992 },
-    },
-  ]);
-  const cacheKeys = prepared["cacheKeys"] as Record<string, string>;
-  expect(Object.keys(cacheKeys)).toEqual([finding.findingId]);
-  const stored = spawnSync(
-    "node",
-    [
-      "-e",
-      `const { DatabaseSync } = require("node:sqlite");
-const database = new DatabaseSync(process.argv[1]);
-console.log(database.prepare("SELECT details_json FROM findings WHERE id = ?").get(process.argv[2]).details_json);
-database.close();`,
-      join(options.stateDirectory, "workbench.sqlite3"),
-      finding.findingId,
-    ],
-    { encoding: "utf8" },
-  );
-  expect(stored.status, stored.stderr).toBe(0);
-  const storedBody = stored.stdout.trim();
+  using db = new Database(join(options.stateDirectory, "workbench.sqlite3"));
+  const row = db
+    .query<{ details_json: string }, [string]>(
+      "SELECT details_json FROM findings WHERE id=?",
+    )
+    .get(finding.findingId);
+  const storedBody = row!.details_json;
   expect(storedBody).toMatch(/"integer":\s*9007199254740993/u);
-  expect(cacheKeys[finding.findingId]).toBe(
-    sha256(`${prepare.space}\0${storedBody}`),
-  );
-
-  expect(
-    await runWorkbench(
-      options,
-      ["local-dedupe"],
-      JSON.stringify({
-        action: "embed",
-        space: prepare.space,
-        model: prepare.model,
-        dimensions: prepare.dimensions,
-        entries: [
-          {
-            findingId: finding.findingId,
-            cacheKey: cacheKeys[finding.findingId],
-            embedding: { model: prepare.model, vector: [1, 0] },
-          },
-        ],
-      }),
-    ),
-  ).toEqual({});
-  expect(await runWorkbench(options, ["local-dedupe"], input)).toEqual({
-    cacheKeys,
-    findingsToEmbed: [],
+  expect(prepared["cacheKeys"]).toEqual({
+    [finding.findingId]: sha256(`${prepare.space}\0${storedBody}`),
   });
   const largeFinding = {
     ...finding,
     extensions: { ...finding.extensions, integer: 9007199254740992 },
-  } as Finding;
-  const embed = mock(async (batch: readonly Finding[]) => {
-    expect(batch).toEqual([largeFinding]);
-    return batch.map(() => ({ model: prepare.model, vector: [1, 0] }));
+  };
+  const embed = mock(async () => [{ model: prepare.model, vector: [1, 0] }]);
+  const adapter = local({
+    model: prepare.model,
+    dimensions: prepare.dimensions,
+    cacheNamespace: "synthetic-adapter",
+    embedder: { embed },
   });
-  const local = new LocalDeduplication(
-    {
-      ...options.environment,
-      CODEX_SECURITY_STATE_DIR: options.stateDirectory,
-      PYTHON: options.python,
-    },
-    { repositoryId: prepare.repositoryId },
-    prepare.repositoryPath,
-    undefined,
-    undefined,
-    {
-      model: prepare.model,
-      dimensions: prepare.dimensions,
-      cacheNamespace: "synthetic-adapter",
-      embedder: { embed },
-    },
-  );
-  await local.prepare([largeFinding], prepare.repositoryId);
-  await local.prepare([largeFinding], prepare.repositoryId);
+  await adapter.prepare([largeFinding], prepare.repositoryId);
+  await adapter.prepare([largeFinding], prepare.repositoryId);
+  expect(embed).toHaveBeenCalledWith([largeFinding]);
   expect(embed).toHaveBeenCalledTimes(1);
 });
 
 test("default embeddings retain historical key order and SDK number values and reuse their cache", async () => {
-  const { options, prepare, finding } = await fixture();
+  const { local, options, prepare, finding } = await fixture();
   await runWorkbench(options, ["local-dedupe"], JSON.stringify(prepare));
   const storedBody =
     `{"z":true,"findingId":${JSON.stringify(finding.findingId)},` +
     '"extensions":{"😀":"astral","z":{"z":2,"a":1},"10":"ten","2":"two","integer":9007199254740993,' +
     '"\\ue000":"BMP","a":[{"z":4,"a":3}]},"a":false}';
-  const stored = spawnSync(
-    "node",
-    [
-      "-e",
-      `const { DatabaseSync } = require("node:sqlite");
-const database = new DatabaseSync(process.argv[1]);
-database.prepare("UPDATE findings SET details_json = ? WHERE id = ?").run(process.argv[3], process.argv[2]);
-database.close();`,
-      join(options.stateDirectory, "workbench.sqlite3"),
-      finding.findingId,
-      storedBody,
-    ],
-    { encoding: "utf8" },
+  using db = new Database(join(options.stateDirectory, "workbench.sqlite3"));
+  db.prepare("UPDATE findings SET details_json=? WHERE id=?").run(
+    storedBody,
+    finding.findingId,
   );
-  expect(stored.status, stored.stderr).toBe(0);
   const expectedInput = JSON.stringify({
     a: false,
     extensions: {
@@ -196,42 +142,16 @@ database.close();`,
     findingId: finding.findingId,
     z: true,
   });
-  const encoding = new Tiktoken(cl100kBase);
-  const request = spyOn(globalThis, "fetch").mockResolvedValue(
-    Response.json({
-      model: EMBEDDING_MODEL,
-      data: [
-        {
-          index: 0,
-          embedding: [1, ...Array<number>(EMBEDDING_DIMENSIONS - 1).fill(0)],
-        },
-      ],
-    }),
+  const request = mockEmbeddingApi().mockResolvedValueOnce(
+    new Response("busy", { status: 429, headers: { "Retry-After": "0" } }),
   );
-  try {
-    const local = new LocalDeduplication(
-      {
-        ...options.environment,
-        CODEX_SECURITY_STATE_DIR: options.stateDirectory,
-        PYTHON: options.python,
-        OPENAI_API_KEY: "synthetic-key",
-      },
-      { repositoryId: prepare.repositoryId },
-      prepare.repositoryPath,
-    );
-    await local.prepare([finding], prepare.repositoryId);
-    expect(request).toHaveBeenCalledTimes(1);
-    const body = JSON.parse(String(request.mock.calls[0]![1]!.body)) as {
-      input: number[][];
-    };
-    expect(body.input).toHaveLength(1);
-    expect(body.input[0]).toEqual(encoding.encode(expectedInput, [], []));
-    expect(encoding.decode(body.input[0]!)).toBe(expectedInput);
-    await local.prepare([finding], prepare.repositoryId);
-    expect(request).toHaveBeenCalledTimes(1);
-  } finally {
-    request.mockRestore();
-  }
+  await local().prepare([finding], prepare.repositoryId);
+  await local().prepare([finding], prepare.repositoryId);
+  const inputs = request.mock.calls.map(
+    ([, options]) => JSON.parse(String(options!.body)).input,
+  );
+  const tokens = new Tiktoken(cl100kBase).encode(expectedInput);
+  expect(inputs).toEqual([[tokens], [tokens]]);
 });
 
 test("pre-aborted native local dedupe does not initialize its database", async () => {
@@ -282,47 +202,20 @@ print(json.dumps({"action": request["action"], "arguments": sys.argv[1:]}))
   ).toEqual({ action: "embed", arguments: ["local-dedupe"] });
 });
 
-for (const failure of [
-  "1e400",
-  "NaN",
-  "Infinity",
-  "-Infinity",
-  "BLOB finding ID",
-]) {
+// Native parsing tests cover each historical token. Here the transport must fail after commit.
+for (const failure of ["non-finite", "BLOB finding ID"]) {
   test(`native local dedupe commits before reporting a stored ${failure} response error`, async () => {
     const { options, prepare, finding, stateDirectory } = await fixture();
     await runWorkbench(options, ["local-dedupe"], JSON.stringify(prepare));
-    const database = join(stateDirectory, "workbench.sqlite3");
-    function sql(script: string, ...args: string[]) {
-      const result = spawnSync(
-        "node",
-        [
-          "-e",
-          `const { DatabaseSync } = require("node:sqlite");
-const database = new DatabaseSync(process.argv[1]);
-${script}
-database.close();`,
-          database,
-          ...args,
-        ],
-        { encoding: "utf8" },
-      );
-      expect(result.status, result.stderr).toBe(0);
-      return result.stdout;
-    }
+    using db = new Database(join(stateDirectory, "workbench.sqlite3"));
     if (failure === "BLOB finding ID") {
-      sql(
-        `
-database.exec("DELETE FROM finding_repositories");
-database.prepare("UPDATE findings SET id = CAST(id AS BLOB) WHERE id = ?")
-  .run(process.argv[2]);
-`,
+      db.run("DELETE FROM finding_repositories");
+      db.prepare("UPDATE findings SET id=CAST(id AS BLOB) WHERE id=?").run(
         finding.findingId,
       );
     } else {
-      sql(
-        'database.prepare("UPDATE findings SET details_json = ? WHERE id = ?").run(...process.argv.slice(2));',
-        `{"evidence":[${failure}]}`,
+      db.prepare("UPDATE findings SET details_json=? WHERE id=?").run(
+        '{"evidence":[1e400,NaN,Infinity,-Infinity]}',
         finding.findingId,
       );
     }
@@ -354,12 +247,11 @@ database.prepare("UPDATE findings SET id = CAST(id AS BLOB) WHERE id = ?")
     if (failure === "BLOB finding ID")
       expect(result.stderr).toMatch(/key|blob|bytes/iu);
     else expect(result.stderr).toContain("non-finite");
-    expect(
-      sql(
-        `console.log(database.prepare("SELECT COUNT(*) AS total FROM findings f JOIN finding_repositories r ON r.finding_id = f.id WHERE f.id = ? AND r.repository_id = ?").get(...process.argv.slice(2)).total);`,
-        newId,
-        prepare.anchorRepositoryId,
-      ).trim(),
-    ).toBe("1");
+    const row = db
+      .query(
+        "SELECT r.repository_id FROM finding_repositories r JOIN findings f ON r.finding_id=f.id WHERE f.id=?",
+      )
+      .all(newId);
+    expect(row).toEqual([{ repository_id: prepare.anchorRepositoryId }]);
   });
 }

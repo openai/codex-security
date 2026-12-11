@@ -3,6 +3,7 @@ import { Readable } from "node:stream";
 import { expect, mock, test } from "bun:test";
 import {
   parseSecurityEventBatch,
+  parseSecurityEventInputText,
   reviewSecurityEventsInternal,
   securityEventId,
   securityEventInputSchema,
@@ -107,6 +108,45 @@ test("native extensions cannot replace the event, its source, or its citation", 
     expect(batch.groups[0]!.events).toEqual([input]);
     expect(securityEventId(batch.groups[0]!.events[0]!)).toBe(id);
   }
+});
+
+test.each([
+  { ...batch, Records: [] },
+  { ...trail.Records[0], eventVersion: "2.0", Records: [] },
+  { ...ocsf, time: "invalid", Records: trail.Records },
+  { ...ocsf, ...trail.Records[0] },
+  { Records: [{ ...ocsf, ...trail.Records[0] }] },
+])("rejects ambiguous inputs before selecting evidence", async (input) => {
+  expect(securityEventInputSchema.safeParse(input).success).toBe(false);
+  const { codex, run } = reviewer([]);
+  await expect(
+    reviewSecurityEventsInternal(input, { codex }, "sdk"),
+  ).rejects.toThrow();
+  expect(run).not.toHaveBeenCalled();
+});
+
+test("rejects fields that would disappear or collide before assigning citation IDs", () => {
+  const fields = JSON.parse('{"__proto__":{"admin":true}}');
+  for (const input of [
+    { ...trail.Records[0], requestParameters: fields },
+    { ...ocsf, unmapped: [fields] },
+    parseSecurityEventInputText(
+      JSON.stringify({ ...ocsf, unmapped: { sequence: "N" } }).replace(
+        '"N"',
+        "9007199254740993",
+      ),
+    ),
+  ]) {
+    expect(securityEventInputSchema.safeParse(input).success).toBe(false);
+    expect(() => parseSecurityEventBatch(input)).toThrow(
+      /__proto__|safe range/,
+    );
+  }
+  const input = {
+    ...ocsf,
+    unmapped: { sequence: "9007199254740993", count: Number.MAX_SAFE_INTEGER },
+  };
+  expect(parseSecurityEventBatch(input).groups[0]!.events).toEqual([input]);
 });
 
 test("UID-less OCSF citations are stable across object key order without mutating evidence", async () => {

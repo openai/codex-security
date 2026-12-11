@@ -9,17 +9,25 @@ import { PLUGIN_NAME } from "./runtime.js";
 // the ordinary validation sequence with a custom-validation request.
 const SOURCES = {
   "references/core-scan.md": [
+    "9196dcf24f2904ace31a11a8374191ba5fe9a2ffff1f268eb377a08d0be21e8b",
+    "07abac7382a66338bfbe3def9a0e89e715a89561332c88ccb4477f97b6e84fe5",
     "0e301a70d9f20acbb797f5eafcac84c09dd0513991714812d5c4f7b1f64a4a89",
     "7690b6c854de07ff15984f6d2c25ddfa1f6ae65f65876cadf2f904054b4f0679",
     "83bafdc4089803e631eaaa86ec57167c7da3f51794514d0dcdb62c5afdced8a7",
     "848eb40d42b0bf9cf21748b9927d031b0461a4443f63e3954139f9801f41c3f6",
+    "64d9bd0e1b3d68ad6f55fa1c3131e7457a7ce8992d805038e1de3180ab985617",
   ],
   "skills/security-scan/SKILL.md": [
+    "8597df97eb36b761249b2f1e3e343b3fc20856b839f010ef87fc45d517c5ab0c",
     "b6a69658d48fff6979d6690e95d2096da236bb7e51b96ebb4f92102a9863d66c",
     "99cfcbbaa9d5b0450881ec752a116888b05b7fe21ea7af28fd22d088882dcd46",
+    "06a52530840184f9cb93120b73d724d54b97ab622a4ed35c4d11c603dcd4d6ee",
   ],
   "skills/security-diff-scan/SKILL.md": [
+    "ef42deb0084bbea3068a17d3a5cae88e25fad3f3fbe7e1506998b647383a1e84",
     "09232fd5d96cfed2a5bdccd176c09b7e9ca53ebd7ac136d283bec884fde94b0d",
+    "080d7247a2654ddd1e9be9f8b902b9b69d460e1282696722da0090b895a0c25a",
+    "26def7d9f9b596dfb36706aa81f0ff3d4d0257f1a9f111d7db945f6803c11482",
   ],
 };
 
@@ -53,42 +61,53 @@ function step(text: string, number: number): string {
   return text.match(new RegExp(`^${number}\\. (.+)$`, "m"))![1]!;
 }
 
+async function legacyDiscoveryPrompt(pluginRoot: string) {
+  const [skill, core] = await Promise.all([
+    source(pluginRoot, "skills/security-scan/SKILL.md"),
+    source(pluginRoot, "references/core-scan.md"),
+  ]);
+  const discovery = core
+    .replace(
+      /^7\. .+$/m,
+      "7. Retain the combined source-backed candidates and their existing evidence. The SDK will run independent final validation in a separate turn.",
+    )
+    .replace(
+      /^Keep discovery, validation, and attack-path reasoning.+$/m,
+      "Keep source-evidence and counterevidence checks within discovery. Do not run an independent final validation pass or invoke separate phase skills.",
+    )
+    .replace(
+      "reconcile their evidence and submit the result;",
+      "reconcile their evidence and preserve provisional candidates through the SDK-owned discovery handoff;",
+    );
+  return [
+    skill.slice(
+      skill.indexOf("## Host And Setup"),
+      skill.indexOf("## Workflow"),
+    ),
+    "## Discovery workflow",
+    `1. ${step(skill, 1)}`,
+    "2. Perform the embedded core discovery workflow below. Do not reload the ordinary core-scan.md or top-level security-scan skill.",
+    `3. ${step(skill, 3).slice(step(skill, 3).indexOf("For an SDK-owned scan with a bound semantic draft tool,"))}`,
+    `4. ${HANDOFF}`,
+    "## Embedded core discovery workflow",
+    discovery,
+  ].join("\n\n");
+}
+
 export async function customDiscoveryPrompt(
   pluginRoot: string,
   skillName: string,
+  standardHandoff: boolean,
 ): Promise<string> {
   let workflow: string;
   if (skillName === "security-scan") {
-    const [skill, core] = await Promise.all([
-      source(pluginRoot, "skills/security-scan/SKILL.md"),
-      source(pluginRoot, "references/core-scan.md"),
-    ]);
-    const discovery = core
-      .replace(
-        /^7\. .+$/m,
-        "7. Retain the combined source-backed candidates and their existing evidence. The SDK will run independent final validation in a separate turn.",
-      )
-      .replace(
-        /^Keep discovery, validation, and attack-path reasoning.+$/m,
-        "Keep source-evidence and counterevidence checks within discovery. Do not run an independent final validation pass or invoke separate phase skills.",
-      )
-      .replace(
-        "reconcile their evidence and submit the result;",
-        "reconcile their evidence and preserve provisional candidates through the SDK-owned discovery handoff;",
-      );
-    workflow = [
-      skill.slice(
-        skill.indexOf("## Host And Setup"),
-        skill.indexOf("## Workflow"),
-      ),
-      "## Discovery workflow",
-      `1. ${step(skill, 1)}`,
-      "2. Perform the embedded core discovery workflow below. Do not reload the ordinary core-scan.md or top-level security-scan skill.",
-      `3. ${step(skill, 3).slice(step(skill, 3).indexOf("For an SDK-owned scan with a bound semantic draft tool,"))}`,
-      `4. ${HANDOFF}`,
-      "## Embedded core discovery workflow",
-      discovery,
-    ].join("\n\n");
+    workflow = standardHandoff
+      ? [
+          "Use <plugin_dir>/references/core-scan.md for source discovery. This caller supplies the validation handoff: the SDK runs independent final validation in a separate turn. Check source evidence and counterevidence now, but do not run the default validation pass.",
+          "Keep any supplied investigation time allowance unchanged. Only for an explicit time request with no existing allowance, render <plugin_dir>/references/investigation-time-budget.md once before source review.",
+          HANDOFF,
+        ].join("\n\n")
+      : await legacyDiscoveryPrompt(pluginRoot);
   } else if (skillName === "security-diff-scan") {
     const skill = await source(
       pluginRoot,
@@ -96,7 +115,7 @@ export async function customDiscoveryPrompt(
     );
     workflow = [
       skill.slice(skill.indexOf("## Setup"), skill.indexOf("\n4. ")),
-      `4. ${HANDOFF} Use diff for scan.mode.`,
+      `4. ${HANDOFF}`,
     ].join("\n\n");
   } else {
     throw new IncompleteScanError(

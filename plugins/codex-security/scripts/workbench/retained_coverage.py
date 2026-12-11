@@ -7,17 +7,20 @@ import hashlib
 import os
 from collections import Counter, deque
 from functools import partial
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any
 
 from finalize_scan_contract import (
     ContractError,
+    FindingScope,
     _finding_strength,
     _read_json,
     _recover_unsealed_findings,
     _require_safe_json_value,
     _validate_schema_node,
     finding_candidate_id,
+    finding_within_scope,
+    manifest_is_sealed,
     write_scan_local_bytes,
 )
 from review_state import uses_legacy_review
@@ -52,6 +55,7 @@ from workbench.saved_coverage import (
     _has_candidate_metadata,
     _inherit_coverage_sources,
     _merge_tied_parent_observations,
+    _normalize_worker_attempt_claims,
     _parent_observation_content,
     _project_worker_closure,
     _projected_worker_closure_sources,
@@ -70,6 +74,7 @@ from workbench.saved_sources import (
     _frozen_checkpoint_heads,
     _frozen_source_times,
     _is_source_order_snapshot,
+    _iteration_order,
     _latest_iteration,
     _model_capture,
     _parent_publication_ancestors,
@@ -86,7 +91,7 @@ from workbench_coverage_receipts import (
     retain_recorded_receipt_ownership,
 )
 from workbench_target import committed_diff_snapshot_digest
-from workbench_validation import javascript_utf8, path_within_scope
+from workbench_validation import javascript_utf8
 
 
 def merge_saved_results(
@@ -108,14 +113,20 @@ def merge_saved_results(
     canonical_model: dict[str, Any] | None = None,
     canonical_model_source: str | None = None,
     canonical_sources: dict[str, str] | None = None,
-    finding_scope: list[tuple[str, bool]] | None = None,
+    finding_scope: FindingScope | None = None,
     preserve_canonical_parent: bool = False,
     project_worker_coverage: bool = False,
     created_paths: set[str] | None = None,
     current_contract: bool = False,
     recovery_snapshot_error: _CheckpointSnapshotError | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]] | None:
-    """Read only bound parent/worker files; return an unsealed loss-preserving union."""
+    """Reconcile the bound parent and worker checkpoints into an unsealed scan draft.
+
+    Return the manifest, findings document, and coverage document, or None when there
+    is no saved input or the sealed parent already reflects the selected checkpoints.
+    Frozen digests and heads identify the inputs selected when the scan stopped.
+    Recovery appends diagnostics to the caller's warnings list.
+    """
     initial_warnings = set(warnings)
     if frozen_source_digests is None:
         checkpoint_heads = {}
@@ -205,7 +216,7 @@ def merge_saved_results(
                         *(["coverage.json"] if uses_legacy_review(parent_scan) else []),
                     )
                 )
-            if not parent_scan.get("sealedAt") or allow_frozen_legacy_parent:
+            if not manifest_is_sealed(parent_scan) or allow_frozen_legacy_parent:
                 payload = _encoded(parent)
                 parent_digest = hashlib.sha256(payload).hexdigest()
                 parent_checkpoint = f"checkpoints/{parent_digest}.json"
@@ -451,6 +462,10 @@ def merge_saved_results(
             directory = directory.parent
         _, attempt = worker_attempts.get(directory.as_posix(), (worker_id, 0))
         source_order[relative] = (attempt, source_order[relative][1])
+
+    def retain_latest(orders, key, order):
+        orders[key] = max(orders.get(key, order), order)
+
     selected_observations: dict[str, tuple[int, int]] = {}
     authoritative_heads: set[str] = set()
     authoritative_observations: dict[str, tuple[int, int]] = {}
@@ -472,7 +487,7 @@ def merge_saved_results(
                 authoritative_observations[selected] = order
             if directory == Path("."):
                 parent_heads.append((observed, selected))
-        selected_observations[selected] = max(selected_observations.get(selected, order), order)
+        retain_latest(selected_observations, selected, order)
     # A registered result independently retains its latest accepted observation.
     # Restoring the head does not withdraw that result's publication authority.
     registered_result_orders = {
@@ -485,9 +500,10 @@ def merge_saved_results(
 
     # Keep frozen source digests over the original data, before discarding markers
     # that never passed through the worker draft writer.
-    retain_recorded_receipt_ownership(
-        sources, _digest, binding["scope"]["includePaths"], finding_scope
-    )
+    include_paths = binding["scope"]["includePaths"]
+    if finding_scope is None:
+        finding_scope = [(path, False) for path in include_paths]
+    retain_recorded_receipt_ownership(sources, _digest, include_paths, finding_scope)
     drafts_by_path = {relative: draft for relative, draft, _ in sources}
     # A frozen model capture supplies context without replacing earlier findings.
     model_path = frozen_model_source or canonical_model_source
@@ -532,8 +548,6 @@ def merge_saved_results(
                 parent_model_source = relative
                 parent_is_canonical = draft.get("canonicalParent") is True
                 break
-    projected_coverage = parent["reviewState"] if parent else {}
-    # V1 persists the review projection in the parent, without reducer sourceCoverage.
 
     coverage_receipts = partial(resolve_coverage_receipts, scan_dir)
 
@@ -620,18 +634,16 @@ def merge_saved_results(
             if previous is not None and isinstance(previous.get("id"), str):
                 result["id"] = previous["id"]
             else:
-                surfaces = coverage.get("surfaces", [])
                 if any(
                     isinstance(row, dict) and row.get("id") == result["id"]
-                    for row in (surfaces if isinstance(surfaces, list) else [])
+                    for row in _coverage_rows(coverage, "surfaces")
                 ):
                     result["id"] = f"{result['id']}-{_digest(result)[:16]}"
         elif field == "deferred":
             result["id"] = f"{prefix}-deferred-{index}"
             if isinstance(item.get("surfaceIds"), list):
                 surface_ids: dict[str, str] = {}
-                surfaces = projected_coverage.get("surfaces", [])
-                for surface in surfaces if isinstance(surfaces, list) else []:
+                for surface in _coverage_rows(projected_coverage, "surfaces"):
                     if not isinstance(surface, dict) or not isinstance(surface.get("id"), str):
                         continue
                     provenance = surface.get("provenance", {})
@@ -642,9 +654,8 @@ def merge_saved_results(
                         and isinstance(provenance.get("sourceId"), str)
                     ):
                         surface_ids.setdefault(provenance["sourceId"], surface["id"])
-                surfaces = source.get("surfaces", [])
                 source_surface_ids: dict[str, tuple[int, dict[str, Any]]] = {}
-                for offset, surface in enumerate(surfaces if isinstance(surfaces, list) else [], 1):
+                for offset, surface in enumerate(_coverage_rows(source, "surfaces"), 1):
                     if isinstance(surface, dict) and isinstance(surface.get("id"), str):
                         source_surface_ids.setdefault(surface["id"], (offset, surface))
                 for (owner, source_id), accepted in accepted_surfaces.items():
@@ -679,7 +690,7 @@ def merge_saved_results(
 
     workers_by_id = {worker["id"]: worker for worker in workers}
     latest_reducer_key = (
-        (reducer["completed_at"] or "", reducer["id"], int(reducer["attempt"] or 0))
+        (_iteration_order(reducer), int(reducer["attempt"] or 0))
         if reducer is not None and latest_reducer in drafts_by_path
         else None
     )
@@ -692,10 +703,14 @@ def merge_saved_results(
         ):
             continue
         current_results.add(result_path)
-        candidate_key = (worker["completed_at"] or "", worker["id"], attempt)
+        candidate_key = (_iteration_order(worker), attempt)
         if latest_reducer_key is None or candidate_key > latest_reducer_key:
             latest_reducer_key = candidate_key
             latest_reducer = result_path
+
+    for draft in (parent, *drafts_by_path.values()):
+        if draft is not None:
+            _normalize_worker_attempt_claims(draft["reviewState"])
 
     if parent_heads:
         latest_observation = max(observed for observed, _ in parent_heads)
@@ -733,7 +748,7 @@ def merge_saved_results(
     projected_coverage = saved_parent["reviewState"] if saved_parent else {}
     # Reconcile raw source IDs and timestamps before projecting accepted outputs.
     accepted_sources = {
-        relative
+        (worker_id, relative): draft
         for relative, draft, worker_id in sources
         if (worker := workers_by_id.get(worker_id)) is not None
         and worker["status"] == "succeeded"
@@ -763,15 +778,12 @@ def merge_saved_results(
             retained_surface_rows.add(id(source))
         return retained
 
-    accepted_coverage_sources = {
-        id(draft["reviewState"]) for relative, draft, _ in sources if relative in accepted_sources
-    }
+    accepted_coverage_sources = {id(draft["reviewState"]) for draft in accepted_sources.values()}
+    accepted_by_worker = {}
     accepted_surfaces: dict[tuple[str, str], list[tuple[int, dict[str, Any]]]] = {}
-    for relative, draft, worker_id in sources:
-        if relative not in accepted_sources:
-            continue
-        surfaces = draft["reviewState"].get("surfaces", [])
-        for index, surface in enumerate(surfaces if isinstance(surfaces, list) else [], 1):
+    for (worker_id, relative), draft in accepted_sources.items():
+        accepted_by_worker.setdefault(worker_id, (relative, draft["reviewState"]))
+        for index, surface in enumerate(_coverage_rows(draft["reviewState"], "surfaces"), 1):
             if isinstance(surface, dict) and isinstance(surface.get("id"), str):
                 accepted_surfaces.setdefault((worker_id, surface["id"]), []).append(
                     (index, surface)
@@ -807,7 +819,7 @@ def merge_saved_results(
         if origin is None:
             return item
         worker_id, relative, _, index, source = origin
-        if relative not in accepted_sources:
+        if (worker_id, relative) not in accepted_sources:
             directory = Path(relative).parent
             if directory.name == "checkpoints":
                 directory = directory.parent
@@ -819,14 +831,7 @@ def merge_saved_results(
                 return item
             # Reproduced outputs and links from omitted checkpoints use the
             # accepted worker's surface namespace.
-            accepted = next(
-                (
-                    (path, draft["reviewState"])
-                    for path, draft, owner in sources
-                    if owner == worker_id and path in accepted_sources
-                ),
-                None,
-            )
+            accepted = accepted_by_worker.get(worker_id)
             if accepted is not None and source == accepted[1]:
                 relative, source = accepted
             elif relative not in selected_observations or accepted is None:
@@ -892,11 +897,7 @@ def merge_saved_results(
     surface_ids_by_source: dict[tuple[str, str], list[str]] = {
         (relative, row["id"]): []
         for relative, draft, _ in all_sources
-        for row in (
-            draft["reviewState"].get("surfaces", [])
-            if isinstance(draft["reviewState"].get("surfaces"), list)
-            else []
-        )
+        for row in _coverage_rows(draft["reviewState"], "surfaces")
         if isinstance(row, dict) and isinstance(row.get("id"), str)
     }
     discarded_coverage_sources: set[str] = set()
@@ -918,7 +919,7 @@ def merge_saved_results(
         return None
     if (
         parent_manifest
-        and parent_manifest["scan"].get("sealedAt")
+        and manifest_is_sealed(parent_manifest["scan"])
         and parent_manifest["scan"].get("status") == binding["status"]
         and parent_manifest["scan"].get("preservedSources") == source_digests
         and parent_manifest["scan"].get("preservedCheckpointHeads", {}) == checkpoint_heads
@@ -1154,8 +1155,7 @@ def merge_saved_results(
     retained_surface_rows: set[int] = set()
     for relative, draft, _ in all_sources:
         for field in ("surfaces", "deferred"):
-            rows = draft["reviewState"].get(field)
-            for row in rows if isinstance(rows, list) else []:
+            for row in _coverage_rows(draft["reviewState"], field):
                 if isinstance(row, dict):
                     paths_for_row = coverage_sources.setdefault(id(row), (row, []))[1]
                     if relative not in paths_for_row:
@@ -1178,7 +1178,7 @@ def merge_saved_results(
     represented_candidate_history: dict[tuple[str, str, Any, Any, Any], set[str]] = {}
     rejected_history: dict[tuple[str, str], list[dict[str, Any]]] = {}
     stopped_parent_seal = bool(
-        stopped and parent_manifest and parent_manifest["scan"].get("sealedAt")
+        stopped and parent_manifest and manifest_is_sealed(parent_manifest["scan"])
     )
 
     # A damaged canonical row must not replace a checkpoint's established identity.
@@ -1217,24 +1217,6 @@ def merge_saved_results(
             finding.setdefault("identity", normalized["identity"])
         else:
             _ensure_finding_identity(finding)
-
-    def finding_within_scope(finding: dict[str, Any]) -> bool:
-        locations = finding.get("locations", [])
-        return isinstance(locations, list) and any(
-            isinstance(location, dict)
-            and isinstance(location.get("path"), str)
-            and any(
-                PurePosixPath(location["path"]) == PurePosixPath(path)
-                if is_file
-                else path_within_scope(location["path"], path)
-                for path, is_file in (
-                    finding_scope
-                    if finding_scope is not None
-                    else [(path, False) for path in binding["scope"]["includePaths"]]
-                )
-            )
-            for location in locations
-        )
 
     valid_findings: dict[bytes, bool] = {}
 
@@ -1301,13 +1283,8 @@ def merge_saved_results(
                 candidate_id = finding_candidate_id(finding)
                 if candidate_id:
                     key = (worker_id, candidate_id)
-                    selected_reported_candidates[key] = max(
-                        selected_reported_candidates.get(key, source_order[relative]),
-                        source_order[relative],
-                    )
-    for relative, draft, worker_id in sources:
-        if relative not in accepted_sources:
-            continue
+                    retain_latest(selected_reported_candidates, key, source_order[relative])
+    for (worker_id, relative), draft in accepted_sources.items():
         worker = workers_by_id[worker_id]
         reported = {
             finding_candidate_id(finding)
@@ -1315,8 +1292,7 @@ def merge_saved_results(
             if isinstance(finding, dict) and valid_finding(finding)
         }
         for field in ("surfaces", "deferred", "explicitExclusions"):
-            rows = draft["reviewState"].get(field, [])
-            for index, row in enumerate(rows if isinstance(rows, list) else [], 1):
+            for index, row in enumerate(_coverage_rows(draft["reviewState"], field), 1):
                 if not isinstance(row, dict):
                     continue
                 if (
@@ -1438,17 +1414,14 @@ def merge_saved_results(
 
     pending_surface_orders: dict[tuple[str | None, str], tuple[int, int]] = {}
     for relative, draft, owner in all_sources:
-        surfaces = draft["reviewState"].get("surfaces", [])
-        for surface in surfaces if isinstance(surfaces, list) else []:
+        for surface in _coverage_rows(draft["reviewState"], "surfaces"):
             if (
                 isinstance(surface, dict)
                 and surface.get("disposition") == "needs_follow_up"
                 and (candidate := coverage_candidate(owner, surface)) is not None
             ):
                 order = candidate_order(relative, candidate[0], surface)
-                pending_surface_orders[candidate] = max(
-                    pending_surface_orders.get(candidate, order), order
-                )
+                retain_latest(pending_surface_orders, candidate, order)
     # Generic closures belong to one logical scan or worker, just like candidates.
     # Keep them when recovering a terminal checkpoint without its canonical write.
     closed_deferred: dict[tuple[str | None, str], tuple[tuple[int, int], dict[str, Any], str]] = {}
@@ -1496,9 +1469,7 @@ def merge_saved_results(
                         )
                     except ContractError:
                         continue
-                    accepted_deferred_orders[key] = max(
-                        accepted_deferred_orders.get(key, order), order
-                    )
+                    retain_latest(accepted_deferred_orders, key, order)
         for closure in _resolved_deferred_rows(draft, coverage_schema["resolvedDeferred"]):
             closure_owner, closure_relative = owner, relative
             if owner is None and (
@@ -1648,9 +1619,12 @@ def merge_saved_results(
             ):
                 resolved[key] = disposition
                 ordered_outcomes[key] = (order, relative)
-        return resolved, ordered_outcomes
+        selected_by_source = {}
+        for (owner, candidate_id), (_, relative) in ordered_outcomes.items():
+            selected_by_source.setdefault((owner, relative), set()).add(candidate_id)
+        return resolved, selected_by_source
 
-    resolved, ordered_outcomes = select_outcomes(set())
+    resolved, selected_by_source = select_outcomes(set())
     # Only the current parent may claim that another worker finding was absorbed.
     # A superseded checkpoint must not suppress a newer independent result.
     if parent:
@@ -1665,10 +1639,7 @@ def merge_saved_results(
                         represented_history.setdefault(retained_key, set()).add(
                             _digest(_finding_content(retained))
                         )
-                    previous_key = represented.get(retained_key)
-                    if retained_key not in represented:
-                        represented[retained_key] = canonical_key
-                    elif previous_key != canonical_key:
+                    if represented.setdefault(retained_key, canonical_key) != canonical_key:
                         # Ambiguous history cannot suppress an independent source.
                         represented[retained_key] = None
                 originals = finding["provenance"].get("sourceFindings", [])
@@ -1682,46 +1653,32 @@ def merge_saved_results(
                                 candidate_id,
                                 original["finding"],
                             )
-                            previous_key = represented_candidates.get(candidate_key)
-                            if candidate_key not in represented_candidates:
-                                represented_candidates[candidate_key] = canonical_key
-                            elif previous_key != canonical_key:
-                                # Candidate ids are only authoritative within one
-                                # logical worker. Multiple canonical owners make
-                                # that worker-local identity ambiguous.
+                            # Candidate IDs are authoritative only within one worker.
+                            owner_key = represented_candidates.setdefault(
+                                candidate_key, canonical_key
+                            )
+                            if owner_key != canonical_key:
                                 represented_candidates[candidate_key] = None
                             represented_candidate_history.setdefault(candidate_key, set()).add(
                                 _digest(_finding_content(original["finding"]))
                             )
     selected_terminal_orders: dict[str | None, tuple[int, int]] = {}
-    for relative, draft, worker_id in sources:
-        if (
-            relative in authoritative_heads
-            and draft.get("complete") is not False
-            and relative not in discarded_by_source
-            and relative not in discarded_coverage_sources
-        ):
-            order = source_order[relative]
-            selected_terminal_orders[worker_id] = max(
-                selected_terminal_orders.get(worker_id, order), order
-            )
     terminal_worker_orders: dict[str | None, tuple[int, int]] = {}
     terminal_coverage_orders: dict[str | None, tuple[int, int]] = {}
     for relative, draft, worker_id in sources:
-        if (
-            relative in current_results
-            and draft.get("complete") is not False
-            and relative not in discarded_by_source
-        ):
+        if draft.get("complete") is False or relative in discarded_by_source:
+            continue
+        if relative in authoritative_heads and relative not in discarded_coverage_sources:
+            retain_latest(selected_terminal_orders, worker_id, source_order[relative])
+        if relative in current_results:
             order = source_order[relative]
-            terminal_worker_orders[worker_id] = max(
-                terminal_worker_orders.get(worker_id, order), order
-            )
+            retain_latest(terminal_worker_orders, worker_id, order)
             if relative not in reducer_paths and relative not in discarded_coverage_sources:
-                terminal_coverage_orders[worker_id] = max(
-                    terminal_coverage_orders.get(worker_id, order), order
-                )
-    prior_terminal_orders: dict[str | None, tuple[int, int]] = {}
+                retain_latest(terminal_coverage_orders, worker_id, order)
+    # Ordinary coverage can be replaced by a result or a selected terminal checkpoint.
+    latest_terminal_orders = terminal_coverage_orders.copy()
+    for worker_id, order in selected_terminal_orders.items():
+        retain_latest(latest_terminal_orders, worker_id, order)
     partial_head_orders = {
         Path(path).parent: selected_observations[path]
         for path in authoritative_heads
@@ -1741,10 +1698,7 @@ def merge_saved_results(
             and order <= partial_order
         ):
             # A partial head adds coverage after the preceding terminal replacement.
-            worker_id = paths[relative]
-            prior_terminal_orders[worker_id] = max(
-                prior_terminal_orders.get(worker_id, order), order
-            )
+            retain_latest(latest_terminal_orders, paths[relative], order)
 
     # Reconcile raw records before generating context-dependent publication IDs.
     logical_rows: dict[tuple[Any, ...], dict[str, dict[str, Any]]] = {}
@@ -1934,9 +1888,7 @@ def merge_saved_results(
         for relative, _, owner in all_sources:
             attempt, modified = source_order[relative]
             if owner is not None and modified <= terminal_parent_time:
-                terminal_worker_attempts[owner] = max(
-                    terminal_worker_attempts.get(owner, attempt), attempt
-                )
+                retain_latest(terminal_worker_attempts, owner, attempt)
 
     def precedes_terminal_parent(relative: str, owner: str | None) -> bool:
         attempt, modified = source_order[relative]
@@ -1960,7 +1912,10 @@ def merge_saved_results(
             for sibling in draft["findings"]
             if isinstance(sibling, dict)
             and isinstance(sibling.get("identity"), dict)
-            and ((relative == "parent" and parent_is_canonical) or finding_within_scope(sibling))
+            and (
+                (relative == "parent" and parent_is_canonical)
+                or finding_within_scope(sibling, finding_scope)
+            )
         )
         pending = []
         for index, value in enumerate(draft["findings"]):
@@ -1970,7 +1925,7 @@ def merge_saved_results(
                 or not valid_finding(value)
                 or (
                     not (relative == "parent" and parent_is_canonical)
-                    and not finding_within_scope(value)
+                    and not finding_within_scope(value, finding_scope)
                 )
             ):
                 continue
@@ -2178,37 +2133,31 @@ def merge_saved_results(
             destinations = set()
             for value in group["rows"]:
                 history_key = _finding_key(value)
-                if _digest(_finding_content(value)) in represented_history.get(history_key, set()):
+                content_digest = _digest(_finding_content(value))
+                if content_digest in represented_history.get(history_key, ()):
                     destinations.add(represented.get(history_key))
                 elif group["owner"] and (candidate_id := finding_candidate_id(value)):
                     candidate_key = _worker_candidate_key(group["owner"], candidate_id, value)
-                    if _digest(_finding_content(value)) in represented_candidate_history.get(
-                        candidate_key, set()
-                    ):
+                    if content_digest in represented_candidate_history.get(candidate_key, ()):
                         destinations.add(represented_candidates[candidate_key])
             if len(destinations) == 1 and None not in destinations:
                 group["parent_key"] = destinations.pop()
 
     generated_worker_findings: list[dict[str, Any]] = []
 
+    def replaced_by_result(relative: str, order: tuple[int, int] | None) -> bool:
+        return (
+            relative not in current_results
+            and order is not None
+            and (relative not in selected_observations or source_order[relative] < order)
+        )
+
     def source_coverage_selection(
         relative: str,
         worker_id: str | None,
     ) -> tuple[bool, set[str], bool, bool, bool]:
-        worker_result_order = terminal_worker_orders.get(worker_id)
         selected_terminal_order = selected_terminal_orders.get(worker_id)
-        terminal_coverage_order = max(
-            (
-                order
-                for order in (
-                    terminal_coverage_orders.get(worker_id),
-                    selected_terminal_order,
-                    prior_terminal_orders.get(worker_id),
-                )
-                if order is not None
-            ),
-            default=None,
-        )
+        terminal_coverage_order = latest_terminal_orders.get(worker_id)
         selected_coverage_superseded = (
             terminal_coverage_order is not None and source_order[relative] < terminal_coverage_order
         ) or (
@@ -2225,46 +2174,24 @@ def merge_saved_results(
                 )
             )
         )
-        selected_candidates = {
-            candidate_id
-            for (owner, candidate_id), (_, source) in ordered_outcomes.items()
-            if owner == worker_id and source == relative
-        }
-        superseded = (
-            worker_id is None
-            and saved_parent is not None
-            and saved_parent.get("complete") is not False
-            and relative != "parent"
-            and source_order[relative] <= (0, parent_modified)
-            and (not stopped_parent_seal or relative in parent_preserved_sources)
-            and (
-                # Explicit recovery can admit checkpoints written after this parent.
-                frozen_parent_path is None
-                or relative == frozen_parent_path
-                or relative in saved_parent.get("previousParentCheckpoints", [])
-            )
-        ) or (
-            worker_id is not None
-            and relative not in current_results
-            and worker_result_order is not None
-            and (
-                relative not in selected_observations
-                or source_order[relative] < worker_result_order
-            )
-        )
         worker_coverage_order = terminal_coverage_orders.get(worker_id)
-        coverage_superseded = (
-            superseded
-            if worker_id is None
-            else (
-                relative not in current_results
-                and worker_coverage_order is not None
+        if worker_id is None:
+            superseded = coverage_superseded = (
+                saved_parent is not None
+                and saved_parent.get("complete") is not False
+                and relative != "parent"
+                and source_order[relative] <= (0, parent_modified)
+                and (not stopped_parent_seal or relative in parent_preserved_sources)
                 and (
-                    relative not in selected_observations
-                    or source_order[relative] < worker_coverage_order
+                    # Explicit recovery can admit checkpoints written after this parent.
+                    frozen_parent_path is None
+                    or relative == frozen_parent_path
+                    or relative in saved_parent.get("previousParentCheckpoints", [])
                 )
             )
-        )
+        else:
+            superseded = replaced_by_result(relative, terminal_worker_orders.get(worker_id))
+            coverage_superseded = replaced_by_result(relative, worker_coverage_order)
         # A failed result write can leave pending work outside the accepted result.
         accepted_order = (
             (0, parent_modified)
@@ -2280,7 +2207,7 @@ def merge_saved_results(
         )
         return (
             selected_coverage_superseded,
-            selected_candidates,
+            selected_by_source.get((worker_id, relative), set()),
             superseded,
             retain_pending,
             coverage_superseded,
@@ -2469,7 +2396,7 @@ def merge_saved_results(
                 continue
             for key in ("findingId", "occurrenceId", "fingerprints"):
                 finding.pop(key, None)
-            if not finding_within_scope(finding):
+            if not finding_within_scope(finding, finding_scope):
                 warnings.append(f"Skipped out-of-scope finding from {relative}.")
                 continue
             provenance = finding.setdefault("provenance", {"source": "local_plugin"})
@@ -2514,23 +2441,22 @@ def merge_saved_results(
                 history_key = _finding_key(value)
                 # A singleton key is not evidence that a new batch sibling was
                 # absorbed. Only recorded content may reuse that historical edge.
-                if _digest(_finding_content(value)) not in represented_history.get(
-                    history_key, set()
-                ):
+                content_digest = _digest(_finding_content(value))
+                if content_digest not in represented_history.get(history_key, ()):
                     history_key = key
                 if history_key in represented:
                     mapped_key = represented[history_key]
-                    historical_contents = represented_history.get(history_key, set())
+                    historical_contents = represented_history.get(history_key, ())
                 elif worker_id and candidate_id:
                     candidate_key = _worker_candidate_key(worker_id, candidate_id, finding)
                     mapped_key = represented_candidates.get(candidate_key)
-                    historical_contents = represented_candidate_history.get(candidate_key, set())
+                    historical_contents = represented_candidate_history.get(candidate_key, ())
                 else:
                     mapped_key = None
-                    historical_contents = set()
+                    historical_contents = ()
                 if mapped_key is not None:
                     key = mapped_key
-                    represented_by_parent = _digest(_finding_content(value)) in historical_contents
+                    represented_by_parent = content_digest in historical_contents
             if key in finding_positions:
                 position, retained_group = finding_positions[key]
                 retained = findings[position]
@@ -2727,7 +2653,7 @@ def merge_saved_results(
             all_sources,
             prospective_tasks,
             surface_is_retained=surface_is_retained,
-            ambiguous_surface_ids=ambiguous_surface_ids,
+            ambiguous_pending_surface=ambiguous_pending_surface,
         )
 
         replaced_surfaces, surface_updates = _generic_surface_updates(
@@ -2754,20 +2680,7 @@ def merge_saved_results(
                 if draft.get("complete") is not False or relative in selected_observations
             },
         )
-        replaced_rows = {
-            "surfaces": replaced_surfaces,
-            "deferred": {
-                id(row)
-                for relative, _, owner in all_sources
-                for row in deferred_rows[relative]
-                if isinstance(row, dict)
-                and isinstance(identity := row.get("id"), str)
-                and (key := record_key("deferred", owner, row)) not in candidate_ids
-                and key not in ambiguous_deferred
-                and (updated := accepted_deferred_orders.get(key)) is not None
-                and updated > candidate_order(relative, key[0], row)
-            },
-        }
+        replaced_rows = {"surfaces": replaced_surfaces, "deferred": replaced_deferred}
         for field, replaced in replaced_rows.items():
             if parent and isinstance(coverage.get(field), list):
                 previous = parent["reviewState"].get(field, [])
@@ -2940,12 +2853,7 @@ def merge_saved_results(
             worker = workers_by_id.get(worker_id)
             # Only the accepted current output belongs to this worker attempt. An
             # unsuperseded archive can remain evidence after that output is lost.
-            project_coverage = (
-                worker is not None
-                and worker["status"] == "succeeded"
-                and worker["result_manifest_path"] == str(scan_dir / relative)
-                and draft.get("complete") is not False
-            )
+            project_coverage = (worker_id, relative) in accepted_sources
             if coverage_superseded and not selected_candidates and not retain_pending:
                 continue
             if project_coverage:
@@ -3074,6 +2982,7 @@ def merge_saved_results(
             _digest,
             preserve_canonical_parent=preserve_canonical_parent,
             all_sources=all_sources,
+            source_owners=source_owners,
             source_order=source_order,
             coverage_sources=coverage_sources,
             surface_ids_by_source=surface_ids_by_source,
@@ -3089,7 +2998,7 @@ def merge_saved_results(
         )
         if invalid:
             unavailable.update(invalid)
-            resolved, ordered_outcomes = select_outcomes(unavailable)
+            resolved, selected_by_source = select_outcomes(unavailable)
         else:
             dry_run = False
 
@@ -3173,8 +3082,7 @@ def merge_saved_results(
         item = {"id": "scan-stopped", "reason": reason}
         if item not in coverage["deferred"]:
             coverage["deferred"].append(item)
-    surfaces = coverage.get("surfaces", [])
-    for surface in surfaces if isinstance(surfaces, list) else []:
+    for surface in _coverage_rows(coverage, "surfaces"):
         if isinstance(surface, dict) and isinstance(surface.get("provenance"), dict):
             surface["provenance"].pop("scanReceiptRefs", None)
     if (

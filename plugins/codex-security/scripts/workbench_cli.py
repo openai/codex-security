@@ -37,6 +37,11 @@ def add_user_context(parser: argparse.ArgumentParser, *, required: bool = False)
 
 
 def parse_args(description: str, *, inspection_only: bool = False) -> argparse.Namespace:
+    """Parse the workbench command line into the namespace consumed by its dispatcher.
+
+    For a full command, read UTF-8 user context from stdin when requested. In
+    inspection mode, recognized inspection arguments return before that read.
+    """
     parser = argparse.ArgumentParser(description=description)
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -66,14 +71,17 @@ def parse_args(description: str, *, inspection_only: bool = False) -> argparse.N
     inspect_setup = add_command("inspect-setup", "--target-path", "--scope")
     inspect_setup.add_argument("--mode", choices=MODES, required=True)
     inspect_setup.add_argument("--deep-scan-project-json")
+    inspect_setup.add_argument("--validation-project-json")
 
     save_workspace = add_command("save-workspace", "--workspace-id", "--target-path", "--scope")
     save_workspace.add_argument("--mode", choices=MODES, required=True)
     save_workspace.add_argument("--deep-scan-project-json")
+    save_workspace.add_argument("--validation-project-json")
     save_workspace.add_argument("--target-summary")
     add_user_context(save_workspace)
 
     start_scan = add_command("start-scan", "--workspace-id")
+    start_scan.add_argument("--workspace-version")
 
     start_prompt_only_scan = add_command(
         "start-prompt-only-scan", "--thread-id", "--target-path", "--scope"
@@ -98,6 +106,9 @@ def parse_args(description: str, *, inspection_only: bool = False) -> argparse.N
         "start-headless-standard-scan", "--thread-id", "--target-path", "--scope"
     )
     start_headless_standard_scan.add_argument("--target-summary")
+    for prompt_parser in (start_prompt_only_scan, start_headless_standard_scan):
+        prompt_parser.add_argument("--join-only", action="store_true")
+        prompt_parser.add_argument("--validation-project-json")
     add_user_context(start_headless_standard_scan)
     for scan_parser in (start_scan, start_prompt_only_scan, start_headless_standard_scan):
         scan_parser.add_argument("--scan-root")
@@ -112,6 +123,7 @@ def parse_args(description: str, *, inspection_only: bool = False) -> argparse.N
     )
 
     begin_deep_scan = add_command("begin-deep-scan", "--thread-id")
+    begin_deep_scan.add_argument("--model-thread-id")
     begin_target = begin_deep_scan.add_mutually_exclusive_group(required=True)
     begin_target.add_argument("--scan-id")
     begin_target.add_argument("--target-path")
@@ -125,6 +137,8 @@ def parse_args(description: str, *, inspection_only: bool = False) -> argparse.N
     begin_deep_scan.add_argument("--available-parallelism", type=positive_int)
     begin_deep_scan.add_argument("--deep-scan-project-json")
     begin_deep_scan.add_argument("--project-config-path")
+    for launcher in (start_scan, begin_deep_scan):
+        launcher.add_argument("--confirmed-concurrent-scan-id", action="append", default=[])
     begin_deep_scan.add_argument("--join-only", action="store_true")
     begin_deep_scan.add_argument("--workflow-version", default="deep-security-scan/v1")
 
@@ -149,6 +163,7 @@ def parse_args(description: str, *, inspection_only: bool = False) -> argparse.N
     upsert_deep_worker.add_argument("--attempt", type=non_negative_int)
     upsert_deep_worker.add_argument("--sdk-thread-id")
     upsert_deep_worker.add_argument("--error-message")
+    upsert_deep_worker.add_argument("--terminal-failure", action="store_true")
     upsert_deep_worker.add_argument(
         "--replaceable-failure-kind",
         choices=("policy_refusal", "transient_error", "invalid_discovery_artifacts"),
@@ -186,15 +201,26 @@ def parse_args(description: str, *, inspection_only: bool = False) -> argparse.N
     publication_failure.add_argument("--coordinator-generation", type=positive_int)
 
     get_scan = add_command("get-scan", "--scan-id")
-    get_scan.add_argument("--occurrence-id")
+    get_scan.add_argument("--model-thread-id")
+    get_scan.add_argument("--context-claim-token")
+    get_scan.add_argument("--request-id")
+    get_scan.add_argument("--action-token")
+    detail = get_scan.add_mutually_exclusive_group()
+    detail.add_argument("--occurrence-id")
+    detail.add_argument("--progress-only", action="store_true")
     get_scan.add_argument("--check-target", action="store_true")
+    get_scan.add_argument("--include-coverage-details", action="store_true")
 
     add_command("rename-scan", "--scan-id", "--name")
+
+    read_scan_usage = add_command("read-scan-usage", "--scan-id", "--thread-id")
+    read_scan_usage.add_argument("--validation-thread-id")
 
     add_command("get-scan-feedback", "--scan-id")
 
     update_scan_context = add_command("update-scan-context", "--scan-id")
-    add_user_context(update_scan_context, required=True)
+    add_user_context(update_scan_context)
+    update_scan_context.add_argument("--max-time-minutes", type=float)
     update_scan_context_owner = update_scan_context.add_mutually_exclusive_group(required=True)
     update_scan_context_owner.add_argument("--workspace-id")
     update_scan_context_owner.add_argument("--thread-id")
@@ -202,15 +228,23 @@ def parse_args(description: str, *, inspection_only: bool = False) -> argparse.N
 
     list_scans = subparsers.add_parser("list-scans")
     list_scans.add_argument("--query")
+    list_scans.add_argument(
+        "--sort", choices=("started_desc", "started_asc", "name_desc", "name_asc")
+    )
+    list_scans.add_argument("--scan-id")
     list_scans.add_argument("--target-id")
     list_scans.add_argument("--status", choices=("running", "complete", "failed", "canceled"))
     list_scans.add_argument("--mode", choices=MODES)
     list_scans.add_argument("--repository")
+    list_scans.add_argument(
+        "--prefer-worktree", action="store_true", help="List scans from this checkout first."
+    )
     list_scans.add_argument("--scan-root")
     list_scans.add_argument("--offset", type=non_negative_int, default=0)
     list_scans.add_argument("--limit", type=positive_int)
 
     list_unmatched_scan_pairs = add_command("list-unmatched-scan-pairs", "--repository")
+    list_unmatched_scan_pairs.add_argument("--after-scan-id")
     list_unmatched_scan_pairs.add_argument("--force", action="store_true")
 
     register_cli_scan = add_command("register-cli-scan", "--scan-dir", "--repository")
@@ -226,7 +260,17 @@ def parse_args(description: str, *, inspection_only: bool = False) -> argparse.N
     )
     register_cli_scan.add_argument("--archived-scan-dir")
 
-    add_command("set-scan-thread", "--scan-id", "--thread-id")
+    restore_cli_scan_archive = subparsers.add_parser("restore-cli-scan-archive")
+    restore_cli_scan_archive.add_argument("--scan-dir", required=True)
+    restore_cli_scan_archive.add_argument("--archived-scan-dir", required=True)
+    previous_scan = restore_cli_scan_archive.add_mutually_exclusive_group(required=True)
+    previous_scan.add_argument("--previous-scan-id")
+    previous_scan.add_argument("--previous-scan-absent", action="store_true")
+
+    set_scan_thread = subparsers.add_parser("set-scan-thread")
+    set_scan_thread.add_argument("--scan-id", required=True)
+    set_scan_thread.add_argument("--thread-id", required=True)
+    set_scan_thread.add_argument("--time-budget-started-at")
 
     set_scan_cost_limit = add_command("set-scan-cost-limit", "--scan-id")
     set_scan_cost_limit.add_argument("--max-cost-usd", required=True, type=float)
@@ -237,7 +281,9 @@ def parse_args(description: str, *, inspection_only: bool = False) -> argparse.N
     get_cli_scan_resume.add_argument("--allow-unavailable", action="store_true")
 
     compare_scans = add_command("compare-scans", "--before-scan-id", "--after-scan-id")
-    compare_scans.add_argument("--include-matching-inputs", action="store_true")
+    compare_scans.add_argument(
+        "--include-matching-inputs", nargs="?", const="always", choices=("always", "if-missing")
+    )
     compare_scans.add_argument("--require-matches", action="store_true")
 
     save_scan_comparison = subparsers.add_parser(
@@ -246,6 +292,9 @@ def parse_args(description: str, *, inspection_only: bool = False) -> argparse.N
     )
     save_scan_comparison.add_argument("--before-scan-id", required=True)
     save_scan_comparison.add_argument("--after-scan-id", required=True)
+    guard = save_scan_comparison.add_mutually_exclusive_group()
+    guard.add_argument("--save-if-missing", action="store_true")
+    guard.add_argument("--expected-reverse-hash")
     matches = save_scan_comparison.add_mutually_exclusive_group(required=True)
     matches.add_argument("--matches-json")
     matches.add_argument("--matches-json-stdin", action="store_true")
@@ -254,11 +303,16 @@ def parse_args(description: str, *, inspection_only: bool = False) -> argparse.N
     list_global_findings.add_argument("--query")
     list_global_findings.add_argument("--severity", choices=FINDING_SEVERITIES)
     list_global_findings.add_argument("--status", choices=FINDING_STATUSES)
-    list_global_findings.add_argument("--target-id")
+    finding_repository = list_global_findings.add_mutually_exclusive_group()
+    finding_repository.add_argument("--target-id")
+    finding_repository.add_argument("--repository")
     list_global_findings.add_argument("--offset", type=non_negative_int, default=0)
     list_global_findings.add_argument("--limit", type=positive_int, default=FINDINGS_PAGE_MAX)
     list_repositories = subparsers.add_parser("list-repositories")
     list_repositories.add_argument("--query")
+    list_repositories.add_argument(
+        "--sort", choices=("updated_desc", "updated_asc", "name_desc", "name_asc")
+    )
     list_repositories.add_argument("--target-id")
     list_repositories.add_argument("--status", choices=("scanned", "not_scanned", "open_findings"))
     list_repositories.add_argument("--offset", type=non_negative_int, default=0)
@@ -266,12 +320,19 @@ def parse_args(description: str, *, inspection_only: bool = False) -> argparse.N
 
     list_findings = add_command("list-findings", "--scan-id")
     list_findings.add_argument("--query")
+    list_findings.add_argument("--occurrence-hash")
+    list_findings.add_argument("--sort", choices=("severity_asc", "severity_desc"))
     list_findings.add_argument("--severity", choices=FINDING_SEVERITIES)
     list_findings.add_argument("--status", choices=FINDING_STATUSES)
     list_findings.add_argument("--offset", type=non_negative_int, default=0)
     list_findings.add_argument("--limit", type=positive_int, default=FINDINGS_PAGE_MAX)
 
     update_progress = add_command("update-progress", "--scan-id")
+    update_progress.add_argument("--model-update", action="store_true")
+    update_progress.add_argument(
+        "--refresh-scope-file-count", action="store_true", help=argparse.SUPPRESS
+    )
+    update_progress.add_argument("--model-thread-id")
     update_progress.add_argument("--phase", choices=PHASES)
     update_progress.add_argument("--phase-items-total", type=non_negative_int)
     update_progress.add_argument("--phase-items-completed", type=non_negative_int)
@@ -289,6 +350,7 @@ def parse_args(description: str, *, inspection_only: bool = False) -> argparse.N
     prepare_scan_completion.add_argument("--claim-token")
 
     complete_scan = add_command("complete-scan", "--scan-id")
+    complete_scan.add_argument("--model-thread-id")
     complete_scan.add_argument("--claim-token")
     complete_scan.add_argument("--cost-json")
     complete_scan.add_argument("--thread-id")
@@ -308,8 +370,10 @@ def parse_args(description: str, *, inspection_only: bool = False) -> argparse.N
 
     cancel_scan = add_command("cancel-scan", "--scan-id")
     cancel_scan.add_argument("--thread-id")
+    cancel_scan.add_argument("--cost-json")
 
     fail_scan = add_command("fail-scan", "--scan-id", "--message")
+    fail_scan.add_argument("--model-thread-id")
     fail_scan.add_argument("--claim-token")
     fail_scan.add_argument("--cost-json")
 
@@ -324,12 +388,16 @@ def parse_args(description: str, *, inspection_only: bool = False) -> argparse.N
     )
     recover_scan.add_argument("--scan-id", required=True, help="ID of the stopped scan to recover.")
 
+    add_command("prepare-scan-draft", "--scan-id", "--model-thread-id")
+
     write_scan_draft = add_command("write-scan-draft", "--scan-id", "--draft-path")
+    write_scan_draft.add_argument("--model-thread-id")
     write_scan_draft.add_argument("--checkpoint-path")
     write_scan_draft.add_argument("--expected-draft-digest")
     write_scan_draft.add_argument("--claim-token")
 
     save_scan_artifact = add_command("save-scan-artifact", "--scan-id", "--artifact-path")
+    save_scan_artifact.add_argument("--model-thread-id")
     save_scan_artifact.add_argument("--claim-token")
 
     for command in ("save-artifact", "read-artifact"):
@@ -337,6 +405,8 @@ def parse_args(description: str, *, inspection_only: bool = False) -> argparse.N
 
     mark_handoff_delivered = add_command("mark-handoff-delivered", "--scan-id", "--claim-token")
     mark_handoff_delivered.add_argument("--thread-id")
+    mark_handoff_delivered.add_argument("--return-context", action="store_true")
+    mark_handoff_delivered.add_argument("--occurrence-id")
 
     claim_handoff_delivery = add_command("claim-handoff-delivery", "--scan-id", "--claim-token")
     claim_handoff_delivery.add_argument("--take-over-stale", action="store_true")
@@ -378,6 +448,7 @@ def parse_args(description: str, *, inspection_only: bool = False) -> argparse.N
     set_finding_remediation.add_argument(
         "--state", choices=REMEDIATION_UPDATE_STATES, required=True
     )
+    set_finding_remediation.add_argument("--assigned-finding", action="store_true")
     set_finding_remediation.add_argument("--summary")
     set_finding_remediation.add_argument("--patch-stdin", action="store_true")
     set_finding_remediation.add_argument("--patch-path")

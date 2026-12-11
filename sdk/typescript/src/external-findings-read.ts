@@ -1,38 +1,99 @@
 import type {
   ExternalFinding,
   ExternalFindings,
-  ExternalPublicationInput,
   ExternalSourceRepository,
 } from "./external-findings.js";
+import { readScannerJson, sarifRunRepositories } from "./scanner-import.js";
 import type { Provider } from "./external-import-models.js";
+import { CodexSecurityError } from "./errors.js";
+import {
+  readTenableFindings,
+  tenableReportFormat,
+  tenableSourceRepository,
+} from "./tenable-findings.js";
+import {
+  readCrowdStrikeFindings,
+  crowdstrikeReportFormat,
+  crowdstrikeCheckout,
+} from "./crowdstrike-findings.js";
+import {
+  readTenzaiFindings,
+  tenzaiReportFormat,
+  tenzaiSourceRepository,
+} from "./tenzai-findings.js";
 import type { ExternalImportTarget } from "./external-import-contract.js";
-import { readSnykFindings, snykRepositoryUrls } from "./snyk-findings.js";
+import { dependabotRepository } from "./github-dependabot-findings.js";
+import {
+  normalizeSnykFile,
+  emptySnykReportRepositories,
+  snykRepositoryUrls,
+} from "./snyk-findings.js";
 import {
   isSemgrepSarifDriver,
-  readSemgrepFindings,
+  normalizeSemgrepFindings,
+  readSemgrepReport,
 } from "./semgrep-findings.js";
 import { semgrepPlatformReportRepository } from "./semgrep-platform-findings.js";
+import { normalizeTrivyFindings } from "./trivy-findings.js";
 import { readOpenGrepFindings } from "./opengrep-findings.js";
-import { readEndorFindings, endorRepositoryUrls } from "./endor-findings.js";
-import { dependabotRepository } from "./github-dependabot-findings.js";
+import {
+  normalizeEndorFindings,
+  endorRepositoryUrls,
+} from "./endor-findings.js";
 import { readGitHubFindings } from "./github-findings.js";
 import { readSonarFindings } from "./sonar-findings.js";
-import { readVeracodeFindings } from "./veracode-findings.js";
-import { readBlackDuckFindings } from "./blackduck-findings.js";
-import { readContinuumFindings } from "./continuum-findings.js";
-import { readInspectorFindings } from "./inspector-findings.js";
+import { normalizeVeracodeFindings } from "./veracode-findings.js";
+import { normalizeBlackDuckFindings } from "./blackduck-findings.js";
+import { normalizeContinuumFindings } from "./continuum-findings.js";
+import { readCheckmarxFindings } from "./checkmarx-findings.js";
+import { normalizeInspectorFindings } from "./inspector-findings.js";
 import { isRecord } from "./record.js";
-import {
-  readLocalWizFindings,
-  readVendorFindingsForPublication,
-  wizFindingRepository,
-} from "./wiz-findings.js";
+import { readWizSelection, wizFindingRepository } from "./wiz-findings.js";
+import { normalizeArmorCodeFindings } from "./armorcode-findings.js";
 
-/** File reader names mapped to their stored and Cloud source provider. */
+export const LOCAL_ONLY_PROVIDERS = {
+  tenable: {
+    name: "Tenable",
+    format: tenableReportFormat,
+    read: (
+      path: string,
+      url = "",
+      references?: readonly ExternalSourceRepository[],
+    ) => readTenableFindings(path, url, references),
+    checkout: tenableSourceRepository,
+  },
+  crowdstrike: {
+    name: "CrowdStrike",
+    format: crowdstrikeReportFormat,
+    read: readCrowdStrikeFindings,
+    checkout: crowdstrikeCheckout,
+  },
+  tenzai: {
+    name: "Tenzai",
+    format: tenzaiReportFormat,
+    read: (path: string, url = "") => readTenzaiFindings(path, url),
+    checkout: tenzaiSourceRepository,
+  },
+} as const;
+type LocalOnlyProvider = keyof typeof LOCAL_ONLY_PROVIDERS;
+
+export const localOnlyReaders = Object.keys(LOCAL_ONLY_PROVIDERS)
+  .filter(isLocalOnly)
+  .map((provider) => ({ provider, ...LOCAL_ONLY_PROVIDERS[provider] }));
+
+export function isLocalOnly(provider: string): provider is LocalOnlyProvider {
+  return Object.hasOwn(LOCAL_ONLY_PROVIDERS, provider);
+}
+
+export type LocalFindingProvider = Provider | LocalOnlyProvider;
+
+/** File reader names mapped to the provider stored with each finding. */
 export const EXTERNAL_FINDINGS_PROVIDERS = {
   wiz: "wiz",
+  armorcode: "armorcode",
   snyk: "snyk",
   semgrep: "semgrep",
+  trivy: "trivy",
   // OpenGrep uses the existing SAST contract; evidence retains its scanner origin.
   opengrep: "semgrep",
   endor: "endor",
@@ -42,26 +103,44 @@ export const EXTERNAL_FINDINGS_PROVIDERS = {
   veracode: "veracode",
   sonar: "sonar",
   continuum: "continuum",
-} as const satisfies Record<string, Provider>;
+  checkmarx: "checkmarx",
+  tenable: "tenable",
+  crowdstrike: "crowdstrike",
+  tenzai: "tenzai",
+} as const satisfies Record<string, LocalFindingProvider>;
 
 export type ExternalFindingsReader = keyof typeof EXTERNAL_FINDINGS_PROVIDERS;
+export type CloudFindingsReader = Exclude<
+  ExternalFindingsReader,
+  LocalOnlyProvider
+>;
+
+export function requireCloudReader(
+  options: ExternalFindingsReaderOptions,
+): asserts options is ExternalFindingsReaderOptions & {
+  provider: CloudFindingsReader;
+} {
+  if (isLocalOnly(options.provider))
+    throw new CodexSecurityError(
+      `${LOCAL_ONLY_PROVIDERS[options.provider].name} findings require a local import (--to local).`,
+    );
+}
 
 export const EXTERNAL_FINDINGS_READERS = Object.keys(
   EXTERNAL_FINDINGS_PROVIDERS,
 ) as ExternalFindingsReader[];
 
-/** File readers available in this SDK, shared by local and Cloud imports. */
+/** File readers available in this SDK. Cloud supports a subset of these readers. */
 export interface ExternalFindingsReaderOptions {
   provider: ExternalFindingsReader;
   sourceRepositoryUrl?: string;
   inspectorProjectMap?: ReadonlyMap<string, string>;
+  trivyScanRoot?: string;
 }
 
-/** @internal Shared parser output, including immutable Cloud retry projections. */
+/** @internal Normalized file contents and any repository claims supplied by its reader. */
 export interface ReadExternalFindings {
   findings: ExternalFindings;
-  /** Preserve previous Wiz projections when resuming immutable Cloud requests. */
-  publication?: ExternalPublicationInput;
   sourceRepositories?: ExternalSourceRepository[];
 }
 
@@ -128,6 +207,26 @@ export function semgrepSarifRepositories(
     : [];
 }
 
+/** A run may name a repository even when it produces no findings. */
+function sarifFileRepositories(
+  input: unknown,
+  producer: "Endor" | "Semgrep" | "Snyk",
+) {
+  if (
+    isRecord(input) &&
+    input["version"] === "2.1.0" &&
+    Array.isArray(input["runs"])
+  )
+    return input["runs"].flatMap((run) => sarifRunRepositories(run, producer));
+}
+
+/** Repository claims from every project or SARIF run, even those with no findings. */
+export function snykFileRepositories(input: unknown) {
+  return (
+    sarifFileRepositories(input, "Snyk") ?? emptySnykReportRepositories(input)
+  );
+}
+
 /** @internal Read vendor evidence for the local and Cloud import entrypoints. */
 export async function readExternalFindings(
   path: string,
@@ -135,42 +234,39 @@ export async function readExternalFindings(
   target: ExternalImportTarget = "cloud",
   references: readonly ExternalSourceRepository[] = [],
 ): Promise<ReadExternalFindings> {
-  if (options.provider === "sonar") {
-    const url = options.sourceRepositoryUrl;
-    const findings = await readSonarFindings(path, url ?? "", target);
+  const { provider } = options;
+  if (isLocalOnly(provider)) {
+    if (target === "cloud") requireCloudReader(options);
+    const { read } = LOCAL_ONLY_PROVIDERS[provider];
+    return {
+      findings: await read(path, options.sourceRepositoryUrl, references),
+    };
+  }
+  const url = options.sourceRepositoryUrl ?? "";
+  if (provider === "sonar") {
+    const findings = await readSonarFindings(path, url, target);
     const binding = findings.report?.["repositoryUrl"];
     return {
       findings,
       sourceRepositories: typeof binding === "string" ? [{ url: binding }] : [],
     };
   }
-  if (options.provider === "opengrep") {
-    const sourceRepositoryUrl = options.sourceRepositoryUrl ?? "";
-    return {
-      findings: await readOpenGrepFindings(
-        path,
-        { sourceRepositoryUrl },
-        target,
-      ),
-      sourceRepositories: [{ url: sourceRepositoryUrl }],
-    };
-  }
-  if (options.provider === "snyk" || options.provider === "endor") {
-    const provider = options.provider;
+  if (provider === "opengrep" || provider === "checkmarx") {
     const findings =
-      provider === "snyk"
-        ? await readSnykFindings(path, target, references)
-        : await readEndorFindings(path, target);
-    return {
-      findings,
-      sourceRepositories: findings.findings.flatMap((finding) =>
-        localFindingRepositories(provider, finding),
-      ),
-    };
+      provider === "opengrep"
+        ? await readOpenGrepFindings(path, { sourceRepositoryUrl: url }, target)
+        : await readCheckmarxFindings(path, url, target);
+    return { findings, sourceRepositories: [{ url }] };
   }
-  if (options.provider === "semgrep") {
-    const findings = await readSemgrepFindings(
-      path,
+  if (provider === "snyk") {
+    const input = await readScannerJson(path);
+    const findings = await normalizeSnykFile(input, target, references);
+    return { findings, sourceRepositories: snykFileRepositories(input) };
+  }
+  if (provider === "semgrep") {
+    const input = await readSemgrepReport(path);
+    const findings = normalizeSemgrepFindings(
+      input,
       {
         sourceRepositoryUrl: options.sourceRepositoryUrl,
         sourceRepositories: references,
@@ -178,43 +274,66 @@ export async function readExternalFindings(
       target,
     );
     if (semgrepPlatformReportRepository(findings)) return { findings };
-    const sourceRepositories = findings.findings.flatMap((finding) =>
-      semgrepSarifRepositories(finding),
-    );
+    const sourceRepositories = sarifFileRepositories(input, "Semgrep") ?? [];
+    if (!sourceRepositories.length && options.sourceRepositoryUrl)
+      sourceRepositories.push({ url: options.sourceRepositoryUrl });
     return { findings, sourceRepositories };
   }
-  if (options.provider === "github")
-    return { findings: await readGitHubFindings(path, target) };
-  if (
-    options.provider === "inspector" ||
-    options.provider === "continuum" ||
-    options.provider === "blackduck" ||
-    options.provider === "veracode"
-  ) {
-    const url = options.sourceRepositoryUrl ?? "";
-    const read = {
-      inspector: readInspectorFindings,
-      continuum: readContinuumFindings,
-      blackduck: readBlackDuckFindings,
-      veracode: readVeracodeFindings,
-    }[options.provider];
+  if (provider === "armorcode") {
+    const input = await readScannerJson(path);
     return {
-      findings: await read(path, url, target, options.inspectorProjectMap),
-      sourceRepositories: [{ url }],
+      findings: normalizeArmorCodeFindings(
+        input,
+        target,
+        options.sourceRepositoryUrl,
+      ),
     };
   }
-  // A new reader must choose its parser before reaching the Wiz replay path.
-  options.provider satisfies "wiz";
-  const wiz =
-    target === "local"
-      ? await readLocalWizFindings(path)
-      : await readVendorFindingsForPublication(path, target);
-  const sourceRepositories = wiz.current.findings.flatMap((finding) =>
-    localFindingRepositories("wiz", finding),
-  );
+  if (provider === "github")
+    return { findings: await readGitHubFindings(path, target) };
+  if (provider === "wiz") {
+    const wiz = await readWizSelection(path, target);
+    const sourceRepositories = wiz.findings.findings.flatMap((finding) =>
+      localFindingRepositories("wiz", finding),
+    );
+    return {
+      findings: wiz.findings,
+      sourceRepositories: [...wiz.sourceRepositories, ...sourceRepositories],
+    };
+  }
+  const input = await readScannerJson(path);
+  if (provider === "trivy")
+    return {
+      findings: normalizeTrivyFindings(input, target, options.trivyScanRoot),
+    };
+  if (provider === "endor") {
+    const findings = normalizeEndorFindings(input, target);
+    return {
+      findings,
+      sourceRepositories:
+        sarifFileRepositories(input, "Endor") ??
+        findings.findings.flatMap((row) =>
+          localFindingRepositories(provider, row),
+        ),
+    };
+  }
+  if (provider === "continuum") {
+    const findings = normalizeContinuumFindings(input, url, target);
+    const binding = findings.report?.["sourceRepositoryUrl"];
+    return {
+      findings,
+      sourceRepositories: [
+        { url: typeof binding === "string" ? binding : url },
+      ],
+    };
+  }
+  const normalize = {
+    inspector: normalizeInspectorFindings,
+    blackduck: normalizeBlackDuckFindings,
+    veracode: normalizeVeracodeFindings,
+  }[provider];
   return {
-    findings: wiz.current,
-    ...("legacy" in wiz && { publication: wiz }),
-    sourceRepositories: [...wiz.sourceRepositories, ...sourceRepositories],
+    findings: normalize(input, url, target, options.inspectorProjectMap),
+    sourceRepositories: [{ url }],
   };
 }

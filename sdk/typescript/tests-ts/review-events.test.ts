@@ -3,6 +3,7 @@ import type { ThreadOptions, TurnOptions } from "@openai/codex-sdk";
 import {
   reviewSecurityEvents,
   reviewSecurityEventsInternal,
+  securityEventBatchSchema,
   type SecurityEventBatch,
 } from "../src/review-events.js";
 
@@ -233,6 +234,27 @@ test("rejects ambiguous IDs before either model sees the batch", async () => {
       request,
     ),
   ).rejects.toThrow("unique");
+  expect(request).not.toHaveBeenCalled();
+});
+test("rejects lossy historical evidence before screening any group", async () => {
+  const details = JSON.parse('{"__proto__":{"admin":true}}');
+  const input = {
+    ...batch,
+    groups: [
+      group,
+      { id: "other", events: [], contextEvents: [{ ...earlier, details }] },
+    ],
+  };
+  const request = mock(async () => answer("routine", 1));
+  expect(securityEventBatchSchema.safeParse(input).success).toBe(false);
+  await expect(
+    reviewSecurityEventsInternal(
+      input,
+      { environment, screenWithDecisions: true },
+      "sdk",
+      request,
+    ),
+  ).rejects.toThrow("__proto__");
   expect(request).not.toHaveBeenCalled();
 });
 test("honors cancellation before making a screening request", async () => {

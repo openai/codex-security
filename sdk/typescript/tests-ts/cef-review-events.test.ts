@@ -36,6 +36,7 @@ test.each([
   "<134>Oct 28 12:00:00 host " + fresh,
   "<134>1 2026-10-28T12:00:00Z host app - - - " + fresh,
   "CEF:0|Example|Audit|1|100|An event|0|",
+  "CEF:1|Example|Audit|1|100|An event|0|msg=quoted " + fresh,
 ])(
   "preserves a native CEF record including headers, extensions and syslog",
   (record) => {
@@ -55,6 +56,11 @@ test.each([
   "CEF:0|Example|Audit|1|100|An event|5",
   "CEF:0||Audit|1|100|An event|5|",
   "CEF:0|Example|Audit|1|100|An event|5|msg=first\nsecond",
+  "CEF:2|Example|Audit|1|100|An event|5|msg=quoted " + fresh,
+  String.raw`CEF:0|Example|Audit|1|100|An event|\5|`,
+  String.raw`CEF:0|Example|Audit|1|100|An event|H\igh|`,
+  String.raw`CEF:0|Exam\ple|Audit|1|100|An event|High|`,
+  fresh + "\ud800",
 ])("rejects malformed native framing before model work", async (record) => {
   const run = mock(async () => ({ finalResponse: '{"observations":[]}' }));
   await expect(

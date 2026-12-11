@@ -1,4 +1,5 @@
 import { readingAnnotations, writingAnnotations } from "./tool-annotations.js";
+import { readCompletedValidation } from "../validation-provider.js";
 import type {
   McpServer,
   ToolCallback,
@@ -29,11 +30,18 @@ import {
   recordCodexSecurityCandidateAttackPaths,
 } from "../artifact-candidate-ledger.js";
 import {
+  postPeerNote,
+  postPeerNoteInput,
+  readPeerNotes,
+  readPeerNotesInput,
+} from "../deep-scan/peer-notes.js";
+import {
   completedScanInputSchema,
   getCodexSecurityCompletedScan,
   recordCodexSecurityScanDraftViaWorkbench,
   recordCodexSecurityWorkerScanDraft,
   scanDraftInputSchema,
+  scanDraftToolResponse,
 } from "../artifact-scan-draft.js";
 
 import {
@@ -46,6 +54,7 @@ import {
 } from "../artifact-storage.js";
 
 export interface CompactArtifactToolOptions {
+  threadIdFromExtra: (requestContext: unknown) => string | undefined;
   runWorkbench: RunArtifactWorkbench;
   pluginRoot: string;
   resolveScanRoot: () => Promise<string>;
@@ -63,7 +72,7 @@ const semanticFindingGuidance =
   " Findings require severity:{level}, confidence:{level,rationale}, taxonomy:{category,cwe:[]}, locations:[{path,startLine,endLine?}], and provenance:{source}, alongside ruleId,title,summary,remediation. Use repository-relative paths. Each codeEvidence entry needs id,label,path,startLine,code,explanation. Omit host-owned findingId,occurrenceId,fingerprints and scope.includePaths/excludePaths.";
 
 const reviewStateGuidance =
-  " Coverage shape: {surfaces:[{label,disposition}],explicitExclusions:[{pattern,reason}],deferred:[{id?,reason}]}. Surface dispositions: reported,no_issue_found,rejected,not_applicable,needs_follow_up. Arrays may be empty. Exclusions and unresolved review questions do not prevent a terminal result. Omit host-owned reviewState documentType,schemaVersion,scanId,mode,inventoryStrategy,includePaths,excludePaths,receiptRefs. Omit resolvedDeferred from complete:false checkpoints; on a terminal draft use it only for finished generic tasks, and resolve candidates with a finding carrying the saved candidate ID in provenance.candidateId or a rejected/not_applicable surface carrying candidateId.";
+  " reviewState shape: {surfaces:[{label,disposition}],explicitExclusions:[{pattern,reason}],deferred:[{id?,reason}]}. Surface dispositions: reported,no_issue_found,rejected,not_applicable,needs_follow_up. Arrays may be empty. Exclusions and unresolved review questions do not prevent a terminal result. Omit host-owned reviewState documentType,schemaVersion,scanId,mode,inventoryStrategy,includePaths,excludePaths,receiptRefs. Reuse saved IDs. assignedSurfaces and assignedDeferred return {index,id} only when the host assigns an ID, using the zero-based index in the submitted array. retainedSurfaces returns omitted needs_follow_up surfaces and retainedDeferred returns omitted deferred tasks, both with saved IDs and evidence. Omit resolvedDeferred from complete:false checkpoints; on a terminal draft use it only for finished generic tasks, and resolve candidates with a finding carrying the saved candidate ID in provenance.candidateId or a rejected/not_applicable surface carrying candidateId.";
 
 export function registerCompactArtifactTools(
   server: McpServer,
@@ -161,18 +170,19 @@ export function registerCompactArtifactTools(
     name: "record_codex_security_scan_draft",
     title: "Record Codex Security Scan Draft",
     description:
-      "Save the canonical threat model, findings and reviewState as an unsealed draft. Use complete:false as soon as a model is available, even with empty findings, then for progress checkpoints; use complete:true for the final result. The host derives threatmodel.md. Keep unvalidated candidates in reviewState.deferred. On terminal Standard or diff drafts, close generic review tasks with reviewState.resolvedDeferred:[{id,reason}], copying IDs from the returned reviewState. Update linked surfaces by their saved IDs." +
+      "Save the canonical threat model, findings and reviewState as an unsealed draft. Use complete:false as soon as a model is available, even with empty findings, then for progress checkpoints; use complete:true for the final result. The host derives threatmodel.md. Keep unvalidated candidates in reviewState.deferred. On terminal Standard or diff drafts, close generic review tasks with reviewState.resolvedDeferred:[{id,reason}]." +
       semanticFindingGuidance +
       reviewStateGuidance,
     inputSchema: scanDraftInputSchema,
     readOnly: false,
     handler: async (input, requestContext) => {
-      return recordCodexSecurityScanDraftViaWorkbench(
-        await scanContext(input, options, true, requestContext),
+      const saved = await recordCodexSecurityScanDraftViaWorkbench(
+        await scanContext(input, options, "draft", requestContext),
         input,
         options.runWorkbench,
         requestContext.signal,
       );
+      return scanDraftToolResponse(saved, input);
     },
   });
 
@@ -180,14 +190,18 @@ export function registerCompactArtifactTools(
     name: "get_codex_security_completed_scan",
     title: "Get Completed Codex Security Scan",
     description:
-      "Read the selected scan's existing completed, sealed canonical documents.",
+      "Read the selected scan's sealed canonical documents and saved supplemental validation.",
     inputSchema: completedScanInputSchema,
     readOnly: true,
     handler: async (input, requestContext) => {
-      return getCodexSecurityCompletedScan(
-        await scanContext(input, options, false, requestContext),
-        input,
-      );
+      const context = await scanContext(input, options, "read", requestContext);
+      const completed = await getCodexSecurityCompletedScan(context, input);
+      const validation = await readCompletedValidation({
+        scanId: input.scanId,
+        scanDir: context.root,
+        targetPath: context.repoRoot,
+      });
+      return validation ? { ...completed, validation } : completed;
     },
   });
   registerCompactTool(server, {
@@ -235,7 +249,7 @@ async function supplementalContext(
     return scanContext(
       { ...input, scanId: input.scanId },
       options,
-      write,
+      write ? "write" : "read",
       requestContext,
     );
   if (input.handoffClaimToken !== undefined)
@@ -255,17 +269,41 @@ export function registerCompactWorkerArtifactTools(
   server: McpServer,
   context: ArtifactContext,
 ): void {
+  const board = context.discoveryBoard;
+  if (board) {
+    registerCompactTool(server, {
+      name: "post_deep_scan_peer_note",
+      title: "Post Deep Scan Peer Note",
+      description:
+        "Share a lead or ask another discovery worker to check specific evidence. Pass its threadId to reply with your independent check. The host identifies the author.",
+      inputSchema: postPeerNoteInput,
+      readOnly: false,
+      handler: (input) => postPeerNote(board, context.scanId, input),
+    });
+    registerCompactTool(server, {
+      name: "read_deep_scan_peer_notes",
+      title: "Read Deep Scan Peer Notes",
+      description:
+        "List this scan’s shared leads and questions, or pass a threadId to read that lead and its replies.",
+      inputSchema: readPeerNotesInput,
+      readOnly: true,
+      handler: (input) => readPeerNotes(board, input),
+    });
+  }
   registerCompactTool(server, {
     name: "record_codex_security_scan_draft",
     title: "Record Codex Security Scan Draft",
     description:
-      "Save this Standard worker's semantic findings and reviewState. Use complete:false for progress checkpoints or when source access or execution blocks the audit; record blockers and unvalidated candidates in reviewState.deferred. Use complete:true only after the source review finishes, including a review with no findings. On terminal drafts, close generic review tasks with reviewState.resolvedDeferred:[{id,reason}], copying IDs from the returned reviewState. Update linked surfaces by their saved IDs." +
+      "Save this Standard worker's semantic findings and reviewState. Use complete:false for progress checkpoints or when source access or execution blocks the audit; record blockers and unvalidated candidates in reviewState.deferred. Use complete:true only after the source review finishes, including a review with no findings. On terminal drafts, close generic review tasks with reviewState.resolvedDeferred:[{id,reason}]." +
       semanticFindingGuidance +
       reviewStateGuidance,
     inputSchema: scanDraftInputSchema,
     readOnly: false,
-    handler: async (value) =>
-      recordCodexSecurityWorkerScanDraft(context, value),
+    handler: async (input) =>
+      scanDraftToolResponse(
+        await recordCodexSecurityWorkerScanDraft(context, input),
+        input,
+      ),
   });
 }
 
@@ -320,12 +358,14 @@ function registerCompactTool<Input>(
 async function scanContext(
   input: { scanId: string; handoffClaimToken?: string },
   options: CompactArtifactToolOptions,
-  requireRunning = true,
+  access: "read" | "write" | "draft",
   requestContext?: unknown,
 ): Promise<ArtifactContext> {
   return createScanArtifactContext(input.scanId, options.runWorkbench, {
-    requireRunning,
+    requireRunning: access !== "read",
+    command: access === "draft" ? "prepare-scan-draft" : "get-scan",
     requireClaim: true,
+    modelThreadId: options.threadIdFromExtra(requestContext) ?? "",
     handoffClaimToken:
       input.handoffClaimToken ??
       options.resolveHandoffClaimToken?.(input.scanId, requestContext),
@@ -339,7 +379,7 @@ async function phaseScanContext(
   requestContext?: unknown,
   requiredMode?: "diff",
 ): Promise<ArtifactContext> {
-  const context = await scanContext(input, options, true, requestContext);
+  const context = await scanContext(input, options, "write", requestContext);
   if (context.mode !== "deep" && context.mode !== "diff") {
     throw new Error("This operation is only available for Deep or diff scans.");
   }

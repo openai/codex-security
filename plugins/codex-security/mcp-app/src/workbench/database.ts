@@ -8,11 +8,10 @@ import {
 } from "node:fs";
 import { dirname, isAbsolute, join, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { sqliteFilename } from "../windows-path";
 import { setTimeout } from "node:timers/promises";
 import { applyMigrations } from "./migrations";
 import { decodePosixBytes, encodePosixPath } from "../helpers/posix-path";
-import { windowsBinding } from "../native";
-import { widePath, windowsFileSystem } from "../../../native/windows-files.mjs";
 
 export function requireSqliteText(
   values: readonly (string | null | undefined)[],
@@ -42,9 +41,7 @@ function createStateDirectory(path: string): void {
     if (parent !== path) createStateDirectory(parent);
   }
   try {
-    if (process.platform === "win32")
-      windowsFileSystem(windowsBinding()).mkdirPrivate(widePath(path));
-    else mkdirSync(nativePath, { mode: 0o700 });
+    mkdirSync(nativePath, { mode: 0o700 });
   } catch (error) {
     if (!statSync(nativePath, { throwIfNoEntry: false })?.isDirectory())
       throw error;
@@ -58,7 +55,7 @@ export async function openWorkbenchDatabase(
   try {
     createStateDirectory(dirname(databasePath));
     for (let attempt = 0; ; attempt++) {
-      const database = new DatabaseSync(databasePath);
+      const database = new DatabaseSync(sqliteFilename(databasePath));
       try {
         database.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
         applyMigrations(database, undefined, !deferred || attempt > 0);

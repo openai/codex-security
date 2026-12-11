@@ -1,6 +1,6 @@
-import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { replaceArtifactJson } from "../artifact-io.js";
 import { errorMessage } from "./errors.js";
 export type DeepScanArtifacts = ReturnType<typeof createDeepScanArtifacts>;
 
@@ -11,6 +11,7 @@ export function createDeepScanArtifacts(scanDir: string) {
     deepRoot,
     workersRoot: join(deepRoot, "workers"),
     dedupRoot: join(deepRoot, "dedup"),
+    peerNotesRoot: join(deepRoot, "peer-notes"),
   };
 }
 
@@ -21,6 +22,7 @@ export async function ensureDeepScanDirectories(
     artifacts.deepRoot,
     artifacts.workersRoot,
     artifacts.dedupRoot,
+    artifacts.peerNotesRoot,
   ]) {
     await fs.mkdir(path, { recursive: true });
   }
@@ -43,12 +45,7 @@ export async function writeJsonAtomic(
   payload: unknown,
 ): Promise<void> {
   await fs.mkdir(dirname(path), { recursive: true });
-  const temporaryPath = `${path}.${randomUUID()}.tmp`;
-  await fs.writeFile(temporaryPath, `${JSON.stringify(payload, null, 2)}\n`, {
-    encoding: "utf8",
-    mode: 0o600,
-  });
-  await fs.rename(temporaryPath, path);
+  await replaceArtifactJson(path, payload);
 }
 
 export async function readJsonObject(

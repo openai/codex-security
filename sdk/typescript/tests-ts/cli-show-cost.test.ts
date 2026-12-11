@@ -1,7 +1,16 @@
 import { expect, test } from "bun:test";
 import { main } from "../src/cli.js";
-import { ScanResult, type ScanTokenUsage } from "../src/index.js";
-import { dependencies, fakeResult, fakeSecurity } from "./cli-fixtures.js";
+import {
+  ScanResult,
+  type ScanOptions,
+  type ScanTokenUsage,
+} from "../src/index.js";
+import {
+  dependencies,
+  fakeResult,
+  fakeSecurity,
+  savedRecipe,
+} from "./cli-fixtures.js";
 import { createCliTest, captureCli } from "./support/cli-run.js";
 
 const result = fakeResult([], "complete", {
@@ -32,7 +41,7 @@ test.each([false, true])("scan cost visibility with TTY %p", async (tty) => {
     expect(text.includes("COST")).toBe(showCost);
     expect(text).toContain("1,280 total");
     const progress = text.split("REPORT")[0]!;
-    expect(progress.includes("$0.00488")).toBe(showCost);
+    expect(progress.includes("$0.00625")).toBe(showCost);
     if (!tty) expect(JSON.parse(stdout.text())).toEqual(result.toJSON());
   }
 });
@@ -53,20 +62,17 @@ test.each(["resume", "rerun"])(
             result,
             costUpdates: [result.cost!],
             onWorkbench: () => ({
-              scanId: "scan-original",
+              ...savedRecipe(),
               scanDir: "/tmp/scan",
               recipe: {
-                repository: "/synthetic/repository",
-                target: { kind: "repository", paths: [] },
-                mode: "deep",
-                config: {},
+                ...savedRecipe().recipe,
                 ...(maxCostUsd === undefined ? {} : { maxCostUsd }),
               },
             }),
           }),
         ),
       ).toBe(0);
-      expect(stderr.text().includes("$0.00488")).toBe(showCost);
+      expect(stderr.text().includes("$0.00625")).toBe(showCost);
     }
   },
 );
@@ -96,6 +102,35 @@ const observedUsage: ScanTokenUsage = {
   reasoning_output_tokens: 0,
   total_tokens: 1280,
 };
+
+test.each([
+  { writes: 0, reported: false },
+  { writes: 25, reported: false },
+  { writes: 0, reported: true },
+])(
+  "verbose cost updates show cache writes ($writes, reported: $reported)",
+  async ({ writes, reported }) => {
+    const scan = fakeResult([], "complete", {
+      ...observedUsage,
+      cache_write_input_tokens: writes,
+      cache_write_input_tokens_reported: reported,
+    });
+    const stderr = captureCli(main, "stderr");
+    expect(
+      await stderr.run(
+        ["scan", "--verbose"],
+        dependencies({ result: scan, costUpdates: [scan.cost!] }),
+      ),
+    ).toBe(0);
+    const update = stderr
+      .text()
+      .split("\n")
+      .find((line) => line.includes("debug: cost.updated "));
+    expect(update).toContain(`cache_write_input_tokens=${writes} `);
+    expect(update).toContain(`cache_write_input_tokens_reported=${reported}`);
+    expect(update).not.toContain("estimated_usd=");
+  },
+);
 
 test("headless scan reports account limits independently of token receipts", async () => {
   const { stdout, stderr, runCli } = createCliTest(main);
@@ -141,12 +176,42 @@ test("headless scan reports account limits independently of token receipts", asy
   expect(JSON.parse(stdout.text())).toEqual(result.toJSON());
 });
 
-test.each([
-  { name: "headless", args: ["--headless"], tty: true, environment: {} },
-  { name: "CI", args: [], tty: true, environment: { CI: "true" } },
-  { name: "non-TTY", args: [], tty: false, environment: {} },
-])("shows live unpriced usage in $name scans", async (mode) => {
-  const { stderr, runCli } = createCliTest(main, { stderr: mode.tty });
+const increasedUsage = {
+  ...observedUsage,
+  input_tokens: 1350,
+  total_tokens: 1380,
+};
+const measurement = (
+  usage: ScanTokenUsage,
+  priced: boolean,
+  coverage: "partial" | "complete",
+) => ({
+  usage,
+  cost: priced ? fakeResult([], "complete", usage).cost : null,
+  coverage,
+  observedAt: "2026-01-01T00:00:00Z",
+  threadCount: 2,
+  missingThreadCount: coverage === "partial" ? 1 : 0,
+});
+
+async function runProgress(
+  observe: (options: ScanOptions, text: () => string) => Promise<void>,
+  finalResult = result,
+  flags: readonly string[] = ["--show-cost"],
+) {
+  const { stderr, runCli } = createCliTest(main);
+  const deps = dependencies();
+  deps.createSecurity = () =>
+    fakeSecurity(async (_repository, options = {}) => {
+      options.onScanStarted?.();
+      await observe(options, stderr.text);
+      return finalResult;
+    });
+  expect(await runCli(["scan", ...flags], deps), stderr.text()).toBe(0);
+  return stderr.text();
+}
+
+test("shows live unpriced usage and retains the final token total", async () => {
   const unpriced = new ScanResult({
     ...result,
     turnResult: {
@@ -156,52 +221,159 @@ test.each([
     },
   });
   expect(unpriced.cost).toBeNull();
-  const deps = dependencies({ environment: mode.environment });
-  deps.createSecurity = () =>
-    fakeSecurity(async (_repository, options = {}) => {
-      options.onScanStarted?.();
-      await Promise.resolve().then(() => options.onUsage?.(observedUsage));
-      expect(stderr.text()).toContain("1,280 total");
-      expect(stderr.text()).not.toContain("REPORT");
-      options.onScanStarted?.();
-      const progress = stderr.text().trim().split("\n").at(-1);
-      expect(progress).toContain("1,280 total");
-      expect(progress).toContain("Usage report time unavailable");
-      return unpriced;
-    });
-  expect(await runCli(["scan", ".", ...mode.args], deps)).toBe(0);
-  expect(stderr.text().split("REPORT")[1]).toContain("1,280 total");
+  const output = await runProgress(
+    async (options, text) => {
+      await options.onUsage?.(observedUsage);
+      expect(text()).toContain("1,280 total");
+      expect(text()).toContain("Usage report time unavailable");
+    },
+    unpriced,
+    [],
+  );
+  expect(output.split("REPORT")[1]).toContain("1,280 total");
 });
 
-test.each(
-  [[], ["--show-cost"], ["--max-cost", "20"], ["--max-cost", "0.001"]].map(
-    (flags) => ({ flags }),
-  ),
-)("paired usage and cost preserve progress with $flags", async ({ flags }) => {
-  const outputs: string[] = [];
-  for (const delivery of ["none", "direct", "deferred"]) {
-    const { stderr, runCli } = createCliTest(main);
-    const deps = dependencies();
-    deps.createSecurity = () =>
-      fakeSecurity(async (_repository, options = {}) => {
-        options.onScanStarted?.();
-        if (delivery === "direct") {
-          const observed = options.onUsage?.(observedUsage);
-          options.onCost?.(result.cost!);
-          await observed;
-        } else {
+test.each([true, false])(
+  "refreshes successive partial totals (priced: %p)",
+  async (priced) => {
+    await runProgress(async (options, text) => {
+      let previousCost: string | undefined;
+      for (const [usage, total] of [
+        [observedUsage, "1,280"],
+        [increasedUsage, "1,380"],
+      ] as const) {
+        const start = text().length;
+        await options.onMeasurement?.(measurement(usage, priced, "partial"));
+        const update = text().slice(start);
+        expect(update).toContain(`${total} total (partial)`);
+        const cost = update.split(" | Cost: ")[1];
+        if (priced) {
+          expect(cost).toContain("(partial)");
+          expect(cost).not.toBe(previousCost);
+          previousCost = cost;
+        } else expect(cost).toBeUndefined();
+      }
+      expect(text().match(/Usage is partial/g)).toHaveLength(1);
+    });
+  },
+);
+
+test.each([
+  { priced: false, changed: false },
+  { priced: false, changed: true },
+  { priced: true, changed: false },
+  { priced: true, changed: true },
+])(
+  "redraws once on coverage recovery (priced: $priced, totals changed: $changed)",
+  async ({ priced, changed }) => {
+    await runProgress(async (options, text) => {
+      const initial = measurement(observedUsage, priced, "complete");
+      const measured = options.onMeasurement?.(initial);
+      const firstUsage = options.onUsage?.(observedUsage);
+      if (initial.cost) options.onCost?.(initial.cost);
+      await Promise.all([measured, firstUsage]);
+      await options.onMeasurement?.(
+        measurement(observedUsage, priced, "partial"),
+      );
+      expect(text()).toContain("1,280 total (partial)");
+      const start = text().length;
+      const recovered = measurement(
+        changed ? increasedUsage : observedUsage,
+        priced,
+        "complete",
+      );
+      // A poll can recover provenance even if no legacy total changed.
+      const observed = options.onMeasurement?.(recovered);
+      const usage = changed ? options.onUsage?.(recovered.usage) : undefined;
+      if (recovered.cost) options.onCost?.(recovered.cost);
+      await Promise.all([observed, usage]);
+      const update = text().slice(start);
+      expect(update).toContain(changed ? "1,380 total" : "1,280 total");
+      expect(update).not.toContain("(partial)");
+      expect(update.match(/Running scan/g)).toHaveLength(1);
+    });
+  },
+);
+
+test.each([
+  { flags: ["--show-cost"], deferred: false, overBudget: false },
+  { flags: ["--max-cost", "20"], deferred: true, overBudget: false },
+  { flags: ["--max-cost", "0.001"], deferred: true, overBudget: true },
+])(
+  "pairs usage with cost before redrawing progress for $flags",
+  async ({ flags, deferred, overBudget }) => {
+    await runProgress(
+      async (options, text) => {
+        const start = text().length;
+        await options.onMeasurement?.(
+          measurement(observedUsage, true, "complete"),
+        );
+        expect(text().length).toBe(start);
+        const usage = () => options.onUsage?.(observedUsage);
+        const cost = () => options.onCost?.(result.cost!);
+        if (deferred)
           await Promise.all([
-            Promise.resolve().then(
-              () => delivery === "deferred" && options.onUsage?.(observedUsage),
-            ),
-            Promise.resolve().then(() => options.onCost?.(result.cost!)),
+            Promise.resolve().then(usage),
+            Promise.resolve().then(cost),
           ]);
-        }
-        return result;
-      });
-    expect(await runCli(["scan", ".", ...flags], deps)).toBe(0);
-    outputs.push(stderr.text());
-  }
-  expect(outputs[1]).toBe(outputs[0]);
-  expect(outputs[2]).toBe(outputs[0]);
+        else await Promise.all([usage(), cost()]);
+        const update = text().slice(start);
+        expect(update).toContain("$0.00625");
+        expect(update.match(/Running scan/g) ?? []).toHaveLength(
+          overBudget ? 0 : 1,
+        );
+      },
+      result,
+      flags,
+    );
+  },
+);
+
+test.each([
+  { priced: true, showCost: true },
+  { priced: false, showCost: true },
+  { priced: true, showCost: false },
+])(
+  "keeps partial usage in the final report (priced: $priced, showCost: $showCost)",
+  async ({ priced, showCost }) => {
+    const output = await runProgress(
+      async (options) => {
+        await options.onMeasurement?.(
+          measurement(observedUsage, priced, "complete"),
+        );
+        await options.onMeasurement?.(
+          measurement(increasedUsage, priced, "partial"),
+        );
+      },
+      fakeResult(),
+      showCost ? ["--show-cost"] : [],
+    );
+    const summary = output.split("REPORT")[1]!;
+    expect(summary).toContain("1,380 subtotal");
+    expect(summary).not.toContain("1,280 total");
+    expect(summary).toContain("total unknown");
+    expect(summary.includes("COST")).toBe(showCost);
+    if (showCost) {
+      expect(summary).toMatch(
+        priced ? /COST.*\$.*partial/ : /COST.*unavailable/,
+      );
+    } else expect(summary).not.toContain("$");
+  },
+);
+
+test("clears a stale subtotal when the last measurement is unavailable", async () => {
+  const output = await runProgress(async (options) => {
+    const partial = measurement(observedUsage, true, "partial");
+    await options.onMeasurement?.(partial);
+    await options.onMeasurement?.({
+      ...partial,
+      coverage: "unavailable",
+      usage: null,
+      cost: null,
+    });
+  }, fakeResult());
+  const summary = output.split("REPORT")[1]!;
+  expect(summary).not.toContain("1,280");
+  expect(summary).not.toContain("$");
+  expect(summary).toMatch(/COST.*unavailable/);
 });

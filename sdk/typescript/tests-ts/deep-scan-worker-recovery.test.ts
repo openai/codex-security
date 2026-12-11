@@ -1,9 +1,11 @@
-import { mkdir, readFile } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 import { afterEach, expect, test } from "bun:test";
-import { importModule } from "../../../plugins/codex-security/mcp-app/tests/import-module.ts";
+import {
+  isMissingWorkerResult,
+  standardScanCompletionContinuation,
+} from "../../../plugins/codex-security/mcp-app/src/deep-scan/worker-recovery.js";
 import { startRpc } from "../scripts/fixtures/package-rpc.mjs";
 import { createTemporaryDirectories } from "./support/temporary-directories.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
@@ -51,21 +53,7 @@ test("advertises the packaged Standard worker tool contract", async () => {
   expect(client.child.exitCode).toBe(0);
 });
 
-test("resumes only when the exact Standard worker result is missing", async () => {
-  const runner = new URL(
-    "../../../plugins/codex-security/mcp-app/src/deep-scan/worker-runner.ts",
-    import.meta.url,
-  );
-  const { isMissingWorkerResult, standardScanCompletionContinuation } =
-    await importModule({
-      stdin: {
-        contents: `${await readFile(runner, "utf8")}
-export { isMissingWorkerResult, standardScanCompletionContinuation };`,
-        resolveDir: dirname(fileURLToPath(runner)),
-        loader: "ts",
-      },
-      loader: { ".md": "text" },
-    });
+test("resumes only when the exact Standard worker result is missing", () => {
   const artifactDirectory = join(tmpdir(), "codex-security-worker-artifacts");
   const missingResult = Object.assign(new Error("result missing"), {
     code: "ENOENT",

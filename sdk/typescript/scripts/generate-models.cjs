@@ -92,7 +92,7 @@ generate().then((models) => {
     "workbench-arguments",
     "executable-path",
     "contract-values",
-    "finding-normalization",
+    "token-usage",
     "windows-path",
   ].map((name) => [
     `src/${name}.ts`,

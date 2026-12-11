@@ -1,29 +1,42 @@
+"""Compute scan usage from session events and receipts, accounting for legacy duplicates and partial turns."""
+
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import uuid
-from dataclasses import dataclass, replace
+from contextlib import closing
+from dataclasses import dataclass
 from datetime import datetime, timedelta
+from functools import partial
+from itertools import permutations
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from workbench_test_support import (
-    begin_deep_scan,
-    create_saved_workspace,
-    fail_scan,
+    call_workbench,
     initialize_git_repository,
     mark_deep_coordinator_succeeded,
+    register_scan,
+    repository_recipe,
     run_workbench,
-    scan_command,
-    start_delivered_scan,
-    upsert_deep_worker,
+    scan_cost,
     write_completed_contract,
 )
+from workbench_test_support import (
+    usage_counts as _counts,
+)
+
+pytestmark = pytest.mark.usefixtures("workbench_api")
+START = datetime.fromisoformat("2026-01-01T00:00:00+00:00")
+COMPLETION = ("--thread-id", "scan-parent", "--turn-id", "turn-scan-parent")
 
 
 @pytest.fixture(scope="session")
@@ -39,106 +52,171 @@ class ScanFixture:
     scan_dir: Path
     started_at: datetime
     environment: dict[str, str]
-    mode: str = "standard"
-    diff_target: dict[str, Any] | None = None
+    mode: str
+    diff_target: dict[str, Any] | None
 
-    def write_parent_rollout(
-        self, events: list[dict[str, Any]], *, originator: str | None = None
-    ) -> Path:
-        rollout = _rollout(self.target.parent, "scan-parent", events, originator=originator)
-        _state_graph(self.environment, {"scan-parent": rollout}, [])
-        return rollout
+    @property
+    def state_db(self) -> Path:
+        return (
+            Path(self.environment["CODEX_SQLITE_HOME"] or self.environment["CODEX_HOME"])
+            / "state_5.sqlite"
+        )
 
-    def command(self, name: str, *arguments: str, check: bool = True) -> dict[str, Any]:
-        return scan_command(
+    def index_thread(self, thread, path=None, *, parent=None):
+        _index_thread(self.state_db, thread, path, parent)
+
+    def write_rollout(self, thread, events, *, parent=None, **options):
+        path = _rollout(self.target.parent, thread, events, parent_thread_id=parent, **options)
+        self.index_thread(thread, path, parent=parent)
+        return path
+
+    def write_parent_rollout(self, events, *, originator=None) -> Path:
+        return self.write_rollout("scan-parent", events, originator=originator)
+
+    def command(self, name, *arguments):
+        return call_workbench(
             self.state_dir,
             name,
+            "--scan-id",
             self.scan_id,
             *arguments,
-            check=check,
             environment=self.environment,
         )
 
+    def saved(self):
+        return self.command("get-scan")["scan"]
 
-def _start_scan(tmp_path: Path, *, mode: str = "standard") -> ScanFixture:
-    state_dir = tmp_path / "workbench-state"
+    def complete(self, *arguments):
+        options = {"relative_path": "app.py"}
+        if self.diff_target:
+            options.update(
+                relative_path="README.md",
+                target_kind="git_diff",
+                diff_base_revision=self.diff_target["baseRevision"],
+                diff_head_revision=self.diff_target["headRevision"],
+            )
+        elif self.mode == "deep":
+            options["coverage_mode"] = "deep_repository"
+            mark_deep_coordinator_succeeded(self.state_dir, self.scan_id, self.scan_dir)
+        write_completed_contract(self.scan_dir, self.scan_id, self.target, **options)
+        return self.command("complete-scan", *arguments)
+
+    def finalize(self, *arguments):
+        return self.command("finalize-scan-usage", *arguments)["scan"]["usage"]
+
+    def fail(self, *arguments, message="Fixture failure."):
+        return self.command("fail-scan", "--message", message, *arguments)
+
+    def read_usage(self, *arguments):
+        return self.command("read-scan-usage", "--thread-id", "scan-parent", *arguments)
+
+    def set_worker(self, worker_id, artifact, attempt, thread=None, kind="discovery"):
+        prompt = artifact / "prompt.md"
+        artifact.mkdir(parents=True, exist_ok=True)
+        prompt.write_text("Review the target.", encoding="utf-8")
+        self.command(
+            "upsert-deep-scan-worker",
+            "--worker-id",
+            worker_id,
+            "--kind",
+            kind,
+            "--status",
+            "running",
+            "--prompt-path",
+            str(prompt),
+            "--artifact-dir",
+            str(artifact),
+            "--attempt",
+            str(attempt),
+            *(["--sdk-thread-id", thread] if thread else []),
+        )
+
+    def locate_threads(self, locations):
+        with closing(sqlite3.connect(self.state_db)) as db, db:
+            db.executemany(
+                "UPDATE threads SET cwd = ?, created_at = ? WHERE id = ?",
+                [
+                    (str(path), int(at.timestamp()), thread)
+                    for thread, (path, at) in locations.items()
+                ],
+            )
+
+    @property
+    def receipts(self):
+        return self.state_dir / "codex-home" / "worker-usage" / self.scan_id
+
+    def receipt(self, thread, tokens, *, attempt=1, delay=0, directory=None, scan_id=None):
+        attempt_id = str(uuid.UUID(int=attempt))
+        path = (directory or self.receipts) / f"{attempt_id}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(
+                {
+                    "schemaVersion": 1,
+                    "source": "codex_sdk",
+                    "usageScope": "thread_cumulative",
+                    "scanId": scan_id or self.scan_id,
+                    "kind": "discovery",
+                    "attemptId": attempt_id,
+                    "threadId": thread,
+                    "startedAt": self.started_at.isoformat(),
+                    "observedAt": (self.started_at + timedelta(microseconds=delay)).isoformat(),
+                    "usage": tokens,
+                }
+            ),
+            encoding="utf-8",
+        )
+        return path
+
+
+def _start_scan(tmp_path: Path, *, mode="standard", registered=False) -> ScanFixture:
+    state = tmp_path / "workbench-state"
     target = tmp_path / "target"
-    environment = {
+    env = {
         "CODEX_HOME": str(tmp_path / "codex-home"),
         "CODEX_SQLITE_HOME": str(tmp_path / "codex-sqlite"),
         "CODEX_STATE_DB": "",
     }
-    diff_target = None
+    work = ("--workspace-id", str(uuid.uuid4()))
+    args = [*work, "--target-path", str(target), "--mode", mode]
+    diff = None
     if mode == "diff":
         revision = initialize_git_repository(target)
-        workspace_id = str(uuid.uuid4())
-        arguments = (
-            "--workspace-id",
-            workspace_id,
-            "--target-path",
-            str(target),
-            "--mode",
-            "diff",
-            "--diff-target-kind",
-            "commit",
-            "--diff-head-revision",
-            revision,
-        )
-        run_workbench(
-            state_dir,
-            "create-workspace",
-            *arguments,
-            "--thread-id",
-            "scan-parent",
-            environment=environment,
-        )
-        saved = run_workbench(
-            state_dir,
-            "save-workspace",
-            *arguments,
-            "--scope",
-            ".",
-            environment=environment,
-        )
-        diff_target = saved["diffTarget"]
+        args.extend(["--diff-target-kind", "commit", "--diff-head-revision", revision])
     else:
         target.mkdir()
         (target / "app.py").write_text("print('fixture')\n", encoding="utf-8")
-        workspace = create_saved_workspace(state_dir, target, thread_id="scan-parent", mode=mode)
-        workspace_id = str(workspace["id"])
-
-    started = start_delivered_scan(
-        state_dir,
-        workspace_id,
-        "--scan-root",
-        str(tmp_path / "scans"),
-        environment=environment,
-    )
+    if registered:
+        scan_dir = tmp_path / "scan"
+        scan_dir.mkdir(mode=0o700)
+        scan_id = register_scan(state, target, scan_dir, environment=env)["scanId"]
+    else:
+        call = partial(call_workbench, state, environment=env)
+        call("create-workspace", *args, "--thread-id", "scan-parent")
+        saved = call("save-workspace", *args, "--scope", ".")
+        if mode == "diff":
+            diff = saved["diffTarget"]
+        started = call("start-scan", *work, "--scan-root", str(tmp_path / "scans"))["results"]
+        scan_id, scan_dir = started["scanId"], Path(started["scanDir"])
+    with closing(sqlite3.connect(state / "workbench.sqlite3")) as db, db:
+        if not registered:
+            db.execute("UPDATE scans SET handoff_status='delivered' WHERE id=?", (scan_id,))
+        row = db.execute("SELECT started_at FROM scans WHERE id=?", (scan_id,)).fetchone()
+    started_at = datetime.fromisoformat(row[0].replace("Z", "+00:00"))
+    scan = ScanFixture(state, target, scan_id, scan_dir, started_at, env, mode, diff)
     if mode == "deep":
-        begin_deep_scan(
-            state_dir,
-            "scan-parent",
-            "--scan-id",
-            str(started["scanId"]),
-            "--available-parallelism",
-            "4",
-            environment=environment,
-        )
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        row = connection.execute(
-            "SELECT started_at FROM scans WHERE id = ?", (started["scanId"],)
-        ).fetchone()
-    assert row is not None
-    return ScanFixture(
-        state_dir,
-        target,
-        str(started["scanId"]),
-        Path(str(started["scanDir"])),
-        datetime.fromisoformat(row[0].replace("Z", "+00:00")),
-        environment,
-        mode,
-        diff_target,
-    )
+        scan.command("begin-deep-scan", "--thread-id", "scan-parent")
+    return scan
+
+
+@pytest.fixture
+def scan(tmp_path):
+    return _start_scan(tmp_path)
+
+
+@pytest.fixture
+def deep(tmp_path):
+    return _start_scan(tmp_path, mode="deep")
 
 
 def _event(timestamp: datetime, event_type: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -149,30 +227,37 @@ def _event(timestamp: datetime, event_type: str, payload: dict[str, Any]) -> dic
     }
 
 
-def _token_event(
-    timestamp: datetime,
-    input_tokens: int,
-    output_tokens: int,
-    *,
-    cached_input_tokens: int = 0,
-) -> dict[str, Any]:
+def _tokens(input_tokens, output_tokens=0, *, cached_input_tokens=0, writes=0):
+    tokens = {
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "total_tokens": input_tokens + output_tokens,
+    }
+    if cached_input_tokens is not None:
+        tokens["cached_input_tokens"] = cached_input_tokens
+    if writes is not None:
+        tokens["cache_write_input_tokens"] = writes
+    return tokens
+
+
+def _token_event(timestamp, input_tokens, output_tokens=0, **cache):
+    tokens = _tokens(input_tokens, output_tokens, **cache)
     return _event(
-        timestamp,
-        "event_msg",
-        {
-            "type": "token_count",
-            "info": {
-                "total_token_usage": {
-                    "input_tokens": input_tokens,
-                    "cached_input_tokens": cached_input_tokens,
-                    "cache_write_input_tokens": 0,
-                    "output_tokens": output_tokens,
-                    "reasoning_output_tokens": 0,
-                    "total_tokens": input_tokens + output_tokens,
-                }
-            },
-        },
+        timestamp, "event_msg", {"type": "token_count", "info": {"total_token_usage": tokens}}
     )
+
+
+def _task(at, kind, turn=None):
+    payload = {"type": kind}
+    if turn is not None:
+        payload["turn_id"] = turn
+    return _event(at, "event_msg", payload)
+
+
+def _append(path, *records):
+    with path.open("a", encoding="utf-8") as out:
+        for record in records:
+            print(json.dumps(record), file=out)
 
 
 def _rollout(
@@ -274,32 +359,24 @@ def _allowance_event(timestamp: datetime, percent: int, limit: str = "codex") ->
 
 
 def _response_event(
-    timestamp: datetime,
-    thread_id: str,
-    response_id: str,
-    input_tokens: int,
-    output_tokens: int,
+    timestamp,
+    thread_id,
+    response_id,
+    input_tokens,
+    output_tokens,
     *,
-    turn_usage: tuple[int, int] | None = None,
-    turn_id: str | None = None,
-    cached_input_tokens: int = 0,
-) -> dict[str, Any]:
-    usage = _token_event(
-        timestamp, input_tokens, output_tokens, cached_input_tokens=cached_input_tokens
-    )["payload"]["info"]["total_token_usage"]
-    total = (
-        _token_event(timestamp, *turn_usage)["payload"]["info"]["total_token_usage"]
-        if turn_usage is not None
-        else usage
-    )
+    turn_usage=None,
+    turn_id=None,
+    cached_input_tokens=0,
+):
+    usage = _tokens(input_tokens, output_tokens, cached_input_tokens=cached_input_tokens)
+    total = _tokens(*turn_usage) if turn_usage is not None else usage
     return _event(
         timestamp,
         "token_usage_record",
         {
             "thread_id": thread_id,
             "turn_id": turn_id or f"turn-{thread_id}",
-            "session_id": "session-fixture",
-            "root_turn_id": turn_id or f"turn-{thread_id}",
             "response_id": response_id,
             "usage": usage,
             "turn_token_usage": total,
@@ -308,107 +385,52 @@ def _response_event(
     )
 
 
-def _state_graph(
-    environment: dict[str, str],
-    threads: dict[str, Path],
-    edges: list[tuple[str, str]],
-) -> None:
-    sqlite_home = Path(environment["CODEX_SQLITE_HOME"])
-    sqlite_home.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(sqlite_home / "state_5.sqlite") as connection:
-        connection.execute(
-            "CREATE TABLE threads "
+@pytest.fixture
+def measure(scan_usage, tmp_path):
+    def read(*events):
+        parent = _rollout(tmp_path, "scan-parent", list(events))
+        return _measure_rollout(scan_usage, parent, START, START)
+
+    return read
+
+
+def _index_thread(database: Path, thread: str, path: Path | None, parent: str | None = None):
+    database.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS threads "
             "(id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL, cwd TEXT, created_at INTEGER)"
         )
-        connection.execute(
-            "CREATE TABLE thread_spawn_edges "
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS thread_spawn_edges "
             "(parent_thread_id TEXT NOT NULL, child_thread_id TEXT NOT NULL)"
         )
-        connection.executemany(
-            "INSERT INTO threads (id, rollout_path) VALUES (?, ?)",
-            [(thread_id, str(path)) for thread_id, path in threads.items()],
-        )
-        connection.executemany(
-            "INSERT INTO thread_spawn_edges (parent_thread_id, child_thread_id) VALUES (?, ?)",
-            edges,
-        )
-
-
-def _counts(
-    input_tokens: int,
-    cached_input_tokens: int,
-    output_tokens: int,
-    *,
-    cache_write_input_tokens: int = 0,
-) -> dict[str, int]:
-    return {
-        "inputTokens": input_tokens,
-        "cachedInputTokens": cached_input_tokens,
-        "cacheWriteInputTokens": cache_write_input_tokens,
-        "outputTokens": output_tokens,
-        "reasoningOutputTokens": 0,
-        "totalTokens": input_tokens + output_tokens,
-    }
-
-
-def _complete_scan(fixture: ScanFixture, *arguments: str) -> dict[str, Any]:
-    options: dict[str, Any] = {"relative_path": "app.py"}
-    if fixture.mode == "diff":
-        assert fixture.diff_target is not None
-        options.update(
-            relative_path="README.md",
-            target_kind="git_diff",
-            diff_base_revision=str(fixture.diff_target["baseRevision"]),
-            diff_head_revision=str(fixture.diff_target["headRevision"]),
-        )
-    elif fixture.mode == "deep":
-        options["coverage_mode"] = "deep_repository"
-        mark_deep_coordinator_succeeded(fixture.state_dir, fixture.scan_id, fixture.scan_dir)
-    write_completed_contract(
-        fixture.scan_dir,
-        fixture.scan_id,
-        fixture.target,
-        **options,
-    )
-    return fixture.command("complete-scan", *arguments)
+        if path is not None:
+            db.execute("INSERT INTO threads (id, rollout_path) VALUES (?, ?)", (thread, str(path)))
+        if parent is not None:
+            db.execute("INSERT INTO thread_spawn_edges VALUES (?, ?)", (parent, thread))
 
 
 @pytest.mark.parametrize(
-    ("info", "coverage"),
-    [("missing", "partial"), ("null", "complete"), ("invalid", "partial"), ("valid", "complete")],
+    ("fields", "invalid"), [({}, True), ({"info": None}, False), ({"info": {}}, True)]
 )
-def test_completion_preserves_usage_record_warnings(
-    tmp_path: Path, info: str, coverage: str
-) -> None:
-    fixture = _start_scan(tmp_path)
-    counted = fixture.started_at + timedelta(microseconds=1)
-    event = _token_event(counted, 10, 5)
-    if info == "missing":
-        del event["payload"]["info"]
-    elif info == "null":
-        event["payload"]["info"] = None
-    elif info == "invalid":
-        event["payload"]["info"] = {}
-    fixture.write_parent_rollout([event, _token_event(counted, 20, 10)])
-
-    usage = _complete_scan(fixture)["scan"]["usage"]
-
-    assert usage["coverage"] == coverage
-    assert usage["totalTokens"] == 30
-    assert usage.get("warnings", []) == (["token_record_invalid"] if coverage == "partial" else [])
+def test_null_usage_is_a_valid_allowance_only_record(measure, fields, invalid):
+    record = _event(START, "event_msg", {"type": "token_count", **fields})
+    result = measure(record, _token_event(START, 20, 10))
+    assert result.tokens == _counts(20, 0, 10)
+    assert result.warnings == ({"token_record_invalid"} if invalid else set())
 
 
 def test_completion_counts_native_responses_and_compaction_without_legacy_duplicates(
-    tmp_path: Path,
+    scan,
 ) -> None:
-    fixture = _start_scan(tmp_path)
-    counted = fixture.started_at + timedelta(microseconds=1)
+    counted = scan.started_at
     compaction = _response_event(counted, "scan-parent", "compaction", 40, 3, turn_usage=(60, 5))
-    fixture.write_parent_rollout(
+    scan.write_parent_rollout(
         [
-            _token_event(fixture.started_at - timedelta(seconds=1), 100, 10),
+            _token_event(scan.started_at - timedelta(seconds=1), 100, 10),
             _token_event(counted, 150, 15),
-            _event(counted, "event_msg", {"type": "task_started", "turn_id": "turn-scan-parent"}),
+            _task(counted, "task_started", "turn-scan-parent"),
             _response_event(counted, "scan-parent", "first", 20, 2),
             _token_event(counted, 170, 17),
             compaction,
@@ -424,12 +446,12 @@ def test_completion_counts_native_responses_and_compaction_without_legacy_duplic
             _token_event(counted, 170, 17),
             compaction,
             _response_event(counted, "scan-parent", "last", 30, 4, turn_usage=(90, 9)),
-            _event(counted, "event_msg", {"type": "task_complete"}),
+            _task(counted, "task_complete"),
         ]
     )
 
     assert (
-        _complete_scan(fixture)["scan"]["usage"].items()
+        scan.complete()["scan"]["usage"].items()
         >= {
             "coverage": "complete",
             "source": "codex_rollout",
@@ -467,13 +489,13 @@ def test_legacy_compaction_usage_is_unverifiable_only_inside_scan_window(
     if scope == "non_model":
         marker["payload"]["compaction_response_id"] = None
     events = [
-        _event(started, "event_msg", {"type": "task_started", "turn_id": "turn-scan-parent"}),
+        _task(started, "task_started", "turn-scan-parent"),
         _response_event(started, "scan-parent", "compaction", 10, 1)
         if native
         else _token_event(started, 10, 1),
     ]
     events.insert(0 if scope == "before" else len(events), marker)
-    events.append(_event(completed, "event_msg", {"type": "task_complete"}))
+    events.append(_task(completed, "task_complete"))
     parent = _rollout(tmp_path, "scan-parent", events)
 
     usage = _measure_rollout(
@@ -489,16 +511,16 @@ def test_legacy_compaction_usage_is_unverifiable_only_inside_scan_window(
 
 
 def test_legacy_compaction_warning_survives_a_later_native_turn(scan_usage, tmp_path: Path) -> None:
-    started = datetime.fromisoformat("2026-01-01T00:00:00+00:00")
+    started = START
     parent = _rollout(
         tmp_path,
         "scan-parent",
         [
             _token_event(started, 10, 1),
             _event(started, "compacted", {"message": "Summary.", "replacement_history": []}),
-            _event(started, "event_msg", {"type": "task_started", "turn_id": "native-turn"}),
+            _task(started, "task_started", "native-turn"),
             _response_event(started, "scan-parent", "native", 20, 2, turn_id="native-turn"),
-            _event(started, "event_msg", {"type": "task_complete"}),
+            _task(started, "task_complete"),
         ],
     )
 
@@ -511,7 +533,7 @@ def test_legacy_compaction_warning_survives_a_later_native_turn(scan_usage, tmp_
 def test_native_usage_respects_scan_window_and_preserves_cache_details(
     scan_usage, tmp_path: Path
 ) -> None:
-    started = datetime.fromisoformat("2026-01-01T00:00:00+00:00")
+    started = START
     before = started - timedelta(seconds=1)
     completed = started + timedelta(seconds=1)
     response = _response_event(
@@ -529,7 +551,7 @@ def test_native_usage_respects_scan_window_and_preserves_cache_details(
             _token_event(before, 100, 10),
             response,
             _token_event(started, 120, 12),
-            _event(completed, "event_msg", {"type": "task_complete"}),
+            _task(completed, "task_complete"),
             _response_event(
                 completed + timedelta(seconds=1),
                 "scan-parent",
@@ -547,10 +569,32 @@ def test_native_usage_respects_scan_window_and_preserves_cache_details(
     assert usage.warnings == set()
 
 
+@pytest.mark.parametrize(("new_replay", "worker_tokens"), [(False, 110), (True, 660)])
+def test_worker_excludes_largest_parent_counter_within_one_replay(scan, new_replay, worker_tokens):
+    at = scan.started_at
+    parent = _token_event(at, 1_000, 100)
+    scan.write_parent_rollout([parent])
+    copied = [_event(at, "session_meta", {"id": "scan-parent"}), parent]
+    if new_replay:
+        copied.append(_event(at, "session_meta", {"id": "other"}))
+    copied.append(_token_event(at, 500, 50))
+    scan.write_rollout(
+        "worker",
+        [_token_event(at, 1_100, 110)],
+        parent="scan-parent",
+        copied_events=copied,
+    )
+
+    usage = scan.read_usage()
+    assert usage["coverage"] == "complete"
+    assert usage["byRole"]["workers"]["totalTokens"] == worker_tokens
+    assert usage["totalTokens"] == 1_100 + worker_tokens
+
+
 def test_native_worker_usage_excludes_inherited_totals_and_survives_resume(
     scan_usage, tmp_path: Path
 ) -> None:
-    started = datetime.fromisoformat("2026-01-01T00:00:00+00:00")
+    started = START
     inherited = _response_event(started, "scan-parent", "parent-response", 1_000, 100)
     owned = _response_event(started, "scan-worker", "worker-response", 20, 2)
     owned["payload"]["thread_token_usage"] = _token_event(started, 1_020, 102)["payload"]["info"][
@@ -563,14 +607,14 @@ def test_native_worker_usage_excludes_inherited_totals_and_survives_resume(
             owned,
             inherited,
             _token_event(started, 1_020, 102),
-            _event(started, "event_msg", {"type": "task_complete"}),
-            _event(started, "event_msg", {"type": "task_started", "turn_id": "resumed-turn"}),
+            _task(started, "task_complete"),
+            _task(started, "task_started", "resumed-turn"),
             _response_event(
                 started, "scan-worker", "resumed-response", 30, 3, turn_id="resumed-turn"
             ),
             _token_event(started, 1_050, 105),
-            _event(started, "event_msg", {"type": "task_complete"}),
-            _event(started, "event_msg", {"type": "task_started", "turn_id": "legacy-turn"}),
+            _task(started, "task_complete"),
+            _task(started, "task_started", "legacy-turn"),
             _token_event(started, 1_060, 106),
         ],
         parent_thread_id="scan-parent",
@@ -585,53 +629,34 @@ def test_native_worker_usage_excludes_inherited_totals_and_survives_resume(
     assert usage.warnings == set()
 
 
-@pytest.mark.parametrize("gap", ["before", "after", "inside"])
-def test_native_usage_only_marks_receipt_gaps_inside_scan_window(
-    scan_usage, tmp_path: Path, gap: str
-) -> None:
-    started = datetime.fromisoformat("2026-01-01T00:00:00+00:00")
-    baseline = 120 if gap == "before" else 20
-    in_window = baseline + (40 if gap == "inside" else 30)
-    after = in_window + (20 if gap == "after" else 10)
-    parent = _rollout(
-        tmp_path,
-        "scan-parent",
-        [
-            _response_event(
-                started - timedelta(seconds=1),
-                "scan-parent",
-                "before",
-                20,
-                0,
-                turn_usage=(baseline, 0),
-            ),
-            _response_event(started, "scan-parent", "counted", 30, 0, turn_usage=(in_window, 0)),
-            _event(started, "event_msg", {"type": "task_complete"}),
-            _response_event(
-                started + timedelta(seconds=1),
-                "scan-parent",
-                "after",
-                10,
-                0,
-                turn_usage=(after, 0),
-            ),
-        ],
+@pytest.mark.parametrize(("cumulative", "gap"), [(150, False), (151, True)])
+def test_native_usage_only_marks_receipt_gaps_inside_scan_window(measure, cumulative, gap):
+    usage = measure(
+        _response_event(
+            START - timedelta(seconds=1), "scan-parent", "before", 20, 0, turn_usage=(120, 0)
+        ),
+        _response_event(START, "scan-parent", "counted", 30, 0, turn_usage=(cumulative, 0)),
+        _task(START, "task_complete"),
+        _response_event(
+            START + timedelta(seconds=1), "scan-parent", "after", 10, 0, turn_usage=(999, 0)
+        ),
     )
-
-    usage = _measure_rollout(scan_usage, parent, started, started)
-
     assert usage.tokens == _counts(30, 0, 0)
-    assert usage.warnings == ({"token_record_incomplete"} if gap == "inside" else set())
+    assert usage.warnings == ({"token_record_incomplete"} if gap else set())
+
+
+def test_missing_first_native_response_is_a_gap(measure):
+    usage = measure(_response_event(START, "scan-parent", "only", 20, 2, turn_usage=(30, 3)))
+    assert usage.tokens == _counts(20, 0, 2)
+    assert usage.warnings == {"token_record_incomplete", "turn_in_progress"}
 
 
 def test_native_usage_continues_cumulative_baseline_when_recovering_same_turn(
     scan_usage,
     tmp_path: Path,
 ) -> None:
-    started = datetime.fromisoformat("2026-01-01T00:00:00+00:00")
-    turn_started = _event(
-        started, "event_msg", {"type": "task_started", "turn_id": "turn-scan-parent"}
-    )
+    started = START
+    turn_started = _task(started, "task_started", "turn-scan-parent")
     parent = _rollout(
         tmp_path,
         "scan-parent",
@@ -642,7 +667,7 @@ def test_native_usage_continues_cumulative_baseline_when_recovering_same_turn(
             turn_started,
             _response_event(started, "scan-parent", "recovered", 20, 2, turn_usage=(30, 3)),
             _token_event(started, 30, 3),
-            _event(started, "event_msg", {"type": "task_complete"}),
+            _task(started, "task_complete"),
         ],
     )
 
@@ -652,155 +677,75 @@ def test_native_usage_continues_cumulative_baseline_when_recovering_same_turn(
     assert usage.warnings == set()
 
 
-@pytest.mark.parametrize(
-    "failure",
-    [
-        "invalid_usage",
-        "invalid_timestamp",
-        "timestamp_underflow",
-        "timestamp_overflow",
-        "boolean_cache_write",
-        "float_cache_write",
-        "missing_receipt",
-        "truncated",
-    ],
-)
-def test_native_usage_preserves_partial_measurement_warnings(
-    scan_usage, tmp_path: Path, failure: str
-) -> None:
-    started = datetime.fromisoformat("2026-01-01T00:00:00+00:00")
-    first = _response_event(started, "scan-parent", "first", 10, 1)
-    second = _response_event(started, "scan-parent", "second", 20, 2, turn_usage=(30, 3))
-    if failure == "invalid_usage":
-        second["payload"]["usage"] = {}
-    elif failure == "invalid_timestamp":
-        del second["timestamp"]
-    elif failure == "timestamp_underflow":
-        second["timestamp"] = "0001-01-01T00:00:00+00:01"
-    elif failure == "timestamp_overflow":
-        second["timestamp"] = "9999-12-31T23:59:59-00:01"
-    elif failure in {"boolean_cache_write", "float_cache_write"}:
-        second["payload"]["usage"].update(
-            cache_write_input_tokens=False if failure == "boolean_cache_write" else 0.0,
-            cache_write_tokens=1,
-        )
-    events = [second] if failure == "missing_receipt" else [first, second]
-    parent = _rollout(tmp_path, "scan-parent", events)
-    if failure == "truncated":
-        parent.write_bytes(parent.read_bytes().removesuffix(b"\n"))
+@pytest.mark.parametrize(("field", "value"), [("usage", {}), ("timestamp", None)])
+def test_invalid_native_record_preserves_prior_tokens(measure, field, value):
+    second = _response_event(START, "scan-parent", "second", 20, 2, turn_usage=(30, 3))
+    if field == "usage":
+        second["payload"]["usage"] = value
+    else:
+        second["timestamp"] = value
+    usage = measure(_response_event(START, "scan-parent", "first", 10, 1), second)
+    assert usage.tokens == _counts(10, 0, 1)
+    assert usage.warnings == {"token_record_invalid", "turn_in_progress"}
 
-    usage = _measure_rollout(scan_usage, parent, started, started)
 
-    assert usage.tokens == (
-        _counts(20, 0, 2) if failure == "missing_receipt" else _counts(10, 0, 1)
-    )
-    assert usage.warnings == {
-        "token_record_incomplete"
-        if failure == "missing_receipt"
-        else "rollout_record_incomplete"
-        if failure == "truncated"
-        else "token_record_invalid",
-        "turn_in_progress",
-    }
+def test_incomplete_last_line_preserves_prior_tokens(scan_usage, tmp_path):
+    first = _response_event(START, "scan-parent", "first", 10, 1)
+    second = _response_event(START, "scan-parent", "second", 20, 2, turn_usage=(30, 3))
+    path = _rollout(tmp_path, "scan-parent", [first, second])
+    path.write_bytes(path.read_bytes().removesuffix(b"\n"))
+    usage = _measure_rollout(scan_usage, path, START, START)
+    assert usage.tokens == _counts(10, 0, 1)
+    assert usage.warnings == {"rollout_record_incomplete", "turn_in_progress"}
 
 
 @pytest.mark.native_macos
 @pytest.mark.parametrize("mode", ["standard", "diff"])
-def test_completion_counts_only_scan_owned_parent_and_descendants(
-    tmp_path: Path,
-    mode: str,
-) -> None:
-    fixture = _start_scan(tmp_path, mode=mode)
-    before = fixture.started_at - timedelta(seconds=1)
-    counted = fixture.started_at + timedelta(microseconds=1)
-    parent_snapshot = _token_event(counted, 150, 25, cached_input_tokens=45)
-    parent = _rollout(
-        tmp_path,
-        "scan-parent",
-        [
-            _token_event(before, 100, 10, cached_input_tokens=20),
-            parent_snapshot,
-        ],
+def test_completion_counts_only_scan_owned_parent_and_descendants(tmp_path, mode):
+    scan = _start_scan(tmp_path, mode=mode)
+    at = scan.started_at
+    before = at - timedelta(seconds=1)
+    early = _token_event(before, 100, 10, cached_input_tokens=20)
+    late = _token_event(at, 150, 25, cached_input_tokens=45)
+    scan.environment.update(CODEX_HOME=str(tmp_path / "native home"), CODEX_SQLITE_HOME="")
+    scan.write_parent_rollout([early, late])
+    scan.write_rollout(
+        "first",
+        [_token_event(at, 108, 13, cached_input_tokens=22)],
+        parent="scan-parent",
+        copied_events=[early],
     )
-    worker_snapshot = _token_event(counted, 180, 32, cached_input_tokens=55)
-    worker = _rollout(
-        tmp_path,
-        "scan-worker",
-        [worker_snapshot],
-        parent_thread_id="scan-parent",
-        copied_events=[parent_snapshot],
+    scan.write_rollout(
+        "second",
+        [_token_event(at, 180, 32, cached_input_tokens=55)],
+        parent="scan-parent",
+        copied_events=[late],
     )
-    descendant = _rollout(
-        tmp_path,
-        "nested-worker",
-        [_token_event(counted, 8, 3, cached_input_tokens=2)],
-        parent_thread_id="scan-worker",
-    )
-    unrelated = _rollout(tmp_path, "unrelated", [_token_event(counted, 80_000, 20_000)])
-    # The completion subprocess must open the spaced CODEX_HOME through its SQLite URI.
-    fixture.environment["CODEX_HOME"] = str(tmp_path / "native home")
-    fixture.environment["CODEX_SQLITE_HOME"] = ""
-    _state_graph(
-        {"CODEX_SQLITE_HOME": fixture.environment["CODEX_HOME"]},
-        {
-            "scan-parent": parent,
-            "scan-worker": worker,
-            "nested-worker": descendant,
-            "unrelated": unrelated,
-        },
-        [("scan-parent", "scan-worker"), ("scan-worker", "nested-worker")],
-    )
-
-    completed = _complete_scan(fixture)
-    expected = {
-        "coverage": "complete",
-        "source": "codex_rollout",
-        **_counts(88, 37, 25),
-        "threadCount": 3,
-    }
-    assert completed["scan"]["mode"] == mode
+    scan.write_rollout("nested", [_token_event(at, 2, 1)], parent="first")
+    scan.write_rollout("old", [_token_event(at, 400)], parent="scan-parent", task_started_at=before)
+    scan.write_rollout("old-child", [_token_event(at, 500)], parent="old")
+    scan.write_rollout("unrelated", [_token_event(at, 600)])
+    completed = scan.complete()
     usage = completed["scan"]["usage"]
-    assert usage.items() >= expected.items()
+    assert usage["coverage"] == "complete"
+    assert usage["source"] == "codex_rollout"
+    assert usage["totalTokens"] == 116
     assert usage["byRole"] == {
         "parent": {**_counts(50, 25, 15), "threadCount": 1},
-        "workers": {**_counts(38, 12, 10), "threadCount": 2},
+        "workers": {**_counts(40, 12, 11), "threadCount": 3},
     }
-    assert datetime.fromisoformat(usage["window"]["startedAt"]) == fixture.started_at
-    assert datetime.fromisoformat(usage["tokensUpdatedAt"]) == counted
+    assert datetime.fromisoformat(usage["window"]["startedAt"]) == at
+    assert datetime.fromisoformat(usage["tokensUpdatedAt"]) == at
     assert datetime.fromisoformat(usage["observedAt"]) >= datetime.fromisoformat(
         usage["window"]["endedAt"]
     )
-    expected = usage
-    assert completed["workspace"]["results"]["usage"] == expected
-    assert "byModel" not in completed["scan"]["usage"]
-    assert (
-        run_workbench(fixture.state_dir, "list-scans", environment=fixture.environment)["scans"][0][
-            "usage"
-        ]
-        == expected
-    )
-    with sqlite3.connect(fixture.state_dir / "workbench.sqlite3") as connection:
-        stored = connection.execute(
-            "SELECT cost_json FROM scans WHERE id = ?", (fixture.scan_id,)
-        ).fetchone()
-    assert stored is not None
-    assert json.loads(stored[0]) == {"usage": expected}
+    assert completed["workspace"]["results"]["usage"] == usage
+    listed = run_workbench(scan.state_dir, "list-scans", environment=scan.environment)
+    assert listed["scans"][0]["usage"] == usage
 
 
-@pytest.mark.parametrize("cache_write_field", ["cache_write_input_tokens", "cache_write_tokens"])
-def test_scan_usage_helper_preserves_cached_token_totals(
-    scan_usage,
-    cache_write_field: str,
-) -> None:
-    usage = {
-        "input_tokens": 120,
-        "cached_input_tokens": 30,
-        cache_write_field: 12,
-        "output_tokens": 15,
-        "reasoning_output_tokens": 0,
-        "total_tokens": 135,
-    }
-
+def test_scan_usage_helper_preserves_cached_token_totals(scan_usage):
+    usage = {**_tokens(120, 15, cached_input_tokens=30, writes=None), "cache_write_tokens": 12}
     assert scan_usage._token_snapshot({"info": {"total_token_usage": usage}}) == _counts(
         120, 30, 15, cache_write_input_tokens=12
     )
@@ -808,7 +753,7 @@ def test_scan_usage_helper_preserves_cached_token_totals(
 
 @pytest.mark.parametrize(
     ("canonical", "legacy", "expected"),
-    [(0, 12, 12), (0, 0, 0), (5, 12, 5), (False, 12, None), (0.0, 12, None)],
+    [(0, 12, 12), (0, 0, 0), (0, 91, 0), (5, 12, 5), (False, 12, None), (0.0, 12, None)],
 )
 def test_scan_usage_helper_requires_integer_cache_write_placeholder(
     scan_usage, canonical: object, legacy: int, expected: int | None
@@ -846,194 +791,256 @@ def test_scan_usage_timestamp_handles_utc_boundaries(
     )
 
 
-@pytest.mark.parametrize("amount", [10**400, -(10**400)])
-@pytest.mark.parametrize("measured", [False, True])
-def test_scan_cost_preserves_diagnostics_for_overflowing_amount(
-    workbench_api, amount: int, measured: bool
-) -> None:
-    cost = {
-        "model": "fixture-model",
-        "inputTokens": 120,
-        "cachedInputTokens": 30,
-        "cacheWriteInputTokens": 12,
-        "outputTokens": 15,
-        "estimatedUsd": amount,
+def test_price_observation_is_private_to_storage(workbench_api):
+    receipt = {
+        "usage": {"coverage": "unavailable", "source": "codex_rollout", "threadCount": 0},
+        "cost": scan_cost("model", input_tokens=12, output_tokens=3, usd=0.01),
+        "costObservedAt": START.isoformat(),
     }
-    value = (
-        {
-            "usage": {
-                "coverage": "complete",
-                "source": "codex_rollout",
-                "threadCount": 1,
-                **_counts(120, 30, 15),
-            },
-            "cost": cost,
-        }
-        if measured
-        else cost
-    )
-    expected = (
-        "Scan cost includes invalid measured token usage."
-        if measured
-        else "Scan cost must include a model, nonnegative token counts, and an estimated USD amount."
-    )
-    with pytest.raises(SystemExit) as error:
-        workbench_api["parse_scan_cost"](json.dumps(value))
-    assert str(error.value) == expected
-    cost["estimatedUsd"] = 0.5
-    assert json.loads(workbench_api["parse_scan_cost"](json.dumps(value))) == value
+    stored = workbench_api["encode_scan_cost"](receipt)
+    assert json.loads(stored) == receipt
+    with pytest.raises(SystemExit, match="invalid measured token usage"):
+        workbench_api["parse_scan_cost"](stored)
 
 
-@pytest.mark.parametrize("coverage", [[], ["complete"], {}])
-def test_scan_cost_preserves_diagnostics_for_non_scalar_coverage(workbench_api, coverage) -> None:
-    value = {"usage": {"coverage": coverage, "source": "codex_rollout", "threadCount": 0}}
-    with pytest.raises(SystemExit) as error:
-        workbench_api["parse_scan_cost"](json.dumps(value))
-    assert str(error.value) == "Scan cost includes invalid measured token usage."
-
-
-@pytest.mark.parametrize("cache_write_field", ["cache_write_input_tokens", "cache_write_tokens"])
-def test_completion_includes_cached_and_cache_write_tokens(
-    tmp_path: Path,
-    cache_write_field: str,
-) -> None:
-    fixture = _start_scan(tmp_path)
-    counted = fixture.started_at + timedelta(microseconds=1)
-    event = _token_event(counted, 120, 15, cached_input_tokens=30)
-    reported = event["payload"]["info"]["total_token_usage"]
-    reported.pop("cache_write_input_tokens")
-    reported[cache_write_field] = 12
-    fixture.write_parent_rollout([event])
-
-    usage = _complete_scan(fixture)["scan"]["usage"]
-
-    assert (
-        usage.items()
-        >= {
-            "coverage": "complete",
-            "source": "codex_rollout",
-            **_counts(120, 30, 15, cache_write_input_tokens=12),
-            "threadCount": 1,
-        }.items()
-    )
-
-
-def test_completion_excludes_separately_inherited_worker_snapshots(tmp_path: Path) -> None:
-    fixture = _start_scan(tmp_path)
-    counted = fixture.started_at + timedelta(microseconds=1)
-    first_snapshot = _token_event(counted, 120, 10, cached_input_tokens=20)
-    second_snapshot = _token_event(counted, 170, 25, cached_input_tokens=40)
-    parent = _rollout(tmp_path, "scan-parent", [first_snapshot, second_snapshot])
-    first = _rollout(
-        tmp_path,
-        "first-worker",
-        [_token_event(counted, 150, 17, cached_input_tokens=30)],
-        parent_thread_id="scan-parent",
-        copied_events=[first_snapshot],
-    )
-    second = _rollout(
-        tmp_path,
-        "second-worker",
-        [_token_event(counted, 210, 35, cached_input_tokens=55)],
-        parent_thread_id="scan-parent",
-        copied_events=[second_snapshot],
-    )
-    _state_graph(
-        fixture.environment,
-        {"scan-parent": parent, "first-worker": first, "second-worker": second},
-        [("scan-parent", "first-worker"), ("scan-parent", "second-worker")],
-    )
-    usage = _complete_scan(fixture)["scan"]["usage"]
-    assert (
-        usage.items()
-        >= {
-            "coverage": "complete",
-            "source": "codex_rollout",
-            **_counts(240, 65, 42),
-            "threadCount": 3,
-        }.items()
-    )
-
-
-def test_completion_ignores_worker_families_started_before_scan(tmp_path: Path) -> None:
-    fixture = _start_scan(tmp_path)
-    before = fixture.started_at - timedelta(minutes=30)
-    counted = fixture.started_at + timedelta(microseconds=1)
-    parent = _rollout(tmp_path, "scan-parent", [_token_event(counted, 10, 0)])
-    worker = _rollout(
-        tmp_path,
-        "old-worker",
-        [_token_event(before, 100, 0), _token_event(counted, 200, 0)],
-        parent_thread_id="scan-parent",
-        task_started_at=before,
-    )
-    descendant = _rollout(
-        tmp_path,
-        "old-descendant",
-        [_token_event(before, 50, 0), _token_event(counted, 90, 0)],
-        parent_thread_id="old-worker",
-        task_started_at=before,
-    )
-    _state_graph(
-        fixture.environment,
-        {"scan-parent": parent, "old-worker": worker, "old-descendant": descendant},
-        [("scan-parent", "old-worker"), ("old-worker", "old-descendant")],
-    )
-    assert (
-        _complete_scan(fixture)["scan"]["usage"].items()
-        >= {
-            "coverage": "complete",
-            "source": "codex_rollout",
-            **_counts(10, 0, 0),
-            "threadCount": 1,
-        }.items()
-    )
+def test_scan_cost_preserves_diagnostics_for_overflowing_amount(workbench_api):
+    parse = workbench_api["parse_scan_cost"]
+    cost = scan_cost("model", input_tokens=12, output_tokens=3, usd=10**400)
+    usage = {
+        "coverage": "complete",
+        "source": "codex_rollout",
+        "threadCount": 1,
+        **_counts(12, 0, 3),
+    }
+    with pytest.raises(SystemExit, match="estimated USD amount"):
+        parse(json.dumps(cost))
+    with pytest.raises(SystemExit, match="invalid measured token usage"):
+        parse(json.dumps({"usage": usage, "cost": cost}))
 
 
 @pytest.mark.parametrize(
-    ("failure", "warning"),
+    "fields",
     [
-        ("missing_rollout", "rollout_unavailable"),
-        ("wrong_identity", "thread_identity_mismatch"),
-        ("missing_ownership", "thread_ownership_unavailable"),
-        ("missing_timestamp", "thread_ownership_unavailable"),
+        {"coverage": ["complete"]},
+        {"accountRateLimits": {"limitId": "codex"}},
+        {"accountRateLimits": [{"limitId": "codex"}]},
     ],
 )
-def test_completion_marks_unverifiable_workers_partial(
-    tmp_path: Path,
-    failure: str,
-    warning: str,
-) -> None:
-    fixture = _start_scan(tmp_path)
-    counted = fixture.started_at + timedelta(microseconds=1)
-    parent = _rollout(
-        tmp_path,
-        "scan-parent",
-        [_token_event(counted, 12, 4, cached_input_tokens=3)],
+def test_scan_cost_rejects_invalid_metadata_without_token_usage(workbench_api, fields):
+    usage = {"coverage": "unavailable", "source": "codex_rollout", "threadCount": 0, **fields}
+    with pytest.raises(SystemExit, match="invalid measured token usage"):
+        workbench_api["parse_scan_cost"](json.dumps({"usage": usage}))
+
+
+@pytest.mark.parametrize(
+    "warning", ["cost_estimate_covers_earlier_usage", "token_usage_unavailable"]
+)
+def test_only_price_warning_can_accompany_complete_token_coverage(workbench_api, warning) -> None:
+    value = {
+        "usage": {
+            "coverage": "complete",
+            "source": "codex_runtime",
+            "threadCount": 1,
+            "warnings": [warning],
+            **_counts(120, 30, 15),
+        }
+    }
+    if warning == "cost_estimate_covers_earlier_usage":
+        assert json.loads(workbench_api["parse_scan_cost"](json.dumps(value))) == value
+    else:
+        with pytest.raises(SystemExit, match="invalid measured token usage"):
+            workbench_api["parse_scan_cost"](json.dumps(value))
+
+
+@pytest.mark.parametrize(("cached", "writes"), [(30, None), (30, 0), (30, 12), (120, None)])
+def test_completion_distinguishes_missing_cache_writes_from_zero(scan, cached, writes):
+    scan.write_parent_rollout(
+        [_token_event(scan.started_at, 120, 15, cached_input_tokens=cached, writes=writes)]
     )
-    worker = (
-        (tmp_path / "missing-rollout.jsonl").resolve()
-        if failure == "missing_rollout"
-        else _rollout(
-            tmp_path,
-            "scan-worker",
-            [_token_event(counted, 800, 200)],
-            parent_thread_id="scan-parent",
-            recorded_thread_id="other-worker" if failure == "wrong_identity" else None,
-            include_task_start=failure != "missing_ownership",
-            include_task_start_timestamp=failure != "missing_timestamp",
+    known = writes is not None or cached == 120
+    assert scan.read_usage()["cacheWriteInputTokensReported"] is known
+    usage = scan.complete()["scan"]["usage"]
+    assert usage["coverage"] == "complete"
+    assert usage["cachedInputTokens"] == cached
+    assert usage["cacheWriteInputTokens"] == (writes or 0)
+    if not known:
+        assert usage["cacheWriteInputTokensReported"] is False
+        assert usage["byRole"]["parent"]["cacheWriteInputTokensReported"] is False
+    else:
+        assert "cacheWriteInputTokensReported" not in usage
+
+
+@pytest.mark.parametrize(
+    ("snapshots", "counts"),
+    [
+        ([(100, 20, 30), (100, None, None), (100, 20, 30)], (100, 20, 30)),
+        ([(100, 20, 30), (200, None, None), (300, 40, 60)], (300, 40, 60)),
+        ([(100, 20, 30), (200, None, 40), (300, 30, None), (350, 35, 45)], (350, 35, 45)),
+        ([(100, 20, 30), (20, None, None), (100, 10, 15)], (200, 30, 45)),
+        ([(100, 20, 30), (200, 5, 10), (300, 7, 12)], (300, 27, 42)),
+        ([(100, None, None), (100, 20, 30)], (100, 20, 30)),
+    ],
+    ids=[
+        "same-total",
+        "new-tokens",
+        "alternating-omissions",
+        "epoch-reset",
+        "explicit-decrease",
+        "initial-omission",
+    ],
+)
+def test_cache_baseline_survives_omitted_fields(measure, snapshots, counts):
+    result = measure(
+        *(
+            _token_event(START, total, cached_input_tokens=read, writes=write)
+            for total, read, write in snapshots
         )
     )
-    _state_graph(
-        fixture.environment,
-        {"scan-parent": parent, "scan-worker": worker},
-        [("scan-parent", "scan-worker")],
+    assert result.warnings == set()
+    assert (
+        result.tokens["inputTokens"],
+        result.tokens["cachedInputTokens"],
+        result.tokens["cacheWriteInputTokens"],
+    ) == counts
+
+
+def test_legacy_cache_write_name_is_an_explicit_snapshot(measure):
+    event = _token_event(START, 200, writes=None)
+    event["payload"]["info"]["total_token_usage"]["cache_write_tokens"] = 20
+    result = measure(
+        _token_event(START, 100, writes=40), event, _token_event(START, 300, writes=30)
     )
-    usage = _complete_scan(fixture)["scan"]["usage"]
+    assert result.tokens == _counts(300, 0, 0, cache_write_input_tokens=70)
+    assert result.warnings == set()
+
+
+def test_inconsistent_partial_cache_snapshot_cannot_establish_a_baseline(measure):
+    initial = _token_event(START, 100, cached_input_tokens=80)
+    impossible = _token_event(START, 100, cached_input_tokens=None, writes=50)
+    recovered = _token_event(START, 140, cached_input_tokens=80, writes=60)
+    assert measure(initial, impossible).tokens == _counts(100, 80, 0)
+    result = measure(initial, impossible, recovered)
+    assert result.warnings == {"token_breakdown_unavailable"}
+    assert result.tokens == _counts(140, 80, 0, cache_write_input_tokens=60)
+
+
+@pytest.mark.parametrize(
+    ("prefix_reads", "prefix_writes", "total", "reads", "writes", "expected"),
+    [
+        (None, 0, 3000, 1000, 0, None),
+        (0, None, 2000, 0, 1000, None),
+        (None, 0, 2000, None, 1000, 1035),
+        (0, None, 3000, 1000, None, 2035),
+        (0, 0, 2000, 0, 1000, 1035),
+    ],
+)
+def test_late_cache_classification_only_excludes_ambiguous_categories(
+    scan, prefix_reads, prefix_writes, total, reads, writes, expected
+):
+    at = scan.started_at
+    prior = {"cached_input_tokens": prefix_reads, "writes": prefix_writes}
+    scan.write_parent_rollout(
+        [
+            _token_event(at - timedelta(seconds=1), 1000, **prior),
+            _token_event(at, 2000, **prior),
+            _token_event(at, total, cached_input_tokens=reads, writes=writes),
+        ]
+    )
+    scan.write_rollout("child", [_token_event(at, 30, 5)], parent="scan-parent")
+    usage = scan.read_usage()
+    if expected is None:
+        assert usage["coverage"] == "partial"
+        assert usage["totalTokens"] == 35
+        assert usage["byRole"]["parent"]["threadCount"] == 0
+        assert usage["warnings"] == ["token_breakdown_unavailable"]
+    else:
+        assert usage["coverage"] == "complete"
+        assert usage["totalTokens"] == expected
+        assert (usage["cachedInputTokens"], usage["cacheWriteInputTokens"]) == (
+            reads or 0,
+            writes or 0,
+        )
+
+
+@pytest.mark.parametrize("previous_native", [False, True])
+@pytest.mark.parametrize("current_native", [False, True])
+def test_legacy_cache_refinement_survives_turn_boundaries(
+    scan_usage, tmp_path: Path, previous_native: bool, current_native: bool
+) -> None:
+    started = START
+    initial = _token_event(started, 100, 10)
+    initial["payload"]["info"]["total_token_usage"].pop("cache_write_input_tokens")
+    refined = _token_event(started, 100, 10, cached_input_tokens=20)
+    refined["payload"]["info"]["total_token_usage"]["cache_write_input_tokens"] = 30
+    later = _token_event(started, 150, 20, cached_input_tokens=20)
+    later["payload"]["info"]["total_token_usage"]["cache_write_input_tokens"] = 30
+    events = [
+        _task(started, "task_started", "previous"),
+        initial,
+    ]
+    if previous_native:
+        events.append(
+            _response_event(
+                started,
+                "scan-parent",
+                "previous",
+                100,
+                10,
+                turn_id="previous",
+                cached_input_tokens=7,
+            )
+        )
+    events.extend(
+        [
+            _task(started, "task_started", "current"),
+            refined,
+        ]
+    )
+    if current_native:
+        events.append(
+            _response_event(
+                started,
+                "scan-parent",
+                "current",
+                50,
+                10,
+                turn_id="current",
+                cached_input_tokens=5,
+            )
+        )
+    events.append(later)
+    events.extend(_task(started, "task_complete", turn) for turn in ("previous", "current"))
+    parent = _rollout(tmp_path, "scan-parent", events)
+    result = _measure_rollout(scan_usage, parent, started, started)
+
+    expected = _counts(
+        150,
+        (7 if previous_native else 20) + (5 if current_native else 0),
+        20,
+        cache_write_input_tokens=0 if previous_native else 30,
+    )
+    # Native per-response receipts establish both cache counters. Legacy
+    # measurements retain their omission marker alongside the refined subtotal.
+    if not (previous_native and current_native):
+        expected["cacheWriteInputTokensReported"] = False
+    assert result.tokens == expected
+    assert result.warnings == set()
+
+
+def test_unverifiable_workers_cannot_inflate_usage(scan):
+    at = scan.started_at
+    scan.write_parent_rollout([_token_event(at, 12, 4)])
+    for thread, options in [
+        ("wrong", {"recorded_thread_id": "other"}),
+        ("missing-start", {"include_task_start": False}),
+        ("untimed", {"include_task_start_timestamp": False}),
+    ]:
+        scan.write_rollout(thread, [_token_event(at, 800)], parent="scan-parent", **options)
+    usage = scan.complete()["scan"]["usage"]
     assert usage["coverage"] == "partial"
     assert usage["threadCount"] == 1
-    assert usage["missingThreadCount"] == 1
-    assert warning in usage["warnings"]
+    assert usage["missingThreadCount"] == 3
+    assert usage["warnings"] == ["thread_identity_mismatch", "thread_ownership_unavailable"]
     assert usage["totalTokens"] == 16
 
 
@@ -1069,80 +1076,80 @@ def test_usage_finds_state_database_in_configured_home(
     assert scan_usage._codex_state_database() == database.resolve()
 
 
-def test_completion_reports_unavailable_without_fabricating_zero(tmp_path: Path) -> None:
-    fixture = _start_scan(tmp_path)
-    usage = _complete_scan(fixture)["scan"]["usage"]
-    assert (
-        usage.items()
-        >= {
-            "coverage": "unavailable",
-            "source": "codex_rollout",
-            "threadCount": 0,
-            "warnings": ["codex_state_unavailable"],
-        }.items()
-    )
-    assert "totalTokens" not in usage
-
-
-@pytest.mark.parametrize("observation", ["missing", "null", "before", "legacy_zero", "native_zero"])
-def test_completion_distinguishes_missing_usage_from_observed_zero(
-    tmp_path: Path, observation: str
+@pytest.mark.cross_platform
+@pytest.mark.parametrize(
+    ("spelling", "filename"),
+    [
+        ("leading-relative", " usage.sqlite"),
+        (
+            "trailing-absolute",
+            "usage.sqlite\N{NO-BREAK SPACE}" if sys.platform == "win32" else "usage.sqlite ",
+        ),
+    ]
+    + ([] if sys.platform == "win32" else [("literal-tilde", "~synthetic-usage.sqlite")])
+    + ([("filesystem-bytes", b"usage-\xff?#%.sqlite")] if sys.platform == "linux" else []),
+)
+def test_completion_reads_the_literal_usage_database(
+    scan, tmp_path: Path, spelling: str, filename: str | bytes, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    fixture = _start_scan(tmp_path)
-    counted = fixture.started_at + timedelta(microseconds=1)
-    events = []
-    if observation == "null":
-        events = [_event(counted, "event_msg", {"type": "token_count", "info": None})]
-    elif observation == "before":
-        events = [_token_event(fixture.started_at - timedelta(seconds=1), 10, 1)]
-    elif observation == "legacy_zero":
-        events = [_token_event(counted, 0, 0)]
-    elif observation == "native_zero":
-        events = [
-            _response_event(counted, "scan-parent", "zero-response", 0, 0),
-            _event(counted, "event_msg", {"type": "task_complete", "turn_id": "turn-scan-parent"}),
-        ]
-    fixture.write_parent_rollout(events)
+    counted = scan.started_at
+    scan.write_parent_rollout([_token_event(counted, 18, 2)])
+    original = scan.state_db
+    selected = tmp_path / os.fsdecode(filename)
+    original.rename(selected)
 
-    usage = _complete_scan(fixture)["scan"]["usage"]
+    neighbor = tmp_path / "neighbor"
+    neighbor.mkdir()
+    other_rollout = _rollout(neighbor, "scan-parent", [_token_event(counted, 96, 2)])
+    scan.index_thread("scan-parent", other_rollout)
+    original.rename(tmp_path / "usage.sqlite")
+    monkeypatch.chdir(tmp_path)
+    scan.environment["CODEX_STATE_DB"] = (
+        str(selected) if spelling == "trailing-absolute" else selected.name
+    )
 
-    if observation.endswith("_zero"):
-        expected = {
-            "coverage": "complete",
-            "source": "codex_rollout",
-            **_counts(0, 0, 0),
-            "threadCount": 1,
-        }
-        assert usage.items() >= expected.items()
+    usage = scan.complete()["scan"]["usage"]
+    assert usage["coverage"] == "complete"
+    assert usage["totalTokens"] == 20
+
+
+@pytest.mark.parametrize("receipt", ["none", "legacy", "native"])
+def test_completion_distinguishes_missing_usage_from_observed_zero(scan, receipt):
+    at = scan.started_at
+    events = [
+        _token_event(at - timedelta(seconds=1), 10),
+        _event(at, "event_msg", {"type": "token_count", "info": None}),
+    ]
+    if receipt == "legacy":
+        events.append(_token_event(at, 0))
+    elif receipt == "native":
+        events.extend(
+            [
+                _response_event(at, "scan-parent", "zero", 0, 0),
+                _task(at, "task_complete", "turn-scan-parent"),
+            ]
+        )
+    scan.write_parent_rollout(events)
+    usage = scan.complete()["scan"]["usage"]
+    if receipt == "none":
+        assert usage["coverage"] == "unavailable"
+        assert usage["warnings"] == ["token_record_missing", "token_usage_unavailable"]
+        assert "totalTokens" not in usage
     else:
-        assert usage == {
-            "coverage": "unavailable",
-            "source": "codex_rollout",
-            "threadCount": 0,
-            "warnings": ["token_record_missing", "token_usage_unavailable"],
-        }
+        assert usage["coverage"] == "complete"
+        assert usage["totalTokens"] == 0
 
 
 @pytest.mark.parametrize("missing_thread", ["scan-parent", "scan-worker"])
-def test_missing_usage_preserves_measured_parent_or_descendant(
-    tmp_path: Path, missing_thread: str
-) -> None:
-    fixture = _start_scan(tmp_path)
-    counted = fixture.started_at + timedelta(microseconds=1)
-    _state_graph(
-        fixture.environment,
-        {
-            thread: _rollout(
-                tmp_path,
-                thread,
-                [] if thread == missing_thread else [_token_event(counted, 10, 2)],
-                parent_thread_id="scan-parent" if thread == "scan-worker" else None,
-                task_started_at=counted,
-            )
-            for thread in ["scan-parent", "scan-worker"]
-        },
-        [("scan-parent", "scan-worker")],
-    )
+def test_missing_usage_preserves_measured_parent_or_descendant(scan, missing_thread: str) -> None:
+    counted = scan.started_at
+    for thread in ["scan-parent", "scan-worker"]:
+        scan.write_rollout(
+            thread,
+            [] if thread == missing_thread else [_token_event(counted, 10, 2)],
+            parent="scan-parent" if thread == "scan-worker" else None,
+            task_started_at=counted,
+        )
 
     expected = {
         "coverage": "partial",
@@ -1156,40 +1163,42 @@ def test_missing_usage_preserves_measured_parent_or_descendant(
             *(["turn_in_progress"] if missing_thread == "scan-worker" else []),
         ],
     }
-    assert _complete_scan(fixture)["scan"]["usage"].items() >= expected.items()
+    assert scan.complete()["scan"]["usage"].items() >= expected.items()
 
 
 @pytest.mark.native_macos
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS system path aliases")
-@pytest.mark.parametrize("temporary_root", [tempfile.gettempdir(), "/tmp"], ids=["var", "tmp"])
+@pytest.mark.parametrize("temporary_root", [None, "/tmp"], ids=["var", "tmp"])
 def test_completion_accepts_macos_system_rollout_alias(
-    tmp_path: Path,
-    temporary_root: str,
+    scan,
+    temporary_root: str | None,
 ) -> None:
-    fixture = _start_scan(tmp_path)
-    counted = fixture.started_at + timedelta(microseconds=1)
+    if temporary_root is None:
+        temporary_root = subprocess.check_output(
+            ["getconf", "DARWIN_USER_TEMP_DIR"], text=True
+        ).strip()
+    counted = scan.started_at
     with tempfile.TemporaryDirectory(dir=temporary_root) as directory:
         root = Path(directory)
         canonical = _rollout(root, "scan-parent", [_token_event(counted, 10, 3)])
         alias = root / "rollouts" / "scan-parent.jsonl"
         assert alias != canonical
         assert alias.resolve() == canonical
-        _state_graph(fixture.environment, {"scan-parent": alias}, [])
-        usage = _complete_scan(fixture)["scan"]["usage"]
+        scan.index_thread("scan-parent", alias)
+        usage = scan.complete()["scan"]["usage"]
     assert usage["coverage"] == "complete"
     assert usage["totalTokens"] == 13
 
 
 @pytest.mark.native_macos
-def test_completion_rejects_non_system_rollout_symlink(tmp_path: Path) -> None:
-    fixture = _start_scan(tmp_path)
-    counted = fixture.started_at + timedelta(microseconds=1)
+def test_completion_rejects_non_system_rollout_symlink(scan, tmp_path: Path) -> None:
+    counted = scan.started_at
     canonical = _rollout(tmp_path, "scan-parent", [_token_event(counted, 10, 3)])
     symlink = canonical.with_name("linked-rollout.jsonl")
     symlink.symlink_to(canonical)
-    _state_graph(fixture.environment, {"scan-parent": symlink}, [])
+    scan.index_thread("scan-parent", symlink)
     assert (
-        _complete_scan(fixture)["scan"]["usage"].items()
+        scan.complete()["scan"]["usage"].items()
         >= {
             "coverage": "unavailable",
             "source": "codex_rollout",
@@ -1199,100 +1208,53 @@ def test_completion_rejects_non_system_rollout_symlink(tmp_path: Path) -> None:
     )
 
 
-def test_completion_counts_deep_worker_retries_and_descendants(tmp_path: Path) -> None:
-    fixture = _start_scan(tmp_path, mode="deep")
-    counted = fixture.started_at + timedelta(microseconds=1)
-    artifact = fixture.scan_dir / "artifacts" / "usage-worker"
-    artifact.mkdir(parents=True)
-    prompt = artifact / "prompt.md"
-    prompt.write_text("Review the fixture target.\n", encoding="utf-8")
-    worker_id = str(uuid.uuid4())
-    for attempt, thread in [(1, "sdk-worker"), (2, "sdk-retry"), (2, "sdk-retry")]:
-        upsert_deep_worker(
-            fixture.state_dir,
-            fixture.scan_id,
-            worker_id,
-            "discovery",
-            "running",
-            str(prompt),
-            str(artifact),
-            "--attempt",
-            str(attempt),
-            "--sdk-thread-id",
-            thread,
-            environment=fixture.environment,
-        )
-    _state_graph(
-        fixture.environment,
-        {
-            "scan-parent": _rollout(tmp_path, "scan-parent", [_token_event(counted, 10, 3)]),
-            "sdk-worker": _rollout(tmp_path, "sdk-worker", [_token_event(counted, 20, 5)]),
-            "sdk-child": _rollout(
-                tmp_path,
-                "sdk-child",
-                [_token_event(counted, 7, 2)],
-                parent_thread_id="sdk-worker",
-            ),
-            "sdk-retry": _rollout(tmp_path, "sdk-retry", [_token_event(counted, 30, 3)]),
-        },
-        [("sdk-worker", "sdk-child")],
-    )
-    usage = _complete_scan(fixture)["scan"]["usage"]
-    assert (
-        usage.items()
-        >= {
-            "coverage": "complete",
-            "source": "codex_rollout",
-            **_counts(67, 0, 13),
-            "threadCount": 4,
-        }.items()
-    )
+def test_completion_counts_deep_worker_retries_and_descendants(deep):
+    at = deep.started_at
+    worker = str(uuid.uuid4())
+    for attempt, thread in [(1, "earlier"), (2, "retry"), (2, "retry")]:
+        deep.set_worker(worker, deep.scan_dir / "artifacts" / "worker", attempt, thread)
+    deep.write_parent_rollout([_token_event(at, 10, 3)])
+    for thread, tokens in [("earlier", 20), ("retry", 30)]:
+        deep.write_rollout(thread, [_token_event(at, tokens)])
+    deep.write_rollout("child", [_token_event(at, 7)], parent="earlier")
+    usage = deep.complete()["scan"]["usage"]
+    assert usage["coverage"] == "complete"
+    assert usage["totalTokens"] == 70
+    assert usage["coverageScope"] == [
+        "thread:child",
+        "thread:earlier",
+        "thread:retry",
+        "thread:scan-parent",
+    ]
 
 
 @pytest.mark.parametrize("owner_first", [True, False])
 def test_usage_counts_registered_worker_when_its_parent_rollout_is_missing(
-    scan_usage, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owner_first: bool
+    scan_usage, scan, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owner_first: bool
 ) -> None:
-    fixture = _start_scan(tmp_path)
-    counted = fixture.started_at + timedelta(microseconds=1)
+    counted = scan.started_at
     inherited = _token_event(counted, 100, 10)
-    _state_graph(
-        fixture.environment,
-        {
-            "scan-parent": _rollout(tmp_path, "scan-parent", [_token_event(counted, 10, 3)]),
-            "missing-parent": tmp_path / "missing.jsonl",
-            "registered-worker": _rollout(
-                tmp_path,
-                "registered-worker",
-                [_token_event(counted, 120, 15)],
-                parent_thread_id="missing-parent",
-                copied_events=[inherited],
-            ),
-            "worker-child": _rollout(
-                tmp_path,
-                "worker-child",
-                [_token_event(counted, 7, 2)],
-                parent_thread_id="registered-worker",
-            ),
-        },
-        [
-            ("scan-parent", "missing-parent"),
-            ("missing-parent", "registered-worker"),
-            ("registered-worker", "worker-child"),
-        ],
+    scan.write_parent_rollout([_token_event(counted, 10, 3)])
+    scan.index_thread("missing-parent", tmp_path / "missing.jsonl", parent="scan-parent")
+    scan.write_rollout(
+        "registered-worker",
+        [_token_event(counted, 120, 15)],
+        parent="missing-parent",
+        copied_events=[inherited],
     )
-    for key, value in fixture.environment.items():
+    scan.write_rollout("worker-child", [_token_event(counted, 7, 2)], parent="registered-worker")
+    for key, value in scan.environment.items():
         monkeypatch.setenv(key, value)
-    with sqlite3.connect(fixture.state_dir / "workbench.sqlite3") as connection:
+    with sqlite3.connect(scan.state_dir / "workbench.sqlite3") as connection:
         connection.row_factory = sqlite3.Row
         connection.execute(
             "UPDATE scans SET continuation_thread_id = ? WHERE id = ?",
-            ("registered-worker", fixture.scan_id),
+            ("registered-worker", scan.scan_id),
         )
-        scan = connection.execute("SELECT * FROM scans WHERE id = ?", (fixture.scan_id,)).fetchone()
+        row = connection.execute("SELECT * FROM scans WHERE id = ?", (scan.scan_id,)).fetchone()
         usage = scan_usage.collect_scan_usage(
             connection,
-            scan,
+            row,
             thread_id="scan-parent" if owner_first else None,
             completed_at=counted.isoformat(),
         )
@@ -1311,30 +1273,17 @@ def test_usage_counts_registered_worker_when_its_parent_rollout_is_missing(
 
 
 @pytest.mark.parametrize("delayed_cache_counts", [False, True])
-def test_completion_preserves_explicit_legacy_cost(
-    tmp_path: Path, delayed_cache_counts: bool
-) -> None:
-    fixture = _start_scan(tmp_path)
-    counted = fixture.started_at + timedelta(microseconds=1)
-    fixture.write_parent_rollout(
+def test_completion_preserves_large_legacy_cost(scan, delayed_cache_counts: bool) -> None:
+    counted = scan.started_at
+    scan.write_parent_rollout(
         [
-            _token_event(fixture.started_at - timedelta(seconds=1), 100, 0),
+            _token_event(scan.started_at - timedelta(seconds=1), 100, 0),
             _token_event(counted, 115, 6, cached_input_tokens=100 if delayed_cache_counts else 0),
             _allowance_event(counted, 6),
         ]
     )
-    cost = {
-        "model": "gpt-5.6-sol",
-        "inputTokens": 15,
-        "cachedInputTokens": 4,
-        "cacheWriteInputTokens": 0,
-        "outputTokens": 6,
-        "estimatedUsd": 0.002,
-    }
-    write_completed_contract(
-        fixture.scan_dir, fixture.scan_id, fixture.target, relative_path="app.py"
-    )
-    completed = fixture.command("complete-scan", "--cost-json", json.dumps(cost))["scan"]
+    cost = scan_cost("gpt-5.6-sol", input_tokens=15, cached=4, output_tokens=6, usd=0.002)
+    completed = scan.complete("--cost-json", json.dumps(cost) + " " * 8192)["scan"]
     assert completed["cost"] == cost
     assert completed["usage"]["accountRateLimits"][0]["primary"]["usedPercent"] == 6
     if delayed_cache_counts:
@@ -1346,297 +1295,374 @@ def test_completion_preserves_explicit_legacy_cost(
 
 
 @pytest.mark.parametrize(
-    "worker_state",
-    ["absent", "measured", "missing_graph_child", "missing_registered_worker", "unmeasured"],
+    "native_state",
+    ["complete", "missing-worker", "missing-turn", "unavailable", "unavailable-turn"],
 )
-def test_completion_persists_direct_control_zero_without_hiding_missing_workers(
-    tmp_path: Path, worker_state: str
-) -> None:
-    fixture = _start_scan(tmp_path, mode="deep")
-    counted = fixture.started_at + timedelta(microseconds=1)
-    threads = {
-        # The app-server client persists this originator while injecting context,
-        # without starting a model turn or producing a native token receipt.
-        "scan-parent": _rollout(
-            tmp_path,
-            "scan-parent",
-            [
-                _event(counted, "turn_context", {}),
-                _event(counted, "response_item", {"type": "message"}),
-            ],
-            originator="codex_security_deep_scan",
-        ),
-    }
-    edges = []
-    measured_worker = worker_state not in {"absent", "unmeasured"}
-    if worker_state != "absent":
-        threads["scan-worker"] = _rollout(
-            tmp_path,
-            "scan-worker",
-            [_token_event(counted, 100, 10)] if measured_worker else [],
-            parent_thread_id="scan-parent",
-            task_started_at=counted,
-            originator="codex_security_deep_scan",
+def test_completion_reconciles_supplied_usage_with_native_evidence(scan, native_state: str) -> None:
+    counted = scan.started_at
+    events = [_token_event(counted, 15, 6), _allowance_event(counted, 6)]
+    if native_state == "missing-turn":
+        events.extend(
+            _event(counted, "event_msg", {"type": kind, "turn_id": "unmeasured-turn"})
+            for kind in ("task_started", "task_complete")
         )
-        edges.append(("scan-parent", "scan-worker"))
-    if worker_state == "missing_graph_child":
-        threads["missing-worker"] = tmp_path / "missing-worker.jsonl"
-        edges.append(("scan-parent", "missing-worker"))
-    elif worker_state == "missing_registered_worker":
-        with sqlite3.connect(fixture.state_dir / "workbench.sqlite3") as connection:
-            connection.execute(
-                "INSERT INTO deep_scan_worker_threads (scan_id, worker_id, sdk_thread_id) "
-                "VALUES (?, ?, ?)",
-                (fixture.scan_id, "earlier-attempt", "missing-worker"),
-            )
-    _state_graph(fixture.environment, threads, edges)
-    missing_warnings = {
-        "missing_graph_child": ["rollout_unavailable"],
-        "missing_registered_worker": ["scan_root_unavailable"],
-        "unmeasured": ["token_record_missing", "token_usage_unavailable", "turn_in_progress"],
-    }.get(worker_state, [])
-    usage = {
-        "coverage": "partial" if missing_warnings else "complete",
-        "source": "codex_rollout",
-        **_counts(100 if measured_worker else 0, 0, 10 if measured_worker else 0),
-        "threadCount": 2 if measured_worker else 1,
-        **({"missingThreadCount": 1, "warnings": missing_warnings} if missing_warnings else {}),
+    if native_state not in {"unavailable", "unavailable-turn"}:
+        scan.write_parent_rollout(events)
+        if native_state == "missing-worker":
+            scan.index_thread("missing-worker", parent="scan-parent")
+    runtime = {
+        "source": "codex_runtime",
+        "coverage": "complete",
+        "observedAt": counted.isoformat(),
+        "threadCount": 1,
+        "missingThreadCount": 0,
+        "coverageScope": ["thread:scan-parent"],
+        **_counts(15, 0, 6),
     }
-
-    completed = _complete_scan(fixture)["scan"]
-
-    assert completed["usage"].items() >= usage.items()
+    cost = scan_cost("gpt-5.6-sol", input_tokens=15, output_tokens=6, usd=0.002)
+    arguments = ["--cost-json", json.dumps({"usage": runtime, "cost": cost})]
+    if native_state == "unavailable-turn":
+        arguments.extend(["--thread-id", "scan-parent", "--turn-id", "completion-turn"])
+    completed = scan.complete(*arguments)["scan"]
+    assert completed["cost"] == cost
     usage = completed["usage"]
-    assert usage["byRole"]["parent"] == {**_counts(0, 0, 0), "threadCount": 1}
-    assert usage["byRole"]["workers"] == {
-        **_counts(100 if measured_worker else 0, 0, 10 if measured_worker else 0),
-        "threadCount": 1 if measured_worker else 0,
+    if native_state == "unavailable":
+        assert usage == runtime
+        return
+    if native_state == "unavailable-turn":
+        assert usage == {
+            **runtime,
+            "coverage": "partial",
+            "warnings": ["turn_in_progress"],
+            "completion": {
+                "threadId": "scan-parent",
+                "turnId": "completion-turn",
+                "finalized": False,
+            },
+        }
+        return
+    assert usage["totalTokens"] == 21
+    assert usage["source"] == "codex_rollout"
+    assert usage["byRole"] == {
+        "parent": {**_counts(15, 0, 6), "threadCount": 1},
+        "workers": {**_counts(0, 0, 0), "threadCount": 0},
     }
-    assert "cost" not in completed
-    repeated = fixture.command("complete-scan")["scan"]
-    assert repeated["usage"] == usage
-    assert "cost" not in repeated
-    with sqlite3.connect(fixture.state_dir / "workbench.sqlite3") as connection:
-        stored = connection.execute(
-            "SELECT cost_json FROM scans WHERE id = ?", (fixture.scan_id,)
-        ).fetchone()[0]
-    assert json.loads(stored) == {"usage": usage}
+    assert datetime.fromisoformat(usage["window"]["startedAt"]) == scan.started_at
+    assert datetime.fromisoformat(usage["tokensUpdatedAt"]) == counted
+    assert usage["accountRateLimits"][0]["primary"]["usedPercent"] == 6
+    assert usage["coverage"] == ("complete" if native_state == "complete" else "partial")
+    if native_state == "missing-worker":
+        assert usage["missingThreadCount"] == 1
+        assert usage["coverageScope"] == ["thread:missing-worker", "thread:scan-parent"]
+        assert usage["warnings"] == ["rollout_unavailable"]
+    elif native_state == "missing-turn":
+        assert usage["warnings"] == ["token_record_missing"]
+    else:
+        assert not usage.get("warnings")
 
 
-@pytest.mark.parametrize("turn_start", ["before_scan", "during_scan", "untimestamped", "post_scan"])
-def test_direct_control_resumed_model_turn_requires_a_usage_receipt(
-    tmp_path: Path, turn_start: str
-) -> None:
-    fixture = _start_scan(tmp_path, mode="deep")
-    counted = fixture.started_at + timedelta(microseconds=1)
-    timestamp = (
-        fixture.started_at - timedelta(seconds=1)
-        if turn_start == "before_scan"
-        else counted + timedelta(days=1)
-        if turn_start == "post_scan"
-        else counted
-    )
-    event = _event(timestamp, "event_msg", {"type": "task_started", "turn_id": "resumed-turn"})
-    if turn_start == "untimestamped":
-        del event["timestamp"]
-    _state_graph(
-        fixture.environment,
-        {
-            "scan-parent": _rollout(
-                tmp_path, "scan-parent", [event], originator="codex_security_deep_scan"
-            ),
-            "scan-worker": _rollout(
-                tmp_path,
-                "scan-worker",
-                [_token_event(counted, 100, 10)],
-                parent_thread_id="scan-parent",
-            ),
-        },
-        [("scan-parent", "scan-worker")],
-    )
-
-    usage = _complete_scan(fixture)["scan"]["usage"]
-
-    expected = {
-        "coverage": "complete" if turn_start == "post_scan" else "partial",
-        "source": "codex_rollout",
-        **_counts(100, 0, 10),
-        "threadCount": 2 if turn_start == "post_scan" else 1,
-        **(
-            {}
-            if turn_start == "post_scan"
-            else {
-                "missingThreadCount": 1,
-                "warnings": [
-                    "token_record_missing",
-                    "token_usage_unavailable",
-                    "turn_record_invalid" if turn_start == "untimestamped" else "turn_in_progress",
-                ],
-            }
-        ),
-    }
-    assert usage.items() >= expected.items()
-
-
-@pytest.mark.parametrize("originator", ["codex_sdk_ts", "synthetic_override", None])
-def test_metadata_only_deep_owner_requires_direct_control_originator(
-    tmp_path: Path, originator: str | None
-) -> None:
-    fixture = _start_scan(tmp_path, mode="deep")
-    fixture.write_parent_rollout([], originator=originator)
-
-    assert _complete_scan(fixture)["scan"]["usage"] == {
-        "coverage": "unavailable",
-        "source": "codex_rollout",
-        "threadCount": 0,
-        "warnings": ["token_record_missing", "token_usage_unavailable"],
-    }
-
-
-def test_usage_has_no_separate_workbench_command(workbench_api, monkeypatch, capsys) -> None:
-    monkeypatch.setattr(sys, "argv", ["workbench_db.py", "get-scan-usage"])
-    with pytest.raises(SystemExit) as rejected:
-        workbench_api["parse_args"]("workbench")
-    assert rejected.value.code == 2
-    assert "invalid choice: 'get-scan-usage'" in capsys.readouterr().err
-
-
-@pytest.mark.parametrize("native", [False, True])
-def test_host_finalizes_exact_completion_turn_without_changing_artifacts(
-    scan_usage, tmp_path: Path, native: bool
-) -> None:
-    fixture = _start_scan(tmp_path)
-    counted = fixture.started_at + timedelta(microseconds=1)
-    turn_id = "turn-scan-parent"
-    parent = _rollout(
-        tmp_path,
-        "scan-parent",
+def test_direct_control_owner_without_model_turn_reports_zero(deep):
+    deep.write_parent_rollout(
         [
-            _event(counted, "event_msg", {"type": "task_started", "turn_id": turn_id}),
-            _response_event(counted, "scan-parent", "initial", 10, 2)
-            if native
-            else _token_event(counted, 10, 2),
+            _event(deep.started_at, "turn_context", {}),
+            _event(deep.started_at, "response_item", {"type": "message"}),
+        ],
+        originator="codex_security_deep_scan",
+    )
+    completed = deep.complete()["scan"]
+    usage = completed["usage"]
+    assert usage["coverage"] == "complete"
+    assert usage["byRole"]["parent"] == {**_counts(0, 0, 0), "threadCount": 1}
+    assert usage["totalTokens"] == 0
+    assert "cost" not in completed
+    assert deep.command("complete-scan")["scan"]["usage"] == usage
+
+
+def test_direct_control_zero_does_not_hide_missing_workers(deep):
+    at = deep.started_at
+    originator = "codex_security_deep_scan"
+    deep.write_parent_rollout([], originator=originator)
+    deep.write_rollout("measured", [_token_event(at, 100, 10)], parent="scan-parent")
+    deep.write_rollout(
+        "unmeasured", [], parent="scan-parent", task_started_at=at, originator=originator
+    )
+    deep.index_thread("missing-graph", parent="scan-parent")
+    deep.set_worker(
+        str(uuid.uuid4()), deep.scan_dir / "artifacts" / "worker", 1, "missing-registered"
+    )
+    usage = deep.complete()["scan"]["usage"]
+    assert usage["coverage"] == "partial"
+    assert usage["missingThreadCount"] == 3
+    assert usage["warnings"] == [
+        "rollout_unavailable",
+        "scan_root_unavailable",
+        "token_record_missing",
+        "token_usage_unavailable",
+        "turn_in_progress",
+    ]
+    assert usage["byRole"] == {
+        "parent": {**_counts(0, 0, 0), "threadCount": 1},
+        "workers": {**_counts(100, 0, 10), "threadCount": 1},
+    }
+
+
+@pytest.mark.parametrize(
+    ("delay", "warning"),
+    [
+        (-1, "turn_in_progress"),
+        (0, "turn_in_progress"),
+        (None, "turn_record_invalid"),
+        (86400, None),
+    ],
+)
+def test_direct_control_resumed_model_turn_requires_a_usage_receipt(deep, delay, warning):
+    event = _task(deep.started_at + timedelta(seconds=delay or 0), "task_started", "resumed-turn")
+    if delay is None:
+        del event["timestamp"]
+    deep.write_parent_rollout([event], originator="codex_security_deep_scan")
+    deep.write_rollout("worker", [_token_event(deep.started_at, 100, 10)], parent="scan-parent")
+    usage = deep.complete()["scan"]["usage"]
+    assert usage["totalTokens"] == 110
+    if warning:
+        assert usage["coverage"] == "partial"
+        assert usage["missingThreadCount"] == 1
+        assert usage["warnings"] == ["token_record_missing", "token_usage_unavailable", warning]
+    else:
+        assert usage["coverage"] == "complete"
+        assert usage["threadCount"] == 2
+
+
+@pytest.mark.parametrize("originator", ["codex_sdk_ts", None])
+def test_metadata_only_deep_owner_requires_direct_control_originator(deep, originator):
+    deep.write_parent_rollout([], originator=originator)
+    usage = deep.complete()["scan"]["usage"]
+    assert usage["coverage"] == "unavailable"
+    assert "totalTokens" not in usage
+
+
+def test_budget_keeps_measured_totals_when_a_started_worker_has_no_thread(deep):
+    deep.write_parent_rollout([_token_event(deep.started_at, 100, 10)])
+    deep.set_worker(str(uuid.uuid4()), deep.scan_dir / "artifacts" / "worker", 1)
+    usage = deep.read_usage()
+    assert usage["coverage"] == "partial"
+    assert usage["totalTokens"] == 110
+    assert "worker_thread_unavailable" in usage["warnings"]
+
+
+@pytest.mark.parametrize("resume", [False, True])
+def test_budget_distinguishes_fresh_retry_from_resumed_worker(deep, resume):
+    worker = str(uuid.uuid4())
+    artifact = deep.scan_dir / "artifacts" / "worker"
+    at = deep.started_at
+    deep.write_parent_rollout([_token_event(at, 10)])
+    for thread, tokens in [("earlier", 100), ("later", 5)]:
+        deep.write_rollout(thread, [_token_event(at, tokens)])
+    deep.locate_threads({"earlier": (artifact, at)})
+    deep.set_worker(worker, artifact, 1, "earlier")
+    deep.set_worker(worker, artifact, 2, "earlier" if resume else None)
+    deep.set_worker(worker, artifact, 2)
+    before = deep.read_usage()
+    deep.set_worker(worker, artifact, 3, "later")
+    after = deep.read_usage()
+    assert (before["totalTokens"], after["totalTokens"]) == (110, 115)
+    for usage in (before, after):
+        assert usage["coverage"] == ("complete" if resume else "partial")
+        assert ("worker_thread_unavailable" in usage.get("warnings", [])) == (not resume)
+
+
+@pytest.mark.cross_platform
+@pytest.mark.parametrize("truncated", [False, True])
+@pytest.mark.parametrize("indexed_archive", [False, True])
+def test_budget_counts_compressed_comparison_or_reports_partial_usage(
+    deep, tmp_path: Path, truncated: bool, indexed_archive: bool
+) -> None:
+    try:
+        from compression import zstd
+    except ImportError:
+        zstd = pytest.importorskip("backports.zstd")
+    counted = deep.started_at
+    parent = _rollout(tmp_path, "scan-parent", [_token_event(counted, 100, 10)])
+    comparison = _rollout(tmp_path, "comparison", [_token_event(counted, 10, 5)])
+    archive = comparison.with_suffix(".jsonl.zst")
+    frames = zstd.compress(comparison.read_bytes()) + zstd.compress(b"")
+    archive.write_bytes(frames[:-1] if truncated else frames)
+    comparison.unlink()
+    deep.index_thread("scan-parent", parent)
+    deep.index_thread("comparison", archive if indexed_archive else comparison)
+    with sqlite3.connect(deep.state_db) as db:
+        db.execute(
+            "UPDATE threads SET cwd = ?, created_at = ? WHERE id = 'comparison'",
+            (str(deep.scan_dir / "artifacts" / "deep_discovery"), int(counted.timestamp())),
+        )
+    usage = deep.read_usage()
+    assert usage["coverage"] == ("partial" if truncated else "complete")
+    assert usage["totalTokens"] == (110 if truncated else 125)
+
+
+@pytest.mark.parametrize("missing_child", [False, True])
+def test_budget_usage_includes_final_receipts_and_validation_after_completion(
+    scan, tmp_path: Path, missing_child: bool
+) -> None:
+    stored = scan.complete()["scan"]["usage"]
+    after = datetime.now(scan.started_at.tzinfo)
+    scan.write_parent_rollout([_token_event(after, 8, 2)])
+    scan.write_rollout("validation", [_token_event(after, 40, 10)])
+    if missing_child:
+        scan.index_thread("validation-child", tmp_path / "missing.jsonl", parent="validation")
+    else:
+        scan.write_rollout("validation-child", [_token_event(after, 20, 5)], parent="validation")
+    usage = scan.read_usage("--validation-thread-id", "validation")
+    assert usage["coverage"] == ("partial" if missing_child else "complete")
+    assert usage["totalTokens"] == (60 if missing_child else 85)
+    assert usage["byRole"]["parent"]["threadCount"] == 2
+    assert scan.saved()["usage"] == stored
+
+
+@pytest.mark.parametrize("input_tokens", [15, 40])
+def test_cli_completion_refresh_preserves_native_detail_and_sdk_subtotal(tmp_path, input_tokens):
+    scan = _start_scan(tmp_path, registered=True)
+    thread = str(uuid.uuid4())
+    turn = "completion-turn"
+    scan.command("set-scan-thread", "--thread-id", thread)
+    at = scan.started_at
+    path = _rollout(
+        tmp_path,
+        thread,
+        [
+            _task(at, "task_started", turn),
+            _token_event(at, 15, 6),
+            _allowance_event(at, 6),
+            _task(at, "task_complete", turn),
         ],
     )
-    worker = _rollout(
-        tmp_path,
-        "scan-worker",
-        [_token_event(counted, 20, 3)],
-        parent_thread_id="scan-parent",
-    )
-    _state_graph(
-        fixture.environment,
-        {"scan-parent": parent, "scan-worker": worker},
-        [("scan-parent", "scan-worker")],
-    )
-    initial = _complete_scan(fixture, "--thread-id", "scan-parent", "--turn-id", turn_id)["scan"]
-    completion = {"threadId": "scan-parent", "turnId": turn_id, "finalized": False}
-    assert (
-        initial["usage"].items()
-        >= {
-            "coverage": "partial",
-            "source": "codex_rollout",
-            **_counts(30, 0, 5),
-            "threadCount": 2,
-            "warnings": ["turn_in_progress"],
-            "completion": completion,
-        }.items()
-    )
-    sealed_files = {
-        name: (fixture.scan_dir / name).read_bytes()
-        for name in ("scan-manifest.json", "findings.json", "coverage.json", "report.md")
-        if (fixture.scan_dir / name).is_file()
+    scan.index_thread(thread, path)
+    args = ("--thread-id", thread, "--turn-id", turn)
+    initial = scan.complete(*args)["scan"]["usage"]
+    runtime = {
+        "source": "codex_runtime",
+        "coverage": "complete",
+        "observedAt": datetime.now().astimezone().isoformat(),
+        "threadCount": 1,
+        "coverageScope": [f"thread:{thread}"],
+        **_counts(input_tokens, 0, 6),
     }
-    with sqlite3.connect(fixture.state_dir / "workbench.sqlite3") as connection:
-        stopped_at = connection.execute(
-            "SELECT completed_at FROM scans WHERE id = ?", (fixture.scan_id,)
-        ).fetchone()[0]
-    late = datetime.fromisoformat(stopped_at.replace("Z", "+00:00")) + timedelta(seconds=1)
-    final_events = (
+    refreshed = scan.command("complete-scan", "--cost-json", json.dumps({"usage": runtime}))[
+        "scan"
+    ]["usage"]
+    assert refreshed["totalTokens"] == input_tokens + 6
+    assert refreshed["completion"] == initial["completion"]
+    assert refreshed["coverage"] == "partial"
+    assert refreshed["warnings"] == ["turn_in_progress"]
+    assert refreshed["accountRateLimits"] == initial["accountRateLimits"]
+    if input_tokens == 15:
+        for key in ("byRole", "window", "tokensUpdatedAt"):
+            assert refreshed[key] == initial[key]
+    finalized = scan.finalize(*args)
+    assert finalized["totalTokens"] == input_tokens + 6
+    assert finalized["completion"] == {**initial["completion"], "finalized": True}
+    assert finalized["coverage"] == "complete"
+    assert not finalized.get("warnings")
+    assert finalized["accountRateLimits"] == initial["accountRateLimits"]
+
+
+def test_finalized_completion_identity_survives_unknown_usage_scope(scan) -> None:
+    counted = scan.started_at
+    turn_id = "completion-turn"
+    scan.write_parent_rollout(
         [
+            _task(counted, "task_started", turn_id),
+            _token_event(counted, 15, 6),
+            _task(counted, "task_complete", turn_id),
+        ]
+    )
+    supplied = {
+        "source": "codex_runtime",
+        "coverage": "partial",
+        "threadCount": 1,
+        "missingThreadCount": 1,
+        "warnings": ["worker_usage_unavailable"],
+        "observedAt": counted.isoformat(),
+        **_counts(40, 0, 6),
+    }
+    arguments = ["--thread-id", "scan-parent", "--turn-id", turn_id]
+    scan.complete(*arguments, "--cost-json", json.dumps({"usage": supplied}))
+    finalized = scan.finalize(*arguments)
+    assert finalized["totalTokens"] == 46
+    assert finalized["coverage"] == "partial"
+    assert finalized["missingThreadCount"] == 1
+    assert "worker_usage_unavailable" in finalized["warnings"]
+    assert finalized["completion"] == {
+        "threadId": "scan-parent",
+        "turnId": turn_id,
+        "finalized": True,
+    }
+
+
+@pytest.mark.parametrize("native", [True, False])
+def test_host_finalizes_exact_completion_turn_without_changing_artifacts(scan, native):
+    at = scan.started_at
+    turn = "turn-scan-parent"
+    initial_receipt = (
+        _response_event(at, "scan-parent", "initial", 10, 2) if native else _token_event(at, 10, 2)
+    )
+    parent = scan.write_parent_rollout([_task(at, "task_started", turn), initial_receipt])
+    scan.write_rollout("worker", [_token_event(at, 20, 3)], parent="scan-parent")
+    initial = scan.complete(*COMPLETION)["scan"]["usage"]
+    completion = {"threadId": "scan-parent", "turnId": turn, "finalized": False}
+    assert initial["totalTokens"] == 35
+    assert initial["completion"] == completion
+    assert initial["warnings"] == ["turn_in_progress"]
+    paths = [scan.scan_dir / name for name in ("scan-manifest.json", "findings.json", "report.md")]
+    sealed = [path.read_bytes() for path in paths]
+    late = datetime.fromisoformat(initial["window"]["endedAt"]) + timedelta(seconds=1)
+    if native:
+        _append(
+            parent,
             _response_event(late, "scan-parent", "final-response", 30, 4, turn_usage=(40, 6)),
             _response_event(late, "scan-parent", "compaction", 50, 5, turn_usage=(90, 11)),
-        ]
-        if native
-        else [_token_event(late, 90, 11)]
-    )
-    with parent.open("a", encoding="utf-8") as output:
-        output.writelines(f"{json.dumps(event)}\n" for event in final_events)
-    mismatched = fixture.command(
-        "finalize-scan-usage",
-        "--thread-id",
-        "scan-parent",
-        "--turn-id",
-        "another-turn",
-        check=False,
-    )
-    assert mismatched["returncode"] != 0
-    assert fixture.command("get-scan")["scan"]["usage"] == initial["usage"]
-    arguments = ("--thread-id", "scan-parent", "--turn-id", turn_id)
-    finalized = fixture.command("finalize-scan-usage", *arguments)["scan"]
-    assert (
-        finalized["usage"].items()
-        >= {
-            "coverage": "complete",
-            "source": "codex_rollout",
-            **_counts(110, 0, 14),
-            "threadCount": 2,
-            "completion": {**completion, "finalized": True},
-        }.items()
-    )
-    assert datetime.fromisoformat(finalized["usage"]["tokensUpdatedAt"]) == late
-    assert datetime.fromisoformat(finalized["usage"]["window"]["endedAt"]) == late
-    later_events = [
-        _event(late, "event_msg", {"type": "task_complete", "turn_id": turn_id}),
-        _event(late, "event_msg", {"type": "task_started", "turn_id": "later-turn"}),
-        _response_event(late, "scan-parent", "later-response", 900, 90, turn_id="later-turn")
+        )
+    else:
+        _append(parent, _token_event(late, 90, 11))
+    _append(
+        parent,
+        _task(late, "task_complete", turn),
+        _task(late, "task_started", "later"),
+        _response_event(late, "scan-parent", "unrelated", 900, 90, turn_id="later")
         if native
         else _token_event(late, 990, 101),
-    ]
-    with parent.open("a", encoding="utf-8") as output:
-        output.writelines(f"{json.dumps(event)}\n" for event in later_events)
-    usage = _measure_rollout(
-        scan_usage,
-        parent,
-        fixture.started_at,
-        datetime.fromisoformat(stopped_at.replace("Z", "+00:00")),
-        completed_turn_id=turn_id,
     )
-    assert usage.tokens == _counts(90, 0, 11)
-    assert usage.warnings == set()
-    assert fixture.command("finalize-scan-usage", *arguments)["scan"]["usage"] == finalized["usage"]
-    assert {name: (fixture.scan_dir / name).read_bytes() for name in sealed_files} == sealed_files
+    with pytest.raises(SystemExit, match="different completion turn"):
+        scan.finalize("--thread-id", "scan-parent", "--turn-id", "another-turn")
+    assert scan.saved()["usage"] == initial
+    final = scan.finalize(*COMPLETION)
+    assert final["coverage"] == "complete"
+    assert final["source"] == "codex_rollout"
+    assert final.items() >= _counts(110, 0, 14).items()
+    assert final["completion"] == {**completion, "finalized": True}
+    assert datetime.fromisoformat(final["tokensUpdatedAt"]) == late
+    assert datetime.fromisoformat(final["window"]["endedAt"]) == late
+    parent.unlink()
+    assert scan.finalize(*COMPLETION) == final
+    assert [path.read_bytes() for path in paths] == sealed
 
 
 @pytest.mark.parametrize("turn_status", ["completed", "interrupted", "failed"])
 def test_host_final_usage_preserves_missing_worker_warning(
-    tmp_path: Path, turn_status: str
+    scan, tmp_path: Path, turn_status: str
 ) -> None:
-    fixture = _start_scan(tmp_path)
-    counted = fixture.started_at + timedelta(microseconds=1)
+    counted = scan.started_at
     turn_id = "turn-scan-parent"
-    _state_graph(
-        fixture.environment,
-        {
-            "scan-parent": _rollout(
-                tmp_path,
-                "scan-parent",
-                [_response_event(counted, "scan-parent", "final-response", 10, 2)],
-            ),
-            "scan-worker": tmp_path / "missing-worker.jsonl",
-        },
-        [("scan-parent", "scan-worker")],
-    )
-    _complete_scan(fixture, "--thread-id", "scan-parent", "--turn-id", turn_id)
-    usage = fixture.command(
-        "finalize-scan-usage",
+    scan.write_parent_rollout([_response_event(counted, "scan-parent", "final-response", 10, 2)])
+    scan.index_thread("scan-worker", tmp_path / "missing-worker.jsonl", parent="scan-parent")
+    scan.complete("--thread-id", "scan-parent", "--turn-id", turn_id)
+    usage = scan.finalize(
         "--thread-id",
         "scan-parent",
         "--turn-id",
         turn_id,
         "--turn-status",
         turn_status,
-    )["scan"]["usage"]
+    )
     assert (
         usage.items()
         >= {
@@ -1654,26 +1680,23 @@ def test_host_final_usage_preserves_missing_worker_warning(
 
 @pytest.mark.native_macos
 def test_host_final_usage_retries_a_locked_native_database_without_losing_counts(
-    tmp_path: Path,
+    scan,
 ) -> None:
-    fixture = _start_scan(tmp_path)
-    counted = fixture.started_at + timedelta(microseconds=1)
-    parent = fixture.write_parent_rollout([_response_event(counted, "scan-parent", "first", 10, 2)])
+    counted = scan.started_at
+    parent = scan.write_parent_rollout([_response_event(counted, "scan-parent", "first", 10, 2)])
     arguments = ("--thread-id", "scan-parent", "--turn-id", "turn-scan-parent")
-    initial = _complete_scan(fixture, *arguments)["scan"]["usage"]
+    initial = scan.complete(*arguments)["scan"]["usage"]
     with parent.open("a", encoding="utf-8") as output:
         final_response = _response_event(counted, "scan-parent", "final", 20, 3, turn_usage=(30, 5))
         output.write(f"{json.dumps(final_response)}\n")
-    with sqlite3.connect(
-        Path(fixture.environment["CODEX_SQLITE_HOME"]) / "state_5.sqlite"
-    ) as native_database:
+    with sqlite3.connect(scan.state_db) as native_database:
         native_database.execute("BEGIN EXCLUSIVE")
-        pending = fixture.command("finalize-scan-usage", *arguments)["scan"]["usage"]
+        pending = scan.finalize(*arguments)
         assert pending == initial
         assert pending["totalTokens"] == 12
         assert pending["completion"]["finalized"] is False
 
-    finalized = fixture.command("finalize-scan-usage", *arguments)["scan"]["usage"]
+    finalized = scan.finalize(*arguments)
     assert (
         finalized.items()
         >= {
@@ -1686,183 +1709,873 @@ def test_host_final_usage_retries_a_locked_native_database_without_losing_counts
     )
 
 
-def test_host_final_usage_recovers_initially_unavailable_records(tmp_path: Path) -> None:
-    fixture = _start_scan(tmp_path)
-    arguments = ("--thread-id", "scan-parent", "--turn-id", "turn-scan-parent")
-    initial = _complete_scan(fixture, *arguments)["scan"]["usage"]
-    assert initial["coverage"] == "unavailable"
-    assert initial["completion"]["finalized"] is False
-    assert fixture.command("finalize-scan-usage", *arguments)["scan"]["usage"] == initial
-    fixture.write_parent_rollout(
-        [_response_event(fixture.started_at, "scan-parent", "final-response", 10, 2)]
-    )
-    finalized = fixture.command("finalize-scan-usage", *arguments)["scan"]["usage"]
-    assert finalized["coverage"] == "complete"
-    assert finalized["totalTokens"] == 12
-    assert finalized["completion"]["finalized"] is True
-
-
-def test_host_final_usage_does_not_invent_an_unrecorded_completion_turn(tmp_path: Path) -> None:
-    fixture = _start_scan(tmp_path)
+def test_host_final_usage_does_not_invent_an_unrecorded_completion_turn(scan) -> None:
     arguments = ("--thread-id", "scan-parent", "--turn-id", "unrecorded-turn")
-    fixture.write_parent_rollout(
+    scan.write_parent_rollout(
         [
-            _response_event(fixture.started_at, "scan-parent", "earlier-response", 10, 2),
-            _event(fixture.started_at, "event_msg", {"type": "task_complete"}),
+            _response_event(scan.started_at, "scan-parent", "earlier-response", 10, 2),
+            _task(scan.started_at, "task_complete"),
         ]
     )
-    _complete_scan(fixture, *arguments)
-    finalized = fixture.command("finalize-scan-usage", *arguments)["scan"]["usage"]
+    scan.complete(*arguments)
+    finalized = scan.finalize(*arguments)
     assert finalized["coverage"] == "partial"
     assert finalized["totalTokens"] == 12
     assert finalized["warnings"] == ["completion_turn_unavailable"]
     assert finalized["completion"]["finalized"] is True
 
 
-def test_failed_scan_preserves_legacy_failure_behavior(tmp_path: Path) -> None:
-    fixture = _start_scan(tmp_path)
-    counted = fixture.started_at + timedelta(microseconds=1)
-    fixture.write_parent_rollout([_token_event(counted, 21, 8)])
-    failed = fail_scan(
-        fixture.state_dir, fixture.scan_id, "Fixture failure.", environment=fixture.environment
-    )["scan"]
-    assert failed["progress"]["status"] == "failed"
-    assert "usage" not in failed
+@pytest.mark.parametrize("outcome", ["failed", "canceled"])
+def test_stopped_scan_retains_measured_usage(scan, outcome: str) -> None:
+    counted = scan.started_at
+    scan.write_parent_rollout([_token_event(counted, 21, 8)])
+    if outcome == "failed":
+        scan.fail()
+    else:
+        scan.command("cancel-scan", "--thread-id", "scan-parent")
+    stopped = scan.saved()
+    assert stopped["progress"]["status"] == outcome
+    assert stopped["usage"]["totalTokens"] == 29
+    assert stopped["usage"]["coverage"] == "complete"
+    assert "cost" not in stopped
 
 
-@pytest.mark.parametrize("worker_kind", ["discovery", "dedup"])
-def test_completion_recovers_replaced_deep_worker_threads(tmp_path: Path, worker_kind: str) -> None:
-    fixture = _start_scan(tmp_path, mode="deep")
-    fixture = replace(
-        fixture,
-        started_at=(fixture.started_at - timedelta(seconds=1)).replace(microsecond=500123),
+@pytest.mark.parametrize(
+    ("inputs", "outputs", "cached", "writes"), [(40, 5, 10, 0), (40, 5, 0, 10), (80, 10, 0, 0)]
+)
+def test_corrected_token_counts_invalidate_a_saved_price(scan, inputs, outputs, cached, writes):
+    cost = scan_cost("fixture-model", input_tokens=inputs, output_tokens=outputs, usd=0.02)
+    scan.fail("--cost-json", json.dumps(cost))
+    scan.write_parent_rollout(
+        [_token_event(scan.started_at, 40, 5, cached_input_tokens=cached, writes=writes)]
     )
-    with sqlite3.connect(fixture.state_dir / "workbench.sqlite3") as connection:
-        connection.execute(
-            "UPDATE scans SET started_at = ? WHERE id = ?",
-            (fixture.started_at.isoformat(), fixture.scan_id),
+    reconciled = scan.fail()["scan"]
+    assert reconciled["usage"]["totalTokens"] == 45
+    assert reconciled["usage"]["coverage"] == "complete"
+    assert reconciled["usage"]["warnings"] == ["cost_estimate_covers_earlier_usage"]
+    assert reconciled["cost"] == cost
+
+    refreshed = scan_cost(
+        "fixture-model",
+        input_tokens=40,
+        output_tokens=5,
+        cached=cached,
+        cache_write=writes,
+        usd=0.03 if writes else 0.01,
+    )
+    updated = scan.fail("--cost-json", json.dumps(refreshed))["scan"]
+    assert updated["cost"] == refreshed
+    assert updated["usage"]["totalTokens"] == 45
+    assert updated["usage"]["coverage"] == "complete"
+    assert "cost_estimate_covers_earlier_usage" not in updated["usage"].get("warnings", [])
+    assert scan.fail("--cost-json", json.dumps(cost))["scan"]["cost"] == refreshed
+
+
+@pytest.mark.parametrize("writes", [None, 0])
+def test_only_reported_cache_writes_can_invalidate_a_price(scan, writes) -> None:
+    cost = scan_cost("fixture-model", input_tokens=40, cache_write=10, output_tokens=5, usd=0.012)
+    scan.fail("--cost-json", json.dumps(cost))
+    scan.write_parent_rollout([_token_event(scan.started_at, 40, 5, writes=writes)])
+
+    usage = scan.fail()["scan"]["usage"]
+    stale = "cost_estimate_covers_earlier_usage" in usage.get("warnings", [])
+    assert stale is (writes is not None)
+
+
+@pytest.mark.parametrize("priced_writes", [0, 12])
+def test_stale_price_respects_observed_worker_writes(scan, priced_writes):
+    cost = scan_cost(
+        "fixture-model", input_tokens=40, cache_write=priced_writes, output_tokens=5, usd=0.012
+    )
+    scan.fail("--cost-json", json.dumps(cost))
+    at = scan.started_at
+    scan.write_parent_rollout([_token_event(at, 20, 2, writes=10)])
+    scan.write_rollout("child", [_token_event(at, 20, 3, writes=None)], parent="scan-parent")
+    usage = scan.fail()["scan"]["usage"]
+    assert usage["cacheWriteInputTokens"] == 10
+    assert usage["cacheWriteInputTokensReported"] is False
+    stale = "cost_estimate_covers_earlier_usage" in usage.get("warnings", [])
+    assert stale is (priced_writes == 0)
+
+
+def test_failed_scan_reconciles_runtime_subtotals_without_double_counting(scan) -> None:
+    runtime = {
+        "coverage": "partial",
+        "coverageScope": ["thread:scan-parent"],
+        "source": "codex_runtime",
+        "threadCount": 1,
+        "missingThreadCount": 1,
+        "cacheWriteInputTokensReported": False,
+        **_counts(40, 0, 5),
+    }
+    cost = scan_cost("fixture-model", input_tokens=40, output_tokens=5, usd=0.01)
+    for _ in range(2):
+        failed = scan.fail("--cost-json", json.dumps({"usage": runtime, "cost": cost}))["scan"]
+        assert failed["usage"] == runtime
+        assert failed["cost"] == cost
+
+    counted = scan.started_at
+    scan.write_parent_rollout([_token_event(counted, 50, 8)])
+    # A terminal retry can reconcile records flushed after the original stop.
+    reconciled = scan.fail(message="Do not replace failure.")["scan"]
+    assert reconciled["usage"]["totalTokens"] == 58
+    assert reconciled["usage"]["source"] == "codex_rollout"
+    assert reconciled["usage"]["coverage"] == "complete"
+    assert reconciled["usage"]["warnings"] == ["cost_estimate_covers_earlier_usage"]
+    assert reconciled["cost"] == cost
+    assert reconciled["failureMessage"] == "Fixture failure."
+    assert reconciled["progress"] == failed["progress"]
+    refreshed_cost = {**cost, "inputTokens": 50, "outputTokens": 8, "estimatedUsd": 0.02}
+    reconciled = scan.fail(
+        "--cost-json", json.dumps(refreshed_cost), message="Do not replace failure."
+    )["scan"]
+    assert reconciled["cost"] == refreshed_cost
+    assert reconciled["usage"]["coverage"] == "complete"
+    assert "cost_estimate_covers_earlier_usage" not in reconciled["usage"].get("warnings", [])
+
+    # A delayed copy of the original receipt can arrive after the price refresh.
+    replay = scan.fail("--cost-json", json.dumps({"usage": runtime, "cost": cost}))["scan"]
+    assert replay["cost"] == refreshed_cost
+    assert replay["usage"]["totalTokens"] == 58
+    assert replay["usage"]["coverage"] == "complete"
+    assert "cost_estimate_covers_earlier_usage" not in replay["usage"].get("warnings", [])
+    assert replay["failureMessage"] == failed["failureMessage"]
+
+    corrected = {**refreshed_cost, "estimatedUsd": 0.009}
+    assert scan.fail("--cost-json", json.dumps(corrected))["scan"]["cost"] == corrected
+
+
+def test_retry_keeps_newer_rollout_even_with_a_delayed_runtime_receipt(scan):
+    current = scan.started_at + timedelta(microseconds=1)
+    scan.write_parent_rollout([_token_event(current, 150, writes=3)])
+    corrected = scan_cost(
+        "fixture-model", input_tokens=150, cache_write=3, output_tokens=0, usd=0.012
+    )
+    scan.fail("--cost-json", json.dumps(corrected))
+    _rollout(scan.target.parent, "scan-parent", [_token_event(scan.started_at, 150, writes=12)])
+    delayed = {
+        "usage": {
+            "coverage": "complete",
+            "source": "codex_runtime",
+            "threadCount": 1,
+            "observedAt": scan.started_at.isoformat(),
+            **_counts(150, 0, 0, cache_write_input_tokens=12),
+        },
+        "cost": {**corrected, "cacheWriteInputTokens": 12, "estimatedUsd": 0.019},
+    }
+    retry = scan.fail("--cost-json", json.dumps(delayed))["scan"]
+    assert retry["usage"]["tokensUpdatedAt"] == current.isoformat()
+    assert retry["usage"]["cacheWriteInputTokens"] == 3
+    assert retry["cost"] == corrected
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_replayed_receipt_keeps_newer_price_for_identical_counts(scan, native):
+    if native:
+        scan.write_parent_rollout([_token_event(scan.started_at, 40, 5)])
+
+    def receipt(second, price):
+        usage = {
+            "coverage": "complete",
+            "source": "codex_runtime",
+            "threadCount": 1,
+            "observedAt": (START + timedelta(seconds=second)).isoformat(),
+            **_counts(40, 0, 5),
+        }
+        cost = scan_cost("fixture-model", input_tokens=40, output_tokens=5, usd=price)
+        return json.dumps({"usage": usage, "cost": cost})
+
+    original = receipt(1, 0.01)
+    scan.fail("--cost-json", original)
+    corrected = scan.fail("--cost-json", receipt(2, 0.009))["scan"]
+    assert corrected["cost"]["estimatedUsd"] == 0.009
+    assert "costObservedAt" not in corrected
+    if native:
+        # A newer observation of the same rollout must not age the price correction.
+        assert datetime.fromisoformat(corrected["usage"]["observedAt"]) > START + timedelta(
+            seconds=2
         )
-    counted = fixture.started_at + timedelta(microseconds=1)
-    before_scan = counted - timedelta(days=1)
-    boundary_predecessor = fixture.started_at.replace(microsecond=400000)
-    after_scan = counted + timedelta(days=1)
-    artifact = fixture.scan_dir / "artifacts" / "usage-worker"
-    artifact.mkdir(parents=True)
-    prompt = artifact / "prompt.md"
-    prompt.write_text("Review the fixture target.\n", encoding="utf-8")
-    worker_id = str(uuid.uuid4())
-    if worker_kind == "dedup":
-        with sqlite3.connect(fixture.state_dir / "workbench.sqlite3") as connection:
+    assert scan.fail("--cost-json", original)["scan"]["cost"]["estimatedUsd"] == 0.009
+
+
+def test_allowance_recency_compares_instants_across_timestamp_formats(scan_usage):
+    def receipt(observed_at, percent):
+        snapshot = {
+            "limitId": "codex",
+            "primary": {"usedPercent": percent, "windowMinutes": 60, "resetsAt": None},
+            "secondary": None,
+            "observedAt": observed_at,
+        }
+        return {"usage": {"accountRateLimits": [snapshot], "coverage": "unavailable"}}
+
+    before = receipt("2026-01-01T10:00:00Z", 10)
+    after = receipt("2026-01-01T10:00:00.500Z", 90)
+    for pair in ((before, after), (after, before)):
+        usage = scan_usage.merge_scan_usage_fields(*pair)["usage"]
+        assert usage["accountRateLimits"] == after["usage"]["accountRateLimits"]
+
+
+@pytest.mark.parametrize("cached", [0, 12])
+def test_receipt_replay_preserves_submicrosecond_corrections(scan_usage, cached):
+    def receipt(timestamp, cached_tokens, price, percent):
+        snapshot = {
+            "limitId": "codex",
+            "primary": {"usedPercent": percent, "windowMinutes": 60, "resetsAt": None},
+            "secondary": None,
+            "observedAt": timestamp,
+        }
+        return {
+            "usage": {
+                "coverage": "complete",
+                "source": "codex_runtime",
+                "threadCount": 1,
+                "observedAt": timestamp,
+                "tokensUpdatedAt": timestamp,
+                "accountRateLimits": [snapshot],
+                **_counts(40, cached_tokens, 5),
+            },
+            "cost": scan_cost(
+                "fixture-model", input_tokens=40, cached=cached_tokens, output_tokens=5, usd=price
+            ),
+        }
+
+    earlier = receipt("2026-01-01T11:00:00.123456001+01:00", 0, 0.01, 10)
+    later = receipt("2026-01-01T10:00:00.123456999Z", cached, 0.009, 20)
+    merge = scan_usage.merge_scan_usage_fields
+    corrected = merge(earlier, later, earlier)
+    assert corrected == {**later, "costObservedAt": later["usage"]["observedAt"]}
+    # A later coverage observation does not change the time of the stored price.
+    coverage = {"usage": {**later["usage"], "observedAt": "2026-01-01T10:00:01Z"}}
+    stored = scan_usage.stored_scan_cost_fields(
+        json.dumps(merge(earlier, coverage)), for_merge=True
+    )
+    assert stored["costObservedAt"] == earlier["usage"]["observedAt"]
+    repriced = merge(stored, later)
+    assert repriced["cost"] == later["cost"]
+    assert repriced["costObservedAt"] == later["usage"]["observedAt"]
+    assert merge(repriced, earlier) == repriced
+    # A new observation of the earlier event cannot undo a newer cache breakdown.
+    earlier["usage"]["observedAt"] = "2026-01-01T10:00:01Z"
+    assert merge(later, earlier)["usage"]["cachedInputTokens"] == cached
+
+
+def test_replayed_estimate_keeps_the_price_for_the_corrected_cache_breakdown(scan) -> None:
+    _check_cache_correction(scan, (0, 1, 0))
+
+
+@pytest.mark.parametrize("order", list(permutations(range(3))))
+def test_lower_subtotal_does_not_mask_a_delayed_cache_correction(scan, order) -> None:
+    replay = _check_cache_correction(scan, order)
+    assert replay["usage"]["observedAt"] == (START + timedelta(seconds=3)).isoformat()
+    assert replay["usage"]["tokensObservedAt"] == (START + timedelta(seconds=2)).isoformat()
+
+
+def _check_cache_correction(scan, order):
+    readings = [(40, 0, 0.01), (40, 12, 0.009), (20, 0, 0.006)]
+    for index in order:
+        inputs, cached, price = readings[index]
+        usage = {
+            "coverage": "complete",
+            "source": "codex_runtime",
+            "threadCount": 1,
+            "observedAt": (START + timedelta(seconds=index + 1)).isoformat(),
+            **_counts(inputs, cached, 5),
+        }
+        cost = scan_cost(
+            "fixture-model", input_tokens=inputs, cached=cached, output_tokens=5, usd=price
+        )
+        replay = scan.fail("--cost-json", json.dumps({"usage": usage, "cost": cost}))["scan"]
+
+    assert replay["usage"]["cachedInputTokens"] == 12
+    assert replay["cost"]["cachedInputTokens"] == 12
+    assert replay["cost"]["estimatedUsd"] == 0.009
+    return replay
+
+
+@pytest.mark.parametrize("writes", [None, 0])
+def test_price_correction_respects_only_reported_cache_writes(scan, writes) -> None:
+    scan.write_parent_rollout([_token_event(scan.started_at, 40, 5, writes=writes)])
+    original = scan_cost("fixture-model", input_tokens=40, output_tokens=5, usd=0.01)
+    scan.fail("--cost-json", json.dumps(original))
+
+    corrected = {**original, "cacheWriteInputTokens": 10, "estimatedUsd": 0.012}
+    updated = scan.fail("--cost-json", json.dumps(corrected))["scan"]
+    assert updated["cost"] == (corrected if writes is None else original)
+
+
+@pytest.mark.parametrize("priced_writes", [10, 12])
+def test_replayed_price_cannot_undercut_observed_worker_writes(scan, priced_writes):
+    at = scan.started_at
+    scan.write_parent_rollout([_token_event(at, 20, 2, writes=10)])
+    scan.write_rollout("child", [_token_event(at, 20, 3, writes=None)], parent="scan-parent")
+    original = scan_cost("fixture-model", input_tokens=40, output_tokens=5, usd=0.01)
+    scan.fail("--cost-json", json.dumps(original))
+    corrected = {**original, "cacheWriteInputTokens": priced_writes, "estimatedUsd": 0.012}
+    scan.fail("--cost-json", json.dumps(corrected))
+    replay = scan.fail("--cost-json", json.dumps(original))["scan"]
+    assert replay["usage"]["cacheWriteInputTokens"] == 10
+    assert replay["usage"]["cacheWriteInputTokensReported"] is False
+    assert replay["cost"] == corrected
+
+
+@pytest.mark.parametrize(
+    ("missing", "total", "expect_larger"), [(True, 45, True), (False, 45, False), (False, 90, True)]
+)
+def test_price_selection_uses_reconciled_worker_coverage(scan_usage, missing, total, expect_larger):
+    larger = scan_cost("fixture-model", input_tokens=80, output_tokens=10, usd=0.02)
+    matching = scan_cost("fixture-model", input_tokens=40, output_tokens=5, usd=0.01)
+
+    def reading(tokens, gap):
+        return {
+            "coverage": "partial" if gap else "complete",
+            "coverageScope": ["thread:parent", "thread:worker"],
+            "missingThreadCount": int(gap),
+            **_counts(tokens, 0, 5),
+        }
+
+    # A runtime receipt can report a total beyond the priced input/output breakdown.
+    stored = {**reading(40, not missing), "totalTokens": total}
+    merged = scan_usage.merge_scan_usage_fields(
+        {"usage": stored, "cost": larger}, {"cost": matching}, {"usage": reading(24, missing)}
+    )
+    assert merged["usage"]["totalTokens"] == total
+    assert merged["usage"]["coverage"] == ("partial" if missing else "complete")
+    assert merged["cost"] == (larger if expect_larger else matching)
+    stale = "cost_estimate_covers_earlier_usage" in merged["usage"].get("warnings", [])
+    assert stale is expect_larger
+
+
+def test_price_refresh_sees_cache_updates_in_the_same_retry(scan) -> None:
+    path = scan.write_parent_rollout([_token_event(scan.started_at, 40, 5, cached_input_tokens=0)])
+    original = scan_cost("fixture-model", input_tokens=40, output_tokens=5, usd=0.01)
+    scan.fail("--cost-json", json.dumps(original))
+
+    _append(path, _token_event(scan.started_at, 40, 5, cached_input_tokens=10))
+    corrected = {**original, "cachedInputTokens": 10, "estimatedUsd": 0.008}
+    refreshed = scan.fail("--cost-json", json.dumps(corrected))["scan"]
+    assert refreshed["usage"]["cachedInputTokens"] == 10
+    assert refreshed["cost"] == corrected
+
+
+def test_scan_accounting_failure_does_not_replace_stopped_outcome(
+    scan, workbench_api, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    context = workbench_api["_WORKBENCH_DB_CONTEXT"]
+
+    def unavailable(*args, **kwargs):
+        raise OSError("Synthetic accounting storage failure.")
+
+    monkeypatch.setattr(context.scan_usage, "collect_scan_usage", unavailable)
+    with sqlite3.connect(scan.state_dir / "workbench.sqlite3") as connection:
+        connection.row_factory = sqlite3.Row
+        failed = context.saved_results.fail_scan_locked(
+            context,
+            connection,
+            SimpleNamespace(
+                scan_id=scan.scan_id,
+                message="Original scan failure.",
+                claim_token=None,
+                cost_json=None,
+            ),
+        )["scan"]
+    assert failed["progress"]["status"] == "failed"
+    assert failed["failureMessage"] == "Original scan failure."
+    assert failed["usage"]["coverage"] == "unavailable"
+    assert failed["usage"]["warnings"] == ["usage_collection_failed"]
+    assert "Synthetic accounting storage failure." in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("previous", "corrected"), [(12, 3), (3, 12)])
+def test_rereading_an_old_rollout_keeps_a_newer_cache_correction(scan, previous, corrected):
+    updated = scan.started_at + timedelta(microseconds=1)
+    scan.write_parent_rollout([_token_event(updated, 150, writes=corrected)])
+    initial = scan.fail()["scan"]["usage"]
+    assert initial["cacheWriteInputTokens"] == corrected
+
+    _rollout(
+        scan.target.parent, "scan-parent", [_token_event(scan.started_at, 150, writes=previous)]
+    )
+    replayed = scan.fail()["scan"]["usage"]
+    assert replayed["cacheWriteInputTokens"] == corrected
+    assert replayed["tokensUpdatedAt"] == updated.isoformat()
+    assert replayed["observedAt"] > initial["observedAt"]
+
+    later = updated + timedelta(microseconds=1)
+    _rollout(scan.target.parent, "scan-parent", [_token_event(later, 150, writes=7)])
+    assert scan.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 7
+
+
+@pytest.mark.parametrize("runtime_ahead", [False, True])
+def test_late_missing_worker_invalidates_saved_complete_coverage(
+    scan, tmp_path: Path, runtime_ahead: bool
+) -> None:
+    counted = scan.started_at
+    parent = scan.write_parent_rollout([_token_event(counted, 21, 8)])
+    arguments = (
+        (
+            "--cost-json",
+            json.dumps(
+                {
+                    "usage": {
+                        "coverage": "complete",
+                        "coverageScope": ["thread:scan-parent"],
+                        "source": "codex_runtime",
+                        "threadCount": 1,
+                        "observedAt": counted.isoformat(),
+                        "tokensUpdatedAt": counted.isoformat(),
+                        **_counts(37, 0, 8),
+                    }
+                }
+            ),
+        )
+        if runtime_ahead
+        else ()
+    )
+    complete = scan.fail(*arguments)["scan"]["usage"]
+    assert complete["coverage"] == "complete"
+    with sqlite3.connect(scan.state_db) as connection:
+        connection.execute(
+            "INSERT INTO thread_spawn_edges (parent_thread_id, child_thread_id) VALUES (?, ?)",
+            ("scan-parent", "late-worker"),
+        )
+    partial = scan.fail()["scan"]["usage"]
+    assert partial["totalTokens"] == complete["totalTokens"] == (45 if runtime_ahead else 29)
+    assert partial["coverage"] == "partial"
+    assert partial["missingThreadCount"] == 1
+    assert partial["coverageScope"] == ["thread:late-worker", "thread:scan-parent"]
+    assert partial["observedAt"] > complete["observedAt"]
+    assert partial["tokensUpdatedAt"] == complete["tokensUpdatedAt"]
+
+    # A delayed complete snapshot and vanished logs cannot erase the newer gap
+    # or make the retained observation appear fresh.
+    parent.unlink()
+    replayed = scan.fail("--cost-json", json.dumps({"usage": complete}))["scan"]["usage"]
+    assert replayed == partial
+
+    _rollout(tmp_path, "scan-parent", [_token_event(counted, 21, 8)])
+    worker = _rollout(
+        tmp_path,
+        "late-worker",
+        [_token_event(counted, 0, 0)],
+        parent_thread_id="scan-parent",
+    )
+    with sqlite3.connect(scan.state_db) as connection:
+        connection.execute(
+            "INSERT INTO threads (id, rollout_path) VALUES (?, ?)", ("late-worker", str(worker))
+        )
+    resolved = scan.fail()["scan"]["usage"]
+    assert resolved["totalTokens"] == partial["totalTokens"]
+    assert resolved["coverage"] == "complete"
+    assert resolved["threadCount"] == 2
+    if runtime_ahead:
+        assert "byRole" not in resolved
+    else:
+        assert resolved["byRole"]["parent"]["threadCount"] == 1
+        assert resolved["byRole"]["workers"]["threadCount"] == 1
+    assert resolved.get("missingThreadCount", 0) == 0
+    assert not resolved.get("warnings")
+    assert resolved["observedAt"] > partial["observedAt"]
+
+    parent.unlink()
+    worker.unlink()
+    replayed = scan.fail("--cost-json", json.dumps({"usage": partial}))["scan"]["usage"]
+    assert replayed == resolved
+
+
+def test_narrower_observations_preserve_other_thread_gaps(scan, tmp_path: Path) -> None:
+    counted = scan.started_at
+    parent = scan.write_parent_rollout([_token_event(counted, 21, 8)])
+    runtime = {
+        "coverage": "partial",
+        "coverageScope": ["thread:scan-parent", "thread:validation", "thread:validation-child"],
+        "source": "codex_runtime",
+        "threadCount": 2,
+        "missingThreadCount": 1,
+        "observedAt": counted.isoformat(),
+        **_counts(37, 0, 8),
+    }
+    partial = scan.fail("--cost-json", json.dumps({"usage": runtime}))["scan"]["usage"]
+    assert partial["coverage"] == "partial"
+    assert partial["totalTokens"] == 45
+    assert partial["missingThreadCount"] == 1
+    assert partial["coverageScope"] == runtime["coverageScope"]
+    with sqlite3.connect(scan.state_db) as connection:
+        connection.execute(
+            "INSERT INTO thread_spawn_edges (parent_thread_id, child_thread_id) VALUES (?, ?)",
+            ("scan-parent", "late-worker"),
+        )
+    narrower_partial = scan.fail()["scan"]["usage"]
+    assert narrower_partial["coverage"] == "partial"
+    assert narrower_partial["coverageScope"] == [
+        "thread:late-worker",
+        *runtime["coverageScope"],
+    ]
+    worker = _rollout(
+        tmp_path,
+        "late-worker",
+        [_token_event(counted, 0, 0)],
+        parent_thread_id="scan-parent",
+    )
+    with sqlite3.connect(scan.state_db) as connection:
+        connection.execute(
+            "INSERT INTO threads (id, rollout_path) VALUES (?, ?)", ("late-worker", str(worker))
+        )
+    narrower_complete = scan.fail()["scan"]["usage"]
+    assert narrower_complete["coverage"] == "partial"
+    assert narrower_complete["coverageScope"] == narrower_partial["coverageScope"]
+    assert narrower_complete["totalTokens"] == 45
+
+    # Complete evidence must include every retained branch before it can clear
+    # the gap, even when its native subtotal is behind the SDK receipt.
+    for thread in ["validation", "validation-child"]:
+        path = _rollout(
+            tmp_path,
+            thread,
+            [_token_event(counted, 0, 0)],
+            parent_thread_id="scan-parent" if thread == "validation" else "validation",
+        )
+        with sqlite3.connect(scan.state_db) as connection:
             connection.execute(
-                "INSERT INTO deep_scan_workers "
-                "(id, scan_id, kind, status, prompt_path, artifact_dir, created_at, updated_at) "
-                "VALUES (?, ?, 'dedup', 'queued', ?, ?, ?, ?)",
+                "INSERT INTO threads (id, rollout_path) VALUES (?, ?)", (thread, str(path))
+            )
+            connection.execute(
+                "INSERT INTO thread_spawn_edges (parent_thread_id, child_thread_id) VALUES (?, ?)",
+                ("scan-parent" if thread == "validation" else "validation", thread),
+            )
+    complete = scan.fail()["scan"]["usage"]
+    assert complete["coverage"] == "complete"
+    assert complete["totalTokens"] == 45
+    assert complete["threadCount"] == 4
+    assert "byRole" not in complete
+    assert complete["coverageScope"] == narrower_partial["coverageScope"]
+    assert not complete.get("missingThreadCount")
+    assert not complete.get("warnings")
+    parent.unlink()
+    worker.unlink()
+    # Entirely unavailable fresh reads and stale partial payloads cannot
+    # resurrect a gap covered by the newer encompassing observation.
+    replayed = scan.fail("--cost-json", json.dumps({"usage": narrower_partial}))["scan"]["usage"]
+    assert replayed == complete
+
+
+def test_stopped_scan_preserves_incomparable_scope_uncertainty(scan) -> None:
+    counted = scan.started_at
+    scan.write_parent_rollout([_token_event(counted, 800, 0)])
+    scan.write_rollout("late-worker", [_token_event(counted, 400, 0)], parent="scan-parent")
+    # SDK usage includes 800 parent + 200 independent validation tokens, while
+    # native collection sees 800 parent + 400 late-worker tokens. Neither
+    # aggregate measures the full 1,400-token execution.
+    runtime = {
+        "coverage": "complete",
+        "coverageScope": ["thread:scan-parent", "thread:validation"],
+        "source": "codex_runtime",
+        "threadCount": 2,
+        "observedAt": counted.isoformat(),
+        **_counts(1_000, 0, 0),
+    }
+    cost = scan_cost("fixture-model", input_tokens=1_000, output_tokens=0, usd=0.01)
+    stopped = scan.fail("--cost-json", json.dumps({"usage": runtime, "cost": cost}))["scan"]
+    usage = stopped["usage"]
+    assert usage["totalTokens"] == 1_200
+    assert usage["coverage"] == "partial"
+    assert usage["coverageScope"] == [
+        "thread:late-worker",
+        "thread:scan-parent",
+        "thread:validation",
+    ]
+    assert usage["warnings"] == [
+        "cost_estimate_covers_earlier_usage",
+        "usage_scope_incomplete",
+    ]
+    assert scan.saved()["usage"] == usage
+    # Refreshing the price of this lower bound must not restore complete usage.
+    repriced = scan.fail(
+        "--cost-json", json.dumps({**cost, "inputTokens": 1_200, "estimatedUsd": 0.012})
+    )["scan"]["usage"]
+    assert repriced["totalTokens"] == 1_200
+    assert repriced["coverage"] == "partial"
+    assert repriced["warnings"] == ["usage_scope_incomplete"]
+
+
+def test_large_measured_scope_survives_saved_scan_round_trip(scan) -> None:
+    runtime = {
+        "coverage": "partial",
+        "coverageScope": [f"thread:{uuid.UUID(int=index)}" for index in range(1, 401)],
+        "source": "codex_runtime",
+        "threadCount": 399,
+        "missingThreadCount": 1,
+        **_counts(400, 0, 5),
+    }
+    encoded = json.dumps({"usage": runtime})
+    assert len(encoded.encode("utf-8")) > 8192
+    stopped = scan.fail("--cost-json", encoded)["scan"]["usage"]
+    assert stopped == runtime
+    assert scan.saved()["usage"] == runtime
+
+
+def test_completed_scan_reconciles_late_unscoped_runtime_usage(tmp_path):
+    scan = _start_scan(tmp_path, registered=True)
+    thread = str(uuid.uuid4())
+    scan.command("set-scan-thread", "--thread-id", thread)
+    scan.write_rollout(thread, [_token_event(scan.started_at, 21, 8)])
+    assert scan.complete()["scan"]["usage"]["totalTokens"] == 29
+    runtime = {
+        "coverage": "complete",
+        "source": "codex_runtime",
+        "threadCount": 1,
+        **_counts(40, 0, 5),
+    }
+    for _ in range(2):
+        scan.command("complete-scan", "--cost-json", json.dumps({"usage": runtime}))
+        saved = scan.saved()
+        assert saved["usage"].items() >= {**runtime, "coverageScope": [f"thread:{thread}"]}.items()
+        assert "cost" not in saved
+
+
+@pytest.mark.parametrize("mode", ["standard", "deep"])
+def test_only_protected_receipts_for_this_scan_can_change_accounting(tmp_path, mode):
+    scan = _start_scan(tmp_path, mode=mode)
+    scan.write_parent_rollout([_token_event(scan.started_at, 10, 2)])
+    model = scan.scan_dir / "artifacts" / "deep_discovery" / "usage"
+    scan.receipt("scan-parent", _tokens(1_000_000), directory=model)
+    scan.receipt("unrelated", _tokens(1_000_000), attempt=2, directory=model)
+    scan.write_rollout("unrelated", [_token_event(scan.started_at, 1000000)])
+    other = str(uuid.uuid4())
+    path = scan.receipt(
+        "unrelated", _tokens(1_000_000), directory=scan.receipts.parent / other, scan_id=other
+    )
+    usage = scan.fail()["scan"]["usage"]
+    assert usage["coverage"] == "complete"
+    assert usage["totalTokens"] == 12
+    assert usage["coverageScope"] == ["thread:scan-parent"]
+    scan.receipts.mkdir(exist_ok=True)
+    path.rename(scan.receipts / path.name)
+    foreign = scan.read_usage()
+    assert foreign["totalTokens"] == 12
+    assert "thread:unrelated" not in foreign["coverageScope"]
+    assert ("worker_usage_receipt_unavailable" in foreign.get("warnings", [])) == (mode == "deep")
+
+
+def test_cumulative_worker_receipts_count_once_without_native_database(deep):
+    deep.receipt("receipt-worker", _tokens(100))
+    deep.receipt("receipt-worker", _tokens(150), attempt=2)
+    deep.receipt("unmeasured", None, attempt=3)
+    for _ in range(2):
+        usage = deep.fail()["scan"]["usage"]
+        assert usage["source"] == "codex_runtime"
+        assert usage["coverage"] == "partial"
+        assert usage["totalTokens"] == usage["byRole"]["workers"]["totalTokens"] == 150
+        assert usage["threadCount"] == 1
+        assert usage["missingThreadCount"] == 3
+        assert "worker_usage_unavailable" in usage["warnings"]
+
+
+def test_native_receipt_supersedes_equal_cumulative_sdk_measurement(deep):
+    at = deep.started_at
+    deep.write_parent_rollout([_token_event(at, 10)])
+    deep.receipt("worker", _tokens(100))
+    deep.receipt("worker", _tokens(150), attempt=2)
+    before = deep.fail()["scan"]["usage"]
+    assert (before["source"], before["coverage"], before["totalTokens"]) == (
+        "codex_runtime",
+        "partial",
+        160,
+    )
+    deep.write_rollout("worker", [_token_event(at, 150)], parent="scan-parent")
+    after = deep.fail()["scan"]["usage"]
+    assert (after["source"], after["coverage"], after["totalTokens"]) == (
+        "codex_rollout",
+        "complete",
+        160,
+    )
+
+
+@pytest.mark.parametrize("native_workers", [True, False])
+def test_worker_receipts_preserve_cumulative_totals_and_known_cache_writes(deep, native_workers):
+    # Attempt order differs from observation order. The best receipt is in the middle.
+    deep.receipt("first", _tokens(150, writes=8), attempt=4, delay=1)
+    deep.receipt("first", _tokens(150, writes=12), attempt=2, delay=2)
+    deep.receipt(
+        "first", {**_tokens(150), "cache_write_input_tokens_reported": False}, attempt=3, delay=3
+    )
+    deep.receipt("first", _tokens(100, writes=5), attempt=1, delay=4)
+    deep.receipt("second", _tokens(40, writes=4), attempt=5)
+    deep.write_parent_rollout([_token_event(deep.started_at, 0)])
+    if native_workers:
+        for worker, total in [("first", 150), ("second", 40)]:
+            event = _token_event(deep.started_at, total, writes=None)
+            deep.write_rollout(worker, [event], parent="scan-parent")
+    usage = deep.fail()["scan"]["usage"]
+    assert usage["totalTokens"] == 190
+    assert usage["cacheWriteInputTokens"] == 16
+    assert "cacheWriteInputTokensReported" not in usage
+    assert usage["source"] == "codex_runtime"
+    assert usage["threadCount"] == 3
+    assert usage["coverage"] == ("complete" if native_workers else "partial")
+    assert usage.get("missingThreadCount", 0) == (0 if native_workers else 2)
+
+
+@pytest.mark.parametrize(
+    ("state", "total", "resolved"),
+    [
+        ("late_identity", 25, True),
+        ("unknown_thread", 25, False),
+        ("open_turn", 25, False),
+        ("sdk_ahead", 30, False),
+    ],
+)
+def test_stopped_deep_scan_reconciles_missing_sdk_receipts_with_native_usage(
+    deep, tmp_path, state, total, resolved
+):
+    who = "worker"
+    first = deep.receipt(None if state in {"late_identity", "unknown_thread"} else who, None)
+    scope = [f"worker-attempt:{first.stem}"]
+    if state == "sdk_ahead":
+        later = deep.receipt(who, _tokens(30), attempt=2)
+        scope.append(f"worker-attempt:{later.stem}")
+    deep.write_parent_rollout([_token_event(deep.started_at, 0)])
+    deep.index_thread(who, tmp_path / "rollouts" / "worker.jsonl", parent="scan-parent")
+    initial = deep.fail()["scan"]["usage"]
+    assert initial["coverage"] == "partial"
+    assert initial["totalTokens"] == (30 if state == "sdk_ahead" else 0)
+    assert "worker_usage_unavailable" in initial["warnings"]
+    if state == "late_identity":
+        deep.receipt(who, None)
+    _rollout(
+        tmp_path,
+        who,
+        [_token_event(deep.started_at, 20, 5)],
+        parent_thread_id="scan-parent",
+        include_task_complete=state != "open_turn",
+    )
+    for _ in range(2):
+        usage = deep.fail()["scan"]["usage"]
+        assert usage["coverage"] == ("complete" if resolved else "partial")
+        assert usage["totalTokens"] == total
+        assert usage.get("missingThreadCount", 0) == (0 if resolved else 1)
+        assert ("worker_usage_unavailable" in usage.get("warnings", [])) is not resolved
+        assert set(scope) <= set(usage["coverageScope"])
+        if state == "open_turn":
+            assert "turn_in_progress" in usage["warnings"]
+
+
+def test_cancel_scan_retains_runtime_usage_on_repeated_cancellation(scan) -> None:
+    cost = scan_cost("fixture-model", input_tokens=40, output_tokens=5, usd=0.01)
+    with sqlite3.connect(scan.state_dir / "workbench.sqlite3") as connection:
+        connection.execute(
+            "UPDATE scans SET cost_json = ? WHERE id = ?", (json.dumps(cost), scan.scan_id)
+        )
+    runtime = {
+        "coverage": "complete",
+        "source": "codex_runtime",
+        "threadCount": 1,
+        **_counts(40, 0, 5),
+    }
+    for _ in range(2):
+        scan.command("cancel-scan", "--cost-json", json.dumps({"usage": runtime}))
+        saved = scan.saved()
+        assert saved["progress"]["status"] == "canceled"
+        assert saved["usage"] == runtime
+        assert saved["cost"] == cost
+
+
+@pytest.mark.parametrize(
+    ("kind", "archive"),
+    [
+        ("dedup", "current"),
+        ("discovery", "current"),
+        ("discovery", "legacy"),
+        pytest.param(
+            "discovery",
+            "short",
+            marks=pytest.mark.skipif(sys.platform == "win32", reason="POSIX archive naming"),
+        ),
+    ],
+)
+def test_completion_recovers_replaced_deep_worker_threads(deep, tmp_path, kind, archive):
+    at = (deep.started_at - timedelta(seconds=1)).replace(microsecond=500123)
+    before = at.replace(microsecond=400000)
+    artifacts = deep.scan_dir / "artifacts"
+    artifact = artifacts / "usage-worker"
+    cwd = artifact if kind == "discovery" else artifacts
+    comparison = artifacts / "deep_discovery"
+    worker_id = str(uuid.uuid4())
+    with sqlite3.connect(deep.state_dir / "workbench.sqlite3") as db:
+        db.execute("UPDATE scans SET started_at = ? WHERE id = ?", (at.isoformat(), deep.scan_id))
+        if kind == "dedup":
+            db.execute(
+                "INSERT INTO deep_scan_workers (id,scan_id,kind,status,prompt_path,artifact_dir,created_at,updated_at) VALUES (?,?,'dedup','queued',?,?,?,?)",
                 (
                     worker_id,
-                    fixture.scan_id,
-                    str(prompt),
+                    deep.scan_id,
+                    str(artifact / "prompt.md"),
                     str(artifact),
-                    fixture.started_at.isoformat(),
-                    fixture.started_at.isoformat(),
+                    at.isoformat(),
+                    at.isoformat(),
                 ),
             )
-    for attempt, thread_id in enumerate(
-        ["sdk-first-attempt", "sdk-current-attempt", "sdk-current-attempt"], start=1
-    ):
-        upsert_deep_worker(
-            fixture.state_dir,
-            fixture.scan_id,
-            worker_id,
-            worker_kind,
-            "running",
-            str(prompt),
-            str(artifact),
-            "--attempt",
-            str(attempt),
-            "--sdk-thread-id",
-            thread_id,
-            environment=fixture.environment,
-        )
-    _state_graph(
-        fixture.environment,
-        {
-            "scan-parent": _rollout(tmp_path, "scan-parent", [_token_event(counted, 10, 3)]),
-            "sdk-first-attempt": _rollout(
-                tmp_path,
-                "sdk-first-attempt",
-                [_token_event(counted, 20, 5)],
-                session_started_at=fixture.started_at.replace(microsecond=500000),
-            ),
-            "sdk-first-child": _rollout(
-                tmp_path,
-                "sdk-first-child",
-                [_token_event(counted, 7, 2)],
-                parent_thread_id="sdk-first-attempt",
-            ),
-            "sdk-current-attempt": _rollout(
-                tmp_path,
-                "sdk-current-attempt",
-                [_token_event(counted, 20, 5), _token_event(counted, 30, 8)],
-                session_started_at=before_scan,
-            ),
-            "other-scan-worker": _rollout(
-                tmp_path, "other-scan-worker", [_token_event(counted, 80_000, 20_000)]
-            ),
-            "archived-worker": _rollout(
-                tmp_path, "archived-worker", [_token_event(before_scan, 100, 10)]
-            ),
-            "archived-missing-worker": tmp_path / "archived-missing.jsonl",
-            "boundary-archived-worker": _rollout(
-                tmp_path,
-                "boundary-archived-worker",
-                [_token_event(boundary_predecessor, 100, 10)],
-                session_started_at=boundary_predecessor,
-            ),
-            "boundary-archived-child": tmp_path / "boundary-archived-child.jsonl",
-            "later-worker": _rollout(tmp_path, "later-worker", [_token_event(after_scan, 100, 10)]),
-            "later-missing-worker": tmp_path / "later-missing.jsonl",
-        },
-        [
-            ("sdk-first-attempt", "sdk-first-child"),
-            ("boundary-archived-worker", "boundary-archived-child"),
-        ],
+    # Only the current attempt is bound in the workbench. Recover its predecessor by cwd.
+    deep.set_worker(worker_id, artifact, 1, "current", kind)
+    deep.set_worker(worker_id, artifact, 2, "current", kind)
+    deep.write_parent_rollout([_token_event(at, 10)])
+
+    def worker(thread, cost, path, started):
+        log = deep.write_rollout(thread, [_token_event(at, cost)], session_started_at=started)
+        deep.locate_threads({thread: (path, started)})
+        return log
+
+    worker("current", 20, cwd, before)
+    earlier = worker("first", 30, cwd, at.replace(microsecond=500000))
+    deep.write_rollout("child", [_token_event(at, 5)], parent="first")
+    worker("comparison", 40, comparison, at)
+    worker("unrelated", 100, tmp_path / "other-scan", at)
+    worker("boundary", 200, cwd, before)
+    deep.index_thread("old-child", parent="boundary")
+    for thread, offset in [("past", -1), ("future", 1)]:
+        deep.index_thread(thread, tmp_path / f"{thread}.jsonl")
+        deep.locate_threads({thread: (cwd, at + timedelta(days=offset))})
+    initial = deep.complete(*COMPLETION)["scan"]["usage"]
+    assert initial["warnings"] == ["turn_in_progress"]
+    assert (initial["totalTokens"], initial["threadCount"]) == (105, 5)
+
+    arguments = []
+    if archive == "short":
+        digest = hashlib.sha256(deep.scan_dir.name.encode()).hexdigest()
+        moved = deep.scan_dir.with_name(f".previous-{digest}-fixture")
+        deep.scan_dir.rename(moved)
+        deep.scan_dir.mkdir(mode=0o700)
+        arguments = ["--archived-scan-dir", str(moved)]
+    register_scan(
+        deep.state_dir,
+        deep.target,
+        deep.scan_dir,
+        "--archive-existing",
+        *arguments,
+        recipe=repository_recipe(deep.target, "deep"),
+        environment=deep.environment,
     )
-    working_directory = artifact if worker_kind == "discovery" else fixture.scan_dir / "artifacts"
-    with sqlite3.connect(
-        Path(fixture.environment["CODEX_SQLITE_HOME"]) / "state_5.sqlite"
-    ) as connection:
-        connection.executemany(
-            "UPDATE threads SET cwd = ?, created_at = ? WHERE id = ?",
-            [
-                (str(working_directory), int(counted.timestamp()), "sdk-first-attempt"),
-                (str(working_directory), int(counted.timestamp()), "sdk-first-child"),
-                (str(working_directory), int(counted.timestamp()), "sdk-current-attempt"),
-                (
-                    str(tmp_path / "other-scan" / "artifacts"),
-                    int(counted.timestamp()),
-                    "other-scan-worker",
-                ),
-                (str(working_directory), int(before_scan.timestamp()), "archived-worker"),
-                (str(working_directory), int(before_scan.timestamp()), "archived-missing-worker"),
-                (
-                    str(working_directory),
-                    int(boundary_predecessor.timestamp()),
-                    "boundary-archived-worker",
-                ),
-                (str(working_directory), int(after_scan.timestamp()), "later-worker"),
-                (str(working_directory), int(after_scan.timestamp()), "later-missing-worker"),
-            ],
-        )
-    usage = _complete_scan(fixture)["scan"]["usage"]
-    assert (
-        usage.items()
-        >= {
-            "coverage": "complete",
-            "source": "codex_rollout",
-            **_counts(67, 0, 18),
-            "threadCount": 4,
-        }.items()
-    )
+    if archive != "current":
+        with sqlite3.connect(deep.state_dir / "workbench.sqlite3") as db:
+            db.execute(
+                "UPDATE deep_scan_workers SET artifact_dir=? WHERE id=?", (str(artifact), worker_id)
+            )
+    ended = datetime.fromisoformat(initial["window"]["endedAt"])
+    worker("replacement", 400, comparison, ended + timedelta(microseconds=1))
+    _append(earlier, _token_event(at, 50))
+    finalized = deep.finalize(*COMPLETION)
+    assert finalized["completion"]["finalized"] is True
+    assert (finalized["totalTokens"], finalized["threadCount"]) == (125, 5)
+
+
+@pytest.mark.parametrize("missing", ["cwd", "created_at"])
+def test_deep_usage_retains_bound_sessions_without_directory_metadata(deep, missing: str) -> None:
+    deep.write_parent_rollout([_token_event(deep.started_at, 10, 3)])
+    with sqlite3.connect(deep.state_db) as db:
+        db.execute(f"ALTER TABLE threads DROP COLUMN {missing}")
+    usage = deep.complete()["scan"]["usage"]
+    assert usage["coverage"] == "partial"
+    assert usage["warnings"] == ["worker_directories_unavailable"]
+    assert (usage["totalTokens"], usage["threadCount"]) == (13, 1)
 
 
 @pytest.mark.cross_platform
@@ -1891,17 +2604,11 @@ def test_worker_discovery_matches_platform_path_spelling(
     recorded_cwd: str,
     matches: bool,
 ) -> None:
-    started = datetime.fromisoformat("2026-01-01T00:00:00+00:00")
+    started = START
     environment = {"CODEX_SQLITE_HOME": str(tmp_path / "codex-sqlite")}
-    _state_graph(
-        environment,
-        {
-            "current-worker": _rollout(tmp_path, "current-worker", []),
-            "replaced-worker": _rollout(tmp_path, "replaced-worker", []),
-        },
-        [],
-    )
     state_database = Path(environment["CODEX_SQLITE_HOME"]) / "state_5.sqlite"
+    for thread in ("current-worker", "replaced-worker"):
+        _index_thread(state_database, thread, _rollout(tmp_path, thread, []))
     with sqlite3.connect(state_database) as connection:
         connection.execute(
             "UPDATE threads SET cwd = ?, created_at = ? WHERE id = ?",
@@ -1914,7 +2621,7 @@ def test_worker_discovery_matches_platform_path_spelling(
         state_database,
         ["current-worker"],
         warnings,
-        worker_directories={directory},
+        worker_directories={directory: False},
         started_at=started,
         completed_at=started + timedelta(seconds=1),
     )
@@ -1925,66 +2632,28 @@ def test_worker_discovery_matches_platform_path_spelling(
     assert warnings == set()
 
 
-@pytest.mark.parametrize("parent_measured", [False, True])
-@pytest.mark.parametrize("worker_measured", [False, True])
-def test_completion_uses_latest_account_snapshot_across_owned_sessions(
-    tmp_path: Path, parent_measured: bool, worker_measured: bool
-) -> None:
-    fixture = _start_scan(tmp_path)
-    first = fixture.started_at + timedelta(microseconds=1)
+def test_unmeasured_worker_still_contributes_the_latest_owned_account_snapshot(scan):
+    first = scan.started_at
     latest = first + timedelta(microseconds=1)
-
-    parent = _rollout(
-        tmp_path,
-        "scan-parent",
+    without_windows = {"type": "token_count", "info": None, "rate_limits": {}}
+    scan.write_parent_rollout(
         [
-            *([_token_event(first, 10, 3)] if parent_measured else []),
+            _token_event(first, 10, 3),
             _allowance_event(first, 6),
             _allowance_event(first, 2, "another-limit"),
+            _event(latest + timedelta(microseconds=1), "event_msg", without_windows),
             _allowance_event(first + timedelta(days=1), 99),
-        ],
+        ]
     )
-    worker = _rollout(
-        tmp_path,
-        "worker",
-        [
-            *([_token_event(first, 20, 5)] if worker_measured else []),
-            _allowance_event(latest, 69),
-            _allowance_event(first, 6),
-        ],
-        parent_thread_id="scan-parent",
+    scan.write_rollout(
+        "child", [_allowance_event(latest, 69), _allowance_event(first, 6)], parent="scan-parent"
     )
-    unrelated = _rollout(tmp_path, "unrelated", [_allowance_event(latest, 100)])
-    _state_graph(
-        fixture.environment,
-        {
-            "scan-parent": parent,
-            "worker": worker,
-            "unrelated": unrelated,
-        },
-        [("scan-parent", "worker")],
-    )
-
-    completed = _complete_scan(fixture)
-    usage = completed["scan"]["usage"]
-    measured = int(parent_measured) + int(worker_measured)
-    assert usage["coverage"] == (
-        "complete" if measured == 2 else "partial" if measured else "unavailable"
-    )
-    assert usage["threadCount"] == measured
-    if measured:
-        assert usage["totalTokens"] == 13 * parent_measured + 25 * worker_measured
-        assert usage["byRole"]["parent"]["threadCount"] == int(parent_measured)
-        assert usage["byRole"]["workers"]["threadCount"] == int(worker_measured)
-        assert datetime.fromisoformat(usage["tokensUpdatedAt"]) == first
-        if measured == 1:
-            assert usage["missingThreadCount"] == 1
-    else:
-        assert not set(_counts(0, 0, 0)).intersection(usage)
-        assert "byRole" not in usage
-        assert "tokensUpdatedAt" not in usage
-    if measured < 2:
-        assert usage["warnings"] == ["token_record_missing", "token_usage_unavailable"]
+    scan.write_rollout("unrelated", [_allowance_event(latest + timedelta(microseconds=1), 100)])
+    usage = scan.complete()["scan"]["usage"]
+    assert usage["coverage"] == "partial"
+    assert usage["warnings"] == ["token_record_missing", "token_usage_unavailable"]
+    assert usage["totalTokens"] == 13
+    assert datetime.fromisoformat(usage["tokensUpdatedAt"]) == first
     limits = {item["limitId"]: item for item in usage["accountRateLimits"]}
     assert limits["codex"] == {
         "limitId": "codex",
@@ -1993,63 +2662,20 @@ def test_completion_uses_latest_account_snapshot_across_owned_sessions(
         "secondary": None,
     }
     assert limits["another-limit"]["primary"]["usedPercent"] == 2
-    assert fixture.command("get-scan")["scan"]["usage"] == usage
+    assert scan.saved()["usage"] == usage
 
 
-@pytest.mark.parametrize("terminal_status", ["complete", "failed"])
-def test_large_usage_persists_with_terminal_scan_state(
-    tmp_path: Path, terminal_status: str
-) -> None:
-    fixture = _start_scan(tmp_path)
-    usage = {
-        "coverage": "complete",
-        "source": "codex_rollout",
-        "threadCount": 1,
-        **_counts(120, 30, 15),
-        "accountRateLimits": [
-            {
-                "limitId": f"fixture-limit-{index}",
-                "observedAt": fixture.started_at.isoformat(),
-                "primary": {"usedPercent": 6, "windowMinutes": 10080, "resetsAt": 1800000000},
-                "secondary": None,
-            }
-            for index in range(60)
-        ],
-    }
-    cost_json = json.dumps({"usage": usage}, separators=(",", ":"))
-    assert len(cost_json.encode("utf-8")) > 8192
-
-    if terminal_status == "complete":
-        terminal = _complete_scan(fixture, "--cost-json", cost_json)["scan"]
-    else:
-        terminal = fail_scan(
-            fixture.state_dir,
-            fixture.scan_id,
-            "Fixture failure.",
-            "--cost-json",
-            cost_json,
-            environment=fixture.environment,
-        )["scan"]
-
-    assert terminal["progress"]["status"] == terminal_status
-    assert terminal["usage"] == usage
-    stored = fixture.command("get-scan")["scan"]
-    assert stored["progress"]["status"] == terminal_status
-    assert stored["usage"] == usage
-
-
-def test_completion_collects_large_usage_from_owned_rollouts(tmp_path: Path) -> None:
-    fixture = _start_scan(tmp_path)
-    counted = fixture.started_at + timedelta(microseconds=1)
+def test_completion_collects_large_usage_from_owned_rollouts(scan) -> None:
+    counted = scan.started_at
     limit_ids = {f"fixture-limit-{index}" for index in range(60)}
-    fixture.write_parent_rollout(
+    scan.write_parent_rollout(
         [
             _token_event(counted, 120, 15, cached_input_tokens=30),
             *[_allowance_event(counted, 6, limit_id) for limit_id in sorted(limit_ids)],
         ]
     )
 
-    completed = _complete_scan(fixture)["scan"]
+    completed = scan.complete()["scan"]
 
     assert completed["progress"]["status"] == "complete"
     usage = completed["usage"]
@@ -2058,184 +2684,104 @@ def test_completion_collects_large_usage_from_owned_rollouts(tmp_path: Path) -> 
     assert usage["threadCount"] == 1
     assert usage.items() >= _counts(120, 30, 15).items()
     assert {limit["limitId"] for limit in usage["accountRateLimits"]} == limit_ids
-    assert fixture.command("get-scan")["scan"]["usage"] == usage
+    assert scan.saved()["usage"] == usage
 
 
-def test_host_final_usage_saves_allowances_before_token_receipts(tmp_path: Path) -> None:
-    fixture = _start_scan(tmp_path)
-    arguments = ("--thread-id", "scan-parent", "--turn-id", "turn-scan-parent")
-    initial = _complete_scan(fixture, *arguments)["scan"]["usage"]
-    parent = fixture.write_parent_rollout([_allowance_event(fixture.started_at, 6)])
-
-    pending = fixture.command("finalize-scan-usage", *arguments)["scan"]["usage"]
-    assert pending["coverage"] == "unavailable"
+def test_host_final_usage_recovers_missing_records_and_late_allowances(scan):
+    initial = scan.complete(*COMPLETION)["scan"]["usage"]
+    assert initial["coverage"] == "unavailable"
+    assert initial["warnings"] == ["codex_state_unavailable", "turn_in_progress"]
+    assert initial["completion"]["finalized"] is False
+    assert "totalTokens" not in initial
+    assert scan.finalize(*COMPLETION) == initial
+    parent = scan.write_parent_rollout([_allowance_event(scan.started_at, 6)])
+    pending = scan.finalize(*COMPLETION)
     assert pending["completion"] == initial["completion"]
-    assert not set(_counts(0, 0, 0)).intersection(pending)
+    assert "totalTokens" not in pending
     assert pending["accountRateLimits"][0]["primary"]["usedPercent"] == 6
-    assert fixture.command("get-scan")["scan"]["usage"] == pending
-
-    with parent.open("a", encoding="utf-8") as output:
-        receipt = _response_event(fixture.started_at, "scan-parent", "final-response", 10, 2)
-        output.write(f"{json.dumps(receipt)}\n")
-    finalized = fixture.command("finalize-scan-usage", *arguments)["scan"]["usage"]
-    assert finalized["totalTokens"] == 12
-    assert finalized["completion"]["finalized"] is True
-    assert finalized["accountRateLimits"] == pending["accountRateLimits"]
+    assert scan.saved()["usage"] == pending
+    _append(parent, _response_event(scan.started_at, "scan-parent", "final-response", 10, 2))
+    final = scan.finalize(*COMPLETION)
+    assert final["coverage"] == "complete"
+    assert final["totalTokens"] == 12
+    assert final["completion"]["finalized"] is True
+    assert final["accountRateLimits"] == pending["accountRateLimits"]
 
 
-@pytest.mark.parametrize("limits", [{"limitId": "codex"}, [{"limitId": "codex"}]])
-def test_completion_validates_account_snapshots_without_token_usage(
-    tmp_path: Path, limits: object
-) -> None:
-    fixture = _start_scan(tmp_path)
-    usage = {
-        "coverage": "unavailable",
-        "source": "codex_rollout",
-        "threadCount": 0,
-        "accountRateLimits": limits,
-    }
-    rejected = fixture.command(
-        "complete-scan", "--cost-json", json.dumps({"usage": usage}), check=False
+@pytest.mark.parametrize(
+    ("receipt", "terminal", "warnings"),
+    [
+        (
+            False,
+            "turn_aborted",
+            ["token_record_missing", "token_usage_unavailable", "turn_interrupted"],
+        ),
+        (True, "turn_aborted", ["turn_interrupted"]),
+        (True, None, ["turn_in_progress"]),
+    ],
+)
+def test_completion_counts_only_observed_tokens_from_unfinished_workers(
+    scan, receipt, terminal, warnings
+):
+    at = scan.started_at
+    scan.write_parent_rollout([_token_event(at, 12, 3)])
+    events = []
+    if receipt:
+        events.append(_response_event(at, "worker", "response", 20, 5))
+    if terminal:
+        events.append(_task(at, terminal))
+    scan.write_rollout(
+        "worker", events, parent="scan-parent", task_started_at=at, include_task_complete=False
     )
-    assert rejected["returncode"] != 0
-    assert "invalid measured token usage" in rejected["stderr"]
-
-
-@pytest.mark.parametrize("terminal", [None, "task_complete", "turn_aborted"])
-def test_completion_marks_worker_without_token_receipt_partial(
-    tmp_path: Path, terminal: str | None
-) -> None:
-    fixture = _start_scan(tmp_path)
-    counted = fixture.started_at + timedelta(microseconds=1)
-    parent = _rollout(tmp_path, "scan-parent", [_token_event(counted, 12, 3)])
-    worker = _rollout(
-        tmp_path,
-        "worker",
-        [_event(counted, "event_msg", {"type": terminal})] if terminal else [],
-        parent_thread_id="scan-parent",
-        task_started_at=counted,
-        include_task_complete=False,
-    )
-    _state_graph(
-        fixture.environment, {"scan-parent": parent, "worker": worker}, [("scan-parent", "worker")]
-    )
-
-    usage = _complete_scan(fixture)["scan"]["usage"]
+    usage = scan.complete()["scan"]["usage"]
     assert usage["coverage"] == "partial"
-    expected_warnings = {"token_record_missing", "token_usage_unavailable"}
-    if terminal is None:
-        expected_warnings.add("turn_in_progress")
-    elif terminal == "turn_aborted":
-        expected_warnings.add("turn_interrupted")
-    assert set(usage["warnings"]) == expected_warnings
-    assert usage["totalTokens"] == 15
-    assert usage["threadCount"] == 1
-    assert usage["missingThreadCount"] == 1
-    assert usage["byRole"]["workers"] == {**_counts(0, 0, 0), "threadCount": 0}
-    assert usage["accountRateLimits"] == []
+    assert usage["warnings"] == warnings
+    assert usage["totalTokens"] == (40 if receipt else 15)
+    assert usage["byRole"]["workers"]["totalTokens"] == (25 if receipt else 0)
+    assert usage.get("missingThreadCount", 0) == (0 if receipt else 1)
 
 
 def test_completion_marks_in_flight_usage_partial_even_with_earlier_receipts(
-    tmp_path: Path,
+    scan,
 ) -> None:
-    fixture = _start_scan(tmp_path)
-    counted = fixture.started_at + timedelta(microseconds=1)
-    fixture.write_parent_rollout(
+    counted = scan.started_at
+    scan.write_parent_rollout(
         [
-            _event(counted, "event_msg", {"type": "task_started", "turn_id": "scan-turn"}),
+            _task(counted, "task_started", "scan-turn"),
             _token_event(counted, 12, 3),
-            _event(counted + timedelta(days=1), "event_msg", {"type": "task_complete"}),
+            _task(counted + timedelta(days=1), "task_complete"),
         ]
     )
-    usage = _complete_scan(fixture)["scan"]["usage"]
+    usage = scan.complete()["scan"]["usage"]
     assert usage["coverage"] == "partial"
     assert usage["totalTokens"] == 15
     assert usage["warnings"] == ["turn_in_progress"]
 
 
-@pytest.mark.parametrize("gap", ["aborted", "in_progress", "completed_without_receipt"])
-def test_completion_preserves_receipts_when_later_worker_usage_is_missing(
-    tmp_path: Path, gap: str
-) -> None:
-    fixture = _start_scan(tmp_path)
-    counted = fixture.started_at + timedelta(microseconds=1)
-    parent = _rollout(tmp_path, "scan-parent", [_token_event(counted, 12, 3)])
-    events = [_response_event(counted, "worker", "measured-response", 20, 5)]
-    if gap == "aborted":
-        events.append(_event(counted, "event_msg", {"type": "turn_aborted"}))
-        expected_warning = "turn_interrupted"
-    elif gap == "completed_without_receipt":
-        events.extend(
-            [
-                _event(counted, "event_msg", {"type": "task_complete"}),
-                _event(counted, "event_msg", {"type": "task_started", "turn_id": "later-turn"}),
-                _event(counted, "event_msg", {"type": "task_complete", "turn_id": "later-turn"}),
-            ]
-        )
-        expected_warning = "token_record_missing"
-    else:
-        expected_warning = "turn_in_progress"
-    worker = _rollout(
-        tmp_path,
-        "worker",
-        events,
-        parent_thread_id="scan-parent",
-        include_task_complete=False,
+@pytest.mark.parametrize(
+    ("terminal", "first", "warnings"),
+    [
+        ("task_complete", None, {"token_record_missing"}),
+        ("turn_aborted", None, {"token_record_missing", "turn_interrupted"}),
+        (
+            "turn_aborted",
+            _response_event(START, "scan-parent", "zero", 0, 0, turn_id="first"),
+            {"turn_interrupted"},
+        ),
+        ("task_complete", _token_event(START, 0), set()),
+    ],
+)
+def test_closed_turn_coverage_survives_later_success(measure, terminal, first, warnings):
+    result = measure(
+        _task(START, "task_started", "first"),
+        *([first] if first else []),
+        _task(START, terminal, "first"),
+        _task(START, "task_started", "second"),
+        _response_event(START, "scan-parent", "second", 10, 2, turn_id="second"),
+        _task(START, "task_complete", "second"),
     )
-    _state_graph(
-        fixture.environment, {"scan-parent": parent, "worker": worker}, [("scan-parent", "worker")]
-    )
-
-    usage = _complete_scan(fixture)["scan"]["usage"]
-    assert usage["coverage"] == "partial"
-    assert usage["warnings"] == [expected_warning]
-    assert usage["totalTokens"] == 40
-    assert usage["byRole"]["workers"]["totalTokens"] == 25
-
-
-@pytest.mark.parametrize("worker", [False, True])
-@pytest.mark.parametrize("terminal", ["task_complete", "turn_aborted"])
-@pytest.mark.parametrize("receipt", ["none", "native", "legacy", "zero"])
-def test_closed_turn_coverage_survives_later_success(
-    scan_usage, tmp_path: Path, worker: bool, terminal: str, receipt: str
-) -> None:
-    started = datetime.fromisoformat("2026-01-01T00:00:00+00:00")
-    thread_id = "worker" if worker else "scan-parent"
-    parent_id = "scan-parent" if worker else None
-    events = [_event(started, "event_msg", {"type": "task_started", "turn_id": "first"})]
-    if receipt in {"native", "zero"}:
-        events.append(
-            _response_event(
-                started,
-                thread_id,
-                "first-response",
-                20 if receipt == "native" else 0,
-                3 if receipt == "native" else 0,
-                turn_id="first",
-            )
-        )
-    elif receipt == "legacy":
-        events.append(_token_event(started, 20, 3))
-    events.extend(
-        [
-            _event(started, "event_msg", {"type": terminal, "turn_id": "first"}),
-            _event(started, "event_msg", {"type": "task_started", "turn_id": "second"}),
-            _response_event(started, thread_id, "second-response", 10, 2, turn_id="second"),
-            _event(started, "event_msg", {"type": "task_complete", "turn_id": "second"}),
-        ]
-    )
-    rollout = _rollout(
-        tmp_path, thread_id, events, parent_thread_id=parent_id, include_task_start=False
-    )
-    usage = _measure_rollout(
-        scan_usage, rollout, started, started, thread_id=thread_id, parent_id=parent_id
-    )
-    assert usage.tokens == (
-        _counts(30, 0, 5) if receipt in {"native", "legacy"} else _counts(10, 0, 2)
-    )
-    assert usage.warnings == ({"token_record_missing"} if receipt == "none" else set()) | (
-        {"turn_interrupted"} if terminal == "turn_aborted" else set()
-    )
+    assert result.tokens == _counts(10, 0, 2)
+    assert result.warnings == warnings
 
 
 @pytest.mark.parametrize("receipt", [None, "legacy", "native"])
@@ -2244,7 +2790,7 @@ def test_closed_turn_coverage_retains_before_window_receipt_evidence(
 ) -> None:
     started = datetime.fromisoformat("2026-01-01T00:00:01+00:00")
     before = started - timedelta(seconds=1)
-    events = [_event(before, "event_msg", {"type": "task_started", "turn_id": "first"})]
+    events = [_task(before, "task_started", "first")]
     if receipt:
         events.append(
             _response_event(before, "scan-parent", "before", 20, 3, turn_id="first")
@@ -2253,10 +2799,10 @@ def test_closed_turn_coverage_retains_before_window_receipt_evidence(
         )
     events.extend(
         [
-            _event(started, "event_msg", {"type": "task_complete", "turn_id": "first"}),
-            _event(started, "event_msg", {"type": "task_started", "turn_id": "second"}),
+            _task(started, "task_complete", "first"),
+            _task(started, "task_started", "second"),
             _response_event(started, "scan-parent", "counted", 10, 2, turn_id="second"),
-            _event(started, "event_msg", {"type": "task_complete", "turn_id": "second"}),
+            _task(started, "task_complete", "second"),
         ]
     )
     rollout = _rollout(tmp_path, "scan-parent", events)
@@ -2268,13 +2814,13 @@ def test_closed_turn_coverage_retains_before_window_receipt_evidence(
 def test_closed_turn_coverage_accepts_delayed_receipt_for_same_turn(
     scan_usage, tmp_path: Path
 ) -> None:
-    started = datetime.fromisoformat("2026-01-01T00:00:00+00:00")
+    started = START
     rollout = _rollout(
         tmp_path,
         "scan-parent",
         [
-            _event(started, "event_msg", {"type": "task_started", "turn_id": "first"}),
-            _event(started, "event_msg", {"type": "task_complete", "turn_id": "first"}),
+            _task(started, "task_started", "first"),
+            _task(started, "task_complete", "first"),
             _response_event(started, "scan-parent", "late", 10, 2, turn_id="first"),
         ],
     )
@@ -2287,16 +2833,16 @@ def test_closed_turn_coverage_preserves_interruption_after_same_turn_resumes(
     scan_usage,
     tmp_path: Path,
 ) -> None:
-    started = datetime.fromisoformat("2026-01-01T00:00:00+00:00")
+    started = START
     rollout = _rollout(
         tmp_path,
         "scan-parent",
         [
-            _event(started, "event_msg", {"type": "task_started", "turn_id": "same-turn"}),
-            _event(started, "event_msg", {"type": "turn_aborted", "turn_id": "same-turn"}),
-            _event(started, "event_msg", {"type": "task_started", "turn_id": "same-turn"}),
+            _task(started, "task_started", "same-turn"),
+            _task(started, "turn_aborted", "same-turn"),
+            _task(started, "task_started", "same-turn"),
             _response_event(started, "scan-parent", "recovered", 10, 2, turn_id="same-turn"),
-            _event(started, "event_msg", {"type": "task_complete", "turn_id": "same-turn"}),
+            _task(started, "task_complete", "same-turn"),
         ],
     )
     usage = _measure_rollout(scan_usage, rollout, started, started)
@@ -2308,7 +2854,7 @@ def test_closed_turn_coverage_ignores_inherited_and_outside_window_interruptions
     scan_usage,
     tmp_path: Path,
 ) -> None:
-    started = datetime.fromisoformat("2026-01-01T00:00:00+00:00")
+    started = START
     before = started - timedelta(seconds=1)
     after = started + timedelta(seconds=1)
     rollout = _rollout(
@@ -2316,13 +2862,13 @@ def test_closed_turn_coverage_ignores_inherited_and_outside_window_interruptions
         "worker",
         [
             _response_event(started, "worker", "counted", 10, 2),
-            _event(started, "event_msg", {"type": "task_complete", "turn_id": "turn-worker"}),
-            _event(after, "event_msg", {"type": "task_started", "turn_id": "later"}),
-            _event(after, "event_msg", {"type": "turn_aborted", "turn_id": "later"}),
+            _task(started, "task_complete", "turn-worker"),
+            _task(after, "task_started", "later"),
+            _task(after, "turn_aborted", "later"),
         ],
         parent_thread_id="scan-parent",
         copied_events=[
-            _event(before, "event_msg", {"type": "turn_aborted", "turn_id": "inherited"}),
+            _task(before, "turn_aborted", "inherited"),
         ],
     )
     usage = _measure_rollout(
@@ -2332,25 +2878,22 @@ def test_closed_turn_coverage_ignores_inherited_and_outside_window_interruptions
     assert usage.warnings == set()
 
 
-def test_completion_marks_closed_turn_without_receipt_partial(tmp_path: Path) -> None:
-    fixture = _start_scan(tmp_path)
-    counted = fixture.started_at + timedelta(microseconds=1)
-    fixture.write_parent_rollout(
+def test_empty_later_worker_turn_does_not_mask_an_earlier_receipt(scan):
+    at = scan.started_at
+    scan.write_parent_rollout([_token_event(at, 12, 3)])
+    scan.write_rollout(
+        "worker",
         [
-            _event(counted, "event_msg", {"type": "task_started", "turn_id": "empty"}),
-            _event(counted, "event_msg", {"type": "task_complete", "turn_id": "empty"}),
-            _event(counted, "event_msg", {"type": "task_started", "turn_id": "measured"}),
-            _response_event(counted, "scan-parent", "response", 10, 2, turn_id="measured"),
-            _event(counted, "event_msg", {"type": "task_complete", "turn_id": "measured"}),
-        ]
+            _response_event(at, "worker", "measured", 20, 5),
+            _task(at, "task_complete"),
+            _task(at, "task_started", "empty"),
+            _task(at, "task_complete", "empty"),
+        ],
+        parent="scan-parent",
+        include_task_complete=False,
     )
-    assert (
-        _complete_scan(fixture)["scan"]["usage"].items()
-        >= {
-            "coverage": "partial",
-            "source": "codex_rollout",
-            **_counts(10, 0, 2),
-            "threadCount": 1,
-            "warnings": ["token_record_missing"],
-        }.items()
-    )
+    usage = scan.complete()["scan"]["usage"]
+    assert usage["coverage"] == "partial"
+    assert usage["warnings"] == ["token_record_missing"]
+    assert usage["totalTokens"] == 40
+    assert usage["byRole"]["workers"]["totalTokens"] == 25

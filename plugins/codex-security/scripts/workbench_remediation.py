@@ -11,7 +11,7 @@ import re
 import sqlite3
 import sys
 from collections.abc import Callable
-from contextlib import ExitStack, suppress
+from contextlib import AbstractContextManager, ExitStack, suppress
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -30,7 +30,12 @@ from finalize_scan_contract import (
     stage_scan_local_bytes,
 )
 from posix_scan_local_files import managed_fd
-from workbench_constants import CLAIM_LEASE_SECONDS, DELIVERED_ACTION_LEASE_SECONDS
+from workbench_constants import (
+    CLAIM_LEASE_SECONDS,
+    DELIVERED_ACTION_LEASE_SECONDS,
+    PATCH_PREVIEW_BYTES,
+    REMEDIATION_TRANSITIONS,
+)
 from workbench_target import git_command, git_output
 from workbench_validation import optional_text, require_occurrence, require_uuid
 
@@ -46,7 +51,146 @@ COMMANDS = {
 SCAN_STATUS_ERROR = "Remediation is available only for successfully completed scans."
 
 
+def patch_artifact_preview(
+    scan_dir: Path,
+    relative_path: str | None,
+    expected_digest: str | None,
+    open_scan_file: Callable[[Path, str], AbstractContextManager[BinaryIO]],
+) -> tuple[str | None, dict[str, int | bool] | None]:
+    if relative_path is None or expected_digest is None:
+        return None, None
+    digest = hashlib.sha256()
+    preview = bytearray()
+    additions = 0
+    deletions = 0
+    file_count = 0
+    old_headers = 0
+    new_headers = 0
+    at_line_start = True
+    try:
+        with open_scan_file(scan_dir, relative_path) as patch:
+            while chunk := patch.readline(1024 * 1024):
+                digest.update(chunk)
+                if len(preview) <= PATCH_PREVIEW_BYTES:
+                    preview.extend(chunk[: PATCH_PREVIEW_BYTES + 1 - len(preview)])
+                if at_line_start:
+                    if chunk.startswith(b"diff --git "):
+                        file_count += 1
+                    elif chunk.startswith(b"+++ "):
+                        new_headers += 1
+                    elif chunk.startswith(b"--- "):
+                        old_headers += 1
+                    elif chunk.startswith(b"+"):
+                        additions += 1
+                    elif chunk.startswith(b"-"):
+                        deletions += 1
+                at_line_start = chunk.endswith(b"\n")
+    except SystemExit:
+        return None, None
+    if f"sha256:{digest.hexdigest()}" != expected_digest:
+        return None, None
+    preview_truncated = len(preview) > PATCH_PREVIEW_BYTES
+    # Decode once, leaving a split final character unconsumed at the byte limit.
+    del preview[PATCH_PREVIEW_BYTES:]
+    preview_text, _ = codecs.utf_8_decode(preview, "replace", not preview_truncated)
+    if preview_truncated:
+        preview_text = f"{preview_text}\n... patch preview truncated ..."
+    return preview_text, {
+        "additions": additions,
+        "deletions": deletions,
+        "fileCount": file_count or min(old_headers, new_headers),
+        "previewTruncated": preview_truncated,
+    }
+
+
+def reverse_reviewed_patch(
+    target: Path,
+    checkout: Path,
+    metadata: Path | None,
+    pinned_metadata: Path | None,
+    patch_digest: str,
+    pins: ExitStack,
+    patch: Path,
+    pathspec: str | None,
+) -> tuple[Path | None, Path | None]:
+    """Reverse reviewed bytes and select the Git references for subsequent content snapshots."""
+
+    arguments = ["--reverse", "--whitespace=nowarn"]
+    if pathspec is None:
+        arguments.append("--no-index")
+    elif pathspec != ".":
+        arguments.append(f"--directory={pathspec}")
+    arguments.append(str(patch))
+
+    def reverse(*, git_dir: Path | None, check: bool = False):
+        return git_command(
+            checkout,
+            "apply",
+            *(["--check"] if check else []),
+            *arguments,
+            text=False,
+            git_dir=git_dir,
+            work_tree=checkout if git_dir else None,
+            environment_overrides={"LC_ALL": "C", "LANGUAGE": "C"} if check else None,
+        )
+
+    applied = reverse(git_dir=metadata)
+    short = None
+    diagnostic = b"fatal: '$GIT_DIR' too big"
+    if (
+        os.name == "nt"
+        and metadata is not None
+        and applied.returncode == 128
+        and not applied.stdout
+        and b"GIT_DIR" in applied.stderr
+    ):
+        # Confirm translated messages without applying the reverse patch twice.
+        failure = (
+            applied
+            if diagnostic in applied.stderr.splitlines()
+            else reverse(git_dir=metadata, check=True)
+        )
+        if (
+            failure.returncode == 128
+            and not failure.stdout
+            and diagnostic in failure.stderr.splitlines()
+        ):
+            short = prepare_replay_gitfile(checkout, pinned_metadata, patch_digest, pins)
+            applied = reverse(git_dir=short)
+    if applied.returncode != 0:
+        raise SystemExit(
+            "The selected checkout does not contain the reviewed remediation patch. Apply exactly that patch before recording it as applied."
+        )
+    replay_root = None
+    if pathspec is None and short is not None:
+        selected_root = git_output(target, "rev-parse", "--show-toplevel")
+        if selected_root and Path(selected_root).samefile(target):
+            replay_root = short
+    return short, replay_root
+
+
+def prepare_replay_gitfile(
+    checkout: Path, pinned_metadata: Path | None, patch_digest: str, pins: ExitStack
+) -> Path:
+    """Retain the verified patch and short metadata reference through the final snapshot."""
+    if pinned_metadata is None:
+        raise SystemExit(
+            "Could not bind the selected Windows Git directory and private patch replay directory."
+        )
+    from windows_scan_local_files import open_read_fd, pinned_replay_gitfile
+
+    try:
+        short = pins.enter_context(pinned_replay_gitfile(checkout, pinned_metadata))
+        fd = open_read_fd(checkout.parent, "reviewed.patch", "reviewed remediation patch")
+        patch = pins.enter_context(os.fdopen(fd, "rb"))
+        matching_patch_metadata(patch, patch_digest)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"Could not verify the reviewed patch replay: {exc}") from exc
+    return short
+
+
 def require_available(connection: sqlite3.Connection, args: Any, require_scan: Any) -> None:
+    """Require a successfully completed scan for commands that act on a remediation request."""
     if args.command not in COMMANDS:
         return
     occurrence = require_occurrence(connection, args.occurrence_id)
@@ -54,19 +198,34 @@ def require_available(connection: sqlite3.Connection, args: Any, require_scan: A
         raise SystemExit(SCAN_STATUS_ERROR)
 
 
-def require_request(
-    connection: sqlite3.Connection, request_id: str, occurrence: sqlite3.Row
-) -> sqlite3.Row:
-    current = connection.execute(
+def _request_by_id(connection: sqlite3.Connection, request_id: str) -> sqlite3.Row | None:
+    return connection.execute(
         "SELECT * FROM finding_remediation_attempts WHERE request_id = ?",
         (request_id,),
     ).fetchone()
+
+
+def existing_request(
+    connection: sqlite3.Connection, request_id: str, occurrence: sqlite3.Row
+) -> sqlite3.Row | None:
+    current = _request_by_id(connection, request_id)
+    if current is not None and current["occurrence_id"] != occurrence["id"]:
+        raise SystemExit("This remediation request belongs to a different finding.")
+    return current
+
+
+def require_request(
+    connection: sqlite3.Connection, request_id: str, occurrence: sqlite3.Row
+) -> sqlite3.Row:
+    """Return the request row or raise SystemExit if the request is missing or belongs to a different occurrence."""
+    current = _request_by_id(connection, request_id)
     if current is None or current["occurrence_id"] != occurrence["id"]:
         raise SystemExit("Codex Security finding remediation request not found.")
     return current
 
 
 def latest_attempt(connection: sqlite3.Connection, occurrence_id: str) -> sqlite3.Row | None:
+    """Return the newest remediation attempt for the occurrence, breaking timestamp ties by insertion order."""
     return connection.execute(
         """
         SELECT * FROM finding_remediation_attempts
@@ -344,6 +503,12 @@ def patch_metadata(
     patch: bytes | None,
     resolve_path: Callable[[str], str],
 ) -> tuple[str | None, str | None]:
+    """Resolve a remediation attempt’s patch path and SHA-256 digest.
+
+    For newly generated bytes, compute the digest and use the existing or
+    request-specific path. For a referenced patch, validate the supplied path
+    and digest. Raise SystemExit if either conflicts with a previously reviewed value.
+    """
     path = args.patch_path
     digest = args.patch_digest
     if patch is not None:
@@ -371,6 +536,7 @@ def patch_metadata(
 def same_file_version(
     original: tuple[os.stat_result, int], current: tuple[os.stat_result, int]
 ) -> bool:
+    """Compare file identity, size, modification time, and the platform-specific change-time token."""
     before, before_change = original
     after, after_change = current
     return (
@@ -382,6 +548,7 @@ def same_file_version(
 
 
 def file_digest_and_version(source: BinaryIO, label: str) -> tuple[str, tuple[os.stat_result, int]]:
+    """Hash the remaining stream bytes and return their digest and file version, raising SystemExit if the file changes."""
     before = scan_local_file_version(source.fileno())
     digest = hashlib.sha256()
     for chunk in iter(lambda: source.read(1024 * 1024), b""):
@@ -393,6 +560,7 @@ def file_digest_and_version(source: BinaryIO, label: str) -> tuple[str, tuple[os
 
 
 def matching_patch_metadata(source: BinaryIO, expected_digest: str) -> tuple[os.stat_result, int]:
+    """Return the stable patch version or raise SystemExit if its bytes differ from expected_digest."""
     digest, version = file_digest_and_version(source, "scan-local patch")
     if digest != expected_digest:
         raise SystemExit("Patch digest does not match the scan-local patch file.")
@@ -402,6 +570,7 @@ def matching_patch_metadata(source: BinaryIO, expected_digest: str) -> tuple[os.
 def patch_manifest_version(
     db: Any, scan: sqlite3.Row, scan_dir: Path
 ) -> tuple[str, tuple[os.stat_result, int]]:
+    """Verify the sealed scan manifest and return its byte digest and file version, including for legacy scans."""
     manifest_path = db.ARTIFACTS["manifest"]
     expected = scan["seal_manifest_digest"]
     if expected is None:
@@ -557,41 +726,39 @@ def remediation_claim_is_active(remediation: sqlite3.Row) -> bool:
     return parsed > datetime.now(timezone.utc) - timedelta(seconds=lease_seconds)
 
 
-def require_transition(current: str, requested: str) -> None:
-    allowed = {
-        "requested": {"requested", "generated", "failed"},
-        "generated": {"generated", "applied", "failed"},
-        "applied": {"applied", "verifying", "failed"},
-        "verifying": {"verifying", "verified", "failed"},
-        "verified": {"verifying", "verified"},
-        "failed": {"generated", "applied", "verifying", "verified", "failed"},
-    }
-    if requested not in allowed.get(current, set()):
-        raise SystemExit(f"Finding remediation cannot move from {current} to {requested}.")
+def require_transition(current: sqlite3.Row, requested: str) -> str | None:
+    state = current["state"]
+    action, predecessors = REMEDIATION_TRANSITIONS.get(requested, (None, ()))
+    if state not in predecessors:
+        raise SystemExit(f"Finding remediation cannot move from {state} to {requested}.")
+    pending = current["pending_action"]
+    if pending is None:
+        # Without a pending action, allow continuing the same action or retrying a failure.
+        previous_action, _ = REMEDIATION_TRANSITIONS.get(state, (None, ()))
+        if action is not None and state != "failed" and action != previous_action:
+            raise SystemExit(f"Request {action} before recording remediation state {requested}.")
+    elif action is not None and pending != action:
+        raise SystemExit(f"Pending remediation action {pending} cannot record state {requested}.")
+    return action
 
 
-def require_pending_action(current: sqlite3.Row, requested: str) -> None:
-    pending_action = current["pending_action"]
-    if pending_action is not None:
-        allowed = {
-            "generate": {"generated", "failed"},
-            "apply": {"applied", "failed"},
-            "verify": {"verifying", "verified", "failed"},
-        }
-        if requested not in allowed[pending_action]:
-            raise SystemExit(
-                f"Pending remediation action {pending_action} cannot record state {requested}."
-            )
-        return
-    required_action = {
-        ("requested", "generated"): "generate",
-        ("generated", "applied"): "apply",
-        ("applied", "verifying"): "verify",
-    }.get((current["state"], requested))
-    if required_action is not None:
-        raise SystemExit(
-            f"Request {required_action} before recording remediation state {requested}."
-        )
+def release_claim(
+    connection: sqlite3.Connection,
+    request_id: str,
+    occurrence: sqlite3.Row,
+    action_token: str,
+    timestamp: str,
+) -> None:
+    connection.execute(
+        """
+        UPDATE finding_remediation_attempts
+        SET pending_action_claimed_at = NULL, pending_action_claim_token = NULL,
+            pending_action_delivered_at = NULL, updated_at = ?
+        WHERE request_id = ? AND occurrence_id = ? AND pending_action IS NOT NULL
+            AND pending_action_claim_token = ?
+        """,
+        (timestamp, request_id, occurrence["id"], action_token),
+    )
 
 
 def cancel_finding_remediation_request(
@@ -602,15 +769,8 @@ def cancel_finding_remediation_request(
     connection.execute("BEGIN IMMEDIATE")
     with connection:
         occurrence = require_occurrence(connection, args.occurrence_id)
-        current = connection.execute(
-            "SELECT * FROM finding_remediation_attempts WHERE request_id = ?",
-            (request_id,),
-        ).fetchone()
-        if current is None:
-            return str(occurrence["scan_id"])
-        if current["occurrence_id"] != occurrence["id"]:
-            raise SystemExit("This remediation request belongs to a different finding.")
-        if current["pending_action"] is None:
+        current = existing_request(connection, request_id, occurrence)
+        if current is None or current["pending_action"] is None:
             return str(occurrence["scan_id"])
         if current["state"] == "failed" and current["pending_action_claim_token"] is None:
             return str(occurrence["scan_id"])
@@ -618,15 +778,7 @@ def cancel_finding_remediation_request(
             raise SystemExit("This remediation host request is owned by a different action token.")
         timestamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         if current["state"] == "failed":
-            connection.execute(
-                """
-                UPDATE finding_remediation_attempts
-                SET pending_action_claimed_at = NULL, pending_action_claim_token = NULL,
-                    pending_action_delivered_at = NULL, updated_at = ?
-                WHERE request_id = ? AND pending_action_claim_token = ?
-                """,
-                (timestamp, request_id, action_token),
-            )
+            release_claim(connection, request_id, occurrence, action_token, timestamp)
         elif current["pending_action"] == "generate":
             _cancel_generation(
                 connection, occurrence["id"], request_id, timestamp, current["state"]
