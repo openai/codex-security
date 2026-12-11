@@ -18,6 +18,10 @@ class RolloutUsage:
     tokens_updated_at: datetime | None
     rate_limits: dict[str, dict[str, Any]]
     writes_updated_at: datetime | None = None
+    snapshot_writes_at: datetime | None = None
+    response_writes_at: datetime | None = None
+    zero_inputs: int | None = None
+    partial_response: bool = False
 
     def record_snapshot(
         self,
@@ -26,25 +30,50 @@ class RolloutUsage:
         legacy: dict[str, int],
         delta: dict[str, int],
     ) -> None:
-        # A cumulative zero covers earlier omissions only if it accounts for
-        # every input in this turn. A reset can leave earlier inputs unreported.
+        # A cumulative zero can cover several turns, but a reset cannot
+        # account for inputs that preceded the new counter.
+        self.tokens_updated_at = max(self.tokens_updated_at or timestamp, timestamp)
         flag = "cacheWriteInputTokensReported"
-        reported = bool(snapshot["cacheWriteInputTokens"])
-        if (
-            not reported
-            and snapshot.get(flag) is not False
-            and not legacy["cacheWriteInputTokens"]
-            and snapshot["inputTokens"] == legacy["inputTokens"] + delta["inputTokens"]
-        ):
+        if not snapshot["cacheWriteInputTokens"]:
+            if (
+                snapshot.get(flag) is False
+                or legacy["cacheWriteInputTokens"]
+                or self.tokens["cacheWriteInputTokens"]
+                or snapshot["inputTokens"]
+                != self.tokens["inputTokens"] + legacy["inputTokens"] + delta["inputTokens"]
+            ):
+                return
+            self.zero_inputs = snapshot["inputTokens"]
             legacy.pop(flag, None)
             delta.pop(flag, None)
-            reported = True
-        self.record_time(timestamp, reported)
+        self.snapshot_writes_at = max(self.snapshot_writes_at or timestamp, timestamp)
 
-    def record_time(self, timestamp: datetime, reported_writes: bool) -> None:
+    def record_response(self, timestamp: datetime, usage: Mapping[str, int]) -> None:
         self.tokens_updated_at = max(self.tokens_updated_at or timestamp, timestamp)
-        if reported_writes:
-            self.writes_updated_at = max(self.writes_updated_at or timestamp, timestamp)
+        if (
+            usage["cacheWriteInputTokens"]
+            or usage.get("cacheWriteInputTokensReported") is not False
+        ):
+            self.response_writes_at = max(self.response_writes_at or timestamp, timestamp)
+
+    def finish_turn(self, responses: dict[str, int] | None) -> None:
+        # Only the source counted for this turn can date its writes.
+        at = self.response_writes_at if responses is not None else self.snapshot_writes_at
+        if at is not None:
+            self.writes_updated_at = max(self.writes_updated_at or at, at)
+        # An explicit cumulative zero can fill a previous turn's omission
+        # only when these snapshots accounted for all the missing inputs.
+        flag = "cacheWriteInputTokensReported"
+        if responses is not None:
+            self.partial_response |= responses.get(flag) is False
+        elif (
+            not self.partial_response
+            and self.zero_inputs == self.tokens["inputTokens"]
+            and not self.tokens["cacheWriteInputTokens"]
+        ):
+            self.tokens.pop(flag, None)
+        self.zero_inputs = None
+        self.response_writes_at = self.snapshot_writes_at = None
 
 
 @dataclass(frozen=True)
@@ -55,12 +84,21 @@ class RolloutEvent:
     counts: dict[str, int]
     writes_at: str | None = None
 
-    def confirmed(self, at: str | None) -> RolloutEvent:
-        """A matching read confirms only the writes reported alongside it."""
-        writes_at = self.writes_at
-        if at is None or writes_at is None or _timestamp_ns(writes_at) >= _timestamp_ns(at):
-            writes_at = None
-        return RolloutEvent(at, self.counts, writes_at)
+    def confirmed(self, at: str | None, saved_write: str | None) -> RolloutEvent:
+        """Keep the last actual write report when equal counts confirm a read."""
+        if (
+            not self.counts["cacheWriteInputTokens"]
+            and self.counts.get("cacheWriteInputTokensReported") is False
+        ):
+            return RolloutEvent(at, self.counts)
+        reported = self.writes_at or self.at
+        if saved_write is not None and (
+            reported is None or _timestamp_ns(saved_write) > _timestamp_ns(reported)
+        ):
+            reported = saved_write
+        if at is None or reported is None or _timestamp_ns(reported) >= _timestamp_ns(at):
+            reported = None
+        return RolloutEvent(at, self.counts, reported)
 
     def supplies_writes(self, saved: Mapping[str, int], writes_at: str | None) -> bool:
         """A replay can fill missing writes or correct an earlier write report."""
@@ -105,18 +143,33 @@ def _preserves_sdk_count(current: Mapping[str, Any], saved: Mapping[str, Any]) -
     )
 
 
-def _adds_worker_writes(
-    events: RolloutEvents, saved: Mapping[str, dict[str, int]], retired: set[str]
+def _stale_replay(
+    events: RolloutEvents,
+    saved: Mapping[str, dict[str, int]],
+    retired: set[str],
+    newer: set[str],
+    corrected_writes: set[str],
+    stale_writes: bool,
 ) -> bool:
-    # During a replay, changing only a reporting flag must not retire the
-    # cutoff for another worker. Accept new writes if all counts survive.
-    return all(
-        key in events and _preserves_sdk_count(events[key].counts, previous)
-        for key, previous in saved.items()
-    ) and any(
-        key in saved
-        and events[key].counts["cacheWriteInputTokens"] > saved[key]["cacheWriteInputTokens"]
-        for key in retired
+    """Check a replacement only after dating each worker’s own corrections."""
+    if stale_writes and retired:
+        # Changing a reporting flag alone cannot retire a cutoff on a retry.
+        if not any(
+            key in saved
+            and events[key].counts["cacheWriteInputTokens"] > saved[key]["cacheWriteInputTokens"]
+            for key in retired
+        ):
+            return True
+    elif newer or any(key not in saved or events[key].counts != saved[key] for key in retired):
+        return False
+    # An independently dated correction may change that worker's breakdown.
+    # Every other worker must keep its counts. Idle workers can add coverage.
+    return any(
+        not _preserves_sdk_count(event.counts, saved[key])
+        if key in saved
+        else event.counts["totalTokens"] != 0
+        for key, event in events.items()
+        if key not in newer and key not in corrected_writes
     )
 
 
@@ -193,6 +246,9 @@ def _retain_reported_writes(
         at = write_times.get(key, times.get(key))
         partial = event.counts.get("cacheWriteInputTokensReported") is False
         reported = event.writes_at or event.at
+        if previous == event.counts and event.writes_at is not None:
+            events[key] = event.confirmed(event.at, at)
+            continue
         difference = previous["cacheWriteInputTokens"] - event.counts["cacheWriteInputTokens"]
         if difference:
             if difference < 0 or key not in times or event.at is None:

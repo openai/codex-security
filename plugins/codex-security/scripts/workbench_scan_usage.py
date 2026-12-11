@@ -25,7 +25,6 @@ from workbench.usage_clocks import (
     RolloutEvent,
     RolloutEvents,
     RolloutUsage,
-    _adds_worker_writes,
     _breakdown,
     _confirmed_write_times,
     _preserves_sdk_count,
@@ -34,6 +33,7 @@ from workbench.usage_clocks import (
     _sdk_clocks,
     _sdk_confirmations,
     _sdk_cutoffs,
+    _stale_replay,
 )
 from workbench_target_state import _timestamp_ns
 
@@ -781,7 +781,7 @@ def collect_retry_usage(
 
     # A fresh correction for one worker cannot authorize another worker's
     # stale rollout. Keep that worker's SDK counts in both totals.
-    newer_event = False
+    newer: set[str] = set()
     replayed = stale_writes
     for key, cutoff in cutoffs.items():
         if key not in events or key in parents:
@@ -810,14 +810,14 @@ def collect_retry_usage(
         if reading == counts[key]:
             # An exact SDK fallback can reuse the worker's confirmation once
             # every later contributor has been replaced.
-            events[key] = events[key].confirmed(confirmed_at)
+            events[key] = events[key].confirmed(confirmed_at, write_times.get(key, times.get(key)))
             continue
         if at is None:
             continue
         cutoff = confirmed_at or cutoff
         if cutoff is None or _timestamp_ns(at) > _timestamp_ns(cutoff):
             if _corrects_count(reading, counts[key]):
-                newer_event = True
+                newer.add(key)
         elif _token_quality(reading) == _token_quality(counts[key]):
             # Matching partial counts can still supply known writes.
             # Retain the larger subtotal without dating it with an old event.
@@ -834,8 +834,7 @@ def collect_retry_usage(
 
     # Check every worker even when another one is stale. A more complete
     # reading can still win on quality and needs the verified clocks.
-    retired = times.keys() - surviving.keys()
-    stale = stale_writes and bool(retired) and not _adds_worker_writes(events, counts, retired)
+    stale = False
     lost_writes = False
     corrected_writes = set()
     for key, at in surviving.items():
@@ -867,23 +866,11 @@ def collect_retry_usage(
         elif _timestamp_ns(observed) > _timestamp_ns(at) and (
             key not in counts or _corrects_count(reading, counts[key])
         ):
-            newer_event = True
-    # Switching to an identical SDK count retires the rollout's clock,
-    # but cannot authorize a change to another worker's untimed count.
-    if (
-        replayed
-        and not newer_event
-        and all(key in counts and events[key].counts == counts[key] for key in retired)
+            newer.add(key)
+    if replayed and _stale_replay(
+        events, counts, times.keys() - surviving.keys(), newer, corrected_writes, stale_writes
     ):
-        # An idle worker can add coverage without changing the count.
-        if any(
-            not _preserves_sdk_count(event.counts, counts[key])
-            if key in counts
-            else event.counts["totalTokens"] != 0
-            for key, event in events.items()
-            if key not in corrected_writes
-        ):
-            stale = True
+        stale = True
     if stale and (lost_writes or _token_quality(current) == _token_quality(previous)):
         # Rejecting a replacement also restores the clock it would retire.
         if len(surviving) != len(times):
@@ -1807,6 +1794,7 @@ def _read_rollout_usage(
                 _add_token_usage(
                     total, response_usage if response_usage is not None else legacy_usage
                 )
+                result.finish_turn(response_usage)
                 if response_usage is None:
                     _add_token_usage(completed_legacy_usage, legacy_usage)
                     if ambiguous_legacy_cache:
@@ -1906,7 +1894,7 @@ def _read_rollout_usage(
                     turn_usage[key] > observed_response_usage[key] for key in TOKEN_FIELDS.values()
                 ):
                     warnings.add("token_record_incomplete")
-                result.record_time(timestamp, bool(usage["cacheWriteInputTokens"]))
+                result.record_response(timestamp, usage)
                 _add_token_usage(response_usage, usage)
                 if (
                     resume_owner
@@ -2030,6 +2018,7 @@ def _read_rollout_usage(
             _add_token_usage(legacy_usage, delta)
 
     _add_token_usage(total, response_usage if response_usage is not None else legacy_usage)
+    result.finish_turn(response_usage)
     if response_usage is None and ambiguous_legacy_cache:
         warnings.add("token_breakdown_unavailable")
     if not boundary_reached:
