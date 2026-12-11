@@ -196,6 +196,7 @@ const distModules = [
   "record",
   "remediation",
   "review-events",
+  "monitor-events",
   "cef-events",
   "event-input",
   "request-metadata",

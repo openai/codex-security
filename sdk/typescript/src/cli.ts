@@ -80,7 +80,8 @@ import {
   Readable,
   Writable as NodeWritable,
 } from "node:stream";
-import { readEventText } from "./event-input.js";
+import { readEventLines, readEventText } from "./event-input.js";
+import { monitorSecurityEventsInternal } from "./monitor-events.js";
 import {
   reviewSecurityEventsInternal,
   parseSecurityEventInputText,
@@ -2842,7 +2843,7 @@ export async function main(
   let exitCode = 0;
   let frameworkExit: number | undefined;
   const frameworkCapture = captureOutput();
-  let rawExportOutput = false;
+  let wroteRawOutput = false;
   let escapeFrameworkOutput = false;
   let batchedVerification = false;
   let deferredVerificationDiagnostic: string | undefined;
@@ -6202,6 +6203,14 @@ export async function main(
       mcp: false,
       alias: { config: "c" },
       options: z.object({
+        live: z
+          .boolean()
+          .default(false)
+          .describe(
+            "Continuously review CEF lines or JSONL batches and write JSONL results.",
+          ),
+        batchSize: ReviewEventSettingsSchema.shape.batch_size,
+        maxWaitSeconds: ReviewEventSettingsSchema.shape.max_wait_seconds,
         config: PROJECT_CONFIG_OPTION,
         screenWithDecisions:
           ReviewEventSettingsSchema.shape.screen_with_decisions,
@@ -6212,10 +6221,12 @@ export async function main(
           "Reasoning effort for full event reviews.",
         ).shape,
       }),
-      output: securityEventReviewSchema,
+      output: securityEventReviewSchema.optional(),
       async run({ options }) {
         const controller = new AbortController();
         const removeSignals = listenForAbort(dependencies, controller);
+        const input = dependencies.recordsInput ?? process.stdin;
+        const outputFailed = (error: Error) => controller.abort(error);
         try {
           const project = await selectedProjectConfig(
             options.config,
@@ -6224,38 +6235,78 @@ export async function main(
           const settings = projectReviewEventSettings(
             project?.input.review_events ?? {},
           );
-          const input = parseSecurityEventInputText(
-            await readEventText(
-              addAbortSignal(
-                controller.signal,
-                dependencies.recordsInput ?? process.stdin,
-              ),
+          const reviewOptions = {
+            screenWithDecisions:
+              options.screenWithDecisions ?? settings.screenWithDecisions,
+            decisionsCutoff:
+              options.decisionsCutoff ?? settings.decisionsCutoff,
+            cyberAccessProgram: options.cyberAccessProgram,
+            model: options.model,
+            reasoningEffort: options.effort,
+            environment: dependencies.environment,
+            signal: controller.signal,
+          };
+          const review =
+            dependencies.reviewSecurityEvents ?? reviewSecurityEventsInternal;
+          if (options.live) {
+            wroteRawOutput = true;
+            output.on?.("error", outputFailed);
+            const results = monitorSecurityEventsInternal(
+              readEventLines(addAbortSignal(controller.signal, input)),
+              {
+                ...reviewOptions,
+                batchSize: options.batchSize ?? settings.batchSize,
+                maxWaitSeconds:
+                  options.maxWaitSeconds ?? settings.maxWaitSeconds,
+              },
+              "cli",
+              review,
+              parseSecurityEventInputText,
+            );
+            for await (const result of results) {
+              const line = JSON.stringify(result) + "\n";
+              if (output instanceof NodeWritable) {
+                await abortable(
+                  () =>
+                    new Promise<void>((resolve, reject) =>
+                      output.write(line, (err) =>
+                        err ? reject(err) : resolve(),
+                      ),
+                    ),
+                  controller.signal,
+                );
+              } else {
+                output.write(line);
+              }
+            }
+            return;
+          }
+          if (
+            options.batchSize !== undefined ||
+            options.maxWaitSeconds !== undefined
+          ) {
+            throw new CodexSecurityError(
+              "--batch-size and --max-wait-seconds require --live.",
+            );
+          }
+          return await review(
+            parseSecurityEventInputText(
+              await readEventText(addAbortSignal(controller.signal, input)),
             ),
-          );
-          return await (
-            dependencies.reviewSecurityEvents ?? reviewSecurityEventsInternal
-          )(
-            input,
-            {
-              screenWithDecisions:
-                options.screenWithDecisions ?? settings.screenWithDecisions,
-              decisionsCutoff:
-                options.decisionsCutoff ?? settings.decisionsCutoff,
-              cyberAccessProgram: options.cyberAccessProgram,
-              model: options.model,
-              reasoningEffort: options.effort,
-              environment: dependencies.environment,
-              signal: controller.signal,
-            },
+            reviewOptions,
             "cli",
           );
         } catch (error) {
           exitCode = interruptedExitCode(controller.signal) ?? 2;
           errorOutput.write(
-            `codex-security: ${controller.signal.aborted ? "Event review canceled." : diagnosticValue(error)}\n`,
+            `codex-security: ${interruptedExitCode(controller.signal) !== undefined ? "Event review canceled." : diagnosticValue(controller.signal.reason ?? error)}\n`,
           );
           throw error;
         } finally {
+          if (options.live) {
+            output.off?.("error", outputFailed);
+            input.destroy();
+          }
           removeSignals();
         }
       },
@@ -7293,9 +7344,9 @@ export async function main(
           },
         ),
       async run({ args, options }) {
-        rawExportOutput = options.output === "-";
+        wroteRawOutput = options.output === "-";
         try {
-          if (rawExportOutput) {
+          if (wroteRawOutput) {
             if (frameworkFlags.transformFlag) {
               throw new CodexSecurityError(
                 `${frameworkFlags.transformFlag} cannot be used with raw artifact stdout. Omit it to pipe the complete artifact.`,
@@ -9208,7 +9259,7 @@ export async function main(
           Formatter.format(argumentEnvelope(message), envelopeFormat) + "\n";
     }
   }
-  if (rawExportOutput) return exitCode;
+  if (wroteRawOutput) return exitCode;
   if (
     frameworkOutput.length === 0 &&
     !(jsonFormat && frameworkFlags.tokenView?.count && exitCode === 0) &&

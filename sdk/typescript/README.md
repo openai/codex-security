@@ -76,8 +76,11 @@ vulnerability details. Review them before sharing.
 ## Review audit events
 
 Use `cs review-events` or `reviewSecurityEvents()` to assess CEF records in related
-groups with optional historical context. See the [batch format and SDK example](https://github.com/openai/codex-security/blob/main/sdk/typescript/docs/cli.md#review-audit-events)
-for supported input formats and optional Decisions screening.
+groups with optional historical context. Use `cs review-events --live` or
+`monitorSecurityEvents()` to review a stream of CEF records or JSONL in windows.
+Decisions screening requires `OPENAI_API_KEY`, even with a ChatGPT sign-in.
+See the [batch format and SDK example](https://github.com/openai/codex-security/blob/main/sdk/typescript/docs/cli.md#review-audit-events)
+for supported input formats and live review settings.
 
 ## Local security model
 

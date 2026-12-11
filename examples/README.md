@@ -12,6 +12,7 @@
 | Prepare a ServiceNow AVIT export                                   | [AVIT template](servicenow-avit-template.csv). Replace the synthetic application and assignment values before using it as input to [export findings for ServiceNow](../sdk/typescript/docs/cli.md#export-findings-for-servicenow). |
 | Preview a Codex Security findings CSV for Cloud                    | [Findings CSV template](findings.csv). Add one row per finding and preview the file as shown below.                                                                                                                                |
 | Review CEF audit events                                            | [Audit events](audit-events/README.md) shows native records, grouping, and earlier activity as context.                                                                                                                            |
+| Monitor a live audit stream                                        | [Live audit events](live-audit/README.md) demonstrates CEF streaming and explicit history across windows.                                                                                                                          |
 
 ## Preview a findings CSV
 
