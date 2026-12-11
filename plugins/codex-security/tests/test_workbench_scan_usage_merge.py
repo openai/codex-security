@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta
 
 import pytest
+from test_workbench_scan_usage import _append, _token_event, _tokens
+from test_workbench_scan_usage import deep as deep
 from workbench_test_support import usage_counts as _counts
 
 
@@ -158,3 +161,31 @@ def test_unscoped_complete_observation_keeps_known_gap_identity(workbench_api) -
     )
     assert resolved["usage"]["coverage"] == "complete"
     assert not resolved["usage"].get("missingThreadCount")
+
+
+@pytest.mark.parametrize("worker_exists", [False, True])
+def test_worker_keeps_sdk_writes_when_the_rollout_catches_up(deep, worker_exists):
+    deep.write_parent_rollout([_token_event(deep.started_at, 0)])
+    if worker_exists:
+        worker = deep.write_rollout(
+            "worker", [_token_event(deep.started_at, 100, writes=None)], parent="scan-parent"
+        )
+    first = {**_tokens(150), "cache_write_input_tokens_reported": False}
+    deep.receipt("worker", first, delay=2)
+    saved = deep.fail()["scan"]["usage"]
+    assert saved["totalTokens"] == 150
+    assert saved["cacheWriteInputTokens"] == 0
+
+    # The rollout catches up after the save. Its event predates both receipts.
+    at = deep.started_at + timedelta(microseconds=1)
+    event = _token_event(at, 150, writes=None)
+    if worker_exists:
+        _append(worker, event)
+    else:
+        deep.write_rollout("worker", [event], parent="scan-parent")
+    deep.receipt("worker", {**first, "cache_write_input_tokens": 12}, attempt=2, delay=3)
+    fresh = deep.read_usage()
+    retried = deep.fail()["scan"]["usage"]
+    assert fresh["cacheWriteInputTokens"] == retried["cacheWriteInputTokens"] == 12
+    assert retried["byRole"] == fresh["byRole"]
+    assert datetime.fromisoformat(retried["tokensUpdatedAt"]) == at
