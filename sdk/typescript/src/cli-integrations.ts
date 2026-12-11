@@ -11,6 +11,37 @@ export const cliOutputFormats = (
   dependencyReport: boolean,
 ): readonly string[] => (dependencyReport ? [...formats, "html"] : formats);
 export const completionShell = z.enum(["bash", "fish", "nushell", "zsh"]);
+
+export function supportsJsonOutput(
+  command: string | undefined,
+  verb: string | undefined,
+  argv: readonly string[],
+) {
+  if (command === "validate")
+    return argv.some((arg) => arg === "--scan" || arg.startsWith("--scan="));
+  return command !== "logout" && (command !== "login" || verb === "status");
+}
+
+// Keep the shell's native file completion when Incur has no candidates.
+function registerShell(shell: z.infer<typeof completionShell>, name: string) {
+  const script = Completions.register(shell, name);
+  switch (shell) {
+    case "fish":
+      return script.replace(" --exclusive", "");
+    case "zsh":
+      return script.replace(
+        "\n    fi\n}",
+        "\n    else\n        _files\n    fi\n}",
+      );
+    case "nushell":
+      return script.replace(
+        /^( +)(COMPLETE=nushell .+ \| from json)$/mu,
+        "$1let items = ($2)\n$1if ($items | is-empty) { null } else { $items }",
+      );
+    default:
+      return script;
+  }
+}
 const depth = z
   .number()
   .int()
@@ -276,7 +307,7 @@ export function completeCli(
   const words = argv[0] === "--" ? argv.slice(1) : [...argv];
   if (words.length === 0)
     return [cliName, ...(cliOptions.aliases ?? [])]
-      .map((name) => Completions.register(shell, name))
+      .map((name) => registerShell(shell, name))
       .join("\n");
   const index = Number(process.env["_COMPLETE_INDEX"] ?? words.length - 1);
   if (!Number.isSafeInteger(index) || index < 0 || index > words.length)
@@ -314,7 +345,22 @@ export function completeCli(
     before.at(-1) === "--format" &&
     before.includes("exploitability") &&
     complete("--report-file").some(({ value }) => value === "--report-file");
-  const candidates = complete(current, reportFormat);
+  let candidates = complete(current, reportFormat);
+  if (before.at(-1) === "--format") {
+    const [command, verb] = before
+      .slice(1)
+      .filter(
+        (word, i, all) =>
+          !word.startsWith("-") &&
+          !FRAMEWORK_VALUE_OPTIONS.has(all[i - 1] ?? ""),
+      );
+    const json = supportsJsonOutput(command, verb, before);
+    candidates = candidates.filter(
+      ({ value }) =>
+        (json || (value !== "json" && value !== "jsonl")) &&
+        (command !== "scan" || value !== "md"),
+    );
+  }
   if (prefix === undefined) return Completions.format(shell, candidates);
   return Completions.format(
     shell,
@@ -373,6 +419,12 @@ export async function serveIntegration(
       return true;
     }
     if (!manifest) {
+      if (shell && !argv.some((arg) => INSPECTION_FLAGS.includes(arg))) {
+        output.stdout?.(
+          completeCli(cli, cliOptions, completionShell.parse(shell), []) + "\n",
+        );
+        return true;
+      }
       await cli.serve([...argv, ...literalArgs], output);
       return true;
     }

@@ -1180,7 +1180,8 @@ await security.run("/path/to/repository", {
 ```
 
 Use 1–64 characters, with no NUL or personal data such as email addresses.
-The ID applies to workers, retries, and follow-ups. Supply it again for reruns.
+The ID applies to workers and follow-ups. Resume and rerun reuse the saved ID.
+Start a new scan with the appropriate ID when attribution changes.
 
 The bundled runtime does not yet support native `--safety-identifier`; select a
 compatible build with `CODEX_CLI_PATH` and a plugin that forwards it to workers.
@@ -3112,7 +3113,7 @@ clean, place output outside the checkout, and set a severity threshold:
 SCAN_ROOT="$(mktemp -d)"
 codex-security scan . --diff origin/main \
   --auth api-key --output-dir "$SCAN_ROOT/results" --json --fail-on-severity high \
-  > "$SCAN_ROOT/findings.json"
+  > "$SCAN_ROOT/scan-result.json"
 ```
 
 | Exit code     | Meaning                                                                  |
@@ -3121,6 +3122,8 @@ codex-security scan . --diff origin/main \
 | `1`           | Severity policy violation or blocked patch.                              |
 | `2`           | Invalid input, runtime error, target change, or required-output failure. |
 | `130` / `143` | Interrupt / termination.                                                 |
+
+The redirected JSON is a scan summary. Use the canonical findings document in the results directory for imports.
 
 If the scan exits with `2`, `130`, or `143`, skip export and upload. After a scan
 exits with `0` or `1`, use these steps:
@@ -3653,11 +3656,12 @@ In `config.nu`, source the file and dispatch the two names to their completers:
 source codex-security-completions.nu
 let previous_completer = $env.config.completions.external.completer?
 $env.config.completions.external.enable = true
-$env.config.completions.external.completer = {|spans|
+$env.config.completions.external.completer = {|place|
+  let spans = $place.command? | default $place
   match $spans.0 {
     "codex-security" => { do $_incur_complete_codex_security $spans }
     "cs" => { do $_incur_complete_cs $spans }
-    _ => { if $previous_completer != null { do $previous_completer $spans } }
+    _ => { if $previous_completer != null { do $previous_completer $place } }
   }
 }
 ```

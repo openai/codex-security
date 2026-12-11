@@ -86,6 +86,7 @@ import {
 import { Cli, Errors, Formatter, Mcp, z } from "incur";
 import {
   cliOutputFormats,
+  supportsJsonOutput,
   completeCli,
   completionShell,
   serveIntegration,
@@ -5516,6 +5517,7 @@ export async function main(
 
   const cliOptions: Cli.create.Options = {
     aliases: ["cs"],
+    package: "@openai/codex-security",
     update: false,
     description: "Find, review, and fix security issues in your code.",
     version: VERSION,
@@ -5527,6 +5529,7 @@ export async function main(
   };
   const cli = Cli.create("codex-security", cliOptions)
     .command("update", {
+      options: z.object({}),
       description: "Update the CLI or show the command for this installation.",
       destructive: true,
       async run({ format, error }) {
@@ -5584,10 +5587,10 @@ export async function main(
         { args: { repository: "." }, options: { path: "services/api" } },
       ],
       hint:
-        "Review the diff and notes. Edit the draft, then copy only SECURITY.md to the Policy target shown.\n" +
-        "Your existing policy stays unchanged until you replace it.\n\n" +
         "Save a draft without answering questions:\n" +
-        "  codex-security policy . --output-dir ../policy-draft --json",
+        "  codex-security policy . --output-dir ../policy-draft --json\n\n" +
+        "Review the diff and notes. Edit the draft, then copy only SECURITY.md to the Policy target shown.\n" +
+        "Your existing policy stays unchanged until you replace it.",
       output: z
         .union([z.record(z.string(), z.unknown()), z.string()])
         .optional(),
@@ -5716,7 +5719,7 @@ export async function main(
         "Configuration notes:\n" +
         "CLI input/output paths are relative to the current directory (scope paths are repository-relative). Flags override project configuration, except model and effort selected by a native Codex profile; displayed defaults are built-in defaults. Use init to create a config and info -c FILE --json to inspect it.\n\n" +
         "Automation and results:\n" +
-        "  codex-security scan . --auth api-key --json --fail-on-severity high > ../findings.json\n" +
+        "  codex-security scan . --auth api-key --json --fail-on-severity high > ../scan-result.json\n" +
         "The API-key example requires OPENAI_API_KEY or CODEX_API_KEY. Progress and summaries go to stderr. Completed scans leave stdout empty unless an output option is selected. --json writes results to stdout. Exit codes: 0 success (findings are report-only by default), 1 severity policy failed or patch blocked, 2 execution failure, 130/143 interrupted/terminated. Browse saved results with scans and findings; use export to save reports.\n\n" +
         "Import existing findings without security analysis:\n" +
         "  codex-security scan import findings.csv\n" +
@@ -8290,6 +8293,7 @@ export async function main(
       }),
     )
     .command("logout", {
+      options: z.object({}),
       description: "Remove the stored Codex Security sign-in.",
       hint: "Check the effective account with codex-security login status. Scans can still use an API key configured in your environment.",
       destructive: true,
@@ -8732,10 +8736,7 @@ export async function main(
     const structuredOutput = frameworkFlags.formats.some(isJsonFormat);
     if (
       structuredOutput &&
-      ((command === "validate" &&
-        !argv.some((arg) => arg === "--scan" || arg.startsWith("--scan="))) ||
-        command === "logout" ||
-        (command === "login" && following !== "status")) &&
+      !supportsJsonOutput(command, following, argv) &&
       !inspection
     ) {
       return `${command} does not support noninteractive JSON output; run it without --json, --format json, or --format jsonl.`;
@@ -8794,6 +8795,14 @@ export async function main(
         ) {
           return `Invalid boolean value for ${option}: ${diagnosticValue(value.slice(equals + 1))}. Use ${option}, ${option}=true, or ${option}=false.`;
         }
+      }
+      if (
+        command === "feedback" &&
+        canonicalOption === "--include-logs" &&
+        equals < 0 &&
+        ["true", "false"].includes(argv[index + 1] ?? "")
+      ) {
+        return "Use --include-logs to attach logs, or --include-logs=false or --no-include-logs to omit them.";
       }
       if (equals >= 0 || !valueOptions.has(canonicalOption)) continue;
       const next = argv[index + 1];
@@ -13648,7 +13657,11 @@ async function executeScan(
       ...registration,
     });
     errorOutput.write(`${message}\n`);
-    if (!(failure instanceof ScanInterruptedError) && scanDir !== null) {
+    if (
+      !(failure instanceof ScanInterruptedError) &&
+      scanDir !== null &&
+      scanDir !== registeredScan?.["scanDir"]
+    ) {
       errorOutput.write(`Output directory: ${errorMessage(scanDir)}\n`);
     }
     printFailedScanReference(registeredScan, phase, arguments_, errorOutput);
