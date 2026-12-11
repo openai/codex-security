@@ -400,20 +400,20 @@ export function createTerminalPrompt(output: PromptOutput): BulkScanPrompt {
                   },
                 },
               }),
-          source: (term) =>
-            options
-              .filter(({ label, searchText }) => {
-                const query = term?.toLowerCase() ?? "";
-                return (
+          source: (term) => {
+            const query = term?.toLowerCase() ?? "";
+            return options
+              .filter(
+                ({ label, searchText }) =>
                   label.toLowerCase().includes(query) ||
-                  searchText?.toLowerCase().includes(query)
-                );
-              })
+                  searchText?.toLowerCase().includes(query),
+              )
               .map(({ label, value, short }) => ({
                 name: label,
                 value,
                 ...(short === undefined ? {} : { short }),
-              })),
+              }));
+          },
         },
         context(signal),
       );
