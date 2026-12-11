@@ -661,10 +661,15 @@ def collect_retry_usage(
         **options,
     )
     scope = set(stored.get("tokenScope", previous.get("coverageScope", [])))
-    current_roles = current.get("byRole", {})
+    parent = current.get("byRole", {}).get("parent")
+    # Losing an empty parent changes coverage but leaves the worker
+    # counts comparable. Still check their timestamps on this retry.
+    same_parent = roles["parent"] == parent or (
+        parent is not None and roles["parent"]["totalTokens"] == parent["totalTokens"] == 0
+    )
     if (
         not scope.issubset(current.get("coverageScope", []))
-        or roles["parent"] != current_roles.get("parent")
+        or not same_parent
         or _token_quality(current) < _token_quality(previous)
     ):
         return stored, current, False
@@ -683,18 +688,28 @@ def collect_retry_usage(
     # Check every worker even when another one is stale. A more complete
     # reading can still win on quality and needs the verified clocks.
     stale = False
+    replayed = False
+    newer_event = False
     for key, at in surviving.items():
         if key not in events:
             stale = True
             continue
         observed, reading = events[key]
-        if observed is None:
+        if observed is None or _timestamp_ns(observed) < _timestamp_ns(at):
+            # An identical replay and an SDK fallback both preserve the
+            # saved event time. Another worker may have a newer correction.
             if key in replaced or counts.get(key) != reading:
                 stale = True
                 continue
             events[key] = (at, reading)
-        elif _timestamp_ns(observed) < _timestamp_ns(at):
-            stale = True
+            if observed is not None:
+                replayed = True
+        elif _timestamp_ns(observed) > _timestamp_ns(at):
+            newer_event = True
+    # Replaying the same counts cannot date a change from an untimed
+    # receipt. Require a newer rollout to justify that correction.
+    if replayed and not newer_event and not replaced:
+        stale = True
     if stale and _token_quality(current) == _token_quality(previous):
         return stored, current, True
     if surviving:

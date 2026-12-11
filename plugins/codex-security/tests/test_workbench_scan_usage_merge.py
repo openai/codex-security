@@ -718,7 +718,8 @@ def test_sdk_fallback_must_match_the_same_workers_writes(deep):
 
 @pytest.mark.parametrize(("missing", "replayed"), [("first", "second"), ("second", "first")])
 @pytest.mark.parametrize("delay", [3, 7])
-def test_sdk_fallback_waits_for_all_worker_timestamps(deep, missing, replayed, delay):
+@pytest.mark.parametrize("older_reads", [None, 140, 120])
+def test_sdk_fallback_waits_for_all_worker_timestamps(deep, missing, replayed, delay, older_reads):
     def at(offset):
         return deep.started_at + timedelta(microseconds=offset)
 
@@ -731,19 +732,28 @@ def test_sdk_fallback_waits_for_all_worker_timestamps(deep, missing, replayed, d
     )
     deep.receipt(missing, _tokens(150, cached_input_tokens=140), delay=1)
     assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 280
-    original.unlink()
+    if older_reads is None:
+        original.unlink()
+    else:
+        _rollout(
+            deep.target.parent,
+            missing,
+            [_token_event(at(4), 150, cached_input_tokens=older_reads)],
+            parent_thread_id="scan-parent",
+        )
     _rollout(
         deep.target.parent, replayed, [_token_event(at(delay), 150)], parent_thread_id="scan-parent"
     )
-    assert deep.read_usage()["cachedInputTokens"] == 140
+    assert deep.read_usage()["cachedInputTokens"] == (140 if older_reads is None else older_reads)
     for _ in range(2):
         saved = deep.fail()["scan"]["usage"]
-        assert saved["cachedInputTokens"] == (280 if delay < 5 else 140)
+        assert saved["cachedInputTokens"] == (280 if delay < 5 or older_reads == 120 else 140)
         assert saved["totalTokens"] == 400
 
 
 @pytest.mark.parametrize("reads", [0, 140])
-def test_retry_checks_untimed_sdk_counts_after_all_rollouts_disappear(deep, reads):
+@pytest.mark.parametrize("remove_parent", [False, True])
+def test_retry_checks_untimed_sdk_counts_after_all_rollouts_disappear(deep, reads, remove_parent):
     def at(offset):
         return deep.started_at + timedelta(microseconds=offset)
 
@@ -757,14 +767,19 @@ def test_retry_checks_untimed_sdk_counts_after_all_rollouts_disappear(deep, read
     deep.receipt("first", _tokens(150, cached_input_tokens=140), delay=1)
     deep.receipt("second", _tokens(150, cached_input_tokens=reads), attempt=2, delay=2)
     assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 280
-    _append(parent, _allowance_event(at(7), 6))
+    if remove_parent:
+        parent.unlink()
+    else:
+        _append(parent, _allowance_event(at(7), 6))
     first.unlink()
     second.unlink()
     assert deep.read_usage()["cachedInputTokens"] == 140 + reads
     for _ in range(2):
         saved = deep.fail()["scan"]["usage"]
         assert saved["coverage"] == "partial"
-        assert saved["accountRateLimits"][0]["primary"]["usedPercent"] == 6
+        if not remove_parent:
+            assert saved["accountRateLimits"][0]["primary"]["usedPercent"] == 6
+        assert saved["source"] == ("codex_runtime" if reads == 140 else "codex_rollout")
         assert saved["totalTokens"] == 300
         assert saved["cachedInputTokens"] == 280
 
