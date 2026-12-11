@@ -740,3 +740,70 @@ def test_sdk_fallback_waits_for_all_worker_timestamps(deep, missing, replayed, d
         saved = deep.fail()["scan"]["usage"]
         assert saved["cachedInputTokens"] == (280 if delay < 5 else 140)
         assert saved["totalTokens"] == 400
+
+
+@pytest.mark.parametrize("reads", [0, 140])
+def test_retry_checks_untimed_sdk_counts_after_all_rollouts_disappear(deep, reads):
+    def at(offset):
+        return deep.started_at + timedelta(microseconds=offset)
+
+    parent = deep.write_parent_rollout([], originator="codex_security_deep_scan")
+    first = deep.write_rollout(
+        "first", [_token_event(at(5), 150, cached_input_tokens=140)], parent="scan-parent"
+    )
+    second = deep.write_rollout(
+        "second", [_token_event(at(6), 150, cached_input_tokens=140)], parent="scan-parent"
+    )
+    deep.receipt("first", _tokens(150, cached_input_tokens=140), delay=1)
+    deep.receipt("second", _tokens(150, cached_input_tokens=reads), attempt=2, delay=2)
+    assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 280
+    _append(parent, _allowance_event(at(7), 6))
+    first.unlink()
+    second.unlink()
+    assert deep.read_usage()["cachedInputTokens"] == 140 + reads
+    for _ in range(2):
+        saved = deep.fail()["scan"]["usage"]
+        assert saved["coverage"] == "partial"
+        assert saved["accountRateLimits"][0]["primary"]["usedPercent"] == 6
+        assert saved["totalTokens"] == 300
+        assert saved["cachedInputTokens"] == 280
+
+
+@pytest.mark.parametrize("restored", [4, 7])
+def test_retry_keeps_worker_times_when_an_older_rollout_supplies_writes(deep, restored):
+    def at(offset):
+        return deep.started_at + timedelta(microseconds=offset)
+
+    deep.write_parent_rollout([_token_event(at(2), 100)])
+    missing = deep.write_rollout(
+        "missing", [_token_event(at(6), 150, cached_input_tokens=140)], parent="scan-parent"
+    )
+    deep.write_rollout(
+        "replayed",
+        [_token_event(at(5), 150, cached_input_tokens=140, writes=None)],
+        parent="scan-parent",
+    )
+    deep.receipt("missing", _tokens(150, cached_input_tokens=140), delay=5)
+    initial = deep.fail()["scan"]["usage"]
+    assert initial["cachedInputTokens"] == 280
+    assert initial["cacheWriteInputTokensReported"] is False
+    missing.unlink()
+    _rollout(
+        deep.target.parent,
+        "replayed",
+        [_token_event(at(3), 150, cached_input_tokens=140)],
+        parent_thread_id="scan-parent",
+    )
+    upgrade = deep.fail()["scan"]["usage"]
+    assert upgrade["cachedInputTokens"] == 280
+    assert upgrade.get("cacheWriteInputTokensReported", True)
+    _rollout(
+        deep.target.parent,
+        "missing",
+        [_token_event(at(restored), 150)],
+        parent_thread_id="scan-parent",
+    )
+    for _ in range(2):
+        saved = deep.fail()["scan"]["usage"]
+        assert saved["cachedInputTokens"] == (280 if restored < 6 else 140)
+        assert saved["totalTokens"] == 400

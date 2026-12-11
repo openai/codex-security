@@ -1167,7 +1167,7 @@ def finalize_scan_usage(connection: sqlite3.Connection, args: argparse.Namespace
             raise SystemExit("The scan usage belongs to a different completion turn.")
         if not completion["finalized"]:
             rollout_events = {}
-            stored, usage = scan_usage.collect_retry_usage(
+            stored, usage, coverage_only = scan_usage.collect_retry_usage(
                 connection,
                 scan,
                 stored,
@@ -1192,7 +1192,10 @@ def finalize_scan_usage(connection: sqlite3.Connection, args: argparse.Namespace
                     ]
                 usage["completion"] = {**completion, "finalized": True}
                 fields = scan_usage.merge_scan_usage_fields(
-                    stored, collected=usage, rollout_events=rollout_events
+                    stored,
+                    collected=usage,
+                    rollout_events=rollout_events,
+                    coverage_only=coverage_only,
                 )
             fields["usage"]["completion"] = usage["completion"]
             cost_json = encode_scan_cost(fields)

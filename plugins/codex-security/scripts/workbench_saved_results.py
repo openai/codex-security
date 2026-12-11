@@ -1346,13 +1346,14 @@ def record_stopped_scan_usage(
         scan = db.require_scan(connection, scan_id)
         stored = db.scan_usage.stored_scan_cost_fields(scan["cost_json"], for_merge=True)
         rollout_events = {}
-        stored, current = db.scan_usage.collect_retry_usage(
+        stored, current, coverage_only = db.scan_usage.collect_retry_usage(
             connection, scan, stored, rollout_events=rollout_events
         )
         fields = db.scan_usage.merge_scan_usage_fields(
             stored,
             db.scan_usage.stored_scan_cost_fields(cost_json),
             collected=current,
+            coverage_only=coverage_only,
             rollout_events=rollout_events,
         )
         if fields:

@@ -107,7 +107,7 @@ def reconcile_completed_scan_cost(
     stored = stored_scan_cost_fields(scan["cost_json"], for_merge=True)
     completion = stored.get("usage", {}).get("completion")
     rollout_events = {}
-    stored, native = collect_retry_usage(
+    stored, native, coverage_only = collect_retry_usage(
         connection,
         scan,
         stored,
@@ -116,7 +116,11 @@ def reconcile_completed_scan_cost(
         completed_turn_id=completion["turnId"] if completion and completion["finalized"] else None,
     )
     fields = merge_scan_usage_fields(
-        stored, stored_scan_cost_fields(cost_json), collected=native, rollout_events=rollout_events
+        stored,
+        stored_scan_cost_fields(cost_json),
+        collected=native,
+        rollout_events=rollout_events,
+        coverage_only=coverage_only,
     )
     if completion:
         usage = {**fields["usage"], "completion": completion}
@@ -151,6 +155,7 @@ def _retain_rate_limit(limits: dict[str, dict[str, Any]], snapshot: dict[str, An
 def merge_scan_usage_fields(
     *observations: Mapping[str, Any],
     collected: dict[str, Any] | None = None,
+    coverage_only: bool = False,
     rollout_events: RolloutEvents | None = None,
 ) -> dict[str, Any]:
     """Reconcile overlapping measurements without summing the same execution twice."""
@@ -221,8 +226,11 @@ def merge_scan_usage_fields(
                 reading.pop("byRole", None)
             if "tokenRoles" in observation:
                 reading["byRole"] = observation["tokenRoles"]
-        readings.append(reading)
-        sources.append((reading, observation))
+        # A rejected retry still reports coverage and rate limits. It cannot
+        # win on observation time or return later as an untimed alternative.
+        if not (coverage_only and usage is collected):
+            readings.append(reading)
+            sources.append((reading, observation))
         if "coverageRoles" in observation:
             usage = {**usage, "byRole": observation["coverageRoles"]}
         if usage.get("coverage") not in ("complete", "partial"):
@@ -306,7 +314,7 @@ def merge_scan_usage_fields(
             and "rolloutTokenTime" not in merged
             and token_roles is not None
         )
-        if partial or legacy_runtime:
+        if partial or legacy_runtime or "rolloutTimes" in merged:
             # Even with the same thread count, coverage alone can have roles.
             # On reload the token reading must still have none in that case.
             if token_threads is not None and (
@@ -634,12 +642,12 @@ def collect_retry_usage(
     scan: sqlite3.Row,
     stored: dict[str, Any],
     **options: Any,
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Distinguish older SDK timestamps from rollout events on a retry."""
+) -> tuple[dict[str, Any], dict[str, Any], bool]:
+    """Return saved usage, the retry and whether it contributes only coverage and limits."""
     previous = stored.get("usage", {})
     roles = stored.get("tokenRoles", previous.get("byRole"))
     if "tokensUpdatedAt" not in previous or roles is None:
-        return stored, collect_scan_usage_safely(connection, scan, **options)
+        return stored, collect_scan_usage_safely(connection, scan, **options), False
 
     legacy = previous.get("source") == "codex_runtime" and not stored.get("rolloutTokenTime")
     receipts: dict[str, tuple[str, dict[str, Any]]] = {}
@@ -659,7 +667,7 @@ def collect_retry_usage(
         or roles["parent"] != current_roles.get("parent")
         or _token_quality(current) < _token_quality(previous)
     ):
-        return stored, current
+        return stored, current, False
 
     # A different worker can report the same time. Remove only the
     # superseded thread's event from the original set of rollout clocks.
@@ -672,26 +680,29 @@ def collect_retry_usage(
         if key not in replaced or _timestamp_ns(replaced[key]) < _timestamp_ns(at)
     }
     counts = stored.get("rolloutCounts", {})
-    inherited = {}
+    # Check every worker even when another one is stale. A more complete
+    # reading can still win on quality and needs the verified clocks.
+    stale = False
     for key, at in surviving.items():
         if key not in events:
-            return stored, current
+            stale = True
+            continue
         observed, reading = events[key]
         if observed is None:
-            # An SDK fallback inherits the missing rollout's time only if
-            # this worker still contributes exactly the same counts.
             if key in replaced or counts.get(key) != reading:
-                return stored, current
-            inherited[key] = (at, reading)
+                stale = True
+                continue
+            events[key] = (at, reading)
         elif _timestamp_ns(observed) < _timestamp_ns(at):
-            return stored, current
-    # An old reading from any worker invalidates the retry. Promoting a
-    # matching receipt earlier could let that stale reading win a tie.
-    for key, (at, reading) in inherited.items():
-        events[key] = (at, reading)
-        latest = current.get("tokensUpdatedAt")
-        if latest is None or _timestamp_ns(at) > _timestamp_ns(latest):
-            current["tokensUpdatedAt"] = at
+            stale = True
+    if stale and _token_quality(current) == _token_quality(previous):
+        return stored, current, True
+    if surviving:
+        latest = max(
+            (at for at, _ in events.values() if at is not None), key=_timestamp_ns, default=None
+        )
+        if latest is not None:
+            current["tokensUpdatedAt"] = latest
     if len(surviving) != len(times):
         previous = previous.copy()
         stored = {**stored, "usage": previous, "rolloutTimes": surviving}
@@ -701,7 +712,7 @@ def collect_retry_usage(
             previous["tokensUpdatedAt"] = max(surviving.values(), key=_timestamp_ns)
         else:
             previous.pop("tokensUpdatedAt")
-        return stored, current
+        return stored, current, False
 
     attempts = set(
         stored.get(
@@ -710,7 +721,7 @@ def collect_retry_usage(
         )
     )
     if not legacy or not attempts or not attempts.issubset(receipts):
-        return stored, current
+        return stored, current, False
 
     # Reconstruct just the saved workers. A smaller attempt can share the
     # parent's timestamp even though it contributed nothing to the count.
@@ -734,7 +745,7 @@ def collect_retry_usage(
         previous = previous.copy()
         previous.pop("tokensUpdatedAt")
         stored = {**stored, "usage": previous}
-    return stored, current
+    return stored, current, False
 
 
 def collect_scan_usage(
