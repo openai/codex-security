@@ -6,6 +6,7 @@ import {
   PATCH_GIT_ENVIRONMENT_RUNNER as runner,
   runRepositoryCommand,
 } from "../src/cli.js";
+import { patchCredentialKind } from "../src/patch-publication-hooks.js";
 import {
   patchSnapshotEnvironment,
   patchSnapshotWindowsConfig,
@@ -145,6 +146,13 @@ for (const platform of ["win32", "linux"] as const) {
   }
 }
 
+test("password suffixes leave working directory variables intact", () => {
+  expect(patchCredentialKind("db_pwd")).toBe("value");
+  expect(patchCredentialKind("DB_PWD_V2_FILE")).toBe("file");
+  for (const name of ["PWD", "OLDPWD", "DB_PWD_HINT"])
+    expect(patchCredentialKind(name)).toBeUndefined();
+});
+
 test("snapshot Git keeps credentials out of checkout-filtered blobs and preserves ordinary settings", async () => {
   const cwd = await fixtures.create("patch-snapshot-credentials-");
   const credentials = {
@@ -160,6 +168,7 @@ test("snapshot Git keeps credentials out of checkout-filtered blobs and preserve
     REDISCLI_AUTH: "synthetic-cache-password",
     NATS_URL: "nats://synthetic@queue.example.test",
     MYSQL_PWD: "synthetic-database-password",
+    SNOWSQL_PWD: "synthetic-snowsql-password",
     RABBITMQ_ERLANG_COOKIE: "synthetic-erlang-cookie",
     RELEASE_COOKIE: "synthetic-release-cookie",
     SQLCMDPASSWORD: "synthetic-sqlcmd-password",

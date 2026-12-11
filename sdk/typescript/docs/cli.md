@@ -3517,7 +3517,9 @@ URLs with embedded passwords. They treat a username alone as a credential for
 HTTP(S), FTP(S), Redis, and NATS transports (including TLS and WebSockets).
 They strip CI credentials such as `CIRCLE_OIDC_TOKEN_V3` and Azure Pipelines'
 `SYSTEM_ACCESSTOKEN`. These filters recognize credentials by variable name
-and URL format. Custom values selected by your shell policy can reach
+and URL format. They remove variables whose names end in `_PWD`, including
+`SNOWSQL_PWD` and custom settings. This rule leaves `PWD` and `OLDPWD` intact.
+Other custom values selected by your shell policy can reach
 checkout-selected hooks and clean filters. Keep secrets out of `set` and
 `include_only` when running `patch --create-pr`.
 The CLI removes AWS container and Alibaba Cloud credential URIs, AWS and
