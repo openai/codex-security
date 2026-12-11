@@ -23,7 +23,7 @@ class RolloutEvent:
         if _breakdown(self.counts) != _breakdown(saved):
             return False
         if writes_at is not None:
-            return _timestamp_ns(self.at) > _timestamp_ns(writes_at)
+            return _timestamp_ns(self.writes_at or self.at) > _timestamp_ns(writes_at)
         # An older saved count may have known writes without a separate timestamp.
         return (
             saved.get("cacheWriteInputTokensReported") is False
@@ -121,27 +121,72 @@ def _retain_reported_writes(
     write_times: Mapping[str, str],
     parents: set[str],
 ) -> None:
-    """Keep a worker's complete count when only its reporting flag disappears."""
+    """Reconcile each worker's writes without discarding other workers' input."""
     restored = False
+    workers = usage["byRole"]["workers"]
     for key, event in events.items():
-        if key in parents or event.counts.get("cacheWriteInputTokensReported") is not False:
-            continue
         previous = saved.get(key)
-        if previous is None or previous.get("cacheWriteInputTokensReported") is False:
+        if key in parents or previous is None or _breakdown(event.counts) != _breakdown(previous):
             continue
-        if event.counts != {**previous, "cacheWriteInputTokensReported": False}:
-            continue
-        # The repeated count confirms reads, not when the writes were reported.
         at = write_times.get(key, times.get(key))
-        if event.at is None or at is None or _timestamp_ns(at) >= _timestamp_ns(event.at):
-            at = None
-        events[key] = RolloutEvent(event.at, previous, at)
+        reported = event.writes_at or event.at
+        difference = previous["cacheWriteInputTokens"] - event.counts["cacheWriteInputTokens"]
+        if difference:
+            # Keep a partial subtotal and its clocks when an older report
+            # omits known writes. Full counts with a single clock still go
+            # through the normal checks for stale replacements.
+            if (
+                difference < 0
+                or (
+                    key not in write_times
+                    and previous.get("cacheWriteInputTokensReported") is not False
+                )
+                or key not in times
+                or reported is None
+                or _timestamp_ns(reported) > _timestamp_ns(at)
+            ):
+                continue
+            usage["cacheWriteInputTokens"] += difference
+            workers["cacheWriteInputTokens"] += difference
+            events[key] = RolloutEvent(times[key], previous, write_times.get(key))
+        else:
+            if (
+                event.counts.get("cacheWriteInputTokensReported") is not False
+                or previous.get("cacheWriteInputTokensReported") is False
+            ):
+                continue
+            # An unchanged positive subtotal can confirm writes separately
+            # from reads. Omitting the write field cannot confirm a zero.
+            if event.counts["cacheWriteInputTokens"] and reported is not None:
+                if at is None or _timestamp_ns(reported) > _timestamp_ns(at):
+                    at = reported
+            if event.at is None or at is None or _timestamp_ns(at) >= _timestamp_ns(event.at):
+                at = None
+            events[key] = RolloutEvent(event.at, previous, at)
         restored = True
-    if restored and all(
-        event.counts.get("cacheWriteInputTokensReported") is not False
-        for key, event in events.items()
-        if key not in parents
-    ):
-        usage["byRole"]["workers"].pop("cacheWriteInputTokensReported", None)
-        if usage["byRole"]["parent"].get("cacheWriteInputTokensReported") is not False:
-            usage.pop("cacheWriteInputTokensReported", None)
+    if restored:
+        flag = "cacheWriteInputTokensReported"
+        if any(e.counts.get(flag) is False for k, e in events.items() if k not in parents):
+            workers[flag] = usage[flag] = False
+        else:
+            workers.pop(flag, None)
+            if usage["byRole"]["parent"].get(flag) is not False:
+                usage.pop(flag, None)
+
+
+def _confirmed_write_times(
+    write_times: Mapping[str, str],
+    times: Mapping[str, str],
+    events: RolloutEvents,
+    counts: Mapping[str, dict[str, int]],
+) -> dict[str, str]:
+    """A rejected retry can confirm reads and writes at different times."""
+    updated = dict(write_times)
+    for key, event in events.items():
+        if key not in times or event.counts != counts.get(key):
+            continue
+        if event.writes_at is not None:
+            updated[key] = event.writes_at
+        elif event.at == times[key]:
+            updated.pop(key, None)
+    return updated

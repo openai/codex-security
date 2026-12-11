@@ -1155,6 +1155,96 @@ def test_untimed_write_cannot_date_another_workers_older_receipt(deep):
     assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 17
 
 
+@pytest.mark.parametrize("save_worker_first", [False, True])
+def test_stale_writes_do_not_hide_another_workers_input(deep, save_worker_first):
+    deep.write_parent_rollout([_token_event(deep.at(2), 100)])
+    deep.write_rollout(
+        "worker",
+        [_token_event(deep.at(6), 100, writes=12), _token_event(deep.at(7), 150, writes=None)],
+        parent="scan-parent",
+    )
+    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 12
+    deep.write_rollout("extra", [_token_event(deep.at(8), 300)], parent="scan-parent")
+    if save_worker_first:
+        assert deep.fail()["scan"]["usage"]["inputTokens"] == 550
+    for at, expected in [(5, 12), (6, 12), (9, 0)]:
+        _rollout(
+            deep.target.parent,
+            "worker",
+            [_token_event(deep.at(at), 150, writes=0)],
+            parent_thread_id="scan-parent",
+        )
+        usage = deep.fail()["scan"]["usage"]
+        assert usage["inputTokens"] == 550
+        assert usage["byRole"]["workers"]["inputTokens"] == 450
+        assert usage["cacheWriteInputTokens"] == expected
+        assert usage["byRole"]["workers"]["cacheWriteInputTokens"] == expected
+
+
+@pytest.mark.parametrize("complete_first", [False, True])
+@pytest.mark.parametrize("repeat", [False, True])
+def test_partial_rollout_keeps_the_latest_explicit_write_time(deep, complete_first, repeat):
+    deep.write_parent_rollout([_token_event(deep.at(2), 100)])
+    events = [_token_event(deep.at(6), 100, writes=12), _token_event(deep.at(7), 150, writes=None)]
+    if repeat:
+        events.insert(0, _token_event(deep.at(4), 80, writes=12))
+    if complete_first:
+        deep.write_rollout(
+            "worker", [_token_event(deep.at(4), 150, writes=12)], parent="scan-parent"
+        )
+        assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 12
+        _rollout(deep.target.parent, "worker", events, parent_thread_id="scan-parent")
+    else:
+        deep.write_rollout("worker", events, parent="scan-parent")
+    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 12
+    for at, expected in [(5, 12), (8, 0)]:
+        _rollout(
+            deep.target.parent,
+            "worker",
+            [_token_event(deep.at(at), 150, writes=0)],
+            parent_thread_id="scan-parent",
+        )
+        assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == expected
+
+
+@pytest.mark.parametrize("reject_retry", [False, True])
+def test_an_omission_cannot_confirm_a_workers_zero_writes(deep, reject_retry):
+    deep.write_parent_rollout([_token_event(deep.at(2), 100)])
+    deep.write_rollout(
+        "sibling", [_token_event(deep.at(3), 150, cached_input_tokens=140)], parent="scan-parent"
+    )
+    initial = (
+        _token_event(deep.at(4), 150)
+        if reject_retry
+        else _token_event(deep.at(7), 150, writes=None)
+    )
+    deep.write_rollout("worker", [initial], parent="scan-parent")
+    assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 140
+
+    def update(worker, delay, **fields):
+        _rollout(
+            deep.target.parent,
+            worker,
+            [_token_event(deep.at(delay), 150, **fields)],
+            parent_thread_id="scan-parent",
+        )
+
+    if reject_retry:
+        update("sibling", 1)
+        update("worker", 7, writes=None)
+    else:
+        update("worker", 4)
+        assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 0
+        update("worker", 6, writes=None)
+    assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 140
+    update("worker", 6 if reject_retry else 5, writes=12)
+    update("sibling", 8)
+    for _ in range(2):
+        usage = deep.fail()["scan"]["usage"]
+        assert usage["cachedInputTokens"] == 0
+        assert usage["cacheWriteInputTokens"] == 12
+
+
 @pytest.mark.parametrize("save_complete", [False, True])
 @pytest.mark.parametrize("correction", [5, 6, 8])
 @pytest.mark.parametrize("parent_writes", [None, 0])

@@ -25,6 +25,7 @@ from workbench.usage_clocks import (
     RolloutEvent,
     RolloutEvents,
     _breakdown,
+    _confirmed_write_times,
     _preserves_sdk_count,
     _retain_reported_writes,
     _same_sdk_count,
@@ -769,7 +770,7 @@ def collect_retry_usage(
     }
     counts = _saved_rollout_counts(stored, scope, roles["workers"], parents)
     write_times = stored.get("rolloutWriteTimes", {})
-    _retain_reported_writes(current, events, counts, times, write_times, parents)
+    _retain_reported_writes(current, events, counts, surviving, write_times, parents)
     if _token_quality(current) < _token_quality(previous):
         return stored, current, False
     originals = _sdk_clocks(stored, counts, times)
@@ -866,7 +867,7 @@ def collect_retry_usage(
             if events[key].supplies_writes(saved, writes_at):
                 if writes_at is not None:
                     corrected_writes.add(key)
-                writes_at = observed
+                writes_at = events[key].writes_at or observed
             if key not in corrected_writes and not _preserves_sdk_count(reading, saved):
                 # A complete report cannot overrule a newer lower bound.
                 if writes_at and reading["cacheWriteInputTokens"] < saved["cacheWriteInputTokens"]:
@@ -921,18 +922,8 @@ def collect_retry_usage(
             times = {**times, **confirmed}
             previous = {**previous, "tokensUpdatedAt": max(times.values(), key=_timestamp_ns)}
             stored = {**stored, "usage": previous, "rolloutTimes": times}
-        if write_times:
-            # A rejected retry can also confirm writes independently. Once
-            # the same report confirms both counts, one timestamp suffices.
-            updated = dict(write_times)
-            for key in write_times:
-                event = events.get(key)
-                if event is None or event.counts != counts[key]:
-                    continue
-                if event.writes_at is not None:
-                    updated[key] = event.writes_at
-                elif event.at == times[key]:
-                    del updated[key]
+        updated = _confirmed_write_times(write_times, times, events, counts)
+        if updated != write_times:
             stored = {**stored, "rolloutWriteTimes": updated}
         return stored, current, True
     # A worker's confirmation can outlive every original contributor.
@@ -2009,7 +2000,7 @@ def _read_rollout_usage(
                 continue
             if completed_turn_id is not None and current_turn_id == completed_turn_id:
                 completed_turn_measured = True
-            result.record_time(timestamp, delta)
+            result.record_time(timestamp, snapshot)
             delta["totalTokens"] = delta["inputTokens"] + delta["outputTokens"]
             if delta["totalTokens"] <= 0 and not refines_classification:
                 continue
