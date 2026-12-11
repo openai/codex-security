@@ -287,7 +287,6 @@ test("reports corrupt records, including an interrupted final write, while retai
     { usageScopeId: undefined },
     { attemptId: "" },
     { type: "attempt_started" },
-    { ...events[0], eventId: terminal.eventId, failureCategory: "input" },
     { outcome: "unknown" },
     { outcome: undefined },
     { reusedResult: "false" },
@@ -296,12 +295,13 @@ test("reports corrupt records, including an interrupted final write, while retai
     { durationMs: -1 },
     { measurement: { coverage: "unknown" } },
   ];
-  const corrupt = invalid.map((patch, index) => ({
-    ...terminal,
-    eventId: `invalid-event-${index}`,
-    attemptId: `invalid-attempt-${index}`,
-    ...patch,
-  }));
+  // Malformed records must not consume the IDs of the valid receipts.
+  const corrupt = [
+    ...invalid.map((patch) => ({ ...terminal, ...patch })),
+    { ...events[0]!, failureCategory: "input" },
+    { ...events[0]!, findingCount: 0 },
+    { ...events[0]!, artifactComplete: false },
+  ];
   const lines = corrupt.map((event) => JSON.stringify(event));
   await appendFile(
     join(directory, "telemetry", `${journal.attemptId}.jsonl`),
@@ -309,7 +309,7 @@ test("reports corrupt records, including an interrupted final write, while retai
   );
   expect(await readOperationTelemetry(directory)).toEqual({
     events,
-    parseFailures: invalid.length + 1,
+    parseFailures: corrupt.length + 1,
   });
   expect(
     summarizeOperationTelemetry([

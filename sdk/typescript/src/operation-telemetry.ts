@@ -93,6 +93,15 @@ export interface OperationTelemetryOptions {
   onError?: (error: unknown) => void;
 }
 
+const finishDetails = [
+  "failureCategory",
+  "findingCount",
+  "artifactComplete",
+  "reviewedSurfaceCount",
+  "deferredCount",
+  "validationDisposition",
+] as const;
+
 const reviewBinding = z.object({ operationId: z.uuidv4() });
 const scanBinding = reviewBinding.extend({ usageScopeId: z.uuidv4() });
 
@@ -275,15 +284,7 @@ export class OperationTelemetry {
 
   async finish(
     outcome: OperationOutcome,
-    details: Pick<
-      OperationTelemetryEvent,
-      | "failureCategory"
-      | "findingCount"
-      | "artifactComplete"
-      | "reviewedSurfaceCount"
-      | "deferredCount"
-      | "validationDisposition"
-    > = {},
+    details: Pick<OperationTelemetryEvent, (typeof finishDetails)[number]> = {},
   ): Promise<void> {
     if (this.#finished) return;
     this.#finished = true;
@@ -387,12 +388,7 @@ function validReceipt(event: OperationTelemetryEvent): boolean {
   if (event.type === "attempt_started")
     return (
       event.outcome === undefined &&
-      event.failureCategory === undefined &&
-      event.findingCount === undefined &&
-      event.reviewedSurfaceCount === undefined &&
-      event.deferredCount === undefined &&
-      event.validationDisposition === undefined &&
-      event.artifactComplete === undefined &&
+      finishDetails.every((field) => event[field] === undefined) &&
       event.durationMs === undefined &&
       event.reusedResult === undefined &&
       event.measurement === undefined
