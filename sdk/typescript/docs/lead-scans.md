@@ -62,8 +62,11 @@ Setup, both reviews and matching share `--max-cost`. The
 
 `--leads=dependencies` looks for exact direct and transitive versions in
 local lockfiles and installed metadata. It checks the versions it finds
-against OSV for npm, PyPI, Go, Maven and crates.io. It includes High and
-Critical advisories and unrated entries that name affected functions.
+against OSV for npm, PyPI, Go, Maven and crates.io. It uses the publisher’s
+`database_specific.severity` label on the affected package or advisory.
+High and Critical labels qualify. Without a label, an entry qualifies only
+if it names affected functions. The scanner does not calculate a severity
+label from a CVSS vector.
 
 The scanner downloads public archives by ecosystem from
 `osv-vulnerabilities.storage.googleapis.com` and matches versions locally.
@@ -125,10 +128,11 @@ Try the [example with two callers](../../../evals/lead-scan/README.md).
 
 ## Read the combined report
 
-**Leads cannot edit or drop a Standard finding.** The SDK checks each
-proposal's format and alert reference, then looks for duplicates by
-identity or exact title and source ranges. If a remaining proposal cites
-the same file as a Standard finding, the SDK reuses its
+**Leads cannot edit or drop an in-scope Standard finding.** The SDK checks
+that a proposal cites an active alert and includes inline code evidence.
+It applies the scan’s scope before comparing identities, titles and source
+ranges. If a remaining proposal cites the same file as a Standard finding,
+the SDK reuses its
 [read-only matcher](cli.md#matching-saved-scans) in one fresh model turn
 without tools. Only high-confidence matches on root cause and fix count.
 If that comparison fails, the SDK warns and keeps those findings separate.
@@ -156,4 +160,6 @@ and an unreported alert is inconclusive. See the
 [benchmark results and limitations](../../../evals/lead-scan/RESULTS.md).
 
 [Resume](cli.md#resuming-an-interrupted-scan) keeps the deadline and
-checks SARIF hashes. Start a new scan if local dependency files changed.
+checks SARIF hashes. If OSV is unavailable during resume, retry the same
+command when service returns. Start a new scan to switch to a SARIF file
+or if local dependency files changed.

@@ -615,11 +615,20 @@ describe("CodexSecurity orchestration", () => {
   test("preflight rejects incomplete or external SARIF reports", async () => {
     const { root, repository } = await repositoryDirectories();
     const file = join(root, "report.sarif");
-    const tool = { driver: { name: "Example" } };
+    const tool = { driver: { name: "Example", rules: [{ id: "A" }] } };
+    const message = { text: "Check the decoder." };
     await using client = localClient().client;
     for (const report of [
       { version: "2.0.0", runs: [] },
       { version: "2.1.0", runs: [{ tool, results: [{}] }] },
+      {
+        version: "2.1.0",
+        runs: [{ tool, results: [{ message, ruleId: "B", ruleIndex: 0 }] }],
+      },
+      {
+        version: "2.1.0",
+        runs: [{ tool, results: [{ message, rule: { index: 1 } }] }],
+      },
       {
         version: "2.1.0",
         runs: [{ tool, invocations: [{ executionSuccessful: false }] }],
@@ -7198,61 +7207,74 @@ if __name__ == "__main__":
     },
   );
 
-  test("checks the resumed budget before routing a Deep Scan failure follow-up", async () => {
-    const { repository, codexHome, scanDir } = await scanDirectories();
-    const scanId = "scan_example_001";
-    const threadId = "thread-1";
-    await writeUsageSession(
-      codexHome,
-      threadId,
-      {
-        input_tokens: 2_000,
-        output_tokens: 0,
-        total_tokens: 2_000,
-      },
-      { cwd: scanDir },
-    );
-    const readConfig = mock(rejecting("native configuration failed"));
-    const runStreamed = mock(async () => ({
-      events: completedEvents(threadId),
-    }));
-    const thread = { id: threadId, runStreamed };
-    await using client = TestClient.withDependencies({
-      ...scanRuntimeDependencies(codexHome, scanDir),
-      canRunDirectDeepScan: () => false,
-      readDeepScanParentConfig: readConfig,
-      createCodex: () => ({
-        startThread: () => thread,
-        resumeThread: () => thread,
-      }),
-      runWorkbench: async (_options, args, input): Promise<JsonObject> => {
-        if (args[0] === "read-scan-usage")
-          return measuredScanUsage(2_000, 0, 0);
-        if (args[0] === "get-cli-scan-resume")
-          return {
-            scanId,
-            scanDir,
-            threadId,
-            targetId: "target_sha256_example",
-            targetRevision: "deadbeef",
-            recipe: { repository, target: { kind: "repository", paths: [] } },
-            contract: { target: { allowedKinds: ["git_revision"] } },
-          };
-        return mockWorkbench(args, input);
-      },
-    });
-    await expect(
-      client.run(repository, {
-        mode: "deep",
-        resumeScanId: scanId,
-        outputDir: scanDir,
-        maxCostUsd: 0.005,
-        postScanPrompt: "Summarize the failed scan.",
-      }),
-    ).rejects.toBeInstanceOf(ScanCostLimitExceededError);
-    expect(readConfig).not.toHaveBeenCalled();
-    expect(runStreamed).not.toHaveBeenCalled();
-  });
+  test.each(["standard", "deep"] as const)(
+    "checks the resumed budget before dependency setup or Deep Scan routing (%s)",
+    async (mode) => {
+      const { root, repository, codexHome, scanDir } = await scanDirectories();
+      const state = join(root, "state");
+      await mkdir(state, { mode: 0o700 });
+      const leads = {
+        leadSources: ["dependencies"],
+        leadWorkers: "20%",
+        onLeadResolutionFailure: "warn" as const,
+      };
+      const recipe = { repository, target: { kind: "repository", paths: [] } };
+      const scanId = "scan_example_001";
+      const threadId = "thread-1";
+      await writeUsageSession(
+        codexHome,
+        threadId,
+        {
+          input_tokens: 2_000,
+          output_tokens: 0,
+          total_tokens: 2_000,
+        },
+        { cwd: scanDir },
+      );
+      const readConfig = mock(rejecting("native configuration failed"));
+      const runStreamed = mock(async () => ({
+        events: completedEvents(threadId),
+      }));
+      const thread = { id: threadId, runStreamed };
+      await using client = TestClient.withDependencies({
+        ...scanRuntimeDependencies(codexHome, scanDir),
+        environment: { CODEX_SECURITY_STATE_DIR: state },
+        canRunDirectDeepScan: () => false,
+        readDeepScanParentConfig: readConfig,
+        createCodex: () => ({
+          startThread: () => thread,
+          resumeThread: () => thread,
+        }),
+        runWorkbench: async (_options, args, input): Promise<JsonObject> => {
+          if (args[0] === "read-scan-usage")
+            return measuredScanUsage(2_000, 0, 0);
+          if (args[0] === "get-cli-scan-resume")
+            return {
+              scanId,
+              scanDir,
+              threadId,
+              targetId: "target_sha256_example",
+              targetRevision: "deadbeef",
+              recipe: mode === "standard" ? { ...recipe, ...leads } : recipe,
+              contract: { target: { allowedKinds: ["git_revision"] } },
+            };
+          return mockWorkbench(args, input);
+        },
+      });
+      await expect(
+        client.run(repository, {
+          mode,
+          ...(mode === "standard" && leads),
+          resumeScanId: scanId,
+          outputDir: scanDir,
+          maxCostUsd: 0.005,
+          postScanPrompt: "Summarize the failed scan.",
+        }),
+      ).rejects.toBeInstanceOf(ScanCostLimitExceededError);
+      expect(readConfig).not.toHaveBeenCalled();
+      expect(runStreamed).not.toHaveBeenCalled();
+    },
+  );
 
   test.each([
     ["turn.failed", "Scan failed", 2],
@@ -8829,6 +8851,60 @@ if __name__ == "__main__":
     ).prompt;
     expect(working).toContain(`working-tree changes against ${revision}`);
     expect(working).not.toContain(base);
+  });
+
+  test("a diff with alerts leaves sealing to the SDK and keeps progress tools out of failure follow-ups", async () => {
+    const { root, repository, codexHome, scanDir } = await scanDirectories();
+    initGit(repository);
+    await mkdir(join(root, "state"), { mode: 0o700 });
+    const file = join(root, "report.sarif");
+    await writeFile(
+      file,
+      JSON.stringify({
+        version: "2.1.0",
+        runs: [
+          {
+            tool: { driver: { name: "Example" } },
+            results: [{ message: { text: "Check the decoder." } }],
+          },
+        ],
+      }),
+    );
+    const turns: { prompt: string; progress: boolean }[] = [];
+    const postScanPrompt = "Summarize the failure.";
+    await using client = TestClient.withDependencies({
+      ...scanRuntimeDependencies(codexHome, scanDir),
+      environment: { CODEX_SECURITY_STATE_DIR: join(root, "state") },
+      createCodex: ({ configOverrides }) => {
+        const thread = {
+          id: "thread-1",
+          runStreamed: async (prompt: string) => {
+            const progress =
+              configOverrides?.some((entry) =>
+                entry.startsWith("mcp_servers.scan_progress="),
+              ) ?? false;
+            turns.push({ prompt, progress });
+            return {
+              events:
+                prompt === postScanPrompt
+                  ? completedEvents("thread-1")
+                  : failedEvents("Scan failed"),
+            };
+          },
+        };
+        return { startThread: () => thread, resumeThread: () => thread };
+      },
+    });
+    await expect(
+      client.run(repository, {
+        target: DiffTarget.workingTree({ base: "HEAD" }),
+        leadSources: [file],
+        postScanPrompt,
+      }),
+    ).rejects.toThrow("Scan failed");
+    expect(turns[0]!.prompt).not.toContain("complete_codex_security_scan");
+    expect(turns.map((t) => t.progress)).toEqual([true, false]);
+    expect(turns[1]!.prompt).toBe(postScanPrompt);
   });
 
   test("active alerts only add a team size notification to the Standard launch", async () => {

@@ -61,6 +61,11 @@ test("lead reviewer can correct invalid submissions and cite original filtered a
         { ...first, run: 0 },
         { ...first, result: 1 },
         { ...first, ruleId: "invented" },
+        { ...first, finding: { ...finding, codeEvidence: [] } },
+        {
+          ...first,
+          finding: { ...finding, validation: { disposition: "deferred" } },
+        },
         { ...first, finding: { ...finding, identity: undefined } },
         {
           ...first,

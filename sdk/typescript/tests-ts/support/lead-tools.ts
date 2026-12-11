@@ -17,7 +17,19 @@ export async function exampleLeadFinding() {
     extensions,
     ...finding
   } = example.findings[0]!;
-  return finding;
+  return Object.assign(finding, {
+    codeEvidence: [
+      {
+        id: "write",
+        label: "Archive write",
+        path: "src/extract.py",
+        startLine: 41,
+        code: "destination = root / entry.name",
+        explanation:
+          "The caller uses the archive entry without checking containment.",
+      },
+    ],
+  });
 }
 
 export function toolServer(

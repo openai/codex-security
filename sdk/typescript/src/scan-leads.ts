@@ -5,7 +5,6 @@ import { z } from "zod";
 import type { DependencyResolution } from "./dependency-tools.js";
 import { ConfigurationError, errorMessage } from "./errors.js";
 import { readRegularInputFileBytes } from "./prompt-files.js";
-import { asRecord } from "./record.js";
 import { resolveInputPath } from "./runtime.js";
 import {
   DEFAULT_LEAD_WORKERS,
@@ -257,15 +256,23 @@ function resultRuleId(tool: Record<string, unknown>) {
     -1,
   );
   return (result: Record<string, unknown>) => {
-    const rule = asRecord(result["rule"]);
-    return (
-      text(result["ruleId"]) ??
-      text(rule?.["id"]) ??
-      components(rule?.["toolComponent"])?.({
-        index: result["ruleIndex"],
-        ...rule,
-      }) ??
-      null
+    const rule =
+      result["rule"] === undefined ? {} : record(result["rule"], "SARIF rule");
+    const indexes = [result["ruleIndex"], rule["index"]].filter(
+      (index) => index !== undefined && index !== -1,
     );
+    const descriptor = components(rule["toolComponent"])?.({
+      ...rule,
+      index: indexes[0],
+    });
+    // Standalone IDs and genuinely unnamed results are valid. An explicit
+    // index must resolve, and all references must identify the same rule.
+    if (indexes.length && (!descriptor || new Set(indexes).size > 1))
+      throw new Error("Invalid SARIF rule index.");
+    const ids = [text(result["ruleId"]), text(rule["id"]), descriptor].filter(
+      Boolean,
+    );
+    if (new Set(ids).size > 1) throw new Error("SARIF rule IDs disagree.");
+    return ids[0] ?? null;
   };
 }

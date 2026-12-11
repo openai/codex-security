@@ -420,12 +420,20 @@ test("without a team announcement, the SDK seals Standard and supplementary find
   const file = join(root, "alerts.sarif");
   await writeFile(file, mixedSarif().document);
   const example = await exampleLeadFinding();
+  await mkdir(join(repository, "src"));
+  const write = example.codeEvidence[0]!;
+  await writeFile(
+    join(repository, "src/extract.py"),
+    "\n".repeat(40) + write.code + "\n".repeat(4),
+  );
+  await writeFile(join(repository, "src/import.py"), write.code + "\n");
   const standard = { ...example, provenance: { source: "local_plugin" } };
   const lead = {
     ...example,
     identity: { anchor: "import-archive-entry" },
     title: "A second unsafe archive extractor",
     locations: [{ path: "src/import.py", startLine: 1 }],
+    codeEvidence: [{ ...write, path: "src/import.py", startLine: 1 }],
   };
   const ruleId = "example.synthetic-rule";
   const runtime = preparedRuntime(home);
@@ -599,6 +607,12 @@ test("mixed leads share an inventory and review session separate from Standard, 
   expect(changed.stderr).toContain("original lead inputs");
   expect(changed.launch).toBeUndefined();
   await writeFile(file, document);
+  osvUnavailable = true;
+  const outage = await attempt(["scans", "resume", id]);
+  expect(outage.stderr).toContain("--leads ./advisories.sarif");
+  expect(outage.stderr).toContain(`scans resume ${id}`);
+  expect(outage.launch).toBeUndefined();
+  osvUnavailable = false;
   const resumed = await replay("resume");
   expect(resumed.threadId).toBe(launch.threadId);
   expect(resumed.leads?.reports).toEqual(reports);

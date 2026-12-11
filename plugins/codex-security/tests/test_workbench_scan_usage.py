@@ -1539,6 +1539,13 @@ def test_lead_budget_and_completion_include_prior_attempts_and_validation(tmp_pa
         scan.locate_threads({thread: (directory, at)})
     scan.write_rollout("child", [_token_event(at, 5)], parent="first")
 
+    if leads:
+        # A newer turn does not supersede an unindexed reviewer's usage.
+        partial = scan.read_usage(
+            "--validation-thread-id", "unindexed", "--validation-thread-id", "current"
+        )
+        assert partial["coverage"] == "partial"
+        assert "thread:unindexed" in partial["coverageScope"]
     live = scan.read_usage("--validation-thread-id", "current") if leads else scan.read_usage()
     scan.complete("--cost-json", json.dumps({"usage": live}))
     for usage in [live, scan.saved()["usage"]]:

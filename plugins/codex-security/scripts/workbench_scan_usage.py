@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import uuid
+from collections.abc import Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -339,7 +340,7 @@ def collect_scan_usage(
     scan: sqlite3.Row,
     *,
     thread_id: str | None = None,
-    validation_thread_id: str | None = None,
+    additional_thread_ids: Sequence[str] = (),
     completed_at: str | None = None,
     completed_turn_id: str | None = None,
 ) -> dict[str, Any]:
@@ -351,12 +352,11 @@ def collect_scan_usage(
     """
 
     owners, workers = _scan_threads(connection, scan)
-    parents = _thread_ids(thread_id, *owners)
+    # Require every observed independent session, even if its cwd has not
+    # appeared in the native index yet.
+    parents = _thread_ids(thread_id, *owners, *additional_thread_ids)
     roots = _thread_ids(*parents, *workers)
     parent_ids = set(parents)
-    if validation_thread_id:
-        roots.append(validation_thread_id)
-        parent_ids.add(validation_thread_id)
     warnings: set[str] = set()
     worker_directories = _scan_worker_directories(connection, scan, warnings)
     started_at = _timestamp(scan["started_at"])

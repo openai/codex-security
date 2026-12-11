@@ -10,6 +10,7 @@ import {
   toolRegistry,
 } from "./exploitability/investigation-session.js";
 import { validateLeadFindings } from "./lead-findings.js";
+import { asRecord } from "./record.js";
 import type { LeadReport } from "./scan-leads.js";
 import { requiredText } from "./scanner-import.js";
 
@@ -67,6 +68,11 @@ function bindLead(
     throw new Error(
       `Check the staged report name, zero-based result and original rule ID for ${report} runs[${run}].results[${result}].`,
     );
+  if (!Array.isArray(finding.codeEvidence) || !finding.codeEvidence.length)
+    throw new Error("Cite the affected code in finding.codeEvidence.");
+  const disposition = asRecord(finding.validation)?.["disposition"];
+  if (disposition != null && disposition !== "reportable")
+    throw new Error("Submit only reportable findings. Omit unresolved alerts.");
   if (
     typeof finding.ruleId === "string" &&
     /^(?:cve-\d+-\d+|ghsa-[\w-]+|cwe-\d+)$/iu.test(finding.ruleId)

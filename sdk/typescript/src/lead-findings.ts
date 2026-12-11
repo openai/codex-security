@@ -29,12 +29,13 @@ function keys({ ruleId, identity, title, locations }: DraftFinding) {
     startLine,
     endLine ?? startLine,
   ]);
-  const result = [JSON.stringify([title, ranges.sort()])];
-  if (identity)
-    result.push(
-      JSON.stringify([ruleId, identity.anchor, identity.instance ?? ""]),
-    );
-  return result;
+  const location = JSON.stringify([title, ranges.sort(), identity?.instance]);
+  return identity
+    ? [
+        JSON.stringify([ruleId, identity.anchor, identity.instance ?? ""]),
+        location,
+      ]
+    : [location];
 }
 
 function groupLeads(standard: DraftFinding[], leads: DraftFinding[]) {
@@ -137,7 +138,7 @@ export async function prepareLeadAppend({
   if (scan.reviewState) digest.update("coverage.json\0missing\0");
   const expectedDraftDigest = digest.digest("hex");
   const helper = await contractHelper();
-  const original: DraftFinding[] = helper.parseCanonicalScanDraft({
+  const draft: DraftFinding[] = helper.parseCanonicalScanDraft({
     scanId,
     manifest,
     findings,
@@ -146,10 +147,25 @@ export async function prepareLeadAppend({
 
   return {
     async append(submitted: unknown[], compare?: CompareLeads) {
-      const { candidates, citations } = groupLeads(
-        original,
-        await validateLeadFindings(submitted),
-      );
+      let leads = await validateLeadFindings(submitted);
+      let original = draft;
+      let records = findings.findings;
+      if (scan.mode !== "repository" || scan.scope?.excludePaths?.length) {
+        // A library-only draft row can be outside the registered scope. It
+        // must not absorb a caller that would survive the final scope filter.
+        const locations = [...draft, ...leads].map((row) => row.locations);
+        const { included } = await workbench(
+          workbenchArgs("check-finding-scope", { scanId }),
+          JSON.stringify(locations),
+        );
+        if (!Array.isArray(included) || included.length !== locations.length)
+          throw new Error("Missing finding scope decisions.");
+        const keep = (_: unknown, i: number) => included[i];
+        original = draft.filter(keep);
+        records = records.filter(keep);
+        leads = leads.filter((_, i) => included[draft.length + i]);
+      }
+      const { candidates, citations } = groupLeads(original, leads);
       let matches = new Map<DraftFinding, DraftFinding[]>();
       if (compare && candidates.length) {
         try {
@@ -191,7 +207,7 @@ export async function prepareLeadAppend({
         manifest: { ...manifest, scan: { ...scan } },
         findings: {
           ...findings,
-          findings: [...findings.findings, ...additions],
+          findings: [...records, ...additions],
         },
         reviewState,
       };

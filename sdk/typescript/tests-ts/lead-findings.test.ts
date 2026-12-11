@@ -32,14 +32,18 @@ function match(before = "standard-0") {
   });
 }
 
-async function standardDraft(path: string, customValidation = false) {
+async function standardDraft(
+  path: string,
+  { customValidation = false, scope = "" } = {},
+) {
   const repo = join(path, "repo");
   const scanDir = join(path, "scan");
   await mkdir(repo);
   await mkdir(scanDir, { mode: 0o700 });
   const workbench = workbenchCommand(python()!, join(path, "state"));
+  if (scope) await mkdir(join(repo, scope));
   const registration = await workbench(
-    scanRegistrationArguments(repo, scanDir),
+    scanRegistrationArguments(repo, scanDir, "standard", scope ? [scope] : []),
   );
   const scanId = String(registration["scanId"]);
   const options = {
@@ -198,9 +202,41 @@ test("exact and reworded alerts cite the sealed finding without adding or editin
   expect(report).toContain("EXAMPLE\\|\\[link\\]");
 });
 
+test("a scoped caller survives when the original draft only cited an excluded library", async () => {
+  await using tmp = await scopedTemporaryDirectory("codex-security-scope-");
+  const review = await standardDraft(tmp.path, { scope: "app" });
+  const caller = {
+    ...review.finding,
+    locations: [
+      { path: "app/upload.py", startLine: 4 },
+      ...review.finding.locations,
+    ],
+  };
+  await review.append([caller]);
+  const sealed = await review.seal();
+  expect(sealed.findings.findings.map((row) => row.locations)).toEqual([
+    caller.locations,
+  ]);
+});
+
+test("matching titles and ranges do not collapse sibling instances", async () => {
+  await using tmp = await scopedTemporaryDirectory("codex-security-sibling-");
+  const review = await standardDraft(tmp.path);
+  const sibling = {
+    ...review.finding,
+    identity: { ...review.finding.identity, instance: "second-archive" },
+  };
+  await review.append([sibling]);
+  const sealed = await review.seal();
+  expect(sealed.findings.findings.map((row) => row.identity)).toEqual([
+    review.standard.identity,
+    sibling.identity,
+  ]);
+});
+
 test("an unsupported match keeps the candidate for custom validation on its own surface", async () => {
   await using tmp = await scopedTemporaryDirectory("codex-security-surfaces-");
-  const review = await standardDraft(tmp.path, true);
+  const review = await standardDraft(tmp.path, { customValidation: true });
   await review.append([review.distinct], async () => match("unknown"));
   expect(review.warn).toHaveBeenCalledTimes(1);
   const { findings } = await readJson<FindingsDocument>(
