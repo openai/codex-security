@@ -1012,6 +1012,12 @@ def _read_rollout_usage(
             inherited_counters.clear()
             worker_reports.clear()
 
+    def discard_earlier_totals(total: int) -> None:
+        # A late snapshot can include the parent plus fewer receipts.
+        # Only totals the worker has not passed can still match.
+        while inherited_counters and inherited_counters[0][0] < total:
+            inherited_counters.popleft()
+
     def remember_report(report: dict[str, int], missing: set[str]) -> None:
         for key in missing_since:
             worker_reports.setdefault(key, []).append((report, missing))
@@ -1115,7 +1121,7 @@ def _read_rollout_usage(
             previous = receipts.copy()
         else:
             previous = matched
-            if has_inherited_prefix or worker_reports:
+            if has_inherited_prefix or worker_reports or requires_reset:
                 remember_report(previous, snapshot_missing)
         if receipts is continued_baseline:
             if pending_conflicts or requires_reset:
@@ -1477,9 +1483,8 @@ def _read_rollout_usage(
                         thread_usage[key] == period_receipts[key] + usage[key]
                         for key in ("inputTokens", "outputTokens")
                     )
-                    # A snapshot between the parent total and its first
-                    # possible extension can already include this response
-                    # on the worker alone. Wait for the thread to confirm it.
+                    if extends_period and unmatched_snapshot is not None:
+                        discard_earlier_totals(thread_usage["totalTokens"])
                     if (
                         extends_period
                         and unmatched_snapshot is not None
@@ -1490,9 +1495,12 @@ def _read_rollout_usage(
                         and _same_token_totals(unmatched_snapshot, previous)
                         and _same_token_totals(previous, thread_usage)
                     ):
-                        # The prior baseline can include the parent's writes.
+                        # No parent total fits. Carry the worker's own fields,
+                        # excluding any cache counts inherited from the parent.
                         previous = unmatched_snapshot
                         snapshot_ahead = True
+                        requires_reset = True
+                        drop_inherited_prefix()
                     restore = (
                         extends_period
                         and period_receipts["totalTokens"] > 0
@@ -1506,10 +1514,11 @@ def _read_rollout_usage(
                         )
                     )
                     if restore:
-                        # Equal-sized receipts can satisfy both counters.
-                        # Keep the alternative for a later, distinct snapshot.
+                        # A worker snapshot can fill gaps in the receipts.
+                        # Keep those fields when the next snapshot omits them.
                         if not (
-                            requires_reset and _same_token_totals(native_baseline, period_receipts)
+                            (requires_reset or worker_reports)
+                            and _same_token_totals(native_baseline, period_receipts)
                         ):
                             native_baseline = period_receipts.copy()
                     elif continued_baseline is not None and _same_token_totals(
@@ -1525,7 +1534,9 @@ def _read_rollout_usage(
                     elif native_baseline["totalTokens"] == 0:
                         period_receipts = _empty_token_usage()
                         extends_period = covers_thread
-                    if (has_inherited_prefix or worker_reports) and extends_period:
+                    if (
+                        has_inherited_prefix or worker_reports or requires_reset
+                    ) and extends_period:
                         comparison = _worker_receipt(
                             usage,
                             period_receipts,
@@ -1594,13 +1605,7 @@ def _read_rollout_usage(
                 if receipt_turn_id == current_turn_id:
                     _add_token_usage(period_receipts, comparison)
                     if has_inherited_prefix:
-                        # A late snapshot can cover fewer receipts if it includes
-                        # the parent. Discard totals the worker has already passed.
-                        while (
-                            inherited_counters
-                            and inherited_counters[0][0] < period_receipts["totalTokens"]
-                        ):
-                            inherited_counters.popleft()
+                        discard_earlier_totals(period_receipts["totalTokens"])
                         if native_baseline["totalTokens"] > period_receipts["totalTokens"]:
                             inherited_counters.append(
                                 (native_baseline["totalTokens"], period_receipts.copy())
@@ -1636,6 +1641,19 @@ def _read_rollout_usage(
             missing = _missing_cache_fields(payload)
             if "reasoning_output_tokens" not in payload["info"]["total_token_usage"]:
                 missing.add("reasoningOutputTokens")
+            if (
+                has_inherited_prefix
+                and unmatched_snapshot is not None
+                and _same_token_totals(snapshot, unmatched_snapshot)
+            ):
+                # A sparse repeat only inherits fields the worker reported
+                # at this total, never the parent's cache breakdown.
+                reported = missing - snapshot_missing
+                for key in reported:
+                    snapshot[key] = unmatched_snapshot[key]
+                if "cacheWriteInputTokens" in reported:
+                    snapshot.pop("cacheWriteInputTokensReported", None)
+                missing -= reported
             snapshot_missing = missing.copy()
             # A snapshot can rule out the parent before the thread fills
             # a gap. Keep later reports until that correction arrives.

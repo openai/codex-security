@@ -1211,13 +1211,18 @@ def test_worker_snapshot_can_still_include_the_parent(scan_usage, tmp_path, posi
 
 
 @pytest.mark.parametrize("position", [0, 1, 2])
-def test_worker_reset_drops_the_parents_unclassified_input(scan_usage, tmp_path, position):
+@pytest.mark.parametrize("parent_inputs", [30, 40])
+def test_worker_reset_drops_the_parents_unclassified_input(
+    scan_usage, tmp_path, position, parent_inputs
+):
     events = _worker_responses()
     events.insert(position, _token_event(START, 50, 5, cached_input_tokens=None, writes=30))
     usage = _read_worker_snapshots(
         scan_usage,
         tmp_path,
-        _token_event(START, 30, 3, cached_input_tokens=20, writes=None),
+        _token_event(
+            START, parent_inputs, parent_inputs // 10, cached_input_tokens=20, writes=None
+        ),
         events,
         turn="turn-scan-worker",
         following=_token_event(START, 60, 6, cached_input_tokens=15, writes=40),
@@ -1706,4 +1711,74 @@ def test_a_leading_worker_snapshot_does_not_inherit_parent_writes(scan_usage, tm
     )
     assert usage.tokens["totalTokens"] == 110
     assert usage.tokens["cacheWriteInputTokens"] == 3
+    assert not usage.warnings
+
+
+@pytest.mark.parametrize("position", [2, 3])
+def test_worker_total_can_fall_between_two_parent_totals(scan_usage, tmp_path, position):
+    events = list(_worker_cache_receipts([(size, 0, 0, 0) for size in (20, 30, 20, 20)]))
+    # The parent plus one response would have 60 inputs, and two would
+    # have 90. Only the worker can explain the intermediate 70.
+    events.insert(position, _token_event(START, 70, 7))
+    events.append(_token_event(START, 90, 9))
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        _token_event(START, 40, 4),
+        events,
+        turn="legacy",
+        following=_token_event(START, 100, 10),
+    )
+    assert usage.tokens["totalTokens"] == 110
+    assert not usage.warnings
+
+
+@pytest.mark.parametrize("repeat_first", [True, False])
+def test_sparse_repeat_keeps_the_workers_own_write_count(scan_usage, tmp_path, repeat_first):
+    first, second = _worker_cache_receipts([(20, 8, None, None), (30, 22, 3, None)])
+    events = [first, _token_event(START, 50, 5, cached_input_tokens=30, writes=15), second]
+    events.insert(
+        2 if repeat_first else 3, _token_event(START, 50, 5, cached_input_tokens=30, writes=None)
+    )
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        _token_event(START, 40, 4, writes=10),
+        events,
+        turn="legacy",
+        following=_token_event(START, 70, 7, cached_input_tokens=30, writes=15),
+    )
+    assert usage.tokens["cacheWriteInputTokens"] == 3
+    assert usage.tokens["totalTokens"] == 77
+    assert not usage.warnings
+
+
+@pytest.mark.parametrize("snapshot_first", [True, False])
+@pytest.mark.parametrize("position", [0, 1, 2])
+def test_sparse_extension_keeps_confirmed_worker_reads(
+    scan_usage, tmp_path, snapshot_first, position
+):
+    events = []
+    for index, (size, total) in enumerate(((20, 20), (30, 50), (10, 60))):
+        response = _response_event(START, "scan-worker", str(index), size, size // 10)
+        cumulative = _tokens(total, total // 10, cached_input_tokens=None)
+        response["payload"].update(
+            usage=_tokens(size, size // 10, cached_input_tokens=0 if index else None),
+            thread_token_usage=cumulative,
+            turn_token_usage=cumulative,
+        )
+        events.append(response)
+    events.insert(position, _token_event(START, 50, 5, cached_input_tokens=20))
+    events.insert(3 if snapshot_first else 4, _token_event(START, 60, 6, cached_input_tokens=None))
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        _token_event(START, 40, 4, cached_input_tokens=40),
+        events,
+        turn="legacy",
+        following=_token_event(START, 70, 7, cached_input_tokens=20),
+    )
+    # The worker snapshot already covered all 20 reads before the legacy turn.
+    assert usage.tokens["cachedInputTokens"] == 0
+    assert usage.tokens["totalTokens"] == 77
     assert not usage.warnings
