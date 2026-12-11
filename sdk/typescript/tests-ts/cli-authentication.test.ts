@@ -2121,7 +2121,7 @@ if (status && process.env.TEST_STORED) {
 
 test("login requires a single sign-in mode", async () => {
   const deps = dependencies();
-  const run = mock(async () => 0);
+  const run = mock<typeof deps.runCodex>(resolving(0));
   deps.runCodex = run;
   const { runCli, stderr } = createCliTest(main);
   for (const flags of [
@@ -2133,6 +2133,13 @@ test("login requires a single sign-in mode", async () => {
   }
   expect(stderr.text()).toContain("Choose only one");
   expect(run).not.toHaveBeenCalled();
+  expect(
+    await runCli(
+      ["login", "--device-auth", "--device-auth=false", "--with-api-key"],
+      deps,
+    ),
+  ).toBe(0);
+  expect(run.mock.lastCall?.[0]).toEqual(["login", "--with-api-key"]);
 });
 
 test("invalid sign-in options point to stdin", async () => {

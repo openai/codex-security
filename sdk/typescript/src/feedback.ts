@@ -41,12 +41,15 @@ export async function sendFeedback(
   const feedback = config["feedback"];
   if (
     feedback !== undefined &&
-    (!isRecord(feedback) ||
-      (feedback["enabled"] !== undefined &&
-        typeof feedback["enabled"] !== "boolean"))
+    (!isRecord(feedback) || feedback instanceof Date)
   )
+    throw new CodexSecurityError(
+      "Codex feedback must be a table. Use feedback.enabled = false to disable feedback.",
+    );
+  const enabled = feedback?.["enabled"];
+  if (enabled !== undefined && typeof enabled !== "boolean")
     throw new CodexSecurityError("Codex feedback.enabled must be a boolean.");
-  if (feedback?.["enabled"] === false) {
+  if (enabled === false) {
     throw new CodexSecurityError(
       "Sending feedback is disabled by configuration.",
     );

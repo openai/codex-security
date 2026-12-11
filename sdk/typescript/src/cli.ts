@@ -8187,13 +8187,12 @@ export async function main(
           },
         ],
         async run({ options }) {
-          if (
-            [
-              options.deviceAuth,
-              options.withApiKey,
-              options.withAccessToken,
-            ].filter(Boolean).length > 1
-          )
+          const modes = [
+            ...(options.deviceAuth ? ["--device-auth"] : []),
+            ...(options.withApiKey ? ["--with-api-key"] : []),
+            ...(options.withAccessToken ? ["--with-access-token"] : []),
+          ];
+          if (modes.length > 1)
             throw new CodexSecurityError(
               "Choose only one of --device-auth, --with-api-key or --with-access-token.",
             );
@@ -8207,12 +8206,7 @@ export async function main(
               ),
             );
             const status = await dependencies.runCodex(
-              [
-                "login",
-                ...(options.deviceAuth ? ["--device-auth"] : []),
-                ...(options.withApiKey ? ["--with-api-key"] : []),
-                ...(options.withAccessToken ? ["--with-access-token"] : []),
-              ],
+              ["login", ...modes],
               undefined,
               environment,
             );
@@ -8802,26 +8796,20 @@ export async function main(
         /[A-Z]/g,
         (letter) => `-${letter.toLowerCase()}`,
       );
-      if (command === "login" && equals >= 0) {
-        const credentialOption = canonicalOption.replace(/^--no-/, "--");
+      if (equals >= 0 && !["true", "false"].includes(value.slice(equals + 1))) {
+        const positiveOption = canonicalOption.replace(/^--no-/, "--");
         if (
-          ["--with-api-key", "--with-access-token"].includes(
-            credentialOption,
-          ) &&
-          !["true", "false"].includes(value.slice(equals + 1))
+          command === "login" &&
+          ["--with-api-key", "--with-access-token"].includes(positiveOption)
         )
-          return `Pipe the credential on stdin and use ${credentialOption} without a value.`;
-      }
-      if (equals >= 0 && optionFields) {
+          return `Pipe the credential on stdin and use ${positiveOption} without a value.`;
         const name = option
           .slice(2)
           .replace(/-([a-z])/g, (_, letter: string) => letter.toUpperCase());
-        const field = Object.hasOwn(optionFields, name)
-          ? optionFields[name]
-          : undefined;
         if (
-          isBooleanOption(field) &&
-          !["true", "false"].includes(value.slice(equals + 1))
+          optionFields &&
+          Object.hasOwn(optionFields, name) &&
+          isBooleanOption(optionFields[name])
         ) {
           return `Invalid boolean value for ${option}: ${diagnosticValue(value.slice(equals + 1))}. Use ${option}, ${option}=true, or ${option}=false.`;
         }

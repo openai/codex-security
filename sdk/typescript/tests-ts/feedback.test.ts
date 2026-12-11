@@ -332,4 +332,8 @@ test("feedback checks the same mixed-case home as login and rejects invalid pref
   await expect(send()).rejects.toThrow("disabled by configuration");
   await writeFile(join(CODEX_HOME, "config.toml"), 'feedback.enabled="false"');
   await expect(send()).rejects.toThrow("must be a boolean");
+  for (const config of ["feedback = false", "feedback = 2026-01-01"]) {
+    await writeFile(join(CODEX_HOME, "config.toml"), config);
+    await expect(send()).rejects.toThrow("feedback.enabled = false");
+  }
 });
