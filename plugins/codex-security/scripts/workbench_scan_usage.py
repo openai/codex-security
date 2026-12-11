@@ -73,6 +73,7 @@ def stored_scan_cost_fields(value: str | None, *, for_merge: bool = False) -> di
             ("tokenTimeMissing", bool),
             ("rolloutTokenTime", bool),
             ("rolloutTimes", dict),
+            ("tokenScope", list),
             ("tokenAttempts", list),
             ("tokenWrites", int),
             ("tokenRoles", dict),
@@ -223,6 +224,7 @@ def merge_scan_usage_fields(
         # Preserve the evidence for the winning count independently of the
         # latest coverage. A partial retry can add attempts or lose workers.
         source = next((item for reading, item in sources if reading is selected), {})
+        token_scope = source.get("tokenScope", selected.get("coverageScope", []))
         if "tokensUpdatedAt" in usage:
             if source.get("rolloutTimes"):
                 merged["rolloutTimes"] = source["rolloutTimes"]
@@ -230,8 +232,7 @@ def merge_scan_usage_fields(
                 if source.get("rolloutTokenTime"):
                     merged["rolloutTokenTime"] = True
                 else:
-                    scope = usage.get("coverageScope", [])
-                    attempts = [key for key in scope if key.startswith("worker-attempt:")]
+                    attempts = [key for key in token_scope if key.startswith("worker-attempt:")]
                     if attempts:
                         merged["tokenAttempts"] = source.get("tokenAttempts", attempts)
         # Older records kept a single price alongside the write subtotal.
@@ -296,12 +297,12 @@ def merge_scan_usage_fields(
     priced_usage = usage
     if usage is not None:
         merged["usage"] = usage
-        # An unresolved partial report can leave the merged coverage unscoped.
-        # Keep the aggregate even when we can no longer attribute its events.
-        scope = set(usage.get("coverageScope", []))
-        for key in ("rolloutTimes", "tokenAttempts"):
-            if key in merged and not scope.issuperset(merged[key]):
-                del merged[key]
+        # Coverage can lose its scope when a partial report has no thread IDs.
+        # Keep the winning reading's IDs privately for the next retry.
+        if ("rolloutTimes" in merged or "tokenAttempts" in merged) and not set(
+            usage.get("coverageScope", [])
+        ).issuperset(token_scope):
+            merged["tokenScope"] = token_scope
         # A newer, smaller coverage report cannot relax the workers' write limit.
         if "tokenRoles" in merged and "tokenWrites" not in merged:
             priced_usage = {**usage, "byRole": merged["tokenRoles"]}
@@ -621,6 +622,7 @@ def collect_retry_usage(
     legacy = previous.get("source") == "codex_runtime" and not stored.get("rolloutTokenTime")
     receipts: dict[str, tuple[str, dict[str, Any]]] = {}
     replaced: dict[str, str] = {}
+    current_times = options.setdefault("event_times", {})
     current = collect_scan_usage_safely(
         connection,
         scan,
@@ -628,7 +630,7 @@ def collect_retry_usage(
         replaced_rollouts=replaced,
         **options,
     )
-    scope = set(previous.get("coverageScope", []))
+    scope = set(stored.get("tokenScope", previous.get("coverageScope", [])))
     current_roles = current.get("byRole", {})
     if (
         not scope.issubset(current.get("coverageScope", []))
@@ -648,6 +650,13 @@ def collect_retry_usage(
         if key not in replaced or _timestamp_ns(replaced[key]) < _timestamp_ns(at)
     }
     if len(surviving) != len(times):
+        # Lowering the aggregate timestamp could let an old reading from a
+        # different worker win, even when the parent has not changed.
+        if any(
+            key not in current_times or _timestamp_ns(current_times[key]) < _timestamp_ns(at)
+            for key, at in surviving.items()
+        ):
+            return stored, current
         previous = previous.copy()
         if surviving:
             previous["tokensUpdatedAt"] = max(surviving.values(), key=_timestamp_ns)

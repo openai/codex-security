@@ -268,7 +268,7 @@ def encode_scan_cost(cost: Any, *, stored: bool = True) -> str:
             allowed.add("rolloutTokenTime")
         if stored and isinstance(cost["usage"], dict):
             usage = cost["usage"]
-            keys = usage.get("coverageScope")
+            keys = cost.get("tokenScope", usage.get("coverageScope"))
             scope = (
                 {key for key in keys if isinstance(key, str)} if isinstance(keys, list) else set()
             )
@@ -299,6 +299,14 @@ def encode_scan_cost(cost: Any, *, stored: bool = True) -> str:
                 and len(set(attempts)) == len(attempts)
             ):
                 allowed.add("tokenAttempts")
+            if (
+                "tokenScope" in cost
+                and ("rolloutTimes" in allowed or "tokenAttempts" in allowed)
+                and isinstance(keys, list)
+                and len(keys) == len(scope)
+                and all(keys)
+            ):
+                allowed.add("tokenScope")
         token_threads = cost.get("tokenThreadCount")
         if stored and type(token_threads) is int and token_threads > 0:
             allowed.add("tokenThreadCount")
@@ -375,7 +383,7 @@ def encode_scan_cost(cost: Any, *, stored: bool = True) -> str:
             and cost["usage"].get("cacheWriteInputTokensReported") is False
             and (
                 cost.get("multiThreadAt") is None
-                or usage_timestamp(cost["multiThreadAt"]) is not None
+                or _timestamp_ns(cost["multiThreadAt"]) is not None
             )
         ):
             allowed.add("multiThreadAt")
