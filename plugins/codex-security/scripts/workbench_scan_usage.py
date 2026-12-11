@@ -1420,13 +1420,19 @@ def _read_rollout_usage(
                         # A second snapshot may have advanced before this receipt.
                         reconcile_resumed_snapshot(continued_baseline, defer_conflict=True)
                     elif (
+                        has_inherited_prefix
+                        and snapshot_ahead
+                        and period_receipts["totalTokens"] == 0
+                        and _same_token_totals(previous, native_baseline)
+                    ):
+                        # The first match includes the parent. If its cache counts
+                        # conflict, a later receipt can confirm a worker-only reset.
+                        continued_baseline = native_baseline
+                        native_baseline = usage.copy()
+                        reconcile_resumed_snapshot(continued_baseline, defer_conflict=True)
+                    elif (
                         first_after_resume
-                        # The first receipt can already explain a leading
-                        # snapshot when a worker inherited its parent's counts.
-                        or (
-                            snapshot_ahead
-                            and (has_inherited_prefix or period_receipts["totalTokens"] > 0)
-                        )
+                        or (snapshot_ahead and period_receipts["totalTokens"] > 0)
                     ) and _same_token_totals(previous, native_baseline):
                         reconcile_resumed_snapshot(native_baseline)
                 last_thread_usage = thread_usage

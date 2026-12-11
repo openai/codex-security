@@ -1147,3 +1147,39 @@ def test_worker_keeps_the_prefix_when_reset_writes_cannot_fit(
     )
     assert usage.tokens == _counts(60, 0, 6, cache_write_input_tokens=30)
     assert not usage.warnings
+
+
+@pytest.mark.parametrize("snapshot_first", [False, True])
+def test_worker_reset_can_explain_an_early_snapshot_that_excludes_the_parent(
+    scan_usage, tmp_path, snapshot_first
+):
+    first = _response_event(START, "scan-worker", "first", 20, 2, cached_input_tokens=15)
+    second = _response_event(START, "scan-worker", "second", 30, 3)
+    total = _tokens(50, 5, cached_input_tokens=15, writes=30)
+    second["payload"].update(
+        usage=_tokens(30, 3, writes=30),
+        thread_token_usage=total,
+        turn_token_usage=total,
+    )
+    # Parent and first receipt add up to 50 inputs too, but their 30 reads
+    # cannot fit alongside 30 writes. Both worker receipts together fit.
+    snapshot = _token_event(START, 50, 5, cached_input_tokens=None, writes=30)
+    receipts = [first, second]
+    receipts.insert(0 if snapshot_first else 2, snapshot)
+    worker = _rollout(
+        tmp_path,
+        "scan-worker",
+        [
+            *receipts,
+            _task(START, "task_complete", "turn-scan-worker"),
+            _task(START, "task_started", "legacy"),
+            _token_event(START, 60, 6, cached_input_tokens=15, writes=30),
+        ],
+        parent_thread_id="scan-parent",
+        copied_events=[_token_event(START, 30, 3, cached_input_tokens=15)],
+    )
+    usage = _measure_rollout(
+        scan_usage, worker, START, START, thread_id="scan-worker", parent_id="scan-parent"
+    )
+    assert usage.tokens == _counts(60, 15, 6, cache_write_input_tokens=30)
+    assert not usage.warnings
