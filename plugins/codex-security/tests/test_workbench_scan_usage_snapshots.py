@@ -1405,9 +1405,10 @@ def test_late_cache_correction_reaches_the_next_snapshot_once(scan_usage, tmp_pa
 
 
 @pytest.mark.parametrize("position", [0, 1, 2, 3])
+@pytest.mark.parametrize("intervening", [False, True])
 @pytest.mark.parametrize("first_report", [1, 2])
 def test_thread_and_snapshot_can_supply_the_same_missing_reads(
-    scan_usage, tmp_path, position, first_report
+    scan_usage, tmp_path, position, first_report, intervening
 ):
     events = []
     for index, (size, total) in enumerate(((20, 20), (30, 50), (10, 60))):
@@ -1430,7 +1431,11 @@ def test_thread_and_snapshot_can_supply_the_same_missing_reads(
         )
         events.append(response)
     events.insert(position, _token_event(START, 50, 5, cached_input_tokens=25, writes=None))
-    events.append(_token_event(START, 90, 9, cached_input_tokens=None, writes=50))
+    if intervening and position <= 2:
+        events.insert(3, _token_event(START, 80, 8, cached_input_tokens=None, writes=40))
+    events.append(
+        _token_event(START, 90, 9, cached_input_tokens=25 if intervening else None, writes=50)
+    )
     usage = _read_worker_snapshots(
         scan_usage,
         tmp_path,
@@ -1438,4 +1443,87 @@ def test_thread_and_snapshot_can_supply_the_same_missing_reads(
         events,
     )
     assert usage.tokens == _counts(60, 0, 6, cache_write_input_tokens=40)
+    assert not usage.warnings
+
+
+@pytest.mark.parametrize("thread_reset", [False, True])
+def test_restart_carries_writes_without_treating_them_as_a_report(
+    scan_usage, tmp_path, thread_reset
+):
+    events = []
+    parent_inputs = 10 if thread_reset else 30
+    prefix = 10 if thread_reset else 0
+    if thread_reset:
+        events.extend(
+            [
+                _response_event(START, "scan-worker", "before", 10, 1),
+                _token_event(START, 20, 2, writes=None),
+            ]
+        )
+    restart = _task(START, "task_started", "turn-scan-worker")
+    for index, (size, reads, total, cached, writes) in enumerate(
+        [
+            (20, 8, 20, 8, None),
+            (30, 27, 50, 35, 3),
+            (30 - prefix, 25 - prefix, 80 - prefix, 60 - prefix, 0),
+        ]
+    ):
+        if index == (0 if thread_reset else 1):
+            events.append(restart)
+        response = _response_event(START, "scan-worker", str(index), size, size // 10)
+        response["payload"].update(
+            usage=_tokens(size, size // 10, cached_input_tokens=reads, writes=writes),
+            thread_token_usage=_tokens(
+                total, total // 10, cached_input_tokens=cached, writes=15 if index else None
+            ),
+            turn_token_usage=_tokens(
+                total + prefix, (total + prefix) // 10, cached_input_tokens=cached, writes=None
+            ),
+        )
+        events.append(response)
+        if index == 1:
+            events.append(
+                _token_event(
+                    START,
+                    80 - prefix,
+                    (80 - prefix) // 10,
+                    cached_input_tokens=60 - prefix,
+                    writes=None,
+                )
+            )
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        _token_event(START, parent_inputs, parent_inputs // 10, writes=10),
+        events,
+        turn="legacy",
+        following=_token_event(
+            START, 90 - prefix, (90 - prefix) // 10, cached_input_tokens=60 - prefix, writes=15
+        ),
+    )
+    assert usage.tokens["totalTokens"] == 99
+    assert not usage.warnings
+
+
+@pytest.mark.parametrize("position", [0, 1, 2, 3])
+def test_a_delayed_write_count_rechecks_the_original_snapshot(scan_usage, tmp_path, position):
+    events = []
+    for index, (size, total) in enumerate(((20, 20), (10, 30), (20, 50))):
+        response = _response_event(START, "scan-worker", str(index), size, size // 10)
+        response["payload"].update(
+            usage=_tokens(size, size // 10, writes=(None, 0, 3)[index]),
+            thread_token_usage=_tokens(total, total // 10, writes=15 if index == 2 else None),
+            turn_token_usage=_tokens(total, total // 10, writes=None),
+        )
+        events.append(response)
+    events.insert(position, _token_event(START, 50, 5, cached_input_tokens=30, writes=None))
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        _token_event(START, 30, 3, writes=10),
+        events,
+        turn="legacy",
+        following=_token_event(START, 60, 6, cached_input_tokens=30, writes=15),
+    )
+    assert usage.tokens["totalTokens"] == 66
     assert not usage.warnings

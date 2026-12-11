@@ -991,6 +991,7 @@ def _read_rollout_usage(
     inherited_counters: deque[tuple[int, dict[str, int]]] = deque()
     missing_since: dict[str, int] = {}
     snapshot_missing: set[str] = set()
+    worker_reports: dict[str, list[tuple[dict[str, int], set[str]]]] = {}
     observed_response_usage = _empty_token_usage()
     response_ids: set[str] = set()
     current_turn_id: str | None = None
@@ -1009,14 +1010,34 @@ def _read_rollout_usage(
             prefix_unclassified = 0
             prefix_missing_cache = set()
             inherited_counters.clear()
+            worker_reports.clear()
+
+    def remember_report(report: dict[str, int]) -> None:
+        if has_inherited_prefix:
+            for key in missing_since:
+                worker_reports.setdefault(key, []).append((report, snapshot_missing))
+
+    def correct_counter(counter: dict[str, int], key: str, start: int, extra: int) -> bool:
+        # Only a snapshot that actually reported this field covers the gap.
+        # A carry across a restart, or a later sparse snapshot, cannot tell us.
+        prefix = counter["totalTokens"] - period_receipts["totalTokens"]
+        for report, missing in worker_reports.get(key, ()):
+            if not prefix + start < report["totalTokens"] <= counter["totalTokens"]:
+                continue
+            if key not in missing:
+                return True
+            # Check the original total, before later receipts added capacity.
+            if _uncached_input(report) < extra:
+                pending_conflicts.append((report, missing))
+                return False
+            report[key] += extra
+        counter[key] += extra
+        return True
 
     def backfill_worker_counts(receipt: dict[str, int], comparison: dict[str, int]) -> None:
         # An explicit receipt splits a delayed thread total into the current
         # response and a correction to an earlier, incomplete response.
-        nonlocal native_baseline
-        matched = period_receipts["totalTokens"] > 0 and _same_token_totals(
-            previous, native_baseline
-        )
+        nonlocal native_baseline, continued_baseline
         for key, start in list(missing_since.items()):
             if start == period_receipts["totalTokens"]:
                 continue
@@ -1030,14 +1051,13 @@ def _read_rollout_usage(
                 if earlier["totalTokens"] <= start:
                     break
                 earlier[key] += extra
-            # A snapshot can have supplied the very same correction.
-            prefix = native_baseline["totalTokens"] - period_receipts["totalTokens"]
-            covered = prefix + start < previous["totalTokens"] <= native_baseline["totalTokens"]
-            if not covered or key in snapshot_missing:
-                native_baseline[key] += extra
-        if matched and _uncached_input(native_baseline) < 0:
-            pending_conflicts.append((previous, snapshot_missing))
-            native_baseline = period_receipts.copy()
+            if not correct_counter(native_baseline, key, start, extra):
+                native_baseline = period_receipts.copy()
+            if continued_baseline is not None and not correct_counter(
+                continued_baseline, key, start, extra
+            ):
+                continued_baseline = None
+            worker_reports.pop(key, None)
 
     def check_pending_conflicts(counter: dict[str, int] | None = None) -> None:
         # A snapshot that conflicts with the continuing counter must fit
@@ -1081,6 +1101,7 @@ def _read_rollout_usage(
             previous = receipts.copy()
         else:
             previous = matched
+            remember_report(previous)
         if receipts is continued_baseline:
             if pending_conflicts or requires_reset:
                 warnings.add("token_breakdown_unavailable")
@@ -1358,11 +1379,14 @@ def _read_rollout_usage(
                     period_reads_missing = False
                     inherited_counters.clear()
                     missing_since.clear()
+                    worker_reports.clear()
                 if "cached_input_tokens" not in payload["usage"]:
                     period_reads_missing = True
                     missing_since["cachedInputTokens"] = period_receipts["totalTokens"]
+                    worker_reports.pop("cachedInputTokens", None)
                 if usage.get("cacheWriteInputTokensReported") is False:
                     missing_since["cacheWriteInputTokens"] = period_receipts["totalTokens"]
+                    worker_reports.pop("cacheWriteInputTokens", None)
                 if thread_reset:
                     check_pending_conflicts()
                     # When the response covers the reset period, fill only
@@ -1714,6 +1738,8 @@ def _read_rollout_usage(
             ):
                 delta["cacheWriteInputTokensReported"] = False
             previous = baseline
+            if matched_parent or matches_receipts:
+                remember_report(baseline)
             unmatched_snapshot = not (matches_receipts or matched_parent or reset)
             pre_scan_baseline = timestamp < started_at
             if isinstance(current_turn_id, str):
