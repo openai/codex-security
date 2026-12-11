@@ -2,7 +2,7 @@
 
 Use a YAML or JSON file to reuse a scan scope, cost limit, or findings threshold.
 Select the file with `-c FILE` (or `--config FILE`) on `scan`, `bulk-scan`,
-`scan-components`, or `info`. The repository is a separate command argument.
+`scan-components`, `review-events`, or `info`. The repository is a separate command argument.
 
 For [experimental dependency investigations](../sdk/typescript/docs/cli.md#experimental-dependency-investigations),
 `cs exploitability check CVE-2099-0001 --config FILE` runs each analyzer with
@@ -200,6 +200,13 @@ when `$CODEX_HOME` is unset.
 
 See [owner suggestions](../sdk/typescript/docs/cli.md#scan-options-and-output) for
 supported scan types, cost-limit behavior, and the saved report.
+
+`review-events` reads the `review_events` section of the selected file.
+`screen_with_decisions` enables the optional first pass and defaults to `false`.
+`decisions_cutoff` accepts a confidence from 0 to 1 and defaults to 0.95.
+The corresponding CLI flags are `--screen-with-decisions` and `--decisions-cutoff`.
+`loadProjectConfig()` exposes both values as `reviewEvents.screenWithDecisions` and
+`reviewEvents.decisionsCutoff` when the section is present.
 
 Patching, PR creation, publication, post-scan prompt files, and machine-specific
 plugin or Python selection remain explicit CLI/SDK inputs.

@@ -73,6 +73,12 @@ Open the Markdown report at the CLI’s **REPORT** path or the SDK’s
 `result.reportPath`. Reports and logs can contain source code, credentials, and
 vulnerability details. Review them before sharing.
 
+## Review audit events
+
+Use `cs review-events` or `reviewSecurityEvents()` to assess CEF records in related
+groups with optional historical context. See the [batch format and SDK example](https://github.com/openai/codex-security/blob/main/sdk/typescript/docs/cli.md#review-audit-events)
+for supported input formats and optional Decisions screening.
+
 ## Local security model
 
 Scans run with your operating-system permissions. Start them with only the

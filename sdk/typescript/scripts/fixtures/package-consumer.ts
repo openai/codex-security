@@ -290,3 +290,23 @@ export function storage(key: () => Promise<string>) {
     process.env["CODEX_SECURITY_EMBEDDINGS_URL"],
   );
 }
+
+export async function reviewEvents(
+  batch: sdk.SecurityEventBatch,
+  file: string,
+): Promise<sdk.SecurityEventReview> {
+  const { reviewEvents: settings } = await sdk.loadProjectConfig(file);
+  return sdk.reviewSecurityEvents(batch, {
+    ...settings,
+    decisionsCutoff: 0.98,
+    cyberAccessProgram: "daybreak_blue",
+  });
+}
+
+export function reviewNativeEvents(input: sdk.SecurityEventInput) {
+  return sdk.reviewSecurityEvents(input);
+}
+
+export function reviewCefRecords(records: string[]) {
+  return sdk.reviewSecurityEvents(records);
+}

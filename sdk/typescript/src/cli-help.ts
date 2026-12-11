@@ -11,7 +11,14 @@ const COMMAND_GROUPS: readonly Group[] = [
   ],
   [
     "Review results",
-    ["scans", "findings", "classify-severity", "dedupe", "suggest-owners"],
+    [
+      "scans",
+      "findings",
+      "classify-severity",
+      "review-events",
+      "dedupe",
+      "suggest-owners",
+    ],
   ],
   ["Import and share", ["import", "publish", "export"]],
   ["Automate", ["bulk-scan", "scan-components", "install-hook"]],
