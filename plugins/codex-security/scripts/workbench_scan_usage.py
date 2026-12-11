@@ -993,6 +993,7 @@ def _read_rollout_usage(
     worker_totals: dict[tuple[int, int], dict[str, int]] = {}
     worker_adjustments: dict[str, tuple[dict[str, int], int]] = {}
     missing_since: dict[str, int] = {}
+    cache_limits: dict[str, int] = {}
     snapshot_missing: set[str] = set()
     worker_reports: dict[str, list[tuple[dict[str, int], set[str]]]] = {}
     observed_response_usage = _empty_token_usage()
@@ -1148,6 +1149,45 @@ def _read_rollout_usage(
                     break
                 subtotal[key] += extra
 
+    def check_worker_cache(
+        usage: dict[str, int], thread: dict[str, int] | None, reads_missing: bool
+    ) -> None:
+        # Snapshot order can change while the same thread keeps growing.
+        # Only compare a continuous sequence of responses from its start.
+        if thread is not None and _same_token_totals(thread, usage):
+            cache_limits.update(cachedInputTokens=0, cacheWriteInputTokens=0, combined=0)
+        elif (
+            not cache_limits
+            or thread is None
+            or last_thread_usage is None
+            or any(
+                thread[key] != last_thread_usage[key] + usage[key]
+                for key in ("inputTokens", "outputTokens")
+            )
+        ):
+            cache_limits.clear()
+            return
+        # A delayed count can use free input only from responses that omitted it.
+        writes_missing = usage.get("cacheWriteInputTokensReported") is False
+        free = _uncached_input(usage)
+        cache_limits["cachedInputTokens"] += usage["cachedInputTokens"] + (
+            free if reads_missing else 0
+        )
+        cache_limits["cacheWriteInputTokens"] += usage["cacheWriteInputTokens"] + (
+            free if writes_missing else 0
+        )
+        # Reads and writes can draw on the same missing input only once.
+        cache_limits["combined"] += usage["inputTokens"] - (
+            0 if reads_missing or writes_missing else free
+        )
+        if (
+            thread["cachedInputTokens"] > cache_limits["cachedInputTokens"]
+            or thread["cacheWriteInputTokens"] > cache_limits["cacheWriteInputTokens"]
+            or thread["cachedInputTokens"] + thread["cacheWriteInputTokens"]
+            > cache_limits["combined"]
+        ):
+            warnings.add("token_breakdown_unavailable")
+
     def backfill_worker_counts(receipt: dict[str, int], comparison: dict[str, int]) -> None:
         # An explicit receipt splits a delayed thread total into the current
         # response and a correction to an earlier, incomplete response.
@@ -1213,6 +1253,8 @@ def _read_rollout_usage(
                 pending_conflicts.append((previous, previous_missing))
             if pending_conflicts or requires_reset:
                 return
+        # Matching the latest snapshot does not settle earlier worker totals.
+        leading_snapshots.pop((previous["inputTokens"], previous["outputTokens"]), None)
         unmatched_snapshot = None
         previous_missing = missing
         if matched is None:
@@ -1474,6 +1516,10 @@ def _read_rollout_usage(
                     continue
                 response_ids.add(response_id)
                 thread_usage = _usage_counts(payload.get("thread_token_usage"))
+                if session.parent_thread_id is not None:
+                    check_worker_cache(
+                        usage, thread_usage, "cached_input_tokens" not in payload["usage"]
+                    )
                 first_after_resume = (
                     receipt_turn_id == current_turn_id
                     and response_usage["totalTokens"] == 0
@@ -1601,11 +1647,16 @@ def _read_rollout_usage(
                             leading = None
                         else:
                             native_baseline = worker_counter(period_receipts)
-                            # The thread delta below already includes any count
-                            # it confirms from a repeated parent snapshot.
-                            for key in missing_since:
-                                if thread_usage[key] > period_receipts[key] + usage[key]:
-                                    native_baseline[key] = period_receipts[key]
+                            # An explicit thread count already includes the current
+                            # response. Only keep tentative counts for missing fields.
+                            if thread_reads is not None:
+                                native_baseline["cachedInputTokens"] = period_receipts[
+                                    "cachedInputTokens"
+                                ]
+                            if thread_usage.get("cacheWriteInputTokensReported") is not False:
+                                native_baseline["cacheWriteInputTokens"] = period_receipts[
+                                    "cacheWriteInputTokens"
+                                ]
                             requires_reset = True
                             # Pending snapshots still belong to this worker.
                             # Discard any cache fields borrowed from the parent.
@@ -1808,7 +1859,6 @@ def _read_rollout_usage(
             if (
                 reset
                 and has_inherited_prefix
-                and unmatched_snapshot is not None
                 and leading_snapshots
                 and (
                     not period_receipts["totalTokens"]
@@ -1986,6 +2036,7 @@ def _read_rollout_usage(
                 delta["cacheWriteInputTokensReported"] = False
             previous = baseline
             if track_worker and (matched_earlier or matches_receipts):
+                leading_snapshots.pop((snapshot["inputTokens"], snapshot["outputTokens"]), None)
                 remember_report(baseline, snapshot_missing)
             unmatched_snapshot = None if matches_receipts or matched_earlier or reset else snapshot
             if track_worker and unmatched_snapshot is not None:

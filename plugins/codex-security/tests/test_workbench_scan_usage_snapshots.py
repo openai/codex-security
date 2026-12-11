@@ -2235,3 +2235,108 @@ def test_leading_worker_snapshot_and_thread_total_fill_writes_only_once(
     usage = _read_worker_snapshots(scan_usage, tmp_path, parent, events)
     assert not usage.warnings
     assert usage.tokens["totalTokens"] == 88
+
+
+def test_parent_match_keeps_an_earlier_pending_worker_snapshot(scan_usage, tmp_path):
+    parent = _token_event(START, 60, 6)
+    first, second, third = _worker_cache_receipts([(60, 0, 0, 0), (10, 0, 0, 0), (50, 0, 0, 0)])
+    events = [
+        first,
+        _token_event(START, 70, 7),
+        _token_event(START, 120, 12),
+        parent,
+        second,
+        third,
+    ]
+    usage = _read_worker_snapshots(
+        scan_usage, tmp_path, parent, events, turn="legacy", following=_token_event(START, 130, 13)
+    )
+    assert not usage.warnings
+    assert usage.tokens["totalTokens"] == 143
+
+
+@pytest.mark.parametrize("position", [3, 4])
+def test_current_response_can_account_for_all_thread_writes(scan_usage, tmp_path, position):
+    parent = _token_event(START, 60, 6, cached_input_tokens=50, writes=10)
+    first, second, third = _worker_cache_receipts(
+        [(60, 50, None, None), (10, 0, 10, 10), (10, 10, 0, None)]
+    )
+    events = [
+        first,
+        parent,
+        _token_event(START, 70, 7, cached_input_tokens=50, writes=None),
+        second,
+        third,
+    ]
+    events.insert(position, _token_event(START, 80, 8, cached_input_tokens=60, writes=None))
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        parent,
+        events,
+        turn="legacy",
+        following=_token_event(START, 90, 9, cached_input_tokens=60, writes=10),
+    )
+    assert not usage.warnings
+    assert usage.tokens["totalTokens"] == 99
+    assert usage.tokens["cacheWriteInputTokens"] == 10
+
+
+def test_partial_thread_report_preserves_known_worker_writes(scan_usage, tmp_path):
+    parent = _token_event(START, 60, 6, cached_input_tokens=50, writes=10)
+    first, second = _worker_cache_receipts([(60, 50, None, None), (10, 10, 0, 10)])
+    second["payload"]["thread_token_usage"]["cache_write_input_tokens_reported"] = False
+    events = [
+        first,
+        parent,
+        _token_event(START, 70, 7, cached_input_tokens=60, writes=None),
+        second,
+    ]
+    usage = _read_worker_snapshots(
+        scan_usage,
+        tmp_path,
+        parent,
+        events,
+        turn="legacy",
+        following=_token_event(START, 80, 8, cached_input_tokens=60, writes=10),
+    )
+    assert not usage.warnings
+    assert usage.tokens["totalTokens"] == 88
+    assert usage.tokens["cacheWriteInputTokens"] == 0
+
+
+@pytest.mark.parametrize("writes", [10, 11])
+@pytest.mark.parametrize("delayed", [False, True])
+def test_thread_backfill_must_fit_the_response_that_omitted_writes(
+    scan_usage, tmp_path, writes, delayed
+):
+    parent = _token_event(START, 60, 6, cached_input_tokens=50, writes=10)
+    first, second, third = _worker_cache_receipts(
+        [(60, 50, None, None), (10, 0, 0, None if delayed else writes), (10, 10, 0, writes)]
+    )
+    events = [
+        first,
+        parent,
+        _token_event(START, 70, 7, cached_input_tokens=50, writes=None),
+        _token_event(START, 80, 8, cached_input_tokens=60, writes=None),
+        second,
+        third,
+    ]
+    usage = _read_worker_snapshots(scan_usage, tmp_path, parent, events)
+    assert usage.warnings == ({"token_breakdown_unavailable"} if writes > 10 else set())
+
+
+@pytest.mark.parametrize("writes", [10, 11])
+def test_delayed_thread_reads_and_writes_share_the_same_gap(scan_usage, tmp_path, writes):
+    first, second, third = _worker_cache_receipts(
+        [(60, 50, None, None), (10, 0, 0, None), (10, 0, 0, writes)]
+    )
+    first["payload"]["usage"].pop("cached_input_tokens")
+    for receipt in (first, second):
+        receipt["payload"]["thread_token_usage"].pop("cached_input_tokens")
+    for receipt in (first, second, third):
+        receipt["payload"]["turn_token_usage"].pop("cached_input_tokens")
+    usage = _read_worker_snapshots(
+        scan_usage, tmp_path, _token_event(START, 40, 4), [first, second, third]
+    )
+    assert usage.warnings == ({"token_breakdown_unavailable"} if writes > 10 else set())
