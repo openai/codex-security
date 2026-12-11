@@ -78,6 +78,7 @@
     "scripts/windows_scan_local_files.py",
     "scripts/workbench/__init__.py",
     "scripts/workbench/handoff.py",
+    "scripts/workbench/receipt_snapshots.py",
     "scripts/workbench/retained_coverage.py",
     "scripts/workbench/retained_records.py",
     "scripts/workbench/runtime_toml.py",
