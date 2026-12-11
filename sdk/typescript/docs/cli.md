@@ -325,6 +325,9 @@ comparisons, and deduplication preserve that selection. Relative helper paths an
 `auth.cwd` resolve from `CODEX_HOME` (default `~/.codex`). Comparisons and reviews
 also honor the selected command provider in that home's `config.toml`.
 
+Check `modelProvider` and `model` against the file profile with `--dry-run --json`.
+A missing file can select defaults. For an `env_key`, add `--auth api-key` to catch an unset key.
+
 For OrcaRouter, save this profile in `$CODEX_HOME/orcarouter.config.toml`
 (default `~/.codex/orcarouter.config.toml`), then run
 `codex-security scan . --codex 'profile="orcarouter"'`. Sign in to the 1Password CLI and
@@ -345,6 +348,11 @@ args = ["read", "op://Private/OrcaRouter/credential"]
 ```
 
 This profile was tested up to the outgoing Responses request using a local service.
+
+Save [Standard Compute's manual Codex settings](https://docs.standardcompute.com/agents/codex#manual-configuration)
+in `$CODEX_HOME/standardcompute.config.toml`. Add `web_search = "disabled"` at
+the top to match its launcher. Export `STANDARD_COMPUTE_API_KEY` and run
+`codex-security scan . --codex 'profile="standardcompute"' --auth api-key`.
 
 For other providers, set their key and select a model the provider supports:
 
