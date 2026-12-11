@@ -99,7 +99,7 @@ import stringWidth from "string-width";
 import Ajv2020, { type ValidateFunction } from "ajv/dist/2020.js";
 import { formatCliHelp } from "./cli-help.js";
 import { escapeReportOutput } from "./cli-report-output.js";
-import { formatJsonTokenView, type TokenView } from "./cli-token-view.js";
+import { formatOutputView, type TokenView } from "./cli-token-view.js";
 import {
   formatCoverageScope,
   formatScopePath,
@@ -2831,11 +2831,6 @@ export async function main(
   const frameworkCapture = captureOutput();
   let rawExportOutput = false;
   let escapeFrameworkOutput = false;
-  let reportOutput: { format: string; data: unknown } | undefined;
-  const structuredReport = <T>(format: string, data: T): T => {
-    reportOutput = { format, data };
-    return data;
-  };
   let batchedVerification = false;
   let deferredVerificationDiagnostic: string | undefined;
   let streamedLogs: Awaited<ReturnType<typeof readSavedScanLogs>> | undefined;
@@ -2843,7 +2838,7 @@ export async function main(
   let structuredError = false;
   let failedResultOutput:
     | {
-        format: Formatter.Format;
+        format: "json" | "jsonl" | "toon" | "yaml";
         code?: string;
         message: string;
       }
@@ -3107,8 +3102,9 @@ export async function main(
       missingRepositoryHistory?: boolean;
     } = {},
   ): T => {
-    if (result === undefined || !useInteractiveHistory(format))
-      return structuredReport(format, result);
+    if (result === undefined || !useInteractiveHistory(format)) {
+      return result;
+    }
     renderedOutput = renderScanHistory(result, command, {
       columns: output.columns,
       color:
@@ -3277,13 +3273,12 @@ export async function main(
             signal: controller.signal,
           },
         );
-        if (!useInteractiveHistory(format))
-          return structuredReport(format, result);
-        renderedOutput = renderImportedFindings(
-          result.repository,
-          result.findings,
-          output.columns || 96,
-        );
+        if (useInteractiveHistory(format))
+          renderedOutput = renderImportedFindings(
+            result.repository,
+            result.findings,
+            output.columns || 96,
+          );
         return result;
       } catch (error) {
         if (controller.signal.aborted) {
@@ -6035,7 +6030,7 @@ export async function main(
         if (!options.dryRun && useDefaultOutput(format)) {
           return;
         }
-        return structuredReport(format, outcome.data);
+        return outcome.data;
       },
     });
   }
@@ -7381,13 +7376,13 @@ export async function main(
       }),
       async run({ options, format }) {
         const validationResult = (data: Record<string, unknown>) => {
-          if (exitCode !== 0 && fullOutput && !frameworkFlags.tokenView?.count)
+          if (exitCode !== 0 && includeFailureResults(format))
             failedResultOutput = {
               format,
               code: "VALIDATION_FAILED",
               message: `Validation exited with status ${exitCode}.`,
             };
-          return structuredReport(format, data);
+          return data;
         };
         let knowledgeBase: PreparedKnowledgeBase | undefined;
         try {
@@ -7553,13 +7548,7 @@ export async function main(
             return 2;
           });
           const text = report.text();
-          // Partial reports stay in prose unless a filter or token window
-          // requires a structured value.
-          if (
-            (exitCode === 0 && frameworkFlags.transformFlag) ||
-            (text &&
-              (frameworkFlags.tokenView || frameworkFlags.filters.length))
-          )
+          if (frameworkFlags.transformFlag && (text || exitCode === 0))
             return validationResult({ report: text });
           if (text)
             await writeCliOutput(output, escapeTerminalText(text, true));
@@ -8026,13 +8015,13 @@ export async function main(
                 )
               : undefined;
             if (structuredOutput) {
-              return structuredReport(format, {
+              return {
                 ...patchResult,
                 ...(patchRisk === undefined
                   ? {}
                   : { patchRisk: { report: patchRisk.report } }),
                 ...(pullRequest === undefined ? {} : { pullRequest }),
-              });
+              };
             }
             return;
           }
@@ -8148,18 +8137,17 @@ export async function main(
             );
           }
           if (structuredOutput)
-            return structuredReport(format, {
+            return {
               ...patchResult,
               ...(jsonOutput ? { report: report.text() } : {}),
               ...(pullRequest === undefined ? {} : { pullRequest }),
-            });
+            };
         } catch (error) {
           if (exitCode === 0) exitCode = 2;
           const message = errorMessage(error);
           errorOutput.write(`codex-security: ${diagnosticValue(message)}\n`);
           if (!structuredOutput) throw error;
           structuredError = true;
-          reportOutput = { format, data: undefined };
           const failure = {
             code:
               error instanceof PatchCommandError ? error.code : "PATCH_FAILED",
@@ -8879,6 +8867,19 @@ export async function main(
   const frameworkFlags = parseFrameworkArguments(argv, {
     scan: command === "scan",
     dependencyReport,
+    report:
+      !inspection &&
+      [
+        "validate",
+        "patch",
+        "scan import",
+        "scans list",
+        "scans show",
+        "scans match",
+        "scans compare",
+        "findings list",
+        "findings imported",
+      ].includes(commandPath),
   });
   const frameworkArgv = frameworkFlags.args;
   const { jsonFormat, fullOutput } = frameworkFlags;
@@ -8917,7 +8918,7 @@ export async function main(
         await writeCliOutput(
           output,
           scanCommand && frameworkFlags.tokenView
-            ? formatJsonTokenView(
+            ? formatOutputView(
                 rendered,
                 jsonFormat,
                 fullOutput,
@@ -9181,13 +9182,11 @@ export async function main(
             streamedLogs,
             frameworkOutput ? JSON.parse(frameworkOutput).cta : undefined,
           );
-    if (failedResultOutput && !isJsonFormat(failedResultOutput.format)) {
-      // Markdown uses section headings for nested envelopes and a table
-      // for a flat object such as { ok: true }.
-      const success =
-        failedResultOutput.format === "md"
-          ? "## ok\n\ntrue"
-          : Formatter.format({ ok: true }, failedResultOutput.format);
+    if (
+      failedResultOutput?.format === "toon" ||
+      failedResultOutput?.format === "yaml"
+    ) {
+      const success = Formatter.format({ ok: true }, failedResultOutput.format);
       const prefix = success.endsWith("\n") ? success : `${success}\n`;
       // Keep Incur's rendered data, metadata, and output controls intact.
       if (frameworkOutput.startsWith(prefix)) {
@@ -9244,19 +9243,29 @@ export async function main(
     }
     if (jsonFormat && unfilteredFailure && !failedResultOutput)
       response = Formatter.format(unfilteredFailure, jsonFormat) + "\n";
-    if (jsonFormat && frameworkFlags.tokenView && !inspection)
-      response = formatJsonTokenView(
-        response,
-        jsonFormat,
+    const { reportFormat, transformFlag, tokenView } = frameworkFlags;
+    if (reportFormat && !jsonFormat && transformFlag) {
+      // The internal envelope must not turn a diagnostic into raw JSON.
+      if (structuredError && !fullOutput) return exitCode;
+      response = formatOutputView(
+        frameworkOutput,
+        reportFormat,
         fullOutput,
-        frameworkFlags.tokenView,
+        tokenView,
+        true,
       );
-    if (reportOutput)
-      response = escapeReportOutput(
-        response,
-        reportOutput,
-        fullOutput ? undefined : frameworkFlags.filters.at(-1),
-      );
+    } else {
+      if (reportFormat && (jsonFormat || renderedOutput === undefined))
+        response = escapeReportOutput(response, reportFormat);
+      if (jsonFormat && tokenView && !inspection)
+        response = formatOutputView(
+          response,
+          jsonFormat,
+          fullOutput,
+          tokenView,
+          !!reportFormat,
+        );
+    }
     await writeCliOutput(output, logOutput ?? response);
     return exitCode;
   } catch (error) {
@@ -9617,7 +9626,11 @@ function normalizeImportArguments(
 
 function parseFrameworkArguments(
   argv: readonly string[],
-  { scan, dependencyReport }: { scan: boolean; dependencyReport: boolean },
+  {
+    scan,
+    dependencyReport,
+    report,
+  }: { scan: boolean; dependencyReport: boolean; report: boolean },
 ) {
   if (scan) {
     for (const flag of OUTPUT_SWITCHES) {
@@ -9718,10 +9731,19 @@ function parseFrameworkArguments(
     : fullOutput
       ? "--full-output"
       : tokenArguments[0];
-  if (!jsonFormat) args.push(...tokenArguments);
+  // Incur applies token controls before terminal escaping. Let it carry
+  // filtered report values and metadata in JSON, then render the requested
+  // format and apply the window at the output boundary.
+  const reportFormat: Formatter.Format | undefined = report
+    ? (jsonFormat ?? (format === "md" || format === "yaml" ? format : "toon"))
+    : undefined;
+  if (!jsonFormat && reportFormat && transformFlag)
+    args.push("--json", "--full-output");
+  else if (!jsonFormat) args.push(...tokenArguments);
   return {
     args,
     formats,
+    reportFormat,
     htmlReport,
     jsonFormat,
     fullOutput,
