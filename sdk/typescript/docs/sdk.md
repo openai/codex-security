@@ -200,6 +200,7 @@ is no exclusions. Requested exclusions are recorded in `result.manifest.scan.sco
 | `mode`                                      | `"standard"` (default) or `"deep"`. Deep scans support repositories and paths. |
 | `leadSources`                               | Local Standard inputs. List SARIF 2.1.0 paths and/or `"dependencies"`.         |
 | `leadWorkers`                               | Extra workers across all sources (default `"20%"`).                            |
+| `onLeadResolutionFailure`                   | If dependency source is missing, `"fail"` (default) or `"warn"` and skip.      |
 | `knowledgeBasePaths`                        | Supporting text, PDF, DOCX files, or directories.                              |
 | `scanPrompt` / `scanPromptFile`             | Additional scan instructions. Inline text takes precedence.                    |
 | `validationPrompt` / `validationPromptFile` | Custom validation instructions for standard scans.                             |
@@ -214,20 +215,39 @@ is no exclusions. Requested exclusions are recorded in `result.manifest.scan.sco
 The exported `ScanOptions` type describes all options and callbacks. For full
 CLI behavior, see [scan options and output](cli.md#scan-options-and-output).
 
-For a local Standard scan, use `preflight()` to preview the
-[alert sources](lead-scans.md) and worker percentage. The `"dependencies"`
-source lists pinned versions by count and identifies their ecosystems.
-`run()` downloads the OSV archives and matches versions locally before
-starting the scan. If an archive fails to load, pass a SARIF 2.1.0 path in
-`leadSources` in place of `"dependencies"`. Matching CVEs receive
-[EPSS scores](lead-scans.md#prioritize-dependency-alerts-with-epss) when available.
+For local Standard scans, `preflight()` previews the [alert sources](lead-scans.md),
+worker percentage and resolution policy offline. Only supplied SARIF files
+have `sha256` and `alerts` values. The entry `{ source: "dependencies" }`
+means dependency checks are pending.
+
+With `"dependencies"`, `run()` starts with an agent turn that checks the
+exact versions it finds against OSV and locates
+[implementation files in the checkout](lead-scans.md#prepare-local-source).
+This step counts toward `maxCostUsd`. The `maxTimeMinutes` investigation
+allowance starts after setup. The scanner downloads advisory
+data and optional
+[EPSS scores](lead-scans.md#prioritize-dependency-alerts-with-epss). It
+never downloads or installs packages.
+
+By default, missing source for a match stops the scan before Standard
+discovery. Use `"warn"` to skip those matches and receive details through
+`onWarning`.
 
 ```ts
-const options = { leadSources: ["dependencies", "../results.sarif"] };
+import type { ScanOptions } from "@openai/codex-security";
+
+const options: ScanOptions = {
+  leadSources: ["dependencies", "../results.sarif"],
+  onLeadResolutionFailure: "warn",
+  onWarning: (message) => console.warn(message),
+};
 const plan = await security.preflight(".", options);
-console.log(plan.leadSources, plan.leadWorkers);
+console.log(plan.leadSources, plan.leadWorkers, plan.onLeadResolutionFailure);
 const result = await security.run(".", options);
 ```
+
+Both policies stop on OSV archive failures or invalid SARIF. For a
+SARIF-only scan, omit `"dependencies"` and `onLeadResolutionFailure`.
 
 Set `ownerSuggestions: true` or run `codex-security scan --owner-suggestions`
 to write `owner-suggestions.json` beside a completed committed Git scan. Project

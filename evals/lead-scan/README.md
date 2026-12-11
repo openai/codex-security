@@ -5,8 +5,8 @@ share a pending read between requests. Only one application lets requests from
 different accounts use that renderer together.
 Compare Standard scans with and without
 [`--leads`](../../sdk/typescript/docs/lead-scans.md) on both callers.
-The separate [five-application benchmark](RESULTS.md) compares Standard
-with 20%, 50% and 100% extra workers reviewing full dependency reports.
+The [five-application study](RESULTS.md) compares two earlier prototypes
+with Standard at 20%, 50% and 100% extra workers.
 
 ## Check the pair offline
 

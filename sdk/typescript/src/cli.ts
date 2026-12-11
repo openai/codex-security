@@ -1404,6 +1404,7 @@ const scanPreflightOutput = z.looseObject({
   knowledgeBasePaths: ScanSettingsSchema.shape.knowledgeBasePaths,
   leadSources: z.array(leadSourcePreview).optional(),
   leadWorkers: ScanSettingsSchema.shape.leadWorkers,
+  onLeadResolutionFailure: ScanSettingsSchema.shape.onLeadResolutionFailure,
   excludePaths: ScanSettingsSchema.shape.excludePaths,
   scanPromptFile: ScanSettingsSchema.shape.scanPromptFile,
   validationPromptFile: ScanSettingsSchema.shape.validationPromptFile,
@@ -5782,6 +5783,8 @@ export async function main(
             ScanSettingsSchema.shape.leadSources.description!,
           ),
           leadWorkers: ScanSettingsSchema.shape.leadWorkers,
+          onLeadResolutionFailure:
+            ScanSettingsSchema.shape.onLeadResolutionFailure,
           maxTime: ScanSettingsSchema.shape.maxTimeMinutes,
           ...DEEP_SCAN_OPTION_SCHEMAS,
           ...modelOptions(
@@ -9351,7 +9354,7 @@ async function prepareScanArgumentsFromRecipe(
     invalidRecipe("contains an invalid target");
   }
   const mode = read("mode", "an invalid mode");
-  const leadSources = read("leadSources", "invalid scan inputs") ?? [];
+  const leadSources = read("leadSources", "invalid scan inputs");
   const config = recipe["config"];
   if (config === undefined || !isJsonObject(config)) {
     invalidRecipe("contains invalid configuration");
@@ -9451,8 +9454,12 @@ async function prepareScanArgumentsFromRecipe(
           : kind === "working_tree"
             ? DiffTarget.workingTree({ base: reference ?? "HEAD" })
             : "repository",
-    leadSources: resolveLeadSources(leadSources, directory),
+    leadSources: leadSources && resolveLeadSources(leadSources, directory),
     leadWorkers: read("leadWorkers", "an invalid lead worker percentage"),
+    onLeadResolutionFailure: read(
+      "onLeadResolutionFailure",
+      "an invalid lead resolution failure policy",
+    ),
     knowledgeBasePaths: knowledgeBasePaths.map((path) =>
       resolveInputPath(path, directory),
     ),

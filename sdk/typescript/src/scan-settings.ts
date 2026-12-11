@@ -11,6 +11,7 @@ export type ScanAuthMode = (typeof SCAN_AUTH_MODES)[number];
 export const DEFAULT_SCAN_AUTH = "auto";
 export const DEFAULT_SCAN_MODE = "standard";
 export const DEFAULT_LEAD_WORKERS = "20%";
+export const DEFAULT_ON_LEAD_RESOLUTION_FAILURE = "fail";
 export const REPORTABLE_SEVERITIES = [
   "critical",
   "high",
@@ -109,7 +110,7 @@ export const ScanSettingsSchema = DeepScanSettingsSchema.extend({
     .array(inputPath)
     .optional()
     .describe(
-      "Use dependencies to match OSV advisories locally and add EPSS scores, or supply a SARIF 2.1.0 file. Repeat to combine sources.",
+      "Pass a SARIF 2.1.0 file or use dependencies to have Codex find pinned versions and check them against OSV within the scan budget. Repeat to combine sources.",
     ),
   leadWorkers: z
     .string()
@@ -118,6 +119,11 @@ export const ScanSettingsSchema = DeepScanSettingsSchema.extend({
     .describe(
       `Extra investigators for all --leads inputs as a percentage of the initial Standard workers (default ${DEFAULT_LEAD_WORKERS}).`,
     ),
+  onLeadResolutionFailure: z.enum(["fail", "warn"]).optional().meta({
+    default: DEFAULT_ON_LEAD_RESOLUTION_FAILURE,
+    description:
+      "If a dependency match lacks readable source in the checkout, fail before Standard discovery (default) or warn and skip that version. Requires --leads=dependencies.",
+  }),
   maxTimeMinutes: z
     .number()
     .positive()

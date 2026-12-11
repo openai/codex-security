@@ -49,15 +49,21 @@ To scan only committed changes from `origin/main` to `HEAD`, run
 even when it finds vulnerabilities. Add `--fail-on-severity high` to exit with
 code `1` for high or critical findings.
 
-To [check alerts during a local Standard scan](docs/lead-scans.md), use
-OSV to check pinned dependencies or supply a SARIF report. Add
-`--dry-run --json` to preview local inputs without downloading advisories
-or calling the model.
+To [review alerts during a local Standard scan](docs/lead-scans.md), supply
+a SARIF report or check the pinned dependencies Codex finds against OSV.
+For the OSV check, prepare the [matching source](docs/lead-scans.md#prepare-local-source)
+in the checkout first. The scanner never downloads or installs packages.
 
 ```sh
 cs scan . --leads=dependencies
 cs scan . --leads ../results.sarif
 ```
+
+Dependency setup counts toward `--max-cost`. By default, missing
+source for a match stops the scan before Standard discovery. Add
+`--on-lead-resolution-failure=warn` to skip those matches with a warning.
+`--dry-run --json` previews SARIF counts offline and leaves dependency
+checks pending.
 
 ## Run a scan from TypeScript
 

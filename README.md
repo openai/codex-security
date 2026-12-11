@@ -67,9 +67,8 @@ For a headless machine, see [device or SSH login](sdk/typescript/docs/cli.md#aut
 
 ### Scan options
 
-Use [`--leads`](sdk/typescript/docs/lead-scans.md) to check alerts during a
-local Standard scan. Pass a SARIF report or use `--leads=dependencies`
-to check pinned dependencies against OSV.
+By default, `cs scan .` runs a Standard review of the whole checkout.
+You can narrow its scope or switch to Deep.
 
 ```bash
 # Scan selected paths.
@@ -81,12 +80,14 @@ cs scan . --exclude-path examples/
 # Scan committed changes from a base revision to HEAD.
 cs scan . --diff origin/main
 
-# Count active alerts in a SARIF report without starting a model scan.
-cs scan . --leads ../results.sarif --dry-run --json
-
 # Run a deep scan of the repository.
 cs scan . --mode deep
 ```
+
+To [check existing alerts](sdk/typescript/docs/lead-scans.md) during a local
+Standard scan, pass `--leads ../results.sarif`. Use `--leads=dependencies`
+to match pinned versions against OSV. That step uses the scan budget and
+requires local source for each match by default. It never installs packages.
 
 Use `cs scan . --max-time 15` for an advisory 15-minute Standard investigation
 allowance. See [investigation time](sdk/typescript/docs/cli.md#set-investigation-time)

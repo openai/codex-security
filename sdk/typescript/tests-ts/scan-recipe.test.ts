@@ -1,5 +1,14 @@
-import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { existsSync } from "node:fs";
+import {
+  mkdir,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { zipSync } from "fflate";
 import { afterEach, expect, test } from "bun:test";
@@ -9,10 +18,12 @@ import { resolveCodexProfile, type JsonObject } from "../src/config.js";
 import type { LeadRequest } from "../src/dependency-leads.js";
 import { codexSecurityCredentialHome } from "../src/runtime.js";
 import { dependencies } from "./cli-fixtures.js";
+import { initGitFixture } from "./git-fixture.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { TestClient, mockWorkbench } from "./support/api-client.js";
 import {
   completedCodex,
+  completedEvents,
   preparedRuntime,
   scanRuntimeDependencies,
 } from "./support/api-events.js";
@@ -129,12 +140,65 @@ async function readLeads(directory: string) {
   };
 }
 
+const codecSource = ".venv/lib/python3.12/site-packages/codec.py";
+
+async function prepareDependencies(
+  override: string,
+  scanDir: string,
+  repository: string,
+) {
+  const servers = parse(override)["mcp_servers"] as {
+    dependency_investigation: { url: string };
+  };
+  const server = servers.dependency_investigation;
+  expect(server).toMatchObject({
+    required: true,
+    default_tools_approval_mode: "approve",
+  });
+  async function call(name: string) {
+    const response = await fetch(server.url, {
+      method: "POST",
+      headers: {
+        accept: "application/json, text/event-stream",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name, arguments: {} },
+      }),
+    });
+    const { result } = (await response.json()) as {
+      result: { isError?: boolean };
+    };
+    return !result.isError;
+  }
+
+  const dirs = (await readdir(scanDir)).filter((name) =>
+    name.startsWith("dependency-leads-"),
+  );
+  expect(dirs).toHaveLength(1);
+  const dir = join(scanDir, dirs[0]!);
+  const pin = { ecosystem: "PyPI", name: "codec", version: "1.2.0" };
+  await writeFile(join(dir, "packages.json"), JSON.stringify([pin]));
+  if (!(await call("match_dependencies"))) return;
+  const path = join(dir, "matches.json");
+  const matches = JSON.parse(await readFile(path, "utf8"));
+  expect(matches).toEqual([{ ...pin, source: null }]);
+  if (existsSync(join(repository, codecSource)))
+    matches[0].source = codecSource;
+  await writeFile(path, JSON.stringify(matches));
+  await call("check_sources");
+}
+
 // Use the real recipe producer, workbench and CLI replay. Stop at inference
 // after recording the public settings and native provider file for the turn.
 async function campaign(
   mode: Mode,
   resumable = mode !== "standard",
   requestLeadData?: LeadRequest,
+  now?: () => number,
 ) {
   const dirs = await directories();
   const { root, repository, home, scanDir, environment } = dirs;
@@ -143,6 +207,7 @@ async function campaign(
   async function attempt(args: string[], overrides?: JsonObject) {
     const { runCli, stdout, stderr } = createCliTest(main);
     let launch!: Launch;
+    let dependencyThread: string | undefined;
     const status = await runCli([...args, "--json"], {
       ...dependencies({ environment, currentDirectory: root }),
       runWorkbench: command,
@@ -152,6 +217,7 @@ async function campaign(
           {
             environment,
             requestLeadData,
+            now,
             prepareRuntime: async () => ({
               ...preparedRuntime(home),
               deepScanConfigPath: join(home, "deep.toml"),
@@ -164,9 +230,20 @@ async function campaign(
               return command(args, input);
             },
             createCodex: async (options) => {
+              const resolver = options.configOverrides?.find(
+                (entry) =>
+                  entry.startsWith("mcp_servers=") &&
+                  entry.includes("dependency_investigation"),
+              );
               const thread = (id: string, cwd?: string) => ({
                 id,
                 async runStreamed(prompt: string) {
+                  if (resolver) {
+                    dependencyThread = id;
+                    await prepareDependencies(resolver, cwd!, repository);
+                    return { events: completedEvents(id) };
+                  }
+                  if (dependencyThread) expect(id).toBe(dependencyThread);
                   const profile =
                     options.nativeProfile &&
                     join(
@@ -275,13 +352,14 @@ function dependencyAlert(scan: Launch) {
   return results[0].properties;
 }
 
-test("mixed leads use live OSV, verify the same evidence on resume and refresh on rerun", async () => {
+test("mixed leads resolve local sources before Standard and guard supplied SARIF on resume", async () => {
   const cve = "CVE-2099-1234";
   const osvURL =
     "https://osv-vulnerabilities.storage.googleapis.com/PyPI/all.zip";
   const requests: string[] = [];
-  let details = "Requires an untrusted input.";
+  let osvUnavailable = false;
   let score = 0.1;
+  let clock = Date.UTC(2026, 0, 1);
   const { root, repository, start, attempt } = await campaign(
     "standard",
     true,
@@ -289,13 +367,15 @@ test("mixed leads use live OSV, verify the same evidence on resume and refresh o
       requests.push(url);
       expect(init.body).toBeUndefined();
       if (url === osvURL) {
+        clock += 120_000;
+        if (osvUnavailable) return new Response(null, { status: 403 });
         const files = ["GHSA-a", "GHSA-b"].map((id) => [
           id + ".json",
           Buffer.from(
             JSON.stringify({
               id,
               aliases: [cve],
-              details,
+              details: "Requires an untrusted input.",
               database_specific: { severity: "HIGH" },
               affected: [
                 {
@@ -315,8 +395,15 @@ test("mixed leads use live OSV, verify the same evidence on resume and refresh o
         ),
       );
     },
+    () => clock,
   );
-  await writeFile(join(repository, "requirements.txt"), "codec==1.2.0\n");
+  initGitFixture(repository, {
+    "requirements.txt": "codec==1.2.0\n",
+    ".gitignore": ".venv/\n",
+  });
+  const source = join(repository, codecSource);
+  await mkdir(dirname(source), { recursive: true });
+  await writeFile(source, "value = 1");
 
   const file = join(root, "alerts.sarif");
   const { document, filtered } = mixedSarif();
@@ -328,19 +415,25 @@ test("mixed leads use live OSV, verify the same evidence on resume and refresh o
     "--leads",
     file,
     "--lead-workers=200%",
+    "--on-lead-resolution-failure=warn",
+    "--max-time=6",
   ];
   const preview = await attempt(["scan", repository, ...flags, "--dry-run"]);
   expect(preview.status, preview.stderr).toBe(0);
   expect(JSON.parse(preview.stdout).leadSources).toMatchObject([
-    { dependencies: { versions: 1 } },
+    { source: "dependencies" },
     { alerts: 2 },
   ]);
   expect(requests).toHaveLength(0);
 
   const { id, launch, recipe, replay } = await start({}, flags);
+  const deadline = new Date(clock + 6 * 60_000).toISOString();
+  expect(launch.prompt).toContain(deadline);
   expect(recipe).toMatchObject({
+    timeBudgetStartedAt: new Date(clock).toISOString(),
     leadSources: ["dependencies", file],
     leadWorkers: "200%",
+    onLeadResolutionFailure: "warn",
   });
   expect(requests).toEqual([osvURL, expect.stringContaining("epss_scores-")]);
   expect(JSON.stringify(recipe)).not.toContain(cve);
@@ -353,6 +446,9 @@ test("mixed leads use live OSV, verify the same evidence on resume and refresh o
   expect(reports).toContainEqual(filtered);
   const alert = dependencyAlert(launch);
   expect(alert.advisories).toHaveLength(2);
+  expect(alert.advisories[0].affected[0].matches).toEqual([
+    { version: "1.2.0", source: codecSource },
+  ]);
   expect(alert.epss).toMatchObject({ score: 0.1, percentile: 0.99 });
 
   await writeFile(file, document + " ");
@@ -360,20 +456,39 @@ test("mixed leads use live OSV, verify the same evidence on resume and refresh o
   expect(changed.stderr).toContain("original lead inputs");
   expect(changed.launch).toBeUndefined();
   await writeFile(file, document);
-  const original = details;
-  details = "Only affects the streaming decoder.";
-  const updated = await attempt(["scans", "resume", id]);
-  expect(updated.stderr).toContain("original lead inputs");
-  expect(updated.launch).toBeUndefined();
-  details = original;
-  expect((await replay("resume")).leads?.reports).toEqual(reports);
+  const resumed = await replay("resume");
+  expect(resumed.leads?.reports).toEqual(reports);
+  expect(resumed.prompt).toContain(deadline);
 
   // Rerun reads the current inputs. Only the dependency alert is still active.
   await writeFile(file, JSON.stringify(semgrepSarif()));
   score = 0.2;
   const rerun = await replay("rerun");
+  expect(rerun.prompt).toContain(new Date(clock + 6 * 60_000).toISOString());
   expect(rerun.leads?.review).toContain("report.sarif");
   expect(dependencyAlert(rerun).epss.score).toBe(0.2);
+
+  const external = join(root, "external");
+  await rename(dirname(source), external);
+  const auto = ["scan", repository, "--leads=dependencies"];
+  const missing = await attempt(auto);
+  expect(missing.status).toBe(2);
+  expect(missing.stderr).toContain("PyPI:codec@1.2.0");
+  expect(missing.stderr).toContain("--on-lead-resolution-failure=warn");
+  expect(missing.launch).toBeUndefined();
+
+  const warn = [...auto, "--on-lead-resolution-failure=warn"];
+  // A readable file outside the checkout is still unresolved.
+  await symlink(external, dirname(source), "junction");
+  const skipped = await attempt(warn);
+  expect(skipped.stderr).toContain("PyPI:codec@1.2.0");
+  expect(skipped.launch.leads).toBeUndefined();
+
+  osvUnavailable = true;
+  const unavailable = await attempt(warn);
+  expect(unavailable.status).toBe(2);
+  expect(unavailable.stderr).toContain("--leads ./advisories.sarif");
+  expect(unavailable.launch).toBeUndefined();
 });
 
 test.each([

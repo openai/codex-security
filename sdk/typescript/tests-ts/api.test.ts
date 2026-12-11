@@ -8853,12 +8853,19 @@ if __name__ == "__main__":
       leadWorkers: "20%",
       leadsSha256: hash("sha256", active),
     });
+    expect(prompt).toStartWith(standard.prompt + "\n");
     expect(prompt).toContain("review.md");
     expect(prompt).not.toContain("report.sarif");
     expect(prompt).not.toContain(result.message.text);
     expect(prompt).not.toContain("20%");
     const index = codex.env!["CODEX_SECURITY_LEAD_INDEX"]!;
     await expect(stat(index)).rejects.toMatchObject({ code: "ENOENT" });
+
+    const next = await start.run();
+    expect(next.prompt).toBe(standard.prompt);
+    expect(next.codex.env?.["CODEX_SECURITY_LEAD_INDEX"]).toBeUndefined();
+    expect(next.codex.configOverrides).toEqual(standard.codex.configOverrides);
+    expect(next.recipe).toEqual(standard.recipe);
   });
 
   test("keeps Deep finalization in the SDK and invokes the readable workflow for the registered scan", async () => {

@@ -150,6 +150,7 @@ const distModules = [
   "deep-config",
   "deep-scan-defaults",
   "dependency-leads",
+  "dependency-tools",
   "epss",
   "project-config",
   "project-config-schema",

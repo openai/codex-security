@@ -22,7 +22,7 @@
           "enum": ["standard", "deep"]
         },
         "inputs": {
-          "description": "Use dependencies to match OSV advisories locally and add EPSS scores, or supply a SARIF 2.1.0 file. Repeat to combine sources.",
+          "description": "Pass a SARIF 2.1.0 file or use dependencies to have Codex find pinned versions and check them against OSV within the scan budget. Repeat to combine sources.",
           "type": "array",
           "items": { "type": "string", "minLength": 1 }
         },
@@ -30,6 +30,12 @@
           "description": "Extra investigators for all --leads inputs as a percentage of the initial Standard workers (default 20%).",
           "type": "string",
           "pattern": "^\\d+%$"
+        },
+        "on_lead_resolution_failure": {
+          "default": "fail",
+          "description": "If a dependency match lacks readable source in the checkout, fail before Standard discovery (default) or warn and skip that version. Requires --leads=dependencies.",
+          "type": "string",
+          "enum": ["fail", "warn"]
         },
         "max_time_minutes": {
           "description": "Investigation minutes: advisory in Standard (default: unset); enforced Deep discovery limit (default and maximum: 5760). Scans may finish early; reporting may run longer.",

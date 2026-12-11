@@ -179,44 +179,54 @@ when `$CODEX_HOME` is unset.
 
 ## Settings
 
-| Field                          | Meaning                                                                              | Default                            |
-| ------------------------------ | ------------------------------------------------------------------------------------ | ---------------------------------- |
-| `auth`                         | Credential source: `auto`, `chatgpt`, or `api-key`; never a credential value         | `auto`                             |
-| `scan.mode`                    | `standard` or `deep`                                                                 | `standard`                         |
-| `scan.inputs`                  | SARIF paths or `dependencies` for a local Standard scan                              | Empty list                         |
-| `scan.lead_workers`            | Extra investigators as a percentage of the initial Standard workers                  | `"20%"` with inputs                |
-| `scan.max_time_minutes`        | Advisory Standard investigation allowance; enforced Deep discovery limit, in minutes | Unset in Standard; 5760 in Deep    |
-| `scan.cyber_access_program`    | Experimental OpenAI program: `standard`, `daybreak_blue`, or `daybreak_red`          | Blue when bundled Codex offers it  |
-| `scan.scope`                   | Exactly one of `paths: [src]`, `diff: {base: HEAD}`, or `working_tree: {}`           | Whole repository                   |
-| `scan.exclude_paths`           | Literal repository-relative files or directories to exclude                          | Empty list                         |
-| `scan.knowledge_base`          | Context files or directories                                                         | Empty list                         |
-| `scan.instructions_file`       | Additional scan instructions                                                         | Unset                              |
-| `scan.validation_file`         | Custom validation instructions; incompatible with active deep mode                   | Built-in validation                |
-| `scan.validation.provider`     | Host-side follow-up provider; `--validate=NAME` can override its name                | Static Codex validation            |
-| `scan.owner_suggestions`       | Generate an owner-suggestions report after a committed Git scan                      | `false`                            |
-| `scan.deep`                    | Deep discovery settings shown below                                                  | Existing deep defaults             |
-| `codex`                        | Native Codex settings and profiles                                                   | Existing isolated configuration    |
-| `limits.max_cost_usd_per_scan` | Estimated USD limit for one scan attempt                                             | No limit                           |
-| `policy.fail_on_severity`      | Exit threshold: `critical`, `high`, `medium`, or `low`                               | Report-only                        |
-| `output.directory`             | Artifact directory outside the scanned Git worktree                                  | Existing private artifact location |
+| Field                             | Meaning                                                                              | Default                            |
+| --------------------------------- | ------------------------------------------------------------------------------------ | ---------------------------------- |
+| `auth`                            | Credential source: `auto`, `chatgpt`, or `api-key`; never a credential value         | `auto`                             |
+| `scan.mode`                       | `standard` or `deep`                                                                 | `standard`                         |
+| `scan.inputs`                     | SARIF paths or `dependencies` for a local Standard scan                              | Empty list                         |
+| `scan.lead_workers`               | Extra investigators as a percentage of the initial Standard workers                  | `"20%"` with inputs                |
+| `scan.on_lead_resolution_failure` | Missing local source for a matched dependency. Use `fail` or `warn`.                 | `fail` with `dependencies`         |
+| `scan.max_time_minutes`           | Advisory Standard investigation allowance; enforced Deep discovery limit, in minutes | Unset in Standard; 5760 in Deep    |
+| `scan.cyber_access_program`       | Experimental OpenAI program: `standard`, `daybreak_blue`, or `daybreak_red`          | Blue when bundled Codex offers it  |
+| `scan.scope`                      | Exactly one of `paths: [src]`, `diff: {base: HEAD}`, or `working_tree: {}`           | Whole repository                   |
+| `scan.exclude_paths`              | Literal repository-relative files or directories to exclude                          | Empty list                         |
+| `scan.knowledge_base`             | Context files or directories                                                         | Empty list                         |
+| `scan.instructions_file`          | Additional scan instructions                                                         | Unset                              |
+| `scan.validation_file`            | Custom validation instructions; incompatible with active deep mode                   | Built-in validation                |
+| `scan.validation.provider`        | Host-side follow-up provider; `--validate=NAME` can override its name                | Static Codex validation            |
+| `scan.owner_suggestions`          | Generate an owner-suggestions report after a committed Git scan                      | `false`                            |
+| `scan.deep`                       | Deep discovery settings shown below                                                  | Existing deep defaults             |
+| `codex`                           | Native Codex settings and profiles                                                   | Existing isolated configuration    |
+| `limits.max_cost_usd_per_scan`    | Estimated USD limit for one scan attempt                                             | No limit                           |
+| `policy.fail_on_severity`         | Exit threshold: `critical`, `high`, `medium`, or `low`                               | Report-only                        |
+| `output.directory`                | Artifact directory outside the scanned Git worktree                                  | Existing private artifact location |
 
 See [owner suggestions](../sdk/typescript/docs/cli.md#scan-options-and-output) for
 supported scan types, cost-limit behavior, and the saved report.
 
 To reuse [alert sources](../sdk/typescript/docs/lead-scans.md) in local
-Standard scans, list them in a trusted project file. The `dependencies`
-source downloads OSV advisories by ecosystem and matches pinned versions
-locally. Matching CVEs receive EPSS scores when available.
+Standard scans, list them in a trusted project file. With `dependencies`,
+Codex checks the pinned versions it finds against OSV and locates
+[implementation files](../sdk/typescript/docs/lead-scans.md#prepare-local-source)
+in the checkout. This step counts toward the cost limit. The scanner never downloads
+or installs packages.
 
 ```yaml
 scan:
   inputs: [dependencies, ../results.sarif]
+  on_lead_resolution_failure: warn
 ```
+
+The default `fail` stops the scan before Standard discovery if any match
+lacks readable source. `warn` lists and skips those matches, keeping other
+leads and supplied SARIF reports. Both policies stop on OSV archive failures
+or invalid SARIF. Omit this setting for SARIF-only scans.
 
 Paths resolve relative to the project file. Use `./dependencies` for a file
 literally named `dependencies`. Command-line `--leads` values replace the
-list and resolve from the current working directory. Use `--lead-workers`
-to override just the percentage.
+list and resolve from the current working directory. A SARIF-only override
+also clears the dependency policy. Use `--lead-workers` to override the
+percentage or `--on-lead-resolution-failure=fail` to require all matches.
 
 Patching, PR creation, publication, post-scan prompt files, and machine-specific
 plugin or Python selection remain explicit CLI/SDK inputs.
@@ -292,6 +302,7 @@ The resolver maps file keys to the existing SDK options:
 | `scan.exclude_paths`                      | `excludePaths`                        | `--exclude-path`                                     |
 | `scan.inputs`                             | `leadSources`                         | `--leads`                                            |
 | `scan.lead_workers`                       | `leadWorkers`                         | `--lead-workers`                                     |
+| `scan.on_lead_resolution_failure`         | `onLeadResolutionFailure`             | `--on-lead-resolution-failure`                       |
 | `scan.knowledge_base`                     | `knowledgeBasePaths`                  | `--knowledge-base`                                   |
 | `scan.instructions_file`                  | `scanPromptFile`                      | `--scan-prompt-file`                                 |
 | `scan.validation_file`                    | `validationPromptFile`                | `--validation-prompt-file`                           |
