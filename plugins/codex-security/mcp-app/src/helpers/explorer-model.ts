@@ -2,7 +2,7 @@ import { isUtf8 } from "node:buffer";
 import { hash } from "node:crypto";
 import { hasRequiredFindingText } from "../contract-values";
 import { isRecord } from "../record";
-import { exactJsonValue, parseJsonNumbers } from "./json";
+import { parseJsonNumbers } from "./json";
 
 type Item = Record<string, unknown>;
 type Named = Item & { id: string };
@@ -563,22 +563,34 @@ function strictText(bytes: Buffer) {
   throw new Error(`'utf-8' codec can't decode ${location}: ${reason}`);
 }
 
-function modelJsonValue(key: string, value: unknown): unknown {
-  if (
-    !key.isWellFormed() ||
-    (typeof value === "string" && !value.isWellFormed())
-  )
+// Match the existing explorer's json.dumps(..., ensure_ascii=False) output.
+// Integer tokens are bigints, so 1, 1.0 and large integers stay distinct.
+function modelJson(value: unknown): string {
+  if (Array.isArray(value)) return "[" + value.map(modelJson).join(", ") + "]";
+  if (isRecord(value)) {
+    const fields = Object.entries(value).map(
+      ([key, item]) => modelJson(key) + ": " + modelJson(item),
+    );
+    return "{" + fields.join(", ") + "}";
+  }
+  if (typeof value === "string" && !value.isWellFormed())
     fail("UTF-8 cannot encode an unpaired surrogate");
-  if (typeof value === "number" && !Number.isFinite(value))
+  if (typeof value === "bigint") return String(value);
+  if (typeof value !== "number") return JSON.stringify(value);
+  if (!Number.isFinite(value))
     fail("Out of range float values are not JSON compliant");
-  return exactJsonValue(value);
+  if (Object.is(value, -0)) return "-0.0";
+  const magnitude = Math.abs(value);
+  if (magnitude >= 1e16 || (magnitude > 0 && magnitude < 1e-4))
+    return value.toExponential().replace(/e-(\d)$/, "e-0$1");
+  return Number.isInteger(value) ? value.toFixed(1) : String(value);
 }
 
 export function prepareExplorer(modelBytes: Buffer, bytes: Buffer) {
   const source = strictText(modelBytes).replace(/^\ufeff/, "");
   // Distinguish integer step and line numbers from decimal or exponent tokens (even 1.0).
   const model = parseJsonNumbers(source, (value, token) => {
-    if (!token || !("rawJSON" in JSON))
+    if (!token)
       fail(
         "build-explorer requires Node.js 22.13.0 or later. Set CODEX_MCP_NODE_PATH to a supported Node executable.",
       );
@@ -601,7 +613,7 @@ export function prepareExplorer(modelBytes: Buffer, bytes: Buffer) {
   )
     fail("Assessment SHA256 mismatch");
   return {
-    modelJson: JSON.stringify(model, modelJsonValue),
+    modelJson: modelJson(model),
     assessment,
     nodeCount: graph.nodes.size,
     scenarioCount: graph.scenarios.length,

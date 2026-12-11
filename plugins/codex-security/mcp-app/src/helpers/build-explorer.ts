@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import { EOL } from "node:os";
 import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
 import { prepareExplorer } from "./explorer-model";
@@ -19,7 +20,8 @@ function embed(json: string): string {
 }
 
 function render(assets: string, model: string, assessment: string): string {
-  const asset = (name: string) => decodeUtf8(readFile(join(assets, name)));
+  const asset = (name: string) =>
+    decodeUtf8(readFile(join(assets, name))).replace(/\r\n?|\n/g, EOL);
   const inputs = new Map([
     ["model.json", embed(model)],
     ["assessment.json", embed(JSON.stringify(assessment))],

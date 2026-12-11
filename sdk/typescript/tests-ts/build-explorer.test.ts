@@ -20,6 +20,7 @@ import {
 } from "../../../plugins/codex-security/tests/threat-model-visualize/build-explorer.mjs";
 import { fixture as browserFixture } from "../../../plugins/codex-security/tests/threat-model-visualize/browser/fixture.mjs";
 import { PLUGIN_ROOT } from "./plugin-root.js";
+import { useTestPython } from "./support/python.js";
 import { createTemporaryDirectoriesSync } from "./support/temporary-directories.js";
 import { windowsHelperFixture } from "./windows-helper-command.js";
 
@@ -32,6 +33,7 @@ const quote = "policy denies this caller";
 const raw = (JSON as typeof JSON & { rawJSON(token: string): unknown }).rawJSON;
 const assetPath = join("skills", "threat-model-visualize", "assets");
 const node = Bun.which("node")!;
+const python = useTestPython();
 const roots = createTemporaryDirectoriesSync();
 afterEach(roots.cleanup);
 
@@ -602,7 +604,7 @@ function contents(html: string, selector: string) {
       },
     })
     .transform(html);
-  return values.map((value) => value.trim());
+  return values.map((value) => value.trim().replaceAll("\r\n", "\n"));
 }
 
 function data(html: string, id: string) {
@@ -632,7 +634,9 @@ test("standalone HTML embeds assets in order and substitutes inputs exactly once
   expect(html).toContain("\\u003c/script\\u003e");
   expect(html).toContain("\\u0026 café");
   const asset = (file: string) =>
-    readFileSync(join(PLUGIN_ROOT, assetPath, file), "utf8").trim();
+    readFileSync(join(PLUGIN_ROOT, assetPath, file), "utf8")
+      .trim()
+      .replaceAll("\r\n", "\n");
   const scripts = rendererFiles.map(asset);
   for (const space of ["", " \t\n"]) {
     const document = html.replace(/<\/(script|style)>/g, "</$1" + space + ">");
@@ -643,6 +647,34 @@ test("standalone HTML embeds assets in order and substitutes inputs exactly once
     expect(data(document, "model-data")).toEqual(model);
     expect(data(document, "assessment-data")).toBe(assessment);
   }
+});
+
+test("the bundled Python entrypoint and Node helper write identical explorer bytes", () => {
+  const assessment =
+    "\ufeff# Evidence\r\n</script> & 雪\r/* embed explorer.js */\n";
+  const { model } = fixture(assessment);
+  Object.assign(model, {
+    assessmentSha256: hash("sha256", assessment),
+    measurements: ["1.0", "-0.0", "1e-5", "1e16", "9007199254740993"].map(raw),
+  });
+  const files = inputs(model, assessment);
+  const html = readFileSync(files.build([]));
+  execFileSync(python()!, [
+    "-I",
+    "-B",
+    "-X",
+    "utf8",
+    join(
+      PLUGIN_ROOT,
+      "skills/threat-model-visualize/scripts/build_explorer.py",
+    ),
+    files.modelPath,
+    "--assessment",
+    files.assessmentPath,
+    "--output",
+    files.output,
+  ]);
+  expect(readFileSync(files.output).equals(html)).toBe(true);
 });
 
 test("citations and hashes preserve exact UTF-8 lines including mixed and unterminated lines", () => {
