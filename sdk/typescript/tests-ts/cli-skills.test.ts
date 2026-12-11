@@ -1417,6 +1417,19 @@ process.stdout.write(JSON.stringify({
     },
   );
 
+  test("reports flag errors without exposing the internal report envelope", async () => {
+    for (const flags of [
+      ["validate", "issue", "--full-output", "--format", "yaml"],
+      ["scans", "list", "--token-count"],
+    ]) {
+      const cli = createCliTest(main);
+      expect(await cli.runCli([...flags, "--unknown"], dependencies())).toBe(2);
+      expect(cli.stdout.text()).toBe("");
+      expect(cli.stderr.text()).toContain("--unknown");
+      expect(cli.stderr.text()).not.toContain('"meta"');
+    }
+  });
+
   test("does not emit a success envelope for validation failure without a report", async () => {
     const cli = createCliTest(main);
     expect(

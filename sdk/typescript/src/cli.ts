@@ -9126,7 +9126,10 @@ export async function main(
       let message =
         structuredFailure && typeof error?.["message"] === "string"
           ? error["message"]
-          : await incurErrorMessage(frameworkOutput, scanArgumentError);
+          : await incurErrorMessage(
+              frameworkOutput,
+              !!jsonFormat && !scanArgumentError,
+            );
       if (validationError && Array.isArray(error["fieldErrors"])) {
         const messages = error["fieldErrors"].map((field) => {
           if (!isJsonObject(field) || typeof field["path"] !== "string")
@@ -12549,9 +12552,9 @@ export function skillCommandFailure(
 
 async function incurErrorMessage(
   output: string,
-  scanArguments = false,
+  preserveJson: boolean,
 ): Promise<string> {
-  if (!scanArguments && output.startsWith("{")) return output.trim();
+  if (preserveJson && output.startsWith("{")) return output.trim();
   let parsed = asRecord(parseJson(() => output));
   // YAML folds long strings across lines; parse it before extracting diagnostics.
   if (!parsed && !output.startsWith("{")) {
