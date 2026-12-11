@@ -96,18 +96,21 @@ def stopped_coverage(stop_scan):
     return stop
 
 
+@pytest.mark.parametrize("has_head", [False, True])
 @pytest.mark.parametrize(
-    ("has_head", "newer_parent"), [(False, True), (False, False), (True, True), (True, False)]
+    ("parent_time", "claimed_attempt", "resolved"),
+    [(200, 1, False), (400, 1, True), (400, True, False)],
 )
-def test_parent_candidate_outcome_compares_headless_worker_chronology(
-    publication_scan, stopped_coverage, has_head, newer_parent
+def test_parent_rejection_requires_newer_evidence_and_matching_attempt(
+    publication_scan, stopped_coverage, has_head, parent_time, claimed_attempt, resolved
 ):
     scan = publication_scan()
     result = scan.add_worker()
     worker_id = result.parent.name
     candidate = "pending-candidate"
     surface = review_surface("worker-surface", "Worker follow-up", candidate_id=candidate)
-    task = {"id": "worker-task", "candidateId": candidate, "reason": "Validate worker evidence."}
+    task = pending_review("worker-task", "Validate worker evidence.", surface["id"])
+    task["candidateId"] = candidate
     draft = scan.worker_draft(completeness="partial", surfaces=[surface], deferred=[task])
     write_result_draft(result, draft, mtime_ns=300)
     originals = {result: result.read_bytes()}
@@ -123,24 +126,27 @@ def test_parent_candidate_outcome_compares_headless_worker_chronology(
         "disposition": "rejected",
         "provenance": {
             "workerId": worker_id,
-            "attempt": 1,
+            "attempt": claimed_attempt,
             "candidateId": candidate,
             "sourceId": surface["id"],
         },
     }
     parent_coverage(
         scan,
-        mtime_ns=400 if newer_parent else 200,
+        mtime_ns=parent_time,
         surfaces=[rejection],
         reviews=[partial_review(worker_id)],
     )
     coverage = stopped_coverage(scan)
     pending = [row for row in coverage["deferred"] if row.get("reason") == task["reason"]]
-    assert len(pending) == int(not newer_parent)
-    assert any(
-        row.get("label") == surface["label"] and row.get("disposition") == "needs_follow_up"
+    follow_up = [
+        row["id"]
         for row in coverage["surfaces"]
-    ) is (not newer_parent)
+        if row.get("label") == surface["label"] and row.get("disposition") == "needs_follow_up"
+    ]
+    assert len(follow_up) == len(pending) == int(not resolved)
+    if pending:
+        assert pending[0]["surfaceIds"] == follow_up
     assert all(path.read_bytes() == contents for path, contents in originals.items())
 
 
