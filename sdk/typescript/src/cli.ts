@@ -98,8 +98,11 @@ import {
 import stringWidth from "string-width";
 import Ajv2020, { type ValidateFunction } from "ajv/dist/2020.js";
 import { formatCliHelp } from "./cli-help.js";
-import { escapeReportOutput } from "./cli-report-output.js";
-import { formatOutputView, type TokenView } from "./cli-token-view.js";
+import {
+  escapeReportOutput,
+  formatOutputView,
+  type TokenView,
+} from "./cli-token-view.js";
 import {
   formatCoverageScope,
   formatScopePath,
