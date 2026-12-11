@@ -86,10 +86,13 @@ import {
 import { Cli, Errors, Formatter, Mcp, z } from "incur";
 import {
   cliOutputFormats,
-  supportsJsonOutput,
   completeCli,
   completionShell,
+  firstNonGlobal,
+  isJsonFormat,
+  selectCommand,
   serveIntegration,
+  supportsJsonOutput,
   FRAMEWORK_VALUE_OPTIONS,
   INSPECTION_FLAGS,
   OUTPUT_OPTION,
@@ -8623,28 +8626,15 @@ export async function main(
     argv = argv.toSpliced(verbIndex, 0, "list");
     following = "list";
   }
-  let commandPath = command ?? "codex-security";
-  let selected = entry;
-  let selectedIndex = commandIndex;
-  let nestedCommandError: string | undefined;
-  while (selected && "_group" in selected) {
-    const nextIndex =
-      selected === entry ? verbIndex : firstNonGlobal(argv, selectedIndex + 1);
-    const token = argv[nextIndex];
-    const next = token === undefined ? undefined : selected.commands.get(token);
-    if (!next) {
-      if (inspection && selected !== entry && token && !token.startsWith("-"))
-        nestedCommandError = `Unknown command ${diagnosticValue(commandPath + " " + token)}.`;
-      selected = selected.root;
-      break;
-    }
-    commandPath += " " + token;
-    selected = next;
-    selectedIndex = nextIndex;
-  }
+  const {
+    commandPath,
+    selected,
+    selectedIndex,
+    unknownCommand,
+    optionFields,
+    dependencyReport,
+  } = selectCommand(entry, argv, commandIndex);
   const subcommand = selectedIndex === commandIndex ? undefined : following;
-  const optionFields =
-    selected && "options" in selected ? selected.options?.shape : undefined;
   const protocolFlag =
     ["scan", "patch", "verify-fix"].includes(command ?? "") && !scanImport
       ? "--host"
@@ -8662,7 +8652,8 @@ export async function main(
       return "Select a command before --.";
     if (importArgs.error) return importArgs.error;
     if (frameworkFlags.argumentError) return frameworkFlags.argumentError;
-    if (nestedCommandError) return nestedCommandError;
+    if (inspection && unknownCommand)
+      return `Unknown command ${diagnosticValue(unknownCommand)}.`;
     if (command === undefined) return frameworkFlags.tokenError;
     if (!entry) {
       if (["skills", "skill", "mcp", "completions"].includes(command))
@@ -8736,7 +8727,7 @@ export async function main(
     const structuredOutput = frameworkFlags.formats.some(isJsonFormat);
     if (
       structuredOutput &&
-      !supportsJsonOutput(command, following, argv) &&
+      !supportsJsonOutput(commandPath, argv) &&
       !inspection
     ) {
       return `${command} does not support noninteractive JSON output; run it without --json, --format json, or --format jsonl.`;
@@ -8847,10 +8838,6 @@ export async function main(
     return frameworkFlags.tokenError;
   }
   const scanCommand = command === "scan" && !scanImport;
-  // The report-file option marks the exploitability operations that publish a
-  // completed report (check and run finalize).
-  const dependencyReport =
-    command === "exploitability" && !!optionFields?.["reportFile"];
   const frameworkFlags = parseFrameworkArguments(argv, {
     scan: command === "scan",
     dependencyReport,
@@ -9490,37 +9477,6 @@ async function prepareScanArgumentsFromRecipe(
         ? recipe["pluginVersion"]
         : undefined,
   };
-}
-
-function isJsonFormat(format: string | undefined): format is "json" | "jsonl" {
-  return format === "json" || format === "jsonl";
-}
-
-/** Skip recognized global options and their operands while locating a command. */
-function firstNonGlobal(
-  argv: readonly string[],
-  start: number,
-  scan = false,
-): number {
-  let index = start;
-  while (index < argv.length) {
-    const value = argv[index]!;
-    const [flag] = value.split("=", 1);
-    if (FRAMEWORK_VALUE_OPTIONS.has(flag!)) {
-      if (
-        !value.includes("=") &&
-        (argv[index + 1] === undefined || argv[index + 1]!.startsWith("-"))
-      )
-        break;
-      index += value.includes("=") ? 1 : 2;
-    } else if (
-      INSPECTION_FLAGS.includes(value) ||
-      OUTPUT_SWITCHES.includes(scan ? value.replace(/^--no-/u, "--") : value)
-    ) {
-      index++;
-    } else break;
-  }
-  return index;
 }
 
 /** Translate historical input flags only within their original command. */
