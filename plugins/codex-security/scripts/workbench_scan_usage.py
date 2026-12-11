@@ -261,16 +261,11 @@ def merge_scan_usage_fields(
                     times = source["rolloutTimes"]
                     for prior in observations:
                         prior_counts = prior.get("rolloutCounts", {})
-                        for key, at in _sdk_confirmations(prior).items():
-                            if (
-                                key not in times
-                                and key in counts
-                                and counts[key] == prior_counts.get(key)
-                            ):
-                                confirmations[key] = at
-                        for key, clocks in prior.get("sdkCutoffs", {}).items():
+                        confirmed = _sdk_confirmations(prior)
+                        prior_cutoffs = prior.get("sdkCutoffs", {})
+                        for key in dict.fromkeys((*confirmed, *prior_cutoffs)):
                             old = prior_counts.get(key)
-                            if key in times or key not in counts or old is None:
+                            if key not in counts or old is None:
                                 continue
                             if counts[key] != old and not (
                                 counts[key].get("cacheWriteInputTokensReported") is False
@@ -278,6 +273,15 @@ def merge_scan_usage_fields(
                                 and _breakdown(counts[key]) == _breakdown(old)
                             ):
                                 continue
+                            # The confirmation dates the breakdown, even when
+                            # a partial reading supplies more known writes.
+                            if key in confirmed and (
+                                key not in times or times[key] == confirmed[key]
+                            ):
+                                confirmations[key] = confirmed[key]
+                            if key in times or key not in prior_cutoffs:
+                                continue
+                            clocks = prior_cutoffs[key]
                             if isinstance(clocks, str):
                                 cutoffs[key] = clocks
                             elif clocks != times:
@@ -811,6 +815,11 @@ def collect_retry_usage(
     # A worker can confirm a count before a different worker's cutoff.
     # Store that one time separately so workers can share the original clocks.
     confirmations = _sdk_confirmations(stored)
+    # Once a confirmation becomes the worker's own rollout time, an older
+    # replay still affects only this worker, not a sibling's correction.
+    for key, at in confirmations.items():
+        if key in surviving and key not in replaced:
+            cutoffs[key] = at
     if originals or "sdkCutoffs" in stored:
         stored = {
             **stored,

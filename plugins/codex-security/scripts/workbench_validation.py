@@ -310,8 +310,11 @@ def encode_scan_cost(cost: Any, *, stored: bool = True) -> str:
                     if (
                         isinstance(confirmations, dict)
                         and confirmations
-                        and confirmations.keys() <= counts.keys() - times.keys()
-                        and all(usage_timestamp(at) is not None for at in confirmations.values())
+                        and confirmations.keys() <= counts.keys()
+                        and all(
+                            usage_timestamp(at) is not None and times.get(key, at) == at
+                            for key, at in confirmations.items()
+                        )
                     ):
                         allowed.add("sdkConfirmations")
                     cutoffs = cost.get("sdkCutoffs")
