@@ -1,3 +1,4 @@
+import { z } from "zod";
 import {
   hostedScannerHttp,
   scannerEnvironmentValue,
@@ -25,6 +26,14 @@ import {
 } from "./scanner-repository-url.js";
 
 export const tenzaiReportFormat = "tenzai-test-findings/v1";
+
+const findingUuid = z.guid().toLowerCase();
+
+function findingId(finding: Record<string, unknown>) {
+  const result = findingUuid.safeParse(finding["id"]);
+  if (!result.success) throw new Error("Tenzai finding ID must be a UUID.");
+  return result.data;
+}
 
 export const tenzaiUUID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
@@ -186,9 +195,10 @@ function reportRows(input: unknown) {
   const document = record(input, "Tenzai report");
   if (document["items"] !== undefined) {
     const items = array(document["items"], "Tenzai findings");
+    const empty = !items.length && document["pages"] === 0;
     if (
       document["page"] !== 1 ||
-      (document["pages"] !== 0 && document["pages"] !== 1) ||
+      (!empty && document["pages"] !== 1) ||
       document["total"] !== items.length
     )
       throw new CodexSecurityError(
@@ -255,7 +265,7 @@ export async function readTenzaiFindings(
         "local",
       );
     },
-    (finding) => requiredText(finding["id"], "Tenzai finding ID"),
+    findingId,
     "local",
     { report: { format: tenzaiReportFormat, repositoryUrl, ...scope } },
   );
@@ -285,7 +295,7 @@ export function tenzaiSourceRepository(
     const finding = record(data?.["finding"], "Tenzai retained finding");
     if (
       data?.["format"] !== tenzaiReportFormat ||
-      finding["id"] !== source_finding_id ||
+      findingId(finding) !== source_finding_id.toLowerCase() ||
       !sameTenzaiId(finding["testId"], input.report!["testId"]) ||
       (evidence.source_scan_id != null &&
         !sameTenzaiId(evidence.source_scan_id, finding["testId"])) ||

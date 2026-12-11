@@ -1,6 +1,8 @@
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { writeSession } from "./support/usage-rollout.js";
 import { DEFAULT_DEPENDENCIES } from "../src/api.js";
+import { planComponents } from "../src/component-plan.js";
+import { matchScanFindings } from "../src/scan-comparison.js";
 import { resolveCodexCommand } from "../src/runtime.js";
 import { nativeRequest } from "./support/native-request.js";
 import { modelCatalog } from "./support/native-skill.js";
@@ -736,6 +738,66 @@ function captureRequests(requests: ProviderRequest[]) {
   });
 }
 
+test.each(["gateway", "openrouter"])(
+  "planning and comparison use the selected %s credentials",
+  async (id) => {
+    const home = await temporaryDirectory();
+    const repository = await temporaryDirectory();
+    await writeFile(join(repository, "source.ts"), "export {};\n");
+    const requests: ProviderRequest[] = [];
+    using server = captureRequests(requests);
+    const header = id === "gateway";
+    const environment: NodeJS.ProcessEnv = {
+      PATH: process.env["PATH"],
+      SystemRoot: process.env["SystemRoot"],
+      CODEX_HOME: home,
+      CODEX_SECURITY_STATE_DIR: join(home, "state"),
+      OPENAI_API_KEY: "synthetic-account",
+      CODEX_API_KEY: "synthetic-provider",
+    };
+    const codexOverrides = {
+      model: "gpt-test",
+      model_catalog_json: modelCatalog,
+      model_provider: id,
+      [`model_providers.${id}`]: {
+        name: "Synthetic provider",
+        base_url: new URL("/gateway", server.url).href,
+        wire_api: "responses",
+        requires_openai_auth: false,
+        ...(header
+          ? { env_http_headers: { "X-Synthetic-Token": "CODEX_API_KEY" } }
+          : { env_key: "CODEX_API_KEY" }),
+      },
+    };
+    const options = {
+      environment,
+      config: { codexOverrides },
+      workingDirectory: home,
+    };
+    const pair = {
+      before: [{ occurrenceId: "before" }],
+      after: [{ occurrenceId: "after" }],
+    };
+    const match = () => matchScanFindings(pair, options);
+    const expected = {
+      path: "/gateway/responses",
+      authorization: header ? null : "Bearer synthetic-provider",
+      token: header ? "synthetic-provider" : null,
+    };
+    const captured = "Captured provider request";
+    await expect(planComponents(repository, options)).rejects.toThrow(captured);
+    await expect(match()).rejects.toThrow(captured);
+    expect(requests).toEqual([expected, expected]);
+
+    requests.length = 0;
+    delete environment["CODEX_API_KEY"];
+    await expect(match()).rejects.toThrow(
+      header ? captured : "Set CODEX_API_KEY",
+    );
+    expect(requests).toEqual(header ? [{ ...expected, token: null }] : []);
+  },
+);
+
 const providerInheritance =
   "workers inherit the native provider and refine its endpoint through a private profile";
 test(providerInheritance, async () => {
@@ -1014,8 +1076,11 @@ test("fresh and resumed discovery use native provider headers without OpenAI acc
           CODEX_CLI_PATH: resolveCodexCommand({}).command,
         });
         // Workers must restore the provider header from their scan snapshot.
-        for (const [name, value] of Object.entries(options.env!))
-          if (value === "synthetic-codex") delete process.env[name];
+        const header = Object.keys(options.env!).find(
+          (name) => options.env![name] === "synthetic-codex",
+        )!;
+        expect(header).toBeDefined();
+        delete process.env[header];
         const worker = new CodexSdkWorkerExecutor({
           model: "gpt-test",
           parentSandbox: { filesystemDenies: [] },
@@ -1031,6 +1096,7 @@ test("fresh and resumed discovery use native provider headers without OpenAI acc
           });
         const first = await run();
         expect(first.threadId).toBeTruthy();
+        process.env[header] = "synthetic-other";
         expect((await run(first.threadId)).threadId).toBe(first.threadId);
         expect(inference).toEqual(["synthetic-codex", "synthetic-codex"]);
         expect(options.env).not.toHaveProperty("CODEX_API_KEY");

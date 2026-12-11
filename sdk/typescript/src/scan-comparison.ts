@@ -620,8 +620,9 @@ export async function withReadOnlyCodex<T>(
     resolveCodexProfile(overrides ?? {})["windows"] === undefined
       ? (homeExecutionConfig["windows"] ?? DEFAULT_CODEX_CONFIG["windows"])
       : resolved["windows"];
-  const { modelProvider, commandAuth, providerEnvKey } =
+  const { modelProvider, commandAuth, providerEnvKey, providerManaged } =
     scanProviderAuth(providerConfig);
+  const hostAuth = providerManaged && (options.auth ?? "auto") === "auto";
   if (
     commandAuth &&
     options.auth !== undefined &&
@@ -649,10 +650,11 @@ export async function withReadOnlyCodex<T>(
       providerResolved: sdkConfig["model_provider"] !== undefined,
     },
   );
+  delete sdkConfig["features.view_image"];
   delete sdkConfig["responses_api_metadata"];
   delete sdkConfig["default_permissions"];
   const providerSettings =
-    commandAuth || directXaiProvider(providerConfig) !== undefined
+    commandAuth || hostAuth || directXaiProvider(providerConfig) !== undefined
       ? providerConfig
       : resolved;
   validateScanCyberAccessProgram(modelProvider, options.cyberAccessProgram);
@@ -660,26 +662,22 @@ export async function withReadOnlyCodex<T>(
     providerConfig,
     options.cyberAccessProgram,
   )["features"];
-  const nativeKey =
-    !commandAuth && !isExternalModelProvider(modelProvider)
-      ? providerEnvKey
-      : undefined;
+  const nativeCredentials = hostAuth || providerEnvKey !== undefined;
   let environment = await comparisonEnvironment(
     source,
     accountStatus,
     options.signal,
     undefined,
     providerConfig,
-    nativeKey,
+    nativeCredentials,
     options.auth,
   );
   // The SDK forwards its apiKey option as CODEX_API_KEY for Codex exec.
-  const apiKey =
-    nativeKey !== undefined
-      ? undefined
-      : environmentEntry(environment, "OPENAI_API_KEY")?.trim() ||
-        environmentEntry(environment, "CODEX_API_KEY")?.trim() ||
-        undefined;
+  const apiKey = nativeCredentials
+    ? undefined
+    : environmentEntry(environment, "OPENAI_API_KEY")?.trim() ||
+      environmentEntry(environment, "CODEX_API_KEY")?.trim() ||
+      undefined;
   const openAI = (modelProvider ?? "openai") === "openai";
   const projectKey = openAI ? apiKey : undefined;
   if (componentRoot !== undefined && projectKey) {
@@ -729,6 +727,7 @@ export async function withReadOnlyCodex<T>(
         plugins: false,
         shell_tool: false,
         unified_exec: false,
+        view_image: false,
       },
       shell_environment_policy: {
         inherit: "core",
@@ -741,6 +740,7 @@ export async function withReadOnlyCodex<T>(
     codexOptions.config,
     projectKey,
     "inference",
+    hostAuth,
   );
   const providers = providerSettings["model_providers"];
   const ownProfile =
@@ -750,7 +750,7 @@ export async function withReadOnlyCodex<T>(
       ? await createProviderProfile(
           configuredCodexHome(environment),
           providerSettings,
-          { environment },
+          { environment, headerEnvironment: hostAuth ? source : undefined },
         )
       : undefined;
   const profile = options.nativeProfile ?? ownProfile;
@@ -770,6 +770,7 @@ export async function withReadOnlyCodex<T>(
             codexOptions.config,
             projectKey,
             "preflight",
+            hostAuth,
           ),
         },
         {
@@ -788,7 +789,7 @@ export async function withReadOnlyCodex<T>(
       requestedPermissionProfile = permissions.permissionProfileId;
     }
     if (
-      nativeKey !== undefined &&
+      providerEnvKey !== undefined &&
       runtimeOptions.nativeProviderEnvironment !== undefined
     ) {
       codexOptions.env = {
@@ -1334,7 +1335,7 @@ export async function comparisonEnvironment(
   signal?: AbortSignal,
   prepareCredentialHome: typeof prepareCodexSecurityCredentialHome = prepareCodexSecurityCredentialHome,
   config?: JsonObject,
-  nativeKey?: string,
+  nativeCredentials = false,
   auth?: ScanAuthMode,
 ): Promise<Record<string, string>> {
   signal?.throwIfAborted();
@@ -1354,7 +1355,7 @@ export async function comparisonEnvironment(
   const provider = scanModelProvider(effectiveConfig) ?? "openai";
   if (
     isBedrockProvider(provider) ||
-    nativeKey !== undefined ||
+    nativeCredentials ||
     (auth === "api-key" && provider === "openai")
   ) {
     return definedEnvironment(

@@ -31,6 +31,7 @@
   },
   "dependencies": {
     "@openai/codex-sdk": "0.175.0",
+    "ajv": "8.20.0",
     "promptfoo": "0.127.0"
   },
   "devDependencies": {

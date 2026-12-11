@@ -326,13 +326,7 @@ async function publishScanAttempt(
     receipt: PublishScanResult,
     environment: NodeJS.ProcessEnv,
   ) => {
-    receipt.telemetry = telemetry.snapshot(
-      receipt.indeterminate
-        ? "indeterminate"
-        : options.signal?.aborted
-          ? "canceled"
-          : telemetry.outcome,
-    );
+    receipt.telemetry = telemetry.snapshot();
     await (dependencies.writeReceipt ?? writePublicationReceipt)(
       receipt,
       environment,
@@ -470,6 +464,10 @@ async function publishScanAttempt(
         typeof cause["syscall"] === "string" &&
         cause["syscall"].startsWith("spawn ")
       ) {
+        telemetry.outcome = "failed";
+        telemetry.counts.created = 0;
+        telemetry.counts.acknowledged = 0;
+        telemetry.counts.failed = prepared.issues.length;
         await rm(handoff.directory, { recursive: true, force: true }).catch(
           () => undefined,
         );
@@ -596,6 +594,8 @@ async function publishScanAttempt(
     options.signal?.aborted ||
     handoffResults.indeterminate
   ) {
+    if (!result.indeterminate && persistenceFailure === undefined)
+      telemetry.outcome = "canceled";
     await preserveConnectorEvents();
     const warnings = (result.warnings ??= []);
     if (!result.indeterminate) warnings.unshift(recoveryMessage);
