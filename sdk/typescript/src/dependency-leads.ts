@@ -3,11 +3,12 @@ import { SaxesParser } from "saxes";
 import semverValid from "semver/functions/valid.js";
 import { parse as toml } from "smol-toml";
 import { parse as yaml } from "yaml";
-import type { z } from "zod";
 import { inventoryFiles } from "./component-plan.js";
+import { ConfigurationError, errorMessage } from "./errors.js";
 import {
   affectedByOsvEntry,
-  type osvLeadRecord,
+  affectedSymbols,
+  osvLeadRecord,
 } from "./exploitability/advisory.js";
 import { pythonName } from "./exploitability/package.js";
 import { readRegularInputFile } from "./prompt-files.js";
@@ -190,9 +191,11 @@ const parsers = new Map<string, Parser>([
   ],
 ]);
 
-export function packageKey(name: string) {
-  return name.startsWith("PyPI:") ? "PyPI:" + pythonName(name.slice(5)) : name;
+function packageKey(ecosystem: string, name: string) {
+  return ecosystem + ":" + (ecosystem === "PyPI" ? pythonName(name) : name);
 }
+
+type Importer = { manifest: string; importer: string };
 
 export interface DependencyScope {
   paths: readonly string[];
@@ -200,84 +203,167 @@ export interface DependencyScope {
   signal?: AbortSignal;
 }
 
-type Advisory = z.output<typeof osvLeadRecord>;
-type Entry = NonNullable<Advisory["affected"]>[number];
-
-function severity(record: Advisory, { entry }: Entry) {
-  for (const data of [
-    entry["database_specific"],
-    record["database_specific"],
-  ]) {
-    if (isRecord(data) && typeof data["severity"] === "string")
-      return data["severity"].toUpperCase();
-  }
-  return "UNRATED";
-}
-
-export async function dependencyInventory(
+async function dependencyInventory(
   repository: string,
   { paths, excludePaths, signal }: DependencyScope,
 ) {
-  const include = (path: string, directory: boolean) =>
-    (directory || parsers.has(basename(path))) &&
-    !excludePaths.some((root) => isWithin(root, path)) &&
-    (!paths.length ||
-      paths.some(
-        (root) => isWithin(root, path) || (directory && isWithin(path, root)),
-      ));
+  function include(path: string, directory: boolean) {
+    if (!directory && !parsers.has(basename(path))) return false;
+    if (excludePaths.some((root) => isWithin(root, path))) return false;
+    if (!paths.length) return true;
+    // Walk through parent directories to reach a selected path.
+    return paths.some(
+      (root) => isWithin(root, path) || (directory && isWithin(path, root)),
+    );
+  }
+
   const manifests = await inventoryFiles(repository, signal, include);
   const releases = new Map<string, Map<string, Set<string>>>();
-  const via = new Map<string, { manifest: string; importer: string }>();
+  const via = new Map<string, Importer>();
   const summary = { manifests: 0, versions: 0, unparsed: 0, unresolved: 0 };
+
   for (const path of manifests) {
     signal?.throwIfAborted();
+    // Git inventory resolves directory links. Check the canonical path against scope too.
     if (!include(path, false)) continue;
-    const text = await readRegularInputFile(join(repository, path), repository);
     summary.manifests++;
+    const parse = parsers.get(basename(path))!;
+    const text = await readRegularInputFile(join(repository, path), repository);
+    const add: Add = (ecosystem, name, version, importer) => {
+      const key = packageKey(ecosystem, name);
+      if (importer && (!via.has(key) || path === basename(path))) {
+        via.set(key, { manifest: path, importer });
+      }
+      let versions = releases.get(key);
+      if (!versions) {
+        versions = new Map();
+        releases.set(key, versions);
+      }
+      let files = versions.get(version);
+      if (!files) {
+        files = new Set();
+        versions.set(version, files);
+        summary.versions++;
+      }
+      files.add(path);
+    };
     try {
-      parsers.get(basename(path))!(
-        text,
-        (ecosystem, name, version, importer) => {
-          const key = packageKey(ecosystem + ":" + name);
-          if (importer && (!via.has(key) || path === basename(path))) {
-            via.set(key, { manifest: path, importer });
-          }
-          let versions = releases.get(key);
-          if (!versions) releases.set(key, (versions = new Map()));
-          let files = versions.get(version);
-          if (!files) {
-            versions.set(version, (files = new Set()));
-            summary.versions++;
-          }
-          files.add(path);
-        },
-      );
+      parse(text, add);
     } catch {
       // A malformed manifest cannot disable the independent source review.
       summary.unparsed++;
     }
   }
+  return { releases, via, summary };
+}
 
-  function match(record: Advisory, affected: Entry) {
-    const { entry, symbols } = affected;
-    const pkg = entry.package;
-    if (!pkg) return;
-    const versions = releases.get(packageKey(pkg.ecosystem + ":" + pkg.name));
-    if (!versions) return;
-    const priority = severity(record, affected);
-    if (
-      priority !== "CRITICAL" &&
-      priority !== "HIGH" &&
-      !(priority === "UNRATED" && symbols.length)
-    )
-      return;
-    const matches = [];
-    for (const [version, manifests] of versions) {
-      const hit = affectedByOsvEntry(pkg.ecosystem, version, entry);
-      if (hit) matches.push({ version, manifests: [...manifests] });
-      if (hit === undefined) summary.unresolved++;
+// Decode one line at a time so large databases need no second copy in memory.
+function* advisoryLines(bytes: Buffer) {
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  let start = 0;
+  let line = 0;
+  while (start < bytes.length) {
+    line++;
+    const newline = bytes.indexOf(10, start);
+    const end = newline < 0 ? bytes.length : newline;
+    const row = decoder.decode(bytes.subarray(start, end)).trim();
+    start = end + 1;
+    if (!row) continue;
+    try {
+      yield osvLeadRecord.parse(JSON.parse(row));
+    } catch (cause) {
+      throw new ConfigurationError(
+        `Invalid OSV record on line ${line}: ${errorMessage(cause)}`,
+        { cause },
+      );
     }
-    return matches.length ? { severity: priority, matches } : undefined;
   }
-  return { via, match, summary, releases };
+}
+
+function* dependencyMatches(
+  bytes: Buffer,
+  { releases, summary }: Awaited<ReturnType<typeof dependencyInventory>>,
+) {
+  for (const record of advisoryLines(bytes)) {
+    if (record.withdrawn) continue;
+    const selected = [];
+    for (const entry of record.affected ?? []) {
+      if (!entry.package) continue;
+      const { ecosystem, name } = entry.package;
+      const key = packageKey(ecosystem, name);
+      const versions = releases.get(key);
+      if (!versions) continue;
+      const severity = (
+        entry.database_specific?.severity ??
+        record.database_specific?.severity ??
+        "UNRATED"
+      ).toUpperCase();
+      const symbols = affectedSymbols(entry);
+      if (
+        severity !== "CRITICAL" &&
+        severity !== "HIGH" &&
+        !(severity === "UNRATED" && symbols.length)
+      )
+        continue;
+      const matches = [];
+      for (const [version, manifests] of versions) {
+        const hit = affectedByOsvEntry(ecosystem, version, entry);
+        if (hit) matches.push({ version, manifests: [...manifests] });
+        if (hit === undefined) summary.unresolved++;
+      }
+      if (matches.length)
+        selected.push({ key, affected: { severity, matches, symbols } });
+    }
+    for (const [key, entries] of Map.groupBy(selected, (entry) => entry.key)) {
+      yield { key, record, affected: entries.map((entry) => entry.affected) };
+    }
+  }
+}
+
+export interface DependencyAlert {
+  ruleId: string;
+  message: { text: string };
+  properties: {
+    package: string;
+    via: Importer | undefined;
+    advisories: unknown[];
+  };
+}
+
+export async function dependencyReport(
+  bytes: Buffer,
+  repository: string,
+  scope: DependencyScope,
+) {
+  const inventory = await dependencyInventory(repository, scope);
+  // Group aliases only when they affect the same package and versions.
+  const results = new Map<string, DependencyAlert>();
+  for (const { key, record, affected } of dependencyMatches(bytes, inventory)) {
+    const ids = [record.id, ...record.aliases].sort();
+    const ruleId =
+      ids.find((id) => id.startsWith("CVE-")) ??
+      ids.find((id) => id.startsWith("GHSA-")) ??
+      record.id;
+    const versions = new Set<string>();
+    for (const { matches } of affected) {
+      for (const { version } of matches) versions.add(version);
+    }
+    const group = JSON.stringify([key, [...versions].sort(), ruleId]);
+    const result = results.get(group) ?? {
+      ruleId,
+      message: { text: record.summary || `${ruleId} affects ${key}` },
+      properties: { package: key, via: inventory.via.get(key), advisories: [] },
+    };
+    result.properties.advisories.push({
+      id: record.id,
+      aliases: record.aliases,
+      details: record.details,
+      affected,
+    });
+    results.set(group, result);
+  }
+  return {
+    alerts: [...results.values()],
+    dependencies: inventory.summary,
+  };
 }

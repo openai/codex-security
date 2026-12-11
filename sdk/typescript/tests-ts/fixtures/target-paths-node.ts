@@ -83,7 +83,6 @@ const target = { kind: "paths", paths: ["components/app.ts"] };
 for (const [path, mode] of [
   [requested, "standard"],
   ["entry/link/../repository", "deep"],
-  ["entry/link/../repository", "leads"],
   ["~//entry/link/../repository", "standard"],
 ] as const) {
   const result = await client.preflight(path, {
@@ -114,8 +113,7 @@ await assert.rejects(
 );
 await assert.rejects(
   client.preflight(requested, {
-    mode: "leads",
-    leadsFile: requested + "/outside/../app.ts",
+    leadSources: [requested + "/outside/../app.ts"],
   }),
   /directory links outside the selected repository/,
 );

@@ -270,7 +270,7 @@ function renderFindingDescription(
     ...(scan.scope.excludePaths.length === 0
       ? []
       : [`**Excluded scope:** ${scan.scope.excludePaths.join(", ")}`]),
-    `**Scan mode:** ${scan.discovery?.mode ?? scanMode(contract.mode)}`,
+    `**Scan mode:** ${scanMode(contract.mode)}`,
     `**Started:** ${scan.startedAt}`,
     `**Completed:** ${scan.completedAt}`,
     `**Uploaded:** ${uploadedAt}`,

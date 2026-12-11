@@ -441,11 +441,6 @@ def workbench_completion_binding(
         "scope": scope,
         "coverageMode": expected_coverage_mode(scan),
     }
-    if recipe := scan_history.lead_recipe(scan):
-        discovery = {"mode": "leads"}
-        if digest := recipe.get("leadsSha256"):
-            discovery["catalogSha256"] = digest
-        binding["discovery"] = discovery
     return scan_history.preserve_sealed_completion(binding, manifest)
 
 
@@ -1640,9 +1635,6 @@ def register_cli_scan(
                 raise SystemExit("Working-tree HEAD changed before the scan started.")
             diff_target["contentDigest"] = worktree_content_digest(repository)
     mode = "diff" if diff_target is not None else recipe["mode"]
-    # Leads changes discovery, but uses Standard's checkpoints and artifact layout.
-    if mode == "leads":
-        mode = "standard"
     target_identity, resume_target = prepare_cli_scan_target(
         repository, diff_target, mode, launch_kind
     )
@@ -1788,7 +1780,7 @@ def register_cli_scan(
     return {
         **({"archivedScanDir": str(archived_scan_dir)} if archived_scan_dir is not None else {}),
         "contract": scan_contract(scan),
-        "lifecycle": scan_history.public_lifecycle(scan, recipe["mode"]),
+        "lifecycle": json.loads(scan["lifecycle_json"]),
         **({"phase": scan["phase"]} if mode == "standard" else {}),
         **(
             {"canSaveTimeBudgetStart": True}
@@ -2829,7 +2821,6 @@ def _scan_result(
     relations = scan_history.finding_relations(
         connection, scan["id"], (row["id"] for row in occurrence_rows)
     )
-    mode = "leads" if scan_history.lead_recipe(scan) else scan["mode"]
     return {
         "artifacts": artifacts,
         **model_fields,
@@ -2840,7 +2831,7 @@ def _scan_result(
         "continuationThreadId": scan["continuation_thread_id"],
         **scan_usage.scan_thread_fields(connection, scan),
         "failureMessage": scan["failure_message"],
-        "lifecycle": scan_history.public_lifecycle(scan, mode),
+        "lifecycle": json.loads(scan["lifecycle_json"]),
         "findings": [
             finding_result(connection, scan, row, related=relations.get(row["id"], []))
             for row in occurrence_rows
@@ -2852,7 +2843,7 @@ def _scan_result(
         "handoffClaimedAt": scan["handoff_claimed_at"],
         "handoffClaimToken": scan["handoff_claim_token"],
         "handoffStatus": scan["handoff_status"],
-        "mode": mode,
+        "mode": scan["mode"],
         "model": scan["model"],
         "diffTarget": stored_diff_target(scan),
         "name": scan["name"],

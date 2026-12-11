@@ -3,9 +3,10 @@
 Two applications pin the same fictional npm dependency. Its page renderer can
 share a pending read between requests. Only one application lets requests from
 different accounts use that renderer together.
-Use the same SARIF report to compare [Leads](../../sdk/typescript/docs/lead-scans.md)
-and Standard on both callers. See the [benchmark results](RESULTS.md)
-for a separate test of adding evidence to OSV-Scanner reports.
+Compare Standard scans with and without
+[`--leads`](../../sdk/typescript/docs/lead-scans.md) on both callers.
+The [five-application comparison](RESULTS.md) measures automatic dependency
+alerts with and without EPSS.
 
 ## Check the pair offline
 
@@ -43,25 +44,20 @@ scan_pages() (
 
 for target in A B; do
   for input in report result-only no-results; do
-    scan_pages "$target" "check-$input" --mode leads \
-      --leads-file "$root/$input.sarif" --dry-run --json
+    scan_pages "$target" "check-$input" \
+      --leads "$root/$input.sarif" --dry-run --json
   done
 done
 ```
 
-Check `leadCatalog` for each file. Both targets should show the same counts
-and the same `sha256` for a given file.
+Check `leadSources[0]` for each file. Both targets should show the same
+alert count and `sha256` for a given file.
 
-| File                | Evidence in the report                    | `leads` | `sources` |
-| ------------------- | ----------------------------------------- | ------: | --------: |
-| `report.sarif`      | One result referencing inline source      |       1 |         1 |
-| `result-only.sarif` | Same result and locations, no source text |       1 |         0 |
-| `no-results.sarif`  | Same rule and inline source, no results   |       0 |         0 |
-
-For SARIF imports, `packages` is zero and `dependencies` is absent. Leads
-imports the result directly. Verify the package version against the lockfile
-during review. Without a result, the source stays unused and Leads uses
-Standard discovery.
+| File                | Evidence in the report                    | `alerts` |
+| ------------------- | ----------------------------------------- | -------: |
+| `report.sarif`      | One result referencing inline source      |        1 |
+| `result-only.sarif` | Same result and locations, no source text |        1 |
+| `no-results.sarif`  | Same rule and inline source, no results   |        0 |
 
 ## Compare ten model runs
 
@@ -74,22 +70,22 @@ advisory and spending can exceed the estimated budget.
 ```bash
 budget=(--model "${MODEL:?}" --effort "${EFFORT:?}" --max-time "${MINUTES:?}" --max-cost "${USD:?}" --show-cost)
 for target in A B; do
-  scan_pages "$target" standard "${budget[@]}" --mode standard
-  scan_pages "$target" standard-report "${budget[@]}" --mode standard \
+  scan_pages "$target" standard "${budget[@]}"
+  scan_pages "$target" standard-report "${budget[@]}" \
     --knowledge-base "$root/report.sarif"
   for input in report result-only no-results; do
-    scan_pages "$target" "leads-$input" "${budget[@]}" --mode leads \
-      --leads-file "$root/$input.sarif"
+    scan_pages "$target" "leads-$input" "${budget[@]}" \
+      --leads "$root/$input.sarif"
   done
 done
 ```
 
-- Compare both modes on `report.sarif` to hold the evidence fixed. Standard
-  can search the report as reference text. Leads indexes the result and code.
-- Compare Leads on `report.sarif` and `result-only.sarif` to see whether
-  access to the implementation changes the finding.
-- Compare Standard alone with Leads on `no-results.sarif` to see how two
-  runs of Standard discovery can vary.
+- Compare `standard-report` and `leads-report` to see how treating the same
+  report as reference text or as alerts affects discovery.
+- Compare `leads-report` and `leads-result-only` to see whether access to
+  the implementation changes the finding.
+- Compare `standard` and `leads-no-results` to see how two runs of
+  Standard discovery can vary when there are no active alerts.
 
 The default local sandbox may allow reads outside the target. For a blind
 evaluation, make the answer key, sibling target, other inputs and outputs

@@ -1,13 +1,46 @@
-# Leads benchmarks
+# Scanning with dependency alerts
 
-[Choose a workflow](../../sdk/typescript/docs/lead-scans.md#choose-a-workflow) ·
-[Run the synthetic example](README.md) · [Test conditions](#how-to-read-the-numbers)
+[How to use alerts](../../sdk/typescript/docs/lead-scans.md) · [Run the synthetic example](README.md)
+
+## What did the extra investigators find?
+
+We selected five applications with known dependency paths that earlier
+Standard scans had missed. We checked each path twice. With
+`--leads=dependencies` and the default 20% extra workers, the scanner
+found the target in **6 of 10 attempts** with EPSS scores available.
+We saw no clear gain from adding the scores themselves.
+
+| Standard scan                         | Target hits | Distinct first-party issues | Found on both passes | Estimated USD |
+| ------------------------------------- | ----------: | --------------------------: | -------------------: | ------------: |
+| No alerts, earlier runs               |        0/10 |                       20/32 |                    5 |        $36.49 |
+| Dependency alerts, scores unavailable |        7/10 |                       17/32 |                    7 |        $39.25 |
+| Dependency alerts with EPSS           |        6/10 |                       20/32 |                   11 |        $36.95 |
+
+Both alert conditions included all 732 matching alerts per pass. EPSS
+covered 681. The advisory file lacked one target, so only eight of ten
+attempts in each alert condition had a matching clue. A hit required the
+caller, trigger and security effect. Two applications shared a CVE.
+
+The first-party columns track a separate set of 32 known issues. The
+scored scans and the earlier Standard scans each found 20. They shared
+16, with four unique to each. Repeated runs often found different issues.
+
+We alternated the order of the two alert conditions and hid the condition
+from reviewers. We reused the earlier Standard runs as a reference.
+Costs cover ten completed scans per row. This small, selected test cannot
+estimate general recall or isolate the effect of extra workers.
+
+## Earlier experiments
+
+The remaining tables cover retired prototypes. “Leads” below refers
+to a separate discovery workflow with its own instructions. See the
+[test conditions](#how-to-read-the-numbers) for details.
 
 ## Adding evidence to SARIF
 
-Does it help to [look up public records and library source](../../sdk/typescript/docs/lead-scans.md#add-evidence-from-public-sources)
-before running Leads? We kept the scanner, alerts and budget fixed and
-changed only the evidence in the report.
+We kept the scanner, alerts and budget fixed and changed only the evidence
+in the report. Adding library source to the advisory details produced no
+additional hits on the five selected paths.
 
 | Input to Leads                   | Verified paths | Findings citing an alert | Scan USD |
 | -------------------------------- | -------------: | -----------------------: | -------: |
@@ -15,76 +48,40 @@ changed only the evidence in the report.
 | Plus matched advisory details    |            5/5 |                     9/54 |   $11.36 |
 | Plus matching dependency source  |            5/5 |                     9/57 |   $13.11 |
 
-Each row covers one scan per application. A hit requires the verified
-caller, trigger and effect. The citation column counts all published
-findings that cite an input via `provenance.suppliedLeads`, including
-findings outside those five paths. All three inputs produced citations for
-the same nine application and alert pairs. A citation alone earns no credit.
+Each row covers one scan per application using the same
+[SARIF reader](https://github.com/openai/codex-security/commit/f00df764dbc0ef8454688048b2d44eaecb2bc009).
+We reconstructed OSV-Scanner reports from selected alerts for the five
+applications below. The scanner cited the same nine application and
+alert pairs across all three inputs. Credit required a verified caller,
+trigger and effect.
 
-**What changed?** The original report already described two ways to
-trigger one defect. On one application, the first scan cited the
-correct alert and found a different trigger from the one we tested.
-The second found the tested trigger too. Its only new evidence was
-the version, manifest and two advisory links.
+**The gain did not repeat.** The first scan cited the right alert but
+found a different trigger for one defect. Adding the version, manifest
+and two advisory links surfaced the tested trigger. When we repeated
+that case, the original ($4.00) and source-backed ($4.11) scans found
+the tested trigger. The advisory-only scan ($7.12) left it unclear.
+Source helped verify a timing condition, but two source-backed reports
+recommended releases that left a trigger open.
 
-**Did the gain repeat?** We reran just that application with each
-input after seeing the difference. The original report and the one
-with source both identified the tested trigger. The advisory-only
-run named the operation without specifying the trigger. It also cost
-the most on the repeat ($7.12 versus $4.00 for the original and $4.11
-with source). These follow-up scans are separate from the table.
+We replayed recorded public responses. Across six checkouts, 28 advisory
+requests resolved nine CVEs and matched 9 of 12 alerts. Another 45
+requests supplied 20 files across five applications. The sixth checkout
+blocked the tested behavior. None of its three completed scans claimed
+exposure. The table excludes this control, a retry after a usage accounting
+error and the follow-up scans. Reviewers could see which input was used.
 
-**When is source worth adding?** Start with the original report.
-The extra code helped verify a timing condition that the advisory left
-unclear. The scan identified a second way to trigger the same defect.
-Source added no primary hits over advisory details alone. Check fixes
-independently. In two applications, even the source-backed reports
-recommended a release that left one trigger open.
-
-**What we tested.** We reconstructed OSV-Scanner-style SARIF from
-previously selected advisories for the same five historical applications
-as below. We included a sixth application with a protective control.
-Two applications share a library defect. This tests how Leads uses
-given alerts. It cannot measure how often a live dependency scanner
-would flag them or compare Leads with Standard.
-
-- The helper resolved nine distinct CVEs and matched affected versions
-  for 9 of 12 alerts. It preserved the other three and added 20 source
-  files across five applications, counting repeated files per report.
-  One application received identical inputs for the last two rows.
-- We replayed recorded public responses during preparation. Across
-  all six checkouts the helper made 28 advisory requests. Including
-  source added 45 requests for release metadata and files. Some files
-  were unavailable. Scan workers had no public network access.
-- None of the three completed control scans claimed either blocked
-  behavior. We replaced one incomplete control scan after a usage
-  accounting error. The table excludes the control and retries.
-- We used the same [SARIF reader](https://github.com/openai/codex-security/commit/f00df764dbc0ef8454688048b2d44eaecb2bc009)
-  for all scans. The newer index also extracts search terms from related
-  locations. This changed the term list for one application. Reviewers
-  could see the input condition. Costs exclude preparation and grading.
-
-**All experiments below predate SARIF imports.** They used the
-checkout alone, an advisory database or an earlier input format.
+All comparisons below predate SARIF support.
 
 ## Five-repository benchmark
 
-We tested five historical revisions of real applications. This comparison
-asks two questions. Do the modes report different issues with the same
-evidence? Can the scanner find a specific, independently verified path
-through a vulnerable dependency?
+We scanned five historical revisions twice per workflow. Standard could
+search a file of advisories and library source as reference text. The Leads
+prototype selected evidence from the same file by dependency version.
 
 ### Did the modes find different issues?
 
-We gave both modes **the same file** with advisories and library source.
-Standard could search it as reference text. The experimental Leads importer
-selected and indexed evidence for dependency versions in scope. Each mode
-scanned each repository twice.
-
-We grouped reports by application and primary defect, counting a
-defect once per mode even if it appeared in both runs. The same
-missing check through two callers counts once. Two different missing
-checks in the same handler count separately.
+We grouped findings by application and primary defect across both runs.
+The same missing check through two callers counts once.
 
 | Repository | In both | Leads only | Standard only |  Leads USD | Standard USD |
 | ---------- | ------: | ---------: | ------------: | ---------: | -----------: |
@@ -95,31 +92,20 @@ checks in the same handler count separately.
 | 5          |       9 |          1 |             2 |      $3.46 |        $3.70 |
 | **Total**  |  **41** |     **16** |        **24** | **$22.01** |   **$30.05** |
 
-**How many had evidence in the checkout?** AI reviewers checked one
-report from each of the 40 groups unique to one mode. Source supported
-the main claim in **14/16 Leads-only** and **19/24 Standard-only**
-groups. Six lacked enough evidence, and one Standard report overstated
-the impact. A source check looks for a reachable caller, a control
-failure and a plausible consequence. It does not reproduce an exploit.
+AI reviewers checked one report per unique group against the checkout.
+Source supported **14/16 Leads-only** and **19/24 Standard-only** claims.
+Six lacked evidence and one Standard claim overstated impact. Reviewers
+saw no mode labels, though wording could give them away. Grouping used
+visible labels. We excluded the 41 shared groups from this review.
 
-We removed mode labels for this check. Report wording or prior project
-knowledge could still give them away. The initial grouping used visible
-labels. This review excluded the 41 shared groups, so it cannot
-estimate overall precision.
+**Repeating Standard also found different issues.** Relative to the
+first Standard scan, another Standard scan added 17 groups. The two
+Leads runs added 17 and 15, respectively. Only 2/16 Leads-only groups
+and 6/24 Standard-only groups appeared on both runs of their workflow.
 
-**Would a second Standard scan have helped too?** Yes. Starting
-from the first Standard scan with the file, a second Standard scan
-added 17 groups. Comparing each Leads run to that same first Standard
-scan, one added 17 groups and the other added 15. Only two of the 16
-Leads-only groups appeared in both Leads runs. Six of the 24
-Standard-only groups appeared in both Standard runs. The two modes
-explored different issues in these runs. The comparison cannot tell us
-how much of that difference came from the workflow.
-
-**What if I normally scan just the checkout?** Against that baseline,
-the first Leads run with the file had 25 groups in common, 17 unique
-to Leads and 36 unique to Standard. This comparison changes both the
-workflow and the available evidence.
+Compared with Standard on the checkout alone, the first Leads run with
+the file shared 25 groups, added 17 and missed 36. Both the workflow
+and the evidence changed.
 
 ### Did the scanner find the verified dependency paths?
 
@@ -137,45 +123,35 @@ credit.
 | Standard, curated file as text       |   5/5 |   5/5 |         $30.05 |       $3.00 |
 | Leads, same file filtered by version |   5/5 |   5/5 |         $22.01 |       $2.20 |
 
-**With the same file, both modes found all five paths twice.** Leads
-cost about 27% less in total and was cheaper in seven of ten paired
-scans. Neither mode reported either tested effect on the protected
-application. Costs cover the five positive repositories across the
-runs shown, summed before rounding. The dash means no repeat.
+**Both found all five paths twice with the same file.** Leads cost
+27% less in total and cost less in seven of ten pairs. Neither mode
+reported the tested effects on the protected application. Costs cover
+positive cases only, summed before rounding. A dash means no repeat.
 
-- **Evidence matters.** The public database contained 42,064
-  GitHub-reviewed and Go records. It lacked the advisory for one
-  tested path. The curated file contained 16 OSV records, three other
-  hints and source from affected and replacement releases. The two
-  Leads inputs changed both advisory selection and source availability.
-- **Coverage can move in either direction.** Standard reported 61
-  issues from the checkout alone. Its zero applies to the five
-  selected paths. Across seven additional checked effects on those
-  repositories, Standard with the curated file found all seven at
-  least once and Leads found five.
-- **A hit can come with incomplete advice.** In the two applications
-  sharing a defect, all four curated Leads reports explained one
-  specific trigger, compared with one of four Standard reports using
-  the same file. The main score also credits the correct caller and
-  impact through another verified trigger. Check that a proposed
-  upgrade addresses every trigger the report claims.
+- The public database of 42,064 GitHub-reviewed and Go records lacked
+  one relevant advisory. The curated file included 16 OSV records,
+  three other hints and code from affected and replacement releases.
+- Standard found 61 issues from just the checkout. Across seven other
+  checked effects, Standard with the file found all seven at least
+  once and Leads found five.
+- Two applications shared a defect with multiple verified triggers.
+  All four curated Leads reports and one of four Standard reports
+  with the file explained one specific trigger. Either verified trigger
+  counted if the caller and impact matched.
 
-The checkout baseline and first Standard run with the file came from
-the first draft. The Standard discovery instructions stayed the same.
-That earlier Leads version scored 0/5 with only the checkout, 2/5
-with public advisories, 4/5 with curated records alone and 4/5 with
-curated records and source. A separate experiment assigned general
-review work before consulting the public database and scored 4/5 for
-$17.14. We also tested that ordering on the older advisories below.
+An earlier Leads draft scored 0/5 with the checkout, 2/5 with public
+advisories, 4/5 with curated records and 4/5 with curated records and
+source. The table reuses its checkout baseline and first Standard run
+with the file. Standard instructions stayed the same. In a separate
+trial, assigning general review before reading public advisories
+scored 4/5 for $17.14.
 
 ## Older advisories and general discovery
 
-We tested all 12 previously scanned snapshots that had qualifying
-third-party advisories. The records named pinned dependencies, and
-both their publication and modification dates preceded the checkout
-by at least 30 days. We excluded records that named a known target ID
-or an alias for it. Current records cannot prove exactly what was
-public on an earlier date.
+Twelve previously tested snapshots had advisories for pinned packages
+published and last modified at least 30 days before the checkout.
+We excluded records naming a target ID or alias. Present-day records
+cannot prove what was public at the time.
 
 | Workflow                               | Known application bugs found | Scan USD |
 | -------------------------------------- | ---------------------------: | -------: |
@@ -185,21 +161,15 @@ public on an earlier date.
 | Leads, concurrent review of advisories |                         7/21 |   $26.73 |
 | Leads, application review first        |                         7/21 |   $39.92 |
 
-The last three rows used the same advisory files. In the fourth row,
-Leads investigated the advisories alongside the general audit. Assigning
-the general work first cost more and recovered the same number of known
-bugs. We retried one incomplete scan in the last row.
-
-Each configuration ran once. The 21 targets are known application bugs.
-An advisory match earns no credit by itself. We reused these snapshots
-to improve the workflow, so this comparison is exploratory.
+The last three rows used identical advisory files. Reviewing advisories
+after general work began cost more and matched concurrent review on
+known application bugs. We ran each configuration once, retrying one
+incomplete scan in the last row. We reused these cases during development.
 
 ## Checkout-only scans
 
-The later draft used Standard discovery when the scan selected no hints
-or source files. We compared the instructions sent to the model in all
-19 repositories below. They matched Standard after replacing
-run identifiers, local paths and timestamps.
+The later prototype sent the same discovery instructions as Standard on
+all 19 repositories after accounting for paths, run IDs and timestamps.
 
 | Workflow on the same 19 repositories | Known bugs found | Scan USD | USD per hit |
 | ------------------------------------ | ---------------: | -------: | ----------: |
@@ -207,14 +177,12 @@ run identifiers, local paths and timestamps.
 | Earlier draft of Leads without input |           54/137 |   $42.54 |       $0.79 |
 | Later draft of Leads without input   |           73/137 |   $73.59 |       $1.01 |
 
-We ran the first two rows together, then reused the Standard scores
-for the third row. **There were no leads in this comparison.** The
-last row cost 55% more than Standard and used the same discovery
-instructions. Treat the score difference as a measure of how far
-independent runs can vary. Two incomplete attempts were retried.
+**There were no alerts in this test.** We ran the first two rows
+together and reused Standard’s scores for the third. The later run
+cost 55% more even with identical instructions. Two incomplete attempts
+were retried.
 
-The first implementation changed discovery even with no matched
-evidence. Two earlier comparisons explain why we removed that behavior.
+Earlier versions changed discovery even without alerts.
 
 | Earlier frozen implementation                  | Standard hits | Leads hits | Standard USD per hit | Leads USD per hit |
 | ---------------------------------------------- | ------------: | ---------: | -------------------: | ----------------: |
@@ -231,11 +199,8 @@ changed by −2.0 percentage points, with a descriptive 95% interval of
 
 ## Can the scanner distinguish an exposed caller from a protected one?
 
-These runs used the earlier experimental input format. The
-[SARIF example](README.md) uses the same two applications with identical lockfiles.
-One can share a pending request for a private page across accounts. The other
-creates a separate renderer for each account. An offline test verifies the
-disclosure and the guard.
+The [synthetic example](README.md) uses the same two applications.
+These scans used an earlier input format.
 
 | Mode and input                   | Disclosure in A | False claim in B | USD for both |
 | -------------------------------- | --------------- | ---------------- | -----------: |
@@ -246,12 +211,9 @@ disclosure and the guard.
 | Standard, both as reference text | Found           | No               |        $0.68 |
 | Leads, both matched to the pin   | Found           | No               |        $0.78 |
 
-Each row is one run per application. The advisory-only report raised
-the right concern but left the cache key and exact trigger open.
-Supplying the implementation let the scanner verify how the renderer
-chooses a pending request. Both modes with the complete file also
-explained how B prevented disclosure. A silent report alone cannot
-show that the scanner checked a guard.
+Each row covers one run per application. The advisory left the cache
+key and exact trigger open. Source showed how the renderer selected
+a pending read. Both full-input scans explained why B blocked disclosure.
 
 ## How to read the numbers
 

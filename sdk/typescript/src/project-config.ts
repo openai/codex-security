@@ -28,6 +28,7 @@ import {
 } from "./project-config-schema.js";
 import { asRecord, isRecord } from "./record.js";
 import { resolveInputPath } from "./runtime.js";
+import { resolveLeadSources } from "./scan-leads.js";
 import {
   DEFAULT_SCAN_AUTH,
   DEFAULT_SCAN_MODE,
@@ -61,7 +62,8 @@ export type ConfigurationSource = "default" | "legacy" | "project" | "cli";
 const PROJECT_SETTING_KEYS = {
   auth: "auth",
   mode: "scan.mode",
-  leadsFile: "scan.leads_file",
+  leadSources: "scan.inputs",
+  leadWorkers: "scan.lead_workers",
   maxTimeMinutes: "scan.max_time_minutes",
   cyberAccessProgram: "scan.cyber_access_program",
   ownerSuggestions: "scan.owner_suggestions",
@@ -228,10 +230,10 @@ export function projectConfigStarter(
     "#     paths: [src] # Relative to each selected repository.",
     "#   exclude_paths: [examples] # Relative to each selected repository.",
     "#   knowledge_base: [] # Paths relative to this file.",
-    "#   leads_file: results.sarif # SARIF 2.1.0, relative to this file. Leads mode only.",
+    "#   inputs: [dependencies, results.sarif] # Local advisory cache and SARIF file, either or both.",
     "#   instructions_file: instructions.md",
     "#   validation_file: validation.md # Standard mode only.",
-    "#   max_time_minutes: 15 # Advisory in Standard and Leads. Enforced in Deep discovery.",
+    "#   max_time_minutes: 15 # Advisory in Standard; enforced discovery limit in Deep.",
     "#   deep: # Used when mode is deep.",
     ...DEEP_SCAN_SETTINGS.filter(([name]) => name !== "maxTimeHours").map(
       ([name, , key]) => `#     ${key}: ${DEFAULT_DEEP_SCAN_SETTINGS[name]}`,
@@ -422,11 +424,8 @@ export function resolveScanSettings(
     ),
     mode,
     maxTimeMinutes,
-    leadsFile: pathSetting(
-      "leadsFile",
-      mode === "leads" ? scan?.leads_file : undefined,
-      resolveInputPath,
-    ),
+    leadSources: pathSetting("leadSources", scan?.inputs, resolveLeadSources),
+    leadWorkers: setting("leadWorkers", scan?.lead_workers),
     target,
     excludePaths: setting("excludePaths", scan?.exclude_paths),
     ownerSuggestions: setting("ownerSuggestions", scan?.owner_suggestions),

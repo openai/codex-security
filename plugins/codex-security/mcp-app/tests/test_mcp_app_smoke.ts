@@ -405,7 +405,6 @@ test("the stdio catalog grants only the intended model and app capabilities", as
   }
   for (const name of [listGlobalFindings, listFindings])
     assert.deepEqual(fields(name).status.enum, ["open", "closed"]);
-  assert.ok(fields(listScans).mode.enum.includes("leads"));
   assert.deepEqual(fields(listScans).status.enum, [
     "running",
     "complete",

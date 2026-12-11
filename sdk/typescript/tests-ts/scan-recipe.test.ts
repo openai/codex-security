@@ -4,6 +4,7 @@ import { afterEach, expect, test } from "bun:test";
 import { parse, stringify } from "smol-toml";
 import { main } from "../src/cli.js";
 import { resolveCodexProfile, type JsonObject } from "../src/config.js";
+import type { fetchEpss as fetchScores } from "../src/epss.js";
 import { codexSecurityCredentialHome } from "../src/runtime.js";
 import { dependencies } from "./cli-fixtures.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
@@ -103,18 +104,24 @@ test("successful registration retains private clears when the client closes", as
   });
 });
 
-type Mode = "standard" | "deep" | "leads";
+type Mode = "standard" | "deep";
 const interrupted = "Stopped after scan registration";
 type Launch = {
   config: JsonObject;
   providers: unknown;
   profile?: string;
   prompt: string;
+  leadReview?: string;
+  leadReport?: string;
 };
 
 // Use the real recipe producer, workbench and CLI replay. Stop at inference
 // after recording the public settings and native provider file for the turn.
-async function campaign(mode: Mode) {
+async function campaign(
+  mode: Mode,
+  resumable = mode !== "standard",
+  fetchEpss?: typeof fetchScores,
+) {
   const dirs = await directories();
   const { root, repository, home, scanDir, environment } = dirs;
   const command = workbenchCommand(python()!, () => environment);
@@ -130,6 +137,7 @@ async function campaign(mode: Mode) {
           overrides ? { ...config, codexOverrides: overrides } : config,
           {
             environment,
+            fetchEpss,
             prepareRuntime: async () => ({
               ...preparedRuntime(home),
               deepScanConfigPath: join(home, "deep.toml"),
@@ -137,7 +145,7 @@ async function campaign(mode: Mode) {
             resolvePluginPython: async () => python()!,
             runWorkbench: async (_, args, input) => {
               // Leave the interrupted scan resumable.
-              if (mode !== "standard" && args[0] === "fail-scan")
+              if (resumable && args[0] === "fail-scan")
                 throw new Error("Workbench disconnected");
               return command(args, input);
             },
@@ -154,11 +162,22 @@ async function campaign(mode: Mode) {
                   const providers = profile
                     ? parse(await readFile(profile, "utf8"))["model_providers"]
                     : undefined;
+                  const index = options.env?.["CODEX_SECURITY_LEAD_INDEX"];
                   launch ??= {
                     config: options.config as JsonObject,
                     providers,
                     profile,
                     prompt,
+                    ...(index && {
+                      leadReview: await readFile(
+                        join(index, "review.md"),
+                        "utf8",
+                      ),
+                      leadReport: await readFile(
+                        join(index, "report.sarif"),
+                        "utf8",
+                      ),
+                    }),
                   };
                   await writeSession(home, id, {}, { cwd });
                   return {
@@ -215,107 +234,89 @@ async function campaign(mode: Mode) {
   return { ...dirs, command, start, attempt };
 }
 
-test("lead scans retain their mode and SARIF report identity across registration and resume", async () => {
-  const { root, repository, command, start, attempt } = await campaign("leads");
-  const file = join(root, "results.sarif");
-  const original = JSON.stringify({ version: "2.1.0", runs: [] });
-  await writeFile(file, original);
-  const { id, recipe, replay } = await start({}, ["--leads-file", file]);
-  expect(recipe).toMatchObject({ mode: "leads", leadsFile: file });
-  expect(recipe["leadsSha256"]).toMatch(/^[a-f0-9]{64}$/);
-  const list = async (mode: Mode) =>
-    (await command(["list-scans", "--repository", repository, "--mode", mode]))[
-      "scans"
-    ];
-  expect(await list("leads")).toMatchObject([
-    { scanId: id, mode: "leads", lifecycle: { mode: "leads" } },
+test("Standard resumes with the same --leads file and rejects a changed report", async () => {
+  const { root, start, attempt } = await campaign("standard", true);
+  const file = join(root, "alerts.sarif");
+  const document = JSON.stringify({
+    version: "2.1.0",
+    runs: [
+      {
+        tool: { driver: { name: "Example" } },
+        results: [{ message: { text: "Check ownership." } }],
+      },
+    ],
+  });
+  await writeFile(file, document);
+  const { id, recipe, replay } = await start({}, [
+    "--leads",
+    file,
+    "--lead-workers",
+    "200%",
   ]);
-  expect(await list("standard")).toEqual([]);
-  await writeFile(file, original + " ");
+  expect(recipe).toMatchObject({
+    mode: "standard",
+    leadSources: [file],
+    leadWorkers: "200%",
+  });
+  expect(recipe["leadsSha256"]).toMatch(/^[a-f0-9]{64}$/);
+  await writeFile(file, document + " ");
   const changed = await attempt(["scans", "resume", id]);
-  expect(changed.status).toBe(2);
-  expect(changed.stderr).toContain("original discovery mode and lead input");
+  expect(changed.stderr).toContain("original lead inputs");
   expect(changed.launch).toBeUndefined();
-  await writeFile(file, original);
-  const resumed = await replay("resume");
-  expect(resumed.prompt).toMatch(/continue.*Standard scan/i);
-  expect(resumed.prompt).not.toContain("references/leads.md");
-  const same = await attempt(["scans", "rerun", id]);
-  expect(same.stderr).toContain(interrupted);
-  expect(same.stderr).not.toContain("lead input changed");
-  await writeFile(file, original + "\n");
-  const updated = await attempt(["scans", "rerun", id]);
-  expect(updated.stderr).toContain(interrupted);
-  expect(updated.stderr).toContain("lead input changed");
+  await writeFile(file, document);
+  for (const action of ["resume", "rerun"] as const) {
+    const { prompt, leadReview } = await replay(action);
+    expect(prompt).toContain("review.md");
+    expect(prompt).not.toContain("report.sarif");
+    expect(prompt).not.toContain("200%");
+    expect(leadReview).toContain("200% of N");
+  }
 });
 
-test("resume and rerun keep automatic dependency matching separate from SARIF input", async () => {
-  const { repository, environment, start, attempt } = await campaign("leads");
+test("dependency scans fetch scores once, resume with the original scores and refresh on rerun", async () => {
+  const score = { date: "2026-10-05", score: 0.9, percentile: 0.99 };
+  const requests: string[][] = [];
+  const { repository, environment, start, attempt } = await campaign(
+    "standard",
+    true,
+    async (cves) => {
+      requests.push([...cves]);
+      return { "CVE-2099-1234": score };
+    },
+  );
   const state = environment.CODEX_SECURITY_STATE_DIR;
   await mkdir(state, { recursive: true });
-  const db = join(state, "advisories.jsonl");
   await writeFile(join(repository, "requirements.txt"), "codec==1.2.0\n");
   await writeFile(
-    db,
+    join(state, "advisories.jsonl"),
     JSON.stringify({
-      id: "EXAMPLE",
+      id: "GHSA-example",
+      aliases: ["CVE-2099-1234"],
       database_specific: { severity: "HIGH" },
       affected: [
         { package: { ecosystem: "PyPI", name: "codec" }, versions: ["1.2.0"] },
       ],
     }),
   );
-  const { id, recipe, replay } = await start({});
-  expect(recipe["leadsFile"]).toBeUndefined();
-  expect(recipe["leadsSha256"]).toMatch(/^[a-f0-9]{64}$/);
-  expect((await replay("resume")).prompt).toContain("references/leads.md");
-  expect((await replay("rerun")).prompt).toContain("references/leads.md");
-  await writeFile(db, "");
-  const changed = await attempt(["scans", "resume", id]);
-  expect(changed.stderr).toContain("original discovery mode and lead input");
-  expect(changed.launch).toBeUndefined();
-});
-
-test("a rerun warns when a local advisory cache has appeared since launch", async () => {
-  const { environment, start, attempt } = await campaign("leads");
-  const { id } = await start({});
-  await writeFile(
-    join(environment.CODEX_SECURITY_STATE_DIR, "advisories.jsonl"),
-    "",
-  );
-  const updated = await attempt(["scans", "rerun", id]);
-  expect(updated.stderr).toContain(interrupted);
-  expect(updated.stderr).toContain("lead input changed");
-});
-
-test("Leads lifecycle retains its mode after a lost cancellation reply", async () => {
-  const { repository, home, scanDir, environment } = await directories();
-  const command = workbenchCommand(python()!, () => environment);
-  const controller = new AbortController();
-  const observed: string[][] = [];
-  await using client = TestClient.withDependencies({
-    environment,
-    prepareRuntime: async () => preparedRuntime(home),
-    resolvePluginPython: async () => python()!,
-    runWorkbench: async (_, args, input) => {
-      const saved = await command(args, input);
-      if (args[0] === "cancel-scan") throw new Error("Workbench disconnected");
-      return saved;
-    },
-  });
-  await expect(
-    client.run(repository, {
-      mode: "leads",
-      outputDir: scanDir,
-      signal: controller.signal,
-      onScanRegistered: () => controller.abort(),
-      onLifecycle: ({ mode, status }) => observed.push([mode, status]),
-    }),
-  ).rejects.toThrow();
-  expect(observed).toEqual([
-    ["leads", "running"],
-    ["leads", "canceled"],
+  const preview = await attempt([
+    "scan",
+    repository,
+    "--leads=dependencies",
+    "--dry-run",
   ]);
+  expect(preview.status, preview.stderr).toBe(0);
+  expect(requests).toHaveLength(0);
+  const { launch, replay, recipe } = await start({}, ["--leads=dependencies"]);
+  expect(requests).toEqual([["CVE-2099-1234"]]);
+  expect(launch.prompt).not.toContain("CVE-2099-1234");
+  expect(launch.leadReview).toContain("properties.epss");
+  expect(recipe["epss"]).toEqual({ "CVE-2099-1234": score });
+  const alert = JSON.parse(launch.leadReport!).runs[0].results[0];
+  expect(alert.properties.epss).toEqual(score);
+  expect((await replay("resume")).leadReport).toBe(launch.leadReport);
+  expect(requests).toHaveLength(1);
+  await replay("rerun");
+  expect(requests).toHaveLength(2);
 });
 
 test.each([

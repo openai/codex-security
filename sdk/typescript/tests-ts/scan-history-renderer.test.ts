@@ -16,24 +16,19 @@ const show = (fields: JsonObject) =>
   renderScanHistory({ ...scan, ...fields }, "show", plain);
 
 describe("scan history renderer", () => {
-  test("shows the saved SARIF path and digest without terminal controls", () => {
+  test("shows lead inputs, allocation and digest without terminal controls", () => {
     const digest = "b".repeat(64);
     const text = show({
-      mode: "leads",
       recipe: {
-        leadsFile: "/data/re\u001b[2Jsults.sarif",
+        leadSources: ["dependencies", "/data/re\u001b[2Jsults.sarif"],
+        leadWorkers: "100%",
         leadsSha256: digest,
       },
     });
-    expect(text).toContain("/data/results.sarif");
+    expect(text).toContain("dependencies, /data/results.sarif");
+    expect(text).toContain("100%");
     expect(text).toContain("sha256:" + digest);
     expect(text).not.toContain("\u001b");
-    expect(show({ mode: "leads", recipe: { leadsSha256: digest } })).toContain(
-      "Local advisory cache",
-    );
-    expect(show({ mode: "leads", recipe: {} })).not.toContain(
-      "sha256:" + digest,
-    );
   });
 
   test("distinguishes recorded coverage from the saved recipe", () => {

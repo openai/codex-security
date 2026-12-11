@@ -26,10 +26,8 @@ const SCAN_GROUPS: readonly Group[] = [
     "Scope (at most one: --path, --diff, --working-tree)",
     ["path", "diff", "head", "working-tree", "base"],
   ],
-  [
-    "Configuration",
-    ["config", "mode", "leads-file", "knowledge-base", "dry-run"],
-  ],
+  ["Configuration", ["config", "mode", "knowledge-base", "dry-run"]],
+  ["Standard scan inputs", ["leads", "lead-workers"]],
   ["Model and authentication", ["auth", "model", "effort", "provider"]],
   [
     "Deep Scan (deep mode only)",
@@ -78,7 +76,8 @@ const VALUE_LABELS: Record<string, string> = {
   config: "file",
   path: "path",
   "knowledge-base": "path",
-  "leads-file": "file",
+  leads: "dependencies|file.sarif",
+  "lead-workers": "percent",
   "scan-prompt-file": "file",
   "validation-prompt-file": "file",
   "post-scan-prompt-file": "file",

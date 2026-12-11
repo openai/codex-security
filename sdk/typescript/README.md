@@ -49,13 +49,13 @@ To scan only committed changes from `origin/main` to `HEAD`, run
 even when it finds vulnerabilities. Add `--fail-on-severity high` to exit with
 code `1` for high or critical findings.
 
-Standard is the default for a general review. To investigate alerts from
-OSV-Scanner or another tool, give [Leads mode](docs/lead-scans.md)
-a self-contained SARIF 2.1.0 report. Preview the alert count, then run the scan.
+To [check alerts during a local Standard scan](docs/lead-scans.md), use
+a local `advisories.jsonl` or a SARIF report. Add `--dry-run --json` to
+preview the alert count without calling the model.
 
 ```sh
-cs scan . --mode leads --leads-file ../results.sarif --dry-run --json
-cs scan . --mode leads --leads-file ../results.sarif
+cs scan . --leads=dependencies
+cs scan . --leads ../results.sarif
 ```
 
 ## Run a scan from TypeScript

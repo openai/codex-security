@@ -1,7 +1,11 @@
 import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { afterEach, expect, test } from "bun:test";
-import { readScanLeads } from "../src/scan-leads.js";
+import type {
+  DependencyAlert,
+  DependencyScope,
+} from "../src/dependency-leads.js";
+import { prepareScanLeads } from "../src/scan-leads.js";
 import { TestClient } from "./support/api-client.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 
@@ -18,7 +22,31 @@ async function fixture(manifests: Record<string, string>) {
     await mkdir(dirname(path), { recursive: true });
     await writeFile(path, text);
   }
-  return { root, repo, state, db: join(state, "advisories.jsonl") };
+  const db = join(state, "advisories.jsonl");
+  async function stage(
+    records: unknown[],
+    scope: DependencyScope = { paths: [], excludePaths: [] },
+  ) {
+    await writeFile(
+      db,
+      records.map((record) => JSON.stringify(record)).join("\n"),
+    );
+    const input = (await prepareScanLeads(
+      { leadSources: ["dependencies"] },
+      repo,
+      state,
+      scope,
+    ))!;
+    await input.stage(root, new AbortController().signal);
+    const report = JSON.parse(
+      await readFile(join(root, "report.sarif"), "utf8"),
+    );
+    return {
+      preview: input.preview.leadSources[0],
+      results: report.runs[0].results as DependencyAlert[],
+    };
+  }
+  return { repo, state, db, stage };
 }
 
 function advisory(ecosystem: string, name: string, versions = ["1.2.0"]) {
@@ -29,53 +57,33 @@ function advisory(ecosystem: string, name: string, versions = ["1.2.0"]) {
   };
 }
 
-test("only Leads uses the local advisory cache, and an explicit SARIF report wins", async () => {
+test("only the dependencies input reads local advisories", async () => {
   const { repo, state, db } = await fixture({
     "requirements.txt": "test-dep==1.2.0\n",
   });
-  const record = advisory("PyPI", "Test_Dep");
   await using client = TestClient.withDependencies({
     environment: { CODEX_SECURITY_STATE_DIR: state },
   });
-  expect(
-    (await client.preflight(repo, { mode: "leads" })).leadCatalog,
-  ).toBeUndefined();
-  await writeFile(db, JSON.stringify(record));
-  const result = await client.preflight(repo, { mode: "leads" });
-  expect(result.leadsFile).toBeUndefined();
-  await expect(
-    client.preflight(repo, { mode: "leads", leadsFile: db }),
-  ).rejects.toThrow("Invalid SARIF 2.1.0");
-  expect(result.leadCatalog).toMatchObject({
-    leads: 1,
-    dependencies: { versions: 1 },
-  });
-  await writeFile(db, "invalid\n");
-  expect((await client.preflight(repo)).leadCatalog).toBeUndefined();
-  await expect(client.preflight(repo, { mode: "leads" })).rejects.toThrow(
-    "line 1",
+  const options = { leadSources: ["dependencies"] };
+  await expect(client.preflight(repo, options)).rejects.toThrow(
+    "local advisory cache",
   );
+  await writeFile(db, JSON.stringify(advisory("PyPI", "Test_Dep")));
+  expect((await client.preflight(repo, options)).leadSources).toMatchObject([
+    { alerts: 1, dependencies: { versions: 1 } },
+  ]);
+  await writeFile(db, "\ninvalid\n");
+  expect((await client.preflight(repo)).leadSources).toBeUndefined();
+  await expect(client.preflight(repo, options)).rejects.toThrow("line 2");
   const curated = join(state, "review.sarif");
-  await writeFile(
-    curated,
-    JSON.stringify({
-      version: "2.1.0",
-      runs: [
-        {
-          tool: { driver: { name: "Example" } },
-          results: [{ message: { text: "Check upload." } }],
-        },
-      ],
-    }),
-  );
+  await writeFile(curated, JSON.stringify({ version: "2.1.0", runs: [] }));
   expect(
-    (await client.preflight(repo, { mode: "leads", leadsFile: curated }))
-      .leadCatalog?.leads,
-  ).toBe(1);
+    (await client.preflight(repo, { leadSources: [curated] })).leadSources,
+  ).toMatchObject([{ alerts: 0 }]);
 });
 
 test("selects affected operations and skips withdrawn, lower severity and replaced dependencies", async () => {
-  const { repo, db, root } = await fixture({
+  const { stage } = await fixture({
     "go.mod":
       "require (\n example.org/codec v1.2.0\n example.org/other v1.2.0\n)\nreplace example.org/other => ../fork\n",
     "api/go.mod": "require example.org/codec v2.0.0\n",
@@ -107,48 +115,37 @@ test("selects affected operations and skips withdrawn, lower severity and replac
       },
     ],
   };
-  await writeFile(
-    db,
-    [
-      selected,
-      { ...selected, id: "withdrawn", withdrawn: "2024-01-01" },
-      { ...selected, id: "low", database_specific: { severity: "MODERATE" } },
-      advisory("Go", "example.org/other", ["v1.2.0"]),
-    ]
-      .map((r) => JSON.stringify(r))
-      .join("\n"),
-  );
-  const data = await readScanLeads({ database: db }, repo);
-  expect(data.summary).toMatchObject({
-    leads: 1,
-    sources: 0,
+  const { preview, results } = await stage([
+    selected,
+    { ...selected, id: "withdrawn", withdrawn: "2024-01-01" },
+    { ...selected, id: "low", database_specific: { severity: "MODERATE" } },
+    advisory("Go", "example.org/other", ["v1.2.0"]),
+  ]);
+  expect(preview).toMatchObject({
+    alerts: 1,
     dependencies: { versions: 2, unresolved: 0 },
   });
-  await data.stage(root, new AbortController().signal);
-  const row = JSON.parse(await readFile(join(root, "index.jsonl"), "utf8"));
-  const lead = JSON.parse(await readFile(join(root, row.leads), "utf8"));
-  expect(lead).toMatchObject({
-    id: selected.id,
-    origin: "OSV",
-    aliases: selected.aliases,
-    symbols: ["Server.Decode"],
-  });
-  expect(lead.selected).toEqual([
+  const [result] = results;
+  expect(result?.ruleId).toBe(selected.aliases[0]);
+  expect(result?.properties.package).toBe("Go:example.org/codec");
+  expect(result?.properties.advisories).toEqual([
     {
-      severity: "UNRATED",
-      matches: [{ version: "v1.2.0", manifests: ["go.mod"] }],
+      id: selected.id,
+      aliases: selected.aliases,
+      details: selected.details,
+      affected: [
+        {
+          severity: "UNRATED",
+          matches: [{ version: "v1.2.0", manifests: ["go.mod"] }],
+          symbols: ["Server.Decode"],
+        },
+      ],
     },
   ]);
-  expect(await readFile(join(root, row.terms), "utf8")).toBe("Decode\n");
-  const detail = JSON.parse(await readFile(join(root, lead.detail), "utf8"));
-  expect(detail).toMatchObject({
-    affected: [entry],
-    details: selected.details,
-  });
 });
 
 test("reads supported manifests only in scope, ignoring links and skipping unparseable files", async () => {
-  const { repo, db, root } = await fixture({
+  const { repo, stage } = await fixture({
     "api/uv.lock": [
       '[[package]]\nname="app"\nsource={editable="."}\ndependencies=[{name="framework"}]',
       '[[package]]\nname="framework"\nversion="2.0"\nsource={registry="https://example.org/"}\ndependencies=[{name="test_dep"}]',
@@ -181,22 +178,18 @@ test("reads supported manifests only in scope, ignoring links and skipping unpar
     advisory("PyPI", "excluded"),
     advisory("PyPI", "outside"),
   ];
-  await writeFile(db, records.map((r) => JSON.stringify(r)).join("\n"));
-  const index = await readScanLeads({ database: db }, repo, {
+  const { preview, results } = await stage(records, {
     paths: ["api"],
     excludePaths: ["api/skip"],
   });
-  expect(index.summary).toMatchObject({
-    leads: 5,
+  expect(preview).toMatchObject({
+    alerts: 5,
     dependencies: { manifests: 7, versions: 6, unparsed: 1 },
   });
-  await index.stage(root, new AbortController().signal);
-  const rows = (await readFile(join(root, "index.jsonl"), "utf8"))
-    .split("\n")
-    .map((line) => JSON.parse(line));
-  expect(rows[0]).toMatchObject({
-    package: "PyPI:test-dep",
-    via: { manifest: "api/uv.lock", importer: "framework" },
+  const rows = results.map((result) => result.properties);
+  expect(rows.find((row) => row.package === "PyPI:test-dep")?.via).toEqual({
+    manifest: "api/uv.lock",
+    importer: "framework",
   });
   expect(rows.map((row) => row.package).sort()).toEqual([
     "Maven:example:core",

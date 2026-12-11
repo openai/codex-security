@@ -67,17 +67,9 @@ For a headless machine, see [device or SSH login](sdk/typescript/docs/cli.md#aut
 
 ### Scan options
 
-**Start with Standard** (`cs scan .`) for a general review, a first scan
-of an unfamiliar project, or a Git diff.
-
-- Choose experimental [Leads mode](sdk/typescript/docs/lead-scans.md)
-  to investigate a SARIF 2.1.0 report from OSV-Scanner or another tool.
-  Leads checks whether an attacker can reach the reported behavior.
-- Choose [Deep mode](sdk/typescript/docs/cli.md#configure-deep-scans)
-  for repeated discovery across the same scope.
-
-Try the [paired example](evals/lead-scan/README.md) or see
-[what adding dependency source changed](evals/lead-scan/RESULTS.md#adding-evidence-to-sarif).
+Use [`--leads`](sdk/typescript/docs/lead-scans.md) to check alerts during a
+local Standard scan. Pass a SARIF report or use `--leads=dependencies`
+with an existing local advisory file.
 
 ```bash
 # Scan selected paths.
@@ -90,7 +82,7 @@ cs scan . --exclude-path examples/
 cs scan . --diff origin/main
 
 # Count active alerts in a SARIF report without starting a model scan.
-cs scan . --mode leads --leads-file ../results.sarif --dry-run --json
+cs scan . --leads ../results.sarif --dry-run --json
 
 # Run a deep scan of the repository.
 cs scan . --mode deep
@@ -244,7 +236,7 @@ for examples.
 - [Online documentation](https://learn.chatgpt.com/docs/security/cli)
 - [Agent workflows and recovery](docs/agent-workflows.md)
 - [CLI reference](sdk/typescript/docs/cli.md)
-- [Leads mode](sdk/typescript/docs/lead-scans.md)
+- [Review dependency and SARIF alerts](sdk/typescript/docs/lead-scans.md)
 - [Dependency exploitability](sdk/typescript/docs/dependency-exploitability.md)
 - [Imported finding identity and evidence](docs/scanner-imports/schema-guide.md)
 - [Project configuration](docs/project-configuration.md)

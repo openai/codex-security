@@ -2,7 +2,6 @@ import { createHash, randomUUID } from "node:crypto";
 import { appendFile, mkdir, readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import type { ScanUsageMeasurement } from "./cost.js";
-import type { ScanMode } from "./scan-modes.js";
 import { writeAtomicJson } from "./publication-state.js";
 import {
   canonicalConfigPath,
@@ -49,7 +48,7 @@ export interface OperationTelemetryEvent {
     | "exploitability check"; // Older local journals.
   surface: "cli" | "sdk";
   packageVersion: string;
-  mode?: ScanMode;
+  mode?: "standard" | "deep";
   resumed: boolean;
   /** True when this call returned a saved result without starting new work. */
   reusedResult?: boolean;

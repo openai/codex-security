@@ -27,7 +27,7 @@ including file names that begin with a dash.
 - [Scan a repository or selected paths](#scan-options-and-output),
   [configure a Deep Scan](#configure-deep-scans), or
   [save project settings](#project-files).
-- [Investigate alerts from a SARIF report](#experimental-lead-driven-scans).
+- [Review dependency or SARIF alerts in Standard](#review-alerts-in-standard).
 - [Review one system across repositories](#review-one-system-across-repositories)
   or [run independent bulk scans](#bulk-scans).
 - [Choose an import command](#import-vendor-findings-locally) to save a scan,
@@ -710,10 +710,8 @@ codex-security scan . --output-dir /path/outside/repository/results --dry-run
 
 Standard mode runs discovery and validation for the selected scope. Once it
 has a usable threat model, it can save a first draft before validating any
-findings. [Leads mode](#experimental-lead-driven-scans) adds a focused review
-when local evidence is available. Deep mode uses repeated discovery
-workers, then combines and validates their findings. Leads and Deep scans
-support repository and path targets.
+findings. Deep mode uses repeated discovery workers, then combines and
+validates their findings. Deep scans support repository and path targets.
 
 `--path` selects files or directories. A finding must have at least one location
 in the selected scope. For a diff, include a location in a changed file, even
@@ -1061,8 +1059,8 @@ Choose the next step from the recorded reason:
   start a new scan with the intended scope, including for plugin scans without
   a recipe. Retained findings can still be reviewed, but absence of findings
   from a stopped run is inconclusive.
-- **A Standard, Leads, or Deep Scan still shows `running` after interruption.**
-  It may support [resume](#resuming-an-interrupted-scan) with the original checkout,
+- **A Standard or Deep Scan was interrupted and is still recorded as `running`:** it may
+  support [resume](#resuming-an-interrupted-scan) with the original checkout,
   artifacts, and session. Completed, failed, and canceled scans cannot resume.
 
 For example, after identifying an omitted API directory:
@@ -1301,7 +1299,7 @@ A retry repeats matching calls and can incur additional charges.
 
 ### Choose a severity rubric
 
-Standalone Standard, Leads, and Deep scans grade findings with the bundled rubric by
+Standalone Standard and Deep scans grade findings with the bundled rubric by
 default. Set `CODEX_SECURITY_ENABLE_REMOTE_SEVERITY_RUBRIC=1` to fetch the
 current default from Statsig once when starting a scan. If that lookup fails,
 the scan uses the bundled rubric.
@@ -1333,7 +1331,7 @@ codex-security scan . --mode deep --max-time 90
 For scans with a time budget, including Deep scans with the default limit,
 `scan --dry-run` shows `maxTimeMinutes` and explains its scope in `timeLimitNote`.
 
-`--max-time` accepts positive fractional **minutes**. Standard and Leads scans have no
+`--max-time` accepts positive fractional **minutes**. Standard scans have no
 time allowance by default. When selected, it is advisory: spend the available
 time on useful investigation and validation, finish early if no worthwhile work
 remains, and stop starting investigations at the deadline. Reporting can run
@@ -1344,28 +1342,30 @@ behavior are unchanged.
 
 The SDK setting is `maxTimeMinutes`; project files use `scan.max_time_minutes`.
 Each launched scan or rerun gets its own allowance after setup, and reconnects
-do not reset it. [Resumed Standard and Leads scans](#resuming-an-interrupted-scan) keep the original deadline. For batch and
+do not reset it. [Resumed Standard scans](#resuming-an-interrupted-scan) keep the original deadline. For batch and
 component scans, the project setting applies separately to each scan attempt,
 not to planning, result matching, or the total campaign.
 
-### Experimental lead-driven scans
+### Review alerts in Standard
 
-Use Leads to check whether alerts from [OSV-Scanner or another tool](lead-scans.md#review-a-sarif-report)
-apply to a local repository or selected paths. Pass a self-contained
-SARIF 2.1.0 report and preview the input before scanning. For OSV-Scanner
-reports, you can [add public advisory and source evidence](lead-scans.md#add-evidence-from-public-sources)
-with the SDK before you run the command.
+Use [`--leads`](lead-scans.md) to add alerts to a local Standard scan.
+Pass a SARIF 2.1.0 file or use `dependencies` with an existing local
+`advisories.jsonl`. Repeat the flag to combine sources. Command-line
+sources replace the [`scan.inputs` list](../../../docs/project-configuration.md#settings).
 
 ```sh
-cs scan . --mode leads --leads-file ../results.sarif --dry-run --json
-cs scan . --mode leads --leads-file ../results.sarif
+cs scan . --leads ../results.sarif
+cs scan . --leads=dependencies --lead-workers 100%
+cs scan . --leads=dependencies --leads ../results.sarif --dry-run --json
 ```
 
-The dry run shows the resolved report path in `leadsFile` and the number
-of active alerts in `leadCatalog.leads`. `--leads-file` overrides
-`scan.leads_file` in the project file. With neither set, Leads checks
-the [local advisory cache](lead-scans.md#match-dependency-advisories).
-With no leads, the scan uses Standard discovery.
+`--lead-workers` requests [extra investigators](lead-scans.md#how-standard-assigns-alerts)
+as a percentage of the initial Standard workers. The default is `20%`
+across all sources. Use `0%` for the coordinator to review alerts itself.
+
+A dry run previews alert counts and the worker percentage. A fresh scan
+with matching dependency CVEs [downloads EPSS scores](lead-scans.md#prioritize-dependency-alerts-with-epss)
+and matches them locally.
 
 ### Configure deep scans
 
@@ -2746,7 +2746,7 @@ in the workbench, without changing sealed report timestamps.
 | `scans list [REPOSITORY]`                             | List scans; `--scan-root DIR` filters artifact roots.                            |
 | `scans show [SCAN_ID]`                                | Show a scan; defaults to latest completed.                                       |
 | `scans logs [SCAN_ID]`                                | Show session events; defaults to latest, including active.                       |
-| `scans resume SCAN_ID`                                | Continue an interrupted Standard, Leads, or Deep Scan.                           |
+| `scans resume SCAN_ID`                                | Continue an interrupted Standard or Deep Scan.                                   |
 | `scans rerun [SCAN_ID]`                               | Rerun a saved recipe in its checkout.                                            |
 | `scans match --all`                                   | Match completed scans in this repository generation, including linked worktrees. |
 | `scans compare [BEFORE] [AFTER]`                      | Compare scans; defaults to latest two completed.                                 |
@@ -2817,7 +2817,9 @@ Saved path scopes remain relative to the repository. Names such as `~` and
 `~/source.ts` are replayed literally; they do not select the home directory.
 
 A rerun creates a new scan. When the original has saved input identities, the
-rerun reports changes to the scan instructions or knowledge base. `scans show`
+rerun reports changes to the scan instructions, knowledge base or lead files.
+For [dependency alerts](lead-scans.md), a rerun fetches fresh EPSS scores
+when a CVE matches. Resume uses the original scores. `scans show`
 includes the saved scope, runtime and Deep Scan settings, instruction digest,
 and knowledge snapshot/document digests. JSON includes these identities under
 `recipe.scanInputs`. The instruction digest covers the exact UTF-8 prompt text;
@@ -2859,7 +2861,7 @@ codex-security scans resume SCAN_ID
 ```
 
 The terminal list shows the full scan ID and labels the last activity of a
-`running` scan after 24 hours without an update. For a Standard, Leads, or Deep Scan with a saved
+`running` scan after 24 hours without an update. For a Standard or Deep Scan with a saved
 launch recipe and its original session, it also shows the resume command to use after interruption.
 
 The scan must still be `running`, with its original checkout, output directory,
@@ -2871,7 +2873,7 @@ output. It lets the workbench verify the original output even before the first
 checkpoint. If an older scan stopped with an empty output, start a new scan with
 `codex-security scans rerun SCAN_ID`.
 
-New Windows Standard, Leads, and Deep scans also record the checkout's native volume and file ID
+New Windows Standard and Deep Scans also record the checkout's native volume and file ID
 when the filesystem supplies them. Validation and remediation verify the same
 checkout identity. An older scan can resume across Python
 versions when its saved checkout identity can be verified. If the workbench
@@ -2879,13 +2881,13 @@ cannot verify it, resume with the Python runtime that started the scan or use
 `codex-security scans rerun SCAN_ID` to start a new scan.
 
 Resume keeps the scan ID, saved settings and instructions, completed workers, artifacts,
-and accumulated cost. A Standard or Leads scan continues in its original Codex session with
+and accumulated cost. A Standard scan continues in its original Codex session with
 the same `--max-cost` limit and `--max-time` deadline. Only one CLI or SDK call
 can run it at a time. If the connection fails after the session is saved, the CLI
 prints the resume command. Work since the last checkpoint may need to be repeated.
 Use `scans rerun` for canceled or failed scans, including authentication failures.
 For custom validation, rerun with the original validation instructions.
-For Leads scans, restore the original SARIF report or advisory cache before resuming.
+To resume a scan that used `--leads`, keep the original input files.
 
 Knowledge-bearing scans save their extracted documents in
 the private `.scan-knowledge.json` continuation file beside the scan artifacts.

@@ -2322,26 +2322,6 @@ process.exit(1);
   }
 });
 
-test("component scans reject lead inputs before automatic planning", async () => {
-  const paths = await fixture();
-  const plan = mock(rejecting("Unexpected planning call"));
-  for (const scanOptions of [
-    { mode: "leads" } as const,
-    { leadsFile: "results.sarif" },
-  ]) {
-    await expect(
-      runComponentScans({
-        ...paths,
-        auto: true,
-        scanOptions,
-        planComponents: plan,
-      }),
-    ).rejects.toThrow("individual repository");
-  }
-  expect(plan).not.toHaveBeenCalled();
-  await expect(stat(paths.outputDir)).rejects.toMatchObject({ code: "ENOENT" });
-});
-
 test("CLI requires an explicitly selected API key before automatic planning", async () => {
   const paths = await fixture();
   const planComponentsMock = mock(resolving({ components }));

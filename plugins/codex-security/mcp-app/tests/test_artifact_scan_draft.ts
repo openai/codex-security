@@ -813,46 +813,6 @@ test("candidate-derived task IDs skip later explicit IDs and preserve every repe
   assert.equal("id" in task, false);
 });
 
-test("separate pending callers with the same nested candidate resolve to one finding", async (t) => {
-  const f = await fixture(t, "standard");
-  const candidate = {
-    candidateId,
-    summary: "Check how the extracted path is used.",
-  };
-  await f.writeReviewState({
-    deferred: [
-      { reason: "Verify the first caller", paths: ["a.py"], candidate },
-    ],
-  });
-  await f.writeReviewState({
-    deferred: [
-      { reason: "Verify the other caller", paths: ["b.py"], candidate },
-    ],
-  });
-  const [first, second] = (await f.read()).deferred;
-  assert.notEqual(first.id, second.id);
-  assert.equal(first.candidateId, candidateId);
-  assert.equal(second.candidateId, candidateId);
-  assert.deepEqual([first.paths, second.paths].flat().sort(), ["a.py", "b.py"]);
-  await f.write(input);
-  assert.deepEqual((await f.read()).deferred, []);
-  const { findings } = await readJson(f.findingsPath);
-  assert.equal(findings.length, 1);
-  assert.deepEqual(findings[0].provenance.originalCandidates, [candidate]);
-});
-
-test("the original candidate cannot override an explicit task or candidate identity", async (t) => {
-  const f = await fixture(t, "standard");
-  const named = {
-    id: "first-caller",
-    candidateId,
-    reason: "Check the first caller",
-    candidate: { candidateId: "older-id" },
-  };
-  await f.writeReviewState({ deferred: [named] });
-  assert.deepEqual((await f.read()).deferred, [named]);
-});
-
 test("anonymous tasks remain distinct across reordered drafts and their first checkpoints", async (t) => {
   const f = await fixture(t, "standard");
   const base = {
@@ -1179,48 +1139,6 @@ test("standard coverage reflects the bound include and exclude paths", async (t)
   assert.equal(saved.inventoryStrategy, "scoped_path");
   assert.deepEqual(saved.includePaths, included);
   assert.deepEqual(saved.excludePaths, ["vendor"]);
-});
-
-test("an out-of-scope finding cannot close pending work on an in-scope caller", async (t) => {
-  const f = await fixture(t, "standard");
-  f.context.mode = "leads";
-  Object.assign(f.context.targetContract!.scope as object, {
-    requiredIncludePaths: ["src"],
-  });
-  const task = {
-    id: "caller",
-    candidateId,
-    reason: "Check whether the upload reaches the decoder",
-    paths: ["src/extract.py"],
-  };
-  await f.writeReviewState({ deferred: [task] });
-  const outside = { path: "other/decoder.py", startLine: 1 };
-  await f.write({ ...input, findings: [{ ...finding, locations: [outside] }] });
-  assert.deepEqual((await readJson(f.findingsPath)).findings, []);
-  assert.deepEqual((await f.read()).deferred, [task]);
-  await f.write(input);
-  assert.equal((await readJson(f.findingsPath)).findings.length, 1);
-  assert.deepEqual((await f.read()).deferred, []);
-});
-
-test("Leads drafts require an in-scope location even without exclusions", async (t) => {
-  const f = await fixture(t, "standard");
-  f.context.mode = "leads";
-  Object.assign(f.context.targetContract!.scope as object, {
-    requiredIncludePaths: ["src"],
-  });
-  const outside = { path: "other/decoder.py", startLine: 1 };
-  const mixed = [outside, ...finding.locations];
-  const { findingCount } = await f.write({
-    ...input,
-    findings: [
-      { ...finding, locations: mixed },
-      { ...independent, locations: [outside] },
-    ],
-  });
-  const saved = await readJson(f.findingsPath);
-  assert.equal(findingCount, 1);
-  assert.deepEqual(saved.findings[0].locations, mixed);
 });
 
 for (const [kind, mode, digest] of [

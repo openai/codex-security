@@ -904,8 +904,6 @@ def build_report_markdown(
         f"- Included paths: {_path_list(include_paths)}",
         f"- Excluded paths: {_path_list(exclude_paths)}",
     ]
-    if scan.get("discovery", {}).get("mode") == "leads":
-        lines.append("- Discovery used Leads mode.")
     if note := deferred_review_note(scan):
         lines.append(f"- {note}")
     artifacts_reviewed = _strings(scope.get("artifactsReviewed"))

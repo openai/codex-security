@@ -571,24 +571,6 @@ def test_standard_publication_preserves_deferred_work(publication_scan):
     assert_published_aggregate(scan)
 
 
-@pytest.mark.parametrize("stopped", [False, True])
-def test_leads_publication_requires_a_location_in_the_requested_scope(publication_scan, stopped):
-    scan = publication_scan(mode="leads", paths=["subdir/extract.py"])
-    outside = worker_finding(scan, "outside-lead")
-    outside["locations"] = [{"path": "unrelated/extract.py", "startLine": 1}]
-    save_findings(scan, [*scan.findings, outside])
-
-    if stopped:
-        scan.fail("Interrupted.")
-    else:
-        scan.complete()
-
-    assert [f["locations"][0]["path"] for f in scan.published_findings()] == ["subdir/extract.py"]
-    assert outside["title"] not in (scan.scan_dir / "report.md").read_text()
-    manifest = json.loads((scan.scan_dir / "scan-manifest.json").read_text())
-    assert manifest["scan"]["discovery"] == {"mode": "leads"}
-
-
 @pytest.mark.cross_platform
 @pytest.mark.parametrize(
     "missing_writeup,interrupted_file", [(False, "report.md"), (True, "findings.json")]

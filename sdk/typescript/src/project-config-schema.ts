@@ -65,7 +65,8 @@ export const ProjectConfigInputSchema = z.strictObject({
   scan: z
     .strictObject({
       mode: ScanSettingsSchema.shape.mode,
-      leads_file: ScanSettingsSchema.shape.leadsFile,
+      inputs: ScanSettingsSchema.shape.leadSources,
+      lead_workers: ScanSettingsSchema.shape.leadWorkers,
       max_time_minutes: ScanSettingsSchema.shape.maxTimeMinutes,
       cyber_access_program: ScanSettingsSchema.shape.cyberAccessProgram,
       owner_suggestions: ScanSettingsSchema.shape.ownerSuggestions,

@@ -19,15 +19,20 @@
         "mode": {
           "default": "standard",
           "type": "string",
-          "enum": ["standard", "deep", "leads"]
+          "enum": ["standard", "deep"]
         },
-        "leads_file": {
-          "description": "Local SARIF 2.1.0 report for Leads mode. Omit to match dependencies against the local advisory cache when available.",
+        "inputs": {
+          "description": "Use dependencies for local advisory matching with automatic EPSS bulk downloads, or supply a SARIF 2.1.0 file. Repeat to combine sources.",
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "lead_workers": {
+          "description": "Extra investigators for all --leads inputs as a percentage of the initial Standard workers (default 20%).",
           "type": "string",
-          "minLength": 1
+          "pattern": "^\\d+%$"
         },
         "max_time_minutes": {
-          "description": "Investigation minutes. Advisory in Standard and Leads (unset by default). Deep discovery uses an enforced limit of up to 5760 minutes (default 5760). Reporting may run longer.",
+          "description": "Investigation minutes: advisory in Standard (default: unset); enforced Deep discovery limit (default and maximum: 5760). Scans may finish early; reporting may run longer.",
           "type": "number",
           "exclusiveMinimum": 0
         },

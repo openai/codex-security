@@ -182,15 +182,16 @@ when `$CODEX_HOME` is unset.
 | Field                          | Meaning                                                                              | Default                            |
 | ------------------------------ | ------------------------------------------------------------------------------------ | ---------------------------------- |
 | `auth`                         | Credential source: `auto`, `chatgpt`, or `api-key`; never a credential value         | `auto`                             |
-| `scan.mode`                    | `standard`, `deep` or `leads`                                                        | `standard`                         |
-| `scan.leads_file`              | Self-contained SARIF 2.1.0 report, relative to the project file                      | Unset                              |
-| `scan.max_time_minutes`        | In minutes. Standard and Leads use it as guidance. Deep limits total discovery time. | Unset except in Deep (5760)        |
+| `scan.mode`                    | `standard` or `deep`                                                                 | `standard`                         |
+| `scan.inputs`                  | SARIF paths or `dependencies` for a local Standard scan                              | Empty list                         |
+| `scan.lead_workers`            | Extra investigators as a percentage of the initial Standard workers                  | `"20%"` with inputs                |
+| `scan.max_time_minutes`        | Advisory Standard investigation allowance; enforced Deep discovery limit, in minutes | Unset in Standard; 5760 in Deep    |
 | `scan.cyber_access_program`    | Experimental OpenAI program: `standard`, `daybreak_blue`, or `daybreak_red`          | Blue when bundled Codex offers it  |
 | `scan.scope`                   | Exactly one of `paths: [src]`, `diff: {base: HEAD}`, or `working_tree: {}`           | Whole repository                   |
 | `scan.exclude_paths`           | Literal repository-relative files or directories to exclude                          | Empty list                         |
 | `scan.knowledge_base`          | Context files or directories                                                         | Empty list                         |
 | `scan.instructions_file`       | Additional scan instructions                                                         | Unset                              |
-| `scan.validation_file`         | Custom validation instructions for Standard mode                                     | Built-in validation                |
+| `scan.validation_file`         | Custom validation instructions; incompatible with active deep mode                   | Built-in validation                |
 | `scan.validation.provider`     | Host-side follow-up provider; `--validate=NAME` can override its name                | Static Codex validation            |
 | `scan.owner_suggestions`       | Generate an owner-suggestions report after a committed Git scan                      | `false`                            |
 | `scan.deep`                    | Deep discovery settings shown below                                                  | Existing deep defaults             |
@@ -202,10 +203,20 @@ when `$CODEX_HOME` is unset.
 See [owner suggestions](../sdk/typescript/docs/cli.md#scan-options-and-output) for
 supported scan types, cost-limit behavior, and the saved report.
 
-[Leads mode](../sdk/typescript/docs/lead-scans.md) reads `scan.leads_file`
-only when the effective mode is `leads`. The CLI flag `--leads-file`
-overrides this setting and requires Leads mode. With neither set, Leads
-matches dependencies against the local advisory cache if available.
+To reuse [alert sources](../sdk/typescript/docs/lead-scans.md) in local
+Standard scans, list them in a trusted project file. The `dependencies`
+source requires a local `advisories.jsonl` and downloads public EPSS
+scores when dependencies match CVEs.
+
+```yaml
+scan:
+  inputs: [dependencies, ../results.sarif]
+```
+
+Paths resolve relative to the project file. Use `./dependencies` for a file
+literally named `dependencies`. Command-line `--leads` values replace the
+list and resolve from the current working directory. Use `--lead-workers`
+to override just the percentage.
 
 Patching, PR creation, publication, post-scan prompt files, and machine-specific
 plugin or Python selection remain explicit CLI/SDK inputs.
@@ -279,6 +290,8 @@ The resolver maps file keys to the existing SDK options:
 | `scan.scope.diff`                         | `target: DiffTarget.refs(...)`        | `--diff`, `--head`                                   |
 | `scan.scope.working_tree`                 | `target: DiffTarget.workingTree(...)` | `--working-tree`, `--base`                           |
 | `scan.exclude_paths`                      | `excludePaths`                        | `--exclude-path`                                     |
+| `scan.inputs`                             | `leadSources`                         | `--leads`                                            |
+| `scan.lead_workers`                       | `leadWorkers`                         | `--lead-workers`                                     |
 | `scan.knowledge_base`                     | `knowledgeBasePaths`                  | `--knowledge-base`                                   |
 | `scan.instructions_file`                  | `scanPromptFile`                      | `--scan-prompt-file`                                 |
 | `scan.validation_file`                    | `validationPromptFile`                | `--validation-prompt-file`                           |

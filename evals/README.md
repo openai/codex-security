@@ -4,10 +4,10 @@ Start with the [deterministic triage checks](triage-finding/README.md#check-the-
 
 - [Dependency reachability](dependency-reachability/README.md) grades local CVE and
   package investigations against controlled application builds and measured stack evidence.
-- [Leads scan](lead-scan/README.md) compares Standard and Leads on two apps
-  with the same dependency pin and SARIF report. Only one exposes another
-  account's private page. The [results](lead-scan/RESULTS.md) also compare
-  SARIF alerts alone, added advisory details and versioned dependency code.
+- [Scanning with alerts](lead-scan/README.md) compares Standard scans with
+  and without a SARIF report. Two apps pin the same dependency. Only one
+  exposes another account's private page. See also the
+  [five-application comparison](lead-scan/RESULTS.md).
 - [Triage finding](triage-finding/README.md): Promptfoo input contracts, OSS
   calibration, and SastBench. This suite owns its private package and lockfile.
 - [Secret discovery](secret-discovery/README.md): checks whether the production

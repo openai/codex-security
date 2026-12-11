@@ -10,6 +10,7 @@ export const SCAN_AUTH_MODES = ["auto", "chatgpt", "api-key"] as const;
 export type ScanAuthMode = (typeof SCAN_AUTH_MODES)[number];
 export const DEFAULT_SCAN_AUTH = "auto";
 export const DEFAULT_SCAN_MODE = "standard";
+export const DEFAULT_LEAD_WORKERS = "20%";
 export const REPORTABLE_SEVERITIES = [
   "critical",
   "high",
@@ -104,17 +105,25 @@ export const ScanSettingsSchema = DeepScanSettingsSchema.extend({
       "Experimental Cyber access program for OpenAI scan turns. With bundled Codex, scans request Daybreak Blue when the selected model advertises it for the scan credentials.",
     ),
   mode: z.enum(SCAN_MODES).optional().meta({ default: DEFAULT_SCAN_MODE }),
-  leadsFile: inputPath
+  leadSources: z
+    .array(inputPath)
     .optional()
     .describe(
-      "Local SARIF 2.1.0 report for Leads mode. Omit to match dependencies against the local advisory cache when available.",
+      "Use dependencies for local advisory matching with automatic EPSS bulk downloads, or supply a SARIF 2.1.0 file. Repeat to combine sources.",
+    ),
+  leadWorkers: z
+    .string()
+    .regex(/^\d+%$/u, "Use a whole percentage such as 20%, 100% or 200%.")
+    .optional()
+    .describe(
+      `Extra investigators for all --leads inputs as a percentage of the initial Standard workers (default ${DEFAULT_LEAD_WORKERS}).`,
     ),
   maxTimeMinutes: z
     .number()
     .positive()
     .optional()
     .describe(
-      "Investigation minutes. Advisory in Standard and Leads (unset by default). Deep discovery uses an enforced limit of up to 5760 minutes (default 5760). Reporting may run longer.",
+      "Investigation minutes: advisory in Standard (default: unset); enforced Deep discovery limit (default and maximum: 5760). Scans may finish early; reporting may run longer.",
     ),
   knowledgeBasePaths: z.array(inputPath).optional(),
   excludePaths: z.array(inputPath).optional(),
@@ -146,7 +155,7 @@ export interface ResolvedScanSettings extends ScanSettings {
   mode: ScanMode;
   target: ScanTarget;
   knowledgeBasePaths: AbsolutePath[];
-  leadsFile?: AbsolutePath;
+  leadSources?: (AbsolutePath | "dependencies")[];
   scanPromptFile?: AbsolutePath;
   validationPromptFile?: AbsolutePath;
   postScanPromptFile?: AbsolutePath;

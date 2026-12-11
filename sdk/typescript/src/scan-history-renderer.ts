@@ -3,7 +3,6 @@ import stringWidth from "string-width";
 import { cliShellLabel, quoteCliPath } from "./cli-argument.js";
 import { fitCell, graphemes } from "./terminal-columns.js";
 import { asRecord } from "./record.js";
-import { isScanMode } from "./scan-modes.js";
 import type { JsonObject } from "./config.js";
 import {
   formatCoverageScopeParts,
@@ -279,7 +278,7 @@ export function renderScanHistory(
       ) {
         lines.push(`    ${dim(`Last activity: ${clean(updatedAt)}`)}`);
         if (
-          isScanMode(scan["mode"]) &&
+          (scan["mode"] === "deep" || scan["mode"] === "standard") &&
           scan["recipeAvailable"] === true &&
           scan["handoffStatus"] === "delivered" &&
           scan["continuationThreadId"]
@@ -459,13 +458,10 @@ export function renderScanHistory(
         `  ${strong("KNOWLEDGE BASE")}  ${knowledgeBase.map((path) => dim(clean(path))).join(", ")}`,
       );
     }
-    if (typeof recipe?.["leadsSha256"] === "string") {
-      const source =
-        typeof recipe["leadsFile"] === "string"
-          ? clean(recipe["leadsFile"])
-          : "Local advisory cache";
+    if (Array.isArray(recipe?.["leadSources"])) {
       lines.push(
-        `  ${strong("LEADS")}  ${dim(source)}`,
+        `  ${strong("SCAN INPUTS")}  ${dim(recipe["leadSources"].map(clean).join(", "))}`,
+        `    Additional workers: ${clean(recipe["leadWorkers"])} of Standard workers`,
         `    sha256:${clean(recipe["leadsSha256"])}`,
       );
     }

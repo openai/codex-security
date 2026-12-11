@@ -505,8 +505,8 @@ import {
 } from "./validation-provider.js";
 import { resolveConfigPath, type AbsolutePath } from "./config-path.js";
 import { deepScanOptions, resolveDeepScanConfig } from "./deep-config.js";
-import { BULK_SCAN_MODES } from "./scan-modes.js";
-import { leadCatalogSummary } from "./scan-leads.js";
+import { SCAN_MODES } from "./scan-modes.js";
+import { leadSourcePreview, resolveLeadSources } from "./scan-leads.js";
 import {
   DEEP_SCAN_SETTINGS,
   DeepScanSettingsSchema,
@@ -1403,8 +1403,8 @@ const scanPreflightOutput = z.looseObject({
   costLimitNote: z.string().optional(),
   timeLimitNote: z.string().optional(),
   knowledgeBasePaths: ScanSettingsSchema.shape.knowledgeBasePaths,
-  leadsFile: ScanSettingsSchema.shape.leadsFile,
-  leadCatalog: leadCatalogSummary.optional(),
+  leadSources: z.array(leadSourcePreview).optional(),
+  leadWorkers: ScanSettingsSchema.shape.leadWorkers,
   excludePaths: ScanSettingsSchema.shape.excludePaths,
   scanPromptFile: ScanSettingsSchema.shape.scanPromptFile,
   validationPromptFile: ScanSettingsSchema.shape.validationPromptFile,
@@ -3461,7 +3461,7 @@ export async function main(
     })
     .command("resume", {
       description:
-        "Resume an interrupted Standard, Leads, or Deep Scan in its original session.",
+        "Resume an interrupted Standard or Deep Scan in its original session.",
       examples: [{ args: { scanId: "SCAN_ID" } }],
       hint: "Execution failures keep available scan results under data in failed full-output JSON, JSONL, YAML, or TOON envelopes.",
       args: z.object({
@@ -5777,9 +5777,12 @@ export async function main(
             "Git base ref for --working-tree (default: HEAD).",
           ),
           mode: ScanSettingsSchema.shape.mode.describe(
-            "Standard is the default. Leads adds a focused review when local evidence matches. Deep repeats discovery across workers. Diffs require Standard.",
+            "standard runs one scan; deep repeats discovery across workers for repository/path targets (default: standard).",
           ),
-          leadsFile: ScanSettingsSchema.shape.leadsFile,
+          leads: optionalRepeatedValue("--leads").describe(
+            ScanSettingsSchema.shape.leadSources.description!,
+          ),
+          leadWorkers: ScanSettingsSchema.shape.leadWorkers,
           maxTime: ScanSettingsSchema.shape.maxTimeMinutes,
           ...DEEP_SCAN_OPTION_SCHEMAS,
           ...modelOptions(
@@ -5881,6 +5884,7 @@ export async function main(
             project,
             {
               ...pickScanSettings(options),
+              leadSources: options.leads,
               target: scope.target,
               excludePaths: options.excludePath,
               knowledgeBasePaths: options.knowledgeBase,
@@ -6843,11 +6847,9 @@ export async function main(
           .describe(
             "Concurrent repository scans. Per-scan Codex workers are separate.",
           ),
-        mode: z
-          .enum(BULK_SCAN_MODES)
-          .optional()
-          .meta({ default: "standard" })
-          .describe("Default scan mode for repositories without a CSV mode."),
+        mode: ScanSettingsSchema.shape.mode.describe(
+          "Default scan mode for repositories without a CSV mode.",
+        ),
         scanPromptFile: optionalValue("--scan-prompt-file").describe(
           "Append instructions from FILE to every scan.",
         ),
@@ -6913,10 +6915,6 @@ export async function main(
             currentDirectory,
           );
           const settings = resolved.options;
-          if (settings.mode === "leads")
-            throw new ConfigurationError(
-              "Use scan --mode leads for an individual repository or path.",
-            );
           let inputPath: string;
           let outputDir: string;
           let githubHost: string | undefined;
@@ -6948,7 +6946,7 @@ export async function main(
             project === undefined
               ? undefined
               : Object.fromEntries(
-                  BULK_SCAN_MODES.map((mode) => [
+                  SCAN_MODES.map((mode) => [
                     mode,
                     resolveScanSettings(
                       project,
@@ -9354,7 +9352,7 @@ async function prepareScanArgumentsFromRecipe(
     invalidRecipe("contains an invalid target");
   }
   const mode = read("mode", "an invalid mode");
-  const leadsFile = read("leadsFile", "an invalid SARIF report path");
+  const leadSources = read("leadSources", "invalid scan inputs") ?? [];
   const config = recipe["config"];
   if (config === undefined || !isJsonObject(config)) {
     invalidRecipe("contains invalid configuration");
@@ -9454,10 +9452,8 @@ async function prepareScanArgumentsFromRecipe(
           : kind === "working_tree"
             ? DiffTarget.workingTree({ base: reference ?? "HEAD" })
             : "repository",
-    leadsFile:
-      leadsFile === undefined
-        ? undefined
-        : resolveInputPath(leadsFile, directory),
+    leadSources: resolveLeadSources(leadSources, directory),
+    leadWorkers: read("leadWorkers", "an invalid lead worker percentage"),
     knowledgeBasePaths: knowledgeBasePaths.map((path) =>
       resolveInputPath(path, directory),
     ),
@@ -13604,7 +13600,7 @@ async function executeScan(
           timeLimitNote:
             effectivePreflight.mode === "deep"
               ? "Deep Scan stops discovery at the deadline. Merging completed results and writing the report can continue afterward."
-              : `The ${effectivePreflight.mode === "leads" ? "Leads" : "Standard"} scan budget is advisory. Scans may finish early and should stop opening investigations at the deadline. Reporting can continue afterward.`,
+              : "The Standard scan budget is advisory. Scans may finish early and should stop opening investigations at the deadline. Reporting can continue afterward.",
         }),
         scanPromptFile: arguments_.scanPromptFile,
         validationPromptFile: arguments_.validationPromptFile,

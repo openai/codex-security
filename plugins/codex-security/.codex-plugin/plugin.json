@@ -21,7 +21,6 @@
   "codexSecurity": {
     "directDeepScanEngine": 1,
     "hostedScopeInventory": 1,
-    "leadScan": 1,
     "scopedInventoryReceipt": 1,
     "standardScanHandoff": 1,
     "workerProviderSnapshot": 4

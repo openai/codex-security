@@ -206,18 +206,6 @@ test.each([
   );
 });
 
-test("publishes the discovery mode recorded in a Leads manifest", async () => {
-  const { directory, prepare } = await example();
-  const manifest = await readJson<ScanManifest>(
-    join(directory, "scan-manifest.json"),
-  );
-  manifest.scan.discovery = { mode: "leads" };
-  await reseal(directory, manifest);
-  expect((await prepare()).issues[0]!.description).toMatch(
-    /Scan mode.*\bleads\b/i,
-  );
-});
-
 test("maps each sealed severity to the correct Linear title and priority", async () => {
   const levels = [
     "critical",

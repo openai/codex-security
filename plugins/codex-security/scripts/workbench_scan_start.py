@@ -536,8 +536,8 @@ def parse_scan_recipe(value: str, repository: Path) -> dict[str, Any]:
         or require_target(requested_repository) != repository
     ):
         raise SystemExit("Scan launch recipe repository must match the scanned repository.")
-    if recipe.get("mode") not in {"standard", "deep", "leads"}:
-        raise SystemExit("Scan launch recipe mode must be standard, deep, or leads.")
+    if recipe.get("mode") not in {"standard", "deep"}:
+        raise SystemExit("Scan launch recipe mode must be standard or deep.")
     if not isinstance(recipe.get("config"), dict):
         raise SystemExit("Scan launch recipe config must be a JSON object.")
     target = recipe.get("target")
